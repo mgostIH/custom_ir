@@ -270,7 +270,10 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_term
         .map(|p| p.id)
         .collect();
     let mut candidate = 0u64;
-    let seeds = entry_live(f, contract, &incoming);
+    let mut seeds = entry_live(f, contract, &incoming);
+    // Replay guards a status read at its original PC. Never speculate such
+    // a guard onto a path that does not consume the status.
+    if contract == MemoryContract::PreciseFaults { seeds.retain(|r| widths[r] != Width::B1); }
     if !seeds.is_empty() && let Ok(seeded) = carried(f, contract, MAX_PROMOTED_ROWS, &seeds) {
         let mut reads = Vec::with_capacity(seeds.len());
         for &r in &seeds {
@@ -319,6 +322,10 @@ pub(crate) fn registers(f: &mut Function, contract: MemoryContract, observe_term
                     if let Some(cell) = cache.get(&r) {
                         aliases.insert(id, cell.value.clone());
                     } else {
+                        if contract == MemoryContract::PreciseFaults && width == Width::B1 {
+                            flush(&cache, &mut insts, |_| true);
+                            for cell in cache.values_mut() { cell.dirty = false; }
+                        }
                         cache.insert(
                             r,
                             Cell {

@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, collections::{HashMap, HashSet}};
 
 use ir_core::{
     MemoryContract,
@@ -125,8 +125,8 @@ impl<'a> ReadOnlyImage<'a> {
     }
 }
 
-/// Source locations for unchanged non-register events and for terminators in
-/// the canonicalized output. Synthetic and rewritten pure operations are unmapped.
+/// Source locations for unchanged events and terminators in the canonicalized
+/// output. Synthetic and rewritten pure operations are unmapped.
 pub struct ViewSources {
     pub provenance: Provenance,
     pub terminators: Vec<BlockId>,
@@ -180,7 +180,7 @@ fn canonicalize_registers(
     observe_terminators: bool,
 ) -> Result<ViewSources, String> {
     transform_with_sources(
-        f, source, tracked_event, true,
+        f, source, Some(contract),
         |f| super::promote::registers(f, contract, observe_terminators),
         |addr, access| image.read(addr, access),
     )
@@ -204,7 +204,7 @@ pub fn saturate_with_pack_sources(
     facts: &std::collections::HashMap<ValueId, super::KnownBits>,
     packs: super::saturate::RulePacks,
 ) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, |op| !op.is_total_pure(), false,
+    transform_with_sources(f, source, None,
         |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), |_, _| None)
 }
 
@@ -216,31 +216,39 @@ pub fn clean_with_pack_sources(
     facts: &std::collections::HashMap<ValueId, super::KnownBits>,
     packs: super::saturate::RulePacks,
 ) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, |op| !op.is_total_pure(), false,
+    transform_with_sources(f, source, None,
         |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), |_, _| None)
 }
 
 /// Clean up dead address computations and unused phis after a promotion whose
 /// caller already remapped the surviving events. No further axioms or rewrites.
 pub fn cleanup_with_sources(f: &mut Function, source: &Provenance) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, |op| !op.is_total_pure(), false, |_| Ok(()), |_, _| None)
+    transform_with_sources(f, source, None, |_| Ok(()), |_, _| None)
 }
 
-/// `drop_reads` requires `keep` to leave register reads untracked: the reads
-/// nothing uses after cleanup are then dropped (see `promote::drop_unused_reads`).
+/// Promotion reorders register commits and deletes redundant reads. Track
+/// surviving status reads by their stable SSA result, not by event order:
+/// precise replay can insert a validity trap at the original read PC.
 fn transform_with_sources(
     f: &mut Function,
     source: &Provenance,
-    keep: impl Fn(&Op) -> bool,
-    drop_reads: bool,
+    promotion: Option<MemoryContract>,
     transform: impl FnOnce(&mut Function) -> Result<(), String>,
     read: impl Fn(u64, Access) -> Option<Bits>,
 ) -> Result<ViewSources, String> {
     verify(f)?;
+    let keep = |op: &Op| if promotion.is_some() { tracked_event(op) } else { !op.is_total_pure() };
+    let status = |op: &Op| promotion == Some(MemoryContract::PreciseFaults) && matches!(op, Op::ReadReg(_, Width::B1));
+    let mut reads = HashMap::new();
     let mut origins: Vec<_> = f.blocks.iter().enumerate().map(|(index, block)| {
         let term = BlockId(index as u32);
         let events = block.insts.iter().enumerate()
-            .filter(|(_, inst)| keep(&inst.op))
+            .filter(|&(index, inst)| {
+                if status(&inst.op) && let Some(bundle) = source.get(&Site::Inst(term, index)) {
+                    reads.insert(inst.results[0].id, bundle);
+                }
+                keep(&inst.op)
+            })
             .map(|(index, _)| source.get(&Site::Inst(term, index)).cloned())
             .collect();
         BlockOrigin { term, events }
@@ -252,7 +260,7 @@ fn transform_with_sources(
         |_| {},
         Some(&mut origins),
     )?;
-    if drop_reads {
+    if promotion.is_some() {
         super::promote::drop_unused_reads(f);
     }
     verify(f)?;
@@ -270,6 +278,8 @@ fn transform_with_sources(
                 && let Some(bundle) = events.next().ok_or("analysis view lost an event origin")?
             {
                 provenance.insert(Site::Inst(id, index), bundle);
+            } else if status(&inst.op) && let Some(&bundle) = reads.get(&inst.results[0].id) {
+                provenance.insert(Site::Inst(id, index), bundle.clone());
             }
         }
         if events.next().is_some() {

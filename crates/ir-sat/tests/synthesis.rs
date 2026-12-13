@@ -32,7 +32,8 @@ fn first_header_visit_requires_a_guarded_entry_model() -> Result<(), String> {
         let Verdict::Witnessed(run) = report else { panic!("{report:?}") };
         assert_eq!(run.params[0].low_u64(), 0x12345678);
         let empty = SolverBudget::new(0, 1000);
-        assert!(matches!(check::reach(&scope.with_solver_budget(&empty), BlockId(1))?, Verdict::Unknown(_)));
+        assert!(matches!(check::reach(&scope.with_solver_budget(&empty), BlockId(1))?,
+            Verdict::Unknown(check::Unknown::Budget(check::Budget::Calls))));
         Ok(())
     })
 }
@@ -53,6 +54,13 @@ fn required_reach_can_choose_but_not_assume_a_concrete_memory_host() -> Result<(
             check::CheckOptions { require_reachable: true })?;
         let Verdict::Witnessed(run) = report.verdict else { panic!("{report:?}") };
         assert_eq!(run.memory.get(&16), Some(&37));
+        let limited = SolverBudget::new(2, 1_000_000);
+        let report = check::reach_site_with_options(&scope.with_solver_budget(&limited), Site::Term(BlockId(1)),
+            check::CheckOptions { require_reachable: true })?;
+        assert_eq!(report.verdict, Verdict::Unknown(check::Unknown::Budget(check::Budget::Calls)));
+        let report = check::reach_site_with_options(&scope.with_replay_steps(1), Site::Term(BlockId(1)),
+            check::CheckOptions { require_reachable: true })?;
+        assert!(matches!(report.verdict, Verdict::Unknown(check::Unknown::Replay(_))));
         Ok(())
     })
 }

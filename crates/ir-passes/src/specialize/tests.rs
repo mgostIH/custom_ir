@@ -552,3 +552,47 @@ fn taken_alignment_guard_only_constrains_its_own_successor() -> Result<(), Strin
     }
     Ok(())
 }
+
+#[test]
+fn forwarding_exhaustion_preserves_unvisited_uses_and_reports_the_limit() -> Result<(), String> {
+    let f = parse("fn @f(%x:bv64) -> bv64 {
+        entry:
+          %sp:bv64 = read_reg[4, bv64]
+          write_mem[bv64, le, align=1] %sp, %x
+          %v:bv64 = read_mem[bv64, le, align=1] %sp
+          ret %v
+    }")?;
+    let specialize = |max_steps| specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?,
+        Budget { max_steps, ..Budget::default() }, Closed { stack_pointer: Some(RegId(4)), ..Default::default() }, &mut |_, _| None);
+    let full = specialize(100)?;
+    assert!(!full.stats.budget_hit);
+    assert_eq!(full.function.blocks[0].term, Term::Return(vec![Operand::Value(full.function.params[0].id)]));
+    // Find the boundary after discovering the slot but before substituting the return.
+    for steps in 1..100 {
+        let r = specialize(steps)?;
+        if r.stats.forwarded_slots == 1 {
+            assert!(r.stats.budget_hit);
+            let block = &r.function.blocks[0];
+            assert_eq!(block.term, Term::Return(vec![Operand::Value(block.insts[2].results[0].id)]));
+            return Ok(());
+        }
+    }
+    Err("forwarding never reached the slot".into())
+}
+
+#[test]
+fn leaf_visit_cap_is_shared_across_calls_to_the_same_body() -> Result<(), String> {
+    let f = parse("fn @caller() -> () {
+        entry: call 0:bv32, 99:bv64, next
+        next: call 0:bv32, 99:bv64, done
+        done: ret
+    }")?;
+    let body = Arc::new(parse("fn @leaf() -> () { entry: indirect_jump 0:bv32, 123:bv64 }")?);
+    let r = specialize_closed(&f, &Provenance::new(), &BTreeMap::new(), &ReadOnlyImage::new(&[])?,
+        Budget { max_visits_per_block: 1, ..Budget::default() }, Closed { inline_leaves: true, ..Default::default() },
+        &mut |_, _| Some(Leaf { function: body.clone(), provenance: Arc::default(), resume: Address { context: ContextId(0), pc: 123 } }))?;
+    assert!(r.stats.budget_hit);
+    assert_eq!(r.stats.inlined_calls, 1);
+    assert_eq!(r.function.blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count(), 1);
+    Ok(())
+}

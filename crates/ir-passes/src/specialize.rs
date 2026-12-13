@@ -136,8 +136,17 @@ fn specialize_impl<'i>(
     let mut initial = State { image: !image.is_empty(), ..Default::default() };
     if let Some(sp) = policy.closed.stack_pointer { initial.regs.insert(sp, Fact::Frame(0)); }
     initial.regs.extend(bindings.iter().map(|(&reg, bits)| (reg, Fact::Constant(bits.clone()))));
+    let mut caller_input = false;
+    let mut caller_status_read = false;
+    if policy.closed.inline_leaves {
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            caller_input |= matches!(inst.op, Op::ReadInput(..));
+            caller_status_read |= matches!(inst.op, Op::ReadReg(_, Width::B1));
+        }
+    }
     let mut builder = Builder {
         input: f, source, image, policy, budget, steps,
+        caller_input, caller_status_read, leaf_visits: HashMap::new(),
         params: HashMap::with_capacity(f.params.len()),
         blocks: Vec::new(), provenance: Provenance::new(), pending: Vec::new(),
         general: vec![None; f.blocks.len()], variants: (0..f.blocks.len()).map(|_| Vec::new()).collect(),
@@ -158,7 +167,7 @@ fn specialize_impl<'i>(
     }).unzip();
     let mut function = Function { name: f.name.clone(), params, returns: f.returns.clone(), blocks };
     if let Some(sp) = builder.policy.closed.stack_pointer && !builder.stats.budget_hit {
-        builder.stats.forwarded_slots = forward::forward(&mut function, sp, &mut builder.steps);
+        (builder.stats.forwarded_slots, builder.stats.budget_hit) = forward::forward(&mut function, sp, &mut builder.steps);
     }
     verify(&function)?;
     Ok(Residual { function, provenance: builder.provenance, blocks: origins, stats: builder.stats })
@@ -240,6 +249,9 @@ struct Builder<'a, 'i, 'r> {
     policy: Policy<'a, 'i, 'r>,
     budget: Budget,
     steps: usize,
+    caller_input: bool,
+    caller_status_read: bool,
+    leaf_visits: HashMap<(Address, BlockId), usize>,
     live: Vec<BTreeMap<ValueId, Width>>,
     params: HashMap<ValueId, Operand>,
     blocks: Vec<(BlockId, Option<Block>)>,
@@ -462,11 +474,14 @@ impl Builder<'_, '_, '_> {
             let before = std::mem::take(s);
             if let (Some(resolve), Some(context), Some(target)) = (&mut self.policy.resolve, imm(context), imm(target))
                 && spend(&mut self.steps, 1).is_some()
-                && let Some(leaf) = resolve(origin, Address { context: ContextId(context.low_u64() as u32), pc: target.low_u64() })
-                && leaf::reserve_verification(&leaf.function, &mut self.steps).is_some()
             {
-                verify(&leaf.function)?;
-                connected = self.link_leaf(origin, &leaf, before, &scope, &mut term, forks)?;
+                let address = Address { context: ContextId(context.low_u64() as u32), pc: target.low_u64() };
+                if let Some(leaf) = resolve(origin, address)
+                    && leaf::reserve_verification(&leaf.function, &mut self.steps).is_some()
+                {
+                    verify(&leaf.function)?;
+                    connected = self.link_leaf(origin, address, &leaf, before, &scope, &mut term, forks)?;
+                }
             }
         }
         if !connected && track_choices && let Term::Jump(edge) = &mut term {

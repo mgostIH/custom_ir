@@ -371,26 +371,36 @@ pub fn reach_site_with_options(scope: &Scope<'_, '_>, site: Site, options: Check
     let mut verdict = search(scope, point, replay::Outputs { operands: &outputs, registers: &[] }, 0, &[], &mut evidence, |_, _| None)?;
     if options.require_reachable && !scope.model_ram_values
         && matches!(verdict, Verdict::Unknown(Unknown::Imprecise(Some(Loss { cause: Cause::Load | Cause::RamAccess, .. }))))
-        && let Some(witness) = first_visit_witness(scope, point, &outputs)?
+        && let Some(hint) = first_visit_witness(scope, point, &outputs)?
     {
-        verdict = Verdict::Witnessed(witness);
+        verdict = hint;
     }
     evidence.unreachable = matches!(verdict, Verdict::Proved);
     Ok(evidence.report(verdict))
 }
 
-fn first_visit_witness(scope: &Scope<'_, '_>, point: replay::Point, params: &[&Operand]) -> Result<Option<Witness>, String> {
+fn first_visit_witness(scope: &Scope<'_, '_>, point: replay::Point, params: &[&Operand]) -> Result<Option<Verdict>, String> {
     let site = point.site();
-    let Encode::Projected(p) = path::first_visit(scope, site, params)? else { return Ok(None); };
+    let encoded = path::first_visit(scope, site, params)?;
+    let Encode::Projected(p) = encoded else {
+        return Ok(encoded.unknown().map(Verdict::Unknown));
+    };
     // This model is only an entry hint. Even a lossy projection can supply
     // a usable hint, but only the original execution can win.
     let mut query = Queries::from_budget(p.solver, p.query_budget);
-    let Answer::Sat(model) = query.solve(&[p.guard])? else { return Ok(None); };
+    let model = match query.solve(&[p.guard])? {
+        Answer::Sat(model) => model,
+        Answer::Unknown(why) => return Ok(Some(Verdict::Unknown(why))),
+        Answer::Unsat => return Ok(None), // no first-visit hint, not an absence proof
+    };
     let executable = Executable::new(scope.function())?;
     let observation = replay::Observation { scope, executable: &executable, site, operands: &[],
         entry: &p.entry, inputs: &p.inputs, memory: &p.entry_memory, ram_reads: &p.ram_reads,
         params: &p.outputs, words: &[] };
-    Ok(observation.validate_point(&query, &model, point, &[]).ok())
+    Ok(Some(match observation.validate_point(&query, &model, point, &[]) {
+        Ok(witness) => Verdict::Witnessed(witness),
+        Err(why) => Verdict::Unknown(why),
+    }))
 }
 
 /// Whether `operand cmp rhs` holds at the terminator of `at` on every execution
@@ -663,14 +673,22 @@ fn search(
             goal.record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
             return Ok(Verdict::Witnessed(w));
         }
-        if checked == 0 && let Some(w) = first_visit_witness(scope, point, outputs.operands)? {
-            goal.record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
-            return Ok(Verdict::Witnessed(w));
+        let mut first_failure = None;
+        if checked == 0 && let Some(hint) = first_visit_witness(scope, point, outputs.operands)? {
+            match hint {
+                Verdict::Witnessed(w) => {
+                    goal.record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
+                    return Ok(Verdict::Witnessed(w));
+                }
+                Verdict::Unknown(why @ (Unknown::Budget(_) | Unknown::Replay(_))) => first_failure = Some(why),
+                Verdict::Unknown(_) => {}
+                Verdict::Proved => unreachable!("a first-visit hint cannot prove absence"),
+            }
         }
         // The inductive block guard overapproximates every instruction
         // prefix. Replay must still visit the requested pre-effect site.
         if !outputs.registers.is_empty() || (matches!(site, Site::Inst(..)) && (checked != 0 || scope.synthesis.is_none())) {
-            return Ok(Verdict::Unknown(Unknown::Loop));
+            return Ok(Verdict::Unknown(first_failure.unwrap_or(Unknown::Loop)));
         }
         return match induction::prove(scope, goal, point, &bad)? {
             induction::Decision::Proved(report) => {
@@ -678,7 +696,7 @@ fn search(
                 evidence.proof = Some(report);
                 Ok(Verdict::Proved)
             }
-            induction::Decision::Unknown(why) => Ok(Verdict::Unknown(why)),
+            induction::Decision::Unknown(why) => Ok(Verdict::Unknown(first_failure.unwrap_or(why))),
             induction::Decision::Witnessed(w) => Ok(Verdict::Witnessed(w)),
         };
     }

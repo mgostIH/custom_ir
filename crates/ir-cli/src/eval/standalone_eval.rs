@@ -113,8 +113,8 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
     let mut provenance = Provenance::new();
     let address = |pc| u64::from_str_radix(pc, 16).map(|pc| Address { pc, ..entry }).map_err(|_| "invalid site PC");
     for line in text.lines() {
-        if let Some((line, trap)) = line.strip_prefix("// mem-site bb").map(|s| (s, false))
-            .or_else(|| line.strip_prefix("// trap-site bb").map(|s| (s, true)))
+        if let Some((kind, line)) = line.strip_prefix("// ").and_then(|s| s.split_once("-site bb"))
+            && kind != "call"
         {
             let (location, pc) = line.split_once(" 0x").ok_or("invalid diagnostic site metadata")?;
             let (block, index) = location.split_once(':').map_or((location, None), |(b, n)| (b, Some(n)));
@@ -123,11 +123,11 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
             let site = if let Some(index) = index {
                 let index: usize = index.parse().map_err(|_| "invalid diagnostic site index")?;
                 let op = &body.insts.get(index).ok_or("missing diagnostic site instruction")?.op;
-                if !matches!((trap, op), (true, Op::Trap(_)) | (false, Op::ReadMem(_) | Op::WriteMem(_))) {
+                if crate::emit::diagnostic_kind(op) != Some(kind) {
                     return Err("diagnostic site does not match the operation".into());
                 }
                 IrSite::Inst(block, index)
-            } else if trap && matches!(body.term, Term::TrapExit(_)) {
+            } else if crate::emit::diagnostic_term(&body.term) == Some(kind) {
                 IrSite::Term(block)
             } else { return Err("invalid diagnostic terminator site".into()); };
             // Diagnostic attribution only. No instruction bytes or transfer

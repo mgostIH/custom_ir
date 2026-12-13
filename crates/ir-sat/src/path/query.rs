@@ -136,6 +136,10 @@ impl<'a> QueryBudget<'a> {
     }
 
     pub(crate) fn solve(&mut self, solver: &mut Solver, assumptions: &[Term]) -> Result<Answer, String> {
+        self.solve_with_enumeration(solver, assumptions, EXHAUSTIVE_POINTS)
+    }
+
+    pub(crate) fn solve_with_enumeration(&mut self, solver: &mut Solver, assumptions: &[Term], points: u128) -> Result<Answer, String> {
         let before = Self::used(solver);
         let (shared_calls, shared_ticks) = self.shared.map_or((usize::MAX, u64::MAX), SolverBudget::remaining);
         let remaining = self.max_ticks.saturating_sub(before).min(shared_ticks);
@@ -150,7 +154,7 @@ impl<'a> QueryBudget<'a> {
         self.calls += 1;
         if let Some(budget) = self.shared { budget.calls.set(budget.calls.get() + 1); }
         solver.set_tick_limit(Some(remaining));
-        solver.set_exhaustive_limit(EXHAUSTIVE_POINTS.min(u128::from(remaining)));
+        solver.set_exhaustive_limit(points.min(u128::from(remaining)));
         let result = solver.check_sat_assuming(assumptions);
         let spent = Self::used(solver).saturating_sub(before);
         if let Some(budget) = self.shared { budget.ticks.set(budget.ticks.get().saturating_add(spent)); }

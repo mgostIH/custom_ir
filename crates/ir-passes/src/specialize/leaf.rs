@@ -33,15 +33,20 @@ struct Tree {
 fn jump(block: BlockId) -> Edge { Edge { block, args: Vec::new() } }
 
 impl Builder<'_, '_, '_> {
-    fn trace(&mut self, leaf: &Leaf, state: State) -> Option<Tree> {
+    fn trace(&mut self, address: Address, leaf: &Leaf, state: State, inline: bool) -> Option<Tree> {
         let f = &leaf.function;
         if !f.params.is_empty() || !f.returns.is_empty() { return None; }
-        let inline = self.policy.closed.inline_leaves;
         let mut tree = Tree::default();
         let mut pending = VecDeque::from([(BlockId(0), Path { scope: Scope::default(), state })]);
         let mut remaining = 128usize;
         while let Some((origin, mut path)) = pending.pop_front() {
-            remaining = remaining.checked_sub(1)?;
+            let visits = self.leaf_visits.entry((address, origin)).or_default();
+            if remaining == 0 || *visits >= self.budget.max_visits_per_block {
+                self.stats.budget_hit = true;
+                return None;
+            }
+            *visits += 1;
+            remaining -= 1;
             let block = &f.blocks[origin.0 as usize];
             tree.ops += 1 + block.insts.len();
             spend(&mut self.steps, 1 + block.insts.len() + block.params.len())?;
@@ -103,19 +108,32 @@ impl Builder<'_, '_, '_> {
         (!tree.exits.is_empty()).then_some(tree)
     }
 
-    pub(super) fn link_leaf(&mut self, origin: BlockId, leaf: &Leaf, before: State, scope: &Scope,
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn link_leaf(&mut self, origin: BlockId, address: Address, leaf: &Leaf, before: State, scope: &Scope,
         term: &mut Term, forks: usize) -> Result<bool, String> {
         let Term::Call { continuation, .. } = term else { unreachable!() };
         let saved = (self.next, self.stats);
-        let tree = self.trace(leaf, before);
-        let inline = self.policy.closed.inline_leaves && tree.as_ref().is_some_and(|tree| {
+        // Inputs belong to their machine frame. In addition, status validity
+        // is guarded at register reads *after* specialization. Don't forward
+        // an undefined caller bit across either erased boundary.
+        let splice = self.policy.closed.inline_leaves && !(self.caller_input && self.caller_status_read)
+            && !leaf.function.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(i.op, Op::ReadInput(..)) || self.caller_input && matches!(i.op, Op::ReadReg(_, Width::B1))
+            });
+        let tree = self.trace(address, leaf, before, splice);
+        let inline = splice && tree.as_ref().is_some_and(|tree| {
             tree.ops <= self.budget.max_ops - self.ops && tree.blocks.len() <= self.budget.max_blocks - self.stats.specialized_blocks
         });
-        if !inline { (self.next, self.stats) = saved; }
+        if !inline {
+            let hit = self.stats.budget_hit || (splice && tree.is_some());
+            (self.next, self.stats) = saved;
+            self.stats.budget_hit = hit;
+        }
         let Some(tree) = tree else { return Ok(false) };
         let dest = &self.live[continuation.block.0 as usize];
         if spend(&mut self.steps, tree.exits.len().saturating_mul(1 + dest.len() + continuation.args.len())).is_none() {
             (self.next, self.stats) = saved;
+            self.stats.budget_hit = true;
             return Ok(false);
         }
         self.stats.summarized_calls += 1;

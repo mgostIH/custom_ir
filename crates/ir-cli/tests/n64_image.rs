@@ -214,6 +214,7 @@ fn inspect_n64_backward_return_includes_delay_slot_result_write() -> Result<(), 
     assert_eq!(report["entry"]["pc"], format!("{ENTRY:#x}"));
     assert!(specialized.status.success(), "{}", String::from_utf8_lossy(&specialized.stderr));
     let result: serde_json::Value = serde_json::from_slice(&specialized.stdout)?;
+    assert_eq!(result["contracts"]["memory"], "PreciseFaults");
     assert_eq!((&result["module"], &result["isa"], &result["abi"]),
         (&serde_json::json!("n64"), &serde_json::json!("mips"), &serde_json::json!("o32")));
     Ok(())

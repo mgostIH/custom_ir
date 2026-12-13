@@ -98,7 +98,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
         merged.as_slice()
     } else { image.readonly };
     let readonly = ReadOnlyImage::new(ranges)?;
-    let memory = if query.closed_image { MemoryContract::PreciseFaults } else { MemoryContract::Normal };
+    let memory = MemoryContract::PreciseFaults;
     let budget = Budget::default();
     let mut residual = if query.closed_image {
         let immutable = ReadOnlyImage::new(image.readonly)?;

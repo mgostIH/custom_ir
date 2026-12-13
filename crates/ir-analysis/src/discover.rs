@@ -520,8 +520,9 @@ pub(crate) fn discover_with_hints(
     hints: &[TargetHint],
     declared: Declared<'_>,
     tails: Tails<'_>,
+    observation: Observation,
 ) -> Result<Discovery, String> {
-    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared, tails, Observation::None)
+    discover_inner(entries, abi, readonly, limits, decode, resolver, &ObservedTargets::default(), hints, declared, tails, observation)
 }
 
 fn hints_at(hints: &[TargetHint], source: Address) -> &[TargetHint] {

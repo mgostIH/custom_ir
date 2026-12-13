@@ -83,7 +83,7 @@ pub(crate) fn with_sources(
     observation: Observation,
 ) -> Result<Linked, String> {
     use ir_passes::{canonicalize_observing_registers_with_sources, canonicalize_with_sources, cleanup_with_sources};
-    let (mut function, source, locations) = if matches!(observation, Observation::Instruction) {
+    let (mut function, source, locations) = if matches!(observation, Observation::Instruction | Observation::Faults) {
         ir_passes::cfg::link_with_phase_sources(entry, units, link_static)?
     } else {
         ir_passes::cfg::link_with_sources(entry, units, link_static)?

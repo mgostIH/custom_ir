@@ -280,10 +280,13 @@ effects; a possible clobber is not a definite result.
   Use `--slice-to` for a backward slice or `--slice-from` for a forward
   slice, as text or JSON. Use `--specialize` to discover internal constants,
   optionally repeating `--specialize REG=VAL` for known entry registers.
+  Specialization preserves precise fault snapshots and uses `eval`'s immutable
+  ELF/PE mappings rather than static import bindings.
   `--closed-image` enables symbolic stack and flat byte-RAM forwarding and
   assumes exact local calls and fault-free, unobservable immutable image reads.
   `--inline-leaves` additionally splices verified leaf paths with proved return
-  targets. `--include-initial-data` admits writable bytes only at entry.
+  targets, retaining calls with frame-local inputs or cross-frame status
+  dependencies. `--include-initial-data` admits writable bytes only at entry.
   In `opt` and specialization, `--probe` (included in `--saturate`) proposes
   word identities by sampling and rewrites only on a sat-smt UNSAT proof.
   MCP `specialize_function` accepts optional `regs` and `inline_leaves`;

@@ -182,8 +182,10 @@ fn false_assertion_is_a_real_refutation() -> Result<(), String> {
 
 #[test]
 fn resource_exhaustion_is_not_a_certificate() -> Result<(), String> {
-    let (_, cnf) = miter(true)?;
-    assert_eq!(query(cnf.cnf(), 1).err().as_deref(), Some("SAT proof query tick limit exhausted"));
+    for holds in [true, false] {
+        let (_, cnf) = miter(holds)?;
+        assert_eq!(query(cnf.cnf(), 1).err().as_deref(), Some("SAT proof query tick limit exhausted"));
+    }
     Ok(())
 }
 

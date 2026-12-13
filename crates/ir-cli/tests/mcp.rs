@@ -56,6 +56,43 @@ fn cli_and_bound_pseudo_use_the_same_canonical_x86_decode() {
     }
 }
 
+#[test]
+fn executable_specialization_never_admits_synthetic_import_bytes() {
+    use pe_fixture::{CODE, ENTRY_RVA, IMAGE_BASE, ImportModule, ImportSymbol, PeBuilder, READ_WRITE};
+    let dir = TempDir::new();
+    let file = dir.join("slot.exe");
+    let file = path_text(&file);
+    let mut pe = PeBuilder::new(false);
+    pe.entry = ENTRY_RVA;
+    pe.imports = vec![ImportModule { name: "Fixture.DLL", symbols: &[ImportSymbol::Name("Acquire")] }];
+    // mov rax,[rip+0x10f9]; ret. The aligned slot is in writable .rdata.
+    pe.section(".text", ENTRY_RVA, 0x200, CODE, vec![0x48,0x8b,5,0xf9,0x10,0,0,0xc3]);
+    let mut image = pe.build();
+    let section = image.windows(8).position(|w| w == b".rdata\0\0").expect("section header");
+    image[section + 36..section + 40].copy_from_slice(&READ_WRITE.to_le_bytes());
+    fs::write(file, image).expect("PE fixture");
+    let target = format!("{:#x}", IMAGE_BASE + u64::from(ENTRY_RVA));
+    let mut client = Client::start(&["--pe",file]);
+    for initial in [false, true] {
+        let mut flags = vec!["inspect","--pe",file,"--entry",&target,"--specialize","--closed-image","--format","ir"];
+        if initial { flags.push("--include-initial-data"); }
+        let ir = cli_output(&flags);
+        let tool = client.tool("specialize_function", json!({"target":target,"closed_image":true,
+            "include_initial_data":initial,"format":"ir"}), false);
+        assert_tool_bytes(&tool, &ir);
+        let residual = dir.join("slot.ir");
+        fs::write(&residual, ir).expect("IR");
+        let mut args = vec!["eval","--pe",file,"--entry",&target,"--format","json"];
+        if initial { args.push("--include-initial-data"); }
+        let native: Value = serde_json::from_str(&cli_output(&args)).expect("native result");
+        args.extend(["--ir",path_text(&residual)]);
+        let replay: Value = serde_json::from_str(&cli_output(&args)).expect("replay result");
+        assert_eq!(native["verdict"]["kind"], "UnmappedRead");
+        assert_eq!(replay["verdict"], native["verdict"]);
+    }
+    client.finish();
+}
+
 fn binary() -> Command { Command::new(env!("CARGO_BIN_EXE_custom-ir")) }
 
 struct TempDir(PathBuf);
@@ -274,14 +311,14 @@ fn finite_loop_comparison_and_return_union_match_cli() {
         }
     }
     let exits = "fn @two(%p:bv1) -> () {
-        entry: br_if %p, a, b
-        a: write_reg[0, bv8] 7:bv8
+        entry: br_if %p, return, b
+        return: write_reg[0, bv8] 7:bv8
            ret
         b: write_reg[0, bv8] 129:bv8
            ret
     }";
     fs::write(&left, exits).expect("two returns");
-    for (query, expected) in [("return:reg0", json!([7,129])), ("bb1:reg0", json!([7,7]))] {
+    for (query, expected) in [("return:reg0", json!([7,129])), ("return: reg0", json!([7,129])), ("bb1:reg0", json!([7,7]))] {
         let cli = cli_output(&["check","--ir",path_text(&left),"--bounds",query,"--require-reachable","--format","json"]);
         let report: Value = serde_json::from_str(&cli).expect("bounds");
         assert_eq!(report["observations"][0]["outer"]["unsigned"], expected);
@@ -709,6 +746,13 @@ fn function_tools_accept_exactly_one_nonempty_selector_name() {
     let tools = listed["result"]["tools"].as_array().expect("tools");
     for tool in tools {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{}", tool["name"]);
+        let schema = &tool["inputSchema"];
+        if let Some(options) = schema["properties"]["options"]["properties"].as_object() {
+            for key in options.keys().filter(|k| schema["properties"].get(*k).is_some()) {
+                let duplicate = json!({"not":{"required":["options",key],"properties":{"options":{"required":[key]}}}});
+                assert!(schema["allOf"].as_array().is_some_and(|a| a.contains(&duplicate)), "{}: {key}", tool["name"]);
+            }
+        }
     }
     for (name, required) in [("opt_ir", "ir"), ("eval_ir", "ir"), ("learn_machine", "contract")] {
         let schema = &tools.iter().find(|t| t["name"] == name).expect("advertised tool")["inputSchema"];

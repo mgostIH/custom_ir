@@ -25,6 +25,33 @@ fn stdout(args: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn bare_specialize_leaves_the_fixture_positional_and_requests_precise_faults() -> Result<(), Box<dyn std::error::Error>> {
+    let result: Value = serde_json::from_slice(&stdout(&["inspect","--fixture","--specialize","arm","--format","ir-json"]))?;
+    assert_eq!(result["contracts"]["memory"], "PreciseFaults");
+    assert_eq!(result["contracts"]["specialization"]["bindings"], serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
+fn partial_relro_is_only_an_entry_fact_with_initial_data_enabled() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = fixture("partial-relro")?;
+    let path = scratch.0.join("partial.elf");
+    let mut bytes = eval_elf::eager_relro(30, 0, false); // DT_FLAGS without BIND_NOW
+    bytes[16] = 2;
+    fs::write(&path, bytes)?;
+    for initial in [false, true] {
+        let mut args = vec!["inspect","--elf",path.to_str().ok_or("path")?,"--function","read_frame",
+            "--specialize","rdi=0x402000","--closed-image","--format","ir-json"];
+        if initial { args.push("--include-initial-data"); }
+        let result: Value = serde_json::from_slice(&stdout(&args))?;
+        let meta = &result["contracts"]["specialization"];
+        assert_eq!(meta["pruned_reads"], 0);
+        assert_eq!(meta["folded_reads"], usize::from(initial));
+    }
+    Ok(())
+}
+
+#[test]
 fn directional_slice_selects_one_lifted_symbol_with_a_matched_index() -> Result<(), Box<dyn std::error::Error>> {
     let scratch = fixture("slice")?;
     let elf = scratch.0.join("fixture.elf");

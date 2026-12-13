@@ -82,6 +82,8 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
     }
     if x86 && aligned { return Err("assume_aligned_loads is not available for ELF or PE".into()); }
     let origin = match image {
+        Image::Elf(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Elf, image.base, mxcsr)),
+        Image::Pe(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Pe, image.base, mxcsr)),
         Image::Elf(image) => Some(image.origin(mxcsr)),
         Image::Pe(image) => Some(image.origin(mxcsr)),
         Image::Real { .. } | Image::N64 { .. } => None,
@@ -105,7 +107,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
     match image {
         Image::Elf(image) => {
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
-            let readonly = image.readonly();
+            let readonly = if options.specialize.enabled() { image.eval_readonly() } else { image.readonly() };
             let mappings = image.mappings();
             let code = image.decode_ranges();
             let scoped = executable::scoped_pseudo(&options, resources.index.is_some());
@@ -128,13 +130,15 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                     data_end: &|base, stop| image.table_data_end(base, stop),
                 }), resources: resources_opt,
             }, |root, at| {
-                if scoped { executable::elf_decode(image, root, at, &lifter) }
+                if options.specialize.enabled() {
+                    executable::admitted_decode(|len| image.overlaps_unverified_bytes(at.pc, len), || image.decode(at, None, &lifter))
+                } else if scoped { executable::elf_decode(image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
             }, true, false, audit)
         }
         Image::Pe(image) => {
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
-            let readonly = image.readonly();
+            let readonly = if options.specialize.enabled() { image.eval_readonly() } else { image.readonly() };
             let mappings = image.mappings();
             let code = image.decode_ranges();
             let scopes = image.decode_scopes();
@@ -152,7 +156,11 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.roots.contains(&at), local_tables: None, resources: resources_opt,
-            }, |root, at| decoder.decode(root, at), true, false, audit)
+            }, |root, at| {
+                if options.specialize.enabled() {
+                    executable::admitted_decode(|len| image.overlaps_import_slot(at.pc, len), || image.decode_scoped(root, at, &lifter))
+                } else { decoder.decode(root, at) }
+            }, true, false, audit)
         }
         Image::Real { bytes, path, .. } => {
             let aligned_lifter = arch_gba::assume_aligned_loads();

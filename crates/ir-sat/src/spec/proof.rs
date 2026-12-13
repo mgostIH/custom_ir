@@ -30,15 +30,12 @@ impl Write for ProofOutput {
 pub(super) fn query(cnf: &Cnf, max_ticks: u64) -> Result<Certified, String> {
     let output = Arc::new(Mutex::new(Vec::new()));
     let mut solver = Cdcl::with_proof(cnf.num_vars(), ProofOutput(Arc::clone(&output)))?;
-    // Record exactly the input given to the solver, before it drops satisfied
-    // clauses or simplifies any clause using root propagation.
-    let mut dimacs = Vec::new();
-    write_dimacs(&mut dimacs, cnf).map_err(|e| format!("writing DIMACS formula: {e}"))?;
     let mut clause = Vec::new();
     for lits in cnf.clauses() {
         clause.clear();
         clause.extend(lits.iter().map(|lit| lit.to_dimacs()));
         solver.add_clause(&clause)?;
+        if solver.ticks() > max_ticks { return Err("SAT proof query tick limit exhausted".into()); }
     }
     match solver.search_with_proof(max_ticks)? {
         Search::Sat(bits) => Ok(Certified::Sat(bits)),
@@ -50,6 +47,9 @@ pub(super) fn query(cnf: &Cnf, max_ticks: u64) -> Result<Certified, String> {
             if drat != b"0\n" && !drat.ends_with(b"\n0\n") {
                 return Err("missing final empty clause in DRAT proof".into());
             }
+            // Serialize the original clauses, not the solver's simplified database.
+            let mut dimacs = Vec::new();
+            write_dimacs(&mut dimacs, cnf).map_err(|e| format!("writing DIMACS formula: {e}"))?;
             Ok(Certified::Unsat(Proof { dimacs, drat }))
         }
         Search::Limit => Err("SAT proof query tick limit exhausted".into()),

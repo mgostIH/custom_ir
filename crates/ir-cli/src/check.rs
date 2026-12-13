@@ -1517,14 +1517,15 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 (format!("reach {}: {text}", shown_block(at, at_text)), result)
             }
             Query::Bounds(at_text, value_text) => {
+                let value_text = value_text.trim();
                 let exits = if *at_text == "return" && register(value_text, arch).is_ok() {
-                    let exits = return_blocks(&scope, names, returns, !inlined.is_empty())?;
+                    let exits = return_blocks(&scope, returns, !inlined.is_empty(), None)?;
                     if aligned { check_alignment(&scope, exits.iter().copied())?; }
                     exits
                 } else { vec![block(at_text)?] };
                 let multi = exits.len() > 1;
                 let mut joined = JoinedBounds::default();
-                let mut shown = (*value_text).to_owned();
+                let mut shown = value_text.to_owned();
                 for &at in &exits {
                     if multi && !facts.reachable(at) { continue; }
                     let (operand, label) = resolve(at, value_text)?;
@@ -1846,18 +1847,20 @@ impl JoinedBounds {
 
 fn query_block(scope: &Scope<'_, '_>, text: &str, names: Option<&Names>, returns: Option<&Frame>, inlined: bool) -> Result<BlockId, String> {
     if text != "return" { return resolve_block(names, scope.function().blocks.len(), text); }
-    let exits = return_blocks(scope, names, returns, inlined)?;
+    let literal = names.and_then(|n| n.blocks.get("return")).copied();
+    let exits = return_blocks(scope, returns, inlined, literal)?;
     if exits.len() != 1 { return Err("ambiguous return target; select the desired bbN".to_owned()); }
     Ok(exits[0])
 }
 
-fn return_blocks(scope: &Scope<'_, '_>, names: Option<&Names>, returns: Option<&Frame>, inlined: bool) -> Result<Vec<BlockId>, String> {
+// Only single-site selectors may resolve a literal label. Aggregate return
+// bounds must cover every semantic exit, regardless of block spelling.
+fn return_blocks(scope: &Scope<'_, '_>, returns: Option<&Frame>, inlined: bool, literal: Option<BlockId>) -> Result<Vec<BlockId>, String> {
     let function = scope.function();
     let exits: Vec<_> = function.blocks.iter().enumerate().filter_map(|(n, b)| {
         let id = BlockId(n as u32);
         (matches!(b.term, Term::Return(_)) || returns.is_some_and(|fr| fr.machine_returns.contains_key(&id))).then_some(id)
     }).collect();
-    let literal = names.and_then(|n| n.blocks.get("return")).copied();
     let Some(&at) = exits.first() else {
         return literal.map(|b| vec![b]).ok_or_else(||
             "no explicit or frame-proved machine return (a machine return may need --private-stack)".to_owned());

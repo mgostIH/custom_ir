@@ -474,20 +474,29 @@ pub(super) fn guard_loader_bytes(
     image: &Image, at: Address, decode: impl FnOnce() -> Result<Option<Lifted>, String>,
     unverified: impl FnOnce(ir_core::provenance::Bundle, usize) -> Result<Option<Lifted>, String>,
 ) -> Result<Option<Lifted>, String> {
-    if overlaps_unverified_loader_bytes(image, at, 1) {
+    guard_instruction(|len| overlaps_unverified_loader_bytes(image, at, len), decode, |unit| {
+        if let Some(unit) = unit {
+            let bundle = unit.provenance.values().next().cloned().ok_or("relocated instruction has no provenance")?;
+            return unverified(bundle, unit.len);
+        }
         let span = match image {
             Image::Elf(image) => image.byte_span(at.pc),
             Image::Pe(image) => image.byte_span(at.pc),
             Image::Real { .. } | Image::N64 { .. } => None,
         }.ok_or("unverified instruction has no backing byte")?;
         let point = ir_core::provenance::SourceInst { address: at, bytes: span.bytes[..1].into() };
-        return unverified([point].into(), 1);
-    }
+        unverified([point].into(), 1)
+    })
+}
+
+pub(super) fn guard_instruction(
+    overlaps: impl Fn(usize) -> bool,
+    decode: impl FnOnce() -> Result<Option<Lifted>, String>,
+    reject: impl FnOnce(Option<&Lifted>) -> Result<Option<Lifted>, String>,
+) -> Result<Option<Lifted>, String> {
+    if overlaps(1) { return reject(None); }
     let unit = decode()?;
-    if let Some(unit) = &unit && overlaps_unverified_loader_bytes(image, at, unit.len) {
-        let bundle = unit.provenance.values().next().cloned().ok_or("relocated instruction has no provenance")?;
-        return unverified(bundle, unit.len);
-    }
+    if let Some(unit) = &unit && overlaps(unit.len) { return reject(Some(unit)); }
     Ok(unit)
 }
 

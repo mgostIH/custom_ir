@@ -135,6 +135,22 @@ fn return_selector_uses_the_unique_current_exit() {
 }
 
 #[test]
+fn return_bounds_never_treat_a_label_as_a_semantic_exit() {
+    for (name, term) in [("loop", "jump return"), ("jump", "indirect_jump 1:bv32, 0x104:bv32")] {
+        let fixture = Fixture::new(name, &format!("fn @f() -> () {{
+            entry: jump return
+            return: write_reg[0,bv8] 7:bv8
+                    {term}
+        }}"));
+        let output = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["check", "--ir"]).arg(&fixture.0)
+            .args(["--bounds", "return:reg0", "--require-reachable", "--format", "json"]).output().expect("check");
+        assert!(!output.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON error verdict");
+        assert!(report["error"].as_str().is_some_and(|s| s.contains("no explicit or frame-proved")), "{report}");
+    }
+}
+
+#[test]
 fn trap_dispatcher_and_block_selector() {
     let fixture = Fixture::new("dispatcher", DISPATCH);
     let text = fixture.check(&["--sink", "trap"], 0);

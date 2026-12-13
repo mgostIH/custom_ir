@@ -2,7 +2,7 @@
 //! Every block starts a fresh family, with one unconstrained word per incoming
 //! SSA value or event result (including separate havoc and flag observations).
 //! Only total operations enter a cone. No memory, register, ABI or path axioms.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use ir_core::{ast::*, provenance::{Provenance, Site}, verify::verify};
 use ir_eval::pure::eval_pure;
 use sat_smt::{Config, Solver, Term as Word};
@@ -196,7 +196,8 @@ impl Family<'_> {
         let candidate = term(&mut self.solver, &temps, result);
         let equal = self.solver.eq(self.nodes[&original].word, candidate);
         let different = self.solver.not(equal);
-        self.budget.solve(&mut self.solver, &[different])
+        // Per-point charging does not bound the cost of a long word cone.
+        self.budget.solve_with_enumeration(&mut self.solver, &[different], 0)
     }
 }
 
@@ -228,10 +229,39 @@ fn build(form: Form, width: Width, fresh: &mut impl Iterator<Item=ValueId>) -> R
     Ok((steps, out))
 }
 
+// Bit equality does not imply equality of dynamic input validity. Follow the
+// same pure dataflow and parallel block arguments as replay, including loops.
+fn input_dependent(f: &Function) -> HashSet<ValueId> {
+    let mut pending: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts)
+        .filter(|inst| matches!(inst.op, Op::ReadInput(..))).map(|inst| inst.results[0].id).collect();
+    let mut tracked = HashSet::new();
+    if pending.is_empty() { return tracked; }
+    let mut users = HashMap::<_, Vec<ValueId>>::new();
+    for block in &f.blocks {
+        for inst in block.insts.iter().filter(|inst| inst.op.is_total_pure()) {
+            for arg in &inst.args {
+                if let Operand::Value(id) = arg {
+                    users.entry(*id).or_default().extend(inst.results.iter().map(|b| b.id));
+                }
+            }
+        }
+        for edge in block.term.edges() {
+            for (arg, param) in edge.args.iter().zip(&f.blocks[edge.block.0 as usize].params) {
+                if let Operand::Value(id) = arg { users.entry(*id).or_default().push(param.id); }
+            }
+        }
+    }
+    while let Some(id) = pending.pop() {
+        if tracked.insert(id) && let Some(next) = users.get(&id) { pending.extend(next); }
+    }
+    tracked
+}
+
 /// Rebind uses only. A multi-output producer stays live for every flag still
 /// consumed. Cleanup removes only dead pure instructions and remaps event PCs.
 pub fn simplify(f: &mut Function, source: &mut Provenance) -> Result<Stats, String> {
     verify(f)?;
+    let tracked = input_dependent(f);
     let widths: HashMap<_, _> = f.params.iter().chain(f.blocks.iter().flat_map(|b| &b.params))
         .chain(f.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| &i.results)).map(|b| (b.id, b.width)).collect();
     let mut fresh = (0..=u32::MAX).map(ValueId).filter(|id| !widths.contains_key(id));
@@ -253,6 +283,7 @@ pub fn simplify(f: &mut Function, source: &mut Provenance) -> Result<Stats, Stri
             let (calls, ticks) = shared.remaining();
             if remaining == 0 || calls == 0 || ticks < 4 { stats.budget_hit = true; break; }
             remaining -= 1;
+            if inst.results.first().is_some_and(|b| tracked.contains(&b.id)) { continue; }
             if !family.encode(inst)? || matches!(inst.op, Op::Const(_)) { continue; }
             let root = inst.results[0];
             let Some(form) = propose(&family.nodes[&root.id], root.width, &family.nodes, &widths) else { continue };
@@ -298,6 +329,41 @@ pub fn simplify(f: &mut Function, source: &mut Provenance) -> Result<Stats, Stri
 mod tests {
     use super::*;
     use ir_core::text::parse;
+
+    #[test]
+    fn bit_identity_does_not_define_an_input_dependent_status_bit() -> Result<(), String> {
+        let mut f = parse("fn @flags() -> () {
+            entry:
+              %x:bv16 = read_input[0, bv16]
+              %u:bv1 = extract[6, bv1] %x
+              jump join(%u)
+            join(%v:bv1):
+              %n:bv1 = not %v
+              %z:bv1 = and %v, %n
+              write_reg[11, bv1] %z
+              ret
+        }")?;
+        let original = f.clone();
+        simplify(&mut f, &mut Provenance::new())?;
+        assert_eq!(f, original);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_word_probe_avoids_exhaustive_point_work() -> Result<(), String> {
+        let mut f = parse("fn @late(%x:bv16) -> bv1 {
+            entry:
+              %y:bv16 = mul %x, 3:bv16
+              %p:bv1 = eq %y, 65530:bv16
+              ret %p
+        }")?;
+        let original = f.clone();
+        let stats = simplify(&mut f, &mut Provenance::new())?;
+        assert_eq!(stats.rejected, 1, "{stats:?}");
+        assert!(stats.ticks < 65_534, "{stats:?}");
+        assert_eq!(f, original);
+        Ok(())
+    }
 
     #[test]
     fn sparse_triggers_pass_samples_but_are_sat() -> Result<(), String> {

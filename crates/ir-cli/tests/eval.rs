@@ -56,6 +56,74 @@ fn export(fixture: &Fixture, entry: &str) -> PathBuf {
     path
 }
 
+fn specialize(fixture: &Fixture, entry: &str, extra: &[&str]) -> PathBuf {
+    let path = fixture.dir.join("residual.ir");
+    let run = fixture::invoke(&[&["inspect", "--elf", text(&fixture.elf), "--entry", entry,
+        "--specialize", "--format", "ir"], extra].concat());
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    fs::write(&path, run.stdout).expect("residual IR");
+    path
+}
+
+#[test]
+fn unbound_specialization_retains_the_pre_fault_register_snapshot() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    // mov eax,42; mov eax,[rdi]; ret
+    bytes[0x1370..0x1378].copy_from_slice(&[0xb8,42,0,0,0,0x8b,7,0xc3]);
+    fs::write(&fixture.elf, bytes).expect("load fixture");
+    let path = specialize(&fixture, "0x401370", &[]);
+    let args = ["--entry","0x401370","--reg","rdi=0x900000"];
+    let native = fixture.checked(&args);
+    let replay = fixture.checked(&[&args[..], &["--ir", text(&path)]].concat());
+    assert_eq!(native["verdict"]["kind"], "UnmappedRead");
+    assert_eq!(native["final_regs"]["rax"], "0x2a");
+    assert_eq!(replay["verdict"], native["verdict"]);
+    assert_eq!(replay["final_regs"], native["final_regs"]);
+}
+
+#[test]
+fn diagnostic_sites_are_typed_and_cannot_authorize_calls() {
+    let fixture = Fixture::new(false);
+    let path = fixture.dir.join("fp.ir");
+    let args = ["--entry","0x401370","--ir",text(&path)];
+    let fp = "// fp-site bb0:0 0x401372
+fn @root() -> () {
+    entry:
+        %x:bv32, %f:bv5 = fsqrt[f32, ieee] 0:bv32, 7:bv3
+        ret
+}";
+    fs::write(&path, fp).expect("fp IR");
+    let replay = fixture.checked(&args);
+    assert_eq!(replay["verdict"]["pc"], json!([0, 0x401372]), "{replay}");
+    for bad in [fp.replace("fp-site", "input-site"), "// input-site bb0 0x401372
+fn @root() -> () { entry: call 0:bv32, 0x401140:bv64, next
+    next: ret }".to_owned()] {
+        fs::write(&path, bad).expect("invalid site");
+        assert!(!fixture.eval(&args).status.success());
+    }
+}
+
+#[test]
+fn unverified_bytes_in_a_leaf_prevent_both_summary_and_splice() {
+    let fixture = Fixture::new(false);
+    for offset in [0, 1] {
+        let mut bytes = fixture::relro_with_external_function();
+        bytes[16] = 2; // ET_EXEC
+        bytes[0x2300..0x2308].copy_from_slice(&(0x401180u64 + offset).to_le_bytes());
+        bytes[0x2308..0x2310].copy_from_slice(&37u64.to_le_bytes()); // IRELATIVE inside mov rax,rdi
+        bytes[0x1370..0x1376].copy_from_slice(&[0xe8,0x0b,0xfe,0xff,0xff,0xc3]);
+        fs::write(&fixture.elf, bytes).expect("relocated leaf");
+        let path = specialize(&fixture, "0x401370", &["--closed-image","--inline-leaves"]);
+        let ir = fs::read_to_string(&path).expect("residual");
+        assert!(ir.contains("summarized_calls=0") && ir.contains("    call "), "{ir}");
+        let native = fixture.checked(&["--entry","0x401370"]);
+        let replay = fixture.checked(&["--entry","0x401370","--ir",text(&path)]);
+        assert_eq!(replay["verdict"], native["verdict"]);
+        assert_eq!(replay["verdict"]["pc"], json!([0,0x401180]), "{replay}");
+    }
+}
+
 #[test]
 fn joined_status_keeps_path_specific_validity_across_inline_blocks() {
     let fixture = Fixture::new(false);
@@ -254,11 +322,23 @@ fn root_input_binding_does_not_leak_into_native_callee() {
     fs::write(&path, patched).expect("write root leak IR");
     let report = fixture.checked(&["--entry", "0x401370", "--ir", text(&path), "--reg", "rcx=0", "--input", "1=0x123"]);
     assert_eq!(report["verdict"]["kind"], "UnmodeledEvent", "{report}");
+
+    let path = specialize(&fixture, "0x401370", &["--closed-image","--inline-leaves"]);
+    let args = ["--entry","0x401370","--ir",text(&path),"--reg","rcx=0"];
+    assert_eq!(fixture.checked(&args)["verdict"], report["verdict"]);
+    let injected = fixture.eval(&[&args[..], &["--input","1=0x123"]].concat());
+    assert!(!injected.status.success() && String::from_utf8_lossy(&injected.stderr).contains("unknown root input"));
+
+    let path = specialize(&fixture, "0x401280", &["--closed-image"]);
+    let native = fixture.checked(&["--entry","0x401280","--reg","rcx=0"]);
+    let replay = fixture.checked(&["--entry","0x401280","--reg","rcx=0","--ir",text(&path)]);
+    assert_eq!(replay["verdict"], native["verdict"]);
+    assert_eq!(replay["verdict"]["pc"], json!([0,0x401280]));
 }
 
 #[test]
 fn inline_and_native_frames_share_status_validity_in_both_directions() {
-    for redefine in [true, false] {
+    for (redefine, intervening_write) in [(true, false), (false, false), (false, true)] {
         let fixture = Fixture::new(false);
         let mut bytes = fixture::image();
         // The first native leaf invalidates ZF. Either redefine it in
@@ -269,6 +349,9 @@ fn inline_and_native_frames_share_status_validity_in_both_directions() {
         bytes[0x1370..0x1377].copy_from_slice(&[0x39,0xff,0xe8,0x09,0xff,0xff,0xff]); // cmp edi,edi; call 401280
         if redefine {
             bytes[0x1377..0x137f].copy_from_slice(&[0x39,0xff,0xe8,0xd2,0xfd,0xff,0xff,0xc3]); // cmp edi,edi; call 401150; ret
+        } else if intervening_write {
+            bytes[0x1377..0x137c].copy_from_slice(&[0xbb,42,0,0,0]); // mov ebx,42
+            bytes[0x137c..0x1383].copy_from_slice(&read);
         } else {
             bytes[0x1377..0x137e].copy_from_slice(&read);
         }
@@ -283,6 +366,12 @@ fn inline_and_native_frames_share_status_validity_in_both_directions() {
             assert_eq!(inline["final_regs"]["rax"], "0x1");
         } else {
             assert_eq!(inline["verdict"]["kind"], "Trapped", "{inline}");
+            let path = specialize(&fixture, "0x401370", &["--closed-image","--inline-leaves","--saturate"]);
+            let replay = fixture.checked(&[&args[..], &["--ir", text(&path)]].concat());
+            assert_eq!(replay["verdict"], native["verdict"]);
+            let pc = if intervening_write { 0x40137c } else { 0x401377 };
+            assert_eq!(replay["verdict"]["pc"], json!([0,pc]));
+            assert_eq!(replay["final_regs"], native["final_regs"]);
         }
     }
 }

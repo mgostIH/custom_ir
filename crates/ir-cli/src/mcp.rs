@@ -421,6 +421,11 @@ fn tools(writable: bool) -> Value {
             props["options"] = json!({"type":"object","additionalProperties":false,"properties":options,
                 "description":"Pass options here or at top level; do not repeat a field."});
         }
+        if let Some(options) = tool["inputSchema"]["properties"]["options"]["properties"].as_object() {
+            let exclusions: Vec<_> = options.keys().filter(|key| tool["inputSchema"]["properties"].get(*key).is_some())
+                .map(|key| json!({"not":{"required":["options",key],"properties":{"options":{"required":[key]}}}})).collect();
+            if !exclusions.is_empty() { tool["inputSchema"]["allOf"] = Value::Array(exclusions); }
+        }
         if has_index_metadata(tool["name"].as_str().expect("tool name")) {
             tool["inputSchema"]["properties"]["include_contracts"] = json!({"type": "boolean",
                 "description": "Include the full contract prose when index metadata applies."});
@@ -1132,7 +1137,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             let OptIr { ir, format, specialize, simplify, cse, saturate, probe, smt_prune, validate } = parse(arguments)?;
             let (function, _) = standalone::inline(&ir).map_err(invalid)?;
             opt::optimize(function, opt::Passes { specialize, simplify, cse, saturate, probe, smt_prune }, validate)
-                .and_then(|optimized| optimized.write(&mut out, format)).map(|_| ())
+                .and_then(|optimized| write_optimization(optimized, &mut out, format, &mut query_error))
         }
         "eval_ir" => {
             let request: eval::standalone_eval::IrRequest = parse(arguments)?;
@@ -1176,6 +1181,13 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         metadata, output, truncated: output.len() < out.original_bytes, original_bytes: out.original_bytes,
     }).map_err(|_| (-32603, "Could not encode tool result".into()))?;
     Ok(json!({"isError": is_error, "content": [{"type": "text", "text": text}]}))
+}
+
+pub(super) fn write_optimization(optimized: opt::OptOutput, out: &mut impl Write, format: IrFormat,
+    is_error: &mut bool) -> Result<(), String> {
+    // A refutation already wrote its witness. Returning Err would discard it.
+    *is_error = matches!(optimized.write(out, format)?, opt::Outcome::Refuted(_));
+    Ok(())
 }
 
 fn with_active(active: &mut Option<Active>, f: impl FnOnce(&mut Active) -> Result<(), String>) -> Result<(), String> {

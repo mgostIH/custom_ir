@@ -15,19 +15,21 @@ impl Scope {
     }
 }
 
-pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> usize {
+/// Number of forwarded slots and whether the traversal ran out of fuel.
+pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> (usize, bool) {
+    if spend(steps, f.blocks.len()).is_none() { return (0, true); }
     let mut incoming = vec![0; f.blocks.len()];
     for block in &f.blocks {
         for edge in block.term.edges() { incoming[edge.block.0 as usize] += 1; }
     }
-    if incoming[0] != 0 { return 0; }
+    if incoming[0] != 0 { return (0, false); }
     let mut scope = Scope::default();
     let mut pending = vec![(0, Trace::default())];
     let mut forwarded = 0;
     'blocks: while let Some((index, mut trace)) = pending.pop() {
         let block = &mut f.blocks[index];
         for inst in &mut block.insts {
-            if spend(steps, 1 + inst.args.len()).is_none() { break 'blocks; }
+            if spend(steps, 1 + inst.args.len()).is_none() { return (forwarded, true); }
             for arg in &mut inst.args { scope.substitute(arg); }
             match inst.op {
                 Op::ReadReg(reg, width) => {
@@ -42,7 +44,7 @@ pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> usize {
                 Op::WriteMem(access) => {
                     let Some(offset) = scope.frame(&inst.args[0]) else { trace.slots.clear(); continue };
                     let len = u64::from(access.width.bits() / 8);
-                    if spend(steps, trace.slots.len()).is_none() { break 'blocks; }
+                    if spend(steps, trace.slots.len()).is_none() { return (forwarded, true); }
                     // Modular distances catch both directions of overlap, even
                     // across offset zero or when the actual base is unaligned.
                     trace.slots.retain(|&start, (old, _)| start.wrapping_sub(offset) >= len
@@ -72,7 +74,7 @@ pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> usize {
         let mut trace = Some(trace);
         while let Some(edge) = edges.next() {
             let dest = edge.block.0 as usize;
-            if spend(steps, 1 + edge.args.len()).is_none() { break 'blocks; }
+            if spend(steps, 1 + edge.args.len()).is_none() { return (forwarded, true); }
             for (param, arg) in f.blocks[dest].params.iter().zip(&edge.args) {
                 let mut value = arg.clone();
                 scope.substitute(&mut value);
@@ -80,17 +82,19 @@ pub(super) fn forward(f: &mut Function, sp: RegId, steps: &mut usize) -> usize {
             }
             let next = if edges.peek().is_some() {
                 let t = trace.as_ref().expect("branch trace");
-                if spend(steps, t.slots.len() + t.regs.len()).is_none() { break 'blocks; }
+                if spend(steps, t.slots.len() + t.regs.len()).is_none() { return (forwarded, true); }
                 t.clone()
             } else { trace.take().expect("final edge") };
             pending.push((dest, next));
         }
     }
     for block in &mut f.blocks {
+        if spend(steps, 1 + block.insts.len()).is_none() { return (forwarded, true); }
         for inst in &mut block.insts {
+            if spend(steps, inst.args.len()).is_none() { return (forwarded, true); }
             for arg in &mut inst.args { scope.substitute(arg); }
         }
         block.term.visit_operands_mut(|arg| scope.substitute(arg));
     }
-    forwarded
+    (forwarded, false)
 }

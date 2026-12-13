@@ -204,8 +204,12 @@ fn inspect_static_with_audit(
     };
     let resolver = resolve_indirect.then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let mut discovered = if let Some(project) = project {
-        project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
-    } else if options.specialize.closed_image {
+        if options.specialize.enabled() {
+            project.discover_with_declared_precise(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
+        } else {
+            project.discover_with_declared(roots, abi, image.readonly, limits, &mut discover_decode, resolver, &declared.bodies, tails)?
+        }
+    } else if options.specialize.enabled() {
         ir_analysis::discover::discover_scoped_precise(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     } else {
         discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?

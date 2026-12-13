@@ -103,6 +103,19 @@ pub(crate) fn elf_decode(
     image.decode(at, end, lifter)
 }
 
+// Specialization replays machine instructions, not analysis-only thunk redirects.
+pub(super) fn admitted_decode(
+    overlaps: impl Fn(usize) -> bool, decode: impl FnOnce() -> Result<Option<Lifted>, String>,
+) -> Result<Option<Lifted>, String> {
+    crate::eval::guard_instruction(overlaps, decode,
+        |_| Err("instruction overlaps unverified loader bytes".into()))
+}
+
+pub(super) fn specialization_origin(kind: Kind, base: u64, mxcsr: bool) -> String {
+    format!("x86-64 {} at base {base:#x}: eval immutable mappings only; no synthetic import bytes or thunk redirects; assumes 48-bit canonical dynamic data spans and near control targets{}",
+        kind.name(), if mxcsr { elf::DEFAULT_MXCSR_NOTE } else { "" })
+}
+
 fn file_body<'a>(raw: &'a [u8], mappings: &[ImageMapping], entry: Address, len: u64, loaded: &[u8]) -> Result<&'a [u8], String> {
     let body = mappings.iter().find_map(|mapping| {
         let offset = entry.pc.checked_sub(mapping.guest.pc)?;
@@ -284,7 +297,8 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let mut image = elf::Executable::load(&bytes, options.base)?;
             let mut objects = std::mem::take(&mut image.objects);
             let lifter = elf::analysis_lifter(assume_mxcsr);
-            let readonly = image.readonly();
+            let specializing = options.specialize.enabled();
+            let readonly = if specializing { image.eval_readonly() } else { image.readonly() };
             let mappings = image.mappings();
             let dispatch_data = readonly.iter().filter_map(|&(base, bytes)| {
                 let end = base.checked_add(bytes.len() as u64)?;
@@ -298,7 +312,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 rtti.truncated
             } else { false };
             bind_receipts(options, kind.target(), &bytes, |entry, len| elf_body_bytes(&image, &bytes, &mappings, entry, len))?;
-            let origin = image.origin(assume_mxcsr);
+            let origin = if specializing { specialization_origin(kind, image.base, assume_mxcsr) } else { image.origin(assume_mxcsr) };
             let selected = select(options, |name| elf_symbol(&image, name), |pc| image.code_end(pc))?;
             let starts = image.functions.keys().copied()
                 .chain([image.entry])
@@ -326,7 +340,9 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
                 local_tables: Some(local_tables),
             }, |root, at| {
-                if scoped { elf_decode(&image, root, at, &lifter) }
+                if specializing {
+                    admitted_decode(|len| image.overlaps_unverified_bytes(at.pc, len), || image.decode(at, None, &lifter))
+                } else if scoped { elf_decode(&image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
             })
         }
@@ -337,10 +353,11 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             // Restricted builds cannot see every constructor, member or instruction boundary.
             let leaf_enabled = indexing && selected.is_empty() && !options.index.max_functions_explicit && options.project.is_none();
             if leaf_enabled { image.track_leaf_boundaries(); }
-            let readonly = image.readonly();
+            let specializing = options.specialize.enabled();
+            let readonly = if specializing { image.eval_readonly() } else { image.readonly() };
             let mappings = image.mappings();
             bind_receipts(options, kind.target(), &bytes, |entry, len| pe_body_bytes(&image, &bytes, &mappings, entry, len))?;
-            let origin = image.origin(assume_mxcsr);
+            let origin = if specializing { specialization_origin(kind, image.base, assume_mxcsr) } else { image.origin(assume_mxcsr) };
             let project = options.project.as_ref();
             let restricted;
             let thunk_readonly = if let Some(project) = project {
@@ -380,7 +397,11 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 local_tables: None,
                 leaf_loader: leaf_enabled.then_some(&image), rtti_truncated,
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
-            }, |root, at| decoder.decode(root, at))
+            }, |root, at| {
+                if specializing {
+                    admitted_decode(|len| image.overlaps_import_slot(at.pc, len), || image.decode_scoped(root, at, &lifter))
+                } else { decoder.decode(root, at) }
+            })
         }
     }
 }

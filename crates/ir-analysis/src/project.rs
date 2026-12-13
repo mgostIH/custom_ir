@@ -588,7 +588,7 @@ impl Project {
         &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
         mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
     ) -> Result<Discovery, String> {
-        self.discover_admitted(entries, abi, readonly, limits, |_, address| decode(address), resolver, None, discover::Tails::REFUSED)
+        self.discover_admitted(entries, abi, readonly, limits, |_, address| decode(address), resolver, None, discover::Tails::REFUSED, crate::view::Observation::None)
     }
 
     /// Project admission with a decoder bounded by each analysis or leaf-probe
@@ -601,7 +601,7 @@ impl Project {
         decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
         tails: discover::Tails<'_>,
     ) -> Result<Discovery, String> {
-        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, None, tails)
+        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, None, tails, crate::view::Observation::None)
     }
 
     /// [`Self::discover_scoped`], admitting each of `bodies` (the project's
@@ -615,7 +615,17 @@ impl Project {
         bodies: &BTreeMap<Address, ir_core::ast::Function>,
         tails: discover::Tails<'_>,
     ) -> Result<Discovery, String> {
-        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, Some(bodies), tails)
+        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, Some(bodies), tails, crate::view::Observation::None)
+    }
+
+    /// Like [`Self::discover_with_declared`], committing registers before faulting operations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn discover_with_declared_precise(
+        &self, entries: &[Address], abi: &Abi<'_>, readonly: &[(u64, &[u8])], limits: Limits,
+        decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
+        bodies: &BTreeMap<Address, ir_core::ast::Function>, tails: discover::Tails<'_>,
+    ) -> Result<Discovery, String> {
+        self.discover_admitted(entries, abi, readonly, limits, decode, resolver, Some(bodies), tails, crate::view::Observation::Faults)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -624,6 +634,7 @@ impl Project {
         mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolver: Option<&mut dyn IndirectResolver>,
         bodies: Option<&BTreeMap<Address, ir_core::ast::Function>>,
         tails: discover::Tails<'_>,
+        observation: crate::view::Observation,
     ) -> Result<Discovery, String> {
         discover::discover_with_hints(entries, abi, readonly, limits, |scope, address| {
             let restricted = !self.manifest.code.is_empty();
@@ -638,7 +649,7 @@ impl Project {
         }, resolver, &self.targets, discover::Declared {
             entry: &|entry| self.contracts.contains_key(&entry) || bodies.is_some_and(|bodies| bodies.contains_key(&entry)),
             bodies,
-        }, tails)
+        }, tails, observation)
     }
 }
 

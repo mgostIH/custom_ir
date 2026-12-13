@@ -64,9 +64,9 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
       reg selects final values at returns backward, and the external register value forward
       --index may validate image identity but does not contribute dependencies
   --specialize [REG=VAL]        Discover internal constants; optionally bind entry registers (repeatable)
-                                One canonical root; outputs verified residual L1 (text|ir|pseudo|ir-json)
+                                One canonical root, precise fault snapshots; outputs verified residual L1 (text|ir|pseudo|ir-json)
   --closed-image                ELF/PE specialization: flat byte RAM, nonmutating inputs and exact local calls
-  --inline-leaves               Inline bounded verified local leaves under --closed-image
+  --inline-leaves               Inline bounded verified local leaves without frame-local inputs under --closed-image
   --probe                       Propose pure word identities and require sat-smt UNSAT before substitution
   --saturate                    Apply algebraic saturation and --probe to the specialized function
   --include-initial-data        ELF/PE specialization only: also assume the loader's initial writable bytes
@@ -260,7 +260,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             }
             "--specialize" => {
                 options.specialize.requested = true;
-                if args.peek().is_some_and(|s| !s.starts_with("--")) {
+                if args.peek().is_some_and(|s| !s.starts_with("--") && s.contains('=')) {
                     options.specialize.add(&args.next().expect("peeked binding"))?;
                 }
             }

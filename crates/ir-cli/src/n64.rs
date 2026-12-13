@@ -324,18 +324,20 @@ fn inspect(
             bodies: &bodies, limits, tails, resolve_indirect: false, restrict_support: false,
         }, |_, at| decode(at))?);
     }
+    let mut scoped = |root, at| {
+        if indexed_roots && !roots.contains(&root) { return Ok(None); }
+        decode(at)
+    };
     let mut d = if let Some(project) = scan.project {
-        project.discover_with_declared(roots, &O32, scan.image.readonly, limits,
-            |root, at| {
-                if indexed_roots && !roots.contains(&root) { return Ok(None); }
-                decode(at)
-            }, None, &bodies, tails)?
+        if output.specialize.enabled() {
+            project.discover_with_declared_precise(roots, &O32, scan.image.readonly, limits, &mut scoped, None, &bodies, tails)?
+        } else {
+            project.discover_with_declared(roots, &O32, scan.image.readonly, limits, &mut scoped, None, &bodies, tails)?
+        }
+    } else if output.specialize.enabled() {
+        ir_analysis::discover::discover_scoped_precise(roots, &O32, scan.image.readonly, limits, &mut scoped, None, tails)?
     } else if indexed_roots {
-        ir_analysis::discover::discover_scoped(roots, &O32, scan.image.readonly, limits,
-            |root, at| {
-                if !roots.contains(&root) { return Ok(None); }
-                decode(at)
-            }, None, tails)?
+        ir_analysis::discover::discover_scoped(roots, &O32, scan.image.readonly, limits, &mut scoped, None, tails)?
     } else { scan.discover(roots, limits, &mut decode)? };
     d.mark_proved_receipts(scan.proved.receipts.keys().copied());
     let view = output.view;
@@ -530,7 +532,7 @@ pub fn run(
             }
             Some("--specialize") => {
                 specialize.requested = true;
-                if args.peek().is_some_and(|v| !v.as_encoded_bytes().starts_with(b"--")) {
+                if args.peek().is_some_and(|v| v.to_str().is_some_and(|s| !s.starts_with("--") && s.contains('='))) {
                     specialize.add(&args.next().and_then(|v| v.into_string().ok()).ok_or("expected REG=VAL")?)?;
                 }
             }
