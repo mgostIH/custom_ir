@@ -239,6 +239,24 @@ fn dead_total_division_on_undefined_flags_does_not_trap() {
 }
 
 #[test]
+fn root_input_binding_does_not_leak_into_native_callee() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    // Native leaf at 0x401280: bsf eax, ecx; ret (reads UNDEFINED_RESULT input 1 on ecx == 0).
+    bytes[0x1280..0x1284].copy_from_slice(&[0x0f, 0xbc, 0xc1, 0xc3]);
+    // Root at 0x401370: call 0x401280; ret
+    bytes[0x1370..0x1376].copy_from_slice(&[0xe8, 0x0b, 0xff, 0xff, 0xff, 0xc3]);
+    fs::write(&fixture.elf, bytes).expect("write bsf fixture");
+    let exported = fs::read_to_string(export(&fixture, "0x401370")).expect("read exported IR");
+    // Inject a dead read_input[1, bv64] right before `call` (preserving earlier mem-site indices).
+    let patched = exported.replacen("    call ", "    %unused_in: bv64 = read_input[1, bv64]\n    call ", 1);
+    let path = fixture.dir.join("root_leak.ir");
+    fs::write(&path, patched).expect("write root leak IR");
+    let report = fixture.checked(&["--entry", "0x401370", "--ir", text(&path), "--reg", "rcx=0", "--input", "1=0x123"]);
+    assert_eq!(report["verdict"]["kind"], "UnmodeledEvent", "{report}");
+}
+
+#[test]
 fn inline_and_native_frames_share_status_validity_in_both_directions() {
     for redefine in [true, false] {
         let fixture = Fixture::new(false);

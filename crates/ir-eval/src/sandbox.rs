@@ -844,6 +844,7 @@ fn run_prepared<'a>(
     }
     let mut host = Host {
         meter_ir,
+        in_inline_root: false,
         opaque_regs: config.callee_saved.iter()
             .filter(|(reg, _)| !state.registers.contains_key(reg))
             .map(|(&reg, &width)| (reg, Opaque { reg, width }))
@@ -874,6 +875,7 @@ fn run_prepared<'a>(
 
 struct Host<'a> {
     meter_ir: bool,
+    in_inline_root: bool,
     state: SandboxState<'a>,
     config: &'a SandboxConfig,
     abi: Abi,
@@ -1011,7 +1013,10 @@ impl Host<'_> {
                 return Err(Verdict::StepLimit { pc: self.pc });
             }
             self.steps = self.steps.saturating_add(work);
-            let step = self.step(&mut machine, site, &mut opaque, &mut edge_tokens)?;
+            let prev_inline_root = std::mem::replace(&mut self.in_inline_root, inline_root);
+            let step = self.step(&mut machine, site, &mut opaque, &mut edge_tokens);
+            self.in_inline_root = prev_inline_root;
+            let step = step?;
             match step {
                 Step::Advanced(_) => {}
                 Step::Exit(Exit::Return(values)) => {
@@ -1503,9 +1508,9 @@ impl MachineEnv for Host<'_> {
                 }
             }
             Event::ReadInput(id, width) => self
-                .config
-                .inputs
-                .get(&id)
+                .in_inline_root
+                .then(|| self.config.inputs.get(&id))
+                .flatten()
                 .filter(|v| v.width() == width)
                 .cloned()
                 .map(Some)

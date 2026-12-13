@@ -100,7 +100,7 @@ impl Side<'_> {
                 continue;
             }
             let first = s.bv_u64(base.saturating_sub((count - 1) as u64), 64);
-            let last = s.bv_u64(base + bytes.len() as u64 - 1, 64);
+            let last = s.bv_u64(base + (bytes.len() - 1) as u64, 64);
             let lo = s.bvuge(start, first);
             let hi = s.bvuge(last, start);
             let hit = s.and2(lo, hi);
@@ -133,7 +133,21 @@ impl Side<'_> {
                 byte = Table::lookup(s, base, bytes, at, byte);
             }
         }
-        let byte = self.table.as_ref().map_or(byte, |t| Table::lookup(s, t.base, &t.bytes, at, byte));
+        let byte = match &self.table {
+            Some(t) => {
+                if let Some(hit) = abstract_hit {
+                    let first = s.bv_u64(t.base, 64);
+                    let last = s.bv_u64(t.last(), 64);
+                    let lo = s.bvuge(at, first);
+                    let hi = s.bvuge(last, at);
+                    let covered = s.and2(lo, hi);
+                    let uncovered = s.not(covered);
+                    abstract_hit = Some(s.and2(hit, uncovered));
+                }
+                Table::lookup(s, t.base, &t.bytes, at, byte)
+            }
+            None => byte,
+        };
         (byte, abstract_hit)
     }
 }

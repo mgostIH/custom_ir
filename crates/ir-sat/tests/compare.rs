@@ -287,5 +287,45 @@ fn large_immutable_image_cannot_certify_vacuous_canonical_domain() -> Result<(),
           ret %acc
     }";
     assert!(matches!(run(disjoint_loop, disjoint_loop, &c_ones)?, Verdict::Equivalent(Proof::Lockstep { .. })));
+
+    // Exact table overlays covering a large span must still certify lockstep.
+    let overlay_loop = "fn @loop_overlay(%i:bv64, %n:bv64) -> bv8 {
+        entry:
+          jump head(%n, 0:bv8)
+        head(%rem:bv64, %acc:bv8):
+          %done:bv1 = eq %rem, 0:bv64
+          br_if %done, exit, step
+        step:
+          %off:bv64 = and %i, 1:bv64
+          %addr:bv64 = add 16384:bv64, %off
+          %v:bv8 = read_mem[bv8, le, align=1] %addr
+          %next_acc:bv8 = add %acc, %v
+          %next_rem:bv64 = sub %rem, 1:bv64
+          jump head(%next_rem, %next_acc)
+        exit:
+          ret %acc
+    }";
+    let c_overlay = Contract {
+        canonical_48: true,
+        sides: [
+            Side { table: Some(Table { base: 0x4000, bytes: vec![3, 5] }), image: (&img_ones).into() },
+            Side { table: Some(Table { base: 0x4000, bytes: vec![3, 5] }), image: (&img_ones).into() },
+        ],
+        ..Contract::default()
+    };
+    assert!(matches!(run(overlay_loop, overlay_loop, &c_overlay)?, Verdict::Equivalent(Proof::Lockstep { .. })));
+
+    // A valid 257-byte span ending at u64::MAX must not overflow when encoding large_overlap.
+    let top = [(u64::MAX - 256, &[0_u8; 257][..])];
+    let img_top = ir_passes::ReadOnlyImage::new(&top)?;
+    let c_top = Contract {
+        canonical_48: true,
+        sides: [
+            Side { image: (&img_top).into(), ..Side::default() },
+            Side { image: (&img_top).into(), ..Side::default() },
+        ],
+        ..Contract::default()
+    };
+    assert!(matches!(run(disjoint_loop, disjoint_loop, &c_top)?, Verdict::Equivalent(Proof::Lockstep { .. })));
     Ok(())
 }
