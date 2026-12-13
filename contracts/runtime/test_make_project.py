@@ -10,7 +10,7 @@ from make_project import bind
 
 
 class LocalElfSymbols(unittest.TestCase):
-    def fixture(self, hidden_alias=False, conflicting_contract=False):
+    def fixture(self, hidden_alias=False, conflicting_contract=False, bias=0, row_delta=0):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         folder = Path(scratch.name)
@@ -29,14 +29,16 @@ class LocalElfSymbols(unittest.TestCase):
             subprocess.run(["cc", "-x", "assembler", "-c", "-o", obj, "-"], input=source, text=True, check=True)
             objects.append(obj)
         entry = 0x401000
-        subprocess.run(["cc", "-nostdlib", "-no-pie", f"-Wl,-Ttext={entry:#x},-e,{entry:#x}", "-o", elf, *objects], check=True)
+        subprocess.run(["cc", "-nostdlib", "-pie" if bias else "-no-pie", f"-Wl,-Ttext={entry:#x},-e,{entry:#x}", "-o", elf, *objects], check=True)
+        entry += bias
         sha1 = hashlib.sha1(elf.read_bytes()).hexdigest()
         identity = {"isa": "x86", "abi": "sysv"}
         with gzip.open(index, "wt", encoding="utf-8") as out:
             for row in [
                 {"kind": "header", "version": 22, "header": {"semantic_contract": {
-                    "sha1": sha1, **identity, "placement": {"kind": "elf64", "load_base": 0}}}},
-                {"kind": "function", "data": {"name": "runtime", "entry": [0, entry]}},
+                    "sha1": sha1, **identity, "placement": {"kind": "elf64", "load_base": bias,
+                        "mode": "position_independent" if bias else "fixed"}}}},
+                {"kind": "function", "data": {"name": "runtime", "entry": [0, entry + row_delta]}},
                 {"kind": "function", "data": {"name": "other", "entry": [0, entry + 1]}},
                 {"kind": "end"},
             ]:
@@ -46,6 +48,15 @@ class LocalElfSymbols(unittest.TestCase):
             with pack.open("a", encoding="utf-8") as out:
                 out.write('{"symbol":"alias","noreturn":true}\n')
         return index, pack, elf, entry
+
+    def test_requires_the_placed_definition_not_an_overridden_entry_label(self):
+        bias = 0x70000000
+        index, pack, elf, placed = self.fixture(bias=bias)
+        self.assertEqual(list(bind(index, pack, True, elf=elf)[1]), [placed])
+        for delta in (1, -bias):
+            index, pack, elf, _ = self.fixture(bias=bias, row_delta=delta)
+            with self.assertRaisesRegex(ValueError, "does not match the placed ELF symbol"):
+                bind(index, pack, True, elf=elf)
 
     def test_rejects_an_elf_alias_hidden_by_another_function_row_name(self):
         index, pack, elf, _ = self.fixture(hidden_alias=True)

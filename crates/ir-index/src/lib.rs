@@ -126,6 +126,9 @@ pub struct FunctionSummary {
     pub name: String,
     pub blocks: u32,
     pub ops: u32,
+    /// Sparse directory of canonical installations referenced by local fresh dispatches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fresh_stores: Vec<FreshStore>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<u16>,
     /// Sorted, distinct subset of `inputs` witnessed locally or through closed calls.
@@ -688,6 +691,23 @@ pub struct LinkedStamp {
     pub stamp: ir_analysis::codeptr::flow::Stamp,
 }
 
+impl LinkedStamp {
+    /// Relocate every coordinate through the same validated exporter placement.
+    pub fn place(binding: Pc, flow: &ir_analysis::codeptr::flow::ExportFlow, stamp: ir_analysis::codeptr::flow::Stamp,
+        p: ir_analysis::effects::Placement) -> Option<(Self, Option<ir_analysis::memory::Freshness>)> {
+        let place = |pc: Pc| {
+            if !(p.start..p.end).contains(&pc.1) { return None; }
+            Some(Pc(pc.0, p.window.checked_add(pc.1 - p.start)?))
+        };
+        let mut fresh = flow.fresh;
+        if let Some(origin) = &mut fresh { origin.allocator = place(origin.allocator)?; }
+        let stamp = ir_analysis::codeptr::flow::Stamp {
+            writer: place(stamp.writer)?, store: place(stamp.store)?, table: place(Pc(0, stamp.table))?.1, ..stamp
+        };
+        Some((Self { binding, entry: place(flow.entry)?, stamp }, fresh))
+    }
+}
+
 /// Supplemental provenance, not a proof of target-set completeness.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -832,6 +852,25 @@ pub struct ParameterTable {
     /// `(inner word bits, outer displacement)` if the address sum is sign extended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_extended_sum: Option<(u16, i64)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FreshStore {
+    pub block: u32,
+    pub instruction: usize,
+    pub source: Pc,
+    pub table: u64,
+}
+
+impl IndirectRecord {
+    fn fresh_writer(&self) -> Option<(Pc, FreshStore)> {
+        self.evidence.fresh?;
+        let [w] = self.evidence.writers.as_slice() else { return None };
+        let offset = u64::try_from(self.evidence.slot?.offset).ok()?;
+        Some((w.function, FreshStore { block: w.block, instruction: w.instruction, source: w.source?,
+            table: w.base.checked_sub(offset)? }))
+    }
 }
 
 /// A store contributing one candidate. A parameter store uses an observed
@@ -2030,6 +2069,15 @@ impl Index {
 }
 
 impl FunctionSummary {
+    fn validate_fresh_writers<'a>(&self, lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Result<(), String> {
+        for (entry, store) in self.indirect_sites.iter().flatten().filter_map(IndirectRecord::fresh_writer) {
+            if lookup(entry).is_none_or(|writer| writer.fresh_stores.binary_search(&store).is_err()) {
+                return Err(format!("invalid fresh writer reference in {} to {entry}", self.entry));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_refs(&self) -> Result<(), String> {
         if self.data_refs.len() > MAX_DATA_REFS || !self.data_refs.is_sorted_by(|a, b| a < b)
             || self.failure.is_some() && (!self.data_refs.is_empty() || self.data_refs_truncated)
@@ -2079,6 +2127,11 @@ impl FunctionSummary {
         let function = self;
         function.validate_refs()?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
+        if !self.fresh_stores.is_sorted_by(|a, b| (a.block, a.instruction) < (b.block, b.instruction))
+            || self.fresh_stores.iter().any(|s| self.failure.is_some() || self.declared_here || self.proved_receipt_here
+                || s.block >= self.blocks || s.instruction >= self.ops as usize || s.source.0 != self.entry.0 || s.table == 0) {
+            return Err(format!("invalid local fresh store in {}", self.entry));
+        }
         if function.receiver_stamps.len() > 16 || !function.receiver_stamps.is_sorted_by(|a, b| a < b)
             || function.receiver_stamps.iter().any(|s| s.returned || s.writer != function.entry
                 || s.store.0 != function.entry.0 || !(0..=65535).contains(&s.offset)
@@ -2092,21 +2145,18 @@ impl FunctionSummary {
             if let Some(origin) = evidence.fresh {
                 let scoped = match evidence.linked_exports.as_slice() {
                     [] => header.semantic_contract.exclusive_allocator(origin.allocator)
-                        && matches!(evidence.writers.as_slice(), [writer] if writer.conditions.declared_body
-                            && writer.conditions.fresh_unaliased && writer.source.is_some()
+                        && site.fresh_writer().is_some() && !evidence.writers_truncated
+                        && matches!(evidence.writers.as_slice(), [writer] if writer.conditions == evidence.conditions
+                            && writer.stride == 0 && writer.count == Some(1) && writer.parameter.is_none()
                             && site.targets.as_slice() == [writer.target]),
                     [link] => origin.depth > 0 && link.stamp.returned && link.stamp.offset == 0
                         && link.stamp.register == origin.register && evidence.writers.is_empty()
                         && (!link.stamp.stack_frame || evidence.conditions.stack_frame)
                         && (!link.stamp.open_call_preservation || evidence.conditions.open_call_preservation)
-                        && header.semantic_contract.linked_exports.iter().any(|lib| {
-                            let p = lib.placement;
-                            lib.declared && [link.entry.1, origin.allocator.1].iter()
-                                .all(|pc| pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start))
-                        }),
+                        && header.semantic_contract.matches_factory(link, origin),
                     _ => false,
                 };
-                if !scoped || !function.declared || !evidence.conditions.declared_body
+                if !scoped || function.failure.is_some() || !function.declared || !evidence.conditions.declared_body
                     || site.completeness != Completeness::Corroborated || site.targets.len() != 1
                     || site.reason.as_deref() != Some("fresh_object_declared_contract")
                     || !evidence.conditions.fresh_unaliased || evidence.linked_table.is_some()
@@ -2298,6 +2348,7 @@ impl Index {
             exports.validate(&entries, &self.linked_dispatch, header)?;
         }
         for function in &self.functions {
+            function.validate_fresh_writers(|pc| entries.get(&pc).copied())?;
             let valid_initializer = |initializer: &ir_analysis::effects::LinkedInitializer| {
                 initializer.block < function.blocks && window(initializer.table).is_some()
             };

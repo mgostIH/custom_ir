@@ -321,7 +321,7 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
         fs::create_dir_all(project.join("facts"))?;
         fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
             "version": 1, "sha1": bare.header.semantic_contract.sha1, "isa": bare.header.semantic_contract.isa, "abi": bare.header.semantic_contract.abi,
-            "contracts": [DECLARED_CALLEE_CONTRACTS],
+            "load_base": bare.header.semantic_contract.placement.load_base(), "contracts": [DECLARED_CALLEE_CONTRACTS],
         }))?)?;
         let (result, divisor) = (abi.results[0].0, abi.args[0].0);
         // The replacement is a project assumption, never a proof of the fixture instructions.
@@ -387,7 +387,7 @@ fn linked_declared_sink_cuts_the_host_continuation() -> Result<()> {
     fs::create_dir_all(project.join("facts"))?;
     fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
         "version": 1, "sha1": library_index.header.semantic_contract.sha1, "isa": "x86", "abi": "win64",
-        "contracts": [DECLARED_CALLEE_CONTRACTS],
+        "load_base": library_index.header.semantic_contract.placement.load_base(), "contracts": [DECLARED_CALLEE_CONTRACTS],
     }))?)?;
     fs::write(project.join("facts/contracts.jsonl"), serde_json::to_string(&CalleeContract {
         address: entry, evidence: "synthetic termination contract".into(), reads: vec![], writes: vec![],
@@ -1134,7 +1134,7 @@ fn aligned_out_proves_the_lifted_call_push_but_not_publication_of_the_cell() -> 
         if extra_store { code.extend([0x48, 0x89, 0x4c, 0x24, 0x28]); } // publish the cell address
         code.extend([0xff, 0x15]);
         code.extend((0x1100 - code.len() as i32 - 4).to_le_bytes());
-        code.extend([0x48, 0x83, 0xf8, 0, 0x75, 0]); // cmp status,0; jne failure
+        code.extend([0x85, 0xc0, 0x75, 0]); // test eax,eax; jne failure
         let failure = code.len() - 1;
         code.extend([0x48, 0x8b, 0x44, 0x24, 0x20, 0x48, 0xc7, 0x44, 0x24, 0x20, 0, 0, 0, 0]);
         code.extend([0x48, 0x8d, 0x0d]);
@@ -1157,17 +1157,19 @@ fn aligned_out_proves_the_lifted_call_push_but_not_publication_of_the_cell() -> 
         let address = bare.objects.iter().find(|o| o.name == "heap.dll!aligned").expect("out import").base;
         let project = scratch.0.join("project");
         fs::create_dir_all(project.join("facts"))?;
-        fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
-            "version":1,"isa":"x86","abi":"win64","sha1":bare.header.semantic_contract.sha1,
-            "contracts":["declared-callee-contracts"]
-        }))?)?;
+        let mut manifest = serde_json::json!({"version":1,"isa":"x86","abi":"win64",
+            "sha1":bare.header.semantic_contract.sha1,"contracts":["declared-callee-contracts"]});
         let mut contract = serde_json::json!({"address":[0,address],"evidence":"synthetic aligned allocation",
             "reads":[1,2,8],"writes":[0,1,2,8],"must_write":[0],"memory_reads":"none",
             "memory_writes":{"ranges":[{"register":1,"start":0,"end":8}]},
-            "allocator":{"op":"aligned_out","slot":1,"alignment":2,"bytes":8,"status":0,"exclusive":true}});
+            "allocator":{"op":"aligned_out","slot":1,"alignment":2,"bytes":8,"status":0,"status_bits":32,"exclusive":true}});
         let path = project.join("facts/contracts.jsonl");
         let args = ["pe", &library, "--index-all", "--index-exports", "--project", project.to_str().expect("project"), "--index-out", &index];
         fs::write(&path, serde_json::to_vec(&contract)?)?;
+        fs::write(project.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+        refused(&args, "require load_base");
+        manifest["load_base"] = LIBRARY_BASE.into();
+        fs::write(project.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
         custom_ir(&args);
         let made = read(&index)?;
         let found = made.exports.as_ref().expect("exports").symbols.iter()

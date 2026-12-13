@@ -13,6 +13,8 @@ use forward::Forwarded;
 pub struct ObjectState {
     pub origin: Freshness,
     pub stamp: Option<Stamp>,
+    /// Exact local installation, even when several IR stores share a source PC.
+    pub installation: Option<At>,
     pub conditions: Conditions,
     /// Import whose placed stamp is being observed. Not re-exportable.
     pub binding: Option<Address>,
@@ -46,7 +48,7 @@ pub struct Certificates {
 enum Value {
     Pointer(i64),
     Derived,
-    Status,
+    Status(u16),
     ZeroTest(bool),
 }
 
@@ -77,7 +79,7 @@ impl State {
         (self.success && offset >= 0 && region.end() as u64 <= origin.min_bytes).then_some(region)
     }
 
-    fn store(&mut self, owner: Address, block: &Block, index: usize, offset: i64, access: Access) -> Option<()> {
+    fn store(&mut self, owner: Address, block: &Block, at: At, offset: i64, access: Access) -> Option<()> {
         let width = self.object.origin.bits;
         let write = self.access(offset, access.width.bits().div_ceil(8))?;
         if !write.overlaps(self.access(0, width / 8)?) { return Some(()); }
@@ -85,29 +87,40 @@ impl State {
         if self.object.stamp.is_some() || offset != 0 || access.width.bits() != width || access.endian != Endian::Little {
             return None;
         }
-        let store = &block.stores[block.stores.binary_search_by_key(&index, |s| s.index).ok()?];
+        let store = &block.stores[block.stores.binary_search_by_key(&at.index, |s| s.index).ok()?];
         let value = store.value?;
         let Base::Static(table) = value.base else { return None };
         if table == 0 || value.index.stride != 0 || value.conditions.open_call_preservation { return None; }
         self.object.stamp = Some(Stamp { returned: true, register: self.object.origin.register, offset: 0,
             table, writer: owner.into(), store: store.source?.into(), stack_frame: false,
             open_call_preservation: false });
+        self.object.installation = Some(at);
         self.object.include(value.conditions);
         Some(())
     }
 }
 
 fn test(op: &Op, args: &[Operand], state: &State) -> Option<Value> {
+    match (op, args) {
+        (Op::Unary(ir_core::ast::Unary::Not), [arg]) => {
+            if let Some(Value::ZeroTest(eq)) = state.value(arg) { return Some(Value::ZeroTest(!eq)); }
+        }
+        (Op::Extract { lo: 0, width } | Op::Trunc(width), [arg]) => {
+            if let Some(Value::Status(bits)) = state.value(arg) && width.bits() >= bits { return Some(Value::Status(bits)); }
+        }
+        (Op::Binary(Binary::And | Binary::Or), [a, b]) if a == b => return state.value(a),
+        _ => {}
+    }
     let Op::Binary(Binary::Eq | Binary::Ne) = op else { return None };
-    let arg = match args {
-        [a, Operand::Imm(k)] | [Operand::Imm(k), a] if k.low_u64() == 0 => a,
+    let (arg, bits) = match args {
+        [a, Operand::Imm(k)] | [Operand::Imm(k), a] if k.width().bits() <= 64 && k.low_u64() == 0 => (a, k.width().bits()),
         _ => return None,
     };
     let eq = matches!(op, Op::Binary(Binary::Eq));
     match state.value(arg)? {
         Value::Pointer(0) if state.slot.is_none() => Some(Value::ZeroTest(!eq)),
-        Value::Status if state.slot.is_some() => Some(Value::ZeroTest(eq)),
-        Value::Pointer(_) | Value::Derived | Value::Status | Value::ZeroTest(_) => None,
+        Value::Status(significant) if bits == significant && state.slot.is_some() => Some(Value::ZeroTest(eq)),
+        Value::Pointer(_) | Value::Derived | Value::Status(_) | Value::ZeroTest(_) => None,
     }
 }
 
@@ -167,7 +180,7 @@ impl Walk<'_> {
                 conditions.include(summary.conditions);
                 let origin = Freshness { allocator: summary.allocator.into(), fresh_unaliased: true, bits: width.bits(),
                     min_bytes, register: summary.result.0, nullable: summary.nullable, depth: summary.depth, aliases: 0 };
-                ObjectState { origin, conditions, stamp: None, binding: None }
+                ObjectState { origin, conditions, stamp: None, installation: None, binding: None }
             }
             Source::Factory(object) => {
                 for bit in 0..64 {
@@ -179,7 +192,8 @@ impl Walk<'_> {
                 if !op.exclusive() { return None; }
                 let (register, nullable) = match op {
                     Allocation::Allocate { result, nullable, .. } => (result, nullable),
-                    Allocation::AlignedOut { slot: port, status, .. } => {
+                    Allocation::AlignedOut { slot: port, status, status_bits, .. } => {
+                        if !(1..=width.bits()).contains(&status_bits) { return None; }
                         let insts = &self.trace.f.blocks[id.0 as usize].insts;
                         let (i, write) = insts.iter().enumerate().rev().find(|(_, inst)| matches!(inst.op, Op::WriteReg(r, _) if r.0 == port))?;
                         if !matches!(write.op, Op::WriteReg(_, w) if w == width) { return None; }
@@ -192,7 +206,7 @@ impl Walk<'_> {
                             || stack.exposed[id.0 as usize] != i
                             || !block.call_setup(&self.trace, id, i + 1, stack, sp) { return None; }
                         slot = Some(cell);
-                        registers.insert(RegId(status), Value::Status);
+                        registers.insert(RegId(status), Value::Status(status_bits));
                         (self.trace.abi.results.first()?.0, false)
                     }
                     Allocation::Release { .. } | Allocation::Resize { .. } => return None,
@@ -201,7 +215,7 @@ impl Walk<'_> {
                 conditions.stack_frame |= slot.is_some();
                 let origin = Freshness { allocator: callee.into(), fresh_unaliased: true, bits: width.bits(),
                     min_bytes, register, nullable, aliases: 0, depth: 0 };
-                ObjectState { origin, conditions, stamp: None, binding: None }
+                ObjectState { origin, conditions, stamp: None, installation: None, binding: None }
             }
         };
         if !object.origin.valid_for(self.trace.abi) { return None; }
@@ -225,7 +239,7 @@ impl Walk<'_> {
             let result = match inst.op {
                 Op::ReadReg(r, w) => match state.registers.get(&r).copied() {
                     Some(value) if w != width && value.alias() => Some(Value::Derived),
-                    Some(Value::Status) if w != width => return None,
+                    Some(Value::Status(bits)) if w.bits() < bits => None,
                     value => value,
                 },
                 Op::WriteReg(r, w) => {
@@ -252,7 +266,7 @@ impl Walk<'_> {
                         state.slot = None;
                     } else if let Some(value) = arg(0) {
                         let Value::Pointer(offset) = value else { return None };
-                        state.store(self.owner, &self.body.blocks[id.0 as usize], index, offset, access)?;
+                        state.store(self.owner, &self.body.blocks[id.0 as usize], at, offset, access)?;
                     } else if access.width == width && state.spill.is_some_and(|(c, _)| self.cell(&inst.args[0], width) == Some(c)) {
                         state.spill = None;
                     } else {
@@ -283,10 +297,9 @@ impl Walk<'_> {
                         None
                     }
                 }
-                // Ordinary inputs cannot observe the register bank or SSA
-                // temporaries. A live out-cell, in contrast, is in RAM.
-                Op::ReadInput(..) | Op::Havoc(_) if inst.args.is_empty() && state.slot.is_none()
-                    && state.spill.is_none() && !self.hidden => None,
+                // Under normal memory, input and unconstrained values have
+                // no register or RAM effects (including on private cells).
+                Op::ReadInput(..) | Op::Havoc(_) if inst.args.is_empty() => None,
                 _ if inst.op.is_total_pure() => {
                     if let Some(value) = test(&inst.op, &inst.args, state) { Some(value) }
                     else if !derived() { None }
@@ -334,7 +347,9 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
         let Term::Call { continuation, .. } = &f.blocks[n].term else { continue };
         let Some(callee) = block.callee else { continue };
         let Some(birth) = source(callee) else { continue };
-        if !matches!(birth, Source::Factory(_)) && let Some(summary) = forward::prove(&walk.trace, body, id, callee, birth, &preserves) {
+        if !matches!(birth, Source::Factory(_)) && let Some(mut summary) = forward::prove(&walk.trace, body, id, callee, birth, &preserves) {
+            // A normal-return restore may depend on the callee's private frame.
+            summary.conditions.stack_frame |= summary.conditions.open_call_preservation && frame == FrameContract::AbiPrivateLocals;
             out.forwarded = Some(summary);
         }
         if repeated.contains(&n) { continue; }

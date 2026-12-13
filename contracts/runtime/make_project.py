@@ -75,7 +75,7 @@ def local_matches(names, by_symbol):
     yield from chain(pairs, demangled(names, by_symbol))
 
 
-def elf_function_names(path, sha1):
+def elf_function_names(path, sha1, placement):
     image = path.read_bytes()
     if hashlib.sha1(image).hexdigest() != sha1:
         raise ValueError("--elf SHA-1 does not match the index")
@@ -83,6 +83,10 @@ def elf_function_names(path, sha1):
         b"\x02\x00\x3e\x00", b"\x03\x00\x3e\x00",
     ):
         raise ValueError("--elf must be a little-endian x86-64 ELF executable or shared object")
+    bias = placement["load_base"]
+    fixed = image[16] == 2
+    if placement["mode"] != ("fixed" if fixed else "position_independent") or (fixed and bias) or bias % 4096:
+        raise ValueError("index loader placement disagrees with ELF type or alignment")
     result = subprocess.run(
         ["readelf", "--wide", "--symbols", "--", str(path)],
         check=True, capture_output=True, encoding="utf-8", errors="surrogateescape",
@@ -99,7 +103,10 @@ def elf_function_names(path, sha1):
         # those definitions in the ambiguity check under the unversioned name.
         name = columns[7].partition("@")[0]
         if name:
-            names.setdefault(name, set()).add(int(columns[1], 16))
+            placed = bias + int(columns[1], 16)
+            if placed >= 1 << 64:
+                raise ValueError("ELF symbol address overflow")
+            names.setdefault(name, set()).add(placed)
     return names
 
 
@@ -132,8 +139,12 @@ def bind_local(rows, bound, imported, by_symbol, elf_names):
         context, address = data["entry"]
         if context == 0 and not data.get("declared") and address not in imported:
             name = data["name"]
-            if elf_names is None or name in elf_names:
-                named.setdefault(name, set()).add(address)
+            if elf_names is not None:
+                if name not in elf_names:
+                    continue
+                if elf_names[name] != {address}:
+                    raise ValueError(f"index entry for {name!r} does not match the placed ELF symbol at {next(iter(elf_names[name])):#x}")
+            named.setdefault(name, set()).add(address)
     else:
         raise ValueError("truncated index function section")
     for symbol, body, address in resolved_local_matches(named, by_symbol):
@@ -169,9 +180,10 @@ def bind(index, pack, include_local_symbols=False, *, elf=None):
         if include_local_symbols and abi == "sysv":
             if elf is None:
                 raise ValueError("--include-local-symbols for SysV requires --elf")
-            elf_names = elf_function_names(elf, sha1)
-            for _ in resolved_local_matches(elf_names, local):
+            definitions = elf_function_names(elf, sha1, placement)
+            for _ in resolved_local_matches(definitions, local):
                 pass  # Check aliases even when the index names neither definition.
+            elf_names = {raw: definitions[raw] for raw, _ in local_matches(definitions, local)}
         elif elf is not None:
             raise ValueError("--elf requires --include-local-symbols and a SysV index")
         bound = {}

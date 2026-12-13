@@ -22,6 +22,9 @@ pub struct SemanticContract {
     pub allocators: Vec<(Pc, ir_analysis::project::Allocation)>,
     pub proved: Vec<EntryIdentity>,
     pub linked_exports: Vec<LinkedLibrary>,
+    /// Placed identity of each bound, declaration-backed factory, sorted by import PC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_factories: Vec<(crate::LinkedStamp, ir_analysis::memory::Freshness)>,
 }
 
 impl SemanticContract {
@@ -38,6 +41,16 @@ impl SemanticContract {
 
     pub(crate) fn exclusive_allocator(&self, entry: Pc) -> bool {
         self.allocators.binary_search_by_key(&entry, |pair| pair.0).is_ok_and(|i| self.allocators[i].1.exclusive())
+    }
+
+    pub(crate) fn matches_factory(&self, witness: &crate::LinkedStamp, origin: ir_analysis::memory::Freshness) -> bool {
+        let Ok(i) = self.linked_factories.binary_search_by_key(&witness.binding, |(link, _)| link.binding) else { return false };
+        let (link, exported) = self.linked_factories[i];
+        // A forwarding wrapper can change the return aliases and add a null
+        // exit, but cannot change the allocation or increase its extent.
+        link == *witness && (origin == exported || origin.depth > exported.depth
+            && origin.allocator == exported.allocator && origin.bits == exported.bits && origin.register == exported.register
+            && origin.min_bytes == exported.min_bytes && (!exported.nullable || origin.nullable))
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -63,6 +76,17 @@ impl SemanticContract {
             return Err("unbound or duplicate allocator declaration in index header".into());
         }
         for library in &self.linked_exports { library.validate()?; }
+        if !self.linked_factories.is_sorted_by(|a, b| a.0.binding < b.0.binding) || self.linked_factories.iter().any(|(link, origin)| {
+            let s = link.stamp;
+            !s.returned || s.offset != 0 || s.register != origin.register || origin.depth == 0 || !origin.fresh_unaliased
+                || !self.linked_exports.iter().any(|lib| {
+                    let p = lib.placement;
+                    lib.declared && lib.bound != 0 && [link.entry.1, s.writer.1, s.store.1, s.table, origin.allocator.1].iter()
+                        .all(|pc| pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start))
+                })
+        }) {
+            return Err("invalid linked factory binding in index header".into());
+        }
         Ok(())
     }
 }

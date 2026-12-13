@@ -143,33 +143,39 @@ impl Snapshot {
         Ok(self.full.as_ref().expect("loaded full index"))
     }
 
+    fn decode(&mut self, slot: usize) -> io::Result<()> {
+        if let std::collections::btree_map::Entry::Vacant(row) = self.decoded.entry(slot) {
+            let start = slot.checked_sub(1).map_or(PREFIX_LEN, |prev| self.rows[prev].end);
+            let Row { end, digest: expected } = self.rows[slot];
+            self.cache.seek(SeekFrom::Start(start))?;
+            self.buffer.resize((end - start) as usize, 0);
+            self.cache.read_exact(&mut self.buffer)?;
+            if digest(&self.buffer) != expected { return Err(invalid("query body SHA-256 mismatch")); }
+            let body: FunctionSummary = serde_json::from_slice(&self.buffer)?;
+            if (body.name.as_str(), body.entry) != self.selectors.body(slot) {
+                return Err(invalid("query body identity does not match directory"));
+            }
+            body.validate_row(&self.index.header).map_err(invalid)?;
+            row.insert(body);
+        }
+        Ok(())
+    }
+
     pub(super) fn query_function(
         &mut self, value: &str, hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,
     ) -> Result<(), String> {
         let entry = self.selectors.select(&self.index, value)?;
         let body = if let Some(slot) = self.selectors.body_slot(entry) {
-            use std::collections::btree_map::Entry;
-            let record = match self.decoded.entry(slot) {
-                Entry::Occupied(row) => row.into_mut(),
-                Entry::Vacant(row) => {
-                    let start = slot.checked_sub(1).map_or(PREFIX_LEN, |prev| self.rows[prev].end);
-                    let Row { end, digest: expected } = self.rows[slot];
-                    let mut read = || -> io::Result<FunctionSummary> {
-                        self.cache.seek(SeekFrom::Start(start))?;
-                        self.buffer.resize((end - start) as usize, 0);
-                        self.cache.read_exact(&mut self.buffer)?;
-                        if digest(&self.buffer) != expected { return Err(invalid("query body SHA-256 mismatch")); }
-                        let body: FunctionSummary = serde_json::from_slice(&self.buffer)?;
-                        if (body.name.as_str(), body.entry) != self.selectors.body(slot) {
-                            return Err(invalid("query body identity does not match directory"));
-                        }
-                        body.validate_row(&self.index.header).map_err(invalid)?;
-                        Ok(body)
-                    };
-                    row.insert(read().map_err(|e| format!("{entry}: {e}"))?)
-                }
-            };
-            Some(&*record)
+            self.decode(slot).map_err(|e| format!("{entry}: {e}"))?;
+            // Decode only directly referenced writer rows. Do not recurse
+            // through their own dispatches, including a self-reference.
+            let writers: std::collections::BTreeSet<_> = self.decoded[&slot].indirect_sites.iter().flatten()
+                .filter_map(crate::IndirectRecord::fresh_writer)
+                .filter_map(|(pc, _)| self.selectors.body_slot(pc)).collect();
+            for writer in writers { self.decode(writer).map_err(|e| format!("{entry}: {e}"))?; }
+            let record = &self.decoded[&slot];
+            record.validate_fresh_writers(|pc| self.decoded.get(&self.selectors.body_slot(pc)?))?;
+            Some(record)
         } else { None };
         self.selectors.render_function(&self.index, entry, body, hardware, json, out)
     }
@@ -283,6 +289,86 @@ mod tests {
         write_snapshot(index, digest(&archive), &mut File::create(&cache)?)?;
         let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("mismatched header rejected");
         assert!(error.contains("directory header disagrees with source archive"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn archive_and_targeted_reads_bind_fresh_writers_and_exports() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{CodePtrConditions, DispatchSlot, FieldWriter, FreshStore, LinkedStamp, Pc};
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive");
+        let cache = dir.path().join("cache");
+        let (caller, writer, allocator, target) = (Pc(0, 0x1000), Pc(0, 0x2100), Pc(0, 0x2200), Pc(0, 0x2300));
+        let store = FreshStore { block: 1, instruction: 1, source: Pc(0, 0x2110), table: 0x2400 };
+        let origin = ir_analysis::memory::Freshness { allocator, bits: 64, register: 0, min_bytes: 16,
+            aliases: 0, depth: 1, nullable: true, fresh_unaliased: true };
+        for linked in [false, true] {
+            let mut index = Index::default();
+            let header = &mut index.header.semantic_contract;
+            *header = crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());
+            let conditions = CodePtrConditions { declared_body: true, fresh_unaliased: true, stack_frame: true,
+                linked_library: linked, ..Default::default() };
+            let mut evidence = crate::IndirectEvidence { fresh: Some(origin), conditions,
+                slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }), ..Default::default() };
+            if linked {
+                header.linked_exports.push(crate::whole::LinkedLibrary { name: "dependency".into(), declared: true,
+                    sha1: "b".repeat(40), exports_sha256: "c".repeat(64), bound: 1,
+                    placement: ir_analysis::effects::Placement { start: 0, end: 0x1000, window: 0x2000 } });
+                let link = LinkedStamp { binding: Pc(0, 0x1100), entry: Pc(0, 0x2050), stamp: ir_analysis::codeptr::flow::Stamp {
+                    returned: true, register: 0, offset: 0, table: store.table, writer, store: store.source,
+                    stack_frame: true, open_call_preservation: false } };
+                header.linked_factories.push((link, origin));
+                evidence.linked_exports.push(link);
+                index.linked_dispatch.push(crate::DispatchTable { base: store.table, bits: 64, big_endian: false, targets: vec![target] });
+                index.linked_dispatch_entries.push(target);
+            } else {
+                header.declared.push(crate::EntryIdentity { entry: allocator, sha1: "b".repeat(40) });
+                header.allocators.push((allocator, ir_analysis::project::Allocation::Allocate {
+                    bytes: 1, count: None, result: 0, nullable: true, zeroed: false, exclusive: true }));
+                index.functions.push(FunctionSummary { entry: writer, name: "writer".into(), blocks: 2, ops: 5,
+                    fresh_stores: vec![store], ..Default::default() });
+                evidence.writers.push(FieldWriter { function: writer, block: store.block, instruction: store.instruction,
+                    source: Some(store.source), base: store.table, stride: 0, count: Some(1), parameter: None, target, conditions });
+            }
+            index.functions.insert(0, FunctionSummary { entry: caller, name: "caller".into(), blocks: 1, ops: 2,
+                declared: true, linked_library: linked, indirect_sites: Some(vec![crate::IndirectRecord {
+                    block: Some(0), source: Some(caller), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::Field,
+                    completeness: crate::Completeness::Corroborated, location: None, targets: vec![target], evidence,
+                    reason: Some("fresh_object_declared_contract".into()) }]), ..Default::default() });
+            let mut archive = Vec::new();
+            index.write(&mut archive)?;
+            std::fs::write(&source, &archive)?;
+            for mutation in 0..=if linked { 4 } else { 10 } {
+                let mut altered = index.clone();
+                let evidence = &mut altered.functions[0].indirect_sites.as_mut().expect("sites")[0].evidence;
+                match (linked, mutation) {
+                    (_, 0) => {}
+                    (_, 1) => evidence.conditions.stack_frame = false,
+                    (true, 2) => evidence.linked_exports[0].binding.1 += 16,
+                    (true, 3) => evidence.linked_exports[0].entry.1 += 8,
+                    (true, _) => evidence.fresh.as_mut().expect("origin").allocator.1 += 16,
+                    (false, 2) => evidence.writers[0].function.1 += 1,
+                    (false, 3) => evidence.writers[0].block = 0,
+                    (false, 4) => evidence.writers[0].instruction = 2,
+                    (false, 5) => evidence.writers[0].source = Some(writer),
+                    (false, 6) => evidence.writers[0].stride = 8,
+                    (false, 7) => evidence.writers[0].count = None,
+                    (false, 8) => evidence.writers[0].parameter = Some(1),
+                    (false, 9) => evidence.writers_truncated = true,
+                    (false, _) => altered.functions[1].ops = 1,
+                }
+                let valid = mutation == 0;
+                assert_eq!(altered.write(Vec::new()).is_ok(), valid, "archive: {linked} {mutation}");
+                write_snapshot(altered, digest(&archive), &mut File::create(&cache)?)?;
+                let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+                for _ in 0..2 {
+                    let mut out = Vec::new();
+                    let result = session.query("--function", Some("caller"), &mut out);
+                    assert_eq!(result.is_ok(), valid, "cache: {linked} {mutation} {result:?}");
+                    assert_eq!(out.is_empty(), !valid);
+                }
+            }
+        }
         Ok(())
     }
 

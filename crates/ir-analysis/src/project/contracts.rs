@@ -78,6 +78,8 @@ pub enum Allocation {
     /// Zero status installs a fresh pointer in a caller-supplied slot.
     AlignedOut {
         slot: u16, alignment: u16, bytes: u16, status: u16,
+        /// Significant low bits of the status register, independent of pointer width.
+        status_bits: u16,
         /// As for Allocate, with the out-cell as the sole reference.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exclusive: bool,
@@ -143,8 +145,9 @@ impl Allocation {
                 event.retire = (old != 0).then_some(old);
                 new
             }
-            Self::AlignedOut { status, .. } => {
-                if exit(status)? != 0 { return Some(event); }
+            Self::AlignedOut { status, status_bits, .. } => {
+                if !(1..=64).contains(&status_bits) { return None; }
+                if exit(status)? & (u64::MAX >> (64 - status_bits)) != 0 { return Some(event); }
                 out_pointer?
             }
         };
@@ -217,6 +220,9 @@ impl CalleeContract {
             return Err("declared contract must_write names a register outside writes".into());
         }
         if let Some(op) = self.allocator {
+            if let Allocation::AlignedOut { status_bits, .. } = op && !(1..=64).contains(&status_bits) {
+                return Err("invalid allocation status width".into());
+            }
             let (inputs, output) = op.ports();
             if self.noreturn || inputs.into_iter().flatten().any(|r| !reads.contains(&r))
                 || output.is_some_and(|r| !must.contains(&r)) {
@@ -322,7 +328,11 @@ impl CalleeContract {
         if let Some(op) = self.allocator {
             let (inputs, output) = op.ports();
             for r in inputs.into_iter().flatten() { based(r)?; }
-            if !matches!(op, Allocation::AlignedOut { .. }) && let Some(r) = output { based(r)?; }
+            if let Allocation::AlignedOut { status, status_bits, .. } = op {
+                if !(1..=wide(status)?.min(64)).contains(&status_bits) {
+                    return Err(format!("declared contract at {}: invalid allocation status width", self.address));
+                }
+            } else if let Some(r) = output { based(r)?; }
         }
         let mut body = Body { text: "fn @declared() -> () {\nentry:\n".into(), values: 0 };
         for &register in &self.reads {

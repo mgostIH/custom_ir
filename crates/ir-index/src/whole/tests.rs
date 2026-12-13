@@ -234,7 +234,7 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
         };
         let record = SccRecord {
             digest: inputs.digest(), inputs,
-            members: vec![reuse::MemberRecord { row, edges: Vec::new(), code: None, export: None }],
+            members: vec![reuse::MemberRecord { row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
             uses: BTreeMap::new(), passed: Vec::new(), variant_nodes: 0, trampoline_lookups: 0,
         };
         let index = crate::Index {

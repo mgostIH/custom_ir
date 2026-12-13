@@ -56,7 +56,7 @@ pub struct Manifest {
     pub sha1: String,
     pub isa: String,
     pub abi: String,
-    /// Absolute loader coordinates used to bind generated declarations.
+    /// Required for x86 callee declarations, including absolute import PCs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_base: Option<u64>,
     #[serde(default)]
@@ -373,6 +373,9 @@ impl Project {
             }
             Ok(())
         })?;
+        if manifest.isa == "x86" && !declared.is_empty() && manifest.load_base.is_none() {
+            return Err("x86 callee declarations require load_base in manifest.json; regenerate the project for this loader placement".into());
+        }
         let linked_libraries = manifest.linked_libraries.iter().map(|library| {
             let index = project_file(&root, &library.index, false)?.expect("required project file");
             Ok((library.name.clone(), index))

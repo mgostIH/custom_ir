@@ -672,7 +672,7 @@ fn live_inspection_refuses_declarations_the_abi_return_cannot_model() -> Result<
         entry = fixture.roots[0].into();
         fs::write(dir.0.join("manifest.json"), serde_json::json!({
             "version": 1, "sha1": fixture.image().digest, "isa": "x86", "abi": "sysv",
-            "contracts": ["declared-callee-contracts"],
+            "load_base": 0, "contracts": ["declared-callee-contracts"],
         }).to_string()).map_err(|e| e.to_string())
     })?;
     fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({

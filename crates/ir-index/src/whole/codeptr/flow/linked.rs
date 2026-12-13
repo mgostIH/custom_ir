@@ -30,19 +30,14 @@ impl<'a> Transport<'a> {
         for (&binding, (summary, places)) in self.imports.into_iter().flatten() {
             let (Some(flow), Some(p)) = (&summary.flow, places.first()) else { continue };
             if !self.sources.is_some_and(|sources| sources.contains_key(&binding)) { continue; }
-            let place = |pc: Pc| (p.start..p.end).contains(&pc.1).then(|| p.window.checked_add(pc.1 - p.start).map(|a| Pc(pc.0, a))).flatten();
-            let Some(entry) = place(flow.entry) else { continue };
+            let binding_pc = Pc::from(binding);
             for &stamp in &flow.stamps {
-                let (Some(writer), Some(store), Some(Pc(_, table))) =
-                    (place(stamp.writer), place(stamp.store), place(Pc(0, stamp.table))) else { continue };
-                if !tables.get(&table).is_some_and(|t| t.matches(abi.pointer_width.bits(), false)) { continue; }
-                let linked = LinkedStamp { binding: binding.into(), entry, stamp: Stamp { writer, store, table, ..stamp } };
-                if let Some(mut origin) = flow.fresh {
+                let Some((linked, fresh)) = LinkedStamp::place(binding_pc, flow, stamp, *p) else { continue };
+                if !tables.get(&linked.stamp.table).is_some_and(|t| t.matches(abi.pointer_width.bits(), false)) { continue; }
+                if let Some(origin) = fresh {
                     if !origin.valid_for(abi) || summary.validate().is_err() { continue; }
-                    let Some(allocator) = place(origin.allocator) else { continue };
-                    origin.allocator = allocator;
                     bindings.factories.insert(binding, ir_analysis::codeptr::flow::fresh::ObjectState {
-                        origin, stamp: Some(linked.stamp), binding: Some(binding),
+                        origin, stamp: Some(linked.stamp), installation: None, binding: Some(binding),
                         conditions: ir_analysis::codeptr::Conditions {
                             stack_frame: stamp.stack_frame, open_call_preservation: stamp.open_call_preservation,
                         },

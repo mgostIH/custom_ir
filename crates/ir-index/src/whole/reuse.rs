@@ -135,6 +135,11 @@ impl InputDigests {
     }
 }
 
+pub(super) fn saved_mask(abi: &arch_common::Abi<'_>, preserves: impl Fn(ir_core::ast::RegId) -> bool) -> u64 {
+    abi.callee_saved.iter().copied().filter(|r| r.0 < 64 && preserves(*r))
+        .fold(0, |mask, r| mask | (1 << r.0))
+}
+
 /// What one component's analysis left behind (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -175,7 +180,11 @@ impl SccRecord {
             code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
         }
         for member in &self.members {
-            if member.row.indirect_sites.iter().flatten().any(|s| s.evidence.fresh.is_some() || s.evidence.conditions.fresh_unaliased
+            if member.returning_saved != 0 && (member.row.failure.is_some() || model.is_some_and(|(_, abi)|
+                member.returning_saved & !saved_mask(abi, |_| true) != 0)) {
+                return Err(format!("invalid saved register proof in component {}", self.digest));
+            }
+            if !member.row.fresh_stores.is_empty() || member.row.indirect_sites.iter().flatten().any(|s| s.evidence.fresh.is_some() || s.evidence.conditions.fresh_unaliased
                 || s.evidence.writers.iter().any(|w| w.conditions.fresh_unaliased)) {
                 return Err(format!("post-join freshness in component {}", self.digest));
             }
@@ -225,6 +234,7 @@ impl SccRecord {
 #[serde(deny_unknown_fields)]
 pub(super) struct MemberRecord {
     pub row: FunctionSummary,
+    pub returning_saved: u64,
     pub edges: Vec<(Option<BlockId>, CallEdge)>,
     pub code: Option<Collected>,
     /// What it exports to other images, where the build exported it.

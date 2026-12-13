@@ -462,6 +462,8 @@ struct CatalogEntry {
     code: Option<codeptr::Collected>,
     /// Local L1 slices, rebuilt during discovery even when the SCC replays.
     flow: Option<ir_analysis::codeptr::flow::Body>,
+    /// Normal-return proofs for saved size lanes, not just explicit restorations.
+    returning_saved: u64,
     code_discovery: codeptr::Discovered,
     /// Residual transfers proved to have no feasible target ([`Discovery::dead_transfers`]).
     dead: BTreeSet<BlockId>,
@@ -488,6 +490,7 @@ impl CatalogEntry {
             code: None,
             code_discovery: codeptr::Discovered::default(),
             flow: None,
+            returning_saved: 0,
             dead: BTreeSet::new(),
             missing_register_paths: false,
             content: None,
@@ -510,6 +513,7 @@ impl CatalogEntry {
 
     fn failed(&mut self, why: String) {
         self.wire.failure = Some(why);
+        self.returning_saved = 0;
         // A failed function certifies no register value and describes no body.
         self.wire.returns.clear();
         self.wire.direct_inputs.clear();
@@ -1519,6 +1523,7 @@ fn build_once(
     let fingerprint = reusable.or(reuse.map(|table| table.fingerprint.as_str()));
     let max_region_nodes = max_region_nodes.unwrap_or(MAX_REGION_NODES);
     let declared_body = |entry: &Address| declared.and_then(|bodies| bodies.get(entry));
+    let track_sizes = declared_allocators.is_some_and(|ops| ops.values().any(|op| op.exclusive()));
     let proved_body = |entry: &Address| proved.filter(|_| declared_body(entry).is_none()).and_then(|bodies| bodies.get(entry));
     // Replacement entries are never lifted and have no machine provenance.
     let mut load = |entry: Address| match declared_body(&entry).or_else(|| proved_body(&entry)) {
@@ -2048,6 +2053,7 @@ fn build_once(
             for (member, &i) in record.members.iter().zip(&members) {
                 let item = &mut st.catalog[i];
                 item.wire = member.row.clone();
+                item.returning_saved = member.returning_saved;
                 item.edges = member.edges.iter().map(|(site, wire)| LocatedEdge { site: *site, wire: wire.clone() }).collect();
                 item.code = member.code.clone();
                 if export_set.is_some_and(|set| set.contains(&addresses[i])) {
@@ -2185,6 +2191,9 @@ fn build_once(
                             let item = &mut catalog[i];
                             let ranges = &analysis.ranges[&a];
                             let effect = &effects[&a];
+                            if track_sizes {
+                                item.returning_saved = reuse::saved_mask(abi, |r| effect.preserves(r));
+                            }
                             let unobserved = !effect.linked && !item.direct.is_empty() && record::holds_unmodeled(&fs[&a]);
                             for &(block, callee) in &item.direct {
                                 let uses = scc_uses.entry(callee).or_default();
@@ -2499,6 +2508,7 @@ fn build_once(
                 inputs: digests[id].0.clone(),
                 members: members.iter().map(|&i| reuse::MemberRecord {
                     row: catalog[i].wire.clone(),
+                    returning_saved: catalog[i].returning_saved,
                     edges: catalog[i].edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect(),
                     code: catalog[i].code.clone(),
                     export: None,
@@ -2644,12 +2654,15 @@ fn build_once(
     if let Some(image) = image {
         let mut transport = codeptr::flow::Transport { all_image_roots, imports: linked, sources: linked_sources, tables: Some(linked_tables),
             products: products.as_deref_mut().filter(|_| exports.is_some()), ..Default::default() };
-        transport.certify(options, abi, &joined, &catalog, &components, &indices, |entry| {
+        transport.certify(options, abi, &joined, &collected, &catalog, &components, &indices, |entry| {
             let f = load(entry).ok()?.functions.remove(&entry)?;
             let item = &catalog[indices[&entry]];
             (Footprint::of(&f) == item.size && direct_calls(&f).eq(item.direct.iter().copied())).then_some(f)
         });
         codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, leaf_vtables, &marked, transport);
+        for (owner, store) in joined.records.values().flatten().filter_map(crate::IndirectRecord::fresh_writer) {
+            catalog[indices[&owner.into()]].wire.fresh_stores.push(store);
+        }
         codeptr::flow::record_layouts(&mut catalog, &joined, abi);
     }
     // Trampoline evaluations share one budget. A replayed component's lookups

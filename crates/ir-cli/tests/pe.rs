@@ -163,7 +163,7 @@ fn pe_declared_imports_model_effects_and_stop_noreturn_continuations() -> Result
     fs::create_dir_all(project.join("facts"))?;
     fs::write(project.join("manifest.json"), json!({
         "version": 1, "sha1": baseline.header.semantic_contract.sha1, "isa": baseline.header.semantic_contract.isa, "abi": baseline.header.semantic_contract.abi,
-        "contracts": ["declared-callee-contracts"],
+        "load_base": baseline.header.semantic_contract.placement.load_base(), "contracts": ["declared-callee-contracts"],
     }).to_string())?;
     for noreturn in [false, true] {
         fs::write(project.join("facts/contracts.jsonl"), json!({

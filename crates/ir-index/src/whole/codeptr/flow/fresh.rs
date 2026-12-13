@@ -17,7 +17,7 @@ impl Transport<'_> {
     /// bodies of the image, or trust a cached post-join result.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::whole) fn certify(&mut self, options: BuildOptions<'_>, abi: &Abi<'_>, joined: &Joined,
-        catalog: &[CatalogEntry], components: &[Vec<usize>], indices: &BTreeMap<Address, usize>,
+        collected: &BTreeMap<Address, Collected>, catalog: &[CatalogEntry], components: &[Vec<usize>], indices: &BTreeMap<Address, usize>,
         mut load: impl FnMut(Address) -> Option<Function>) {
         let mut sources = BTreeMap::new();
         for (&entry, &op) in options.declared_allocators.into_iter().flatten() {
@@ -42,8 +42,14 @@ impl Transport<'_> {
             let item = &catalog[*i];
             let Some(body) = item.flow.as_ref() else { continue };
             let owner = Address::from(item.wire.entry);
-            let read = !body.dispatches.is_empty() && joined.records.get(&owner).is_some_and(|rows| rows.iter()
-                .any(|r| r.completeness == Completeness::Open && r.targets.is_empty()));
+            // Use the resolver's shapes, provisionally allowing a raw load;
+            // the normal slice can also see through a private slot reload.
+            let read = joined.records.get(&owner).zip(collected.get(&owner)).is_some_and(|(rows, facts)| rows.iter()
+                .filter(|r| r.completeness == Completeness::Open && r.targets.is_empty() && r.source.is_some()
+                    && !r.evidence.writers_truncated && !matches!(r.reason.as_deref(), Some("join_budget_capped" | "target_budget_capped")))
+                .filter_map(|row| site_for(facts, row))
+                .any(|site| Query::from_site(owner, body, site, abi.pointer_width, |_| true)
+                    .is_some_and(|q| q.dispatch && matches!(q.start.value.base, Base::Load(_)))));
             let result = body.may_return_pointer && !body.exits.is_empty()
                 && (demanded[*i] || options.exports.is_some_and(|set| set.contains(&owner)));
             demanded[*i] = read || result;
@@ -55,8 +61,8 @@ impl Transport<'_> {
         }
         let preserves = |callee, reg: RegId| indices.get(&callee).is_some_and(|&i| {
             let row = &catalog[i].wire;
-            !row.unmodeled && row.failure.is_none() && !row.effects.unknown_call && row.effects_mode.is_none()
-                && row.preserved.contains(&reg.0) && !row.outputs.contains(&reg.0)
+            row.failure.is_none() && row.effects_mode.is_none() && !row.proved_receipt && !row.linked_library
+                && reg.0 < 64 && catalog[i].returning_saved & (1 << reg.0) != 0
         });
         let mut budget = MAX_IMAGE_WORK;
         for group in components {
@@ -137,13 +143,9 @@ impl Facts {
             proof.linked = Some(linked);
         } else {
             let owner = Address::from(stamp.writer);
-            let Some((writer, _)) = world.bodies.get(&owner) else { return true };
-            proof.writer = writer.blocks.iter().enumerate().find_map(|(n, block)| {
-                let store = block.stores.iter().find(|store| store.source == Some(stamp.store.into())
-                    && store.value.is_some_and(|p| p.base == Base::Static(stamp.table)))?;
-                Writer::new(owner, BlockId(n as u32), store)
-            });
-            if proof.writer.is_none() { return true; }
+            let Some(at) = object.installation else { return true };
+            if !world.bodies.contains_key(&owner) { return true; }
+            proof.writer = Some(Writer { owner, at, source: stamp.store.into() });
             proof.installation = true;
         }
         work.tables.insert(stamp.table, proof);

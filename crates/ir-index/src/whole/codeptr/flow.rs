@@ -1118,12 +1118,11 @@ fn site_for<'a>(item: &'a Collected, row: &IndirectRecord) -> Option<&'a Indirec
     }
 }
 
-impl World<'_, '_, '_> {
-    fn query(&self, owner: Address, site: &IndirectSite, facts: &fresh::Facts) -> Option<Query> {
+impl Query {
+    fn from_site(owner: Address, body: &Body, site: &IndirectSite, width: Width, certified: impl Fn(At) -> bool) -> Option<Self> {
         if site.transfer != Some(Transfer::Context(owner.context)) || site.extension.is_some() { return None; }
-        let body = self.bodies.get(&owner)?.0;
-        if let Some(read) = body.dispatches.get(&site.block) && facts.certified(owner, read.table) {
-            let bytes = u64::from(self.width.bits() / 8);
+        if let Some(read) = body.dispatches.get(&site.block) && certified(read.table) {
+            let bytes = u64::from(width.bits() / 8);
             if read.offset < 0 || read.offset as u64 / bytes >= MAX_DISPATCH_WORDS
                 || !(read.offset as u64).is_multiple_of(bytes) || read.conditions.open_call_preservation
                 || site.conditions.open_call_preservation { return None; }
@@ -1140,7 +1139,7 @@ impl World<'_, '_, '_> {
         let target = body.blocks.get(site.block.0 as usize)?.target?;
         let Base::Load(at) = target.base else { return None };
         let &(mut value, access) = body.reads.get(&at)?;
-        if target.offset != 0 || value.index.stride != 0 || access.width != self.width || access.endian != Endian::Little { return None; }
+        if target.offset != 0 || value.index.stride != 0 || access.width != width || access.endian != Endian::Little { return None; }
         let offset = value.offset;
         let dispatch = match &site.origin {
             Some(Origin::Slot { offset: expected, linked_table: None, access: read, .. })
@@ -1153,13 +1152,19 @@ impl World<'_, '_, '_> {
             None if matches!(value.base, Base::Result(..)) => false,
             _ => return None,
         };
-        let bytes = u64::from(self.width.bits()/8);
+        let bytes = u64::from(width.bits()/8);
         if offset < 0 || offset as u64 / bytes >= MAX_DISPATCH_WORDS || !(offset as u64).is_multiple_of(bytes) { return None; }
         value.offset = 0;
         let mut start = Demand::new(owner, at, value);
         start.proof.include(site.conditions.into());
         start.proof.include(target.conditions.into());
         Some(Query { start, offset, access, dispatch, lookup: !dispatch && site.origin.is_none() })
+    }
+}
+
+impl World<'_, '_, '_> {
+    fn query(&self, owner: Address, site: &IndirectSite, facts: &fresh::Facts) -> Option<Query> {
+        Query::from_site(owner, self.bodies.get(&owner)?.0, site, self.width, |at| facts.certified(owner, at))
     }
 
     // Structural discovery and preservation answer different questions.
@@ -1262,6 +1267,8 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &Jo
     let Some(&this) = abi.args.first() else { return };
     for item in catalog {
         let row = &mut item.wire;
+        row.fresh_stores.sort_unstable();
+        row.fresh_stores.dedup();
         if row.failure.is_some() || row.unmodeled_here || !row.input_types.get(&this.0).is_some_and(|ty| ty.contains(" -> S")) { continue; }
         let Some(body) = &item.flow else { continue };
         for store in body.blocks.iter().flat_map(|b| &b.stores) {

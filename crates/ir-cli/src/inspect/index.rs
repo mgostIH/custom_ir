@@ -365,6 +365,14 @@ pub(super) fn build(
             provenance: Some(ir_index::ObjectProvenance::Export),
         }));
     }
+    for (&binding, (summary, places)) in &linking.imports {
+        let Some(flow) = summary.flow.as_ref().filter(|flow| flow.fresh.is_some()) else { continue };
+        let [stamp] = flow.stamps.as_slice() else { return Err("ambiguous fresh export".into()) };
+        let Some((link, Some(origin))) = ir_index::LinkedStamp::place(binding.into(), flow, *stamp, places[0]) else {
+            return Err("unplaced fresh export".into());
+        };
+        semantic.linked_factories.push((link, origin));
+    }
     semantic.linked_exports = linking.libraries;
     let header = Header { semantic_contract: semantic, contracts };
     ir_index::driver::header_preflight(&header, project)?;
