@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 pub(crate) const MAX_TABLES: usize = 4096;
 pub(crate) const MAX_WORDS: usize = 128;
 
+/// Table words follow the ABI's stored pointer format, not the register
+/// width. The supported O32 target stores big-endian 32-bit pointers.
+pub(crate) fn word_format(abi: &arch_common::Abi<'_>) -> (u16, bool) {
+    (abi.pointer_displacement.word_width(abi.pointer_width).bits(), abi.name == arch_mips::O32.name)
+}
+
 /// A bounded prefix of an immutable dispatch table. Offsets are implicit:
 /// target `i` is at `base + i * (bits / 8)`. This is not a size claim.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -83,7 +89,7 @@ pub(crate) fn export(
 ) -> Vec<DispatchTable> {
     let mut candidates = BTreeMap::new();
     for (base, bits, endian, relocated) in summaries.values().flat_map(|summary| summary.dispatch_candidates()) {
-        if bits != abi.pointer_width.bits() || !matches!(bits, 32 | 64) { continue; }
+        if (bits, endian) != word_format(abi) { continue; }
         let format = (bits, endian);
         let slot = candidates.entry((base, relocated)).or_insert(Some(format));
         if *slot != Some(format) { *slot = None; }

@@ -123,8 +123,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
                 decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
                 initial_data: &initial_data, frame, index: resources.index,
-                starts: &|at| image.code_end(at.pc).is_some() && (image.functions.contains_key(&at) || at == image.entry
-                    || (at.context == arch_x86::LONG && (image.constructors.contains(&at.pc) || image.unwind.contains_key(&at.pc)))),
+                starts: &|at| executable::elf_start(image, at),
                 local_tables: Some(LocalTables {
                     instruction_starts: &|root| image.local_instruction_starts(root),
                     data_end: &|base, stop| image.table_data_end(base, stop),

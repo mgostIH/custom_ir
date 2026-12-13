@@ -683,6 +683,19 @@ fn @root() -> () {
 }
 
 #[test]
+fn computed_tail_from_an_unnamed_entry_stops_at_a_known_function() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    bytes[0x13a0..0x13a7].copy_from_slice(&[0xb8,0x80,0x11,0x40,0,0xff,0xe0]);
+    fs::write(&fixture.elf, bytes).expect("tail image");
+    let path = export(&fixture, "0x4013a0");
+    assert!(fs::read_to_string(&path).expect("export").contains("call 0:bv32"));
+    let replay = fixture.checked(&["--entry","0x4013a0","--reg","rdi=79","--ir",text(&path)]);
+    assert_eq!(replay["verdict"]["kind"], "Returned", "{replay}");
+    assert_eq!(replay["final_regs"]["rax"], "0x4f");
+}
+
+#[test]
 fn exported_conditional_and_computed_tails_preserve_the_return_boundary() {
     for code in [
         &[0x85,0xff,0x0f,0x85,0x08,0xfe,0xff,0xff,0xb8,7,0,0,0,0xc3][..], // test edi,edi; jne 401180; return 7

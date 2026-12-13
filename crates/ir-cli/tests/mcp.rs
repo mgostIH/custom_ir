@@ -794,12 +794,14 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
         // The transfer was already loaded when a new table was installed.
         json!({"kind":"edge","owner_rva":0,"owner_context":0,"src_rva":20,"src_context":0,"dst_context":0,"dst_rva":260,"vptr_rva":12288,"vptr_offset":8,"edge_kind":"indirect_call","count":1}),
         json!({"kind":"call_sample","owner_rva":0,"site_rva":32,"callee_rva":256,"regs":{"r1":7}}),
+        json!({"kind":"call_sample","owner_rva":0,"owner_context":0,"site_rva":32,"site_context":0,"callee_rva":256,"regs":{"r1":41}}),
         json!({"kind":"call_sample","site_rva":32,"site_context":0,"callee_rva":256,"callee_context":0,"regs":{"r1":7}}),
         json!({"kind":"call_sample","site_rva":20,"site_context":1,"callee_rva":256,"regs":{"r1":7}})];
     fs::write(trace,json!({"trace_version":2,"image_sha1":sha,"module_base":4096,"records":records}).to_string()).expect("contexts");
     let run = eval_elf::invoke(&["trace-audit",index,trace,"--format","json"]);
     let report: Value = serde_json::from_slice(&run.stdout).expect("context checks");
-    assert_eq!(report["counts"]["discrepancies"],2);
+    assert_eq!(report["counts"]["discrepancies"],3);
+    assert!(report.to_string().contains("argument r1=0x29"));
     assert_eq!(report["counts"]["ambiguous"],1);
     assert_eq!(report["counts"]["unmatched_site"],1);
     let touches = cli_output(&["query",index,"--trace",trace,"--touches","callee","--hops","0","--format","json"]);
@@ -811,6 +813,7 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
         (json!({"kind":"hit","rva":256,"count":1}), 0),
         (json!({"kind":"hit","rva":256,"context":0,"count":1}), 1),
         (json!({"kind":"snapshot","id":"T","entry_rva":256,"regs":{"t":"0x1"},"memory":[]}), 0),
+        (json!({"kind":"snapshot","id":"A","entry_rva":257,"regs":{"t":"0x0"},"memory":[]}), 1),
         (json!({"kind":"mem_range","pc_rva":256,"context":1,"min_addr":4,"max_addr":7,"write":false}), 0),
     ] {
         fs::write(trace,json!({"trace_version":2,"image_sha1":sha,"module_base":4096,"records":[sample]}).to_string()).expect("mode");

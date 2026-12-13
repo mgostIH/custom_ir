@@ -581,6 +581,26 @@ mod tests {
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
+        // The archive admits exports before the independent witness record.
+        let reordered = std::str::from_utf8(&archive)?.replace(r#"{"kind":"linked_dispatch"#,
+            "{\"kind\":\"exports\",\"image\":[4096,8192],\"symbols\":0,\"tables\":[]}\n{\"kind\":\"linked_dispatch");
+        let reordered_path = dir.path().join("reordered");
+        std::fs::write(&reordered_path,reordered)?;
+        WorkspaceSession::write_query_cache(&reordered_path,&cache)?;
+        WorkspaceSession::open_with_cache(&reordered_path,&cache)?;
+        let mut o32 = index.clone();
+        let contract = &mut o32.header.semantic_contract;
+        contract.isa = "mips".into();
+        contract.abi = arch_mips::O32.name.into();
+        o32.linked_dispatch[0].bits = 32;
+        o32.linked_dispatch[0].big_endian = true;
+        o32.functions[0].indirect_sites = Some(vec![crate::IndirectRecord {
+            block: Some(0), source: Some(entry), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
+            completeness: crate::Completeness::Corroborated, location: None, targets: vec![Pc(0,0x2100)], reason: None,
+            evidence: crate::IndirectEvidence { linked_table:Some(0x2000), slot:Some(crate::DispatchSlot { offset:4, vptr:Some(0) }),
+                conditions: crate::CodePtrConditions { linked_library:true, ..Default::default() }, ..Default::default() },
+        }]);
+        o32.validate()?;
         let linked = Pc(0, 0x2100);
         let mut overlap = index.clone();
         overlap.linked_dispatch[0].targets[1] = Pc(0,0x2008);

@@ -115,11 +115,16 @@ fn valid_address(guest: &Guest<'_, '_>, at: Address) -> bool {
 // context. Rediscover once from the machine entry, without supplied IR.
 fn resolved_tails(guest: &Guest<'_, '_>, entry: Address, spans: &[(u64,&[u8])]) -> Result<BTreeSet<(Address,Address)>,String> {
     use ir_analysis::discover::{Limits, Tails, discover_scoped};
+    let starts = |at| match guest.image {
+        Image::Elf(image) => executable::elf_start(image, at),
+        Image::Pe(image) => image.roots.contains(&at),
+        Image::Real { .. } | Image::N64 { .. } => false,
+    };
     let found = discover_scoped(&[entry], guest.abi, spans, Limits { max_functions: 1, ..Limits::default() },
         |root, at| {
             if root != entry { return Ok(None); }
             guard_loader_bytes(guest.image, at, || guest.decode_machine(root, at), |_, _| Ok(None))
-        }, None, Tails::REFUSED)?;
+        }, None, Tails { starts: &starts, ..Tails::REFUSED })?;
     let body = found.functions.get(&entry).ok_or("missing machine entry")?;
     let sources = found.provenance.get(&entry).ok_or("missing machine provenance")?;
     Ok(body.blocks.iter().enumerate().filter_map(|(i,b)| {

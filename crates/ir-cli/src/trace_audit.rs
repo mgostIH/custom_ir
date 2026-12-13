@@ -228,13 +228,15 @@ impl<'index> Audit<'index> {
             row.reasons.push("multiple indexed owners or contexts; no root-specific contradiction".into());
             return Ok(row);
         }
-        if (site.is_some() || edge.is_some()) && (self.trace.exact(at).is_none()
-            || dst.is_some_and(|d| self.trace.exact(d).is_none())) {
+        if (site.is_some() || edge.is_some()) && self.trace.exact(at).is_none() {
             row.status = Status::Ambiguous;
             row.reasons.push("unwitnessed execution context; observational candidate only".into());
             return Ok(row);
         }
         let root_pc = root.and_then(|r| self.trace.exact(r));
+        // A missing destination mode withholds target and return conclusions,
+        // not argument facts witnessed independently at the caller.
+        let unknown_mode = dst.is_some_and(|d| self.trace.exact(d).is_none());
         let callee = self.observed_callee(dst);
         if let Some((owner, site)) = site {
             row.owner = Some(owner.entry);
@@ -247,7 +249,7 @@ impl<'index> Audit<'index> {
             let target = matching.next();
             let mut gap = site.completeness == Completeness::Open;
             let excludes = row.root_witnessed && excludes_unlisted(site);
-            if dst.is_some() && target.is_none() {
+            if !unknown_mode && dst.is_some() && target.is_none() {
                 if excludes {
                     row.reasons.push(if site.completeness == Completeness::Exhaustive { "target excluded by Closed (Exhaustive) site" }
                         else { "target excluded by static RTTI/receiver-scoped narrowing" }.into());
@@ -281,7 +283,7 @@ impl<'index> Audit<'index> {
                     row.reasons.push("in-module vptr disagrees with linked-image dispatch table".into());
                 }
                 if let Some(word) = word {
-                    if dst.is_some() && !matches(word) || excludes && !site.targets.contains(&word) {
+                    if !unknown_mode && dst.is_some() && !matches(word) || excludes && !site.targets.contains(&word) {
                         if decisive { row.reasons.push(format!("vptr disagrees with recorded dispatch slot target {word}")); }
                         else { gap = true; }
                     }
@@ -303,7 +305,7 @@ impl<'index> Audit<'index> {
             let machine = original.unwrap_or(edge.target);
             let legacy_external = original.is_none() && edge.kind == ir_index::EdgeKind::DirectExternal
                 && matches!(self.index.header.semantic_contract.placement, ir_index::ImagePlacement::Pe32Plus { .. });
-            if !matches(machine) && !legacy_external { row.reasons.push("callee disagrees with machine call target".into()); }
+            if !unknown_mode && !matches(machine) && !legacy_external { row.reasons.push("callee disagrees with machine call target".into()); }
             self.charge(edge.args.len() + callee.map_or(0, |f| f.returns.len()))?;
             let args = edge.args.iter().filter(|_| row.root_witnessed).filter_map(|a| {
                 if let ir_index::CallArgValue::Const { v } = a.value { Some((a.register, v)) } else { None }
@@ -312,6 +314,10 @@ impl<'index> Audit<'index> {
             row.status = if matches(machine) { Status::MatchedClosed } else { Status::NewlyWitnessedOpen };
         }
         if !row.reasons.is_empty() { row.status = Status::Discrepancy; }
+        else if unknown_mode && row.owner.is_some() {
+            row.status = Status::Ambiguous;
+            row.reasons.push("unwitnessed destination context; observational target only".into());
+        }
         Ok(row)
     }
 }

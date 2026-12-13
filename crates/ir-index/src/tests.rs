@@ -654,6 +654,7 @@ fn export_tables_round_trip_and_reject_malformed_records() {
 #[test]
 fn malformed_v17_dispatch_layouts_are_rejected_on_read() {
     let mut index = make_index();
+    index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", "sysv", Default::default());
     index.functions.push(function(Pc(0, 0x1100), "method", vec![]));
     index.exports = Some(ExportTable { image: (0x1000, 0x2000), symbols: Vec::new(), tables: vec![
         DispatchTable { base: 0x1800, bits: 64, big_endian: false, targets: vec![Pc(0, 0x1100)] },
@@ -664,6 +665,8 @@ fn malformed_v17_dispatch_layouts_are_rejected_on_read() {
     let text = std::str::from_utf8(&current).expect("JSONL");
     for (old, new, error) in [
         ("\"bits\":64", "\"bits\":16", "malformed exported dispatch table"),
+        ("\"bits\":64", "\"bits\":32", "malformed exported dispatch table"),
+        ("\"bits\":64", "\"bits\":64,\"big_endian\":true", "malformed exported dispatch table"),
         ("\"base\":6144", "\"base\":6145", "malformed exported dispatch table"),
         ("\"targets\":[[0,4352]]", "\"targets\":[]", "malformed exported dispatch table"),
         ("\"targets\":[[0,4352]]", "\"targets\":[[0,4353]]", "out-of-range table or target"),
@@ -1049,6 +1052,7 @@ fn indirect_call_locations_round_trip() -> Result<(), String> {
 #[test]
 fn dependency_exports_reject_slot_targets_inside_other_tables() -> Result<(), String> {
     let mut index = make_index();
+    index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", "sysv", Default::default());
     let outside = Pc(0, 0x1308);
     let inside = Pc(0, 0x1304);
     let method = Pc(0, 0x1100);
@@ -1178,6 +1182,10 @@ fn retained_leaf_direction_cannot_be_overridden_by_truncation() {
     validate(&index).expect("matching retained field");
     index.functions[2].param_fields[0].write = true;
     assert!(validate(&index).is_err());
+    index.functions[0].delegated_accesses[0].leaf_field = Some((0,8));
+    assert!(validate(&index).is_err());
+    index.functions[2].param_fields[0].write = false;
+    validate(&index).expect("missing key, consistent retained instruction");
     index.functions[2].param_fields.clear();
     validate(&index).expect("missing truncated certificate");
 }

@@ -1607,8 +1607,10 @@ impl ExportTable {
         }) {
             return Err("exported dispatch tables overlap, are unsorted, or exceed the table cap".into());
         }
+        let format = query::register_model(header).map(|(_,abi)| dispatch::word_format(abi));
         for table in &self.tables {
             let (base, end) = table.geometry().ok_or("malformed exported dispatch table")?;
+            if format != Some((table.bits,table.big_endian)) { return Err("malformed exported dispatch table for ABI".into()); }
             let own = (start..self.image.1).contains(&base);
             let valid = if own {
                 end <= self.image.1 && table.targets.iter().all(|target| {
@@ -2060,12 +2062,12 @@ impl Index {
             if !index.header.semantic_contract.linked_exports.is_empty() {
                 while let Some((r,_)) = rows.next()? {
                     match r.kind.as_str() {
-                        "object" | "function" => continue,
+                        "end" => break,
                         "linked_dispatch" => {
                             index.linked_dispatch = r.tables.ok_or("missing linked tables")?;
                             index.linked_dispatch_entries = r.entries.ok_or("missing linked code witnesses")?;
                         }
-                        _ => (),
+                        _ => continue,
                     }
                     break;
                 }
@@ -2297,10 +2299,15 @@ impl FunctionSummary {
             }
             let (block, op) = d.leaf_site;
             if owner.entry != d.leaf || block >= owner.blocks || op >= owner.ops { return Err(invalid("invalid leaf site")); }
-            if let Some((reg,offset)) = d.leaf_field && owner.leaf_certificate(d).is_none() {
-                let retained = owner.param_fields.binary_search_by_key(&(d.leaf_site,reg,offset),
-                    |p| (p.site,p.register,p.offset)).is_ok();
-                if retained || !owner.param_fields_truncated { return Err(invalid("missing or conflicting leaf field certificate")); }
+            if d.leaf_field.is_some() && owner.leaf_certificate(d).is_none() {
+                // Keys may be missing from a truncated inventory, but every
+                // retained key at this instruction describes the same access.
+                let conflict = owner.param_fields.binary_search_by_key(&d.leaf_site, |p| p.site).is_ok_and(|i| {
+                    let p = &owner.param_fields[i];
+                    p.width != d.access.width || p.write != d.access.write
+                        || d.leaf_source.is_some_and(|pc| p.source != Some(pc))
+                });
+                if conflict || !owner.param_fields_truncated { return Err(invalid("missing or conflicting leaf field certificate")); }
             }
         }
         Ok(())
@@ -2467,23 +2474,18 @@ impl FunctionSummary {
             }
             let placed = |table: u64, addresses: &[u64]| {
                 let Some(slot) = evidence.slot else { return false };
-                let width = query::register_model(header).map(|(_, abi)| abi.pointer_width.bits());
-                // For an unknown ABI require at least one supported layout;
-                // full archive validation checks the actual table and word.
-                [32, 64].into_iter().any(|bits| {
-                    if width.is_some_and(|w| w != bits) || dispatch::slot_index(slot.offset, bits).is_none() {
-                        return false;
-                    }
-                    let step = u64::from(bits / 8);
-                    let Some(last) = table.checked_add_signed(slot.offset).and_then(|at| at.checked_add(step - 1)) else {
-                        return false;
-                    };
-                    table.is_multiple_of(step) && header.semantic_contract.linked_exports.iter().any(|lib| {
-                        let p = lib.placement;
-                        let inside = |pc: u64| pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start);
-                        inside(table) && inside(last) && addresses.iter().copied().all(inside)
-                            && site.targets.iter().any(|target| inside(target.1) && !(table..=last).contains(&target.1))
-                    })
+                let Some((_,abi)) = query::register_model(header) else { return false };
+                let (bits,_) = dispatch::word_format(abi);
+                if dispatch::slot_index(slot.offset, bits).is_none() { return false; }
+                let step = u64::from(bits / 8);
+                let Some(last) = table.checked_add_signed(slot.offset).and_then(|at| at.checked_add(step - 1)) else {
+                    return false;
+                };
+                table.is_multiple_of(step) && header.semantic_contract.linked_exports.iter().any(|lib| {
+                    let p = lib.placement;
+                    let inside = |pc: u64| pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start);
+                    inside(table) && inside(last) && addresses.iter().copied().all(inside)
+                        && site.targets.iter().any(|target| inside(target.1) && !(table..=last).contains(&target.1))
                 })
             };
             if !evidence.linked_exports.is_empty() && (site.completeness != Completeness::Corroborated
@@ -2625,7 +2627,7 @@ impl Index {
             return Err("overlapping linked-library windows".into());
         }
         let windows = LinkedWindows(windows);
-        let model = query::register_model(&self.header);
+        let format = query::register_model(&self.header).map(|(_,abi)| dispatch::word_format(abi));
         let witnesses = &self.linked_dispatch_entries;
         if self.linked_dispatch.len() > dispatch::MAX_TABLES
             || !self.linked_dispatch.is_sorted_by(|a, b| {
@@ -2636,8 +2638,7 @@ impl Index {
             // Every slot must name a witness, and no witness may be in any table.
             || witnesses.iter().any(|pc| windows.at(pc.1).is_none() || dispatch::contains_address(&self.linked_dispatch, pc.1))
             || self.linked_dispatch.iter().any(|table| {
-                model.is_none_or(|(_, abi)| !table.matches(abi.pointer_displacement.word_width(abi.pointer_width).bits(),
-                    self.header.semantic_contract.isa == "mips"))
+                format != Some((table.bits,table.big_endian))
                 || !table.geometry().and_then(|(base, end)| Some((end, windows.at(base)?)))
                     .is_some_and(|(end, (lo, hi))| end <= hi && table.targets.iter().all(|target| {
                         (lo..hi).contains(&target.1) && witnesses.binary_search(target).is_ok()

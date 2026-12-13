@@ -95,6 +95,11 @@ pub(crate) fn code_entry(pc: u64, code_end: impl Fn(u64) -> Option<u64>) -> Resu
     Ok(Address { context: LONG, pc })
 }
 
+pub(crate) fn elf_start(image: &elf::Executable, at: Address) -> bool {
+    image.code_end(at.pc).is_some() && (image.functions.contains_key(&at) || at == image.entry
+        || (at.context == LONG && (image.constructors.contains(&at.pc) || image.unwind.contains_key(&at.pc))))
+}
+
 pub(crate) fn elf_decode(
     image: &elf::Executable, root: Address, at: Address, lifter: &dyn Lifter,
 ) -> Result<Option<Lifted>, String> {

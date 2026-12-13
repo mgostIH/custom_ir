@@ -426,7 +426,9 @@ impl Trace {
         let mode = if self.isa == "gba" {
             s.regs.get("t").and_then(|v| u32::from_str_radix(&v[2..],16).ok()).filter(|&v| v <= 1)
         } else { None };
-        self.code(s.entry,mode)
+        // Snapshot replay gives the architectural T bit precedence over
+        // a tagged entry pointer. Preserve the tag only when T is absent.
+        self.code(if mode.is_some() { s.entry & !1 } else { s.entry },mode)
     }
 
     fn spellings(&self, at: Pc) -> impl Iterator<Item=u64> {
