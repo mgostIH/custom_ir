@@ -1789,7 +1789,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v3/projected-call-footprint-v1/flow-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {delegation:?} {max_region_nodes} {limits:?}\n\
+                "arch-host-observer-v3/projected-call-footprint-v1/flow-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,

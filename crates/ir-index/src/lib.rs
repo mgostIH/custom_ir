@@ -2069,6 +2069,11 @@ impl Index {
 }
 
 impl FunctionSummary {
+    fn eligible_fresh_writer(&self) -> bool {
+        self.failure.is_none() && !self.unmodeled && !self.unmodeled_here && !self.declared_here
+            && !self.proved_receipt && !self.proved_receipt_here && self.effects_mode.is_none() && self.returns_mode.is_none()
+    }
+
     fn validate_fresh_writers<'a>(&self, lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Result<(), String> {
         for (entry, store) in self.indirect_sites.iter().flatten().filter_map(IndirectRecord::fresh_writer) {
             if lookup(entry).is_none_or(|writer| writer.fresh_stores.binary_search(&store).is_err()) {
@@ -2127,9 +2132,10 @@ impl FunctionSummary {
         let function = self;
         function.validate_refs()?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
-        if !self.fresh_stores.is_sorted_by(|a, b| (a.block, a.instruction) < (b.block, b.instruction))
-            || self.fresh_stores.iter().any(|s| self.failure.is_some() || self.declared_here || self.proved_receipt_here
-                || s.block >= self.blocks || s.instruction >= self.ops as usize || s.source.0 != self.entry.0 || s.table == 0) {
+        if !self.fresh_stores.is_empty() && (!self.eligible_fresh_writer()
+            || !self.fresh_stores.is_sorted_by(|a, b| (a.block, a.instruction) < (b.block, b.instruction))
+            || self.fresh_stores.iter().any(|s| s.block >= self.blocks || s.instruction >= self.ops as usize
+                || s.source.0 != self.entry.0 || s.table == 0)) {
             return Err(format!("invalid local fresh store in {}", self.entry));
         }
         if function.receiver_stamps.len() > 16 || !function.receiver_stamps.is_sorted_by(|a, b| a < b)
@@ -2298,7 +2304,7 @@ impl Index {
 
     fn validate(&self) -> Result<(), String> {
         let header = &self.header;
-        header.semantic_contract.validate()?;
+        header.semantic_contract.validate(&self.objects)?;
         self.annotations.validate()?;
         let mut entries = BTreeMap::new();
         for function in &self.functions {

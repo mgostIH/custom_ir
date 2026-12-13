@@ -284,6 +284,29 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
 }
 
 #[test]
+fn size_tracking_invalidates_replay_even_when_the_allocator_is_beyond_the_cap() -> Result<(), String> {
+    let entries = BTreeMap::from([(CALLER, "caller".into())]);
+    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let declared = BTreeMap::from([(GETTER, parse("fn @allocate() -> () { entry: ret }")?)]);
+    let ops = |exclusive| BTreeMap::from([(GETTER, ir_analysis::project::Allocation::Allocate {
+        bytes: 0, count: None, result: 0, nullable: true, zeroed: false, exclusive,
+    })]);
+    let (ordinary, exclusive) = (ops(false), ops(true));
+    let options = BuildOptions { reusable: Some("fixture"), declared: Some(&declared),
+        declared_allocators: Some(&ordinary), ..Default::default() };
+    let (_, _, previous) = build_exporting(&entries, &AAPCS, &[], limits, options, root)?;
+    let table = crate::ReuseTable { fingerprint: "fixture".into(), schedule: previous.schedule,
+        components: previous.components, ..Default::default() };
+    let options = BuildOptions { declared_allocators: Some(&exclusive), ..options };
+    let (_, _, cold) = build_exporting(&entries, &AAPCS, &[], limits, options, root)?;
+    let (_, run, rebuilt) = build_exporting(&entries, &AAPCS, &[], limits, BuildOptions { reuse: Some(&table), ..options }, root)?;
+    assert_eq!(run.reuse_misses.contract_changed, 1);
+    assert_eq!(run.reused_sccs, 0);
+    assert_eq!(rebuilt.components, cold.components);
+    Ok(())
+}
+
+#[test]
 fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
     let entries = BTreeMap::from([(GETTER, "getter".to_owned())]);
     let exports = BTreeSet::from([GETTER]);

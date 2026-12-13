@@ -53,7 +53,7 @@ impl SemanticContract {
             && origin.min_bytes == exported.min_bytes && (!exported.nullable || origin.nullable))
     }
 
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self, objects: &[crate::ObjectName]) -> Result<(), String> {
         if !is_sha1(&self.sha1) { return Err("invalid index image SHA-1".into()); }
         if self.isa.trim().is_empty() || self.abi.trim().is_empty() {
             return Err("index header must identify ISA and ABI".into());
@@ -86,6 +86,16 @@ impl SemanticContract {
                 })
         }) {
             return Err("invalid linked factory binding in index header".into());
+        }
+        if !self.linked_factories.is_empty() {
+            let mut bound = vec![false; self.linked_factories.len()];
+            for object in objects {
+                if let Some(pc) = object.import_entry() && object.size == 0 && !object.name.trim().is_empty()
+                    && let Ok(i) = self.linked_factories.binary_search_by_key(&pc, |(link, _)| link.binding) {
+                    bound[i] = true;
+                }
+            }
+            if bound.contains(&false) { return Err("linked factory binding has no import record".into()); }
         }
         Ok(())
     }

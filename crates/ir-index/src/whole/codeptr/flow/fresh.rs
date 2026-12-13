@@ -144,7 +144,7 @@ impl Facts {
         } else {
             let owner = Address::from(stamp.writer);
             let Some(at) = object.installation else { return true };
-            if !world.bodies.contains_key(&owner) { return true; }
+            if !world.bodies.get(&owner).is_some_and(|(_, row)| row.eligible_fresh_writer()) { return true; }
             proof.writer = Some(Writer { owner, at, source: stamp.store.into() });
             proof.installation = true;
         }

@@ -94,7 +94,7 @@ impl Snapshot {
         let json_size = usize::try_from(u64::from_le_bytes(*size)).map_err(invalid)?;
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
         let Directory { header: cache_header, annotations, objects, selectors, stats } = serde_json::from_slice(json)?;
-        source_header.semantic_contract.validate().map_err(invalid)?;
+        source_header.semantic_contract.validate(&objects).map_err(invalid)?;
         if version != source_version || cache_header.semantic_contract != source_header.semantic_contract {
             return Err(invalid("query cache directory header disagrees with source archive"));
         }
@@ -317,6 +317,8 @@ mod tests {
                 let link = LinkedStamp { binding: Pc(0, 0x1100), entry: Pc(0, 0x2050), stamp: ir_analysis::codeptr::flow::Stamp {
                     returned: true, register: 0, offset: 0, table: store.table, writer, store: store.source,
                     stack_frame: true, open_call_preservation: false } };
+                index.objects.push(ObjectName { base: link.binding.1, size: 0, name: "dependency!factory".into(),
+                    provenance: Some(crate::ObjectProvenance::PeImport) });
                 header.linked_factories.push((link, origin));
                 evidence.linked_exports.push(link);
                 index.linked_dispatch.push(crate::DispatchTable { base: store.table, bits: 64, big_endian: false, targets: vec![target] });
@@ -338,7 +340,15 @@ mod tests {
             let mut archive = Vec::new();
             index.write(&mut archive)?;
             std::fs::write(&source, &archive)?;
-            for mutation in 0..=if linked { 4 } else { 10 } {
+            if linked {
+                let mut dangling = index.clone();
+                dangling.objects[0].base += 16;
+                assert!(dangling.write(Vec::new()).expect_err("dangling binding").to_string().contains("no import record"));
+                write_snapshot(dangling, digest(&archive), &mut File::create(&cache)?)?;
+                let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("dangling cached binding");
+                assert!(error.contains("no import record"), "{error}");
+            }
+            for mutation in 0..=if linked { 4 } else { 12 } {
                 let mut altered = index.clone();
                 let evidence = &mut altered.functions[0].indirect_sites.as_mut().expect("sites")[0].evidence;
                 match (linked, mutation) {
@@ -355,7 +365,13 @@ mod tests {
                     (false, 7) => evidence.writers[0].count = None,
                     (false, 8) => evidence.writers[0].parameter = Some(1),
                     (false, 9) => evidence.writers_truncated = true,
-                    (false, _) => altered.functions[1].ops = 1,
+                    (false, 10) => altered.functions[1].ops = 1,
+                    (false, 11) => {
+                        altered.functions[1].unmodeled = true;
+                        altered.functions[1].effects.host_observer = true;
+                        altered.functions[1].effects.arch_host_observer = true;
+                    }
+                    (false, _) => altered.functions[1].unmodeled_here = true,
                 }
                 let valid = mutation == 0;
                 assert_eq!(altered.write(Vec::new()).is_ok(), valid, "archive: {linked} {mutation}");

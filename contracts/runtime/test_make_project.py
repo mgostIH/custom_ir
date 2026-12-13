@@ -10,14 +10,15 @@ from make_project import bind
 
 
 class LocalElfSymbols(unittest.TestCase):
-    def fixture(self, hidden_alias=False, conflicting_contract=False, bias=0, row_delta=0):
+    def fixture(self, hidden_alias=False, conflicting_contract=False, bias=0, row_delta=0, ifunc=False):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         folder = Path(scratch.name)
         elf, index, pack = [folder / name for name in ("runtime.elf", "image.index", "pack.jsonl")]
         # Two local definitions of the same symbol can survive in the ELF.
         # The second address still has a different primary function-row name.
-        first = ".type runtime,@function\nruntime: ret\n"
+        kind = "gnu_indirect_function" if ifunc else "function"
+        first = f".type runtime,@{kind}\nruntime: ret\n"
         if conflicting_contract:
             first = ".type alias,@function\nalias:\n" + first
         second = ".globl other\n.type other,@function\nother:\n"
@@ -57,6 +58,22 @@ class LocalElfSymbols(unittest.TestCase):
             index, pack, elf, _ = self.fixture(bias=bias, row_delta=delta)
             with self.assertRaisesRegex(ValueError, "does not match the placed ELF symbol"):
                 bind(index, pack, True, elf=elf)
+
+    def test_ifunc_resolver_is_not_a_callable_definition(self):
+        index, pack, elf, _ = self.fixture(ifunc=True)
+        self.assertEqual(bind(index, pack, True, elf=elf)[1], {})
+
+    def test_ifunc_still_conflicts_with_a_second_definition(self):
+        index, pack, elf, _ = self.fixture(ifunc=True, hidden_alias=True)
+        with self.assertRaisesRegex(ValueError, "ambiguous local runtime contract"):
+            bind(index, pack, True, elf=elf)
+
+    def test_pie_bias_and_placed_segments_must_be_canonical(self):
+        for bias in (1 << 47, 0x1001, (1 << 47) - 0x401000, (1 << 64) - 0x1000):
+            with self.subTest(bias=bias):
+                index, pack, elf, _ = self.fixture(bias=bias)
+                with self.assertRaisesRegex(ValueError, "canonical"):
+                    bind(index, pack, True, elf=elf)
 
     def test_rejects_an_elf_alias_hidden_by_another_function_row_name(self):
         index, pack, elf, _ = self.fixture(hidden_alias=True)

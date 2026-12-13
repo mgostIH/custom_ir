@@ -6,7 +6,9 @@ import gzip
 import hashlib
 import json
 import re
+import struct
 import subprocess
+import tempfile
 from itertools import chain
 from os import environ
 from pathlib import Path
@@ -75,26 +77,62 @@ def local_matches(names, by_symbol):
     yield from chain(pairs, demangled(names, by_symbol))
 
 
+def canonical(pc):
+    return 0 <= pc < 1 << 47 or (1 << 64) - (1 << 47) <= pc < 1 << 64
+
+
+def placed_code(image, bias):
+    # ELF64 program headers. Match the loader's checked placement of LOAD,
+    # DYNAMIC, GNU_EH_FRAME and GNU_RELRO, including the exclusive end.
+    if not canonical(bias) or bias % 4096:
+        raise ValueError("ELF load bias is not a canonical page address")
+    ph = struct.Struct("<IIQQQQQQ")
+    offset, stride, count = struct.unpack_from("<Q14xHH", image, 32)
+    if stride != ph.size or not count or offset + count * stride > len(image):
+        raise ValueError("invalid ELF program headers")
+    code = []
+    for pos in range(offset, offset + count * stride, stride):
+        kind, flags, file_offset, vaddr, _, filesz, memsz, _ = ph.unpack_from(image, pos)
+        if not memsz or kind not in (1, 2, 0x6474e550, 0x6474e552):
+            continue
+        start = bias + vaddr
+        end = start + memsz
+        if not canonical(start) or end >= 1 << 64 or not canonical(end - 1):
+            raise ValueError("ELF segment does not fit the canonical address space")
+        if kind == 1:
+            if filesz > memsz or memsz > 1 << 30 or file_offset + filesz > len(image):
+                raise ValueError("invalid ELF load segment")
+            if flags & 1 and filesz:
+                code.append((start, start + filesz))
+    return code
+
+
 def elf_function_names(path, sha1, placement):
     image = path.read_bytes()
     if hashlib.sha1(image).hexdigest() != sha1:
         raise ValueError("--elf SHA-1 does not match the index")
-    if image[:6] != b"\x7fELF\x02\x01" or image[16:20] not in (
+    if len(image) < 64 or image[:6] != b"\x7fELF\x02\x01" or image[16:20] not in (
         b"\x02\x00\x3e\x00", b"\x03\x00\x3e\x00",
     ):
         raise ValueError("--elf must be a little-endian x86-64 ELF executable or shared object")
     bias = placement["load_base"]
     fixed = image[16] == 2
-    if placement["mode"] != ("fixed" if fixed else "position_independent") or (fixed and bias) or bias % 4096:
-        raise ValueError("index loader placement disagrees with ELF type or alignment")
-    result = subprocess.run(
-        ["readelf", "--wide", "--symbols", "--", str(path)],
-        check=True, capture_output=True, encoding="utf-8", errors="surrogateescape",
-        env={**environ, "LC_ALL": "C"},
-    )
+    if placement["mode"] != ("fixed" if fixed else "position_independent") or (fixed and bias):
+        raise ValueError("index loader placement disagrees with ELF type")
+    code = placed_code(image, bias)
+    # Inspect exactly the bytes whose digest and placement we checked.
+    with tempfile.NamedTemporaryFile() as snapshot:
+        snapshot.write(image)
+        snapshot.flush()
+        result = subprocess.run(
+            ["readelf", "--wide", "--symbols", "--", snapshot.name],
+            check=True, capture_output=True, encoding="utf-8", errors="surrogateescape",
+            env={**environ, "LC_ALL": "C"},
+        )
     if result.stderr:
         raise ValueError(f"cannot verify ELF symbol tables: {result.stderr.strip()}")
     names = {}
+    resolvers = set()
     for line in result.stdout.split("\n"):
         columns = line.split(maxsplit=7)
         if len(columns) != 8 or columns[3] not in ("FUNC", "IFUNC") or not columns[6].isdigit():
@@ -106,8 +144,10 @@ def elf_function_names(path, sha1, placement):
             placed = bias + int(columns[1], 16)
             if placed >= 1 << 64:
                 raise ValueError("ELF symbol address overflow")
+            if columns[3] == "IFUNC":
+                resolvers.add(placed)
             names.setdefault(name, set()).add(placed)
-    return names
+    return names, resolvers, code
 
 
 def resolved_local_matches(names, by_symbol):
@@ -180,10 +220,13 @@ def bind(index, pack, include_local_symbols=False, *, elf=None):
         if include_local_symbols and abi == "sysv":
             if elf is None:
                 raise ValueError("--include-local-symbols for SysV requires --elf")
-            definitions = elf_function_names(elf, sha1, placement)
+            definitions, resolvers, code = elf_function_names(elf, sha1, placement)
             for _ in resolved_local_matches(definitions, local):
-                pass  # Check aliases even when the index names neither definition.
-            elf_names = {raw: definitions[raw] for raw, _ in local_matches(definitions, local)}
+                pass  # Check all aliases, including IFUNCs, before filtering.
+            # An IFUNC PC names its resolver, even under a FUNC alias.
+            elf_names = {raw: definitions[raw] for raw, _ in local_matches(definitions, local)
+                         if definitions[raw].isdisjoint(resolvers)
+                         and any(lo <= next(iter(definitions[raw])) < hi for lo, hi in code)}
         elif elf is not None:
             raise ValueError("--elf requires --include-local-symbols and a SysV index")
         bound = {}
