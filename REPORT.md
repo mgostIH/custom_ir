@@ -9,6 +9,55 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 33 freeze and live certification
+
+Frozen Rust commit on `master`: `0f5e5b29d327c10cdc104e78773c6a12118e6d58`.
+Release `custom-ir` SHA-256:
+`d859eae00fa321133e09ef6d049b76c66269a7014de06a4d97796f305689080c`.
+Sibling `../sat_solver` commit: `ee0e68e03ec70070d096230c3e85eced8e608267` (clean, untouched).
+Schema V20 (`CURRENT_SCHEMA_VERSION = 20`) and QIDX v5 remain unchanged.
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round33-0f5e5b29d3-evidence.tar.gz`
+(5,905,962 bytes; SHA-256
+`a7e34b0c8016f34965274d7ac2b39e0fd79491c321633a4e61ace425e24091a5`).
+Fresh extraction passed `sha256sum --quiet -c contents.sha256` (exit 0):
+14 regular files (all 11 approved non-PE indexes, `cert_summary.md`,
+`r33_evaluation_summary.md`, and `contents.sha256`), 0 forbidden members,
+0 commercial PE indexes, and 0 guest magic headers. See
+[PROFILE §35](PROFILE.md#35--round-33) for full measurement tables.
+
+### Implementation summary (4 architectural pillars, V20 + QIDX v5, zero format churn)
+
+- **Pillar 1 — Shared memory/region/multiplicity model, object-lifetime heap flow & actionable `why --indirect-site`:**
+  - Added `crates/ir-analysis/src/memory.rs`, `crates/ir-index/src/whole/codeptr/flow/{stack,parameters,constructor}.rs`, `crates/ir-index/src/flow_loss.rs`, and `crates/ir-cli/src/why/indirect.rs` (with sandboxed MCP parity).
+  - Replaced function-wide stack-escape vetoes with exact native-coordinate private stack forwarding (`stack_escape_veto` dropped `9,940 → 0` on `GeometryDash.linked`, `170 → 0` on `fmod.alone`, `103 → 0` on `sqlite3.alone`) and two-tier `ProbeMode::{Strict, Conditional}` preservation.
+  - **Live census (0 existing `Open → Exhaustive` transitions, 0 lost `Exhaustive` sites):**
+    - `GeometryDash.linked`: `flow_sites` rose `3,723 → 5,197` (**+1,474; +39.6%** over R32; 99.5% singletons, `p50/p90/max = 1/1/10`), `open_indirect` dropped `27,217 → 25,743`, discovering `+65` functions (`15,918 → 15,983`), at **+0.7% cold wall** (`39.17s → 39.45s`) and **+1.0% warm RSS** (`1,457,588 → 1,471,708 KiB`).
+    - `libExtensions.linked`: `flow_sites` rose `47 → 164` (**+117; 3.5×**), `+24` functions (`1,000 → 1,024`).
+    - `fmod.alone`: `flow_sites` `2 → 3` (**+1**), `open_indirect` `1,538 → 1,537`, `+7` functions (`3,873 → 3,880`).
+    - Dual frozen 100-site anchored holdouts (over R32-remaining open anchored slots): `7/100` original, `6/100` blind (all singletons; honestly reported below `10/100`). Manual disassembly witness audit verified 14 corroborated sites + 1 widest (cardinality 10) + 2 honestly reverted to Open + 3 controls + 1 `why` site.
+- **Pillar 2 — Goal-directed tactic engine & recurrence loop-invariant synthesis (`ir-sat`):**
+  - Added `crates/ir-sat/src/check/tactic.rs` (`Goal`/`Tactic`/`Premise`/private verifier-gated `CheckedClaim` + deterministic JSONL `--tactic-telemetry`), upgraded `check/{induction,replay}.rs` and `houdini.rs`, and enforced CFG-closure gating across universal machine claims in `check.rs`, `why.rs`, and `mcp.rs`.
+  - Automatically discovered and proved loop assertions and scalar bounds with zero hand-written invariants across `emerald` (`StringCopyN` `[0,254]`, non-vacuous `--ram --private-stack --require-reachable`, CLI == MCP 3,728 B), `sqlite3.dll` (`sqlite3_stricmp` read address `[0x1800d4f10, 0x1800d5010)`), `fmod.dll` (`0x180042d57` modular alignment & `0x1800491d0`), and `c_sys_{easy,medium,hard}`.
+- **Pillar 3 — General polyvariant binding-time partial evaluation (`ir-passes::specialize`):**
+  - Upgraded `crates/ir-passes/src/specialize.rs` + `specialize/{control,facts,leaf}.rs` with static-control polyvariant cloning, loop memoization/widening, concrete byte-RAM forwarding, and verified leaf transfer under explicit `--closed-image`; hardened `crates/ir-cli/src/eval_status.rs` with exact per-SSA-value dynamic `bv1` x86 status validity instrumentation and scoped inline root `--input` bindings to the inline root frame in `crates/ir-eval/src/sandbox.rs`.
+  - Unfolded `obf_medium::cff_checksum_transform` (`4,319 → 254` steps, `-94.1%`, `memo_hits=3, widened=21`) and specialized `obf_hard::vm_exec` (`vm_verify_token`: `17 → 0` conditional branches, `19,113 → 2,862` steps [`15.0%`]; `vm_mix_pair`: `17 → 0` branches, `12,414 → 1,855` steps [`14.9%`]), with 14/14 differential eval matches (incl. fault PCs), 3/3 acyclic `opt --validate` passes, and CLI == MCP parity.
+- **Pillar 4 — Cross-build relational behavioral equivalence (`custom-ir compare`) + metamorphic suite:**
+  - Added `crates/ir-sat/src/compare.rs`, `crates/ir-sat/src/equiv/ram/relational.rs`, `crates/ir-cli/src/compare.rs`, inline-only sandboxed MCP `compare_functions`, `crates/ir-sat/tests/compare.rs` (11 tests), `crates/ir-cli/tests/metamorphic.rs` (6 suites), and `crates/ir-index/src/whole/codeptr/flow/tests/metamorphic.rs` (60-case P1 layout/width/history matrix).
+  - Verified live on frozen release `0f5e5b2` (`0.37s`): GCC `-O0` switch vs `-O2` table (`tariff`) `Equivalent`; GCC vs Clang loop (`checksum`, lockstep induction, 84 equalities) `Equivalent`; original vs Pillar 3 residual `Equivalent`; mutated `tariff` (`count > 100` vs `> 99`) `Divergent` with shared input `(7, 100)` and independent `ir-eval` replays (`RAX 129` vs `130`); Stage 1 `Agreement` and `RightFailed`; full CLI == MCP byte parity.
+
+### Certification gates (quiet host, `MemoryMax=32G`, `MemorySwapMax=0`, exit 0)
+
+- Locked Clippy (`--all-targets -- -D warnings`): `0` diagnostics.
+- Full unfiltered `cargo test --locked --workspace`: **2,379 passed, 0 failed, 34 ignored**.
+- Lean 4 proofs (`ir-lean -- --ignored`): **17/17 passed**, `lean_escapes = 0`.
+- Native x86 differential: **1/1 passed** (`0` mismatches).
+- Release fuzz (`IR_FUZZ_CASES=256 IR_FUZZ_SEED=0xdee95eed`): **46 passed, 0 failed, 2 ignored** (all 13 core mutants killed).
+- Extended `codeptr` (91/91 × 3 seeds) and `slot_join` (4/4 mutants killed × 3 seeds `0x1`, `0x5eed2121`, `0xdee95eed`): all passed.
+- Targeted suites (`emerald_receipt` 3/3, `x86_benchmarks` 3/3, `link` 11/11, `mcp` 58/58, `challenge` 10/10, `trace` 4/4, `trace_adapters` unittest ok, `synthesis` 12/12, `compare` 11/11, `metamorphic` 6/6, `inspect_slice_specialize` 15/15, `workbench` 16/16): all passed.
+- Scaling determinism: **39/39** `j1 == j4 == j12` byte-identical; synthetics: **7/7** `j1 == j12` byte-identical (`14/14` zero failures); cold/warm SCC reuse: **8/8** byte-identical, **0 warm misses**, `reuse_fallback: false`.
+
 ## Round 32 freeze and live certification
 
 Frozen Rust commit on `master`: `99f271b39a82cbb9353b3ffcfce8da40cc4aa183`.

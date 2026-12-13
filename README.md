@@ -270,9 +270,13 @@ effects; a possible clobber is not a definite result.
   omits those guards under the default-control precondition.
   Use `--slice-to` for a backward slice or `--slice-from` for a forward
   slice, as text or JSON. Use `--specialize REG=VAL` to bind a constant
-  entry input (repeatable); `--include-initial-data` opts into initial
-  image data. Specialization emits verified residual L1 and fails closed
-  if it exhausts its budget.
+  entry input (repeatable) for budgeted polyvariant binding-time partial
+  evaluation (`--closed-image` opts into linked leaf transfer and flat byte-RAM
+  forwarding; `--include-initial-data` opts into initial image data; `--saturate`
+  runs proved rewrites on the residual). Specialization emits verified residual
+  L1 and fails closed if it exhausts its budget. Use `why --indirect-site`
+  (and MCP `why_indirect_site`) to inspect structured flow-loss frontiers on
+  open indirect call/jump sites.
 - `mcp` serves a retained Schema V20 archive or QIDX v5 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
