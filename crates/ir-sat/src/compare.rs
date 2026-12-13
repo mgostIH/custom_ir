@@ -93,9 +93,13 @@ impl Side<'_> {
             + self.table.as_ref().map_or(0, |t| t.bytes.len())
     }
 
+    pub(crate) fn has_large_image(&self) -> bool {
+        self.image.0.iter().any(|(_, bytes)| bytes.len() > MAX_TABLE)
+    }
+
     // Overapproximate large symbolic image lookups by a stable read-only array.
     // An UNSAT result covers the actual image; replay always uses its exact bytes.
-    pub(crate) fn load(&self, s: &mut Terms, at: Term, ram: Term, image: Option<Term>) -> Term {
+    pub(crate) fn load(&self, s: &mut Terms, at: Term, ram: Term, image: Option<Term>, used_abstract: &mut bool) -> Term {
         if let Some(addr) = s.bv_value(at) {
             return match self.byte(addr.low_u64()) {
                 Some(byte) => s.bv_u64(byte.into(), 8),
@@ -103,7 +107,8 @@ impl Side<'_> {
             };
         }
         let mut byte = s.select(ram, at);
-        if let Some(image) = image {
+        if let Some(image) = image && self.has_large_image() {
+            *used_abstract = true;
             let hit = self.overlap(s, at, 1);
             let immutable = s.select(image, at);
             byte = s.ite(hit, immutable, byte);

@@ -48,17 +48,29 @@ const FORMAT: &str = "custom-ir-compare-v1";
 pub(super) const MAX_INLINE_BLOCKS: usize = 256;
 pub(super) const MAX_INLINE_INSTS: usize = 2048;
 
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Options {
+    #[serde(deserialize_with = "present")]
     observe: Option<String>,
     registers: Vec<String>,
+    #[serde(deserialize_with = "present")]
     private_stack: Option<String>,
+    #[serde(deserialize_with = "present")]
     left_table: Option<String>,
+    #[serde(deserialize_with = "present")]
     right_table: Option<String>,
+    #[serde(deserialize_with = "present")]
     assert: Option<String>,
+    #[serde(deserialize_with = "present")]
     bounds: Option<String>,
+    #[serde(deserialize_with = "present")]
     reach: Option<String>,
+    #[serde(deserialize_with = "present")]
     max_blocks: Option<usize>,
     format: TextFormat,
 }

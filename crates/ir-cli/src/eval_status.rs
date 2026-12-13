@@ -1,9 +1,12 @@
 //! Preserve defined x86 status bits without choosing architecturally undefined ones.
-use std::{collections::{BTreeMap, BTreeSet}, mem};
+use std::{collections::{BTreeMap, BTreeSet}, mem, sync::Arc};
 
 use arch_common::Lifted;
 use arch_x86::{AF, CF, OF, PF, SF, UNDEFINED_FLAGS, ZF};
-use ir_core::{ast::{Binding, Bits, Block, BlockId, Edge, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width}, provenance::Site};
+use ir_core::{
+    ast::{Binary, Binding, Bits, Block, BlockId, Edge, Inst, Op, Operand, RegId, Term, TrapReason, ValueId, Width},
+    provenance::{Provenance, Site, SourceInst},
+};
 
 pub(super) const FLAGS: [RegId; 6] = [CF, PF, AF, ZF, SF, OF];
 
@@ -12,6 +15,19 @@ pub(super) fn validity(reg: RegId) -> Option<RegId> {
 }
 
 fn boolean(value: bool) -> Bits { Bits::from_u64(Width::B1, u64::from(value)) }
+
+fn is_imm_bool(op: &Operand, expected: bool) -> bool {
+    matches!(op, Operand::Imm(bits) if bits.width() == Width::B1 && (bits.low_u64() != 0) == expected)
+}
+
+fn is_total_non_trapping(op: &Op) -> bool {
+    op.is_total_pure()
+        && !matches!(
+            op,
+            Op::Binary(Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem)
+                | Op::LaneMap { op: Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem, .. }
+        )
+}
 
 struct Alloc {
     used: BTreeSet<ValueId>,
@@ -45,115 +61,217 @@ impl Alloc {
     }
 }
 
-/// The lifter exposes undefined status bits as direct extracts from a host input.
-/// Replace an undefined-status root with a dummy constant only when none of its
-/// derived values escape status writes; otherwise leave the root in place (so
-/// untaken paths remain executable while taken paths stay fail-closed) and
-/// still mark any status write transitively derived from it as invalid so
-/// explicit `--input` bindings can never make an undefined flag look valid.
-fn isolated_flags(unit: &mut Lifted, alloc: &mut Alloc) -> Result<(BTreeSet<ValueId>, BTreeMap<ValueId, Operand>), &'static str> {
-    let insts = || unit.function.blocks.iter().flat_map(|b| &b.insts);
-    let all_roots: BTreeSet<_> = insts().filter(|i| i.op == Op::ReadInput(UNDEFINED_FLAGS, Width::B16))
-        .flat_map(|i| i.results.iter().map(|r| r.id)).collect();
-    if all_roots.is_empty() {
-        return Ok((BTreeSet::new(), BTreeMap::new()));
+struct Tracking {
+    roots: BTreeSet<ValueId>,
+    shadows: BTreeMap<ValueId, Operand>,
+    param_slots: BTreeMap<BlockId, Vec<usize>>,
+    inst_valid_id: BTreeMap<(BlockId, usize), ValueId>,
+}
+
+/// Instrument every `ReadInput(UNDEFINED_FLAGS, bv16)` root with exact per-SSA-value
+/// dynamic validity (`bv1`: `1` = defined, `0` = undefined). Status register writes
+/// record their operand's dynamic validity into the register's shadow; `Select` picks
+/// the selected arm's validity; non-status writes, memory/trapping ops, and control
+/// transfers trap dynamically if and only if an undefined value reaches them.
+fn plan_tracking(unit: &mut Lifted, alloc: &mut Alloc) -> Result<Tracking, &'static str> {
+    let roots: BTreeSet<_> = unit.function.blocks.iter().flat_map(|b| &b.insts)
+        .filter(|i| i.op == Op::ReadInput(UNDEFINED_FLAGS, Width::B16))
+        .flat_map(|i| i.results.iter().map(|r| r.id))
+        .collect();
+    if roots.is_empty() {
+        return Ok(Tracking {
+            roots,
+            shadows: BTreeMap::new(),
+            param_slots: BTreeMap::new(),
+            inst_valid_id: BTreeMap::new(),
+        });
     }
-    let mut shadows = BTreeMap::new();
-    let mut isolated = true;
-    let has_root = |arg: &Operand| matches!(arg, Operand::Value(id) if all_roots.contains(id));
-    for inst in insts().filter(|inst| inst.args.iter().any(has_root)) {
-        if !matches!((&inst.op, inst.args.as_slice()), (Op::Extract { width: Width::B1, .. }, [Operand::Value(_)])) {
-            isolated = false;
-            continue;
-        }
-        for result in &inst.results { shadows.insert(result.id, Operand::Imm(boolean(false))); }
-    }
-    // Track transitive block-parameter joins so joined status bits keep
-    // path-specific validity when isolated.
-    let mut forwards = BTreeMap::<ValueId, Vec<ValueId>>::new();
-    for edge in unit.function.blocks.iter().flat_map(|b| b.term.edges()) {
-        for (arg, param) in edge.args.iter().zip(&unit.function.blocks[edge.block.0 as usize].params) {
-            if has_root(arg) { isolated = false; }
-            if param.width == Width::B1 && let Operand::Value(id) = arg {
-                forwards.entry(*id).or_default().push(param.id);
-            }
-        }
-    }
-    let mut pending: Vec<_> = shadows.keys().copied().collect();
-    while let Some(id) = pending.pop() {
-        for &param in forwards.get(&id).into_iter().flatten() {
-            if let std::collections::btree_map::Entry::Vacant(slot) = shadows.entry(param) {
-                slot.insert(Operand::Value(alloc.fresh()?));
-                pending.push(param);
-            }
-        }
-    }
-    let has_bit = |arg: &Operand| matches!(arg, Operand::Value(id) if shadows.contains_key(id));
-    for inst in insts().filter(|inst| inst.args.iter().any(has_bit)) {
-        if !matches!(inst.op, Op::WriteReg(reg, Width::B1) if validity(reg).is_some()) {
-            isolated = false;
-        }
-    }
-    for block in &unit.function.blocks {
-        let escapes = |arg: &Operand| has_root(arg) || has_bit(arg);
-        if match &block.term {
-            Term::BranchIf { cond, .. } => escapes(cond),
-            Term::Return(values) => values.iter().any(escapes),
-            Term::Call { context, target, .. } | Term::IndirectJump { context, target } => escapes(context) || escapes(target),
-            Term::Jump(_) | Term::TrapExit(_) => false,
-        } { isolated = false; }
-    }
-    if isolated {
-        // A joined bit is undefined only on the incoming paths which
-        // actually supplied an undefined value.
-        let mut slots = BTreeMap::<BlockId, Vec<usize>>::new();
-        for (i, block) in unit.function.blocks.iter_mut().enumerate() {
-            for n in 0..block.params.len() {
-                if let Some(&Operand::Value(id)) = shadows.get(&block.params[n].id) {
-                    slots.entry(BlockId(i as u32)).or_default().push(n);
-                    block.params.push(Binding { id, width: Width::B1 });
-                }
-            }
-        }
-        for edge in unit.function.blocks.iter_mut().flat_map(|b| b.term.edges_mut()) {
-            if let Some(indices) = slots.get(&edge.block) {
-                for &n in indices { edge.args.push(status_bit_validity(&edge.args[n], &shadows)); }
-            }
-        }
-        return Ok((all_roots, shadows));
-    }
-    // Non-isolated propagation: keep ReadInput(UNDEFINED_FLAGS) intact so
-    // untaken paths (e.g. zero-count shifts) still run, while tainting every
-    // SSA value transitively derived from UNDEFINED_FLAGS so status writes
-    // never mark an undefined bit valid even under explicit `--input`.
-    let mut tainted: BTreeSet<ValueId> = all_roots;
+
+    // 1. Discover all SSA values and block parameters reachable from undefined-flag roots
+    //    through total non-trapping operations and block-parameter edges.
+    let mut tracked = roots.clone();
     let mut changed = true;
     while changed {
         changed = false;
         for block in &unit.function.blocks {
             for inst in &block.insts {
-                if inst.args.iter().any(|a| matches!(a, Operand::Value(id) if tainted.contains(id))) {
+                if is_total_non_trapping(&inst.op)
+                    && inst.args.iter().any(|a| matches!(a, Operand::Value(id) if tracked.contains(id)))
+                {
                     for res in &inst.results {
-                        changed |= tainted.insert(res.id);
+                        changed |= tracked.insert(res.id);
                     }
                 }
             }
             for edge in block.term.edges() {
                 for (arg, param) in edge.args.iter().zip(&unit.function.blocks[edge.block.0 as usize].params) {
-                    if matches!(arg, Operand::Value(id) if tainted.contains(id)) {
-                        changed |= tainted.insert(param.id);
+                    if matches!(arg, Operand::Value(id) if tracked.contains(id)) {
+                        changed |= tracked.insert(param.id);
                     }
                 }
             }
         }
     }
-    let tainted_shadows = tainted.into_iter().map(|id| (id, Operand::Imm(boolean(false)))).collect();
-    Ok((BTreeSet::new(), tainted_shadows))
+
+    // 2. Identify values that are statically always undefined (`0:bv1`) so no extra
+    //    instructions are emitted for straight-line extracts and constants.
+    let mut const_false = roots.clone();
+    changed = true;
+    while changed {
+        changed = false;
+        for block in &unit.function.blocks {
+            for inst in &block.insts {
+                if !is_total_non_trapping(&inst.op) || inst.results.is_empty() || !tracked.contains(&inst.results[0].id) {
+                    continue;
+                }
+                let is_false = |arg: &Operand| matches!(arg, Operand::Value(id) if const_false.contains(id));
+                let result_false = if inst.op == Op::Select && inst.args.len() == 3 {
+                    is_false(&inst.args[0]) || (is_false(&inst.args[1]) && is_false(&inst.args[2]))
+                } else {
+                    inst.args.iter().any(is_false)
+                };
+                if result_false {
+                    for res in &inst.results {
+                        changed |= const_false.insert(res.id);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Pre-allocate validity operands for every tracked block parameter and non-constant
+    //    tracked instruction so arbitrary block ordering remains SSA-valid.
+    let mut shadows: BTreeMap<ValueId, Operand> = const_false.iter()
+        .map(|&id| (id, Operand::Imm(boolean(false))))
+        .collect();
+    let mut param_slots = BTreeMap::<BlockId, Vec<usize>>::new();
+    for (i, block) in unit.function.blocks.iter_mut().enumerate() {
+        for n in 0..block.params.len() {
+            if tracked.contains(&block.params[n].id) {
+                let vid = alloc.fresh()?;
+                shadows.insert(block.params[n].id, Operand::Value(vid));
+                param_slots.entry(BlockId(i as u32)).or_default().push(n);
+                block.params.push(Binding { id: vid, width: Width::B1 });
+            }
+        }
+    }
+    let mut inst_valid_id = BTreeMap::<(BlockId, usize), ValueId>::new();
+    for (i, block) in unit.function.blocks.iter().enumerate() {
+        for (idx, inst) in block.insts.iter().enumerate() {
+            if is_total_non_trapping(&inst.op)
+                && !inst.results.is_empty()
+                && tracked.contains(&inst.results[0].id)
+                && !const_false.contains(&inst.results[0].id)
+            {
+                let vid = alloc.fresh()?;
+                inst_valid_id.insert((BlockId(i as u32), idx), vid);
+                for res in &inst.results {
+                    shadows.insert(res.id, Operand::Value(vid));
+                }
+            }
+        }
+    }
+
+    Ok(Tracking { roots, shadows, param_slots, inst_valid_id })
 }
 
 fn status_bit_validity(value: &Operand, shadows: &BTreeMap<ValueId, Operand>) -> Operand {
     if let Operand::Value(id) = value && let Some(valid) = shadows.get(id) { return valid.clone(); }
     Operand::Imm(boolean(true))
+}
+
+fn combine_valid(
+    args: &[Operand],
+    shadows: &BTreeMap<ValueId, Operand>,
+    out: &mut Vec<Inst>,
+    alloc: &mut Alloc,
+) -> Result<Option<Operand>, &'static str> {
+    let mut dynamic = Vec::<ValueId>::new();
+    for arg in args {
+        let valid = status_bit_validity(arg, shadows);
+        if is_imm_bool(&valid, false) {
+            return Ok(Some(Operand::Imm(boolean(false))));
+        }
+        if let Operand::Value(id) = valid && !dynamic.contains(&id) {
+            dynamic.push(id);
+        }
+    }
+    let mut iter = dynamic.into_iter();
+    let Some(first) = iter.next() else { return Ok(None); };
+    let mut acc = Operand::Value(first);
+    for next in iter {
+        let id = alloc.fresh()?;
+        out.push(Inst {
+            results: vec![Binding { id, width: Width::B1 }],
+            op: Op::Binary(Binary::And),
+            args: vec![acc, Operand::Value(next)],
+        });
+        acc = Operand::Value(id);
+    }
+    Ok(Some(acc))
+}
+
+fn emit_validity_binding(
+    inst: &Inst,
+    target: ValueId,
+    shadows: &BTreeMap<ValueId, Operand>,
+    out: &mut Vec<Inst>,
+    alloc: &mut Alloc,
+) -> Result<(), &'static str> {
+    let bind = Binding { id: target, width: Width::B1 };
+    if inst.op == Op::Select && inst.args.len() == 3 {
+        let vc = status_bit_validity(&inst.args[0], shadows);
+        let va = status_bit_validity(&inst.args[1], shadows);
+        let vb = status_bit_validity(&inst.args[2], shadows);
+        if va == vb {
+            let rhs = if is_imm_bool(&vc, true) { Operand::Imm(boolean(true)) } else { vc };
+            out.push(Inst { results: vec![bind], op: Op::Binary(Binary::And), args: vec![va, rhs] });
+        } else if is_imm_bool(&vc, true) {
+            out.push(Inst { results: vec![bind], op: Op::Select, args: vec![inst.args[0].clone(), va, vb] });
+        } else {
+            let sel = alloc.fresh()?;
+            out.push(Inst {
+                results: vec![Binding { id: sel, width: Width::B1 }],
+                op: Op::Select,
+                args: vec![inst.args[0].clone(), va, vb],
+            });
+            out.push(Inst { results: vec![bind], op: Op::Binary(Binary::And), args: vec![vc, Operand::Value(sel)] });
+        }
+        return Ok(());
+    }
+    match combine_valid(&inst.args, shadows, out, alloc)? {
+        Some(cond) => out.push(Inst {
+            results: vec![bind],
+            op: Op::Binary(Binary::And),
+            args: vec![cond, Operand::Imm(boolean(true))],
+        }),
+        None => out.push(Inst { results: vec![bind], op: Op::Const(boolean(true)), args: Vec::new() }),
+    }
+    Ok(())
+}
+
+fn emit_guard(
+    blocks: &mut Vec<Block>,
+    provenance: &mut Provenance,
+    current: BlockId,
+    cond: Operand,
+    bundle: &Option<Arc<[SourceInst]>>,
+) -> BlockId {
+    let after = BlockId(blocks.len() as u32);
+    let trap = BlockId(after.0 + 1);
+    blocks[current.0 as usize].term = Term::BranchIf {
+        cond,
+        yes: Edge { block: after, args: Vec::new() },
+        no: Edge { block: trap, args: Vec::new() },
+    };
+    for block in [current, trap] {
+        if let Some(bundle) = bundle { provenance.insert(Site::Term(block), bundle.clone()); }
+    }
+    for id in [after, trap] {
+        debug_assert_eq!(id.0 as usize, blocks.len());
+        blocks.push(Block { params: Vec::new(), insts: Vec::new(), term: Term::TrapExit(TrapReason::Unimplemented) });
+    }
+    after
 }
 
 /// A validity shadow survives calls and stop snapshots like a register. The trap
@@ -164,30 +282,31 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
         || matches!(op, Op::ReadInput(UNDEFINED_FLAGS, Width::B16));
     if !unit.function.blocks.iter().flat_map(|b| &b.insts).any(|i| is_status(&i.op)) { return Ok(()); }
     let mut alloc = Alloc::new(&unit.function);
-    let (roots, shadows) = isolated_flags(unit, &mut alloc)?;
+    let tracking = plan_tracking(unit, &mut alloc)?;
     let mut source = mem::take(&mut unit.provenance);
     let blocks = &mut unit.function.blocks;
     for ordinal in 0..blocks.len() {
         let first = BlockId(ordinal as u32);
         let mut current = first;
         let instructions = mem::take(&mut blocks[ordinal].insts);
-        let term = mem::replace(&mut blocks[ordinal].term, Term::TrapExit(TrapReason::Unimplemented));
+        let mut term = mem::replace(&mut blocks[ordinal].term, Term::TrapExit(TrapReason::Unimplemented));
         for (index, mut inst) in instructions.into_iter().enumerate() {
             let bundle = source.remove(&Site::Inst(first, index));
             let mut shadow_write = None;
+            let mut valid_target = None;
             match inst.op {
-                Op::ReadInput(UNDEFINED_FLAGS, Width::B16) if roots.contains(&inst.results[0].id) => {
+                Op::ReadInput(UNDEFINED_FLAGS, Width::B16) if tracking.roots.contains(&inst.results[0].id) => {
                     inst.op = Op::Const(Bits::from_u64(Width::B16, 0));
                 }
                 Op::WriteReg(reg, Width::B1) if validity(reg).is_some() => {
                     let shadow = validity(reg).expect("status register");
-                    let valid = status_bit_validity(&inst.args[0], &shadows);
-                    if matches!(&valid, Operand::Imm(bits) if bits.low_u64() == 0) {
+                    let valid = status_bit_validity(&inst.args[0], &tracking.shadows);
+                    if is_imm_bool(&valid, false) {
                         inst.op = Op::WriteReg(shadow, Width::B1);
                         inst.args[0] = valid;
                     } else {
                         // Fuel may expire between any two operations. Hide a
-                        // joined carrier before writing it and publish its
+                        // dynamic carrier before writing it and publish its
                         // path-specific validity only after the write.
                         if matches!(valid, Operand::Value(_)) {
                             blocks[current.0 as usize].insts.push(Inst { results: Vec::new(),
@@ -199,30 +318,50 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
                 Op::ReadReg(reg, Width::B1) if validity(reg).is_some() => {
                     let shadow = validity(reg).expect("status register");
                     let valid = Binding { id: alloc.fresh()?, width: Width::B1 };
-                    let after = BlockId(blocks.len() as u32);
-                    let trap = BlockId(after.0 + 1);
-                    let block = &mut blocks[current.0 as usize];
-                    block.insts.push(Inst { results: vec![valid], op: Op::ReadReg(shadow, Width::B1), args: Vec::new() });
-                    block.term = Term::BranchIf { cond: Operand::Value(valid.id), yes: Edge { block: after, args: Vec::new() },
-                        no: Edge { block: trap, args: Vec::new() } };
-                    for block in [current, trap] {
-                        if let Some(bundle) = &bundle { unit.provenance.insert(Site::Term(block), bundle.clone()); }
-                    }
-                    for id in [after, trap] {
-                        debug_assert_eq!(id.0 as usize, blocks.len());
-                        blocks.push(Block { params: Vec::new(), insts: Vec::new(), term: Term::TrapExit(TrapReason::Unimplemented) });
-                    }
-                    current = after;
+                    blocks[current.0 as usize].insts.push(Inst {
+                        results: vec![valid], op: Op::ReadReg(shadow, Width::B1), args: Vec::new(),
+                    });
+                    current = emit_guard(blocks, &mut unit.provenance, current, Operand::Value(valid.id), &bundle);
                 }
-                _ => ()
+                _ => {
+                    if let Some(&vid) = tracking.inst_valid_id.get(&(first, index)) {
+                        valid_target = Some(vid);
+                    } else if !is_total_non_trapping(&inst.op)
+                        && let Some(cond) = combine_valid(&inst.args, &tracking.shadows, &mut blocks[current.0 as usize].insts, &mut alloc)?
+                    {
+                        current = emit_guard(blocks, &mut unit.provenance, current, cond, &bundle);
+                    }
+                }
             }
             let body = &mut blocks[current.0 as usize];
             if let Some(bundle) = bundle { unit.provenance.insert(Site::Inst(current, body.insts.len()), bundle); }
-            body.insts.push(inst);
-            body.insts.extend(shadow_write);
+            if let Some(vid) = valid_target {
+                let mut valid_insts = Vec::new();
+                emit_validity_binding(&inst, vid, &tracking.shadows, &mut valid_insts, &mut alloc)?;
+                body.insts.push(inst);
+                body.insts.extend(valid_insts);
+            } else {
+                body.insts.push(inst);
+                body.insts.extend(shadow_write);
+            }
+        }
+        let term_bundle = source.remove(&Site::Term(first));
+        let term_args: Vec<Operand> = match &term {
+            Term::BranchIf { cond, .. } => vec![cond.clone()],
+            Term::Return(values) => values.clone(),
+            Term::Call { context, target, .. } | Term::IndirectJump { context, target } => vec![context.clone(), target.clone()],
+            Term::Jump(_) | Term::TrapExit(_) => Vec::new(),
+        };
+        if let Some(cond) = combine_valid(&term_args, &tracking.shadows, &mut blocks[current.0 as usize].insts, &mut alloc)? {
+            current = emit_guard(blocks, &mut unit.provenance, current, cond, &term_bundle);
+        }
+        for edge in term.edges_mut() {
+            if let Some(indices) = tracking.param_slots.get(&edge.block) {
+                for &n in indices { edge.args.push(status_bit_validity(&edge.args[n], &tracking.shadows)); }
+            }
         }
         blocks[current.0 as usize].term = term;
-        if let Some(bundle) = source.remove(&Site::Term(first)) { unit.provenance.insert(Site::Term(current), bundle); }
+        if let Some(bundle) = term_bundle { unit.provenance.insert(Site::Term(current), bundle); }
         if let Some(call) = &mut unit.direct_call && call.block == first { call.block = current; }
         if let Some(call) = &mut unit.computed_call && call.block == first { call.block = current; }
     }
@@ -254,25 +393,21 @@ mod tests {
     }
 
     #[test]
-    fn non_isolated_undefined_flag_keeps_untaken_path_and_taints_status_write() -> Result<(), String> {
+    fn select_and_join_undefined_flag_preserve_defined_arms_and_remove_sentinel() -> Result<(), String> {
         let body = ir_core::text::parse("fn @shift_like(%c: bv1) -> () {
             entry:
-              br_if %c, nonzero, zero
-            nonzero:
               %u:bv16 = read_input[0, bv16]
-              %b:bv1 = extract[6, bv1] %u
-              %x:bv1 = xor %b, 1:bv1
-              write_reg[20, bv1] %x
-              ret
-            zero:
+              %b:bv1 = extract[11, bv1] %u
+              %s:bv1 = select %c, 1:bv1, %b
+              write_reg[22, bv1] %s
               ret
         }")?;
         ir_core::verify::verify(&body)?;
         let mut unit = Lifted::new(body, Default::default(), 0);
         guard(&mut unit)?;
         ir_core::verify::verify(&unit.function)?;
-        assert!(may_be_undefined(&unit.function, ZF));
-        assert!(unit.function.blocks.iter().flat_map(|b| &b.insts)
+        assert!(may_be_undefined(&unit.function, OF));
+        assert!(!unit.function.blocks.iter().flat_map(|b| &b.insts)
             .any(|i| i.op == Op::ReadInput(UNDEFINED_FLAGS, Width::B16)));
         Ok(())
     }

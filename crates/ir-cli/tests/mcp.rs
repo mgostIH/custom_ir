@@ -214,6 +214,8 @@ fn compare_inline_matches_cli_bytes_and_refuses_paths() {
         json!({"left_ir":path_text(&left),"right_ir":a}),
         json!({"left_ir":a,"right_ir":a,"options":{"left_elf":left}}),
         json!({"left_ir":a,"right_ir":a,"options":{"max_blocks":257}}),
+        json!({"left_ir":a,"right_ir":a,"options":{"assert":null,"format":"json"}}),
+        json!({"left_ir":a,"right_ir":a,"options":{"observe":null}}),
         json!({"left_ir":a,"right_ir":"x".repeat(262145)}),
         json!({"left_ir":a,"right_ir":repeated(2049)}),
     ] {

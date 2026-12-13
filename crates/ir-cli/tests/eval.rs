@@ -129,6 +129,94 @@ fn zero_count_shift_executes_without_hitting_untaken_undefined_flag_select() {
 }
 
 #[test]
+fn shift_count_one_keeps_defined_overflow_flag_and_count_two_traps_on_read() {
+    let fixture = Fixture::new(false);
+    let mut bytes = fixture::image();
+    // Native leaf at 0x401280: mov eax, 0x40000000; shl eax, cl; seto al; movzx eax, al; ret
+    bytes[0x1280..0x128e].copy_from_slice(&[
+        0xb8, 0x00, 0x00, 0x00, 0x40, // mov eax, 0x40000000
+        0xd3, 0xe0,                   // shl eax, cl
+        0x0f, 0x90, 0xc0,             // seto al
+        0x0f, 0xb6, 0xc0,             // movzx eax, al
+        0xc3,                         // ret
+    ]);
+    // Root at 0x401370: call 0x401280; ret
+    bytes[0x1370..0x1376].copy_from_slice(&[0xe8, 0x0b, 0xff, 0xff, 0xff, 0xc3]);
+    fs::write(&fixture.elf, bytes).expect("write shift-of fixture");
+    let one = fixture.checked(&["--entry", "0x401280", "--reg", "rcx=1"]);
+    assert_eq!(one["verdict"]["kind"], "Returned", "{one}");
+    assert_eq!(one["final_regs"]["rax"], "0x1", "{one}");
+
+    let two = fixture.checked(&["--entry", "0x401280", "--reg", "rcx=2"]);
+    assert_eq!(two["verdict"]["kind"], "Trapped", "{two}");
+    assert_eq!(two["verdict"]["reason"], "Unimplemented", "{two}");
+
+    // Exported root calling the native shift leaf runs cleanly at rcx=1 without `--input`.
+    let root_ir = export(&fixture, "0x401370");
+    let nested = fixture.checked(&["--entry", "0x401370", "--ir", text(&root_ir), "--reg", "rcx=1"]);
+    assert_eq!(nested["verdict"]["kind"], "Returned", "{nested}");
+    assert_eq!(nested["final_regs"]["rax"], "0x1", "{nested}");
+}
+
+#[test]
+fn undefined_flag_round_trip_through_gpr_traps_even_with_input_binding() {
+    let fixture = Fixture::new(false);
+    let path = fixture.dir.join("gpr_roundtrip.ir");
+    fs::write(&path, "fn @roundtrip() -> () {
+      entry:
+        %flags:bv16 = read_input[0, bv16]
+        %b:bv1 = extract[6, bv1] %flags
+        %w:bv64 = zext[bv64] %b
+        write_reg[0, bv64] %w
+        %r:bv64 = read_reg[0, bv64]
+        %bit:bv1 = trunc[bv1] %r
+        write_reg[20, bv1] %bit
+        %zf:bv1 = read_reg[20, bv1]
+        %out:bv64 = zext[bv64] %zf
+        write_reg[0, bv64] %out
+        ret
+    }").expect("gpr roundtrip IR");
+    let report = fixture.checked(&["--entry", "0x401370", "--ir", text(&path), "--input", "0=0x40"]);
+    assert_eq!(report["verdict"]["kind"], "Trapped", "{report}");
+    assert_eq!(report["verdict"]["reason"], "Unimplemented", "{report}");
+}
+
+#[test]
+fn joined_arithmetic_flag_preserves_defined_arm_and_traps_undefined_arm() {
+    let fixture = Fixture::new(false);
+    let path = fixture.dir.join("join_xor.ir");
+    fs::write(&path, "fn @join_xor() -> () {
+      entry:
+        %x:bv64 = read_reg[7, bv64]
+        %choose:bv1 = eq %x, 0:bv64
+        br_if %choose, undef, defined
+      undef:
+        %flags:bv16 = read_input[0, bv16]
+        %u:bv1 = extract[6, bv1] %flags
+        jump join(%u)
+      defined:
+        jump join(1:bv1)
+      join(%p:bv1):
+        %flipped:bv1 = xor %p, 1:bv1
+        write_reg[20, bv1] %flipped
+        %zf:bv1 = read_reg[20, bv1]
+        %out:bv64 = zext[bv64] %zf
+        write_reg[0, bv64] %out
+        %sp:bv64 = read_reg[4, bv64]
+        %target:bv64 = read_mem[bv64, le, align=1] %sp
+        %next:bv64 = add %sp, 8:bv64
+        write_reg[4, bv64] %next
+        indirect_jump 0:bv32, %target
+    }").expect("join_xor IR");
+    let defined = fixture.checked(&["--entry", "0x401370", "--ir", text(&path), "--reg", "rdi=1"]);
+    assert_eq!(defined["verdict"]["kind"], "Returned", "{defined}");
+    assert_eq!(defined["final_regs"]["rax"], "0x0", "{defined}");
+    let undef = fixture.checked(&["--entry", "0x401370", "--ir", text(&path), "--reg", "rdi=0", "--input", "0=0"]);
+    assert_eq!(undef["verdict"]["kind"], "Trapped", "{undef}");
+    assert_eq!(undef["verdict"]["reason"], "Unimplemented", "{undef}");
+}
+
+#[test]
 fn inline_and_native_frames_share_status_validity_in_both_directions() {
     for redefine in [true, false] {
         let fixture = Fixture::new(false);

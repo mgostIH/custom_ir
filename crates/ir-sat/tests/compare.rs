@@ -213,3 +213,42 @@ fn concrete_image_replay_cannot_publish_an_invalid_target_or_access() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn large_immutable_image_cannot_certify_vacuous_canonical_domain() -> Result<(), String> {
+    let body = "fn @f(%i:bv64) -> bv8 {
+        entry:
+          %off:bv64 = and %i, 1:bv64
+          %ptr:bv64 = add 16384:bv64, %off
+          %b:bv8 = read_mem[bv8, le, align=1] %ptr
+          %w:bv64 = zext[bv64] %b
+          %addr:bv64 = shl %w, 47:bv64
+          %v:bv8 = read_mem[bv8, le, align=1] %addr
+          ret %v
+    }";
+    let ones = [(0x4000, &[1_u8; 257][..])];
+    let img_ones = ir_passes::ReadOnlyImage::new(&ones)?;
+    let c_ones = Contract {
+        canonical_48: true,
+        sides: [
+            Side { image: (&img_ones).into(), ..Side::default() },
+            Side { image: (&img_ones).into(), ..Side::default() },
+        ],
+        ..Contract::default()
+    };
+    let vacuous = run(body, body, &c_ones)?;
+    assert!(matches!(vacuous, Verdict::Unknown { kind: "contract", .. }), "{vacuous:?}");
+
+    let zeros = [(0x4000, &[0_u8; 257][..])];
+    let img_zeros = ir_passes::ReadOnlyImage::new(&zeros)?;
+    let c_zeros = Contract {
+        canonical_48: true,
+        sides: [
+            Side { image: (&img_zeros).into(), ..Side::default() },
+            Side { image: (&img_zeros).into(), ..Side::default() },
+        ],
+        ..Contract::default()
+    };
+    assert!(matches!(run(body, body, &c_zeros)?, Verdict::Equivalent(_)));
+    Ok(())
+}

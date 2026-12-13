@@ -96,9 +96,21 @@ impl Engine {
         Ok([run(0, a)?, run(1, b)?])
     }
 
-    fn require_domain(&mut self) -> Result<(), String> {
-        if self.canonical_48 && solve(&mut self.s, &[self.domain])?.is_none() {
+    fn require_domain(
+        &mut self, fs: [&Function; 2], c: &Contract, limits: RamLimits, extra: &[Term], stop_at: Option<[usize; 2]>,
+    ) -> Result<(), String> {
+        if !self.canonical_48 { return Ok(()); }
+        let mut conj = Vec::with_capacity(1 + extra.len());
+        conj.push(self.domain);
+        conj.extend_from_slice(extra);
+        let Some(model) = solve(&mut self.s, &conj)? else {
             return Err("contract: no joint canonical execution".into());
+        };
+        if self.used_abstract_image {
+            // Confirm that the abstract-image SAT witness stays inside the
+            // canonical domain under actual loader bytes.
+            self.witness_until(&model, fs, &BTreeMap::new(), limits, Some(c), stop_at)
+                .map_err(|_| "contract: cannot confirm concrete canonical execution across large immutable image".to_string())?;
         }
         Ok(())
     }
@@ -135,10 +147,12 @@ type Replay = (RamCounterexample, [Option<Fault>; 2]);
 pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Option<Replay>, String> {
     let mut e = engine(fs, c, limits)?;
     let sides = e.pair(fs, c, limits, None, [None, None])?;
-    e.require_domain()?;
     let [l, r] = &sides;
     let bad = e.violation(&sides, c);
-    let Some(mut model) = solve(&mut e.s, &[e.domain, bad])? else { return Ok(None); };
+    let Some(mut model) = solve(&mut e.s, &[e.domain, bad])? else {
+        e.require_domain(fs, c, limits, &[l.covered, r.covered], None)?;
+        return Ok(None);
+    };
     if [l.covered, r.covered].iter().any(|&t| model.eval_bool(&e.s, t) != Some(true)) {
         // A clipped path is not a counterexample. Look for an actual mismatch on
         // the paths both sides finished, never infer equivalence from this query.
@@ -191,7 +205,7 @@ fn candidates(s: &mut Terms, seeds: [&State; 2], pre: &[State; 2], post: [&State
 pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limits: RamLimits) -> Result<usize, String> {
     let mut e = engine(fs, c, limits)?;
     let entry = e.pair(fs, c, limits, Some(headers), [None, None])?;
-    e.require_domain()?;
+    e.require_domain(fs, c, limits, &[], Some(headers))?;
     let bad = e.violation(&entry, c);
     if solve(&mut e.s, &[e.domain, bad])?.is_some() { return Err("entry segments did not align".into()); }
     let [Some(a), Some(b)] = entry.each_ref().map(|x| x.cut.as_ref()) else { return Err("missing paired cut".into()); };
@@ -226,9 +240,13 @@ pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limi
     };
     let pre = [fresh(&mut e.s, a, 0, memory[0]), fresh(&mut e.s, b, 1, memory[1])];
     e.induction_step = true;
+    e.used_abstract_image = false;
     e.reads.clear();
     e.host_registers.clear();
     let step = e.pair(fs, c, limits, Some(headers), pre.clone().map(Some))?;
+    if e.canonical_48 && e.used_abstract_image {
+        return Err("contract: cannot confirm concrete canonical step across large immutable image".into());
+    }
     let domain = e.s.and2(domain, e.domain);
     let mut bad = e.violation(&step, c);
     let s = &mut e.s;

@@ -569,6 +569,8 @@ struct Engine {
     bodies: Vec<Address>,
     /// Relational segments use independent host replies after the cut.
     induction_step: bool,
+    /// True if any symbolic load fell back to an unconstrained large-image array.
+    used_abstract_image: bool,
 }
 
 impl Engine {
@@ -611,6 +613,7 @@ impl Engine {
             after_calls: BTreeMap::new(),
             bodies: contract.calls.as_ref().map(|calls| calls.bodies.keys().copied().collect()).unwrap_or_default(),
             induction_step: false,
+            used_abstract_image: false,
         })
     }
 
@@ -921,16 +924,18 @@ impl Engine {
                             }
                         } else {
                             let mut value: Option<Term> = None;
+                            let mut used_abstract = false;
                             for i in (0..count).rev() {
                                 let k = match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u64;
                                 let offset = s.bv_u64(k, 64);
                                 let at = s.bvadd(address, offset);
                                 let byte = match comparison {
-                                    Some((side, image)) => side.load(s, at, state.memory, image),
+                                    Some((side, image)) => side.load(s, at, state.memory, image, &mut used_abstract),
                                     None => s.select(state.memory, at),
                                 };
                                 value = Some(match value { None => byte, Some(high) => s.concat(high, byte) });
                             }
+                            self.used_abstract_image |= used_abstract;
                             let value = value.ok_or("empty memory access")?;
                             state.values.insert(inst.results[0].id, value);
                         }
@@ -1061,6 +1066,13 @@ impl Engine {
         &self, model: &Model, functions: [&Function; 2], bodies: &BTreeMap<Address, Function>, limits: RamLimits,
         comparison: Option<&crate::compare::Contract>,
     ) -> Result<(RamCounterexample, [Option<Fault>; 2]), String> {
+        self.witness_until(model, functions, bodies, limits, comparison, None)
+    }
+
+    fn witness_until(
+        &self, model: &Model, functions: [&Function; 2], bodies: &BTreeMap<Address, Function>, limits: RamLimits,
+        comparison: Option<&crate::compare::Contract>, stop_at: Option<[usize; 2]>,
+    ) -> Result<(RamCounterexample, [Option<Fault>; 2]), String> {
         let s: &Terms = &self.s;
         let value = |t: Term| -> Result<Bits, String> {
             bits_of(&model.eval_bv(s, t).ok_or("missing model value")?)
@@ -1105,8 +1117,9 @@ impl Engine {
             calls: &calls, seen_calls: Vec::new(), seen_host: BTreeMap::new(),
         });
         let mut exits = Vec::new();
-        for (f, host) in functions.into_iter().zip(&mut hosts) {
-            exits.push(replay(f, bodies, &inputs, host, fuel)?);
+        for (i, (f, host)) in functions.into_iter().zip(&mut hosts).enumerate() {
+            let cut = stop_at.map(|cuts| BlockId(cuts[i] as u32));
+            exits.push(replay(f, bodies, &inputs, host, fuel, cut)?);
         }
         if comparison.is_some() {
             let events = hosts.iter().map(|h| h.events.len()).sum::<usize>();
@@ -1156,10 +1169,17 @@ fn canonical_address(address: u64) -> bool {
 
 /// Runs `f` on `host`: a call to a supplied body runs the body until its `ret`; any other
 /// call goes to the host.
-fn replay(f: &Function, bodies: &BTreeMap<Address, Function>, inputs: &[Bits], host: &mut Host<'_>, fuel: usize) -> Result<RamExit, String> {
+fn replay(f: &Function, bodies: &BTreeMap<Address, Function>, inputs: &[Bits], host: &mut Host<'_>, fuel: usize, stop_at: Option<BlockId>) -> Result<RamExit, String> {
     let mut stack = vec![Executable::new(f)?.start(inputs)?];
     for _ in 0..fuel {
+        let at_root = stack.len() == 1;
         let machine = stack.last_mut().ok_or("RAM replay lost its call stack")?;
+        if at_root
+            && let Some(cut) = stop_at
+            && matches!(machine.site(), Some(ir_core::provenance::Site::Inst(b, 0) | ir_core::provenance::Site::Term(b)) if b == cut)
+        {
+            return Ok(RamExit::Return(Vec::new()));
+        }
         let step = match machine.step(host) {
             Ok(step) => step,
             Err(_) if host.fault.is_some() => return Ok(RamExit::Fault),
