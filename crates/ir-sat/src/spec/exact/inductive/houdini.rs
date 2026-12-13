@@ -114,6 +114,8 @@ enum Clause {
     Unshifted(usize, usize, usize),
     Sum(usize, usize, usize),
     Xor(usize, usize, usize),
+    Affine { a: usize, i: usize, stride: u64, offset: u64 },
+    Product { n: usize, q: usize, d: usize, r: usize },
 }
 
 /// The largest constant of a difference-bound clause: a small slack between two
@@ -168,6 +170,8 @@ impl Clause {
             }
             Clause::Sum(a, b, c) => v[a] == v[b].wrapping_add(v[c]) & m(a),
             Clause::Xor(a, b, c) => v[a] == v[b] ^ v[c],
+            Clause::Affine { a, i, stride, offset } => v[a] == v[i].wrapping_mul(stride).wrapping_add(offset) & m(a),
+            Clause::Product { n, q, d, r } => v[n] == v[q].wrapping_mul(v[d]).wrapping_add(v[r]) & m(n),
         }
     }
 
@@ -179,6 +183,8 @@ impl Clause {
             Clause::Equal(a, b) | Clause::Abs(a, b) | Clause::Offset(a, b, _) | Clause::Order { a, b, .. }
             | Clause::DiffAtMost(a, b, _) | Clause::AtMostPlus(a, b, _) => vec![a, b],
             Clause::Shifted(a, b, c) | Clause::Unshifted(a, b, c) | Clause::Sum(a, b, c) | Clause::Xor(a, b, c) => vec![a, b, c],
+            Clause::Affine { a, i, .. } => vec![a, i],
+            Clause::Product { n, q, d, r } => vec![n, q, d, r],
         }
     }
 
@@ -213,6 +219,8 @@ impl Clause {
             Clause::Unshifted(a, b, c) => format!("{} >> ctz({}) == {}", name(a), name(c), name(b)),
             Clause::Sum(a, b, c) => format!("{} == {} + {}", name(a), name(b), name(c)),
             Clause::Xor(a, b, c) => format!("{} == {} ^ {}", name(a), name(b), name(c)),
+            Clause::Affine { a, i, stride, offset } => format!("{} == {stride} * {} + {offset:#x} (mod word)", name(a), name(i)),
+            Clause::Product { n, q, d, r } => format!("{} == {} * {} + {} (mod word)", name(n), name(q), name(d), name(r)),
         }
     }
 
@@ -264,6 +272,10 @@ impl Clause {
             ),
             Clause::Sum(a, b, c) => format!("    %t{n}a: bv{} = add %v{b}, %v{c}\n    {out}: bv1 = eq %v{a}, %t{n}a\n", w(a)),
             Clause::Xor(a, b, c) => format!("    %t{n}a: bv{} = xor %v{b}, %v{c}\n    {out}: bv1 = eq %v{a}, %t{n}a\n", w(a)),
+            Clause::Affine { a, i, stride, offset } => format!(
+                "    %t{n}a: bv{0} = mul %v{i}, {stride}:bv{0}\n    %t{n}b: bv{0} = add %t{n}a, {offset}:bv{0}\n    {out}: bv1 = eq %v{a}, %t{n}b\n", w(a)),
+            Clause::Product { n: total, q, d, r } => format!(
+                "    %t{n}a: bv{0} = mul %v{q}, %v{d}\n    %t{n}b: bv{0} = add %t{n}a, %v{r}\n    {out}: bv1 = eq %v{total}, %t{n}b\n", w(total)),
         }
     }
 }
@@ -508,6 +520,41 @@ fn always_true() -> Result<Predicate, String> {
     Ok(Predicate { function: ir_core::text::parse("fn @true() -> bv1 {\n  entry:\n    ret 1:bv1\n}")?, args: Vec::new() })
 }
 
+/// Refine a failed exit obligation, not the concrete input domain. A pair of
+/// successive visits proposes a slope or divisor. Require a separator of the
+/// failing cut state from *all* recorded visits; the next round still checks
+/// initiation and consecution. Bound the nonlinear search independently of arity.
+fn separator(
+    values: &[Value], states: &[Vec<u64>], (x, y): (&[u64], &[u64]), failed: &[u64],
+    dropped: &BTreeSet<Clause>, stats: &mut HoudiniStats,
+) -> Option<Clause> {
+    let mut remaining = GENERATION_WORK;
+    let mut separates = |c: Clause| {
+        remaining = remaining.checked_sub(1)?;
+        stats.generated += 1;
+        Some(!dropped.contains(&c) && !c.holds(failed, values) && states.iter().all(|v| c.holds(v, values)))
+    };
+    for (i, counter) in values.iter().enumerate().filter(|(_, v)| v.state).take(32) {
+        let m = mask(counter.width);
+        if y[i].wrapping_sub(x[i]) & m != 1 { continue; }
+        let peers = || values.iter().enumerate().filter(|(j, v)| *j != i && v.width == counter.width).take(32);
+        for (a, lane) in peers() {
+            if !lane.state || x[a] == y[a] { continue; }
+            let stride = y[a].wrapping_sub(x[a]) & m;
+            let offset = x[a].wrapping_sub(stride.wrapping_mul(x[i])) & m;
+            let linear = Clause::Affine { a, i, stride, offset };
+            if separates(linear)? { return Some(linear); }
+            for (d, _) in peers().filter(|(d, _)| x[*d] == y[*d] && x[*d] == x[a].wrapping_sub(y[a]) & m) {
+                for (n, _) in peers().filter(|(n, _)| *n != d && x[*n] == y[*n]) {
+                    let product = Clause::Product { n, q: i, d, r: a };
+                    if separates(product)? { return Some(product); }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Synthesizes clauses at the contract's annotated cut points (hybrid: the user's
 /// invariants, measures and splits stay), or, without annotations, at the binary's
 /// loop headers (automatic), and checks the result inductively.
@@ -717,6 +764,23 @@ pub(crate) fn synthesize(
                     measures.insert(header, measure);
                 }
             }
+            Verdict::InvariantFailed(failure) if failure.obligation == Obligation::Postcondition => {
+                let Some(from) = &failure.from else { return Ok(finish(verdict, &mut stats, &clauses)) };
+                let h = from.header;
+                let transition = runs.iter().flat_map(|run| run.windows(2)).find(|pair| {
+                    pair[0].0 == h && pair[1].0 == h && pair[0].1 != pair[1].1
+                });
+                let Some(pair) = transition.filter(|_| clauses[&h].len() < options.max_clauses) else {
+                    return Ok(finish(verdict, &mut stats, &clauses));
+                };
+                let failed = concrete(&base, h, &failure.inputs, from, &values[&h])?;
+                let Some(extra) = separator(&values[&h], &states[&h], (&pair[0].1, &pair[1].1), &failed,
+                    ever_dropped.entry(h).or_default(), &mut stats) else {
+                    return Ok(finish(verdict, &mut stats, &clauses));
+                };
+                clauses.get_mut(&h).expect("annotated cut").push(extra);
+                stats.after_runs += 1;
+            }
             Verdict::InvariantFailed(_)
             | Verdict::ProvedPartial { .. }
             | Verdict::ProvedEquivalent { .. }
@@ -792,6 +856,8 @@ mod tests {
             Clause::Unshifted(0, 1, 2),
             Clause::Sum(0, 1, 2), Clause::Xor(0, 1, 2), Clause::DiffAtMost(0, 1, 3), Clause::DiffAtMost(0, 1, 0xfe),
             Clause::AtMostPlus(0, 1, 2), Clause::AtMostPlus(0, 1, 0x80),
+            Clause::Affine { a: 0, i: 1, stride: 253, offset: 7 },
+            Clause::Product { n: 0, q: 1, d: 2, r: 0 },
         ];
         for (strict, signed) in [(false, false), (true, false), (false, true), (true, true)] {
             kinds.push(Clause::Order { a: 0, b: 1, strict, signed });

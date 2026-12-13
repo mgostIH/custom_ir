@@ -21,10 +21,12 @@ use crate::path::{
 pub(crate) mod replay;
 pub(crate) mod induction;
 pub use induction::LoopProof;
+mod tactic;
+pub use tactic::{Step as TacticStep, Synthesis};
 
 /// A comparison of two words of one width: equality, unsigned, or signed (two's
 /// complement at that width).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Cmp {
     Eq,
     Ne,
@@ -186,12 +188,19 @@ pub struct Scope<'a, 'i> {
     pub(crate) guarded_calls: Option<&'a BTreeMap<BlockId, GuardedCall>>,
     pub(crate) receipt_projection: bool,
     pub(crate) replay_steps: Option<usize>,
+    synthesis: Option<&'a Synthesis>,
 }
 
 impl<'a, 'i> Scope<'a, 'i> {
     pub fn new(prepared: &'a PreparedFunction<'a, 'i>, limits: Limits) -> Self {
         Self { prepared, limits, budget: None, model_ram_values: prepared.ordinary_ram(), guarded_calls: None,
-            receipt_projection: false, replay_steps: None }
+            receipt_projection: false, replay_steps: None, synthesis: None }
+    }
+
+    /// Try goal-directed induction on residual loop queries. The trace is output only.
+    pub fn with_synthesis(mut self, trace: &'a Synthesis) -> Self {
+        self.synthesis = Some(trace);
+        self
     }
 
     /// Attach exact receipt relations only to the executable subject they certify.
@@ -349,7 +358,7 @@ pub fn reach_site_report(scope: &Scope<'_, '_>, site: Site) -> Result<CheckRepor
     let params: Vec<Operand> = scope.function().params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<&Operand> = params.iter().collect();
     let mut evidence = Evidence::default();
-    let verdict = search(scope, observation_point(site), replay::Outputs { operands: &outputs, registers: &[] }, 0, &mut evidence, |_, _| None)?;
+    let verdict = search(scope, observation_point(site), replay::Outputs { operands: &outputs, registers: &[] }, 0, &[], &mut evidence, |_, _| None)?;
     evidence.unreachable = matches!(verdict, Verdict::Proved);
     Ok(evidence.report(verdict))
 }
@@ -413,7 +422,7 @@ pub fn assert_formula_report(
     if evidence.unreachable { return Ok(evidence.report(Verdict::Proved)); }
     let site = Site::Term(at);
     let outputs = replay::Outputs { operands: &outputs, registers: &[] };
-    let verdict = search(scope, observation_point(site), outputs, outputs.operands.len() - params.len(), &mut evidence, |t, words| {
+    let verdict = search(scope, observation_point(site), outputs, outputs.operands.len() - params.len(), clauses, &mut evidence, |t, words| {
         let mut holds = t.ff();
         for clause in &formula {
             let mut arm = t.tt();
@@ -468,7 +477,7 @@ pub fn assert_registers_before(
     let outputs = replay::Outputs { operands: &operands, registers: &registers };
     let point = replay::Point::Before(site);
     let mut evidence = Evidence::default();
-    let verdict = search(&scope, point, outputs, registers.len(), &mut evidence, |t, words| {
+    let verdict = search(&scope, point, outputs, registers.len(), &[], &mut evidence, |t, words| {
         let mut holds = t.tt();
         for &(idx, atom) in &formula {
             let rhs = constant(t, &atom.constant, atom.width);
@@ -570,11 +579,15 @@ pub fn register_at_terminator_named(f: &Function, at: BlockId, reg: RegId, name:
 }
 
 /// `value` as a `width`-bit two's-complement word.
-fn constant(t: &mut sat_smt::Terms, value: &BigInt, width: Width) -> Term {
+fn constant_bits(value: &BigInt, width: Width) -> Bits {
     let modulus = BigInt::from(1u8) << width.bits();
     let bits = ((value % &modulus) + &modulus) % &modulus;
     let bits = bits.to_biguint().expect("a residue modulo 2^width is non-negative");
-    t.bv(crate::word::bv_of(&Bits::from_biguint(width, bits)))
+    Bits::from_biguint(width, bits)
+}
+
+fn constant(t: &mut sat_smt::Terms, value: &BigInt, width: Width) -> Term {
+    crate::word::constant(t, &constant_bits(value, width))
 }
 
 /// Searches for an execution reaching `at` that satisfies `bad` (applied to the last
@@ -584,6 +597,7 @@ fn search(
     point: replay::Point,
     outputs: replay::Outputs<'_>,
     checked: usize,
+    clauses: &[Vec<Atom<'_>>],
     evidence: &mut Evidence,
     bad: impl Fn(&mut sat_smt::Terms, &[Term]) -> Option<Term>,
 ) -> Result<Verdict, String> {
@@ -611,18 +625,25 @@ fn search(
         })
     };
     if matches!(encoded, Encode::Loop) {
+        let kind = if checked == 0 { tactic::Kind::Reach } else { tactic::Kind::Assert(clauses) };
         if let Some(w) = sample(true, evidence) {
+            if let Site::Term(at) = site {
+                let before = scope.budget.map_or((0, 0), |b| b.work());
+                tactic::Goal { at, outputs: selected, kind }
+                    .record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
+            }
             return Ok(Verdict::Witnessed(w));
         }
         let Site::Term(at) = site else { return Ok(Verdict::Unknown(Unknown::Loop)); };
         if !outputs.registers.is_empty() { return Ok(Verdict::Unknown(Unknown::Loop)); }
-        return match induction::prove(scope, at, selected, &bad)? {
-            Ok(report) => {
+        return match induction::prove(scope, tactic::Goal { at, outputs: selected, kind }, &bad)? {
+            induction::Decision::Proved(report) => {
                 evidence.unreachable = report.site_unreachable;
                 evidence.proof = Some(report);
                 Ok(Verdict::Proved)
             }
-            Err(why) => Ok(Verdict::Unknown(why)),
+            induction::Decision::Unknown(why) => Ok(Verdict::Unknown(why)),
+            induction::Decision::Witnessed(w) => Ok(Verdict::Witnessed(w)),
         };
     }
     if let Some(why) = encoded.unknown() {

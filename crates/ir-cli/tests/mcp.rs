@@ -1804,6 +1804,67 @@ fn inline_eval_charges_only_the_taken_branch_edge() {
 }
 
 #[test]
+fn synthesis_steps_match_cli_and_only_cli_can_create_telemetry() {
+    let ir = "fn @count(%n: bv8) -> bv8 {
+        entry: jump header(0:bv8)
+        header(%i: bv8):
+            %more: bv1 = ult %i, %n
+            br_if %more, body, done
+        body:
+            %next: bv8 = add %i, 1:bv8
+            jump header(%next)
+        done: ret %i
+    }";
+    let dir = TempDir::new();
+    let source = dir.join("count.ir");
+    fs::write(&source, ir).expect("inline subject");
+    let mut mcp = Client::start(&[]);
+    let mut traces = Vec::new();
+    for (tool, flag, query) in [
+        ("check_assert", "--assert", "done:%i == %n"),
+        ("check_bounds", "--bounds", "done:%i"),
+    ] {
+        for format in ["text", "json"] {
+            let file = dir.join(&format!("{tool}-{format}.jsonl"));
+            let cli = cli_output(&["check", "--ir", path_text(&source), flag, query, "--synthesize",
+                "--tactic-telemetry", path_text(&file), "--format", format]);
+            let body = mcp.tool(tool, json!({"ir":ir,"query":query,"synthesize":true,"format":format}), false);
+            assert_tool_bytes(&body, &cli);
+            let trace = fs::read_to_string(file).expect("CLI telemetry");
+            if format == "json" {
+                let record: Value = serde_json::from_str(&cli).expect("check report");
+                let steps: Vec<Value> = trace.lines().map(|line| serde_json::from_str(line).expect("step")).collect();
+                assert_eq!(json!(steps), record["observations"][0]["tactics"]);
+                assert!(steps.iter().any(|s| s["tactic"] == "goal_recurrence" && s["contributed"] == true), "{cli}");
+                assert_eq!(traces.last(), Some(&trace));
+            }
+            traces.push(trace);
+        }
+    }
+    let disallowed = dir.join("request-path");
+    for key in ["tactic_telemetry", "index", "path"] {
+        let args = json!({"ir":ir,"query":"done:%i","synthesize":true,(key):disallowed});
+        let response = mcp.request("tools/call", json!({"name":"check_bounds","arguments":args}));
+        assert_eq!(response["error"]["code"], -32602);
+    }
+    assert!(!disallowed.exists());
+    mcp.finish();
+
+    let image = dir.join("loop.elf");
+    fs::write(&image, eval_elf::image()).expect("ELF fixture");
+    let mut mcp = Client::start(&["--elf", path_text(&image)]);
+    for format in ["text", "json"] {
+        let cli = cli_output(&["why", "--elf", path_text(&image), "--symbol", "decrypt", "--bounds", "return:rax",
+            "--private-stack", "--synthesize", "--format", format]);
+        let body = mcp.tool("explain_why", json!({"target":"decrypt","kind":"smt_proof","site":"return",
+            "value":"rax","private_stack":true,"synthesize":true,"format":format}), false);
+        assert_tool_bytes(&body, &cli);
+        assert!(cli.contains("goal_recurrence"), "{cli}");
+    }
+    mcp.finish();
+}
+
+#[test]
 fn check_reachability_and_dependence_are_byte_identical() {
     let dir = TempDir::new();
     let path = dir.join("check.elf");

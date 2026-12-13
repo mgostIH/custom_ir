@@ -73,6 +73,26 @@ fn an_accumulator_loop_proves_with_no_hand_written_invariant() -> Result<(), Str
     Ok(())
 }
 
+#[test]
+fn failed_exit_recovers_a_modular_slope_from_consecutive_visits() -> Result<(), String> {
+    let binary = parse(&DOUBLE.replace("2:bv32", "5:bv32").replace("bv32", "bv8"))?;
+    let spec = parse("fn @scale(%n: bv8) -> bv8 {
+      entry:
+        %d: bv8 = mul %n, 5:bv8
+        ret %d
+    }")?;
+    let args = vec![Source::Register(RegId(0))];
+    let contract = Contract {
+        registers: [(RegId(0), WordInit::Range { width: Width::B8, lo: 0, hi: 60 })].into(),
+        binary_args: args.clone(), spec_args: args, outputs: vec![(Output::Return(0), Output::Return(0))],
+        ..Contract::default()
+    };
+    let result = synthesize(&binary, &spec, &contract, ExactLimits::default(), HoudiniOptions::default())?;
+    assert!(proof(&result.verdict).0);
+    assert!(result.clauses[&1].iter().any(|c| c.contains("5 * p0")), "{:?}", result.clauses);
+    Ok(())
+}
+
 /// Saves r4 in r12 and the frame below sp before a loop that clobbers and restores
 /// r4 each iteration, then pops the frame: only the preserved registers are observed.
 const FRAME: &str = "fn @frame() -> () {

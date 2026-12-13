@@ -427,9 +427,19 @@ unreachable or has a counterexample (printed with both compared values and its
 entry registers); 2 when one is unknown or on an error. An unknown names its
 reason: the budget that ran out (`tick limit`, `gate limit`, …), unsupported
 semantics, a loop on an entry-to-site path, or an imprecise path (only a call or
-another unmodeled operation satisfies it; the first such site is named). Witnesses
-come only from the exact part of a projection. `--inline-depth N` stops at 512
+another unmodeled operation satisfies it; the first such site is named). A
+witness requires concrete replay. `--inline-depth N` stops at 512
 blocks / 8192 instructions (`call retained: expansion budget`).
+
+`check --synthesize` tries additional loop invariants on residual `--assert`,
+`--reach` and `--bounds` queries. A failed cut-state proof can suggest inputs
+for an entry replay, but unsuccessful replay never proves unreachability.
+Loop bounds are outer bounds, not evidence that an endpoint occurs. Use
+`why --bounds SITE:VALUE --synthesize` for the checked clauses and proof steps.
+With `--format json`, `observations[].tactics` lists outcomes in search order;
+`check --tactic-telemetry FILE` with `--synthesize` writes those records to a new
+JSONL file. The corresponding MCP tools accept `synthesize: true` and return
+the same steps inline; requests cannot name a telemetry file.
 
 Loops can be proved from invariants at cut-point blocks instead of unrolling:
 `verify --demo … --inductive` uses built-in annotations of the division helpers,
@@ -443,7 +453,8 @@ mismatches.
 `verify --houdini` synthesizes loop invariants: concrete runs discard generic
 candidate clauses (constants, bounds, orders, equalities, `|x|`, offsets,
 shifted values, sums, xors), and the inductive checker drops the rest until the
-conjunction is inductive. With `--inductive` it completes the given annotations;
+conjunction is inductive. A failed exit proof can prompt additional affine
+or product clauses derived from consecutive visits. With `--inductive` it completes the given annotations;
 alone it annotates the loop headers itself. `--trace-obligations` prints the ten
 slowest obligation queries with their ticks, gates and refinements.
 

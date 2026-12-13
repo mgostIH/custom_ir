@@ -123,6 +123,9 @@ Options:
                            budgets per query (defaults 64, 512, 100000, 512, 200000000, 65536)
   --max-steps N            concrete replay step budget (default 8192)
   --emit-ir                print the checked function first
+  --synthesize             refine residual loop assertions, reachability and bounds with
+                           checked recurrence invariants; include deterministic proof steps
+  --tactic-telemetry FILE  with --synthesize, create a new JSONL file of tactic outcomes
   --require-reachable      require a replayed reaching run; proved unreachable exits 1,
                            undecided reachability exits 2, even when the assertion is proved
   --format text|json       default text; json emits one custom-ir-check-v3 verdict
@@ -228,6 +231,8 @@ struct Options<'a> {
     budget: Option<&'a SolverBudget>,
     replay_steps: Option<usize>,
     emit_ir: bool,
+    synthesize: bool,
+    telemetry: Option<&'a Path>,
     require_reachable: bool,
     json: bool,
     private_stack: bool,
@@ -529,6 +534,7 @@ pub(super) fn check_inline(out: &mut impl Write, (function, names): (Function, N
     let options = Options {
         source: Source::Ir(None), queries: vec![parse_query(flag, query)?], limits: settings.limits,
         budget: Some(&budget), replay_steps: Some(settings.replay_steps), emit_ir: false,
+        synthesize: settings.synthesize, telemetry: None,
         require_reachable: settings.require_reachable, json: format == crate::format::TextFormat::Json,
         private_stack: false, ordinary_ram: settings.ordinary_ram, inline_depth: 0, summaries: None,
     };
@@ -569,6 +575,7 @@ pub(super) struct BoundOptions {
     pub aligned: bool,
     pub mxcsr: bool,
     pub require_reachable: bool,
+    pub synthesize: bool,
 }
 
 pub(super) const DEFAULT_REPLAY_STEPS: usize = 8192;
@@ -576,7 +583,7 @@ pub(super) const DEFAULT_REPLAY_STEPS: usize = 8192;
 impl Default for BoundOptions {
     fn default() -> Self {
         Self { limits: Limits::default(), replay_steps: DEFAULT_REPLAY_STEPS, inline_depth: 0,
-            private_stack: false, ordinary_ram: false, aligned: false, mxcsr: false, require_reachable: false }
+            private_stack: false, ordinary_ram: false, aligned: false, mxcsr: false, require_reachable: false, synthesize: false }
     }
 }
 
@@ -603,7 +610,7 @@ impl BoundImage<'_, '_> {
     }
 
     fn options<'a>(&'a self, target: &'a str, settings: BoundOptions, budget: &'a SolverBudget) -> Result<Options<'a>, String> {
-        let BoundOptions { limits, replay_steps, inline_depth, private_stack, ordinary_ram, aligned, mxcsr, require_reachable } = settings;
+        let BoundOptions { limits, replay_steps, inline_depth, private_stack, ordinary_ram, aligned, mxcsr, require_reachable, synthesize } = settings;
         if mxcsr && !matches!(self.image, Image::Elf(_) | Image::Pe(_)) {
             return Err("assume_default_mxcsr requires an ELF or PE image".into());
         }
@@ -616,6 +623,7 @@ impl BoundImage<'_, '_> {
         Ok(Options {
             source: Source::Bound { image: self.image, target, aligned, mxcsr },
             queries: Vec::new(), limits, budget: Some(budget), replay_steps: Some(replay_steps), emit_ir: false, json: false,
+            synthesize, telemetry: None,
             require_reachable, private_stack: private_stack || self.receipts.is_some(), ordinary_ram, inline_depth, summaries: None,
         })
     }
@@ -1305,6 +1313,27 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
     Ok(result.map_or_else(ReportStatus::QueryError, ReportStatus::Verdict))
 }
 
+pub(super) fn tactic_steps(trace: &check::Synthesis) -> Vec<Value> {
+    trace.take().into_iter().map(|s| json!({
+        "goal":{"kind":s.goal,"block":s.at.0,"operands":s.operands}, "tactic":s.tactic,
+        "budget":{"calls":s.budget.0,"ticks":s.budget.1}, "cost":{"calls":s.cost.0,"ticks":s.cost.1},
+        "outcome":s.outcome, "contributed":s.contributed, "invariants":s.invariants,
+    })).collect()
+}
+
+pub(super) fn explain_steps(steps: &[Value]) -> String {
+    let mut text = String::new();
+    for step in steps {
+        text += &format!("\n  {}: {} ({} calls, {} ticks)", step["tactic"].as_str().expect("tactic"),
+            step["outcome"].as_str().expect("outcome"), step["cost"]["calls"], step["cost"]["ticks"]);
+        for clause in step["invariants"].as_array().expect("invariants") {
+            text += "\n    ";
+            text += clause.as_str().expect("checked invariant");
+        }
+    }
+    text
+}
+
 fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, mut records: Option<&mut Vec<Value>>,
     mut guards: Option<&mut Vec<Value>>, extra_work: &mut (usize, u64)) -> Result<Outcome, String> {
     let Subject { label, prepared, names, inlined, summarized, retained, trampolines, .. } = subject;
@@ -1395,9 +1424,16 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     // the same preparation cost, but does not pay for the preceding queries.
     // Single-query CLI and MCP keep using the original end-to-end ledger.
     let allowance = options.budget.filter(|_| options.queries.len() > 1).map(SolverBudget::remaining);
+    let mut telemetry = options.telemetry.map(std::fs::File::create_new).transpose()
+        .map_err(|e| format!("cannot create tactic telemetry: {e}"))?;
     for query in &options.queries {
         let work = allowance.map(|(calls, ticks)| QueryWork { budget: SolverBudget::new(calls, ticks), total: &mut *extra_work });
         let scope = work.as_ref().map_or(scope, |work| scope.with_solver_budget(&work.budget));
+        if options.synthesize && matches!(query, Query::DependsOn(..) | Query::Sink(_)) {
+            return Err("--synthesize supports --assert, --bounds and --reach".into());
+        }
+        let trace = check::Synthesis::default();
+        let scope = if options.synthesize { scope.with_synthesis(&trace) } else { scope };
         let block = |text: &str| {
             let id = resolve_query_block(&scope, text)?;
             if aligned { check_alignment(&scope, [id])?; }
@@ -1638,6 +1674,14 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
             }
         };
         append_reachability(&mut line, &mut result, reachability, options.require_reachable, reachability_unknown.as_ref(), data.as_mut());
+        if options.synthesize {
+            let steps = tactic_steps(&trace);
+            if let Some(file) = &mut telemetry {
+                for step in &steps { writeln!(file, "{step}").map_err(w)?; }
+            }
+            line += &explain_steps(&steps);
+            if let Some(d) = &mut data { d["tactics"] = Value::Array(steps); }
+        }
         if let (Some(rows),Some(mut row)) = (records.as_deref_mut(),data) {
             let (query,at,operand,input) = match query {
                 Query::Reach(b) => ("reach",*b,None,None), Query::Bounds(b,v) => ("bounds",*b,Some(*v),None),
@@ -1929,6 +1973,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     let mut assume_default_mxcsr = false;
     let (mut emit_ir, mut private_stack, mut inline_depth, mut summaries) = (false, false, 0, None);
     let mut ordinary_ram = false;
+    let (mut synthesize, mut telemetry) = (false, None);
     let mut require_reachable = false;
     let mut replay_steps = None;
     let (mut rom, mut entry, mut project, mut aligned, mut json) = (None, None, None, false, false);
@@ -1971,6 +2016,10 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
             "--emit-ir" => emit_ir = true,
             "--require-reachable" => require_reachable = true,
             "--max-steps" => replay_steps = Some(size(value()?, flag)?),
+            "--synthesize" => synthesize = true,
+            "--tactic-telemetry" => {
+                if telemetry.replace(Path::new(value()?)).is_some() { return Err("repeated --tactic-telemetry".into()); }
+            }
             "--reach" | "--bounds" | "--assert" | "--sink" | "--depends-on" => queries.push((flag, value()?)),
             "--max-blocks" => limits.max_blocks = size(value()?, flag)?,
             "--max-ops" => limits.max_ops = size(value()?, flag)?,
@@ -2038,9 +2087,10 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     if queries.is_empty() && !emit_ir {
         return Err("no query: use --reach, --bounds, --assert, --sink or --depends-on (or --emit-ir)".into());
     }
+    if telemetry.is_some() && !synthesize { return Err("--tactic-telemetry requires --synthesize".into()); }
     let replay_steps = Some(replay_steps.unwrap_or(DEFAULT_REPLAY_STEPS));
     Ok(Some((Options { source, queries: Vec::new(), limits, budget: None, replay_steps, emit_ir, require_reachable,
-        json, private_stack, ordinary_ram, inline_depth, summaries }, queries)))
+        json, private_stack, ordinary_ram, inline_depth, summaries, synthesize, telemetry }, queries)))
 }
 
 fn parse_query<'a>(flag: &str, text: &'a str) -> Result<Query<'a>, String> {
@@ -2321,6 +2371,7 @@ mod tests {
         let options = Options {
             source: Source::Ir(None), queries: vec![Query::Reach("bb2")],
             limits, budget: Some(&budget), replay_steps: None, emit_ir: false, require_reachable: false, json: true,
+            synthesize: false, telemetry: None,
             private_stack: false, ordinary_ram: false, inline_depth: 0, summaries: None,
         };
         let mut out = Vec::new();
@@ -2362,6 +2413,7 @@ mod tests {
             let options = Options {
                 source: Source::Ir(None), queries: vec![Query::Reach("return"), Query::Reach("return")],
                 limits, budget: Some(&budget), replay_steps: None, emit_ir: false, require_reachable: false, json: true,
+                synthesize: false, telemetry: None,
                 private_stack: false, ordinary_ram: false, inline_depth: 1, summaries: None,
             };
             let mut out = Vec::new();

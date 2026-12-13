@@ -363,6 +363,7 @@ fn tools(writable: bool) -> Value {
             "target", json!({
                 "kind": {"type": "string", "enum": ["guarded_return", "l3_projection", "smt_proof", "indirect_site"]},
                 "site": string, "value": string, "format": format, "ram": boolean, "private_stack": boolean,
+                "synthesize": boolean,
                 "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
             }), &["kind"]),
     ];
@@ -381,6 +382,10 @@ fn tools(writable: bool) -> Value {
             "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
         }), &["query"]);
         check["inputSchema"]["oneOf"].as_array_mut().expect("functional selectors").push(json!({"required":["ir"]}));
+        if name != "check_depends_on" {
+            check["inputSchema"]["properties"]["synthesize"] = json!({"type":"boolean",
+                "description":"Refine residual loop queries and return tactic outcomes inline; no output path."});
+        }
         tools.push(check);
     }
     if writable { tools.extend(overlay::tools()); }
@@ -650,6 +655,7 @@ struct Check {
     inline_depth: usize,
     format: Format,
     require_reachable: bool,
+    synthesize: bool,
     private_stack: bool,
     ram: bool,
     assume_aligned_loads: bool,
@@ -662,7 +668,7 @@ impl Default for Check {
         Self { target: None, ir: None, query: String::new(), block: None, max_steps: MAX_CHECK_STEPS, max_blocks: limits.max_blocks,
             max_ops: limits.max_ops, max_gates: limits.max_gates, max_calls: limits.max_calls, max_ticks: limits.max_ticks,
             max_table_bytes: limits.max_table_cells, inline_depth: 0, private_stack: false, ram: false,
-            assume_aligned_loads: false, assume_default_mxcsr: false, format: Format::Json, require_reachable: false }
+            assume_aligned_loads: false, assume_default_mxcsr: false, format: Format::Json, require_reachable: false, synthesize: false }
     }
 }
 
@@ -682,6 +688,7 @@ impl Check {
             inline_depth: self.inline_depth, private_stack: self.private_stack, ordinary_ram: self.ram,
             aligned: self.assume_aligned_loads, mxcsr: self.assume_default_mxcsr,
             require_reachable: self.require_reachable,
+            synthesize: self.synthesize,
         })
     }
 }
@@ -767,6 +774,8 @@ struct Why {
     assume_aligned_loads: bool,
     #[serde(default)]
     assume_default_mxcsr: bool,
+    #[serde(default)]
+    synthesize: bool,
 }
 
 fn selector(target: &str) -> Result<(), InvalidParams> {
@@ -917,6 +926,9 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             let request: Check = parse(arguments)?;
             selector(&request.query)?;
             let settings = request.options()?;
+            if name == "check_depends_on" && settings.synthesize {
+                return Err(invalid("synthesis requires check_assert, check_bounds or check_reach"));
+            }
             let flag = match name.as_str() {
                 "check_reach" => "--reach",
                 "check_bounds" => "--bounds",
@@ -969,19 +981,20 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 .and_then(|report| report.write(&mut out, format == Format::Json).map(|_| ()))
         }
         "explain_why" => {
-            let Why { target, kind, site, value, format, ram, private_stack,
+            let Why { target, kind, site, value, format, ram, private_stack, synthesize,
                 assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr } = parse(arguments)?;
             if let Some(target) = &target { selector(target)?; }
             if let Some(site) = &site { selector(site)?; }
             if let Some(value) = &value { selector(value)?; }
             let request = why::Request { kind: why::Kind::parse(&kind).map_err(invalid)?,
                 site: site.as_deref(), value: value.as_deref() };
+            if synthesize && request.value.is_none() { return Err(invalid("synthesis requires SMT bounds")); }
             request.validate().map_err(invalid)?;
             if target.is_none() && !(matches!(request.kind, why::Kind::IndirectSite)
                 && request.site.is_some_and(|s| s.starts_with("0x"))) {
                 return Err(invalid("a function selector is required except for an indirect site PC"));
             }
-            let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
+            let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, synthesize, ..BoundOptions::default() };
             let report = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
                 active.as_mut().ok_or_else(|| "indirect-site requires a startup index".to_owned())
                     .and_then(|active| why::indirect::report(&mut active.session, target.as_deref(),

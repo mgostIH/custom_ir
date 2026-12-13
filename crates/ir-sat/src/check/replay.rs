@@ -124,7 +124,7 @@ fn check_point(
 ) -> Result<(), String> {
     let site = point.site();
     let ignore_havoc = scope.receipt_projection && !matches!(point, Point::ReturnWithout(_));
-    let actual = observe(scope, executable, point, outputs, witness, initial, ignore_havoc)?;
+    let actual = observe(scope, executable, point, outputs, witness, initial, (ignore_havoc, |_: &[Bits]| true))?;
     if actual != witness.values {
         return Err(format!("replay at {site:?}: model {:?}, execution {actual:?}", witness.values));
     }
@@ -173,9 +173,32 @@ pub(super) fn sample(
     } else {
         Initial::Recorded
     };
-    w.values = observe(scope, executable, point, outputs, &w, initial, false).ok()?;
+    w.values = observe(scope, executable, point, outputs, &w, initial, (false, |_: &[Bits]| true)).ok()?;
     w.memory = initialized;
     Some(w)
+}
+
+/// An inductive model suggests only entry inputs. Observe the actual machine at
+/// every visit, including later iterations. A limit or failed execution proves nothing.
+pub(super) fn from_cut_model(
+    scope: &Scope<'_, '_>, at: BlockId, operands: &[&Operand], params: Vec<Bits>,
+    accept: impl Fn(&[Bits]) -> bool,
+) -> Option<Witness> {
+    let executable = Executable::new(scope.function()).ok()?;
+    let mut witness = Witness { params, ..Witness::default() };
+    complete_stack(scope, &mut witness);
+    let mut registers = BTreeMap::new();
+    let mut memory = BTreeMap::new();
+    let initial = Initial::Complete {
+        registers: &mut registers,
+        memory: (scope.ordinary_ram() || private_frame(scope).is_some()).then_some(&mut memory),
+        inputs: None,
+    };
+    let outputs = Outputs { operands, registers: &[] };
+    witness.values = observe(scope, &executable, Point::Observe(Site::Term(at)), outputs, &witness, initial, (false, accept)).ok()?;
+    witness.registers.extend(registers);
+    witness.memory = memory;
+    Some(witness)
 }
 
 enum Initial<'a> {
@@ -192,7 +215,7 @@ enum Initial<'a> {
 fn observe(
     scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: Outputs<'_>,
     witness: &Witness, initial: Initial<'_>,
-    ignore_havoc: bool,
+    (ignore_havoc, accept): (bool, impl Fn(&[Bits]) -> bool),
 ) -> Result<Vec<Bits>, String> {
     let site = point.site();
     let avoid = matches!(point, Point::ReturnWithout(_));
@@ -282,7 +305,8 @@ fn observe(
                     _ => return Err(format!("replay observed an unexpected terminator transfer at {site:?}: {step:?}")),
                 }
             }
-            return Ok(observed);
+            if accept(&observed) { return Ok(observed); }
+            observed.clear();
         }
         if let Step::Exit(exit) = step {
             if avoid && matches!(exit, Exit::Return(_)) {

@@ -113,6 +113,9 @@ pub fn tighten(
     let outputs: Vec<_> = params.iter().chain(operands).collect();
     let encoded = path::encode_site(scope, site, &outputs, false, None)?;
     if matches!(encoded, Encode::Loop) {
+        // A caller without a request ledger still gets exact induction costs.
+        let local = path::SolverBudget::new(limits.max_calls, limits.max_ticks);
+        let scope = &scope.with_solver_budget(scope.budget.unwrap_or(&local));
         let induction::ScalarProjection { mut query, guard, word } = match induction::project_scalar(scope, at, target, baseline.width())? {
             Ok(projection) => projection,
             Err((why, calls)) => {

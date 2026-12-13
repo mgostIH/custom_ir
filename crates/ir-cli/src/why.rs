@@ -15,7 +15,7 @@ pub(crate) mod indirect;
 pub(crate) const USAGE: &str = "Usage: custom-ir why --kind guarded-return|l3-projection|smt-proof (--real [DIR] | --n64 PATH | --elf FILE | --pe FILE) \
 (--symbol NAME | --entry ADDR) [--project DIR] [--index FILE] [--site bbN|0xPC|return] [--value %N|REG] [--format text|json]\n\
 Or: custom-ir why --indirect-site --index FILE [--symbol NAME | --entry ADDR] --site bbN|0xPC [--format text|json]\n\
-Aliases: --guarded-return, --l3-projection, --smt-prune, --bounds SITE:VALUE. Without a value, smt-proof explains pruning.\n\
+Aliases: --guarded-return, --l3-projection, --smt-prune, --bounds SITE:VALUE [--synthesize]. Without a value, smt-proof explains pruning.\n\
 For L3, bbN refers to the ABI-private view and selects the corresponding machine call in both projections.";
 
 #[derive(Clone, Copy)]
@@ -108,10 +108,12 @@ fn operation_site(f: &Function, source: &Provenance, text: &str, operation: Oper
 
 pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let (mut input, mut kind, mut site, mut operand, mut index) = (guest::Input::default(), None, None, None, None);
+    let mut synthesize = false;
     let mut args = args.into_iter().peekable();
     while let Some(flag) = args.next() {
         let next = match flag.as_str() {
             "--help" | "-h" => return writeln!(out, "{USAGE}").map_err(|e| e.to_string()),
+            "--synthesize" => { synthesize = true; continue; }
             "--kind" => Kind::parse(&value(&flag, &mut args)?)?,
             "--guarded-return" | "--l3-projection" | "--smt-prune" | "--indirect-site" => Kind::parse(&flag[2..])?,
             "--site" | "--at" | "--value" | "--index" => {
@@ -135,13 +137,15 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         if kind.replace(next).is_some() { return Err("select just one why kind".into()); }
     }
     let request = Request { kind: kind.ok_or("why requires --kind (or a kind alias)")?, site: site.as_deref(), value: operand.as_deref() };
+    if synthesize && request.value.is_none() { return Err("synthesis requires SMT bounds".into()); }
     request.validate()?;
     let mut session = index.map(WorkspaceSession::open).transpose()?;
     if matches!(request.kind, Kind::IndirectSite) && let Some((target, format)) = input.index_only() {
         let session = session.as_mut().ok_or("indirect-site requires --index")?;
         return write(out, &indirect::report(session, target, request.site.expect("validated site"))?, format);
     }
-    input.run(|image, target, settings, format| {
+    input.run(|image, target, mut settings, format| {
+        settings.synthesize = synthesize;
         write(out, &bound(image, session.as_mut(), target, request, settings)?, format)
     })
 }
@@ -168,6 +172,7 @@ pub(crate) fn bound(
     let (isa, abi_name) = abi_name(image.image);
     let abi = image.abi();
     let (limits, replay, ordinary_ram, aligned, mxcsr) = (settings.limits, settings.replay_steps, settings.ordinary_ram, settings.aligned, settings.mxcsr);
+    let synthesize = settings.synthesize;
     selected_image.with_subject(&selected_target, settings, false, |subject, arch, budget| {
         let at = request.site.map(|site| match request.kind {
             Kind::GuardedReturn => operation_site(subject.prepared.function(), &subject.provenance, site, Operation::Call),
@@ -189,7 +194,11 @@ pub(crate) fn bound(
             Kind::Smt => match (at, request.value) {
                 (Some(at), Some(value)) => {
                     if aligned { check::check_alignment_at(&scope, [Site::Term(at)])?; }
-                    (vec![bounds(subject, arch, &scope, at, value, open)?], "Bounds and site execution are distinct verdicts. An open CFG permits replayed witnesses, not universal bounds or unreachability.")
+                    let trace = sat_check::Synthesis::default();
+                    let scope = if synthesize { scope.with_synthesis(&trace) } else { scope };
+                    let mut row = bounds(subject, arch, &scope, at, value, open)?;
+                    if synthesize { row["tactics"] = Value::Array(check::tactic_steps(&trace)); }
+                    (vec![row], "Bounds and site execution are distinct verdicts. An open CFG permits replayed witnesses, not universal bounds or unreachability.")
                 }
                 _ => {
                     if aligned { check::check_alignment_at(&scope,
@@ -578,6 +587,9 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                             writeln!(out, "    projection: {origin} ({})", row["proof_scope"])?;
                             writeln!(out, "    structural refinement: {}; UNSAT refinement: {}",
                                 row["structural_refinement"], row["unsat_refinement"])?;
+                        }
+                        if let Some(steps) = row["tactics"].as_array() {
+                            writeln!(out, "    Synthesis ({}):{}", row["proof_scope"], check::explain_steps(steps))?;
                         }
                         if !row["witnessed_values"].is_null() { writeln!(out, "    replayed values: {}", row["witnessed_values"])?; }
                         if !row["rejected_target"].is_null() { writeln!(out, "    rejected edge to bb{} (PC {})", row["rejected_target"], row["rejected_target_pc"])?; }

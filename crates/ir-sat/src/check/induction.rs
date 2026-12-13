@@ -7,7 +7,7 @@ use ir_analysis::stride;
 use ir_core::ast::{BlockId, Function, Op, Operand, RegId, Term as Exit, ValueId, Width};
 use sat_smt::{Config, Solver, Term, Terms};
 
-use super::{Budget, Scope, Unknown};
+use super::{Budget, Cmp, Scope, Unknown, Witness, replay, tactic::{Goal, Kind, Premise, Search, Tactic, Word}};
 use crate::{
     path::query::{Answer, Queries, QueryBudget},
     word,
@@ -44,76 +44,106 @@ impl State {
     }
 }
 
-#[derive(Debug)]
-enum Candidate {
-    Bound(ValueId, u64, bool),
-    Order(ValueId, ValueId, bool),
-    Affine {
-        pointer: ValueId,
-        base: Operand,
-        offset: i64,
-        stride: i64,
-        index: ValueId,
-    },
-}
-
-impl Candidate {
-    fn test(&self, t: &mut Terms, state: &mut State, widths: &HashMap<ValueId, Width>) -> Term {
-        match *self {
-            Self::Bound(id, bound, upper) => {
-                let a = state.value(t, widths, id);
-                let b = t.bv_u64(bound, widths[&id].bits().into());
-                if upper { t.bvule(a, b) } else { t.bvule(b, a) }
+impl Premise {
+    fn test(self, t: &mut Terms, s: &mut State, widths: &HashMap<ValueId, Width>) -> Term {
+        let word = |t: &mut Terms, s: &mut State, op, lane| match op {
+            Word::Value(v) => s.value(t, widths, v),
+            Word::Literal(n) => t.bv_u64(n, widths[&lane].bits().into()),
+        };
+        match self {
+            Self::Preserve(r, v) => {
+                let a = s.value(t, widths, v);
+                let b = *s.registers.entry(r).or_insert_with(|| t.declare_bv("register", widths[&v].bits().into()));
+                t.eq(a, b)
             }
-            Self::Order(a, b, inclusive) => {
-                let a = state.value(t, widths, a);
-                let b = state.value(t, widths, b);
-                if inclusive { t.bvule(a, b) } else { t.bvult(a, b) }
+            Self::Compare(id, cmp, op) => {
+                let a = s.value(t, widths, id);
+                let b = word(t, s, op, id);
+                cmp.holds(t, a, b)
             }
-            Self::Affine {
-                pointer,
-                ref base,
-                offset,
-                stride,
-                index,
-            } => {
-                let width = widths[&index].bits().into();
-                let index = state.value(t, widths, index);
-                let ptr = state.value(t, widths, pointer);
-                let init = state.operand(t, widths, base);
-                let offset = t.bv_u64(offset as u64, width);
-                let stride = t.bv_u64(stride as u64, width);
-                let scaled = t.bvmul(index, stride);
-                let start = t.bvadd(init, offset);
+            Self::Scale(d, k) => {
+                let one = t.bv_u64(1, widths[&d].bits().into());
+                let d = s.value(t, widths, d);
+                let k = s.value(t, widths, k);
+                let power = t.bvshl(one, k);
+                t.eq(d, power)
+            }
+            Self::Aligned(id, base, offset, mask) => {
+                let w = widths[&id].bits().into();
+                let a = s.value(t, widths, id);
+                let base = word(t, s, base, id);
+                let delta = t.bvsub(a, base);
+                let bits = t.bv_u64(mask, w);
+                let residue = t.bvand(delta, bits);
+                let expected = t.bv_u64(offset & mask, w);
+                t.eq(residue, expected)
+            }
+            Self::Affine { p, base, offset, stride, i, first } => {
+                let w = widths[&p].bits().into();
+                let a = s.value(t, widths, p);
+                let b = word(t, s, base, p);
+                let counter = s.value(t, widths, i);
+                let delta = if first == Word::Literal(0) { counter } else {
+                    let init = word(t, s, first, i);
+                    t.bvsub(counter, init)
+                };
+                let stride = t.bv_u64(stride as u64, w);
+                let scaled = t.bvmul(delta, stride);
+                let offset = t.bv_u64(offset, w);
+                let start = t.bvadd(b, offset);
                 let expected = t.bvadd(start, scaled);
-                t.eq(ptr, expected)
+                t.eq(a, expected)
+            }
+            Self::Product { n, q, d, r } => {
+                let n = word(t, s, n, r);
+                let d = word(t, s, d, r);
+                let q = s.value(t, widths, q);
+                let r = s.value(t, widths, r);
+                let product = t.bvmul(q, d);
+                let sum = t.bvadd(product, r);
+                t.eq(n, sum)
+            }
+            Self::Span { p, base, stride, i, limit } => {
+                // In addition to modular affine equality, independently require a
+                // non-wrapping exclusive end whenever the loop guard is true.
+                let w = widths[&p].bits();
+                let ptr = s.value(t, widths, p);
+                let base = word(t, s, base, p);
+                let n = word(t, s, limit, i);
+                let i = s.value(t, widths, i);
+                let step = t.bv_u64(stride as u64, w.into());
+                let max = t.bv_u64((u64::MAX >> (64 - w)) / stride as u64, w.into());
+                let fits = t.bvule(n, max);
+                let length = t.bvmul(n, step);
+                let end = t.bvadd(base, length);
+                let lo = t.bvule(base, ptr);
+                let hi = t.bvult(ptr, end);
+                let range = t.and(&[fits, lo, hi]);
+                let inactive = t.bvule(n, i);
+                t.or2(inactive, range)
             }
         }
     }
-    fn describe(&self) -> String {
+
+    fn describe(self) -> String {
         match self {
-            Self::Bound(id, n, upper) => {
-                format!("%{} {} {n:#x}", id.0, if *upper { "<=u" } else { ">=u" })
-            }
-            Self::Order(a, b, inclusive) => {
-                format!("%{} {} %{}", a.0, if *inclusive { "<=u" } else { "<u" }, b.0)
-            }
-            Self::Affine {
-                pointer,
-                base,
-                offset,
-                stride,
-                index,
-            } => {
-                let base = match base {
-                    Operand::Value(id) => format!("%{}", id.0),
-                    Operand::Imm(b) => b.to_string(),
+            Self::Preserve(r, v) => format!("reg{} == %{}", r.0, v.0),
+            Self::Compare(v, cmp, op) => {
+                let sign = match cmp {
+                    Cmp::Ult | Cmp::Ule | Cmp::Ugt | Cmp::Uge => "u",
+                    Cmp::Eq | Cmp::Ne | Cmp::Slt | Cmp::Sle | Cmp::Sgt | Cmp::Sge => "",
                 };
-                format!(
-                    "%{} == {base} {offset:+} + {stride}*%{} (mod word)",
-                    pointer.0, index.0
-                )
+                format!("%{} {}{sign} {op}", v.0, cmp.symbol())
             }
+            Self::Scale(d, k) => format!("%{} == 1 << %{} (mod word)", d.0, k.0),
+            Self::Aligned(v, base, offset, mask) => format!("(%{} - {base}) & {mask:#x} == {:#x}", v.0, offset & mask),
+            Self::Affine { p, base, offset, stride, i, first: Word::Literal(0) } =>
+                format!("%{} == {base} {:+} + {stride}*%{} (mod word)", p.0, offset as i64, i.0),
+            Self::Affine { p, base, offset, stride, i, first } =>
+                format!("%{} == {base} {:+} + {stride}*(%{} - {first}) (mod word)", p.0, offset as i64, i.0),
+            Self::Product { n, q, d, r } => format!("{n} == %{} * {d} + %{} (mod word)", q.0, r.0),
+            Self::Span { p, base, stride, i, limit } =>
+                format!("%{} <u {limit} => %{} in [{base}, {base} + {stride}*{limit}) without wrap", i.0, p.0),
         }
     }
 }
@@ -152,9 +182,14 @@ struct Segment {
 struct Observation {
     guard: Term,
     words: Vec<Term>,
+    params: Vec<Term>,
 }
 
-struct InductiveProjection<'a> {
+/// A checked overapproximation, not a witness or an assertion verdict. The
+/// constructor is private to this verifier. The very same solver and terms that
+/// discharged every entry and cut edge accompany the guarded observations;
+/// neither a printed premise nor an index into a different search can be reused.
+struct CheckedClaim<'a> {
     query: Queries<'a>,
     observations: Vec<Observation>,
     invariants: Vec<String>,
@@ -174,9 +209,15 @@ pub(crate) struct ScalarProjection<'a> {
 pub(crate) fn project_scalar<'a>(
     scope: &Scope<'a, '_>, at: BlockId, target: &Operand, width: Width,
 ) -> Result<Result<ScalarProjection<'a>, Stopped>, String> {
-    let InductiveProjection { mut query, observations, .. } = match build(scope, at, &[target], false)? {
+    let goal = Goal { at, outputs: &[target], kind: Kind::Bounds };
+    let tactic = if scope.synthesis.is_some() { Tactic::Recurrence } else { Tactic::Houdini };
+    let before = scope.budget.map_or((0, 0), |b| b.work());
+    let CheckedClaim { mut query, observations, invariants, .. } = match build(scope, goal, tactic)? {
         Ok(projection) => projection,
-        Err(stopped) => return Ok(Err(stopped)),
+        Err(stopped) => {
+            goal.record(scope, tactic, before, "unknown", false, vec![]);
+            return Ok(Err(stopped));
+        }
     };
     let t = query.terms();
     let (guard, word) = if let [only] = observations.as_slice() {
@@ -191,34 +232,93 @@ pub(crate) fn project_scalar<'a>(
         (guard, word)
     };
     if t.len() > scope.limits().max_gates {
+        goal.record(scope, tactic, before, "unknown", false, vec![]);
         return Ok(Err((Unknown::Budget(Budget::Gates), query.calls())));
     }
+    goal.record(scope, tactic, before, "checked_projection", true, invariants);
     Ok(Ok(ScalarProjection { query, guard, word }))
+}
+
+pub(super) enum Decision {
+    Proved(LoopProof),
+    Witnessed(Witness),
+    Unknown(Unknown),
 }
 
 pub(super) fn prove(
     scope: &Scope<'_, '_>,
-    at: BlockId,
-    outputs: &[&Operand],
+    goal: Goal<'_>,
     bad: &impl Fn(&mut Terms, &[Term]) -> Option<Term>,
-) -> Result<Result<LoopProof, Unknown>, String> {
-    let InductiveProjection { mut query, observations, invariants, ranking } = match build(scope, at, outputs, true)? {
-        Ok(projection) => projection,
-        Err((why, _)) => return Ok(Err(why)),
-    };
-    let mut site_unreachable = true;
-    for obs in observations {
-        let goal = bad(query.terms(), &obs.words).map_or(obs.guard, |g| query.terms().and2(obs.guard, g));
-        match query.solve(&[goal])? {
-            Answer::Unsat => {
-                site_unreachable &= goal == obs.guard || query.terms().bool_value(obs.guard) == Some(false);
+) -> Result<Decision, String> {
+    let limits = scope.limits();
+    let local = crate::path::SolverBudget::new(limits.max_calls, limits.max_ticks);
+    let budget = scope.budget.unwrap_or(&local);
+    let scope = &scope.with_solver_budget(budget);
+    let mut remaining = *scope;
+    let Goal { at, outputs, .. } = goal;
+    let initial_calls = budget.work().0;
+    let mut tactic = Tactic::Houdini;
+    'refine: loop {
+        let before = budget.work();
+        let mut claim = match build(&remaining, goal, tactic)? {
+            Ok(projection) => projection,
+            Err((why, _)) => {
+                goal.record(scope, tactic, before, "unknown", false, vec![]);
+                return Ok(Decision::Unknown(why));
             }
-            Answer::Unknown(why) => return Ok(Err(why)),
-            Answer::Sat(_) => return Ok(Err(Unknown::Incomplete(
-                "inductive overapproximation admits the observation; no replayed counterexample".into(),
-            ))),
+        };
+        let mut site_unreachable = true;
+        let query = &mut claim.query;
+        for obs in &claim.observations {
+            let fail = bad(query.terms(), &obs.words).map_or(obs.guard, |g| query.terms().and2(obs.guard, g));
+            match query.solve(&[fail])? {
+                Answer::Unsat => {
+                    site_unreachable &= fail == obs.guard || query.terms().bool_value(obs.guard) == Some(false);
+                }
+                Answer::Unknown(why) => {
+                    goal.record(scope, tactic, before, "unknown", false, vec![]);
+                    return Ok(Decision::Unknown(why));
+                }
+                Answer::Sat(model) => {
+                    if scope.synthesis.is_some() {
+                        goal.record(scope, tactic, before, "inductive_model", false, vec![]);
+                        let params = obs.params.iter().map(|&v| query.bits(&model, v)).collect::<Result<_, _>>()?;
+                        let witness = replay::from_cut_model(scope, at, outputs, params, |values| {
+                            let mut t = Terms::new();
+                            let words: Vec<_> = values.iter().map(|b| word::constant(&mut t, b)).collect();
+                            bad(&mut t, &words).is_none_or(|x| t.bool_value(x) == Some(true))
+                        });
+                        if let Some(w) = witness {
+                            goal.record(scope, Tactic::Replay, budget.work(), "witnessed", true, vec![]);
+                            return Ok(Decision::Witnessed(w));
+                        }
+                        goal.record(scope, Tactic::Replay, budget.work(), "not_reproduced", false, vec![]);
+                        if tactic == Tactic::Houdini {
+                            // Restart from entry, not from assumptions or clauses
+                            // of the failed attempt. Charge both encodings.
+                            let (calls, ticks) = budget.work();
+                            let (solver, _) = claim.query.into_parts();
+                            remaining.limits.max_gates = limits.max_gates.saturating_sub(solver.stats().gates as usize);
+                            remaining.limits.max_calls = limits.max_calls.saturating_sub(calls - before.0);
+                            remaining.limits.max_ticks = limits.max_ticks.saturating_sub(ticks - before.1);
+                            tactic = Tactic::Recurrence;
+                            continue 'refine;
+                        }
+                    }
+                    return Ok(Decision::Unknown(Unknown::Incomplete(
+                        "inductive overapproximation admits the observation; no replayed counterexample".into(),
+                    )));
+                }
+            }
         }
+        let increasing = ranking(scope, query, claim.ranking)?;
+        let calls = budget.work().0 - initial_calls;
+        goal.record(scope, tactic, before, "proved", true, vec![]);
+        return Ok(Decision::Proved(LoopProof { invariants: claim.invariants, increasing, calls, site_unreachable }));
     }
+}
+
+fn ranking(scope: &Scope<'_, '_>, query: &mut Queries<'_>, ranking: Option<(BlockId, Term, Vec<Segment>)>) -> Result<Option<ValueId>, String> {
     let mut increasing = None;
     if let Some((cut, init, back)) = ranking {
         'rank: for (i, p) in scope.function().blocks[cut.0 as usize].params.iter().enumerate() {
@@ -232,12 +332,14 @@ pub(super) fn prove(
             break;
         }
     }
-    Ok(Ok(LoopProof { invariants, increasing, calls: query.calls(), site_unreachable }))
+    Ok(increasing)
 }
 
 fn build<'a>(
-    scope: &Scope<'a, '_>, at: BlockId, outputs: &[&Operand], proof: bool,
-) -> Result<Result<InductiveProjection<'a>, Stopped>, String> {
+    scope: &Scope<'a, '_>, goal: Goal<'_>, tactic: Tactic,
+) -> Result<Result<CheckedClaim<'a>, Stopped>, String> {
+    let Goal { at, outputs, kind } = goal;
+    let proof = !matches!(kind, Kind::Bounds);
     let stopped = |why| Ok(Err((why, 0)));
     let limits = scope.limits();
     let f = scope.function();
@@ -268,6 +370,7 @@ fn build<'a>(
         return stopped(Unknown::Unsupported);
     }
     let recurrences = stride::inductions(f, scope.facts())?;
+    let search = (tactic == Tactic::Recurrence).then(|| Search::new(scope, goal, &widths, &recurrences));
     let imms: BTreeSet<_> = f
         .blocks
         .iter()
@@ -299,31 +402,38 @@ fn build<'a>(
             }
             for k in thresholds {
                 if k != max {
-                    list.push(Candidate::Bound(a.id, k, true));
+                    list.push(Premise::Compare(a.id, Cmp::Ule, Word::Literal(k)));
                 }
                 if k != 0 {
-                    list.push(Candidate::Bound(a.id, k, false));
+                    list.push(Premise::Compare(a.id, Cmp::Uge, Word::Literal(k)));
                 }
             }
             for b in params.iter().filter(|b| b.width == a.width && b.id != a.id) {
-                list.push(Candidate::Order(a.id, b.id, false));
-                list.push(Candidate::Order(a.id, b.id, true));
+                list.push(Premise::Compare(a.id, Cmp::Ult, Word::Value(b.id)));
+                list.push(Premise::Compare(a.id, Cmp::Ule, Word::Value(b.id)));
             }
             for p in recurrences
                 .iter()
                 .filter(|p| p.header == cut && p.variable != a.id && widths[&p.variable] == a.width)
             {
-                list.push(Candidate::Affine {
-                    pointer: p.variable,
-                    base: p.initial.clone(),
-                    offset: p.offset,
+                list.push(Premise::Affine {
+                    p: p.variable,
+                    base: Word::from(&p.initial),
+                    offset: p.offset as u64,
                     stride: p.step,
-                    index: a.id,
+                    i: a.id,
+                    first: Word::Literal(0),
                 });
             }
             if list.len() > limits.max_ops {
                 return stopped(Unknown::Budget(Budget::Ops));
             }
+        }
+        if let Some(search) = &search {
+            let room = limits.max_ops.saturating_sub(list.len());
+            let mut extra = search.propose(cut, limits.max_ops);
+            for existing in &list { extra.remove(existing); }
+            list.extend(extra.into_iter().take(room));
         }
         candidates.insert(cut, list);
     }
@@ -429,7 +539,10 @@ fn build<'a>(
                     .iter()
                     .map(|op| state.operand(t, &widths, op))
                     .collect();
-                observations.push((source, Observation { guard, words }));
+                let params = if proof && scope.synthesis.is_some() {
+                    f.params.iter().map(|p| state.value(t, &widths, p.id)).collect()
+                } else { Vec::new() };
+                observations.push((source, Observation { guard, words, params }));
             }
             let condition = if let Exit::BranchIf { cond, .. } = &block.term {
                 let x = state.operand(t, &widths, cond);
@@ -548,7 +661,7 @@ fn build<'a>(
         obs.guard = t.and2(init, obs.guard);
         obs
     }).collect();
-    let invariants = if proof {
+    let invariants = if proof || search.is_some() {
         candidates
             .iter()
             .flat_map(|(id, cs)| {
@@ -565,5 +678,5 @@ fn build<'a>(
         let back: Vec<_> = segments.into_iter().filter(|s| s.source == Some(cut)).collect();
         (!back.is_empty()).then(|| (cut, pre(q.terms(), Some(cut), &active), back))
     });
-    Ok(Ok(InductiveProjection { query: q, observations, invariants, ranking }))
+    Ok(Ok(CheckedClaim { query: q, observations, invariants, ranking }))
 }
