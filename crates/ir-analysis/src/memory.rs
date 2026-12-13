@@ -34,6 +34,32 @@ pub struct AccessExtent {
     pub alias: Option<u16>,
 }
 
+/// Conditional on successful, valid allocation under the named declaration.
+/// `aliases` retains possibly stale register copies across a factory return;
+/// they can veto another call but cannot name a new object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Freshness {
+    pub allocator: crate::Pc,
+    pub bits: u16,
+    pub register: u16,
+    pub min_bytes: u64,
+    pub nullable: bool,
+    pub aliases: u64,
+    pub depth: u8,
+}
+
+impl Freshness {
+    pub fn valid_for(self, abi: &arch_common::Abi<'_>) -> bool {
+        self.bits == abi.pointer_width.bits() && matches!(self.bits, 32 | 64)
+            && self.min_bytes >= u64::from(self.bits / 8) && (self.bits == 64 || self.min_bytes <= u64::from(u32::MAX))
+            && self.depth <= 8 && abi.results.contains(&RegId(self.register))
+            && self.register < 64 && self.aliases & (1 << self.register) == 0
+            && ![Some(abi.stack_pointer), abi.program_counter].into_iter().flatten()
+                .any(|r| r.0 < 64 && self.aliases & (1 << r.0) != 0)
+    }
+}
+
 /// Canonical union of statically bounded exposures. A pointer address on its
 /// own is not an interval: unknown extents must invalidate isolation instead.
 #[derive(Default)]

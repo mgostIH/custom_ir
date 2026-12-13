@@ -17,6 +17,7 @@ use ir_passes::ReadOnlyImage;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod constructor;
+mod fresh;
 mod heap;
 mod linked;
 mod registry;
@@ -67,6 +68,7 @@ struct Evidence {
     initialized: bool,
     installation: bool,
     linked: Option<crate::LinkedStamp>,
+    fresh: Option<ir_analysis::memory::Freshness>,
 }
 
 impl Evidence {
@@ -93,6 +95,7 @@ impl Evidence {
     }
 
     fn reason(self, dispatch: bool) -> &'static str {
+        if self.fresh.is_some() { return "fresh_object_declared_contract"; }
         if self.linked.is_some() { return "linked_export_stamp_assuming_fields_unchanged"; }
         if self.registration.is_some() && !dispatch { return "registration_flow_assuming_fields_unchanged"; }
         if self.container.is_some() { "container_flow_assuming_elements_unchanged" }
@@ -1386,7 +1389,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             let budget = MAX_SITE_WORK.min(remaining);
             let mut work = Work::new(budget);
             work.lookup = query.lookup.then_some(query.offset);
-            let complete = world.providers(query.start, &mut work).is_some();
+            let complete = transport.facts.resolve(&world, &query, &mut work) || world.providers(query.start, &mut work).is_some();
             remaining -= budget - work.remaining;
             if !complete {
                 profile.flow_limited += 1;
@@ -1454,6 +1457,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 join_conditions(&mut row.evidence.conditions, proof.conditions);
                 row.targets.push(target.into());
                 let slot = table.checked_add_signed(query.offset).expect("validated dispatch slot");
+                if let Some(fresh) = proof.fresh {
+                    row.evidence.fresh = Some(fresh);
+                    row.evidence.slot.get_or_insert(crate::DispatchSlot { offset: query.offset, vptr: Some(0) });
+                }
                 if let Some(linked) = proof.linked {
                     row.evidence.linked_exports.push(linked);
                     row.evidence.slot.get_or_insert(crate::DispatchSlot { offset: query.offset, vptr: None });
@@ -1487,7 +1494,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     world.structural_leaves(&shapes, &mut leaves, &known, leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len()));
     profile.leaf_vtable_roots += leaves.len();
     joined.leaf_vtables.append(&mut leaves);
-    if let Some(products) = transport.products { world.publish(products, collected, &joined.leaf_vtables); }
+    if let Some(products) = transport.products {
+        transport.facts.publish(products, abi, |table| world.prefixes.contains_key(&table));
+        world.publish(products, collected, &joined.leaf_vtables, &transport.facts);
+    }
 }
 
 #[cfg(test)]

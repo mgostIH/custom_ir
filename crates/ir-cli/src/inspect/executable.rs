@@ -357,7 +357,15 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let lifter = pe::analysis_lifter(assume_mxcsr);
             let selected = select(options, |name| pe_symbol(&image, name), |pc| image.code_end(pc))?;
             // Restricted builds cannot see every constructor, member or instruction boundary.
-            let leaf_enabled = indexing && selected.is_empty() && !options.index.max_functions_explicit && options.project.is_none();
+            // A pack confined to bound import slots replaces no executable
+            // bytes and does not change the loader's instruction boundaries.
+            let full_image = options.project.as_ref().is_none_or(|project| {
+                project.manifest.code.is_empty() && project.manifest.memory.is_empty()
+                    && project.entries.is_empty() && project.targets.is_empty() && project.summaries.is_empty()
+                    && project.contracts.values().any(|c| c.allocator.is_some())
+                    && project.contracts.keys().all(|a| a.context == LONG && image.imports.contains_key(&a.pc))
+            });
+            let leaf_enabled = indexing && selected.is_empty() && !options.index.max_functions_explicit && full_image;
             if leaf_enabled { image.track_leaf_boundaries(); }
             let specializing = options.specialize.enabled();
             let readonly = if specializing { image.eval_readonly() } else { image.readonly() };

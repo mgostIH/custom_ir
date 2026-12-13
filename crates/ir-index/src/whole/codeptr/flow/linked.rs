@@ -1,5 +1,5 @@
-//! Export a witnessed installation, never an effect, an allocation claim or
-//! a semantic call edge. The imported table and witness must move together.
+//! The imported table and witness must move together. Only a separate
+//! declaration-backed certificate can justify non-escape across a call.
 use super::*;
 use crate::{DispatchTable, LinkedStamp, Pc, whole::Products};
 use ir_analysis::codeptr::flow::{Block, ExportFlow, Stamp};
@@ -12,12 +12,15 @@ pub(in crate::whole) struct Transport<'a> {
     pub sources: Option<&'a BTreeMap<Address, String>>,
     pub tables: Option<&'a BTreeMap<u64, DispatchTable>>,
     pub products: Option<&'a mut Products>,
+    pub facts: fresh::Facts,
 }
 
 #[derive(Default)]
 pub(super) struct Bindings<'a> {
     pub stamps: BTreeMap<Address, Vec<LinkedStamp>>,
     pub tables: Option<&'a BTreeMap<u64, DispatchTable>>,
+    pub factories: BTreeMap<Address, ir_analysis::codeptr::flow::fresh::ObjectState>,
+    pub fresh_stamps: BTreeMap<Address, LinkedStamp>,
 }
 
 impl<'a> Transport<'a> {
@@ -33,9 +36,18 @@ impl<'a> Transport<'a> {
                 let (Some(writer), Some(store), Some(Pc(_, table))) =
                     (place(stamp.writer), place(stamp.store), place(Pc(0, stamp.table))) else { continue };
                 if !tables.get(&table).is_some_and(|t| t.matches(abi.pointer_width.bits(), false)) { continue; }
-                bindings.stamps.entry(binding).or_default().push(LinkedStamp {
-                    binding: binding.into(), entry, stamp: Stamp { writer, store, table, ..stamp },
-                });
+                let linked = LinkedStamp { binding: binding.into(), entry, stamp: Stamp { writer, store, table, ..stamp } };
+                if let Some(mut origin) = flow.fresh {
+                    if !origin.valid_for(abi) || summary.validate().is_err() { continue; }
+                    let Some(allocator) = place(origin.allocator) else { continue };
+                    origin.allocator = allocator;
+                    bindings.factories.insert(binding, ir_analysis::codeptr::flow::fresh::ObjectState {
+                        origin, stamp: Some(linked.stamp), binding: Some(binding),
+                    });
+                    bindings.fresh_stamps.insert(binding, linked);
+                } else if !summary.uses_declared_contract() {
+                    bindings.stamps.entry(binding).or_default().push(linked);
+                }
             }
         }
         bindings
@@ -127,17 +139,25 @@ impl World<'_, '_, '_> {
     }
 
     pub(super) fn publish(&self, products: &mut Products, collected: &BTreeMap<Address, Collected>,
-        leaves: &BTreeMap<Address, leaf::LeafVtableEntry>) {
+        leaves: &BTreeMap<Address, leaf::LeafVtableEntry>, facts: &fresh::Facts) {
         let mut budget = MAX_IMAGE_WORK / 4;
         let mut tables = BTreeMap::new();
         for (&entry, summary) in &mut products.exports {
             summary.flow = None;
             let Some(&(body, row)) = self.bodies.get(&entry) else { continue };
-            if row.unmodeled_here || row.declared || row.proved_receipt || row.effects_mode.is_some()
-                || row.returns_mode.is_some() || body.exits.is_empty() || summary.uses_declared_contract() { continue; }
-            let mut stamps = if self.prefixes.is_empty() { Vec::new() } else { self.stamps(entry, body, &mut budget).unwrap_or_default() };
+            if row.unmodeled_here || row.proved_receipt || row.effects_mode.is_some()
+                || row.returns_mode.is_some() || body.exits.is_empty() { continue; }
+            let fresh = facts.exports.get(&entry);
+            let mut stamps = if let Some(object) = fresh {
+                if !row.declared || !summary.uses_declared_contract() { continue; }
+                object.stamp.into_iter().collect()
+            } else {
+                if row.declared || summary.uses_declared_contract() { continue; }
+                if self.prefixes.is_empty() { Vec::new() } else { self.stamps(entry, body, &mut budget).unwrap_or_default() }
+            };
             stamps.retain(|stamp| {
                 let base = stamp.table;
+                if !self.prefixes.contains_key(&base) { return false; }
                 // Ordinary out-writes need not have proved relocations for
                 // every word. A stamp must never inherit an unchecked tail.
                 if let Some(layout) = crate::dispatch::layout(&products.dispatch_tables, base) {
@@ -156,9 +176,9 @@ impl World<'_, '_, '_> {
                 tables.insert(base, table);
                 true
             });
-            let extents = if row.unmodeled { Vec::new() } else { body.extents.clone() };
+            let extents = if row.unmodeled || fresh.is_some() { Vec::new() } else { body.extents.clone() };
             if !stamps.is_empty() || !extents.is_empty() {
-                summary.flow = Some(Box::new(ExportFlow { entry: entry.into(), extents, stamps }));
+                summary.flow = Some(Box::new(ExportFlow { entry: entry.into(), extents, stamps, fresh: fresh.map(|obj| obj.origin) }));
             }
         }
         products.dispatch_tables.extend(tables.into_values());

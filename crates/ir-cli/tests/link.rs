@@ -876,6 +876,55 @@ fn factory_host(checked: bool, overwrite: bool) -> Vec<u8> {
     image.build()
 }
 
+// Keep the factory result in a nonvolatile register. The unrelated leaf
+// neither reads the register nor observes any copy of the object.
+fn intervening_host(escape: bool) -> Vec<u8> {
+    let mut image = PeBuilder::new(false);
+    image.entry = 0x1000;
+    image.imports = vec![ImportModule { name: "factory.dll", symbols: &[ImportSymbol::Name("make")] }];
+    image.exports = vec![Export { name: Some("use_object"), ordinal: 1, target: ExportTarget::Code(0x1000) }];
+    let mut code = vec![0x53, 0x48, 0x83, 0xec, 0x20, 0xff, 0x15, 0xf5, 0x10, 0, 0,
+        0x48, 0x85, 0xc0, 0x74, 0, 0x48, 0x89, 0xc3, 0x31, 0xc9];
+    if escape {
+        code.extend([0x48, 0x89, 0x1d]);
+        code.extend((0x5000 - code.len() as i32 - 4).to_le_bytes());
+    }
+    code.push(0xe8);
+    code.extend((0x60 - code.len() as i32 - 4).to_le_bytes());
+    code.extend([0x48, 0x89, 0xd9, 0x48, 0x8b, 0x03, 0xff, 0x50, 0]);
+    code[15] = (code.len() - 16) as u8;
+    code.extend([0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]);
+    image.runtime_functions = vec![
+        RuntimeFunction { code: 0x1000..0x1000 + code.len() as u32, unwind: Unwind::Info(&[1, 5, 2, 0, 5, 0x32, 1, 0x30]) },
+        RuntimeFunction { code: 0x1060..0x1061, unwind: Unwind::Info(&[1, 0, 0, 0]) },
+    ];
+    code.resize(0x60, 0xcc);
+    code.push(0xc3);
+    image.section(".text", 0x1000, 0x200, CODE, code);
+    image.section(".data", 0x6000, 0x100, READ_WRITE, vec![0; 8]);
+    image.build()
+}
+
+fn why_fresh(index: &str, pc: u64) -> Result<()> {
+    use std::{io::Write, process::Stdio};
+    let selector = format!("{pc:#x}");
+    for format in ["text", "json"] {
+        let cli = invoke(&["why", "--indirect-site", "--index", index, "--site", &selector, "--format", format]);
+        assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+        let cli = String::from_utf8(cli.stdout)?;
+        assert!(cli.contains("declared-contract") && cli.contains("factory_depth") && cli.contains("non_escape"), "{cli}");
+        let mut server = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["mcp", "--index", index])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"explain_why","arguments":{"kind":"indirect_site","site":selector,"format":format}}});
+        writeln!(server.stdin.take().expect("stdin"), "{request}")?;
+        let answer: serde_json::Value = serde_json::from_slice(&server.wait_with_output()?.stdout)?;
+        let body: serde_json::Value = serde_json::from_str(answer["result"]["content"][0]["text"].as_str().expect("MCP reply"))?;
+        assert_eq!(body["output"], cli);
+    }
+    Ok(())
+}
+
 #[test]
 fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     use ir_analysis::project::contracts::{Allocation, CalleeContract, DECLARED_CALLEE_CONTRACTS, DeclaredMemory, DeclaredRange, DeclaredWalk};
@@ -933,6 +982,35 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
         && f.return_min_bytes == Some(16)), "{factory:?}");
     let exports = made.exports.as_ref().expect("exports");
     assert_eq!(exports.tables.iter().map(|t| t.base).collect::<Vec<_>>(), [LIBRARY_BASE + 0x6000]);
+    let flow = exports.symbols.iter().find(|e| e.name.as_deref() == Some("make"))
+        .and_then(|e| e.summary.as_ref()?.flow.as_ref()).expect("fresh export");
+    let origin = flow.fresh.expect("declared provenance");
+    assert_eq!((origin.min_bytes, origin.depth, origin.nullable), (16, 1, true));
+    for (bits, depth, min_bytes) in [(32, 1, 16), (64, 0, 16), (64, 1, 7)] {
+        let mut malformed = read(&index)?;
+        let flow = malformed.exports.as_mut().expect("exports").symbols.iter_mut()
+            .find_map(|e| e.summary.as_mut()?.flow.as_mut()?.fresh.as_mut()).expect("certificate");
+        flow.bits = bits;
+        flow.depth = depth;
+        flow.min_bytes = min_bytes;
+        assert!(malformed.write(Vec::new()).is_err());
+    }
+    for (export, escaped, expect) in [(&bare_path, false, false), (&index, false, true), (&index, true, false)] {
+        fs::write(&host, intervening_host(escaped))?;
+        let path = scratch.path("intervening.index");
+        custom_ir(&["pe", &host, "--index-all", "--link", &format!("factory.dll={export}"), "--index-out", &path]);
+        let linked = read(&path)?;
+        let site = row(&linked, "use_object").indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("slot");
+        if expect {
+            assert_eq!(site.completeness, ir_index::Completeness::Corroborated, "{site:?}");
+            assert_eq!(site.evidence.fresh.expect("fresh witness").depth, 1);
+            assert_eq!(site.targets[0].1 - site.evidence.linked_exports[0].entry.1, 0x70);
+            why_fresh(&path, site.source.expect("source").1)?;
+        } else {
+            assert_eq!(site.completeness, ir_index::Completeness::Open, "{site:?}");
+            assert!(site.evidence.fresh.is_none() && site.targets.is_empty());
+        }
+    }
     for (checked, overwrite, name) in [(true, false, "linked"), (false, false, "unchecked"), (true, true, "overwrite")] {
         fs::write(&host, factory_host(checked, overwrite))?;
         let linked = scratch.path(&format!("{name}.index"));

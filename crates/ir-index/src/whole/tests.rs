@@ -311,7 +311,7 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
     record.members[0].row.receiver_stamps.clear();
     let summary = record.members[0].export.as_mut().expect("exported getter");
     summary.flow = Some(Box::new(ir_analysis::codeptr::flow::ExportFlow {
-        entry: GETTER.into(), stamps: Vec::new(), extents: Vec::new(),
+        entry: GETTER.into(), stamps: Vec::new(), extents: Vec::new(), fresh: None,
     }));
     assert!(record.validate().expect_err("post-join cache entry").contains("post-join export flow"));
     check(&table, 0)?;

@@ -542,6 +542,7 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                         let site = &row["site"];
                         writeln!(out, ": {} ({})", site["completeness"], site["reason"])?;
                         writeln!(out, "    Evidence: {}; targets: {}", site["evidence"], site["targets"])?;
+                        if !row["freshness"].is_null() { writeln!(out, "    Freshness: {}", row["freshness"])?; }
                         if !row["linked_table"].is_null() { writeln!(out, "    Linked table: {}", row["linked_table"])?; }
                         for (key, label) in [("linked_exports", "Linked export"), ("object_layouts", "Observed layout"),
                             ("function_stack_extents", "Function stack extent")] {

@@ -75,12 +75,20 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     let registration = (row.reason.as_deref() == Some("singleton_global_assuming_no_external_runtime_registration_override"))
         .then_some("assuming no external runtime registration override");
     let bounded: Vec<_> = function.diagnostics.iter().filter(|s| s.starts_with("bounded-stack-access ")).collect();
+    let freshness = row.evidence.fresh.map(|proof| {
+        let allocator = library_for(proof.allocator.1).map_or(proof.allocator.1, |library| {
+            let p = library.placement;
+            p.start + (proof.allocator.1 - p.window)
+        });
+        json!({"basis":"declared-contract","allocator":format!("{allocator:#x}"),"factory_depth":proof.depth,
+            "min_bytes":proof.min_bytes,"non_escape":"through dispatch-table load"})
+    });
     Ok(json!({"schema":"custom-ir-why-v1", "kind":"indirect-site", "entry":function.entry,
         "function":function.name,"image_sha1":contract.sha1,
         "contract":{"isa":contract.isa,"abi":contract.abi,"assumptions":contract.assumptions},
         "observations":[{"block":row.block, "pc":row.source.map(|p| format!("{:#x}",p.1)),
             "linked_exports":linked,"linked_table":linked_table,"object_layouts":layouts,
-            "registration_assumption":registration,"function_stack_extents":bounded,
+            "freshness":freshness,"registration_assumption":registration,"function_stack_extents":bounded,
             "site":row,"blocker":loss.as_ref().map(|l| l.blocker),"missing_premise":missing,"frontier":loss}],
         "note": if row.completeness == Completeness::Open && loss.is_none() {
             "This snapshot has no recorded value-flow derivation for the open site."

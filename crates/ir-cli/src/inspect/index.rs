@@ -566,7 +566,7 @@ fn failed_leaf_truncates_slots_and_invalidates_empty_stamps() {
     let mut tables = vec![layout(0x1000, vec![first, failed, later]), layout(0x2000, vec![failed, later])];
     let stamp = |table| Stamp { register: 0, returned: true, offset: 0, writer: first, store: first, table,
         stack_frame: false, open_call_preservation: false };
-    let mut flow = ExportFlow { entry: first, stamps: vec![stamp(0x1000), stamp(0x2000)], extents: vec![] };
+    let mut flow = ExportFlow { entry: first, stamps: vec![stamp(0x1000), stamp(0x2000)], extents: vec![], fresh: None };
     reconcile_leaves(&mut tables, [&mut flow].into_iter(), |pc| pc != failed);
     assert_eq!(tables, [layout(0x1000, vec![first])]);
     assert_eq!(flow.stamps, [stamp(0x1000)]);

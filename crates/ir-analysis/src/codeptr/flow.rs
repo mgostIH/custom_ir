@@ -6,6 +6,7 @@ use ir_core::provenance::Provenance;
 use crate::memory::{Exposures, Interval, Object, Root};
 
 mod extent;
+pub mod fresh;
 mod parameters;
 mod stack;
 
@@ -17,6 +18,8 @@ pub struct ExportFlow {
     pub entry: crate::Pc,
     pub extents: Vec<crate::memory::AccessExtent>,
     pub stamps: Vec<Stamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<crate::memory::Freshness>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
@@ -139,6 +142,10 @@ pub enum CopySource {
 #[derive(Default)]
 pub struct Body {
     pub assumes_private_frame: bool,
+    /// All register reads, including non-argument registers and dead values.
+    /// Used only for single-block, call-free bodies.
+    leaf_reads: u64,
+    leaf_writes: u64,
     pub extents: Vec<crate::memory::AccessExtent>,
     pub requests: BTreeSet<(Address, RegId)>,
     pub bounded: Vec<(BlockId, RegId, Interval)>,
@@ -545,6 +552,12 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
     let mut slice = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
         indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None };
     let mut out = Body { extents: extent::extents(&trace), ..Default::default() };
+    if let [block] = f.blocks.as_slice() && matches!(block.term, Term::Return(_) | Term::IndirectJump { .. }) {
+        for inst in &block.insts {
+            if let Op::ReadReg(r, _) = inst.op && r.0 < 64 { out.leaf_reads |= 1 << r.0; }
+            if let Op::WriteReg(r, _) = inst.op && r.0 < 64 { out.leaf_writes |= 1 << r.0; }
+        }
+    }
     out.blocks.resize_with(f.blocks.len(), Block::default);
     for (n, b) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
@@ -567,7 +580,10 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             slice.loss = None;
             let address = slice.address(&inst.args[0], at, 24);
             let address_loss = region.and_then(Result::err).or_else(|| slice.loss.map(|(reason, _)| reason));
-            let value = if access.width == abi.pointer_width && address.is_some() {
+            // A forward proof may identify the destination even when the
+            // backward slice stopped at an out-parameter load.
+            let value = if access.width == abi.pointer_width
+                && (address.is_some() || matches!(inst.args[1], Operand::Imm(_))) {
                 slice.operand(&inst.args[1], id, 24, false)
             } else { None };
             if matches!(address, Some(Path { base: Base::Static(_), .. }))

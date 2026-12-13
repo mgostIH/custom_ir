@@ -708,12 +708,14 @@ pub struct IndirectEvidence {
     pub linked_table: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_exports: Vec<LinkedStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<ir_analysis::memory::Freshness>,
 }
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
         self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
-            && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty()
+            && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty() && self.fresh.is_none()
     }
 }
 
@@ -1437,7 +1439,8 @@ impl ExportTable {
         Ok(digest.finish().iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
-    fn validate(&self, entries: &BTreeMap<Pc, &FunctionSummary>, linked: &[DispatchTable], conservative: bool) -> Result<(), String> {
+    fn validate(&self, entries: &BTreeMap<Pc, &FunctionSummary>, linked: &[DispatchTable], header: &Header) -> Result<(), String> {
+        let conservative = header.semantic_contract.assumptions.conservative_host_observations();
         let (start, end) = self.image;
         if start >= end {
             return Err("an export table's image range is empty".into());
@@ -1483,6 +1486,13 @@ impl ExportTable {
                 })?;
                 if let Some(flow) = &summary.flow && (Some(flow.entry) != export.entry
                     || !(start..end).contains(&flow.entry.1) || entries.get(&flow.entry).is_none_or(|row| row.failure.is_some())
+                    || flow.fresh.is_some_and(|origin| {
+                        !entries[&flow.entry].declared || !header.semantic_contract.declared.iter().any(|id| id.entry == origin.allocator)
+                            || !(start..end).contains(&origin.allocator.1)
+                            || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi))
+                            || flow.stamps.iter().any(|s| dispatch::layout(&self.tables, s.table)
+                                .is_none_or(|layout| !layout.matches(origin.bits, false)))
+                    })
                     || flow.stamps.iter().any(|s| !(start..end).contains(&s.store.1) || !(start..end).contains(&s.writer.1)
                         || s.writer.0 != s.store.0 || entries.get(&s.writer).is_none_or(|row| row.failure.is_some())
                         || !(start..end).contains(&s.table) || dispatch::layout(&self.tables, s.table).is_none())) {
@@ -2071,6 +2081,29 @@ impl FunctionSummary {
         // Enforce all row-local witness constraints on that path too.
         for site in function.indirect_sites.iter().flatten() {
             let evidence = &site.evidence;
+            if let Some(origin) = evidence.fresh {
+                let scoped = match evidence.linked_exports.as_slice() {
+                    [] => header.semantic_contract.declared.iter().any(|id| id.entry == origin.allocator)
+                        && evidence.writers.len() == 1 && evidence.writers[0].conditions.declared_body,
+                    [link] => origin.depth > 0 && link.stamp.returned && link.stamp.offset == 0
+                        && link.stamp.register == origin.register && evidence.writers.is_empty()
+                        && header.semantic_contract.linked_exports.iter().any(|lib| {
+                            let p = lib.placement;
+                            lib.declared && [link.entry.1, origin.allocator.1].iter()
+                                .all(|pc| pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start))
+                        }),
+                    _ => false,
+                };
+                if !scoped || !function.declared || !evidence.conditions.declared_body
+                    || site.completeness != Completeness::Corroborated || site.targets.len() != 1
+                    || site.reason.as_deref() != Some("fresh_object_declared_contract")
+                    || evidence.linked_table.is_some() || evidence.slot.is_none()
+                    || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi)) {
+                    return Err(format!("invalid fresh object witness in {}", function.entry));
+                }
+            } else if site.reason.as_deref() == Some("fresh_object_declared_contract") {
+                return Err(format!("missing fresh object witness in {}", function.entry));
+            }
             let placed = |table: u64, addresses: &[u64]| {
                 let Some(slot) = evidence.slot else { return false };
                 let width = query::register_model(header).map(|(_, abi)| abi.pointer_width.bits());
@@ -2248,7 +2281,7 @@ impl Index {
             return Err("linked dispatch record exceeds byte budget".into());
         }
         if let Some(exports) = &self.exports {
-            exports.validate(&entries, &self.linked_dispatch, header.semantic_contract.assumptions.conservative_host_observations())?;
+            exports.validate(&entries, &self.linked_dispatch, header)?;
         }
         for function in &self.functions {
             let valid_initializer = |initializer: &ir_analysis::effects::LinkedInitializer| {

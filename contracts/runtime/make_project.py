@@ -150,8 +150,8 @@ def bind(index, pack, include_local_symbols=False, *, elf=None):
         if first.get("kind") != "header":
             raise ValueError("expected a CLI index header")
         version = first.get("version")
-        if version != 20:
-            raise ValueError(f"unsupported index version {version} (expected 20)")
+        if version != 21:
+            raise ValueError(f"unsupported index version {version} (expected 21)")
         header = first["header"]["semantic_contract"]
         isa, abi = header["isa"], header["abi"]
         if (isa, abi) != (identity["isa"], identity["abi"]):

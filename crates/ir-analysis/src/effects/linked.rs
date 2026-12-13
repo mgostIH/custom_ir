@@ -597,24 +597,35 @@ impl ExportSummary {
         if remainder_claims.is_empty() && !declared_noreturn {
             return None;
         }
+        Some(Self::opaque_interface(abi, effects.arch_host_observer_for(effects.out_write_mode()),
+            WireReturns { mode: returns.mode(), remainder_claims, never: declared_noreturn, ..WireReturns::default() }))
+    }
+
+    /// Structural certificates do not establish register, memory or type facts.
+    pub fn opaque_declared(abi: &arch_common::Abi<'_>) -> Self {
+        Self::opaque_interface(abi, true, WireReturns::default())
+    }
+
+    fn opaque_interface(abi: &arch_common::Abi<'_>, arch_host_observer: bool, returns: WireReturns) -> Self {
+        let declared_noreturn = returns.never;
         let mut unknown_causes = UnknownCauses::default();
         unknown_causes.both(UnknownCause::UnknownCall);
         let mut interface = crate::extract::fallback_interface(abi);
         interface.declared_noreturn = declared_noreturn;
-        Some(Self {
+        Self {
             effects: WireEffects {
                 flags: ["unknown_call", "unknown_memory_read", "unknown_memory_write", "can_return", "declared",
                     "host_observer", "register_inputs_open"]
                     .into_iter().filter(|&flag| !declared_noreturn || flag != "can_return").map(str::to_owned).collect(),
-                arch_host_observer: effects.arch_host_observer_for(effects.out_write_mode()),
+                arch_host_observer,
                 unknown_causes,
                 ..WireEffects::default()
             },
             interface: WireInterface::new(&interface),
-            returns: WireReturns { mode: returns.mode(), remainder_claims, never: declared_noreturn, ..WireReturns::default() },
+            returns,
             structure: None,
             flow: None,
-        })
+        }
     }
 
     /// Whether this linked summary rests on a declared contract in its source image.
@@ -626,7 +637,14 @@ impl ExportSummary {
     /// Validate the register observations and scoped claims without binding an image.
     pub fn validate(&self) -> Result<(), String> {
         let wire = &self.effects;
-        if let Some(flow) = &self.flow && (self.uses_declared_contract() || self.interface.unmodeled && !flow.extents.is_empty()
+        if let Some(flow) = &self.flow && (self.uses_declared_contract() != flow.fresh.is_some()
+            || flow.fresh.is_some_and(|origin| {
+                !wire.flags.iter().any(|name| name == "declared") || self.returns.never
+                    || !flow.extents.is_empty() || origin.depth == 0 || origin.depth > 8
+                    || !matches!(origin.bits, 32 | 64) || origin.min_bytes < u64::from(origin.bits / 8)
+                    || !matches!(flow.stamps.as_slice(), [s] if s.returned && s.register == origin.register && s.offset == 0)
+            })
+            || self.interface.unmodeled && !flow.extents.is_empty()
             || flow.extents.len() > 16 || !flow.extents.is_sorted_by(|a, b| a.register < b.register)
             || flow.extents.iter().any(|e| e.bytes == 0 || e.alias == Some(e.register))
             || flow.stamps.len() > 16 || !flow.stamps.is_sorted_by(|a, b| a < b)

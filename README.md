@@ -656,6 +656,15 @@ and writes a project; rows resting on it are marked `declared-contract`. A
 pack states documented behavior for valid arguments, not a check of the
 library's bytes; see its README.
 
+For a successful, nonempty declared allocation, `why --indirect-site`
+reports the allocator address, factory depth and minimum extent when a
+freshness certificate preserves a table installation through the load.
+The analysis follows single-instance paths, rejects pointer publication
+and unbounded borrows, and checks nested writes against the table slot.
+These targets remain corroborated, never exhaustive. An import-only
+allocator pack with no code, memory or root restrictions retains the
+loader's relocation checks and structural leaf discovery.
+
 ### Incremental index builds
 
 `--index-reusable` also records what each strongly connected component's
