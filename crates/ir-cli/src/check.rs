@@ -49,6 +49,7 @@ bounded SAT/SMT path projection from entry, with cutpoint induction for supporte
 loops. Blocks and values use the printed IR numbering (bbN, %N); with --ir they
 may also use the file's block labels, %names and parameters by name or position (p0, p1, ...).
 The pseudo-block return denotes the unique explicit return or frame-proved machine return.
+For --bounds return:REG it joins all such exits; --require-reachable needs one returning run.
 Where a query takes a value %V it also takes a register REG, meaning the value REG holds
 at the terminator of bbN: regN, or an architecture register name with --real, --n64,
 --elf or --pe. It resolves to the last write (or an unoverwritten read) of REG in bbN
@@ -1495,7 +1496,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                     let at = block(at_text)?;
                     (at, Site::Term(at))
                 };
-                let report = check::reach_site_report(&scope, site)?;
+                let report = check::reach_site_with_options(&scope, site, CheckOptions { require_reachable: options.require_reachable })?;
                 reachability = report.site_reachability;
                 requires_closure = matches!(report.verdict, Verdict::Proved);
                 let (text, result) = match (report.verdict, report.loop_proof) {
@@ -1516,19 +1517,45 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                 (format!("reach {}: {text}", shown_block(at, at_text)), result)
             }
             Query::Bounds(at_text, value_text) => {
-                let at = block(at_text)?;
-                let (operand, shown) = resolve(at, value_text)?;
-                if facts.operand(at, &operand).is_none() && facts.reachable(at) {
-                    return Err(format!("{shown} is not in scope at the terminator of bb{}", at.0));
+                let exits = if *at_text == "return" && register(value_text, arch).is_ok() {
+                    let exits = return_blocks(&scope, names, returns, !inlined.is_empty())?;
+                    if aligned { check_alignment(&scope, exits.iter().copied())?; }
+                    exits
+                } else { vec![block(at_text)?] };
+                let multi = exits.len() > 1;
+                let mut joined = JoinedBounds::default();
+                let mut shown = (*value_text).to_owned();
+                for &at in &exits {
+                    if multi && !facts.reachable(at) { continue; }
+                    let (operand, label) = resolve(at, value_text)?;
+                    if !multi { shown = label; }
+                    if facts.operand(at, &operand).is_none() && facts.reachable(at) {
+                        return Err(format!("{shown} is not in scope at the terminator of bb{}", at.0));
+                    }
+                    joined.include(at, symabs::tighten(&scope, at, &operand)?)?;
                 }
-                let report = symabs::tighten(&scope, at, &operand)?;
-                let inductive = report.projection_origin == symabs::ProjectionOrigin::CutpointInduction;
+                let report = joined;
+                let inductive = report.inductive;
                 requires_closure = true;
                 reachability = if report.status == Status::Unreachable { SiteReachability::Unreachable }
                     else if report.witnesses.is_empty() { SiteReachability::Undetermined }
                     else { SiteReachability::Witnessed };
-                complete_reachability(&scope, at, options.require_reachable, &mut reachability, &mut reachability_unknown, data.as_mut())?;
+                if options.require_reachable && reachability == SiteReachability::Undetermined {
+                    reachability = SiteReachability::Unreachable;
+                    for &at in &report.possible {
+                        let mut site = SiteReachability::Undetermined;
+                        complete_reachability(&scope, at, true, &mut site, &mut reachability_unknown, data.as_mut())?;
+                        if site == SiteReachability::Witnessed {
+                            reachability = site;
+                            reachability_unknown = None;
+                            if multi && let Some(d) = &mut data { d["witness_block"] = at.0.into(); }
+                            break;
+                        }
+                        if site == SiteReachability::Undetermined { reachability = site; }
+                    }
+                }
                 if let Some(d) = &mut data {
+                    if multi { d["return_blocks"] = json!(exits.iter().map(|b| b.0).collect::<Vec<_>>()); }
                     d["outer"] = json!(report.outer.map(|v| json!({"width":v.width().bits(),"unsigned":v.unsigned(),"signed":v.signed(),"known_bits_zero_one":v.known_bits()})));
                     d["solver_calls"] = report.calls.into();
                     d["values"] = json!(report.witnesses);
@@ -1558,7 +1585,10 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
                         Outcome::Holds,
                     ),
                 };
-                let mut text = format!("bounds {}:{shown}: ", shown_block(at, at_text));
+                let location = if multi {
+                    format!("return ({})", exits.iter().map(|b| format!("bb{}", b.0)).collect::<Vec<_>>().join(", "))
+                } else { shown_block(exits[0], at_text) };
+                let mut text = format!("bounds {location}:{shown}: ");
                 if let Some(outer) = report.outer {
                     text += &bounds(outer);
                     text += "; ";
@@ -1766,19 +1796,73 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     Ok(outcome)
 }
 
+// Universal bounds join every potentially reachable exit. Exactness and
+// completion require every contributing projection; a witness needs just one.
+struct JoinedBounds {
+    outer: Option<AbsVal>,
+    status: Status,
+    witnesses: Vec<u64>,
+    possible: Vec<BlockId>,
+    calls: usize,
+    projection_exact: bool,
+    inductive: bool,
+    stopped: Option<check::Unknown>,
+}
+
+impl Default for JoinedBounds {
+    fn default() -> Self {
+        Self { outer: None, status: Status::Unreachable, witnesses: Vec::new(), possible: Vec::new(),
+            calls: 0, projection_exact: true, inductive: false, stopped: None }
+    }
+}
+
+impl JoinedBounds {
+    fn include(&mut self, at: BlockId, report: symabs::Report) -> Result<(), String> {
+        self.calls += report.calls;
+        self.inductive |= report.projection_origin == symabs::ProjectionOrigin::CutpointInduction;
+        if report.status == Status::Unreachable {
+            if self.possible.is_empty() { self.projection_exact = report.projection_exact; }
+            return Ok(());
+        }
+        let next = report.outer.ok_or("missing bounds for a possible return")?;
+        self.outer = Some(if let Some(prev) = self.outer {
+            if prev.width() != next.width() { return Err("register width differs between returns".into()); }
+            prev.join(next)
+        } else { next });
+        self.projection_exact = (self.possible.is_empty() || self.projection_exact) && report.projection_exact;
+        self.possible.push(at);
+        self.witnesses.extend(report.witnesses);
+        let rank = |status| match status {
+            Status::Unreachable => 0, Status::Complete => 1, Status::OuterOnly => 2,
+            Status::Partial => 3, Status::NotProjected => 4,
+        };
+        if rank(report.status) > rank(self.status) { self.status = report.status; }
+        if self.stopped.is_none() || matches!(report.stopped, Some(check::Unknown::Replay(_))) {
+            self.stopped = report.stopped;
+        }
+        Ok(())
+    }
+}
+
 fn query_block(scope: &Scope<'_, '_>, text: &str, names: Option<&Names>, returns: Option<&Frame>, inlined: bool) -> Result<BlockId, String> {
+    if text != "return" { return resolve_block(names, scope.function().blocks.len(), text); }
+    let exits = return_blocks(scope, names, returns, inlined)?;
+    if exits.len() != 1 { return Err("ambiguous return target; select the desired bbN".to_owned()); }
+    Ok(exits[0])
+}
+
+fn return_blocks(scope: &Scope<'_, '_>, names: Option<&Names>, returns: Option<&Frame>, inlined: bool) -> Result<Vec<BlockId>, String> {
     let function = scope.function();
-    if text != "return" { return resolve_block(names, function.blocks.len(), text); }
-    let mut exits = function.blocks.iter().enumerate().filter_map(|(n, b)| {
+    let exits: Vec<_> = function.blocks.iter().enumerate().filter_map(|(n, b)| {
         let id = BlockId(n as u32);
         (matches!(b.term, Term::Return(_)) || returns.is_some_and(|fr| fr.machine_returns.contains_key(&id))).then_some(id)
-    });
-    let Some(at) = exits.next() else {
-        return names.and_then(|n| n.blocks.get("return")).copied().ok_or_else(||
+    }).collect();
+    let literal = names.and_then(|n| n.blocks.get("return")).copied();
+    let Some(&at) = exits.first() else {
+        return literal.map(|b| vec![b]).ok_or_else(||
             "no explicit or frame-proved machine return (a machine return may need --private-stack)".to_owned());
     };
-    let literal = names.and_then(|n| n.blocks.get("return")).copied();
-    if literal != Some(at) {
+    if literal != Some(at) || exits.len() > 1 {
         for (n, b) in function.blocks.iter().enumerate() {
             let id = BlockId(n as u32);
             if matches!(b.term, Term::IndirectJump { .. }) && !returns.is_some_and(|fr| fr.machine_returns.contains_key(&id))
@@ -1787,10 +1871,10 @@ fn query_block(scope: &Scope<'_, '_>, text: &str, names: Option<&Names>, returns
             }
         }
     }
-    if exits.next().is_some() || literal.is_some_and(|label| label != at) {
+    if literal.is_some_and(|label| label != at || exits.len() > 1) {
         return Err("ambiguous return target; select the desired bbN".to_owned());
     }
-    Ok(at)
+    Ok(exits)
 }
 
 fn complete_reachability(
@@ -1798,7 +1882,7 @@ fn complete_reachability(
     unknown: &mut Option<check::Unknown>, data: Option<&mut Value>,
 ) -> Result<(), String> {
     if required && *site == SiteReachability::Undetermined {
-        let report = check::reach_site_report(scope, Site::Term(at))?;
+        let report = check::reach_site_with_options(scope, Site::Term(at), CheckOptions { require_reachable: true })?;
         *site = report.site_reachability;
         match report.verdict {
             Verdict::Witnessed(witness) => if let Some(row) = data { row["reachability_witness"] = witness_json(&witness); },
@@ -2030,7 +2114,7 @@ fn witness_entry(witness: &Witness, arch: Option<&dyn Lifter>) -> String {
 }
 
 /// `0x`-prefixed hexadecimal of a value of any width.
-fn hex(value: &Bits) -> String {
+pub(super) fn hex(value: &Bits) -> String {
     let digits: String = value.to_le_bytes().iter().rev().map(|b| format!("{b:02x}")).collect();
     let digits = digits.trim_start_matches('0');
     format!("0x{}", if digits.is_empty() { "0" } else { digits })
@@ -2252,7 +2336,7 @@ pub(super) fn register(text: &str, arch: Option<&dyn Lifter>) -> Result<RegId, S
     }
 }
 
-fn register_name(arch: Option<&dyn Lifter>, reg: RegId) -> Cow<'static, str> {
+pub(super) fn register_name(arch: Option<&dyn Lifter>, reg: RegId) -> Cow<'static, str> {
     arch.and_then(|isa| isa.register(reg)).map_or_else(|| Cow::Owned(format!("reg{}", reg.0)), |r| Cow::Borrowed(r.name))
 }
 

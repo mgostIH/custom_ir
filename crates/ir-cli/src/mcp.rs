@@ -280,7 +280,7 @@ fn function_tool(name: &str, description: &str, primary: &str, properties: Value
     schema["oneOf"] = json!([{"required": [primary]}, {"required": [alias]}]);
     if name == "explain_why" {
         schema["oneOf"].as_array_mut().expect("selector alternatives").push(json!({"required":["site"],
-            "properties":{"kind":{"const":"indirect_site"},"site":{"pattern":"^0x[0-9a-fA-F]+$"}},
+            "properties":{"kind":{"enum":["indirect_site","indirect-site"]},"site":{"pattern":"^0x[0-9a-fA-F]+$"}},
             "not":{"anyOf":[{"required":["target"]},{"required":["selector"]}]}}));
     }
     definition
@@ -312,6 +312,7 @@ fn tools(writable: bool) -> Value {
             json!({"left_ir":comparison_ir,"right_ir":comparison_ir,"options":{"type":"object","additionalProperties":false,"properties":{
                 "format":format,"observe":{"enum":["return","events","ram"]},
                 "registers":{"type":"array","items":string,"maxItems":64},
+                "zero_extend":{"type":"array","items":string,"maxItems":64,"description":"regN:bits entry zero-extension premises"},
                 "private_stack":{"type":"string","description":"regN:frame_bytes:alignment"},
                 "left_table":{"type":"string","description":"hex_address:hex_bytes"},
                 "right_table":{"type":"string","description":"hex_address:hex_bytes"},
@@ -378,7 +379,8 @@ fn tools(writable: bool) -> Value {
             }), &["observation"]),
         function_tool("explain_why", "Explain a decision in the startup image or an indirect site in the startup index. A unique indirect_site 0xPC needs no selector. For bbN and all other queries:",
             "target", json!({
-                "kind": {"type": "string", "enum": ["guarded_return", "l3_projection", "smt_proof", "indirect_site"]},
+                "kind": {"type": "string", "enum": ["guarded_return", "guarded-return", "l3_projection", "l3-projection",
+                    "smt_proof", "smt-proof", "smt-prune", "indirect_site", "indirect-site"]},
                 "site": string, "value": string, "format": format, "ram": boolean, "private_stack": boolean,
                 "synthesize": boolean,
                 "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
@@ -386,7 +388,7 @@ fn tools(writable: bool) -> Value {
     ];
     for (name, description) in [
         ("check_reach", "Check reachability: query is bbN, return, or 0xPC."),
-        ("check_bounds", "Check bounds and known bits: query is BLOCK:OPERAND."),
+        ("check_bounds", "Check bounds and known bits: query is BLOCK:OPERAND. return:REG joins every return."),
         ("check_assert", "Prove or refute a bit-vector formula: query is BLOCK:FORMULA."),
         ("check_depends_on", "Check dependence: query is BLOCK:OPERAND:INPUT."),
     ] {
@@ -407,6 +409,18 @@ fn tools(writable: bool) -> Value {
     }
     if writable { tools.extend(overlay::tools()); }
     for tool in &mut tools {
+        let name = tool["name"].as_str().expect("tool name");
+        if name == "compare_functions" {
+            let props = &mut tool["inputSchema"]["properties"];
+            let options = props["options"]["properties"].as_object().expect("comparison options").clone();
+            props.as_object_mut().expect("properties").extend(options);
+        } else if grouped_options(name) {
+            let props = &mut tool["inputSchema"]["properties"];
+            let mut options = props.as_object().expect("properties").clone();
+            options.retain(|key, _| option_field(key));
+            props["options"] = json!({"type":"object","additionalProperties":false,"properties":options,
+                "description":"Pass options here or at top level; do not repeat a field."});
+        }
         if has_index_metadata(tool["name"].as_str().expect("tool name")) {
             tool["inputSchema"]["properties"]["include_contracts"] = json!({"type": "boolean",
                 "description": "Include the full contract prose when index metadata applies."});
@@ -885,12 +899,52 @@ fn has_index_metadata(name: &str) -> bool {
     !matches!(name, "read_image_bytes" | "opt_ir" | "eval_ir" | "learn_machine" | "compare_functions")
 }
 
+fn grouped_options(name: &str) -> bool {
+    matches!(name, "check_assert" | "check_reach" | "check_bounds" | "check_depends_on" | "challenge_observation"
+        | "explain_why" | "decompile_pseudo" | "export_ir" | "specialize_function" | "slice_function" | "opt_ir" | "eval_ir")
+}
+
+fn option_field(key: &str) -> bool {
+    !matches!(key, "target" | "selector" | "ir" | "query" | "kind" | "site" | "value" | "observation"
+        | "direction" | "seed" | "include_contracts" | "options")
+}
+
+// Keep subjects/selectors outside options. The original deny_unknown_fields
+// deserializers still validate every option and enforce the same sandbox caps.
+fn normalize_options(name: &str, arguments: &mut Value) -> Result<(), InvalidParams> {
+    let Some(args) = arguments.as_object_mut() else { return Ok(()); };
+    if name == "compare_functions" {
+        let mut options = match args.remove("options") {
+            None => serde_json::Map::new(),
+            Some(Value::Object(fields)) => fields,
+            Some(_) => return Err(invalid("options must be an object")),
+        };
+        let mut fields = std::mem::take(args);
+        for key in ["left_ir", "right_ir"] {
+            if let Some(value) = fields.remove(key) { args.insert(key.into(), value); }
+        }
+        for (key, value) in fields {
+            if options.insert(key, value).is_some() { return Err(invalid("duplicate comparison option")); }
+        }
+        args.insert("options".into(), Value::Object(options));
+    } else if grouped_options(name) && let Some(options) = args.remove("options") {
+        let Value::Object(fields) = options else { return Err(invalid("options must be an object")); };
+        for (key, value) in fields {
+            if !option_field(&key) || args.insert(key, value).is_some() {
+                return Err(invalid("invalid or duplicate option"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let image = bound.map(|bound| bound.image);
     let ToolCall { name, mut arguments, .. } = parse(params)?;
+    normalize_options(&name, &mut arguments)?;
     let mut index_metadata = has_index_metadata(&name);
     let include_contracts = index_metadata && arguments.as_object_mut()
         .and_then(|args| args.remove("include_contracts"))

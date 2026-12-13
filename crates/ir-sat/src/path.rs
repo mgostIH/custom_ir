@@ -270,6 +270,7 @@ struct Target<'a> {
     outputs: &'a [&'a Operand],
     register_outputs: &'a [(RegId, Width)],
     bypass: bool,
+    first_visit: bool,
     selected_register: Option<(RegId, Width)>,
 }
 
@@ -318,7 +319,18 @@ pub(crate) fn encode_observation<'a>(
     if scope.function().blocks.get(block.0 as usize).is_none_or(|body| before.is_some_and(|i| i >= body.insts.len())) {
         return Err(format!("invalid projection site {site:?}"));
     }
-    encode_scope(scope, Target { block, before, outputs, register_outputs, bypass: false, selected_register: None }, coupled_ram, resume)
+    encode_scope(scope, Target { block, before, outputs, register_outputs, bypass: false, first_visit: false, selected_register: None }, coupled_ram, resume)
+}
+
+/// Entry-to-first-visit projection for witness search only. Never use as a
+/// projection of values across all visits to a loop.
+pub(crate) fn first_visit<'a>(scope: &Scope<'a, '_>, site: Site, params: &[&Operand]) -> Result<Encode<'a>, String> {
+    let (block, before) = match site {
+        Site::Inst(block, index) => (block, Some(index)),
+        Site::Term(block) => (block, None),
+    };
+    encode_scope(scope, Target { block, before, outputs: params, register_outputs: &[], bypass: false,
+        first_visit: true, selected_register: None }, false, None)
 }
 
 /// Project the selected observation, or returns whose prefixes avoid its block.
@@ -329,7 +341,7 @@ pub(crate) fn encode_dependence<'a>(
     scope: &Scope<'a, '_>, at: BlockId, outputs: &[&Operand], bypass: bool, selected_register: Option<(RegId, Width)>,
     resume: Option<(Solver, QueryBudget<'a>)>,
 ) -> Result<Encode<'a>, String> {
-    encode_scope(scope, Target { block: at, before: None, outputs, register_outputs: &[], bypass, selected_register }, true, resume)
+    encode_scope(scope, Target { block: at, before: None, outputs, register_outputs: &[], bypass, first_visit: false, selected_register }, true, resume)
 }
 
 /// Exits that do not establish either a normal return or the end of execution.
@@ -352,7 +364,10 @@ fn encode_scope<'a>(
     let options = EncodeOptions { coupled_ram, budget: scope.budget, ..scope.limits().into() };
     let inputs = Inputs {
         function: scope.function(), facts: scope.facts(), readonly: scope.readonly(),
-        frame: scope.frame(), ordinary_ram: scope.ordinary_ram() && (coupled_ram || scope.model_ram_values), check_completion: true,
+        // A first-visit hint can choose a concrete byte-RAM host even when
+        // the general contract permits other replies. Never use it to prove absence.
+        frame: scope.frame(), ordinary_ram: target.first_visit || scope.ordinary_ram() && (coupled_ram || scope.model_ram_values),
+        check_completion: true,
         guarded_calls: scope.guarded_calls,
         receipt_projection: scope.receipt_projection && !coupled_ram,
     };
@@ -374,7 +389,7 @@ pub(crate) fn encode<'a>(
     let options = options.into();
     let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None,
         receipt_projection: false };
-    encode_target(inputs, Target { block: at, before: None, outputs, register_outputs: &[], bypass: false, selected_register: None }, options, None)
+    encode_target(inputs, Target { block: at, before: None, outputs, register_outputs: &[], bypass: false, first_visit: false, selected_register: None }, options, None)
 }
 
 fn encode_target<'a>(
@@ -433,7 +448,7 @@ fn build<'a>(
     let traps: Vec<bool> = f.blocks.iter().enumerate().map(|(index, body)| {
         target.prefix(BlockId(index as u32), body).iter().any(traps_by_literal_mode)
     }).collect();
-    let plan = cfg::Plan::new(f, at, limits.max_blocks, &traps, target.bypass)?;
+    let plan = cfg::Plan::new(f, at, limits.max_blocks, &traps, target.bypass, target.first_visit)?;
     if !target.bypass && target.before.is_none() && (!facts.reachable(at) || target.outputs.iter().any(|arg| facts.operand(at, arg).is_none())) {
         return Err(Stop::Unsupported);
     }

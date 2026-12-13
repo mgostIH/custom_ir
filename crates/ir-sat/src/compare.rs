@@ -158,6 +158,9 @@ pub struct Contract<'a> {
     pub registers: BTreeSet<RegId>,
     /// Register widths supplied by the ABI, even when both bodies preserve a cell.
     pub entry_widths: BTreeMap<RegId, Width>,
+    /// Entry register values must be zero-extended from this many low bits.
+    /// No extension is inferred from a machine ABI or an access width.
+    pub zero_extend: BTreeMap<RegId, u16>,
     /// Nonwrapping accesses and indirect targets must be sign-extended from bit 47.
     /// An access wrapping the 64-bit address space faults unconditionally.
     pub canonical_48: bool,
@@ -179,6 +182,8 @@ pub struct Fault {
 #[derive(Debug)]
 pub enum Proof {
     Complete,
+    /// Complete paths after finite expansion; `None` denotes an unchanged side.
+    Specialized { residual_blocks: [Option<usize>; 2] },
     Lockstep { headers: [usize; 2], equalities: usize },
 }
 
@@ -198,7 +203,7 @@ pub enum Verdict {
 
 /// Only compare observations reconstructed by the two concrete interpreters.
 /// The order within a terminal snapshot is fixed for deterministic diagnostics.
-fn first_difference(c: &Contract, w: &RamCounterexample, faults: &[Option<Fault>; 2]) -> Option<String> {
+pub(crate) fn first_difference(c: &Contract, w: &RamCounterexample, faults: &[Option<Fault>; 2]) -> Option<String> {
     let (l, r) = (&w.left, &w.right);
     if c.observe != Observe::Return {
         for i in 0..l.events.len().max(r.events.len()) {
@@ -260,12 +265,8 @@ pub fn compare(left: &Function, right: &Function, contract: &Contract, limits: R
     }
     // A failed preservation obligation need not be reachable. Only a fresh query
     // from entry can give a replayable model (or exhaust all finite paths).
-    match relational::complete(functions, contract, limits) {
-        Ok(None) => Verdict::Equivalent(Proof::Complete),
-        Ok(Some((replay, faults))) => match first_difference(contract, &replay, &faults) {
-            Some(first) => Verdict::Divergent(Box::new(Divergence { first, faults, replay })),
-            None => unknown("replay", "no observed difference in concrete executions".into()),
-        },
+    match relational::complete(functions, contract, limits, why.is_some()) {
+        Ok(verdict) => verdict,
         Err(reason) => {
             if let Some(why) = why { return unknown("loop", format!("lockstep: {why}; entry: {reason}")); }
             let kind = if reason.contains("budget") || reason.contains("limit") { "budget" }

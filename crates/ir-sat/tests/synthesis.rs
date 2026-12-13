@@ -18,6 +18,45 @@ fn subject<T>(ir: &str, run: impl FnOnce(Scope<'_, '_>, &Synthesis) -> Result<T,
     run(Scope::new(&f, limits).with_solver_budget(&budget).with_synthesis(&trace), &trace)
 }
 
+#[test]
+fn first_header_visit_requires_a_guarded_entry_model() -> Result<(), String> {
+    let ir = "fn @guarded(%x:bv32) -> () {
+        entry:
+          %rare:bv1 = eq %x, 0x12345678:bv32
+          br_if %rare, header, done
+        header: jump header
+        done: ret
+    }";
+    subject(ir, |scope, _| {
+        let report = check::reach(&scope, BlockId(1))?;
+        let Verdict::Witnessed(run) = report else { panic!("{report:?}") };
+        assert_eq!(run.params[0].low_u64(), 0x12345678);
+        let empty = SolverBudget::new(0, 1000);
+        assert!(matches!(check::reach(&scope.with_solver_budget(&empty), BlockId(1))?, Verdict::Unknown(_)));
+        Ok(())
+    })
+}
+
+#[test]
+fn required_reach_can_choose_but_not_assume_a_concrete_memory_host() -> Result<(), String> {
+    use ir_core::provenance::Site;
+    let ir = "fn @guard() -> () {
+        entry:
+          %byte:bv8 = read_mem[bv8, le, align=1] 16:bv64
+          %rare:bv1 = eq %byte, 37:bv8
+          br_if %rare, hit, other
+        hit: ret
+        other: ret
+    }";
+    subject(ir, |scope, _| {
+        let report = check::reach_site_with_options(&scope, Site::Term(BlockId(1)),
+            check::CheckOptions { require_reachable: true })?;
+        let Verdict::Witnessed(run) = report.verdict else { panic!("{report:?}") };
+        assert_eq!(run.memory.get(&16), Some(&37));
+        Ok(())
+    })
+}
+
 fn result(scope: Scope<'_, '_>, at: BlockId) -> Result<(Verdict, Vec<String>), String> {
     let Term::Return(values) = &scope.function().blocks[at.0 as usize].term else { panic!("expected return") };
     let (verdict, proof) = check::assert_formula(&scope, at, &[vec![(&values[0], Cmp::Eq, Rhs::constant(0))]])?;

@@ -210,6 +210,7 @@ fn compare_inline_matches_cli_bytes_and_refuses_paths() {
     }), false);
     assert_eq!(serde_json::from_str::<Value>(output(&at_cap)).expect("report")["verdict"], "Equivalent");
     for arguments in [
+        json!({"left_ir":a,"right_ir":a,"format":"json","options":{"format":"text"}}),
         json!({"left_ir":a,"right_ir":a,"path":left}),
         json!({"left_ir":path_text(&left),"right_ir":a}),
         json!({"left_ir":a,"right_ir":a,"options":{"left_elf":left}}),
@@ -222,6 +223,74 @@ fn compare_inline_matches_cli_bytes_and_refuses_paths() {
     ] {
         let reply = mcp.request("tools/call", json!({"name":"compare_functions","arguments":arguments}));
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn finite_loop_comparison_and_return_union_match_cli() {
+    let dir = TempDir::new();
+    let left = dir.join("loop.ir");
+    let right = dir.join("flat.ir");
+    let rolled = "fn @rolled() -> bv32 {
+        entry:
+          %x:bv32 = read_reg[1, bv32]
+          jump header(0:bv32, %x)
+        header(%i:bv32, %v:bv32):
+          %more:bv1 = ult %i, 8:bv32
+          br_if %more, next, done
+        next:
+          %new:bv32 = add %v, 3:bv32
+          %j:bv32 = add %i, 1:bv32
+          jump header(%j, %new)
+        done: ret %v
+    }";
+    fs::write(&left, rolled).expect("loop");
+    let mut mcp = Client::start(&[]);
+    for (delta, status) in [(24, 0), (25, 1)] {
+        let flat = format!("fn @flat() -> bv32 {{ entry:
+          %x:bv32 = read_reg[1, bv32]
+          %byte:bv32 = and %x, 255:bv32
+          %y:bv32 = add %byte, {delta}:bv32
+          ret %y
+        }}");
+        fs::write(&right, &flat).expect("flat");
+        for format in ["json", "text"] {
+            let cli = binary().args(["compare","--left-ir",path_text(&left),"--right-ir",path_text(&right),
+                "--zero-extend","reg1:8","--format",format]).output().expect("CLI");
+            assert_eq!(cli.status.code(), Some(status), "{cli:?}");
+            let cli = std::str::from_utf8(&cli.stdout).expect("CLI output");
+            for args in [json!({"left_ir":rolled,"right_ir":flat,"zero_extend":["reg1:8"],"format":format}),
+                json!({"left_ir":rolled,"right_ir":flat,"options":{"zero_extend":["reg1:8"],"format":format}})] {
+                assert_tool_bytes(&mcp.tool("compare_functions", args, false), cli);
+            }
+            if status == 0 { assert!(cli.contains("specialized_complete_paths"), "{cli}"); }
+            if status == 1 { assert!(cli.contains("reg1 = 0x") && cli.contains("ir-eval"), "{cli}"); }
+        }
+        if status == 0 {
+            let unrestricted = mcp.tool("compare_functions", json!({"left_ir":rolled,"right_ir":flat,"format":"json"}), false);
+            let report: Value = serde_json::from_str(output(&unrestricted)).expect("comparison");
+            assert_eq!(report["verdict"], "Divergent", "{report}");
+        }
+    }
+    let exits = "fn @two(%p:bv1) -> () {
+        entry: br_if %p, a, b
+        a: write_reg[0, bv8] 7:bv8
+           ret
+        b: write_reg[0, bv8] 129:bv8
+           ret
+    }";
+    fs::write(&left, exits).expect("two returns");
+    for (query, expected) in [("return:reg0", json!([7,129])), ("bb1:reg0", json!([7,7]))] {
+        let cli = cli_output(&["check","--ir",path_text(&left),"--bounds",query,"--require-reachable","--format","json"]);
+        let report: Value = serde_json::from_str(&cli).expect("bounds");
+        assert_eq!(report["observations"][0]["outer"]["unsigned"], expected);
+        if query.starts_with("return") {
+            assert_eq!(report["observations"][0]["outer"]["signed"], json!([-127,7]));
+            assert_eq!(report["observations"][0]["outer"]["known_bits_zero_one"], json!([120,1]));
+        }
+        let tool = mcp.tool("check_bounds", json!({"ir":exits,"query":query,"options":{"require_reachable":true,"format":"json"}}), false);
+        assert_tool_bytes(&tool, &cli);
     }
     mcp.finish();
 }
@@ -545,8 +614,10 @@ fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
     }
     for format in ["json", "text"] {
         let cli = cli_output(&["why","--indirect-site","--index",index,"--site","0x401180","--format",format]);
-        let args = json!({"kind":"indirect_site","site":"0x401180","format":format});
-        assert_tool_bytes(&client.tool("explain_why", args, false), &cli);
+        for kind in ["indirect_site","indirect-site"] {
+            let args = json!({"kind":kind,"site":"0x401180","options":{"format":format}});
+            assert_tool_bytes(&client.tool("explain_why", args, false), &cli);
+        }
     }
     let bad = client.request("tools/call", json!({"name":"explain_why","arguments":{"kind":"indirect_site","site":block}}));
     assert_eq!(bad["error"]["code"], -32602);
@@ -676,7 +747,7 @@ fn function_tools_accept_exactly_one_nonempty_selector_name() {
         let mut alternatives = vec![json!({"required":[primary]}), json!({"required":[alias]})];
         if name.starts_with("check_") { alternatives.push(json!({"required":["ir"]})); }
         if name == "explain_why" {
-            assert_eq!(schema["oneOf"][2]["properties"]["kind"]["const"], "indirect_site");
+            assert_eq!(schema["oneOf"][2]["properties"]["kind"]["enum"], json!(["indirect_site","indirect-site"]));
             assert_eq!(schema["oneOf"][2]["required"], json!(["site"]));
         } else { assert_eq!(schema["oneOf"], json!(alternatives)); }
         assert_eq!(schema["required"], match name {

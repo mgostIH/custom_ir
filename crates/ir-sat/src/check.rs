@@ -345,6 +345,12 @@ pub fn reach_site(scope: &Scope<'_, '_>, site: Site) -> Result<(Verdict, Option<
 
 /// Reachability as a two-dimensional report, including any loop certificate.
 pub fn reach_site_report(scope: &Scope<'_, '_>, site: Site) -> Result<CheckReport, String> {
+    reach_site_with_options(scope, site, CheckOptions::default())
+}
+
+/// When execution evidence is required, an imprecise memory path may
+/// additionally be witnessed on a concrete host, never refuted by that host.
+pub fn reach_site_with_options(scope: &Scope<'_, '_>, site: Site, options: CheckOptions) -> Result<CheckReport, String> {
     let at = match site { Site::Inst(at, _) | Site::Term(at) => at };
     let Some(block) = scope.function().blocks.get(at.0 as usize) else {
         return Err(format!("block {} does not exist", at.0));
@@ -355,12 +361,36 @@ pub fn reach_site_report(scope: &Scope<'_, '_>, site: Site) -> Result<CheckRepor
     if matches!(site, Site::Term(_)) && !scope.facts().reachable(at) {
         return Ok(Evidence { unreachable: true, ..Default::default() }.report(Verdict::Proved));
     }
+    let limits = scope.limits();
+    let local = path::SolverBudget::new(limits.max_calls, limits.max_ticks);
+    let scope = &scope.with_solver_budget(scope.budget.unwrap_or(&local));
     let params: Vec<Operand> = scope.function().params.iter().map(|p| Operand::Value(p.id)).collect();
     let outputs: Vec<&Operand> = params.iter().collect();
     let mut evidence = Evidence::default();
-    let verdict = search(scope, observation_point(site), replay::Outputs { operands: &outputs, registers: &[] }, 0, &[], &mut evidence, |_, _| None)?;
+    let point = observation_point(site);
+    let mut verdict = search(scope, point, replay::Outputs { operands: &outputs, registers: &[] }, 0, &[], &mut evidence, |_, _| None)?;
+    if options.require_reachable && !scope.model_ram_values
+        && matches!(verdict, Verdict::Unknown(Unknown::Imprecise(Some(Loss { cause: Cause::Load | Cause::RamAccess, .. }))))
+        && let Some(witness) = first_visit_witness(scope, point, &outputs)?
+    {
+        verdict = Verdict::Witnessed(witness);
+    }
     evidence.unreachable = matches!(verdict, Verdict::Proved);
     Ok(evidence.report(verdict))
+}
+
+fn first_visit_witness(scope: &Scope<'_, '_>, point: replay::Point, params: &[&Operand]) -> Result<Option<Witness>, String> {
+    let site = point.site();
+    let Encode::Projected(p) = path::first_visit(scope, site, params)? else { return Ok(None); };
+    // This model is only an entry hint. Even a lossy projection can supply
+    // a usable hint, but only the original execution can win.
+    let mut query = Queries::from_budget(p.solver, p.query_budget);
+    let Answer::Sat(model) = query.solve(&[p.guard])? else { return Ok(None); };
+    let executable = Executable::new(scope.function())?;
+    let observation = replay::Observation { scope, executable: &executable, site, operands: &[],
+        entry: &p.entry, inputs: &p.inputs, memory: &p.entry_memory, ram_reads: &p.ram_reads,
+        params: &p.outputs, words: &[] };
+    Ok(observation.validate_point(&query, &model, point, &[]).ok())
 }
 
 /// Whether `operand cmp rhs` holds at the terminator of `at` on every execution
@@ -506,7 +536,7 @@ fn assertion_reachability(
         }
     }
     if options.require_reachable && report.site_reachability == SiteReachability::Undetermined {
-        let reach = reach_site_report(scope, point.site())?;
+        let reach = reach_site_with_options(scope, point.site(), options)?;
         report.site_reachability = reach.site_reachability;
         match reach.verdict {
             Verdict::Witnessed(witness) => report.reachability_witness = Some(witness),
@@ -630,6 +660,10 @@ fn search(
         let goal = tactic::Goal { at, outputs: selected, kind };
         let before = tactic::Start::snapshot(scope);
         if let Some(w) = sample(true, evidence) {
+            goal.record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
+            return Ok(Verdict::Witnessed(w));
+        }
+        if checked == 0 && let Some(w) = first_visit_witness(scope, point, outputs.operands)? {
             goal.record(scope, tactic::Tactic::Replay, before, "witnessed", true, vec![]);
             return Ok(Verdict::Witnessed(w));
         }

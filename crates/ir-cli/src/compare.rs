@@ -33,6 +33,8 @@ Stage 2: relational behavior
       snapshots; then final public RAM. Default return. Host reads match by (ordinal, width).
   --register REG                 Repeatable; defaults to first ABI result for binaries,
       no registers for standalone IR. Use regN or an architectural name for binaries.
+  --zero-extend REG:BITS         Repeatable entry premise: bits above the low BITS are zero.
+      For narrow arguments only when guaranteed by the caller, never inferred.
   --private-stack REG:BYTES:ALIGN Hide [entry SP - BYTES, SP); aligned entry SP with room
       for that frame and 8 bytes above it, disjoint from immutable bytes. Aliases still modeled.
       For binaries [SP - BYTES, SP + 8) must lie in one 48-bit canonical half.
@@ -58,6 +60,7 @@ pub(super) struct Options {
     #[serde(deserialize_with = "present")]
     observe: Option<String>,
     registers: Vec<String>,
+    zero_extend: Vec<String>,
     #[serde(deserialize_with = "present")]
     private_stack: Option<String>,
     #[serde(deserialize_with = "present")]
@@ -204,7 +207,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
     let mut args = args.into_iter();
     let mut seen = BTreeSet::new();
     while let Some(flag) = args.next() {
-        if flag != "--register" && !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
+        if !matches!(flag.as_str(), "--register" | "--zero-extend") && !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
         let value = image_bytes::value(&flag, &mut args)?;
         match flag.as_str() {
             "--format" => o.format = match value.as_str() {
@@ -212,6 +215,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
             },
             "--observe" => o.observe = Some(value),
             "--register" => o.registers.push(value),
+            "--zero-extend" => o.zero_extend.push(value),
             "--private-stack" => o.private_stack = Some(value),
             "--left-table" => o.left_table = Some(value),
             "--right-table" => o.right_table = Some(value),
@@ -249,7 +253,7 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
         .filter_map(|(flag, q)| q.as_deref().map(|v| (flag, v)));
     let property = queries.next();
     if queries.next().is_some() || property.is_some() && (o.private_stack.is_some() || !o.registers.is_empty()
-        || o.left_table.is_some() || o.right_table.is_some() || o.max_blocks.is_some() || o.observe.is_some()) {
+        || !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() || o.max_blocks.is_some() || o.observe.is_some()) {
         return Err("select a single shared query or a behavioral contract, not both".into());
     }
     let matched = match &sources {
@@ -325,6 +329,13 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     if o.registers.len() > 64 { return Err("at most 64 observed registers".into()); }
     let mut registers = o.registers.iter().map(|name| reg(name)).collect::<Result<BTreeSet<_>, _>>()?;
     if registers.is_empty() && let Some(abi) = abi { registers.extend(abi.results.first()); }
+    if o.zero_extend.len() > 64 { return Err("at most 64 register premises".into()); }
+    let mut zero_extend = BTreeMap::new();
+    for spec in &o.zero_extend {
+        let (name, bits) = spec.split_once(':').ok_or("expected REG:BITS")?;
+        let bits = bits.parse::<u16>().map_err(|_| "invalid zero-extension width")?;
+        if zero_extend.insert(reg(name)?, bits).is_some() { return Err(format!("duplicate zero-extension for {name}")); }
+    }
     let private_stack = if let Some(stack) = &o.private_stack {
         let mut parts = stack.split(':');
         let sp = reg(parts.next().expect("register"))?;
@@ -333,7 +344,7 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
         if parts.next().is_some() { return Err("expected REG:BYTES:ALIGN".into()); }
         Some(PrivateStack { sp, frame, alignment })
     } else { None };
-    let entry_widths = registers.iter().copied().chain(private_stack.map(|p| p.sp))
+    let entry_widths = registers.iter().chain(zero_extend.keys()).copied().chain(private_stack.map(|p| p.sp))
         .filter_map(|id| arch?.register(id).map(|desc| (id, desc.width))).collect();
     let mode = o.observe.as_deref().unwrap_or("return");
     let observe = match mode { "return" => Observe::Return, "events" => Observe::Events, "ram" => Observe::Ram,
@@ -343,7 +354,7 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     let limits = RamLimits { max_blocks, ..RamLimits::default() };
     let [left, right] = sources;
     left.with_prepared(o.left_table.as_deref(), |l| right.with_prepared(o.right_table.as_deref(), |r| {
-        let c = Contract { registers, observe, private_stack, entry_widths, canonical_48: abi.is_some(), ..Contract::default() };
+        let c = Contract { registers, observe, private_stack, entry_widths, zero_extend, canonical_48: abi.is_some(), ..Contract::default() };
         compare_subjects(l, r, c, abi.map(|a| a.name), mode, limits)
     }))
 }
@@ -358,11 +369,12 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
             Verdict::Equivalent(proof) => {
                 let proof = match proof {
                     Proof::Complete => json!({"method":"complete_paths"}),
+                    Proof::Specialized { residual_blocks } => json!({"method":"specialized_complete_paths","residual_blocks":residual_blocks}),
                     Proof::Lockstep { headers, equalities } => json!({"method":"lockstep_induction","headers":headers,"equalities":equalities}),
                 };
                 json!({"verdict":"Equivalent","proof":proof})
             }
-            Verdict::Divergent(w) => divergence(&w),
+            Verdict::Divergent(w) => divergence(&w, abi.map(|_| &arch_x86::X86 as &dyn arch_common::Lifter)),
             Verdict::Unknown { kind, reason } => unknown(kind, &reason),
         }
     };
@@ -371,6 +383,7 @@ fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi
         "scope":if abi.is_some() { "closed canonical x86-64 discovery L1; loader immutable bytes override mutable RAM; nonwrapping access ranges and near targets sign-extended from bit 47" }
             else { "supplied L1; indirect jumps are terminal" },
         "abi":abi, "observe":mode, "abi_register_widths":c.entry_widths,
+        "zero_extended_from_bits":c.zero_extend,
         "inputs":"shared parameters by position, registers by id, mutable RAM by address, host reads by ordinal and width; devices/barriers replace registers by ordinal",
         "parameter_widths":l.function.params.iter().map(|p|p.width).collect::<Vec<_>>(),
         "return_widths":l.function.returns, "registers":c.registers.iter().map(|r|r.0).collect::<Vec<_>>(),
@@ -408,9 +421,18 @@ fn execution(o: &RamOutcome, fault: Option<Fault>) -> Value {
     json!({"replayed_by":"ir-eval","exit":exit,"registers":registers(&o.registers),"events":events,"public_ram":o.memory})
 }
 
-fn divergence(d: &Divergence) -> Value {
+fn divergence(d: &Divergence, arch: Option<&dyn arch_common::Lifter>) -> Value {
     let w = &d.replay;
+    let describe = |bank: &BTreeMap<RegId, Bits>, values: &[Bits]| {
+        bank.iter().map(|(&id, b)| format!("{} = {}", check::register_name(arch, id), check::hex(b)))
+            .chain(values.iter().enumerate().map(|(i, b)| format!("[{i}] = {}", check::hex(b))))
+            .collect::<Vec<_>>().join(", ")
+    };
+    let result = |o: &RamOutcome| describe(&o.registers, match &o.exit {
+        RamExit::Return(v) => v, RamExit::IndirectJump(_) | RamExit::Fault => &[],
+    });
     json!({"verdict":"Divergent","first_difference":d.first,
+        "witness":{"input":describe(&w.registers, &w.inputs),"left":result(&w.left),"right":result(&w.right)},
         "input":{"parameters":w.inputs.iter().map(bits).collect::<Vec<_>>(),"registers":registers(&w.registers),
             "ram":w.memory,"default_byte":w.default_byte,
             "host_reads":w.host_reads.iter().map(|(&(i,_),v)|json!({"ordinal":i,"bits":bits(v)})).collect::<Vec<_>>(),

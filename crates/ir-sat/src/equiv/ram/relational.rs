@@ -1,7 +1,7 @@
 //! Paired acyclic segments over the RAM executor. Cut states are not terminal
 //! states: a proof covers every path to either an exit or the next paired cut.
 use super::*;
-use crate::compare::{Contract, Observe};
+use crate::compare::{Contract, Divergence, Observe, Proof, Verdict, first_difference};
 
 pub(crate) fn header(f: &Function) -> Result<Option<usize>, ()> {
     let ranks = rpo_ranks(f);
@@ -42,6 +42,17 @@ fn engine(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Engine,
     // Visibility only: even an arbitrary computed address can alias a frame slot.
     e.deps = None;
     e.canonical_48 = c.canonical_48;
+    for (&id, &bits) in &c.zero_extend {
+        let Some(&word) = e.initial.get(&id) else { return Err(format!("contract: unknown reg{}", id.0)); };
+        let width = e.s.width(word);
+        if bits == 0 || u32::from(bits) >= width {
+            return Err(format!("contract: zero-extension source must be narrower than reg{} ({width} bits)", id.0));
+        }
+        let high = e.s.extract(word, width - 1, bits.into());
+        let zero = e.s.bv_zero(width - u32::from(bits));
+        let extended = e.s.eq(high, zero);
+        e.domain = e.s.and2(e.domain, extended);
+    }
     if let Some((lo, _, sp)) = e.window {
         let s = &mut e.s;
         let sp = low(s, sp, 64);
@@ -159,16 +170,36 @@ impl Engine {
     }
 }
 
-type Replay = (RamCounterexample, [Option<Fault>; 2]);
+// The comparison host supplies flat byte RAM and non-mutating input reads.
+// Do not license fault-free loads or assume any register values. Only take
+// a finite expansion: a widened loop still needs the ordinary path bound.
+fn expand(f: &Function, sp: Option<RegId>, limits: RamLimits) -> Result<Option<Function>, String> {
+    use ir_passes::specialize::{Budget, Closed, specialize_closed};
+    if matches!(header(f), Ok(None)) { return Ok(None); }
+    let mut budget = Budget::default();
+    budget.max_blocks = budget.max_blocks.min(limits.max_states);
+    budget.max_visits_per_block = budget.max_visits_per_block.min(limits.max_blocks);
+    let residual = specialize_closed(f, &Default::default(), &BTreeMap::new(), &ir_passes::ReadOnlyImage::new(&[])?,
+        budget, Closed { stack_pointer: sp, ..Closed::default() }, &mut |_, _| None)?;
+    Ok((!residual.stats.budget_hit && matches!(header(&residual.function), Ok(None))).then_some(residual.function))
+}
 
-pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Option<Replay>, String> {
+pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits, loops: bool) -> Result<Verdict, String> {
     let mut e = engine(fs, c, limits)?;
-    let sides = e.pair(fs, c, limits, None, [None, None])?;
+    // Keep the original joint entry bank and replay both original functions,
+    // even if specialization removes a register read or a branch.
+    let sp = c.private_stack.map(|p| p.sp).filter(|r| e.s.width(e.initial[r]) == 64);
+    let expanded = if loops { [expand(fs[0], sp, limits)?, expand(fs[1], sp, limits)?] } else { [None, None] };
+    let bodies = std::array::from_fn(|i| expanded[i].as_ref().unwrap_or(fs[i]));
+    let sides = e.pair(bodies, c, limits, None, [None, None])?;
     let [l, r] = &sides;
     let bad = e.violation(&sides, c);
     let Some(mut model) = solve(&mut e.s, &[e.domain, bad])? else {
         e.require_domain(fs, c, limits, &[l.covered, r.covered], None)?;
-        return Ok(None);
+        let proof = if expanded.iter().any(Option::is_some) {
+            Proof::Specialized { residual_blocks: expanded.each_ref().map(|f| f.as_ref().map(|f| f.blocks.len())) }
+        } else { Proof::Complete };
+        return Ok(Verdict::Equivalent(proof));
     };
     if [l.covered, r.covered].iter().any(|&t| model.eval_bool(&e.s, t) != Some(true)) {
         // A clipped path is not a counterexample. Look for an actual mismatch on
@@ -176,7 +207,11 @@ pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> R
         model = solve(&mut e.s, &[e.domain, bad, l.covered, r.covered])?
             .ok_or("block or state budget exhausted")?;
     }
-    e.witness(&model, fs, &BTreeMap::new(), limits, Some(c)).map(Some)
+    let (replay, faults) = e.witness(&model, fs, &BTreeMap::new(), limits, Some(c))?;
+    Ok(match first_difference(c, &replay, &faults) {
+        Some(first) => Verdict::Divergent(Box::new(Divergence { first, faults, replay })),
+        None => Verdict::Unknown { kind: "replay", reason: "no observed difference in concrete executions".into() },
+    })
 }
 
 /// One candidate equality, true by construction on entry (identical terms).

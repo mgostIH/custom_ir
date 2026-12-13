@@ -877,8 +877,17 @@ impl Engine {
                         let raw = state.operand(s, &inst.args[0]);
                         let address = low(s, raw, 64);
                         let mut fault = self.access(state.path, address, raw, state.sp_branched, *access)?;
+                        // The comparison domain excludes immutable bytes throughout
+                        // [entry SP - frame, entry SP + 8). Only skip image lookup
+                        // when the entire access has a proved constant displacement.
+                        let overlay = comparison.filter(|_| !self.window.is_some_and(|(lo, size, _)| {
+                            let offset = self.s.bvsub(address, lo);
+                            self.s.bv_value(offset).is_some_and(|v| {
+                                u128::from(v.low_u64()) + u128::from(access.width.bits() / 8) <= u128::from(size) + 8
+                            })
+                        }));
                         let write = matches!(inst.op, Op::WriteMem(_));
-                        if let Some((side, _)) = comparison {
+                        if let Some((side, _)) = overlay {
                             let bytes = usize::from(access.width.bits() / 8);
                             let spans = side.image.0.len();
                             if write {
@@ -929,7 +938,7 @@ impl Engine {
                                 let k = match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u64;
                                 let offset = s.bv_u64(k, 64);
                                 let at = s.bvadd(address, offset);
-                                let byte = match comparison {
+                                let byte = match overlay {
                                     Some((side, image)) => {
                                         let (byte, hit) = side.load(s, at, state.memory, image);
                                         if let Some(hit) = hit {

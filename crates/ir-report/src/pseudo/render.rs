@@ -1316,11 +1316,19 @@ impl<'a> Listing<'a, '_, '_> {
         let width = self.values.width(a);
         if op == Binary::Add && !self.opts.strict {
             for (base, addend) in [(a, b), (b, a)] {
+                let addend = resolve_alias(&self.aliases, addend);
                 if let Some(bits) = self.values.bits(addend) && let Some(magnitude) = negative_addend(bits) {
                     write!(out, "(")?;
                     self.operand(out, base, false)?;
                     if let Some(wide) = magnitude.as_biguint() {
                         return write!(out, " - 0x{wide:x}:{width})");
+                    }
+                    // A typed entry pointer fixes the modular width of a
+                    // displacement. Do not elide the type on an arbitrary SSA sum.
+                    if matches!(width, Width::B32 | Width::B64) && magnitude.low_u64() <= u16::MAX.into()
+                        && self.entry_param(base).is_some()
+                    {
+                        return write!(out, " - {:#x})", magnitude.low_u64());
                     }
                     return write!(out, " - {:#x}:{width})", magnitude.low_u64());
                 }
@@ -1385,6 +1393,12 @@ impl<'a> Listing<'a, '_, '_> {
             write!(out, "; base=")?;
             self.exact_value(out, base)?;
             write!(out, " */")?;
+        } else if !self.opts.strict && store && width == self.input.abi.pointer_width
+            && let Some(reg) = self.entry_param(addr)
+        {
+            // Same width spelling as a local store. The entry parameter is
+            // already typed; retain the access width, endianness and alignment.
+            write!(out, "{width} *{}", self.entry_name(reg))?;
         } else if !self.opts.strict && !store {
             write!(out, "*")?;
             if self.entry_param(addr).is_some() {

@@ -3906,6 +3906,22 @@ entry:
 }
 
 #[test]
+fn typed_entry_store_and_displacement_preserve_access_details() {
+    let f = Fixture::new("fn @place() -> bv64 {
+        entry:
+          %p:bv64 = read_reg[1, bv64]
+          write_mem[bv64, be, align=8] %p, 7:bv64
+          %prev:bv64 = add %p, 0xfffffffffffffff8:bv64
+          ret %prev
+    }");
+    let text = f.show(false);
+    assert!(text.contains("bv64 *entry_rcx /* be align=8 */ = 0x7:bv64"), "{text}");
+    assert!(text.contains(" - 0x8)"), "{text}");
+    let strict = f.show(true);
+    assert!(strict.contains("*(bv64*)(%0) /* be align=8 */") && strict.contains("0xfffffffffffffff8:bv64"), "{strict}");
+}
+
+#[test]
 fn struct_field_rewrite_uses_offset_zero_and_removes_address_only_producers() {
     let text = Fixture::new("fn @fields() -> (bv64, bv64) {
 entry:
