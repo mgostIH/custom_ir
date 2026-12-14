@@ -944,9 +944,7 @@ pub fn run(
         semantic.admission = admission;
         semantic.memory_regions = vec![ir_index::GlobalRegion { start: mapping.guest.pc, end }];
         semantic.code_ranges = data_partitions.iter().map(|r| (r.start, r.end)).collect();
-        if rom.is_some() {
-            semantic.boot_rodata = effective_readonly.iter().map(|&(start, bytes)| (start, start + bytes.len() as u64)).collect();
-        }
+        semantic.boot_rodata = effective_readonly.iter().map(|&(start, bytes)| (start, start + bytes.len() as u64)).collect();
         semantic.assumptions = AnalysisAssumptions {
             frame, assume_aligned_loads: aligned, private_stack_values: build.private_stack_values,
             seed_parameter_tables, ..Default::default()
@@ -985,22 +983,8 @@ pub fn run(
         let in_code = |target| code_end(code, target).is_some();
         let seeds = seed_parameter_tables.then_some(&in_code as &dyn Fn(Address) -> bool);
         build.memory_regions = &header.semantic_contract.memory_regions;
-        let (mut functions, mut profile, products) = whole::build_products(&entries, &O32, image.readonly, limits, build, seeds, discover)?;
-        if rom.is_some() && boot_memory != BootMemory::Mutable {
-            // The CFG is closed under the declared memory model, not an
-            // unconditional assertion about the contents of live RDRAM.
-            for site in functions.iter_mut().flat_map(|f| f.indirect_sites.iter_mut().flatten()) {
-                if site.targets.is_empty() || site.kind != ir_index::SiteKind::IndirectJump
-                    || site.origin != ir_index::SiteOrigin::Table { continue; }
-                site.evidence.boot_memory = Some(boot_memory);
-                if site.completeness == ir_index::Completeness::Exhaustive {
-                    site.completeness = ir_index::Completeness::Corroborated;
-                    site.reason = Some("immutable_boot_rodata_contract".into());
-                    profile.indirect.closed -= 1;
-                    profile.indirect.partial += 1;
-                }
-            }
-        }
+        build.boot_memory = (rom.is_some() && boot_memory != BootMemory::Mutable).then_some(boot_memory);
+        let (functions, profile, products) = whole::build_products(&entries, &O32, image.readonly, limits, build, seeds, discover)?;
         timing.decode_us = decode_us.into_inner();
         timing.canonical_us = canonical_us.into_inner();
         let snapshot = Index {
@@ -1196,6 +1180,35 @@ mod tests {
         assert_eq!(jump.completeness, ir_index::Completeness::Corroborated);
         assert!(jump.evidence.boot_memory.is_some());
         assert!(build(&["--immutable-boot-rodata", "8000103c..80001048"]).is_err());
+        for (shift, transfer) in [(0x0004_50c0, 0x0140_0008), (0x0004_5080, 0x0140_f809), (0x0004_50c0, 0x0140_f809)] {
+            let mut rom = fs::read(&path)?;
+            rom.truncate(image::BOOT_START);
+            let mut data = words.to_vec();
+            data[3] = shift;
+            data[7] = transfer;
+            if shift == 0x0004_50c0 { data.insert(16, 0); }
+            data.push(0x8000_2000);
+            rom.extend(data.into_iter().flat_map(u32::to_be_bytes));
+            fs::write(&path, rom)?;
+            let idx = build(&["--immutable-boot-rodata", "8000103c..80001048"])?;
+            let s = idx.functions[0].indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 28))).ok_or("computed site")?;
+            assert_eq!(s.targets.len(), 2, "{s:?}");
+            assert_eq!(s.completeness, ir_index::Completeness::Corroborated, "{s:?}");
+            assert_eq!(s.evidence.load_source, Some(ir_analysis::Pc(0, root + 24)));
+            assert!(s.evidence.boot_memory.is_some(), "{s:?}");
+        }
+        for (op, dependent) in [(0x8c2a_103c, true), (0x242a_102c, false)] {
+            let mut rom = fs::read(&path)?;
+            rom.truncate(image::BOOT_START);
+            let mut data = words;
+            data[..6].copy_from_slice(&[0x3c01_8000, op, 0x0140_f809, 0, 0x03e0_0008, 0]);
+            rom.extend(data.into_iter().flat_map(u32::to_be_bytes));
+            fs::write(&path, rom)?;
+            let idx = build(&["--immutable-boot-rodata", "8000103c..80001044"])?;
+            let s = idx.functions[0].indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 8))).ok_or("folded site")?;
+            assert_eq!(s.evidence.boot_memory.is_some(), dependent, "{s:?}");
+            assert_eq!(s.completeness == ir_index::Completeness::Corroborated, dependent, "{s:?}");
+        }
         Ok(())
     }
 

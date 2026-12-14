@@ -256,6 +256,31 @@ fn a_store_through_a_two_place_return_is_recorded_and_shown() -> Result<(), Stri
 }
 
 #[test]
+fn display_omissions_and_unconstrained_stack_indices_never_prove_disjointness() -> Result<(), String> {
+    let body = "fn @uncertain() -> () {
+        entry:
+            %x: bv32 = read_reg[0, bv32]
+            %cond: bv1 = eq %x, 0:bv32
+            %p: bv32 = select %cond, 0x20:bv32, 0x2000000:bv32
+            %v: bv8 = read_mem[bv8, le, align=1] %p
+            %sp: bv32 = read_reg[13, bv32]
+            %scaled: bv32 = shl %x, 2:bv32
+            %dst: bv32 = add %sp, %scaled
+            write_mem[bv8, le, align=1] %dst, %v
+            ret
+        }";
+    let (rows, _) = whole::build(&BTreeMap::from([named(MAIN, "uncertain")]), &AAPCS, &[],
+        Limits::default(), |entry| root(entry, &[(MAIN, body)]))?;
+    let f = summary(&rows, MAIN);
+    assert!(f.failure.is_none());
+    for fp in [&f.direct_globals, &f.transitive_globals] {
+        assert!(fp.may_read(0x20..0x21) && fp.may_read(0x0200_0000..0x0200_0001));
+        assert!(fp.may_write(0x0300_0010..0x0300_0011));
+    }
+    Ok(())
+}
+
+#[test]
 fn unknown_causes_distinguish_load_depth_and_origin_set_caps() -> Result<(), String> {
     let deep = "fn @deep() -> () {
         entry:

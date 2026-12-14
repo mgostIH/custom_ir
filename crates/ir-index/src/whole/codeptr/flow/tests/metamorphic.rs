@@ -61,7 +61,7 @@ fn spill_and_object_layouts_preserve_only_intact_dispatch_evidence() -> Result<(
                     reader.facts.table_stores.push((stamp, 0x4000));
                     reader.facts.table_store_offsets.push((stamp, 0));
                     let items = BTreeMap::from([(owner, reader), (method, collected())]);
-                    let mut joined = super::super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+                    let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
                         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
                     resolve(&catalog, &items, &mut joined, abi, &image, None, None, &|_| Default::default(), Transport::default());
                     let row = &joined.records[&owner][0];

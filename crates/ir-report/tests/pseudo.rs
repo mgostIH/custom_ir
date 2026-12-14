@@ -1534,6 +1534,7 @@ done:
         },
         functions: vec![
             FunctionSummary {
+                transitive_globals: ir_index::GlobalFootprint::unknown(),
                 entry: ENTRY.into(),
                 name: "entry".into(),
                 blocks: 3,

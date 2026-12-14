@@ -1299,7 +1299,7 @@ impl Selector {
     fn selects_layout(self, layout: &Layout<'_>, range: &Range<u128>) -> bool {
         match self {
             Self::Address(_) => layout.coordinate_matches(range),
-            Self::Symbol(extent) => layout.extent == Some(extent)
+            Self::Symbol(extent) => layout.identity == Some(extent)
                 || (layout.extent.is_none() || extent.1 == 0) && layout.coordinate_matches(range),
             Self::Human(base, kind) => (layout.base == base || layout.anchors.contains(&base)) && kind == layout_kind(layout),
             Self::Range(..) | Self::Hardware(_) => false,
@@ -1333,7 +1333,7 @@ fn layout_title(
         write!(out, "global {:#x}", layout.base)?;
     }
     if let Some(extent) = layout.extent {
-        if let Some(aliases) = symbols.get(&extent) {
+        if let Some(aliases) = layout.identity.and_then(|key| symbols.get(&key)) {
             for (alias, origin) in aliases {
                 write!(out, " {alias} [{origin}]")?;
             }

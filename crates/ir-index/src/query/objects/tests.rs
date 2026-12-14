@@ -34,6 +34,15 @@ fn query(index: &Index, option: &str, name: &str, hops: usize) -> Result<Value, 
 }
 
 #[test]
+fn touches_uses_the_same_lossless_pc_encoding_as_object_reports() -> Result<(), String> {
+    let high = 0xffff_ffff_8000_4200;
+    let idx = index(vec![function(high, "High")]);
+    let found = query(&idx, "--touches", "fn:High", 1)?;
+    assert_eq!(found["candidates"][0]["entry"][1], "0xffffffff80004200");
+    Ok(())
+}
+
+#[test]
 fn signed_fields_and_abi_names_survive_text_and_json() -> Result<(), String> {
     let mut f = function(0x100, "Writer");
     f.inputs = vec![1];

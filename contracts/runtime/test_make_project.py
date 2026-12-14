@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from make_project import bind
+from make_project import INDEX_VERSION, bind
 
 
 class LocalElfSymbols(unittest.TestCase):
@@ -36,7 +36,7 @@ class LocalElfSymbols(unittest.TestCase):
         identity = {"isa": "x86", "abi": "sysv"}
         with gzip.open(index, "wt", encoding="utf-8") as out:
             for row in [
-                {"kind": "header", "version": 22, "header": {"semantic_contract": {
+                {"kind": "header", "version": INDEX_VERSION, "header": {"semantic_contract": {
                     "sha1": sha1, **identity, "placement": {"kind": "elf64", "load_base": bias,
                         "mode": "position_independent" if bias else "fixed"}}}},
                 {"kind": "function", "data": {"name": "runtime", "entry": [0, entry + row_delta]}},
@@ -49,6 +49,17 @@ class LocalElfSymbols(unittest.TestCase):
             with pack.open("a", encoding="utf-8") as out:
                 out.write('{"symbol":"alias","noreturn":true}\n')
         return index, pack, elf, entry
+
+    def test_current_writer_and_previous_schema(self):
+        index, pack, elf, placed = self.fixture()
+        subprocess.run(["cargo", "run", "--locked", "--quiet", "-p", "ir-cli", "--bin", "custom-ir", "--",
+                        "inspect", "--elf", elf, "--index-all", "--index-out", index],
+                       cwd=Path(__file__).resolve().parents[2], check=True)
+        self.assertIn(placed, bind(index, pack, True, elf=elf)[1])
+        with gzip.open(index, "wt", encoding="utf-8") as out:
+            out.write(json.dumps({"kind": "header", "version": INDEX_VERSION - 1}) + "\n")
+        with self.assertRaisesRegex(ValueError, "unsupported index version"):
+            bind(index, pack)
 
     def test_requires_the_placed_definition_not_an_overridden_entry_label(self):
         bias = 0x70000000

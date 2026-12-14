@@ -29,6 +29,7 @@ impl Pairs {
     fn merge_status(&mut self, values: &Values) {
         self.out.exhaustive &= values.exhaustive;
         self.out.missing_memory |= values.missing_memory;
+        self.out.immutable_read |= values.depends_on_memory && !values.values.is_empty();
         self.out.truncated |= values.truncated;
     }
 

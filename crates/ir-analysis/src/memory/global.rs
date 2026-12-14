@@ -87,6 +87,11 @@ impl GlobalFootprint {
     /// Per direction. Overflow widens to unknown, never a silently truncated set.
     pub const LIMIT: usize = 64;
 
+    /// The conservative closure for a body with unresolved effects.
+    pub fn unknown() -> Self {
+        Self { reads: vec![GlobalSpan::UnknownGlobal], writes: vec![GlobalSpan::UnknownGlobal] }
+    }
+
     pub fn may_read(&self, bytes: Range<u64>) -> bool {
         self.reads.iter().any(|span| span.may_overlap(bytes.clone()))
     }

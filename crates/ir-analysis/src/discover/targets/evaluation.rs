@@ -296,8 +296,8 @@ impl<'f> Query<'_, 'f, '_> {
                 out.truncated = true;
                 break;
             }
-            if self.table_extent.is_some_and(|(load, _, end)| load == key.1
-                && addr.checked_add(u64::from(access.width.bits() / 8)).is_none_or(|past| past > end))
+            if self.table_extent.is_some_and(|(load, start, end)| load == key.1
+                && (addr < start || addr.checked_add(u64::from(access.width.bits() / 8)).is_none_or(|past| past > end)))
             {
                 out.exhaustive = false;
                 out.missing_memory = true;

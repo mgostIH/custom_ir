@@ -150,6 +150,8 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         // Each root's discovery admits only that root: one discovery at a time.
         let decoder = std::sync::Mutex::new(&mut decoder);
         return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
+            // A raw cartridge supplies no independent function boundary catalog.
+            verified_entry: &|_| false,
             decode_admission: admission,
             image,roots:names.clone(),names:&names,objects:Vec::new(),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&[],initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},false,|root, at| {
             let mut decoder = decoder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

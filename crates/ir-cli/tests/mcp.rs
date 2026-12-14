@@ -735,6 +735,7 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
     let archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "gba", arch_gba::AAPCS.name,
         ir_index::ImagePlacement::Cartridge { load_base: 0x1000 }), ..Default::default() },
         functions: vec![FunctionSummary { entry: pc(0x1000), name: "owner".into(), blocks: 1, ops: 4,
+            transitive_globals: ir_index::GlobalFootprint::unknown(),
             calls: vec![CallEdge { source: pc(0x1020), target: pc(0x1100), kind: EdgeKind::Direct, location: None, reads: None,
                 args: vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 42 } }] }],
             indirect_sites: Some(sites), ..Default::default() },
@@ -828,7 +829,8 @@ fn unplaced_index_uses_startup_trace_base_and_does_not_compare_relocated_words()
     let dir = TempDir::new();
     let (index,trace) = (dir.join("raw.index"),dir.join("aslr.json"));
     let sha = "b".repeat(40);
-    let mut caller = FunctionSummary { name:"caller".into(),entry:Pc(0,0x5000),blocks:1,ops:4,..Default::default() };
+    let mut caller = FunctionSummary { name:"caller".into(),entry:Pc(0,0x5000),blocks:1,ops:4,
+        transitive_globals: ir_index::GlobalFootprint::unknown(), ..Default::default() };
     caller.calls.push(CallEdge { source:Pc(0,0x5008),target:Pc(0,0x5100),kind:EdgeKind::Direct,location:None,reads:None,
         args:vec![CallSiteArg { register:arch_x86::SYSV.args[0].0,value:CallArgValue::Const { v:0x5200 } }] });
     caller.indirect_sites = Some(vec![ir_index::IndirectRecord { block:None, source:Some(Pc(0,0x5010)),
@@ -1127,6 +1129,7 @@ fn open_breakdown_matches_cli_scorecard_and_mcp_in_archive_and_qidx() {
         semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "x86", "sysv", Default::default()),
         ..Header::default()
     }, functions: vec![FunctionSummary { entry, name: "dispatcher".into(), blocks: 6,
+        transitive_globals: ir_index::GlobalFootprint::unknown(),
         indirect_sites: Some((0..6).map(|block| IndirectRecord { block: Some(block),
             source: Some(Pc(0, entry.1 + 4 * u64::from(block))), kind: SiteKind::IndirectJump,
             origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
@@ -1885,6 +1888,8 @@ fn audit_cli_and_mcp_share_index_budgets_and_json() {
     assert_tool_bytes(&mcp.tool("audit", json!({"mode":"arithmetic_anomalies", "max_functions":1, "format":"json"}), false), &bounded);
     let bounded: Value = serde_json::from_str(&bounded).expect("bounded");
     assert_eq!(bounded["visited"], 1, "{bounded}");
+    assert_eq!(bounded["max_lift_attempts"], 4);
+    assert!(matches!(bounded["lift_attempts"].as_u64(), Some(1..=4)));
     assert!(bounded["inspected"][0][1].as_u64().expect("inspected body") >= eval_elf::DECRYPT);
     let clean: Value = serde_json::from_str(&cli_output(&["audit",index,"--outlier-callers","--format","json"])).expect("clean");
     assert_eq!(clean["outliers"], json!([]));
@@ -1901,6 +1906,38 @@ fn audit_cli_and_mcp_share_index_budgets_and_json() {
     ] {
         let reply = mcp.request("tools/call", json!({"name":"audit","arguments":args}));
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn arithmetic_prefilter_and_failed_lifts_are_independently_bounded() {
+    let dir = TempDir::new();
+    let (binary, archive) = (dir.join("audit.elf"), dir.join("audit.index"));
+    let (elf, file) = (path_text(&binary), path_text(&archive));
+    fs::write(elf, eval_elf::image()).expect("image");
+    eval_elf::build_index(elf, file);
+    let mut index = Index::read(fs::read(file).expect("index").as_slice()).expect("header");
+    index.functions = (0..12).map(|i| FunctionSummary {
+        entry: Pc(0, 0x1000 + i), name: format!("candidate{i}"), blocks: 1,
+        local_unresolved: i < 2, transitive_globals: ir_index::GlobalFootprint::unknown(), ..Default::default()
+    }).collect();
+    index.write(File::create(file).expect("file")).expect("rows");
+    let mut mcp = Client::start(&["--index", file, "--elf", elf]);
+    let args = ["audit", file, "--elf", elf, "--arithmetic-anomalies", "--format", "json", "--max-results", "1"];
+    for (flags, params, n) in [
+        (&["--max-functions", "1"][..], json!({"mode":"arithmetic_anomalies", "max_results":1, "max_functions":1, "format":"json"}), 4),
+        (&["--function", "candidate0", "--function", "candidate1"][..], json!({"mode":"arithmetic_anomalies", "max_results":1,
+            "functions":["candidate0", "candidate1"], "format":"json"}), 0),
+    ] {
+        let cli = cli_output(&[args.as_slice(), flags].concat());
+        assert_tool_bytes(&mcp.tool("audit", params, false), &cli);
+        let r: Value = serde_json::from_str(&cli).expect("audit");
+        assert_eq!(r["prefiltered"], 2, "{r}");
+        assert_eq!(r["visited"], 0);
+        assert_eq!(r["lift_attempts"], n);
+        assert_eq!(r["lift_limit_reached"], n == 4);
+        assert_eq!(r["skipped"].as_array().expect("skips").len(), 1);
     }
     mcp.finish();
 }
@@ -2555,6 +2592,35 @@ fn bound_reports_reject_mismatched_mxcsr_and_n64_immutability_contracts() {
 }
 
 #[test]
+fn boot_rom_audit_uses_only_complete_admitted_words_and_discloses_the_premise() {
+    let dir = TempDir::new();
+    let rom = dir.join("boot.z64");
+    let index = dir.join("boot.index");
+    let (rom, index) = (path_text(&rom), path_text(&index));
+    let words = [0x2c81_0002, 0x1020_0007, 0, 0x0004_5080, 0x3c01_8000, 0x002a_0821,
+        0x8c2a_423c, 0x0140_0008, 0, 0x03e0_0008, 0, 0x03e0_0008, 0, 0x03e0_0008, 0,
+        0x8000_422c, 0x8000_4234, 0x8000_5000];
+    fs::write(rom, boot_payload(&words)).expect("write boot ROM");
+    for (end, expected) in [("", 0), ("80004246", 0), ("80004248", 1)] {
+        let mut args = vec!["n64", "--n64", rom, "--index-all", "--index-out", index];
+        let range = format!("8000423c..{end}");
+        if !end.is_empty() { args.extend(["--immutable-boot-rodata", &range]); }
+        cli_output(&args);
+        let mut mcp = Client::start(&["--n64", rom, "--index", index]);
+        let cli = cli_output(&["audit", index, "--rom-table-targets", "--n64", rom, "--format", "json"]);
+        assert_tool_bytes(&mcp.tool("audit", json!({"mode":"rom_table_targets", "format":"json"}), false), &cli);
+        let report: Value = serde_json::from_str(&cli).expect("ROM report");
+        assert_eq!(report["ram_target_count"], expected, "{report}");
+        assert_eq!(report["boot_rodata"].is_array(), !end.is_empty());
+        if expected != 0 {
+            assert_eq!(report["ram_targets"][0]["target"], "0xffffffff80005000");
+            assert_eq!(report["ram_targets"][0]["guard"], "guarded_locally");
+        }
+        mcp.finish();
+    }
+}
+
+#[test]
 fn bound_n64_checks_preserve_unaligned_hex_project_names() {
     let dir = TempDir::new();
     let rom = dir.join("named.z64");
@@ -2567,6 +2633,13 @@ fn bound_n64_checks_preserve_unaligned_hex_project_names() {
     let entries = [("0x0001",0xffff_ffff_8000_4200u64,7), ("0x1",0xffff_ffff_8000_4208,9)];
     let facts = entries.map(|(name, pc, _)| json!({"address":[0,pc],"name":name}).to_string());
     fs::write(project.join("facts/entries.jsonl"), facts.join("\n")).expect("entries");
+    let index = dir.join("boot.index");
+    let idx = path_text(&index);
+    cli_output(&["n64", "--n64", path_text(&rom), "--project", path_text(&project), "--index-all", "--index-out", idx]);
+    let cli = cli_output(&["audit", idx, "--arithmetic-anomalies", "--n64", path_text(&rom), "--format", "json"]);
+    let mut projected = Client::start(&["--n64", path_text(&rom), "--index", idx, "--project", path_text(&project)]);
+    assert_tool_bytes(&projected.tool("audit", json!({"mode":"arithmetic_anomalies", "format":"json"}), false), &cli);
+    projected.finish();
     let mut client = Client::start(&["--n64",path_text(&rom),"--project",path_text(&project)]);
     for (name, pc, value) in entries {
         let body = client.tool("check_assert", json!({

@@ -736,6 +736,9 @@ impl LinkedStamp {
 pub struct IndirectEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_memory: Option<BootMemory>,
+    /// Exact pointer-producing memory instruction, distinct from the transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_source: Option<Pc>,
     #[serde(default, skip_serializing_if = "CodePtrConditions::is_empty")]
     pub conditions: CodePtrConditions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -759,7 +762,7 @@ pub struct IndirectEvidence {
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
-        self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
+        self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
             && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty() && self.fresh.is_none()
     }
 }
@@ -2430,6 +2433,18 @@ impl FunctionSummary {
         Ok(())
     }
 
+    /// Lower bound on directional uncertainty, shared by construction and
+    /// validation. No positive witness can substitute for an opaque call.
+    fn required_global_top(&self) -> [bool; 2] {
+        let e = &self.effects;
+        let both = self.failure.is_some() || self.unmodeled || self.unmodeled_here || self.local_unresolved
+            || e.unknown_call || e.unresolved_indirect || e.trap_resumes || self.linked_library
+            || self.calls.iter().any(|c| c.kind == EdgeKind::DirectExternal)
+            || self.indirect_sites.iter().flatten().any(|s| s.completeness == Completeness::Open || s.kind != SiteKind::IndirectJump);
+        let unplaced = |dir: usize| self.unlisted.entry[dir] != 0 || self.unlisted.other[dir] != 0 || self.unlisted.frame[dir] != 0;
+        [both || unplaced(0) || e.unknown_read || e.device_read, both || unplaced(1) || e.unknown_write || e.device_write]
+    }
+
     /// Validate facts that need only this row and the archive header.
     fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
@@ -2439,9 +2454,16 @@ impl FunctionSummary {
                 return Err(format!("invalid global footprint in {}", self.entry));
             }
         }
+        for ((direct, closure), required) in [(&self.direct_globals.reads, &self.transitive_globals.reads),
+            (&self.direct_globals.writes, &self.transitive_globals.writes)].into_iter().zip(self.required_global_top()) {
+            if closure.last() != Some(&GlobalSpan::UnknownGlobal)
+                && (required || direct.iter().any(|span| closure.binary_search(span).is_err())) {
+                return Err(format!("incomplete transitive global footprint in {}", self.entry));
+            }
+        }
         for site in self.indirect_sites.iter().flatten() {
             if let Some(policy) = site.evidence.boot_memory
-                && (policy == BootMemory::Mutable || site.completeness != Completeness::Corroborated
+                && (policy == BootMemory::Mutable || site.completeness != Completeness::Corroborated || site.targets.is_empty()
                     || !matches!(header.semantic_contract.placement, ImagePlacement::MappedBoot { memory, .. } if memory == policy)) {
                 return Err(format!("invalid immutable boot premise in {}", self.entry));
             }

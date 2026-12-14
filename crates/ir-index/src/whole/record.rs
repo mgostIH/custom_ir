@@ -298,6 +298,7 @@ fn record_globals(
     let mut add = |(owner, site), mut access: Access| {
         recorded.insert((owner, site));
         access.source = source(sources, owner, site);
+        if access.source.is_none() { access.local_guard_upper = None; }
         access.guarded = region.effects[&owner].guarded_sites.contains(&site);
         access.type_hint = payload_hint(fs, analysis, layout, owner, site);
         records.get_mut(&owner).expect("witness in analyzed function").accesses.push(access);
@@ -326,8 +327,9 @@ fn record_globals(
                     let base = obs.constant_base.expect("absolute indexed access");
                     let mut access = indexed_access(base, obs.offset, obs.field.offset, indexed.address_width.bits(), None, obs);
                     if obs.index_kind == IndexKind::Value && obs.count_bound.is_some() && !access.write
-                        && matches!(access.width, 32 | 64) && let (owner, Site::Inst(block, _)) = at {
-                        access.local_guard_upper = analysis.ranges[&owner].local_guard_upper(&fs[&owner], block, obs.index);
+                        && access.stride > 0 && matches!(access.width, 32 | 64) && let (owner, Site::Inst(block, _)) = at {
+                        access.local_guard_upper = analysis.ranges[&owner].local_guard_upper(&fs[&owner], block, obs.index)
+                            .filter(|&bound| access.bounds.is_some_and(|(_, hi)| hi <= bound));
                     }
                     add(at, access);
                 }

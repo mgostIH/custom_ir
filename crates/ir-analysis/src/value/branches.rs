@@ -88,9 +88,10 @@ impl ValueAnalysis {
     /// Upper bound actually tightened by a local branch on every path to
     /// this use. A mask, input range or incidental branch is not a guard.
     pub fn local_guard_upper(&self, f: &Function, use_block: ir_core::ast::BlockId, mut index: ValueId) -> Option<u64> {
-        // A zero-extension at the use often follows a test of the narrow lane.
+        // Zero-extension preserves the unsigned value. Truncation can only
+        // decrease it (e.g. a word-sized offset after a wide range test).
         while let Some(inst) = self.instruction(f, &Operand::Value(index))
-            && let (Op::ZExt(_), [Operand::Value(source)]) = (&inst.op, inst.args.as_slice()) {
+            && let (Op::ZExt(_) | Op::Trunc(_), [Operand::Value(source)]) = (&inst.op, inst.args.as_slice()) {
             index = *source;
         }
         let mut upper = None;

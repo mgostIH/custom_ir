@@ -222,7 +222,8 @@ fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Resul
 #[test]
 fn omitted_components_do_not_leave_dangling_delegations_or_failed_callers() -> Result<(), String> {
     let mut index = crate::tests::delegation_fixture();
-    let mut components: Vec<_> = index.functions.iter().cloned().enumerate().map(|(i,row)| {
+    let mut components: Vec<_> = index.functions.iter().cloned().enumerate().map(|(i,mut row)| {
+        row.transitive_globals = Default::default();
         let inputs = reuse::InputDigests {
             body: format!("{i:040x}"), contract: "2".repeat(40), declaration: "3".repeat(40),
             callee: "4".repeat(40), specialization: "5".repeat(40), evidence: "6".repeat(40),
@@ -327,10 +328,25 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
 
 #[test]
 fn global_summaries_and_components_are_worker_and_replay_stable() -> Result<(), String> {
-    let entries = BTreeMap::from([(GETTER, "getter".into()), (CALLER, "caller".into())]);
-    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let at = |i: u64| Address { pc: 0x1000 + i * 0x100, context: ARM };
+    let entries = (0..12).map(|i| (at(i), format!("function{i}"))).collect::<BTreeMap<_, _>>();
+    let limits = Limits { max_functions: entries.len(), ..Limits::default() };
+    // Four independent DAGs. In each, a caller reaches a mutually recursive pair.
+    let load = |entry| discover(&[entry], &AAPCS, &[], limits, |a| {
+        let i = (a.pc - 0x1000) / 0x100;
+        let next = if i % 3 == 2 { i - 1 } else { i + 1 };
+        let f = parse(&format!("fn @body() -> () {{ entry:
+            write_mem[bv8, le, align=1] {}:bv32, 1:bv8
+            call 0:bv32, {}:bv32, done
+            done: ret }}", 0x0200_0000 + i, at(next).pc))?;
+        Ok(Some(Lifted::new(f, Provenance::new(), 4)))
+    }, None);
     let options = BuildOptions { reusable: Some("fixture"), ..Default::default() };
-    let (rows, _, products) = build_exporting(&entries, &AAPCS, &[], limits, options, root)?;
+    let (rows, run, products) = build_exporting(&entries, &AAPCS, &[], limits, options, load)?;
+    assert_eq!((run.largest_scc, products.components.len()), (2, 8));
+    assert!(rows[0].transitive_globals.may_write(0x0200_0002..0x0200_0003));
+    assert!(!rows[0].direct_globals.may_write(0x0200_0002..0x0200_0003));
+    assert!(!rows[0].transitive_globals.may_write(0x0200_0003..0x0200_0004));
     let table = crate::ReuseTable { fingerprint: "fixture".into(), schedule: products.schedule,
         components: products.components, ..Default::default() };
     let bytes = |rows: &[FunctionSummary]| serde_json::to_vec(rows).map_err(|e| e.to_string());
@@ -338,12 +354,15 @@ fn global_summaries_and_components_are_worker_and_replay_stable() -> Result<(), 
     for jobs in [1, 4, 12] {
         let options = BuildOptions { jobs, ..options };
         for reuse in [None, Some(&table)] {
-            let (got, profile, products) = build_exporting(&entries, &AAPCS, &[], limits, BuildOptions { reuse, ..options }, root)?;
+            let (got, profile, products) = build_exporting(&entries, &AAPCS, &[], limits, BuildOptions { reuse, ..options }, load)?;
             assert_eq!(bytes(&got)?, expected);
             assert_eq!(products.components, table.components);
             if reuse.is_some() { assert_eq!(profile.reused_sccs, table.components.len()); }
         }
     }
+    let mut bad = table.components[0].clone();
+    bad.members[0].row.transitive_globals.writes.push(crate::GlobalSpan::UnknownGlobal);
+    assert!(bad.validate(&AAPCS).expect_err("post-join closure").contains("global footprints"));
     Ok(())
 }
 

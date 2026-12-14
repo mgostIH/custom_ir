@@ -1319,6 +1319,8 @@ pub struct BuildOptions<'a> {
     pub data_ranges: &'a [(u64, u64)],
     /// Sorted disjoint address regions; adjacent boundaries remain distinct.
     pub memory_regions: &'a [crate::GlobalRegion],
+    /// Conditional backing of the read-only input, if any.
+    pub boot_memory: Option<crate::BootMemory>,
     /// Exact object labels, including import and vtable address points.
     pub object_bases: Option<&'a BTreeSet<u64>>,
     /// Functions other images may call ([`build_exporting`]): their
@@ -1533,7 +1535,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, memory_regions, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, memory_regions, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
     let mut arg_registers: Vec<_> = abi.all_arg_registers().collect();
     arg_registers.sort_unstable();
     arg_registers.dedup();
@@ -2729,7 +2731,7 @@ fn build_once(
             ..Default::default()
         }
     };
-    let mut joined = codeptr::join(&collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables, initial_data);
+    let mut joined = codeptr::join(boot_memory, &collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables, initial_data);
     if leaf_vtables.is_none() && let Some(loader) = layout_loader {
         // Limited PE indexing disables new roots, not callback rejection
         // or the receiver/store evidence required for layout membership.
@@ -2811,7 +2813,7 @@ fn build_once(
         }
     }
     let (mut rows, profile) = finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile);
-    memory::summarize(&mut rows, memory_regions, &components, &edges, frame_contract);
+    memory::summarize(&mut rows, memory_regions, &components, &edges);
     Ok((rows, profile))
 }
 

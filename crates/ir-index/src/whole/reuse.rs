@@ -185,6 +185,12 @@ impl SccRecord {
                 member.returning_saved & !saved_mask(abi, |_| true) != 0)) {
                 return Err(format!("invalid saved register proof in component {}", self.digest));
             }
+            if member.row.transitive_globals != crate::GlobalFootprint::default() || member.row.direct_globals != crate::GlobalFootprint::default() {
+                return Err(format!("post-join global footprints in component {}", self.digest));
+            }
+            for access in member.row.accesses.iter().chain(member.row.delegated_accesses.iter().map(|d| &d.access)) {
+                crate::globals::Form::validate(access)?;
+            }
             if !member.row.fresh_stores.is_empty() || member.row.indirect_sites.iter().flatten().any(|s| s.evidence.fresh.is_some() || s.evidence.conditions.fresh_unaliased
                 || s.evidence.writers.iter().any(|w| w.conditions.fresh_unaliased)) {
                 return Err(format!("post-join freshness in component {}", self.digest));

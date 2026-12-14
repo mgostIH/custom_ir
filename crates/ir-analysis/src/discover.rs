@@ -215,6 +215,13 @@ pub struct DiscoveredEdge {
     pub evidence: EdgeEvidence,
 }
 
+/// Provenance of the target expression, before canonicalization erases it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransferProof {
+    pub immutable_read: bool,
+    pub load: Option<crate::Pc>,
+}
+
 /// One original computed jump, independent of how many CFG guards discovery installed.
 pub struct DiscoveredJump {
     pub window: Address,
@@ -227,6 +234,7 @@ pub struct DiscoveredJump {
     /// All guarded destinations when discovery completely resolved the transfer.
     /// An empty set can prove the transfer unreachable under discovery's contract.
     pub exhaustive_targets: Option<BTreeSet<Address>>,
+    pub proof: TransferProof,
     /// Zero-index address of a recognized dense switch load, not an extent.
     pub table: Option<u64>,
     /// The original computed transfer was constant before dispatch recovery.
@@ -256,6 +264,7 @@ pub struct Discovery {
     pub dead_transfers: BTreeSet<(Address, BlockId)>,
     indirect_jumps: BTreeMap<Address, Vec<DiscoveredJump>>,
     folded_calls: BTreeMap<Address, Vec<(BlockId, Address)>>,
+    call_proofs: BTreeMap<Address, BTreeMap<BlockId, TransferProof>>,
     reentry_calls: BTreeMap<Address, DirectCallSite>,
     redirected_calls: BTreeMap<Address, Vec<DirectCallSite>>,
     edges: BTreeSet<DiscoveredEdge>,
@@ -272,6 +281,10 @@ impl Discovery {
 
     pub fn indirect_jumps(&self, function: Address) -> &[DiscoveredJump] {
         self.indirect_jumps.get(&function).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn call_proofs(&self, function: Address) -> Option<&BTreeMap<BlockId, TransferProof>> {
+        self.call_proofs.get(&function)
     }
 
     /// Canonical call blocks whose original transfer used a computed operand.
@@ -363,10 +376,10 @@ pub struct LocalTables<'a> {
     /// Sorted instruction starts independently decoded from this function's entry.
     /// `None` if the function extent is unknown.
     pub instruction_starts: &'a (dyn Fn(Address) -> Option<Vec<u64>> + Sync),
-    /// End of the non-code section containing the table base, capped at any
+    /// Half-open section containing the table base, capped at any
     /// intervening relocations or other image-owned table boundary.
     /// With the second argument true, additionally stop at the first relocation.
-    pub data_end: &'a (dyn Fn(u64, bool) -> Option<u64> + Sync),
+    pub data_range: &'a (dyn Fn(u64, bool) -> Option<(u64, u64)> + Sync),
 }
 
 impl Tails<'_> {
@@ -598,6 +611,7 @@ fn discover_inner(
         let linked = local.recover(&mut input)?;
         result.canonical_time += local.canonical_time;
         let (mut analysis, mut definitions) = (None, None);
+        let mut unfolded = None;
         let mut max_window = None;
         let mut reentry = None;
         for (index, block) in linked.function.blocks.iter().enumerate() {
@@ -629,6 +643,10 @@ fn discover_inner(
                         | Term::Call { target: Operand::Value(_), .. })
                     {
                         result.folded_calls.entry(entry).or_default().push((BlockId(index as u32), target));
+                        if !input.image.is_empty() && local.folded_by_image(&mut unfolded, location, target, input.observation)? {
+                            result.call_proofs.entry(entry).or_default().insert(BlockId(index as u32),
+                                TransferProof { immutable_read: true, load: None });
+                        }
                     }
                     local.record(location, source, target, EdgeEvidence::Direct);
                     pending.push_back(EntryRequest::direct(entry, source, target));
@@ -658,6 +676,11 @@ fn discover_inner(
                     };
                     let mut complete = false;
                     if let Some(found) = found {
+                        let proof = TransferProof { immutable_read: found.immutable_read,
+                            load: definitions.as_ref().and_then(|d| d.transfer_load(target, &linked.provenance)) };
+                        if proof != TransferProof::default() {
+                            result.call_proofs.entry(entry).or_default().insert(BlockId(index as u32), proof);
+                        }
                         if found.missing_memory {
                             local.report(source, None, DiagnosticKind::ReadOnlyBytesUnavailable);
                         }
@@ -874,6 +897,7 @@ struct Local {
     /// Proven local dispatch closures, including computed constants linked before recovery.
     closed_jumps: BTreeMap<Location, (bool, BTreeSet<Address>)>,
     tables: BTreeMap<Location, u64>,
+    proofs: BTreeMap<Location, TransferProof>,
     /// (original location, remaining transfer) in the stabilized linked function.
     residual_jumps: Vec<(Location, Location)>,
     /// Synthesized call resumes: they share the call's source PC, so an observation
@@ -910,6 +934,7 @@ impl Local {
             edges: BTreeMap::new(), resumes: BTreeSet::new(), deferred: BTreeMap::new(), probed: BTreeMap::new(),
             tails: BTreeMap::new(), not_tails: BTreeSet::new(),
             closed_jumps: BTreeMap::new(), residual_jumps: Vec::new(), tables: BTreeMap::new(),
+            proofs: BTreeMap::new(),
         }
     }
 
@@ -998,6 +1023,7 @@ impl Local {
             DiscoveredJump {
                 window, site, source, residual, exhaustive_targets, constant,
                 table: self.tables.get(&(window, block)).copied(),
+                proof: self.proofs.get(&(window, block)).copied().unwrap_or_default(),
                 block: canonical((window, block)).or(residual),
             }
         };
@@ -1101,6 +1127,22 @@ impl Local {
         }
     }
 
+    // Only for computed operands folded to an immediate. Compare against
+    // identical links without image loads, once per graph, keyed by the
+    // original terminator rather than a renumbered canonical block.
+    fn folded_by_image(&self, plain: &mut Option<BTreeMap<Location, Address>>, location: Location,
+        target: Address, observation: Observation) -> Result<bool, String> {
+        if plain.is_none() {
+            let view = view::with_sources(self.entry, &self.units, &ReadOnlyImage::new(&[])?,
+                |window, block| !self.external_static.contains(&(window, block)), observation)?;
+            *plain = Some(view.terminators.into_iter().zip(&view.function.blocks).filter_map(|(at, block)| {
+                let (Term::Call { context, target, .. } | Term::IndirectJump { context, target }) = &block.term else { return None };
+                Some((at, immediate_address(context, target)?))
+            }).collect());
+        }
+        Ok(plain.as_ref().and_then(|map| map.get(&location)) != Some(&target))
+    }
+
     fn link(&mut self, image: &ReadOnlyImage<'_>, observation: Observation) -> Result<Linked,String> {
         let start = std::time::Instant::now();
         let linked = view::with_sources(self.entry, &self.units, image, |window, block| {
@@ -1137,6 +1179,7 @@ impl Local {
                 continue;
             }
             let mut table_bases = None;
+            let mut unfolded = None;
             for (index, block) in linked.function.blocks.iter().enumerate() {
                 let site = linked.terminators[index];
                 let id = BlockId(index as u32);
@@ -1163,6 +1206,10 @@ impl Local {
                     || (site, self.computed_jump(site)),
                     |dispatch| ((site.0, dispatch.origin), dispatch.computed),
                 );
+                if computed && !input.image.is_empty() && let Some(dest) = immediate_address(context, target)
+                    && self.folded_by_image(&mut unfolded, site, dest, input.observation)? {
+                    self.proofs.entry(origin).or_default().immutable_read = true;
+                }
                 if let Some(callee) = immediate_address(context, target).filter(|&callee| callee != self.entry) {
                     let deferred = self.deferred.contains_key(&site);
                     let refused = match self.blocked_static.get(&site) {
@@ -1220,10 +1267,14 @@ impl Local {
                             self.tables.insert(origin, table.base);
                         }
                         let table = input.tails.local_tables.zip(table);
-                        let extent = table.as_ref().and_then(|(policy, table)| {
-                            Some((table.load, table.base, (policy.data_end)(table.base, false)?))
+                        let extent = table.as_ref().map(|(policy, table)| {
+                            let (start, end) = (policy.data_range)(table.base, false).unwrap_or_default();
+                            (table.load, start, end)
                         });
                         let mut found = defs.targets(facts, id, &input.image, context, target, extent);
+                        let proof = self.proofs.entry(origin).or_default();
+                        proof.immutable_read |= found.immutable_read;
+                        proof.load = proof.load.or_else(|| defs.transfer_load(target, &linked.provenance));
                         if found.missing_memory {
                             self.report(source, None, DiagnosticKind::ReadOnlyBytesUnavailable);
                         }
@@ -1232,7 +1283,7 @@ impl Local {
                         }
                         let scan = table.and_then(|(policy, table)| {
                             let starts = instruction_starts.get_or_insert_with(|| (policy.instruction_starts)(self.entry)).as_ref()?;
-                            let end = (policy.data_end)(table.base, true)?;
+                            let (_, end) = (policy.data_range)(table.base, true)?;
                             let is_local = |at: Address| at.context == self.entry.context
                                 && starts.binary_search(&at.pc).is_ok()
                                 && (at == self.entry || !(input.tails.starts)(at));
@@ -1246,6 +1297,7 @@ impl Local {
                         });
                         if let Some((starts, end, table)) = scan {
                             // Independent in-section cells need not be a contiguous prefix.
+                            self.proofs.entry(origin).or_default().immutable_read = true;
                             self.candidates(input, &mut round, &mut exit, found.targets, false,
                                 EdgeEvidence::RomStatic { exhaustive: false })?;
                             let others = table_bases.get_or_insert_with(|| {
@@ -1648,20 +1700,21 @@ fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -
     let targets: BTreeSet<_> = (0..5).map(|i| Address { pc: 0x4000 + 16 * i, ..entry }).collect();
     let words: Vec<_> = targets.iter().flat_map(|t| t.pc.to_le_bytes()).collect();
     let lifter = arch_x86::assume_canonical_memory_and_control_targets();
-    for len in [0, 39, 40] {
+    for (len, admitted) in [(0, true), (39, true), (40, false), (40, true)] {
         let found = discover_scoped(&[entry], &arch_x86::SYSV, &[(0x2000, &words[..len])], Limits::default(), |_, address| {
             let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|i| bytes.get(i as usize..))
                 .filter(|s| !s.is_empty()) else { return Ok(None) };
             lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
         }, None, Tails {
-            starts: &|at| targets.contains(&at),
-            local_tables: Some(LocalTables { instruction_starts: &|_| Some(vec![entry.pc]), data_end: &|_, _| Some(0x2028) }),
+            starts: &|at| admitted && targets.contains(&at),
+            local_tables: Some(LocalTables { instruction_starts: &|_| Some(vec![entry.pc]), data_range: &|_, _| Some((0x2000, 0x2028)) }),
             ..Tails::REFUSED
         })?;
         let jump = found.indirect_jumps(entry).iter().find(|j| j.table == Some(0x2000)).ok_or("missing switch")?;
-        assert_eq!(jump.exhaustive_targets.as_ref(), (len == 40).then_some(&targets));
-        assert_eq!(jump.residual.is_some(), len != 40);
-        if len == 40 {
+        let closed = len == 40 && admitted;
+        assert_eq!(jump.exhaustive_targets.as_ref(), closed.then_some(&targets));
+        assert_eq!(jump.residual.is_some(), !closed);
+        if closed {
             assert_eq!(found.functions[&entry].blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count(), 5);
         }
     }
@@ -1691,7 +1744,7 @@ fn unchecked_local_table_stops_at_first_untrusted_word_without_closing_jump() ->
             lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
         }, None, Tails {
             starts: &|at| at.pc == other,
-            local_tables: Some(LocalTables { instruction_starts: &starts, data_end: &|_, _| Some(end) }),
+            local_tables: Some(LocalTables { instruction_starts: &starts, data_range: &|_, _| Some((0x2000, end)) }),
             ..Tails::REFUSED
         })?;
         assert!(found.indirect_jumps(entry).iter().any(|jump| jump.residual.is_some() && jump.exhaustive_targets.is_none()));
@@ -1730,7 +1783,7 @@ fn signed_relative_table_requires_a_selector_bound_for_exhaustive_evidence() -> 
         }, None, Tails {
             local_tables: Some(LocalTables {
                 instruction_starts: &|_| extent_known.then(|| arch_x86::instruction_starts(&bytes, entry.pc).collect()),
-                data_end: &|_, scan| Some(if hole && scan { 0x2000 } else { 0x2008 }),
+                data_range: &|_, scan| Some((0x2000, if hole && scan { 0x2000 } else { 0x2008 })),
             }),
             ..Tails::REFUSED
         })?;

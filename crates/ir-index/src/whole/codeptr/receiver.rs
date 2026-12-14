@@ -413,7 +413,7 @@ mod tests {
         let entry = |address: Address| (0x4000..=0x4060).contains(&address.pc);
         let word = |slot| integer(&image, slot, Width::B64).map(at).filter(|&address| entry(address));
         let loader = LeafVtables { word: &word, leaf_end: &|_| None };
-        let joined = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
+        let joined = super::super::join(None, &collected, &Evaluations::new(&BTreeMap::new(), 0),
             &entry, &|pc| entry(at(pc)), Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
         let row = &joined.records[&owner][0];
         assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot_complete_scan"));
@@ -495,7 +495,7 @@ mod tests {
                 facts, sources: BTreeMap::from([(block, owner.into())]), writer_sources: BTreeMap::new(),
                 discovery: Default::default(), callbacks: Default::default(),
             })]);
-            let joined = super::super::join(&collected, &trampolines, &entry, &entry_pc, Some(&image),
+            let joined = super::super::join(None, &collected, &trampolines, &entry, &entry_pc, Some(&image),
                 &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
             let row = &joined.records[&owner][0];
             let reason = if scoped { "receiver_scoped_readonly_dispatch_slot_complete_scan" } else { "slot_of_stored_readonly_tables" };

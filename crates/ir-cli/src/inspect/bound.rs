@@ -126,7 +126,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 starts: &|at| executable::elf_start(image, at),
                 local_tables: Some(LocalTables {
                     instruction_starts: &|root| image.local_instruction_starts(root),
-                    data_end: &|base, stop| image.table_data_end(base, stop),
+                    data_range: &|base, stop| image.table_data_range(base, stop),
                 }), resources: resources_opt,
             }, |root, at| {
                 if options.specialize.enabled() {

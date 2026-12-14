@@ -1,6 +1,5 @@
 //! Whole-image global footprints and independent optional high-water observations.
 use crate::{Access, FunctionSummary, GlobalFootprint, GlobalRegion, GlobalSpan, globals};
-use ir_analysis::frame::FrameContract;
 
 // Keep the lexicographically first witnesses and an explicit top on overflow.
 // This union is associative and idempotent, including on recursive components.
@@ -20,14 +19,14 @@ fn include(set: &mut Vec<GlobalSpan>, spans: &[GlobalSpan]) {
 }
 
 fn observe(fp: &mut GlobalFootprint, access: &Access, regions: &[GlobalRegion]) {
-    let (placed, unknown) = globals::clipped(access, regions);
     let spans = if access.write { &mut fp.writes } else { &mut fp.reads };
-    if let Some(span) = placed { insert(spans, span); }
-    if unknown { insert(spans, GlobalSpan::UnknownGlobal); }
+    if !globals::clipped(access, regions, |span| insert(spans, span)) {
+        insert(spans, GlobalSpan::UnknownGlobal);
+    }
 }
 
 pub(super) fn summarize(rows: &mut [FunctionSummary], regions: &[GlobalRegion], components: &[Vec<usize>],
-    edges: &[Vec<usize>], frame: FrameContract) {
+    edges: &[Vec<usize>]) {
     // Rebuild after replay as well as a cold solve. The SCC cache contains
     // operation witnesses, never a closure tied to a previous caller graph.
     for members in components {
@@ -41,7 +40,7 @@ pub(super) fn summarize(rows: &mut [FunctionSummary], regions: &[GlobalRegion], 
                 let unresolved = if dir == 0 { row.unknown_sites.read_truncated || !row.unknown_sites.read.is_empty() }
                     else { row.unknown_sites.write_truncated || !row.unknown_sites.write.is_empty() };
                 if opaque || unresolved || row.unlisted.entry[dir] != 0 || row.unlisted.other[dir] != 0
-                    || frame == FrameContract::StrictFlatMemory && row.unlisted.frame[dir] != 0 {
+                    || row.unlisted.frame[dir] != 0 {
                     insert(spans, GlobalSpan::UnknownGlobal);
                 }
             }
@@ -49,15 +48,9 @@ pub(super) fn summarize(rows: &mut [FunctionSummary], regions: &[GlobalRegion], 
             include(&mut closure.writes, &local.writes);
             row.direct_globals = local;
             for via in &row.delegated_accesses { observe(&mut closure, &via.access, regions); }
-            let effects = &row.effects;
-            // Delegated witnesses are optional refinements. A missing witness
-            // cannot remove the leaf's directional may-effect from the SCC union.
-            let lost = opaque || row.unmodeled || effects.unknown_call
-                || effects.unresolved_indirect || effects.trap_resumes || row.linked_library
-                || row.calls.iter().any(|e| e.kind == crate::EdgeKind::DirectExternal)
-                || row.indirect_sites.iter().flatten().any(|s| s.kind != crate::SiteKind::IndirectJump);
-            if lost || effects.unknown_read || effects.device_read { insert(&mut closure.reads, GlobalSpan::UnknownGlobal); }
-            if lost || effects.unknown_write || effects.device_write { insert(&mut closure.writes, GlobalSpan::UnknownGlobal); }
+            let [reads, writes] = row.required_global_top();
+            if reads { insert(&mut closure.reads, GlobalSpan::UnknownGlobal); }
+            if writes { insert(&mut closure.writes, GlobalSpan::UnknownGlobal); }
             for &j in &edges[i] {
                 // Intra-component closures are empty until the union is complete.
                 include(&mut closure.reads, &rows[j].transitive_globals.reads);
@@ -86,7 +79,7 @@ mod tests {
         rows[2].accesses.push(access(0x0203_fff0, 8, Some((0, 0x20_0002)), false));
         rows[3].accesses.push(access(0x0200_0000, 4, None, true));
         let edges = [vec![1], vec![0], vec![0], vec![2]];
-        summarize(&mut rows, regions, &ir_analysis::module::components::callee_first(&edges), &edges, FrameContract::AbiPrivateLocals);
+        summarize(&mut rows, regions, &ir_analysis::module::components::callee_first(&edges), &edges);
         assert_eq!(rows[0].transitive_globals, rows[1].transitive_globals);
         let fp = &rows[0].transitive_globals;
         assert!(fp.may_read(0x0200_0009..0x0200_000a));

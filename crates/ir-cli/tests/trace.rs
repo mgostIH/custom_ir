@@ -56,9 +56,11 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
         ir_index::ImagePlacement::Elf64 { mode: ir_index::ElfPlacement::PositionIndependent, load_base: 0x5000,
             relro: ir_index::RelroModel::NotAssumed, pltgot: ir_index::PltGotModel::BoundPltMutableResolverSlots }),
         contracts: vec!["test image at base 0x5000: mapped".into()] }, functions: vec![FunctionSummary {
+            transitive_globals: ir_index::GlobalFootprint::unknown(),
             name: "owner".into(), entry: Pc(0, 0x5000), indirect_sites: Some(sites), ..Default::default()
         }, FunctionSummary {
             name: "other_owner".into(), entry: Pc(0, 0x5010),
+            transitive_globals: ir_index::GlobalFootprint::unknown(),
             indirect_sites: Some(vec![site(1, Exhaustive, None, &[40])]), ..Default::default()
         }], ..Default::default() };
     let write = |archive: &Index| archive.write(fs::File::create(&index).expect("index")).expect("write index");
@@ -164,6 +166,7 @@ fn contextless_returns_are_candidates_and_local_layouts_cannot_satisfy_linked_id
         },..open.clone() };
     Index { header:Header { semantic_contract:contract,..Default::default() },
         functions:vec![FunctionSummary { entry:Pc(0,0x1000), name:"owner".into(), blocks:2, ops:2,
+            transitive_globals: ir_index::GlobalFootprint::unknown(),
             indirect_sites:Some(vec![open,dispatch]),..Default::default() },
             FunctionSummary { entry:Pc(0,0x1100), name:"target".into(), blocks:1, ops:1,
                 returns:vec![ir_index::RegisterFact { register:0,bits:32,unsigned:(42,42),signed:(42,42),known_zero:0,known_one:0 }],
@@ -197,6 +200,7 @@ fn audit_comparison_budget_rejects_large_cross_products() {
     Index { header: Header { semantic_contract:ir_index::SemanticContract::new(&sha,"gba",arch_gba::AAPCS.name,
         ir_index::ImagePlacement::Cartridge { load_base:0x1000 }), ..Default::default() },
         functions:vec![FunctionSummary { name:"owner".into(), entry:Pc(0,0x1000), blocks:256, ops:512,
+            transitive_globals: ir_index::GlobalFootprint::unknown(),
             indirect_sites:Some(sites), ..Default::default() }], ..Default::default() }
         .write(fs::File::create(&index).expect("index")).expect("write");
     let header = json!({"trace_version":2,"image_sha1":sha,"module_base":4096});

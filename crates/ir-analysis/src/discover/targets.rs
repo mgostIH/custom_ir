@@ -20,6 +20,7 @@ pub(super) struct TargetSet {
     pub(super) targets: Vec<Address>,
     pub(super) exhaustive: bool,
     pub(super) missing_memory: bool,
+    pub(super) immutable_read: bool,
     pub(super) truncated: bool,
 }
 
@@ -113,6 +114,7 @@ impl Values {
 struct Definition<'a> {
     width: Width,
     producer: Option<(&'a Inst, usize)>,
+    location: (BlockId, u32),
     param: Option<(BlockId, usize)>,
 }
 
@@ -135,16 +137,16 @@ impl<'a> Definitions<'a> {
         let mut values = HashMap::new();
         let mut incoming = vec![Vec::new(); f.blocks.len()];
         for p in &f.params {
-            values.insert(p.id, Definition { width: p.width, producer: None, param: None });
+            values.insert(p.id, Definition { width: p.width, producer: None, location: (BlockId(0), 0), param: None });
         }
         for (index, block) in f.blocks.iter().enumerate() {
             let from = BlockId(index as u32);
             for (index, p) in block.params.iter().enumerate() {
-                values.insert(p.id, Definition { width: p.width, producer: None, param: Some((from, index)) });
+                values.insert(p.id, Definition { width: p.width, producer: None, location: (from, 0), param: Some((from, index)) });
             }
-            for inst in &block.insts {
+            for (at, inst) in block.insts.iter().enumerate() {
                 for (index, p) in inst.results.iter().enumerate() {
-                    values.insert(p.id, Definition { width: p.width, producer: Some((inst, index)), param: None });
+                    values.insert(p.id, Definition { width: p.width, producer: Some((inst, index)), location: (from, at as u32), param: None });
                 }
             }
             for (index, edge) in block.term.edges().enumerate() {
@@ -181,6 +183,18 @@ impl<'a> Definitions<'a> {
             loads: HashMap::new(),
             next_case: 0, results: Vec::new(), table_extent,
         }.targets(block, context, target)
+    }
+
+    /// A unique direct pointer load, allowing only word extensions. Never
+    /// identify a load by table base, nor substitute a nearby instruction.
+    pub(super) fn transfer_load(&self, target: &Operand, sources: &ir_core::provenance::Provenance) -> Option<crate::Pc> {
+        use ir_core::provenance::Site;
+        let mut inst = self.producer(target)?;
+        while matches!(inst.op, Op::SExt(_) | Op::ZExt(_)) { inst = self.producer(&inst.args[0])?; }
+        if !matches!(inst.op, Op::ReadMem(_)) { return None; }
+        let (block, i) = self.values.get(&inst.results.first()?.id)?.location;
+        let [source] = sources.get(&Site::Inst(block, i as usize))?.as_ref() else { return None };
+        Some(source.address.into())
     }
 
     fn producer(&self, operand: &Operand) -> Option<&'a Inst> {

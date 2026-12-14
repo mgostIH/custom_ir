@@ -320,6 +320,7 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
         header: Header { semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()),
             contracts: vec!["bounded test bytes".into()] },
         functions: vec![FunctionSummary {
+            transitive_globals: ir_index::GlobalFootprint::unknown(),
             entry: ENTRY.into(), blocks: 2,
             indirect_sites: Some(vec![
                 IndirectRecord { block: Some(1), source: Some(at(0x10).into()), kind: SiteKind::ComputedCall,
@@ -402,6 +403,7 @@ fn check_predicated_jump(decoded_fallthrough: bool) -> TestResult {
         header: Header { semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()),
             ..Default::default() },
         functions: vec![FunctionSummary {
+            transitive_globals: ir_index::GlobalFootprint::unknown(),
             entry: entry.into(), blocks: discovery.functions[&entry].blocks.len() as u32,
             indirect_sites: Some(vec![IndirectRecord {
                 block: jump.block.map(|b| b.0), source: Some(bx.into()),

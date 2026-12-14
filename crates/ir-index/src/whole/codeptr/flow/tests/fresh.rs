@@ -416,7 +416,7 @@ fn raw_nullable_phi_dispatch_reaches_resolution_without_a_receiver_slice() -> Re
             conditions: Default::default(), extension: None, origin: None });
         reader.facts.table_stores.push((Site::Inst(BlockId(1), 1), 0x4000));
         let items = BTreeMap::from([(owner, reader), (method, collected())]);
-        let mut joined = super::super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+        let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
             &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
         let Source::Declared(op) = birth() else { unreachable!() };
         let declared = BTreeMap::from([(at(1), parse("fn @allocator() -> () { entry: ret }")?)]);

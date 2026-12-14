@@ -13,6 +13,8 @@ from itertools import chain
 from os import environ
 from pathlib import Path
 
+INDEX_VERSION = 23
+
 
 def records(stream):
     for line in stream:
@@ -215,8 +217,8 @@ def bind(index, pack, include_local_symbols=False, *, elf=None):
         if first.get("kind") != "header":
             raise ValueError("expected a CLI index header")
         version = first.get("version")
-        if version != 22:
-            raise ValueError(f"unsupported index version {version} (expected 22)")
+        if version != INDEX_VERSION:
+            raise ValueError(f"unsupported index version {version} (expected {INDEX_VERSION})")
         header = first["header"]["semantic_contract"]
         isa, abi = header["isa"], header["abi"]
         if (isa, abi) != (identity["isa"], identity["abi"]):

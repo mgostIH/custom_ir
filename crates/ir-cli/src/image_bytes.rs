@@ -203,17 +203,35 @@ impl Image {
         Some(self.preview(address, span, length))
     }
 
-    /// Read a concrete 4- or 8-byte word from verified runtime-immutable image bytes.
-    /// N64 boot bytes reside in mutable RDRAM without an immutable-boot contract, so
-    /// they are intentionally excluded here.
-    pub(crate) fn read_readonly_word(&self, address: u64, bytes: usize, big_endian: bool) -> Option<u64> {
+    /// Recompute admission against the actual, normalized boot payload, not
+    /// just the policy name or a range list supplied by the index.
+    pub(crate) fn audit_boot_ranges<'a>(&self, header: &'a Header) -> Result<&'a [(u64, u64)], String> {
+        self.check_index(header)?;
+        let Self::N64 { image, .. } = self else { return Ok(&[]) };
+        let c = &header.semantic_contract;
+        let payload = image.kernel_range();
+        if c.memory_regions != [ir_index::GlobalRegion { start: payload.start, end: payload.end }] {
+            return Err("index differs from mapped boot payload".into());
+        }
+        let spans = c.boot_rodata.iter().map(|&(start, end)| {
+            let (_, span) = self.locate(start).ok_or("unmapped boot contract")?;
+            Ok((start, span.bytes.get(..(end - start) as usize).ok_or("boot range exceeds payload")?))
+        }).collect::<Result<Vec<_>, &str>>()?;
+        if ir_index::ImageAdmission::from_ranges(&[], &spans).readonly_sha256 != c.admission.readonly_sha256 {
+            return Err("boot contract bytes disagree with index admission".into());
+        }
+        Ok(&c.boot_rodata)
+    }
+
+    pub(crate) fn read_readonly_word(&self, address: u64, bytes: usize, big_endian: bool, boot: &[(u64, u64)]) -> Option<u64> {
         if !matches!(bytes, 4 | 8) { return None; }
         let (placed, span) = self.locate(address)?;
         let immutable = match self {
             Self::Pe(image) => image.immutable_bytes(placed, bytes),
             Self::Elf(image) => image.immutable_bytes(placed, bytes),
             Self::Real { .. } => placed >= gba_image::FOLDABLE_START,
-            Self::N64 { .. } => false,
+            Self::N64 { .. } => boot.get(boot.partition_point(|&(_, end)| end <= placed))
+                .is_some_and(|&(start, end)| start <= placed && placed.checked_add(bytes as u64).is_some_and(|past| past <= end)),
         };
         if !immutable { return None; }
         let raw = span.bytes.get(..bytes)?;

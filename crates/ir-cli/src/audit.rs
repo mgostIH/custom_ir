@@ -210,7 +210,11 @@ impl Request {
             Mode::ArithmeticAnomalies => {
                 let image = bound.ok_or("arithmetic anomaly proofs require a matching guest image")?;
                 image.image.check_index(session.header())?;
-                if image.project_data.is_some() { return Err("arithmetic anomaly audit requires an image without a project".into()); }
+                // CLI and MCP both prove against the machine image alone.
+                // A server's project may label the index, not change SAT premises.
+                if image.project_data.is_some() {
+                    return guest::with_image(image.image, None, None, |bare| self.execute(session, Some(bare), out));
+                }
                 if matches!(image.image, Image::Real { .. }) && image.cartridge.is_none() {
                     return Err("arithmetic anomaly audit requires a matched cartridge ELF and ROM".into());
                 }
@@ -221,6 +225,8 @@ impl Request {
                     report.visited, report.selected, report.skipped.len(), report.checked_branches, report.checked_divisions,
                     report.sat_calls, report.ticks, report.max_ticks, report.dead_edge_count, report.dead_edges.len(),
                     report.div_zero_count, report.div_zeros.len()).map_err(|e| e.to_string())?;
+                writeln!(out, "Lift attempts: {}/{}; prefiltered: {}{}", report.lift_attempts, report.max_lift_attempts,
+                    report.prefiltered, if report.lift_limit_reached { " (attempt cap reached)" } else { "" }).map_err(|e| e.to_string())?;
                 for pc in &report.inspected { writeln!(out, "Inspected {pc}").map_err(|e| e.to_string())?; }
                 for r in report.dead_edges {
                     write!(out, "{} bb{}", r.function, r.block).map_err(|e| e.to_string())?;
@@ -243,6 +249,9 @@ impl Request {
                     report.tables_checked, report.unknown_bound_tables, report.entries_checked, report.ram_target_count,
                     report.ram_targets.len(), if report.work_truncated { " [work cap reached]" } else { "" })
                     .map_err(|e| e.to_string())?;
+                for (start, end) in &report.boot_rodata {
+                    writeln!(out, "Immutable boot premise [{start:#x}, {end:#x})").map_err(|e| e.to_string())?;
+                }
                 for hit in report.ram_targets {
                     write!(out, "table {:#x} (stride {}, in-bounds {}..={}) idx {} at {:#x} -> ctx{}:{:#x} ({}) in {}",
                         hit.table_base, hit.stride, hit.in_bounds_range.0, hit.in_bounds_range.1, hit.index,
@@ -263,6 +272,10 @@ impl Request {
                     report.unbounded_writes, report.unlisted_writes, report.delegation_truncated,
                     report.overlap_count, report.overlaps.len(),
                     if report.work_truncated { " [work cap reached]" } else { "" }).map_err(|e| e.to_string())?;
+                if report.incomplete_observations != 0 {
+                    writeln!(out, "Incomplete layout coverage: {} observations; absence of overlap does not prove disjointness",
+                        report.incomplete_observations).map_err(|e| e.to_string())?;
+                }
                 for ov in report.overlaps {
                     write!(out, "  global {:#x}", ov.global_base).map_err(|e| e.to_string())?;
                     if let Some(name) = &ov.global_name { write!(out, " ({name})").map_err(|e| e.to_string())?; }
@@ -292,8 +305,7 @@ fn json(out: &mut impl Write, mode: Mode, report: &impl Serialize) -> Result<(),
     #[derive(Serialize)]
     struct Output<'a, T> { mode: Mode, #[serde(flatten)] report: &'a T }
     let output = Output { mode, report };
-    if matches!(mode, Mode::OutlierCallers) { ir_index::display::write_address_json(out, &output) }
-    else { serde_json::to_writer(&mut *out, &output) }.map_err(|e| e.to_string())?;
+    ir_index::display::write_address_json(out, &output).map_err(|e| e.to_string())?;
     writeln!(out).map_err(|e| e.to_string())
 }
 
@@ -324,6 +336,9 @@ struct BranchReport {
     max_functions: usize,
     visited: usize,
     inspected: Vec<Pc>,
+    lift_attempts: usize,
+    max_lift_attempts: usize,
+    lift_limit_reached: bool,
     prefiltered: usize,
     skipped: Vec<(Pc, String)>,
     max_ticks: u64,
@@ -358,6 +373,8 @@ struct RomTableHit {
 
 #[derive(Default, Serialize)]
 struct RomTableReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    boot_rodata: Vec<(u64, u64)>,
     max_oob_indices: usize,
     tables_checked: usize,
     unknown_bound_tables: usize,
@@ -373,8 +390,9 @@ fn rom_tables(
 ) -> Result<RomTableReport, String> {
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
+    let boot = image.image.audit_boot_ranges(&index.header)?;
     let candidates = rom_table_candidates(index, &selected);
-    let mut report = RomTableReport { max_oob_indices, ..Default::default() };
+    let mut report = RomTableReport { max_oob_indices, boot_rodata: boot.to_vec(), ..Default::default() };
     for c in candidates {
         let ptr_bytes = usize::from(c.ptr_bits / 8);
         let first_probe = match c.in_bounds_range {
@@ -384,7 +402,7 @@ fn rom_tables(
             },
             None => c.table_base,
         };
-        if image.image.read_readonly_word(first_probe, ptr_bytes, c.big_endian).is_none() {
+        if image.image.read_readonly_word(first_probe, ptr_bytes, c.big_endian, boot).is_none() {
             continue;
         }
         let Some(bounds @ (_, hi)) = c.in_bounds_range else {
@@ -400,9 +418,12 @@ fn rom_tables(
                 return Ok(report);
             }
             let Some(entry_addr) = idx.checked_mul(c.stride).and_then(|off| c.table_base.checked_add(off)) else { break; };
-            let Some(raw_word) = image.image.read_readonly_word(entry_addr, ptr_bytes, c.big_endian) else { break; };
+            let Some(raw_word) = image.image.read_readonly_word(entry_addr, ptr_bytes, c.big_endian, boot) else { break; };
             report.entries_checked += 1;
             let Some(decoded) = image.image.decode_code_target(raw_word, c.ptr_bits, c.site_pc, c.function.0) else { continue; };
+            if boot.get(boot.partition_point(|&(_, end)| end <= decoded.pc)).is_some_and(|&(start, _)| start <= decoded.pc) {
+                continue;
+            }
             if let Some(region) = image.image.writable_ram_region(decoded.pc) {
                 report.ram_target_count += 1;
                 if report.ram_targets.len() < limit {
@@ -429,18 +450,24 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     let mut functions: Vec<_> = index.functions.iter().filter(|f| selected.is_empty() || selected.contains(&f.entry)).collect();
     functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, f.entry));
     if !selected.is_empty() && functions.len() != selected.len() { return Err("selector requires an indexed function body".into()); }
-    let mut report = BranchReport { selected: functions.len(), max_functions, max_ticks, ..Default::default() };
+    let mut report = BranchReport { selected: functions.len(), max_functions, max_ticks,
+        max_lift_attempts: 4 * max_functions, ..Default::default() };
     let budget = SolverBudget::new(Limits::default().max_calls, max_ticks);
     let exhausted = || matches!(budget.remaining(), (0, _) | (_, 0..=3));
     let policy = prune::Budget::default();
     for f in functions {
         if exhausted() || report.visited == max_functions { break; }
-        if f.declared_here || f.failure.is_some() || f.local_unresolved || f.unmodeled_here
+        if f.declared_here || f.failure.is_some() || f.local_unresolved || f.unmodeled_here || f.effects.unknown_call
+            || f.calls.iter().any(|c| matches!(c.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal))
             || matches!(&image.image, Image::Elf(elf) if elf.linkage_stub(f.entry.1)) {
             report.prefiltered += 1;
-            if !selected.is_empty() { report.skipped.push((f.entry, "unavailable, open or ineligible indexed body".into())); }
+            if !selected.is_empty() && report.skipped.len() < limit {
+                report.skipped.push((f.entry, "unavailable, open or ineligible indexed body".into()));
+            }
             continue;
         }
+        if report.lift_attempts == report.max_lift_attempts { report.lift_limit_reached = true; break; }
+        report.lift_attempts += 1;
         let address = Address::from(f.entry);
         let settings = BoundOptions { limits: policy.per_site, ..Default::default() };
         let result = image.with_budget(address, settings, &budget, |subject| {

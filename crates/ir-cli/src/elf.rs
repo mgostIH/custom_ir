@@ -700,15 +700,15 @@ impl Executable {
     }
 
     /// A table cannot be extended across another section or relocated word.
-    pub(crate) fn table_data_end(&self, base: u64, stop_at_relocation: bool) -> Option<u64> {
+    pub(crate) fn table_data_range(&self, base: u64, stop_at_relocation: bool) -> Option<(u64, u64)> {
         if self.code_end(base).is_some() { return None; }
         let section = self.sections.partition_point(|&(start, ..)| start <= base).checked_sub(1)?;
-        let (_, end, _) = self.sections[section];
+        let (start, end, _) = self.sections[section];
         if base >= end { return None; }
         let end = self.sections.get(section + 1).map_or(end, |s| end.min(s.0));
-        if !stop_at_relocation { return Some(end); }
+        if !stop_at_relocation { return Some((start, end)); }
         let relocation = self.relocation_spans.partition_point(|&(_, past)| past <= base);
-        Some(self.relocation_spans.get(relocation).map_or(end, |&(start, _)| end.min(start)))
+        Some((start, self.relocation_spans.get(relocation).map_or(end, |&(at, _)| end.min(at))))
     }
 
     pub(crate) fn local_instruction_starts(&self, entry: Address) -> Option<Vec<u64>> {
@@ -1039,11 +1039,11 @@ mod tests {
         let mut loaded = image(&[], &[]);
         loaded.sections.extend([(BASE + 0x200, BASE + 0x218, ".rodata".into()),
             (BASE + 0x218, BASE + 0x240, ".eh_frame_hdr".into())]);
-        assert_eq!(loaded.table_data_end(BASE + 0x200, true), Some(BASE + 0x218));
+        assert_eq!(loaded.table_data_range(BASE + 0x200, true), Some((BASE + 0x200, BASE + 0x218)));
         loaded.relocation_spans.push((BASE + 0x208, BASE + 0x210));
-        assert_eq!(loaded.table_data_end(BASE + 0x200, false), Some(BASE + 0x218));
-        assert_eq!(loaded.table_data_end(BASE + 0x200, true), Some(BASE + 0x208));
-        assert_eq!(loaded.table_data_end(BASE + 0x20c, true), Some(BASE + 0x208));
+        assert_eq!(loaded.table_data_range(BASE + 0x200, false), Some((BASE + 0x200, BASE + 0x218)));
+        assert_eq!(loaded.table_data_range(BASE + 0x200, true), Some((BASE + 0x200, BASE + 0x208)));
+        assert_eq!(loaded.table_data_range(BASE + 0x20c, true), Some((BASE + 0x200, BASE + 0x208)));
     }
 
     fn tags(entries: &[(elf::DynamicTag, u64)]) -> Vec<(u64, u64)> {

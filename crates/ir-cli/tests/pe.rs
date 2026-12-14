@@ -372,7 +372,10 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     let mut tail = vec![0xe9];
     tail.extend(((i64::from(OTHER_MEMBER) - i64::from(TAIL + 5)) as i32).to_le_bytes());
     put(TAIL, &tail);
-    for rva in [OTHER, UNSTORED, BEYOND_BAD, CALLBACK] { put(rva, &[0xb0, 1, 0xc3]); }
+    // An absolute out-of-map read in a structural leaf must use the same
+    // loader admission as its primary catalog, even on a warm build.
+    put(OTHER, &[0x8b, 0x04, 0x25, 0x00, 0x10, 0x00, 0x00, 0xc3]);
+    for rva in [UNSTORED, BEYOND_BAD, CALLBACK] { put(rva, &[0xb0, 1, 0xc3]); }
     put(MID - 2, &[0xb8, 0, 0x33, 0xc0, 0xc3, 0xc3]); // interior decodes as xor eax,eax; ret
     put(BAD, &[0x0f, 0x0b]); // UD2
     put(STACK, &[0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
@@ -393,7 +396,8 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     for jobs in ["4", "8", "12"] { assert_eq!(bytes, run(jobs)?, "index j1 != j{jobs}"); }
     let index = Index::read(bytes.as_slice())?;
     let row = |rva| index.functions.iter().find(|f| f.entry.1 == va(rva));
-    for (rva, extent) in [(ZERO, 3), (GETTER, 4), (TAIL, 5), (OTHER, 3)] {
+    assert!(row(OTHER).expect("structural leaf").direct_globals.reads.contains(&ir_index::GlobalSpan::UnknownGlobal));
+    for (rva, extent) in [(ZERO, 3), (GETTER, 4), (TAIL, 5), (OTHER, 8)] {
         let leaf = row(rva).expect("recovered independent leaf row");
         assert!(leaf.failure.is_none() && !leaf.unmodeled, "{leaf:?}");
         assert!(leaf.diagnostics.iter().any(|d| d.starts_with("pe-leaf-vtable:") && d.ends_with(&format!("body-end={:#x}", va(rva + extent)))));

@@ -296,6 +296,11 @@ pub(super) fn local<'a, 'r>(
         // necessarily native-width affine expressions in L1.
         BTreeMap::new()
     };
+    // Only the frame proof for this particular machine access can exclude it
+    // from a flat-memory may-set. An SP origin alone carries no bounds.
+    let private_sites: BTreeSet<_> = frame.slots.values().chain(frame.realigned_slots.values())
+        .filter(|slot| frame.contract() == crate::frame::FrameContract::AbiPrivateLocals && slot.is_private_local())
+        .flat_map(|slot| slot.reads.iter().chain(&slot.writes).copied()).collect();
     let aligned_stack: BTreeMap<_, _> = frame.realigned_anchor().into_iter().flat_map(|anchor| {
         frame.realigned_slots.values().flat_map(move |slot| {
             let (low, high) = anchor.entry_offsets(slot.offset, abi.stack_alignment).expect("checked realigned slot");
@@ -612,9 +617,14 @@ pub(super) fn local<'a, 'r>(
             if places[..count].iter().all(Option::is_some) {
                 let mut listed = Vec::new();
                 for region in places[..count].iter().flatten() {
+                    if region.base == RegionBase::Stack && count == 1 && !adrift[n] && private_sites.contains(&site) {
+                        continue;
+                    }
                     effects.relative_places.count(region.base, write);
-                    let null = count > 1 && region.stride.is_none() && matches!(region.base, RegionBase::Global(at) if at < ADDRESS_SIZED);
-                    if matches!(region.base, RegionBase::Global(_) | RegionBase::Loaded(_)) && !null {
+                    if count > 1 && region.stride.is_none() && matches!(region.base, RegionBase::Global(at) if at < ADDRESS_SIZED) {
+                        // Suppressed as a display coordinate, not as a possible access.
+                        super::summary::RelativePlaces::add(&mut effects.relative_places.other, write);
+                    } else if matches!(region.base, RegionBase::Global(_) | RegionBase::Loaded(_)) {
                         listed.push(*region);
                     }
                 }

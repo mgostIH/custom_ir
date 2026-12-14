@@ -42,7 +42,7 @@ fn access(base: u64, offset: i64, width: u16, write: bool, source: Option<Pc>) -
 }
 
 fn function(entry: Pc, name: &str, accesses: Vec<Access>) -> FunctionSummary {
-    FunctionSummary { entry, name: name.into(), accesses, ..FunctionSummary::default() }
+    FunctionSummary { entry, name: name.into(), accesses, transitive_globals: GlobalFootprint::unknown(), ..FunctionSummary::default() }
 }
 
 fn object(base: u64, size: u64, name: &str) -> ObjectName {
@@ -918,6 +918,34 @@ fn selector_breakdown_keeps_abi_arguments_and_ranks_scalar_selectors_first() -> 
     let order = [at("r3={0x0, 0x1"), at("r0={0x7}"), at("r2={0x1, 0x2, …}"), at("r1={0x2000000}")];
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
     Ok(())
+}
+
+#[test]
+fn boundary_symbol_keeps_alias_identity_and_clips_at_the_bank() -> Result<(), String> {
+    let mut idx = make_index();
+    idx.header.semantic_contract.memory_regions = GlobalRegion::gba().to_vec();
+    idx.objects = ["Boundary", "Alias"].into_iter().map(|name| ObjectName {
+        base: 0x0203_fffc, size: 16, name: name.into(), ..Default::default()
+    }).collect();
+    let text = query(&idx, "--global-struct", Some("Boundary"))?;
+    assert!(text.contains("Alias") && text.contains("Boundary") && text.contains("0x2040000"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn boot_inventory_is_required_and_full_payload_cannot_be_a_subset() -> Result<(), String> {
+    let entry = 0xffff_ffff_8000_1000;
+    let mut c = SemanticContract::new(&"a".repeat(40), "mips", "o32", ImagePlacement::MappedBoot {
+        entry, memory: BootMemory::ImmutableRanges { ranges_sha1: arch_common::image_sha1(&[]) },
+    });
+    c.memory_regions.push(GlobalRegion { start: entry, end: entry + 16 });
+    c.admission = ImageAdmission::from_ranges(&[], &[(entry, &[0; 16])]);
+    assert!(c.validate(&[]).is_err());
+    c.placement = ImagePlacement::MappedBoot { entry, memory: BootMemory::ImmutablePayload };
+    c.boot_rodata.push((entry, entry + 8));
+    assert!(c.validate(&[]).is_err());
+    c.boot_rodata[0].1 = entry + 16;
+    c.validate(&[])
 }
 
 #[test]
@@ -1826,6 +1854,7 @@ fn unsourced_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), Str
     let mut index = make_index();
     index.functions.push(FunctionSummary {
         entry: caller_pc, name: "Caller".into(), blocks: 4,
+        transitive_globals: GlobalFootprint::unknown(),
         calls: vec![CallEdge {
             target, source, kind: EdgeKind::IndirectConstant, reads: None, location: None, args: Vec::new(),
         }],

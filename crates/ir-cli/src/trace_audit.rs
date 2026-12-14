@@ -166,6 +166,7 @@ impl Counts {
 }
 
 fn excludes_unlisted(site: &IndirectRecord) -> bool {
+    if site.evidence.boot_memory.is_some() { return false; }
     if site.completeness == Completeness::Exhaustive { return true; }
     if site.completeness != Completeness::Corroborated || site.evidence.conditions.open_call_preservation { return false; }
     match site.reason.as_deref() {

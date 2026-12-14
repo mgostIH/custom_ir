@@ -961,7 +961,8 @@ fn relative_and_null_places_are_counted_not_listed() -> Result<(), String> {
     }")])?;
     let e = &effects[&at(4096)];
     assert_eq!(e.relative_places.entry, [1, 0], "{e:?}");
-    assert_eq!(e.relative_places.frame, [0, 1], "{e:?}");
+    assert_eq!(e.relative_places.frame, [0, 0], "private slot: {e:?}");
+    assert_eq!(e.relative_places.other, [0, 1], "omitted low address: {e:?}");
     let [placed] = e.placed_accesses.as_slice() else { panic!("one placed store: {e:?}") };
     assert_eq!((placed.places, placed.regions.as_slice()), (2, &[region(RegionBase::Global(0x0200_0000), 0, Width::B8)][..]));
     Ok(())

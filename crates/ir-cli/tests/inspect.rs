@@ -1090,7 +1090,9 @@ fn root_only_pseudo_does_not_assume_preservation_through_an_incomplete_wrapper()
         block: None, source: Some(edge.source), kind: SiteKind::ComputedCall, origin: SiteOrigin::Unclassified,
         completeness: Completeness::Open, location: None, reason: None, targets: vec![], evidence: Default::default(),
     };
-    let bare = FunctionSummary { entry: row.entry, name: row.name.clone(), blocks: row.blocks, ops: row.ops, ..Default::default() };
+    let bare = FunctionSummary { entry: row.entry, name: row.name.clone(), blocks: row.blocks, ops: row.ops,
+        transitive_globals: ir_index::GlobalFootprint { reads: vec![ir_index::GlobalSpan::UnknownGlobal],
+            writes: vec![ir_index::GlobalSpan::UnknownGlobal] }, ..Default::default() };
     write_clobbering_preservation_declaration(&dir, &rom)?;
     for (case, row) in [
         ("failed with retained call", Some(FunctionSummary { failure: Some("wrapper analysis failed".into()), calls: vec![edge], ..bare.clone() })),
@@ -1741,6 +1743,7 @@ use ir_analysis::Pc;
     callee.preserved = vec![4];
     callee.must_write_regs = vec![1];
     callee.effects.unknown_write = true;
+    callee.transitive_globals = ir_index::GlobalFootprint::unknown();
     let global = Access { base: 0x0400_012e, offset: 2, width: 16, address_bits: 32, arithmetic: "native".into(), ..Access::default() };
     let cell = Access { base: 0x0200_0004, offset: 8, write: true, cell: true, cell_width: Some(32),
         ..global.clone() };

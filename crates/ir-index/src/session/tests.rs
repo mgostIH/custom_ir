@@ -20,6 +20,7 @@ fn fixture() -> Index {
                 effects: crate::EffectFlags { host_observer: true, arch_host_observer: true, ..Default::default() },
                 ..Default::default() },
             FunctionSummary { entry: caller, name: "entry".into(), blocks: 2, ops: 3,
+                transitive_globals: crate::GlobalFootprint { reads: vec![crate::GlobalSpan::UnknownGlobal], writes: vec![crate::GlobalSpan::UnknownGlobal] },
                 diagnostics: vec![VIA_CALL_TRUNCATED.into()],
                 partial_types: true, data_refs: vec![crate::DataRef { addr: import.1, source: Some(caller) }],
                 calls: vec![edge(callee, EdgeKind::Direct), edge(import, EdgeKind::DirectExternal),

@@ -615,7 +615,7 @@ mod tests {
         let null = [0; 8];
         let null_span = [(0xa00, null.as_slice())];
         let null_data = ReadOnlyImage::new(&null_span)?;
-        let strict = super::super::join(&mixed_premises, &Evaluations::new(&BTreeMap::new(), 0),
+        let strict = super::super::join(None, &mixed_premises, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target, &|pc| pc == target.pc, Some(&image),
             &|_| Default::default(), &BTreeMap::new(), None, Some(&null_data));
         assert_eq!(strict.edges[&owner][0].kind, EdgeKind::IndirectTableRun);
@@ -628,7 +628,7 @@ mod tests {
         let image_both = ReadOnlyImage::new(&spans)?;
         mixed_premises.get_mut(&writer).ok_or("missing writer")?.callbacks.stores
             .push((write, Key::Cell(Location::cell(0xa00, 8, true)), 0x900, true));
-        let mixed = super::super::join(&mixed_premises, &Evaluations::new(&BTreeMap::new(), 0),
+        let mixed = super::super::join(None, &mixed_premises, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target || entry == other, &|pc| pc == target.pc || pc == other.pc,
             Some(&image_both), &|_| Default::default(), &BTreeMap::new(), None, None);
         let calls = &mixed.edges[&owner];
@@ -645,7 +645,7 @@ mod tests {
             assert_eq!(text.contains("open-call preservation"), conditional);
             assert_eq!(text.contains("stack frame"), conditional);
         }
-        let run = |collected: &BTreeMap<Address, Collected>| super::super::join(collected, &Evaluations::new(&BTreeMap::new(), 0),
+        let run = |collected: &BTreeMap<Address, Collected>| super::super::join(None, collected, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target, &|pc| pc == target.pc, Some(&image),
             &|addr| CodePtrConditions { declared_body: addr == writer, ..Default::default() },
             &BTreeMap::new(), None, None);
@@ -665,7 +665,7 @@ mod tests {
         let mut unclassified = collected.clone();
         unclassified.get_mut(&owner).ok_or("missing reader")?.facts.sites[0].origin = None;
         unclassified.get_mut(&writer).ok_or("missing writer")?.writer_sources.insert(write, at(0x410).into());
-        let writable = super::super::join(&unclassified, &Evaluations::new(&BTreeMap::new(), 0),
+        let writable = super::super::join(None, &unclassified, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target, &|pc| pc == target.pc, None, &|_| Default::default(),
             &BTreeMap::new(), None, Some(&image));
         assert_eq!(writable.edges[&owner][0].kind, EdgeKind::IndirectInitialData);
@@ -687,7 +687,7 @@ mod tests {
         let prefix = [target.pc; 15].map(u64::to_be_bytes).concat();
         let spans = [(0x800, bytes.as_slice()), (0x900, prefix.as_slice())];
         let image_with_prefix = ReadOnlyImage::new(&spans)?;
-        let proved = super::super::join(&protected, &Evaluations::new(&BTreeMap::new(), 0),
+        let proved = super::super::join(None, &protected, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target || entry == owner, &|pc| pc == target.pc || pc == owner.pc,
             Some(&image_with_prefix), &|_| Default::default(), &BTreeMap::new(), None, None);
         let proved_row = &proved.records[&owner][0];
@@ -702,6 +702,7 @@ mod tests {
         reader.facts.tail_sites.push(tail);
         reader.discovery.jumps.push(super::super::DiscoveredJump {
             block: Some(BlockId(0)), residual: Some(BlockId(0)), source: Some(owner.into()),
+            proof: Default::default(),
             table: None, constant: false, closed: false, targets: BTreeSet::new(),
         });
         let tail = run(&unclassified);
@@ -719,7 +720,7 @@ mod tests {
                 }),
             });
         }
-        let full = super::super::join(&crowded, &Evaluations::new(&BTreeMap::new(), 0),
+        let full = super::super::join(None, &crowded, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target || (0x1000..0x1400).contains(&entry.pc), &|pc| pc == target.pc,
             None, &|_| Default::default(), &BTreeMap::new(), None, Some(&image));
         let rows = &full.records[&owner];
@@ -729,7 +730,7 @@ mod tests {
         for site in &mut reader.facts.sites[1..] {
             if let Some(Origin::Table { targets, .. }) = &mut site.origin { targets[0] = targets[1]; }
         }
-        let run_budget = |collected: &BTreeMap<Address, Collected>| super::super::join(collected, &Evaluations::new(&BTreeMap::new(), 0),
+        let run_budget = |collected: &BTreeMap<Address, Collected>| super::super::join(None, collected, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target || (0x1000..0x1400).contains(&entry.pc), &|pc| pc == target.pc,
             None, &|_| Default::default(), &BTreeMap::new(), None, Some(&image));
         assert_eq!(run_budget(&crowded).records[&owner][0].targets, [target.into()]);
@@ -751,7 +752,7 @@ mod tests {
         let slot_bytes = other.pc.to_be_bytes();
         let spans = [(0x900, head.as_slice()), (0x970, slot_bytes.as_slice())];
         let ro = ReadOnlyImage::new(&spans)?;
-        let merged = super::super::join(&mixed, &Evaluations::new(&BTreeMap::new(), 0),
+        let merged = super::super::join(None, &mixed, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target || entry == other, &|pc| pc == target.pc || pc == other.pc,
             Some(&ro), &|_| Default::default(), &BTreeMap::new(), None, Some(&image));
         assert_eq!(merged.records[&owner][0].targets, [target.into(), other.into()]);
@@ -777,7 +778,7 @@ mod tests {
         prefix[0x70..].copy_from_slice(&target.pc.to_be_bytes());
         let ranges = [(0x800, prefix.as_slice())];
         let readonly = ReadOnlyImage::new(&ranges)?;
-        let fallback = super::super::join(&capped, &Evaluations::new(&BTreeMap::new(), 0),
+        let fallback = super::super::join(None, &capped, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target, &|pc| pc == target.pc, Some(&readonly), &|_| Default::default(),
             &BTreeMap::new(), None, None);
         assert_eq!(fallback.records[&owner][0].targets, [target.into()]);
@@ -830,7 +831,7 @@ mod tests {
                 writer_sources: BTreeMap::new(),
                 discovery: Default::default(),
             })]);
-            let joined = super::super::join(&collected, &evaluations, &entry, &entry_pc, None, &|_| Default::default(),
+            let joined = super::super::join(None, &collected, &evaluations, &entry, &entry_pc, None, &|_| Default::default(),
                 &BTreeMap::new(), None, Some(&data));
             let sites = &joined.records[&owner];
             assert_eq!(sites.len(), 2);
@@ -847,7 +848,7 @@ mod tests {
                 let owner_facts = collected.get_mut(&owner).ok_or("missing fixture owner")?;
                 owner_facts.discovery.calls.insert(BlockId(0), BTreeMap::from([(target, true)]));
                 owner_facts.discovery.calls.insert(BlockId(1), BTreeMap::from([(owner, true)]));
-                let joined = super::super::join(&collected, &evaluations, &entry, &entry_pc, None, &|_| Default::default(),
+                let joined = super::super::join(None, &collected, &evaluations, &entry, &entry_pc, None, &|_| Default::default(),
                     &BTreeMap::new(), None, Some(&data));
                 let sites = &joined.records[&owner];
                 assert_eq!(sites[0].completeness, Completeness::Exhaustive);
@@ -899,7 +900,7 @@ mod tests {
         let bytes: Vec<_> = [1u64, 0x118].into_iter().flat_map(u64::to_le_bytes).collect();
         let spans = [(0x200, bytes.as_slice())];
         let image = ReadOnlyImage::new(&spans)?;
-        let run = |collected: &BTreeMap<Address, Collected>| super::super::join(collected, &Evaluations::new(&BTreeMap::new(), 0),
+        let run = |collected: &BTreeMap<Address, Collected>| super::super::join(None, collected, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry.pc >= 0x100, &|pc| pc >= 0x100, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
         let joined = run(&collected);
         let rows = &joined.records[&at(0xc0)];
@@ -910,7 +911,7 @@ mod tests {
         assert!(rows[..3].iter().all(|r| r.completeness == Completeness::Corroborated));
         assert_eq!(rows[3].completeness, Completeness::Open);
         assert_eq!(joined.edges[&at(0xc0)][0].kind, EdgeKind::IndirectField);
-        let writable = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
+        let writable = super::super::join(None, &collected, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry.pc >= 0x100, &|pc| pc >= 0x100, None, &|_| Default::default(), &BTreeMap::new(), None, Some(&image));
         for row in &writable.records[&at(0xc0)][1..3] {
             assert_eq!(row.targets, [at(0x118).into()]);
@@ -976,6 +977,7 @@ mod tests {
                 writer_sources: BTreeMap::new(),
                 discovery: Discovered { jumps: (2..5).map(|block| DiscoveredJump {
                     block: Some(BlockId(block)), residual: Some(BlockId(block)), source: Some(at(0xc0 + u64::from(block)).into()),
+                    proof: Default::default(),
                     table: None, constant: false, closed: false,
                     targets: BTreeSet::from([at(if block == 2 { 0x110 } else { 0x100 }), at(0x118)]),
                 }).collect(), ..Default::default() },
@@ -985,7 +987,7 @@ mod tests {
         let generic = [0u64, 0x118].map(u64::to_le_bytes).concat();
         let spans = [(0x200, callback.as_slice()), (0x240, generic.as_slice())];
         let image = ReadOnlyImage::new(&spans)?;
-        let joined = super::super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
+        let joined = super::super::join(None, &collected, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| (0x100..0x120).contains(&entry.pc), &|pc| (0x100..0x120).contains(&pc),
             Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
         let rows = &joined.records[&at(0xc0)];

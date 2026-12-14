@@ -76,11 +76,17 @@ pub fn outlier_callers(index: &Index, min_callers: usize, min_majority: f64, lim
     let functions = &index.functions;
     let model = crate::query::register_model(&index.header);
     let semantic = &index.header.semantic_contract;
+    let entries: BTreeSet<_> = functions.iter().filter(|f| f.failure.is_none() && f.blocks != 0 && !f.declared_here)
+        .map(|f| f.entry.1).collect();
     let pointer = |v: u64| {
-        let pc = if semantic.isa == "gba" { v & !1 } else { v };
+        let pc = match semantic.isa.as_str() {
+            "gba" => v & !1,
+            "mips" if v <= u64::from(u32::MAX) => v as i32 as i64 as u64,
+            _ => v,
+        };
         let i = semantic.code_ranges.partition_point(|&(start, _)| start <= pc);
-        if i > 0 && pc < semantic.code_ranges[i - 1].1 { 1 }
-        else if v != 0 && crate::GlobalRegion::containing(&semantic.memory_regions, v).is_some() { 2 }
+        if entries.contains(&pc) || i > 0 && pc < semantic.code_ranges[i - 1].1 { 1 }
+        else if pc != 0 && crate::GlobalRegion::containing(&semantic.memory_regions, pc).is_some() { 2 }
         else { 0 }
     };
     let mut incoming = BTreeMap::<Pc, Vec<(Pc, &CallEdge)>>::new();
@@ -170,24 +176,18 @@ fn matches_table_location(a: &Access, coord: u64, table_base: u64) -> Option<u64
 }
 
 fn find_matching_table_read<'a>(
-    reads: &'a [(&'a Access, u64)], table_base: u64, site_pc: Option<Pc>,
-) -> Option<(&'a Access, u64)> {
+    reads: &'a [(&'a Access, u64)], table_base: u64, load: Option<Pc>,
+) -> Option<(&'a Access, u64, Option<u64>)> {
     let mut matches = reads.iter().filter_map(|&(a, coord)| {
         matches_table_location(a, coord, table_base).map(|base| (a, base))
     });
-    let first = matches.next()?;
-    let rest: Vec<_> = matches.collect();
-    if rest.is_empty() {
-        return Some(first);
+    let mut exact = matches.clone().filter(|(a, _)| load.is_some() && a.source == load);
+    if let Some((a, base)) = exact.next() {
+        return exact.next().is_none().then_some((a, base, a.local_guard_upper));
     }
-    if let Some(src) = site_pc {
-        let mut by_src = std::iter::once(first).chain(rest).filter(|&(a, _)| a.source == Some(src));
-        let exact = by_src.next()?;
-        if by_src.next().is_none() {
-            return Some(exact);
-        }
-    }
-    None
+    // A unique base can nominate geometry, never a branch certificate.
+    let (a, base) = matches.next()?;
+    matches.next().is_none().then_some((a, base, None))
 }
 
 /// Collect indexed dispatch-table candidates (`ROM[base + idx * stride]`) that carry
@@ -213,8 +213,10 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
         for edge in &f.calls {
             if edge.kind != crate::EdgeKind::IndirectTable { continue; }
             let Some(table_base) = edge.location else { continue; };
-            let (base, stride, ptr_bits, in_bounds_range, local_guard_upper) = match find_matching_table_read(&bounded_ptr_reads, table_base, Some(edge.source)) {
-                Some((a, coord)) => (coord, a.stride as u64, a.width, a.bounds, a.local_guard_upper),
+            let load = f.indirect_sites.iter().flatten().find(|site| site.source == Some(edge.source) && site.location == Some(table_base))
+                .and_then(|site| site.evidence.load_source).unwrap_or(edge.source);
+            let (base, stride, ptr_bits, in_bounds_range, local_guard_upper) = match find_matching_table_read(&bounded_ptr_reads, table_base, Some(load)) {
+                Some((a, coord, guard)) => (coord, a.stride as u64, a.width, a.bounds, guard),
                 None => (table_base, default_stride, default_bits, None, None),
             };
             if stride == 0 { continue; }
@@ -228,15 +230,16 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
         }
         for site in f.indirect_sites.iter().flatten() {
             if site.evidence.slot.is_some() { continue; }
+            let load = site.evidence.load_source.or(site.source);
             let matched = if let Some(table_base) = site.location {
-                Some(match find_matching_table_read(&bounded_ptr_reads, table_base, site.source) {
-                    Some((a, coord)) => (coord, a.stride as u64, a.width, a.bounds, a.local_guard_upper),
+                Some(match find_matching_table_read(&bounded_ptr_reads, table_base, load) {
+                    Some((a, coord, guard)) => (coord, a.stride as u64, a.width, a.bounds, guard),
                     None => (table_base, default_stride, default_bits, None, None),
                 })
-            } else if site.origin == crate::SiteOrigin::Table || site.kind == crate::SiteKind::IndirectJump {
+            } else if site.evidence.load_source.is_some() || site.origin == crate::SiteOrigin::Table || site.kind == crate::SiteKind::IndirectJump {
                 // Without explicit site.location, require an exact instruction-PC match between
                 // the transfer and the table load (never borrow an unrelated read in the function).
-                let by_source = site.source.and_then(|src| {
+                let by_source = load.and_then(|src| {
                     let mut it = bounded_ptr_reads.iter().filter(|&&(a, _)| a.source == Some(src));
                     let first = it.next()?;
                     it.next().is_none().then_some(*first)
@@ -290,6 +293,9 @@ pub struct BlastRadiusReport {
     pub writes_considered: usize,
     pub bounded_writes: usize,
     pub unbounded_writes: usize,
+    /// Layout evidence omitted bytes, e.g. a wrapping or cross-bank reader.
+    /// A negative result is not a disjointness proof when this is nonzero.
+    pub incomplete_observations: usize,
     pub unlisted_writes: usize,
     pub delegation_truncated: bool,
     pub work_truncated: bool,
@@ -304,20 +310,26 @@ enum WriteFootprint {
 }
 
 fn classify_write(access: &Access, index_range: Option<(u64, u64)>, regions: &[crate::GlobalRegion]) -> Option<WriteFootprint> {
-    use crate::GlobalSpan;
     let mut bounded;
     let access = if access.stride != 0 && index_range.is_some() {
         bounded = access.clone();
         bounded.bounds = index_range;
+        bounded.local_guard_upper = None;
         &bounded
     } else { access };
-    match globals::clipped(access, regions).0 {
-        Some(GlobalSpan::ExactRange { start, end }) => Some(WriteFootprint::Direct(start.into()..end.into())),
-        Some(span @ GlobalSpan::StridedRange { .. }) => globals::Progression::from_span(span).map(WriteFootprint::Strided),
-        None if regions.is_empty() && !access.cell && access.bounds.is_some() =>
-            Some(WriteFootprint::Wrapped(globals::Form::validate(access).ok()?, access.clone())),
-        None | Some(GlobalSpan::UnboundedRegion { .. } | GlobalSpan::UnknownGlobal) => None,
+    let form = globals::Form::validate(access).ok()?;
+    if access.cell { return None; }
+    if access.stride == 0 {
+        let start = form.coordinate(access, access.offset);
+        if !globals::split_bytes(start, access.width, regions, |_, _| {}) { return None; }
+        // Each layout is intersected independently; keep the entire write,
+        // not just the portion attributed to its first byte's region.
+        return Some(WriteFootprint::Direct(u128::from(start)..u128::from(start) + u128::from(access.width.div_ceil(8))));
     }
+    if let Some(full) = form.progression(access) {
+        return full.split(form.coordinate(access, access.offset), regions, |_, _| {}).then_some(WriteFootprint::Strided(full));
+    }
+    (regions.is_empty() && access.bounds.is_some()).then(|| WriteFootprint::Wrapped(form, access.clone()))
 }
 
 enum OverlapErr {
@@ -457,9 +469,14 @@ pub fn blast_radius(
     let unlisted_writes = f.unlisted.entry[1] as usize
         + f.unlisted.frame[1] as usize
         + f.unlisted.other[1] as usize;
+    let regions = &index.header.semantic_contract.memory_regions;
+    let incomplete_observations = index.functions.iter().flat_map(|row| row.accesses.iter()
+        .chain(row.delegated_accesses.iter().map(|d| &d.access))).filter(|a| {
+            !a.cell && !globals::clipped(a, regions, |_| {})
+        }).count();
     let mut report = BlastRadiusReport {
         function: f.entry, function_name: f.name.clone(), site, index_range,
-        writes_considered: writes.len(), bounded_writes: 0, unbounded_writes: 0,
+        writes_considered: writes.len(), bounded_writes: 0, unbounded_writes: 0, incomplete_observations,
         unlisted_writes, delegation_truncated: f.delegation_truncated,
         work_truncated: false, overlap_count: 0, overlaps: Vec::new(),
     };
@@ -482,7 +499,6 @@ pub fn blast_radius(
         ov_hi: u64,
         readers: BTreeSet<DownstreamReader>,
     }
-    let regions = &index.header.semantic_contract.memory_regions;
     let envelopes: Vec<_> = layouts.iter().map(|layout| {
         let (lo, hi) = layout_envelope(layout)?;
         if regions.is_empty() { return Some((lo, hi)); }
@@ -657,9 +673,38 @@ mod tests {
         index.header.semantic_contract.code_ranges.clear();
         index.header.semantic_contract.memory_regions.push(crate::GlobalRegion { start: 90, end: 100 });
         assert_eq!(outlier_callers(&index, 4, 0.75, 1, false)?.outliers[0].argument_group, "data_pointer");
+        index.header.semantic_contract.isa = "mips".into();
+        let pc = 0xffff_ffff_8000_4200;
+        index.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: pc, end: pc + 0x100 }];
+        index.functions.push(FunctionSummary { entry: Pc(0, pc), blocks: 1, ..Default::default() });
+        for e in &mut index.functions[4].calls { e.args[0].value = CallArgValue::Const { v: 0x8000_4200 }; }
+        assert_eq!(outlier_callers(&index, 4, 0.75, 1, false)?.outliers[0].argument_group, "code_pointer");
         index.functions[1].calls[0].args[0].value = CallArgValue::Frame { off: 1 };
         assert_eq!(outlier_callers(&index, 4, 0.85, 1, false)?.groups_with_majority, 0);
         Ok(())
+    }
+
+    #[test]
+    fn guards_require_the_pointer_producing_instruction_and_valid_wire_geometry() {
+        let read = Access { base: 0x2000, width: 64, address_bits: 64, arithmetic: "native".into(),
+            stride: 8, index_kind: Some("value".into()), bounds: Some((0, 3)), source: Some(Pc(0, 12)),
+            local_guard_upper: Some(3), ..Default::default() };
+        let reads = [(&read, read.base)];
+        assert_eq!(find_matching_table_read(&reads, read.base, Some(Pc(0, 16))).expect("geometry").2, None);
+        assert_eq!(find_matching_table_read(&reads, read.base, read.source).expect("load").2, Some(3));
+        for invalid in [Access { write: true, ..read.clone() }, Access { stride: 0, ..read.clone() },
+            Access { bounds: None, ..read.clone() }, Access { local_guard_upper: Some(2), ..read.clone() },
+            Access { source: None, ..read.clone() }] {
+            let mut idx = Index { header: crate::Header { semantic_contract: crate::SemanticContract::new(
+                &"a".repeat(40), "x86", arch_x86::SYSV.name, Default::default()), ..Default::default() }, ..Default::default() };
+            idx.functions.push(FunctionSummary { accesses: vec![read.clone()], ..Default::default() });
+            let mut bytes = vec![];
+            idx.write(&mut bytes).expect("write");
+            Index::read(bytes.as_slice()).expect("valid guard");
+            let text = String::from_utf8(bytes).expect("archive").replace(&serde_json::to_string(&read).expect("read"),
+                &serde_json::to_string(&invalid).expect("malformed read"));
+            assert!(Index::read(text.as_bytes()).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]
@@ -680,6 +725,31 @@ mod tests {
         assert_eq!(report.overlap_count, 1);
         assert_eq!(report.overlaps[0].global_envelope_inclusive, (0x0300_0010, 0x0300_0013));
         assert!(report.overlaps[0].downstream_readers.is_empty());
+        assert_eq!(report.incomplete_observations, 3);
+        index.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: 0, end: 16 },
+            crate::GlobalRegion { start: 16, end: 32 }, crate::GlobalRegion { start: 0xffff_ff00, end: 0x1_0000_0000 }];
+        index.functions[0].accesses = vec![access(14, 0, None, true)];
+        index.functions[1].accesses = vec![access(16, 0, None, false)];
+        let split = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        assert_eq!((split.bounded_writes, split.incomplete_observations), (1, 0));
+        assert!(split.overlaps.iter().any(|o| o.overlap_inclusive == (16, 17) && o.downstream_readers.len() == 1));
+        index.functions[0].accesses = vec![access(6, 8, Some((0, 1)), true)];
+        let parts = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        assert_eq!((parts.bounded_writes, parts.incomplete_observations), (1, 0));
+        assert!(parts.overlaps.iter().any(|o| o.overlap_inclusive == (16, 17) && o.downstream_readers.len() == 1));
+        index.functions[0].accesses = vec![access(16, 0, None, true)];
+        index.functions[1].accesses = vec![access(6, 8, Some((0, 2)), false)];
+        let readers = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        assert!(readers.overlaps.iter().any(|o| o.overlap_inclusive.0 == 16 && o.downstream_readers.len() == 1));
+        index.functions[0].accesses = vec![access(18, 0, None, true)];
+        let gap = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        assert!(gap.overlaps.iter().all(|o| o.downstream_readers.is_empty()));
+        index.functions[0].accesses = vec![access(14, 0, None, true)];
+        index.header.semantic_contract.memory_regions[1].start = 17;
+        assert_eq!(blast_radius(&index, Pc(0, 1), None, None, 10)?.unbounded_writes, 1);
+        index.functions[0].accesses = vec![access(0, 0, None, true)];
+        index.functions[1].accesses = vec![access(0xffff_fffc, 4, Some((0, 1)), false)];
+        assert_eq!(blast_radius(&index, Pc(0, 1), None, None, 10)?.incomplete_observations, 1);
         Ok(())
     }
 

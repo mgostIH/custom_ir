@@ -679,7 +679,7 @@ mod tests {
 
     #[test]
     fn computed_facts_require_an_existing_call_and_unique_abi_arguments() {
-        let mut f = crate::FunctionSummary { blocks: 1, ..Default::default() };
+        let mut f = crate::FunctionSummary { blocks: 1, transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() };
         let header = crate::Header { semantic_contract:crate::SemanticContract::new(SHA,"gba",arch_gba::AAPCS.name,
             crate::ImagePlacement::Cartridge { load_base:0x0800_0000 }), ..Default::default() };
         f.call_facts.computed.push((0,vec![(0,42)]));

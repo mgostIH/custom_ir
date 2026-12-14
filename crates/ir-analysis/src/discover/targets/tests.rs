@@ -412,6 +412,24 @@ fn incomplete_load_address_predicate_keeps_both_slots_and_status() {
 }
 
 #[test]
+fn a_load_below_the_section_start_cannot_close_a_projection() {
+    let f = ir_core::text::parse("fn @table(%x: bv1) -> () {
+        entry:
+        %addr: bv32 = select %x, 4092:bv32, 4096:bv32
+        %pc: bv32 = read_mem[bv32, le, align=4] %addr
+        indirect_jump 0:bv32, %pc
+    }").expect("fixture");
+    let Term::IndirectJump { context, target: target @ Operand::Value(id) } = &f.blocks[0].term else { unreachable!() };
+    let words = [100u32, 200].map(u32::to_le_bytes).concat();
+    let ranges = [(4092, words.as_slice())];
+    let image = ReadOnlyImage::new(&ranges).expect("valid ranges");
+    let result = Definitions::new(&f).targets(&crate::value::analyze(&f).expect("value facts"), BlockId(0), &image,
+        context, target, Some((*id, 4096, 4100)));
+    assert_targets(&result, &[(0, 200)]);
+    assert!(!result.exhaustive && result.missing_memory && result.immutable_read);
+}
+
+#[test]
 fn guarded_mutable_selector_requires_all_immutable_table_slots() {
     let text = "fn @f() -> () {
     entry:

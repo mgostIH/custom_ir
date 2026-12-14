@@ -365,7 +365,7 @@ mod tests {
             let mut items = BTreeMap::from([(owner, reader.clone())]);
             if anchored { items.insert(installer_pc, installer(&[table])); }
             let known = |entry| entry == owner;
-            let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0), &known,
+            let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0), &known,
                 &|pc| pc == owner.pc, None, &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
             let admitted = anchored && opcode == 0x01;
             let sites = &joined.records[&owner];
@@ -435,7 +435,7 @@ mod tests {
             };
             for tables in [&[a][..], &[a, b]] {
                 let items = BTreeMap::from([(at(0x100), installer(tables)), (owner, reader.clone())]);
-                let joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0), &known,
+                let joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0), &known,
                     &known_pc, Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
                 let [site] = joined.records[&owner].as_slice() else { return Err("expected one dispatch".into()); };
                 assert_eq!(site.completeness, Completeness::Corroborated);
@@ -457,7 +457,7 @@ mod tests {
                 .into_iter().find_map(|(at, target)| (slot == at).then_some(target)),
             leaf_end: &|entry| (entry == thunk).then_some(entry.pc + thunk_code.len() as u64),
         };
-        let joined = super::super::join(&BTreeMap::from([(installer_pc, pinned)]),
+        let joined = super::super::join(None, &BTreeMap::from([(installer_pc, pinned)]),
             &Evaluations::new(&BTreeMap::new(), 0), &known, &known_pc, Some(&image),
             &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
         let [site] = joined.records[&installer_pc].as_slice() else { return Err("expected pinned dispatch".into()); };
@@ -470,7 +470,7 @@ mod tests {
             ..Default::default()
         });
         let items = BTreeMap::from([(at(0x90), installer(&[a])), (owner, relay), (installer_pc, relay_reader)]);
-        let joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0), &known, &known_pc,
+        let joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0), &known, &known_pc,
             Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
         assert_eq!(joined.records[&installer_pc][0].reason.as_deref(), Some(MIXED_REASON));
         assert_eq!(joined.records[&installer_pc][0].targets, [thunk.into()]);
@@ -506,7 +506,7 @@ mod tests {
             leaf_end: &|entry| (entry == leaf).then_some(entry.pc + 1),
         };
         let known = |entry| entry == owner || entry == catalog;
-        let joined = |reader| super::super::join(&BTreeMap::from([(owner, reader)]),
+        let joined = |reader| super::super::join(None, &BTreeMap::from([(owner, reader)]),
             &Evaluations::new(&BTreeMap::new(), 0), &known, &|pc| known(at(pc)), Some(&image),
             &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
         assert_eq!(joined(reader.clone()).records[&owner][0].targets, [leaf.into(), catalog.into()]);
@@ -642,7 +642,7 @@ mod tests {
             let bytes = [other.pc; 4].map(u64::to_le_bytes).concat();
             let spans = [(other_table, bytes.as_slice())];
             let image = ir_passes::ReadOnlyImage::new(&spans)?;
-            let joined = super::super::join(&items, &evaluations, &|a| a == owner || a == other,
+            let joined = super::super::join(None, &items, &evaluations, &|a| a == owner || a == other,
                 &|pc| pc == owner.pc || pc == other.pc, competing.then_some(&image),
                 &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
             let [first, second] = joined.records[&owner].as_slice() else { return Err("expected two calls".into()) };
@@ -670,7 +670,7 @@ mod tests {
                             targets: (0..MAX_FUNCTION_EDGES as u64 - 3).map(|i| at(0x10000 + i)).collect(),
                         }),
                     });
-                    let capped = super::super::join(&crowded, &evaluations, &|a| a == owner || a == other,
+                    let capped = super::super::join(None, &crowded, &evaluations, &|a| a == owner || a == other,
                         &|pc| pc == owner.pc || pc == other.pc, Some(&image),
                         &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
                     assert_eq!(capped.records[&owner][1].targets, [other.into()]);

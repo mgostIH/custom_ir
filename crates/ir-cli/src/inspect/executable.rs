@@ -338,7 +338,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             }).collect();
             let local_tables = ir_analysis::discover::LocalTables {
                 instruction_starts: &|root| image.local_instruction_starts(root),
-                data_end: &|base, stop| image.table_data_end(base, stop),
+                data_range: &|base, stop| image.table_data_range(base, stop),
             };
             let ranges = image.decode_ranges();
             let scoped = indexing || scoped_pseudo(options, options.index_file.is_some());
@@ -479,6 +479,7 @@ fn run_loaded(
         let leaf_vtables = leaf_loader.map(|(_, discover)| (ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end }, discover));
         return super::index::build(out, options, super::index::Input {
             target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs,
+            verified_entry: &|at| starts.contains(&at),
             decode_admission,
             dispatch_data: &dispatch_data, data_ranges, initial_data: &initial_data, leaf_vtables, rtti_truncated, local_tables,
         }, true, decode);

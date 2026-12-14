@@ -55,7 +55,7 @@ fn receiver_word_uses_abi_geometry_and_immutable_boundaries() -> Result<(), Stri
             item.wire.blocks = 1;
             item.wire.ops = 2;
             let mut catalog = [item, CatalogEntry::new(at(target), "method".into())];
-            let mut joined = super::super::join(&BTreeMap::new(), &Evaluations::new(&BTreeMap::new(), 0),
+            let mut joined = super::super::join(None, &BTreeMap::new(), &Evaluations::new(&BTreeMap::new(), 0),
                 &|_| true, &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
             let options = crate::whole::BuildOptions { object_bases: boundary, ..Default::default() };
             record_layouts(&mut catalog, &mut joined, abi, &image, &options, &BTreeMap::from([(at(target), 1)]));
@@ -128,13 +128,13 @@ fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<
         let loader = leaf::LeafVtables { word: &|slot| match slot {
             0x2000 if prefix => Some(owner), 0x2008 => Some(method), _ => None,
         }, leaf_end: &|a| (bounded && a == method).then_some(method.pc + 1) };
-        let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
             &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(),
             &BTreeMap::new(), Some(loader), None);
         if expected && catalogued {
             // reserve_with_pending rejected a nonempty ordinary set.
             // This row never contributed to uncorroborated.
-            let mut capped = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+            let mut capped = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
                 &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(),
                 &BTreeMap::new(), Some(loader), None);
             let site = &mut items.get_mut(&owner).expect("reader").facts.sites[0];
@@ -1439,7 +1439,7 @@ fn registered_descriptor_lookup_requires_the_same_cell() -> Result<(), String> {
         reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(ContextId(0))),
             conditions: Default::default(), extension: None, origin: None });
         let items = BTreeMap::from([(at(1), reader), (at(0x100), collected())]);
-        let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
             &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
         resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
         let row = &joined.records[&at(1)][0];
@@ -1681,7 +1681,7 @@ fn partial_stack_overwrite_reports_the_private_store_interval() -> Result<(), St
     reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(ContextId(0))),
         conditions: Default::default(), extension: None, origin: None });
     let items = BTreeMap::from([(at(1), reader)]);
-    let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+    let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
     resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
     let loss = FlowLoss::for_site(&joined.records[&at(1)][0], &joined.leaf_relays[&at(1)]).expect("frontier");
@@ -1916,7 +1916,7 @@ fn check_leaf_after_call(overwrite: &str, expected: Completeness) -> Result<(), 
     let loader = leaf::LeafVtables { word: &|slot| match slot {
         0x4000 => Some(owner), 0x4008 => Some(at(2)), _ => None,
     }, leaf_end: &|a| (a == at(2)).then_some(3) };
-    let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+    let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
     resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, Some(loader), &|_| Default::default(), Transport::default());
     let row = &joined.records[&owner][0];
@@ -2051,7 +2051,7 @@ fn independent_publisher_must_preserve_the_initialized_callback() -> Result<(), 
         reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(ContextId(0))),
             conditions: Default::default(), extension: None, origin: None });
         let items = BTreeMap::from([(at(1), reader), (at(0x100), collected())]);
-        let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
             &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
         resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, Some(&initial), None, &|_| Default::default(), Transport::default());
         let row = &joined.records[&at(1)][0];
@@ -2420,7 +2420,7 @@ fn singleton_copy_requires_all_writes_and_all_targets() -> Result<(), String> {
             conditions: Default::default(), extension: None,
             origin: Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000, 8, false))) });
         let items = BTreeMap::from([(at(0x100), reader), (at(0x200), collected()), (at(0x300), collected())]);
-        let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
             &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, Some(&initial));
         resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, Some(&initial), None, &|_| Default::default(),
             Transport { all_image_roots: true, ..Default::default() });
@@ -2474,7 +2474,7 @@ fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() ->
         let point = Site::Inst(BlockId(0), 0);
         writer.facts.stores.push((point, location, 0x200));
         writer.writer_sources.insert(point, at(0x400).into());
-        let mut joined = super::super::join(&items, &Evaluations::new(&BTreeMap::new(), 0),
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
             &|a| items.contains_key(&a), &|pc| items.contains_key(&at(pc)), Some(&image), &|_| Default::default(),
             &BTreeMap::new(), None, Some(&initial));
         resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, Some(&initial), None, &|_| Default::default(),

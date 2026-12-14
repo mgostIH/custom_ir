@@ -22,6 +22,12 @@ impl Form {
         if access.index_kind.as_deref().is_some_and(|kind| !matches!(kind, "value" | "iteration") || access.stride == 0) {
             return Err("invalid index kind");
         }
+        if let Some(upper) = access.local_guard_upper
+            && (access.write || access.cell || access.stride <= 0 || !matches!(access.width, 32 | 64)
+                || access.index_kind.as_deref() != Some("value") || access.source.is_none()
+                || access.bounds.is_none_or(|(_, hi)| hi > upper) || upper == u64::MAX) {
+            return Err("invalid local index guard evidence");
+        }
         if access.cell_width.is_some_and(|width| !access.cell || width == 0) {
             return Err("invalid pointer-cell width");
         }
@@ -165,11 +171,44 @@ impl Progression {
         (first <= last).then_some(Self { first, last, ..self })
     }
 
-    pub(super) fn from_span(span: GlobalSpan) -> Option<Self> {
-        let GlobalSpan::StridedRange { base, stride, count_bound, width } = span else { return None };
-        let first = u128::from(base);
-        let step = u128::from(stride);
-        Some(Self { first, last: first + step * u128::from(count_bound - 1), step, width: width.into() })
+    fn span(self) -> Option<GlobalSpan> {
+        let count_bound = u64::try_from((self.last - self.first) / self.step + 1).ok()?;
+        (self.last + self.width <= u128::from(u64::MAX)).then_some(GlobalSpan::StridedRange {
+            base: self.first as u64, stride: self.step as u64, count_bound, width: self.width as u16 })
+    }
+
+    /// Partition into whole elements and at most two partial elements per
+    /// segment. Never step through a hole to assign a different bank's layout.
+    /// A false return always requires top, even if a local piece was emitted.
+    pub(super) fn split(self, anchor: u64, regions: &[GlobalRegion], mut emit: impl FnMut(GlobalRegion, Self)) -> bool {
+        if regions.is_empty() { return self.span().is_some(); }
+        let Some(home) = GlobalRegion::containing(regions, anchor) else { return false };
+        let lo = self.first.min(u128::from(anchor));
+        let hi = (self.last + self.width).max(u128::from(anchor) + 1);
+        let first = regions.partition_point(|r| u128::from(r.end) <= lo);
+        let last = regions.partition_point(|r| u128::from(r.start) < hi);
+        let range = &regions[first..last];
+        let complete = range.len() <= crate::GlobalFootprint::LIMIT && u128::from(range[0].start) <= lo
+            && u128::from(range[range.len() - 1].end) >= hi && range.windows(2).all(|p| p[0].end == p[1].start);
+        for &r in if complete { range } else { std::slice::from_ref(&home) } {
+            let start = u128::from(r.start);
+            let end = u128::from(r.end);
+            let Some((a, b)) = self.overlap_inclusive(&(start..end)) else { continue };
+            if self.width >= self.step && (self.first < start || self.last + self.width > end) {
+                // Overlapping elements cover a continuous interval.
+                emit(r, Self { first: a.into(), last: b.into(), step: 1, width: 1 });
+                continue;
+            }
+            if let Some(whole) = self.clipped(r) { emit(r, whole); }
+            for boundary in [start, end] {
+                if boundary <= self.first { continue; }
+                let at = (self.first + (boundary - 1 - self.first) / self.step * self.step).min(self.last);
+                if at + self.width <= boundary || boundary == end && at < start { continue; }
+                let part = at.max(start);
+                emit(r, Self { first: part, last: part, width: (at + self.width).min(end) - part, ..self });
+            }
+        }
+        complete
     }
 
     pub(super) fn intersects(self, range: &Range<u128>) -> bool {
@@ -231,29 +270,39 @@ impl Progression {
     }
 }
 
-/// Geometry shared by may summaries and blast-radius evidence. The second
-/// result marks any possibilities that could not be placed in this region.
-pub(super) fn clipped(access: &Access, regions: &[GlobalRegion]) -> (Option<GlobalSpan>, bool) {
-    let Ok(form) = Form::validate(access) else { return (None, true) };
-    if access.cell { return (None, true); }
+/// Emit the disjoint pieces of a byte access, retaining mapped tails even
+/// when the first byte is outside the map. False means some bytes are lost.
+pub(super) fn split_bytes(start: u64, width: u16, regions: &[GlobalRegion], mut emit: impl FnMut(u64, u64)) -> bool {
+    let Some(end) = start.checked_add(u64::from(width.div_ceil(8))) else { return false };
+    if regions.is_empty() { emit(start, end); return true; }
+    let mut covered = 0;
+    for r in &regions[regions.partition_point(|r| r.end <= start)..] {
+        if r.start >= end { break; }
+        let (lo, hi) = (start.max(r.start), end.min(r.end));
+        emit(lo, hi);
+        covered += hi - lo;
+    }
+    covered == end - start
+}
+
+/// Geometry shared by may summaries and blast-radius evidence. True only
+/// when the emitted pieces cover every possible byte of this operation.
+pub(super) fn clipped(access: &Access, regions: &[GlobalRegion], mut emit: impl FnMut(GlobalSpan)) -> bool {
+    let Ok(form) = Form::validate(access) else { return false };
+    if access.cell { return false; }
     let start = form.coordinate(access, access.offset);
-    let region = GlobalRegion::containing(regions, start);
-    if region.is_none() && !regions.is_empty() { return (None, true); }
     if access.stride == 0 {
-        let Some(end) = start.checked_add(u64::from(access.width.div_ceil(8))) else { return (None, true) };
-        let clipped = region.map_or(end, |r| r.end.min(end));
-        return (Some(GlobalSpan::ExactRange { start, end: clipped }), clipped != end);
+        return split_bytes(start, access.width, regions, |start, end| emit(GlobalSpan::ExactRange { start, end }));
     }
     let Some(full) = form.progression(access) else {
-        // A base does not prove that an arbitrary machine index stays in
-        // that bank. Preserve the anchor, but do not grant disjointness.
-        return (region.map(|region| GlobalSpan::UnboundedRegion { region }), true);
+        if let Some(region) = GlobalRegion::containing(regions, start) { emit(GlobalSpan::UnboundedRegion { region }); }
+        return false;
     };
-    let Some(p) = region.map_or(Some(full), |r| full.clipped(r)) else { return (None, true) };
-    let Ok(count_bound) = u64::try_from((p.last - p.first) / p.step + 1) else { return (None, true) };
-    if p.last + p.width > u128::from(u64::MAX) { return (None, true); }
-    (Some(GlobalSpan::StridedRange { base: p.first as u64, stride: p.step as u64,
-        count_bound, width: p.width as u16 }), p.first != full.first || p.last != full.last)
+    if regions.is_empty() {
+        if let Some(span) = full.span() { emit(span); return true; }
+        return false;
+    }
+    full.split(start, regions, |_, part| emit(part.span().expect("bounded mapped progression")))
 }
 
 pub(super) fn intersects(left: &Range<u128>, right: &Range<u128>) -> bool {
@@ -264,6 +313,11 @@ pub(super) fn intersects(left: &Range<u128>, right: &Range<u128>) -> bool {
 pub(super) struct Extent(pub u64, pub u64);
 
 impl Extent {
+    fn clipped(self, regions: &[GlobalRegion]) -> Self {
+        let size = GlobalRegion::containing(regions, self.0).map_or(self.1, |r| self.1.min(r.end - self.0));
+        Self(self.0, size)
+    }
+
     pub(super) fn bytes(self) -> Range<u128> {
         u128::from(self.0)..(u128::from(self.0) + u128::from(self.1.max(1)))
     }
@@ -272,33 +326,32 @@ impl Extent {
 /// Interval lookup without assuming that ELF symbols form a disjoint partition.
 struct Symbols {
     keys: Vec<Extent>,
+    coverage: Vec<Extent>,
     max_end: Vec<u128>,
 }
 
 impl Symbols {
     fn new(objects: &[ObjectName], regions: &[GlobalRegion]) -> Self {
-        let mut keys: Vec<_> = objects.iter().map(|object| {
-            let size = GlobalRegion::containing(regions, object.base).map_or(object.size, |r| object.size.min(r.end - object.base));
-            Extent(object.base, size)
-        }).collect();
+        let mut keys: Vec<_> = objects.iter().map(|o| Extent(o.base, o.size)).collect();
         keys.sort_unstable();
         keys.dedup();
         let mut max = 0;
-        let max_end = keys
+        let coverage: Vec<_> = keys.iter().map(|&key| key.clipped(regions)).collect();
+        let max_end = coverage
             .iter()
             .map(|&key| {
                 max = max.max(key.bytes().end);
                 max
             })
             .collect();
-        Self { keys, max_end }
+        Self { keys, coverage, max_end }
     }
 
     fn unique(&self, addr: u64) -> Option<Extent> {
         let point = u128::from(addr);
         let start = self.max_end.partition_point(|&end| end <= point);
         let end = self.keys.partition_point(|key| key.0 <= addr);
-        let mut candidates = self.keys[start..end].iter().copied().filter(|key| key.bytes().end > point);
+        let mut candidates = (start..end).filter(|&i| self.coverage[i].bytes().end > point).map(|i| self.keys[i]);
         let first = candidates.next()?;
         candidates.next().is_none().then_some(first)
     }
@@ -327,13 +380,16 @@ pub(super) struct Observation<'a> {
     pub(super) coordinate: Coordinate,
     form: Form,
     pub(super) region: Option<GlobalRegion>,
+    projection: Option<Progression>,
 }
 
 impl Observation<'_> {
     pub(super) fn bytes(&self) -> Option<Range<u128>> {
         match self.coordinate {
             Coordinate::Direct { start } => {
-                let mut bytes = byte_range(start, self.access.width);
+                let original = self.form.coordinate(self.access, self.access.offset);
+                let mut bytes = byte_range(original, self.access.width);
+                bytes.start = u128::from(start);
                 if let Some(region) = self.region { bytes.end = bytes.end.min(region.end.into()); }
                 Some(bytes)
             }
@@ -342,13 +398,7 @@ impl Observation<'_> {
     }
 
     pub(super) fn progression(&self) -> Option<Progression> {
-        match self.coordinate {
-            Coordinate::Table { .. } => {
-                let full = self.form.progression(self.access)?;
-                self.region.map_or(Some(full), |r| full.clipped(r))
-            }
-            Coordinate::Cell(_) | Coordinate::Direct { .. } => None,
-        }
+        self.projection
     }
 }
 
@@ -363,6 +413,8 @@ pub(super) struct Field {
 
 pub(super) struct Layout<'a> {
     pub(super) base: u64,
+    /// Original symbol key; the physical extent below may be shorter.
+    pub(super) identity: Option<Extent>,
     pub(super) extent: Option<Extent>,
     pub(super) cell: Option<Cell>,
     pub(super) anchors: Vec<u64>,
@@ -396,7 +448,7 @@ pub(super) fn counts(layouts:&[Layout<'_>]) -> Counts {
 
 impl<'a> Layout<'a> {
     fn new(base: u64, extent: Option<Extent>, cell: Option<Cell>) -> Self {
-        Self { base, extent, cell, anchors: vec![base], direct_bytes: Vec::new(), fields: BTreeMap::new() }
+        Self { base, identity: extent, extent, cell, anchors: vec![base], direct_bytes: Vec::new(), fields: BTreeMap::new() }
     }
 
     fn add(&mut self, site: Observation<'a>) {
@@ -467,17 +519,32 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
             let region = region_at(match coordinate {
                 Coordinate::Direct { start } => start, Coordinate::Table { zero, .. } => zero, Coordinate::Cell(cell) => cell.0,
             });
-            let site = Observation { function, access, via_call, coordinate, form, region };
+            let site = Observation { function, access, via_call, coordinate, form, region, projection: None };
             match coordinate {
                 Coordinate::Cell(cell) => cells.entry(cell).or_insert_with(|| Layout::new(cell.0, symbols.unique(cell.0), Some(cell))).add(site),
                 Coordinate::Direct { start } => {
-                    if let Some(key) = symbols.unique(start) {
-                        groups.get_mut(&key).expect("symbol group").add(site);
-                    } else {
-                        absolute.push((None, site));
-                    }
+                    let mut add = |part, _| {
+                        let piece = Observation { coordinate: Coordinate::Direct { start: part }, region: region_at(part), ..site };
+                        if let Some(key) = symbols.unique(part) {
+                            groups.get_mut(&key).expect("symbol group").add(piece);
+                        } else {
+                            absolute.push((None, piece));
+                        }
+                    };
+                    if regions.is_empty() { add(start, 0); }
+                    else { split_bytes(start, access.width, regions, &mut add); }
                 }
-                Coordinate::Table { field, .. } => absolute.push((symbols.unique(field), site)),
+                Coordinate::Table { zero, field, .. } => {
+                    let projection = form.progression(access);
+                    if let Some(full) = projection && !regions.is_empty() {
+                        full.split(zero, regions, |r, part| {
+                            let field = if Some(r) == region { field } else { part.first as u64 };
+                            let coordinate = Coordinate::Table { zero, field, table: field };
+                            absolute.push((symbols.unique(field), Observation {
+                                coordinate, projection: Some(part), region: Some(r), ..site }));
+                        });
+                    } else { absolute.push((symbols.unique(field), Observation { projection, ..site })); }
+                }
             }
         }
     }
@@ -564,6 +631,7 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
     }
     let mut layouts: Vec<_> = groups.into_values().chain(cells.into_values()).chain(unlabelled.into_values()).collect();
     for layout in &mut layouts {
+        layout.extent = layout.identity.map(|key| key.clipped(regions));
         layout.anchors.sort_unstable();
         layout.anchors.dedup();
         layout.direct_bytes.sort_unstable_by_key(|span| (span.start, span.end));

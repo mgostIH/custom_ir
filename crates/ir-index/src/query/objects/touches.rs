@@ -275,7 +275,7 @@ pub(super) fn render(lookup: &Lookup<'_, '_>, first: &str, options: QueryOptions
                 witnesses: landmarks.iter().zip(&trees).map(|(name, tree)| witness(name, tree, entry, lookup.atlas)).collect() };
             if options.json {
                 if i != 0 { write!(out, ",")?; }
-                serde_json::to_writer(&mut *out, &row)?;
+                crate::display::write_address_json(out, &row)?;
             } else {
                 writeln!(out, "{} total={total_hops} max={max_hops}", row.label)?;
                 for w in row.witnesses {

@@ -82,7 +82,7 @@ pub struct RelativePlaces {
     /// The entry value of an argument register or SSA parameter.
     #[serde(skip_serializing_if = "unused")]
     pub entry: [u32; 2],
-    /// The function's own frame.
+    /// Unlisted entry-SP-relative places without an individual privacy proof.
     #[serde(skip_serializing_if = "unused")]
     pub frame: [u32; 2],
     /// A pointer read through a chain of cells not rooted at one constant

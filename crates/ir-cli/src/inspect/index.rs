@@ -32,6 +32,7 @@ pub(super) struct Input<'a> {
     pub image: Image<'a>,
     pub decode_admission: super::DecodeAdmission<'a>,
     pub roots: BTreeMap<Address, String>,
+    pub verified_entry: &'a (dyn Fn(Address) -> bool + Sync),
     pub names: &'a BTreeMap<Address, String>,
     pub objects: Vec<ObjectName>,
     pub start: Instant,
@@ -269,6 +270,7 @@ pub(super) fn build(
         image,
         decode_admission,
         mut roots,
+        verified_entry,
         names,
         mut objects,
         start,
@@ -446,8 +448,7 @@ pub(super) fn build(
         };
         let mut resolver = sat_indirect.then(|| PathSatResolver::new(sat_limits).with_discovery_projection());
         let resolver = resolver.as_mut().map(|resolver| resolver as &mut dyn IndirectResolver);
-        let starts = |at: Address| roots.contains_key(&at);
-        let tails = ir_analysis::discover::Tails { starts: &starts, contract: frame, local_tables, ..ir_analysis::discover::Tails::REFUSED };
+        let tails = ir_analysis::discover::Tails { starts: verified_entry, contract: frame, local_tables, ..ir_analysis::discover::Tails::REFUSED };
         let d = if let Some(p) = project {
             p.discover_with_declared(&[root], abi, readonly, one, &mut decoder, resolver, proved_bodies, tails)?
         } else {
@@ -480,6 +481,7 @@ pub(super) fn build(
             all_image_roots: Some(false),
             jobs: build.jobs,
             data_ranges,
+            memory_regions: build.memory_regions,
             object_bases: Some(&object_bases),
             layout_loader,
             discover: concurrent.then_some(whole::Discoverer(&discover)),

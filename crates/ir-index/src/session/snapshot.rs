@@ -503,6 +503,7 @@ mod tests {
                     source: Some(store.source), base: store.table, stride: 0, count: Some(1), parameter: None, target, conditions });
             }
             index.functions.insert(0, FunctionSummary { entry: caller, name: "caller".into(), blocks: 1, ops: 2,
+                transitive_globals: crate::GlobalFootprint::unknown(),
                 declared: true, linked_library: linked, indirect_sites: Some(vec![crate::IndirectRecord {
                     block: Some(0), source: Some(caller), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::Field,
                     completeness: crate::Completeness::Corroborated, location: None, targets: vec![target], evidence,
@@ -572,7 +573,7 @@ mod tests {
         let entry = Pc(0, 0x1000);
         let index = Index {
             header: Header { semantic_contract: contract, contracts: vec![] },
-            functions: vec![FunctionSummary { entry, name: "entry".into(), blocks: 1, ..Default::default() }],
+            functions: vec![FunctionSummary { entry, name: "entry".into(), blocks: 1, transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() }],
             linked_dispatch: vec![crate::DispatchTable { base: 0x2000, bits: 64, big_endian: false,
                 targets: vec![Pc(0, 0x2110), Pc(0, 0x2100)] }],
             linked_dispatch_entries: vec![Pc(0, 0x2100), Pc(0, 0x2110)],
@@ -656,6 +657,42 @@ mod tests {
     }
 
     #[test]
+    fn archive_and_targeted_queries_reject_incomplete_global_closures() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive");
+        let cache = dir.path().join("cache");
+        let mut index = crate::tests::delegation_fixture();
+        let span = crate::GlobalSpan::ExactRange { start: 10, end: 14 };
+        index.functions[0].direct_globals.reads.push(span);
+        index.functions[0].transitive_globals = index.functions[0].direct_globals.clone();
+        let mut archive = Vec::new();
+        index.write(&mut archive)?;
+        std::fs::write(&source, &archive)?;
+        for case in 0..5 {
+            let mut altered = index.clone();
+            let row = &mut altered.functions[0];
+            match case {
+                4 => row.unlisted.frame[1] = 1,
+                0 => row.transitive_globals.reads.clear(),
+                1 => row.effects.unknown_call = true,
+                2 => row.calls[0].kind = crate::EdgeKind::DirectExternal,
+                _ => {
+                    row.transitive_globals.reads = vec![crate::GlobalSpan::UnknownGlobal];
+                    row.transitive_globals.writes = vec![crate::GlobalSpan::UnknownGlobal];
+                }
+            }
+            let text = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?, &serde_json::to_string(row)?);
+            let decoded = Index::read(text.as_bytes());
+            assert_eq!(decoded.is_ok(), case == 3, "archive case {case}: {:?}", decoded.err());
+            write_snapshot(altered, digest(&archive), &mut File::create(&cache)?)?;
+            let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+            let result = session.query("--function", Some("Caller"), &mut Vec::new());
+            assert_eq!(result.is_ok(), case == 3, "QIDX case {case}: {result:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn matching_digests_do_not_make_an_invalid_row_valid() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("archive");
@@ -675,6 +712,7 @@ mod tests {
             let mut forged = index.clone();
             let row = &mut forged.functions[0];
             let entry = row.entry;
+            row.transitive_globals = crate::GlobalFootprint { reads: vec![crate::GlobalSpan::UnknownGlobal], writes: vec![crate::GlobalSpan::UnknownGlobal] };
             let stamp = ir_analysis::codeptr::flow::Stamp { returned: true, register: 0, offset: 0, table: 0x2000,
                 writer: entry, store: entry, stack_frame: false, open_call_preservation: false };
             row.blocks = 1;

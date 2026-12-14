@@ -158,6 +158,7 @@ impl Collected {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct DiscoveredJump {
     block: Option<BlockId>,
+    proof: ir_analysis::discover::TransferProof,
     table: Option<u64>,
     residual: Option<BlockId>,
     source: Option<Pc>,
@@ -170,6 +171,8 @@ struct DiscoveredJump {
 pub(super) struct Discovered {
     jumps: Vec<DiscoveredJump>,
     folded_calls: Vec<(BlockId, Address)>,
+    #[serde(with = "super::reuse::pairs")]
+    call_proofs: BTreeMap<BlockId, ir_analysis::discover::TransferProof>,
     // The value records whether the target belongs to discovery's exhaustive projection.
     #[serde(with = "super::reuse::nested_pairs")]
     calls: BTreeMap<BlockId, BTreeMap<Address, bool>>,
@@ -186,6 +189,7 @@ impl Discovered {
             block: jump.block,
             residual: jump.residual,
             table: jump.table,
+            proof: jump.proof,
             source: jump.source.map(Pc::from),
             constant: jump.constant,
             closed: jump.exhaustive_targets.is_some(),
@@ -220,7 +224,7 @@ impl Discovered {
                 *exhaustive |= proved;
             }
         }
-        Self { jumps, folded_calls, calls }
+        Self { jumps, folded_calls, calls, call_proofs: found.call_proofs(owner).cloned().unwrap_or_default() }
     }
 }
 
@@ -407,6 +411,7 @@ fn joined_edge_kind(kind: EdgeKind, initial_only: bool, linked: bool) -> EdgeKin
 /// `premises` supplies each row's declaration and receipt provenance for joins.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn join(
+    boot_memory: Option<crate::BootMemory>,
     collected: &BTreeMap<Address, Collected>,
     trampolines: &Evaluations<'_>,
     entry: &dyn Fn(Address) -> bool,
@@ -1311,6 +1316,7 @@ pub(super) fn join(
                     row.evidence.writers.clear();
                     row.evidence.linked_table = None;
                 }
+                publish_proof(&mut row, jump.proof, boot_memory);
                 rows.push(row);
                 continue;
             }
@@ -1326,6 +1332,7 @@ pub(super) fn join(
                     if jump.residual.is_none() { row.reason = Some("conflicting_resolution_evidence".into()); }
                 }
             }
+            publish_proof(&mut row, jump.proof, boot_memory);
             rows.push(row);
         }
         for &(block, target) in &item.discovery.folded_calls {
@@ -1571,6 +1578,9 @@ pub(super) fn join(
             row.targets.sort_unstable();
             // Discovery edges already exist in the legacy call graph. Without a
             // machine source, the V5 site row is itself the call witness.
+            if boot_memory.is_some() && kind == Some(EdgeKind::IndirectTable) {
+                kind = Some(EdgeKind::IndirectTableRun);
+            }
             if let (Some(kind), Some(source)) = (kind, row.source)
                 && !local.is_empty()
             {
@@ -1583,7 +1593,11 @@ pub(super) fn join(
             }
         }
         rows.sort_unstable_by_key(|r| r.block);
-        for row in rows.iter() {
+        for row in rows.iter_mut() {
+            if row.kind != SiteKind::IndirectJump {
+                let proof = row.block.and_then(|b| item.discovery.call_proofs.get(&BlockId(b))).copied().unwrap_or_default();
+                publish_proof(row, proof, boot_memory);
+            }
             profile.leaf_vtable_sites += usize::from(matches!(row.reason.as_deref(),
                 Some(leaf::REASON | leaf::CONDITIONAL_REASON | leaf::MIXED_REASON)));
             profile.abi_conditional += usize::from(row.evidence.conditions.abi());
@@ -1616,6 +1630,21 @@ pub(super) fn join(
     }).collect();
     Joined { edges, targets: targets_seen, profile, records, leaf_vtables: leaf_runs.entries,
         prefixes: leaf_runs.tables, leaf_relays }
+}
+
+fn publish_proof(row: &mut IndirectRecord, proof: ir_analysis::discover::TransferProof, boot: Option<crate::BootMemory>) {
+    row.evidence.load_source = proof.load;
+    // Table and parameter-table joins may read immutable cells independently
+    // of discovery. A syntactically recognized jump alone is not evidence.
+    let joined_read = (row.kind != SiteKind::IndirectJump && matches!(row.origin, SiteOrigin::Table | SiteOrigin::TableRun)
+        && !row.evidence.conditions.initial_data_section) || row.evidence.parameter_table.is_some();
+    if let Some(policy) = boot && !row.targets.is_empty() && (proof.immutable_read || joined_read) {
+        row.evidence.boot_memory = Some(policy);
+        if row.completeness == Completeness::Exhaustive {
+            row.completeness = Completeness::Corroborated;
+            row.reason = Some("immutable_boot_rodata_contract".into());
+        }
+    }
 }
 
 fn charge_slot_comparison(spent: &mut usize) -> bool {
@@ -1688,7 +1717,7 @@ mod tests {
         image: Option<&ir_passes::ReadOnlyImage<'_>>, premises: &dyn Fn(Address) -> CodePtrConditions,
         leaf_vtables: Option<leaf::LeafVtables<'_>>,
     ) -> Joined {
-        super::join(collected, trampolines, entry, &|pc| entry(Address { context: ContextId(0), pc }),
+        super::join(None, collected, trampolines, entry, &|pc| entry(Address { context: ContextId(0), pc }),
             image, premises, &BTreeMap::new(), leaf_vtables, None)
     }
 
@@ -1738,6 +1767,7 @@ mod tests {
         let discovery = Discovered {
             jumps: vec![DiscoveredJump {
                 block: Some(block), residual: Some(block), source: Some(owner.into()),
+                proof: Default::default(),
                 table: None, constant: false, closed: false, targets: BTreeSet::from([discovered]),
             }],
             ..Discovered::default()
@@ -1745,7 +1775,7 @@ mod tests {
         let collected = BTreeMap::from([(owner, Collected {
             facts, discovery, sources: BTreeMap::new(), writer_sources: BTreeMap::new(), callbacks: Default::default(),
         })]);
-        let mut joined = super::join(&collected, &Evaluations::new(&BTreeMap::new(), 0),
+        let mut joined = super::join(None, &collected, &Evaluations::new(&BTreeMap::new(), 0),
             &|target| target == discovered, &|pc| pc == discovered.pc, None, &|_| Default::default(),
             &BTreeMap::from([(table.base, table.clone())]), None, None);
         let mut calls = vec![CallEdge {
@@ -1986,6 +2016,7 @@ mod tests {
         let discovery = Discovered {
             jumps: vec![DiscoveredJump {
                 block: Some(BlockId(5)), residual: Some(BlockId(5)), source: Some(Pc::from(at(0x180))),
+                proof: Default::default(),
                 table: None, constant: false, closed: false, targets: BTreeSet::new(),
             }],
             ..Discovered::default()
