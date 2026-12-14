@@ -1779,26 +1779,37 @@ use ir_analysis::Pc;
     let after = text(&both)?;
     assert!(after.contains("2 analyzed / 2 discovered functions") && !after.contains("    indexed callee "), "{after}");
 
-    let header = snapshot.header.clone();
+    let mut mismatch = snapshot.clone();
+    for f in &mut mismatch.functions {
+        f.param_fields.clear();
+        f.method_slots.clear();
+        f.delegated_accesses.clear();
+        (f.param_fields_truncated, f.method_slots_truncated) = (false, false);
+    }
+    let header = mismatch.header.clone();
     for (field, value) in [("SHA-1", "0000000000000000000000000000000000000000"), ("ISA", "mips"), ("ABI", "eabi")] {
         match field {
-            "SHA-1" => snapshot.header.semantic_contract.sha1 = value.into(),
-            "ISA" => snapshot.header.semantic_contract.isa = value.into(),
-            _ => snapshot.header.semantic_contract.abi = value.into(),
+            "SHA-1" => mismatch.header.semantic_contract.sha1 = value.into(),
+            "ISA" => mismatch.header.semantic_contract.isa = value.into(),
+            _ => mismatch.header.semantic_contract.abi = value.into(),
         }
-        save(&snapshot)?;
+        save(&mismatch)?;
         let mut out = Vec::new();
         let error = inspect::run_to(with_index.iter().copied().map(str::to_owned), &mut out)
             .expect_err("mismatched snapshot was accepted");
         assert!(out.is_empty() && error.contains(field), "{field}: {error}");
-        snapshot.header = header.clone();
+        mismatch.header = header.clone();
     }
 
     let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
     callee.failure = Some("unavailable body".into());
     callee.calls.clear();
-    // A failed row may not carry register values.
+    // A failed row may not carry register or field inventories.
     callee.direct_inputs.clear();
+    callee.param_fields.clear();
+    callee.method_slots.clear();
+    callee.delegated_accesses.clear();
+    (callee.param_fields_truncated, callee.method_slots_truncated) = (false, false);
     (callee.returns, callee.returns_mode) = (vec![], None);
     (callee.caller_arguments, callee.caller_arguments_incomplete) = (vec![], false);
     callee.unlisted = Default::default();
