@@ -318,6 +318,8 @@ mod tests {
     use super::*;
     use crate::WorkspaceSession;
 
+    mod semantic_matrix;
+
     #[test]
     fn both_readers_check_each_forwarding_owner_and_leaf() -> Result<(), Box<dyn std::error::Error>> {
         use crate::Pc;

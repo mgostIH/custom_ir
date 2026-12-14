@@ -1,0 +1,327 @@
+//! Both files describe the *same* altered evidence. Only semantic checks,
+//! not stale query certificates or archive/cache checksums, can reject it.
+use super::*;
+use crate::{Access, CallEdge, CodePtrConditions, Completeness, DispatchSlot, EdgeKind, FieldBase, FieldDep,
+    FieldKey, FieldRef, FieldWriter, FreshStore, GlobalFootprint, GlobalRegion, GlobalSpan, IndirectEvidence,
+    IndirectRecord, Mutation, Pc, Record, RegisterFact, SemanticContract, SiteKind, SiteOrigin, WriterAccounting,
+    WriterCoverage, ownership::{CallbackStore, CheckedUses, ConfinedReturn, RegistryCheck, VptrPreservation}};
+use ir_analysis::{codeptr::flow::Stamp, memory::{ConfinedEscape, Freshness, Preservation, PreservationStep, Publication},
+    project::{Allocation, FunctionAnnotation}, value::AbsVal};
+
+type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+type Case = (&'static str, fn(&mut Index));
+type Query = (&'static str, &'static str);
+
+// Deliberately bypass Index::write's semantic admission, but use the wire
+// encoder itself. Compare to the real writer on each unaltered control.
+fn archive(index: &Index) -> std::result::Result<Vec<u8>, String> {
+    let (mut bytes, mut buf, mut left) = (Vec::new(), Vec::new(), MAX_INDEX_BYTES);
+    let mut emit = |row| crate::record(&mut bytes, &mut buf, &mut left, row);
+    emit(Record::Header { version: CURRENT_SCHEMA_VERSION, header: &index.header, annotations: &index.annotations,
+        query_digest: index.query_digest() })?;
+    for data in &index.objects { emit(Record::Object { data })?; }
+    for data in &index.functions { emit(Record::Function { data })?; }
+    emit(Record::End { objects: index.objects.len(), functions: index.functions.len(), delegation_truncated: vec![] })?;
+    Ok(bytes)
+}
+
+fn matrix(original: &Index, cases: &[Case], queries: &[Query]) -> Result {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("archive");
+    let cache = temp.path().join("cache");
+    let mut baseline = Vec::new();
+    original.write(&mut baseline)?;
+    let mut violations = Vec::new();
+    for case in std::iter::once(None).chain(cases.iter().copied().map(Some)) {
+        let mut changed = original.clone();
+        let mut name = "valid control";
+        if let Some((label, edit)) = case { name = label; edit(&mut changed); }
+        let bytes = archive(&changed)?;
+        assert_eq!(bytes == baseline, case.is_none(), "{name}");
+        let decoded = Index::read(bytes.as_slice());
+        assert_eq!(decoded.is_ok(), case.is_none(), "archive: {name}: {:?}", decoded.as_ref().err());
+        if let Err(e) = &decoded { assert!(!e.contains("digest disagrees"), "{name}: {e}"); }
+        std::fs::write(&source, &bytes)?;
+        // Rebuild every adjacency, row extent, body SHA-256, source binding
+        // and directory checksum, even for dropped witnesses.
+        write_snapshot(changed, digest(&bytes), &mut File::create(&cache)?)?;
+        for &(flag, value) in queries {
+            let arg = (flag != "--list-functions").then_some(value);
+            let mut out = Vec::new();
+            // Semantic rejection during open is equally fail-closed. Once
+            // open succeeds, the repaired directory must be certified.
+            let result = match WorkspaceSession::open_with_cache(&source, &cache) {
+                Ok(mut session) => {
+                    let crate::session::Backing::Seekable(snapshot) = &session.backing else { unreachable!() };
+                    snapshot.require_certificate()?;
+                    session.query(flag, arg, &mut out)
+                }
+                Err(error) => Err(error),
+            };
+            if result.is_ok() != decoded.is_ok() {
+                violations.push(format!("{name}: {flag} {value}: archive {:?}, cache {result:?}", decoded.as_ref().err()));
+                continue;
+            }
+            if let Ok(index) = &decoded {
+                let mut expected = Vec::new();
+                index.query(flag, arg, &mut expected)?;
+                assert_eq!(out, expected);
+            } else {
+                assert!(out.is_empty(), "{name}: partial output from {flag}");
+                let error = result.expect_err("rejected");
+                assert!(!error.contains("SHA-256") && !error.contains("directory disagrees with source"), "{name}: {error}");
+            }
+        }
+    }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+    Ok(())
+}
+
+fn fixture(names: &[&str]) -> Index {
+    let mut index = Index::default();
+    index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());
+    index.header.semantic_contract.memory_regions.push(GlobalRegion { start: 0x4000, end: 0x6000 });
+    index.functions = names.iter().enumerate().map(|(i,name)| FunctionSummary {
+        entry: Pc(0, 0x1000 + i as u64 * 0x100), name: (*name).into(), blocks: 1, ops: 3, ..Default::default()
+    }).collect();
+    index
+}
+
+fn call(row: &mut FunctionSummary, block: u32, source: Pc, target: Pc) {
+    row.calls.push(CallEdge { target, source, kind: EdgeKind::Direct, location: None, reads: None, args: vec![] });
+    row.call_facts.direct.push((block, target, Some(source)));
+}
+
+fn site(source: Pc, target: Pc, reason: &str, evidence: IndirectEvidence) -> IndirectRecord {
+    IndirectRecord { source: Some(source), block: Some(0), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
+        location: None, completeness: Completeness::Corroborated, reason: Some(reason.into()), targets: vec![target], evidence }
+}
+
+fn writer(function: Pc, target: Pc, base: u64) -> FieldWriter {
+    FieldWriter { function, target, source: Some(function), block: 0, instruction: 0, base,
+        stride: 0, count: Some(1), parameter: None, conditions: Default::default() }
+}
+
+fn stamp(function: Pc) -> Stamp {
+    Stamp { writer: function, store: function, table: 0x4000, register: 1, offset: 0, returned: false,
+        stack_frame: false, open_call_preservation: false }
+}
+
+fn evidence(index: &mut Index) -> &mut IndirectEvidence {
+    &mut index.functions[0].indirect_sites.as_mut().expect("site")[0].evidence
+}
+
+fn store(row: &mut FunctionSummary, base: u64) {
+    row.accesses.push(Access { base, write: true, source: Some(row.entry), address_bits: 64, width: 64,
+        arithmetic: "native".into(), ..Default::default() });
+    row.direct_globals.writes.push(GlobalSpan::ExactRange { start: base, end: base + 8 });
+    row.transitive_globals.clone_from(&row.direct_globals);
+}
+
+#[test]
+fn confined_publications_calls_and_return_slots() -> Result {
+    let mut index = fixture(&["consumer", "factory", "helper"]);
+    let (reader, factory, target) = (index.functions[0].entry, index.functions[1].entry, index.functions[2].entry);
+    let allocator = Pc(0, 0x2000);
+    let header = &mut index.header.semantic_contract;
+    header.declared.push(crate::EntryIdentity { entry: allocator, sha1: "b".repeat(40) });
+    header.allocators.push((allocator, Allocation::Allocate { bytes: 1, count: None, result: 0,
+        nullable: true, zeroed: false, exclusive: true }));
+    let publication = Publication { cell: 0x5000, writer: factory, store: factory, block: 0, instruction: 1, bits: 64 };
+    let calls = [0, 1].map(|block| PreservationStep { caller: factory, block, source: Pc(0, factory.1 + 8 + u64::from(block)*4),
+        callee: target, regions: 1, basis: Preservation::DisjointGlobals });
+    let escape = ConfinedEscape { derived_access_only_through_load: true, publications: vec![publication],
+        slots_preserved: vec![0, 24], calls: calls.to_vec() };
+    let origin = Freshness { allocator, bits: 64, register: 0, min_bytes: 32, aliases: 0, depth: 1, nullable: true,
+        fresh_unaliased: true, fresh_except_escaped_to: Some(Box::new(escape)) };
+    let f = &mut index.functions[1];
+    f.blocks = 3;
+    f.declared = true;
+    store(f, publication.cell);
+    f.publication_stores.push(publication);
+    f.fresh_stores.push(FreshStore { block: 0, instruction: 0, source: factory, table: 0x4000, receiver_offset: 0 });
+    for step in calls {
+        call(f, step.block, step.source, target);
+        f.checked_uses.push(CheckedUses { step, publications: vec![publication], slots: vec![0,24] });
+    }
+    let returned = Stamp { returned: true, register: 0, ..stamp(factory) };
+    f.confined_return = Some(Box::new(ConfinedReturn { origin: origin.clone(),
+        stamps: vec![returned, Stamp { offset: 24, table: 0x4100, ..returned }] }));
+    let conditions = CodePtrConditions { declared_body: true, fresh_unaliased: true, ..Default::default() };
+    let site = site(reader, target, "fresh_object_declared_contract", IndirectEvidence {
+        fresh: Some(origin), conditions, writers: vec![FieldWriter { conditions, ..writer(factory, target, 0x4000) }],
+        slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }), ..Default::default() });
+    let row = &mut index.functions[0];
+    row.declared = true;
+    row.transitive_globals = GlobalFootprint::unknown();
+    row.confined_loads.push(site.confined_load(reader).expect("sealed load"));
+    row.indirect_sites = Some(vec![site]);
+    matrix(&index, &[
+        ("reordered return slots", |i| i.functions[1].confined_return.as_mut().expect("proof").stamps.swap(0,1)),
+        ("dropped return stamp", |i| i.functions[1].confined_return.as_mut().expect("proof").stamps.truncate(1)),
+        ("dropped publication", |i| i.functions[1].publication_stores.clear()),
+        ("reordered use witnesses", |i| i.functions[1].checked_uses.swap(0,1)),
+        ("missing second call", |i| i.functions[1].checked_uses.truncate(1)),
+        ("swapped call steps", |i| evidence(i).fresh.as_mut().expect("fresh").fresh_except_escaped_to.as_mut().expect("escape").calls.swap(0,1)),
+        ("substituted installation", |i| i.functions[1].fresh_stores[0].table = 0x4100),
+        ("unsealed load", |i| i.functions[0].confined_loads.clear()),
+    ], &[("--function", "consumer")])
+}
+
+#[test]
+fn registry_closure_binds_the_writer_and_disjoint_catalog() -> Result {
+    let mut index = fixture(&["reader", "installer", "target", "other"]);
+    let (reader, installer, target) = (index.functions[0].entry, index.functions[1].entry, index.functions[2].entry);
+    let field = FieldKey { base: FieldBase::GlobalBase(0x4000), byte_offset: 0 };
+    let w = writer(installer, target, 0x4000);
+    store(&mut index.functions[1], 0x4000);
+    store(&mut index.functions[3], 0x5000);
+    index.functions[1].callback_stores.push(CallbackStore::write(field, &w));
+    let mut s = site(reader, target, "singleton_global_assuming_no_external_runtime_registration_override", IndirectEvidence {
+        writers: vec![w], writer_accounting: Some(WriterAccounting { field, installation: None,
+            coverage: WriterCoverage::ClosedImageObserved { initializer: None } }), ..Default::default() });
+    s.location = Some(0x4000);
+    let row = &mut index.functions[0];
+    row.indirect_sites = Some(vec![s]);
+    row.transitive_globals = GlobalFootprint::unknown();
+    row.registry_checks.push(RegistryCheck { block: 0, source: reader, cell: 0x4000, initializer: None, writers: vec![w] });
+    index.functions[0].registry_catalog = crate::ownership::catalog_digest(index.functions.iter()).map(Box::new);
+    matrix(&index, &[
+        ("missing check", |i| i.functions[0].registry_checks.clear()),
+        ("substituted check cell", |i| i.functions[0].registry_checks[0].cell = 0x5000),
+        ("unbound writer", |i| i.functions[0].registry_checks[0].writers.clear()),
+        ("wrong registry base", |i| evidence(i).writer_accounting.as_mut().expect("field").field.base = FieldBase::GlobalBase(0x5000)),
+        ("missing callback store", |i| i.functions[1].callback_stores.clear()),
+        ("forged callback target", |i| {
+            let CallbackStore::Write { target, .. } = &mut i.functions[1].callback_stores[0] else { unreachable!() };
+            *target = Pc(0, 0x1300);
+        }),
+        ("disjoint row acquires write", |i| {
+            let row = &mut i.functions[3];
+            row.direct_globals.writes.insert(0, GlobalSpan::ExactRange { start: 0x4000, end: 0x4008 });
+            row.transitive_globals.clone_from(&row.direct_globals);
+        }),
+    ], &[("--function", "reader")])
+}
+
+#[test]
+fn immutable_installation_barrier_and_method_coordinates() -> Result {
+    let mut index = fixture(&["owner", "ctor", "barrier", "method"]);
+    let (owner, ctor, barrier, target) = (index.functions[0].entry, index.functions[1].entry,
+        index.functions[2].entry, index.functions[3].entry);
+    let header = &mut index.header.semantic_contract;
+    header.assumptions.vptr_immutable_post_ctor = true;
+    header.immutable_vtables.push(0x4000);
+    index.objects.push(ObjectName { base: 0x4000, name: "Class".into(), provenance: Some(crate::ObjectProvenance::Rtti), ..Default::default() });
+    let installation = stamp(ctor);
+    let proof = VptrPreservation { constructor_call: (0, owner), barrier_call: (1, Pc(0, owner.1+4)), installation, across: barrier };
+    let mut s = site(Pc(0, owner.1+8), target, "vptr_immutable_post_ctor", IndirectEvidence {
+        vptr_immutable_post_ctor: Some(proof), slot: Some(DispatchSlot { offset: 8, vptr: Some(0) }),
+        writers: vec![writer(ctor, target, 0x4008)], ..Default::default() });
+    s.block = Some(2);
+    let row = &mut index.functions[0];
+    row.blocks = 4;
+    call(row, 0, owner, ctor);
+    call(row, 1, proof.barrier_call.1, barrier);
+    row.indirect_sites = Some(vec![s]);
+    row.transitive_globals = GlobalFootprint::unknown();
+    index.functions[1].receiver_stamps.push(installation);
+    index.functions[1].inputs.push(1);
+    index.functions[1].input_types.insert(1, "ptr -> S0".into());
+    index.functions[3].method_slots.push((0x4000, 1));
+    matrix(&index, &[
+        ("wrong slot", |i| evidence(i).slot.as_mut().expect("slot").offset = 0),
+        ("wrong writer base", |i| evidence(i).writers[0].base = 0x4010),
+        ("wrong constructor table", |i| i.functions[1].receiver_stamps[0].table = 0x4100),
+        ("wrong method slot", |i| i.functions[3].method_slots[0].1 = 2),
+        ("barrier aliases constructor", |i| evidence(i).vptr_immutable_post_ctor.as_mut().expect("proof").barrier_call.0 = 0),
+        ("barrier no longer leaf", |i| i.functions[2].method_slots.push((0x4000, 2))),
+    ], &[("--function", "owner")])
+}
+
+fn numeric() -> Index {
+    let mut index = fixture(&["value", "caller"]);
+    index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "gba", arch_gba::AAPCS.name, Default::default());
+    let fact = RegisterFact::new(0, AbsVal::constant(ir_core::ast::Width::B32, 7)).expect("scalar");
+    let row = &mut index.functions[0];
+    row.inputs.push(0);
+    row.returns.push(fact);
+    row.return_range = Some(crate::ReturnRange { registers: vec![fact], link_mode: None });
+    row.caller_arguments.push(crate::CallerArgument { register: 0, sites: 1, value: Some(fact), constants: vec![7],
+        origins: vec![], origins_truncated: false, constants_truncated: false, nonconstant_sites: 0 });
+    for i in 0..2 {
+        row.accesses.push(Access { site: Some((0,i)), width: 32, address_bits: 32, base: 0x2000, write: true,
+            arithmetic: "native".into(), ..Default::default() });
+        row.field_deps.push(FieldDep { write: FieldRef::Global(i), read: None, effect: Mutation::ConstWrite, amount: 7 });
+    }
+    row.direct_globals.writes.push(GlobalSpan::ExactRange { start: 0x2000, end: 0x2004 });
+    row.transitive_globals.clone_from(&row.direct_globals);
+    let target = row.entry;
+    let caller = &mut index.functions[1];
+    caller.transitive_globals.writes.push(GlobalSpan::ExactRange { start: 0x2000, end: 0x2004 });
+    caller.call_observations.push((0,target,0,Some(fact)));
+    call(caller, 0, caller.entry, target);
+    caller.calls[0].args.push(crate::CallSiteArg { register: 0, value: crate::CallArgValue::Const { v: 7 } });
+    let roots = BTreeMap::from([(caller.entry.into(), caller.name.clone())]);
+    crate::numeric::join(&mut index.functions, &arch_gba::AAPCS, &roots, None, true,
+        (&ir_passes::ReadOnlyImage::new(&[]).expect("empty image"), None), Default::default());
+    assert!(index.functions[0].caller_ranges.as_ref().expect("observed").callers_closed);
+    index.objects.push(ObjectName { base: 0x2000, size: 4, name: "Counter".into(), ..Default::default() });
+    index.annotations.functions.push(FunctionAnnotation { address: target, name: "Update".into() });
+    index
+}
+
+const BODY: &[Query] = &[("--function", "Update"), ("--symbol", "value"), ("--address", "0x1000")];
+const FIELD: &[Query] = &[("--field-deps", "Counter"), ("--field-deps", "0x2000")];
+// Object views currently use the session's full-archive fallback.
+const OBJECT: &[Query] = &[("--layout", "Counter"), ("--field-accesses", "Counter"), ("--touches", "Counter"),
+    ("--global-struct", "Counter"), ("--who-touches", "Counter")];
+
+#[test]
+fn scalar_coverage_field_and_footprint_rows() -> Result {
+    let queries = [BODY, FIELD, OBJECT].concat();
+    matrix(&numeric(), &[
+        ("callers reopened", |i| i.functions[0].caller_ranges.as_mut().expect("ranges").callers_closed = false),
+        ("internal claimed root", |i| i.functions[0].entry_coverage = Some(crate::EntryCoverage::Root)),
+        ("missing loader witness", |i| i.functions[0].entry_witness = None),
+        ("return disagrees", |i| i.functions[0].return_range.as_mut().expect("range").registers[0] =
+            RegisterFact::new(0, AbsVal::constant(ir_core::ast::Width::B32, 8)).expect("scalar")),
+        ("dropped second store dependency", |i| i.functions[0].field_deps.truncate(1)),
+        ("reordered stores", |i| i.functions[0].field_deps.swap(0,1)),
+        ("missing direct writes", |i| i.functions[0].direct_globals.writes.clear()),
+        ("missing transitive writes", |i| i.functions[0].transitive_globals.writes.clear()),
+    ], &queries)
+}
+
+const NO_DEPS: Case = ("dropped all store dependencies", |i| i.functions[0].field_deps.clear());
+const BAD_OBJECT: Case = ("overflowing object", |i| i.objects[0].size = u64::MAX);
+const BAD_ROOT: Case = ("root claimed internal", |i| i.functions[1].entry_coverage = Some(crate::EntryCoverage::Internal));
+const BAD_ANNOTATION: Case = ("duplicate annotation", |i| i.annotations.functions.push(i.annotations.functions[0].clone()));
+const BAD_CLOSED: Case = ("forged closed argument", |i| i.functions[0].caller_ranges.as_mut().expect("ranges").registers[0] =
+    RegisterFact::new(0, AbsVal::constant(ir_core::ast::Width::B32, 8)).expect("scalar"));
+
+#[test]
+fn full_object_views_validate_directory_and_rows() -> Result {
+    matrix(&numeric(), &[BAD_OBJECT, BAD_ANNOTATION, BAD_CLOSED, BAD_ROOT, NO_DEPS], OBJECT)?;
+    matrix(&numeric(), &[NO_DEPS], BODY)
+}
+
+#[test]
+#[ignore = "uncovered R36 bug: empty dependency plans bypass store validation"]
+fn empty_dependency_plan_requires_store_evidence() -> Result { matrix(&numeric(), &[NO_DEPS], FIELD) }
+
+#[test]
+#[ignore = "uncovered R36 bug: QIDX accepts overflowing object extents"]
+fn dependency_selector_requires_valid_object_extents() -> Result { matrix(&numeric(), &[BAD_OBJECT], FIELD) }
+
+#[test]
+#[ignore = "uncovered R36 bug: QIDX accepts duplicate function annotations"]
+fn function_selector_requires_unique_annotations() -> Result {
+    matrix(&numeric(), &[BAD_ANNOTATION], &[BODY, &[("--list-functions", "")]].concat())
+}
+
+#[test]
+#[ignore = "uncovered R36 bug: QIDX omits catalog validation of caller ranges and entry coverage"]
+fn numeric_catalog_binds_closed_arguments_and_loader_roots() -> Result {
+    matrix(&numeric(), &[BAD_CLOSED, BAD_ROOT], &[BODY, FIELD, &[("--function", "caller")]].concat())
+}

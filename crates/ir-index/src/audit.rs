@@ -690,6 +690,8 @@ mod tests {
     use super::*;
     use crate::{CallSiteArg, EdgeKind, FunctionSummary};
 
+    mod concrete_oracle;
+
     #[test]
     fn audit_majority_includes_whole_hulls_and_ties() {
         assert_eq!(majority(&mut [(4, 6), (5, 9), (0, 100), (7, 8)], 3), Some((4, 9)));
