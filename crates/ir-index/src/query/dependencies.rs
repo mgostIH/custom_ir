@@ -580,10 +580,60 @@ impl Plan {
             writeln!(out,"Field dependencies {selector} {direction} effect={filter} truncated={truncated} work_truncated={work_truncated} depth_truncated={depth_truncated} payload_incomplete={payload_incomplete} catalog_incomplete={catalog_incomplete} routing_incomplete={routing_incomplete}\n{SCOPE}").map_err(|e|e.to_string())?;
             for h in hops {
                 let d = h.dependency;
-                writeln!(out,"  hop={} id={} parent={:?} {} {} {} {:?} amount={} may_wrap={} {:x?} {:x?} -> {:x?} {:x?} call={:x?}",
-                    h.hop,h.id,h.parent,h.function,h.name,d.provenance,d.effect,d.amount,d.may_wrap,d.read,d.read_site,d.write,d.write_site,h.call_path).map_err(|e|e.to_string())?;
+                let parent = h.parent.map_or_else(|| "none".into(), |p| p.to_string());
+                let read = match (d.read, d.read_site) {
+                    (Some(k), Some(s)) => format!("{} @{}", fmt_key(k), fmt_site(s)),
+                    (Some(k), None) => fmt_key(k),
+                    (None, _) => "none".into(),
+                };
+                let write = format!("{} @{}", fmt_key(d.write), fmt_site(d.write_site));
+                let call = if h.call_path.is_empty() {
+                    "none".into()
+                } else {
+                    h.call_path.iter().map(|(owner, site)| format!("{owner}@{site}")).collect::<Vec<_>>().join(" -> ")
+                };
+                writeln!(out,"  hop={} id={} parent={} {} {} {} {:?} amount={} may_wrap={} {} -> {} call={}",
+                    h.hop,h.id,parent,h.function,h.name,d.provenance,d.effect,d.amount,d.may_wrap,read,write,call).map_err(|e|e.to_string())?;
             }
             Ok(())
         }
+    }
+}
+
+fn fmt_signed_hex(n: i64) -> String {
+    if n < 0 { format!("-{:#x}", n.unsigned_abs()) } else { format!("+{:#x}", n) }
+}
+
+fn fmt_key(k: Key) -> String {
+    let mut out = match k.base {
+        Base::Global(addr) => format!("global:{addr:#x}"),
+        Base::Pointee(addr, bits) => format!("pointee:{addr:#x}({bits}b)"),
+        Base::Array(addr) => format!("array:{addr:#x}"),
+        Base::Parameter(pc, reg) => format!("param:{pc}:r{reg}"),
+        Base::Vtable(table) => format!("vtable:{table:#x}"),
+    };
+    if k.offset != 0 { out.push_str(&fmt_signed_hex(k.offset)); }
+    let mut extras = Vec::new();
+    if k.stride != 0 { extras.push(format!("stride={}", k.stride)); }
+    if let Some((lo, hi)) = k.bounds { extras.push(format!("bounds={lo}..{hi}")); }
+    if let AddressArithmetic::SignExtended { word, outer_offset } = k.arithmetic {
+        if outer_offset != 0 {
+            extras.push(format!("sext({}b,{})", word.bits(), fmt_signed_hex(outer_offset)));
+        } else {
+            extras.push(format!("sext({}b)", word.bits()));
+        }
+    }
+    if !extras.is_empty() {
+        out.push('[');
+        out.push_str(&extras.join(","));
+        out.push(']');
+    }
+    out
+}
+
+fn fmt_site(((block, inst), width, pc): ((u32, u32), u16, Option<Pc>)) -> String {
+    match pc {
+        Some(pc) => format!("bb{block}.{inst}({width}b@{pc})"),
+        None => format!("bb{block}.{inst}({width}b)"),
     }
 }

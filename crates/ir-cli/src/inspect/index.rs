@@ -337,9 +337,10 @@ pub(super) fn build(
         );
     }
     let mut build = options.index.build_options(frame, &mut contracts)?;
+    let unrestricted_project = project.is_none_or(|p| p.manifest.code.is_empty() && p.manifest.memory.is_empty());
     build.unrestricted_catalog = !matches!(target, Target::Gba) && !rtti_truncated
-        && options.entries.is_empty() && options.symbols.is_empty() && !options.index.max_functions_explicit && project.is_none();
-    build.all_image_roots = (!matches!(target, Target::Gba)).then_some(entry_coverage && build.unrestricted_catalog);
+        && options.entries.is_empty() && options.symbols.is_empty() && !options.index.max_functions_explicit && unrestricted_project;
+    build.all_image_roots = (!matches!(target, Target::Gba)).then_some(entry_coverage && build.unrestricted_catalog && project.is_none());
     let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
     let allocators = ir_index::driver::declared_allocators(project);
     ir_index::driver::proved_receipt_contracts(&options.proved, &mut contracts);
