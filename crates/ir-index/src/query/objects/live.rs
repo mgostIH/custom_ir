@@ -2,11 +2,19 @@
 use super::{BTreeMap, BTreeSet, Field, FieldKey, Lookup, MAX_JOIN, Pc, Serialize, View, io};
 use crate::{AddressArithmetic, GlobalRegion, ImagePlacement, SemanticContract, trace::{MemRange, Snapshot, Trace, Vptr}};
 
-const NOTE: &str = "Candidate instances only. Hits count sampled access PCs; read/write counts require address intersections. PC-only ranges and unbound receiver probes do not establish field activity. Snapshots and probes need not be simultaneous.";
+const NOTE: &str = "Candidate instances only. Hits count sampled leaf access PCs, not execution through any specific binding. Read/write counts require address intersections. PC-only ranges and unbound receiver probes do not establish field activity. Method bindings assume an unadjusted receiver; installation offsets locate storage only. Snapshots and probes need not be simultaneous.";
 const LABEL: &str = "observed-runtime";
 const MAX_VALUES: usize = 8;
 const MAX_BYTES: usize = 16;
 type Input = (Pc, u16);
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(super) struct Binding {
+    pub(super) input: Input,
+    pub(super) table: u64,
+    pub(super) vptr_offset: i64,
+    pub(super) installation: Option<(Pc, Pc)>,
+}
 
 #[derive(Serialize)]
 pub(super) struct Scope {
@@ -19,9 +27,9 @@ pub(super) struct Scope {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Sample {
-    Vptr { base: u64, site: u64, value: Vptr, offset_attested: bool, at_load: bool },
-    Snapshot { base: u64, address: u64, id: String, bytes_hex: String },
-    Range { base: u64, address: u64, site: u64, write: bool, min_addr: u64, max_addr: u64 },
+    Vptr { base: u64, site: u64, value: Vptr, binding: Binding, at_load: bool },
+    Snapshot { base: u64, address: u64, id: String, bytes_hex: String, binding: Option<Binding> },
+    Range { base: u64, address: u64, site: u64, write: bool, min_addr: u64, max_addr: u64, binding: Option<Binding> },
 }
 
 #[derive(Default, Serialize)]
@@ -120,33 +128,28 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
         let origins = sources.entry(hit.key()).or_default();
         origins.inputs.extend(hit.input);
         origins.globals.extend(hit.address);
-        // A routed hit's PC is a call, not the memory instruction.
-        if hit.dispatcher.is_none() && hit.binding.is_none() && let Some(pc) = hit.source { origins.pcs.insert(pc); }
+        // For a delegated placement `source` is the leaf access and
+        // `binding` is the call. Only a dispatcher row replaces the PC.
+        if hit.dispatcher.is_none() && let Some(pc) = hit.source { origins.pcs.insert(pc); }
     }
     let contract = &lookup.index.header.semantic_contract;
     let abi = lookup.names.abi;
     let limit = abi.map_or(u64::MAX, |a| u64::MAX >> (64 - a.pointer_width.bits()));
     let pointer_width = abi.map(|a| a.pointer_displacement.word_width(a.pointer_width).bits());
-    let mut tables = BTreeMap::<(u64, i64), BTreeSet<Input>>::new();
     let mut inputs = BTreeMap::<Pc, Vec<(u16, String)>>::new();
-    for &input @ (entry, reg) in &view.inputs {
-        inputs.entry(entry).or_default().push((reg, lookup.names.register(reg).to_string()));
-        if let Some(f) = lookup.atlas.row(lookup.index, entry) {
-            if abi.and_then(|a| a.args.first()).is_some_and(|r| r.0 == reg) {
-                for &(table, _) in &f.method_slots { tables.entry((table, 0)).or_default().insert(input); }
-            }
-            for s in &f.receiver_stamps {
-                if !s.returned && s.register == reg { tables.entry((s.table, s.offset)).or_default().insert(input); }
-            }
+    // A register at a shared method does not identify a selected table.
+    if view.selected_table.is_none() {
+        for &(entry, reg) in &view.inputs {
+            inputs.entry(entry).or_default().push((reg, lookup.names.register(reg).to_string()));
         }
     }
-    let mut bases = BTreeMap::<Input, BTreeSet<u64>>::new();
+    let mut bases = BTreeMap::<Input, BTreeSet<(u64, Option<Binding>)>>::new();
     let mut probes = BTreeMap::<i128, Vec<_>>::new();
     for (&pc, rows) in &t.vptr_samples {
         for v in rows {
-            let offset = v.vptr_offset.unwrap_or(0);
+            let Some(offset) = v.vptr_offset else { scope.unbound_vptr_samples += 1; continue };
             let bound = match v.vptr {
-                Vptr::Module(table) if contract.library_for(table).is_none() => tables.get(&(table, offset)),
+                Vptr::Module(table) if contract.library_for(table).is_none() => view.probe_bindings.get(&(table, offset)),
                 Vptr::Module(_) | Vptr::External(_) => None,
             };
             let Some((bound, width)) = bound.zip(pointer_width) else { scope.unbound_vptr_samples += 1; continue };
@@ -156,7 +159,7 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
                 continue;
             };
             charge(&mut left, bound.len())?;
-            for &input in bound { bases.entry(input).or_default().insert(v.receiver_addr); }
+            for &binding in bound { bases.entry(binding.input).or_default().insert((v.receiver_addr, Some(binding))); }
             probes.entry(offset.into()).or_default().push((pc, v, address, bound));
         }
     }
@@ -164,15 +167,15 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
         let Some((entry, regs)) = t.exact(t.code(c.callee, c.callee_context)).and_then(|p| inputs.get_key_value(&p)) else { continue };
         charge(&mut left, regs.len())?;
         for (reg, name) in regs {
-            if let Some(&v) = c.regs.get(name) && v != 0 { bases.entry((*entry,*reg)).or_default().insert(v); }
+            if let Some(&v) = c.regs.get(name) && v != 0 { bases.entry((*entry,*reg)).or_default().insert((v, None)); }
         }
     }
-    for s in t.snapshots.values() {
+    for (_, s) in t.layout_snapshots() {
         let Some((entry, regs)) = t.exact(t.snapshot_pc(s)).and_then(|p| inputs.get_key_value(&p)) else { continue };
         charge(&mut left, regs.len())?;
         for (reg, name) in regs {
             if let Some(raw) = s.regs.get(name) && let Ok(v) = u64::from_str_radix(&raw[2..], 16) && v != 0 {
-                bases.entry((*entry,*reg)).or_default().insert(v);
+                bases.entry((*entry,*reg)).or_default().insert((v, None));
             }
         }
     }
@@ -188,7 +191,7 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
         let mut observed = BTreeSet::new();
         // Sort by effective address, not by input: a low-word extension can
         // reverse the order or map several distinct bases to the same field.
-        let mut candidates = BTreeSet::new();
+        let mut candidates = BTreeMap::<u64, BTreeSet<_>>::new();
         if field.stride != 0 {
             a.projection_withheld = Some("strided field requires an element index");
         } else if field.root == "global" {
@@ -196,54 +199,65 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
             for &addr in globals {
                 if let Some(start) = runtime(contract, t, addr, span)
                     && start.checked_add(span).is_some_and(|end| end <= limit) {
-                    candidates.insert((start, base.unwrap_or(start)));
+                    candidates.entry(start).or_default().insert((base.unwrap_or(start), None));
                 }
             }
         } else if field.root == "receiver" {
             for set in inputs.iter().filter_map(|input| bases.get(input)) {
                 charge(&mut left, set.len())?;
-                for &base in set {
-                    if let Some(start) = project(base, field.offset, field.arithmetic, span, limit) { candidates.insert((start, base)); }
+                for &(base, binding) in set {
+                    if let Some(start) = project(base, field.offset, field.arithmetic, span, limit) {
+                        candidates.entry(start).or_default().insert((base, binding));
+                    }
                 }
             }
             if Some(field.width) == pointer_width && let Some(rows) = probes.get(&field.offset) {
                 for &(site, v, address, bound) in rows {
-                    charge(&mut left, bound.len().min(inputs.len()))?;
-                    if inputs.is_disjoint(bound) || !candidates.contains(&(address, v.receiver_addr)) { continue; }
-                    observed.insert(v.receiver_addr);
-                    a.vptr_samples += 1;
-                    a.sample(|| Sample::Vptr { base: v.receiver_addr, site, value: v.vptr,
-                        offset_attested: v.vptr_offset.is_some(), at_load: v.vptr_at_load });
+                    charge(&mut left, bound.len())?;
+                    let Some(set) = candidates.get(&address) else { continue };
+                    let mut matched = false;
+                    for &binding in bound {
+                        if !set.contains(&(v.receiver_addr, Some(binding))) { continue; }
+                        matched = true;
+                        observed.insert(v.receiver_addr);
+                        a.sample(|| Sample::Vptr { base: v.receiver_addr, site, value: v.vptr, binding, at_load: v.vptr_at_load });
+                    }
+                    a.vptr_samples += usize::from(matched);
                 }
             }
         }
         charge(&mut left, ranges.len())?;
         for &(site, range) in &ranges {
             let mut matched = false;
-            for &(start, base) in candidates.range((range.min_addr.saturating_sub(span), 0)..=(range.max_addr, u64::MAX)) {
-                charge(&mut left, 1)?;
+            for (&start, placements) in candidates.range(range.min_addr.saturating_sub(span)..=range.max_addr) {
+                charge(&mut left, placements.len())?;
                 if !overlaps(range, start, start + span) { continue; }
                 matched = true;
-                observed.insert(base);
-                a.sample(|| Sample::Range { base, address: start, site, write: range.write, min_addr: range.min_addr, max_addr: range.max_addr });
+                for &(base, binding) in placements {
+                    observed.insert(base);
+                    a.sample(|| Sample::Range { base, address: start, site, write: range.write,
+                        min_addr: range.min_addr, max_addr: range.max_addr, binding });
+                }
             }
             if matched {
                 if range.write { a.write_ranges += 1; } else { a.read_ranges += 1; }
             } else if t.exact(t.code(site, range.context)).is_some_and(|p| pcs.contains(&p)) { a.pc_only_ranges += 1; }
         }
-        if len <= MAX_BYTES && field.width.is_multiple_of(8) && !t.snapshots.is_empty() {
-            charge(&mut left, candidates.len().saturating_mul(t.snapshots.len()))?;
+        if len <= MAX_BYTES && field.width.is_multiple_of(8) && t.layout_snapshot_count() != 0 {
             let mut bytes = [0; MAX_BYTES];
-            for &(start, base) in &candidates {
-                for (id, s) in &t.snapshots {
+            for (&start, placements) in &candidates {
+                charge(&mut left, placements.len().saturating_mul(t.layout_snapshot_count()))?;
+                for (id, s) in t.layout_snapshots() {
                     if snapshot_bytes(s, start, &mut bytes[..len]).is_none() { continue; }
-                    observed.insert(base);
-                    a.sample(|| {
-                        use std::fmt::Write as _;
-                        let mut bytes_hex = String::with_capacity(len * 2);
-                        for b in &bytes[..len] { write!(bytes_hex, "{b:02x}").expect("string write"); }
-                        Sample::Snapshot { base, address: start, id: id.clone(), bytes_hex }
-                    });
+                    for &(base, binding) in placements {
+                        observed.insert(base);
+                        a.sample(|| {
+                            use std::fmt::Write as _;
+                            let mut bytes_hex = String::with_capacity(len * 2);
+                            for b in &bytes[..len] { write!(bytes_hex, "{b:02x}").expect("string write"); }
+                            Sample::Snapshot { base, address: start, id: id.clone(), bytes_hex, binding }
+                        });
+                    }
                 }
             }
         }

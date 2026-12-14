@@ -1214,7 +1214,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         "trace_diff" => {
             let request: crate::trace_diff::Inline = parse(arguments)?;
             request.validate().map_err(invalid)?;
-            request.write(active.as_mut().map(|a| &mut a.session), &mut out)
+            request.write(active.as_mut().map(|a| &mut a.session), cap, &mut out)
         }
         "trace_audit" => {
             #[derive(Deserialize)]

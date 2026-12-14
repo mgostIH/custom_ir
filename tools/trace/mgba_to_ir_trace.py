@@ -22,6 +22,8 @@ def cpu(fields):
     if any(not 0 <= word <= 0xFFFFFFFF for word in words):
         raise ValueError('CPU word outside u32')
     cpsr, *registers = words
+    if registers[-1] % (2 if cpsr & 32 else 4):
+        raise ValueError('misaligned CPU instruction PC')
     state = dict(zip([*(f'r{i}' for i in range(13)), 'sp', 'lr', 'pc'], map(hex, registers)))
     state.update({name: hex((cpsr >> bit) & 1) for name, bit in dict(n=31, z=30, c=29, v=28, t=5).items()})
     return registers[-1], 't' if cpsr & 32 else 'a', state
@@ -49,7 +51,8 @@ def parse(infile):
     initial = next(rows)
     if initial[0] != 'initial':
         raise ValueError('missing initial CPU state')
-    entry, _, regs = cpu(initial[1:])
+    entry, initial_mode, regs = cpu(initial[1:])
+    boundary = (entry, initial_mode)
     memory, hits, edges = [], Counter(), Counter()
     accesses = set()
     row = next(rows)
@@ -82,6 +85,8 @@ def parse(infile):
                 pc, opcode = int(pc, 16), int(opcode, 16)
                 if not 0 <= pc <= 0xFFFFFFFF or not 0 <= opcode < (1 << (16 if mode == 't' else 32)):
                     raise ValueError('invalid step address/opcode')
+                if (pc, mode) != boundary:
+                    raise ValueError('step PC or mode disagrees with preceding CPU boundary')
                 step, result = (pc, mode), None
                 nsteps += 1
                 if nsteps > 1 << 18:
@@ -90,7 +95,7 @@ def parse(infile):
                     hits[step] += 1
             case ['state', *fields] if step and result is None:
                 pc, mode, _ = cpu(fields)
-                result = (pc, mode)
+                result = boundary = (pc, mode)
             case ['edge', src, smode, dst, dmode] if step and result and previous == 'state':
                 src, dst = int(src, 16), int(dst, 16)
                 if (src, smode) != step or (dst, dmode) != result:
@@ -103,7 +108,10 @@ def parse(infile):
                     raise ValueError('invalid bus access')
                 if ROM <= step[0] < ROM_END:
                     accesses.add((step, addr, addr + size - 1, operation == 'write'))
-            case ['dma' | 'irq', *_] if not step or result:
+            case ['irq', 'enter' | 'exit', *fields] if not step or result:
+                pc, mode, _ = cpu(fields)
+                boundary = (pc, mode)
+            case ['dma', *_] if not step or result:
                 pass
             case _:
                 raise ValueError(f'unexpected mGBA record {row[0]}')
@@ -113,7 +121,8 @@ def parse(infile):
         row = next(rows)
     if step and result is None:
         raise ValueError('step has no state row')
-    cpu(row[1:])
+    if cpu(row[1:])[:2] != boundary:
+        raise ValueError('final PC or mode disagrees with preceding CPU boundary')
     for row in rows:
         if row == ['end']:
             if next(rows, None) is not None:

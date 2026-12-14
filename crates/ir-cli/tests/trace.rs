@@ -195,6 +195,18 @@ fn contextless_returns_are_candidates_and_local_layouts_cannot_satisfy_linked_id
     let run = fixture::invoke(&["why","--indirect-site","--site","0x1004","--index",path(&index),"--trace",path(&trace),"--verify","--format","json"]);
     let report: Value = serde_json::from_slice(&run.stdout).expect("linked verdict");
     assert_eq!(report["observations"][0]["verification"]["verdicts"][0]["blocker"], "unbound_linked_image_placement");
+    fs::write(&trace,json!({"trace_version":2,"image_sha1":sha,"module_base":0,"records":[
+        {"kind":"edge","src_rva":4100,"src_context":0,"owner_rva":linked.1,"owner_context":0,
+         "edge_kind":"indirect_jump","dst_rva":linked.1,"dst_context":0,"count":1},
+        {"kind":"call_sample","site_rva":4100,"site_context":0,"callee_rva":linked.1,"callee_context":0,"regs":{"r1":7}},
+        {"kind":"hit","rva":linked.1,"context":0,"count":1},
+        {"kind":"snapshot","id":"s","entry_rva":linked.1,"regs":{"t":"0x0"},"memory":[]}
+    ]}).to_string()).expect("linked observations");
+    let run = fixture::invoke(&["trace-diff","--include",path(&trace),"--index",path(&index),"--format","json"]);
+    let diff: Value = serde_json::from_slice(&run.stdout).expect("diff");
+    assert_eq!(diff["functions"],json!([]));
+    assert_eq!(diff["block_pcs"][0]["pc"],linked.1);
+    assert_eq!(diff["indirect_edges"][0]["target"]["pc"],linked.1);
 }
 
 #[test]

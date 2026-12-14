@@ -87,12 +87,11 @@ literally, so ASLR and allocator differences can change the result.
 Each included capture contributes its hit count per key. A key survives
 if the sum reaches `--min-hits` (default 1) and **no** exclusion contains
 it. `block_pcs` are explicit hit PCs, not inferred CFG boundaries.
-`indirect_edges` key on source, destination, contexts and kind. Call samples
-count as indirect calls unless the same capture identifies the transfer as
-only a direct call. Folding a computed call in the index never changes this
-classification. An edge and its
-samples can represent the same transfers; use the larger of the two totals
-per capture, not their sum. Functions use call destinations, observed indexed
+`indirect_edges` key on source, destination, contexts and kind. `call_samples`
+are a separate channel keyed on site and destination with their contexts:
+a sample does not identify a direct or indirect machine instruction. For
+function hits at each call pair, count the larger of the sampled count and
+the explicit call edge total per capture, not their sum. Functions use call destinations, observed indexed
 entry PCs (including jump landings), and witnessed owners or snapshot entries (presence counts once;
 take the maximum across channels). No enclosing function is guessed from
 a nearby PC. Each identical vptr sample or range contributes one, keeping
@@ -100,6 +99,10 @@ module and external pointers distinct. A truncated capture is flagged;
 absence never proves non-execution. Comparisons reject more than 64 captures,
 64 MiB total input, 262,144 accumulated per-capture keys, 4 million index
 join steps, 65,536 result units (including nested facts), or 4 MiB output.
+The key budget includes transfers discarded from the output. MCP also
+rejects results over its configured response cap instead of returning a
+partial document. Main-image observations cannot bind function facts in
+synthetic linked-library windows.
 
 With an index, matched functions include `static.field_deps`: local read
 and write coordinates, sites, effect, amount and `may_wrap` as in
@@ -123,7 +126,9 @@ requires a new index, not a trace.
 `--layout` keeps `observed-runtime` data separate from static fields. Hits
 are recorded access-PC counts; ranges count observed intersections, not
 inferred accesses to every byte. Receivers, table matches and captured input
-registers only nominate candidate instances. Values are bounded to eight
+registers only nominate candidate instances. Probes without `vptr_offset`
+are unbound, not assumed to be at offset zero. Table selectors require a
+matching table and displacement, even for shared methods. Values are bounded to eight
 examples per field, including up to 16 snapshot bytes in memory order.
 Adjacent snapshot rows can cover one field; gaps cannot. A truncated
 supplement also marks the layout truncated. Fixed guest RAM addresses stay
@@ -132,7 +137,8 @@ intersections. Strided fields with no witnessed element index explicitly
 withhold the projection instead of displaying the first element.
 Embedded snapshots work directly. A separate `--snapshot` is another v2
 capture from the same run (matching SHA-1, architecture and runtime base,
-unique snapshot IDs); only its snapshot records are used. Use the same
+unique snapshot IDs); its snapshots supply layout data only, never
+execution coverage for `query_touches`. Use the same
 `--trace` and `--snapshot` at **MCP startup** for `query_layout` and
 `explain_why` (`kind: "indirect_site", verify: true`). `trace_diff` takes
 `include` and optional `exclude` arrays of inline JSON documents or escaped
@@ -220,6 +226,7 @@ python3 tools/trace/mgba_to_ir_trace.py capture.txt run.ndjson
 The input is `mgba-trace 1 gba-le` from `tools/capture_mgba.py`. The adapter
 preserves the ROM SHA-1, counts step hits and dynamic PC updates, and exports
 initial registers and RAM **before** any recorded DMA/IRQ boundary events.
+Each step's aligned PC and mode must match the preceding CPU or IRQ state.
 It exports distinct CPU bus accesses at ROM PCs as `mem_range`, not DMA.
 Its `edge` records do not distinguish ABI calls from jumps; they are emitted
 as `indirect_jump`. It does not replace the mGBA bus/IRQ replay driver.

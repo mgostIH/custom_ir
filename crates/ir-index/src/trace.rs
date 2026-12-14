@@ -208,6 +208,7 @@ pub struct Trace {
     pub truncated: bool,
     // Only consumers of the supplemental memory depend on its completeness.
     pub(crate) supplement_truncated: bool,
+    layout_snapshots: BTreeMap<String, Snapshot>,
     pub edges: BTreeMap<u64, BTreeMap<Edge, u64>>,
     pub hits: BTreeMap<u64, u64>,
     pub contextual_hits: BTreeMap<Pc, u64>,
@@ -519,22 +520,30 @@ impl Trace {
         (!self.isa.is_empty()).then_some(self.isa)
     }
 
+    pub(crate) fn layout_snapshots(&self) -> impl Iterator<Item = (&String, &Snapshot)> {
+        self.snapshots.iter().chain(&self.layout_snapshots)
+    }
+
+    pub(crate) fn layout_snapshot_count(&self) -> usize {
+        self.snapshots.len() + self.layout_snapshots.len()
+    }
+
     pub fn attach_snapshots(&mut self, path: &Path) -> Result<(), String> {
         let other = Self::load(path, &self.image_sha1, self.image_base)?.bind_isa(self.isa)?;
         if self.module_base != other.module_base { return Err("snapshot module_base mismatch".into()); }
         if other.trace_version != VERSION || other.snapshots.is_empty() {
             return Err("--snapshot requires an ir-trace v2 file with snapshot records".into());
         }
-        if other.snapshots.keys().any(|id| self.snapshots.contains_key(id)) {
+        if other.snapshots.keys().any(|id| self.snapshots.contains_key(id) || self.layout_snapshots.contains_key(id)) {
             return Err("duplicate trace snapshot id".into());
         }
-        if self.snapshots.len() + other.snapshots.len() > MAX_RECORDS ||
-            self.snapshots.values().chain(other.snapshots.values()).flat_map(|s| &s.memory)
+        if self.layout_snapshot_count() + other.snapshots.len() > MAX_RECORDS ||
+            self.layout_snapshots().chain(&other.snapshots).flat_map(|(_, s)| &s.memory)
                 .map(|m| m.bytes.len()).sum::<usize>() > MAX_TOTAL_MEMORY {
             return Err("combined snapshots exceed trace caps".into());
         }
         self.supplement_truncated |= other.truncated;
-        self.snapshots.extend(other.snapshots);
+        self.layout_snapshots.extend(other.snapshots);
         Ok(())
     }
 
@@ -580,7 +589,7 @@ impl Trace {
         let module_base = header.module_base.get()?;
         let trace = Self { isa, image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
             trace_version: header.trace_version, call_samples: BTreeMap::new(), mem_ranges: BTreeMap::new(), vptr_samples: BTreeMap::new(),
-            truncated: header.truncated, supplement_truncated: false,
+            truncated: header.truncated, supplement_truncated: false, layout_snapshots: BTreeMap::new(),
             contextual_hits: BTreeMap::new(),
             edges: BTreeMap::new(), hits: BTreeMap::new(), snapshots: BTreeMap::new(), observations: BTreeMap::new() };
         Ok(trace)

@@ -243,10 +243,18 @@ struct View {
     stamps: BTreeSet<Installation>,
     inputs: BTreeSet<(Pc, u16)>,
     methods: BTreeSet<(u64, u16, Pc)>,
+    selected_table: Option<u64>,
+    probe_bindings: BTreeMap<(u64, i64), BTreeSet<live::Binding>>,
     work: usize,
 }
 
 impl View {
+    fn bind(&mut self, input: (Pc, u16), table: u64, offset: i64, installation: Option<(Pc, Pc)>) {
+        self.probe_bindings.entry((table, offset)).or_default().insert(live::Binding {
+            input, table, vptr_offset: offset, installation,
+        });
+    }
+
     fn charge(&mut self) -> Result<(), String> {
         self.work += 1;
         if self.work > MAX_JOIN { Err("field join exceeds witness budget; narrow the selector".into()) } else { Ok(()) }
@@ -308,6 +316,12 @@ impl<'a> Lookup<'a, '_> {
             if let Some(reg) = register {
                 if !f.inputs.contains(&reg) { return Err(format!("no input r{reg} at {entry}")); }
                 inputs.insert((entry, reg));
+                if self.names.abi.and_then(|a| a.args.first()).is_some_and(|r| r.0 == reg) {
+                    for &(table, _) in &f.method_slots { view.bind((entry, reg), table, 0, None); }
+                }
+                for s in &f.receiver_stamps {
+                    if !s.returned && s.register == reg { view.bind((entry, reg), s.table, s.offset, Some((s.writer, s.store))); }
+                }
             } else {
                 let stamps = self.atlas.installed.get(&entry);
                 for s in stamps.into_iter().flatten() {
@@ -342,6 +356,7 @@ impl<'a> Lookup<'a, '_> {
             let base = selector.start();
             if self.atlas.methods.contains_key(&base) || self.atlas.stamps.contains_key(&base) {
                 tables.insert(base);
+                view.selected_table = Some(base);
             } else {
                 view.global_base = Some(base);
                 self.global(selector, offset, &mut view)?;
@@ -352,8 +367,13 @@ impl<'a> Lookup<'a, '_> {
                 view.charge()?;
                 view.stamps.insert(*s);
                 if !s.stamp.returned && (s.stamp.offset == 0 || subject == Subject::Function(s.owner)) {
-                    inputs.insert((s.owner, s.stamp.register));
-                    view.stamps.extend(self.atlas.installed.get(&s.owner).into_iter().flatten().copied());
+                    let input = (s.owner, s.stamp.register);
+                    if inputs.insert(input) {
+                        // Sibling installations describe static layout, not
+                        // additional receiver bindings for the live selector.
+                        view.stamps.extend(self.atlas.installed.get(&s.owner).into_iter().flatten().copied());
+                    }
+                    view.bind(input, table, s.stamp.offset, Some((s.stamp.writer, s.stamp.store)));
                 }
             }
             if let Some(reg) = self.names.abi.and_then(|abi| abi.args.first()) {
@@ -362,6 +382,7 @@ impl<'a> Lookup<'a, '_> {
                     // Storage of a vptr does not adjust the call receiver.
                     inputs.insert((method, reg.0));
                     view.methods.insert((table, slot, method));
+                    view.bind((method, reg.0), table, 0, None);
                 }
             }
         }

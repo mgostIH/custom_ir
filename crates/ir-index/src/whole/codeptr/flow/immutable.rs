@@ -132,6 +132,7 @@ pub(in crate::whole) fn apply(catalog: &[CatalogEntry], indices: &BTreeMap<Addre
                 joined.profile.writer_witnesses += 1;
             }
             row.reason = Some("vptr_immutable_post_ctor".into());
+            row.evidence.derivation = Some(crate::TargetDerivation::All);
             row.evidence.conditions = conditions;
             row.evidence.slot = Some(slot);
             row.evidence.vptr_immutable_post_ctor = Some(proof);

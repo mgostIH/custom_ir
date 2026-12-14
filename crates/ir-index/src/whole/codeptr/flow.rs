@@ -70,6 +70,7 @@ struct Evidence {
     postcondition: bool,
     initialized: bool,
     installation: bool,
+    ambiguous_writer: bool,
     linked: Option<crate::LinkedStamp>,
     fresh: Option<At>,
 }
@@ -89,10 +90,12 @@ impl Evidence {
         let replace = other.rank() > self.rank();
         self.include(other.conditions);
         self.postcondition |= other.postcondition;
+        self.ambiguous_writer |= other.ambiguous_writer || self.writer != other.writer || self.linked != other.linked;
         // Keep a coherent path. A summary or a publication is not a
         // substitute for a sourced installation when validating leaves.
         if replace {
-            *self = Self { conditions: self.conditions, postcondition: self.postcondition, ..other };
+            *self = Self { conditions: self.conditions, postcondition: self.postcondition,
+                ambiguous_writer: self.ambiguous_writer, ..other };
         }
         replace
     }
@@ -1486,6 +1489,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 row.evidence.writer_accounting = Some(accounting);
                 row.completeness = Completeness::Corroborated;
                 row.evidence.writers.clone_from(&cell.writers);
+                row.evidence.derivation = Some(crate::TargetDerivation::All);
                 let kind = if row.evidence.conditions.abi() { EdgeKind::IndirectAbi } else { EdgeKind::IndirectField };
                 for (&target, &initial_only) in &cell.targets {
                     row.targets.push(target.into());
@@ -1567,8 +1571,9 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 let mut proof = *original;
                 if !proof.attributed() { continue; }
                 if let Some((target, end)) = world.target(owner, table, &query, &mut proof, &known) {
-                    candidates.entry(target).and_modify(|(base, old, _)| {
-                        if old.merge(proof) { *base = table; }
+                    candidates.entry(target).and_modify(|(base, old, prior_end)| {
+                        old.ambiguous_writer |= *base != table;
+                        if old.merge(proof) { *base = table; *prior_end = end; }
                     }).or_insert((table, proof, end));
                 } else if query.dispatch && (world.tables.contains(&table) || proof.linked.is_some()) {
                     let slot = query.offset as usize / usize::from(world.width.bits()/8);
@@ -1608,6 +1613,9 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             joined.uncorroborated.remove(&(owner, site.block));
             profile.uncorroborated = joined.uncorroborated.len();
             row.completeness = Completeness::Corroborated;
+            row.evidence.derivation = Some(crate::TargetDerivation::All);
+            row.evidence.writers_truncated = candidates.values().any(|(_, proof, _)| proof.ambiguous_writer);
+            profile.writer_limited += usize::from(row.evidence.writers_truncated);
             let reason = first.reason(query.dispatch);
             if let Some(pair) = pair {
                 row.evidence.fat_pointer = Some(pair);

@@ -706,7 +706,7 @@ pub struct ArgumentOrigin {
     pub sites: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteKind { ComputedCall, TrampolineCall, IndirectJump }
 
@@ -739,17 +739,24 @@ pub struct IndirectRecord {
 }
 
 impl IndirectRecord {
-    /// Discovery inventories include trace edges. Membership alone is not
-    /// independent corroboration: require a proof for this transfer and target.
-    pub fn statically_supports<'a>(&self, target: Pc, mut calls: impl Iterator<Item = &'a CallEdge>) -> bool {
-        self.targets.contains(&target) && (self.completeness == Completeness::Exhaustive
-            || self.evidence.writers.iter().any(|w| w.target == target)
-            || calls.any(|edge| Some(edge.source) == self.source && edge.target == target
-                && (edge.kind.indirect_confidence().is_some() || match self.kind {
-                    SiteKind::ComputedCall => edge.kind == EdgeKind::StaticCall,
-                    SiteKind::IndirectJump => matches!(edge.kind, EdgeKind::StaticLocal | EdgeKind::SatLocal | EdgeKind::ResolverLocal),
-                    SiteKind::TrampolineCall => false,
-                })))
+    /// An exhaustive residual bounds the transfer but need not prove every
+    /// guard. Source-only edges cannot disambiguate canonical transfers.
+    pub fn statically_supports<'a>(&self, target: Pc, mut calls: impl Iterator<Item = &'a CallEdge>,
+        mut siblings: impl Iterator<Item = &'a Self>) -> bool {
+        if let Some(proof) = &self.evidence.derivation {
+            return match proof {
+                TargetDerivation::All | TargetDerivation::FoldedCall => self.targets.binary_search(&target).is_ok(),
+                TargetDerivation::Subset(targets) => targets.binary_search(&target).is_ok(),
+            };
+        }
+        self.targets.contains(&target) && (self.evidence.writers.iter().any(|w| w.target == target)
+            || !siblings.any(|s| s.source == self.source && !std::ptr::eq(s, self))
+                && calls.any(|edge| Some(edge.source) == self.source && edge.target == target
+                    && (edge.kind.indirect_confidence().is_some() || match self.kind {
+                        SiteKind::ComputedCall => edge.kind == EdgeKind::StaticCall,
+                        SiteKind::IndirectJump => matches!(edge.kind, EdgeKind::StaticLocal | EdgeKind::SatLocal | EdgeKind::ResolverLocal),
+                        SiteKind::TrampolineCall => false,
+                    })))
     }
 
     /// Direct shape witnesses use signed object-relative offsets in `FieldWriter::base`.
@@ -805,10 +812,23 @@ impl LinkedStamp {
     }
 }
 
+/// Independent positive witnesses on this exact owner, block and transfer.
+/// `All` compresses the common case of an entirely static inventory. An
+/// empty subset is intentional when discovery only admitted trace guards.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetDerivation {
+    All,
+    FoldedCall,
+    Subset(Vec<Pc>),
+}
+
 /// Supplemental provenance, not a proof of target-set completeness.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndirectEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation: Option<TargetDerivation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_accounting: Option<WriterAccounting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -843,7 +863,7 @@ pub struct IndirectEvidence {
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
-        self.writer_accounting.is_none() && self.vptr_immutable_post_ctor.is_none() && self.fat_pointer.is_none()
+        self.derivation.is_none() && self.writer_accounting.is_none() && self.vptr_immutable_post_ctor.is_none() && self.fat_pointer.is_none()
             && self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
             && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty() && self.fresh.is_none()
     }
@@ -2390,6 +2410,8 @@ impl FunctionSummary {
     }
 
     fn validate_linked_row(&self, tables: &[DispatchTable], windows: &LinkedWindows) -> Result<(), String> {
+        // `linked_library` is a transitive premise, not the row's image.
+        windows.validate_entry(self.entry)?;
         let valid = |initializer: &ir_analysis::effects::LinkedInitializer| {
             initializer.block < self.blocks && windows.at(initializer.table).is_some()
         };
@@ -2646,6 +2668,18 @@ impl FunctionSummary {
             }
         }
         for site in self.indirect_sites.iter().flatten() {
+            if let Some(proof) = &site.evidence.derivation
+                && (site.completeness == Completeness::Open || site.targets.is_empty()
+                    || !site.targets.is_sorted_by(|a,b| a < b) || match proof {
+                        TargetDerivation::All => false,
+                        TargetDerivation::FoldedCall => site.kind != SiteKind::ComputedCall || site.origin != SiteOrigin::Constant
+                            || site.block.is_none() || site.targets.len() != 1
+                            || site.completeness != Completeness::Exhaustive && site.evidence.boot_memory.is_none(),
+                        TargetDerivation::Subset(targets) => !targets.is_sorted_by(|a,b| a < b)
+                            || targets.iter().any(|p| site.targets.binary_search(p).is_err()),
+                    }) {
+                return Err(format!("invalid static transfer derivation in {}", self.entry));
+            }
             if let Some(policy) = site.evidence.boot_memory
                 && (policy == BootMemory::Mutable || site.completeness != Completeness::Corroborated || site.targets.is_empty()
                     || !matches!(header.semantic_contract.placement, ImagePlacement::MappedBoot { memory, .. } if memory == policy)) {
@@ -2980,6 +3014,11 @@ impl Index {
 struct LinkedWindows(BTreeMap<u64,u64>);
 
 impl LinkedWindows {
+    fn validate_entry(&self, entry: Pc) -> Result<(), String> {
+        if self.at(entry.1).is_some() { return Err(format!("main-image entry {entry} overlaps a linked-library window")); }
+        Ok(())
+    }
+
     fn at(&self, address: u64) -> Option<(u64,u64)> {
         self.0.range(..=address).next_back().filter(|&(_, end)| address < *end).map(|(&start, &end)| (start,end))
     }

@@ -165,6 +165,7 @@ struct DiscoveredJump {
     constant: bool,
     closed: bool,
     targets: BTreeSet<Address>,
+    static_targets: BTreeSet<Address>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -176,6 +177,7 @@ pub(super) struct Discovered {
     // The value records whether the target belongs to discovery's exhaustive projection.
     #[serde(with = "super::reuse::nested_pairs")]
     calls: BTreeMap<BlockId, BTreeMap<Address, bool>>,
+    static_calls: BTreeSet<(BlockId, Address)>,
     /// Derived during fresh discovery, compared before any replay. Filtering
     /// happens after recording the complete, unchanged discovery input.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -207,11 +209,13 @@ impl Discovered {
             constant: jump.constant,
             closed: jump.exhaustive_targets.is_some(),
             targets: jump.exhaustive_targets.clone().unwrap_or_default(),
+            static_targets: if jump.constant { jump.exhaustive_targets.clone().unwrap_or_default() } else { BTreeSet::new() },
         }).collect();
         let jump_origins: BTreeMap<_, _> = found.indirect_jumps(owner).iter().enumerate()
             .map(|(index, jump)| ((jump.window, jump.site), index)).collect();
         let folded_calls = found.folded_computed_calls(owner).to_vec();
         let mut calls = BTreeMap::<_, BTreeMap<Address, bool>>::new();
+        let mut static_calls = BTreeSet::new();
         for edge in found.edges().iter().filter(|edge| edge.function == owner) {
             let proved = match edge.evidence {
                 EdgeEvidence::RomStatic { exhaustive } => exhaustive,
@@ -224,6 +228,9 @@ impl Discovered {
             };
             if let Some(&index) = jump_origins.get(&(edge.window, edge.site)) {
                 let jump = &mut jumps[index];
+                // The origin, not the residual block or machine PC, identifies
+                // the guard. Closure may also include dynamic-only guards.
+                if !matches!(edge.evidence, EdgeEvidence::Dynamic(_)) { jump.static_targets.insert(edge.target); }
                 if jump.targets.insert(edge.target) {
                     // A distinct candidate outside the closed set disagrees with that
                     // projection. Do not label their union as exhaustive.
@@ -233,13 +240,14 @@ impl Discovered {
                 && matches!(edge.evidence, EdgeEvidence::RomStatic { .. } | EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry))
                 && matches!(function.blocks.get(block.0 as usize).map(|b| &b.term), Some(Term::Call { .. }))
             {
+                if matches!(edge.evidence, EdgeEvidence::RomStatic { .. }) { static_calls.insert((block, edge.target)); }
                 let exhaustive = calls.entry(block).or_default().entry(edge.target).or_default();
                 *exhaustive |= proved;
             }
         }
         let inactive = found.inactive_transfers.range((owner, BlockId(0))..=(owner, BlockId(u32::MAX)))
             .map(|&(_, block)| block).collect();
-        Self { jumps, folded_calls, calls, call_proofs: found.call_proofs(owner).cloned().unwrap_or_default(), inactive }
+        Self { jumps, folded_calls, calls, static_calls, call_proofs: found.call_proofs(owner).cloned().unwrap_or_default(), inactive }
     }
 }
 
@@ -514,9 +522,9 @@ pub(super) fn join(
             patterns.entry((key.0, key.1, location.stride)).or_default().push((location, writers));
         }
     }
-    // Stored read-only table addresses with their first writer, and by each
-    // constant displacement from an object one was stored at (a constructor
-    // installs a vtable at `[this + k]`), the first writer there.
+    // Keep a representative per table and per (table, displacement), but
+    // remember when that reduction discarded another installation.
+    let mut multiple = BTreeSet::new();
     let mut stored_tables: BTreeMap<u64, Writer<'_>> = BTreeMap::new();
     let mut tables_at: BTreeMap<i64, BTreeMap<u64, Writer<'_>>> = BTreeMap::new();
     let mut arg_table_candidates: BTreeMap<u64, Writer<'_>> = BTreeMap::new();
@@ -528,10 +536,13 @@ pub(super) fn join(
                 owner: function, function: function.into(), site, source: item.writer_sources.get(&site).copied(),
                 value: Value::Constant(table), premises: marked,
             };
+            let mut retain = |prior: &Writer<'_>, offset| {
+                if (prior.owner, prior.site) != (function, site) { multiple.insert((table, offset)); }
+            };
             if let Some(&k) = offsets.get(&site) {
-                tables_at.entry(k).or_default().entry(table).or_insert(writer);
+                retain(tables_at.entry(k).or_default().entry(table).or_insert(writer), Some(k));
             }
-            stored_tables.entry(table).or_insert(writer);
+            retain(stored_tables.entry(table).or_insert(writer), None);
         }
         for &(_, _, base) in &item.facts.table_arguments {
             arg_table_candidates.entry(base).or_insert(Writer {
@@ -565,7 +576,7 @@ pub(super) fn join(
         targets: Rc<BTreeSet<Address>>,
         conditions: CodePtrConditions,
         writers: Vec<FieldWriter>,
-        total_writers: usize,
+        writers_truncated: bool,
         used_fat_outside_vptr: bool,
         budget_capped: bool,
     }
@@ -802,7 +813,7 @@ pub(super) fn join(
         let mut targets = BTreeSet::new();
         let mut conditions = CodePtrConditions::default();
         let mut writers = Vec::new();
-        let mut total_writers = 0usize;
+        let mut writers_truncated = false;
         let mut used_fat_outside_vptr = false;
         let mut budget_capped = false;
 
@@ -831,7 +842,8 @@ pub(super) fn join(
             used_fat_outside_vptr |= from_fat_only;
             join_conditions(&mut conditions, writer.premises);
             if let Site::Inst(block, instruction) = writer.site {
-                total_writers += 1;
+                writers_truncated |= writers.len() == MAX_WRITERS_PER_SITE
+                    || multiple.contains(&(table, if from_fat_only { None } else { vptr }));
                 if writers.len() < MAX_WRITERS_PER_SITE {
                     writers.push(FieldWriter {
                         function: writer.function,
@@ -982,7 +994,7 @@ pub(super) fn join(
             targets: Rc::new(targets),
             conditions,
             writers,
-            total_writers,
+            writers_truncated,
             used_fat_outside_vptr,
             budget_capped,
         };
@@ -1063,7 +1075,7 @@ pub(super) fn join(
             }
             let take = answer.writers.len().min(cap);
             row.evidence.writers.extend_from_slice(&answer.writers[..take]);
-            row.evidence.writers_truncated |= answer.budget_capped || answer.total_writers > cap;
+            row.evidence.writers_truncated |= answer.budget_capped || answer.writers_truncated || answer.writers.len() > cap;
             join_conditions(&mut row.evidence.conditions, answer.conditions);
             abi = row.evidence.conditions.abi();
             budget_empty = answer.budget_capped && answer.targets.is_empty();
@@ -1110,6 +1122,7 @@ pub(super) fn join(
                 reason => reason,
             }.into());
             if let Some(relay) = relay { leaf_relays.entry(owner.0).or_default().push((site.block, relay)); }
+            row.evidence.writers_truncated |= multiple.contains(&(writer.base.wrapping_sub_signed(offset), vptr));
             if row.evidence.writers.len() < cap { row.evidence.writers.push(writer); }
             else { row.evidence.writers_truncated = true; }
             join_conditions(&mut row.evidence.conditions, writer.conditions);
@@ -1324,6 +1337,7 @@ pub(super) fn join(
                         row.targets.reserve_exact(count);
                         row.targets.extend(jump.targets.iter().chain(new_targets()).copied().map(Pc::from));
                         row.targets.sort_unstable();
+                        certify(&mut row, |p| local.contains(&p) || jump.static_targets.contains(&p));
                         if let (Some(kind), Some(source)) = (kind, row.source) && !local.is_empty() {
                             profile.edges += local.len();
                             edges.entry(function).or_default().extend(local.iter().copied().map(|target| CallEdge {
@@ -1346,6 +1360,7 @@ pub(super) fn join(
             let pending = if jump.closed { 0 } else { reserved };
             if reserve_with_pending(&mut written, pending, jump.targets.len(), &mut profile, &mut row) {
                 row.targets.extend(jump.targets.iter().copied().map(Pc::from));
+                certify(&mut row, |p| jump.static_targets.contains(&p));
                 if jump.closed {
                     row.completeness = Completeness::Exhaustive;
                     row.reason = None;
@@ -1369,6 +1384,7 @@ pub(super) fn join(
             if reserve_targets(&mut written, 1, &mut profile, &mut row) {
                 row.targets.push(Pc::from(target));
                 row.completeness = Completeness::Exhaustive;
+                row.evidence.derivation = Some(crate::TargetDerivation::FoldedCall);
             }
             rows.push(row);
         }
@@ -1404,6 +1420,7 @@ pub(super) fn join(
                 if reserve_with_pending(&mut written, 0, proved.len(), &mut profile, &mut row) {
                     row.completeness = Completeness::Exhaustive;
                     row.targets.extend(proved.keys().copied().map(Pc::from));
+                    row.evidence.derivation = Some(crate::TargetDerivation::All);
                 }
                 rows.push(row);
                 continue;
@@ -1597,6 +1614,8 @@ pub(super) fn join(
             row.targets.reserve_exact(count);
             row.targets.extend(local.iter().chain(discovered.keys().filter(|&t| !local.contains(t))).copied().map(Pc::from));
             row.targets.sort_unstable();
+            let computed = row.kind == SiteKind::ComputedCall;
+            certify(row, |p| local.contains(&p) || computed && item.discovery.static_calls.contains(&(site.block, p)));
             // Discovery edges already exist in the legacy call graph. Without a
             // machine source, the V5 site row is itself the call witness.
             if boot_memory.is_some() && kind == Some(EdgeKind::IndirectTable) {
@@ -1652,6 +1671,15 @@ pub(super) fn join(
     profile.uncorroborated = uncorroborated.len();
     Joined { edges, targets: targets_seen, profile, records, uncorroborated, registry_checks: BTreeMap::new(), leaf_vtables: leaf_runs.entries,
         prefixes: leaf_runs.tables, leaf_relays }
+}
+
+fn certify(row: &mut IndirectRecord, derived: impl Fn(Address) -> bool) {
+    if row.targets.is_empty() { return; }
+    row.evidence.derivation = Some(if row.targets.iter().all(|&p| derived(p.into())) {
+        crate::TargetDerivation::All
+    } else {
+        crate::TargetDerivation::Subset(row.targets.iter().copied().filter(|&p| derived(p.into())).collect())
+    });
 }
 
 fn publish_proof(row: &mut IndirectRecord, proof: ir_analysis::discover::TransferProof, boot: Option<crate::BootMemory>) {
@@ -1746,6 +1774,33 @@ mod tests {
     }
 
     #[test]
+    fn closed_guards_and_folded_boot_calls_have_separate_derivations() {
+        let at = |pc| Address { context: ContextId(0), pc };
+        let owner = at(0x100);
+        let discovery = Discovered {
+            jumps: vec![DiscoveredJump { block: Some(BlockId(0)), proof: Default::default(), table: None,
+                residual: None, source: Some(owner.into()), constant: false, closed: true,
+                targets: BTreeSet::from([at(0x200), at(0x300)]), static_targets: BTreeSet::from([at(0x200)]) }],
+            folded_calls: vec![(BlockId(1), at(0x400))],
+            call_proofs: BTreeMap::from([(BlockId(1), ir_analysis::discover::TransferProof {
+                immutable_read: true, ..Default::default()
+            })]), ..Default::default()
+        };
+        let items = BTreeMap::from([(owner, Collected { discovery, facts: Default::default(),
+            sources: BTreeMap::from([(BlockId(1), at(0x104).into())]), writer_sources: BTreeMap::new(), callbacks: Default::default() })]);
+        let boot = Some(crate::BootMemory::ImmutablePayload);
+        let joined = super::join(boot, &items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|_| true, &|_| true, None, &|_| Default::default(), &BTreeMap::new(), None, None);
+        let sites = &joined.records[&owner];
+        let supports = |i: usize, p| sites[i].statically_supports(at(p).into(), std::iter::empty(), sites.iter());
+        assert_eq!(sites[0].completeness, Completeness::Exhaustive);
+        assert!(supports(0, 0x200) && !supports(0, 0x300));
+        assert_eq!(sites[1].completeness, Completeness::Corroborated);
+        assert_eq!(sites[1].evidence.boot_memory, boot);
+        assert!(supports(1, 0x400));
+    }
+
+    #[test]
     fn trampoline_is_not_a_computed_argument_site() {
         let thunk = Address { context: ContextId(0), pc: 0x100 };
         let mut facts = Facts::default();
@@ -1793,6 +1848,7 @@ mod tests {
                 block: Some(block), residual: Some(block), source: Some(owner.into()),
                 proof: Default::default(),
                 table: None, constant: false, closed: false, targets: BTreeSet::from([discovered]),
+                static_targets: BTreeSet::from([discovered]),
             }],
             ..Discovered::default()
         };
@@ -2028,6 +2084,7 @@ mod tests {
             (3, 0x1034, 28),
             (4, 0x1044, 36),
             (5, 0x1054, 0),
+            (6, 0x1054, 0),
         ];
         let sites = vec![
             slot(0, 12, Some(8)),  // method 0 (+0x0c) via container fat-ptr at +8 -> 0x2000, 0x2020, 0x2040 (NOT 0x2050/0x2060)
@@ -2042,6 +2099,7 @@ mod tests {
                 block: Some(BlockId(5)), residual: Some(BlockId(5)), source: Some(Pc::from(at(0x180))),
                 proof: Default::default(),
                 table: None, constant: false, closed: false, targets: BTreeSet::new(),
+                static_targets: BTreeSet::new(),
             }],
             ..Discovered::default()
         };
@@ -2069,6 +2127,7 @@ mod tests {
             (SiteKind::IndirectJump, SiteOrigin::TableRun, Completeness::Corroborated));
         assert_eq!(by_block(5).evidence.slot, Some(DispatchSlot { offset: 0, vptr: Some(0) }));
         assert_eq!(pcs(5), [0x3000]);
+        assert!(by_block(5).evidence.writers_truncated);
         assert!(joined.edges[&at(0x100)].iter().any(|e| Address::from(e.target).pc == 0x3000 && e.kind == EdgeKind::IndirectTableRun));
         Ok(())
     }

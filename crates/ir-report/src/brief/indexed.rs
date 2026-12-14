@@ -16,7 +16,7 @@ pub struct CalleeIndex {
     functions: Vec<FunctionSummary>,
     objects: ObjectLabels<Vec<ObjectName>>,
     continuation_reads: BTreeMap<Pc, BTreeSet<u16>>,
-    static_singletons: BTreeSet<(Pc, Pc, Pc)>,
+    static_edges: BTreeSet<(Pc, Pc, ir_index::SiteKind, Option<u32>, Pc)>,
 }
 
 impl CalleeIndex {
@@ -45,15 +45,26 @@ impl CalleeIndex {
                 continuation_reads.entry(edge.target).or_default().extend(reads);
             }
         }
-        let mut static_singletons = BTreeSet::new();
+        let mut static_edges = BTreeSet::new();
         for function in &mut functions {
             // Check before filtering local jump evidence out of the call index.
             function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
+            let mut by_source = BTreeMap::new();
             for site in function.indirect_sites.iter().flatten() {
-                if let (ir_index::Completeness::Corroborated, Some(source), &[target]) =
-                    (site.completeness, site.source, site.targets.as_slice())
-                    && site.statically_supports(target, Self::candidates_at(Some(function), source.into())) {
-                    static_singletons.insert((function.entry, source, target));
+                if let Some(source) = site.source {
+                    by_source.entry(source).or_insert_with(Vec::new).push(site);
+                }
+            }
+            for (source, sites) in by_source {
+                for &site in &sites {
+                    if site.evidence.derivation.is_some() { continue; }
+                    for &target in &site.targets {
+                        let start = function.calls.partition_point(|e| (e.source, e.target) < (source, target));
+                        let edges = function.calls[start..].iter().take_while(|e| (e.source, e.target) == (source, target));
+                        if site.statically_supports(target, edges, sites.iter().copied()) {
+                            static_edges.insert((function.entry, source, site.kind, site.block, target));
+                        }
+                    }
                 }
             }
             function.calls.retain(|edge| {
@@ -63,11 +74,15 @@ impl CalleeIndex {
                     | HumanEntry | TraceEntry | TraceProjectEntry)
             });
         }
-        Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads, static_singletons }
+        Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads, static_edges }
     }
 
-    pub(crate) fn static_singleton(&self, owner: Address, source: Pc, target: Pc) -> bool {
-        self.static_singletons.contains(&(owner.into(), source, target))
+    pub(crate) fn static_target(&self, owner: Address, site: &ir_index::IndirectRecord, target: Pc) -> bool {
+        if site.evidence.derivation.is_some() {
+            site.statically_supports(target, std::iter::empty(), std::iter::empty())
+        } else {
+            site.source.is_some_and(|source| self.static_edges.contains(&(owner.into(), source, site.kind, site.block, target)))
+        }
     }
 
     pub fn contract(&self) -> &ir_index::SemanticContract { &self.header.semantic_contract }

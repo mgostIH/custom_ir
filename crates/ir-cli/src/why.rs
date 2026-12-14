@@ -572,8 +572,8 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                             writeln!(out, "    Required: {missing}")?;
                         }
                         if let Some(status) = row["trace_consistency"].as_str() {
-                            writeln!(out, "    {}: {status}; targets: {}; calls: {}; vptrs: {}",
-                                ir_index::trace::PROVENANCE, row["observed_targets"], row["call_samples"], row["vptr_samples"])?;
+                            writeln!(out, "    {}: {status}; trace_truncated: {}; targets: {}; calls: {}; vptrs: {}",
+                                ir_index::trace::PROVENANCE, row["trace_truncated"], row["observed_targets"], row["call_samples"], row["vptr_samples"])?;
                             if let Some(verification) = row["verification"].as_object() {
                                 writeln!(out, "    Static verification: {}", row["verification"]["chain"])?;
                                 for verdict in verification["verdicts"].as_array().into_iter().flatten() {

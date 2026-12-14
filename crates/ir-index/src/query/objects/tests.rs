@@ -74,6 +74,34 @@ fn live_fields_bound_probes_and_do_not_mix_unrelated_tables_or_relocate_receiver
     Ok(())
 }
 
+#[test]
+fn shared_methods_do_not_import_foreign_or_unplaced_receivers() -> Result<(), String> {
+    let mut method = function(0x100, "Method");
+    method.method_slots = vec![(0x500, 0), (0x600, 0)];
+    method.param_fields = vec![field(0, 4)];
+    let idx = index(vec![method]);
+    let layout = live(&idx, "0x500", json!([
+        {"kind":"vptr_sample","site_rva":8,"receiver_addr":4096,"vptr_rva":1280,"vptr_offset":0},
+        {"kind":"vptr_sample","site_rva":8,"receiver_addr":8192,"vptr_rva":1536,"vptr_offset":0},
+        {"kind":"vptr_sample","site_rva":8,"receiver_addr":12288,"vptr_rva":1280},
+        {"kind":"mem_range","pc_rva":8,"min_addr":4100,"max_addr":12295,"write":false},
+        {"kind":"snapshot","entry_rva":256,"id":"s","regs":{"r0":"0x2000"},"memory":[
+            {"addr":4100,"bytes_hex":"11223344","writable":true},{"addr":8196,"bytes_hex":"aabbccdd","writable":true},
+            {"addr":12292,"bytes_hex":"55667788","writable":true}]}
+    ]))?;
+    let runtime = &layout["fields"][0]["runtime"];
+    assert_eq!(layout["runtime"]["unbound_vptr_samples"], 2);
+    assert_eq!(runtime["instances"], 1);
+    let samples = runtime["samples"].as_array().expect("projected values");
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[1]["bytes_hex"], "11223344");
+    for sample in samples {
+        assert_eq!(sample["binding"]["table"], 0x500);
+        assert_eq!(sample["binding"]["vptr_offset"], 0);
+    }
+    Ok(())
+}
+
 fn live(index: &Index, selector: &str, records: Value) -> Result<Value,String> {
     let c = &index.header.semantic_contract;
     let doc = json!({"trace_version":2,"image_sha1":c.sha1,"module_base":0x1000,"records":records});
@@ -119,8 +147,8 @@ fn unbound_receiver_and_pc_coincidence_are_not_field_intersections() -> Result<(
     let idx = index(vec![f]);
     for selector in ["Method:r0","Method:r1"] {
         let layout = live(&idx,selector,json!([
-            {"kind":"vptr_sample","site_rva":264,"site_context":0,"receiver_addr":4096,"vptr_rva":1280},
-            {"kind":"vptr_sample","site_rva":264,"site_context":0,"receiver_addr":"0xffffffff","vptr_rva":1280},
+            {"kind":"vptr_sample","site_rva":264,"site_context":0,"receiver_addr":4096,"vptr_rva":1280,"vptr_offset":0},
+            {"kind":"vptr_sample","site_rva":264,"site_context":0,"receiver_addr":"0xffffffff","vptr_rva":1280,"vptr_offset":0},
             {"kind":"mem_range","pc_rva":264,"context":0,"min_addr":4096,"max_addr":4099,"write":false},
             {"kind":"mem_range","pc_rva":264,"context":0,"min_addr":42,"max_addr":45,"write":true}
         ]))?;
@@ -243,6 +271,12 @@ fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), Str
     let mut bytes = vec![];
     idx.write(&mut bytes)?;
     let idx = Index::read(bytes.as_slice())?;
+    let layout = live(&idx,"0x9000",json!([
+        {"kind":"hit","rva":264,"context":0,"count":3},
+        {"kind":"hit","rva":520,"context":0,"count":9}
+    ]))?;
+    assert_eq!(layout["fields"][0]["runtime"]["hits"],3);
+    assert_eq!(layout["fields"][0]["runtime"]["instances"],0);
     let hits = query(&idx, "--field-accesses", "0x9000", 0)?;
     assert_eq!(hits["accesses"][0]["register"], 2);
     let paths = |hops| query(&idx, "--touches", "0x9000+0x4", hops).map(|mut v| v["candidates"].take());

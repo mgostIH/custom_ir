@@ -693,7 +693,8 @@ mod tests {
         let proved_row = &proved.records[&owner][0];
         assert_eq!(proved_row.completeness, Completeness::Exhaustive);
         assert_eq!(proved_row.targets, [owner.into()]);
-        assert!(proved_row.evidence.is_empty());
+        assert!(proved_row.evidence.slot.is_none() && proved_row.evidence.writers.is_empty());
+        assert!(!proved_row.evidence.conditions.initial_data_section);
         assert!(!proved.edges.contains_key(&owner));
 
         let reader = unclassified.get_mut(&owner).ok_or("missing reader")?;
@@ -704,6 +705,7 @@ mod tests {
             block: Some(BlockId(0)), residual: Some(BlockId(0)), source: Some(owner.into()),
             proof: Default::default(),
             table: None, constant: false, closed: false, targets: BTreeSet::new(),
+            static_targets: BTreeSet::new(),
         });
         let tail = run(&unclassified);
         assert_eq!(tail.records[&owner][0].completeness, Completeness::Corroborated);
@@ -979,6 +981,7 @@ mod tests {
                     block: Some(BlockId(block)), residual: Some(BlockId(block)), source: Some(at(0xc0 + u64::from(block)).into()),
                     proof: Default::default(),
                     table: None, constant: false, closed: false,
+                    static_targets: BTreeSet::new(),
                     targets: BTreeSet::from([at(if block == 2 { 0x110 } else { 0x100 }), at(0x118)]),
                 }).collect(), ..Default::default() },
             }),

@@ -14,6 +14,8 @@ enum Verdict<'a> {
         requires_entry: Option<Pc>,
         completeness: Completeness,
         premise: ir_index::CodePtrConditions,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        boot_memory: Option<ir_index::BootMemory>,
         writer: Option<&'a ir_index::FieldWriter>,
     },
     BlockedBy { blocker: Block<'a>, pc: Option<Pc>, coordinate: &'static str },
@@ -44,8 +46,8 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
         && let Some(slot) = evidence.slot && let Some(offset) = slot.vptr {
         for writer in &evidence.writers {
             let Some(table) = writer.base.checked_sub_signed(slot.offset) else { continue };
-            if writer.stride != 0 || writer.count != Some(1) || writer.parameter.is_some() { continue; }
-            writers.entry((writer.target, table)).and_modify(|unique| *unique = None).or_insert(Some(writer));
+            let exact = writer.stride == 0 && writer.count == Some(1) && writer.parameter.is_none();
+            writers.entry((writer.target, table)).and_modify(|unique| *unique = None).or_insert(exact.then_some(writer));
         }
         // A displayed store may have been joined by target or by shape.
         // Only a certificate for this installation binds it to the load.
@@ -94,7 +96,7 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
             _ => None,
         };
         Verdict::CorroboratedWithPremise { target, requires_entry: (!row.root_witnessed).then_some(owner),
-            completeness: site.completeness, premise: evidence.conditions, writer }
+            completeness: site.completeness, premise: evidence.conditions, boot_memory: evidence.boot_memory, writer }
     };
     let mut verdicts = Vec::with_capacity(rows.len().max(1));
     for r in rows {
@@ -161,6 +163,50 @@ mod tests {
         assert_eq!(verdict(&index,edge.clone())["blocker"],"no_independent_static_derivation");
         index.functions[0].calls[1].target = Pc(1,0x200);
         assert_eq!(verdict(&index,edge)["kind"],"CorroboratedWithPremise");
+    }
+
+    #[test]
+    fn residual_closure_excludes_without_confirming_a_trace_guard() {
+        let mut index = fixture();
+        index.functions[0].calls[0].kind = EdgeKind::TraceBranch;
+        let site = &mut index.functions[0].indirect_sites.as_mut().expect("site")[0];
+        site.kind = SiteKind::IndirectJump;
+        site.completeness = Completeness::Exhaustive;
+        for (dst, kind) in [(512, "BlockedBy"), (516, "StaticConflict")] {
+            let v = verdict(&index,json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":dst,
+                "dst_context":1,"edge_kind":"indirect_jump","count":1}));
+            assert_eq!(v["kind"],kind,"{v}");
+        }
+    }
+
+    #[test]
+    fn shared_source_edges_do_not_cross_transfer_kind_or_block() {
+        let mut index = fixture();
+        let edge = json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":512,"dst_context":1,
+            "edge_kind":"indirect_call","count":1});
+        index.functions[0].calls[0].kind = EdgeKind::IndirectField;
+        let sites = index.functions[0].indirect_sites.as_mut().expect("sites");
+        sites.push(IndirectRecord { kind:SiteKind::IndirectJump, block:Some(1), ..sites[0].clone() });
+        assert_eq!(verdict(&index,edge.clone())["blocker"],"no_independent_static_derivation");
+        let sites = index.functions[0].indirect_sites.as_mut().expect("sites");
+        sites[1].kind = SiteKind::ComputedCall;
+        assert_eq!(verdict(&index,edge)["blocker"],"ambiguous_owner_or_context");
+    }
+
+    #[test]
+    fn folded_boot_certificate_is_not_a_direct_edge_heuristic() {
+        let mut index = fixture();
+        let edge = json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":512,"dst_context":1,
+            "edge_kind":"indirect_call","count":1});
+        index.functions[0].calls[0].kind = EdgeKind::Direct;
+        let site = &mut index.functions[0].indirect_sites.as_mut().expect("site")[0];
+        site.origin = SiteOrigin::Constant;
+        site.evidence.boot_memory = Some(ir_index::BootMemory::ImmutablePayload);
+        assert_eq!(verdict(&index,edge.clone())["blocker"],"no_independent_static_derivation");
+        index.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.derivation = Some(ir_index::TargetDerivation::FoldedCall);
+        let v = verdict(&index,edge);
+        assert_eq!(v["kind"],"CorroboratedWithPremise");
+        assert_eq!(v["boot_memory"],json!(ir_index::BootMemory::ImmutablePayload));
     }
 
     #[test]

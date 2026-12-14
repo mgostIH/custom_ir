@@ -328,9 +328,10 @@ impl<'index> Audit<'index> {
                 Nomination::Disjoint
             } else if let Some(p) = nominated {
                 let edges = sites.evidence.iter().filter_map(|&(entry, edge)| (entry == owner.entry).then_some(edge));
-                if site.statically_supports(p, edges) { Nomination::Supported } else { Nomination::Unsupported }
+                let siblings = sites.indirect.iter().filter_map(|&(f, s)| (f.entry == owner.entry).then_some(s));
+                if site.statically_supports(p, edges, siblings) { Nomination::Supported } else { Nomination::Unsupported }
             } else { Nomination::Unknown };
-            gap |= matches!(row.nomination, Nomination::Unsupported | Nomination::LinkedWindow);
+            gap |= row.nomination != Nomination::Supported;
             row.status = if gap { Status::NewlyWitnessedOpen }
                 else if site.completeness == Completeness::Exhaustive { Status::MatchedClosed }
                 else { Status::MatchedCorroborated };

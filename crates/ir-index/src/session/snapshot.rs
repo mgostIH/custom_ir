@@ -131,6 +131,9 @@ impl Snapshot {
         if previous != offset { return Err(invalid("query body extents do not reach the directory")); }
         if index.linked_dispatch != linked_dispatch { return Err(invalid("linked tables disagree with source archive")); }
         let windows = index.validate_linked_layout().map_err(invalid)?;
+        if !windows.0.is_empty() {
+            for i in 0..rows.len() { windows.validate_entry(selectors.body(i).1).map_err(invalid)?; }
+        }
         Ok(Self { index, stats, selectors, dependencies, rows, slots, windows, cache, archive, archive_digest, certified, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
     }
 
@@ -944,6 +947,14 @@ mod tests {
         }]);
         o32.validate()?;
         let linked = Pc(0, 0x2100);
+        let mut collision = index.clone();
+        collision.functions[0].entry = linked;
+        for premise in [false, true] {
+            collision.functions[0].linked_library = premise;
+            assert!(collision.validate().is_err_and(|e| e.contains("linked-library window")));
+            write_snapshot(collision.clone(), digest(&archive), &mut File::create(&cache)?)?;
+            assert!(WorkspaceSession::open_with_cache(&source,&cache).is_err_and(|e| e.contains("linked-library window")));
+        }
         let mut overlap = index.clone();
         overlap.linked_dispatch[0].targets[1] = Pc(0,0x2008);
         overlap.linked_dispatch_entries[0] = Pc(0,0x2008);

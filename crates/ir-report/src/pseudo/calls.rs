@@ -196,10 +196,18 @@ fn records_at<'a>(input: &'a Input<'_>, entry: Address, block: BlockId) -> impl 
 pub(super) fn indirect_records<'a>(input: &'a Input<'_>, entry: Address, block: BlockId, tail: bool) -> impl Iterator<Item = &'a ir_index::IndirectRecord> {
     let mut computed = None;
     let mut trampoline = None;
-    records_at(input, entry, block).filter(move |r| match r.kind {
-        SiteKind::ComputedCall => *computed.get_or_insert_with(|| indexed_call_matches(input, entry, block, false)),
-        SiteKind::TrampolineCall => *trampoline.get_or_insert_with(|| indexed_call_matches(input, entry, block, true)),
-        SiteKind::IndirectJump => tail,
+    records_at(input, entry, block).filter(move |r| {
+        let matches = match r.kind {
+            SiteKind::ComputedCall => *computed.get_or_insert_with(|| indexed_call_matches(input, entry, block, false)),
+            SiteKind::TrampolineCall => *trampoline.get_or_insert_with(|| indexed_call_matches(input, entry, block, true)),
+            SiteKind::IndirectJump => tail,
+        };
+        // A unique source survives pruning/renumbering. A shared one
+        // requires a matching, unchanged canonical block.
+        matches && (!records_at(input, entry, block).any(|s| s.kind == r.kind && !std::ptr::eq(s, *r))
+            || r.block == Some(block.0) && input.view == ir_analysis::view::IrView::Canonical
+                && input.supplements.summary.is_none() && input.discovery.functions.get(&entry)
+                    .is_none_or(|f| f.blocks.len() == input.functions[&entry].blocks.len()))
     })
 }
 
@@ -880,13 +888,15 @@ impl CallNotes {
 
 impl Listing<'_, '_, '_> {
     pub(super) fn call_legend(&mut self, out: &mut impl Write) -> io::Result<()> {
-        if self.input.supplements.index.is_none() { return Ok(()); }
+        let Some(index) = self.input.supplements.index else { return Ok(()) };
         let mut seen = BTreeSet::new();
         let mut sites = 0;
         for (n, b) in self.body.blocks.iter().enumerate() {
             if !matches!(b.term, Term::Call { .. } | Term::IndirectJump { .. }) { continue; }
             for record in self.indirect_records(n) {
                 sites += 1;
+                if !self.opts.strict && !record.targets.is_empty()
+                    && !record.targets.iter().any(|&p| index.static_target(self.entry, record, p)) { continue; }
                 for (tag, condition) in tags(record) {
                     if !seen.insert(tag) { continue; }
                     let text = match tag {
@@ -1170,19 +1180,27 @@ impl Listing<'_, '_, '_> {
                 SiteOrigin::Constant | SiteOrigin::Param | SiteOrigin::Unclassified => "",
             };
             notes.field(out)?;
-            let candidate = !self.opts.strict && record.completeness == Completeness::Corroborated && record.targets.len() == 1;
-            let singleton = candidate && index.zip(record.source).is_some_and(|(idx, source)|
-                idx.static_singleton(self.entry, source, record.targets[0]));
+            let supported = |p| index.is_some_and(|idx| idx.static_target(self.entry, record, p));
+            let count = if self.opts.strict { record.targets.len() } else { record.targets.iter().filter(|&&p| supported(p)).count() };
+            let observed = record.targets.len() - count;
+            let singleton = !self.opts.strict && record.completeness == Completeness::Corroborated && count == 1 && observed == 0;
             if singleton {
                 self.singleton(out, record.targets[0].into())?;
                 write!(out, "{scope}")?;
-            } else if candidate {
-                write!(out, "observed{scope} target; no independent static derivation")?;
-            } else {
-                write!(out, "{confidence}: {}{scope} targets", record.targets.len())?;
+            } else if count != 0 || observed == 0 {
+                let confidence = if observed == 0 { confidence } else { "corroborated" };
+                write!(out, "{confidence}: {count}{scope} targets")?;
             }
-            if !self.opts.strict {
+            if !self.opts.strict && (count != 0 || observed == 0) {
                 for (tag, _) in tags(record) { write!(out, " [{tag}]")?; }
+            }
+            if observed != 0 {
+                if count != 0 {
+                    self.targets(out, count, record.targets.iter().copied().filter(|&p| supported(p)).map(Address::from))?;
+                    write!(out, "; ")?;
+                }
+                write!(out, "observed: {observed}{scope} targets; no independent static derivation")?;
+                self.targets(out, observed, record.targets.iter().copied().filter(|&p| !supported(p)).map(Address::from))?;
             }
             if !detailed {
                 if let Some(slot) = record.evidence.slot {
@@ -1197,7 +1215,7 @@ impl Listing<'_, '_, '_> {
                 write!(out, " from ")?;
                 write!(out, "{location:#x}")?;
             }
-            if !singleton { self.targets(out, record.targets.iter().copied().map(Address::from))?; }
+            if !singleton && observed == 0 { self.targets(out, count, record.targets.iter().copied().map(Address::from))?; }
             if self.opts.strict && !record.evidence.conditions.is_empty() {
                 write!(out, " {}", record.evidence.conditions)?;
             }
@@ -1225,7 +1243,7 @@ impl Listing<'_, '_, '_> {
                         if let Some(location) = edge.location {
                             write!(out, " from {location:#x}")?;
                         }
-                        self.targets(out, [edge.target.into()].into_iter())?;
+                        self.targets(out, 1, [edge.target.into()].into_iter())?;
                     }
                     notes.end_field(out)?;
                 }
@@ -1275,9 +1293,9 @@ impl Listing<'_, '_, '_> {
     fn targets(
         &self,
         out: &mut impl Write,
-        targets: impl ExactSizeIterator<Item = Address>,
+        n: usize,
+        targets: impl Iterator<Item = Address>,
     ) -> io::Result<()> {
-        let n = targets.len();
         let limit = if self.opts.verbose {
             n
         } else {

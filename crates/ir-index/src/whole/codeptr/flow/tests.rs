@@ -190,6 +190,51 @@ fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<
 }
 
 #[test]
+fn collapsing_installations_by_table_or_by_target_never_certifies_one_writer() -> Result<(), String> {
+    let owner = at(0x100);
+    let method = at(0x400);
+    let words = [owner.pc, method.pc].map(u64::to_le_bytes).concat();
+    let spans = [(0x2000, words.as_slice()), (0x3000, words.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    for alternate in [0x2000, 0x3000] {
+        let catalog = [local(owner, &format!("
+            %p: bv64 = read_reg[1, bv64]
+            %cond: bv1 = read_reg[8, bv1]
+            br_if %cond, left, right
+          left:
+            write_mem[bv64, le, align=1] %p, 0x2000:bv64
+            jump use
+          right:
+            write_mem[bv64, le, align=1] %p, {alternate}:bv64
+            jump use
+          use:
+            %table: bv64 = read_mem[bv64, le, align=1] %p
+            %slot: bv64 = add %table, 8:bv64
+            %ptr: bv64 = read_mem[bv64, le, align=1] %slot
+            call 0:bv32, %ptr, end
+          end: ret"), &image)?];
+        let mut reader = collected();
+        for (block, table) in [(1, 0x2000), (2, alternate)] {
+            let at = Site::Inst(BlockId(block), 0);
+            reader.facts.table_stores.push((at, table));
+            reader.facts.table_store_offsets.push((at, 0));
+        }
+        let block = BlockId(3);
+        reader.sources.insert(block, owner.into());
+        reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(owner.context)),
+            conditions: Default::default(), extension: None, origin: None });
+        let items = BTreeMap::from([(owner, reader), (method, collected())]);
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
+        let row = &joined.records[&owner][0];
+        assert_eq!(row.targets, [method.into()], "{row:?}");
+        assert!(row.evidence.writers_truncated, "{row:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn registration_cell_is_bound_to_the_actual_not_another_global() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let catalog = [

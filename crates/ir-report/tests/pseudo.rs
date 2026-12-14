@@ -1688,6 +1688,54 @@ done:
 }
 
 #[test]
+fn compact_dispatch_partitions_observations_and_scopes_static_premises() {
+    let fixture = Fixture::new("fn @dispatch(%target: bv64) -> () {
+entry:
+    call 0:bv32, %target, done
+done:
+    ret
+}").pc(term(0), ENTRY.pc);
+    let mut site = observer_site(ENTRY.pc, SiteKind::ComputedCall, &[CALLEE, address(0x3000)]);
+    site.evidence.conditions.stack_frame = true;
+    for derived in [false, true] {
+        let mut calls: Vec<_> = site.targets.iter().map(|&target| ir_index::CallEdge {
+            kind: ir_index::EdgeKind::TraceCall, ..joined_edge(ENTRY.pc, target)
+        }).collect();
+        if derived { calls.push(joined_edge(ENTRY.pc, CALLEE.into())); }
+        let index = observer_index(vec![FunctionSummary { entry: ENTRY.into(), calls,
+            indirect_sites: Some(vec![site.clone()]), ..Default::default() }]);
+        let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+        let call = text.lines().find(|line| line.contains("indirect(")).expect("call");
+        assert_eq!(text.contains("[frame]"), derived, "{text}");
+        assert_eq!(call.contains("corroborated"), derived, "{text}");
+        let (proof, observation) = call.split_once("observed: ").expect("separate observation");
+        assert_eq!(proof.contains("0x2000"), derived, "{text}");
+        assert_eq!(observation.contains("0x2000"), !derived, "{text}");
+        assert!(observation.contains("0x3000") && !observation.contains("[frame]"), "{text}");
+        let strict = fixture.render(&PseudoOptions { strict: true, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
+        assert!(strict.contains("corroborated: 2 table targets") && !strict.contains("observed: "), "{strict}");
+    }
+}
+
+#[test]
+fn a_jump_certificate_cannot_name_a_call_at_the_same_pc() {
+    let fixture = Fixture::new("fn @dispatch(%target: bv64) -> () {
+entry:
+    call 0:bv32, %target, done
+done:
+    ret
+}").pc(term(0), ENTRY.pc);
+    let call = observer_site(ENTRY.pc, SiteKind::ComputedCall, &[CALLEE]);
+    let mut jump = observer_site(ENTRY.pc, SiteKind::IndirectJump, &[CALLEE]);
+    jump.block = Some(1);
+    jump.evidence.derivation = Some(ir_index::TargetDerivation::All);
+    let index = observer_index(vec![FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![call, jump]),
+        calls: vec![joined_edge(ENTRY.pc, CALLEE.into())], ..Default::default() }]);
+    let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    assert!(text.contains("no independent static derivation") && !text.contains("corroborated ->"), "{text}");
+}
+
+#[test]
 fn compact_unresolved_call_states_its_corroborating_premise() {
     let fixture = Fixture::new("fn @dispatch(%target: bv64) -> () {
 entry:

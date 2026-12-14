@@ -53,10 +53,10 @@ impl Inline {
         Ok(())
     }
 
-    pub(super) fn write(self, session: Option<&mut WorkspaceSession>, out: &mut impl Write) -> Result<(), String> {
+    pub(super) fn write(self, session: Option<&mut WorkspaceSession>, cap: usize, out: &mut impl Write) -> Result<(), String> {
         let payload = |v| Ok(if let Value::String(text) = v { text } else { v.to_string() });
         diff(self.include.into_iter().map(payload), self.exclude.into_iter().map(payload),
-            session, self.min_hits, self.format, out)
+            session, self.min_hits, self.format, cap.min(MAX_OUTPUT), out)
     }
 }
 
@@ -90,7 +90,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     validate(include.len(), exclude.len(), min)?;
     let mut session = index.map(WorkspaceSession::open).transpose()?;
     let load = |path: String| Trace::read_text(Path::new(&path)).map_err(|e| format!("{path}: {e}"));
-    diff(include.into_iter().map(load), exclude.into_iter().map(load), session.as_mut(), min, format.unwrap_or_default(), out)
+    diff(include.into_iter().map(load), exclude.into_iter().map(load), session.as_mut(), min, format.unwrap_or_default(), MAX_OUTPUT, out)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -104,6 +104,9 @@ impl Address {
 struct Edge { site: Address, target: Address, kind: EdgeKind }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct Call { site: Address, target: Address }
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Receiver {
     site: Address, receiver_addr: u64, vptr: Vptr, vptr_offset: Option<i64>, vptr_at_load: bool,
     owner: Option<Address>,
@@ -114,126 +117,142 @@ struct Range { site: Address, min_addr: u64, max_addr: u64, stride: Option<u64>,
 
 type Counts<K> = BTreeMap<K, u64>;
 
-fn add<K: Ord>(counts: &mut Counts<K>, key: K, n: u64) -> Result<(), String> {
-    let total = counts.entry(key).or_default();
+fn counter<'a, K: Ord>(counts: &'a mut Counts<K>, key: K, keys: &mut usize) -> Result<&'a mut u64, String> {
+    use std::collections::btree_map::Entry;
+    match counts.entry(key) {
+        Entry::Occupied(e) => Ok(e.into_mut()),
+        Entry::Vacant(e) => {
+            charge(keys, 1, "key")?;
+            Ok(e.insert(0))
+        }
+    }
+}
+
+fn add(total: &mut u64, n: u64) -> Result<(), String> {
     *total = total.checked_add(n).ok_or("trace-diff count overflow")?;
     Ok(())
 }
 
 fn merge<K: Ord>(dst: &mut Counts<K>, src: Counts<K>, exclude: bool) -> Result<(), String> {
     for (key, n) in src {
-        if exclude { dst.remove(&key); } else { add(dst, key, n)?; }
+        if exclude { dst.remove(&key); } else { add(dst.entry(key).or_default(), n)?; }
     }
     Ok(())
 }
 
 #[derive(Default)]
 struct Inventory {
-    functions: Counts<Address>, blocks: Counts<Address>, edges: Counts<Edge>,
+    functions: Counts<Address>, blocks: Counts<Address>, edges: Counts<Edge>, samples: Counts<Call>,
     receivers: Counts<Receiver>, ranges: Counts<Range>,
 }
 
 #[derive(Default)]
 struct Catalog<'a> {
     entries: BTreeMap<Pc, &'a FunctionSummary>,
+    contract: Option<&'a ir_index::SemanticContract>,
 }
 
 impl Catalog<'_> {
-    fn record_entry(&self, functions: &mut Counts<Address>, p: Address) {
-        if p.exact().is_some_and(|p| self.entries.contains_key(&p)) {
-            functions.entry(p).or_insert(1);
+    fn main_image(&self, p: Address) -> bool {
+        self.contract.is_none_or(|c| c.library_for(p.pc).is_none())
+    }
+
+    fn indexed(&self, p: Address) -> bool {
+        p.exact().is_some_and(|p| self.entries.contains_key(&p))
+    }
+
+    fn record_entry(&self, functions: &mut Counts<Address>, p: Address, witnessed: bool, keys: &mut usize) -> Result<(), String> {
+        if (witnessed && self.main_image(p)) || self.indexed(p) {
+            *counter(functions, p, keys)? = 1;
         }
+        Ok(())
     }
 }
 
 impl Inventory {
-    fn observe(t: &Trace, catalog: &Catalog<'_>) -> Result<Self, String> {
+    fn observe(t: &Trace, catalog: &Catalog<'_>, keys: &mut usize) -> Result<Self, String> {
         let mut result = Self::default();
         let at = |pc, context| {
             let code = t.code(pc, context);
             let context = if t.architecture().is_some() { t.exact(code).map(|p| p.0) } else { code.1 };
             Address { pc: code.0, context }
         };
-        for (&pc, &n) in &t.hits { add(&mut result.blocks, at(pc, None), n)?; }
-        for (&Pc(c, pc), &n) in &t.contextual_hits { add(&mut result.blocks, at(pc, Some(c)), n)?; }
+        for (&pc, &n) in &t.hits { add(counter(&mut result.blocks, at(pc, None), keys)?, n)?; }
+        for (&Pc(c, pc), &n) in &t.contextual_hits { add(counter(&mut result.blocks, at(pc, Some(c)), keys)?, n)?; }
         // Landing at an indexed entry is observable even on an indirect
         // jump. Do not assign arbitrary interior PCs to nearby functions.
         for observation in t.observations.values() {
-            catalog.record_entry(&mut result.functions, at(observation.site.unwrap_or(observation.entry), None));
+            catalog.record_entry(&mut result.functions, at(observation.site.unwrap_or(observation.entry), None), false, keys)?;
         }
         for (&pc, edges) in &t.edges {
             for (e, &n) in edges {
                 let site = at(pc, e.src_context);
-                catalog.record_entry(&mut result.functions, site);
+                catalog.record_entry(&mut result.functions, site, false, keys)?;
                 let target = at(e.dst, e.dst_context);
-                if let Some(owner) = e.owner { result.functions.entry(at(owner, e.owner_context)).or_insert(1); }
-                add(&mut result.edges, Edge { site, target, kind: e.kind }, n)?;
+                if let Some(owner) = e.owner { catalog.record_entry(&mut result.functions, at(owner, e.owner_context), true, keys)?; }
+                add(counter(&mut result.edges, Edge { site, target, kind: e.kind }, keys)?, n)?;
             }
         }
-        let mut samples = BTreeMap::new();
         for (&pc, calls) in &t.call_samples {
             for c in calls {
                 let site = at(pc, c.site_context);
-                catalog.record_entry(&mut result.functions, site);
+                catalog.record_entry(&mut result.functions, site, false, keys)?;
                 let target = at(c.callee, c.callee_context);
-                // A folded ComputedCall also has a canonical Direct edge.
-                // Only an explicit machine observation can classify a sample
-                // as direct; never change a transfer key in the static join.
-                let mut edge = Edge { site, target, kind: EdgeKind::IndirectCall };
-                if !result.edges.contains_key(&edge) && result.edges.contains_key(&Edge { site, target, kind: EdgeKind::DirectCall }) {
-                    edge.kind = EdgeKind::DirectCall;
-                }
-                if let Some(owner) = c.owner { result.functions.entry(at(owner, c.owner_context)).or_insert(1); }
-                add(&mut samples, edge, 1)?;
+                if let Some(owner) = c.owner { catalog.record_entry(&mut result.functions, at(owner, c.owner_context), true, keys)?; }
+                add(counter(&mut result.samples, Call { site, target }, keys)?, 1)?;
             }
         }
-        // Adapters may emit both an aggregated edge and individual samples
-        // for the same transfers. Never count them twice.
-        for (edge, n) in samples {
-            let count = result.edges.entry(edge).or_default();
-            *count = (*count).max(n);
-        }
+        // Samples do not witness machine kind. Keep their keys independent
+        // across captures, and deduplicate only for function hit totals.
         let mut entries = BTreeMap::new();
         for (edge, &n) in &result.edges {
-            if edge.kind != EdgeKind::IndirectJump || edge.target.exact().is_some_and(|pc| catalog.entries.contains_key(&pc)) {
-                add(&mut entries, edge.target, n)?;
+            if (edge.kind != EdgeKind::IndirectJump && catalog.main_image(edge.target)) || catalog.indexed(edge.target) {
+                add(counter(&mut entries, edge.target, keys)?, n)?;
             }
+        }
+        for (&Call { site, target }, &n) in &result.samples {
+            if !catalog.main_image(target) { continue; }
+            let mut extra = n;
+            for kind in [EdgeKind::DirectCall, EdgeKind::IndirectCall] {
+                extra = extra.saturating_sub(result.edges.get(&Edge { site, target, kind }).copied().unwrap_or(0));
+            }
+            if extra != 0 { add(counter(&mut entries, target, keys)?, extra)?; }
         }
         result.edges.retain(|e, _| e.kind != EdgeKind::DirectCall);
-        result.functions.extend(entries);
-        for (&entry, &n) in &result.blocks {
-            if entry.exact().is_some_and(|pc| catalog.entries.contains_key(&pc)) {
-                let hits = result.functions.entry(entry).or_default();
-                *hits = (*hits).max(n);
-            }
-        }
         for s in t.snapshots.values() {
             let code = t.snapshot_pc(s);
-            result.functions.entry(at(code.0, code.1)).or_insert(1);
+            catalog.record_entry(&mut result.functions, at(code.0, code.1), true, keys)?;
         }
         for (&pc, samples) in &t.vptr_samples {
             for v in samples {
                 let owner = v.owner.map(|o| at(o, v.owner_context));
-                if let Some(entry) = owner { result.functions.entry(entry).or_insert(1); }
+                if let Some(entry) = owner { catalog.record_entry(&mut result.functions, entry, true, keys)?; }
                 let site = at(pc, v.site_context);
-                catalog.record_entry(&mut result.functions, site);
-                add(&mut result.receivers, Receiver { site, receiver_addr: v.receiver_addr,
-                    vptr: v.vptr, vptr_offset: v.vptr_offset, vptr_at_load: v.vptr_at_load, owner }, 1)?;
+                catalog.record_entry(&mut result.functions, site, false, keys)?;
+                add(counter(&mut result.receivers, Receiver { site, receiver_addr: v.receiver_addr,
+                    vptr: v.vptr, vptr_offset: v.vptr_offset, vptr_at_load: v.vptr_at_load, owner }, keys)?, 1)?;
             }
         }
         for (&pc, ranges) in &t.mem_ranges {
             for m in ranges {
                 let site = at(pc, m.context);
-                catalog.record_entry(&mut result.functions, site);
-                add(&mut result.ranges, Range { site, min_addr: m.min_addr, max_addr: m.max_addr,
-                    stride: m.stride, write: m.write }, 1)?;
+                catalog.record_entry(&mut result.functions, site, false, keys)?;
+                add(counter(&mut result.ranges, Range { site, min_addr: m.min_addr, max_addr: m.max_addr,
+                    stride: m.stride, write: m.write }, keys)?, 1)?;
+            }
+        }
+        result.functions.extend(entries);
+        for (&entry, &n) in &result.blocks {
+            if catalog.indexed(entry) {
+                let hits = counter(&mut result.functions, entry, keys)?;
+                *hits = (*hits).max(n);
             }
         }
         Ok(result)
     }
 
     fn size(&self) -> usize {
-        self.functions.len() + self.blocks.len() + self.edges.len() + self.receivers.len() + self.ranges.len()
+        self.functions.len() + self.blocks.len() + self.edges.len() + self.samples.len() + self.receivers.len() + self.ranges.len()
     }
 
     fn threshold(&mut self, min: u64) {
@@ -241,6 +260,7 @@ impl Inventory {
         self.functions.retain(|_, n| *n >= min);
         self.blocks.retain(|_, n| *n >= min);
         self.edges.retain(|_, n| *n >= min);
+        self.samples.retain(|_, n| *n >= min);
         self.receivers.retain(|_, n| *n >= min);
         self.ranges.retain(|_, n| *n >= min);
     }
@@ -249,6 +269,7 @@ impl Inventory {
         merge(&mut self.functions, other.functions, exclude)?;
         merge(&mut self.blocks, other.blocks, exclude)?;
         merge(&mut self.edges, other.edges, exclude)?;
+        merge(&mut self.samples, other.samples, exclude)?;
         merge(&mut self.receivers, other.receivers, exclude)?;
         merge(&mut self.ranges, other.ranges, exclude)
     }
@@ -273,6 +294,7 @@ fn writer_sites<'a>(index: &'a Index, functions: &Counts<Address>, remaining: &m
     for reader in &index.functions {
         let sites = reader.indirect_sites.as_deref().unwrap_or_default();
         charge(work, 1 + sites.len(), "join")?;
+        if index.header.semantic_contract.library_for(reader.entry.1).is_some() { continue; }
         let selected = observed(reader.entry);
         if selected {
             charge(work, reader.calls.len() + reader.call_facts.direct.len() + reader.field_deps.len(), "join")?;
@@ -333,13 +355,15 @@ fn static_facts(header: &ir_index::Header, f: &FunctionSummary, sites: &[WriterS
 }
 
 fn diff(include: impl Iterator<Item=Result<String, String>>, exclude: impl Iterator<Item=Result<String, String>>,
-    session: Option<&mut WorkspaceSession>, min_hits: u64, format: TextFormat, out: &mut impl Write) -> Result<(), String> {
+    session: Option<&mut WorkspaceSession>, min_hits: u64, format: TextFormat, cap: usize, out: &mut impl Write) -> Result<(), String> {
     let index = session.map(|s| s.report_snapshot()).transpose()?;
     let mut catalog = Catalog::default();
     let (mut bytes, mut keys, mut work) = (MAX_INPUT_BYTES, MAX_KEYS, MAX_JOIN);
     if let Some(index) = index {
         charge(&mut work, index.functions.len(), "join")?;
-        catalog.entries.extend(index.functions.iter().map(|f| (f.entry, f)));
+        let contract = &index.header.semantic_contract;
+        catalog.contract = Some(contract);
+        catalog.entries.extend(index.functions.iter().filter(|f| contract.library_for(f.entry.1).is_none()).map(|f| (f.entry, f)));
     }
     let mut identity: Option<(String, Option<&str>)> = None;
     let mut truncated = false;
@@ -353,8 +377,7 @@ fn diff(include: impl Iterator<Item=Result<String, String>>, exclude: impl Itera
             if trace.architecture() != *arch { return Err("trace architecture mismatch".into()); }
         } else { identity = Some((trace.image_sha1.clone(), trace.architecture())); }
         truncated |= trace.truncated;
-        let observed = Inventory::observe(&trace, &catalog)?;
-        charge(&mut keys, observed.size(), "key")?;
+        let observed = Inventory::observe(&trace, &catalog, &mut keys)?;
         result.combine(observed, exclude)?;
     }
     let (sha, arch) = identity.expect("nonempty include");
@@ -367,7 +390,7 @@ fn diff(include: impl Iterator<Item=Result<String, String>>, exclude: impl Itera
     let writers = index.filter(|_| !result.functions.is_empty())
         .map(|idx| writer_sites(idx, &result.functions, &mut remaining, &mut work)).transpose()?.unwrap_or_default();
     // Avoid partial CLI responses and MCP prefix truncation on large joins.
-    let mut buffer = Output::default();
+    let mut buffer = Output { bytes: Vec::new(), cap };
     let render = || -> io::Result<()> {
         let out = &mut buffer;
         if json { write!(out, "{{\"trace\":{header}")?; } else { writeln!(out, "Trace difference: {header}")?; }
@@ -377,21 +400,21 @@ fn diff(include: impl Iterator<Item=Result<String, String>>, exclude: impl Itera
         })?;
         section(out, json, "block_pcs", result.blocks, |_| None)?;
         section(out, json, "indirect_edges", result.edges, |_| None)?;
+        section(out, json, "call_samples", result.samples, |_| None)?;
         section(out, json, "vptr_samples", result.receivers, |_| None)?;
         section(out, json, "mem_ranges", result.ranges, |_| None)?;
         if json { writeln!(out, "}}")?; }
         Ok(())
     };
-    render().and_then(|()| out.write_all(&buffer.0)).map_err(|e| e.to_string())
+    render().and_then(|()| out.write_all(&buffer.bytes)).map_err(|e| e.to_string())
 }
 
-#[derive(Default)]
-struct Output(Vec<u8>);
+struct Output { bytes: Vec<u8>, cap: usize }
 
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > MAX_OUTPUT - self.0.len() { return Err(io::Error::other("trace-diff aggregate output budget exceeded")); }
-        self.0.extend_from_slice(buf);
+        if buf.len() > self.cap - self.bytes.len() { return Err(io::Error::other("trace-diff aggregate output budget exceeded")); }
+        self.bytes.extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
@@ -434,8 +457,30 @@ fn merged_captures_reject_an_oversized_result_before_output() {
         Ok(text)
     });
     let mut bytes = vec![];
-    let error = diff(captures,std::iter::empty(),None,1,TextFormat::Json,&mut bytes).expect_err("oversize");
+    let error = diff(captures,std::iter::empty(),None,1,TextFormat::Json,MAX_OUTPUT,&mut bytes).expect_err("oversize");
     assert!(error.contains("aggregate result budget") && bytes.is_empty(),"{error}");
+}
+
+#[test]
+fn discarded_direct_calls_and_distinct_samples_spend_the_key_budget() {
+    let capture = |records: Value| {
+        let doc = json!({"trace_version":2,"image_sha1":"1".repeat(40),"arch":"x86","module_base":0,"records":records});
+        Trace::parse_rvas(&doc.to_string()).expect("trace")
+    };
+    let direct = capture(json!([
+        {"kind":"edge","src_rva":4,"dst_rva":32,"edge_kind":"direct_call","count":1},
+        {"kind":"edge","src_rva":8,"dst_rva":32,"edge_kind":"direct_call","count":1}
+    ]));
+    let samples = capture(json!([
+        {"kind":"call_sample","site_rva":4,"callee_rva":32,"regs":{"rax":1}},
+        {"kind":"call_sample","site_rva":8,"callee_rva":32,"regs":{"rax":2}}
+    ]));
+    let catalog = Catalog::default();
+    let mut keys = 4;
+    let first = Inventory::observe(&direct, &catalog, &mut keys).expect("two distinct direct calls");
+    assert!(first.edges.is_empty());
+    assert_eq!(first.functions.values().copied().collect::<Vec<_>>(), [2]);
+    assert!(Inventory::observe(&samples, &catalog, &mut keys).is_err_and(|e| e.contains("aggregate key budget")));
 }
 
 #[test]

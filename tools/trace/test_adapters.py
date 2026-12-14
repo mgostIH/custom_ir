@@ -338,15 +338,38 @@ class MgbaTraceTests(unittest.TestCase):
     def test_same_pc_different_modes_keep_distinct_hits_and_bus_witnesses(self):
         with tempfile.TemporaryDirectory() as work:
             src, dst = Path(work) / 'input', Path(work) / 'output'
-            state = '0 ' * 16 + '08000000'
-            lines = ['mgba-trace 1 gba-le', f'meta rom {"a" * 40} 0 0', f'initial {state}', 'ram 02000000 00']
-            for mode in ('a', 't', 't'):
-                lines.extend([f'step 08000000 {mode} 0', 'read 1 02000000 0', f'state {state}'])
-            src.write_text('\n'.join([*lines, f'final {state}', 'end']))
+            # ARM LDR, BX r1 to Thumb at the original PC; repeat the Thumb loop.
+            regs = '0 08000001 ' + '0 ' * 13
+            arm = '1f ' + regs
+            thumb = '3f ' + regs
+            lines = ['mgba-trace 1 gba-le', f'meta rom {"a" * 40} 0 0', f'initial {arm}08000000', 'ram 02000000 00',
+                     'step 08000000 a e5d20000', 'read 1 02000000 0', f'state {arm}08000004',
+                     'step 08000004 a e12fff11', f'state {thumb}08000000', 'edge 08000004 a 08000000 t']
+            for _ in range(2):
+                lines.extend(['step 08000000 t 7810', 'read 1 02000000 0', f'state {thumb}08000002',
+                              'step 08000002 t 4708', f'state {thumb}08000000', 'edge 08000002 t 08000000 t'])
+            src.write_text('\n'.join([*lines, f'final {thumb}08000000', 'end']))
             mgba_to_ir_trace.convert(src, dst)
             rows = [json.loads(row) for row in dst.read_text().splitlines()[1:]]
-            self.assertEqual([(r['context'], r['count']) for r in rows if r['kind'] == 'hit'], [(0, 1), (1, 2)])
+            self.assertEqual([(r['context'], r['count']) for r in rows if r['kind'] == 'hit' and r['rva'] == '0x0'],
+                             [(0, 1), (1, 2)])
             self.assertEqual([r['context'] for r in rows if r['kind'] == 'mem_range'], [0, 1])
+
+    def test_bad_step_or_irq_boundary_never_publishes(self):
+        with tempfile.TemporaryDirectory() as work:
+            src, dst = Path(work) / 'input', Path(work) / 'output'
+            initial = '1f ' + '0 ' * 15 + '08000000'
+            irq = '92 ' + '0 ' * 15 + '18'
+            for start, event, step in [
+                    (initial, [], '08000000 t'), (initial, [], '08000004 a'),
+                    (initial.replace('08000000', '08000002'), [], '08000002 a'),
+                    (initial, [f'irq enter {irq}'], '08000000 a'), (initial, [f'irq enter {irq}'], '18 t')]:
+                src.write_text('\n'.join(['mgba-trace 1 gba-le', f'meta rom {"a" * 40} 0 0',
+                                          f'initial {start}', 'ram 02000000 00', *event, f'step {step} 0',
+                                          f'state {initial}', f'final {initial}', 'end']))
+                with self.assertRaisesRegex(ValueError, 'misaligned|preceding CPU boundary'):
+                    mgba_to_ir_trace.convert(src, dst)
+                self.assertFalse(dst.exists())
 
     def test_lua_adapter_schema(self):
         # Exercise its actual NDJSON templates even on hosts without Lua/mGBA.
