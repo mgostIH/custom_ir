@@ -93,24 +93,31 @@ impl Form {
     /// Split at modular discontinuities before applying physical region
     /// ownership. Each monotone run can be clipped without joining the high
     /// and low ends of the address space. Bound work independently of count.
-    fn mapped(self, access: &Access, regions: &[GlobalRegion], mut emit: impl FnMut(GlobalRegion, Progression)) -> bool {
+    pub(super) fn runs(self, access: &Access, mut emit: impl FnMut(Progression)) -> bool {
         let Some((mut lo, hi)) = access.bounds else { return false };
-        if let Some(full) = self.interval(access, lo, hi) {
-            return full.split(self.coordinate(access, access.offset), regions, emit);
-        }
-        let mut complete = true;
         for _ in 0..crate::GlobalFootprint::LIMIT {
+            if let Some(run) = self.interval(access, lo, hi) {
+                emit(run);
+                return true;
+            }
             let (mut last, mut upper) = (lo, hi);
             while last < upper {
                 let mid = last + (upper - last).div_ceil(2);
                 if self.interval(access, lo, mid).is_some() { last = mid; } else { upper = mid - 1; }
             }
             let Some(run) = self.interval(access, lo, last) else { return false };
-            complete &= run.split(run.first as u64, regions, &mut emit);
-            if last == hi { return complete; }
+            emit(run);
             lo = last + 1;
         }
         false
+    }
+
+    fn mapped(self, access: &Access, regions: &[GlobalRegion], mut emit: impl FnMut(GlobalRegion, Progression)) -> bool {
+        if let Some(full) = self.progression(access) {
+            return full.split(self.coordinate(access, access.offset), regions, emit);
+        }
+        let mut covered = true;
+        self.runs(access, |run| covered &= run.split(run.first as u64, regions, &mut emit)) && covered
     }
 
     /// Test a strided access even when its coordinate wraps inside the bound.
@@ -327,8 +334,10 @@ pub(super) fn clipped(access: &Access, regions: &[GlobalRegion], mut emit: impl 
         return false;
     }
     if regions.is_empty() {
-        if let Some(span) = form.progression(access).and_then(Progression::span) { emit(span); return true; }
-        return false;
+        let mut covered = true;
+        return form.runs(access, |run| {
+            if let Some(span) = run.span() { emit(span); } else { covered = false; }
+        }) && covered;
     }
     form.mapped(access, regions, |_, part| emit(part.span().expect("bounded mapped progression")))
 }

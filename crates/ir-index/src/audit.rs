@@ -216,8 +216,14 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
     let (default_bits, native_bits) = pointer_widths(isa);
     let default_be = isa == "mips";
     let default_stride = u64::from(default_bits / 8);
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    // Every producer must exclude an index before we call it locally
+    // guarded. Missing evidence dominates, otherwise the weakest bound wins.
+    let mut candidates = BTreeMap::new();
+    let mut record = |key, guard: Option<u64>| {
+        candidates.entry(key).and_modify(|prior: &mut Option<u64>| {
+            *prior = prior.zip(guard).map(|(a, b)| a.max(b));
+        }).or_insert(guard);
+    };
     for f in &index.functions {
         if !selected.is_empty() && !selected.contains(&f.entry) { continue; }
         let bounded_ptr_reads: Vec<(&Access, u64)> = f.accesses.iter().filter_map(|a| {
@@ -236,13 +242,7 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
                 None => (table_base, default_stride, default_bits, None, None),
             };
             if stride == 0 { continue; }
-            let key = (base, f.entry, Some(edge.source), stride, ptr_bits, in_bounds_range);
-            if seen.insert(key) {
-                out.push(RomTableCandidate {
-                    table_base: base, function: f.entry, site_pc: Some(edge.source), stride, ptr_bits,
-                    big_endian: default_be, in_bounds_range, local_guard_upper,
-                });
-            }
+            record((base, f.entry, Some(edge.source), stride, ptr_bits, in_bounds_range), local_guard_upper);
         }
         for site in f.indirect_sites.iter().flatten() {
             if site.evidence.slot.is_some() { continue; }
@@ -256,17 +256,12 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
                 }
             } else { continue };
             if stride == 0 { continue; }
-            let key = (table_base, f.entry, site.source, stride, ptr_bits, in_bounds_range);
-            if seen.insert(key) {
-                out.push(RomTableCandidate {
-                    table_base, function: f.entry, site_pc: site.source, stride, ptr_bits,
-                    big_endian: default_be, in_bounds_range, local_guard_upper,
-                });
-            }
+            record((table_base, f.entry, site.source, stride, ptr_bits, in_bounds_range), local_guard_upper);
         }
     }
-    out.sort();
-    out
+    candidates.into_iter().map(|((table_base, function, site_pc, stride, ptr_bits, in_bounds_range), local_guard_upper)| {
+        RomTableCandidate { table_base, function, site_pc, stride, ptr_bits, big_endian: default_be, in_bounds_range, local_guard_upper }
+    }).collect()
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -312,7 +307,7 @@ pub struct BlastRadiusReport {
 enum WriteFootprint {
     Direct(std::ops::Range<u128>),
     Strided(globals::Progression),
-    Wrapped(globals::Form, Access),
+    Wrapped(Vec<globals::Progression>),
 }
 
 fn classify_write(access: &Access, index_range: Option<(u64, u64)>, regions: &[crate::GlobalRegion]) -> Option<WriteFootprint> {
@@ -335,8 +330,13 @@ fn classify_write(access: &Access, index_range: Option<(u64, u64)>, regions: &[c
     if let Some(full) = form.progression(access) {
         return full.split(form.coordinate(access, access.offset), regions, |_, _| {}).then_some(WriteFootprint::Strided(full));
     }
-    (access.bounds.is_some() && (regions.is_empty() || globals::clipped(access, regions, |_| {})))
-        .then(|| WriteFootprint::Wrapped(form, access.clone()))
+    let mut runs = Vec::new();
+    let mut covered = true;
+    let complete = form.runs(access, |run| {
+        covered &= run.split(run.envelope().start as u64, regions, |_, _| {});
+        runs.push(run);
+    });
+    (complete && covered).then_some(WriteFootprint::Wrapped(runs))
 }
 
 enum OverlapErr {
@@ -347,6 +347,22 @@ enum OverlapErr {
 fn charge_work(work: &mut usize, amount: usize) -> Result<(), OverlapErr> {
     *work = work.saturating_add(amount);
     if *work > MAX_BLAST_WORK { Err(OverlapErr::BudgetExceeded) } else { Ok(()) }
+}
+
+/// Join only actual intersections, not the envelope between the high and
+/// low runs. An incomplete pair still invalidates this write atomically.
+fn intersect_runs(
+    runs: &[globals::Progression], work: &mut usize,
+    mut intersection: impl FnMut(globals::Progression, &mut usize) -> Result<Option<(u64, u64)>, OverlapErr>,
+) -> Result<Option<(u64, u64)>, OverlapErr> {
+    charge_work(work, runs.len())?;
+    let mut hits = None;
+    for &run in runs {
+        if let Some((lo, hi)) = intersection(run, work)? {
+            hits = Some(hits.map_or((lo, hi), |(a, b): (u64, u64)| (a.min(lo), b.max(hi))));
+        }
+    }
+    Ok(hits)
 }
 
 fn footprint_range_overlap(
@@ -361,22 +377,7 @@ fn footprint_range_overlap(
             Ok((lo < hi).then_some((lo as u64, (hi - 1) as u64)))
         }
         WriteFootprint::Strided(prog) => Ok(prog.overlap_inclusive(target)),
-        WriteFootprint::Wrapped(form, bounded) => {
-            let span = target.end.saturating_sub(target.start);
-            let inner = span.saturating_mul(u128::from(bounded.width.div_ceil(8)).max(1));
-            if inner > 4096 { return Err(OverlapErr::Unsupported); }
-            charge_work(work, inner as usize)?;
-            let mut first = None;
-            let mut last = 0u64;
-            for addr in target.start..target.end {
-                let a = addr as u64;
-                if form.strided_hits(bounded, a) {
-                    first.get_or_insert(a);
-                    last = a;
-                }
-            }
-            Ok(first.map(|lo| (lo, last)))
-        }
+        WriteFootprint::Wrapped(runs) => intersect_runs(runs, work, |run, _| Ok(run.overlap_inclusive(target))),
     }
 }
 
@@ -387,15 +388,19 @@ fn footprint_obs_overlap(
     if let Some(bytes) = obs.bytes() {
         return footprint_range_overlap(fp, &bytes, work);
     }
-    if let Some(other_prog) = obs.progression() {
-        return match fp {
-            WriteFootprint::Direct(r) => Ok(other_prog.overlap_inclusive(r)),
-            WriteFootprint::Strided(prog) => prog.overlap_progression(other_prog, work, MAX_BLAST_WORK).map_err(|exhausted| {
+    let intersect_progression = |other_prog: globals::Progression, work: &mut usize| {
+        let intersect = |prog: globals::Progression, work: &mut usize| {
+            prog.overlap_progression(other_prog, work, MAX_BLAST_WORK).map_err(|exhausted| {
                 if exhausted { OverlapErr::BudgetExceeded } else { OverlapErr::Unsupported }
-            }),
-            WriteFootprint::Wrapped(..) => Err(OverlapErr::Unsupported),
+            })
         };
-    }
+        match fp {
+            WriteFootprint::Direct(r) => Ok(other_prog.overlap_inclusive(r)),
+            WriteFootprint::Strided(prog) => intersect(*prog, work),
+            WriteFootprint::Wrapped(runs) => intersect_runs(runs, work, intersect),
+        }
+    };
+    if let Some(other_prog) = obs.progression() { return intersect_progression(other_prog, work); }
     if let globals::Coordinate::Cell(cell) = obs.coordinate {
         return footprint_range_overlap(fp, &cell.storage(), work);
     }
@@ -422,7 +427,11 @@ fn footprint_obs_overlap(
             }
             return Ok(first.map(|lo| (lo, last)));
         }
-        return Err(OverlapErr::Unsupported);
+        // Without a region map the layout keeps one source witness even
+        // across wrap. Split only for intersection, not for witness counts.
+        let mut runs = Vec::new();
+        if !form.runs(obs.access, |run| runs.push(run)) { return Err(OverlapErr::Unsupported); }
+        return intersect_runs(&runs, work, intersect_progression);
     }
     Err(OverlapErr::Unsupported)
 }
@@ -708,6 +717,22 @@ mod tests {
         idx.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.load_source = read.source;
         assert_eq!(guard(&idx), Some(3));
         idx.validate().expect("unique load");
+        for other in [None, Some(7)] {
+            let mut pair = idx.clone();
+            let row = &mut pair.functions[0];
+            let source = Some(Pc(0, 8));
+            row.accesses.push(Access { source, local_guard_upper: other, ..read.clone() });
+            let sites = row.indirect_sites.as_mut().expect("sites");
+            let mut second = sites[0].clone();
+            second.evidence.load_source = source;
+            sites.push(second);
+            for _ in 0..2 {
+                let result = rom_table_candidates(&pair, &BTreeSet::new());
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0].local_guard_upper, other);
+                pair.functions[0].indirect_sites.as_mut().expect("sites").reverse();
+            }
+        }
         for extra in [Access { base: 0x3000, ..read.clone() }, Access { width: 8, local_guard_upper: None, ..read.clone() }] {
             idx.functions[0].accesses.push(extra);
             assert_eq!(guard(&idx), None);
@@ -780,6 +805,15 @@ mod tests {
         let wrap = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         assert_eq!(wrap.incomplete_observations, 0);
         assert!(wrap.overlaps.iter().any(|o| o.overlap_inclusive == (0, 3) && o.downstream_readers.iter().any(|r| r.function == Pc(0, 2))));
+        for (start, stride) in [(0xffff_fffc, 4), (0, -4)] {
+            index.functions[0].accesses = vec![access(start, stride, Some((0, 1)), true)];
+            index.functions[1].accesses = vec![access(0, 0, None, false), access(0xffff_fff4, 8, Some((0, 1)), false)];
+            let report = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+            assert_eq!((report.bounded_writes, report.unbounded_writes, report.incomplete_observations), (1, 0, 0));
+            for span in [(0, 3), (0xffff_fffc, 0xffff_ffff)] {
+                assert!(report.overlaps.iter().any(|o| o.overlap_inclusive == span && o.downstream_readers.iter().any(|r| r.function == Pc(0, 2))), "{report:?}");
+            }
+        }
         index.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: 100, end: 120 }];
         index.objects.push(crate::ObjectName { base: 90, size: 20, name: "Hole".into(), ..Default::default() });
         index.functions[0].accesses = vec![access(100, 0, None, true)];
@@ -918,6 +952,12 @@ mod tests {
         let wrap_hit = wrap_rep.overlaps.iter().find(|o| o.global_base == 0xffff_fffc).expect("wrapping layout hit");
         assert_eq!(wrap_hit.overlap_inclusive, (0, 3));
         assert_eq!(wrap_hit.downstream_readers[0].name, "wrap_reader");
+        let mut reverse = wrap_idx;
+        reverse.functions[0].accesses[0].write = false;
+        reverse.functions[1].accesses[0].write = true;
+        let reversed = blast_radius(&reverse, Pc(1, 0x8000), None, None, 16)?;
+        assert_eq!(reversed.bounded_writes, 1);
+        assert!(reversed.overlaps.iter().any(|o| o.overlap_inclusive == (0, 3) && o.downstream_readers.iter().any(|r| r.function == Pc(1, 0x7000))));
 
         // Single-element 8-byte write at 0x100 stride 4 vs 1-byte strided reads at 0x104..=0x10b must clamp at 0x107!
         let clamp_idx = Index {

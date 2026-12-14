@@ -126,6 +126,28 @@ struct Incoming<'a> {
     condition: Option<(ValueId, u64)>,
 }
 
+/// Word admission is independent of whether the load also admits a dense
+/// prefix scan. Projection knows the load ID; image-only consumers do not,
+/// so they may use only the intersection of the contributing sections.
+#[derive(Default)]
+pub(super) struct Sections {
+    loads: HashMap<ValueId, (u64, u64)>,
+    incomplete: bool,
+}
+
+impl Sections {
+    pub(super) fn common(&self) -> Option<(u64, u64)> {
+        if self.incomplete { return Some((0, 0)); }
+        self.loads.values().copied().reduce(|(a, b), (c, d)| (a.max(c), b.min(d)))
+    }
+
+    fn allows(&self, id: ValueId, addr: u64, bytes: u64) -> bool {
+        !self.incomplete && self.loads.get(&id).is_none_or(|&(lo, hi)| {
+            addr >= lo && addr.checked_add(bytes).is_some_and(|past| past <= hi)
+        })
+    }
+}
+
 pub(super) struct Definitions<'a> {
     function: &'a Function,
     values: HashMap<ValueId, Definition<'a>>,
@@ -176,12 +198,12 @@ impl<'a> Definitions<'a> {
         image: &ReadOnlyImage<'_>,
         context: &Operand,
         target: &Operand,
-        table_extent: Option<(ValueId, u64, u64)>,
+        sections: &Sections,
     ) -> TargetSet {
         Query {
             facts, image, defs: self, memo: HashMap::new(), budget: MAX_WORK,
             loads: HashMap::new(),
-            next_case: 0, results: Vec::new(), table_extent,
+            next_case: 0, results: Vec::new(), sections,
         }.targets(block, context, target)
     }
 
@@ -201,6 +223,46 @@ impl<'a> Definitions<'a> {
         let Operand::Value(id) = operand else { return None };
         let (inst, result) = self.values.get(id)?.producer?;
         (result == 0).then_some(inst)
+    }
+
+    /// Follow the entire target slice, including converging arms and scalar
+    /// conversions. Neither a particular stride nor a recognizable index is
+    /// required for the loader's section boundary to apply.
+    pub(super) fn sections(&self, policy: Option<super::LocalTables<'_>>, context: &Operand, target: &Operand,
+        dense: Option<&LocalTable>) -> Sections {
+        let mut sections = Sections::default();
+        let Some(policy) = policy else { return sections };
+        let mut pending = vec![context, target];
+        let mut seen = std::collections::HashSet::new();
+        let mut budget = MAX_WORK;
+        while let Some(operand) = pending.pop() {
+            let Operand::Value(id) = operand else { continue };
+            if !seen.insert(*id) { continue; }
+            let def = self.values[id];
+            if let Some((inst, _)) = def.producer {
+                if matches!(inst.op, Op::ReadMem(_)) {
+                    let addr = &inst.args[0];
+                    let base = dense.filter(|t| t.load == *id).map(|t| t.base)
+                        .or_else(|| immediate(addr))
+                        .or_else(|| self.producer(addr).and_then(|op| {
+                            if op.op == Op::Binary(Binary::Sub) { immediate(&op.args[0]) }
+                            else { add_literal(op).map(|(_, base)| base) }
+                        }));
+                    if let Some(base) = base {
+                        sections.loads.insert(*id, (policy.data_range)(base, false).unwrap_or_default());
+                    }
+                }
+                let Some(left) = budget.checked_sub(inst.args.len()) else { sections.incomplete = true; break };
+                budget = left;
+                pending.extend(&inst.args);
+            } else if let Some((block, index)) = def.param {
+                let incoming = &self.incoming[block.0 as usize];
+                let Some(left) = budget.checked_sub(incoming.len()) else { sections.incomplete = true; break };
+                budget = left;
+                pending.extend(incoming.iter().map(|edge| &edge.edge.args[index]));
+            }
+        }
+        sections
     }
 
     /// A native-width target from a densely indexed absolute or signed relative table.
@@ -372,7 +434,7 @@ struct Query<'a, 'f, 'i> {
     next_case: usize,
     budget: usize,
     results: Vec<AbsVal>,
-    table_extent: Option<(ValueId, u64, u64)>,
+    sections: &'a Sections,
 }
 
 impl<'f> Query<'_, 'f, '_> {

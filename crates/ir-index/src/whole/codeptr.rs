@@ -176,16 +176,15 @@ pub(super) struct Discovered {
     // The value records whether the target belongs to discovery's exhaustive projection.
     #[serde(with = "super::reuse::nested_pairs")]
     calls: BTreeMap<BlockId, BTreeMap<Address, bool>>,
-    /// Analysis-only filtering. Keep discovery itself intact in the SCC
-    /// so equality with the current catalog is checked before any reuse.
+    /// Derived during fresh discovery, compared before any replay. Filtering
+    /// happens after recording the complete, unchanged discovery input.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     inactive: BTreeSet<BlockId>,
 }
 
 impl Discovered {
     pub(super) fn matches_catalog(&self, fresh: &Self) -> bool {
-        let Self { jumps, folded_calls, calls, call_proofs, inactive: _ } = self;
-        *call_proofs == fresh.call_proofs && *jumps == fresh.jumps && *calls == fresh.calls && *folded_calls == fresh.folded_calls
+        self == fresh
     }
 
     pub(super) fn restrict_to_live(&mut self) {
@@ -238,7 +237,9 @@ impl Discovered {
                 *exhaustive |= proved;
             }
         }
-        Self { jumps, folded_calls, calls, call_proofs: found.call_proofs(owner).cloned().unwrap_or_default(), inactive: BTreeSet::new() }
+        let inactive = found.inactive_transfers.range((owner, BlockId(0))..=(owner, BlockId(u32::MAX)))
+            .map(|&(_, block)| block).collect();
+        Self { jumps, folded_calls, calls, call_proofs: found.call_proofs(owner).cloned().unwrap_or_default(), inactive }
     }
 }
 
@@ -261,7 +262,7 @@ pub(super) fn collect(
     analysis: &Analysis,
     sources: &BTreeMap<Address, Provenance>,
     shared: &Shared<'_, '_>,
-    mut discovery: Discovered,
+    discovery: Discovered,
     dispatch_loads: &BTreeMap<ir_core::ast::ValueId, (u64, bool)>,
 ) -> Collected {
     let indexed = |site: Site| {
@@ -335,7 +336,6 @@ pub(super) fn collect(
         let bundle = sources.get(&entry)?.get(&Site::Term(block))?;
         bundle.first().map(|inst| inst.address.into())
     };
-    discovery.inactive.extend(discovery.folded_calls.iter().map(|&(block, _)| block).filter(|&b| !ranges.reachable(b)));
     let writer_sources = facts.stores.iter().map(|&(site, ..)| site)
         .chain(facts.parameter_stores.iter().map(|s| s.site))
         .chain(facts.table_stores.iter().map(|&(site, _)| site))
@@ -348,8 +348,6 @@ pub(super) fn collect(
         .chain(discovery.folded_calls.iter().map(|&(block, _)| block))
         .chain(facts.receiver_arguments.iter().map(|&(_, block, _)| block))
         .filter_map(|block| Some((block, first(block)?))).collect();
-    discovery.inactive.extend(discovery.jumps.iter().filter_map(|jump| jump.residual)
-        .filter(|&b| !ranges.reachable(b) || analysis.frames[&entry].machine_returns.contains_key(&b)));
     let callbacks = callback::Facts::collect(entry, f, analysis, &facts);
     Collected { facts, sources, writer_sources, discovery, callbacks }
 }

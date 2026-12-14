@@ -265,6 +265,9 @@ pub struct Discovery {
     /// SAT projection proved have no feasible target: under the projection's
     /// contract the terminator is unreachable, so it is resolved, not residual.
     pub dead_transfers: BTreeSet<(Address, BlockId)>,
+    /// Canonical transfers whose blocks are unreachable in the stabilized
+    /// local analysis, independently of any reusable component summary.
+    pub inactive_transfers: BTreeSet<(Address, BlockId)>,
     indirect_jumps: BTreeMap<Address, Vec<DiscoveredJump>>,
     folded_calls: BTreeMap<Address, Vec<(BlockId, Address)>>,
     call_proofs: BTreeMap<Address, BTreeMap<BlockId, TransferProof>>,
@@ -384,18 +387,11 @@ pub struct LocalTables<'a> {
     pub data_range: &'a (dyn Fn(u64, bool) -> Option<(u64, u64)> + Sync),
 }
 
-fn table_extent(policy: Option<LocalTables<'_>>, table: Option<&targets::LocalTable>) -> Option<(ValueId, u64, u64)> {
-    let (policy, table) = policy.zip(table)?;
-    // Absence of a section is refusal, not permission to search the image.
-    let (lo, hi) = (policy.data_range)(table.base, false).unwrap_or_default();
-    Some((table.load, lo, hi))
-}
-
 /// A resolver must not regain bytes the structural projection refused. A
 /// separate proof independent of table bytes can still close the transfer.
-fn resolver_ranges<'a>(ranges: &'a [(u64, &'a [u8])], extent: Option<(ValueId, u64, u64)>)
+fn resolver_ranges<'a>(ranges: &'a [(u64, &'a [u8])], extent: Option<(u64, u64)>)
     -> std::borrow::Cow<'a, [(u64, &'a [u8])]> {
-    let Some((_, lo, hi)) = extent else { return std::borrow::Cow::Borrowed(ranges) };
+    let Some((lo, hi)) = extent else { return std::borrow::Cow::Borrowed(ranges) };
     let first = ranges.partition_point(|&(base, bytes)| base.saturating_add(bytes.len() as u64) <= lo);
     let portions = ranges[first..].iter().take_while(|&&(base, _)| base < hi).filter_map(|&(base, bytes)| {
         let start = base.max(lo);
@@ -631,9 +627,9 @@ fn discover_inner(
         if limits.max_functions > 1 && !input.image.is_empty() {
             input.thunk_leaves.entry(entry).or_insert_with(|| thunk::from_admitted(&local.units, entry, &input.abi));
         }
-        let linked = local.recover(&mut input)?;
+        let Recovered { linked, mut analysis } = local.recover(&mut input)?;
         result.canonical_time += local.canonical_time;
-        let (mut analysis, mut definitions) = (None, None);
+        let mut definitions = None;
         let mut max_window = None;
         let mut reentry = None;
         for (index, block) in linked.function.blocks.iter().enumerate() {
@@ -689,9 +685,9 @@ fn discover_inner(
                     // callees, discovered as entries, never local branches.
                     let facts = analysis.get_or_insert_with(|| value::analyze_verified(&linked.function));
                     let defs = definitions.get_or_insert_with(|| Definitions::new(&linked.function));
-                    let extent = table_extent(input.tails.local_tables, defs.local_table(context, target, abi.pointer_width).as_ref());
+                    let sections = defs.sections(input.tails.local_tables, context, target, defs.local_table(context, target, abi.pointer_width).as_ref());
                     let found = match facts {
-                        Ok(facts) => Some(defs.targets(facts, BlockId(index as u32), &input.image, context, target, extent)),
+                        Ok(facts) => Some(defs.targets(facts, BlockId(index as u32), &input.image, context, target, &sections)),
                         Err(message) => {
                             local.report(source, None, DiagnosticKind::ValueAnalysisFailed(message.clone()));
                             None
@@ -699,7 +695,7 @@ fn discover_inner(
                     };
                     let block = BlockId(index as u32);
                     let proof = TransferProof { immutable_read: found.as_ref().is_some_and(|f| f.immutable_read)
-                        || linked.readonly_transfers.contains(&block), table_section: extent.map(|(_, lo, hi)| (lo, hi)),
+                        || linked.readonly_transfers.contains(&block), table_section: sections.common(),
                         load: defs.transfer_load(target, &linked.provenance) };
                     if proof != TransferProof::default() {
                         result.call_proofs.entry(entry).or_default().insert(block, proof);
@@ -771,6 +767,16 @@ fn discover_inner(
             .map(|(index, &location)| (location, Site::Term(BlockId(index as u32))))
             .collect::<BTreeMap<_, _>>();
         let jumps = local.take_jumps(&sites);
+        // The serialized activity mask is an input to replay, never an
+        // analysis output trusted to suppress freshly discovered transfers.
+        for block in jumps.iter().filter_map(|j| j.residual)
+            .chain(result.folded_calls.get(&entry).into_iter().flatten().map(|&(b, _)| b))
+        {
+            if analysis.get_or_insert_with(|| value::analyze_verified(&linked.function)).as_ref()
+                .is_ok_and(|facts| !facts.reachable(block)) {
+                result.inactive_transfers.insert((entry, block));
+            }
+        }
         let mut provenance = linked.provenance;
         if !jumps.is_empty() {
             preserve_jump_sources(&mut provenance, &jumps);
@@ -903,6 +909,11 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     let (count, exits) = cfg::window_exits(address, &unit).map_err(DiagnosticKind::InvalidLift)?;
     let exits = exits.into_iter().map(|(block, target)| ((address, block), target)).collect();
     Ok(DecodedWindow { unit, count, exits, resume })
+}
+
+struct Recovered {
+    linked: Linked,
+    analysis: Option<Result<value::ValueAnalysis, String>>,
 }
 
 struct Local {
@@ -1161,7 +1172,7 @@ impl Local {
         linked
     }
 
-    fn recover<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>) -> Result<Linked, String>
+    fn recover<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>) -> Result<Recovered, String>
     where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     {
         let mut instruction_starts = None;
@@ -1267,7 +1278,7 @@ impl Local {
                 };
                 let mut exhaustive = false;
                 let table = defs.local_table(context, target, input.abi.pointer_width);
-                let extent = table_extent(input.tails.local_tables, table.as_ref());
+                let sections = defs.sections(input.tails.local_tables, context, target, table.as_ref());
                 match facts {
                     Ok(facts) if facts.operand(id, target).is_none() => exhaustive = true,
                     Ok(facts) => {
@@ -1275,7 +1286,7 @@ impl Local {
                             self.tables.insert(origin, table.base);
                         }
                         let table = input.tails.local_tables.zip(table);
-                        let mut found = defs.targets(facts, id, &input.image, context, target, extent);
+                        let mut found = defs.targets(facts, id, &input.image, context, target, &sections);
                         let proof = self.proofs.entry(origin).or_default();
                         proof.immutable_read |= found.immutable_read;
                         proof.load = proof.load.or_else(|| defs.transfer_load(target, &linked.provenance));
@@ -1337,7 +1348,7 @@ impl Local {
                 }
                 if !exhaustive && let Some(resolver) = input.resolver.as_deref_mut() {
                     let proof_kind = resolver.proof_kind();
-                    let readonly = resolver_ranges(input.image.ranges(), extent);
+                    let readonly = resolver_ranges(input.image.ranges(), sections.common());
                     match resolver.resolve(IndirectRequest {
                         function: &linked.function, block: id, source, context, target,
                         readonly: &readonly, max_targets: input.limits.max_indirect_targets,
@@ -1427,7 +1438,7 @@ impl Local {
             for (source, target, kind) in round.issues { self.report(source, target, kind); }
             if round.close.is_empty() {
                 self.residual_jumps = round.residual_jumps;
-                return Ok(linked);
+                return Ok(Recovered { linked, analysis });
             }
             for ((window, guard), sat_source) in round.close {
                 dispatch::close(self.units.get_mut(&window).ok_or("missing dispatch window")?, guard)?;
@@ -1445,7 +1456,7 @@ impl Local {
             }
             // Remove proven-dead residual arms only after the explored graph has
             // stabilized. New local backedges can otherwise invalidate earlier facts.
-            return self.link(&input.image, input.observation);
+            return Ok(Recovered { linked: self.link(&input.image, input.observation)?, analysis: None });
         }
     }
 
@@ -1723,15 +1734,17 @@ fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -
             assert_eq!(found.functions[&entry].blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count(), 5);
         }
     }
-    // One contiguous immutable image, but only four words in the section.
-    // Neither computed calls nor the independent SAT fallback get word five.
-    for opcode in [0x24, 0x14] {
-        let mut code = bytes;
-        code[12] = opcode;
+    // The image extends beyond the section. Exercise both a dense table and
+    // an unscaled masked byte displacement (and edi,8; jmp/call [rdi+0x2000]).
+    let masked = [0x83, 0xe7, 8, 0xff, 0x24, 0x3d, 0, 0x20, 0, 0, 0xc3];
+    let forms = [(bytes.as_slice(), 32), (masked.as_slice(), 8)];
+    for (template, size, opcode) in forms.into_iter().flat_map(|(code, size)| [0x24, 0x14].map(|op| (code, size, op))) {
+        let mut code = template.to_vec();
+        code[template.len() - 7] = opcode;
         let mut invoked = false;
         let mut fallback = |req: IndirectRequest<'_>| {
             invoked = true;
-            assert_eq!(req.readonly, &[(0x2000, &words[..32])]);
+            assert_eq!(req.readonly, &[(0x2000, &words[..size])]);
             Ok(IndirectTargets::default())
         };
         let found = discover_scoped(&[entry], &arch_x86::SYSV, &[(0x2000, &words)], Limits::default(), |_, address| {
@@ -1740,14 +1753,14 @@ fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -
             lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
         }, Some(&mut fallback), Tails {
             starts: &|at| targets.contains(&at),
-            local_tables: Some(LocalTables { instruction_starts: &|_| Some(vec![entry.pc]), data_range: &|_, _| Some((0x2000, 0x2020)) }),
+            local_tables: Some(LocalTables { instruction_starts: &|_| Some(vec![entry.pc]), data_range: &|_, _| Some((0x2000, 0x2000 + size as u64)) }),
             ..Tails::REFUSED
         })?;
-        assert!(!found.edges().iter().any(|e| e.target.pc == 0x4040));
+        assert!(!found.edges().iter().any(|e| e.target.pc == 0x4000 + 2 * size as u64));
         if opcode == 0x24 {
             assert!(invoked && found.indirect_jumps(entry).iter().any(|j| j.residual.is_some()));
         } else {
-            assert_eq!(found.edges().iter().filter(|e| targets.contains(&e.target)).count(), 4);
+            assert_eq!(found.edges().iter().filter(|e| targets.contains(&e.target)).count(), size / 8);
         }
     }
     Ok(())

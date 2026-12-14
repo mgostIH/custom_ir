@@ -1213,6 +1213,22 @@ mod tests {
             assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
             assert!(site.evidence.boot_memory.is_some());
         }
+        // A boot word controls a diamond, not the operands of either assignment.
+        // Both constants meet at the same jalr after the delay slots.
+        for (flag, offset) in [(0, 60), (1, 52)] {
+            let mut rom = fs::read(&path)?;
+            rom.truncate(image::BOOT_START);
+            let code = [0x3c01_8000, 0x8c2b_1044, 0x1160_0004, 0, 0x242a_1034, 0x1000_0003, 0,
+                0x242a_103c, 0, 0x0140_f809, 0, 0x03e0_0008, 0, 0x03e0_0008, 0, 0x03e0_0008, 0, flag];
+            rom.extend(code.into_iter().flat_map(u32::to_be_bytes));
+            fs::write(&path, rom)?;
+            let idx = build(&["--immutable-boot-rodata", "80001044..80001048"])?;
+            let site = idx.functions[0].indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 36)))
+                .ok_or("diamond transfer")?;
+            assert_eq!(site.targets, [ir_analysis::Pc(0, root + offset)], "{site:?}");
+            assert_eq!(site.completeness, ir_index::Completeness::Corroborated, "{site:?}");
+            assert!(site.evidence.boot_memory.is_some());
+        }
         for (op, dependent) in [(0x8c2a_103c, true), (0x242a_102c, false)] {
             let mut rom = fs::read(&path)?;
             rom.truncate(image::BOOT_START);

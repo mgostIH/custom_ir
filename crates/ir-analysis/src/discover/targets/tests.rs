@@ -8,7 +8,7 @@ fn query(text: &str, ranges: &[(u64, &[u8])]) -> TargetSet {
         let Term::IndirectJump { context, target } = &b.term else { return None };
         Some((i, context, target))
     }).expect("indirect jump in fixture");
-    Definitions::new(&f).targets(&facts, BlockId(index as u32), &image, context, target, None)
+    Definitions::new(&f).targets(&facts, BlockId(index as u32), &image, context, target, &Sections::default())
 }
 
 fn addresses(pairs: &[(u32, u64)]) -> BTreeSet<Address> {
@@ -424,7 +424,7 @@ fn a_load_below_the_section_start_cannot_close_a_projection() {
     let ranges = [(4092, words.as_slice())];
     let image = ReadOnlyImage::new(&ranges).expect("valid ranges");
     let result = Definitions::new(&f).targets(&crate::value::analyze(&f).expect("value facts"), BlockId(0), &image,
-        context, target, Some((*id, 4096, 4100)));
+        context, target, &Sections { loads: [(*id, (4096, 4100))].into(), ..Sections::default() });
     assert_targets(&result, &[(0, 200)]);
     assert!(!result.exhaustive && result.missing_memory && result.immutable_read);
 }
@@ -626,6 +626,18 @@ fn separate_tables_use_the_same_index() {
     let contexts = [1u32, 2].map(u32::to_le_bytes).concat();
     let targets = [100u32, 200].map(u32::to_le_bytes).concat();
     complete(query(text, &[(4096, &contexts), (8192, &targets)]), &[(1, 100), (2, 200)]);
+    // The target transfer may consume independent sections. Structural
+    // projection knows each producer, but an image-only resolver does not.
+    let f = ir_core::text::parse(text).expect("tables");
+    let defs = Definitions::new(&f);
+    let Term::IndirectJump { context, target } = &f.blocks[0].term else { unreachable!() };
+    let policy = super::super::LocalTables { instruction_starts: &|_| None, data_range: &|base, _| Some((base, base + 8)) };
+    let sections = defs.sections(Some(policy), context, target, None);
+    let ranges = [(4096, contexts.as_slice()), (8192, targets.as_slice())];
+    let image = ReadOnlyImage::new(&ranges).expect("data");
+    complete(defs.targets(&crate::value::analyze(&f).expect("ranges"), BlockId(0), &image, context, target, &sections),
+        &[(1, 100), (2, 200)]);
+    assert!(super::super::resolver_ranges(&ranges, sections.common()).is_empty());
 }
 
 #[test]

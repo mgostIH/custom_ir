@@ -130,7 +130,8 @@ impl<'a> ReadOnlyImage<'a> {
 pub struct ViewSources {
     pub provenance: Provenance,
     pub terminators: Vec<BlockId>,
-    /// Canonical transfers whose context or target used an immutable substitution.
+    /// Canonical transfers depending on immutable substitutions, including
+    /// control flow that may have selected a particular reaching definition.
     pub readonly_transfers: HashSet<BlockId>,
 }
 
@@ -237,6 +238,7 @@ struct TransferUses {
     reads: HashSet<ValueId>,
     arcs: Vec<(ValueId, ValueId)>,
     transfers: Vec<(ValueId, BlockId)>,
+    conditions: Vec<ValueId>,
 }
 
 impl TransferUses {
@@ -257,6 +259,9 @@ impl TransferUses {
                     if let Operand::Value(id) = arg { uses.arcs.extend(inst.results.iter().map(|r| (*id, r.id))); }
                 }
             }
+            if let Term::BranchIf { cond: Operand::Value(id), .. } = block.term {
+                uses.conditions.push(id);
+            }
             for edge in block.term.edges() {
                 for (arg, param) in edge.args.iter().zip(&f.blocks[edge.block.0 as usize].params) {
                     if let Operand::Value(id) = arg { uses.arcs.push((*id, param.id)); }
@@ -275,7 +280,11 @@ impl TransferUses {
             let start = self.arcs.partition_point(|&(from, _)| from < id);
             pending.extend(self.arcs[start..].iter().take_while(|&&(from, _)| from == id).map(|&(_, to)| to));
         }
-        self.transfers.into_iter().filter_map(|(id, block)| seen.contains(&id).then_some(block)).collect()
+        // A folded edge can select a constant phi input without any SSA arc
+        // from the condition to the transfer. Conservatively retain the premise
+        // on every computed transfer in this view, including fused successors.
+        let control = self.conditions.iter().any(|id| seen.contains(id));
+        self.transfers.into_iter().filter_map(|(id, block)| (control || seen.contains(&id)).then_some(block)).collect()
     }
 }
 
