@@ -2874,8 +2874,7 @@ impl Index {
 
     fn validate_with(&self, fitted: &BTreeMap<Pc, FunctionSummary>) -> Result<(), String> {
         let header = &self.header;
-        header.semantic_contract.validate(&self.objects)?;
-        self.annotations.validate()?;
+        self.validate_directory()?;
         let mut entries = BTreeMap::new();
         for original in &self.functions {
             let function = fitted.get(&original.entry).unwrap_or(original);
@@ -2941,6 +2940,15 @@ impl Index {
                 }
             }
         }
+        Self::validate_slots(&self.slot_inventory())?;
+        Ok(())
+    }
+
+    /// The archive and seekable directory expose the same names and extents
+    /// before any particular function body has been selected.
+    fn validate_directory(&self) -> Result<(), String> {
+        self.header.semantic_contract.validate(&self.objects)?;
+        self.annotations.validate()?;
         let mut symbols = BTreeSet::new();
         for object in &self.objects {
             if object.name.trim().is_empty() || object.end() > 1u128 << 64
@@ -2952,7 +2960,6 @@ impl Index {
                 return Err(format!("duplicate index object {} at {:#x}", object.name, object.base));
             }
         }
-        Self::validate_slots(&self.slot_inventory())?;
         Ok(())
     }
 

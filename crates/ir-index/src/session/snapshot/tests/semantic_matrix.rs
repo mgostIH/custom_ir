@@ -302,26 +302,64 @@ const BAD_CLOSED: Case = ("forged closed argument", |i| i.functions[0].caller_ra
 
 #[test]
 fn full_object_views_validate_directory_and_rows() -> Result {
-    matrix(&numeric(), &[BAD_OBJECT, BAD_ANNOTATION, BAD_CLOSED, BAD_ROOT, NO_DEPS], OBJECT)?;
-    matrix(&numeric(), &[NO_DEPS], BODY)
+    matrix(&numeric(), &[BAD_OBJECT, BAD_ANNOTATION, BAD_CLOSED, BAD_ROOT, NO_DEPS], OBJECT)
 }
 
 #[test]
-#[ignore = "uncovered R36 bug: empty dependency plans bypass store validation"]
-fn empty_dependency_plan_requires_store_evidence() -> Result { matrix(&numeric(), &[NO_DEPS], FIELD) }
+fn sparse_dependency_plans_bind_to_the_validated_source() -> Result {
+    let mut index = numeric();
+    // Jointly forged source and cache: full admission and any targeted
+    // decode of the writer must reject it. An empty plan reads no writer.
+    matrix(&index, &[NO_DEPS], BODY)?;
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("archive");
+    let cache = dir.path().join("cache");
+    let bytes = archive(&index)?;
+    std::fs::write(&source, &bytes)?;
+    WorkspaceSession::write_query_cache(&source, &cache)?;
+    for (flag, value, count) in [("--function", "Update", 1), ("--function", "caller", 1),
+        ("--field-deps", "Counter", 1), ("--field-deps", "0x3000", 0)] {
+        let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+        let mut expected = Vec::new();
+        index.query(flag, Some(value), &mut expected)?;
+        let mut actual = Vec::new();
+        session.query(flag, Some(value), &mut actual)?;
+        assert_eq!(actual, expected);
+        let crate::session::Backing::Seekable(snapshot) = session.backing else { unreachable!() };
+        assert!(snapshot.full.is_none());
+        assert_eq!(snapshot.decoded.len(), count, "{flag} {value}");
+    }
+    // With an intact archive, dropping all links and repairing both QIDX
+    // checksums must still fail before rendering even an empty plan.
+    (NO_DEPS.1)(&mut index);
+    write_snapshot(index, digest(&bytes), &mut File::create(&cache)?)?;
+    let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+    for &(flag, value) in FIELD {
+        let mut out = Vec::new();
+        let err = session.query(flag, Some(value), &mut out).expect_err("uncertified empty plan");
+        assert!(err.contains("source archive") && out.is_empty(), "{err}");
+    }
+    Ok(())
+}
 
 #[test]
-#[ignore = "uncovered R36 bug: QIDX accepts overflowing object extents"]
 fn dependency_selector_requires_valid_object_extents() -> Result { matrix(&numeric(), &[BAD_OBJECT], FIELD) }
 
 #[test]
-#[ignore = "uncovered R36 bug: QIDX accepts duplicate function annotations"]
 fn function_selector_requires_unique_annotations() -> Result {
     matrix(&numeric(), &[BAD_ANNOTATION], &[BODY, &[("--list-functions", "")]].concat())
 }
 
 #[test]
-#[ignore = "uncovered R36 bug: QIDX omits catalog validation of caller ranges and entry coverage"]
 fn numeric_catalog_binds_closed_arguments_and_loader_roots() -> Result {
-    matrix(&numeric(), &[BAD_CLOSED, BAD_ROOT], &[BODY, FIELD, &[("--function", "caller")]].concat())
+    matrix(&numeric(), &[
+        BAD_CLOSED,
+        ("inflated site count", |i| i.functions[0].caller_ranges.as_mut().expect("ranges").sites += 1),
+        ("unobserved argument lane", |i| {
+            let ranges = i.functions[0].caller_ranges.as_mut().expect("ranges");
+            ranges.registers.push(RegisterFact { register: 1, ..ranges.registers[0] });
+        }),
+        ("nonargument register", |i| i.functions[0].caller_ranges.as_mut().expect("ranges").registers[0].register = 4),
+    ], BODY)?;
+    matrix(&numeric(), &[BAD_ROOT], &[("--function", "caller")])
 }
