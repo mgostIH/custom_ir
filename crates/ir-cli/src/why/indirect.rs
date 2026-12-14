@@ -87,7 +87,9 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     });
     let mut report = json!({"schema":"custom-ir-why-v1", "kind":"indirect-site", "entry":function.entry,
         "function":function.name,"image_sha1":contract.sha1,
-        "contract":{"isa":contract.isa,"abi":contract.abi,"assumptions":contract.assumptions},
+        "contract":{"isa":contract.isa,"abi":contract.abi,"assumptions":contract.assumptions,
+            "placement":contract.placement,"boot_rodata":contract.boot_rodata.iter()
+                .map(|(start,end)| format!("[{start:#x},{end:#x})")).collect::<Vec<_>>()},
         "observations":[{"block":row.block, "pc":row.source.map(|p| format!("{:#x}",p.1)),
             "linked_exports":linked,"linked_table":linked_table,"object_layouts":layouts,
             "freshness":freshness,"registration_assumption":registration,"function_stack_extents":bounded,

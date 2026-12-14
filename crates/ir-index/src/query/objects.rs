@@ -1,7 +1,7 @@
 //! Secondary indexes over validated rows. No image, lifter, or query-supplied
 //! files are needed. Ordinals refer to this immutable session's own snapshot.
 use super::{Direction, FnName, Names, QueryOptions, Selector, address, field_offset, globals};
-use crate::{CallArgValue, CallEdge, FieldGuard, FieldType, FunctionSummary, Index, ParamField, Pc};
+use crate::{CallArgValue, CallEdge, FieldGuard, FieldType, FunctionSummary, Index, ParamField, Pc, display::Offset};
 use ir_analysis::codeptr::flow::Stamp;
 use serde::Serialize;
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
@@ -459,6 +459,12 @@ struct AccessRow<'a> {
     hit: Hit,
     label: String,
     guards: &'a [FieldGuard],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    register_name: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    guard_text: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    selector_text: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     selector_constants: Vec<(u16, u64)>,
 }
@@ -477,18 +483,22 @@ impl Lookup<'_, '_> {
                 }
             }
         }
-        AccessRow { hit, label: self.label(hit.function), guards, selector_constants }
+        let register_name = hit.register.map(|reg| self.names.register(reg).to_string());
+        let guard_text = guards.iter().map(|g| format!("{}:{}{}{:#x}", self.names.register(g.register), g.width,
+            if g.equal { "==" } else { "!=" }, g.value)).collect();
+        let selector_text = selector_constants.iter().map(|&(reg, value)| format!("{}={value:#x}", self.names.register(reg))).collect();
+        AccessRow { hit, label: self.label(hit.function), guards, register_name, guard_text, selector_text, selector_constants }
     }
 }
 
 impl AccessRow<'_> {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
         let h = self.hit;
-        write!(out, "  {} {:+#x} {}b {} {} {}", h.root, h.offset, h.width,
+        write!(out, "  {} {} {}b {} {} {}", h.root, Offset(h.offset), h.width,
             if h.write { "write" } else { "read" }, h.provenance, self.label)?;
         if let Some(cell) = h.cell { write!(out, " cell={:#x}:{}b", cell.address, cell.width)?; }
         if let Some(site) = h.source { write!(out, " at {site}")?; }
-        if let Some(reg) = h.register { write!(out, " r{reg}")?; }
+        if let Some(reg) = &self.register_name { write!(out, " {reg}")?; }
         if let Some(ty) = h.type_hint { write!(out, " Retypd:{}", ty.label())?; }
         if h.stride != 0 { write!(out, " stride={}", h.stride)?; }
         if h.guarded { write!(out, " guarded")?; }
@@ -497,10 +507,8 @@ impl AccessRow<'_> {
             if let Some(site) = site { write!(out, "@{site}")?; }
         }
         if let Some(dispatcher) = h.dispatcher { write!(out, " dispatcher={dispatcher}")?; }
-        for g in self.guards {
-            write!(out, " if r{}:{}{}{}", g.register, g.width, if g.equal { "==" } else { "!=" }, g.value)?;
-        }
-        for (reg, value) in &self.selector_constants { write!(out, " r{reg}={value:#x}")?; }
+        for guard in &self.guard_text { write!(out, " if {guard}")?; }
+        for selector in &self.selector_text { write!(out, " {selector}")?; }
         writeln!(out)
     }
 }
@@ -509,6 +517,7 @@ impl AccessRow<'_> {
 struct Shape<'a> {
     owner: Pc,
     register: u16,
+    register_name: String,
     input: &'a str,
     shape: &'a str,
 }
@@ -533,7 +542,7 @@ impl Lookup<'_, '_> {
             let input = f.input_types.get(&register)?;
             let suffix = input.rsplit_once(" -> S")?.1;
             let id = suffix.split(['+', '-']).next()?.parse::<usize>().ok()?;
-            Some(Shape { owner, register, input, shape: f.shapes.get(id)? })
+            Some(Shape { owner, register, register_name: self.names.register(register).to_string(), input, shape: f.shapes.get(id)? })
         }).collect();
         let mut fields = BTreeMap::new();
         for &hit in &view.fields {
@@ -551,10 +560,18 @@ impl Lookup<'_, '_> {
             #[derive(Serialize)]
             struct Layout<'a> {
                 query: &'static str, selector: &'a str, scope: &'static str,
-                truncated: bool, installations: &'a BTreeSet<Installation>, methods: &'a BTreeSet<(u64, u16, Pc)>,
+                truncated: bool, installations: Vec<NamedInstallation<'a>>, methods: &'a BTreeSet<(u64, u16, Pc)>,
                 retypd: Vec<Shape<'a>>, fields: Vec<Field<'a>>,
             }
-            serde_json::to_writer(&mut *out, &Layout { query: "layout", selector, scope: SCOPE, installations: &view.stamps,
+            #[derive(Serialize)]
+            struct NamedInstallation<'a> {
+                #[serde(flatten)] installation: &'a Installation,
+                register_name: String,
+            }
+            let installations = view.stamps.iter().map(|installation| NamedInstallation {
+                installation, register_name: self.names.register(installation.stamp.register).to_string(),
+            }).collect();
+            crate::display::write_address_json(out, &Layout { query: "layout", selector, scope: SCOPE, installations,
                 truncated: self.atlas.truncated, methods: &view.methods, retypd: shapes, fields: fields.into_values().collect() })?;
             return writeln!(out);
         }
@@ -562,13 +579,14 @@ impl Lookup<'_, '_> {
         if self.atlas.truncated { writeln!(out, "Image field or slot inventory truncated")?; }
         for s in &view.stamps {
             let stamp = s.stamp;
-            writeln!(out, "  {} {} {}r{}{:+#x} table={:#x} writer={} store={} (conditional)", s.evidence,
-                s.owner, if stamp.returned { "return " } else { "" }, stamp.register, stamp.offset, stamp.table, stamp.writer, stamp.store)?;
+            writeln!(out, "  {} {} {}{}{} table={:#x} writer={} store={} (conditional)", s.evidence,
+                s.owner, if stamp.returned { "return " } else { "" }, self.names.register(stamp.register),
+                Offset(i128::from(stamp.offset)), stamp.table, stamp.writer, stamp.store)?;
         }
         for &(table, slot, method) in &view.methods {
             writeln!(out, "  table={table:#x} slot={slot} method={}", self.label(method))?;
         }
-        for s in shapes { writeln!(out, "  Retypd {} r{} {}: {}", s.owner, s.register, s.input, s.shape)?; }
+        for s in shapes { writeln!(out, "  Retypd {} {} {}: {}", s.owner, s.register_name, s.input, s.shape)?; }
         for field in fields.into_values() {
             for row in field.readers.iter().chain(&field.writers) { row.text(out)?; }
         }
@@ -605,7 +623,7 @@ pub(super) fn render<'a>(index: &'a Index, names: &Names<'a>, option: &str, sele
             let row = lookup.access(hit);
             if options.json {
                 if i != 0 { write!(out, ",")?; }
-                serde_json::to_writer(&mut *out, &row)?;
+                crate::display::write_address_json(out, &row)?;
             } else { row.text(out)?; }
         }
         if options.json { writeln!(out, "]}}")?; }

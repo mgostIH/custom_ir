@@ -326,6 +326,28 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
 }
 
 #[test]
+fn global_summaries_and_components_are_worker_and_replay_stable() -> Result<(), String> {
+    let entries = BTreeMap::from([(GETTER, "getter".into()), (CALLER, "caller".into())]);
+    let limits = Limits { max_functions: 1, ..Limits::default() };
+    let options = BuildOptions { reusable: Some("fixture"), ..Default::default() };
+    let (rows, _, products) = build_exporting(&entries, &AAPCS, &[], limits, options, root)?;
+    let table = crate::ReuseTable { fingerprint: "fixture".into(), schedule: products.schedule,
+        components: products.components, ..Default::default() };
+    let bytes = |rows: &[FunctionSummary]| serde_json::to_vec(rows).map_err(|e| e.to_string());
+    let expected = bytes(&rows)?;
+    for jobs in [1, 4, 12] {
+        let options = BuildOptions { jobs, ..options };
+        for reuse in [None, Some(&table)] {
+            let (got, profile, products) = build_exporting(&entries, &AAPCS, &[], limits, BuildOptions { reuse, ..options }, root)?;
+            assert_eq!(bytes(&got)?, expected);
+            assert_eq!(products.components, table.components);
+            if reuse.is_some() { assert_eq!(profile.reused_sccs, table.components.len()); }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn size_tracking_invalidates_replay_even_when_the_allocator_is_beyond_the_cap() -> Result<(), String> {
     let entries = BTreeMap::from([(CALLER, "caller".into())]);
     let limits = Limits { max_functions: 1, ..Limits::default() };

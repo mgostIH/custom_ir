@@ -194,7 +194,12 @@ impl<'a> Definitions<'a> {
         let context = ContextId(immediate(context)? as u32);
         if self.width(target) != width || width.bits() > 64 { return None; }
         let target = self.producer(target)?;
-        let (load, relative) = if let Some((offset, base)) = add_literal(target) {
+        // O32 uses a sign-extended word both for the target and for
+        // (lui + scaled word), followed by the load's signed displacement.
+        let word_target = target.op == Op::SExt(width);
+        let (load, relative) = if word_target {
+            (self.producer(&target.args[0])?, None)
+        } else if let Some((offset, base)) = add_literal(target) {
             let ext = self.producer(offset)?;
             if ext.op != Op::SExt(width) { return None; }
             (self.producer(&ext.args[0])?, Some(base))
@@ -202,9 +207,21 @@ impl<'a> Definitions<'a> {
             (target, None)
         };
         let Op::ReadMem(access) = load.op else { return None };
-        if relative.is_none() && access.width != width { return None; }
+        if relative.is_none() && !word_target && access.width != width { return None; }
         if self.width(&load.args[0]) != width { return None; }
-        let (scaled, base) = add_literal(self.producer(&load.args[0])?)?;
+        let address = self.producer(&load.args[0])?;
+        let (scaled, base) = if word_target {
+            if width.bits() != 64 || access.width.bits() != 32 { return None; }
+            let (inner, displacement) = match add_literal(address) {
+                Some((word, displacement)) => (self.producer(word)?, displacement),
+                None => (address, 0),
+            };
+            if inner.op != Op::SExt(width) || self.width(&inner.args[0]).bits() != 32 { return None; }
+            let (scaled, high) = add_literal(self.producer(&inner.args[0])?)?;
+            (scaled, (high as i32 as i64 as u64).wrapping_add(displacement))
+        } else {
+            add_literal(address)?
+        };
         if relative.is_some_and(|origin| origin != base) { return None; }
         if !matches!(access.width.bits(), 8 | 16 | 32 | 64) { return None; }
         let bytes = u64::from(access.width.bits() / 8);
@@ -216,7 +233,7 @@ impl<'a> Definitions<'a> {
         } else {
             return None;
         };
-        (step == bytes).then_some(LocalTable { context, base, access, bytes, relative, width, load: load.results[0].id })
+        (step == bytes).then_some(LocalTable { context, base, access, bytes, relative, width, word_target, load: load.results[0].id })
     }
 }
 
@@ -250,6 +267,7 @@ pub(super) struct LocalTable {
     bytes: u64,
     relative: Option<u64>,
     width: Width,
+    word_target: bool,
 }
 
 impl LocalTable {
@@ -270,7 +288,7 @@ impl LocalTable {
             let shift = 64 - self.access.width.bits();
             origin.wrapping_add_signed(((bits << shift) as i64) >> shift)
                 & (u64::MAX >> (64 - self.width.bits()))
-        } else { bits };
+        } else if self.word_target { bits as i32 as i64 as u64 } else { bits };
         Some(Address { context: self.context, pc })
     }
 }

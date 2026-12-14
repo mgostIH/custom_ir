@@ -702,7 +702,7 @@ mod tests {
         reader.facts.tail_sites.push(tail);
         reader.discovery.jumps.push(super::super::DiscoveredJump {
             block: Some(BlockId(0)), residual: Some(BlockId(0)), source: Some(owner.into()),
-            constant: false, closed: false, targets: BTreeSet::new(),
+            table: None, constant: false, closed: false, targets: BTreeSet::new(),
         });
         let tail = run(&unclassified);
         assert_eq!(tail.records[&owner][0].completeness, Completeness::Corroborated);
@@ -976,7 +976,7 @@ mod tests {
                 writer_sources: BTreeMap::new(),
                 discovery: Discovered { jumps: (2..5).map(|block| DiscoveredJump {
                     block: Some(BlockId(block)), residual: Some(BlockId(block)), source: Some(at(0xc0 + u64::from(block)).into()),
-                    constant: false, closed: false,
+                    table: None, constant: false, closed: false,
                     targets: BTreeSet::from([at(if block == 2 { 0x110 } else { 0x100 }), at(0x118)]),
                 }).collect(), ..Default::default() },
             }),

@@ -222,12 +222,12 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     reject("source SHA-256 mismatch");
     fs::write(&source, &bytes).expect("restore source");
     let mut previous_format = valid.clone();
-    assert_eq!(&previous_format[..8], b"IRQIDX\x07\0");
-    previous_format[6] = 6;
+    assert_eq!(&previous_format[..8], b"IRQIDX\x08\0");
+    previous_format[6] = 7;
     fs::write(&cache, previous_format).expect("write previous cache format");
     reject("not a supported query cache");
     let mut wrong_schema = valid.clone();
-    wrong_schema[8..12].copy_from_slice(&21u32.to_le_bytes());
+    wrong_schema[8..12].copy_from_slice(&22u32.to_le_bytes());
     fs::write(&cache, wrong_schema).expect("write wrong schema");
     reject("unsupported index version");
     fs::write(&cache, &valid[..valid.len() - 1]).expect("truncate cache");

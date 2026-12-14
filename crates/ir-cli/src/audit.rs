@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, guest, image_bytes::{self, Image, value}};
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir audit INDEX --outlier-callers [--min-majority P] [--min-callers N]
+Usage: custom-ir audit INDEX --outlier-callers [--min-majority P] [--min-callers N] [--exclude-pointers]
        custom-ir audit INDEX --arithmetic-anomalies (--elf|--pe|--real|--n64) PATH
                        [--function SELECTOR ...] [--max-functions N] [--max-ticks N]
        custom-ir audit INDEX --rom-table-targets (--elf|--pe|--real|--n64) PATH
@@ -30,6 +30,8 @@ Outliers: narrowest inclusive unsigned interval covering P (default 0.85,
 0.5 < P <= 1) of at least N (default 4) distinct known direct callers per
 callee input register. Ties are joined. Only exact indexed constants give site
 intervals; unknowns count in the denominator. This is not a precondition.
+Pointer tags are range matches, not types. --exclude-pointers skips groups
+with a known constant in a mapped code or data range.
 
 Arithmetic anomalies: dead conditional edges (UNSAT) and reachable division or
 modulo by zero (SAT with ir-eval replay verification). Re-lift the matching
@@ -69,6 +71,8 @@ pub(super) struct Request {
     min_majority: Option<f64>,
     #[serde(default, deserialize_with = "crate::mcp::present_number")]
     min_callers: Option<usize>,
+    #[serde(default)]
+    exclude_pointers: bool,
     #[serde(default)]
     pub functions: Vec<String>,
     #[serde(default, deserialize_with = "crate::mcp::present_number")]
@@ -123,6 +127,9 @@ fn parse_site_pc(text: &str, default_ctx: u32) -> Result<Pc, String> {
 
 impl Request {
     pub(super) fn validate(&self) -> Result<(), String> {
+        if self.exclude_pointers && !matches!(self.mode, Mode::OutlierCallers) {
+            return Err("--exclude-pointers requires --outlier-callers".into());
+        }
         if self.max_results.is_some_and(|n| !(1..=MAX_RESULTS).contains(&n)) {
             return Err(format!("max_results must be in 1..={MAX_RESULTS}"));
         }
@@ -188,15 +195,15 @@ impl Request {
         let limit = self.max_results.unwrap_or(128);
         match self.mode {
             Mode::OutlierCallers => {
-                let report = outlier_callers(&session.report_snapshot()?.functions, self.min_callers.unwrap_or(4),
-                    self.min_majority.unwrap_or(0.85), limit)?;
+                let report = outlier_callers(session.report_snapshot()?, self.min_callers.unwrap_or(4),
+                    self.min_majority.unwrap_or(0.85), limit, self.exclude_pointers)?;
                 if self.format == TextFormat::Json { return json(out, self.mode, &report); }
                 writeln!(out, "Direct sites: {}; truncated callers: {}; majority groups: {}; outliers: {} (showing {})",
                     report.direct_sites, report.truncated_callers, report.groups_with_majority, report.outlier_count,
                     report.outliers.len()).map_err(|e| e.to_string())?;
                 for r in report.outliers {
-                    writeln!(out, "{} at {} -> {} reg{} site [{}, {}] outside majority [{}, {}] ({}/{} callers)",
-                        r.caller, r.call_pc, r.callee, r.register, r.site_interval.0, r.site_interval.1,
+                    writeln!(out, "{} at {} -> {} {} ({}) site [{:#x}, {:#x}] outside majority [{:#x}, {:#x}] ({}/{} callers)",
+                        r.caller, r.call_pc, r.callee, r.register_name, r.argument_group, r.site_interval.0, r.site_interval.1,
                         r.majority_interval.0, r.majority_interval.1, r.supporting_callers, r.callers).map_err(|e| e.to_string())?;
                 }
             }
@@ -214,6 +221,7 @@ impl Request {
                     report.visited, report.selected, report.skipped.len(), report.checked_branches, report.checked_divisions,
                     report.sat_calls, report.ticks, report.max_ticks, report.dead_edge_count, report.dead_edges.len(),
                     report.div_zero_count, report.div_zeros.len()).map_err(|e| e.to_string())?;
+                for pc in &report.inspected { writeln!(out, "Inspected {pc}").map_err(|e| e.to_string())?; }
                 for r in report.dead_edges {
                     write!(out, "{} bb{}", r.function, r.block).map_err(|e| e.to_string())?;
                     if let Some(pc) = r.pc { write!(out, " at {pc}").map_err(|e| e.to_string())?; }
@@ -240,7 +248,7 @@ impl Request {
                         hit.table_base, hit.stride, hit.in_bounds_range.0, hit.in_bounds_range.1, hit.index,
                         hit.entry_addr, hit.target_context, hit.target, hit.region, hit.function).map_err(|e| e.to_string())?;
                     if let Some(pc) = hit.site_pc { write!(out, " site {pc}").map_err(|e| e.to_string())?; }
-                    writeln!(out).map_err(|e| e.to_string())?;
+                    writeln!(out, " {}", hit.guard).map_err(|e| e.to_string())?;
                 }
             }
             Mode::BlastRadius => {
@@ -283,7 +291,9 @@ impl Request {
 fn json(out: &mut impl Write, mode: Mode, report: &impl Serialize) -> Result<(), String> {
     #[derive(Serialize)]
     struct Output<'a, T> { mode: Mode, #[serde(flatten)] report: &'a T }
-    serde_json::to_writer(&mut *out, &Output { mode, report }).map_err(|e| e.to_string())?;
+    let output = Output { mode, report };
+    if matches!(mode, Mode::OutlierCallers) { ir_index::display::write_address_json(out, &output) }
+    else { serde_json::to_writer(&mut *out, &output) }.map_err(|e| e.to_string())?;
     writeln!(out).map_err(|e| e.to_string())
 }
 
@@ -313,6 +323,8 @@ struct BranchReport {
     selected: usize,
     max_functions: usize,
     visited: usize,
+    inspected: Vec<Pc>,
+    prefiltered: usize,
     skipped: Vec<(Pc, String)>,
     max_ticks: u64,
     sat_calls: usize,
@@ -341,6 +353,7 @@ struct RomTableHit {
     target_context: u32,
     target: u64,
     region: &'static str,
+    guard: &'static str,
 }
 
 #[derive(Default, Serialize)]
@@ -398,6 +411,9 @@ fn rom_tables(
                         stride: c.stride, in_bounds_range: bounds, index: idx,
                         entry_addr, raw_word, target_context: decoded.context.0,
                         target: decoded.pc, region,
+                        guard: if c.local_guard_upper.is_some_and(|upper| idx > upper) {
+                            "guarded_locally"
+                        } else { "unguarded_or_caller_bound" },
                     });
                 }
             }
@@ -411,17 +427,18 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
     let mut functions: Vec<_> = index.functions.iter().filter(|f| selected.is_empty() || selected.contains(&f.entry)).collect();
-    functions.sort_unstable_by_key(|f| f.entry);
+    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, f.entry));
     if !selected.is_empty() && functions.len() != selected.len() { return Err("selector requires an indexed function body".into()); }
     let mut report = BranchReport { selected: functions.len(), max_functions, max_ticks, ..Default::default() };
     let budget = SolverBudget::new(Limits::default().max_calls, max_ticks);
     let exhausted = || matches!(budget.remaining(), (0, _) | (_, 0..=3));
     let policy = prune::Budget::default();
-    for f in functions.into_iter().take(max_functions) {
-        if exhausted() { break; }
-        report.visited += 1;
-        if f.declared || f.declared_here || f.failure.is_some() {
-            report.skipped.push((f.entry, "declared or unavailable indexed body".into()));
+    for f in functions {
+        if exhausted() || report.visited == max_functions { break; }
+        if f.declared_here || f.failure.is_some() || f.local_unresolved || f.unmodeled_here
+            || matches!(&image.image, Image::Elf(elf) if elf.linkage_stub(f.entry.1)) {
+            report.prefiltered += 1;
+            if !selected.is_empty() { report.skipped.push((f.entry, "unavailable, open or ineligible indexed body".into())); }
             continue;
         }
         let address = Address::from(f.entry);
@@ -431,6 +448,11 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
             if let Some(open) = check::open_transfer(subject, image.abi())? { return Err(open.to_string()); }
             let scope = Scope::new(&subject.prepared, policy.per_site).with_solver_budget(&budget);
             let candidates = ordered_branches(scope.function(), &subject.provenance, policy.sites, &mut report);
+            let div_sites = ordered_divisions(scope.function(), &subject.provenance, policy.sites, &mut report);
+            // A closed fallback may have no obligations after re-lifting.
+            // Count the inspection but never report it as a solver check.
+            report.visited += 1;
+            report.inspected.push(f.entry);
             for (pc, at) in candidates {
                 if exhausted() { report.omitted_branches += 1; continue; }
                 report.checked_branches += 1;
@@ -442,7 +464,6 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                         dead_target: if live { no.block.0 } else { yes.block.0 } });
                 }
             }
-            let div_sites = ordered_divisions(scope.function(), &subject.provenance, policy.sites, &mut report);
             for (pc, at, idx, op_name, marked_div0) in div_sites {
                 if exhausted() { report.omitted_divisions += 1; continue; }
                 report.checked_divisions += 1;
@@ -468,7 +489,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
             }
             Ok(())
         });
-        if let Err(why) = result { report.skipped.push((f.entry, why)); }
+        if let Err(why) = result && report.skipped.len() < limit { report.skipped.push((f.entry, why)); }
     }
     report.budget_exhausted = exhausted();
     (report.sat_calls, report.ticks) = budget.work();
@@ -815,6 +836,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let (mut cache, mut mode, mut format) = (None, None, None);
     let (mut max_results, mut min_callers, mut min_majority, mut max_functions, mut max_ticks) = (None, None, None, None, None);
     let (mut max_oob_indices, mut site, mut index_range) = (None, None, None);
+    let mut exclude_pointers = false;
     let mut functions = Vec::new();
     while let Some(flag) = args.next() {
         if image.take(&flag, &mut args)? { continue; }
@@ -822,6 +844,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         let bad = |_| format!("invalid value for {flag}");
         let repeated = match flag.as_str() {
             "--outlier-callers" => mode.replace(Mode::OutlierCallers).is_some(),
+            "--exclude-pointers" => std::mem::replace(&mut exclude_pointers, true),
             "--arithmetic-anomalies" => mode.replace(Mode::ArithmeticAnomalies).is_some(),
             "--rom-table-targets" => mode.replace(Mode::RomTableTargets).is_some(),
             "--blast-radius" => mode.replace(Mode::BlastRadius).is_some(),
@@ -843,7 +866,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         if repeated { return Err(format!("repeated or conflicting {flag}")); }
     }
     let request = Request { mode: mode.ok_or(USAGE)?, format: format.unwrap_or_default(), max_results,
-        min_majority, min_callers, functions, max_functions, max_ticks, max_oob_indices, site, index_range };
+        min_majority, min_callers, exclude_pointers, functions, max_functions, max_ticks, max_oob_indices, site, index_range };
     request.validate()?;
     if matches!(request.mode, Mode::OutlierCallers | Mode::BlastRadius) && image.is_set() {
         return Err("this audit mode uses only the index".into());

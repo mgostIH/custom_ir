@@ -152,6 +152,7 @@ the caller discharges the guard, without replacing the call. A reachable
 observation can report `INDEPENDENT` when the selected input register is unread.
 
 N64 boot memory is mutable by default. To assume only selected bytes immutable,
+repeat `--immutable-boot-rodata START..END` with hexadecimal guest ranges, or
 use `--project DIR` with `"immutable-boot-ranges"` in the manifest's `contracts`
 and `"memory": [{"start": …, "end": …, "kind": "immutable"}]`. Supply integer
 guest addresses in the sign-extended boot mapping; `end` is exclusive. This
@@ -318,7 +319,7 @@ effects; a possible clobber is not a definite result.
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.
-- `mcp` serves a retained Schema V22 archive or QIDX v7 session over stdio.
+- `mcp` serves a retained Schema V23 archive or QIDX v8 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
   analysis accepts zero request-supplied filesystem paths. Tools include
@@ -779,9 +780,11 @@ corroborating only. Its `fresh_unaliased` premise excludes access through
 unrelated numeric addresses or calls until escape; this is not a theorem of
 flat memory. `why --indirect-site` records the premise and allocator origin.
 
-Indexes use Schema V22; rebuild older indexes rather than opening them with
-the V22 reader. `custom-ir query INDEX --write-query-cache PATH` builds a
-QIDX v7 sidecar bound to the archive's exact bytes, schema, and typed
+Indexes use Schema V23. Each function includes direct and transitive global
+read/write footprints: exact or bounded strided spans within one memory region,
+whole-region uncertainty, or unknown global access. Rebuild older indexes.
+`custom-ir query INDEX --write-query-cache PATH` builds a
+QIDX v8 sidecar bound to the archive's exact bytes, schema, and typed
 `SemanticContract`. It does not rewrite the archive. Use
 `custom-ir query INDEX --cache PATH --function NAME` for a
 targeted lookup or `custom-ir query INDEX --cache PATH --batch` for a

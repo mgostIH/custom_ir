@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use ir_analysis::Pc;
 use serde::Serialize;
 
-use crate::{Access, CallArgValue, CallEdge, FunctionSummary, Index, globals};
+use crate::{Access, CallArgValue, CallEdge, Index, globals};
 
 const MAX_EDGES: usize = 1_000_000;
 
@@ -23,6 +23,8 @@ pub struct CallerReport {
 pub struct Outlier {
     pub callee: Pc,
     pub register: u16,
+    pub register_name: String,
+    pub argument_group: &'static str,
     pub callers: usize,
     pub supporting_callers: usize,
     pub majority_interval: (u64, u64),
@@ -64,13 +66,23 @@ fn constant(edge: &CallEdge, reg: u16) -> Option<u64> {
 
 /// One vote per distinct caller. Unknown sites prevent a vote but never reduce
 /// the denominator. Cap examples only after computing the complete population.
-pub fn outlier_callers(functions: &[FunctionSummary], min_callers: usize, min_majority: f64, limit: usize)
+pub fn outlier_callers(index: &Index, min_callers: usize, min_majority: f64, limit: usize, exclude_pointers: bool)
     -> Result<CallerReport, String> {
     if min_callers < 2 || !(min_majority > 0.5 && min_majority <= 1.0) {
         return Err("min_callers must be at least 2 and min_majority in (0.5, 1]".into());
     }
     let mut report = CallerReport { min_callers, min_majority, direct_sites: 0, truncated_callers: 0,
         groups_with_majority: 0, outlier_count: 0, outliers: Vec::new() };
+    let functions = &index.functions;
+    let model = crate::query::register_model(&index.header);
+    let semantic = &index.header.semantic_contract;
+    let pointer = |v: u64| {
+        let pc = if semantic.isa == "gba" { v & !1 } else { v };
+        let i = semantic.code_ranges.partition_point(|&(start, _)| start <= pc);
+        if i > 0 && pc < semantic.code_ranges[i - 1].1 { 1 }
+        else if v != 0 && crate::GlobalRegion::containing(&semantic.memory_regions, v).is_some() { 2 }
+        else { 0 }
+    };
     let mut incoming = BTreeMap::<Pc, Vec<(Pc, &CallEdge)>>::new();
     for f in functions {
         report.truncated_callers += usize::from(f.call_args_truncated);
@@ -105,6 +117,11 @@ pub fn outlier_callers(functions: &[FunctionSummary], min_callers: usize, min_ma
                 Some((lo.min(v), hi.max(v)))
             })));
             let Some((lo, hi)) = majority(&mut hulls, k) else { continue; };
+            let kinds = sites.iter().filter_map(|(_, edge)| constant(edge, register)).fold(0, |mask, v| mask | pointer(v));
+            let argument_group = match kinds {
+                1 => "code_pointer", 2 => "data_pointer", 3 => "mixed_pointer", _ => "scalar",
+            };
+            if exclude_pointers && kinds != 0 { continue; }
             report.groups_with_majority += 1;
             let supporting_callers = hulls.iter().filter(|&&(a, b)| lo <= a && b <= hi).count();
             for &(caller, edge) in &sites {
@@ -112,7 +129,9 @@ pub fn outlier_callers(functions: &[FunctionSummary], min_callers: usize, min_ma
                 if (lo..=hi).contains(&v) { continue; }
                 report.outlier_count += 1;
                 if report.outliers.len() < limit {
-                    report.outliers.push(Outlier { callee, register, callers, supporting_callers,
+                    let register_name = model.and_then(|(lifter, _)| lifter.register(ir_core::ast::RegId(register)))
+                        .map_or_else(|| format!("r{register}"), |desc| desc.name.to_owned());
+                    report.outliers.push(Outlier { callee, register, register_name, argument_group, callers, supporting_callers,
                         majority_interval: (lo, hi), caller, call_pc: edge.source, site_interval: (v, v) });
                 }
             }
@@ -133,6 +152,7 @@ pub struct RomTableCandidate {
     pub big_endian: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_bounds_range: Option<(u64, u64)>,
+    pub local_guard_upper: Option<u64>,
 }
 
 fn matches_table_location(a: &Access, coord: u64, table_base: u64) -> Option<u64> {
@@ -193,27 +213,26 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
         for edge in &f.calls {
             if edge.kind != crate::EdgeKind::IndirectTable { continue; }
             let Some(table_base) = edge.location else { continue; };
-            let (base, stride, ptr_bits, in_bounds_range) = match find_matching_table_read(&bounded_ptr_reads, table_base, Some(edge.source)) {
-                Some((a, coord)) => (coord, a.stride as u64, a.width, a.bounds),
-                None => (table_base, default_stride, default_bits, None),
+            let (base, stride, ptr_bits, in_bounds_range, local_guard_upper) = match find_matching_table_read(&bounded_ptr_reads, table_base, Some(edge.source)) {
+                Some((a, coord)) => (coord, a.stride as u64, a.width, a.bounds, a.local_guard_upper),
+                None => (table_base, default_stride, default_bits, None, None),
             };
             if stride == 0 { continue; }
             let key = (base, f.entry, Some(edge.source), stride, ptr_bits, in_bounds_range);
             if seen.insert(key) {
                 out.push(RomTableCandidate {
                     table_base: base, function: f.entry, site_pc: Some(edge.source), stride, ptr_bits,
-                    big_endian: default_be, in_bounds_range,
+                    big_endian: default_be, in_bounds_range, local_guard_upper,
                 });
             }
         }
         for site in f.indirect_sites.iter().flatten() {
             if site.evidence.slot.is_some() { continue; }
             let matched = if let Some(table_base) = site.location {
-                let (base, stride, ptr_bits, bounds) = match find_matching_table_read(&bounded_ptr_reads, table_base, site.source) {
-                    Some((a, coord)) => (coord, a.stride as u64, a.width, a.bounds),
-                    None => (table_base, default_stride, default_bits, None),
-                };
-                Some((base, stride, ptr_bits, bounds))
+                Some(match find_matching_table_read(&bounded_ptr_reads, table_base, site.source) {
+                    Some((a, coord)) => (coord, a.stride as u64, a.width, a.bounds, a.local_guard_upper),
+                    None => (table_base, default_stride, default_bits, None, None),
+                })
             } else if site.origin == crate::SiteOrigin::Table || site.kind == crate::SiteKind::IndirectJump {
                 // Without explicit site.location, require an exact instruction-PC match between
                 // the transfer and the table load (never borrow an unrelated read in the function).
@@ -222,17 +241,17 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
                     let first = it.next()?;
                     it.next().is_none().then_some(*first)
                 });
-                by_source.map(|(a, coord)| (coord, a.stride as u64, a.width, a.bounds))
+                by_source.map(|(a, coord)| (coord, a.stride as u64, a.width, a.bounds, a.local_guard_upper))
             } else {
                 None
             };
-            let Some((table_base, stride, ptr_bits, in_bounds_range)) = matched else { continue; };
+            let Some((table_base, stride, ptr_bits, in_bounds_range, local_guard_upper)) = matched else { continue; };
             if stride == 0 { continue; }
             let key = (table_base, f.entry, site.source, stride, ptr_bits, in_bounds_range);
             if seen.insert(key) {
                 out.push(RomTableCandidate {
                     table_base, function: f.entry, site_pc: site.source, stride, ptr_bits,
-                    big_endian: default_be, in_bounds_range,
+                    big_endian: default_be, in_bounds_range, local_guard_upper,
                 });
             }
         }
@@ -284,21 +303,20 @@ enum WriteFootprint {
     Wrapped(globals::Form, Access),
 }
 
-fn classify_write(access: &Access, index_range: Option<(u64, u64)>) -> Option<WriteFootprint> {
-    if access.cell { return None; }
-    let form = globals::Form::validate(access).ok()?;
-    if access.stride == 0 {
-        let start = u128::from(form.coordinate(access, access.offset));
-        let end = (start + u128::from(access.width.div_ceil(8))).min(1u128 << 64);
-        return (start < end).then_some(WriteFootprint::Direct(start..end));
-    }
-    let bounds = index_range.or(access.bounds)?;
-    let mut bounded = access.clone();
-    bounded.bounds = Some(bounds);
-    if let Some(prog) = form.progression(&bounded) {
-        Some(WriteFootprint::Strided(prog))
-    } else {
-        Some(WriteFootprint::Wrapped(form, bounded))
+fn classify_write(access: &Access, index_range: Option<(u64, u64)>, regions: &[crate::GlobalRegion]) -> Option<WriteFootprint> {
+    use crate::GlobalSpan;
+    let mut bounded;
+    let access = if access.stride != 0 && index_range.is_some() {
+        bounded = access.clone();
+        bounded.bounds = index_range;
+        &bounded
+    } else { access };
+    match globals::clipped(access, regions).0 {
+        Some(GlobalSpan::ExactRange { start, end }) => Some(WriteFootprint::Direct(start.into()..end.into())),
+        Some(span @ GlobalSpan::StridedRange { .. }) => globals::Progression::from_span(span).map(WriteFootprint::Strided),
+        None if regions.is_empty() && !access.cell && access.bounds.is_some() =>
+            Some(WriteFootprint::Wrapped(globals::Form::validate(access).ok()?, access.clone())),
+        None | Some(GlobalSpan::UnboundedRegion { .. } | GlobalSpan::UnknownGlobal) => None,
     }
 }
 
@@ -365,7 +383,7 @@ fn footprint_obs_overlap(
     // Bounded modular/wrapping strided observation: test exact hit per written byte for direct writes;
     // fail closed (Unsupported) for bounded geometries we cannot intersect exactly.
     if obs.access.stride != 0 {
-        if obs.access.bounds.is_none() {
+        if obs.access.bounds.is_none() || obs.region.is_some() {
             return Ok(None);
         }
         let Ok(form) = globals::Form::validate(obs.access) else { return Err(OverlapErr::Unsupported); };
@@ -464,13 +482,26 @@ pub fn blast_radius(
         ov_hi: u64,
         readers: BTreeSet<DownstreamReader>,
     }
-    let envelopes: Vec<Option<(u64, u64)>> = layouts.iter().map(layout_envelope).collect();
+    let regions = &index.header.semantic_contract.memory_regions;
+    let envelopes: Vec<_> = layouts.iter().map(|layout| {
+        let (lo, hi) = layout_envelope(layout)?;
+        if regions.is_empty() { return Some((lo, hi)); }
+        let region = crate::GlobalRegion::containing(regions, layout.base)?;
+        Some((lo.max(region.start), hi.min(region.end - 1)))
+    }).collect();
     let mut hits: BTreeMap<usize, HitAccum> = BTreeMap::new();
     let mut work = 0usize;
     'writes: for write in writes {
-        let Some(fp) = classify_write(write, index_range) else {
+        let Some(fp) = classify_write(write, index_range, regions) else {
             report.unbounded_writes += 1;
             continue;
+        };
+        // Only a mapped, clipped footprint admits envelope rejection. The
+        // no-map path still has to test modular observations across wrap.
+        let write_bytes = match &fp {
+            WriteFootprint::Direct(range) => Some(range.clone()),
+            WriteFootprint::Strided(prog) => Some(prog.envelope()),
+            WriteFootprint::Wrapped(..) => None,
         };
         let mut staged: Vec<StagedHit> = Vec::new();
         let mut failed = false;
@@ -480,6 +511,8 @@ pub fn blast_radius(
                 break 'writes;
             }
             let Some((env_lo, env_hi)) = envelopes[layout_idx] else { continue; };
+            if !regions.is_empty() && write_bytes.as_ref().is_some_and(|r|
+                r.end <= u128::from(env_lo) || r.start > u128::from(env_hi)) { continue; }
             let mut hit_lo = u64::MAX;
             let mut hit_hi = 0u64;
             let mut touched = false;
@@ -591,7 +624,7 @@ pub fn blast_radius(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CallSiteArg, EdgeKind};
+    use crate::{CallSiteArg, EdgeKind, FunctionSummary};
 
     #[test]
     fn audit_majority_includes_whole_hulls_and_ties() {
@@ -612,13 +645,41 @@ mod tests {
             }).collect();
             rows.push(FunctionSummary { entry: Pc(1, pc), calls, ..Default::default() });
         }
-        let report = outlier_callers(&rows, 4, 0.75, 1)?;
+        let mut index = Index { functions: rows, ..Default::default() };
+        let report = outlier_callers(&index, 4, 0.75, 1, false)?;
         assert_eq!((report.outlier_count, report.outliers.len()), (10, 1));
         assert_eq!(report.outliers[0].majority_interval, (1, 3));
         assert_eq!(report.outliers[0].call_pc, Pc(1, 400));
-        assert_eq!(outlier_callers(&rows, 5, 0.75, 1)?.outlier_count, 0);
-        rows[1].calls[0].args[0].value = CallArgValue::Frame { off: 1 };
-        assert_eq!(outlier_callers(&rows, 4, 0.85, 1)?.groups_with_majority, 0);
+        assert_eq!(outlier_callers(&index, 5, 0.75, 1, false)?.outlier_count, 0);
+        index.header.semantic_contract.code_ranges.push((90, 100));
+        assert_eq!(outlier_callers(&index, 4, 0.75, 1, false)?.outliers[0].argument_group, "code_pointer");
+        assert_eq!(outlier_callers(&index, 4, 0.75, 1, true)?.outlier_count, 0);
+        index.header.semantic_contract.code_ranges.clear();
+        index.header.semantic_contract.memory_regions.push(crate::GlobalRegion { start: 90, end: 100 });
+        assert_eq!(outlier_callers(&index, 4, 0.75, 1, false)?.outliers[0].argument_group, "data_pointer");
+        index.functions[1].calls[0].args[0].value = CallArgValue::Frame { off: 1 };
+        assert_eq!(outlier_callers(&index, 4, 0.85, 1, false)?.groups_with_majority, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn blast_does_not_attribute_a_distant_bank_to_a_strided_base() -> Result<(), String> {
+        let mut index = Index::default();
+        index.header.semantic_contract.memory_regions = crate::GlobalRegion::gba().to_vec();
+        let access = |base, stride, bounds, write| Access { base, stride, bounds, write, width: 32,
+            address_bits: 32, arithmetic: "native".into(), ..Default::default() };
+        index.functions = vec![
+            FunctionSummary { entry: Pc(0, 1), accesses: vec![access(0x0300_0010, 0, None, true)], ..Default::default() },
+            FunctionSummary { entry: Pc(0, 2), accesses: vec![
+                access(0x0200_0010, 4, Some((0, 0x0040_0004)), false),
+                access(0x02ff_0010, 4, Some((0, 0x0001_0000)), false),
+                access(0xffff_fff0, 4, Some((0, 0x0100_0000)), false),
+            ], ..Default::default() },
+        ];
+        let report = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        assert_eq!(report.overlap_count, 1);
+        assert_eq!(report.overlaps[0].global_envelope_inclusive, (0x0300_0010, 0x0300_0013));
+        assert!(report.overlaps[0].downstream_readers.is_empty());
         Ok(())
     }
 
@@ -630,7 +691,7 @@ mod tests {
         let make_access = |base, offset, stride, width, bounds, write, source| Access {
             base, offset, stride, width, address_bits: 32, arithmetic: "native".into(),
             bounds, write, cell: false, source: Some(source), field_offset: None, cell_width: None,
-            guarded: false, index_kind: None, places: 0, type_hint: None,
+            guarded: false, index_kind: None, places: 0, type_hint: None, local_guard_upper: None,
         };
         let index = Index {
             objects: vec![
@@ -782,7 +843,7 @@ mod tests {
                         base: 0x402000, offset: 0, stride: 8, width: 64, address_bits: 64,
                         arithmetic: "native".into(), bounds: Some((1, 2)), write: false, cell: false,
                         source: Some(Pc(0, 0x1010)), field_offset: None, cell_width: None,
-                        guarded: false, index_kind: None, places: 0, type_hint: None,
+                        guarded: false, index_kind: None, places: 0, type_hint: None, local_guard_upper: None,
                     }],
                     indirect_sites: Some(vec![IndirectRecord {
                         block: Some(0), source: Some(Pc(0, 0x1020)), kind: SiteKind::ComputedCall,
@@ -798,7 +859,7 @@ mod tests {
                         base: 0x403000, offset: 0, stride: 8, width: 64, address_bits: 64,
                         arithmetic: "native".into(), bounds: Some((0, 3)), write: false, cell: false,
                         source: Some(Pc(0, 0x2010)), field_offset: None, cell_width: None,
-                        guarded: false, index_kind: None, places: 0, type_hint: None,
+                        guarded: false, index_kind: None, places: 0, type_hint: None, local_guard_upper: None,
                     }],
                     indirect_sites: Some(vec![IndirectRecord {
                         block: Some(0), source: Some(Pc(0, 0x2020)), kind: SiteKind::IndirectJump,

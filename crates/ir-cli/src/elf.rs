@@ -281,7 +281,7 @@ impl Executable {
             data_ranges.sort_unstable();
             let mut merged: Vec<(u64, u64)> = Vec::new();
             for (start, end) in data_ranges {
-                if let Some(last) = merged.last_mut().filter(|last| start <= last.1) { last.1 = last.1.max(end); }
+                if let Some(last) = merged.last_mut().filter(|last| start < last.1) { last.1 = last.1.max(end); }
                 else { merged.push((start, end)); }
             }
             data_ranges = merged;
@@ -650,6 +650,13 @@ impl Executable {
         let i = self.code.partition_point(|&(start, ..)| start <= at).checked_sub(1)?;
         let (_, end, _) = self.code[i];
         (at < end).then_some(end)
+    }
+
+    pub(crate) fn linkage_stub(&self, pc: u64) -> bool {
+        self.sections.partition_point(|s| s.0 <= pc).checked_sub(1).is_some_and(|i| {
+            let (_, end, name) = &self.sections[i];
+            pc < *end && matches!(name.as_str(), ".plt" | ".plt.sec" | ".plt.got")
+        })
     }
 
     pub(crate) fn synthetic_import(&self, address: u64) -> bool {

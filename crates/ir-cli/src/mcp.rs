@@ -415,6 +415,7 @@ fn tools(writable: bool) -> Value {
         tool("audit", "Caller statistics, dead-branch & div0 SAT proofs, ROM-table target checks, or global write blast-radius on the startup image/index. No paths.",
             json!({"mode":{"enum":["outlier_callers","arithmetic_anomalies","rom_table_targets","blast_radius"]},"format":format,
                 "min_callers":{"type":"integer","minimum":2},"min_majority":{"type":"number","exclusiveMinimum":0.5,"maximum":1},
+                "exclude_pointers":{"type":"boolean"},
                 "functions":{"type":"array","maxItems":audit::MAX_FUNCTIONS,
                     "items":{"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK}},
                 "max_functions":count(audit::MAX_FUNCTIONS),"max_results":count(audit::MAX_RESULTS),

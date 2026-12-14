@@ -1317,6 +1317,8 @@ pub struct BuildOptions<'a> {
     pub all_image_roots: Option<bool>,
     /// Sorted, disjoint mapped non-executable byte extents `[start, end)`.
     pub data_ranges: &'a [(u64, u64)],
+    /// Sorted disjoint address regions; adjacent boundaries remain distinct.
+    pub memory_regions: &'a [crate::GlobalRegion],
     /// Exact object labels, including import and vtable address points.
     pub object_bases: Option<&'a BTreeSet<u64>>,
     /// Functions other images may call ([`build_exporting`]): their
@@ -1531,7 +1533,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, memory_regions, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
     let mut arg_registers: Vec<_> = abi.all_arg_registers().collect();
     arg_registers.sort_unstable();
     arg_registers.dedup();
@@ -2808,7 +2810,9 @@ fn build_once(
             (item.wire.proved_receipt, item.wire.proved_receipt_here) = (true, true);
         }
     }
-    Ok(finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile))
+    let (mut rows, profile) = finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile);
+    memory::summarize(&mut rows, memory_regions, &components, &edges, frame_contract);
+    Ok((rows, profile))
 }
 
 fn publish_type_diagnostics(times: &AnalysisTimes, profile: &mut RunProfile, mut emit: impl FnMut(Address, bool, &str)) {

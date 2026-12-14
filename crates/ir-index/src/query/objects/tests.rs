@@ -34,6 +34,25 @@ fn query(index: &Index, option: &str, name: &str, hops: usize) -> Result<Value, 
 }
 
 #[test]
+fn signed_fields_and_abi_names_survive_text_and_json() -> Result<(), String> {
+    let mut f = function(0x100, "Writer");
+    f.inputs = vec![1];
+    f.param_fields = vec![field(1, -40)];
+    let mut idx = index(vec![f]);
+    idx.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", arch_x86::WIN64.name, Default::default());
+    for option in ["--layout", "--field-accesses"] {
+        let mut out = Vec::new();
+        idx.query_with_options(option, Some("Writer"), &mut out, None, None, QueryOptions::default())?;
+        let text = String::from_utf8(out).expect("UTF-8");
+        assert!(text.contains("-0x28") && text.contains("rcx"), "{text}");
+    }
+    let hit = &query(&idx, "--field-accesses", "Writer", 0)?["accesses"][0];
+    assert_eq!(hit["offset"], -40);
+    assert_eq!(hit["register_name"], "rcx");
+    Ok(())
+}
+
+#[test]
 fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), String> {
     let mut leaf = function(0x100, "Accessor");
     leaf.param_fields = vec![field(0, 4), field(2, 4)];

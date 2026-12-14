@@ -2,6 +2,19 @@ use std::fmt;
 
 use crate::{Header, ObjectName};
 
+/// Human-facing JSON retains numeric small values but never rounds a wide
+/// address through a consumer's IEEE-754 number representation.
+pub fn write_address_json(out: &mut impl std::io::Write, value: &impl serde::Serialize) -> serde_json::Result<()> {
+    struct Addresses;
+    impl serde_json::ser::Formatter for Addresses {
+        fn write_u64<W: ?Sized + std::io::Write>(&mut self, out: &mut W, value: u64) -> std::io::Result<()> {
+            if value > (1u64 << 53) - 1 { write!(out, "\"{value:#x}\"") }
+            else { serde_json::ser::CompactFormatter.write_u64(out, value) }
+        }
+    }
+    value.serialize(&mut serde_json::Serializer::with_formatter(out, Addresses))
+}
+
 mod image;
 pub use image::{ImagePreview, ImageReader};
 

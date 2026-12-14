@@ -923,7 +923,8 @@ fn selector_breakdown_keeps_abi_arguments_and_ranks_scalar_selectors_first() -> 
 #[test]
 fn only_the_current_schema_reads() -> Result<(), String> {
     let v19 = r#"{"kind":"header","version":19,"header":{"sha1":"0123456789abcdef0123456789abcdef01234567","isa":"gba","abi":"aapcs","view":"canonical","contracts":[]},"annotations":{}}"#;
-    assert_eq!(Index::read(format!("{v19}\n").as_bytes()).expect_err("V19 header"), "unsupported index version 19 (expected 22)");
+    assert_eq!(Index::read(format!("{v19}\n").as_bytes()).expect_err("V19 header"),
+        format!("unsupported index version 19 (expected {CURRENT_SCHEMA_VERSION})"));
     let current = wire(&make_index());
     let text = std::str::from_utf8(&current).expect("UTF-8 index records");
     let version = format!("\"version\":{CURRENT_SCHEMA_VERSION}");

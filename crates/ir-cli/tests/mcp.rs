@@ -1861,6 +1861,11 @@ fn audit_cli_and_mcp_share_index_budgets_and_json() {
         reports.push(serde_json::from_str::<Value>(&cli).expect("audit report"));
     }
     let outliers = reports[0]["outliers"].as_array().expect("outlier rows");
+    let text = cli_output(&["audit", index, "--outlier-callers", "--min-callers", "3", "--min-majority", "0.66", "--exclude-pointers"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"outlier_callers", "min_callers":3, "min_majority":0.66,
+        "exclude_pointers":true, "format":"text"}), false), &text);
+    assert!(text.contains("0x31") && text.contains("scalar"), "{text}");
+    assert!(outliers.iter().all(|r| r["register_name"].is_string() && r["argument_group"] == "scalar"));
     assert_eq!(outliers.len(), 2, "{outliers:?}");
     for r in outliers {
         assert_eq!(r["caller"][1], 0x401040);
@@ -1876,6 +1881,11 @@ fn audit_cli_and_mcp_share_index_budgets_and_json() {
     assert_eq!(reports[2]["sat_calls"], 0);
     for report in &reports[2..] { assert_eq!(report["dead_edges"], json!([])); }
     assert_eq!(reports[3]["skipped"], json!([]));
+    let bounded = cli_output(&["audit", index, "--arithmetic-anomalies", "--elf", elf, "--max-functions", "1", "--format", "json"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"arithmetic_anomalies", "max_functions":1, "format":"json"}), false), &bounded);
+    let bounded: Value = serde_json::from_str(&bounded).expect("bounded");
+    assert_eq!(bounded["visited"], 1, "{bounded}");
+    assert!(bounded["inspected"][0][1].as_u64().expect("inspected body") >= eval_elf::DECRYPT);
     let clean: Value = serde_json::from_str(&cli_output(&["audit",index,"--outlier-callers","--format","json"])).expect("clean");
     assert_eq!(clean["outliers"], json!([]));
     for args in [
@@ -1922,6 +1932,9 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
         0x83, 0xff, 0x02, 0x73, 0x0c, 0x89, 0xff,
         0x48, 0x8b, 0x04, 0xfd, 0x40, 0x20, 0x40, 0x00, 0xff, 0xd0, 0xc3,
     ]);
+    // Same dispatch through a mask: no local branch excludes slot 2.
+    bytes[0x1000..0x100e].copy_from_slice(&[0x83, 0xe7, 1, 0x48, 0x8b, 0x04, 0xfd,
+        0x40, 0x20, 0x40, 0, 0xff, 0xd0, 0xc3]);
     fs::write(elf, bytes).expect("write planted ELF");
     eval_elf::build_index(elf, index);
     let mut mcp = Client::start(&["--index", index, "--elf", elf]);
@@ -1973,6 +1986,10 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     assert_eq!(rom["ram_targets"][0]["target_context"], 0);
     assert_eq!(rom["ram_targets"][0]["target"], 0x403000);
     assert_eq!(rom["ram_targets"][0]["region"], "writable_section");
+    assert_eq!(rom["ram_targets"][0]["guard"], "guarded_locally");
+    let masked = cli_output(&["audit", index, "--rom-table-targets", "--elf", elf, "--function", "first_caller"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"rom_table_targets", "functions":["first_caller"], "format":"text"}), false), &masked);
+    assert!(masked.contains("unguarded_or_caller_bound"), "{masked}");
 
     // C. Blast-radius on `mutate_initial` (writes & reads DATA at 0x403000).
     let cli_blast = cli_output(&["audit", index, "--blast-radius", "--function", "mutate_initial", "--format", "json"]);

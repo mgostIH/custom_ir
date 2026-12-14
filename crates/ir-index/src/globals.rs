@@ -1,4 +1,4 @@
-use super::{Access, DelegatedAccess, FunctionSummary, Index, ObjectName};
+use super::{Access, DelegatedAccess, FunctionSummary, GlobalRegion, GlobalSpan, Index, ObjectName};
 use ir_analysis::solve::Disjoint;
 use std::{collections::BTreeMap, ops::Range};
 
@@ -154,6 +154,24 @@ impl Progression {
         self.first..(self.last + self.width).min(1u128 << 64)
     }
 
+    /// Keep whole elements in the region of the zero-index field. The caller
+    /// must account for discarded possibilities in a may-access summary.
+    fn clipped(self, region: GlobalRegion) -> Option<Self> {
+        let lo = self.first.max(u128::from(region.start));
+        let hi = self.last.min(u128::from(region.end).checked_sub(self.width)?);
+        if lo > hi { return None; }
+        let first = self.first + (lo - self.first).div_ceil(self.step) * self.step;
+        let last = self.first + (hi - self.first) / self.step * self.step;
+        (first <= last).then_some(Self { first, last, ..self })
+    }
+
+    pub(super) fn from_span(span: GlobalSpan) -> Option<Self> {
+        let GlobalSpan::StridedRange { base, stride, count_bound, width } = span else { return None };
+        let first = u128::from(base);
+        let step = u128::from(stride);
+        Some(Self { first, last: first + step * u128::from(count_bound - 1), step, width: width.into() })
+    }
+
     pub(super) fn intersects(self, range: &Range<u128>) -> bool {
         let lo = (range.start + 1).saturating_sub(self.width).max(self.first);
         let hi = (range.end - 1).min(self.last);
@@ -213,6 +231,31 @@ impl Progression {
     }
 }
 
+/// Geometry shared by may summaries and blast-radius evidence. The second
+/// result marks any possibilities that could not be placed in this region.
+pub(super) fn clipped(access: &Access, regions: &[GlobalRegion]) -> (Option<GlobalSpan>, bool) {
+    let Ok(form) = Form::validate(access) else { return (None, true) };
+    if access.cell { return (None, true); }
+    let start = form.coordinate(access, access.offset);
+    let region = GlobalRegion::containing(regions, start);
+    if region.is_none() && !regions.is_empty() { return (None, true); }
+    if access.stride == 0 {
+        let Some(end) = start.checked_add(u64::from(access.width.div_ceil(8))) else { return (None, true) };
+        let clipped = region.map_or(end, |r| r.end.min(end));
+        return (Some(GlobalSpan::ExactRange { start, end: clipped }), clipped != end);
+    }
+    let Some(full) = form.progression(access) else {
+        // A base does not prove that an arbitrary machine index stays in
+        // that bank. Preserve the anchor, but do not grant disjointness.
+        return (region.map(|region| GlobalSpan::UnboundedRegion { region }), true);
+    };
+    let Some(p) = region.map_or(Some(full), |r| full.clipped(r)) else { return (None, true) };
+    let Ok(count_bound) = u64::try_from((p.last - p.first) / p.step + 1) else { return (None, true) };
+    if p.last + p.width > u128::from(u64::MAX) { return (None, true); }
+    (Some(GlobalSpan::StridedRange { base: p.first as u64, stride: p.step as u64,
+        count_bound, width: p.width as u16 }), p.first != full.first || p.last != full.last)
+}
+
 pub(super) fn intersects(left: &Range<u128>, right: &Range<u128>) -> bool {
     left.start < right.end && right.start < left.end
 }
@@ -233,8 +276,11 @@ struct Symbols {
 }
 
 impl Symbols {
-    fn new(objects: &[ObjectName]) -> Self {
-        let mut keys: Vec<_> = objects.iter().map(|object| Extent(object.base, object.size)).collect();
+    fn new(objects: &[ObjectName], regions: &[GlobalRegion]) -> Self {
+        let mut keys: Vec<_> = objects.iter().map(|object| {
+            let size = GlobalRegion::containing(regions, object.base).map_or(object.size, |r| object.size.min(r.end - object.base));
+            Extent(object.base, size)
+        }).collect();
         keys.sort_unstable();
         keys.dedup();
         let mut max = 0;
@@ -280,19 +326,27 @@ pub(super) struct Observation<'a> {
     pub(super) via_call: Option<&'a DelegatedAccess>,
     pub(super) coordinate: Coordinate,
     form: Form,
+    pub(super) region: Option<GlobalRegion>,
 }
 
 impl Observation<'_> {
     pub(super) fn bytes(&self) -> Option<Range<u128>> {
         match self.coordinate {
-            Coordinate::Direct { start } => Some(byte_range(start, self.access.width)),
+            Coordinate::Direct { start } => {
+                let mut bytes = byte_range(start, self.access.width);
+                if let Some(region) = self.region { bytes.end = bytes.end.min(region.end.into()); }
+                Some(bytes)
+            }
             Coordinate::Cell(_) | Coordinate::Table { .. } => None,
         }
     }
 
     pub(super) fn progression(&self) -> Option<Progression> {
         match self.coordinate {
-            Coordinate::Table { .. } => self.form.progression(self.access),
+            Coordinate::Table { .. } => {
+                let full = self.form.progression(self.access)?;
+                self.region.map_or(Some(full), |r| full.clipped(r))
+            }
             Coordinate::Cell(_) | Coordinate::Direct { .. } => None,
         }
     }
@@ -348,7 +402,8 @@ impl<'a> Layout<'a> {
     fn add(&mut self, site: Observation<'a>) {
         let access = site.access;
         if self.cell.is_none() {
-            self.anchors.push(site.form.coordinate(access, 0));
+            let anchor = site.form.coordinate(access, 0);
+            if site.region.is_none_or(|r| (r.start..r.end).contains(&anchor)) { self.anchors.push(anchor); }
         }
         let (table, offset) = match site.coordinate {
             Coordinate::Cell(_) => (None, i128::from(access.field_offset.unwrap_or(access.offset))),
@@ -376,7 +431,9 @@ impl<'a> Layout<'a> {
 }
 
 pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
-    let symbols = Symbols::new(&index.objects);
+    let regions = &index.header.semantic_contract.memory_regions;
+    let region_at = |address| GlobalRegion::containing(regions, address);
+    let symbols = Symbols::new(&index.objects, regions);
     let mut groups = BTreeMap::new();
     for &key in &symbols.keys {
         groups.insert(key, Layout::new(key.0, Some(key), None));
@@ -399,10 +456,18 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
                 Coordinate::Direct { start: form.coordinate(access, access.offset) }
             } else {
                 let zero = form.coordinate(access, access.offset);
+                // A bias (e.g. a signed index cast to unsigned) can put the
+                // synthetic zero outside every mapping. It is not a layout
+                // spanning the gap. The may-summary retains UnknownGlobal.
                 let field = access.field_offset.map_or(zero, |offset| form.coordinate(access, offset));
+                let field = if region_at(field) == region_at(zero) { field } else { zero };
+                if !regions.is_empty() && region_at(zero).is_none() { continue; }
                 Coordinate::Table { zero, field, table: field }
             };
-            let site = Observation { function, access, via_call, coordinate, form };
+            let region = region_at(match coordinate {
+                Coordinate::Direct { start } => start, Coordinate::Table { zero, .. } => zero, Coordinate::Cell(cell) => cell.0,
+            });
+            let site = Observation { function, access, via_call, coordinate, form, region };
             match coordinate {
                 Coordinate::Cell(cell) => cells.entry(cell).or_insert_with(|| Layout::new(cell.0, symbols.unique(cell.0), Some(cell))).add(site),
                 Coordinate::Direct { start } => {
@@ -431,14 +496,15 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
             };
             // Do not join unlabeled layouts via a coordinate already anchored by ELF.
             for addr in [actual, site.form.coordinate(site.access, 0)] {
-                if symbols.unique(addr).is_none() && let Some(previous) = bases.insert((bits, addr), n) {
+                if region_at(addr) == site.region && symbols.unique(addr).is_none()
+                    && let Some(previous) = bases.insert((bits, addr), n) {
                     sets.join(previous, n);
                 }
             }
         }
         match site.coordinate {
-            Coordinate::Direct { start } => direct.push((bits, start, n)),
-            Coordinate::Table { field, .. } => tables.push((owner, bits, site.form, site.access.stride, field, n)),
+            Coordinate::Direct { start } => direct.push(((bits, site.region), start, n)),
+            Coordinate::Table { field, .. } => tables.push((owner, (bits, site.region), site.form, site.access.stride, field, n)),
             Coordinate::Cell(_) => unreachable!(),
         }
     }

@@ -11,6 +11,11 @@ pub struct SemanticContract {
     pub sha1: String,
     pub placement: ImagePlacement,
     pub admission: ImageAdmission,
+    /// Disjoint loader/hardware regions. Adjacent boundaries are significant.
+    pub memory_regions: Vec<crate::GlobalRegion>,
+    pub code_ranges: Vec<(u64, u64)>,
+    /// Effective half-open ROM-backed spans, never inferred from boot bytes.
+    pub boot_rodata: Vec<(u64, u64)>,
     pub isa: String,
     pub execution_mode: ExecutionMode,
     pub abi: String,
@@ -65,6 +70,22 @@ impl SemanticContract {
             && (memory != BootMemory::Mutable) != self.admission.readonly_sha256.is_some()
         {
             return Err("index boot memory policy disagrees with effective readonly admission".into());
+        }
+        if self.memory_regions.iter().any(|r| r.start >= r.end)
+            || self.memory_regions.windows(2).any(|p| p[0].end > p[1].start)
+            || [&self.code_ranges, &self.boot_rodata].into_iter().any(|ranges|
+                ranges.iter().any(|&(a, b)| a >= b) || ranges.windows(2).any(|p| p[0].1 > p[1].0)) {
+            return Err("invalid or overlapping index regions".into());
+        }
+        if !self.boot_rodata.is_empty() {
+            let ImagePlacement::MappedBoot { memory, .. } = self.placement else { return Err("boot ranges on non-boot image".into()); };
+            let geometry: Vec<_> = self.boot_rodata.iter().flat_map(|&(start, end)|
+                start.to_le_bytes().into_iter().chain((end - start).to_le_bytes())).collect();
+            if memory == BootMemory::Mutable
+                || matches!(memory, BootMemory::ImmutableRanges { ranges_sha1 } if ranges_sha1 != arch_common::image_sha1(&geometry))
+                || self.boot_rodata.iter().any(|&(start, end)| !self.memory_regions.iter().any(|r| r.start <= start && end <= r.end)) {
+                return Err("boot ranges disagree with mapped memory contract".into());
+            }
         }
         for (label, identities) in [("declared", &self.declared), ("proved", &self.proved)] {
             if !identities.is_sorted_by(|a, b| a.entry < b.entry) || !identities.iter().all(|id| is_sha1(&id.sha1)) {

@@ -158,6 +158,7 @@ impl Collected {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct DiscoveredJump {
     block: Option<BlockId>,
+    table: Option<u64>,
     residual: Option<BlockId>,
     source: Option<Pc>,
     constant: bool,
@@ -184,6 +185,7 @@ impl Discovered {
         let mut jumps: Vec<_> = found.indirect_jumps(owner).iter().map(|jump| DiscoveredJump {
             block: jump.block,
             residual: jump.residual,
+            table: jump.table,
             source: jump.source.map(Pc::from),
             constant: jump.constant,
             closed: jump.exhaustive_targets.is_some(),
@@ -1187,9 +1189,9 @@ pub(super) fn join(
         for jump in &item.discovery.jumps {
             let mut row = IndirectRecord {
                 block: jump.block.map(|b| b.0), source: jump.source, kind: SiteKind::IndirectJump,
-                origin: if jump.constant { SiteOrigin::Constant } else { SiteOrigin::Unclassified },
+                origin: if jump.constant { SiteOrigin::Constant } else if jump.table.is_some() { SiteOrigin::Table } else { SiteOrigin::Unclassified },
                 completeness: Completeness::Open, reason: Some("residual_indirect_jump".into()),
-                location: None, targets: Vec::new(),
+                location: jump.table, targets: Vec::new(),
                 evidence: IndirectEvidence::default(),
             };
             if !jump.closed && let Some(&site) = jump.residual.and_then(|b| tail_sites.get(&b))
@@ -1736,7 +1738,7 @@ mod tests {
         let discovery = Discovered {
             jumps: vec![DiscoveredJump {
                 block: Some(block), residual: Some(block), source: Some(owner.into()),
-                constant: false, closed: false, targets: BTreeSet::from([discovered]),
+                table: None, constant: false, closed: false, targets: BTreeSet::from([discovered]),
             }],
             ..Discovered::default()
         };
@@ -1984,7 +1986,7 @@ mod tests {
         let discovery = Discovered {
             jumps: vec![DiscoveredJump {
                 block: Some(BlockId(5)), residual: Some(BlockId(5)), source: Some(Pc::from(at(0x180))),
-                constant: false, closed: false, targets: BTreeSet::new(),
+                table: None, constant: false, closed: false, targets: BTreeSet::new(),
             }],
             ..Discovered::default()
         };

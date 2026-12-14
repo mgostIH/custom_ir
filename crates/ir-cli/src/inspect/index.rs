@@ -345,6 +345,20 @@ pub(super) fn build(
     let extent = (extent.0.min(low), extent.1.max(high));
     let mut semantic = SemanticContract::new(sha1, isa, abi_name, image.placement);
     semantic.admission = decode_admission.capture(readonly, project);
+    semantic.code_ranges = decode_admission.ranges.iter().map(|r| (r.start, r.end)).collect();
+    semantic.code_ranges.sort_unstable();
+    // ARM and Thumb can admit the same bytes. This union is only for
+    // classifying pointer values, not for admitting instruction fetches.
+    semantic.code_ranges.dedup_by(|next, prior| {
+        if next.0 > prior.1 { return false; }
+        prior.1 = prior.1.max(next.1);
+        true
+    });
+    semantic.memory_regions = if matches!(target, Target::Gba) {
+        ir_index::GlobalRegion::gba().to_vec()
+    } else {
+        data_ranges.iter().map(|&(start, end)| ir_index::GlobalRegion { start, end }).collect()
+    };
     semantic.assumptions = AnalysisAssumptions {
         frame, assume_aligned_loads: options.assume_aligned_loads && matches!(target, Target::Gba),
         assume_default_mxcsr: super::executable::mxcsr(options.assume_default_mxcsr), private_stack_values: build.private_stack_values,
@@ -397,6 +411,7 @@ pub(super) fn build(
     }).collect();
     build.object_bases = Some(&object_bases);
     build.data_ranges = data_ranges;
+    build.memory_regions = &header.semantic_contract.memory_regions;
     build.initial_data = initial_data;
     build.leaf_vtables = leaf_vtables;
     build.layout_loader = layout_loader;

@@ -40,6 +40,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-js
                      --overlay PATH: presentation-only names and notes (default: project overlay.json).\n\
                      --allow-sha1-mismatch: explicitly accept an overlay for a different image.\n\
                      --immutable-boot-payload: assume mapped payload bytes never change (ROM input only).\n\
+                     --immutable-boot-rodata START..END: assume this half-open boot address span immutable (hex; repeatable).\n\
                      --project DIR: contract immutable-boot-ranges admits only listed immutable memory intervals from the ROM boot mapping.\n\
                      The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).\n\
                      Exact project receipts replace analyzed bodies separately (labeled proved-receipt).\n\
@@ -498,6 +499,7 @@ pub fn run(
     let mut emit_ir = false;
     let (mut symbol, mut index_file, mut export_ir) = (None, None, None);
     let (mut verbose, mut immutable) = (false, false);
+    let mut rodata = Vec::new();
     let (mut strict, mut root_only) = (false, false);
     let mut smt_prune = false;
     let mut overlay = crate::overlay::Options::default();
@@ -539,6 +541,16 @@ pub fn run(
             Some("--trace") if trace_path.is_none() => trace_path = Some(PathBuf::from(args.next().ok_or("--trace requires a path")?)),
             Some("--allow-sha1-mismatch") if !overlay.allow_mismatch => overlay.allow_mismatch = true,
             Some("--immutable-boot-payload") if !immutable => immutable = true,
+            Some("--immutable-boot-rodata") => {
+                let range = args.next().and_then(|s| s.into_string().ok()).ok_or("--immutable-boot-rodata needs START..END")?;
+                let (lo, hi) = range.split_once("..").ok_or("--immutable-boot-rodata needs START..END")?;
+                let parse = |s: &str| -> Result<u64, String> {
+                    let pc = u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16)
+                        .map_err(|_| format!("invalid boot address {s:?}"))?;
+                    Ok(if pc <= u64::from(u32::MAX) { pc as i32 as i64 as u64 } else { pc })
+                };
+                rodata.push((parse(lo)?, parse(hi)?));
+            }
             Some("--index-seed-parameter-tables") if !seed_parameter_tables => seed_parameter_tables = true,
             Some("--assume-aligned-loads") if !aligned => aligned = true,
             Some("--symbol") if symbol.is_none() => symbol = Some(args.next().and_then(|s| s.into_string().ok()).ok_or("--symbol needs a name")?),
@@ -606,7 +618,7 @@ pub fn run(
             _ => return Err(USAGE.into()),
         }
     }
-    let limits = discovery_limits(max_functions, index.index_out.is_some());
+    let mut limits = discovery_limits(max_functions, index.index_out.is_some());
     let mut output = Output {
         format: format.unwrap_or(Format::Text),
         view: match (view, mem2reg) {
@@ -766,7 +778,29 @@ pub fn run(
     }
     let readonly = project.filter(|p| !base_readonly.is_empty() && !p.manifest.memory.is_empty())
         .map(|p| p.readonly(base_readonly));
-    let subranges = boot_subranges(project, rom)?;
+    let mut subranges = boot_subranges(project, rom)?;
+    if !rodata.is_empty() {
+        let rom = rom.ok_or("--immutable-boot-rodata requires --n64")?;
+        if immutable || subranges.is_some() || project.is_some_and(|p| !p.manifest.memory.is_empty()) {
+            return Err("--immutable-boot-rodata conflicts with other boot memory declarations".into());
+        }
+        let span = rom.kernel_range();
+        rodata.sort_unstable();
+        let mut last = span.start;
+        let mut selected = Vec::with_capacity(rodata.len());
+        for (lo, hi) in rodata {
+            if lo < last || lo >= hi || hi > span.end {
+                return Err("immutable boot rodata must be nonempty disjoint ranges inside the mapped payload".into());
+            }
+            let start = image::BOOT_START + (lo - span.start) as usize;
+            selected.push((lo, &rom.normalized[start..start + (hi - lo) as usize]));
+            last = hi;
+        }
+        subranges = Some(selected);
+    }
+    if subranges.is_some() || immutable {
+        limits.max_indirect_targets = ir_analysis::discover::DEFAULT_INDIRECT_TARGETS;
+    }
     if seed_parameter_tables && (declared_code.is_none() || subranges.is_none()) {
         return Err("--index-seed-parameter-tables requires explicit project code and immutable-boot-ranges".into());
     }
@@ -908,6 +942,11 @@ pub fn run(
         driver::proved_receipt_contracts(&proved, &mut contracts);
         let mut semantic = SemanticContract::new(digest.as_deref().ok_or("missing index image digest")?, "mips", "o32", placement);
         semantic.admission = admission;
+        semantic.memory_regions = vec![ir_index::GlobalRegion { start: mapping.guest.pc, end }];
+        semantic.code_ranges = data_partitions.iter().map(|r| (r.start, r.end)).collect();
+        if rom.is_some() {
+            semantic.boot_rodata = effective_readonly.iter().map(|&(start, bytes)| (start, start + bytes.len() as u64)).collect();
+        }
         semantic.assumptions = AnalysisAssumptions {
             frame, assume_aligned_loads: aligned, private_stack_values: build.private_stack_values,
             seed_parameter_tables, ..Default::default()
@@ -945,7 +984,23 @@ pub fn run(
         build.discover = (index.jobs() > 1).then_some(whole::Discoverer(&discover));
         let in_code = |target| code_end(code, target).is_some();
         let seeds = seed_parameter_tables.then_some(&in_code as &dyn Fn(Address) -> bool);
-        let (functions, profile, products) = whole::build_products(&entries, &O32, image.readonly, limits, build, seeds, discover)?;
+        build.memory_regions = &header.semantic_contract.memory_regions;
+        let (mut functions, mut profile, products) = whole::build_products(&entries, &O32, image.readonly, limits, build, seeds, discover)?;
+        if rom.is_some() && boot_memory != BootMemory::Mutable {
+            // The CFG is closed under the declared memory model, not an
+            // unconditional assertion about the contents of live RDRAM.
+            for site in functions.iter_mut().flat_map(|f| f.indirect_sites.iter_mut().flatten()) {
+                if site.targets.is_empty() || site.kind != ir_index::SiteKind::IndirectJump
+                    || site.origin != ir_index::SiteOrigin::Table { continue; }
+                site.evidence.boot_memory = Some(boot_memory);
+                if site.completeness == ir_index::Completeness::Exhaustive {
+                    site.completeness = ir_index::Completeness::Corroborated;
+                    site.reason = Some("immutable_boot_rodata_contract".into());
+                    profile.indirect.closed -= 1;
+                    profile.indirect.partial += 1;
+                }
+            }
+        }
         timing.decode_us = decode_us.into_inner();
         timing.canonical_us = canonical_us.into_inner();
         let snapshot = Index {
@@ -1107,6 +1162,40 @@ mod tests {
         assert!(out.contains("helper@0xffffffff80001100/ctx0"), "{out}");
         assert!(out.contains("0xffffffff80001014/ctx0"), "{out}");
         assert!(cli(&["--query-index", index_file, "--fixture", "--stats"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_boot_table_is_conditional_and_has_distinct_reuse_identity() -> Result<(), Box<dyn Error>> {
+        let scratch = Scratch::new()?;
+        let root = fixture::CODE;
+        let mut rom = vec![0; image::BOOT_START];
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&(root as u32).to_be_bytes());
+        let words = [0x2c81_0002, 0x1020_0007, 0, 0x0004_5080, 0x3c01_8000, 0x002a_0821,
+            0x8c2a_103c, 0x0140_0008, 0, 0x03e0_0008, 0, 0x03e0_0008, 0, 0x03e0_0008, 0,
+            (root + 44) as u32, (root + 52) as u32];
+        rom.extend(words.into_iter().flat_map(u32::to_be_bytes));
+        let path = scratch.0.join("switch.z64");
+        let out = scratch.0.join("switch.index");
+        fs::write(&path, rom)?;
+        let args = ["--n64", path.to_str().ok_or("ROM path")?, "--index-all", "--index-reusable", "--index-out", out.to_str().ok_or("index path")?];
+        let build = |extra: &[&str]| -> Result<Index, Box<dyn Error>> {
+            cli(&[args.as_slice(), extra].concat())?;
+            Ok(Index::read(fs::read(&out)?.as_slice())?)
+        };
+        let mutable = build(&[])?;
+        let assumed = build(&["--immutable-boot-rodata", "8000103c..80001044"])?;
+        assert_ne!(mutable.reuse.ok_or("mutable reuse")?.fingerprint, assumed.reuse.ok_or("immutable reuse")?.fingerprint);
+        assert!(mutable.header.semantic_contract.boot_rodata.is_empty());
+        assert_eq!(assumed.header.semantic_contract.boot_rodata, [(root + 60, root + 68)]);
+        let raw = &mutable.functions[0].indirect_sites.as_ref().ok_or("mutable jump")?[0];
+        assert!(raw.targets.is_empty() && raw.evidence.boot_memory.is_none());
+        let jump = &assumed.functions[0].indirect_sites.as_ref().ok_or("immutable jump")?[0];
+        assert_eq!(jump.targets.iter().map(|pc| pc.1).collect::<Vec<_>>(), [root + 44, root + 52], "{jump:?}");
+        assert_eq!(jump.completeness, ir_index::Completeness::Corroborated);
+        assert!(jump.evidence.boot_memory.is_some());
+        assert!(build(&["--immutable-boot-rodata", "8000103c..80001048"]).is_err());
         Ok(())
     }
 

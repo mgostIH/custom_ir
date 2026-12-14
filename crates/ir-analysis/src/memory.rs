@@ -2,6 +2,9 @@
 //! A definition identifies a value, not necessarily a fresh allocation.
 use ir_core::{ast::{BlockId, RegId, Width}, provenance::Address};
 
+mod global;
+pub use global::{GlobalFootprint, GlobalRegion, GlobalSpan};
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Interval {
     start: i64,

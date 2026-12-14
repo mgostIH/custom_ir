@@ -144,7 +144,7 @@ impl CallSample {
     /// `caller_arguments` join describes known direct calls, not every caller.
     pub fn check(&self, header: &crate::Header, trace: &Trace, args: impl Iterator<Item=(u16, u64)>,
         callee: Option<&crate::FunctionSummary>, issues: &mut Vec<String>) {
-        // V22 constants and bounds carry no relocation provenance.
+        // Indexed constants and bounds carry no relocation provenance.
         if trace.module_base != trace.image_base { return; }
         let Some((arch, abi)) = crate::query::register_model(header) else { return };
         for (register, v) in args {

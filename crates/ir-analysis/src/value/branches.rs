@@ -85,6 +85,34 @@ impl ValueAnalysis {
         Some(guard)
     }
 
+    /// Upper bound actually tightened by a local branch on every path to
+    /// this use. A mask, input range or incidental branch is not a guard.
+    pub fn local_guard_upper(&self, f: &Function, use_block: ir_core::ast::BlockId, mut index: ValueId) -> Option<u64> {
+        // A zero-extension at the use often follows a test of the narrow lane.
+        while let Some(inst) = self.instruction(f, &Operand::Value(index))
+            && let (Op::ZExt(_), [Operand::Value(source)]) = (&inst.op, inst.args.as_slice()) {
+            index = *source;
+        }
+        let mut upper = None;
+        let at = use_block.0 as usize;
+        for (from, body) in f.blocks.iter().enumerate() {
+            let Term::BranchIf { cond, yes, no } = &body.term else { continue };
+            if from == at || !self.dominates(from, at) || yes.block == no.block { continue; }
+            let Some(state) = &self.exits[from] else { continue };
+            let Some((_, prior)) = self.operand(ir_core::ast::BlockId(from as u32), &Operand::Value(index)).and_then(AbsVal::unsigned) else { continue };
+            for (edge, truth) in [(yes, true), (no, false)] {
+                // Dominance of the successor alone is insufficient at joins.
+                if edge.block.0 == 0 || !self.dominates(edge.block.0 as usize, at) { continue; }
+                let Some(guard) = self.branch(f, from, state, cond, truth, &edge.args) else { continue };
+                let Some((_, hi)) = overridden(index, &guard.values).and_then(AbsVal::unsigned) else { continue };
+                if hi < prior && !f.blocks.iter().enumerate().any(|(i, b)| i != from && b.term.edges().any(|e| e.block == edge.block)) {
+                    upper = Some(upper.map_or(hi, |old: u64| old.min(hi)));
+                }
+            }
+        }
+        upper
+    }
+
     /// Like the ordinary reachability check, but charge edge argument and use-list visits.
     /// Exhaustion is distinct from an infeasible edge.
     pub(crate) fn reachable_edge_metered(
@@ -227,6 +255,14 @@ impl ValueAnalysis {
                     _ => return None,
                 };
                 Some((source, zero & mask, one & mask, None))
+            }
+            (Op::SExt(_), [source @ Operand::Value(id)]) => {
+                let mask = width_mask(self.definitions[id].0);
+                let (lo, hi) = value.unsigned()?;
+                // Across the sign boundary the low word wraps: only transfer
+                // interval endpoints within one copy of the source domain.
+                let bounds = (lo & !mask == hi & !mask).then_some((lo & mask, hi & mask));
+                Some((source, zero & mask, one & mask, bounds))
             }
             (Op::ZExt(_), [source @ Operand::Value(id)]) => {
                 let (low, high) = value.unsigned()?;

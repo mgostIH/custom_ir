@@ -227,6 +227,8 @@ pub struct DiscoveredJump {
     /// All guarded destinations when discovery completely resolved the transfer.
     /// An empty set can prove the transfer unreachable under discovery's contract.
     pub exhaustive_targets: Option<BTreeSet<Address>>,
+    /// Zero-index address of a recognized dense switch load, not an extent.
+    pub table: Option<u64>,
     /// The original computed transfer was constant before dispatch recovery.
     pub constant: bool,
 }
@@ -871,6 +873,7 @@ struct Local {
     edges: BTreeMap<(Location, Address, Address), BTreeSet<EdgeEvidence>>,
     /// Proven local dispatch closures, including computed constants linked before recovery.
     closed_jumps: BTreeMap<Location, (bool, BTreeSet<Address>)>,
+    tables: BTreeMap<Location, u64>,
     /// (original location, remaining transfer) in the stabilized linked function.
     residual_jumps: Vec<(Location, Location)>,
     /// Synthesized call resumes: they share the call's source PC, so an observation
@@ -906,7 +909,7 @@ impl Local {
             dead: BTreeSet::new(),
             edges: BTreeMap::new(), resumes: BTreeSet::new(), deferred: BTreeMap::new(), probed: BTreeMap::new(),
             tails: BTreeMap::new(), not_tails: BTreeSet::new(),
-            closed_jumps: BTreeMap::new(), residual_jumps: Vec::new(),
+            closed_jumps: BTreeMap::new(), residual_jumps: Vec::new(), tables: BTreeMap::new(),
         }
     }
 
@@ -994,6 +997,7 @@ impl Local {
                 .and_then(|bundle| bundle.first()).map(|inst| inst.address);
             DiscoveredJump {
                 window, site, source, residual, exhaustive_targets, constant,
+                table: self.tables.get(&(window, block)).copied(),
                 block: canonical((window, block)).or(residual),
             }
         };
@@ -1211,9 +1215,11 @@ impl Local {
                 match facts {
                     Ok(facts) if facts.operand(id, target).is_none() => exhaustive = true,
                     Ok(facts) => {
-                        let table = input.tails.local_tables.and_then(|policy| {
-                            Some((policy, defs.local_table(context, target, input.abi.pointer_width)?))
-                        });
+                        let table = defs.local_table(context, target, input.abi.pointer_width);
+                        if let Some(table) = &table {
+                            self.tables.insert(origin, table.base);
+                        }
+                        let table = input.tails.local_tables.zip(table);
                         let extent = table.as_ref().and_then(|(policy, table)| {
                             Some((table.load, table.base, (policy.data_end)(table.base, false)?))
                         });
@@ -1230,8 +1236,11 @@ impl Local {
                             let is_local = |at: Address| at.context == self.entry.context
                                 && starts.binary_search(&at.pc).is_ok()
                                 && (at == self.entry || !(input.tails.starts)(at));
-                            let complete = found.exhaustive && found.targets.iter().copied().all(is_local);
-                            if complete { return None; }
+                            // A proved projection can also dispatch to sibling functions.
+                            // The instruction-start whitelist constrains speculative scanning,
+                            // not a checked table of frame-valid tail destinations.
+                            if found.exhaustive && found.targets.iter().copied().all(|at| is_local(at)
+                                || input.tails.enabled && (input.tails.starts)(at)) { return None; }
                             found.targets.retain(|&at| is_local(at));
                             Some((starts, end, table))
                         });
@@ -1542,6 +1551,19 @@ impl Local {
             self.record(origin, exit.source, target, evidence);
             return Ok(false);
         }
+        // Guard first, then subject the taken constant exit to exactly the same
+        // frame check (including revalidation after CFG growth) as a direct jmp.
+        if evidence == (EdgeEvidence::RomStatic { exhaustive: true })
+            && input.tails.enabled && target != self.entry && (input.tails.starts)(target)
+            && !self.units.contains_key(&target) && self.units[&exit.location.0].explicit_jump
+            && self.blocks + GUARD_BLOCKS < input.limits.max_blocks_per_function
+        {
+            self.add_guard(round, exit, target)?;
+            let taken = (exit.location.0, BlockId(exit.location.1.0 - 1));
+            self.deferred.insert(taken, target);
+            self.record(origin, exit.source, target, evidence);
+            return Ok(true);
+        }
         let exits = match self.admit(input, target, GUARD_BLOCKS) {
             Ok(exits) => exits,
             Err(kind) => {
@@ -1612,6 +1634,36 @@ fn strict_discovery_keeps_a_clobberable_home_space_return_residual() -> Result<(
             lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
         }, None, Tails { contract, ..Tails::REFUSED })?;
         assert_eq!(found.indirect_jumps(entry).iter().any(|jump| jump.residual.is_some()), !private);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -> Result<(), String> {
+    use arch_common::Lifter;
+    let entry = Address { context: arch_x86::LONG, pc: 0x1000 };
+    // mov eax,[rip+disp]; cmp eax,4; ja default; jmp [rax*8+0x2000]; default: ret
+    let bytes = [0x8b, 5, 0, 0x20, 0, 0, 0x83, 0xf8, 4, 0x77, 7, 0xff, 0x24, 0xc5, 0, 0x20, 0, 0, 0xc3];
+    let targets: BTreeSet<_> = (0..5).map(|i| Address { pc: 0x4000 + 16 * i, ..entry }).collect();
+    let words: Vec<_> = targets.iter().flat_map(|t| t.pc.to_le_bytes()).collect();
+    let lifter = arch_x86::assume_canonical_memory_and_control_targets();
+    for len in [0, 39, 40] {
+        let found = discover_scoped(&[entry], &arch_x86::SYSV, &[(0x2000, &words[..len])], Limits::default(), |_, address| {
+            let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|i| bytes.get(i as usize..))
+                .filter(|s| !s.is_empty()) else { return Ok(None) };
+            lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
+        }, None, Tails {
+            starts: &|at| targets.contains(&at),
+            local_tables: Some(LocalTables { instruction_starts: &|_| Some(vec![entry.pc]), data_end: &|_, _| Some(0x2028) }),
+            ..Tails::REFUSED
+        })?;
+        let jump = found.indirect_jumps(entry).iter().find(|j| j.table == Some(0x2000)).ok_or("missing switch")?;
+        assert_eq!(jump.exhaustive_targets.as_ref(), (len == 40).then_some(&targets));
+        assert_eq!(jump.residual.is_some(), len != 40);
+        if len == 40 {
+            assert_eq!(found.functions[&entry].blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count(), 5);
+        }
     }
     Ok(())
 }

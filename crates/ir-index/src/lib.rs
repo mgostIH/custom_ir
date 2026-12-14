@@ -27,6 +27,7 @@ pub mod whole;
 use ir_analysis::stride::AddressArithmetic;
 use ir_analysis::{Pc, project::Annotations};
 pub use ir_analysis::effects::{RelativePlaces, UnknownCause, UnknownCauses};
+pub use ir_analysis::memory::{GlobalFootprint, GlobalRegion, GlobalSpan};
 use ir_core::ast::Width;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -127,6 +128,12 @@ pub struct FunctionSummary {
     pub name: String,
     pub blocks: u32,
     pub ops: u32,
+    /// Direct memory operations and their closure under the indexed call graph.
+    pub direct_globals: GlobalFootprint,
+    pub transitive_globals: GlobalFootprint,
+    /// Presence of conditional control or a partial arithmetic operator in the body.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub arithmetic_candidate: bool,
     /// Sparse directory of canonical installations referenced by local fresh dispatches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fresh_stores: Vec<FreshStore>,
@@ -727,6 +734,8 @@ impl LinkedStamp {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndirectEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_memory: Option<BootMemory>,
     #[serde(default, skip_serializing_if = "CodePtrConditions::is_empty")]
     pub conditions: CodePtrConditions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -750,7 +759,7 @@ pub struct IndirectEvidence {
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
-        self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
+        self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
             && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty() && self.fresh.is_none()
     }
 }
@@ -1269,6 +1278,9 @@ pub struct Access {
     /// Inclusive index bounds, not an allocation extent or a claim that every index occurs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<(u64, u64)>,
+    /// Unsigned index ceiling tightened by a dominating, function-local branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_guard_upper: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub write: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1446,7 +1458,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 22;
+pub const CURRENT_SCHEMA_VERSION: u32 = 23;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -2042,7 +2054,7 @@ impl Index {
         }
     }
 
-    /// QIDX v7 has slot claims but no independent code witnesses. Read the
+    /// QIDX v8 has slot claims but no independent code witnesses. Read the
     /// source record under the normal framing limits, skipping function data.
     fn read_metadata(mut input: impl BufRead) -> Result<Self, String> {
         #[derive(Deserialize)]
@@ -2422,6 +2434,18 @@ impl FunctionSummary {
     fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
         function.validate_refs()?;
+        for footprint in [&self.direct_globals, &self.transitive_globals] {
+            if !footprint.valid(&header.semantic_contract.memory_regions) {
+                return Err(format!("invalid global footprint in {}", self.entry));
+            }
+        }
+        for site in self.indirect_sites.iter().flatten() {
+            if let Some(policy) = site.evidence.boot_memory
+                && (policy == BootMemory::Mutable || site.completeness != Completeness::Corroborated
+                    || !matches!(header.semantic_contract.placement, ImagePlacement::MappedBoot { memory, .. } if memory == policy)) {
+                return Err(format!("invalid immutable boot premise in {}", self.entry));
+            }
+        }
         function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
         function.validate_fields(query::register_model(header))?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;

@@ -223,6 +223,7 @@ fn indexed_access(
         address_bits,
         arithmetic: arithmetic(obs.arithmetic),
         bounds: obs.count_bound,
+        local_guard_upper: None,
         index_kind: Some(index_kind(obs.index_kind).into()),
         write: obs.field.access == AccessKind::Store,
         cell: cell_width.is_some(),
@@ -323,7 +324,12 @@ fn record_globals(
                     let obs = &indexed.observation;
                     // The grouping coordinate is not necessarily the encoded base.
                     let base = obs.constant_base.expect("absolute indexed access");
-                    add(at, indexed_access(base, obs.offset, obs.field.offset, indexed.address_width.bits(), None, obs));
+                    let mut access = indexed_access(base, obs.offset, obs.field.offset, indexed.address_width.bits(), None, obs);
+                    if obs.index_kind == IndexKind::Value && obs.count_bound.is_some() && !access.write
+                        && matches!(access.width, 32 | 64) && let (owner, Site::Inst(block, _)) = at {
+                        access.local_guard_upper = analysis.ranges[&owner].local_guard_upper(&fs[&owner], block, obs.index);
+                    }
+                    add(at, access);
                 }
             }
         }
@@ -706,6 +712,11 @@ pub(super) fn summarize(
             entry: entry.into(),
             blocks: count(f.blocks.len()),
             ops: count(f.blocks.iter().map(|b| b.insts.len()).sum()),
+            arithmetic_candidate: f.blocks.iter().any(|b| {
+                use ir_core::ast::Binary;
+                matches!(b.term, Term::BranchIf { .. }) || b.insts.iter().any(|inst|
+                    matches!(inst.op, Op::Binary(Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem)))
+            }),
             param_fields, param_fields_truncated,
             inputs,
             direct_inputs: local.direct_inputs.iter().map(|r| r.0).collect(),
