@@ -112,7 +112,9 @@ fn bind<'a>(row: impl Fn(usize) -> &'a FunctionSummary, leaf: usize, n: usize, p
 #[serde(deny_unknown_fields)]
 pub(crate) struct Graph {
     links: Vec<Link>,
-    proofs: Vec<(usize,[u8;32])>,
+    proofs: Vec<[u8;32]>,
+    payload_incomplete: bool,
+    catalog_incomplete: bool,
     work_truncated: bool,
     depth_truncated: bool,
     #[serde(skip)]
@@ -145,21 +147,11 @@ mod tests {
     }
 }
 
-fn sha(value: impl Serialize) -> [u8;32] {
-    let mut hash = crate::session::sha256::Sha256::new();
-    serde_json::to_writer(&mut hash,&value).expect("index query facts serialize");
-    hash.finish()
-}
-
-fn proof(row: &FunctionSummary) -> Option<[u8;32]> {
-    (!row.field_deps.is_empty() || row.field_deps_truncated || row.caller_ranges.is_some()
-        || row.return_range.is_some() || !row.call_observations.is_empty() || row.entry_coverage.is_some()
-        || row.calls.iter().any(|e| !e.args.is_empty())).then(|| sha(row))
-}
-
 impl Graph {
-    pub(crate) fn certificate(&self) -> String {
-        sha(self).iter().map(|b| format!("{b:02x}")).collect()
+    pub(crate) fn certificate(&self, selectors:&Selectors, objects:impl Serialize,
+        annotations:&ir_analysis::project::Annotations) -> String {
+        crate::session::sha256::serialized((selectors,objects,annotations,self))
+            .iter().map(|b| format!("{b:02x}")).collect()
     }
 
     pub(crate) fn build(index: &Index, ordinals: &[usize]) -> Self {
@@ -172,13 +164,21 @@ impl Graph {
         for owner in 0..ordinals.len() {
             let f = row(owner);
             graph.work_truncated |= f.field_deps_truncated || f.param_fields_truncated || f.method_slots_truncated || f.call_args_truncated;
-            if let Some(hash) = proof(f) { graph.proofs.push((owner,hash)); }
+            graph.payload_incomplete |= f.field_payload_incomplete;
+            graph.catalog_incomplete |= f.failure.is_some() || f.local_unresolved || f.unmodeled
+                || f.effects.unknown_call || f.effects.unresolved_indirect || f.effects.unknown_write
+                || f.calls.iter().any(|e| e.kind.independent_target() || e.kind == crate::EdgeKind::DirectExternal)
+                || f.indirect_sites.iter().flatten().any(|s| s.kind == crate::SiteKind::ComputedCall
+                    || s.completeness != crate::Completeness::Exhaustive);
+            // Empty adjacency is a claim too. Commit every row, not just
+            // rows for which a dependency happened to be recovered.
+            graph.proofs.push(crate::session::sha256::serialized(f));
             for (i,c) in f.calls.iter().enumerate().filter(|(_,c)| c.kind.is_direct()) {
                 if work == 0 { graph.work_truncated = true; break; }
                 work -= 1;
                 if let Ok(slot) = ordinals.binary_search_by_key(&c.target, |&j| index.functions[j].entry) {
                     incoming.entry(slot).or_default().push((owner,i));
-                }
+                } else { graph.catalog_incomplete = true; }
             }
         }
         for slot in 0..ordinals.len() {
@@ -237,7 +237,7 @@ impl Graph {
 
     pub(crate) fn validate(&self, count: usize) -> Result<(), String> {
         if self.links.len() > MAX_LINKS || !self.links.is_sorted_by(|a,b| a < b)
-            || !self.proofs.is_sorted_by(|a,b| a.0 < b.0) || self.proofs.last().is_some_and(|p| p.0 >= count)
+            || self.proofs.len() != count
             || self.links.iter().any(|l| l.0 >= count || l.1 >= crate::MAX_FIELD_DEPS
                 || l.4.len() > MAX_CHAIN || l.4.iter().any(|&(slot,_)| slot >= count)) {
             return Err("invalid field dependency directory".into());
@@ -246,8 +246,9 @@ impl Graph {
     }
 
     pub(crate) fn check(&self, slot: usize, row: &FunctionSummary) -> Result<(), String> {
-        let stored = self.proofs.binary_search_by_key(&slot,|p| p.0).ok().map(|i| self.proofs[i].1);
-        if stored != proof(row) { return Err("query directory disagrees with body".into()); }
+        if self.proofs.get(slot) != Some(&crate::session::sha256::serialized(row)) {
+            return Err("query directory disagrees with body".into());
+        }
         Ok(())
     }
 
@@ -286,7 +287,8 @@ impl Graph {
             };
             if matches { queue.push_back((k,None,0)); seen.insert(k); }
         }
-        let mut plan = Plan { steps: Vec::new(), work_truncated:self.work_truncated, depth_truncated:self.depth_truncated, pointer_bits };
+        let mut plan = Plan { steps: Vec::new(), work_truncated:self.work_truncated, depth_truncated:self.depth_truncated,
+            payload_incomplete:self.payload_incomplete, catalog_incomplete:self.catalog_incomplete, pointer_bits };
         let max_depth = options.hops.unwrap_or(1);
         while let Some((key,parent,depth)) = queue.pop_front() {
             if depth == max_depth { plan.depth_truncated = true; continue; }
@@ -305,7 +307,10 @@ impl Graph {
     }
 }
 
-pub(crate) struct Plan { steps: Vec<(Link,Option<usize>,usize)>, work_truncated: bool, depth_truncated: bool, pointer_bits: Option<u16> }
+pub(crate) struct Plan {
+    steps: Vec<(Link,Option<usize>,usize)>, work_truncated: bool, depth_truncated: bool,
+    payload_incomplete: bool, catalog_incomplete: bool, pointer_bits: Option<u16>,
+}
 
 #[derive(Serialize)]
 struct Hop<'a> {
@@ -353,17 +358,18 @@ impl Plan {
         }
         const SCOPE: &str = "Observed payload flow, not execution or alias proof. Affine direction is relative to the source before modular wrap. Vtable membership is conditional.";
         let (work_truncated, depth_truncated) = (self.work_truncated, self.depth_truncated);
-        let truncated = work_truncated || depth_truncated;
+        let (payload_incomplete,catalog_incomplete) = (self.payload_incomplete,self.catalog_incomplete);
+        let truncated = work_truncated || depth_truncated || payload_incomplete || catalog_incomplete;
         if options.json {
             #[derive(Serialize)]
             struct Report<'a> { query: &'static str, selector: &'a str, direction: &'a str, effect: &'a str, scope: &'static str,
-                truncated: bool, work_truncated:bool, depth_truncated:bool, hops: Vec<Hop<'a>> }
+                truncated: bool, work_truncated:bool, depth_truncated:bool, payload_incomplete:bool, catalog_incomplete:bool, hops: Vec<Hop<'a>> }
             crate::display::write_address_json(out,&Report { query:"field-deps",selector,direction,effect:filter,scope:SCOPE,
-                truncated,work_truncated,depth_truncated,hops })
+                truncated,work_truncated,depth_truncated,payload_incomplete,catalog_incomplete,hops })
                 .map_err(|e| e.to_string())?;
             writeln!(out).map_err(|e| e.to_string())
         } else {
-            writeln!(out,"Field dependencies {selector} {direction} effect={filter} truncated={truncated} work_truncated={work_truncated} depth_truncated={depth_truncated}\n{SCOPE}").map_err(|e|e.to_string())?;
+            writeln!(out,"Field dependencies {selector} {direction} effect={filter} truncated={truncated} work_truncated={work_truncated} depth_truncated={depth_truncated} payload_incomplete={payload_incomplete} catalog_incomplete={catalog_incomplete}\n{SCOPE}").map_err(|e|e.to_string())?;
             for h in hops {
                 writeln!(out,"  hop={} id={} parent={:?} {} {} {} {:?} amount={} may_wrap={} {:x?} {:x?} -> {:x?} {:x?} call={:x?}",
                     h.hop,h.id,h.parent,h.function,h.name,h.provenance,h.effect,h.amount,h.may_wrap,h.read,h.read_site,h.write,h.write_site,h.call_path).map_err(|e|e.to_string())?;

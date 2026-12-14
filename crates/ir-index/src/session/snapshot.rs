@@ -103,7 +103,7 @@ impl Snapshot {
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
         let Directory { header: cache_header, annotations, objects, selectors, dependencies, stats, slots, linked_dispatch } = serde_json::from_slice(json)?;
         dependencies.validate(selectors.body_count()).map_err(invalid)?;
-        let certified = dependencies.certificate() == query_digest;
+        let certified = dependencies.certificate(&selectors,&objects,&annotations) == query_digest;
         Index::validate_slots(&slots).map_err(invalid)?;
         if linked_dispatch.iter().any(|t| t.targets.iter().enumerate()
             .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
@@ -175,7 +175,6 @@ impl Snapshot {
             }
             body.validate_row(&self.index.header).map_err(invalid)?;
             self.dependencies.check(slot, &body).map_err(invalid)?;
-            if !self.certified { return Err(invalid("query evidence disagrees with source archive")); }
             body.validate_linked_row(&self.index.linked_dispatch, &self.windows).map_err(invalid)?;
             if body.slot_claims().any(|claim| self.slots.binary_search(&claim).is_err()) {
                 return Err(invalid("query body disagrees with immutable slot directory"));
@@ -185,8 +184,13 @@ impl Snapshot {
         Ok(())
     }
 
+    pub(super) fn require_certificate(&self) -> Result<(),String> {
+        if !self.certified { return Err("query directory disagrees with source archive".into()); }
+        Ok(())
+    }
+
     pub(super) fn query_dependencies(&mut self, value: &str, options: QueryOptions<'_>, out: &mut impl Write) -> Result<(), String> {
-        if !self.certified { return Err("field dependency directory disagrees with source archive".into()); }
+        self.require_certificate()?;
         let plan = self.dependencies.plan(&self.index,&self.selectors,value,options)?;
         for slot in plan.slots() { self.decode(slot).map_err(|e| e.to_string())?; }
         plan.render(|i| &self.decoded[&i],value,options,out)
@@ -195,6 +199,7 @@ impl Snapshot {
     pub(super) fn query_function(
         &mut self, value: &str, hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,
     ) -> Result<(), String> {
+        self.require_certificate()?;
         let entry = self.selectors.select(&self.index, value)?;
         let body = if let Some(slot) = self.selectors.body_slot(entry) {
             self.decode(slot).map_err(|e| format!("{entry}: {e}"))?;
@@ -372,7 +377,7 @@ mod tests {
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source,&archive)?;
-        for mutation in 0..9 {
+        for mutation in 0..10 {
             let mut changed = index.clone();
             let f = &mut changed.functions[0];
             match mutation {
@@ -384,6 +389,7 @@ mod tests {
                 5 => f.caller_ranges.as_mut().expect("caller").registers[0].known_zero = 1,
                 6 => f.caller_ranges.as_mut().expect("caller").callers_closed = true,
                 8 => { f.caller_ranges.as_mut().expect("caller").callers_closed = true; f.unknown_callers = false; }
+                9 => f.field_deps.clear(),
                 _ => f.caller_ranges.as_mut().expect("caller").sites = 2,
             }
             let bytes = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?,&serde_json::to_string(f)?);
@@ -437,6 +443,27 @@ mod tests {
     }
 
     #[test]
+    fn repaired_directory_cannot_redirect_even_an_empty_named_plan() -> Result<(),Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("source");
+        let cache = tmp.path().join("cache");
+        let mut index = crate::tests::delegation_fixture();
+        let mut archive = Vec::new();
+        index.write(&mut archive)?;
+        std::fs::write(&source,&archive)?;
+        let fingerprint = digest(&archive);
+        // No adjacency for this object at either address. A checksum repair
+        // cannot allow a forged name to select an empty set of witnesses.
+        index.objects.iter_mut().find(|o| o.name == "Pointer").expect("named object").base = 0x800;
+        write_snapshot(index,fingerprint,&mut File::create(&cache)?)?;
+        let mut session = WorkspaceSession::open_with_cache(&source,&cache)?;
+        let mut output = Vec::new();
+        let err = session.query("--field-deps",Some("Pointer"),&mut output).expect_err("redirected selector");
+        assert!(err.contains("source archive") && output.is_empty(),"{err}");
+        Ok(())
+    }
+
+    #[test]
     fn both_readers_validate_field_and_guard_geometry() -> Result<(), Box<dyn std::error::Error>> {
         use crate::{FieldGuard, ParamField, Pc};
         let dir = tempfile::tempdir()?;
@@ -447,6 +474,7 @@ mod tests {
                 Default::default()), contracts: vec![] },
             functions: vec![FunctionSummary { entry: Pc(0, 0x1000), name: "field".into(), blocks: 2, ops: 3,
                 inputs: vec![0, 1], method_slots: vec![(0x5000, 0)],
+                field_deps:vec![crate::FieldDep { write:crate::FieldRef::Parameter(0),read:None,effect:crate::Mutation::Zero,amount:0 }],
                 param_fields: vec![ParamField { site: (1, 0), register: 0, offset: 4, width: 32, write: true,
                     arithmetic: Default::default(),
                     source: None, type_hint: None, guarded: false,
@@ -484,6 +512,7 @@ mod tests {
                     });
                     f.method_slots.clear();
                     f.param_fields.clear();
+                    f.field_deps.clear();
                     match mutation {
                         9 => f.failure = Some("failed".into()),
                         10 => f.unmodeled_here = true,
@@ -527,6 +556,7 @@ mod tests {
         // A body cannot create its own ABI by claiming arbitrary input lanes.
         let body = serde_json::to_string(&unknown.functions[0])?;
         unknown.functions[0].param_fields.clear();
+        unknown.functions[0].field_deps.clear();
         unknown.functions[0].method_slots.clear();
         let mut clean = Vec::new();
         unknown.write(&mut clean)?;
@@ -676,6 +706,14 @@ mod tests {
         Ok(())
     }
 
+    // Keep the body and source-side certificate in agreement when testing
+    // the independent semantic validators, including deliberately bad rows.
+    fn replace_first(archive:&[u8], original:&Index, changed:&Index) -> Result<String,Box<dyn std::error::Error>> {
+        Ok(std::str::from_utf8(archive)?
+            .replacen(&serde_json::to_string(&original.functions[0])?,&serde_json::to_string(&changed.functions[0])?,1)
+            .replacen(&original.query_digest(),&changed.query_digest(),1))
+    }
+
     #[test]
     fn targeted_linked_rows_check_slot_geometry_and_target_window() -> Result<(), Box<dyn std::error::Error>> {
         use crate::{Pc, whole::LinkedLibrary};
@@ -760,7 +798,9 @@ mod tests {
                     block: Some(0), source: Some(entry), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
                     completeness: crate::Completeness::Corroborated, location: None, targets, reason: None, evidence,
                 }]);
-                write_snapshot(forged, digest(&archive), &mut File::create(&cache)?)?;
+                let text = replace_first(&archive,&index,&forged)?;
+                std::fs::write(&source,&text)?;
+                write_snapshot(forged, digest(text.as_bytes()), &mut File::create(&cache)?)?;
                 let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
                 let mut out = Vec::new();
                 let result = session.query("--function", Some("entry"), &mut out);
@@ -827,10 +867,11 @@ mod tests {
                     row.transitive_globals.writes = vec![crate::GlobalSpan::UnknownGlobal];
                 }
             }
-            let text = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?, &serde_json::to_string(row)?);
+            let text = replace_first(&archive,&index,&altered)?;
             let decoded = Index::read(text.as_bytes());
             assert_eq!(decoded.is_ok(), matches!(case, 3 | 9), "archive case {case}: {:?}", decoded.err());
-            write_snapshot(altered, digest(&archive), &mut File::create(&cache)?)?;
+            std::fs::write(&source,&text)?;
+            write_snapshot(altered, digest(text.as_bytes()), &mut File::create(&cache)?)?;
             let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
             let result = session.query("--function", Some("Caller"), &mut Vec::new());
             assert_eq!(result.is_ok(), matches!(case, 3 | 9), "QIDX case {case}: {result:?}");
@@ -851,7 +892,6 @@ mod tests {
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
-        let fingerprint = digest(&archive);
         // The body and directory digests match. A targeted query must
         // still reject impossible linked evidence without opening all rows.
         for completeness in [crate::Completeness::Exhaustive, crate::Completeness::Corroborated] {
@@ -871,15 +911,17 @@ mod tests {
                     slot: Some(crate::DispatchSlot { offset: 0, vptr: Some(0) }), ..Default::default()
                 },
             }]);
-            write_snapshot(forged, fingerprint, &mut File::create(&cache)?)?;
+            let text = replace_first(&archive,&index,&forged)?;
+            std::fs::write(&source,&text)?;
+            write_snapshot(forged, digest(text.as_bytes()), &mut File::create(&cache)?)?;
             let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
             let mut out = Vec::new();
             let error = session.query("--function", Some("entry"), &mut out).expect_err("invalid cached witness");
             assert!(error.contains("invalid linked export witness") && out.is_empty(), "{error}");
         }
         for (invalid_geometry, expected) in [(false, "proved-receipt mark"), (true, "invalid address or access width")] {
-            let mut index = index.clone();
-            let row = &mut index.functions[0];
+            let mut altered = index.clone();
+            let row = &mut altered.functions[0];
             if invalid_geometry {
                 row.blocks = 1;
                 row.ops = 1;
@@ -891,8 +933,11 @@ mod tests {
             } else {
                 row.proved_receipt_here = true;
             }
+            let text = replace_first(&archive,&index,&altered)?;
+            std::fs::write(&source,&text)?;
+            let fingerprint = digest(text.as_bytes());
             let mut cursor = io::Cursor::new(Vec::new());
-            write_snapshot(index, fingerprint, &mut cursor)?;
+            write_snapshot(altered, fingerprint, &mut cursor)?;
             let mut bytes = cursor.into_inner();
             if invalid_geometry {
                 // Change only the body, then repair both digests. The cache's

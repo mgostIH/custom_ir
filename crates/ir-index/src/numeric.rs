@@ -15,6 +15,29 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(rename_all="snake_case")]
 pub enum EntryCoverage { Root, AddressTaken, Internal }
 
+/// Inputs to the coverage join, collected from the loader and code/data
+/// literals, not inferred from the published classification. Every member
+/// carries the same commitment to the complete, ordered catalog.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryWitness {
+    root: bool,
+    escaped: bool,
+    catalog: [u8;32],
+}
+
+fn catalog_digest(rows: &[FunctionSummary]) -> [u8;32] {
+    let mut hash = crate::session::sha256::Sha256::new();
+    for row in rows {
+        let w = row.entry_witness.expect("complete witness inventory");
+        serde_json::to_writer(&mut hash,&(row.entry,w.root,w.escaped,row.entry_coverage,
+            &row.calls,&row.call_facts,&row.call_observations,&row.returns,&row.return_range,
+            &row.data_refs,&row.field_deps,&row.indirect_sites,&row.method_slots))
+            .expect("catalog evidence serializes");
+    }
+    hash.finish()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReturnRange {
@@ -78,7 +101,10 @@ impl CallerRanges {
 impl FunctionSummary {
     pub(crate) fn validate_numeric(&self, model: Option<(&dyn Lifter, &Abi<'_>)>) -> Result<(), String> {
         if self.caller_ranges.is_none() && self.return_range.is_none() && self.call_observations.is_empty()
-            && self.entry_coverage.is_none() { return Ok(()); }
+            && self.entry_coverage.is_none() && self.entry_witness.is_none() { return Ok(()); }
+        if self.entry_coverage.is_some() != self.entry_witness.is_some() {
+            return Err(format!("missing loader or coverage witness at {}",self.entry));
+        }
         let (lifter, abi) = model.ok_or("unknown scalar register model")?;
         let invalid = |facts: &[RegisterFact]| facts.is_empty() || facts.len() > 32
             || !facts.is_sorted_by_key(|f| f.register) || facts.iter().any(|f| {
@@ -108,17 +134,39 @@ impl FunctionSummary {
 
 /// A control destination is not an address-taken use. Non-control immediates
 /// (including canonical folded constants) and edge payloads may be.
-pub(crate) fn data_literals(f: &ir_core::ast::Function) -> Vec<u64> {
-    use ir_core::ast::{Op, Operand};
+pub(crate) fn data_literals(f: &ir_core::ast::Function, abi: &Abi<'_>) -> Vec<u64> {
+    use ir_core::ast::{Op, Operand, Term};
     let mut values = Vec::new();
+    // Classify uses, not definitions. A shared SSA constant consumed by
+    // both the PC flush and a store is still a data literal.
+    let constants: BTreeMap<_,_> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|inst| {
+        let Op::Const(v) = &inst.op else { return None };
+        Some((inst.results[0].id,v))
+    }).collect();
+    let mut record = |arg:&Operand| {
+        let bits = match arg {
+            Operand::Imm(v) => Some(v),
+            Operand::Value(id) => constants.get(id).copied(),
+        };
+        if let Some(v) = bits && v.width().bits() <= 64 { values.push(v.low_u64()); }
+    };
     for b in &f.blocks {
-        for inst in &b.insts {
-            if let Op::Const(v) = &inst.op && v.width().bits() <= 64 { values.push(v.low_u64()); }
+        let mut flush = match &b.term {
+            Term::Call { target,.. } | Term::IndirectJump { target,.. } => Some(Some(target)),
+            Term::Jump(_) => Some(None),
+            Term::Return(args) => { args.iter().for_each(&mut record); None }
+            Term::BranchIf { cond,.. } => { record(cond); None }
+            Term::TrapExit(_) => None,
+        };
+        for inst in b.insts.iter().rev() {
+            if matches!(inst.op, Op::WriteReg(reg,_) if Some(reg) == abi.program_counter)
+                && flush.take().is_some_and(|target| target.is_none_or(|t| inst.args.first() == Some(t))) {
+                continue;
+            }
+            if matches!(inst.op, Op::ReadReg(reg,_) if Some(reg) == abi.program_counter) { flush = None; }
+            inst.args.iter().for_each(&mut record);
         }
-        let args = b.insts.iter().flat_map(|inst| &inst.args).chain(b.term.edges().flat_map(|e| &e.args));
-        for arg in args {
-            if let Operand::Imm(v) = arg && v.width().bits() <= 64 { values.push(v.low_u64()); }
-        }
+        b.term.edges().flat_map(|e| &e.args).for_each(&mut record);
     }
     values.sort_unstable();
     values.dedup();
@@ -213,16 +261,27 @@ fn projections(rows: &[FunctionSummary], abi: &Abi<'_>, exposed: &BTreeSet<Pc>) 
 
 pub(crate) fn validate(index: &crate::Index, abi: &Abi<'_>) -> Result<(),String> {
     let rows = &index.functions;
-    if !rows.iter().any(|f| f.entry_coverage.is_some() || f.caller_ranges.is_some() || !f.call_observations.is_empty()) { return Ok(()); }
+    if !rows.iter().any(|f| f.entry_coverage.is_some() || f.caller_ranges.is_some() || f.return_range.is_some()
+        || !f.call_observations.is_empty()) { return Ok(()); }
     let mut exposed = BTreeSet::new();
     if rows.iter().any(|f| f.entry_coverage.is_some()) {
-        if !complete_rows(rows) || rows.iter().any(|f| f.entry_coverage.is_none())
-            || !rows.iter().any(|f| f.entry_coverage == Some(EntryCoverage::Root)) {
+        if !complete_rows(rows) || !rows.is_sorted_by_key(|r| r.entry)
+            || rows.iter().any(|f| f.entry_witness.is_none())
+            || !rows.iter().any(|f| f.entry_witness.is_some_and(|w| w.root)) {
             return Err("incomplete loader or exposure coverage".into());
         }
+        let catalog = catalog_digest(rows);
         exposures(rows,abi,&mut exposed);
         exposed.extend(index.exports.iter().flat_map(|e| &e.symbols).filter_map(|s| s.entry));
         for f in rows {
+            let w = f.entry_witness.expect("checked above");
+            if w.escaped { exposed.insert(f.entry); }
+            let expected = if w.root { EntryCoverage::Root }
+                else if exposed.contains(&f.entry) { EntryCoverage::AddressTaken }
+                else { EntryCoverage::Internal };
+            if w.catalog != catalog || f.entry_coverage != Some(expected) {
+                return Err(format!("unbound entry coverage at {}",f.entry));
+            }
             let calls: BTreeSet<_> = f.call_facts.direct.iter().filter_map(|&(_,target,pc)| Some((target,pc?))).collect();
             if f.calls.iter().any(|e| e.kind.is_direct() && !calls.contains(&(e.target,e.source))) {
                 return Err(format!("missing incoming direct call evidence at {}",f.entry));
@@ -240,19 +299,6 @@ pub(crate) fn validate(index: &crate::Index, abi: &Abi<'_>) -> Result<(),String>
                 && let Some(pc) = f.call_facts.direct[i].2 && f.calls.iter().any(|e| e.kind.is_direct() && e.source == pc
                     && e.target == target && e.args.iter().any(|a| a.register == r && matches!(a.value,CallArgValue::Const { v } if !value.contains(v)))) {
                 return Err("numeric observation contradicts direct call arguments".into());
-            }
-        }
-    }
-    // A replay record is pre-join, but its per-site observations and
-    // normal-return facts are unchanged by joining other components.
-    if let Some(reuse) = &index.reuse {
-        let published: BTreeMap<_,_> = rows.iter().map(|r| (r.entry,r)).collect();
-        for table in std::iter::once(reuse).chain(reuse.leaf.as_deref()) {
-            for row in table.components.iter().flat_map(crate::whole::SccRecord::rows) {
-                if let Some(f) = published.get(&row.entry) && (row.call_observations != f.call_observations
-                    || row.return_range != f.return_range) {
-                    return Err(format!("replay observations disagree with function {}",row.entry));
-                }
             }
         }
     }
@@ -276,6 +322,7 @@ pub(crate) fn refit(rows: &mut [FunctionSummary], abi: &Abi<'_>) {
     if rows.iter().any(|f| f.entry_coverage.is_some()) && !complete_rows(rows) {
         for f in rows {
             f.entry_coverage = None;
+            f.entry_witness = None;
             f.caller_ranges = CallerRanges::project(f,abi,false);
             f.unknown_callers = true;
         }
@@ -285,9 +332,9 @@ pub(crate) fn refit(rows: &mut [FunctionSummary], abi: &Abi<'_>) {
 pub(crate) fn join(rows: &mut [FunctionSummary], abi: &Abi<'_>, roots: &BTreeMap<Address, String>,
     exports: Option<&BTreeSet<Address>>, complete: bool, (rom,data): (&ReadOnlyImage<'_>,Option<&ReadOnlyImage<'_>>),
     mut exposed: BTreeSet<Pc>) {
-    if complete && complete_rows(rows) && rows.len() > roots.len() {
+    if complete && !roots.is_empty() && complete_rows(rows) && rows.len() > roots.len()
+        && roots.keys().all(|root| rows.binary_search_by_key(&Pc::from(*root),|f| f.entry).is_ok()) {
         let addresses: BTreeSet<_> = rows.iter().map(|f| f.entry).collect();
-        exposures(rows,abi,&mut exposed);
         let mut mark = |v| {
             if let Some(pc) = (abi.code_pointer)(v).map(Pc::from).filter(|pc| addresses.contains(pc)) { exposed.insert(pc); }
         };
@@ -301,12 +348,19 @@ pub(crate) fn join(rows: &mut [FunctionSummary], abi: &Abi<'_>, roots: &BTreeMap
                 mark(u64::from_le_bytes(raw));
             }
         }
+        exposed.extend(exports.into_iter().flatten().copied().map(Pc::from));
         for f in rows.iter_mut() {
-            let entry = f.entry.into();
-            f.entry_coverage = Some(if roots.contains_key(&entry) { EntryCoverage::Root }
-                else if exports.is_some_and(|s| s.contains(&entry)) || exposed.contains(&f.entry) { EntryCoverage::AddressTaken }
+            f.entry_witness = Some(EntryWitness { root:roots.contains_key(&f.entry.into()),
+                escaped:exposed.contains(&f.entry),catalog:[0;32] });
+        }
+        exposures(rows,abi,&mut exposed);
+        for f in rows.iter_mut() {
+            f.entry_coverage = Some(if roots.contains_key(&f.entry.into()) { EntryCoverage::Root }
+                else if exposed.contains(&f.entry) { EntryCoverage::AddressTaken }
                 else { EntryCoverage::Internal });
         }
+        let catalog = catalog_digest(rows);
+        for f in rows.iter_mut() { f.entry_witness.as_mut().expect("installed above").catalog = catalog; }
     }
     let mut expected = projections(rows,abi,&exposed);
     for f in rows {
@@ -330,6 +384,15 @@ mod tests {
         let roots = BTreeMap::from([(root.into(),"root".into())]);
         join(&mut rows,&arch_mips::O32,&roots,None,true,(&image,None),BTreeSet::new());
         assert_eq!(rows[1].entry_coverage,Some(EntryCoverage::AddressTaken));
+        let mut forged = crate::Index { functions:rows.to_vec(),..Default::default() };
+        forged.functions[1].entry_coverage = Some(EntryCoverage::Internal);
+        assert!(validate(&forged,&arch_mips::O32).is_err());
+        forged.functions[1].entry_witness.as_mut().expect("witness").escaped = false;
+        assert!(validate(&forged,&arch_mips::O32).is_err());
+        let mut rows = [FunctionSummary { entry:root,..Default::default() },FunctionSummary {entry,..Default::default()}];
+        join(&mut rows,&arch_mips::O32,&BTreeMap::from([(Address::from(Pc(root.0,12)),"missing".into())]),
+            None,true,(&image,None),BTreeSet::new());
+        assert!(rows.iter().all(|r| r.entry_coverage.is_none()));
         Ok(())
     }
 }

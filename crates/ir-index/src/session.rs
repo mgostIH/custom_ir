@@ -148,6 +148,7 @@ impl WorkspaceSession {
         }
         if option == "--list-functions" && let Backing::Seekable(snapshot) = &self.backing {
             if arg.is_some() { return Err("--list-functions takes no argument".into()); }
+            snapshot.require_certificate()?;
             return snapshot.selectors.list_functions(&snapshot.index, project, options, out);
         }
         if project.is_none() && options.overlay.is_none() && matches!(option, "--function" | "--address" | "--symbol") {

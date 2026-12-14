@@ -220,6 +220,7 @@ fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) 
 
 #[derive(Debug)]
 pub(crate) struct CheckRoot {
+    pub admission: ImageAdmission,
     pub boot_entry:u64,
     pub mapping:ir_index::GlobalRegion,
     pub function: ir_core::ast::Function,
@@ -287,7 +288,7 @@ pub(crate) fn check_loaded_root_with_hook(
         (false, None) => discover(&[root], &O32, &[], limits, decode, None)?,
     };
     let function = discovery.functions.remove(&root).ok_or("no lifted root function")?;
-    Ok(CheckRoot { boot_entry:image.entry.pc,mapping:ir_index::GlobalRegion { start:span.start,end:span.end },
+    Ok(CheckRoot { admission:ImageAdmission::from_ranges(code,&[]),boot_entry:image.entry.pc,mapping:ir_index::GlobalRegion { start:span.start,end:span.end },
         function, entry: root, digest, provenance: discovery.provenance.remove(&root).unwrap_or_default(),
         reentry_call: discovery.reentry_call(root) })
 }

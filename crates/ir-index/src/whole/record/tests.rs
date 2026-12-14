@@ -223,7 +223,73 @@ fn affine_requires_the_exact_indexed_base_and_calls_keep_payload_gaps_visible() 
     assert_eq!(effect(8200).effect,Computed);
     assert!(effect(8200).read.is_some() && Computed.may_wrap());
     assert_eq!(effect(8204).effect,Masked);
-    assert!(row.field_deps_truncated && effect(8208).read.is_none());
+    assert!(row.field_payload_incomplete && effect(8208).read.is_none());
+    Ok(())
+}
+
+#[test]
+fn wrapping_and_narrowed_minima_are_not_clamps() -> Result<(),String> {
+    let owner = at(0x1000);
+    let fs = BTreeMap::from([(owner,parse("fn @minimum() -> () { entry:
+        %x: bv8 = read_mem[bv8, le, align=1] 8192:bv32
+        %n: bv8 = add %x, 1:bv8
+        %small: bv1 = ult %n, 10:bv8
+        %sat: bv8 = select %small, %n, 10:bv8
+        write_mem[bv8, le, align=1] 8193:bv32, %sat
+        %wide: bv32 = read_mem[bv32, le, align=4] 8196:bv32
+        %lt: bv1 = ult %wide, 300:bv32
+        %min: bv32 = select %lt, %wide, 300:bv32
+        %byte: bv8 = trunc[bv8] %min
+        write_mem[bv8, le, align=1] 8194:bv32, %byte
+        ret }")?)]);
+    let analysis = analyze(&fs,&AAPCS)?;
+    let sources = BTreeMap::new();
+    let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
+    let records = summarize(&fs,&sources,&analysis,&region,&AAPCS)?;
+    let deps = &records[&owner].field_deps;
+    assert_eq!(deps.len(),2);
+    assert!(deps.iter().all(|d| d.read.is_some() && d.effect == crate::Mutation::Computed && d.effect.may_wrap()));
+    Ok(())
+}
+
+#[test]
+fn payload_and_catalog_gaps_survive_empty_forward_queries() -> Result<(),String> {
+    let owner = at(0x1000);
+    for barrier in ["","barrier[fence]"] {
+        let fs = BTreeMap::from([(owner,parse(&format!("fn @callee() -> () {{ entry:
+            {barrier}
+            %x: bv32 = read_reg[0, bv32]
+            write_mem[bv32, le, align=4] 8196:bv32, %x
+            ret }}"))?),
+            (at(0x1100),parse("fn @caller() -> () { entry:
+            %a: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+            write_reg[0, bv32] %a
+            call 0:bv32, 4096:bv32, done
+            done: ret }")?)]);
+        let analysis = analyze(&fs,&AAPCS)?;
+        let sources = BTreeMap::new();
+        let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
+        let records = summarize(&fs,&sources,&analysis,&region,&AAPCS)?;
+        assert!(records[&owner].field_payload_incomplete);
+        let mut index = crate::Index { functions:records.into_values().collect(),..Default::default() };
+        index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40),"gba",AAPCS.name,Default::default());
+        let query = |index:&crate::Index,direction,target| -> Result<serde_json::Value,String> {
+            let mut out = Vec::new();
+            index.query_with_options("--field-deps",Some(target),&mut out,None,None,crate::query::QueryOptions {
+                dep_direction:Some(direction),json:true,..Default::default()
+            })?;
+            serde_json::from_slice(&out).map_err(|e|e.to_string())
+        };
+        for (dir,addr) in [("forward","0x2000"),("backward","0x2004")] {
+            let report = query(&index,dir,addr)?;
+            assert_eq!(report["payload_incomplete"],true,"{report}");
+            assert_eq!(report["truncated"],true);
+        }
+        index.functions[0] = FunctionSummary { failure:Some("unavailable".into()),..Default::default() };
+        let report = query(&index,"forward","0x2000")?;
+        assert_eq!(report["catalog_incomplete"],true,"{report}");
+        assert_eq!(report["truncated"],true);
+    }
     Ok(())
 }
 

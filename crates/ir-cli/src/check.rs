@@ -276,6 +276,7 @@ pub(crate) struct Subject<'a, 'i> {
     pub(crate) label: String,
     pub(crate) entry: Option<Address>,
     image_sha1: Option<String>,
+    admission: Option<ir_index::ImageAdmission>,
     placement: ir_index::ImagePlacement,
     boot_mapping: Option<ir_index::GlobalRegion>,
     pub(crate) prepared: PreparedFunction<'a, 'i>,
@@ -544,6 +545,7 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<ReportSta
                 LiftMode { receipts: if project.is_some() { ReceiptUse::Project } else { ReceiptUse::Check },
                     solver: options.budget.map(|budget| (options.limits, budget)), bounded: true, phase: false })?;
             subject.image_sha1 = Some(crate::inspect::target::hex_digest(arch_common::image_sha1(&rom)));
+            subject.admission = options.caller_index.as_ref().map(|_| cartridge_admission(&cartridge,image.ranges()));
             report(out, options, &subject)
         }
         Source::Bound { .. } => unreachable!("MCP uses the startup-bound runner"),
@@ -555,7 +557,7 @@ fn report_standalone(out: &mut impl Write, options: &Options<'_>, function: Func
     let label = format!("standalone IR (@{})", function.name);
     let prepared = PreparedFunction::new(Cow::Owned(function), &image, None, options.ordinary_ram)?;
     let subject = Subject {
-        label, prepared, names: Some(names), entry: None, image_sha1: None, placement:Default::default(), boot_mapping:None, provenance: Provenance::new(),
+        label, prepared, names: Some(names), entry: None, image_sha1: None, admission:None, placement:Default::default(), boot_mapping:None, provenance: Provenance::new(),
         reentry_call: None,
         redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
@@ -581,12 +583,12 @@ pub(super) fn check_inline(out: &mut impl Write, (function, names): (Function, N
 fn with_n64_subject<T>(options: &Options<'_>, root: crate::n64::CheckRoot,
     use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let crate::n64::CheckRoot { function: f, entry: root, digest, provenance, reentry_call,boot_entry,mapping } = root;
+    let crate::n64::CheckRoot { function: f, entry: root, digest, provenance, reentry_call,boot_entry,mapping,admission } = root;
     let image = ReadOnlyImage::new(&[])?;
     let prepared = PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
     let aligned = options.source.aligned();
     let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
-        entry: Some(root), image_sha1: Some(digest), prepared, names: None, provenance, reentry_call,
+        entry: Some(root), image_sha1: Some(digest), admission:Some(admission), prepared, names: None, provenance, reentry_call,
         placement:ir_index::ImagePlacement::MappedBoot { entry:boot_entry, memory:ir_index::BootMemory::Mutable }, boot_mapping:Some(mapping),
         redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
@@ -629,6 +631,24 @@ impl Default for BoundOptions {
 impl BoundImage<'_, '_> {
     pub(super) fn abi(&self) -> &'static arch_common::Abi<'static> { image_abi(self.image) }
 
+    /// The arithmetic lifter uses concrete loader bytes, not the static
+    /// import model. Compute this once, outside the per-function budget.
+    pub(super) fn audit_admission(&self) -> Result<Option<ir_index::ImageAdmission>,String> {
+        Ok(match self.image {
+            Image::Elf(image) => LoadedExecutable::Elf(image).admission(None,&crate::eval::concrete_readonly(self.image)),
+            Image::Pe(image) => LoadedExecutable::Pe(image).admission(None,&crate::eval::concrete_readonly(self.image)),
+            Image::Real { .. } => {
+                let cartridge = self.cartridge.ok_or("numeric facts require a matched cartridge ELF and ROM")?;
+                Some(cartridge_admission(cartridge,cartridge.readonly()))
+            }
+            Image::N64 { image,.. } => {
+                let span = image.kernel_range();
+                Some(ir_index::ImageAdmission::from_ranges(&[ir_analysis::project::CodeRange {
+                    context:arch_mips::MIPS.0,start:span.start,end:span.end }],&[]))
+            }
+        })
+    }
+
     pub(super) fn check(&self, out: &mut impl Write, root: BoundRoot<'_>, (flag, query): (&str, &str),
         settings: BoundOptions, format: crate::format::TextFormat, index: Option<&ir_index::Index>,
     ) -> Result<ReportStatus, String> {
@@ -662,7 +682,7 @@ impl BoundImage<'_, '_> {
             let lifter = crate::elf::analysis_lifter(false);
             let spans = crate::eval::concrete_readonly(self.image);
             return with_executable_subject(&options, entry, self.abi(), &spans,
-                (root.clone(), self.image.digest(), self.image.placement()), (false, None),
+                (root.clone(), self.image.digest(), self.image.placement(), None), (false, None),
                 |root, at| {
                     let mut unit = crate::eval::guard_loader_bytes(self.image, at, || match self.image {
                         Image::Elf(image) => executable::elf_decode(image, root, at, &lifter),
@@ -729,6 +749,7 @@ impl BoundImage<'_, '_> {
                     LiftMode { receipts: if receipts.is_some() { ReceiptUse::Project } else { ReceiptUse::Check },
                         solver: options.budget.map(|budget| (options.limits, budget)), bounded: true, phase })?;
                 subject.image_sha1 = Some(digest.clone());
+                subject.admission = options.caller_index.as_ref().map(|_| cartridge_admission(cartridge,readonly.ranges()));
                 use_subject(&subject)
             }
             Image::N64 { image, .. } => {
@@ -740,14 +761,47 @@ impl BoundImage<'_, '_> {
     }
 }
 
+fn cartridge_admission(cartridge:&ExecutableRom<'_, '_>, spans:&[(u64,&[u8])]) -> ir_index::ImageAdmission {
+    // Check discovery admits the executable map, without symbol extents.
+    ir_index::ImageAdmission::from_ranges(&crate::inspect::cartridge_code(cartridge),spans)
+}
+
 enum LoadedExecutable<'a> {
     Elf(&'a crate::elf::Executable),
     Pe(&'a crate::pe::Executable),
 }
 
+impl LoadedExecutable<'_> {
+    fn admission(&self, project:Option<&Project>, spans:&[(u64,&[u8])]) -> Option<ir_index::ImageAdmission> {
+        let (ranges,scopes) = match self {
+            Self::Elf(image) => (image.decode_ranges(),image.decode_scopes()),
+            Self::Pe(image) => (image.decode_ranges(),image.decode_scopes()),
+        };
+        let clipped = project.filter(|p| !p.manifest.code.is_empty()).map(|p| p.intersect_code(&ranges));
+        let admitted = clipped.as_deref().unwrap_or(&ranges);
+        // Replay refuses instructions overlapping synthetic loader bytes.
+        // A digest of nominal code ranges alone does not encode those holes.
+        if admitted.iter().any(|r| {
+            let len = (r.end-r.start) as usize;
+            match self {
+                Self::Elf(image) => image.overlaps_unverified_bytes(r.start,len),
+                Self::Pe(image) => image.overlaps_import_slot(r.start,len),
+            }
+        }) { return None; }
+        Some(ir_index::ImageAdmission::from_scoped_ranges(admitted,&scopes,spans))
+    }
+}
+
 fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bool,
     loaded: LoadedExecutable<'_>, (phase, project): (bool, Option<&Project>), use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
+    let admission = if options.caller_index.is_some() {
+        let spans = match &loaded {
+            LoadedExecutable::Elf(image) => image.eval_readonly(),
+            LoadedExecutable::Pe(image) => image.eval_readonly(),
+        };
+        loaded.admission(project,&project_spans(project,&spans))
+    } else { None };
     let mxcsr_note = if mxcsr { crate::elf::DEFAULT_MXCSR_NOTE } else { "" };
     let label = |kind: Kind, entry: Address, functions: &BTreeMap<Address, (String, u64)>, digest: &str| {
         let name = functions.get(&entry)
@@ -764,7 +818,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
             let spans = project_spans(project, &spans);
             let lifter = crate::elf::analysis_lifter(mxcsr);
             with_executable_subject(options, entry, Kind::Elf.target().abi(), &spans,
-                (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.placement()), (phase, project),
+                (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.placement(), admission), (phase, project),
                 |root, at| executable::elf_decode(image, root, at, &lifter), use_subject)
         }
         LoadedExecutable::Pe(image) => {
@@ -777,7 +831,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
             let lifter = crate::pe::analysis_lifter(mxcsr);
             let decoder = PeDecoder::new(image, &spans, &lifter, project)?;
             with_executable_subject(options, entry, Kind::Pe.target().abi(), &spans,
-                (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.placement()), (phase, project),
+                (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.placement(), admission), (phase, project),
                 |root, at| decoder.decode(root, at), use_subject)
         }
     }
@@ -786,10 +840,14 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
 #[allow(clippy::too_many_arguments)]
 fn with_executable_subject<T>(
     options: &Options<'_>, entry: Address, abi: &arch_common::Abi<'_>,
-    spans: &[(u64, &[u8])], (label, digest, placement): (String, &str, ir_index::ImagePlacement), (phase, project): (bool, Option<&Project>),
+    spans: &[(u64, &[u8])], (label, digest, placement, admission): (String, &str, ir_index::ImagePlacement, Option<ir_index::ImageAdmission>),
+    (phase, project): (bool, Option<&Project>),
     mut decode: impl FnMut(Address, Address) -> Result<Option<arch_common::Lifted>, String>,
     use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
+    if admission.is_some_and(|a| a.readonly_sha256 != ir_index::ImageAdmission::from_ranges(&[],spans).readonly_sha256) {
+        return Err("caller-range assumptions disagree with concrete immutable bytes".into());
+    }
     let limits = discovery_limits(true);
     let restricted = project.filter(|project| !project.manifest.code.is_empty());
     let decode = |root, address| {
@@ -807,7 +865,7 @@ fn with_executable_subject<T>(
     let readonly = ReadOnlyImage::new(spans)?;
     let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(abi), options.ordinary_ram)?;
     let subject = Subject {
-        entry: Some(entry), image_sha1: Some(digest.to_owned()), placement, boot_mapping:None, label, prepared, names: None, provenance,
+        entry: Some(entry), image_sha1: Some(digest.to_owned()), placement, admission, boot_mapping:None, label, prepared, names: None, provenance,
         reentry_call: discovered.reentry_call(entry),
         redirected_calls: discovered.take_redirected_calls(entry),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
@@ -1123,7 +1181,7 @@ fn lift_with_receipts<'a, 'i>(
                 spec_sha1: record.spec_sha1.clone(), receipt_sha1: record.receipt_sha1.clone(), verification: record.verification.clone() })
         }).collect()
     } else { Vec::new() };
-    Ok(Subject { entry: Some(root), image_sha1: None, placement:ir_index::ImagePlacement::Cartridge { load_base:gba_image::ROM },
+    Ok(Subject { entry: Some(root), image_sha1: None, admission:None, placement:ir_index::ImagePlacement::Cartridge { load_base:gba_image::ROM },
         boot_mapping:None, label, prepared, names: None, provenance: final_source, inlined, summarized, retained, windows,
         reentry_call: discovered.discovery().reentry_call(root), redirected_calls: Vec::new(), trampolines: recognized, guarded_calls, receipts })
 }
@@ -1361,6 +1419,7 @@ fn caller_premise<'a>(index: &'a ir_index::Index, subject: &Subject<'_, '_>, sou
     let mxcsr = matches!(source,Source::Bound { mxcsr:true,.. } | Source::Executable { assume_default_mxcsr:true,.. });
     if subject.boot_mapping.is_some_and(|region|
         contract.memory_regions != [region] || !contract.boot_rodata.is_empty() || contract.admission.readonly_sha256.is_some())
+        || subject.admission != Some(contract.admission)
         || !numeric_assumptions(contract,subject.placement,source.aligned(),mxcsr) {
         return Err("caller-range index mapping or analysis assumptions do not match check".into());
     }
@@ -2768,7 +2827,7 @@ mod tests {
             ret
         }")?;
         let subject = Subject {
-            entry: None, image_sha1: None, placement:Default::default(),boot_mapping:None, label: "guarded projection".into(),
+            entry: None, image_sha1: None, admission:None, placement:Default::default(),boot_mapping:None, label: "guarded projection".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: Vec::new(), retained: Vec::new(),
             reentry_call: None,
@@ -2810,7 +2869,7 @@ mod tests {
             ret
         }")?;
         let subject = Subject {
-            entry: None, image_sha1: None, placement:Default::default(),boot_mapping:None, label: "inlined caller".into(),
+            entry: None, image_sha1: None, admission:None, placement:Default::default(),boot_mapping:None, label: "inlined caller".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: vec!["callee".into()],
             reentry_call: None,

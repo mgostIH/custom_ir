@@ -38,7 +38,10 @@ modulo by zero (SAT with ir-eval replay verification). Re-lift the matching
 image (--real DIR requires the matched cartridge ELF and ROM). Skip declared
 bodies and open CFGs. Check up to 16 branches and 16 div/rem ops per function
 in context/PC order within each body. Prefer candidates with observed caller
-ranges. Conditional exclusions are separate from unconditional proofs.
+ranges. Only closed flat-memory exclusions are unconditional. Direct-call
+proofs assume private stack slots, indexed normal returns and no re-entry
+before the continuation. Numeric premises require matching immutable bytes
+and code admission.
 Default 16 functions (max 64), 2000000 SAT ticks across the request.
 
 ROM-table targets: scan indexed read-only dispatch tables over up to N
@@ -233,6 +236,9 @@ impl Request {
                 writeln!(out, "Lift attempts: {}/{}; prefiltered: {}{}", report.lift_attempts, report.max_lift_attempts,
                     report.prefiltered, if report.lift_limit_reached { " (attempt cap reached)" } else { "" }).map_err(|e| e.to_string())?;
                 for pc in &report.inspected { writeln!(out, "Inspected {pc}").map_err(|e| e.to_string())?; }
+                if !report.numeric_admitted {
+                    writeln!(out,"Index numeric facts withheld: immutable bytes or code admission differ").map_err(|e|e.to_string())?;
+                }
                 writeln!(out,"Observed caller ranges: {} inspected; conditional attempts: {}; branch exclusions: {} (showing {}, omitted {}, truncated={})",
                     report.range_inspections.len(),report.conditional_attempts,report.conditional_edge_count,report.conditional_edges.len(),
                     report.conditional_omitted,report.conditional_truncated).map_err(|e|e.to_string())?;
@@ -240,8 +246,9 @@ impl Request {
                     writeln!(out,"{pc} bb{block}: normal return range from {target} (not replay evidence)").map_err(|e|e.to_string())?;
                 }
                 for r in report.conditional_edges {
-                    writeln!(out,"{} bb{}: condition={} -> bb{} excluded under caller ranges only; callers_closed={:?}",
-                        r.function,r.block,r.dead_condition,r.dead_target,r.callers_closed).map_err(|e|e.to_string())?;
+                    writeln!(out,"{} bb{}: condition={} -> bb{} excluded conditionally; caller_ranges={} callers_closed={:?} return_ranges={} private_stack={} normal_continuation_no_reentry={}",
+                        r.edge.function,r.edge.block,r.edge.dead_condition,r.edge.dead_target,r.caller_ranges,r.edge.callers_closed,
+                        r.return_ranges,r.private_stack,r.normal_continuation_no_reentry).map_err(|e|e.to_string())?;
                 }
                 for r in report.dead_edges {
                     write!(out, "{} bb{}", r.function, r.block).map_err(|e| e.to_string())?;
@@ -340,6 +347,16 @@ struct DeadEdge {
 }
 
 #[derive(Serialize)]
+struct ConditionalEdge {
+    #[serde(flatten)]
+    edge: DeadEdge,
+    caller_ranges: bool,
+    return_ranges: bool,
+    private_stack: bool,
+    normal_continuation_no_reentry: bool,
+}
+
+#[derive(Serialize)]
 struct DivZero {
     matches_caller_ranges: Option<bool>,
     callers_closed: Option<bool>,
@@ -360,7 +377,8 @@ struct BranchReport {
     visited: usize,
     inspected: Vec<Pc>,
     range_inspections: Vec<(Pc,bool)>,
-    conditional_edges: Vec<DeadEdge>,
+    numeric_admitted: bool,
+    conditional_edges: Vec<ConditionalEdge>,
     conditional_attempts: usize,
     conditional_edge_count: usize,
     conditional_omitted: usize,
@@ -490,10 +508,11 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     let index = session.report_snapshot()?;
     let by_entry: BTreeMap<_,_> = index.functions.iter().map(|f| (f.entry,f)).collect();
     let mut functions: Vec<_> = index.functions.iter().filter(|f| selected.is_empty() || selected.contains(&f.entry)).collect();
-    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, f.caller_ranges.is_none(), f.entry));
+    let numeric_admitted = image.audit_admission()? == Some(index.header.semantic_contract.admission);
+    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, numeric_admitted && f.caller_ranges.is_none(), f.entry));
     if !selected.is_empty() && functions.len() != selected.len() { return Err("selector requires an indexed function body".into()); }
     let mut report = BranchReport { selected: functions.len(), max_functions, max_ticks,
-        max_lift_attempts: 4 * max_functions, ..Default::default() };
+        numeric_admitted, max_lift_attempts: 4 * max_functions, ..Default::default() };
     let budget = SolverBudget::new(Limits::default().max_calls, max_ticks);
     let exhausted = || matches!(budget.remaining(), (0, _) | (_, 0..=3));
     let policy = prune::Budget::default();
@@ -501,7 +520,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
         if exhausted() || report.visited == max_functions { break; }
         if f.declared_here || f.failure.is_some() || f.local_unresolved || f.unmodeled_here || f.effects.unknown_call
             || f.calls.iter().any(|c| c.kind == ir_index::EdgeKind::DirectExternal || c.kind == ir_index::EdgeKind::Direct
-                && by_entry.get(&c.target).is_none_or(|callee| callee.return_range.is_none()))
+                && (!numeric_admitted || by_entry.get(&c.target).is_none_or(|callee| callee.return_range.is_none())))
             || matches!(&image.image, Image::Elf(elf) if elf.linkage_stub(f.entry.1)) {
             report.prefiltered += 1;
             if !selected.is_empty() && report.skipped.len() < limit {
@@ -512,38 +531,49 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
         if report.lift_attempts == report.max_lift_attempts { report.lift_limit_reached = true; break; }
         report.lift_attempts += 1;
         let address = Address::from(f.entry);
-        // The matched return premise is derived under the index's ABI frame
-        // contract. Strict flat memory cannot recognize a saved return slot
-        // across even a conforming call. Keep ordinary checks strict.
-        let settings = BoundOptions { limits: policy.per_site,
-            private_stack: f.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct), ..Default::default() };
+        // A body with calls is eligible only for a conditional proof. A
+        // matched return bounds the normal continuation, not intermediate
+        // visits to this body by a callee or any of its descendants.
+        let conditional_call = f.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct);
+        let settings = BoundOptions { limits: policy.per_site, private_stack: conditional_call, ..Default::default() };
         let result = image.with_budget(address, settings, &budget, |subject| {
             if subject.entry != Some(address) { return Err("lifted entry context does not match index".into()); }
+            if !conditional_call && subject.prepared.frame().is_some() {
+                return Err("unconditional audit requires flat memory".into());
+            }
             let body = subject.prepared.function();
-            let tokens = ir_analysis::extract::CallTokens::collect(body,image.abi());
             let mut returns = Vec::new();
             let mut premises = Vec::new();
-            if let Some(open) = check::open_transfer_except(subject,image.abi(),|block,target| {
-                let target = Pc::from(target);
-                let Some(callee) = by_entry.get(&target) else { return false };
-                let Some(range) = &callee.return_range else { return false };
-                let Some(source) = subject.provenance.get(&Site::Term(block)).and_then(|b| b.last()).map(|i| Pc::from(i.address)) else { return false };
-                if callee.declared || callee.proved_receipt || callee.linked_library || target == f.entry
-                    || range.link_mode.is_some_and(|mode| tokens.bit(&body.blocks[block.0 as usize].term) != Some(mode))
-                    || !f.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct && e.target == target && e.source == source) {
-                    return false;
-                }
-                returns.extend(range.registers.iter().filter_map(|fact| Some((block,ir_core::ast::RegId(fact.register),fact.domain()?))));
-                premises.push((f.entry,block.0,target));
-                true
-            })? { return Err(open.to_string()); }
+            let open = if !conditional_call {
+                check::open_transfer(subject,image.abi())?
+            } else {
+                let tokens = ir_analysis::extract::CallTokens::collect(body,image.abi());
+                check::open_transfer_except(subject,image.abi(),|block,target| {
+                    let target = Pc::from(target);
+                    let Some(callee) = by_entry.get(&target) else { return false };
+                    let Some(range) = &callee.return_range else { return false };
+                    let Some(source) = subject.provenance.get(&Site::Term(block)).and_then(|b| b.last()).map(|i| Pc::from(i.address)) else { return false };
+                    if callee.declared || callee.proved_receipt || callee.linked_library || target == f.entry
+                        || range.link_mode.is_some_and(|mode| tokens.bit(&body.blocks[block.0 as usize].term) != Some(mode))
+                        || !f.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct && e.target == target && e.source == source) {
+                        return false;
+                    }
+                    returns.extend(range.registers.iter().filter_map(|fact| Some((block,ir_core::ast::RegId(fact.register),fact.domain()?))));
+                    premises.push((f.entry,block.0,target));
+                    true
+                })?
+            };
+            if let Some(open) = open { return Err(open.to_string()); }
+            let has_returns = !premises.is_empty();
             report.return_ranges.extend(premises);
             let scope = Scope::new(&subject.prepared, policy.per_site).with_solver_budget(&budget);
-            let callers_closed = f.caller_ranges.as_ref().map(|c| c.callers_closed);
-            let ranges = check::entry_domains(f.caller_ranges.as_ref())?;
+            let caller_ranges = f.caller_ranges.as_ref().filter(|_| numeric_admitted);
+            let callers_closed = caller_ranges.map(|c| c.callers_closed);
+            let ranges = check::entry_domains(caller_ranges)?;
             let constrained = scope.with_entry_ranges(&ranges)?;
             let candidates = ordered_branches(scope.function(), &subject.provenance, policy.sites, &mut report);
-            let div_sites = ordered_divisions(scope.function(), &subject.provenance, policy.sites, &mut report);
+            let div_sites = if conditional_call { Vec::new() }
+                else { ordered_divisions(scope.function(), &subject.provenance, policy.sites, &mut report) };
             // A closed fallback may have no obligations after re-lifting.
             // Count the inspection but never report it as a solver check.
             report.visited += 1;
@@ -554,12 +584,12 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
             for (pc, at) in candidates {
                 if exhausted() { report.omitted_branches += 1; continue; }
                 report.checked_branches += 1;
-                let unconditional = prune::excluded_branch(&scope, at, &returns)?;
+                let unconditional = if conditional_call { None } else { prune::excluded_branch(&scope, at, &[])? };
                 let live = if let Some(live) = unconditional {
                     report.dead_edge_count += 1;
                     live
                 } else {
-                    if ranges.is_empty() { continue; }
+                    if !conditional_call && ranges.is_empty() { continue; }
                     if exhausted() { report.conditional_truncated = true; continue; }
                     report.conditional_attempts += 1;
                     let Some(live) = prune::excluded_branch(&constrained, at, &returns)? else { continue };
@@ -574,7 +604,10 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                 let Term::BranchIf { yes, no, .. } = &scope.function().blocks[at.0 as usize].term else { unreachable!() };
                 let edge = DeadEdge { function: f.entry, block: at.0, pc, dead_condition: !live,
                     callers_closed, dead_target: if live { no.block.0 } else { yes.block.0 } };
-                if unconditional.is_none() { report.conditional_edges.push(edge); }
+                if unconditional.is_none() {
+                    report.conditional_edges.push(ConditionalEdge { edge, caller_ranges:!ranges.is_empty(),
+                        return_ranges:has_returns, private_stack:conditional_call, normal_continuation_no_reentry:has_returns });
+                }
                 else if report.dead_edges.len() + report.div_zeros.len() < limit { report.dead_edges.push(edge); }
             }
             for (pc, at, idx, op_name, marked_div0) in div_sites {
@@ -594,7 +627,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                     }
                 };
                 let Verdict::Witnessed(witness) = verdict else { continue; };
-                let matches_caller_ranges = f.caller_ranges.as_ref().and_then(|c| c.matches(|r|
+                let matches_caller_ranges = caller_ranges.and_then(|c| c.matches(|r|
                     witness.registers.get(&ir_core::ast::RegId(r)).map(|v| v.low_u64())));
                 report.div_zero_count += 1;
                 if limit != 0 {

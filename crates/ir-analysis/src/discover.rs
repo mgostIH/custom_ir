@@ -300,6 +300,8 @@ impl Discovery {
 
     /// First direct call into an admitted window of its own function. Window
     /// membership includes machine instructions removed by canonicalization.
+    /// Absence rules out only this direct case: callees may still visit any
+    /// retained window transitively before resuming the normal continuation.
     pub fn reentry_call(&self, function: Address) -> Option<DirectCallSite> {
         self.reentry_calls.get(&function).copied()
     }

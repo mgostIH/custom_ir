@@ -52,7 +52,7 @@ pub(super) fn cartridge_mappings(cartridge: &ExecutableRom<'_, '_>) -> Vec<Image
     }).collect()
 }
 
-pub(super) fn cartridge_code(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_analysis::project::CodeRange> {
+pub(crate) fn cartridge_code(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_analysis::project::CodeRange> {
     cartridge.code_ranges().map(|(start, end)| ir_analysis::project::CodeRange {
         context: start.context.0, start: start.pc, end,
     }).collect()

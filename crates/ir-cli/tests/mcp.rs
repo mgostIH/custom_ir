@@ -1956,6 +1956,81 @@ fn arithmetic_prefilter_and_failed_lifts_are_independently_bounded() {
 }
 
 #[test]
+fn static_x86_coverage_distinguishes_control_flushes_data_escapes_and_loader_gaps() {
+    let dir = TempDir::new();
+    let (path, archive) = (dir.join("static.elf"), dir.join("static.index"));
+    let (elf,index) = (path_text(&path),path_text(&archive));
+    let mut image = eval_elf::image();
+    // Only the entry is named by the loader. Both helpers consume EDI;
+    // the second address additionally escapes via a global store.
+    image[0x3510+16..0x3510+24].copy_from_slice(&24u64.to_le_bytes());
+    image[0x1000..0x1400].fill(0);
+    let code = [
+        0x48,0x83,0xec,8,                   // sub rsp,8
+        0xbf,7,0,0,0,0xe8,0x32,0,0,0,       // call 0x401040
+        0xc7,5,0xe8,0x1f,0,0,0x80,0x10,0x40,0, // [0x403000] = 0x401080
+        0xbf,9,0,0,0,0xe8,0x5e,0,0,0,       // call 0x401080
+        0x48,0x83,0xc4,8,0xc3,
+    ];
+    image[0x1000..0x1000+code.len()].copy_from_slice(&code);
+    for at in [0x1040,0x1080] { image[at..at+3].copy_from_slice(&[0x89,0xf8,0xc3]); }
+    let build = |bytes:&[u8]| {
+        fs::write(elf,bytes).expect("image");
+        eval_elf::build_index(elf,index);
+        Index::read(fs::read(index).expect("index").as_slice()).expect("validated static index")
+    };
+    let snapshot = build(&image);
+    let helper = |pc| snapshot.functions.iter().find(|f| f.entry.1 == pc).expect("discovered helper");
+    let direct = helper(0x401040);
+    let escaped = helper(0x401080);
+    assert_eq!(direct.entry_coverage,Some(ir_index::EntryCoverage::Internal),"{:?}",snapshot.functions);
+    assert!(direct.caller_ranges.as_ref().is_some_and(|r| r.callers_closed));
+    assert_eq!(escaped.entry_coverage,Some(ir_index::EntryCoverage::AddressTaken));
+    assert!(escaped.caller_ranges.as_ref().is_some_and(|r| !r.callers_closed));
+    // Additional relocation sections (REL/RELA) and non-code callbacks
+    // leave the loader inventory open even for an ET_EXEC without PT_DYNAMIC.
+    for kind in [4u32,9,14,15,16] {
+        let mut bytes = image.clone();
+        bytes[60] = 8;
+        let section = 0x3400 + 7*64;
+        bytes[section+4..section+8].copy_from_slice(&kind.to_le_bytes());
+        bytes[section+16..section+24].copy_from_slice(&0x402000u64.to_le_bytes());
+        bytes[section+24..section+32].copy_from_slice(&0x2000u64.to_le_bytes());
+        bytes[section+32..section+40].copy_from_slice(&8u64.to_le_bytes());
+        assert!(build(&bytes).functions.iter().all(|f| f.entry_coverage.is_none()),"section {kind}");
+    }
+    image[40..48].fill(0);
+    image[60..64].fill(0);
+    assert!(build(&image).functions.iter().all(|f| f.entry_coverage.is_none()));
+}
+
+#[test]
+fn numeric_consumers_withhold_static_only_import_bytes_and_mismatched_code_scopes() {
+    let dir = TempDir::new();
+    let (path, archive) = (dir.join("admission.elf"),dir.join("admission.index"));
+    let (elf,index) = (path_text(&path),path_text(&archive));
+    for synthetic in [true,false] {
+        let image = if synthetic { eval_elf::relro_with_external_function() } else { eval_elf::image() };
+        fs::write(elf,image).expect("image");
+        eval_elf::build_index(elf,index);
+        let mut snapshot = Index::read(fs::read(index).expect("archive").as_slice()).expect("index");
+        assert!(snapshot.functions.iter().any(|f| f.name == "decrypt" && f.caller_ranges.is_some()));
+        if !synthetic {
+            snapshot.header.semantic_contract.admission.code_sha256 = Some([7;32]);
+            snapshot.write(File::create(index).expect("rewrite")).expect("altered code admission");
+        }
+        let check = eval_elf::invoke(&["check","--elf",elf,"--symbol","decrypt","--bounds","return:rax",
+            "--index",index,"--use-caller-ranges"]);
+        assert!(!check.status.success() && String::from_utf8_lossy(&check.stderr).contains("assumptions"),"{check:?}");
+        let report:Value = serde_json::from_str(&cli_output(&["audit",index,"--elf",elf,"--arithmetic-anomalies",
+            "--function","decrypt","--format","json"])).expect("audit");
+        assert_eq!(report["numeric_admitted"],false,"{report}");
+        assert_eq!(report["range_inspections"],json!([]));
+        assert_eq!(report["return_ranges"],json!([]));
+    }
+}
+
+#[test]
 fn conditional_entry_premises_and_audit_witnesses_match_cli() {
     let dir = TempDir::new();
     let (path, archive) = (dir.join("ranges.elf"), dir.join("ranges.index"));
@@ -2038,8 +2113,29 @@ fn audit_separates_conditional_cap_and_matched_normal_returns() {
     assert_eq!(report["conditional_omitted"],1);
     assert_eq!(report["conditional_truncated"],true);
     let report = run("first_caller");
-    assert_eq!(report["dead_edge_count"],1,"{report}");
+    assert_eq!(report["dead_edge_count"],0,"{report}");
+    assert_eq!(report["conditional_edge_count"],1,"{report}");
+    let edge = &report["conditional_edges"][0];
+    assert_eq!(edge["private_stack"],true);
+    assert_eq!(edge["return_ranges"],true);
+    assert_eq!(edge["normal_continuation_no_reentry"],true);
+    assert_eq!(edge["caller_ranges"],false);
     assert_eq!(report["return_ranges"][0][2],json!([0,0x401350]));
+
+    // Keep the normal range, but visit the caller's comparison with EAX=32
+    // inside the callee. This direct target is not a call of first_caller.
+    let mut image = fs::read(elf).expect("image");
+    let callee = [0x48,0x83,0xec,8,0xb8,32,0,0,0,0xe8,0xaf,0xfc,0xff,0xff,
+        0x48,0x83,0xc4,8,0x83,0xe0,31,0xc3];
+    image[0x1350..0x1350+callee.len()].copy_from_slice(&callee);
+    let symbol = image[0x3600..0x3900].as_chunks_mut::<24>().0.iter_mut()
+        .find(|s| s[8..16] == 0x401350u64.to_le_bytes()).expect("callee symbol");
+    symbol[16..24].copy_from_slice(&(callee.len() as u64).to_le_bytes());
+    fs::write(elf,image).expect("reentrant image");
+    eval_elf::build_index(elf,index);
+    let report = run("first_caller");
+    assert_eq!(report["dead_edge_count"],0,"{report}");
+    assert_eq!(report["conditional_edges"][0]["normal_continuation_no_reentry"],true,"{report}");
 }
 
 #[test]

@@ -61,13 +61,21 @@ impl FunctionSummary {
             *prefix = (*prefix).max(i + 1);
         }
         if prefixes.values().copied().map(u64::from).sum::<u64>() > u64::from(self.ops)
-            || self.failure.is_some() && (!self.field_deps.is_empty() || self.field_deps_truncated)
+            || self.failure.is_some() && (!self.field_deps.is_empty() || self.field_deps_truncated || self.field_payload_incomplete)
             || self.field_deps_truncated && !self.param_fields_truncated
                 && !self.accesses.iter().any(|a| a.write && a.site.is_some()) && !self.param_fields.iter().any(|p| p.write)
             || self.field_deps.len() > MAX_FIELD_DEPS || !self.field_deps.is_sorted_by(|a,b| a.write < b.write
                 || a.write == b.write && a.read.is_some() && a.read < b.read && !a.effect.affine()
                     && a.effect == b.effect && a.amount == b.amount) {
             return Err(format!("invalid field dependency inventory at {}", self.entry));
+        }
+        if !self.field_deps_truncated {
+            let writers = self.accesses.iter().enumerate().filter(|(_,a)| a.site.is_some() && a.write)
+                .map(|(i,_)| FieldRef::Global(i as u32))
+                .chain(self.param_fields.iter().enumerate().filter(|(_,p)| p.write).map(|(i,_)| FieldRef::Parameter(i as u32)));
+            if !writers.eq(self.field_deps.chunk_by(|a,b| a.write == b.write).map(|group| group[0].write)) {
+                return Err(format!("missing field dependency writer at {}",self.entry));
+            }
         }
         for d in &self.field_deps {
             let Some((site, true, width, _)) = d.write.geometry(self) else { return Err("invalid field dependency write".into()) };
@@ -78,7 +86,7 @@ impl FunctionSummary {
                     None => !matches!(d.effect, Mutation::Zero | Mutation::ConstWrite | Mutation::Computed),
                     Some(r) => matches!(d.effect, Mutation::Zero | Mutation::ConstWrite)
                         || r.geometry(self).is_none_or(|(s,w,b,_)| w || s == site
-                            || (d.effect.affine() || d.effect == Mutation::DirectCopy) && width != b),
+                            || (d.effect.affine() || matches!(d.effect, Mutation::DirectCopy | Mutation::Clamp)) && width != b),
                 } { return Err(format!("invalid field dependency effect at {}", self.entry)); }
         }
         Ok(())
@@ -139,11 +147,15 @@ impl<'a> Slice<'a> {
                     } else if hi <= mask / 2 { return (if *op == Binary::Sub { AffineDec } else { AffineInc }, hi, Some(base)); }
                     break;
                 }
-                (Op::Select, [test, yes, no]) => {
+                (Op::Select, [test, yes, no]) if arg == value && inst.results[0].width.bits() == width => {
                     if let Some((_,cmp)) = self.instruction(test)
                         && matches!(cmp.op, Op::Binary(Binary::ULt | Binary::ULe | Binary::SLt | Binary::SLe))
-                        && let [a,b] = cmp.args.as_slice() && ((a == yes && b == no) || (a == no && b == yes)) {
-                        return (Clamp, 0, None);
+                        && let [a,b] = cmp.args.as_slice() && ((a == yes && b == no) || (a == no && b == yes))
+                        && let Some(input) = if self.constant(yes).is_some() { Some(no) }
+                            else { self.constant(no).map(|_| yes) }
+                        && let Some((base,load)) = self.instruction(input)
+                        && matches!(&load.op, Op::ReadMem(access) if access.width.bits() == width) {
+                        return (Clamp, 0, Some(base));
                     }
                     break;
                 }
@@ -176,6 +188,7 @@ impl<'a> Slice<'a> {
             if !seen.insert(id) { continue; }
             let Some((site, inst)) = self.instruction(arg) else {
                 if let Some(inputs) = self.phis.get(id) { pending.extend(inputs); }
+                else { self.call_boundary = true; }
                 continue;
             };
             match &inst.op {
@@ -194,8 +207,13 @@ impl<'a> Slice<'a> {
                                 pending.extend(&op.args);
                                 continue 'path;
                             }
-                            if MemoryContract::Normal.register_effect(&op.op) == RegisterEffect::Clobber { continue 'path; }
+                            if MemoryContract::Normal.register_effect(&op.op) == RegisterEffect::Clobber {
+                                self.call_boundary = true;
+                                continue 'path;
+                            }
                         }
+                        // Entry is a predecessor even in a loop with a back edge.
+                        if b == 0 { self.call_boundary = true; }
                         for &parent in &self.parents[b] {
                             let block = &self.f.blocks[parent];
                             if matches!(block.term, ir_core::ast::Term::Call { .. }) {
@@ -240,7 +258,7 @@ pub(crate) fn collect(row: &mut FunctionSummary, f: &Function, ranges: &ValueAna
         let inst = &f.blocks[block as usize].insts[i as usize];
         let (Op::WriteMem(_), [_,value]) = (&inst.op, inst.args.as_slice()) else { continue };
         let Some(sources) = slice.sources(value) else { row.field_deps_truncated = true; break };
-        row.field_deps_truncated |= slice.call_boundary;
+        row.field_payload_incomplete |= slice.call_boundary;
         let (mut effect, amount, base) = slice.classify(value, width);
         if sources.is_empty() && !matches!(effect, Mutation::Zero | Mutation::ConstWrite)
             || base.is_some_and(|site| sources.iter().any(|r| r.geometry(row).is_none_or(|g| g.0 != site)))

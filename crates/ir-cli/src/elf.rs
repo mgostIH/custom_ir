@@ -358,22 +358,27 @@ impl Executable {
         if let Some((at, len)) = unwind_header {
             image.unwind = image.unwind_table(at, len);
         }
+        // Even a static image can have loader callbacks (notably IFUNC
+        // resolvers). Without section metadata we cannot inventory them.
+        let mut callbacks_complete = file.sections().next().is_some();
         for section in file.sections() {
             let kind = section.elf_section_header().sh_type(endian);
+            if matches!(kind,elf::SHT_RELA | elf::SHT_REL | elf::SHT_RELR) { callbacks_complete = false; }
             if !matches!(kind,elf::SHT_INIT_ARRAY | elf::SHT_FINI_ARRAY | elf::SHT_PREINIT_ARRAY) { continue; }
-            let at = base.wrapping_add(section.address());
+            let Some(at) = base.checked_add(section.address()) else { callbacks_complete = false; continue };
             let size = section.size().min(image.bytes(at).map_or(0, |mapped| mapped.len() as u64));
+            callbacks_complete &= size == section.size() && size.is_multiple_of(8);
             for slot in (0..size / 8).map(|n| at + 8 * n) {
                 if let Some(target) = image.word(slot) && image.code_end(target).is_some() {
                     image.constructors.insert(target);
-                }
+                } else { callbacks_complete = false; }
             }
         }
         // Section headers are optional. Read callbacks from PT_DYNAMIC after
         // relocation too. Imports, IFUNC resolvers and interposition prevent a
         // complete entry proof for dynamic images even with these roots.
         if let Some((at,len)) = dynamic { image.dynamic_roots(at,len); }
-        image.entry_coverage = dynamic.is_none() && !interpreter && image.code_end(image.entry.pc).is_some()
+        image.entry_coverage = callbacks_complete && dynamic.is_none() && !interpreter && image.code_end(image.entry.pc).is_some()
             && image.exports.values().all(Option::is_some) && image.unverified_ranges.is_empty()
             && image.memory.iter().all(|(start,data)| {
                 let end = *start + data.len() as u64;

@@ -525,6 +525,7 @@ impl CatalogEntry {
         self.wire.call_observations.clear();
         self.wire.field_deps.clear();
         self.wire.field_deps_truncated = false;
+        self.wire.field_payload_incomplete = false;
         self.wire.direct_inputs.clear();
         self.wire.direct_inputs_incomplete = false;
         self.wire.returns_mode = None;
@@ -664,7 +665,7 @@ fn catalog_entry(
         }
         if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
             if guarded.image.is_some() {
-                item.data_literals = crate::numeric::data_literals(f);
+                item.data_literals = crate::numeric::data_literals(f,guarded.abi);
             }
             if guarded.image.is_some() && let Some(source) = found.provenance.get(&entry) {
                 let start = Instant::now();
@@ -1976,6 +1977,13 @@ fn build_once(
                 record.validate_with_model(Some(model), frame_contract == FrameContract::StrictFlatMemory)
                     .map_err(|_| Miss::Unavailable)?;
                 for (member, &i) in record.members.iter().zip(&ordered) {
+                    // Reads and arguments are analysis results. The entire
+                    // machine transfer inventory must come from this build.
+                    let identity = |site, e:&CallEdge| (site,e.source,e.target,e.kind,e.location);
+                    if !member.edges.iter().map(|(site,e)| identity(*site,e))
+                        .eq(catalog[i].edges.iter().map(|e| identity(e.site,&e.wire))) {
+                        return Err(Miss::GlobalEvidence);
+                    }
                     if let Some(code) = &member.code {
                         if !code.discovery.matches_catalog(&catalog[i].code_discovery) { return Err(Miss::GlobalEvidence); }
                     } else if member.row.failure.is_none() && !catalog[i].code_discovery.matches_catalog(&Default::default()) {
@@ -2142,7 +2150,10 @@ fn build_once(
                 let item = &mut st.catalog[i];
                 item.wire = member.row.clone();
                 item.returning_saved = member.returning_saved;
-                item.edges = member.edges.iter().map(|(site, wire)| LocatedEdge { site: *site, wire: wire.clone() }).collect();
+                for (edge,(_,saved)) in item.edges.iter_mut().zip(&member.edges) {
+                    edge.wire.reads.clone_from(&saved.reads);
+                    edge.wire.args.clone_from(&saved.args);
+                }
                 item.code = member.code.clone();
                 if export_set.is_some_and(|set| set.contains(&addresses[i])) {
                     cached_exports.push((addresses[i], member.export.clone()));
@@ -2616,7 +2627,6 @@ fn build_once(
                     let edges: Vec<_> = item.edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect();
                     reuse::MemberRecord {
                         row: item.wire.clone(),
-                        summary_digest: reuse::summary_digest(&item.wire,&edges),
                         returning_saved: item.returning_saved,
                         edges,
                         code: item.code.clone(),
@@ -2624,7 +2634,7 @@ fn build_once(
                     }
                 }).collect(),
                 uses: scc_uses.clone(),
-                observations_digest: reuse::observations_digest(&passed),
+                summary_digest: [0;32],
                 passed: passed.clone(),
                 variant_nodes: scc_nodes,
                 trampoline_lookups: scc_lookups,
@@ -2713,10 +2723,13 @@ fn build_once(
         if let Some(summary) = &mut summary { summary.flow = None; }
         export_summaries.insert(*export, summary);
     }
-    for member in records.iter_mut().flat_map(|record| &mut record.members) {
-        if let Some(summary) = export_summaries.get(&member.row.entry.into()) {
-            member.export.clone_from(summary);
+    for record in &mut records {
+        for member in &mut record.members {
+            if let Some(summary) = export_summaries.get(&member.row.entry.into()) {
+                member.export.clone_from(summary);
+            }
         }
+        record.summary_digest = record.summary_digest();
     }
     if let Some(products) = products.as_deref_mut() {
         products.exports = export_summaries.into_iter().filter_map(|(export, summary)| Some((export, summary?))).collect();

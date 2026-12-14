@@ -14,7 +14,7 @@ mod flow_loss;
 pub use flow_loss::FlowLoss;
 mod globals;
 mod numeric;
-pub use numeric::{CallerRanges, EntryCoverage, ReturnRange};
+pub use numeric::{CallerRanges, EntryCoverage, EntryWitness, ReturnRange};
 mod field_deps;
 pub use field_deps::{FieldDep, FieldRef, Mutation, MAX_FIELD_DEPS};
 pub mod overlay;
@@ -147,6 +147,9 @@ pub struct FunctionSummary {
     /// Loader and raw-image evidence, absent if any part of coverage was unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_coverage: Option<EntryCoverage>,
+    /// Loader and literal evidence collected independently of the caller join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_witness: Option<numeric::EntryWitness>,
     /// Per reachable direct site (block, destination, ABI lane, abstract value).
     /// The caller is this row; call_facts.direct binds the machine PC.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -155,6 +158,9 @@ pub struct FunctionSummary {
     pub field_deps: Vec<FieldDep>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub field_deps_truncated: bool,
+    /// Payload reached an entry lane or opaque register boundary.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub field_payload_incomplete: bool,
     /// Sparse directory of canonical installations referenced by local fresh dispatches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fresh_stores: Vec<FreshStore>,
@@ -1980,9 +1986,10 @@ impl Index {
     }
 
     fn query_digest(&self) -> String {
-        let mut ordinals: Vec<_> = (0..self.functions.len()).collect();
-        ordinals.sort_unstable_by_key(|&i| self.functions[i].entry);
-        query::dependencies::Graph::build(self,&ordinals).certificate()
+        let (selectors,ordinals) = query::workspace::Selectors::build(self);
+        let mut objects: Vec<_> = self.objects.iter().collect();
+        objects.sort_unstable();
+        query::dependencies::Graph::build(self,&ordinals).certificate(&selectors,&objects,&self.annotations)
     }
 
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
@@ -2825,7 +2832,27 @@ impl Index {
             for table in std::iter::once(reuse).chain(reuse.leaf.as_deref()) {
                 let rows: BTreeMap<_,_> = table.components.iter().flat_map(whole::SccRecord::rows)
                     .map(|row| (row.entry,row)).collect();
-                for row in rows.values() { row.validate_delegations(|pc| rows.get(&pc).copied())?; }
+                for row in rows.values() {
+                    row.validate_delegations(|pc| rows.get(&pc).copied())?;
+                    // These observations precede the join. Check them even on
+                    // return-only archives and if the published side is empty.
+                    let Some(f) = entries.get(&row.entry) else {
+                        if row.return_range.is_some() || !row.call_observations.is_empty()
+                            || !row.field_deps.is_empty() || row.field_deps_truncated || row.field_payload_incomplete {
+                            return Err(format!("missing published replay evidence at {}",row.entry));
+                        }
+                        continue;
+                    };
+                    let omitted = f.field_deps_truncated && f.field_deps.is_empty();
+                    if row.return_range != f.return_range || row.returns != f.returns || row.returns_mode != f.returns_mode
+                        || row.call_observations != f.call_observations || row.accesses != f.accesses
+                        || row.field_payload_incomplete != f.field_payload_incomplete
+                        || !(f.param_fields_truncated && f.param_fields.is_empty())
+                            && (row.param_fields != f.param_fields || row.param_fields_truncated != f.param_fields_truncated)
+                        || !omitted && (row.field_deps != f.field_deps || row.field_deps_truncated != f.field_deps_truncated) {
+                        return Err(format!("replay observations disagree with function {}",row.entry));
+                    }
+                }
             }
         }
         let mut symbols = BTreeSet::new();

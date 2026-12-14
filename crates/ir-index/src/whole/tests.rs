@@ -95,6 +95,30 @@ fn root(entry: Address) -> Result<Discovery, String> {
     discover(&[entry], &AAPCS, &[], Limits { max_functions: 1, ..Limits::default() }, lift, None)
 }
 
+#[test]
+fn certified_lookups_still_enforce_the_combined_replay_budget() -> Result<(), String> {
+    let entries = BTreeMap::from([(CALLER,"caller".into()),(BIG,"other".into())]);
+    let build = |value,reuse| build_exporting(&entries,&AAPCS,&[],Limits::default(),
+        BuildOptions { reusable:Some("budget"),reuse,..Default::default() }, |entry| {
+            if entry != BIG { return root(entry); }
+            let body = parse(&format!("fn @other() -> () {{\nentry:\n write_reg[0, bv32] {value}:bv32\n ret\n}}"))?;
+            discover(&[entry], &AAPCS, &[], Limits::default(),
+                |_| Ok(Some(Lifted::new(body.clone(),Provenance::new(),4))),None)
+        });
+    let (_,_,mut old) = build(1,None)?;
+    for record in &mut old.components {
+        record.trampoline_lookups = codeptr::MAX_TRAMPOLINE_EVALUATIONS;
+        record.summary_digest = record.summary_digest();
+    }
+    let table = crate::ReuseTable { fingerprint:"budget".into(),components:old.components,schedule:old.schedule,..Default::default() };
+    let (cold,_,fresh) = build(2,None)?;
+    let (rows,profile,products) = build(2,Some(&table))?;
+    assert_eq!((rows,products.components),(cold,fresh.components));
+    assert_eq!((profile.reused_sccs,profile.reanalyzed_sccs,profile.reuse_fallback),(0,3,true));
+    assert_eq!(profile.reuse_misses,ReuseMisses { body_changed:1,unavailable:2,..Default::default() });
+    Ok(())
+}
+
 /// Build with a default cache whose next `faults` planner reads fail.
 fn build(faults: usize, load: impl FnMut(Address) -> Result<Discovery, String>) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
     build_jobs(faults, 1, load)
@@ -225,6 +249,7 @@ fn oversized_components_preserve_delegations_and_failed_callers() -> Result<(), 
     let mut components: Vec<_> = index.functions.iter().cloned().enumerate().map(|(i,mut row)| {
         row.direct_globals = Default::default();
         row.transitive_globals = Default::default();
+        row.unknown_callers = true;
         let inputs = reuse::InputDigests {
             body: format!("{i:040x}"), contract: "2".repeat(40), declaration: "3".repeat(40),
             callee: "4".repeat(40), specialization: "5".repeat(40), evidence: "6".repeat(40),
@@ -234,11 +259,12 @@ fn oversized_components_preserve_delegations_and_failed_callers() -> Result<(), 
             (block,edge)
         }).collect();
         SccRecord { digest: inputs.digest(), inputs,
-            members: vec![reuse::MemberRecord { summary_digest: reuse::summary_digest(&row,&edges), row, returning_saved: 0, edges, code: None, export: None }],
-            uses: BTreeMap::new(), passed: Vec::new(), observations_digest: None, variant_nodes: 0, trampoline_lookups: 0 }
+            members: vec![reuse::MemberRecord { row, returning_saved: 0, edges, code: None, export: None }],
+            uses: BTreeMap::new(), passed: Vec::new(), summary_digest: [0;32], variant_nodes: 0, trampoline_lookups: 0 }
     }).collect();
     // The oversized dependency is reached through a forwarding relay.
     components[2].members[0].row.name = "x".repeat(crate::MAX_RECORD_BYTES);
+    for c in &mut components { c.summary_digest = c.summary_digest(); }
     index.reuse = Some(crate::ReuseTable { schedule: "a".repeat(40), components, ..Default::default() });
     let roundtrip = |index: &crate::Index| -> Result<Vec<Pc>,String> {
         let mut bytes = Vec::new();
@@ -256,7 +282,7 @@ fn oversized_components_preserve_delegations_and_failed_callers() -> Result<(), 
     (failed.row.param_fields_truncated, failed.row.method_slots_truncated) = (false, false);
     failed.row.failure = Some("failed analysis".into());
     failed.row.call_facts = Default::default();
-    failed.summary_digest = reuse::summary_digest(&failed.row,&failed.edges);
+    for c in &mut table.components { c.summary_digest = c.summary_digest(); }
     assert_eq!(roundtrip(&index)?, [index.functions[0].entry, index.functions[1].entry, index.functions[2].entry]);
     let target = index.functions[1].entry;
     let table = index.reuse.as_mut().expect("table");
@@ -266,23 +292,28 @@ fn oversized_components_preserve_delegations_and_failed_callers() -> Result<(), 
 }
 
 #[test]
-fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
+fn component_records_reject_post_join_dispatch_slots_and_round_trip_partitions() -> Result<(), String> {
     let snapshot = |slot: Option<crate::DispatchSlot>| -> Result<String, String> {
         let site = crate::IndirectRecord {
             block: Some(0), source: None, kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
             completeness: crate::Completeness::Open, location: None, reason: None, targets: Vec::new(),
             evidence: crate::IndirectEvidence { slot, ..Default::default() },
         };
-        let row = FunctionSummary { entry: CALLER.into(), indirect_sites: Some(vec![site]), ..Default::default() };
+        let row = FunctionSummary { entry: CALLER.into(), unknown_callers:true, ..Default::default() };
         let inputs = reuse::InputDigests {
             body: "1".repeat(40), contract: "2".repeat(40), declaration: "3".repeat(40),
             callee: "4".repeat(40), specialization: "5".repeat(40), evidence: "6".repeat(40),
         };
-        let record = SccRecord {
+        let mut record = SccRecord {
             digest: inputs.digest(), inputs,
-            members: vec![reuse::MemberRecord { summary_digest: reuse::summary_digest(&row,&[]), row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
-            uses: BTreeMap::new(), passed: Vec::new(), observations_digest: None, variant_nodes: 0, trampoline_lookups: 0,
+            members: vec![reuse::MemberRecord { row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
+            uses: BTreeMap::new(), passed: Vec::new(), summary_digest: [0;32], variant_nodes: 0, trampoline_lookups: 0,
         };
+        record.members[0].row.indirect_sites = Some(vec![site]);
+        record.summary_digest = record.summary_digest();
+        assert!(record.validate(&AAPCS).expect_err("post-join indirect site").contains("post-join"));
+        record.members[0].row.indirect_sites = None;
+        record.summary_digest = record.summary_digest();
         let index = crate::Index {
             header: crate::Header {
                 semantic_contract: crate::SemanticContract::new("0123456789abcdef0123456789abcdef01234567", "gba", "aapcs", Default::default()),
@@ -310,7 +341,7 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
         assert_eq!(rewritten, text.as_bytes());
         let table = read.reuse.expect("reuse table");
         let row = &table.components[0].members[0].row;
-        assert_eq!(row.indirect_sites.as_ref().expect("inventory")[0].evidence.slot, slot);
+        assert!(row.indirect_sites.is_none());
         let leaf = table.leaf.expect("leaf reuse table");
         assert_eq!(leaf.components, table.components);
         assert!(leaf.evaluations_refused);
@@ -393,16 +424,91 @@ fn numeric_dag_closed_open_and_replay() -> Result<(),String> {
     let mut bad = table.components.iter().find(|r| !r.passed.is_empty()).expect("caller").clone();
     bad.passed.clear();
     assert!(bad.validate(&AAPCS).is_err());
+    let caller = table.components.iter().find(|r| !r.passed.is_empty()).expect("caller");
+    let mut injected = caller.clone();
+    injected.members[0].row.calls.push(crate::CallEdge { target:getter.entry,source:CALLER.into(),
+        kind:crate::EdgeKind::Direct,reads:None,location:None,args:vec![crate::CallSiteArg {
+            register:0,value:crate::CallArgValue::Const { v: 42 } }] });
+    injected.summary_digest = injected.summary_digest();
+    assert!(injected.validate(&AAPCS).expect_err("pre-join calls").contains("post-join"));
+    let mut stale = table.clone();
+    let component = stale.components.iter_mut().find(|c| !c.passed.is_empty()).expect("caller");
+    let mut edge = component.members[0].edges[0].clone();
+    edge.1.kind = crate::EdgeKind::StaticLocal;
+    component.members[0].edges.push(edge);
+    component.summary_digest = component.summary_digest();
+    let (fresh,run,_) = build_exporting(&entries,&AAPCS,&[],limits,BuildOptions { reuse:Some(&stale),..opts },load)?;
+    assert_eq!(fresh,rows);
+    assert!(run.reanalyzed_sccs > 0);
+    let mut modified = caller.clone();
+    modified.uses.entry(GETTER).or_default().incomplete = true;
+    assert!(modified.validate(&AAPCS).is_err());
+    let mut modified = caller.clone();
+    modified.members[0].row.local_unresolved = !modified.members[0].row.local_unresolved;
+    assert!(modified.validate(&AAPCS).is_err());
+    let mut modified = record.clone();
+    modified.members[0].row.data_refs.push(crate::DataRef { addr:42,source:None });
+    assert!(modified.validate(&AAPCS).is_err());
     let export = BTreeSet::from([GETTER]);
     let pointer = GETTER.pc.to_le_bytes();
     for (options,image) in [(BuildOptions { exports:Some(&export),..opts },vec![]),
         (opts,vec![(0x5000,&pointer[..])]),(BuildOptions { all_image_roots:Some(false),..opts },vec![])] {
         let (open,_,_) = build_exporting(&entries,&AAPCS,&image,limits,options,load)?;
         assert!(!open[0].caller_ranges.as_ref().expect("observed").callers_closed);
+        if open[0].entry_coverage == Some(crate::EntryCoverage::AddressTaken) {
+            let mut index = crate::Index { functions:open,header:crate::Header { semantic_contract:crate::SemanticContract::new(
+                &"a".repeat(40),"gba",AAPCS.name,Default::default()),..Default::default() },..Default::default() };
+            let mut bytes = Vec::new();
+            index.write(&mut bytes)?;
+            let original = String::from_utf8(bytes).map_err(|e|e.to_string())?;
+            let proof = index.query_digest();
+            let target = &mut index.functions[0];
+            let encoded = serde_json::to_string(target).expect("row");
+            target.entry_coverage = Some(crate::EntryCoverage::Internal);
+            target.caller_ranges.as_mut().expect("caller").callers_closed = true;
+            target.unknown_callers = false;
+            let forged = original.replacen(&encoded,&serde_json::to_string(target).expect("row"),1)
+                .replacen(&proof,&index.query_digest(),1);
+            assert!(crate::Index::read(forged.as_bytes()).expect_err("forged closure").contains("entry coverage"));
+        }
     }
     entries.insert(GETTER,"getter".into());
     let (open,_,_) = build_exporting(&entries,&AAPCS,&[],limits,opts,load)?;
     assert!(!open[0].caller_ranges.as_ref().expect("root").callers_closed);
+    Ok(())
+}
+
+#[test]
+fn return_only_and_field_evidence_agree_with_replay_even_after_recertifying_queries() -> Result<(),String> {
+    let limits = Limits { max_functions:1,..Default::default() };
+    let roots = BTreeMap::from([(GETTER,"getter".into())]);
+    let (rows,_,products) = build_exporting(&roots,&AAPCS,&[],limits,BuildOptions { reusable:Some("numeric"),..Default::default() },
+        |entry| discover(&[entry], &AAPCS, &[], limits, |_| {
+            let body = parse("fn @getter() -> () { entry:
+                write_mem[bv32, le, align=4] 8192:bv32, 1:bv32
+                write_reg[0, bv32] 7:bv32
+                ret }")?;
+            Ok(Some(Lifted::new(body,Provenance::new(),4)))
+        },None))?;
+    let mut index = crate::Index { functions:rows,header:crate::Header { semantic_contract:crate::SemanticContract::new(
+        &"a".repeat(40),"gba",AAPCS.name,Default::default()),..Default::default() },
+        reuse:Some(crate::ReuseTable { fingerprint:"numeric".into(),schedule:products.schedule,
+            components:products.components,..Default::default() }),..Default::default() };
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    let original = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let before = index.query_digest();
+    let row = index.functions[0].clone();
+    assert!(row.return_range.is_some() && row.caller_ranges.is_none() && row.call_observations.is_empty());
+    let encoded = |row:&FunctionSummary| serde_json::to_string(row).expect("row");
+    for numeric in [true,false] {
+        let mut forged = row.clone();
+        if numeric { forged.return_range = None; }
+        else { forged.field_deps[0].amount = 2; }
+        index.functions[0] = forged.clone();
+        let altered = original.replacen(&encoded(&row),&encoded(&forged),1).replacen(&before,&index.query_digest(),1);
+        assert!(crate::Index::read(altered.as_bytes()).expect_err("replay disagreement").contains("replay observations"));
+    }
     Ok(())
 }
 
@@ -449,7 +555,7 @@ fn closed_wrapper_forwards_numeric_lane_and_pointer_to_leaf() -> Result<(),Strin
     assert!(bad.validate(&AAPCS).is_err());
     let mut bad = products.components.iter().find(|r| !r.passed.is_empty()).expect("caller").clone();
     bad.passed[0].block = BlockId(99);
-    bad.observations_digest = reuse::observations_digest(&bad.passed);
+    bad.summary_digest = bad.summary_digest();
     assert!(bad.validate(&AAPCS).is_err());
     let (open,_,_) = build_exporting(&entries,&AAPCS,&[],limits,BuildOptions { all_image_roots:Some(false),..opts },load)?;
     assert!(open[0].caller_ranges.is_none());
@@ -541,6 +647,8 @@ fn global_summaries_and_components_are_worker_and_replay_stable() -> Result<(), 
         let mut record = serde_json::to_value(&stale.components[0]).map_err(|e| e.to_string())?;
         record["members"][0]["code"]["discovery"][field] = forged;
         stale.components[0] = serde_json::from_value(record).map_err(|e| e.to_string())?;
+        // Exercise the fresh-discovery check independently of the result digest.
+        stale.components[0].summary_digest = stale.components[0].summary_digest();
         let (fresh, profile, products) = build_exporting(&entries, &AAPCS, &[], limits, BuildOptions { reuse: Some(&stale), ..options }, load)?;
         assert_eq!(profile.reuse_misses.global_evidence_changed, 1, "{field}");
         assert_eq!(bytes(&fresh)?, expected);

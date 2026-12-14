@@ -2671,7 +2671,9 @@ fn regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> Resul
     let returns_only = String::from_utf8(wire(&index)).expect("UTF-8");
     let repeated = Index::read(returns_only.as_bytes())?;
     assert!(repeated.functions[0].return_origins[0].places[0].cells().next().expect("repeated link").repeated);
-    let single = Index::read(returns_only.replace(",\"repeated\":true", "").as_bytes())?;
+    assert!(Index::read(returns_only.replace(",\"repeated\":true", "").as_bytes()).is_err());
+    index.functions[0].return_origins[0].places[0].through.as_mut().expect("link").repeated = false;
+    let single = Index::read(wire(&index).as_slice())?;
     assert!(!single.functions[0].return_origins[0].places[0].cells().next().expect("single link").repeated);
     Ok(())
 }

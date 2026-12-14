@@ -153,8 +153,8 @@ pub struct SccRecord {
     pub(super) uses: BTreeMap<Address, CallerUse>,
     /// Register contents at its members' call sites, in the order observed.
     pub(super) passed: Vec<Passed>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) observations_digest: Option<String>,
+    /// All pre-join results, including the uses shared by the component.
+    pub(super) summary_digest: [u8;32],
     /// Type-variant nodes it installed for its callers.
     pub(super) variant_nodes: usize,
     /// Distinct trampoline evaluations its members' code-pointer collection
@@ -163,6 +163,13 @@ pub struct SccRecord {
 }
 
 impl SccRecord {
+    pub(super) fn summary_digest(&self) -> [u8;32] {
+        #[derive(Serialize)]
+        struct Uses<'a>(#[serde(with="pairs")] &'a BTreeMap<Address,CallerUse>);
+        crate::session::sha256::serialized((&self.digest,&self.members,Uses(&self.uses),&self.passed,
+            self.variant_nodes,self.trampoline_lookups))
+    }
+
     /// A replayable record has a digest, members in ascending order, and
     /// valid code-pointer locations.
     pub fn validate(&self, abi: &arch_common::Abi<'_>) -> Result<(), String> {
@@ -181,9 +188,6 @@ impl SccRecord {
         }
         let mut observed = BTreeMap::new();
         let mut lanes = std::collections::BTreeSet::new();
-        if self.observations_digest != observations_digest(&self.passed) {
-            return Err("invalid component call-site numeric evidence".into());
-        }
         for p in &self.passed {
             let (lifter,abi) = model.ok_or("unknown observation register model")?;
             let reg = ir_core::ast::RegId(p.register);
@@ -211,22 +215,23 @@ impl SccRecord {
                 return Err(format!("post-join global footprints in component {}", self.digest));
             }
             member.row.validate_accesses(model)?;
-            if !member.row.fresh_stores.is_empty() || member.row.indirect_sites.iter().flatten().any(|s| s.evidence.fresh.is_some() || s.evidence.conditions.fresh_unaliased
-                || s.evidence.writers.iter().any(|w| w.conditions.fresh_unaliased)) {
-                return Err(format!("post-join freshness in component {}", self.digest));
+            if !member.row.fresh_stores.is_empty() || member.row.indirect_sites.is_some() || !member.row.calls.is_empty() {
+                return Err(format!("post-join calls or freshness in component {}", self.digest));
             }
             if !member.row.receiver_stamps.is_empty() || !member.row.method_slots.is_empty() || member.row.method_slots_truncated {
                 return Err(format!("post-join receiver stamps or method slots in component {}", self.digest));
             }
-            if member.row.entry_coverage.is_some() || member.row.caller_ranges.is_some() || !member.row.caller_arguments.is_empty() || member.row.caller_arguments_incomplete {
+            if member.row.entry_coverage.is_some() || member.row.entry_witness.is_some() || member.row.caller_ranges.is_some()
+                || !member.row.caller_arguments.is_empty() || member.row.caller_arguments_incomplete
+                || !member.row.unknown_callers || !member.row.caller_dead.is_empty()
+                || member.row.declared_callers || member.row.proved_receipt_callers {
                 return Err("post-join caller ranges in component".into());
             }
             member.row.validate_values()?;
             member.row.validate_numeric(model)?;
             member.row.validate_dependencies()?;
-            if member.summary_digest != summary_digest(&member.row,&member.edges)
-                || observed.remove(&member.row.entry).unwrap_or_default() != member.row.call_observations {
-                return Err("invalid component return range or field dependency digest".into());
+            if observed.remove(&member.row.entry).unwrap_or_default() != member.row.call_observations {
+                return Err("invalid component call-site numeric evidence".into());
             }
             member.row.validate_refs()?;
             member.row.call_facts.validate(&member.row, model, member.edges.iter().map(|(_, edge)| edge), false)?;
@@ -250,7 +255,7 @@ impl SccRecord {
             }
             member.row.validate_fields(model)?;
             member.row.validate_input_observations(conservative)?;
-            if member.row.calls.iter().chain(member.edges.iter().map(|(_, edge)| edge))
+            if member.edges.iter().map(|(_, edge)| edge)
                 .any(|edge| !edge.validate_args(member.row.failure.is_some(), model))
             {
                 return Err(format!("invalid direct call-site arguments in component {}", self.digest));
@@ -267,6 +272,9 @@ impl SccRecord {
                 // export table; here validate the field's scope and shape.
                 export.validate_dispatch_tables(|_, _, _| true)?;
             }
+        }
+        if self.summary_digest != self.summary_digest() {
+            return Err("invalid component summary digest".into());
         }
         Ok(())
     }
@@ -294,8 +302,6 @@ impl SccRecord {
 #[serde(deny_unknown_fields)]
 pub(super) struct MemberRecord {
     pub row: FunctionSummary,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary_digest: Option<String>,
     pub returning_saved: u64,
     pub edges: Vec<(Option<BlockId>, CallEdge)>,
     pub code: Option<Collected>,
@@ -320,19 +326,6 @@ impl Passed {
         let value = self.value.filter(|v| *v != AbsVal::top(v.width())).and_then(|v| crate::RegisterFact::new(self.register,v));
         (self.block.0,self.callee.into(),self.register,value)
     }
-}
-
-pub(super) fn observations_digest(passed: &[Passed]) -> Option<String> {
-    (!passed.is_empty()).then(|| hex_sha1(&serde_json::to_vec(passed).expect("call observations serialize")))
-}
-
-pub(super) fn summary_digest(row: &FunctionSummary, edges: &[(Option<BlockId>, CallEdge)]) -> Option<String> {
-    (!edges.is_empty() || !row.call_facts.is_empty() || row.return_range.is_some() || !row.field_deps.is_empty() || row.field_deps_truncated
-        || !row.call_observations.is_empty() || !row.accesses.is_empty() || !row.param_fields.is_empty()).then(|| {
-        hex_sha1(&serde_json::to_vec(&(row.entry, &row.return_range, &row.field_deps, row.field_deps_truncated,
-            &row.accesses,&row.param_fields,row.param_fields_truncated,&row.call_observations,&row.call_facts,edges))
-            .expect("scalar and field summaries serialize"))
-    })
 }
 
 /// The digest of a byte string, as lowercase hex.
