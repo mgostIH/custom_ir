@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 #[path = "support/eval_elf.rs"]
 mod eval_elf;
 
+#[path = "support/contract_matrix.rs"]
+mod contract_matrix;
+
 #[path = "support/pe_fixture.rs"]
 #[allow(dead_code, reason = "this integration test only needs the baked PE fixture")]
 mod pe_fixture;

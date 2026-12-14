@@ -91,6 +91,7 @@ fn cache_binds_typed_semantics_not_header_prose() -> Result<(), Box<dyn std::err
         ("assumptions/assume_aligned_loads", json!(true)),
         ("assumptions/assume_default_mxcsr", json!("default_controls_at_op_sites")),
         ("assumptions/private_stack_values", json!(true)),
+        ("assumptions/vptr_immutable_post_ctor", json!(true)),
         ("declared", json!([{"entry":[0,4096],"sha1":"a".repeat(40)}])),
         ("proved", json!([{"entry":[0,4096],"sha1":"a".repeat(40)}])),
     ] {

@@ -6,6 +6,8 @@ use ir_analysis::discover::discover;
 use ir_core::{provenance::SourceInst, text::parse};
 use std::sync::Arc;
 
+mod abstention;
+
 #[test]
 fn leaf_pass_scalar_evidence_is_counted_once_in_the_profile() -> Result<(), serde_json::Error> {
     let mut profile = RunProfile {

@@ -3,6 +3,7 @@ use ir_analysis::{codeptr::{flow, Facts, Evaluations}, frame::FrameContract};
 use ir_core::{ast::{ContextId, Op}, provenance::{Provenance, Site, SourceInst}, text::parse};
 
 mod fresh;
+mod bounded_domain;
 mod metamorphic;
 mod ownership;
 
@@ -35,6 +36,21 @@ fn local_abi(owner: Address, text: &str, abi: &Abi<'_>) -> Result<CatalogEntry, 
 fn collected() -> Collected {
     Collected { facts: Facts::default(), sources: BTreeMap::new(), writer_sources: BTreeMap::new(),
         discovery: Default::default(), callbacks: Default::default() }
+}
+
+fn callback_site(mut catalog: Vec<CatalogEntry>, image: &ReadOnlyImage<'_>) -> Result<IndirectRecord, String> {
+    let owner = at(0x100);
+    catalog.insert(0, local(owner, "%t: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64\ncall 0:bv32, %t, done\ndone: ret", image)?);
+    let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.wire.entry), collected())).collect();
+    let call = items.get_mut(&owner).expect("caller");
+    call.sources.insert(BlockId(0), owner.into());
+    call.facts.sites.push(IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+        conditions: Default::default(), extension: None, origin: Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000, 8, false))) });
+    let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+        &|a| items.contains_key(&a), &|_| false, Some(image), &|_| Default::default(), &BTreeMap::new(), None, None);
+    resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, image, None, None, &|_| Default::default(),
+        Transport { all_image_roots: true, ..Default::default() });
+    Ok(joined.records.remove(&owner).expect("dispatch").remove(0))
 }
 
 #[test]

@@ -520,13 +520,11 @@ fn wide_callbacks_keep_distinct_lanes_and_require_bound_store_facts() -> Result<
 
 #[test]
 fn observed_callback_cap_never_truncates_to_a_plausible_subset() -> Result<(), String> {
-    let abi = &arch_x86::WIN64;
     let image = ReadOnlyImage::new(&[])?;
-    let owner = at(0x100);
     for (n, single) in [(2,false), (MAX_ALTERNATIVES,false), (MAX_ALTERNATIVES+1,false),
         (MAX_ALTERNATIVES,true), (MAX_ALTERNATIVES+1,true)] {
         let mut stores = String::new();
-        let mut catalog = vec![local(owner, "%t: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64\ncall 0:bv32, %t, done\ndone: ret", &image)?];
+        let mut catalog = Vec::new();
         for i in 0..n {
             let pc = 0x200 + i as u64 * 8;
             if !single || i == 0 {
@@ -540,16 +538,7 @@ fn observed_callback_cap_never_truncates_to_a_plausible_subset() -> Result<(), S
         }
         stores.push_str("ret");
         catalog.push(local(at(0x500), &stores, &image)?);
-        let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.wire.entry), collected())).collect();
-        let call = items.get_mut(&owner).expect("caller");
-        call.sources.insert(BlockId(0), owner.into());
-        call.facts.sites.push(IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
-            conditions: Default::default(), extension: None, origin: Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000, 8, false))) });
-        let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
-            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
-        resolve(&catalog, &items, &mut joined, abi, &image, None, None, &|_| Default::default(),
-            Transport { all_image_roots: true, ..Default::default() });
-        let site = &joined.records[&owner][0];
+        let site = callback_site(catalog, &image)?;
         if n <= MAX_ALTERNATIVES {
             assert_eq!(site.completeness, Completeness::Corroborated);
             assert_eq!(site.targets.len(), n);

@@ -3,6 +3,28 @@
 use super::*;
 
 #[test]
+fn abstention_callback_catalog_order_and_conflicting_writer() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let writer = |owner, target| local(at(owner),
+        &format!("write_mem[bv64, le, align=1] 0x4000:bv64, {target}:bv64\nret"), &image);
+    for conflict in [false, true] {
+        let dispatch = |reverse| {
+            let mut catalog = vec![local(at(512), "ret", &image)?, local(at(520), "ret", &image)?, writer(768,512)?];
+            if conflict { catalog.push(writer(776,520)?); }
+            if reverse { catalog.reverse(); }
+            callback_site(catalog, &image)
+        };
+        let site = dispatch(false)?;
+        assert_eq!(site, dispatch(true)?);
+        assert_eq!(site.completeness, Completeness::Corroborated);
+        assert_eq!(site.evidence.writer_accounting.expect("writers").coverage, crate::WriterCoverage::OpaqueOrExternal);
+        let all = [at(512).into(), at(520).into()];
+        assert_eq!(site.targets, all[..1+usize::from(conflict)]);
+    }
+    Ok(())
+}
+
+#[test]
 fn spill_and_object_layouts_preserve_only_intact_dispatch_evidence() -> Result<(), String> {
     let (owner, method) = (at(0x100), at(0x200));
     for abi in [&arch_gba::AAPCS, &arch_x86::WIN64] {
