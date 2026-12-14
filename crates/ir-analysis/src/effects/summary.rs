@@ -753,7 +753,7 @@ impl Effects {
     /// Name this function's own witness sites by `blocks[n]` instead of block
     /// `n`: a summary of a sliced body, in the numbering of the whole one.
     pub fn relabel_leaf_blocks(&mut self, function: Address, blocks: &[BlockId]) {
-        self.relabel_leaf_sites(function, blocks, None, None);
+        self.relabel_leaf_sites(function, blocks, None, None, |_| true);
     }
 
     pub(crate) fn relabel_leaf_sites(
@@ -762,9 +762,29 @@ impl Effects {
         blocks: &[BlockId],
         insts: Option<&[Vec<usize>]>,
         generic: Option<&Self>,
+        is_direct_call: impl Fn(BlockId) -> bool,
     ) {
         let mut remapped = BTreeMap::new();
-        for (mut access, distance) in std::mem::take(&mut self.parameter_accesses) {
+        let mut dropped = false;
+        'entry: for (mut access, mut distance) in std::mem::take(&mut self.parameter_accesses) {
+            for (caller, block) in &mut distance {
+                if *caller == function {
+                    let Some(&mapped) = blocks.get(block.0 as usize) else { dropped = true; continue 'entry; };
+                    if !is_direct_call(mapped) {
+                        dropped = true;
+                        continue 'entry;
+                    }
+                    *block = mapped;
+                }
+            }
+            if let Some((caller, block)) = &mut access.terminal && *caller == function {
+                let Some(&mapped) = blocks.get(block.0 as usize) else { dropped = true; continue 'entry; };
+                if !is_direct_call(mapped) {
+                    dropped = true;
+                    continue 'entry;
+                }
+                *block = mapped;
+            }
             let (block, inst) = access.leaf.site;
             if access.leaf.function == function && let Some(mapped) = blocks.get(block as usize) {
                 access.leaf.site.0 = mapped.0;
@@ -786,6 +806,9 @@ impl Effects {
             remapped.entry(access)
                 .and_modify(|prev: &mut AccessPath| if distance.len() < prev.len() { *prev = distance.clone(); })
                 .or_insert(distance);
+        }
+        if dropped {
+            self.parameter_accesses_truncated = true;
         }
         self.parameter_accesses = remapped;
     }
@@ -825,7 +848,12 @@ fn relabel_leaf_sites_keeps_only_generic_certified_local_fields() {
     };
     let certified = mk(f, (2, 1), Some((4, 4)));
     let variant_only = mk(f, (2, 2), Some((4, 4)));
-    let from_callee = mk(callee, (0, 0), Some((4, 8)));
+    let from_callee = mk(callee, (1, 0), Some((4, 8)));
+    let mut from_callee_guarded = from_callee;
+    from_callee_guarded.terminal = Some((f, BlockId(0)));
+    let mut from_callee_relabeled = from_callee;
+    from_callee_relabeled.terminal = Some((f, BlockId(2)));
+    let folded_indirect = mk(callee, (1, 1), Some((4, 8)));
 
     let mut generic = Effects::default();
     generic.parameter_accesses.insert(certified, Box::default());
@@ -834,14 +862,17 @@ fn relabel_leaf_sites_keeps_only_generic_certified_local_fields() {
     let mut variant = Effects::default();
     variant.parameter_accesses.insert(mk(f, (0, 1), Some((4, 4))), Box::default());
     variant.parameter_accesses.insert(mk(f, (0, 2), Some((4, 4))), Box::default());
-    variant.parameter_accesses.insert(from_callee, Box::from([(f, BlockId(0))]));
+    variant.parameter_accesses.insert(from_callee_guarded, Box::from([(f, BlockId(0))]));
+    variant.parameter_accesses.insert(folded_indirect, Box::from([(f, BlockId(1))]));
 
-    variant.relabel_leaf_sites(f, &[BlockId(2)], None, Some(&generic));
+    variant.relabel_leaf_sites(f, &[BlockId(2), BlockId(5)], None, Some(&generic), |b| b == BlockId(2));
     let keys: Vec<_> = variant.parameter_accesses.keys().copied().collect();
     assert!(keys.contains(&certified));
     assert!(keys.contains(&mk(f, (2, 2), None)));
     assert!(!keys.contains(&variant_only));
-    assert!(keys.contains(&from_callee));
+    assert_eq!(variant.parameter_accesses.get(&from_callee_relabeled).map(AsRef::as_ref), Some(&[(f, BlockId(2))][..]));
+    assert!(!keys.contains(&folded_indirect));
+    assert!(variant.parameter_accesses_truncated);
 }
 
 /// Whether [`exported`] cuts `regions`.
