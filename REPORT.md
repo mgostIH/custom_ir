@@ -9,6 +9,58 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 36 freeze and live certification
+
+Frozen Rust commit on `master`: `eb9bd4cac0c1bbeb989bfd087e889b09bc87769f`.
+Release `custom-ir` SHA-256:
+`164eaaa2e2f2b7f68c93bff6927c37da06c8db454b3f806ff5b1afdffc188357`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+Clean single-version cutover to **Schema V23** (`CURRENT_SCHEMA_VERSION = 23`)
+and **QIDX v8** (zero legacy V22 / v7 shims).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round36-eb9bd4c-evidence.tar.gz`
+(11,252,753 bytes; SHA-256
+`82eb2ba6a56d19e34f4c85406175ef583f606a3852714e8af056f5f0af7abe42`).
+Fresh extraction passed `sha256sum --quiet -c contents.sha256` (exit 0):
+14 regular files (all 11 approved non-PE `j1` indexes, `cert_summary.md`,
+`r36_evaluation_summary.md`, and `contents.sha256`), 0 forbidden members,
+0 commercial PE indexes, and 0 guest magic headers. See
+[PROFILE §38](PROFILE.md#38--round-36) for full measurement tables.
+
+### Implementation summary (4 architectural pillars + 6 reusable invariant harnesses, V23 + QIDX v8)
+
+- **Pillar 1 — x86-64 `.rodata` jump tables, opt-in N64 boot-rodata, region-clipped `GlobalFootprint` & Schema V23 / QIDX v8 (`fb9d27d..10b7265`):**
+  - Added x86-64 absolute `.rodata` jump-table recognition with unified section-split immutable read boundaries across discovery, SAT fallback, whole-index analysis, and check/audit (plus rolling cross-section pointer-exposure scanning), opt-in N64 `--immutable-boot-rodata START..END`, region-clipped `GlobalFootprint` (`may_read`/`may_write`) with shared archive + QIDX transitive closure admission, and Round 35 lab ergonomics fixes (signed offsets, ABI register names, `.plt` starvation fix).
+  - **Live results:** `c_sys_easy::step_global_fsm` resolves **5/5** proved handler targets; `rust_hard` folds **17** open jumps (`open_indirect 180 → 163`, `-9.4%`); `libcocos2d.alone` resolves **24** open jumps (`763 → 739`, `-3.1%`); `SM64` stays sound by default (`328` open) while opt-in `--immutable-boot-rodata 80335b60..803399c4` resolves **82** switch tables (`audit --rom-table-targets` checks all `82` tables / `5,204` OOB entries); `emerald::ReadKeys --blast-radius` tightens from `61` noisy overlaps (R35) to **`5` IWRAM-only globals** (`11/11` bounded writes, `0` `gSprites` bleed); `cpp_hard --arithmetic-anomalies` has `0` `.plt` starvation.
+- **Pillar 2 — Confined escape, mutable callback writers, secondary-base vtables & separated fat pointers (`53b3c1e`, `652670f`):**
+  - Added `FreshExceptEscapedTo(RegionSet)` + field-scoped preservation, whole-image mutable callback writer sets with explicit `writer_accounting` (`ClosedImageObserved` / `OpaqueOrExternal`), opt-in `--vptr-immutable-post-ctor` (L3), secondary-base vtable installations (`this + off`), and separated `(data_ptr, vtable_ptr)` fat-pointer dispatches.
+  - **Live results & 22-site audit:** `sqlite3.alone` corroborates **841** mutable callback sites (`open_indirect 2,436 → 1,595`, **`-34.5%`**, `flow_sites 0 → 841`, `861` `writer_accounting` sites, `0` `open→exhaustive`, `0` lost `exhaustive`; under `win64.jsonl`, `declared` CRT stubs conservatively abstain); `rust_hard` recovers **7** separated fat-pointer call sites + `1` mutable callback writer (`1` sound `exhaustive → open` downgrade on `rust_eh_personality` from ELF section tightening); `cpp_hard` recovers all **3** secondary-base `+24` vtable installations; `GeometryDash.linked` gains **2** new `open → corroborated` sites (`0x1403dcd50@0x1403ddacd`, `0x1404f31d0@0x1404f3290`). Empirically, Cocos2d `create()` factories yield `0/260` (`libcocos2d`) and `0/25` (`libExtensions`) under static-cell confined escape because `CCAutoreleasePool::addObject` appends into a dynamic heap array and virtual `init()` runs before `autorelease()`, and `--vptr-immutable-post-ctor` adds `0` extra corroborations on `GeometryDash.alone` (`25,668 → 25,668`).
+- **Pillar 3 — Interprocedural `ReturnRange` & `CallerRanges` + whole-image `--field-deps` (`97d7e62`, `825387e`):**
+  - Added bottom-up `ReturnRange` and top-down `CallerRanges` (with certified `callers_closed` & `EntryCoverage` and sparse QIDX incoming-caller witness cones) wired into `audit` and opt-in `check --use-caller-ranges`, plus whole-image multi-hop `query --field-deps` with directional mutation qualifiers, arithmetic/stride preservation, multi-hop forwarded dispatcher guards, and full CLI == MCP parity.
+  - **Live results:** `emerald --rom-table-targets` attaches `CallerBound` annotations (`0x82ec818` `r0 <= 255`, `0x860efac` `r1 <= 127`); `emerald --arithmetic-anomalies --max-functions 64` inspects `5` functions with caller ranges and proves **`1` conditional branch exclusion** (`0x8001140/ctx1 bb0 -> bb2`); `query --field-deps` recovers multi-hop direct, 4-hop `via-dispatcher` (`GetBoxMonData2`), and strided array (`Array(2020630)` `stride 44`) chains on `emerald` (`gMain`, `gSprites`) and `GeometryDash.linked` (`0x1407037a8`, `0.25s` cold-process QIDX v8 wall time).
+- **Pillar 4 — Dynamic feedback loop & surgical non-structural `pseudo` call-site polish (`fabc3ee..f9a3b05`):**
+  - Added `trace-diff` (`--include`/`--exclude`/`--index`, CLI == MCP parity with strict sandboxed trace dir / inline payloads and MCP budget enforcement), `why --indirect-site --trace --verify` (`CorroboratedWithPremise` / `BlockedBy` / `StaticConflict` with independent per-target static derivations), `query --layout --trace` (selector-qualified live instances, ranges, and layout-only supplemental snapshots), and compact non-strict `pseudo` inline corroborated target PCs + header-deduplicated contract legends (`--pseudo-strict` unchanged).
+  - **Live results:** `trace-audit` v2 reports `0` discrepancies on `c_sys_medium` (`matched_corroborated=18`), `cpp_hard` (`newly_witnessed_open=79`), and `obf_medium` (`matched_closed=12, newly_witnessed_open=6`); `trace-diff --index` isolates `xor_read`/`buf_read`/`buf_digest`/`xor_digest` with joined `--field-deps` (CLI == MCP byte-identical); `GeometryDash.linked::0x140046310` compact `pseudo` renders in **29 lines / 3,723 bytes** with all 3 inline corroborated target PCs (`0x14067129e`, `0x14003f5c0`, `0x140046360`) while `--pseudo-strict` stays **100% byte-identical** (`82` lines / `5,167 B`, SHA-256 `a45c35b4c6c30b0f804a9ca93c5bbe0a13006d976b867ef99c19d606121fe88a`).
+- **Reusable invariant test harnesses (`555a9ed`, `3d95ac9`, `42d2b98..eb9bd4c`):**
+  - Added 6 fast (`1.03s` combined debug wall time) permanent harnesses (`bounded_domain`, `contract_matrix`, `abstention`, `semantic_matrix`, `reuse_cone`, `concrete_oracle`) that surfaced and closed 4 QIDX vs. archive validation parity gaps pre-freeze while enforcing sparse QIDX decoding (`full.is_none()`, `0–4` decoded rows).
+
+### Certification gates (quiet host, `MemoryMax=32G`, `MemorySwapMax=0`, exit 0)
+
+- `../sat_solver`: untouched at `654294b6df8c20b06e9b47a5ca0f4b84568e3b1e`; `tools/check_solver_pin.sh` exit `0`.
+- `custom_ir`: Locked Clippy (`--all-targets -- -D warnings`): `0` diagnostics; full unfiltered `cargo test --locked --workspace --no-fail-fast`: **2,638 passed, 0 failed, 34 ignored** (`186` suites).
+- Lean 4 proofs (`ir-lean -- --ignored`): **17/17 passed**, `lean_escapes = 0`.
+- Native x86 differential: **1/1 passed** (`0` mismatches).
+- Release fuzz & mutants (`IR_FUZZ_CASES=256 IR_FUZZ_SEED=0xdee95eed`): **46/46 passed, 0 failed**.
+- Extended `codeptr` & `slot_join` ×3 seeds (`0x1`, `0x5eed2121`, `0xdee95eed`): **411/411 passed, 0 failed**.
+- Live & Python suites: `emerald_receipt` (`3/3`), `x86_benchmarks` (`3/3`), `tools/trace` (`17/17`), `contracts/runtime` (`8/8`): all passed.
+- Hygiene: `0` Lean escapes, `0` new `unsafe` outside `crates/ir-cranelift/`, `0` new external crate dependencies (`Cargo.lock` untouched; `Cargo.toml` only `[profile.dev] debug = 0`), `0` production target/game/benchmark/symbol literals.
+- Scaling determinism: **39/39** `j1 == j4 == j12` byte-identical; synthetics: **7/7** `j1 == j12` byte-identical (`14/14` zero failures); cold/warm SCC reuse: **8/8** byte-identical, **0 warm misses**, `reuse_fallback: false` (`41,618` reused SCCs total).
+- 7-binary `--open-breakdown` census: **`29,692`** open sites (**`-884`** net vs. R35's `30,576`: `sqlite3.alone -841`, `libcocos2d.alone -24`, `rust_hard -17`, `GeometryDash.linked -2`).
+- Paired quiet-host A/B vs. R35 (`46a619d`, `--jobs 12`): `sqlite3.alone` cold `-1.7%` (`15.88s → 15.61s`), `rust_hard` cold `-0.4%` (`7.82s → 7.79s`), `GeometryDash.linked` cold `+3.0%` (`46.52s → 47.91s`), `GeometryDash.linked + win64.jsonl` cold `-0.9%` (`69.59s → 68.96s`).
+
 ## Round 35 freeze and live certification
 
 Frozen Rust commit on `master`: `46a619df1d78b8c8bf4fda38b284f2b877e98f0d`.

@@ -928,6 +928,7 @@ their regeneration commands.
 
 ## Further reading
 
+- [Round 36 report](REPORT.md#round-36-freeze-and-live-certification) and [measurements](PROFILE.md#38--round-36): V23/QIDX v8, x86-64 `.rodata` jump tables & opt-in N64 boot-rodata, region-clipped `GlobalFootprint`, confined escape / mutable callback writers (`sqlite3` `-841` open) / secondary vtables / fat pointers, interprocedural `ReturnRange` & `CallerRanges` + whole-image `--field-deps`, dynamic `trace-diff` / `why --verify` / `--layout --trace` + inline corroborated `pseudo` PCs, and 6 fast (`1.03s`) reusable invariant harnesses
 - [Round 35 report](REPORT.md#round-35-freeze-and-live-certification) and [measurements](PROFILE.md#37--round-35): V22/QIDX v7, sound allocator freshness & `win64.jsonl` PE leaf-vtable fix, whole-image `--field-accesses`/`--touches`/`--layout`, `RomTable` CRC-32 `compare` & `custom-ir audit`, and `ir-trace` v2 + `--emit-seed`/`eval --seed`
 - [Round 34 report](REPORT.md#round-34-freeze-and-live-certification) and [measurements](PROFILE.md#36--round-34): V21/QIDX v6, `sat-smt` modular affine & prepared families, symbolic stack specialization + Probe-then-Prove, rolled-vs-unrolled `compare`, cross-DLL flow, bounded extents, and singleton global write accounting
 - [Round 33 report](REPORT.md#round-33-freeze-and-live-certification) and [measurements](PROFILE.md#35--round-33): object-lifetime heap flow, tactic engine, polyvariant specialization, and `compare`
