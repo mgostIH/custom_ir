@@ -2,19 +2,25 @@
 //! the transfer. Losing the proof is absorbing; an SSA slice alone is never
 //! evidence that there were no other uses of the same value.
 use super::*;
-use crate::{memory::Freshness, project::Allocation};
+use crate::{memory::{ConfinedEscape, Freshness, GlobalFootprint, GlobalRegion, Publication}, project::Allocation};
 
 mod call;
 mod forward;
 mod join;
 use forward::Forwarded;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Environment<'a> {
+    pub regions: &'a [GlobalRegion],
+    /// True only when the entire unresolved contribution is a closed leaf's
+    /// ABI frame. It still requires a successful full instruction walk.
+    pub globals: &'a dyn Fn(Address) -> Option<(&'a GlobalFootprint, bool)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectState {
     pub origin: Freshness,
-    pub stamp: Option<Stamp>,
-    /// Exact local installation, even when several IR stores share a source PC.
-    pub installation: Option<At>,
+    /// Sorted by field. The local point distinguishes stores sharing a PC.
+    pub stamps: Vec<(Stamp, Option<At>)>,
     pub conditions: Conditions,
     /// Import whose placed stamp is being observed. Not re-exportable.
     pub binding: Option<Address>,
@@ -23,14 +29,14 @@ pub struct ObjectState {
 impl ObjectState {
     fn include(&mut self, conditions: Conditions) {
         self.conditions.include(conditions);
-        if let Some(stamp) = &mut self.stamp {
+        for (stamp, _) in &mut self.stamps {
             stamp.stack_frame |= self.conditions.stack_frame;
             stamp.open_call_preservation |= self.conditions.open_call_preservation;
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Source {
     Declared(Allocation),
     Forwarded(Forwarded),
@@ -74,7 +80,7 @@ impl State {
     }
 
     fn access(&self, offset: i64, size: u16) -> Option<Interval> {
-        let origin = self.object.origin;
+        let origin = &self.object.origin;
         let region = Interval::new(offset, size, Width::new(origin.bits)?)?;
         (self.success && offset >= 0 && region.end() as u64 <= origin.min_bytes).then_some(region)
     }
@@ -82,19 +88,29 @@ impl State {
     fn store(&mut self, owner: Address, block: &Block, at: At, offset: i64, access: Access) -> Option<()> {
         let width = self.object.origin.bits;
         let write = self.access(offset, access.width.bits().div_ceil(8))?;
-        if !write.overlaps(self.access(0, width / 8)?) { return Some(()); }
-        // A second overlapping writer cannot preserve the first stamp.
-        if self.object.stamp.is_some() || offset != 0 || access.width.bits() != width || access.endian != Endian::Little {
-            return None;
+        // A partial or second write kills that word, not its siblings.
+        let prior = self.object.stamps.len();
+        self.object.stamps.retain(|(s, _)| s.offset >= write.end() || s.offset + i64::from(width / 8) <= write.start());
+        if prior != self.object.stamps.len() {
+            if self.object.stamps.is_empty() { return None; }
+            if let Some(e) = &mut self.object.origin.fresh_except_escaped_to {
+                e.slots_preserved.retain(|off| self.object.stamps.iter().any(|(s, _)| s.offset == *off));
+            }
+            return Some(());
         }
+        if access.width.bits() != width || access.endian != Endian::Little || !self.object.origin.contains_slot(offset)
+            || self.object.binding.is_some() || self.object.origin.fresh_except_escaped_to.is_some() { return Some(()); }
         let store = &block.stores[block.stores.binary_search_by_key(&at.index, |s| s.index).ok()?];
-        let value = store.value?;
-        let Base::Static(table) = value.base else { return None };
-        if table == 0 || value.index.stride != 0 || value.conditions.open_call_preservation { return None; }
-        self.object.stamp = Some(Stamp { returned: true, register: self.object.origin.register, offset: 0,
+        let Some(value) = store.value else { return Some(()) };
+        let Base::Static(table) = value.base else { return Some(()) };
+        if table == 0 || !table.is_multiple_of(u64::from(width / 8)) || value.index.stride != 0
+            || value.conditions.open_call_preservation { return Some(()); }
+        if self.object.stamps.len() == 16 { return None; }
+        let stamp = Stamp { returned: true, register: self.object.origin.register, offset,
             table, writer: owner.into(), store: store.source?.into(), stack_frame: false,
-            open_call_preservation: false });
-        self.object.installation = Some(at);
+            open_call_preservation: false };
+        let i = self.object.stamps.partition_point(|(s, _)| s.offset < offset);
+        self.object.stamps.insert(i, (stamp, Some(at)));
         self.object.include(value.conditions);
         Some(())
     }
@@ -124,8 +140,9 @@ fn test(op: &Op, args: &[Operand], state: &State) -> Option<Value> {
     }
 }
 
-struct Walk<'a> {
+struct Walk<'a, 'e> {
     owner: Address,
+    env: &'a Environment<'e>,
     trace: Local<'a>,
     body: &'a Body,
     stack: Option<Stack>,
@@ -136,7 +153,7 @@ struct Walk<'a> {
     work: usize,
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
     fn recover_stack(&mut self) -> Option<&Stack> {
         if self.frame != FrameContract::AbiPrivateLocals { return None; }
         if self.stack.is_none() {
@@ -159,6 +176,45 @@ impl Walk<'_> {
         Some(())
     }
 
+    fn publish(&self, state: &mut State, at: At, cell: u64) -> Option<()> {
+        let bytes = u64::from(state.object.origin.bits / 8);
+        let region = GlobalRegion::containing(self.env.regions, cell)?;
+        if state.object.binding.is_some() || !state.success || state.object.stamps.is_empty()
+            || cell == 0 || !cell.is_multiple_of(bytes) || cell.checked_add(bytes)? > region.end { return None; }
+        let stores = &self.body.blocks[at.block.0 as usize].stores;
+        let store = stores[stores.binary_search_by_key(&at.index, |s| s.index).ok()?].source?;
+        let e = state.object.origin.fresh_except_escaped_to.get_or_insert_with(|| Box::new(ConfinedEscape {
+            publications: Vec::new(), calls: Vec::new(),
+            slots_preserved: state.object.stamps.iter().map(|(s, _)| s.offset).collect(),
+        }));
+        if e.publications.len() == ConfinedEscape::MAX_REGIONS || e.publications.iter().any(|p| p.cell == cell) { return None; }
+        e.publications.push(Publication { cell, writer: self.owner.into(), store: store.into() });
+        Some(())
+    }
+
+    /// After publication even a load through an unknown address could be
+    /// another alias. Only exact, intact reads of a publication reconstitute it.
+    fn external(&mut self, state: &mut State, addr: &Operand, access: Access, read: bool) -> Option<Option<Value>> {
+        let Some(e) = &state.object.origin.fresh_except_escaped_to else { return Some(None) };
+        let Operand::Imm(k) = addr else {
+            self.recover_stack()?;
+            let cell = self.cell(addr, access.width)?;
+            if cell.end() > i64::from(self.trace.abi.call_return_stack_adjust) { return None; }
+            state.object.include(Conditions { stack_frame: true, ..Default::default() });
+            return Some(None);
+        };
+        let start = k.low_u64();
+        let end = start.checked_add(u64::from(access.width.bits().div_ceil(8)))?;
+        if state.object.origin.bits == 32 && end > 1 << 32 { return None; }
+        for p in &e.publications {
+            if p.cell < end && start < p.cell.checked_add(u64::from(state.object.origin.bits / 8))? {
+                if !read || start != p.cell || access.width != self.trace.abi.pointer_width || access.endian != Endian::Little { return None; }
+                return Some(Some(Value::Pointer(0)));
+            }
+        }
+        Some(None)
+    }
+
     fn start(&mut self, id: BlockId, callee: Address, source: Source) -> Option<State> {
         let width = self.trace.abi.pointer_width;
         let block = &self.body.blocks[id.0 as usize];
@@ -178,9 +234,9 @@ impl Walk<'_> {
             Source::Forwarded(summary) => {
                 let min_bytes = size(summary.size)?;
                 conditions.include(summary.conditions);
-                let origin = Freshness { allocator: summary.allocator.into(), fresh_unaliased: true, bits: width.bits(),
+                let origin = Freshness { allocator: summary.allocator.into(), fresh_unaliased: true, fresh_except_escaped_to: None, bits: width.bits(),
                     min_bytes, register: summary.result.0, nullable: summary.nullable, depth: summary.depth, aliases: 0 };
-                ObjectState { origin, conditions, stamp: None, installation: None, binding: None }
+                ObjectState { origin, conditions, stamps: Vec::new(), binding: None }
             }
             Source::Factory(object) => {
                 for bit in 0..64 {
@@ -213,16 +269,16 @@ impl Walk<'_> {
                 };
                 let min_bytes = op.requested_extent(width, |r| size(RegId(r)))?;
                 conditions.stack_frame |= slot.is_some();
-                let origin = Freshness { allocator: callee.into(), fresh_unaliased: true, bits: width.bits(),
+                let origin = Freshness { allocator: callee.into(), fresh_unaliased: true, fresh_except_escaped_to: None, bits: width.bits(),
                     min_bytes, register, nullable, aliases: 0, depth: 0 };
-                ObjectState { origin, conditions, stamp: None, installation: None, binding: None }
+                ObjectState { origin, conditions, stamps: Vec::new(), binding: None }
             }
         };
         if !object.origin.valid_for(self.trace.abi) { return None; }
         object.include(Conditions { stack_frame: self.body.assumes_private_frame, ..Default::default() });
         if slot.is_none() { registers.insert(RegId(object.origin.register), Value::Pointer(0)); }
-        Some(State { object, registers, values: BTreeMap::new(), slot, spill: None,
-            success: !object.origin.nullable && slot.is_none() })
+        let success = !object.origin.nullable && slot.is_none();
+        Some(State { object, registers, values: BTreeMap::new(), slot, spill: None, success })
     }
 
     fn block(&mut self, id: BlockId, state: &mut State, mut out: Option<&mut Certificates>) -> Option<()> {
@@ -254,6 +310,11 @@ impl Walk<'_> {
                 Op::WriteMem(access) => {
                     if let Some(alias) = arg(1).filter(|v| v.alias()) {
                         if arg(0).is_some() || state.slot.is_some() || access.width != width || access.endian != Endian::Little { return None; }
+                        if let Operand::Imm(k) = &inst.args[0] {
+                            if alias != Value::Pointer(0) || self.hidden || state.spill.is_some() { return None; }
+                            self.publish(state, at, k.low_u64())?;
+                            continue;
+                        }
                         self.recover_stack()?;
                         let cell = self.cell(&inst.args[0], width)?;
                         self.stack.as_ref()?.private(self.trace.abi, at, cell).ok()?;
@@ -271,6 +332,7 @@ impl Walk<'_> {
                         state.spill = None;
                     } else {
                         self.disjoint(&inst.args[0], access.width, state)?;
+                        self.external(state, &inst.args[0], access, false)?;
                     }
                     None
                 }
@@ -287,14 +349,17 @@ impl Walk<'_> {
                         if let Some(value) = arg(0) {
                             let Value::Pointer(offset) = value else { return None };
                             state.access(offset, access.width.bits().div_ceil(8))?;
-                            if offset == 0 && access.width == width && access.endian == Endian::Little
-                                && state.object.stamp.is_some() && let Some(out) = out.as_deref_mut() {
-                                out.reads.insert(at, state.object);
+                            if access.width == width && access.endian == Endian::Little
+                                && let Some(out) = out.as_deref_mut()
+                                && let Some(&installed) = state.object.stamps.iter().find(|(s, _)| s.offset == offset) {
+                                out.reads.insert(at, ObjectState { stamps: vec![installed], origin: state.object.origin.clone(),
+                                    binding: state.object.binding, conditions: state.object.conditions });
                             }
+                            None
                         } else {
                             self.disjoint(&inst.args[0], access.width, state)?;
+                            self.external(state, &inst.args[0], access, true)?
                         }
-                        None
                     }
                 }
                 // Under normal memory, input and unconstrained values have
@@ -332,12 +397,12 @@ impl Walk<'_> {
 /// separate, explicit null return does not certify any storage.
 #[allow(clippy::too_many_arguments)]
 pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, frame: FrameContract,
-    source: impl Fn(Address) -> Option<Source>, preserves: impl Fn(Address, RegId) -> bool,
+    env: &Environment<'_>, source: impl Fn(Address) -> Option<Source>, preserves: impl Fn(Address, RegId) -> bool,
     mut load: impl FnMut(Address) -> Option<(&'a Body, Function)>) -> Certificates {
     let mut out = Certificates::default();
     if f.blocks.len() != body.blocks.len() || f.blocks.len() > 512 { return out; }
     let trace = Local { f, abi, defs: definitions(f), pred: Vec::new(), params: OnceCell::new() };
-    let mut walk = Walk { owner, trace, body, stack: None, frame, hidden: false, work: 32768 };
+    let mut walk = Walk { owner, env, trace, body, stack: None, frame, hidden: false, work: 32768 };
     let mut exits = BTreeMap::new();
     let edges: Vec<Vec<_>> = body.blocks.iter().map(|b| b.predecessors.iter().map(|p| p.0 as usize).collect()).collect();
     let repeated: BTreeSet<_> = crate::module::components::callee_first(&edges).into_iter()
@@ -347,7 +412,7 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
         let Term::Call { continuation, .. } = &f.blocks[n].term else { continue };
         let Some(callee) = block.callee else { continue };
         let Some(birth) = source(callee) else { continue };
-        if !matches!(birth, Source::Factory(_)) && let Some(mut summary) = forward::prove(&walk.trace, body, id, callee, birth, &preserves) {
+        if !matches!(birth, Source::Factory(_)) && let Some(mut summary) = forward::prove(&walk.trace, body, id, callee, birth.clone(), &preserves) {
             // A normal-return restore may depend on the callee's private frame.
             summary.conditions.stack_frame |= summary.conditions.open_call_preservation && frame == FrameContract::AbiPrivateLocals;
             out.forwarded = Some(summary);
@@ -377,7 +442,7 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
                 object.origin.aliases = aliases;
                 object.origin.register = reg.0;
                 object.origin.depth += 1;
-                if let Some(stamp) = &mut object.stamp { stamp.register = reg.0; }
+                for (stamp, _) in &mut object.stamps { stamp.register = reg.0; }
                 exits.insert(id, object);
                 continue;
             }
@@ -402,8 +467,8 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             }
         }
     }
-    let Some(mut object) = exits.values().next().copied() else { return out };
-    if !object.origin.valid_for(abi) || exits.values().any(|&value| value != object)
+    let Some(mut object) = exits.values().next().cloned() else { return out };
+    if !object.origin.valid_for(abi) || exits.values().any(|value| *value != object)
         || body.blocks.iter().enumerate().any(|(i, b)| b.unresolved_tail
             || matches!(f.blocks[i].term, Term::IndirectJump { .. }) && !body.exits.contains(&BlockId(i as u32))) { return out; }
     for &exit in &body.exits {

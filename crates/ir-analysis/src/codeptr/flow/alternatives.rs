@@ -1,0 +1,64 @@
+//! A may-set only for the payload of a static store. Never use alternatives
+//! to identify the destination or to establish a must-alias relationship.
+use super::*;
+
+impl Local<'_> {
+    pub(super) fn alternatives(&self, operand: &Operand, fuel: &mut usize) -> Option<Vec<CopySource>> {
+        let mut pending = vec![(operand, false)];
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let width = self.abi.pointer_width;
+        while let Some((arg, load)) = pending.pop() {
+            *fuel = fuel.checked_sub(1)?;
+            if out.len() >= 16 || pending.len() > 64 { return None; }
+            let id = match arg {
+                Operand::Imm(bits) if bits.width() == width => {
+                    out.push(if load { CopySource::Memory(bits.low_u64()) } else { CopySource::Literal(bits.low_u64().into()) });
+                    continue;
+                }
+                Operand::Imm(_) => return None,
+                Operand::Value(id) => *id,
+            };
+            if !seen.insert((id, load)) { continue; }
+            let Some(&(block, i)) = self.defs.get(&id) else {
+                let &(block, index) = self.params.get_or_init(|| self.f.blocks.iter().enumerate().flat_map(|(n, b)|
+                    b.params.iter().enumerate().map(move |(j, p)| (p.id, (BlockId(n as u32), j)))).collect()).get(&id)?;
+                for prev in &self.pred[block.0 as usize] {
+                    let term = &self.f.blocks[prev.0 as usize].term;
+                    for edge in term.edges().filter(|e| e.block == block && taken(term, e)) {
+                        *fuel = fuel.checked_sub(1)?;
+                        pending.push((edge.args.get(index)?, load));
+                    }
+                }
+                continue;
+            };
+            let inst = &self.f.blocks[block.0 as usize].insts[i];
+            match (&inst.op, load) {
+                (Op::ReadReg(r, w), _) if *w == width => {
+                    let mut todo = vec![(block, i)];
+                    let mut visited = BTreeSet::new();
+                    while let Some((b, end)) = todo.pop() {
+                        if !visited.insert((b, end)) { continue; }
+                        let insts = &self.f.blocks[b.0 as usize].insts;
+                        *fuel = fuel.checked_sub(1 + end.min(insts.len()))?;
+                        if let Some(write) = insts[..end.min(insts.len())].iter().rev().find(|x|
+                            matches!(x.op, Op::WriteReg(reg, _) if reg == *r) || MemoryContract::Normal.register_effect(&x.op) == RegisterEffect::Clobber) {
+                            if !matches!(write.op, Op::WriteReg(_, w) if w == width) { return None; }
+                            pending.push((&write.args[0], load));
+                        } else {
+                            if b == BlockId(0) { return None; }
+                            for &prev in &self.pred[b.0 as usize] {
+                                if matches!(self.f.blocks[prev.0 as usize].term, Term::Call { .. }) { return None; }
+                                todo.push((prev, usize::MAX));
+                            }
+                        }
+                    }
+                }
+                (Op::ReadMem(access), false) if access.width == width && access.endian == Endian::Little => pending.push((&inst.args[0], true)),
+                (Op::Select, _) => pending.extend(inst.args[1..].iter().map(|arg| (arg, load))),
+                _ => return None,
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}

@@ -5,6 +5,7 @@ use super::*;
 use ir_core::provenance::Provenance;
 use crate::memory::{Exposures, Interval, Object, Root};
 
+mod alternatives;
 mod extent;
 pub mod fresh;
 mod parameters;
@@ -20,6 +21,15 @@ pub struct ExportFlow {
     pub stamps: Vec<Stamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh: Option<crate::memory::Freshness>,
+}
+
+impl ExportFlow {
+    /// Leaf admission can remove a provisional table after the ownership pass.
+    pub fn sync_preserved_slots(&mut self) {
+        if let Some(e) = self.fresh.as_mut().and_then(|o| o.fresh_except_escaped_to.as_mut()) {
+            e.slots_preserved.retain(|off| self.stamps.iter().any(|s| s.offset == *off));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
@@ -177,6 +187,7 @@ pub struct Body {
     pub reads: BTreeMap<At, (Path, Access)>,
     /// The consumer must check the entire source lane is stable.
     pub copies: BTreeMap<At, CopySource>,
+    pub alternatives: BTreeMap<At, Vec<CopySource>>,
     /// Function-local SSA operands of a scaled address addition. Absent
     /// for loop cursors: a repeated cursor may name a different element.
     pub indexed_addresses: BTreeMap<At, [ValueId; 2]>,
@@ -187,6 +198,9 @@ pub struct Body {
 
 #[derive(Clone, Copy)]
 pub struct DispatchRead {
+    /// A data lane forwarded from the very same SSA cursor as the table
+    /// load. This identifies the pair even when the cursor is loop-carried.
+    pub data_lane: Option<(RegId, i64, Conditions)>,
     pub target: At,
     pub table: At,
     pub offset: i64,
@@ -447,7 +461,35 @@ impl Slice<'_, '_> {
         if address.index.stride != 0 { return None; }
         let mut conditions = target.conditions;
         conditions.include(address.conditions);
-        Some(DispatchRead { target: at, table, offset: address.offset, access, conditions })
+        let data_lane = self.data_lane(table, id);
+        Some(DispatchRead { target: at, table, offset: address.offset, access, conditions, data_lane })
+    }
+
+    fn data_lane(&mut self, table: At, block: BlockId) -> Option<(RegId, i64, Conditions)> {
+        let t = self.trace;
+        let width = t.abi.pointer_width;
+        let field = |at: At| {
+            let inst = &t.f.blocks[at.block.0 as usize].insts[at.index];
+            let [Operand::Value(id)] = inst.args.as_slice() else { return None };
+            if let Some(add) = t.defining(&inst.args[0]) {
+                if matches!(add.op, Op::ReadReg(r, _) if r == t.abi.stack_pointer) { return None; }
+                if let (Op::Binary(Binary::Add), [Operand::Value(base), Operand::Imm(k)]) = (&add.op, add.args.as_slice())
+                    && k.width() == width {
+                    return Some((*base, k.low_u64() as i64));
+                }
+            }
+            Some((*id, 0))
+        };
+        let (base, offset) = field(table)?;
+        let data = offset.checked_sub(i64::from(width.bits()/8))?;
+        for &reg in t.abi.args {
+            let Some(path) = self.register(At::end(block), reg, 24, false) else { continue };
+            if let Base::Load(at) = path.base && at.block == table.block && path.offset == 0 && path.index.stride == 0
+                && field(at) == Some((base, data)) {
+                return Some((reg, data, path.conditions));
+            }
+        }
+        None
     }
 
     fn spend(&mut self, n: usize) -> Option<()> {
@@ -618,6 +660,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
     let mut slice = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
         indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None, stop_at_load: false };
     let mut out = Body { extents: extent::extents(&trace), ..Default::default() };
+    let mut alternatives_fuel = 1 << 14;
     out.blocks.resize_with(f.blocks.len(), Block::default);
     for (n, b) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
@@ -648,6 +691,11 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 && (address.is_some() || matches!(inst.args[1], Operand::Imm(_))) {
                 slice.operand(&inst.args[1], id, 24, false)
             } else { None };
+            if matches!(address, Some(Path { base: Base::Static(_), .. })) && value.is_none()
+                && access.width == abi.pointer_width && access.endian == Endian::Little
+                && let Some(sources) = trace.alternatives(&inst.args[1], &mut alternatives_fuel) {
+                out.alternatives.insert(at, sources);
+            }
             let pointer_word = match abi.pointer_displacement {
                 arch_common::PointerDisplacement::SignExtended(word) if access.width == word => {
                     let raw = match &inst.args[1] {
@@ -718,11 +766,23 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                     out.partial_writes.insert(at, (source, region));
                 }
             }
-                // Independent fuel: an unsupported receiver must not change
-                // the ordinary slice or consume its remaining budget.
-                let mut raw = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-                    indexed_addresses: BTreeMap::new(), work: 4096, loss: None, stop_at_load: true };
-                if let Some(read) = raw.dispatch(target, id) { out.dispatches.insert(id, read); }
+            // Independent fuel: an unsupported receiver must not change
+            // the ordinary slice or consume its remaining budget.
+            let mut raw = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
+                indexed_addresses: BTreeMap::new(), work: 4096, loss: None, stop_at_load: true };
+            if let Some(read) = raw.dispatch(target, id) { out.dispatches.insert(id, read); }
+            if block.callee.is_none() && block.target.is_some() && let Some(&first) = abi.args.first()
+                && !out.dispatches.get(&id).is_some_and(|r| r.data_lane.is_some()) {
+                // Capture the data lane separately. Never let a failed optional
+                // slice exhaust the budget for an ordinary transfer.
+                let mut lane = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
+                    indexed_addresses: BTreeMap::new(), work: 2048, loss: None, stop_at_load: false };
+                if let Some(data) = lane.register(At::end(id), first, 24, false) {
+                    block.arguments.push((first, data));
+                    slice.reads.append(&mut lane.reads);
+                    slice.indexed_addresses.append(&mut lane.indexed_addresses);
+                }
+            }
             if block.callee.is_some() {
                 for &reg in abi.args {
                     if let Some(arg) = slice.register(At::end(id), reg, 24, false) { block.arguments.push((reg, arg)); }

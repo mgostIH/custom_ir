@@ -84,7 +84,13 @@ impl Transport<'_> {
             let Some(left) = budget.checked_sub(item.size.items) else { continue };
             budget = left;
             let Some(f) = load(owner) else { continue };
-            let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, |a| sources.get(&a).copied(), preserves, |callee| {
+            let env = fresh::Environment { regions: options.memory_regions, globals: &|callee| {
+                let row = &catalog[*indices.get(&callee)?].wire;
+                (row.failure.is_none() && !row.unmodeled && !row.effects.host_observer && !row.direct_inputs_incomplete
+                    && !row.declared_here && !row.proved_receipt && row.effects_mode.is_none() && row.returns_mode.is_none())
+                    .then(|| (&row.transitive_globals, row.only_frame_reads_unplaced()))
+            }};
+            let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, &env, |a| sources.get(&a).cloned(), preserves, |callee| {
                 let item = &catalog[*indices.get(&callee)?];
                 let row = &item.wire;
                 let body = item.flow.as_ref()?;
@@ -98,22 +104,26 @@ impl Transport<'_> {
             self.facts.reads.extend(verified.reads.into_iter().map(|(at, obj)| ((owner, at), obj)));
             let Some(result) = verified.returned else { continue };
             self.facts.sources.insert(owner);
-            sources.insert(owner, Source::Factory(result));
-            if result.binding.is_none() && result.stamp.is_some() && options.exports.is_some_and(|set| set.contains(&owner)) {
-                self.facts.exports.insert(owner, result);
+            if result.binding.is_none() && !result.stamps.is_empty() && options.exports.is_some_and(|set| set.contains(&owner)) {
+                self.facts.exports.insert(owner, result.clone());
             }
+            sources.insert(owner, Source::Factory(result));
         }
     }
 }
 
 impl Facts {
+    pub(super) fn witness(&self, owner: Address, at: At) -> &ObjectState {
+        &self.reads[&(owner, at)]
+    }
+
     pub(super) fn certified(&self, owner: Address, at: At) -> bool {
         self.reads.contains_key(&(owner, at))
     }
 
     pub(super) fn publish(&self, products: &mut Products, abi: &Abi<'_>, checked: impl Fn(u64) -> bool) {
         for (&entry, object) in &self.exports {
-            if object.stamp.is_some_and(|s| checked(s.table)) {
+            if object.stamps.iter().any(|(s, _)| checked(s.table)) {
                 products.exports.entry(entry).or_insert_with(|| ExportSummary::opaque_declared(abi));
             }
         }
@@ -129,21 +139,21 @@ impl Facts {
             return matches!(receiver.map(|p| p.base), Some(Base::Result(block, _)) if body.blocks[block.0 as usize].callee
                 .is_some_and(|callee| self.sources.contains(&callee)));
         };
-        let Some(stamp) = object.stamp else { return true };
+        let &[(stamp, installation)] = object.stamps.as_slice() else { return true };
         let mut proof = start.proof;
         proof.include((world.premises)(start.owner));
         proof.include(object.conditions.into());
         proof.conditions.fresh_unaliased = true;
         proof.conditions.declared_body = true;
-        proof.fresh = Some(object.origin);
+        proof.fresh = Some(at);
         if let Some(binding) = object.binding {
-            let Some(&linked) = world.links.fresh_stamps.get(&binding) else { return true };
+            let Some(&linked) = world.links.fresh_stamps.get(&(binding, stamp.offset)) else { return true };
             if stamp.table != linked.stamp.table { return true; }
             proof.conditions.linked_library = true;
             proof.linked = Some(linked);
         } else {
             let owner = Address::from(stamp.writer);
-            let Some(at) = object.installation else { return true };
+            let Some(at) = installation else { return true };
             if !world.bodies.get(&owner).is_some_and(|(_, row)| row.eligible_fresh_writer()) { return true; }
             proof.writer = Some(Writer { owner, at, source: stamp.store.into() });
             proof.installation = true;

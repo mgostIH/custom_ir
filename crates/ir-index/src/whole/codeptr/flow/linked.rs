@@ -20,7 +20,7 @@ pub(super) struct Bindings<'a> {
     pub stamps: BTreeMap<Address, Vec<LinkedStamp>>,
     pub tables: Option<&'a BTreeMap<u64, DispatchTable>>,
     pub factories: BTreeMap<Address, ir_analysis::codeptr::flow::fresh::ObjectState>,
-    pub fresh_stamps: BTreeMap<Address, LinkedStamp>,
+    pub fresh_stamps: BTreeMap<(Address, i64), LinkedStamp>,
 }
 
 impl<'a> Transport<'a> {
@@ -36,13 +36,13 @@ impl<'a> Transport<'a> {
                 if !tables.get(&linked.stamp.table).is_some_and(|t| t.matches(abi.pointer_width.bits(), false)) { continue; }
                 if let Some(origin) = fresh {
                     if !origin.valid_for(abi) || summary.validate().is_err() { continue; }
-                    bindings.factories.insert(binding, ir_analysis::codeptr::flow::fresh::ObjectState {
-                        origin, stamp: Some(linked.stamp), installation: None, binding: Some(binding),
-                        conditions: ir_analysis::codeptr::Conditions {
-                            stack_frame: stamp.stack_frame, open_call_preservation: stamp.open_call_preservation,
-                        },
+                    let factory = bindings.factories.entry(binding).or_insert_with(|| ir_analysis::codeptr::flow::fresh::ObjectState {
+                        origin, stamps: Vec::new(), binding: Some(binding), conditions: Default::default(),
                     });
-                    bindings.fresh_stamps.insert(binding, linked);
+                    factory.conditions.stack_frame |= stamp.stack_frame;
+                    factory.conditions.open_call_preservation |= stamp.open_call_preservation;
+                    factory.stamps.push((linked.stamp, None));
+                    bindings.fresh_stamps.insert((binding, stamp.offset), linked);
                 } else if !summary.uses_declared_contract() {
                     bindings.stamps.entry(binding).or_default().push(linked);
                 }
@@ -101,7 +101,7 @@ impl World<'_, '_, '_> {
         let mut fields = BTreeSet::new();
         for store in body.blocks.iter().flat_map(|b| &b.stores) {
             if let (Some(addr), Some(value)) = (store.address, store.value)
-                && addr.base == Base::Entry(self.this) && addr.index.stride == 0
+                && (addr.base == Base::Entry(self.this) || matches!(addr.base, Base::Result(..))) && addr.index.stride == 0
                 && (0..=65535).contains(&addr.offset) && matches!(value.base, Base::Static(t) if self.prefixes.contains_key(&t)) {
                 fields.insert(addr.offset);
                 if fields.len() > MAX_ALTERNATIVES { return None; }
@@ -132,7 +132,10 @@ impl World<'_, '_, '_> {
         for &exit in &body.exits {
             for &field in &fields { query(exit, Path::new(Base::Entry(self.this)), self.this, field, false)?; }
         }
-        for &(exit, reg, value) in &body.results { query(exit, value, reg, 0, true)?; }
+        fields.insert(0);
+        for &(exit, reg, value) in &body.results {
+            for &field in &fields { query(exit, value, reg, field, true)?; }
+        }
         Some(stamps.into_iter().collect())
     }
 
@@ -148,7 +151,7 @@ impl World<'_, '_, '_> {
             let fresh = facts.exports.get(&entry);
             let mut stamps = if let Some(object) = fresh {
                 if !row.declared || !summary.uses_declared_contract() { continue; }
-                object.stamp.into_iter().collect()
+                object.stamps.iter().map(|&(s, _)| s).collect()
             } else {
                 if row.declared || summary.uses_declared_contract() { continue; }
                 if self.prefixes.is_empty() { Vec::new() } else { self.stamps(entry, body, &mut budget).unwrap_or_default() }
@@ -176,7 +179,9 @@ impl World<'_, '_, '_> {
             });
             let extents = if row.unmodeled || fresh.is_some() { Vec::new() } else { body.extents.clone() };
             if !stamps.is_empty() || !extents.is_empty() {
-                summary.flow = Some(Box::new(ExportFlow { entry: entry.into(), extents, stamps, fresh: fresh.map(|obj| obj.origin) }));
+                let mut flow = ExportFlow { entry: entry.into(), extents, stamps, fresh: fresh.map(|obj| obj.origin.clone()) };
+                flow.sync_preserved_slots();
+                summary.flow = Some(Box::new(flow));
             }
         }
         products.dispatch_tables.extend(tables.into_values());

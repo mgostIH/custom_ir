@@ -21,6 +21,8 @@ pub struct SemanticContract {
     pub abi: String,
     pub view: SnapshotView,
     pub assumptions: AnalysisAssumptions,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub immutable_vtables: Vec<u64>,
     pub declared: Vec<EntryIdentity>,
     /// Typed allocation declarations, a sorted subset of `declared`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -48,14 +50,20 @@ impl SemanticContract {
         self.allocators.binary_search_by_key(&entry, |pair| pair.0).is_ok_and(|i| self.allocators[i].1.exclusive())
     }
 
-    pub(crate) fn matches_factory(&self, witness: &crate::LinkedStamp, origin: ir_analysis::memory::Freshness) -> bool {
-        let Ok(i) = self.linked_factories.binary_search_by_key(&witness.binding, |(link, _)| link.binding) else { return false };
-        let (link, exported) = self.linked_factories[i];
+    pub(crate) fn matches_factory(&self, witness: &crate::LinkedStamp, origin: &ir_analysis::memory::Freshness) -> bool {
+        let key = |link: &crate::LinkedStamp| (link.binding, link.stamp.offset);
+        let Ok(i) = self.linked_factories.binary_search_by_key(&key(witness), |(link, _)| key(link)) else { return false };
+        let (link, exported) = &self.linked_factories[i];
         // A forwarding wrapper can change the return aliases and add a null
         // exit, but cannot change the allocation or increase its extent.
-        link == *witness && (origin == exported || origin.depth > exported.depth
+        link == witness && match (&origin.fresh_except_escaped_to, &exported.fresh_except_escaped_to) {
+            (Some(current), Some(old)) => current.publications == old.publications && current.extends(old),
+            (None, None) => true,
+            _ => false,
+        } && (origin.depth == exported.depth && origin.aliases == exported.aliases && origin.nullable == exported.nullable
+            || origin.depth > exported.depth)
             && origin.allocator == exported.allocator && origin.bits == exported.bits && origin.register == exported.register
-            && origin.min_bytes == exported.min_bytes && (!exported.nullable || origin.nullable))
+            && origin.min_bytes == exported.min_bytes && (!exported.nullable || origin.nullable)
     }
 
     pub(crate) fn validate(&self, objects: &[crate::ObjectName]) -> Result<(), String> {
@@ -105,14 +113,28 @@ impl SemanticContract {
             || self.allocators.iter().any(|(entry, _)| self.declared.binary_search_by_key(entry, |id| id.entry).is_err()) {
             return Err("unbound or duplicate allocator declaration in index header".into());
         }
+        if self.assumptions.vptr_immutable_post_ctor {
+            let mut rtti: Vec<_> = objects.iter().filter(|o| o.provenance == Some(crate::ObjectProvenance::Rtti)).map(|o| o.base).collect();
+            rtti.sort_unstable();
+            rtti.dedup();
+            if self.isa != "x86" || self.immutable_vtables != rtti {
+                return Err("immutable vptr contract disagrees with RTTI directory".into());
+            }
+        } else if !self.immutable_vtables.is_empty() {
+            return Err("immutable vtables without opt-in contract".into());
+        }
         for library in &self.linked_exports { library.validate()?; }
-        if !self.linked_factories.is_sorted_by(|a, b| a.0.binding < b.0.binding) || self.linked_factories.iter().any(|(link, origin)| {
+        if !self.linked_factories.is_sorted_by(|a, b| a.0.binding < b.0.binding || a.0.binding == b.0.binding
+            && a.0.entry == b.0.entry && a.1 == b.1 && a.0.stamp.offset < b.0.stamp.offset)
+            || self.linked_factories.iter().any(|(link, origin)| {
             let s = link.stamp;
-            !s.returned || s.offset != 0 || s.register != origin.register || origin.depth == 0 || !origin.fresh_unaliased
+            !s.returned || !origin.valid_escape() || !origin.contains_slot(s.offset) || s.register != origin.register
+                || !(1..=8).contains(&origin.depth) || !origin.fresh_unaliased || !matches!(origin.bits, 32 | 64)
                 || !self.linked_exports.iter().any(|lib| {
                     let p = lib.placement;
                     lib.declared && lib.bound != 0 && [link.entry.1, s.writer.1, s.store.1, s.table, origin.allocator.1].iter()
                         .all(|pc| pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start))
+                        && origin.escape_in_window(p.window, p.window + (p.end - p.start))
                 })
         }) {
             return Err("invalid linked factory binding in index header".into());
@@ -121,8 +143,11 @@ impl SemanticContract {
             let mut bound = vec![false; self.linked_factories.len()];
             for object in objects {
                 if let Some(pc) = object.import_entry() && object.size == 0 && !object.name.trim().is_empty()
-                    && let Ok(i) = self.linked_factories.binary_search_by_key(&pc, |(link, _)| link.binding) {
-                    bound[i] = true;
+                {
+                    let i = self.linked_factories.partition_point(|(link, _)| link.binding < pc);
+                    for (j, _) in self.linked_factories[i..].iter().take_while(|(link, _)| link.binding == pc).enumerate() {
+                        bound[i + j] = true;
+                    }
                 }
             }
             if bound.contains(&false) { return Err("linked factory binding has no import record".into()); }
@@ -297,6 +322,7 @@ pub struct AnalysisAssumptions {
     pub private_stack_values: bool,
     pub sat_indirect: bool,
     pub leaf_vtables: bool,
+    pub vptr_immutable_post_ctor: bool,
     pub seed_parameter_tables: bool,
     pub rtti_catalog_truncated: bool,
 }

@@ -189,6 +189,55 @@ fn contextless_returns_are_candidates_and_local_layouts_cannot_satisfy_linked_id
 }
 
 #[test]
+fn immutable_vptr_contradictions_require_a_grounded_load_at_the_proven_offset() {
+    let scratch = Scratch::new();
+    let index = scratch.0.join("immutable.index");
+    let trace = scratch.0.join("runtime.json");
+    let sha = "a".repeat(40);
+    let mut contract = ir_index::SemanticContract::new(&sha, "x86", "win64", Default::default());
+    assert!(!contract.assumptions.vptr_immutable_post_ctor);
+    contract.assumptions.vptr_immutable_post_ctor = true;
+    contract.immutable_vtables.push(0x4000);
+    let stamp = ir_analysis::codeptr::flow::Stamp { returned: false, register: 1, offset: 24, table: 0x4000,
+        writer: Pc(0,0x2000), store: Pc(0,0x2001), stack_frame: false, open_call_preservation: false };
+    let target = Pc(0,0x3000);
+    let witness = ir_index::FieldWriter { function: stamp.writer, source: Some(stamp.store), block: 0, instruction: 1,
+        target, base: stamp.table, stride: 0, count: Some(1), parameter: None, conditions: Default::default() };
+    let site = IndirectRecord { source:Some(Pc(0,0x1010)), block:Some(0), kind:SiteKind::ComputedCall,
+        origin: SiteOrigin::TableRun, completeness: Completeness::Corroborated, location: None,
+        reason: Some("vptr_immutable_post_ctor".into()), targets:vec![target], evidence: ir_index::IndirectEvidence {
+            writers: vec![witness], slot:Some(ir_index::DispatchSlot { offset:0, vptr: Some(24) }),
+            vptr_immutable_post_ctor:Some(ir_index::VptrPreservation { installation:stamp, across:Pc(0,0x2500) }),
+            ..Default::default()
+        } };
+    let direct = |pc, to| ir_index::CallEdge { target: Pc(0,to), source: Pc(0,pc), kind: ir_index::EdgeKind::Direct,
+        args: vec![], reads: None, location: None };
+    let mut snapshot = Index { header: Header { semantic_contract: contract, ..Default::default() },
+        objects: vec![ir_index::ObjectName { base: 0x4000, size: 0, name:"type".into(), provenance:Some(ir_index::ObjectProvenance::Rtti) }],
+        functions: vec![FunctionSummary { entry:Pc(0,0x1000), name:"owner".into(), blocks:1,ops:3,
+            calls: vec![direct(0x1000,0x2000), direct(0x1008,0x2500)],
+            transitive_globals:ir_index::GlobalFootprint::unknown(), indirect_sites:Some(vec![site]), ..Default::default() },
+            FunctionSummary { entry:stamp.writer, name:"ctor".into(), blocks:1,ops:2,inputs:vec![1],
+                input_types: [(1,"ptr -> S0".into())].into(), receiver_stamps:vec![stamp], ..Default::default() },
+            FunctionSummary { entry:Pc(0,0x2500), name:"barrier".into(), blocks:1,ops:1, ..Default::default() },
+            FunctionSummary { entry:target,name:"member".into(),blocks:1,ops:1,method_slots:vec![(0x4000,0)],..Default::default() }],
+        ..Default::default() };
+    snapshot.write(fs::File::create(&index).expect("index")).expect("archive");
+    snapshot.header.semantic_contract.assumptions.vptr_immutable_post_ctor = false;
+    snapshot.header.semantic_contract.immutable_vtables.clear();
+    assert!(snapshot.write(Vec::new()).is_err());
+    for (table,offset,load,bad) in [(0x4000,24,true,false), (0x4100,24,true,true), (0x4100,0,true,false), (0x4100,24,false,false)] {
+        fs::write(&trace, json!({"trace_version":2,"image_sha1":sha,"module_base":0,"records":[
+            {"kind":"vptr_sample","site_rva":4112,"owner_rva":4096,"receiver_addr":8,
+             "vptr_rva":table,"vptr_offset":offset,"vptr_at_load":load}]}).to_string()).expect("trace");
+        let run = fixture::invoke(&["trace-audit",path(&index),path(&trace),"--base","0","--format","json"]);
+        let report: Value = serde_json::from_slice(&run.stdout).expect("audit");
+        assert_eq!(report.to_string().contains("vptr_immutable_post_ctor violated"),bad,"{report}");
+        assert_eq!(run.status.code(),Some(i32::from(bad)));
+    }
+}
+
+#[test]
 fn audit_comparison_budget_rejects_large_cross_products() {
     let scratch = Scratch::new();
     let index = scratch.0.join("bounded.index");

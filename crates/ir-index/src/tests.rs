@@ -2694,7 +2694,7 @@ fn local_fresh_witness_requires_one_sourced_matching_writer_and_an_aligned_slot(
         targets: vec![writer.target], evidence: IndirectEvidence { conditions, writers: vec![writer],
             slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }),
             fresh: Some(ir_analysis::memory::Freshness { allocator, bits: 32, register: 0, min_bytes: 8,
-                nullable: false, aliases: 0, depth: 0, fresh_unaliased: true }), ..Default::default() }
+                nullable: false, aliases: 0, depth: 0, fresh_unaliased: true, fresh_except_escaped_to: None }), ..Default::default() }
     }]);
     caller.validate_row(&header)?;
     for change in 0..6 {

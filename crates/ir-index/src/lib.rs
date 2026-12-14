@@ -17,6 +17,9 @@ pub mod overlay;
 mod query;
 pub mod scorecard;
 mod semantic;
+mod ownership;
+use ownership::validate_escape;
+pub use ownership::{FieldBase, FieldKey, WriterAccounting, WriterCoverage, FatPointer, PairSource, VptrPreservation};
 pub use semantic::{AnalysisAssumptions, BootMemory, ElfPlacement, EntryIdentity, ExecutionMode, ImageAdmission, ImagePlacement, MemoryBusPolicy, MxcsrAssumption, PeLoaderModel, PltGotModel, RelroModel, SemanticContract, SnapshotView};
 mod session;
 pub use session::{QueryPresentation, WorkspaceSession};
@@ -699,6 +702,7 @@ impl IndirectRecord {
         // Immutable parameter-table candidates have no store witnesses. Any
         // writers alongside them come from the shape callback join.
         self.reason.as_deref() == Some("shape_scoped_callback_field")
+            || self.evidence.writer_accounting.is_some_and(|a| matches!(a.field.base, FieldBase::Object(_) | FieldBase::Vtable(_)))
             || (self.evidence.parameter_table.is_some() && self.evidence.slot.is_none())
     }
 }
@@ -721,8 +725,23 @@ impl LinkedStamp {
             if !(p.start..p.end).contains(&pc.1) { return None; }
             Some(Pc(pc.0, p.window.checked_add(pc.1 - p.start)?))
         };
-        let mut fresh = flow.fresh;
-        if let Some(origin) = &mut fresh { origin.allocator = place(origin.allocator)?; }
+        let mut fresh = flow.fresh.clone();
+        if let Some(origin) = &mut fresh {
+            if !origin.valid_escape() || !origin.escape_in_window(p.start, p.end) || !origin.contains_slot(stamp.offset) { return None; }
+            origin.allocator = place(origin.allocator)?;
+            if let Some(e) = &mut origin.fresh_except_escaped_to {
+                for publication in &mut e.publications {
+                    publication.cell = place(Pc(0, publication.cell))?.1;
+                    publication.writer = place(publication.writer)?;
+                    publication.store = place(publication.store)?;
+                }
+                for step in &mut e.calls {
+                    step.caller = place(step.caller)?;
+                    step.callee = place(step.callee)?;
+                }
+                if !origin.valid_escape() { return None; }
+            }
+        }
         let stamp = ir_analysis::codeptr::flow::Stamp {
             writer: place(stamp.writer)?, store: place(stamp.store)?, table: place(Pc(0, stamp.table))?.1, ..stamp
         };
@@ -734,6 +753,12 @@ impl LinkedStamp {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndirectEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_accounting: Option<WriterAccounting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vptr_immutable_post_ctor: Option<VptrPreservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fat_pointer: Option<FatPointer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_memory: Option<BootMemory>,
     /// Exact pointer-producing memory instruction, distinct from the transfer.
@@ -762,7 +787,8 @@ pub struct IndirectEvidence {
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
-        self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
+        self.writer_accounting.is_none() && self.vptr_immutable_post_ctor.is_none() && self.fat_pointer.is_none()
+            && self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
             && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty() && self.fresh.is_none()
     }
 }
@@ -892,7 +918,7 @@ pub struct FreshStore {
 
 impl IndirectRecord {
     fn fresh_writer(&self) -> Option<(Pc, FreshStore)> {
-        self.evidence.fresh?;
+        self.evidence.fresh.as_ref()?;
         let [w] = self.evidence.writers.as_slice() else { return None };
         let offset = u64::try_from(self.evidence.slot?.offset).ok()?;
         Some((w.function, FreshStore { block: w.block, instruction: w.instruction, source: w.source?,
@@ -1659,9 +1685,11 @@ impl ExportTable {
                 })?;
                 if let Some(flow) = &summary.flow && (Some(flow.entry) != export.entry
                     || !(start..end).contains(&flow.entry.1) || entries.get(&flow.entry).is_none_or(|row| row.failure.is_some())
-                    || flow.fresh.is_some_and(|origin| {
+                    || flow.fresh.as_ref().is_some_and(|origin| {
                         !entries[&flow.entry].declared || !header.semantic_contract.exclusive_allocator(origin.allocator)
                             || !(start..end).contains(&origin.allocator.1)
+                            || !origin.escape_in_window(start, end)
+                            || !validate_escape(origin, None, header, |pc| entries.get(&pc).copied())
                             || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi))
                             || flow.stamps.iter().any(|s| dispatch::layout(&self.tables, s.table)
                                 .is_none_or(|layout| !layout.matches(origin.bits, false)))
@@ -2265,7 +2293,7 @@ impl FunctionSummary {
         for site in self.indirect_sites.iter().flatten() {
             if site.evidence.linked_exports.iter().any(|e| {
                 dispatch::layout(tables, e.stamp.table)
-                    .filter(|t| site.evidence.fresh.is_none_or(|o| t.matches(o.bits, false)))
+                    .filter(|t| site.evidence.fresh.as_ref().is_none_or(|o| t.matches(o.bits, false)))
                     .and_then(|t| t.slot(site.evidence.slot?.offset))
                     .is_none_or(|target| !site.targets.contains(&target))
             }) {
@@ -2380,7 +2408,14 @@ impl FunctionSummary {
             && !self.proved_receipt && !self.proved_receipt_here && self.effects_mode.is_none() && self.returns_mode.is_none()
     }
 
-    fn validate_fresh_writers<'a>(&self, lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Result<(), String> {
+    fn validate_fresh_writers<'a>(&self, header: &Header, lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Result<(), String> {
+        for site in self.indirect_sites.iter().flatten() {
+            if let Some(origin) = &site.evidence.fresh
+                && !validate_escape(origin, site.evidence.linked_exports.first(), header, &lookup) {
+                return Err(format!("invalid confined escape in {}", self.entry));
+            }
+            site.validate_ownership_refs(header, self, &lookup)?;
+        }
         for (entry, store) in self.indirect_sites.iter().flatten().filter_map(IndirectRecord::fresh_writer) {
             if lookup(entry).is_none_or(|writer| writer.fresh_stores.binary_search(&store).is_err()) {
                 return Err(format!("invalid fresh writer reference in {} to {entry}", self.entry));
@@ -2491,14 +2526,15 @@ impl FunctionSummary {
         // Enforce all row-local witness constraints on that path too.
         for site in function.indirect_sites.iter().flatten() {
             let evidence = &site.evidence;
-            if let Some(origin) = evidence.fresh {
+            site.validate_ownership(header)?;
+            if let Some(origin) = &evidence.fresh {
                 let scoped = match evidence.linked_exports.as_slice() {
                     [] => header.semantic_contract.exclusive_allocator(origin.allocator)
                         && site.fresh_writer().is_some() && !evidence.writers_truncated
                         && matches!(evidence.writers.as_slice(), [writer] if writer.conditions == evidence.conditions
                             && writer.stride == 0 && writer.count == Some(1) && writer.parameter.is_none()
                             && site.targets.as_slice() == [writer.target]),
-                    [link] => origin.depth > 0 && link.stamp.returned && link.stamp.offset == 0
+                    [link] => origin.depth > 0 && link.stamp.returned && evidence.slot.and_then(|s| s.vptr) == Some(link.stamp.offset)
                         && link.stamp.register == origin.register && evidence.writers.is_empty()
                         && (!link.stamp.stack_frame || evidence.conditions.stack_frame)
                         && (!link.stamp.open_call_preservation || evidence.conditions.open_call_preservation)
@@ -2509,7 +2545,8 @@ impl FunctionSummary {
                     || site.completeness != Completeness::Corroborated || site.targets.len() != 1
                     || site.reason.as_deref() != Some("fresh_object_declared_contract")
                     || !evidence.conditions.fresh_unaliased || evidence.linked_table.is_some()
-                    || evidence.slot.is_none_or(|s| dispatch::slot_index(s.offset, origin.bits).is_none())
+                    || evidence.slot.is_none_or(|s| dispatch::slot_index(s.offset, origin.bits).is_none()
+                        || !s.vptr.is_some_and(|off| origin.contains_slot(off)))
                     || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi)) {
                     return Err(format!("invalid fresh object witness in {}", function.entry));
                 }
@@ -2719,7 +2756,7 @@ impl Index {
             exports.validate(&entries, &self.linked_dispatch, header)?;
         }
         for function in &self.functions {
-            function.validate_fresh_writers(|pc| entries.get(&pc).copied())?;
+            function.validate_fresh_writers(header, |pc| entries.get(&pc).copied())?;
             function.validate_linked_row(&self.linked_dispatch, &window)?;
             for scope in function.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
                 .chain(function.remainder_uses.iter().map(|site| &site.claim.scoped)) {

@@ -192,6 +192,7 @@ impl SccRecord {
                 crate::globals::Form::validate(access)?;
             }
             if !member.row.fresh_stores.is_empty() || member.row.indirect_sites.iter().flatten().any(|s| s.evidence.fresh.is_some() || s.evidence.conditions.fresh_unaliased
+                || s.evidence.fat_pointer.is_some() || s.evidence.writer_accounting.is_some() || s.evidence.vptr_immutable_post_ctor.is_some()
                 || s.evidence.writers.iter().any(|w| w.conditions.fresh_unaliased)) {
                 return Err(format!("post-join freshness in component {}", self.digest));
             }

@@ -109,6 +109,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
             || library.private_stack_values != assumptions.private_stack_values
             || library.assume_default_mxcsr != assumptions.assume_default_mxcsr
             || library.assume_aligned_loads != assumptions.assume_aligned_loads
+            || library.vptr_immutable_post_ctor != assumptions.vptr_immutable_post_ctor
             || header.view != semantic.view || header.execution_mode != semantic.execution_mode
         {
             return Err(format!("{what}: built under other frame, private-stack or MXCSR contracts than this index"));
@@ -365,8 +366,15 @@ pub(super) fn build(
         frame, assume_aligned_loads: options.assume_aligned_loads && matches!(target, Target::Gba),
         assume_default_mxcsr: super::executable::mxcsr(options.assume_default_mxcsr), private_stack_values: build.private_stack_values,
         sat_indirect: options.index_sat_indirect, leaf_vtables: leaf_vtables.is_some(),
+        vptr_immutable_post_ctor: options.vptr_immutable_post_ctor,
         rtti_catalog_truncated: rtti_truncated, ..Default::default()
     };
+    if options.vptr_immutable_post_ctor {
+        contracts.push("L3 vptr_immutable_post_ctor: validated RTTI slots installed by constructors are preserved across non-destructor calls on live objects; corroboration only".into());
+        semantic.immutable_vtables = objects.iter().filter(|o| o.provenance == Some(ir_index::ObjectProvenance::Rtti)).map(|o| o.base).collect();
+        semantic.immutable_vtables.sort_unstable();
+        semantic.immutable_vtables.dedup();
+    }
     semantic.declared = ir_index::driver::declaration_identities(&declared, &allocators);
     semantic.allocators = allocators.iter().map(|(&entry, &op)| (entry.into(), op)).collect();
     semantic.proved = ir_index::driver::receipt_identities(&options.proved);
@@ -385,11 +393,12 @@ pub(super) fn build(
     }
     for (&binding, (summary, places)) in &linking.imports {
         let Some(flow) = summary.flow.as_ref().filter(|flow| flow.fresh.is_some()) else { continue };
-        let [stamp] = flow.stamps.as_slice() else { return Err("ambiguous fresh export".into()) };
-        let Some((link, Some(origin))) = ir_index::LinkedStamp::place(binding.into(), flow, *stamp, places[0]) else {
-            return Err("unplaced fresh export".into());
-        };
-        semantic.linked_factories.push((link, origin));
+        for &stamp in &flow.stamps {
+            let Some((link, Some(origin))) = ir_index::LinkedStamp::place(binding.into(), flow, stamp, places[0]) else {
+                return Err("unplaced fresh export".into());
+            };
+            semantic.linked_factories.push((link, origin));
+        }
     }
     semantic.linked_exports = linking.libraries;
     let header = Header { semantic_contract: semantic, contracts };
@@ -414,6 +423,7 @@ pub(super) fn build(
     build.object_bases = Some(&object_bases);
     build.data_ranges = data_ranges;
     build.memory_regions = &header.semantic_contract.memory_regions;
+    build.immutable_vtables = &header.semantic_contract.immutable_vtables;
     build.initial_data = initial_data;
     build.leaf_vtables = leaf_vtables;
     build.layout_loader = layout_loader;
@@ -590,6 +600,7 @@ fn reconcile_leaves<'a>(tables: &mut Vec<DispatchTable>,
     });
     for flow in flows {
         flow.stamps.retain(|stamp| tables.binary_search_by_key(&stamp.table, |t| t.base).is_ok());
+        flow.sync_preserved_slots();
     }
 }
 

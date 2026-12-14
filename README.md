@@ -217,7 +217,20 @@ stores and unresolved transfers disable this inference. Candidates assume
 no external runtime registration override. All value-flow candidates are `Corroborated`,
 never `Exhaustive`; they cannot exclude other runtime targets.
 
-V18 carries bounded fresh-object evidence. Runtime packs are opt-in declarations,
+In V23, `why --indirect-site` distinguishes observations of mutable callback
+writers from a closed image catalog. It shows when a data pointer travels
+separately from a method table, and which primary or secondary words survive
+publication of a fresh object. `fresh_except_escaped_to` lists the publication
+cells and intervening calls. An unknown alias, drain, or unresolved use ends
+that derivation. None of these observations excludes other targets.
+
+`--vptr-immutable-post-ctor` is off by default. It opts an ELF/PE index into
+an L3 promise about validated RTTI slots on live objects across non-destructor
+calls. Use the same setting for linked indexes. `trace-audit` reports a
+contradiction for a different table sampled at the identified load and offset
+in a witnessed owner.
+
+Runtime packs are opt-in declarations,
 not proofs of runtime bytes: `noreturn` ends the normal continuation and
 `FreshRegion` describes bounded allocation results. `make_project.py
 --include-local-symbols --elf ELF` opts into binding unambiguous local runtime

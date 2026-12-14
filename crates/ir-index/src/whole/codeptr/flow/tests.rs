@@ -4,6 +4,7 @@ use ir_core::{ast::{ContextId, Op}, provenance::{Provenance, Site, SourceInst}, 
 
 mod fresh;
 mod metamorphic;
+mod ownership;
 
 fn at(pc: u64) -> Address { Address { context: ContextId(0), pc } }
 
@@ -2488,6 +2489,12 @@ fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() ->
             let edges = &joined.edges[&at(0x100)];
             assert_eq!(edges[0].kind, EdgeKind::IndirectAbi);
             assert_eq!(edges[1].kind, EdgeKind::IndirectInitialData);
+            assert_eq!(site.evidence.writer_accounting.expect("closed").coverage, crate::WriterCoverage::ClosedImageObserved);
+        } else if all_image_roots {
+            assert_eq!(site.completeness, Completeness::Corroborated);
+            assert_eq!(site.targets, [at(0x200).into()]);
+            assert_eq!(site.evidence.writer_accounting.expect("observed").coverage, crate::WriterCoverage::OpaqueOrExternal);
+            if transfer != normal { assert_eq!(joined.records[&at(0x110)][0].completeness, Completeness::Open); }
         } else {
             assert_eq!(site.completeness, Completeness::Open, "{extra} {transfer:?}");
             assert!(site.targets.is_empty() && site.evidence.writers.is_empty());

@@ -189,11 +189,16 @@ impl Snapshot {
             let writers = row.indirect_sites.iter().flatten().filter_map(crate::IndirectRecord::fresh_writer).map(|w| w.0);
             let callees = row.delegated_accesses.iter().flat_map(|d|
                 std::iter::once(d.callee).chain(d.tail.iter().map(|hop| hop.0)));
-            let dependencies: std::collections::BTreeSet<_> = writers.chain(callees)
+            let mut dependencies: std::collections::BTreeSet<_> = writers.chain(callees)
                 .filter_map(|pc| self.selectors.body_slot(pc)).collect();
+            for site in row.indirect_sites.iter().flatten() {
+                site.ownership_dependencies(|pc| {
+                    if let Some(slot) = self.selectors.body_slot(pc) { dependencies.insert(slot); }
+                });
+            }
             for dependency in dependencies { self.decode(dependency).map_err(|e| format!("{entry}: {e}"))?; }
             let record = &self.decoded[&slot];
-            record.validate_fresh_writers(|pc| self.decoded.get(&self.selectors.body_slot(pc)?))?;
+            record.validate_fresh_writers(&self.index.header, |pc| self.decoded.get(&self.selectors.body_slot(pc)?))?;
             record.validate_delegations(|pc| self.decoded.get(&self.selectors.body_slot(pc)?))?;
             Some(record)
         } else { None };
@@ -471,14 +476,14 @@ mod tests {
         let (caller, writer, allocator, target) = (Pc(0, 0x1000), Pc(0, 0x2100), Pc(0, 0x2200), Pc(0, 0x2300));
         let store = FreshStore { block: 1, instruction: 1, source: Pc(0, 0x2110), table: 0x2400 };
         let origin = ir_analysis::memory::Freshness { allocator, bits: 64, register: 0, min_bytes: 16,
-            aliases: 0, depth: 1, nullable: true, fresh_unaliased: true };
+            aliases: 0, depth: 1, nullable: true, fresh_unaliased: true, fresh_except_escaped_to: None };
         for linked in [false, true] {
             let mut index = Index::default();
             let header = &mut index.header.semantic_contract;
             *header = crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());
             let conditions = CodePtrConditions { declared_body: true, fresh_unaliased: true, stack_frame: true,
                 linked_library: linked, ..Default::default() };
-            let mut evidence = crate::IndirectEvidence { fresh: Some(origin), conditions,
+            let mut evidence = crate::IndirectEvidence { fresh: Some(origin.clone()), conditions,
                 slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }), ..Default::default() };
             if linked {
                 header.linked_exports.push(crate::whole::LinkedLibrary { name: "dependency".into(), declared: true,
@@ -489,7 +494,13 @@ mod tests {
                     stack_frame: true, open_call_preservation: false } };
                 index.objects.push(ObjectName { base: link.binding.1, size: 0, name: "dependency!factory".into(),
                     provenance: Some(crate::ObjectProvenance::PeImport) });
-                header.linked_factories.push((link, origin));
+                let mut placed = origin.clone();
+                placed.fresh_except_escaped_to = Some(Box::new(ir_analysis::memory::ConfinedEscape {
+                    publications: vec![ir_analysis::memory::Publication { cell: 0x2800, writer, store: store.source }],
+                    slots_preserved: vec![0], calls: vec![],
+                }));
+                evidence.fresh = Some(placed.clone());
+                header.linked_factories.push((link, placed));
                 evidence.linked_exports.push(link);
                 index.linked_dispatch.push(crate::DispatchTable { base: store.table, bits: 64, big_endian: false, targets: vec![target] });
                 index.linked_dispatch_entries.push(target);
@@ -519,7 +530,7 @@ mod tests {
                 let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("dangling cached binding");
                 assert!(error.contains("no import record"), "{error}");
             }
-            for mutation in 0..=if linked { 4 } else { 12 } {
+            for mutation in 0..=if linked { 6 } else { 12 } {
                 let mut altered = index.clone();
                 let evidence = &mut altered.functions[0].indirect_sites.as_mut().expect("sites")[0].evidence;
                 match (linked, mutation) {
@@ -527,7 +538,9 @@ mod tests {
                     (_, 1) => evidence.conditions.stack_frame = false,
                     (true, 2) => evidence.linked_exports[0].binding.1 += 16,
                     (true, 3) => evidence.linked_exports[0].entry.1 += 8,
-                    (true, _) => evidence.fresh.as_mut().expect("origin").allocator.1 += 16,
+                    (true, 4) => evidence.fresh.as_mut().expect("origin").allocator.1 += 16,
+                    (true, 5) => evidence.fresh.as_mut().expect("origin").fresh_except_escaped_to.as_mut().expect("escape").publications[0].cell += 8,
+                    (true, _) => evidence.fresh.as_mut().expect("origin").fresh_except_escaped_to.as_mut().expect("escape").slots_preserved.clear(),
                     (false, 2) => evidence.writers[0].function.1 += 1,
                     (false, 3) => evidence.writers[0].block = 0,
                     (false, 4) => evidence.writers[0].instruction = 2,
