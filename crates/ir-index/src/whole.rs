@@ -530,6 +530,10 @@ impl CatalogEntry {
         self.wire.data_refs_truncated = false;
         self.wire.call_args_truncated = false;
         self.wire.call_facts = Default::default();
+        self.wire.delegated_accesses.clear();
+        self.wire.param_fields.clear();
+        self.wire.method_slots.clear();
+        (self.wire.param_fields_truncated, self.wire.method_slots_truncated) = (false, false);
         for edge in &mut self.edges { edge.wire.args.clear(); }
         self.wire.unlisted = crate::RelativePlaces::default();
         self.wire.effects_mode = None;
@@ -1958,10 +1962,17 @@ fn build_once(
                     if member.row.call_facts.computed.iter().any(|(b,_)| catalog[i].computed.binary_search(b).is_err()) {
                         return Err(Miss::Unavailable);
                     }
-                    if !member.row.call_facts.direct.iter().copied().eq(catalog[i].direct.iter().map(|&(b, target)| {
-                        let target = Pc::from(target);
-                        (b.0, target, call_sites.get(&(member.row.entry,b.0,target)).copied().flatten())
-                    })) { return Err(Miss::Unavailable); }
+                    if member.row.failure.is_none() {
+                        if !member.row.call_facts.direct.iter().copied().eq(catalog[i].direct.iter().map(|&(b, target)| {
+                            let target = Pc::from(target);
+                            (b.0, target, call_sites.get(&(member.row.entry, b.0, target)).copied().flatten())
+                        })) { return Err(Miss::Unavailable); }
+                    } else if !member.row.call_facts.is_empty() || !member.row.delegated_accesses.is_empty()
+                        || member.edges.iter().any(|(b, edge)| edge.kind.is_direct() && b.is_some_and(|b|
+                            !catalog[i].direct.contains(&(b, edge.target.into()))))
+                    {
+                        return Err(Miss::Unavailable);
+                    }
                     for d in &member.row.delegated_accesses {
                         let mut owner = member.row.entry;
                         for &(target,block,source) in std::iter::once(&(d.callee,d.block,d.access.source)).chain(&d.tail) {

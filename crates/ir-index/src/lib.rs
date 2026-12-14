@@ -1551,15 +1551,14 @@ pub struct ReuseTable {
 }
 
 impl ReuseTable {
-    /// Omit a failed or oversized component together with the transitive
-    /// users of its delegation certificates. Do not rely on record order.
+    /// Omit an oversized component together with the transitive users of its
+    /// delegation certificates. Do not rely on record order.
     fn publishable(&self, buffer: &mut Vec<u8>) -> Vec<&whole::SccRecord> {
         let mut missing = Vec::new();
         let mut keep: Vec<_> = self.components.iter().map(|data| {
             buffer.clear();
             let record: BorrowedRecord<'_> = Record::Component { data };
-            let ok = data.rows().all(|row| row.failure.is_none())
-                && serde_json::to_writer(&mut *buffer, &record).is_ok() && buffer.len() < MAX_RECORD_BYTES;
+            let ok = serde_json::to_writer(&mut *buffer, &record).is_ok() && buffer.len() < MAX_RECORD_BYTES;
             if !ok { missing.extend(data.entries()); }
             ok
         }).collect();

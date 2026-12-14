@@ -244,11 +244,20 @@ fn omitted_components_do_not_leave_dangling_delegations_or_failed_callers() -> R
     let table = index.reuse.as_mut().expect("table");
     table.components[2].members[0].row.name.clear();
     let failed = &mut table.components[0].members[0];
-    failed.edges.push((Some(BlockId(0)),failed.row.calls[0].clone()));
+    let mut edge = failed.row.calls[0].clone();
+    edge.args.clear();
+    failed.edges.push((Some(BlockId(0)), edge));
     failed.row.delegated_accesses.clear();
+    failed.row.param_fields.clear();
+    failed.row.method_slots.clear();
+    (failed.row.param_fields_truncated, failed.row.method_slots_truncated) = (false, false);
     failed.row.failure = Some("failed analysis".into());
     failed.row.call_facts = Default::default();
-    assert_eq!(roundtrip(&index)?, [index.functions[1].entry,index.functions[2].entry]);
+    assert_eq!(roundtrip(&index)?, [index.functions[0].entry, index.functions[1].entry, index.functions[2].entry]);
+    let target = index.functions[1].entry;
+    let table = index.reuse.as_mut().expect("table");
+    table.components[0].members[0].row.call_facts.direct.push((0, target, None));
+    assert!(table.components[0].validate_with_model(None, false).is_err());
     Ok(())
 }
 

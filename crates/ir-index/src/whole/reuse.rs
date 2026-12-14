@@ -201,10 +201,16 @@ impl SccRecord {
                     return Err(format!("computed argument on a non-call block in component {}",self.digest));
                 }
             }
-            for (block,edge) in &member.edges {
-                if edge.kind.is_direct() && let Some(block) = block
-                    && !member.row.has_call(block.0,edge.target,Some(edge.source)) {
-                    return Err(format!("disconnected direct edge in component {}",self.digest));
+            if member.row.failure.is_some() {
+                if !member.row.call_facts.is_empty() || !member.row.delegated_accesses.is_empty() {
+                    return Err(format!("failed component {} carries call facts or delegations", self.digest));
+                }
+            } else {
+                for (block, edge) in &member.edges {
+                    if edge.kind.is_direct() && let Some(block) = block
+                        && !member.row.has_call(block.0, edge.target, Some(edge.source)) {
+                        return Err(format!("disconnected direct edge in component {}", self.digest));
+                    }
                 }
             }
             member.row.validate_fields(model)?;
