@@ -2673,7 +2673,7 @@ impl FunctionSummary {
                     || !site.targets.is_sorted_by(|a,b| a < b) || match proof {
                         TargetDerivation::All => false,
                         TargetDerivation::FoldedCall => site.kind != SiteKind::ComputedCall || site.origin != SiteOrigin::Constant
-                            || site.block.is_none() || site.targets.len() != 1
+                            || site.targets.len() != 1 || site.block.is_none_or(|block| !self.has_call(block, site.targets[0], site.source))
                             || site.completeness != Completeness::Exhaustive && site.evidence.boot_memory.is_none(),
                         TargetDerivation::Subset(targets) => !targets.is_sorted_by(|a,b| a < b)
                             || targets.iter().any(|p| site.targets.binary_search(p).is_err()),

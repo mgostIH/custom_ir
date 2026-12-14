@@ -154,6 +154,11 @@ fn contextless_returns_are_candidates_and_local_layouts_cannot_satisfy_linked_id
     let sha = "e".repeat(40);
     let mut contract = ir_index::SemanticContract::new(&sha,"gba",arch_gba::AAPCS.name,
         ir_index::ImagePlacement::Cartridge { load_base:0 });
+    // Link order need not match synthetic address order.
+    contract.linked_exports.push(ir_index::whole::LinkedLibrary {
+        name:"other".into(), sha1:"d".repeat(40), exports_sha256:"a".repeat(64), bound:1, declared:false,
+        placement:ir_analysis::effects::Placement { start:0x8000,end:0x8100,window:0x5000 },
+    });
     contract.linked_exports.push(ir_index::whole::LinkedLibrary {
         name:"dependency".into(), sha1:"b".repeat(40), exports_sha256:"c".repeat(64), bound:1, declared:false,
         placement:ir_analysis::effects::Placement { start:0,end:0x1000,window:0x2000 },
@@ -207,6 +212,14 @@ fn contextless_returns_are_candidates_and_local_layouts_cannot_satisfy_linked_id
     assert_eq!(diff["functions"],json!([]));
     assert_eq!(diff["block_pcs"][0]["pc"],linked.1);
     assert_eq!(diff["indirect_edges"][0]["target"]["pc"],linked.1);
+    let records = [0x1ffc,0x2000,0x2ffc,0x3000,0x5000,0x50fc,0x5100].map(|dst| json!({
+        "kind":"edge","src_rva":4100,"src_context":0,"edge_kind":"direct_call","dst_rva":dst,"dst_context":0,"count":1
+    }));
+    fs::write(&trace,json!({"trace_version":2,"image_sha1":sha,"module_base":0,"records":records}).to_string()).expect("boundaries");
+    let run = fixture::invoke(&["trace-diff","--include",path(&trace),"--index",path(&index),"--format","json"]);
+    let diff: Value = serde_json::from_slice(&run.stdout).expect("window boundaries");
+    let entries: Vec<_> = diff["functions"].as_array().expect("functions").iter().map(|f| f["pc"].as_u64().expect("pc")).collect();
+    assert_eq!(entries, [0x1ffc,0x3000,0x5100]);
 }
 
 #[test]

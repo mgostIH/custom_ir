@@ -119,6 +119,30 @@ fn store(row: &mut FunctionSummary, base: u64) {
 }
 
 #[test]
+fn folded_transfer_requires_the_same_canonical_direct_call() -> Result {
+    let mut index = fixture(&["caller", "callee"]);
+    let target = index.functions[1].entry;
+    let row = &mut index.functions[0];
+    row.blocks = 2;
+    row.transitive_globals = GlobalFootprint::unknown();
+    call(row, 0, row.entry, target);
+    let mut folded = site(row.entry, target, "folded_computed_call", IndirectEvidence {
+        derivation: Some(crate::TargetDerivation::FoldedCall), ..Default::default()
+    });
+    folded.origin = SiteOrigin::Constant;
+    folded.completeness = Completeness::Exhaustive;
+    row.indirect_sites = Some(vec![folded]);
+    fn transfer(i: &mut Index) -> &mut IndirectRecord { &mut i.functions[0].indirect_sites.as_mut().expect("site")[0] }
+    matrix(&index, &[
+        ("direct edge without a canonical call", |i| i.functions[0].call_facts.direct.clear()),
+        ("another block", |i| transfer(i).block = Some(1)),
+        ("out-of-range block", |i| transfer(i).block = Some(2)),
+        ("contradictory destination", |i| transfer(i).targets[0] = i.functions[0].entry),
+        ("contradictory source", |i| transfer(i).source = Some(Pc(0,0x1004))),
+    ], &[("--function", "caller")])
+}
+
+#[test]
 fn confined_publications_calls_and_return_slots() -> Result {
     let mut index = fixture(&["consumer", "factory", "helper"]);
     let (reader, factory, target) = (index.functions[0].entry, index.functions[1].entry, index.functions[2].entry);

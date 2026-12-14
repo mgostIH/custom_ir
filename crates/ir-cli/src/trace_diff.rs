@@ -149,12 +149,14 @@ struct Inventory {
 #[derive(Default)]
 struct Catalog<'a> {
     entries: BTreeMap<Pc, &'a FunctionSummary>,
-    contract: Option<&'a ir_index::SemanticContract>,
+    // Disjoint half-open synthetic windows, in address order rather than link order.
+    windows: Vec<(u64, u64)>,
 }
 
 impl Catalog<'_> {
     fn main_image(&self, p: Address) -> bool {
-        self.contract.is_none_or(|c| c.library_for(p.pc).is_none())
+        let i = self.windows.partition_point(|&(_, end)| end <= p.pc);
+        self.windows.get(i).is_none_or(|&(start, _)| p.pc < start)
     }
 
     fn indexed(&self, p: Address) -> bool {
@@ -294,7 +296,6 @@ fn writer_sites<'a>(index: &'a Index, functions: &Counts<Address>, remaining: &m
     for reader in &index.functions {
         let sites = reader.indirect_sites.as_deref().unwrap_or_default();
         charge(work, 1 + sites.len(), "join")?;
-        if index.header.semantic_contract.library_for(reader.entry.1).is_some() { continue; }
         let selected = observed(reader.entry);
         if selected {
             charge(work, reader.calls.len() + reader.call_facts.direct.len() + reader.field_deps.len(), "join")?;
@@ -360,10 +361,16 @@ fn diff(include: impl Iterator<Item=Result<String, String>>, exclude: impl Itera
     let mut catalog = Catalog::default();
     let (mut bytes, mut keys, mut work) = (MAX_INPUT_BYTES, MAX_KEYS, MAX_JOIN);
     if let Some(index) = index {
-        charge(&mut work, index.functions.len(), "join")?;
-        let contract = &index.header.semantic_contract;
-        catalog.contract = Some(contract);
-        catalog.entries.extend(index.functions.iter().filter(|f| contract.library_for(f.entry.1).is_none()).map(|f| (f.entry, f)));
+        let libraries = &index.header.semantic_contract.linked_exports;
+        charge(&mut work, index.functions.len() + libraries.len(), "join")?;
+        // Archive validation excludes function entries in synthetic windows.
+        // Only observed coordinates still need an image lookup.
+        catalog.entries.extend(index.functions.iter().map(|f| (f.entry, f)));
+        catalog.windows.extend(libraries.iter().map(|lib| {
+            let p = lib.placement;
+            (p.window, p.window + (p.end - p.start))
+        }));
+        catalog.windows.sort_unstable();
     }
     let mut identity: Option<(String, Option<&str>)> = None;
     let mut truncated = false;
