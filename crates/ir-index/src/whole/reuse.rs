@@ -188,6 +188,9 @@ impl SccRecord {
             if member.row.transitive_globals != crate::GlobalFootprint::default() || member.row.direct_globals != crate::GlobalFootprint::default() {
                 return Err(format!("post-join global footprints in component {}", self.digest));
             }
+            if member.row.delegated_accesses.iter().any(|d| d.access.local_guard_upper.is_some()) {
+                return Err("delegated access carries a local branch guard".into());
+            }
             for access in member.row.accesses.iter().chain(member.row.delegated_accesses.iter().map(|d| &d.access)) {
                 crate::globals::Form::validate(access)?;
             }

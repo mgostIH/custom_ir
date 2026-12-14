@@ -1920,7 +1920,8 @@ fn arithmetic_prefilter_and_failed_lifts_are_independently_bounded() {
     let mut index = Index::read(fs::read(file).expect("index").as_slice()).expect("header");
     index.functions = (0..12).map(|i| FunctionSummary {
         entry: Pc(0, 0x1000 + i), name: format!("candidate{i}"), blocks: 1,
-        local_unresolved: i < 2, transitive_globals: ir_index::GlobalFootprint::unknown(), ..Default::default()
+        local_unresolved: i < 2, direct_globals: ir_index::GlobalFootprint::unknown(),
+        transitive_globals: ir_index::GlobalFootprint::unknown(), ..Default::default()
     }).collect();
     index.write(File::create(file).expect("file")).expect("rows");
     let mut mcp = Client::start(&["--index", file, "--elf", elf]);
@@ -2037,6 +2038,24 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     assert_eq!(blast["overlaps"][0]["overlap_inclusive"], json!([0x403000, 0x403000]));
     assert!(blast["overlaps"][0]["downstream_readers"].as_array().expect("readers")
         .iter().any(|r| r["name"] == "mutate_initial"), "{blast}");
+    mcp.finish();
+
+    // Restore the dead branch; keep a reachable zero divisor at a second entry.
+    let mut image = eval_elf::image();
+    image[0x1370..0x1375].copy_from_slice(&[0x31, 0xd2, 0xf7, 0xf7, 0xc3]);
+    fs::write(elf, image).expect("mixed obligations");
+    eval_elf::build_index(elf, index);
+    let mut mcp = Client::start(&["--index", index, "--elf", elf]);
+    let limited = cli_output(&["audit", index, "--arithmetic-anomalies", "--elf", elf, "--function", "opaque",
+        "--function", "alias_frame", "--max-results", "1", "--format", "json"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"arithmetic_anomalies", "functions":["opaque","alias_frame"],
+        "max_results":1,"format":"json"}), false), &limited);
+    let report: Value = serde_json::from_str(&limited).expect("audit");
+    assert_eq!(report["visited"], 2, "{report}");
+    assert_eq!(report["inspected"].as_array().expect("inspected").len(), 1);
+    assert!(report["div_zero_count"].as_u64().is_some_and(|count| count > 0));
+    assert!(report["dead_edge_count"].as_u64().is_some_and(|count| count > 0));
+    assert_eq!(report["dead_edges"].as_array().expect("edges").len() + report["div_zeros"].as_array().expect("div0").len(), 1);
     mcp.finish();
 }
 
@@ -2601,7 +2620,14 @@ fn boot_rom_audit_uses_only_complete_admitted_words_and_discloses_the_premise() 
         0x8c2a_423c, 0x0140_0008, 0, 0x03e0_0008, 0, 0x03e0_0008, 0, 0x03e0_0008, 0,
         0x8000_422c, 0x8000_4234, 0x8000_5000];
     fs::write(rom, boot_payload(&words)).expect("write boot ROM");
-    for (end, expected) in [("", 0), ("80004246", 0), ("80004248", 1)] {
+    for (end, expected) in [("", 0), ("80004246", 0), ("80004248", 1), ("80004254", 0), ("80004258", 1)] {
+        if end == "80004254" {
+            let mut wide = words[..15].to_vec();
+            wide[3] = 0x0004_50c0;
+            wide[6] = 0xdc2a_4240;
+            wide.extend([0, u32::MAX, 0x8000_422c, u32::MAX, 0x8000_4234, u32::MAX, 0x8000_5000]);
+            fs::write(rom, boot_payload(&wide)).expect("write 64-bit pointer table");
+        }
         let mut args = vec!["n64", "--n64", rom, "--index-all", "--index-out", index];
         let range = format!("8000423c..{end}");
         if !end.is_empty() { args.extend(["--immutable-boot-rodata", &range]); }
@@ -2615,6 +2641,12 @@ fn boot_rom_audit_uses_only_complete_admitted_words_and_discloses_the_premise() 
         if expected != 0 {
             assert_eq!(report["ram_targets"][0]["target"], "0xffffffff80005000");
             assert_eq!(report["ram_targets"][0]["guard"], "guarded_locally");
+            assert_eq!(report["ram_targets"][0]["stride"], if end == "80004258" { 8 } else { 4 });
+            let why = cli_output(&["why", "--indirect-site", "--index", index, "--site", "0xffffffff8000421c", "--format", "json"]);
+            assert_tool_bytes(&mcp.tool("explain_why", json!({"kind":"indirect_site","site":"0xffffffff8000421c","format":"json"}), false), &why);
+            let report: Value = serde_json::from_str(&why).expect("why");
+            assert_eq!(report["entry"][1], "0xffffffff80004200");
+            assert_eq!(report["observations"][0]["site"]["source"][1], "0xffffffff8000421c");
         }
         mcp.finish();
     }
@@ -3285,13 +3317,16 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
                 input_types: [(0, "ptr -> S0".into())].into(), shapes: vec!["S0 { +4 bv32 R:ptr; +4 bv32 W:ptr; }".into()],
                 ..Default::default() },
             FunctionSummary { entry: pc(0x3000), name: "Handler".into(), blocks: 2, ops: 2,
+                direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
                 accesses: vec![global(0x9000)], calls: vec![
                     edge(0x3010, 0x2000, vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x107 } }]),
                     edge(0x3020, 0x4000, vec![])], ..Default::default() },
             FunctionSummary { entry: pc(0x4000), name: "Input".into(), blocks: 1, ops: 2,
+                direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
                 accesses: vec![global(0x04000130), Access { cell: true, offset: 12, write: true, ..global(0x9200) }],
                 ..Default::default() },
             FunctionSummary { entry: pc(0x5000), name: "Root".into(), blocks: 2, ops: 2,
+                transitive_globals: ir_index::GlobalFootprint::unknown(),
                 calls: vec![edge(0x5010, 0x3000, vec![]), edge(0x5020, 0x2000, vec![])], ..Default::default() },
         ],
         objects: vec![ObjectName { base: 0x9000, size: 2, name: "State".into(), ..Default::default() }],

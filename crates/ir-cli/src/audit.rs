@@ -479,13 +479,13 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
             // A closed fallback may have no obligations after re-lifting.
             // Count the inspection but never report it as a solver check.
             report.visited += 1;
-            report.inspected.push(f.entry);
+            if report.inspected.len() < limit { report.inspected.push(f.entry); }
             for (pc, at) in candidates {
                 if exhausted() { report.omitted_branches += 1; continue; }
                 report.checked_branches += 1;
                 let Some(live) = prune::constant_branch(&scope, at)? else { continue; };
                 report.dead_edge_count += 1;
-                if report.dead_edges.len() < limit {
+                if report.dead_edges.len() + report.div_zeros.len() < limit {
                     let Term::BranchIf { yes, no, .. } = &scope.function().blocks[at.0 as usize].term else { unreachable!() };
                     report.dead_edges.push(DeadEdge { function: f.entry, block: at.0, pc, dead_condition: !live,
                         dead_target: if live { no.block.0 } else { yes.block.0 } });
@@ -501,7 +501,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                 };
                 let Verdict::Witnessed(witness) = verdict else { continue; };
                 report.div_zero_count += 1;
-                if report.div_zeros.len() < limit {
+                if report.dead_edges.len() + report.div_zeros.len() < limit {
                     let entry_registers = witness.registers.iter()
                         .map(|(r, v)| (format!("reg{}", r.0), check::hex(v)))
                         .collect();

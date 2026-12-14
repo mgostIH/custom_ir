@@ -176,9 +176,23 @@ pub(super) struct Discovered {
     // The value records whether the target belongs to discovery's exhaustive projection.
     #[serde(with = "super::reuse::nested_pairs")]
     calls: BTreeMap<BlockId, BTreeMap<Address, bool>>,
+    /// Analysis-only filtering. Keep discovery itself intact in the SCC
+    /// so equality with the current catalog is checked before any reuse.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    inactive: BTreeSet<BlockId>,
 }
 
 impl Discovered {
+    pub(super) fn matches_catalog(&self, fresh: &Self) -> bool {
+        let Self { jumps, folded_calls, calls, call_proofs, inactive: _ } = self;
+        *call_proofs == fresh.call_proofs && *jumps == fresh.jumps && *calls == fresh.calls && *folded_calls == fresh.folded_calls
+    }
+
+    pub(super) fn restrict_to_live(&mut self) {
+        self.folded_calls.retain(|(block, _)| !self.inactive.contains(block));
+        self.jumps.retain(|jump| jump.residual.is_none_or(|b| !self.inactive.contains(&b)));
+    }
+
     pub(super) fn folded_call(&self, block: BlockId) -> bool {
         // Discovery records these in canonical block order.
         self.folded_calls.binary_search_by_key(&block, |c| c.0).is_ok()
@@ -224,7 +238,7 @@ impl Discovered {
                 *exhaustive |= proved;
             }
         }
-        Self { jumps, folded_calls, calls, call_proofs: found.call_proofs(owner).cloned().unwrap_or_default() }
+        Self { jumps, folded_calls, calls, call_proofs: found.call_proofs(owner).cloned().unwrap_or_default(), inactive: BTreeSet::new() }
     }
 }
 
@@ -296,20 +310,32 @@ pub(super) fn collect(
     let ranges = &analysis.ranges[&entry];
     let dispatch = shared.dispatch.then(|| sources.get(&entry)).flatten()
         .map(|source| codeptr::DispatchContext { source, preserves_entry_vptr: shared.preserves_entry_vptr });
-    let facts = if let Some(data) = shared.initial_data {
+    let mut facts = if let Some(data) = shared.initial_data {
         codeptr::collect_initialized(f, ranges, &cx, dispatch, data)
     } else if let Some(dispatch) = dispatch {
         codeptr::collect_dispatch(f, ranges, &cx, dispatch)
     } else {
         codeptr::collect(f, ranges, &cx)
     };
+    // A second table recognizer must not bypass discovery's section policy.
+    // Keep independently projected candidates; never publish an unbounded or
+    // out-of-section scan as another source of targets for this call.
+    for site in &mut facts.sites {
+        if let Some((lo, hi)) = discovery.call_proofs.get(&site.block).and_then(|proof| proof.table_section)
+            && let Some(Origin::Table { location, .. }) = &site.origin {
+            let end = location.count.and_then(|n| n.checked_sub(1))
+                .and_then(|n| n.checked_mul(location.stride)).and_then(|delta| location.base.checked_add(delta))
+                .and_then(|last| last.checked_add(u64::from(location.bytes)));
+            if location.base < lo || end.is_none_or(|past| past > hi) { site.origin = None; }
+        }
+    }
     // The transfer's first machine address: a Thumb `bl` is a bundle of two halfwords,
     // which `record`'s single-instruction witness rule would reject.
     let first = |block: BlockId| -> Option<Pc> {
         let bundle = sources.get(&entry)?.get(&Site::Term(block))?;
         bundle.first().map(|inst| inst.address.into())
     };
-    discovery.folded_calls.retain(|(block, _)| analysis.ranges[&entry].reachable(*block));
+    discovery.inactive.extend(discovery.folded_calls.iter().map(|&(block, _)| block).filter(|&b| !ranges.reachable(b)));
     let writer_sources = facts.stores.iter().map(|&(site, ..)| site)
         .chain(facts.parameter_stores.iter().map(|s| s.site))
         .chain(facts.table_stores.iter().map(|&(site, _)| site))
@@ -322,10 +348,8 @@ pub(super) fn collect(
         .chain(discovery.folded_calls.iter().map(|&(block, _)| block))
         .chain(facts.receiver_arguments.iter().map(|&(_, block, _)| block))
         .filter_map(|block| Some((block, first(block)?))).collect();
-    discovery.jumps.retain(|jump| jump.residual.is_none_or(|block| {
-        analysis.ranges[&entry].reachable(block)
-            && !analysis.frames[&entry].machine_returns.contains_key(&block)
-    }));
+    discovery.inactive.extend(discovery.jumps.iter().filter_map(|jump| jump.residual)
+        .filter(|&b| !ranges.reachable(b) || analysis.frames[&entry].machine_returns.contains_key(&b)));
     let callbacks = callback::Facts::collect(entry, f, analysis, &facts);
     Collected { facts, sources, writer_sources, discovery, callbacks }
 }

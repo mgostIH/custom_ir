@@ -175,6 +175,24 @@ fn matches_table_location(a: &Access, coord: u64, table_base: u64) -> Option<u64
     None
 }
 
+pub(crate) fn pointer_widths(isa: &str) -> (u16, u16) {
+    match isa { "mips" => (32, 64), "gba" | "arm" => (32, 32), _ => (64, 64) }
+}
+
+/// The transfer PC is not a producer witness. A bundled instruction may
+/// produce multiple reads; a PC alone cannot select one of them.
+pub(crate) fn load_witness<'a>(row: &'a crate::FunctionSummary, site: &crate::IndirectRecord, word: u16, native: u16)
+    -> Option<(&'a Access, u64)> {
+    let source = site.evidence.load_source?;
+    if source.0 != row.entry.0 || site.evidence.slot.is_some() { return None; }
+    let mut reads = row.accesses.iter().filter(|a| !a.write && a.source == Some(source));
+    let a = reads.next()?;
+    if reads.next().is_some() || a.cell || a.stride <= 0 || a.width != word && a.width != native { return None; }
+    let coord = globals::Form::validate(a).ok()?.coordinate(a, a.offset);
+    if let Some(base) = site.location { matches_table_location(a, coord, base)?; }
+    Some((a, coord))
+}
+
 fn find_matching_table_read<'a>(
     reads: &'a [(&'a Access, u64)], table_base: u64, load: Option<Pc>,
 ) -> Option<(&'a Access, u64, Option<u64>)> {
@@ -195,27 +213,25 @@ fn find_matching_table_read<'a>(
 /// Missing index bounds are preserved as `None` (never synthesized from target counts).
 pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTableCandidate> {
     let isa = index.header.semantic_contract.isa.as_str();
-    let (default_bits, default_be) = match isa {
-        "mips" => (32u16, true),
-        "gba" | "arm" => (32u16, false),
-        _ => (64u16, false),
-    };
+    let (default_bits, native_bits) = pointer_widths(isa);
+    let default_be = isa == "mips";
     let default_stride = u64::from(default_bits / 8);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for f in &index.functions {
         if !selected.is_empty() && !selected.contains(&f.entry) { continue; }
         let bounded_ptr_reads: Vec<(&Access, u64)> = f.accesses.iter().filter_map(|a| {
-            if a.write || a.cell || a.stride <= 0 || a.width != default_bits { return None; }
+            if a.write || a.cell || a.stride <= 0 || a.width != default_bits && a.width != native_bits { return None; }
             let form = globals::Form::validate(a).ok()?;
             Some((a, form.coordinate(a, a.offset)))
         }).collect();
         for edge in &f.calls {
             if edge.kind != crate::EdgeKind::IndirectTable { continue; }
             let Some(table_base) = edge.location else { continue; };
-            let load = f.indirect_sites.iter().flatten().find(|site| site.source == Some(edge.source) && site.location == Some(table_base))
-                .and_then(|site| site.evidence.load_source).unwrap_or(edge.source);
-            let (base, stride, ptr_bits, in_bounds_range, local_guard_upper) = match find_matching_table_read(&bounded_ptr_reads, table_base, Some(load)) {
+            let mut transfers = f.indirect_sites.iter().flatten().filter(|site| site.source == Some(edge.source) && site.location == Some(table_base));
+            let load = transfers.next().filter(|_| transfers.next().is_none())
+                .and_then(|site| load_witness(f, site, default_bits, native_bits)).and_then(|(a, _)| a.source);
+            let (base, stride, ptr_bits, in_bounds_range, local_guard_upper) = match find_matching_table_read(&bounded_ptr_reads, table_base, load) {
                 Some((a, coord, guard)) => (coord, a.stride as u64, a.width, a.bounds, guard),
                 None => (table_base, default_stride, default_bits, None, None),
             };
@@ -230,25 +246,15 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
         }
         for site in f.indirect_sites.iter().flatten() {
             if site.evidence.slot.is_some() { continue; }
-            let load = site.evidence.load_source.or(site.source);
-            let matched = if let Some(table_base) = site.location {
-                Some(match find_matching_table_read(&bounded_ptr_reads, table_base, load) {
-                    Some((a, coord, guard)) => (coord, a.stride as u64, a.width, a.bounds, guard),
-                    None => (table_base, default_stride, default_bits, None, None),
-                })
-            } else if site.evidence.load_source.is_some() || site.origin == crate::SiteOrigin::Table || site.kind == crate::SiteKind::IndirectJump {
-                // Without explicit site.location, require an exact instruction-PC match between
-                // the transfer and the table load (never borrow an unrelated read in the function).
-                let by_source = load.and_then(|src| {
-                    let mut it = bounded_ptr_reads.iter().filter(|&&(a, _)| a.source == Some(src));
-                    let first = it.next()?;
-                    it.next().is_none().then_some(*first)
-                });
-                by_source.map(|(a, coord)| (coord, a.stride as u64, a.width, a.bounds, a.local_guard_upper))
-            } else {
-                None
-            };
-            let Some((table_base, stride, ptr_bits, in_bounds_range, local_guard_upper)) = matched else { continue; };
+            let load = load_witness(f, site, default_bits, native_bits);
+            let (table_base, stride, ptr_bits, in_bounds_range, local_guard_upper) = if let Some((a, coord)) = load {
+                (coord, a.stride as u64, a.width, a.bounds, a.local_guard_upper)
+            } else if let Some(base) = site.location {
+                match find_matching_table_read(&bounded_ptr_reads, base, None) {
+                    Some((a, coord, _)) => (coord, a.stride as u64, a.width, a.bounds, None),
+                    None => (base, default_stride, default_bits, None, None),
+                }
+            } else { continue };
             if stride == 0 { continue; }
             let key = (table_base, f.entry, site.source, stride, ptr_bits, in_bounds_range);
             if seen.insert(key) {
@@ -329,7 +335,8 @@ fn classify_write(access: &Access, index_range: Option<(u64, u64)>, regions: &[c
     if let Some(full) = form.progression(access) {
         return full.split(form.coordinate(access, access.offset), regions, |_, _| {}).then_some(WriteFootprint::Strided(full));
     }
-    (regions.is_empty() && access.bounds.is_some()).then(|| WriteFootprint::Wrapped(form, access.clone()))
+    (access.bounds.is_some() && (regions.is_empty() || globals::clipped(access, regions, |_| {})))
+        .then(|| WriteFootprint::Wrapped(form, access.clone()))
 }
 
 enum OverlapErr {
@@ -395,7 +402,7 @@ fn footprint_obs_overlap(
     // Bounded modular/wrapping strided observation: test exact hit per written byte for direct writes;
     // fail closed (Unsupported) for bounded geometries we cannot intersect exactly.
     if obs.access.stride != 0 {
-        if obs.access.bounds.is_none() || obs.region.is_some() {
+        if obs.access.bounds.is_none() {
             return Ok(None);
         }
         let Ok(form) = globals::Form::validate(obs.access) else { return Err(OverlapErr::Unsupported); };
@@ -689,6 +696,26 @@ mod tests {
         let read = Access { base: 0x2000, width: 64, address_bits: 64, arithmetic: "native".into(),
             stride: 8, index_kind: Some("value".into()), bounds: Some((0, 3)), source: Some(Pc(0, 12)),
             local_guard_upper: Some(3), ..Default::default() };
+        let mut idx = Index::default();
+        idx.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), "x86", arch_x86::SYSV.name, Default::default());
+        let site = crate::IndirectRecord { source: read.source, block: Some(0), kind: crate::SiteKind::IndirectJump,
+            origin: crate::SiteOrigin::Table, completeness: crate::Completeness::Open, location: Some(read.base),
+            reason: None, targets: vec![], evidence: Default::default() };
+        idx.functions.push(FunctionSummary { blocks: 1, accesses: vec![read.clone()], indirect_sites: Some(vec![site]),
+            direct_globals: crate::GlobalFootprint::unknown(), transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() });
+        let guard = |idx: &Index| rom_table_candidates(idx, &BTreeSet::new())[0].local_guard_upper;
+        assert_eq!(guard(&idx), None, "no fallback to a coincident transfer PC");
+        idx.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.load_source = read.source;
+        assert_eq!(guard(&idx), Some(3));
+        idx.validate().expect("unique load");
+        for extra in [Access { base: 0x3000, ..read.clone() }, Access { width: 8, local_guard_upper: None, ..read.clone() }] {
+            idx.functions[0].accesses.push(extra);
+            assert_eq!(guard(&idx), None);
+            assert!(idx.validate().is_err());
+            idx.functions[0].accesses.pop();
+        }
+        idx.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.load_source = Some(Pc(0, 16));
+        assert!(idx.validate().is_err());
         let reads = [(&read, read.base)];
         assert_eq!(find_matching_table_read(&reads, read.base, Some(Pc(0, 16))).expect("geometry").2, None);
         assert_eq!(find_matching_table_read(&reads, read.base, read.source).expect("load").2, Some(3));
@@ -697,7 +724,8 @@ mod tests {
             Access { source: None, ..read.clone() }] {
             let mut idx = Index { header: crate::Header { semantic_contract: crate::SemanticContract::new(
                 &"a".repeat(40), "x86", arch_x86::SYSV.name, Default::default()), ..Default::default() }, ..Default::default() };
-            idx.functions.push(FunctionSummary { accesses: vec![read.clone()], ..Default::default() });
+            idx.functions.push(FunctionSummary { accesses: vec![read.clone()], direct_globals: crate::GlobalFootprint::unknown(),
+                transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() });
             let mut bytes = vec![];
             idx.write(&mut bytes).expect("write");
             Index::read(bytes.as_slice()).expect("valid guard");
@@ -749,7 +777,15 @@ mod tests {
         assert_eq!(blast_radius(&index, Pc(0, 1), None, None, 10)?.unbounded_writes, 1);
         index.functions[0].accesses = vec![access(0, 0, None, true)];
         index.functions[1].accesses = vec![access(0xffff_fffc, 4, Some((0, 1)), false)];
-        assert_eq!(blast_radius(&index, Pc(0, 1), None, None, 10)?.incomplete_observations, 1);
+        let wrap = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        assert_eq!(wrap.incomplete_observations, 0);
+        assert!(wrap.overlaps.iter().any(|o| o.overlap_inclusive == (0, 3) && o.downstream_readers.iter().any(|r| r.function == Pc(0, 2))));
+        index.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: 100, end: 120 }];
+        index.objects.push(crate::ObjectName { base: 90, size: 20, name: "Hole".into(), ..Default::default() });
+        index.functions[0].accesses = vec![access(100, 0, None, true)];
+        index.functions[1].accesses = vec![access(100, 0, None, false)];
+        let report = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        assert_eq!((report.overlap_count, report.overlaps[0].global_base, report.overlaps[0].downstream_readers.len()), (1, 100, 1));
         Ok(())
     }
 

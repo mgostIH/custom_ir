@@ -65,6 +65,7 @@ pub(crate) struct Linked {
     pub function: Function,
     pub provenance: Provenance,
     pub terminators: Vec<Location>,
+    pub readonly_transfers: std::collections::HashSet<BlockId>,
 }
 
 #[derive(Clone, Copy)]
@@ -99,6 +100,7 @@ pub(crate) fn with_sources(
     Ok(Linked {
         function,
         provenance: view.provenance,
+        readonly_transfers: view.readonly_transfers,
         terminators: view.terminators.into_iter().map(|id| locations[id.0 as usize]).collect(),
     })
 }

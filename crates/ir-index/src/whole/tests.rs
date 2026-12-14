@@ -223,6 +223,7 @@ fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Resul
 fn omitted_components_do_not_leave_dangling_delegations_or_failed_callers() -> Result<(), String> {
     let mut index = crate::tests::delegation_fixture();
     let mut components: Vec<_> = index.functions.iter().cloned().enumerate().map(|(i,mut row)| {
+        row.direct_globals = Default::default();
         row.transitive_globals = Default::default();
         let inputs = reuse::InputDigests {
             body: format!("{i:040x}"), contract: "2".repeat(40), declaration: "3".repeat(40),
@@ -360,6 +361,18 @@ fn global_summaries_and_components_are_worker_and_replay_stable() -> Result<(), 
             if reuse.is_some() { assert_eq!(profile.reused_sccs, table.components.len()); }
         }
     }
+    // Discovery is already freshly available. Mutating a cached proof must
+    // not be able to change publication while retaining the input digest.
+    let mut stale = table.clone();
+    let mut record = serde_json::to_value(&stale.components[0]).map_err(|e| e.to_string())?;
+    let proofs = &mut record["members"][0]["code"]["discovery"]["call_proofs"];
+    assert_eq!(*proofs, serde_json::json!([]));
+    *proofs = serde_json::json!([[0, {"immutable_read":true, "load":null}]]);
+    stale.components[0] = serde_json::from_value(record).map_err(|e| e.to_string())?;
+    let (fresh, profile, products) = build_exporting(&entries, &AAPCS, &[], limits, BuildOptions { reuse: Some(&stale), ..options }, load)?;
+    assert_eq!(profile.reuse_misses.global_evidence_changed, 1);
+    assert_eq!(bytes(&fresh)?, expected);
+    assert_eq!(products.components, table.components);
     let mut bad = table.components[0].clone();
     bad.members[0].row.transitive_globals.writes.push(crate::GlobalSpan::UnknownGlobal);
     assert!(bad.validate(&AAPCS).expect_err("post-join closure").contains("global footprints"));

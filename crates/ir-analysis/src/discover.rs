@@ -220,6 +220,9 @@ pub struct DiscoveredEdge {
 pub struct TransferProof {
     pub immutable_read: bool,
     pub load: Option<crate::Pc>,
+    /// Half-open loader interval for any independent table enumeration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_section: Option<(u64, u64)>,
 }
 
 /// One original computed jump, independent of how many CFG guards discovery installed.
@@ -347,7 +350,6 @@ struct Inputs<'a, 'i, 'r, 'o, D> {
     abi: Abi<'a>,
     limits: Limits,
     image: ReadOnlyImage<'i>,
-    readonly: &'i [(u64, &'i [u8])],
     decode: D,
     thunk_leaves: BTreeMap<Address, thunk::Probe>,
     resolver: Option<&'r mut dyn IndirectResolver>,
@@ -380,6 +382,27 @@ pub struct LocalTables<'a> {
     /// intervening relocations or other image-owned table boundary.
     /// With the second argument true, additionally stop at the first relocation.
     pub data_range: &'a (dyn Fn(u64, bool) -> Option<(u64, u64)> + Sync),
+}
+
+fn table_extent(policy: Option<LocalTables<'_>>, table: Option<&targets::LocalTable>) -> Option<(ValueId, u64, u64)> {
+    let (policy, table) = policy.zip(table)?;
+    // Absence of a section is refusal, not permission to search the image.
+    let (lo, hi) = (policy.data_range)(table.base, false).unwrap_or_default();
+    Some((table.load, lo, hi))
+}
+
+/// A resolver must not regain bytes the structural projection refused. A
+/// separate proof independent of table bytes can still close the transfer.
+fn resolver_ranges<'a>(ranges: &'a [(u64, &'a [u8])], extent: Option<(ValueId, u64, u64)>)
+    -> std::borrow::Cow<'a, [(u64, &'a [u8])]> {
+    let Some((_, lo, hi)) = extent else { return std::borrow::Cow::Borrowed(ranges) };
+    let first = ranges.partition_point(|&(base, bytes)| base.saturating_add(bytes.len() as u64) <= lo);
+    let portions = ranges[first..].iter().take_while(|&&(base, _)| base < hi).filter_map(|&(base, bytes)| {
+        let start = base.max(lo);
+        let end = hi.min(base.saturating_add(bytes.len() as u64));
+        (start < end).then(|| (start, &bytes[(start - base) as usize..(end - base) as usize]))
+    });
+    std::borrow::Cow::Owned(portions.collect())
 }
 
 impl Tails<'_> {
@@ -561,7 +584,7 @@ fn discover_inner(
     observation: Observation,
 ) -> Result<Discovery, String> {
     let mut input = Inputs {
-        abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, readonly, decode,
+        abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, decode,
         thunk_leaves: BTreeMap::new(), resolver, observed, hints, declared, tails, observation,
     };
     let mut result = Discovery::default();
@@ -611,7 +634,6 @@ fn discover_inner(
         let linked = local.recover(&mut input)?;
         result.canonical_time += local.canonical_time;
         let (mut analysis, mut definitions) = (None, None);
-        let mut unfolded = None;
         let mut max_window = None;
         let mut reentry = None;
         for (index, block) in linked.function.blocks.iter().enumerate() {
@@ -643,9 +665,9 @@ fn discover_inner(
                         | Term::Call { target: Operand::Value(_), .. })
                     {
                         result.folded_calls.entry(entry).or_default().push((BlockId(index as u32), target));
-                        if !input.image.is_empty() && local.folded_by_image(&mut unfolded, location, target, input.observation)? {
+                        if linked.readonly_transfers.contains(&BlockId(index as u32)) {
                             result.call_proofs.entry(entry).or_default().insert(BlockId(index as u32),
-                                TransferProof { immutable_read: true, load: None });
+                                TransferProof { immutable_read: true, ..Default::default() });
                         }
                     }
                     local.record(location, source, target, EdgeEvidence::Direct);
@@ -666,21 +688,24 @@ fn discover_inner(
                     // of a read-only table the value analysis bounds) are independent
                     // callees, discovered as entries, never local branches.
                     let facts = analysis.get_or_insert_with(|| value::analyze_verified(&linked.function));
+                    let defs = definitions.get_or_insert_with(|| Definitions::new(&linked.function));
+                    let extent = table_extent(input.tails.local_tables, defs.local_table(context, target, abi.pointer_width).as_ref());
                     let found = match facts {
-                        Ok(facts) => Some(definitions.get_or_insert_with(|| Definitions::new(&linked.function))
-                            .targets(facts, BlockId(index as u32), &input.image, context, target, None)),
+                        Ok(facts) => Some(defs.targets(facts, BlockId(index as u32), &input.image, context, target, extent)),
                         Err(message) => {
                             local.report(source, None, DiagnosticKind::ValueAnalysisFailed(message.clone()));
                             None
                         }
                     };
+                    let block = BlockId(index as u32);
+                    let proof = TransferProof { immutable_read: found.as_ref().is_some_and(|f| f.immutable_read)
+                        || linked.readonly_transfers.contains(&block), table_section: extent.map(|(_, lo, hi)| (lo, hi)),
+                        load: defs.transfer_load(target, &linked.provenance) };
+                    if proof != TransferProof::default() {
+                        result.call_proofs.entry(entry).or_default().insert(block, proof);
+                    }
                     let mut complete = false;
                     if let Some(found) = found {
-                        let proof = TransferProof { immutable_read: found.immutable_read,
-                            load: definitions.as_ref().and_then(|d| d.transfer_load(target, &linked.provenance)) };
-                        if proof != TransferProof::default() {
-                            result.call_proofs.entry(entry).or_default().insert(BlockId(index as u32), proof);
-                        }
                         if found.missing_memory {
                             local.report(source, None, DiagnosticKind::ReadOnlyBytesUnavailable);
                         }
@@ -1127,22 +1152,6 @@ impl Local {
         }
     }
 
-    // Only for computed operands folded to an immediate. Compare against
-    // identical links without image loads, once per graph, keyed by the
-    // original terminator rather than a renumbered canonical block.
-    fn folded_by_image(&self, plain: &mut Option<BTreeMap<Location, Address>>, location: Location,
-        target: Address, observation: Observation) -> Result<bool, String> {
-        if plain.is_none() {
-            let view = view::with_sources(self.entry, &self.units, &ReadOnlyImage::new(&[])?,
-                |window, block| !self.external_static.contains(&(window, block)), observation)?;
-            *plain = Some(view.terminators.into_iter().zip(&view.function.blocks).filter_map(|(at, block)| {
-                let (Term::Call { context, target, .. } | Term::IndirectJump { context, target }) = &block.term else { return None };
-                Some((at, immediate_address(context, target)?))
-            }).collect());
-        }
-        Ok(plain.as_ref().and_then(|map| map.get(&location)) != Some(&target))
-    }
-
     fn link(&mut self, image: &ReadOnlyImage<'_>, observation: Observation) -> Result<Linked,String> {
         let start = std::time::Instant::now();
         let linked = view::with_sources(self.entry, &self.units, image, |window, block| {
@@ -1179,7 +1188,6 @@ impl Local {
                 continue;
             }
             let mut table_bases = None;
-            let mut unfolded = None;
             for (index, block) in linked.function.blocks.iter().enumerate() {
                 let site = linked.terminators[index];
                 let id = BlockId(index as u32);
@@ -1206,8 +1214,7 @@ impl Local {
                     || (site, self.computed_jump(site)),
                     |dispatch| ((site.0, dispatch.origin), dispatch.computed),
                 );
-                if computed && !input.image.is_empty() && let Some(dest) = immediate_address(context, target)
-                    && self.folded_by_image(&mut unfolded, site, dest, input.observation)? {
+                if linked.readonly_transfers.contains(&id) {
                     self.proofs.entry(origin).or_default().immutable_read = true;
                 }
                 if let Some(callee) = immediate_address(context, target).filter(|&callee| callee != self.entry) {
@@ -1259,18 +1266,15 @@ impl Local {
                     dispatch: self.dispatch.remove(&site).unwrap_or_else(|| Dispatch::new(site.1, computed)),
                 };
                 let mut exhaustive = false;
+                let table = defs.local_table(context, target, input.abi.pointer_width);
+                let extent = table_extent(input.tails.local_tables, table.as_ref());
                 match facts {
                     Ok(facts) if facts.operand(id, target).is_none() => exhaustive = true,
                     Ok(facts) => {
-                        let table = defs.local_table(context, target, input.abi.pointer_width);
                         if let Some(table) = &table {
                             self.tables.insert(origin, table.base);
                         }
                         let table = input.tails.local_tables.zip(table);
-                        let extent = table.as_ref().map(|(policy, table)| {
-                            let (start, end) = (policy.data_range)(table.base, false).unwrap_or_default();
-                            (table.load, start, end)
-                        });
                         let mut found = defs.targets(facts, id, &input.image, context, target, extent);
                         let proof = self.proofs.entry(origin).or_default();
                         proof.immutable_read |= found.immutable_read;
@@ -1333,9 +1337,10 @@ impl Local {
                 }
                 if !exhaustive && let Some(resolver) = input.resolver.as_deref_mut() {
                     let proof_kind = resolver.proof_kind();
+                    let readonly = resolver_ranges(input.image.ranges(), extent);
                     match resolver.resolve(IndirectRequest {
                         function: &linked.function, block: id, source, context, target,
-                        readonly: input.readonly, max_targets: input.limits.max_indirect_targets,
+                        readonly: &readonly, max_targets: input.limits.max_indirect_targets,
                     }) {
                         Ok(mut found) => {
                             found.targets.sort_unstable();
@@ -1716,6 +1721,33 @@ fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -
         assert_eq!(jump.residual.is_some(), !closed);
         if closed {
             assert_eq!(found.functions[&entry].blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count(), 5);
+        }
+    }
+    // One contiguous immutable image, but only four words in the section.
+    // Neither computed calls nor the independent SAT fallback get word five.
+    for opcode in [0x24, 0x14] {
+        let mut code = bytes;
+        code[12] = opcode;
+        let mut invoked = false;
+        let mut fallback = |req: IndirectRequest<'_>| {
+            invoked = true;
+            assert_eq!(req.readonly, &[(0x2000, &words[..32])]);
+            Ok(IndirectTargets::default())
+        };
+        let found = discover_scoped(&[entry], &arch_x86::SYSV, &[(0x2000, &words)], Limits::default(), |_, address| {
+            let Some(slice) = address.pc.checked_sub(entry.pc).and_then(|i| code.get(i as usize..))
+                .filter(|s| !s.is_empty()) else { return Ok(None) };
+            lifter.lift(arch_common::Window { address, bytes: slice }).map(Some)
+        }, Some(&mut fallback), Tails {
+            starts: &|at| targets.contains(&at),
+            local_tables: Some(LocalTables { instruction_starts: &|_| Some(vec![entry.pc]), data_range: &|_, _| Some((0x2000, 0x2020)) }),
+            ..Tails::REFUSED
+        })?;
+        assert!(!found.edges().iter().any(|e| e.target.pc == 0x4040));
+        if opcode == 0x24 {
+            assert!(invoked && found.indirect_jumps(entry).iter().any(|j| j.residual.is_some()));
+        } else {
+            assert_eq!(found.edges().iter().filter(|e| targets.contains(&e.target)).count(), 4);
         }
     }
     Ok(())

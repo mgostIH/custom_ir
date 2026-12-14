@@ -1,5 +1,5 @@
 //! Whole-image global footprints and independent optional high-water observations.
-use crate::{Access, FunctionSummary, GlobalFootprint, GlobalRegion, GlobalSpan, globals};
+use crate::{FunctionSummary, GlobalFootprint, GlobalRegion, GlobalSpan, globals};
 
 // Keep the lexicographically first witnesses and an explicit top on overflow.
 // This union is associative and idempotent, including on recursive components.
@@ -18,10 +18,32 @@ fn include(set: &mut Vec<GlobalSpan>, spans: &[GlobalSpan]) {
     for &span in spans { insert(set, span); }
 }
 
-fn observe(fp: &mut GlobalFootprint, access: &Access, regions: &[GlobalRegion]) {
-    let spans = if access.write { &mut fp.writes } else { &mut fp.reads };
-    if !globals::clipped(access, regions, |span| insert(spans, span)) {
-        insert(spans, GlobalSpan::UnknownGlobal);
+
+impl FunctionSummary {
+    /// Both publication and admission consume this exact stream. In particular,
+    /// neither path can lose the uncovered remainder of a clipped operation.
+    fn local_spans(&self, regions: &[GlobalRegion], mut emit: impl FnMut(usize, GlobalSpan)) {
+        for access in &self.accesses {
+            let dir = usize::from(access.write);
+            if !globals::clipped(access, regions, |span| emit(dir, span)) { emit(dir, GlobalSpan::UnknownGlobal); }
+        }
+        let opaque = self.failure.is_some() || self.local_unresolved || self.unmodeled_here;
+        let unknown = &self.unknown_sites;
+        for (dir, unresolved) in [unknown.read_truncated || !unknown.read.is_empty(),
+            unknown.write_truncated || !unknown.write.is_empty()].into_iter().enumerate() {
+            if opaque || unresolved || self.unlisted.entry[dir] != 0 || self.unlisted.other[dir] != 0 || self.unlisted.frame[dir] != 0 {
+                emit(dir, GlobalSpan::UnknownGlobal);
+            }
+        }
+    }
+
+    pub(crate) fn covers_local_accesses(&self, regions: &[GlobalRegion]) -> bool {
+        let mut covered = true;
+        let sets = [&self.direct_globals.reads, &self.direct_globals.writes];
+        self.local_spans(regions, |dir, span| {
+            covered &= sets[dir].last() == Some(&GlobalSpan::UnknownGlobal) || sets[dir].binary_search(&span).is_ok();
+        });
+        covered
     }
 }
 
@@ -34,20 +56,14 @@ pub(super) fn summarize(rows: &mut [FunctionSummary], regions: &[GlobalRegion], 
         for &i in members {
             let row = &mut rows[i];
             let mut local = GlobalFootprint::default();
-            for access in &row.accesses { observe(&mut local, access, regions); }
-            let opaque = row.failure.is_some() || row.local_unresolved || row.unmodeled_here;
-            for (dir, spans) in [&mut local.reads, &mut local.writes].into_iter().enumerate() {
-                let unresolved = if dir == 0 { row.unknown_sites.read_truncated || !row.unknown_sites.read.is_empty() }
-                    else { row.unknown_sites.write_truncated || !row.unknown_sites.write.is_empty() };
-                if opaque || unresolved || row.unlisted.entry[dir] != 0 || row.unlisted.other[dir] != 0
-                    || row.unlisted.frame[dir] != 0 {
-                    insert(spans, GlobalSpan::UnknownGlobal);
-                }
-            }
+            row.local_spans(regions, |dir, span| insert(if dir == 0 { &mut local.reads } else { &mut local.writes }, span));
             include(&mut closure.reads, &local.reads);
             include(&mut closure.writes, &local.writes);
             row.direct_globals = local;
-            for via in &row.delegated_accesses { observe(&mut closure, &via.access, regions); }
+            for via in &row.delegated_accesses {
+                let spans = if via.access.write { &mut closure.writes } else { &mut closure.reads };
+                if !globals::clipped(&via.access, regions, |span| insert(spans, span)) { insert(spans, GlobalSpan::UnknownGlobal); }
+            }
             let [reads, writes] = row.required_global_top();
             if reads { insert(&mut closure.reads, GlobalSpan::UnknownGlobal); }
             if writes { insert(&mut closure.writes, GlobalSpan::UnknownGlobal); }
@@ -66,6 +82,7 @@ pub(super) fn summarize(rows: &mut [FunctionSummary], regions: &[GlobalRegion], 
 
 #[cfg(test)]
 mod tests {
+    use crate::Access;
     use super::*;
 
     #[test]

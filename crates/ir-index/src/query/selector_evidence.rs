@@ -152,7 +152,7 @@ pub(super) fn render_json(layout: bool, selector: &str, fields: Vec<FieldBreakdo
         #[serde(rename = "initial-image-bytes", skip_serializing_if = "Option::is_none")]
         preview: Option<&'a crate::display::ImagePreview>,
     }
-    serde_json::to_writer(&mut *out, &Report {
+    crate::display::write_address_json(out, &Report {
         query: if layout { "global-struct" } else { "who-touches" }, selector, scope: SCOPE, fields, preview,
     })?;
     writeln!(out)

@@ -41,6 +41,7 @@ fn indexed_effect_labels_follow_matched_extents_and_keep_distinct_aliases() -> T
         },
         functions: vec![FunctionSummary {
             entry: target.into(), name: "SnapshotCallee".into(),
+            direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
             accesses: vec![
                 direct(BASE, 0), direct(BASE, 2), direct(BASE, 3), direct(BASE, 8), direct(KEYS - 2, 2),
                 cell(CELL), cell(KEYS),
@@ -220,6 +221,7 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
             FunctionSummary {
                 entry: target.into(), name: "Wrapper".into(), blocks: 2, ops: 2,
                 call_facts: ir_index::trace::CallFacts { direct: vec![(0,relay.into(),None)], ..Default::default() },
+                direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
                 accesses: vec![cell(8, false)],
                 delegated_accesses: vec![delegated(0x490, false, 1), delegated(0x490, true, 2), delegated(-4, false, 3)],
                 diagnostics: vec![format!("{VIA_CALL_TRUNCATED}: omitted 7 of 10 delegated witnesses"), "unrelated".into()],

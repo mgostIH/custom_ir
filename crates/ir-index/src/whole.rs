@@ -1963,6 +1963,11 @@ fn build_once(
                 record.validate_with_model(Some(model), frame_contract == FrameContract::StrictFlatMemory)
                     .map_err(|_| Miss::Unavailable)?;
                 for (member, &i) in record.members.iter().zip(&ordered) {
+                    if let Some(code) = &member.code {
+                        if !code.discovery.matches_catalog(&catalog[i].code_discovery) { return Err(Miss::GlobalEvidence); }
+                    } else if member.row.failure.is_none() && !catalog[i].code_discovery.matches_catalog(&Default::default()) {
+                        return Err(Miss::GlobalEvidence);
+                    }
                     if member.row.call_facts.computed.iter().any(|(b,_)| catalog[i].computed.binary_search(b).is_err()) {
                         return Err(Miss::Unavailable);
                     }
@@ -2715,7 +2720,9 @@ fn build_once(
     let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
         .filter_map(|(&a, item)| {
             item.verify_flow_exits();
-            Some((a, item.code.take()?))
+            let mut code = item.code.take()?;
+            code.discovery.restrict_to_live();
+            Some((a, code))
         }).collect();
     if let Some(products) = products.as_deref_mut() && exports.is_some() {
         products.dispatch_tables = crate::dispatch::export(&mut products.exports, image, dispatch_data, abi,
@@ -2784,7 +2791,16 @@ fn build_once(
     for (a, edges) in joined.edges {
         catalog[indices[&a]].wire.calls.extend(edges);
     }
-    for (a, sites) in joined.records { catalog[indices[&a]].wire.indirect_sites = Some(sites); }
+    for (a, mut sites) in joined.records {
+        let row = &mut catalog[indices[&a]].wire;
+        let word = abi.pointer_displacement.word_width(abi.pointer_width).bits();
+        for site in &mut sites {
+            if site.evidence.load_source.is_some() && crate::audit::load_witness(row, site, word, abi.pointer_width.bits()).is_none() {
+                site.evidence.load_source = None;
+            }
+        }
+        row.indirect_sites = Some(sites);
+    }
     for (a, witnesses) in joined.leaf_relays { catalog[indices[&a]].wire.diagnostics.extend(witnesses); }
     profile.indirect = joined.profile;
     profile.indirect.parameter_seeded = seeded;

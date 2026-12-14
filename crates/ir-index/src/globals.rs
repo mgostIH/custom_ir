@@ -55,6 +55,10 @@ impl Form {
     /// A single monotone progression when neither modular arithmetic step wraps over the bound.
     pub(super) fn progression(self, access: &Access) -> Option<Progression> {
         let (lo, hi) = access.bounds?;
+        self.interval(access, lo, hi)
+    }
+
+    fn interval(self, access: &Access, lo: u64, hi: u64) -> Option<Progression> {
         let low_base = match self {
             Self::Native => i128::from(access.base),
             Self::SignExtended { word, .. } => i128::from(access.base) % (1i128 << word),
@@ -84,6 +88,29 @@ impl Form {
             step: u128::from(access.stride.unsigned_abs()),
             width: byte_width(access.width),
         })
+    }
+
+    /// Split at modular discontinuities before applying physical region
+    /// ownership. Each monotone run can be clipped without joining the high
+    /// and low ends of the address space. Bound work independently of count.
+    fn mapped(self, access: &Access, regions: &[GlobalRegion], mut emit: impl FnMut(GlobalRegion, Progression)) -> bool {
+        let Some((mut lo, hi)) = access.bounds else { return false };
+        if let Some(full) = self.interval(access, lo, hi) {
+            return full.split(self.coordinate(access, access.offset), regions, emit);
+        }
+        let mut complete = true;
+        for _ in 0..crate::GlobalFootprint::LIMIT {
+            let (mut last, mut upper) = (lo, hi);
+            while last < upper {
+                let mid = last + (upper - last).div_ceil(2);
+                if self.interval(access, lo, mid).is_some() { last = mid; } else { upper = mid - 1; }
+            }
+            let Some(run) = self.interval(access, lo, last) else { return false };
+            complete &= run.split(run.first as u64, regions, &mut emit);
+            if last == hi { return complete; }
+            lo = last + 1;
+        }
+        false
     }
 
     /// Test a strided access even when its coordinate wraps inside the bound.
@@ -212,6 +239,7 @@ impl Progression {
     }
 
     pub(super) fn intersects(self, range: &Range<u128>) -> bool {
+        if range.is_empty() { return false; }
         let lo = (range.start + 1).saturating_sub(self.width).max(self.first);
         let hi = (range.end - 1).min(self.last);
         lo <= hi && self.first + (lo - self.first).div_ceil(self.step) * self.step <= hi
@@ -294,28 +322,29 @@ pub(super) fn clipped(access: &Access, regions: &[GlobalRegion], mut emit: impl 
     if access.stride == 0 {
         return split_bytes(start, access.width, regions, |start, end| emit(GlobalSpan::ExactRange { start, end }));
     }
-    let Some(full) = form.progression(access) else {
+    if access.bounds.is_none() {
         if let Some(region) = GlobalRegion::containing(regions, start) { emit(GlobalSpan::UnboundedRegion { region }); }
         return false;
-    };
+    }
     if regions.is_empty() {
-        if let Some(span) = full.span() { emit(span); return true; }
+        if let Some(span) = form.progression(access).and_then(Progression::span) { emit(span); return true; }
         return false;
     }
-    full.split(start, regions, |_, part| emit(part.span().expect("bounded mapped progression")))
+    form.mapped(access, regions, |_, part| emit(part.span().expect("bounded mapped progression")))
 }
 
 pub(super) fn intersects(left: &Range<u128>, right: &Range<u128>) -> bool {
-    left.start < right.end && right.start < left.end
+    !left.is_empty() && !right.is_empty() && left.start < right.end && right.start < left.end
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Extent(pub u64, pub u64);
 
 impl Extent {
-    fn clipped(self, regions: &[GlobalRegion]) -> Self {
-        let size = GlobalRegion::containing(regions, self.0).map_or(self.1, |r| self.1.min(r.end - self.0));
-        Self(self.0, size)
+    pub(super) fn clipped(self, regions: &[GlobalRegion]) -> Option<Self> {
+        if regions.is_empty() { return Some(self); }
+        let region = GlobalRegion::containing(regions, self.0)?;
+        Some(Self(self.0, self.1.min(region.end - self.0)))
     }
 
     pub(super) fn bytes(self) -> Range<u128> {
@@ -332,11 +361,12 @@ struct Symbols {
 
 impl Symbols {
     fn new(objects: &[ObjectName], regions: &[GlobalRegion]) -> Self {
-        let mut keys: Vec<_> = objects.iter().map(|o| Extent(o.base, o.size)).collect();
+        let mut keys: Vec<_> = objects.iter().map(|o| Extent(o.base, o.size))
+            .filter(|key| key.clipped(regions).is_some()).collect();
         keys.sort_unstable();
         keys.dedup();
         let mut max = 0;
-        let coverage: Vec<_> = keys.iter().map(|&key| key.clipped(regions)).collect();
+        let coverage: Vec<_> = keys.iter().filter_map(|&key| key.clipped(regions)).collect();
         let max_end = coverage
             .iter()
             .map(|&key| {
@@ -513,7 +543,7 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
                 // spanning the gap. The may-summary retains UnknownGlobal.
                 let field = access.field_offset.map_or(zero, |offset| form.coordinate(access, offset));
                 let field = if region_at(field) == region_at(zero) { field } else { zero };
-                if !regions.is_empty() && region_at(zero).is_none() { continue; }
+                if !regions.is_empty() && region_at(zero).is_none() && access.bounds.is_none() { continue; }
                 Coordinate::Table { zero, field, table: field }
             };
             let region = region_at(match coordinate {
@@ -535,15 +565,14 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
                     else { split_bytes(start, access.width, regions, &mut add); }
                 }
                 Coordinate::Table { zero, field, .. } => {
-                    let projection = form.progression(access);
-                    if let Some(full) = projection && !regions.is_empty() {
-                        full.split(zero, regions, |r, part| {
-                            let field = if Some(r) == region { field } else { part.first as u64 };
+                    if access.bounds.is_some() && !regions.is_empty() {
+                        form.mapped(access, regions, |r, part| {
+                            let (zero, field) = if Some(r) == region { (zero, field) } else { (part.first as u64, part.first as u64) };
                             let coordinate = Coordinate::Table { zero, field, table: field };
                             absolute.push((symbols.unique(field), Observation {
                                 coordinate, projection: Some(part), region: Some(r), ..site }));
                         });
-                    } else { absolute.push((symbols.unique(field), Observation { projection, ..site })); }
+                    } else { absolute.push((symbols.unique(field), Observation { projection: form.progression(access), ..site })); }
                 }
             }
         }
@@ -631,7 +660,7 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
     }
     let mut layouts: Vec<_> = groups.into_values().chain(cells.into_values()).chain(unlabelled.into_values()).collect();
     for layout in &mut layouts {
-        layout.extent = layout.identity.map(|key| key.clipped(regions));
+        layout.extent = layout.identity.and_then(|key| key.clipped(regions));
         layout.anchors.sort_unstable();
         layout.anchors.dedup();
         layout.direct_bytes.sort_unstable_by_key(|span| (span.start, span.end));

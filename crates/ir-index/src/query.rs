@@ -146,7 +146,7 @@ impl Index {
                     && let Some(def) = names.sidecar.and_then(|o| o.structs.get(value))
                 {
                     if options.json {
-                        serde_json::to_writer(&mut out, &serde_json::json!({"query": "global-struct", "selector": value,
+                        crate::display::write_address_json(&mut out, &serde_json::json!({"query": "global-struct", "selector": value,
                             "overlay_structure": def})).map_err(|e| e.to_string())?;
                         return writeln!(out).map_err(|e| e.to_string());
                     }
@@ -155,8 +155,8 @@ impl Index {
                 let selector = self.select_global(&names, value)?;
                 let layouts = globals::synthesize(self)?;
                 let layout_query = option == "--global-struct";
-                let query = WitnessQuery::new(selector, options.witnesses, layout_query, &layouts);
-                let preview = if layout_query {
+                let query = WitnessQuery::new(selector, options.witnesses, layout_query, &layouts, &self.header.semantic_contract.memory_regions);
+                let preview = if layout_query && !query.range.is_empty() {
                     options.image.and_then(|image| image(selector.start(), query.preview_length()))
                 } else { None };
                 if options.json { query.render_selector_json(&names, &layouts, value, preview.as_ref(), &mut out) }
@@ -168,7 +168,13 @@ impl Index {
                         }
                         if layout_query { names.write_overlay_global(selector.start(), &mut out)?; }
                         if !layout_query && options.witnesses.direction == Direction::Any && options.witnesses.offset.is_none() {
-                            self.render_address_witnesses(&names, query.range, options.witnesses.limit(), &mut out)?;
+                            // External import labels can have no storage in the image.
+                            // Match their exact reference identity, never an unmapped
+                            // size envelope and never as a physical access witness.
+                            let references = if let Selector::Symbol(label @ Extent(_, 0)) = selector {
+                                label.bytes()
+                            } else { query.range };
+                            self.render_address_witnesses(&names, references, options.witnesses.limit(), &mut out)?;
                         }
                         Ok(())
                     })
@@ -514,7 +520,7 @@ impl Index {
             let (inclusive, hi) = hi.strip_prefix('=').map_or((false, hi), |hi| (true, hi));
             let start = self.select_global_point(names, lo)?.start();
             let last = self.select_global_point(names, hi)?;
-            let end = if inclusive { last.bytes().end } else { u128::from(last.start()) };
+            let end = if inclusive { last.bytes(&self.header.semantic_contract.memory_regions).end } else { u128::from(last.start()) };
             if u128::from(start) >= end {
                 return Err("empty or inverted query range".into());
             }
@@ -803,7 +809,7 @@ impl Index {
     /// calls load from: their call sites and the targets recorded for them.
     fn indirect_tables(&self, names: &Names<'_>, selector: Option<Selector>, witnesses: WitnessOptions, out: &mut impl Write) -> io::Result<()> {
         let functions = names.indexed_functions();
-        let bytes = selector.map(Selector::bytes);
+        let bytes = selector.map(|s| s.bytes(&self.header.semantic_contract.memory_regions));
         let limit = witnesses.limit();
         // Per (location, kind): the (caller, source) call sites, and the targets.
         type Group = (BTreeMap<(Pc, Pc), crate::CodePtrConditions>, BTreeSet<Pc>);
@@ -1288,9 +1294,13 @@ impl Selector {
         }
     }
 
-    fn bytes(self) -> Range<u128> {
+    fn bytes(self, regions: &[crate::GlobalRegion]) -> Range<u128> {
         match self {
-            Self::Symbol(extent) | Self::Hardware(extent) => extent.bytes(),
+            Self::Symbol(extent) => extent.clipped(regions).map_or_else(|| {
+                let start = u128::from(extent.0);
+                start..start
+            }, Extent::bytes),
+            Self::Hardware(extent) => extent.bytes(),
             Self::Range(start, end) => u128::from(start)..end,
             Self::Address(base) | Self::Human(base, _) => Extent(base, 0).bytes(),
         }
@@ -1546,8 +1556,8 @@ struct WitnessQuery {
 }
 
 impl WitnessQuery {
-    fn new(selector: Selector, options: WitnessOptions, layout_query: bool, layouts: &[Layout<'_>]) -> Self {
-        let mut range = selector.bytes();
+    fn new(selector: Selector, options: WitnessOptions, layout_query: bool, layouts: &[Layout<'_>], regions: &[crate::GlobalRegion]) -> Self {
+        let mut range = selector.bytes(regions);
         if let Selector::Human(base, ObjectKind::Cell) = selector {
             // A pointer-cell name describes storage, not a one-byte absolute
             // pointee. Recover the storage span only from actual cell layouts.
@@ -1569,7 +1579,7 @@ impl WitnessQuery {
 
     fn preview_length(&self) -> usize {
         match self.selector {
-            Selector::Symbol(Extent(_, size)) if size != 0 => size.min(64) as usize,
+            Selector::Symbol(Extent(_, size)) if size != 0 => (self.range.end - self.range.start).min(64) as usize,
             Selector::Range(lo, hi) => (hi - u128::from(lo)).min(64) as usize,
             Selector::Address(_) | Selector::Symbol(_) | Selector::Hardware(_) | Selector::Human(..) => 64,
         }
@@ -1606,7 +1616,7 @@ impl WitnessQuery {
                 #[serde(skip_serializing_if = "Option::is_none")]
                 overlay_structure: Option<(&'a str, &'a crate::overlay::StructDef)>,
             }
-            serde_json::to_writer(&mut *out, &Report { query: "global-struct", selector: value,
+            crate::display::write_address_json(out, &Report { query: "global-struct", selector: value,
                 scope: "Observed constant-selector evidence (known direct callers; unpaired by site; not exhaustive)",
                 fields, preview, overlay_global: note, overlay_structure: structure })?;
             return writeln!(out);
@@ -1615,7 +1625,7 @@ impl WitnessQuery {
     }
 
     fn classify(&self, site: &Observation<'_>, structural: bool) -> Option<Evidence> {
-        if !self.options.direction.accepts(site.access.write) {
+        if self.range.is_empty() || !self.options.direction.accepts(site.access.write) {
             return None;
         }
         match site.coordinate {

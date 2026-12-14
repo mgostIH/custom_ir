@@ -130,6 +130,8 @@ impl<'a> ReadOnlyImage<'a> {
 pub struct ViewSources {
     pub provenance: Provenance,
     pub terminators: Vec<BlockId>,
+    /// Canonical transfers whose context or target used an immutable substitution.
+    pub readonly_transfers: HashSet<BlockId>,
 }
 
 pub(super) struct BlockOrigin {
@@ -182,7 +184,7 @@ fn canonicalize_registers(
     transform_with_sources(
         f, source, Some(contract),
         |f| super::promote::registers(f, contract, observe_terminators),
-        |addr, access| image.read(addr, access),
+        (!image.is_empty()).then_some(image),
     )
 }
 
@@ -205,7 +207,7 @@ pub fn saturate_with_pack_sources(
     packs: super::saturate::RulePacks,
 ) -> Result<ViewSources, String> {
     transform_with_sources(f, source, None,
-        |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), |_, _| None)
+        |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), None)
 }
 
 /// Opt-in compiler/ISA presentation pass. The cleanup's dominator-scoped value
@@ -217,13 +219,64 @@ pub fn clean_with_pack_sources(
     packs: super::saturate::RulePacks,
 ) -> Result<ViewSources, String> {
     transform_with_sources(f, source, None,
-        |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), |_, _| None)
+        |f| super::saturate::saturate_with_packs(f, facts, packs).map(drop), None)
 }
 
 /// Clean up dead address computations and unused phis after a promotion whose
 /// caller already remapped the surviving events. No further axioms or rewrites.
 pub fn cleanup_with_sources(f: &mut Function, source: &Provenance) -> Result<ViewSources, String> {
-    transform_with_sources(f, source, None, |_| Ok(()), |_, _| None)
+    transform_with_sources(f, source, None, |_| Ok(()), None)
+}
+
+/// Capture def-use arcs *after* register promotion, before any substitution
+/// can erase a data dependency. The simplifier reports the IDs it actually
+/// substitutes. Only read results among them seed the forward closure. Edge
+/// arguments feed their particular phi, never every value in the successor.
+#[derive(Default)]
+struct TransferUses {
+    reads: HashSet<ValueId>,
+    arcs: Vec<(ValueId, ValueId)>,
+    transfers: Vec<(ValueId, BlockId)>,
+}
+
+impl TransferUses {
+    fn capture(f: &Function) -> Self {
+        let mut uses = Self::default();
+        for (i, block) in f.blocks.iter().enumerate() {
+            if let Term::Call { target, context, .. } | Term::IndirectJump { target, context } = &block.term {
+                for operand in [target, context] {
+                    if let Operand::Value(id) = operand { uses.transfers.push((*id, BlockId(i as u32))); }
+                }
+            }
+        }
+        if uses.transfers.is_empty() { return uses; }
+        for block in &f.blocks {
+            for inst in &block.insts {
+                if matches!(inst.op, Op::ReadMem(_)) { uses.reads.insert(inst.results[0].id); }
+                for arg in &inst.args {
+                    if let Operand::Value(id) = arg { uses.arcs.extend(inst.results.iter().map(|r| (*id, r.id))); }
+                }
+            }
+            for edge in block.term.edges() {
+                for (arg, param) in edge.args.iter().zip(&f.blocks[edge.block.0 as usize].params) {
+                    if let Operand::Value(id) = arg { uses.arcs.push((*id, param.id)); }
+                }
+            }
+        }
+        uses
+    }
+
+    fn affected(mut self, mut pending: Vec<ValueId>) -> HashSet<BlockId> {
+        if pending.is_empty() { return HashSet::new(); }
+        self.arcs.sort_unstable();
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) { continue; }
+            let start = self.arcs.partition_point(|&(from, _)| from < id);
+            pending.extend(self.arcs[start..].iter().take_while(|&&(from, _)| from == id).map(|&(_, to)| to));
+        }
+        self.transfers.into_iter().filter_map(|(id, block)| seen.contains(&id).then_some(block)).collect()
+    }
 }
 
 /// Promotion reorders register commits and deletes redundant reads. Track
@@ -234,7 +287,7 @@ fn transform_with_sources(
     source: &Provenance,
     promotion: Option<MemoryContract>,
     transform: impl FnOnce(&mut Function) -> Result<(), String>,
-    read: impl Fn(u64, Access) -> Option<Bits>,
+    image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<ViewSources, String> {
     verify(f)?;
     let keep = |op: &Op| match promotion {
@@ -258,12 +311,16 @@ fn transform_with_sources(
         BlockOrigin { term, events }
     }).collect();
     transform(f)?;
+    let mut uses = image.map_or_else(TransferUses::default, |_| TransferUses::capture(f));
+    let mut substituted = Vec::new();
     super::simplify::simplify_tracked(
         f,
-        read,
-        |_| {},
+        |addr, access| image?.read(addr, access),
+        |id| if uses.reads.remove(&id) { substituted.push(id); },
         Some(&mut origins),
     )?;
+    let affected = uses.affected(substituted);
+    let mut readonly_transfers = HashSet::new();
     if let Some(contract) = promotion {
         super::promote::drop_unused_reads(f, contract);
     }
@@ -292,7 +349,8 @@ fn transform_with_sources(
         if let Some(bundle) = source.get(&Site::Term(origin.term)) {
             provenance.insert(Site::Term(id), bundle.clone());
         }
+        if affected.contains(&origin.term) { readonly_transfers.insert(id); }
         terminators.push(origin.term);
     }
-    Ok(ViewSources { provenance, terminators })
+    Ok(ViewSources { provenance, terminators, readonly_transfers })
 }

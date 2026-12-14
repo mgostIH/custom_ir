@@ -2441,8 +2441,7 @@ impl FunctionSummary {
             || e.unknown_call || e.unresolved_indirect || e.trap_resumes || self.linked_library
             || self.calls.iter().any(|c| c.kind == EdgeKind::DirectExternal)
             || self.indirect_sites.iter().flatten().any(|s| s.completeness == Completeness::Open || s.kind != SiteKind::IndirectJump);
-        let unplaced = |dir: usize| self.unlisted.entry[dir] != 0 || self.unlisted.other[dir] != 0 || self.unlisted.frame[dir] != 0;
-        [both || unplaced(0) || e.unknown_read || e.device_read, both || unplaced(1) || e.unknown_write || e.device_write]
+        [both || e.unknown_read || e.device_read, both || e.unknown_write || e.device_write]
     }
 
     /// Validate facts that need only this row and the archive header.
@@ -2578,6 +2577,9 @@ impl FunctionSummary {
         for delegated in &function.delegated_accesses {
             globals::Form::validate(&delegated.access)
                 .map_err(|e| format!("delegated access in {}: {e}", function.entry))?;
+            if delegated.access.local_guard_upper.is_some() {
+                return Err(format!("delegated access of {} carries a local branch guard", function.entry));
+            }
             if delegated.access.places != 0 {
                 return Err(format!("delegated access of {} carries a placed-access count", function.entry));
             }
@@ -2633,6 +2635,14 @@ impl FunctionSummary {
         }
         if function.proved_receipt_here && semantic.proved.binary_search_by_key(&function.entry, |id| id.entry).is_err() {
             return Err(format!("proved-receipt body {} without its receipt in the header", function.entry));
+        }
+        if !self.covers_local_accesses(&semantic.memory_regions) {
+            return Err(format!("incomplete direct global footprint in {}", self.entry));
+        }
+        let (word, native) = audit::pointer_widths(&semantic.isa);
+        if self.indirect_sites.iter().flatten().any(|site| site.evidence.load_source.is_some()
+            && audit::load_witness(self, site, word, native).is_none()) {
+            return Err(format!("unbound or ambiguous indirect load witness in {}", self.entry));
         }
         Ok(())
     }

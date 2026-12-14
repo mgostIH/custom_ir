@@ -42,7 +42,8 @@ fn access(base: u64, offset: i64, width: u16, write: bool, source: Option<Pc>) -
 }
 
 fn function(entry: Pc, name: &str, accesses: Vec<Access>) -> FunctionSummary {
-    FunctionSummary { entry, name: name.into(), accesses, transitive_globals: GlobalFootprint::unknown(), ..FunctionSummary::default() }
+    FunctionSummary { entry, name: name.into(), accesses, direct_globals: GlobalFootprint::unknown(),
+        transitive_globals: GlobalFootprint::unknown(), ..FunctionSummary::default() }
 }
 
 fn object(base: u64, size: u64, name: &str) -> ObjectName {
@@ -929,6 +930,29 @@ fn boundary_symbol_keeps_alias_identity_and_clips_at_the_bank() -> Result<(), St
     }).collect();
     let text = query(&idx, "--global-struct", Some("Boundary"))?;
     assert!(text.contains("Alias") && text.contains("Boundary") && text.contains("0x2040000"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn selector_json_and_physical_witnesses_use_clipped_spans_and_lossless_addresses() -> Result<(), String> {
+    let mut idx = make_index();
+    let high = 0xffff_ffff_8000_4200;
+    idx.objects = vec![object(high, 16, "Cross")];
+    idx.header.semantic_contract.memory_regions = vec![GlobalRegion { start: high, end: high + 8 },
+        GlobalRegion { start: high + 8, end: high + 16 }];
+    idx.functions = [0, 8].into_iter().map(|n| function(Pc(0, high + n), if n == 0 { "First" } else { "Second" },
+        vec![Access { address_bits: 64, ..access(high + n, 0, 32, false, Some(Pc(0, high + n))) }])).collect();
+    for row in &mut idx.functions {
+        row.caller_arguments.push(CallerArgument { register: 0, sites: 1, value: None, constants: vec![high],
+            constants_truncated: false, nonconstant_sites: 0, origins: vec![], origins_truncated: false });
+    }
+    for flag in ["--global-struct", "--who-touches"] {
+        let result = query_json(&idx, flag, "Cross", WitnessOptions { selector_breakdown: true, ..Default::default() })?;
+        assert_eq!(result["fields"][0]["layout_base"], "0xffffffff80004200");
+        assert_eq!(result["fields"].as_array().expect("fields").len(), 1);
+        let text = result.to_string();
+        assert!(!text.contains(&high.to_string()) && text.contains("First") && !text.contains("Second"), "{text}");
+    }
     Ok(())
 }
 

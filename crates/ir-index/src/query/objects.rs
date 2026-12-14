@@ -419,7 +419,8 @@ impl<'a> Lookup<'a, '_> {
     }
 
     fn global(&self, selector: Selector, offset: Option<i128>, view: &mut View) -> Result<(), String> {
-        let range = selector.bytes();
+        let range = selector.bytes(&self.index.header.semantic_contract.memory_regions);
+        if range.is_empty() { return Ok(()); }
         let mut groups = BTreeSet::new();
         for (_, ids) in self.atlas.groups.range(selector.start()..).take_while(|(k, _)| u128::from(**k) < range.end) {
             for &id in ids { view.charge()?; groups.insert(id); }

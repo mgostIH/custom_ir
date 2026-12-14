@@ -1197,6 +1197,22 @@ mod tests {
             assert_eq!(s.evidence.load_source, Some(ir_analysis::Pc(0, root + 24)));
             assert!(s.evidence.boot_memory.is_some(), "{s:?}");
         }
+        for transfer in [0x0140_0008, 0x0140_f809] {
+            // Folding the load leaves an indexed expression, not an immediate.
+            // The evaluator itself no longer observes a single image byte.
+            let mut rom = fs::read(&path)?;
+            rom.truncate(image::BOOT_START);
+            let mut data = words;
+            data[..9].copy_from_slice(&[0x3c01_8000, 0x8c2a_103c, 0x308b_0001, 0x000b_58c0,
+                0x014b_5021, transfer, 0, 0x03e0_0008, 0]);
+            rom.extend(data.into_iter().flat_map(u32::to_be_bytes));
+            fs::write(&path, rom)?;
+            let idx = build(&["--immutable-boot-rodata", "8000103c..80001044"])?;
+            let site = idx.functions[0].indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 20))).ok_or("partial fold")?;
+            assert_eq!(site.targets.iter().map(|t| t.1).collect::<Vec<_>>(), [root + 44, root + 52], "{site:?}");
+            assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
+            assert!(site.evidence.boot_memory.is_some());
+        }
         for (op, dependent) in [(0x8c2a_103c, true), (0x242a_102c, false)] {
             let mut rom = fs::read(&path)?;
             rom.truncate(image::BOOT_START);

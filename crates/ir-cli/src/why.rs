@@ -628,7 +628,7 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
     }
     let result = match format {
         TextFormat::Text => text(out, report),
-        TextFormat::Json => serde_json::to_writer(&mut *out, report).map_err(std::io::Error::other).and_then(|_| writeln!(out)),
+        TextFormat::Json => ir_index::display::write_address_json(out, report).map_err(std::io::Error::other).and_then(|_| writeln!(out)),
     };
     result.map_err(|e| e.to_string())
 }

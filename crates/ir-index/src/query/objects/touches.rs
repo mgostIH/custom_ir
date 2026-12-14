@@ -92,7 +92,8 @@ impl Lookup<'_, '_> {
                 }
             }
         };
-        let span = global.bytes();
+        let span = global.bytes(&self.index.header.semantic_contract.memory_regions);
+        if span.is_empty() { return Ok(tree); }
         let first = global.start().saturating_sub(u64::from(u16::MAX).div_ceil(8) - 1);
         for (&at, hits) in self.atlas.touches.range(first..) {
             if u128::from(at) >= span.end { break; }

@@ -663,15 +663,44 @@ mod tests {
         let cache = dir.path().join("cache");
         let mut index = crate::tests::delegation_fixture();
         let span = crate::GlobalSpan::ExactRange { start: 10, end: 14 };
-        index.functions[0].direct_globals.reads.push(span);
+        for row in &mut index.functions {
+            row.direct_globals = Default::default();
+            row.transitive_globals = Default::default();
+            row.delegated_accesses.clear();
+        }
+        index.functions[0].accesses = vec![crate::Access { base: 10, address_bits: 32, width: 32, arithmetic: "native".into(), ..Default::default() }];
+        index.functions[0].direct_globals = crate::GlobalFootprint { reads: vec![span], writes: vec![] };
         index.functions[0].transitive_globals = index.functions[0].direct_globals.clone();
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
-        for case in 0..5 {
+        for case in 0..12 {
             let mut altered = index.clone();
             let row = &mut altered.functions[0];
             match case {
+                9..=11 => {
+                    let load = ir_analysis::Pc(0, 0x104);
+                    row.accesses = vec![crate::Access { source: Some(load), stride: 4, bounds: Some((0, 2)),
+                        index_kind: Some("value".into()), local_guard_upper: Some(2), ..row.accesses[0].clone() }];
+                    row.indirect_sites = Some(vec![crate::IndirectRecord { source: Some(ir_analysis::Pc(0, 0x118)),
+                        block: None, kind: crate::SiteKind::IndirectJump, origin: crate::SiteOrigin::Table, location: Some(10),
+                        completeness: crate::Completeness::Open, reason: None, targets: vec![], evidence: crate::IndirectEvidence {
+                            load_source: Some(if case == 10 { ir_analysis::Pc(0, 0x108) } else { load }), ..Default::default()
+                        } }]);
+                    if case == 11 { row.accesses.push(crate::Access { base: 20, ..row.accesses[0].clone() }); }
+                    row.direct_globals = crate::GlobalFootprint::unknown();
+                    row.transitive_globals = crate::GlobalFootprint::unknown();
+                }
+                8 => {
+                    let mut via = crate::tests::delegation_fixture().functions[0].delegated_accesses.remove(0);
+                    via.access = crate::Access { source: via.access.source, stride: 4, bounds: Some((0, 2)),
+                        index_kind: Some("value".into()), local_guard_upper: Some(2), ..row.accesses[0].clone() };
+                    row.delegated_accesses.push(via);
+                    row.transitive_globals = crate::GlobalFootprint::unknown();
+                }
+                7 => row.accesses[0].write = true,
+                6 => row.direct_globals.reads.clear(),
+                5 => { row.direct_globals.reads.clear(); row.transitive_globals.reads.clear(); }
                 4 => row.unlisted.frame[1] = 1,
                 0 => row.transitive_globals.reads.clear(),
                 1 => row.effects.unknown_call = true,
@@ -683,11 +712,11 @@ mod tests {
             }
             let text = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?, &serde_json::to_string(row)?);
             let decoded = Index::read(text.as_bytes());
-            assert_eq!(decoded.is_ok(), case == 3, "archive case {case}: {:?}", decoded.err());
+            assert_eq!(decoded.is_ok(), matches!(case, 3 | 9), "archive case {case}: {:?}", decoded.err());
             write_snapshot(altered, digest(&archive), &mut File::create(&cache)?)?;
             let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
             let result = session.query("--function", Some("Caller"), &mut Vec::new());
-            assert_eq!(result.is_ok(), case == 3, "QIDX case {case}: {result:?}");
+            assert_eq!(result.is_ok(), matches!(case, 3 | 9), "QIDX case {case}: {result:?}");
         }
         Ok(())
     }

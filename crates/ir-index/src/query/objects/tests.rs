@@ -34,6 +34,25 @@ fn query(index: &Index, option: &str, name: &str, hops: usize) -> Result<Value, 
 }
 
 #[test]
+fn symbol_identity_never_expands_physical_query_coverage() -> Result<(), String> {
+    let mut writer = function(0x1000, "Writer");
+    writer.accesses = [100, 104, 112].map(|base| global(base, 0)).to_vec();
+    let mut idx = index(vec![writer]);
+    idx.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: 100, end: 110 }, crate::GlobalRegion { start: 110, end: 120 }];
+    idx.objects = vec![ObjectName { base: 90, size: 20, name: "Hole".into(), ..Default::default() },
+        ObjectName { base: 104, size: 12, name: "Cross".into(), ..Default::default() }];
+    for (name, count) in [("Hole", 0), ("Cross", 1)] {
+        let fields = query(&idx, "--field-accesses", name, 0)?;
+        assert_eq!(fields["accesses"].as_array().expect("accesses").len(), count, "{fields}");
+        let touched = query(&idx, "--touches", name, 0)?;
+        assert_eq!(touched["candidates"].as_array().expect("candidates").len(), count, "{touched}");
+    }
+    idx.functions[0].accesses = vec![global(112, 0)];
+    assert_eq!(query(&idx, "--touches", "Cross", 0)?["candidates"], json!([]));
+    Ok(())
+}
+
+#[test]
 fn touches_uses_the_same_lossless_pc_encoding_as_object_reports() -> Result<(), String> {
     let high = 0xffff_ffff_8000_4200;
     let idx = index(vec![function(high, "High")]);
