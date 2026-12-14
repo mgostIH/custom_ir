@@ -462,6 +462,13 @@ fn writable_only_image_recovers_a_singleton_copy() -> Result<(), String> {
     assert_eq!(site.completeness, crate::Completeness::Corroborated);
     assert_eq!(site.targets, [crate::Pc(0, 0x200)]);
     assert_eq!(site.evidence.writers[0].function, crate::Pc(0, 0x300));
+    let mut index = crate::Index { functions: rows, ..Default::default() };
+    index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    let archived = crate::Index::read(bytes.as_slice())?;
+    assert!(archived.functions[0].registry_catalog.is_some());
+    assert!(!archived.functions[2].callback_stores.is_empty());
     Ok(())
 }
 

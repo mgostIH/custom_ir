@@ -581,12 +581,14 @@ mod tests {
                 let mut filtered = index.clone();
                 let original = filtered.functions[0].indirect_sites.as_ref().expect("sites")[0].evidence.fresh.clone();
                 filtered.functions[1].declared = true;
-                filtered.functions[1].confined_return = original.clone().map(Box::new);
                 let mut summary = ir_analysis::effects::ExportSummary::opaque_declared(&arch_x86::WIN64);
                 let stamp = ir_analysis::codeptr::flow::Stamp { returned: true, register: 0, offset: 0, table: store.table,
                     writer, store: store.source, stack_frame: true, open_call_preservation: false };
                 let mut flow = ir_analysis::codeptr::flow::ExportFlow { entry: writer, extents: vec![], fresh: original,
                     stamps: vec![stamp, ir_analysis::codeptr::flow::Stamp { offset: 24, table: 0x2500, ..stamp }] };
+                filtered.functions[1].confined_return = Some(Box::new(crate::ownership::ConfinedReturn {
+                    origin: flow.fresh.clone().expect("origin"), stamps: flow.stamps.clone(),
+                }));
                 flow.stamps.retain(|s| s.table == store.table);
                 flow.sync_preserved_slots();
                 summary.flow = Some(Box::new(flow));
@@ -597,7 +599,23 @@ mod tests {
                 let mut bytes = Vec::new();
                 filtered.write(&mut bytes)?;
                 assert_eq!(Index::read(bytes.as_slice())?.exports, filtered.exports);
-                filtered.functions[1].confined_return.as_mut().expect("return")
+                let mut substituted = filtered.clone();
+                let exports = substituted.exports.as_mut().expect("exports");
+                exports.tables.push(crate::DispatchTable { base: 0x2500, ..exports.tables[0].clone() });
+                exports.symbols[0].summary.as_mut().expect("factory").flow.as_mut().expect("flow").stamps[0].table = 0x2500;
+                assert!(substituted.write(Vec::new()).expect_err("substituted admitted table")
+                    .contains("invalid linked flow entry, witness or table"));
+                for case in 0..3 {
+                    let mut malformed = filtered.clone();
+                    let stamps = &mut malformed.functions[1].confined_return.as_mut().expect("return").stamps;
+                    match case {
+                        0 => stamps.swap(0, 1),
+                        1 => stamps[1] = stamps[0],
+                        _ => stamps[1].returned = false,
+                    }
+                    assert!(malformed.write(Vec::new()).is_err());
+                }
+                filtered.functions[1].confined_return.as_mut().expect("return").origin
                     .fresh_except_escaped_to.as_mut().expect("escape").calls.swap(0, 1);
                 assert!(filtered.write(Vec::new()).is_err());
             }
@@ -786,6 +804,70 @@ mod tests {
                 if valid { result?; } else {
                     let error = result.expect_err("malformed linked site");
                     assert!(error.contains("invalid linked") && out.is_empty(), "{error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closed_registry_binds_disjoint_rows_on_archive_and_targeted_reads() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{FieldBase, FieldKey, Pc, WriterAccounting, WriterCoverage, ownership::{CallbackStore, RegistryCheck}};
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive");
+        let cache = dir.path().join("cache");
+        let (reader, target, other) = (Pc(0, 0x100), Pc(0, 0x200), Pc(0, 0x300));
+        let field = FieldKey { base: FieldBase::GlobalBase(0x4000), byte_offset: 0 };
+        let site = crate::IndirectRecord { source: Some(reader), block: Some(0), kind: crate::SiteKind::ComputedCall,
+            origin: crate::SiteOrigin::Field, location: Some(0x4000), completeness: crate::Completeness::Corroborated,
+            reason: Some("singleton_global_assuming_no_external_runtime_registration_override".into()), targets: vec![target],
+            evidence: crate::IndirectEvidence {
+                conditions: crate::CodePtrConditions { initial_data_section: true, ..Default::default() },
+                writer_accounting: Some(WriterAccounting { field, installation: None,
+                    coverage: WriterCoverage::ClosedImageObserved { initializer: Some(target) } }), ..Default::default()
+            } };
+        let check = RegistryCheck { block: 0, source: reader, cell: 0x4000, initializer: Some(target), writers: vec![] };
+        let mut index = Index::default();
+        index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());
+        index.header.semantic_contract.memory_regions.push(crate::GlobalRegion { start: 0x4000, end: 0x6000 });
+        let writes = crate::GlobalFootprint { reads: vec![], writes: vec![crate::GlobalSpan::ExactRange {
+            start: 0x5000, end: 0x5008 }] };
+        index.functions = vec![
+            FunctionSummary { entry: reader, name: "reader".into(), blocks: 2, ops: 1, registry_checks: vec![check],
+                indirect_sites: Some(vec![site]), transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() },
+            FunctionSummary { entry: target, name: "target".into(), blocks: 1, ..Default::default() },
+            FunctionSummary { entry: other, name: "other".into(), blocks: 1, ops: 2, direct_globals: writes.clone(),
+                transitive_globals: writes, accesses: vec![crate::Access { base: 0x5000, width: 64, address_bits: 64,
+                    arithmetic: "native".into(), write: true, source: Some(other), ..Default::default() }], ..Default::default() },
+        ];
+        index.functions[0].registry_catalog = crate::ownership::catalog_digest(index.functions.iter()).map(Box::new);
+        let mut archive = Vec::new();
+        index.write(&mut archive)?;
+        std::fs::write(&source, &archive)?;
+        for case in 0..4 {
+            let mut altered = index.clone();
+            let row = &mut altered.functions[2];
+            match case {
+                0 => {}
+                1 => row.callback_stores.push(CallbackStore::Write { block: 0, instruction: 0, source: Some(other), field, target: other }),
+                2 => row.accesses[0].source = Some(Pc(0, 0x301)),
+                _ => {
+                    row.direct_globals.writes.insert(0, crate::GlobalSpan::ExactRange { start: 0x4000, end: 0x4008 });
+                    row.transitive_globals.clone_from(&row.direct_globals);
+                }
+            }
+            row.validate_row(&index.header)?;
+            let text = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[2])?, &serde_json::to_string(row)?);
+            let decoded = Index::read(text.as_bytes());
+            write_snapshot(altered, digest(&archive), &mut File::create(&cache)?)?;
+            let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
+            let result = session.query("--function", Some("reader"), &mut Vec::new());
+            if case == 0 {
+                decoded?;
+                result?;
+            } else {
+                for error in [decoded.expect_err("bad archive"), result.expect_err("bad QIDX")] {
+                    assert!(error.contains("closed registry catalog mismatch"), "case {case}: {error}");
                 }
             }
         }

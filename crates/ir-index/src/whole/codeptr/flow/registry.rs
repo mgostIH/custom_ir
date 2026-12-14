@@ -14,7 +14,6 @@ pub(super) struct Cell {
 
 #[derive(Default)]
 pub(super) struct Registry {
-    pub(super) catalog: [u8; 32],
     cells: BTreeMap<u64, Cell>,
     bytes: u8,
     calls: BTreeMap<(Address, BlockId), u64>,
@@ -161,7 +160,6 @@ impl Registry {
         // An always-null cell contributes no in-image successor or evidence.
         out.cells.retain(|_, cell| !cell.targets.is_empty());
         for cell in out.cells.values_mut() { join_conditions(&mut cell.conditions, closure); }
-        out.catalog = crate::ownership::catalog_digest(world.bodies.values().map(|&(_, row)| row))?;
         Some(out)
     }
 }

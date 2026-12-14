@@ -148,11 +148,13 @@ pub struct FunctionSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub confined_loads: Vec<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confined_return: Option<Box<ir_analysis::memory::Freshness>>,
+    pub confined_return: Option<Box<ownership::ConfinedReturn>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callback_stores: Vec<ownership::CallbackStore>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registry_checks: Vec<ownership::RegistryCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_catalog: Option<Box<[u8; 32]>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<u16>,
     /// Sorted, distinct subset of `inputs` witnessed locally or through closed calls.
@@ -1708,7 +1710,7 @@ impl ExportTable {
                         !entries[&flow.entry].declared || !header.semantic_contract.exclusive_allocator(origin.allocator)
                             || !(start..end).contains(&origin.allocator.1)
                             || !origin.escape_in_window(start, end)
-                            || !entries[&flow.entry].validate_return_escape(origin, header, |pc| entries.get(&pc).copied())
+                            || !entries[&flow.entry].validate_return_escape(origin, &flow.stamps, header, |pc| entries.get(&pc).copied())
                             || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi))
                             || flow.stamps.iter().any(|s| dispatch::layout(&self.tables, s.table)
                                 .is_none_or(|layout| !layout.matches(origin.bits, false)))

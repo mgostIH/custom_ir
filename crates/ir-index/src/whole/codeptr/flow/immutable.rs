@@ -17,7 +17,8 @@ fn evidence(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, tables
     let query = Query::from_site(owner, body, site, abi.pointer_width, |_| false)?;
     let Base::Load(at) = query.start.value.base else { return None };
     let &(receiver, read) = body.reads.get(&at)?;
-    if !query.dispatch || receiver.conditions.open_call_preservation || receiver.index.stride != 0
+    if !query.dispatch || query.start.value.conditions.open_call_preservation
+        || receiver.conditions.open_call_preservation || receiver.index.stride != 0
         || !matches!(receiver.base, Base::Entry(_) | Base::Result(..))
         || read.width != abi.pointer_width || read.endian != Endian::Little { return None; }
     let after = &body.blocks[at.block.0 as usize];
@@ -33,6 +34,7 @@ fn evidence(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, tables
     let width = abi.pointer_width;
     let overlap = |off, bits| Span::scalar(off, bits).overlaps(Span::scalar(receiver.offset, width.bits()), width);
     let mut conditions = query.start.proof.conditions;
+    join_conditions(&mut conditions, query.start.value.conditions.into());
     join_conditions(&mut conditions, receiver.conditions.into());
     let barrier = callee.flow.as_ref()?;
     conditions.stack_frame |= barrier.assumes_private_frame;

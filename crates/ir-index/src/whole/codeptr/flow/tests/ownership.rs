@@ -223,6 +223,7 @@ fn immutable_requires_opt_in_rtti_and_no_receiver_rebinding() -> Result<(), Stri
         (false, None, 0, "", false), (true, None, 0, "", true), (true, Some(1), 24, "", false),
         (true, Some(3), 24, "", false), (true, Some(2), 8, "", false), (true, Some(1), 8, "frame", true),
         (true, Some(1), 8, "saved", false), (true, None, 0, "receiver", false),
+        (true, None, 0, "saved vptr", false), (true, None, 0, "spilled vptr", true),
         (true, None, 0, "exit", false), (true, None, 0, "tail", false),
         (true, None, 0, "call", false), (true, None, 0, "indirect", false),
     ] {
@@ -243,6 +244,11 @@ fn immutable_requires_opt_in_rtti_and_no_receiver_rebinding() -> Result<(), Stri
             }
             "receiver" => body.reads.get_mut(&At { block: BlockId(2), index: 1 }).expect("receiver").0
                 .conditions.open_call_preservation = true,
+            "saved vptr" | "spilled vptr" => {
+                let vptr = &mut body.reads.get_mut(&At { block: BlockId(2), index: 2 }).expect("slot").0;
+                vptr.conditions.open_call_preservation = change == "saved vptr";
+                vptr.conditions.stack_frame = change == "spilled vptr";
+            }
             "exit" => catalog[1].flow.as_mut().expect("ctor").exits.clear(),
             "tail" => catalog[1].flow.as_mut().expect("ctor").blocks[0].unresolved_tail = true,
             "call" => catalog[1].flow.as_mut().expect("ctor").blocks[0].callee = Some(method),
@@ -272,7 +278,10 @@ fn immutable_requires_opt_in_rtti_and_no_receiver_rebinding() -> Result<(), Stri
             assert_eq!(row.targets, [method.into()]);
             assert_eq!(row.completeness, Completeness::Corroborated);
             assert_eq!(row.evidence.vptr_immutable_post_ctor.expect("premise").installation.offset, 24);
-            if change == "frame" { assert!(row.evidence.conditions.stack_frame); }
+            if matches!(change, "frame" | "spilled vptr") {
+                assert!(row.evidence.conditions.stack_frame && row.evidence.writers[0].conditions.stack_frame);
+                assert_eq!(joined.edges[&owner][0].kind, EdgeKind::IndirectAbi);
+            }
             else { immutable_archive(row)?; }
         } else { assert_eq!(row.completeness, Completeness::Open); }
     }
@@ -354,12 +363,61 @@ fn secondary_anchor_overflow_refuses_primary_membership_and_leaf_inference() -> 
         let ctor = local(at(1), &format!("%p: bv64 = read_reg[1, bv64]\n%q: bv64 = add %p, 24:bv64\n{text}ret"), &image)?;
         let catalog = [ctor, local(at(2), "ret", &image)?];
         let mut world = test_world(&catalog, &image, &runs.tables);
-        assert_eq!(world.members.contains_key(&at(2)), count == 1);
+        assert_eq!(world.members[&at(2)].is_some(), count == 1);
         world.loader = Some(leaf::LeafVtables { word: &|slot| (slot == 0x4008).then_some(at(3)), leaf_end: &|_| Some(4) });
         let mut leaves = BTreeMap::new();
         let shapes = BTreeMap::from([((at(2), Base::Entry(world.this), 0), Default::default())]);
         world.structural_leaves(&shapes, &mut leaves, &|a| a == at(2), 1);
         assert_eq!(leaves.contains_key(&at(3)), count == 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn class_callback_requires_complete_membership_and_discloses_installation_conditions() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let owner = at(3);
+    let mut call = collected();
+    call.sources.insert(BlockId(0), owner.into());
+    call.facts.sites.push(IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+        conditions: Default::default(), extension: None, origin: None });
+    let items = BTreeMap::from([(owner, call), (at(0x100), collected())]);
+    for (competitor, saved, frame) in [(0, false, false), (0, true, false), (0, false, true),
+        (0x3000, false, false), (0x5000, false, false)] {
+        let mut ctor = local(at(1), "%p: bv64 = read_reg[1, bv64]\nwrite_mem[bv64, le, align=1] %p, 0x4000:bv64\nret", &image)?;
+        let addr = ctor.flow.as_mut().expect("ctor").blocks[0].stores[0].address.as_mut().expect("receiver");
+        addr.conditions.open_call_preservation = saved;
+        addr.conditions.stack_frame = frame;
+        let mut catalog = vec![ctor,
+            local(at(2), "%p: bv64 = read_reg[1, bv64]\n%f: bv64 = add %p, 16:bv64
+                write_mem[bv64, le, align=1] %f, 0x100:bv64\nret", &image)?,
+            local(owner, "%p: bv64 = read_reg[1, bv64]\n%f: bv64 = add %p, 16:bv64
+                %fn: bv64 = read_mem[bv64, le, align=1] %f\ncall 0:bv32, %fn, end\nend: ret", &image)?];
+        let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+        joined.prefixes = method_prefix().tables;
+        if competitor != 0 {
+            // Only the reader is shared. The surviving table still has an
+            // independently witnessed writer for this field.
+            let mut other = method_prefix().tables.remove(&0x4000).expect("other class");
+            other.words[0] = at(4);
+            joined.prefixes.insert(competitor, other);
+            let stores = format!("write_mem[bv64, le, align=1] %p, {competitor}:bv64\n").repeat(MAX_SITE_WORK + 1);
+            catalog.push(local(at(4), &format!("%p: bv64 = read_reg[1, bv64]\n{stores}ret"), &image)?);
+        }
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None,
+            &|_| Default::default(), Transport { all_image_roots: true, ..Default::default() });
+        let row = &joined.records[&owner][0];
+        if competitor != 0 {
+            assert!(row.targets.is_empty() && row.completeness == Completeness::Open);
+        } else {
+            assert_eq!(row.targets, [at(0x100).into()]);
+            assert_eq!(row.reason.as_deref(), Some("observed_mutable_callback_writers"));
+            for conditions in [row.evidence.conditions, row.evidence.writers[0].conditions] {
+                assert_eq!((conditions.open_call_preservation, conditions.stack_frame), (saved, frame));
+            }
+            assert_eq!(joined.edges[&owner][0].kind, if saved || frame { EdgeKind::IndirectAbi } else { EdgeKind::IndirectField });
+        }
     }
     Ok(())
 }
@@ -426,7 +484,7 @@ fn wide_callbacks_keep_distinct_lanes_and_require_bound_store_facts() -> Result<
                         Origin::Field(ir_analysis::codeptr::Location::cell(0x5000 + offset, 8, false))) };
                 let result = observed.lookup(&world, owner, &site);
                 if overflow { assert!(result.is_none()); continue; }
-                let (cell, accounting) = result.expect("observed field");
+                let (cell, accounting, _) = result.expect("observed field");
                 let field = if global { FieldKey { base: FieldBase::GlobalBase(0x5000 + offset), byte_offset: 0 } }
                     else { FieldKey { base: FieldBase::Vtable(0x4000), byte_offset: 16 + offset as i64 } };
                 assert_eq!(accounting.field, field);

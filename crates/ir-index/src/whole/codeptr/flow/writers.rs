@@ -31,7 +31,7 @@ impl Observed {
                     let Some(addr) = store.address else { continue };
                     if store.local.is_some() || addr.index.stride != 0 || store.access.endian != Endian::Little
                         || store.access.width.bits() % world.width.bits() != 0 { continue; }
-                    let Some(start) = world.field_key(owner, addr) else { continue };
+                    let Some((start, anchor)) = world.field_key(owner, addr) else { continue };
                     let lanes = (0..store.access.width.bits() / world.width.bits()).map_while(|lane| {
                         let key = start.lane(u64::from(lane) * bytes)?;
                         if matches!(key.base, FieldBase::GlobalBase(cell) if world.width == Width::B32 && cell > u64::from(u32::MAX)) {
@@ -50,6 +50,7 @@ impl Observed {
                     let Some(writer) = Writer::new(owner, BlockId(i as u32), store) else { continue };
                     let mut conditions = (world.premises)(owner);
                     conditions.stack_frame |= body.assumes_private_frame;
+                    if let Some(anchor) = anchor { join_conditions(&mut conditions, anchor.conditions); }
                     join_conditions(&mut conditions, addr.conditions.into());
                     if let Some(value) = store.value { join_conditions(&mut conditions, value.conditions.into()); }
                     for (lane, key) in lanes {
@@ -96,7 +97,8 @@ impl Observed {
         out
     }
 
-    pub(super) fn lookup(&self, world: &World<'_, '_, '_>, owner: Address, site: &IndirectSite) -> Option<(&registry::Cell, WriterAccounting)> {
+    pub(super) fn lookup(&self, world: &World<'_, '_, '_>, owner: Address, site: &IndirectSite)
+        -> Option<(&registry::Cell, WriterAccounting, CodePtrConditions)> {
         if site.transfer != Some(Transfer::Context(owner.context)) || site.extension.is_some() { return None; }
         let body = world.bodies.get(&owner)?.0;
         let target = body.blocks.get(site.block.0 as usize)?.target?;
@@ -104,7 +106,7 @@ impl Observed {
         let &(addr, access) = body.reads.get(&at)?;
         if target.offset != 0 || target.index.stride != 0 || addr.index.stride != 0 || access.width != world.width
             || access.endian != Endian::Little { return None; }
-        let key = world.field_key(owner, addr)?;
+        let (key, anchor) = world.field_key(owner, addr)?;
         match (key.base, &site.origin) {
             (FieldBase::GlobalBase(cell), Some(Origin::Field(loc))) if *loc == ir_analysis::codeptr::Location::cell(cell,
                 (world.width.bits()/8) as u8, false) && cell.is_multiple_of(u64::from(access.align.max(1))) => {}
@@ -112,31 +114,35 @@ impl Observed {
             _ => return None,
         }
         let cell = self.0.get(&key)?.as_ref()?;
-        let installation = if let FieldBase::Vtable(table) = key.base {
-            let [anchor] = world.members.get(&owner)?.as_slice() else { return None };
+        let mut conditions = cell.conditions;
+        conditions.stack_frame |= body.assumes_private_frame;
+        join_conditions(&mut conditions, site.conditions.into());
+        join_conditions(&mut conditions, target.conditions.into());
+        join_conditions(&mut conditions, addr.conditions.into());
+        let installation = anchor.map(|anchor| {
+            join_conditions(&mut conditions, anchor.conditions);
             let w = anchor.writer;
-            Some((w.owner.into(), crate::FreshStore { block: w.at.block.0, instruction: w.at.index,
-                source: w.source.into(), table, receiver_offset: anchor.object.offset }))
-        } else { None };
-        Some((cell, WriterAccounting { field: key, coverage: WriterCoverage::OpaqueOrExternal, installation }))
+            (w.owner.into(), crate::FreshStore { block: w.at.block.0, instruction: w.at.index,
+                source: w.source.into(), table: anchor.table, receiver_offset: anchor.object.offset })
+        });
+        Some((cell, WriterAccounting { field: key, coverage: WriterCoverage::OpaqueOrExternal, installation }, conditions))
     }
 }
 
 impl World<'_, '_, '_> {
-    fn field_key(&self, owner: Address, path: Path) -> Option<FieldKey> {
-        let base = match path.base {
+    fn field_key(&self, owner: Address, path: Path) -> Option<(FieldKey, Option<&Anchor>)> {
+        match path.base {
             Base::Static(base) => {
                 let cell = base.checked_add_signed(path.offset)?;
                 if !cell.is_multiple_of(u64::from(self.width.bits()/8))
                     || self.width == Width::B32 && cell > u64::from(u32::MAX) { return None; }
-                return Some(FieldKey { base: FieldBase::GlobalBase(cell), byte_offset: 0 });
+                Some((FieldKey { base: FieldBase::GlobalBase(cell), byte_offset: 0 }, None))
             }
             Base::Entry(reg) if reg == self.this && !self.rebound.contains(&owner) => {
-                let [anchor] = self.members.get(&owner)?.as_slice() else { return None };
-                FieldBase::Vtable(anchor.table)
+                let [anchor] = self.members.get(&owner)?.as_deref()? else { return None };
+                Some((FieldKey { base: FieldBase::Vtable(anchor.table), byte_offset: path.offset }, Some(anchor)))
             }
-            Base::Entry(_) | Base::Result(..) | Base::Load(_) => return None,
-        };
-        Some(FieldKey { base, byte_offset: path.offset })
+            Base::Entry(_) | Base::Result(..) | Base::Load(_) => None,
+        }
     }
 }

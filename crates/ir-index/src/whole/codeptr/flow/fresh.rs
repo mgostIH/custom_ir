@@ -114,7 +114,9 @@ impl Facts {
     pub(in crate::whole) fn record_checks(&self, catalog: &mut [CatalogEntry], indices: &BTreeMap<Address, usize>) {
         for (entry, object) in &self.exports {
             if object.origin.fresh_except_escaped_to.is_some() {
-                catalog[indices[entry]].wire.confined_return = Some(Box::new(object.origin.clone()));
+                catalog[indices[entry]].wire.confined_return = Some(Box::new(crate::ownership::ConfinedReturn {
+                    origin: object.origin.clone(), stamps: object.stamps.iter().map(|&(s, _)| s).collect(),
+                }));
             }
         }
         for object in self.reads.values().chain(self.exports.values()) {

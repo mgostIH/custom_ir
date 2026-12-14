@@ -254,7 +254,8 @@ enum Probe {
 struct World<'a, 'i, 'data> {
     bodies: BTreeMap<Address, (&'a Body, &'a FunctionSummary)>,
     callers: BTreeMap<Address, Vec<(Address, BlockId)>>,
-    members: BTreeMap<Address, Vec<Anchor>>,
+    /// None means at least one competing class could not be enumerated.
+    members: BTreeMap<Address, Option<Vec<Anchor>>>,
     /// None is absorbing: even primary membership may depend on omitted stores.
     anchors: BTreeMap<u64, Option<Vec<Anchor>>>,
     rebound: BTreeSet<Address>,
@@ -405,9 +406,14 @@ impl World<'_, '_, '_> {
         }
         // Unlike the family scan, never look past an unvalidated prefix word.
         for (&table, anchors) in &self.anchors {
-            let Some(anchors) = anchors else { continue };
             let run = &self.prefixes[&table];
             if run.words.len() < 2 { continue; }
+            let Some(anchors) = anchors else {
+                for &member in &run.words {
+                    if self.bodies.contains_key(&member) { self.members.insert(member, None); }
+                }
+                continue;
+            };
             // A secondary base is not the complete object: member/child
             // inference below is relative to the primary receiver only.
             let mut primary = anchors.iter().filter(|a| a.object.offset == 0);
@@ -415,9 +421,11 @@ impl World<'_, '_, '_> {
             for other in primary { join_conditions(&mut representative.conditions, other.conditions); }
             for &member in &run.words {
                 if !self.bodies.contains_key(&member) { continue; }
-                let set = self.members.entry(member).or_default();
+                let bucket = self.members.entry(member).or_insert_with(|| Some(Vec::new()));
+                let Some(set) = bucket else { continue };
                 if set.last().is_some_and(|a| a.table == table) { continue; }
-                if set.len() <= MAX_ALTERNATIVES { set.push(representative); }
+                if set.len() == MAX_ALTERNATIVES { *bucket = None; }
+                else { set.push(representative); }
             }
         }
         self.index_heap();
@@ -603,7 +611,7 @@ impl World<'_, '_, '_> {
         }
         if work.exporting { return Some(()); }
         if reg == self.this && d.count != 0 && d.value.index.stride == 0 && let Some(anchors) = self.members.get(&d.owner) {
-            if anchors.len() > MAX_ALTERNATIVES { return work.limit("member tables"); }
+            let Some(anchors) = anchors else { return work.limit("member tables") };
             let offset = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
             for &anchor in anchors {
                 work.charge(1)?;
@@ -1202,7 +1210,10 @@ impl World<'_, '_, '_> {
                 Some((stamp, conditions))
             });
             let Some((stamp, shape)) = local.or_else(|| {
-                let member = run.words.iter().find_map(|&owner| shapes.get(&(owner, Base::Entry(self.this), 0)))?;
+                let member = run.words.iter().find_map(|&owner| {
+                    if matches!(self.members.get(&owner), Some(None)) { return None; }
+                    shapes.get(&(owner, Base::Entry(self.this), 0))
+                })?;
                 Some((stamps.iter().find(|s| s.object.offset == 0)?, member))
             }) else { continue };
             let mut conditions = stamp.conditions;
@@ -1455,18 +1466,18 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             };
             let site = site_for(item, row);
             if let Some(site) = site && let Some(source) = row.source && row.targets.is_empty()
-                && let Some((cell, accounting)) = registry.lookup(owner, site).and_then(|cell| Some((cell, crate::WriterAccounting {
+                && let Some((cell, accounting, conditions)) = registry.lookup(owner, site).and_then(|cell| Some((cell, crate::WriterAccounting {
                     field: crate::FieldKey { base: crate::FieldBase::GlobalBase(row.location?), byte_offset: 0 },
                     coverage: crate::WriterCoverage::ClosedImageObserved { initializer: cell.initializer }, installation: None,
-                }))).or_else(|| observed.lookup(&world, owner, site))
+                }, cell.conditions))).or_else(|| observed.lookup(&world, owner, site))
                 && writers + cell.writers.len() <= MAX_WRITERS_PER_FUNCTION && edges + cell.targets.len() <= MAX_FUNCTION_EDGES {
                 let before = row.evidence.conditions.abi();
-                join_conditions(&mut row.evidence.conditions, cell.conditions);
+                join_conditions(&mut row.evidence.conditions, conditions);
                 row.reason = Some(match accounting.coverage {
                     crate::WriterCoverage::ClosedImageObserved { initializer } => {
                         joined.registry_checks.entry(owner).or_default().push(crate::ownership::RegistryCheck {
                             block: site.block.0, source, cell: row.location.expect("registry cell"), initializer,
-                            writers: cell.writers.clone(), catalog: registry.catalog,
+                            writers: cell.writers.clone(),
                         });
                         "singleton_global_assuming_no_external_runtime_registration_override"
                     }

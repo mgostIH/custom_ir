@@ -121,10 +121,10 @@ impl World<'_, '_, '_> {
                             && payload.offset == 0 && payload.index.stride == 0 => {
                             self.heap.publish(Root::Result(owner, block, reg), cell.offset, put);
                         }
-                        Base::Entry(reg) if reg == self.this && let Some(anchors) = members => {
+                        Base::Entry(reg) if reg == self.this && let Some(Some(anchors)) = members => {
                             // A method replacing its incoming vptr cannot
                             // publish on behalf of its old receiver family.
-                            if self.rebound.contains(&owner) || anchors.len() > MAX_ALTERNATIVES { continue; }
+                            if self.rebound.contains(&owner) { continue; }
                             let mut put = put;
                             join_conditions(&mut put.conditions, self.writes[&owner].conditions);
                             for anchor in anchors {

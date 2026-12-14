@@ -2762,9 +2762,6 @@ fn build_once(
         // flow may use its validated words but must not publish new roots.
         let loader = leaf_vtables.or_else(|| layout_loader.map(|l| LeafVtables { word: l.word, leaf_end: &|_| None }));
         codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, loader, &marked, transport);
-        for (owner, checks) in std::mem::take(&mut joined.registry_checks) {
-            catalog[indices[&owner]].wire.registry_checks = checks;
-        }
         for (&owner, records) in &joined.records {
             for site in records {
                 if let Some((writer, store)) = site.fresh_writer() {
@@ -2785,6 +2782,16 @@ fn build_once(
             }
         }
         codeptr::flow::record_layouts(&mut catalog, &mut joined, abi, image, &options, &indices);
+        // Only now are all contributing stores sorted and deduplicated.
+        if !joined.registry_checks.is_empty() {
+            let digest = crate::ownership::catalog_digest(indices.values().map(|&i| &catalog[i].wire))
+                .ok_or("incomplete closed registry catalog")?;
+            for (owner, checks) in std::mem::take(&mut joined.registry_checks) {
+                let row = &mut catalog[indices[&owner]].wire;
+                row.registry_checks = checks;
+                row.registry_catalog = Some(Box::new(digest));
+            }
+        }
         codeptr::flow::immutable::apply(&catalog, &indices, immutable_vtables, &mut joined, &collected, abi);
     }
     // Trampoline evaluations share one budget. A replayed component's lookups

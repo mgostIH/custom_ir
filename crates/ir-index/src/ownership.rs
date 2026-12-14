@@ -1,7 +1,7 @@
 //! Row-local checks run on full and targeted reads. The latter must fetch the
 //! source and footprint rows, not trust a serialized disjointness verdict.
 use crate::{FunctionSummary, GlobalRegion, GlobalSpan, Header, LinkedStamp, Pc};
-use ir_analysis::{frame::FrameContract, memory::{ConfinedEscape, Freshness, Preservation, PreservationStep, Publication}};
+use ir_analysis::{codeptr::flow::Stamp, frame::FrameContract, memory::{ConfinedEscape, Freshness, Preservation, PreservationStep, Publication}};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -29,7 +29,6 @@ pub enum WriterCoverage {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistryCheck {
-    pub catalog: [u8; 32],
     pub block: u32,
     pub source: Pc,
     pub cell: u64,
@@ -61,21 +60,23 @@ impl CallbackStore {
     }
 }
 
-/// Only the complete registry walk emits this identity, before resolver
-/// edges are added. Bind it to every eligible body, including non-writers.
+/// Bind closed readers to the complete, finalized inventory, including
+/// stores and global facts on bodies that did not contribute a target.
 pub(crate) fn catalog_digest<'a>(rows: impl Iterator<Item = &'a FunctionSummary>) -> Option<[u8; 32]> {
     let mut sha = crate::session::sha256::Sha256::new();
     for row in rows {
         if row.failure.is_some() || row.unmodeled_here || row.effects_mode.is_some()
             || row.declared || row.proved_receipt || row.effects.arch_host_observer { return None; }
-        serde_json::to_writer(&mut sha, &(row.entry, row.blocks, row.ops, &row.call_facts.direct)).ok()?;
+        serde_json::to_writer(&mut sha, &(row.entry, row.blocks, row.ops, &row.call_facts.direct,
+            &row.callback_stores, &row.direct_globals, &row.transitive_globals, &row.accesses,
+            &row.unlisted, &row.unknown_sites)).ok()?;
     }
     Some(sha.finish())
 }
 
 pub(super) fn validate_catalog<'a>(rows: impl Iterator<Item = &'a FunctionSummary> + Clone) -> Result<(), String> {
     let digest = catalog_digest(rows.clone()).ok_or("incomplete closed registry catalog")?;
-    if rows.flat_map(|r| &r.registry_checks).any(|c| c.catalog != digest) {
+    if rows.filter(|r| !r.registry_checks.is_empty()).any(|r| r.registry_catalog.as_deref() != Some(&digest)) {
         return Err("closed registry catalog mismatch".into());
     }
     Ok(())
@@ -260,6 +261,27 @@ impl crate::IndirectRecord {
     }
 }
 
+/// Before export table filtering, every preserved slot has exactly one
+/// installation. Admission may drop stamps but may not substitute others.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfinedReturn {
+    pub origin: Freshness,
+    pub stamps: Vec<Stamp>,
+}
+
+impl ConfinedReturn {
+    fn valid(&self, abi: &arch_common::Abi<'_>) -> bool {
+        let o = &self.origin;
+        let Some(escape) = &o.fresh_except_escaped_to else { return false };
+        o.depth != 0 && o.valid_for(abi)
+            && self.stamps.iter().map(|s| s.offset).eq(escape.slots_preserved.iter().copied())
+            && self.stamps.iter().all(|s| s.returned && s.register == o.register && s.writer.0 == s.store.0
+                && s.table != 0 && s.table.is_multiple_of(u64::from(o.bits / 8))
+                && (o.bits == 64 || s.table <= u64::from(u32::MAX)))
+    }
+}
+
 /// Sparse L1 proof directory on the calling row, independent of the
 /// consumer's reason/step. The same call can have several input scopes.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -283,6 +305,9 @@ impl FunctionSummary {
             self.failure.is_some() || block >= self.blocks || instruction >= self.ops as usize
                 || source.is_some_and(|pc| pc.0 != self.entry.0)
         }) { return Err("invalid callback store directory".into()); }
+        if self.registry_checks.is_empty() != self.registry_catalog.is_none() {
+            return Err("unbound closed registry catalog".into());
+        }
         let mut verified = self.registry_checks.iter();
         for site in self.indirect_sites.iter().flatten() {
             let Some(WriterCoverage::ClosedImageObserved { initializer }) = site.evidence.writer_accounting.map(|a| a.coverage)
@@ -355,15 +380,21 @@ impl FunctionSummary {
             else if refined { Preservation::CheckedFrameUses } else { Preservation::DisjointGlobals })
     }
 
-    pub(super) fn validate_return_escape<'a>(&self, origin: &Freshness, header: &Header,
+    pub(super) fn validate_return_escape<'a>(&self, origin: &Freshness, stamps: &[Stamp], header: &Header,
         lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> bool {
         match (&origin.fresh_except_escaped_to, self.confined_return.as_deref()) {
             (None, None) => true,
-            (Some(current), Some(original)) => original.fresh_except_escaped_to.as_ref().is_some_and(|e| current.projects(e))
-                && original.allocator == origin.allocator && original.register == origin.register
-                && original.depth == origin.depth && original.min_bytes == origin.min_bytes
-                && original.aliases == origin.aliases && original.nullable == origin.nullable
-                && validate_escape(original, None, header, lookup),
+            (Some(current), Some(proof)) => {
+                let original = &proof.origin;
+                let mut installed = proof.stamps.iter();
+                original.fresh_except_escaped_to.as_ref().is_some_and(|e| current.projects(e))
+                    && !stamps.is_empty() && stamps.iter().all(|s| installed.any(|p| p == s))
+                    && proof.stamps.iter().all(|s| lookup(s.writer).is_some_and(|row| row.failure.is_none()))
+                    && original.allocator == origin.allocator && original.register == origin.register
+                    && original.depth == origin.depth && original.min_bytes == origin.min_bytes
+                    && original.aliases == origin.aliases && original.nullable == origin.nullable
+                    && validate_escape(original, None, header, lookup)
+            }
             _ => false,
         }
     }
@@ -378,8 +409,8 @@ impl FunctionSummary {
         let valid = |p: &Publication| p.bits == bits && p.writer.0 == p.store.0 && p.cell != 0
             && p.cell.is_multiple_of(bytes) && p.cell.checked_add(bytes).is_some();
         if !self.eligible_fresh_writer() || !self.publication_stores.is_sorted_by(|a,b| a < b)
-            || self.confined_return.as_ref().is_some_and(|o| !self.declared || !o.valid_for(abi)
-                || o.fresh_except_escaped_to.is_none() || !header.semantic_contract.exclusive_allocator(o.allocator))
+            || self.confined_return.as_ref().is_some_and(|proof| !self.declared || !proof.valid(abi)
+                || !header.semantic_contract.exclusive_allocator(proof.origin.allocator))
             || self.publication_stores.iter().any(|p| !valid(p) || p.writer != self.entry
                 || p.block >= self.blocks || p.instruction >= self.ops as usize
                 || !self.accesses.iter().any(|a| a.write && a.width == bits && !a.cell && a.stride == 0
