@@ -52,6 +52,7 @@ pub(super) struct Snapshot {
     cache: File,
     archive: File,
     archive_digest: [u8; 32],
+    certified: bool,
     decoded: BTreeMap<usize, FunctionSummary>,
     buffer: Vec<u8>,
     full: Option<Index>,
@@ -90,7 +91,7 @@ impl Snapshot {
             header
         };
         if reader.finish() != archive_digest { return Err(invalid("query cache source SHA-256 mismatch")); }
-        let mut index = source_metadata.map_err(invalid)?;
+        let (mut index,query_digest) = source_metadata.map_err(invalid)?;
         cache.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; length];
         cache.read_exact(&mut bytes)?;
@@ -102,6 +103,7 @@ impl Snapshot {
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
         let Directory { header: cache_header, annotations, objects, selectors, dependencies, stats, slots, linked_dispatch } = serde_json::from_slice(json)?;
         dependencies.validate(selectors.body_count()).map_err(invalid)?;
+        let certified = dependencies.certificate() == query_digest;
         Index::validate_slots(&slots).map_err(invalid)?;
         if linked_dispatch.iter().any(|t| t.targets.iter().enumerate()
             .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
@@ -129,7 +131,7 @@ impl Snapshot {
         index.annotations = annotations;
         index.objects = objects;
         let windows = index.validate_linked_layout().map_err(invalid)?;
-        Ok(Self { index, stats, selectors, dependencies, rows, slots, windows, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
+        Ok(Self { index, stats, selectors, dependencies, rows, slots, windows, cache, archive, archive_digest, certified, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
     }
 
     pub(super) fn write(source: &Path, output: &Path) -> Result<(), String> {
@@ -172,7 +174,8 @@ impl Snapshot {
                 return Err(invalid("query body identity does not match directory"));
             }
             body.validate_row(&self.index.header).map_err(invalid)?;
-            self.dependencies.check(&self.index, slot, &body).map_err(invalid)?;
+            self.dependencies.check(slot, &body).map_err(invalid)?;
+            if !self.certified { return Err(invalid("query evidence disagrees with source archive")); }
             body.validate_linked_row(&self.index.linked_dispatch, &self.windows).map_err(invalid)?;
             if body.slot_claims().any(|claim| self.slots.binary_search(&claim).is_err()) {
                 return Err(invalid("query body disagrees with immutable slot directory"));
@@ -183,6 +186,7 @@ impl Snapshot {
     }
 
     pub(super) fn query_dependencies(&mut self, value: &str, options: QueryOptions<'_>, out: &mut impl Write) -> Result<(), String> {
+        if !self.certified { return Err("field dependency directory disagrees with source archive".into()); }
         let plan = self.dependencies.plan(&self.index,&self.selectors,value,options)?;
         for slot in plan.slots() { self.decode(slot).map_err(|e| e.to_string())?; }
         plan.render(|i| &self.decoded[&i],value,options,out)
@@ -213,13 +217,15 @@ impl Snapshot {
 }
 
 fn write_snapshot(index: Index, fingerprint: [u8; 32], out: &mut (impl Write + Seek)) -> io::Result<()> {
+    let row_bytes = index.functions.len().checked_mul(ROW_ENTRY_LEN).filter(|n| *n <= MAX_DIRECTORY_BYTES - 8)
+        .ok_or_else(|| invalid("query directory exceeds byte limit"))?;
     let (selectors, ordinals) = Selectors::build(&index);
     let mut stats = Vec::new();
     index.query("--stats", None, &mut stats).map_err(invalid)?;
     out.write_all(&[0; PREFIX_LEN as usize])?;
     let mut buffer = Vec::new();
     let mut offset = PREFIX_LEN;
-    let mut rows = Vec::with_capacity(ordinals.len() * ROW_ENTRY_LEN);
+    let mut rows = Vec::with_capacity(row_bytes);
     let dependencies = Graph::build(&index,&ordinals);
     for ordinal in ordinals {
         buffer.clear();
@@ -241,11 +247,19 @@ fn write_snapshot(index: Index, fingerprint: [u8; 32], out: &mut (impl Write + S
     };
     buffer.clear();
     buffer.extend_from_slice(&[0; 8]);
-    serde_json::to_writer(&mut buffer, &directory)?;
+    struct Bounded<'a>(&'a mut Vec<u8>,usize);
+    impl Write for Bounded<'_> {
+        fn write(&mut self, data:&[u8]) -> io::Result<usize> {
+            if data.len() > self.1 - self.0.len() { return Err(invalid("query directory exceeds byte limit")); }
+            self.0.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    serde_json::to_writer(Bounded(&mut buffer, MAX_DIRECTORY_BYTES-row_bytes), &directory)?;
     let json_size = (buffer.len() - 8) as u64;
     buffer[..8].copy_from_slice(&json_size.to_le_bytes());
     buffer.extend_from_slice(&rows);
-    if buffer.len() > MAX_DIRECTORY_BYTES { return Err(invalid("query directory exceeds byte limit")); }
     out.write_all(&buffer)?;
     out.seek(SeekFrom::Start(0))?;
     out.write_all(&MAGIC)?;
@@ -348,12 +362,17 @@ mod tests {
             direct_globals:crate::GlobalFootprint::unknown(),transitive_globals:crate::GlobalFootprint::unknown(),
             accesses:vec![crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,arithmetic:"native".into(),..Default::default() }],
             field_deps:vec![FieldDep { write:FieldRef::Global(0),read:None,effect:Mutation::ConstWrite,amount:7 }],..Default::default() };
+        let mut caller = FunctionSummary { name:"caller".into(),entry:ir_analysis::Pc(0,0x1800),blocks:1,
+            call_observations:vec![(0,row.entry,0,Some(fact))],..Default::default() };
+        caller.call_facts.direct.push((0,row.entry,Some(caller.entry)));
+        caller.calls.push(crate::CallEdge { target:row.entry,source:caller.entry,kind:crate::EdgeKind::Direct,
+            reads:None,location:None,args:vec![crate::CallSiteArg {register:0,value:crate::CallArgValue::Const {v:7}}] });
         let index = Index { header: Header { semantic_contract:crate::SemanticContract::new(&"a".repeat(40),"gba",arch_gba::AAPCS.name,Default::default()),..Default::default() },
-            functions:vec![row],..Default::default() };
+            functions:vec![row,caller],..Default::default() };
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source,&archive)?;
-        for mutation in 0..8 {
+        for mutation in 0..9 {
             let mut changed = index.clone();
             let f = &mut changed.functions[0];
             match mutation {
@@ -364,6 +383,7 @@ mod tests {
                 4 => f.field_deps[0].amount = 1 << 32,
                 5 => f.caller_ranges.as_mut().expect("caller").registers[0].known_zero = 1,
                 6 => f.caller_ranges.as_mut().expect("caller").callers_closed = true,
+                8 => { f.caller_ranges.as_mut().expect("caller").callers_closed = true; f.unknown_callers = false; }
                 _ => f.caller_ranges.as_mut().expect("caller").sites = 2,
             }
             let bytes = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?,&serde_json::to_string(f)?);
@@ -376,6 +396,43 @@ mod tests {
                 assert_eq!(out.is_empty(),mutation != 0);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn repaired_directory_checksum_cannot_omit_an_adjacency() -> Result<(),Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("source");
+        let cache = tmp.path().join("cache");
+        let mut index = crate::tests::delegation_fixture();
+        let f = &mut index.functions[0];
+        f.accesses.push(crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,
+            arithmetic:"native".into(),..Default::default() });
+        f.blocks = f.blocks.max(1);
+        f.ops = f.ops.max(1);
+        f.direct_globals = crate::GlobalFootprint::unknown();
+        f.transitive_globals = crate::GlobalFootprint::unknown();
+        f.field_deps.push(crate::FieldDep { write:crate::FieldRef::Global(1),read:None,effect:crate::Mutation::Zero,amount:0 });
+        let mut bytes = Vec::new();
+        index.write(&mut bytes)?;
+        std::fs::write(&source,&bytes)?;
+        let fingerprint = digest(&bytes);
+        let mut cursor = io::Cursor::new(Vec::new());
+        write_snapshot(index,fingerprint,&mut cursor)?;
+        let mut buf = cursor.into_inner();
+        let offset = u64::from_le_bytes(buf[12..20].try_into()?) as usize;
+        let len = u64::from_le_bytes(buf[offset..offset+8].try_into()?) as usize;
+        let range = offset+8..offset+8+len;
+        let mut metadata:serde_json::Value = serde_json::from_slice(&buf[range.clone()])?;
+        metadata["dependencies"]["links"].as_array_mut().expect("graph").pop().expect("link");
+        let json = serde_json::to_vec(&metadata)?;
+        buf[offset..offset+8].copy_from_slice(&(json.len() as u64).to_le_bytes());
+        buf.splice(range,json);
+        let checksum = digest_parts([fingerprint.as_slice(),&buf[offset..]]);
+        buf[52..84].copy_from_slice(&checksum);
+        std::fs::write(&cache,buf)?;
+        let mut session = WorkspaceSession::open_with_cache(&source,&cache)?;
+        assert!(session.query("--field-deps",Some("0x2000"),&mut Vec::new()).is_err());
         Ok(())
     }
 

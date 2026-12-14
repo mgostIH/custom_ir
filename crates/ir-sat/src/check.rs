@@ -191,12 +191,13 @@ pub struct Scope<'a, 'i> {
     synthesis: Option<&'a Synthesis>,
     smt_witness_only: bool,
     pub(crate) entry_ranges: &'a [(RegId, ir_analysis::value::AbsVal)],
+    pub(crate) continuation_ranges: &'a [(BlockId,RegId,ir_analysis::value::AbsVal)],
 }
 
 impl<'a, 'i> Scope<'a, 'i> {
     pub fn new(prepared: &'a PreparedFunction<'a, 'i>, limits: Limits) -> Self {
         Self { prepared, limits, budget: None, model_ram_values: prepared.ordinary_ram(), guarded_calls: None,
-            receipt_projection: false, replay_steps: None, synthesis: None, smt_witness_only: false, entry_ranges: &[] }
+            receipt_projection: false, replay_steps: None, synthesis: None, smt_witness_only: false, entry_ranges: &[], continuation_ranges:&[] }
     }
 
     /// Conditional, not proved, entry premises. Include even lanes outside the

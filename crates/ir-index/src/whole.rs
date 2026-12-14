@@ -65,8 +65,7 @@ struct ComponentOutput {
     counts: specialization::Counts,
     audited: Vec<(Address, Effects)>,
 }
-/// Register contents at a call site, by callee (see [`reuse::Passed`]).
-type Passed = (Address, u16, Option<ir_analysis::value::AbsVal>, Option<effects::Place>);
+use reuse::Passed;
 
 /// One component's catalog entries, out of the shared slots while it is analyzed.
 struct Members(Vec<(usize, CatalogEntry)>);
@@ -523,6 +522,7 @@ impl CatalogEntry {
         // A failed function certifies no register value and describes no body.
         self.wire.returns.clear();
         self.wire.return_range = None;
+        self.wire.call_observations.clear();
         self.wire.field_deps.clear();
         self.wire.field_deps_truncated = false;
         self.wire.direct_inputs.clear();
@@ -1324,6 +1324,10 @@ pub struct BuildOptions<'a> {
     /// Some(true) certifies all loader roots, Some(false) a restricted set.
     /// None supplies no coverage certificate (e.g. cartridge RAM).
     pub all_image_roots: Option<bool>,
+    /// All available catalog roots were admitted. This weaker property may
+    /// corroborate callback registrations under an explicit no-override
+    /// assumption, but never proves the set of possible callers is closed.
+    pub unrestricted_catalog: bool,
     /// Sorted, disjoint mapped non-executable byte extents `[start, end)`.
     pub data_ranges: &'a [(u64, u64)],
     /// Sorted disjoint address regions; adjacent boundaries remain distinct.
@@ -1544,7 +1548,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, memory_regions, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, unrestricted_catalog, data_ranges, memory_regions, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
     let mut arg_registers: Vec<_> = abi.all_arg_registers().collect();
     arg_registers.sort_unstable();
     arg_registers.dedup();
@@ -1603,11 +1607,11 @@ fn build_once(
     }
     // A mapped image without any initialized writable bytes is still an
     // image. Don't fall back to the unscoped field join for its BSS.
-    let coverage = all_image_roots;
+    let catalog_coverage = unrestricted_catalog || all_image_roots == Some(true);
+    let coverage = (all_image_roots,catalog_coverage);
     let initial_data = (!initial_data.is_empty() || all_image_roots.is_some()).then_some(&initial_data);
-    let all_image_roots = all_image_roots == Some(true);
     // The registry needs every body, even in a writable-only image.
-    let image = (!immutable.is_empty() || all_image_roots).then_some(&immutable);
+    let image = (!immutable.is_empty() || catalog_coverage).then_some(&immutable);
     let mut peaks=memory::Tracker::new(sample_memory);
     peaks.sample("image_loaded",None,0);
     let guarded = specialization::RegisterContext { abi, image };
@@ -2145,7 +2149,7 @@ fn build_once(
                 }
             }
             st.scc_uses.clone_from(&record.uses);
-            st.passed = record.passed.iter().map(|p| (p.callee, p.register, p.value, p.place)).collect();
+            st.passed.clone_from(&record.passed);
         } else {
             st.profile.reanalyzed_sccs += 1;
             st.profile.reuse_misses.record(plan[id].expect_err("component is not replayed"));
@@ -2279,6 +2283,7 @@ fn build_once(
                                 item.returning_saved = reuse::saved_mask(abi, |r| effect.preserves(r));
                             }
                             let unobserved = !effect.linked && !item.direct.is_empty() && record::holds_unmodeled(&fs[&a]);
+                            let mut observations = Vec::new();
                             for &(block, callee) in &item.direct {
                                 let uses = scc_uses.entry(callee).or_default();
                                 // Evidence resting on another image's summary has no
@@ -2301,7 +2306,9 @@ fn build_once(
                                     let places = region.arguments.get(&(a, block)).map_or(&[][..], Vec::as_slice);
                                     for &reg in call.signature.inputs.keys() {
                                         let place = places.iter().find(|(at, _)| *at == reg).map(|&(_, place)| place);
-                                        passed.push((callee, reg.0, ranges.register(block, reg), place));
+                                        let p = Passed { caller:a, block, callee, register:reg.0, value:ranges.register(block,reg), place };
+                                        if abi.is_arg_register(reg) { observations.push(p.observation()); }
+                                        passed.push(p);
                                     }
                                 }
                             }
@@ -2360,9 +2367,8 @@ fn build_once(
                             summary.name = std::mem::take(&mut item.wire.name);
                             summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
                             summary.local_unresolved = item.wire.local_unresolved;
-                            if components[component[i]].len() == 1 && !edges[i].contains(&i) {
-                                summary.return_range = crate::ReturnRange::project(&summary, abi);
-                            }
+                            summary.call_observations = observations;
+                            summary.return_range = crate::ReturnRange::project(&summary, abi);
                             summary.diagnostics.append(&mut item.wire.diagnostics);
                             item.wire = summary;
                             let preserves_entry_vptr = |block| {
@@ -2602,22 +2608,24 @@ fn build_once(
         let record = fingerprint.is_some().then(|| Box::new(match replayed {
             Some(record) => record.clone(),
             None => {
-                let observations: Vec<_> = passed.iter().map(|&(callee, register, value, place)|
-                    reuse::Passed { callee, register, value, place }).collect();
                 SccRecord {
                 digest: digests[id].1.clone(),
                 inputs: digests[id].0.clone(),
-                members: members.iter().map(|&i| reuse::MemberRecord {
-                    row: catalog[i].wire.clone(),
-                    summary_digest: reuse::summary_digest(&catalog[i].wire),
-                    returning_saved: catalog[i].returning_saved,
-                    edges: catalog[i].edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect(),
-                    code: catalog[i].code.clone(),
-                    export: None,
+                members: members.iter().map(|&i| {
+                    let item = &catalog[i];
+                    let edges: Vec<_> = item.edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect();
+                    reuse::MemberRecord {
+                        row: item.wire.clone(),
+                        summary_digest: reuse::summary_digest(&item.wire,&edges),
+                        returning_saved: item.returning_saved,
+                        edges,
+                        code: item.code.clone(),
+                        export: None,
+                    }
                 }).collect(),
                 uses: scc_uses.clone(),
-                observations_digest: reuse::observations_digest(&observations),
-                passed: observations,
+                observations_digest: reuse::observations_digest(&passed),
+                passed: passed.clone(),
                 variant_nodes: scc_nodes,
                 trampoline_lookups: scc_lookups,
                 }
@@ -2668,8 +2676,8 @@ fn build_once(
         for (callee, uses) in &out.uses {
             caller_use.entry(*callee).or_default().merge(uses);
         }
-        for (callee, reg, value, place) in out.passed {
-            caller_arguments.entry(callee).or_default().entry(reg).or_default().observe(value, place);
+        for p in out.passed {
+            caller_arguments.entry(p.callee).or_default().entry(p.register).or_default().observe(p.value, p.place);
         }
         if let Some(record) = out.record {
             records.push(*record);
@@ -2763,7 +2771,7 @@ fn build_once(
         joined.recover_layouts(loader, &collected, &known_entry, &marked);
     }
     if let Some(image) = image {
-        let mut transport = codeptr::flow::Transport { all_image_roots, imports: linked, sources: linked_sources, tables: Some(linked_tables),
+        let mut transport = codeptr::flow::Transport { all_image_roots:catalog_coverage, imports: linked, sources: linked_sources, tables: Some(linked_tables),
             products: products.as_deref_mut().filter(|_| exports.is_some()), ..Default::default() };
         transport.certify(options, abi, &joined, &collected, &catalog, &components, &indices, |entry| {
             let f = load(entry).ok()?.functions.remove(&entry)?;
@@ -2846,11 +2854,11 @@ fn build_once(
             (item.wire.proved_receipt, item.wire.proved_receipt_here) = (true, true);
         }
     }
-    let complete = all_image_roots && rejected_seeds.is_empty() && seeded == 0;
+    let complete = all_image_roots == Some(true) && rejected_seeds.is_empty() && seeded == 0;
     let mut exposed = BTreeSet::new();
     if complete && catalog.len() > entries.len() {
         for v in catalog.iter().flat_map(|f| &f.data_literals) {
-            if known_entry_pc(*v) || known_entry_pc(*v & !1) { exposed.insert(*v & !1); }
+            if let Some(entry) = (abi.code_pointer)(*v).filter(|a| known_entry(*a)) { exposed.insert(entry.into()); }
         }
     }
     let (mut rows, profile) = finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile);

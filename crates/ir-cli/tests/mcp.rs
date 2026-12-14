@@ -509,6 +509,18 @@ fn check_tools_report_index_metadata_only_for_guest_queries() {
     let ir = "fn @identity(%arg: bv8) -> bv8 { entry:\nret %arg\n}";
     let mut mcp = Client::start(&["--elf", elf, "--index", archive]);
     let active = mcp.initialize("2025-11-25");
+    let schema = mcp.request("tools/list",json!({}));
+    for tool in ["check_reach","check_bounds"] {
+        let check = schema["result"]["tools"].as_array().expect("tools").iter().find(|v| v["name"] == tool).expect("check");
+        assert!(check["inputSchema"]["allOf"].as_array().expect("restrictions").iter().any(|r|
+            r["if"]["required"] == json!(["ir"]) && r["then"]["properties"]["use_caller_ranges"]["const"] == false
+                && r["then"]["properties"]["options"]["properties"]["use_caller_ranges"]["const"] == false));
+        let query = if tool == "check_reach" { "entry" } else { "entry:p0" };
+        let plain = mcp.tool(tool,json!({"ir":ir,"query":query}),false);
+        assert_eq!(mcp.tool(tool,json!({"ir":ir,"query":query,"use_caller_ranges":false}),false),plain);
+        let invalid = mcp.request("tools/call",json!({"name":tool,"arguments":{"ir":ir,"query":query,"options":{"use_caller_ranges":true}}}));
+        assert_eq!(invalid["error"]["code"],-32602);
+    }
     for (tool, guest, inline) in [
         ("check_reach", "0x401355", "entry"),
         ("check_bounds", "return:rax", "entry:p0"),
@@ -1985,6 +1997,12 @@ fn conditional_entry_premises_and_audit_witnesses_match_cli() {
     assert_eq!(report["div_zeros"][0]["matches_caller_ranges"],false,"{report}");
     assert_eq!(report["div_zeros"][0]["callers_closed"],false);
     assert_eq!(report["conditional_edges"][0]["callers_closed"],false);
+    assert_eq!(report["conditional_edge_count"],1);
+    assert_eq!(report["conditional_omitted"],0);
+    assert_eq!(report["conditional_truncated"],false);
+    let mismatched = eval_elf::invoke(&["check","--elf",elf,"--symbol","decrypt","--reach","return","--index",index,
+        "--use-caller-ranges","--assume-default-mxcsr"]);
+    assert!(!mismatched.status.success() && String::from_utf8_lossy(&mismatched.stderr).contains("assumptions"));
     client.finish();
 
     // Add a zero-length site and a competing unconstrained witness.
@@ -1998,6 +2016,30 @@ fn conditional_entry_premises_and_audit_witnesses_match_cli() {
     let report:Value = serde_json::from_str(&report).expect("report");
     assert_eq!(report["div_zero_count"],2,"{report}");
     assert_eq!(report["div_zeros"][0]["matches_caller_ranges"],true,"{report}");
+}
+
+#[test]
+fn audit_separates_conditional_cap_and_matched_normal_returns() {
+    let dir = TempDir::new();
+    let (path, archive) = (dir.join("audit.elf"),dir.join("audit.index"));
+    let (elf,index) = (path_text(&path),path_text(&archive));
+    let mut image = eval_elf::image();
+    // Two distinct tests are dead only for the observed ESI values (6,8).
+    image[0x10c0..0x10cc].copy_from_slice(&[0x85,0xf6,0x74,6,0x83,0xfe,9,0x73,2,0xc3,0xc3,0xc3]);
+    // Direct call to masked_result. Its return is in [0,31]; the comparison
+    // against 32 cannot fail on any normal continuation.
+    image[0x1000..0x1014].copy_from_slice(&[0x48,0x83,0xec,8,0xe8,0x47,3,0,0,0x48,0x83,0xc4,8,0x83,0xf8,32,0x73,1,0xc3,0xc3]);
+    fs::write(elf,image).expect("image");
+    eval_elf::build_index(elf,index);
+    let run = |function| -> Value { serde_json::from_str(&cli_output(&["audit",index,"--elf",elf,"--arithmetic-anomalies",
+        "--function",function,"--max-results","1","--format","json"])).expect("audit") };
+    let report = run("decrypt");
+    assert_eq!(report["conditional_edge_count"],2,"{report}");
+    assert_eq!(report["conditional_omitted"],1);
+    assert_eq!(report["conditional_truncated"],true);
+    let report = run("first_caller");
+    assert_eq!(report["dead_edge_count"],1,"{report}");
+    assert_eq!(report["return_ranges"][0][2],json!([0,0x401350]));
 }
 
 #[test]
@@ -2087,6 +2129,21 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     let masked = cli_output(&["audit", index, "--rom-table-targets", "--elf", elf, "--function", "first_caller"]);
     assert_tool_bytes(&mcp.tool("audit", json!({"mode":"rom_table_targets", "functions":["first_caller"], "format":"text"}), false), &masked);
     assert!(masked.contains("observed_callers_only"), "{masked}");
+
+    // Remove the producer's actual bound. The observed caller still passes
+    // one, but that cannot create a two-element table or a RAM-target hit.
+    let mut unbounded = fs::read(elf).expect("image");
+    unbounded[0x1000..0x1003].fill(0x90);
+    let unbounded_path = dir.join("unbounded.elf");
+    let unbounded_index = dir.join("unbounded.index");
+    fs::write(&unbounded_path,unbounded).expect("unbounded dispatcher");
+    eval_elf::build_index(path_text(&unbounded_path),path_text(&unbounded_index));
+    let raw: Value = serde_json::from_str(&cli_output(&["audit",path_text(&unbounded_index),"--rom-table-targets","--elf",
+        path_text(&unbounded_path),"--function","first_caller","--format","json"])).expect("unbounded report");
+    assert_eq!(raw["caller_bound_tables"],1,"{raw}");
+    assert_eq!(raw["unknown_bound_tables"],1);
+    assert_eq!(raw["tables_checked"],0);
+    assert_eq!(raw["ram_target_count"],0);
 
     // C. Blast-radius on `mutate_initial` (writes & reads DATA at 0x403000).
     let cli_blast = cli_output(&["audit", index, "--blast-radius", "--function", "mutate_initial", "--format", "json"]);

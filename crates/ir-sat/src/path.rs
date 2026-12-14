@@ -284,6 +284,7 @@ impl Target<'_> {
 /// Private encoder inputs, also used by discovery before a proof subject exists.
 struct Inputs<'a, 'i> {
     entry_ranges: &'a [(RegId, AbsVal)],
+    continuation_ranges: &'a [(BlockId,RegId,AbsVal)],
     guarded_calls: Option<&'a BTreeMap<BlockId, GuardedCall>>,
     function: &'a Function,
     facts: &'a ValueAnalysis,
@@ -371,6 +372,7 @@ fn encode_scope<'a>(
         check_completion: true,
         guarded_calls: scope.guarded_calls,
         entry_ranges: scope.entry_ranges,
+        continuation_ranges: scope.continuation_ranges,
         receipt_projection: scope.receipt_projection && !coupled_ram,
     };
     encode_target(inputs, target, options, resume)
@@ -390,7 +392,7 @@ pub(crate) fn encode<'a>(
 ) -> Result<Encode<'a>, String> {
     let options = options.into();
     let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None, entry_ranges: &[],
-        receipt_projection: false };
+        receipt_projection: false, continuation_ranges:&[] };
     encode_target(inputs, Target { block: at, before: None, outputs, register_outputs: &[], bypass: false, first_visit: false, selected_register: None }, options, None)
 }
 
@@ -425,7 +427,7 @@ fn build<'a>(
     options: EncodeOptions<'a>,
     resume: Option<(Solver, QueryBudget<'a>)>,
 ) -> ResultOf<Projection<'a>> {
-    let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion, guarded_calls, receipt_projection, entry_ranges } = inputs;
+    let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion, guarded_calls, receipt_projection, entry_ranges, .. } = inputs;
     let EncodeOptions { limits, discovery, coupled_ram, budget } = options;
     if let Some(budget) = budget {
         let (calls, ticks) = budget.remaining();
@@ -923,6 +925,14 @@ impl<'b> Encoder<'_, '_, 'b> {
                         state.memory.clear();
                         state.array = None;
                         state.ram.clobber(&mut self.s);
+                        // A postcondition restricts only this call's normal
+                        // continuation. Keep Cause::Call: no replay is implied.
+                        for &(_,reg,value) in inputs.continuation_ranges.iter().filter(|v| v.0 == id) {
+                            if let Some(&(index,width)) = self.regs.get(&reg) && width == value.width() {
+                                let test = constraints::scalar(&mut self.s,state.regs[index],value);
+                                reach = self.s.and2(reach,test);
+                            }
+                        }
                         if let Some(call) = guarded_calls.and_then(|calls| calls.get(&id))
                             && let Some(&(index, width)) = self.regs.get(&call.result)
                             && width == call.width

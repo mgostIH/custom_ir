@@ -276,7 +276,8 @@ pub(crate) struct Subject<'a, 'i> {
     pub(crate) label: String,
     pub(crate) entry: Option<Address>,
     image_sha1: Option<String>,
-    image_base: u64,
+    placement: ir_index::ImagePlacement,
+    boot_mapping: Option<ir_index::GlobalRegion>,
     pub(crate) prepared: PreparedFunction<'a, 'i>,
     names: Option<Names>,
     pub(crate) provenance: Provenance,
@@ -343,6 +344,11 @@ impl std::fmt::Display for OpenCfg {
 
 /// Behavior not represented by explicit edges can reach retained machine code.
 pub(super) fn open_transfer(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>) -> Result<Option<OpenCfg>, String> {
+    open_transfer_except(subject,abi,|_,_| false)
+}
+
+pub(super) fn open_transfer_except(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>,
+    mut matched: impl FnMut(BlockId,Address) -> bool) -> Result<Option<OpenCfg>, String> {
     let f = subject.prepared.function();
     let open = |n, reason| {
         let block = BlockId(n as u32);
@@ -368,6 +374,7 @@ pub(super) fn open_transfer(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_
         if matches!(block.term, Term::Call { .. }) {
             // A continuation is not the callee body.
             let Some(target) = destination(&block.term) else { return Ok(Some(open(n, "unresolved indirect call"))); };
+            if matched(BlockId(n as u32),target) { continue; }
             let mut issue = open(n, "opaque direct call may re-enter retained code");
             issue.source = subject.provenance.get(&Site::Term(BlockId(n as u32)))
                 .and_then(|bundle| bundle.first()).map(|inst| inst.address);
@@ -548,7 +555,7 @@ fn report_standalone(out: &mut impl Write, options: &Options<'_>, function: Func
     let label = format!("standalone IR (@{})", function.name);
     let prepared = PreparedFunction::new(Cow::Owned(function), &image, None, options.ordinary_ram)?;
     let subject = Subject {
-        label, prepared, names: Some(names), entry: None, image_sha1: None, image_base: 0, provenance: Provenance::new(),
+        label, prepared, names: Some(names), entry: None, image_sha1: None, placement:Default::default(), boot_mapping:None, provenance: Provenance::new(),
         reentry_call: None,
         redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
@@ -574,12 +581,13 @@ pub(super) fn check_inline(out: &mut impl Write, (function, names): (Function, N
 fn with_n64_subject<T>(options: &Options<'_>, root: crate::n64::CheckRoot,
     use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let crate::n64::CheckRoot { function: f, entry: root, digest, provenance, reentry_call } = root;
+    let crate::n64::CheckRoot { function: f, entry: root, digest, provenance, reentry_call,boot_entry,mapping } = root;
     let image = ReadOnlyImage::new(&[])?;
     let prepared = PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
     let aligned = options.source.aligned();
     let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
-        entry: Some(root), image_sha1: Some(digest), image_base: 0, prepared, names: None, provenance, reentry_call,
+        entry: Some(root), image_sha1: Some(digest), prepared, names: None, provenance, reentry_call,
+        placement:ir_index::ImagePlacement::MappedBoot { entry:boot_entry, memory:ir_index::BootMemory::Mutable }, boot_mapping:Some(mapping),
         redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
         trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new() };
@@ -654,7 +662,7 @@ impl BoundImage<'_, '_> {
             let lifter = crate::elf::analysis_lifter(false);
             let spans = crate::eval::concrete_readonly(self.image);
             return with_executable_subject(&options, entry, self.abi(), &spans,
-                (root.clone(), self.image.digest(), self.image.load_base()), (false, None),
+                (root.clone(), self.image.digest(), self.image.placement()), (false, None),
                 |root, at| {
                     let mut unit = crate::eval::guard_loader_bytes(self.image, at, || match self.image {
                         Image::Elf(image) => executable::elf_decode(image, root, at, &lifter),
@@ -756,7 +764,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
             let spans = project_spans(project, &spans);
             let lifter = crate::elf::analysis_lifter(mxcsr);
             with_executable_subject(options, entry, Kind::Elf.target().abi(), &spans,
-                (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.base), (phase, project),
+                (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.placement()), (phase, project),
                 |root, at| executable::elf_decode(image, root, at, &lifter), use_subject)
         }
         LoadedExecutable::Pe(image) => {
@@ -769,7 +777,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
             let lifter = crate::pe::analysis_lifter(mxcsr);
             let decoder = PeDecoder::new(image, &spans, &lifter, project)?;
             with_executable_subject(options, entry, Kind::Pe.target().abi(), &spans,
-                (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.base), (phase, project),
+                (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.placement()), (phase, project),
                 |root, at| decoder.decode(root, at), use_subject)
         }
     }
@@ -778,7 +786,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
 #[allow(clippy::too_many_arguments)]
 fn with_executable_subject<T>(
     options: &Options<'_>, entry: Address, abi: &arch_common::Abi<'_>,
-    spans: &[(u64, &[u8])], (label, digest, image_base): (String, &str, u64), (phase, project): (bool, Option<&Project>),
+    spans: &[(u64, &[u8])], (label, digest, placement): (String, &str, ir_index::ImagePlacement), (phase, project): (bool, Option<&Project>),
     mut decode: impl FnMut(Address, Address) -> Result<Option<arch_common::Lifted>, String>,
     use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -799,7 +807,7 @@ fn with_executable_subject<T>(
     let readonly = ReadOnlyImage::new(spans)?;
     let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(abi), options.ordinary_ram)?;
     let subject = Subject {
-        entry: Some(entry), image_sha1: Some(digest.to_owned()), image_base, label, prepared, names: None, provenance,
+        entry: Some(entry), image_sha1: Some(digest.to_owned()), placement, boot_mapping:None, label, prepared, names: None, provenance,
         reentry_call: discovered.reentry_call(entry),
         redirected_calls: discovered.take_redirected_calls(entry),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
@@ -1115,7 +1123,8 @@ fn lift_with_receipts<'a, 'i>(
                 spec_sha1: record.spec_sha1.clone(), receipt_sha1: record.receipt_sha1.clone(), verification: record.verification.clone() })
         }).collect()
     } else { Vec::new() };
-    Ok(Subject { entry: Some(root), image_sha1: None, image_base: 0, label, prepared, names: None, provenance: final_source, inlined, summarized, retained, windows,
+    Ok(Subject { entry: Some(root), image_sha1: None, placement:ir_index::ImagePlacement::Cartridge { load_base:gba_image::ROM },
+        boot_mapping:None, label, prepared, names: None, provenance: final_source, inlined, summarized, retained, windows,
         reentry_call: discovered.discovery().reentry_call(root), redirected_calls: Vec::new(), trampolines: recognized, guarded_calls, receipts })
 }
 
@@ -1330,15 +1339,30 @@ struct CallerPremise<'a> {
     proved_receipt_callers: bool,
 }
 
+pub(super) fn numeric_assumptions(contract:&ir_index::SemanticContract,placement:ir_index::ImagePlacement,aligned:bool,mxcsr:bool) -> bool {
+    let a = contract.assumptions;
+    contract.placement == placement && a.assume_aligned_loads == aligned && a.assume_default_mxcsr == executable::mxcsr(mxcsr)
+        && !a.private_stack_values && a.memory == ir_core::MemoryContract::Normal
+        && a.memory_bus == ir_index::MemoryBusPolicy::PlainRam && a.frame == FrameContract::AbiPrivateLocals
+}
+
 fn caller_premise<'a>(index: &'a ir_index::Index, subject: &Subject<'_, '_>, source: &Source<'_>) -> Result<CallerPremise<'a>,String> {
     let contract = &index.header.semantic_contract;
-    let base = match source {
-        Source::Real { .. } | Source::Bound { image: Image::Real { .. }, .. } => gba_image::ROM,
-        Source::Ir(_) | Source::N64 { .. } | Source::Executable { .. } | Source::Bound { .. } => subject.image_base,
+    let identity = match source {
+        Source::Bound { image,.. } => { image.audit_boot_ranges(&index.header)?; None }
+        Source::Real { .. } => Some(crate::inspect::target::Target::Gba.identity()),
+        Source::N64 { .. } => Some(("mips",O32.name)),
+        Source::Executable { kind,.. } => Some(kind.target().identity()),
+        Source::Ir(_) => return Err("caller ranges require a guest image".into()),
     };
-    if !subject.image_sha1.as_deref().is_some_and(|sha| sha.eq_ignore_ascii_case(&contract.sha1))
-        || source.abi().is_none_or(|a| a.name != contract.abi) || contract.placement.load_base() != base {
-        return Err("caller-range index image, ABI or placement mismatch".into());
+    if let Some(target) = identity {
+        Image::check_identity(&index.header,subject.image_sha1.as_deref().ok_or("missing image digest")?,target,subject.placement)?;
+    }
+    let mxcsr = matches!(source,Source::Bound { mxcsr:true,.. } | Source::Executable { assume_default_mxcsr:true,.. });
+    if subject.boot_mapping.is_some_and(|region|
+        contract.memory_regions != [region] || !contract.boot_rodata.is_empty() || contract.admission.readonly_sha256.is_some())
+        || !numeric_assumptions(contract,subject.placement,source.aligned(),mxcsr) {
+        return Err("caller-range index mapping or analysis assumptions do not match check".into());
     }
     let entry = subject.entry.ok_or("caller ranges require a guest entry")?.into();
     let f = index.functions.iter().find(|f| f.entry == entry).ok_or("function absent from caller-range index")?;
@@ -2249,7 +2273,8 @@ fn reach_seed(options: &Options<'_>, subject: &Subject<'_, '_>, target: &str, w:
         "width":r.value.width(),"value":hex(&r.value)})).collect::<Vec<_>>();
     let pc = entry.pc | u64::from(isa == "gba" && entry.context == THUMB);
     Ok(json!({"seed_version":1,"provenance":SEED_PROVENANCE,"replayed":true,
-        "entry":format!("{pc:#x}"),"image_sha1":digest,"image_base":format!("{:#x}",subject.image_base),
+        "entry":format!("{pc:#x}"),"image_sha1":digest,"image_base":format!("{:#x}",
+            if matches!(subject.placement,ir_index::ImagePlacement::Cartridge { .. }) { 0 } else { subject.placement.load_base() }),
         "isa":isa,"abi":abi.name,"target":target,"registers":registers,"memory":w.memory,"inputs":inputs,
         "private_stack":subject.prepared.frame().is_some(),"ram":options.ordinary_ram,
         "aligned":options.source.aligned(),"inline_depth":options.inline_depth,
@@ -2743,7 +2768,7 @@ mod tests {
             ret
         }")?;
         let subject = Subject {
-            entry: None, image_sha1: None, image_base: 0, label: "guarded projection".into(),
+            entry: None, image_sha1: None, placement:Default::default(),boot_mapping:None, label: "guarded projection".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: Vec::new(), retained: Vec::new(),
             reentry_call: None,
@@ -2785,7 +2810,7 @@ mod tests {
             ret
         }")?;
         let subject = Subject {
-            entry: None, image_sha1: None, image_base: 0, label: "inlined caller".into(),
+            entry: None, image_sha1: None, placement:Default::default(),boot_mapping:None, label: "inlined caller".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: vec!["callee".into()],
             reentry_call: None,

@@ -160,6 +160,8 @@ fn payload_effects_and_bidirectional_shortest_paths() -> Result<(), String> {
     assert_eq!(forward["hops"][0]["effect"],"AffineInc");
     assert_eq!(forward["hops"][1]["effect"],"AffineDec");
     assert_eq!(forward["hops"][1]["may_wrap"],true);
+    assert_eq!(forward["depth_truncated"],true);
+    assert_eq!(forward["work_truncated"],false);
     assert_eq!(forward["hops"][1]["parent"],forward["hops"][0]["id"]);
     let backward = query("0x2008","backward","increase",2)?;
     assert_eq!(backward["hops"][0]["effect"],"AffineDec");
@@ -188,6 +190,61 @@ fn store_inventory_overflow_has_a_validated_marker() -> Result<(), String> {
     row.validate_dependencies()?;
     row.field_deps.push(crate::FieldDep { write:crate::FieldRef::Global(crate::MAX_FIELD_DEPS as u32),
         read:None,effect:crate::Mutation::Zero,amount:0 });
+    assert!(row.validate_dependencies().is_err());
+    Ok(())
+}
+
+#[test]
+fn affine_requires_the_exact_indexed_base_and_calls_keep_payload_gaps_visible() -> Result<(),String> {
+    use crate::Mutation::*;
+    let owner = at(0x1000);
+    let fs = BTreeMap::from([(owner,parse("fn @mixed() -> () { entry:
+        %sp: bv32 = read_reg[13, bv32]
+        %stack: bv32 = read_mem[bv32, le, align=4] %sp
+        %h: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+        %step: bv32 = and %h, 7:bv32
+        %v: bv32 = sub %stack, %step
+        write_mem[bv32, le, align=4] 8200:bv32, %v
+        write_mem[bv32, le, align=4] 8204:bv32, %step
+        call 0:bv32, 4352:bv32, done
+        done:
+        %returned: bv32 = read_reg[0, bv32]
+        write_mem[bv32, le, align=4] 8208:bv32, %returned
+        ret }")?), (at(4352),parse("fn @getter() -> () { entry:
+        %a: bv32 = read_mem[bv32, le, align=4] 8212:bv32
+        write_reg[0, bv32] %a
+        ret }")?)]);
+    let analysis = analyze(&fs,&AAPCS)?;
+    let sources = BTreeMap::new();
+    let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
+    let records = summarize(&fs,&sources,&analysis,&region,&AAPCS)?;
+    let row = &records[&owner];
+    let effect = |base| row.field_deps.iter().find(|d| matches!(d.write,crate::FieldRef::Global(i) if row.accesses[i as usize].direct_addr() == Some(base))).expect("store");
+    assert_eq!(effect(8200).effect,Computed);
+    assert!(effect(8200).read.is_some() && Computed.may_wrap());
+    assert_eq!(effect(8204).effect,Masked);
+    assert!(row.field_deps_truncated && effect(8208).read.is_none());
+    Ok(())
+}
+
+#[test]
+fn mutation_validation_shares_sites_and_checks_step_geometry() -> Result<(),String> {
+    let access = |b,i,write| Access { width:8,site:Some((b,i)),write,..Default::default() };
+    let mut row = FunctionSummary { blocks:2,ops:3,accesses:vec![access(0,0,false),access(1,1,true),access(1,0,false)],
+        field_deps:vec![crate::FieldDep { write:crate::FieldRef::Global(1),read:Some(crate::FieldRef::Global(0)),
+            effect:crate::Mutation::AffineDec,amount:1 }],..Default::default() };
+    row.validate_dependencies()?;
+    for case in 0..4 {
+        let mut bad = row.clone();
+        match case {
+            0 => bad.field_deps[0].amount = 255,
+            1 => bad.accesses[0].width = 16,
+            2 => bad.accesses[0].site = Some((0,1)),
+            _ => bad.field_deps.push(crate::FieldDep { read:Some(crate::FieldRef::Global(2)),..bad.field_deps[0] }),
+        }
+        assert!(bad.validate_dependencies().is_err(),"case {case}");
+    }
+    row.accesses[0].site = Some((1,1));
     assert!(row.validate_dependencies().is_err());
     Ok(())
 }

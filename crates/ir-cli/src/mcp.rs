@@ -549,6 +549,13 @@ fn tools(writable: bool) -> Value {
             let exclusions: Vec<_> = options.keys().filter(|key| tool["inputSchema"]["properties"].get(*key).is_some())
                 .map(|key| json!({"not":{"required":["options",key],"properties":{"options":{"required":[key]}}}})).collect();
             if !exclusions.is_empty() { tool["inputSchema"]["allOf"] = Value::Array(exclusions); }
+            if matches!(tool["name"].as_str(),Some("check_reach" | "check_bounds")) {
+                tool["inputSchema"]["allOf"].as_array_mut().expect("grouped check options").push(json!({
+                    "if":{"required":["ir"]},
+                    "then":{"properties":{"use_caller_ranges":{"const":false},
+                        "options":{"properties":{"use_caller_ranges":{"const":false}}}}}
+                }));
+            }
         }
         if has_index_metadata(tool["name"].as_str().expect("tool name")) {
             tool["inputSchema"]["properties"]["include_contracts"] = json!({"type": "boolean",
@@ -1282,8 +1289,10 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             if name != "check_reach" && arguments.get("emit_seed").is_some() {
                 return Err(invalid("emit_seed requires check_reach"));
             }
-            if arguments.get("use_caller_ranges").is_some() && (!matches!(name.as_str(),"check_reach" | "check_bounds")
-                || arguments.get("ir").is_some()) { return Err(invalid("caller ranges require image-backed check_reach or check_bounds")); }
+            if let Some(value) = arguments.get("use_caller_ranges")
+                && (!matches!(name.as_str(),"check_reach" | "check_bounds") || value == true && arguments.get("ir").is_some()) {
+                return Err(invalid("caller ranges require image-backed check_reach or check_bounds"));
+            }
             let request: Check = parse(arguments)?;
             if request.emit_seed && (request.ir.is_some() || request.format != Format::Json) {
                 return Err(invalid("emit_seed requires an image-backed JSON check_reach"));

@@ -686,7 +686,7 @@ fn the_header_preflight_agrees_with_the_writer() {
     let mut index = make_index();
     index.header.contracts.push(String::new());
     let written = {
-        let row: BorrowedRecord<'_> = Record::Header { version: CURRENT_SCHEMA_VERSION, header: &index.header, annotations: &index.annotations };
+        let row: BorrowedRecord<'_> = Record::Header { version: CURRENT_SCHEMA_VERSION, header: &index.header, annotations: &index.annotations, query_digest:index.query_digest() };
         serde_json::to_vec(&row).expect("serializable header").len()
     };
     *index.header.contracts.last_mut().expect("padding") = "x".repeat(MAX_RECORD_BYTES - 1 - written);
@@ -1622,7 +1622,9 @@ fn delegation_truncation_is_typed_and_counted() -> Result<(), String> {
     assert!(query(&cold, "--stats", None)?.contains("delegation-truncated functions: 1"));
     let mut notes_only = delegation_fixture();
     notes_only.functions[1].diagnostics.push(format!("{VIA_CALL_TRUNCATED}: walk budget"));
-    let notes_only = Index::read(wire(&notes_only).as_slice())?;
+    let decoded = Index::read(wire(&notes_only).as_slice())?;
+    assert_eq!(decoded.functions,notes_only.fitted().functions);
+    let notes_only = decoded;
     assert!(!notes_only.functions[0].delegation_truncated && notes_only.functions[1].delegation_truncated);
     assert!(query(&notes_only, "--stats", None)?.contains("delegation-truncated functions: 1"));
     assert!(query(&delegation_fixture(), "--stats", None)?.contains("delegation-truncated functions: 0"));

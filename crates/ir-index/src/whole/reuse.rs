@@ -179,10 +179,25 @@ impl SccRecord {
         if self.members.is_empty() || self.members.windows(2).any(|pair| pair[0].row.entry >= pair[1].row.entry) {
             return Err(format!("component record {} lists no members, or not in order", self.digest));
         }
-        if self.observations_digest != observations_digest(&self.passed)
-            || self.passed.iter().any(|p| p.value.is_some_and(|v| v.width().bits() <= 64
-                && crate::RegisterFact::new(p.register,v).and_then(crate::RegisterFact::domain).is_none())) {
+        let mut observed = BTreeMap::new();
+        let mut lanes = std::collections::BTreeSet::new();
+        if self.observations_digest != observations_digest(&self.passed) {
             return Err("invalid component call-site numeric evidence".into());
+        }
+        for p in &self.passed {
+            let (lifter,abi) = model.ok_or("unknown observation register model")?;
+            let reg = ir_core::ast::RegId(p.register);
+            let member = self.members.binary_search_by_key(&p.caller.into(),|m| m.row.entry).ok()
+                .map(|i| &self.members[i]).ok_or("unknown observation caller")?;
+            if !lanes.insert((p.caller,p.block,p.register)) || member.row.failure.is_some()
+                || !member.row.has_call(p.block.0,p.callee.into(),None)
+                || lifter.register(reg).is_none_or(|d| p.value.is_some_and(|v| d.width != v.width()
+                    || v.width().bits() <= 64 && crate::RegisterFact::new(p.register,v).and_then(crate::RegisterFact::domain).is_none())) {
+                return Err("invalid component observation site or register".into());
+            }
+            if abi.is_arg_register(reg) {
+                observed.entry(member.row.entry).or_insert_with(Vec::new).push(p.observation());
+            }
         }
         for code in self.members.iter().filter_map(|member| member.code.as_ref()) {
             code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
@@ -195,12 +210,7 @@ impl SccRecord {
             if member.row.transitive_globals != crate::GlobalFootprint::default() || member.row.direct_globals != crate::GlobalFootprint::default() {
                 return Err(format!("post-join global footprints in component {}", self.digest));
             }
-            if member.row.delegated_accesses.iter().any(|d| d.access.local_guard_upper.is_some()) {
-                return Err("delegated access carries a local branch guard".into());
-            }
-            for access in member.row.accesses.iter().chain(member.row.delegated_accesses.iter().map(|d| &d.access)) {
-                crate::globals::Form::validate(access)?;
-            }
+            member.row.validate_accesses(model)?;
             if !member.row.fresh_stores.is_empty() || member.row.indirect_sites.iter().flatten().any(|s| s.evidence.fresh.is_some() || s.evidence.conditions.fresh_unaliased
                 || s.evidence.writers.iter().any(|w| w.conditions.fresh_unaliased)) {
                 return Err(format!("post-join freshness in component {}", self.digest));
@@ -208,15 +218,14 @@ impl SccRecord {
             if !member.row.receiver_stamps.is_empty() || !member.row.method_slots.is_empty() || member.row.method_slots_truncated {
                 return Err(format!("post-join receiver stamps or method slots in component {}", self.digest));
             }
-            if member.row.caller_ranges.is_some() || !member.row.caller_arguments.is_empty() || member.row.caller_arguments_incomplete {
+            if member.row.entry_coverage.is_some() || member.row.caller_ranges.is_some() || !member.row.caller_arguments.is_empty() || member.row.caller_arguments_incomplete {
                 return Err("post-join caller ranges in component".into());
             }
             member.row.validate_values()?;
             member.row.validate_numeric(model)?;
             member.row.validate_dependencies()?;
-            if member.summary_digest != summary_digest(&member.row)
-                || member.row.return_range.is_some() && (self.members.len() != 1
-                    || member.edges.iter().any(|(_, edge)| edge.target == member.row.entry && edge.kind.is_direct())) {
+            if member.summary_digest != summary_digest(&member.row,&member.edges)
+                || observed.remove(&member.row.entry).unwrap_or_default() != member.row.call_observations {
                 return Err("invalid component return range or field dependency digest".into());
             }
             member.row.validate_refs()?;
@@ -298,19 +307,30 @@ pub(super) struct MemberRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Passed {
+    pub caller: Address,
+    pub block: BlockId,
     pub callee: Address,
     pub register: u16,
     pub value: Option<AbsVal>,
     pub place: Option<Place>,
 }
 
+impl Passed {
+    pub(super) fn observation(&self) -> (u32,crate::Pc,u16,Option<crate::RegisterFact>) {
+        let value = self.value.filter(|v| *v != AbsVal::top(v.width())).and_then(|v| crate::RegisterFact::new(self.register,v));
+        (self.block.0,self.callee.into(),self.register,value)
+    }
+}
+
 pub(super) fn observations_digest(passed: &[Passed]) -> Option<String> {
     (!passed.is_empty()).then(|| hex_sha1(&serde_json::to_vec(passed).expect("call observations serialize")))
 }
 
-pub(super) fn summary_digest(row: &FunctionSummary) -> Option<String> {
-    (row.return_range.is_some() || !row.field_deps.is_empty() || row.field_deps_truncated).then(|| {
-        hex_sha1(&serde_json::to_vec(&(&row.return_range, &row.field_deps, row.field_deps_truncated))
+pub(super) fn summary_digest(row: &FunctionSummary, edges: &[(Option<BlockId>, CallEdge)]) -> Option<String> {
+    (!edges.is_empty() || !row.call_facts.is_empty() || row.return_range.is_some() || !row.field_deps.is_empty() || row.field_deps_truncated
+        || !row.call_observations.is_empty() || !row.accesses.is_empty() || !row.param_fields.is_empty()).then(|| {
+        hex_sha1(&serde_json::to_vec(&(row.entry, &row.return_range, &row.field_deps, row.field_deps_truncated,
+            &row.accesses,&row.param_fields,row.param_fields_truncated,&row.call_observations,&row.call_facts,edges))
             .expect("scalar and field summaries serialize"))
     })
 }

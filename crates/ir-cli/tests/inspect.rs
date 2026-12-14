@@ -1789,6 +1789,8 @@ use ir_analysis::Pc;
         f.param_fields.clear();
         f.return_range = None;
         f.caller_ranges = None;
+        f.call_observations.clear();
+        f.entry_coverage = None;
         f.field_deps.clear();
         f.method_slots.clear();
         f.delegated_accesses.clear();

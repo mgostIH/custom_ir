@@ -220,6 +220,8 @@ fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) 
 
 #[derive(Debug)]
 pub(crate) struct CheckRoot {
+    pub boot_entry:u64,
+    pub mapping:ir_index::GlobalRegion,
     pub function: ir_core::ast::Function,
     pub entry: Address,
     pub digest: String,
@@ -285,7 +287,8 @@ pub(crate) fn check_loaded_root_with_hook(
         (false, None) => discover(&[root], &O32, &[], limits, decode, None)?,
     };
     let function = discovery.functions.remove(&root).ok_or("no lifted root function")?;
-    Ok(CheckRoot { function, entry: root, digest, provenance: discovery.provenance.remove(&root).unwrap_or_default(),
+    Ok(CheckRoot { boot_entry:image.entry.pc,mapping:ir_index::GlobalRegion { start:span.start,end:span.end },
+        function, entry: root, digest, provenance: discovery.provenance.remove(&root).unwrap_or_default(),
         reentry_call: discovery.reentry_call(root) })
 }
 
@@ -1171,6 +1174,10 @@ mod tests {
         let mutable = build(&[])?;
         let assumed = build(&["--immutable-boot-rodata", "8000103c..80001044"])?;
         assert_ne!(mutable.reuse.ok_or("mutable reuse")?.fingerprint, assumed.reuse.ok_or("immutable reuse")?.fingerprint);
+        let placement = mutable.header.semantic_contract.placement;
+        assert!(crate::check::numeric_assumptions(&mutable.header.semantic_contract,placement,false,false));
+        assert!(!crate::check::numeric_assumptions(&mutable.header.semantic_contract,ir_index::ImagePlacement::Unmapped,false,false));
+        assert!(!crate::check::numeric_assumptions(&assumed.header.semantic_contract,placement,false,false));
         assert!(mutable.header.semantic_contract.boot_rodata.is_empty());
         assert_eq!(assumed.header.semantic_contract.boot_rodata, [(root + 60, root + 68)]);
         let raw = &mutable.functions[0].indirect_sites.as_ref().ok_or("mutable jump")?[0];

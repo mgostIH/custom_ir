@@ -619,6 +619,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                     data_ranges.sort_unstable();
                     return index::build(out, &options, index::Input {target:fixture.target,abi:fixture.abi,
                         verified_entry: &|at| fixture.roots.contains(&at),
+                        entry_coverage:false,
                         decode_admission: admission,
                         image,roots,names:&fixture.names,objects:Vec::new(),start:std::time::Instant::now(),extent:(0,0),exports:Vec::new(),
                         imports:Vec::new(),dispatch_data:&[],data_ranges:&data_ranges,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},

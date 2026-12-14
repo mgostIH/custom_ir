@@ -14,10 +14,13 @@ type Site = (u32, u32);
 pub enum FieldRef { Global(u32), Parameter(u32) }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub enum Mutation { DirectCopy, AffineInc, AffineDec, Zero, ConstWrite, Clamp, Computed }
+pub enum Mutation { DirectCopy, AffineInc, AffineDec, Zero, ConstWrite, Clamp, Masked, Computed }
 
 impl Mutation {
-    pub fn may_wrap(self) -> bool { matches!(self, Self::AffineInc | Self::AffineDec) }
+    fn affine(self) -> bool { matches!(self, Self::AffineInc | Self::AffineDec) }
+
+    /// Opaque payloads have no proof excluding modular arithmetic.
+    pub fn may_wrap(self) -> bool { self.affine() || self == Self::Computed }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -43,22 +46,39 @@ impl FieldRef {
 
 impl FunctionSummary {
     pub(crate) fn validate_dependencies(&self) -> Result<(), String> {
-        if self.accesses.iter().any(|a| a.site.is_some_and(|(b,i)| b >= self.blocks || i >= self.ops))
+        // Multiple placements of an instruction share a single operation.
+        // Count each block's minimum prefix once across *both* inventories.
+        let mut sites = BTreeMap::new();
+        let mut prefixes = BTreeMap::<u32,u32>::new();
+        let globals = self.accesses.iter().filter_map(|a| Some((a.site?, (a.write,a.width,a.source))));
+        let params = self.param_fields.iter().map(|p| (p.site, (p.write,p.width,p.source)));
+        for (site @ (b,i), geometry) in globals.chain(params) {
+            if b >= self.blocks || i >= self.ops || geometry.1 == 0
+                || sites.insert(site,geometry).is_some_and(|prior| prior != geometry) {
+                return Err(format!("invalid memory operation inventory at {}", self.entry));
+            }
+            let prefix = prefixes.entry(b).or_default();
+            *prefix = (*prefix).max(i + 1);
+        }
+        if prefixes.values().copied().map(u64::from).sum::<u64>() > u64::from(self.ops)
             || self.failure.is_some() && (!self.field_deps.is_empty() || self.field_deps_truncated)
             || self.field_deps_truncated && !self.param_fields_truncated
                 && !self.accesses.iter().any(|a| a.write && a.site.is_some()) && !self.param_fields.iter().any(|p| p.write)
             || self.field_deps.len() > MAX_FIELD_DEPS || !self.field_deps.is_sorted_by(|a,b| a.write < b.write
-                || a.write == b.write && a.read.is_some() && a.read < b.read && a.effect == b.effect && a.amount == b.amount) {
+                || a.write == b.write && a.read.is_some() && a.read < b.read && !a.effect.affine()
+                    && a.effect == b.effect && a.amount == b.amount) {
             return Err(format!("invalid field dependency inventory at {}", self.entry));
         }
         for d in &self.field_deps {
             let Some((site, true, width, _)) = d.write.geometry(self) else { return Err("invalid field dependency write".into()) };
             if width == 0 || (width < 64 && d.amount >> width != 0)
-                || (d.amount != 0) != (d.effect.may_wrap() || d.effect == Mutation::ConstWrite)
+                || (d.amount != 0) != (d.effect.affine() || d.effect == Mutation::ConstWrite)
+                || d.effect.affine() && (width > 64 || d.amount > (u64::MAX >> (64 - width)) / 2)
                 || match d.read {
                     None => !matches!(d.effect, Mutation::Zero | Mutation::ConstWrite | Mutation::Computed),
                     Some(r) => matches!(d.effect, Mutation::Zero | Mutation::ConstWrite)
-                        || r.geometry(self).is_none_or(|(s,w,b,_)| w || s == site || d.effect == Mutation::DirectCopy && width != b),
+                        || r.geometry(self).is_none_or(|(s,w,b,_)| w || s == site
+                            || (d.effect.affine() || d.effect == Mutation::DirectCopy) && width != b),
                 } { return Err(format!("invalid field dependency effect at {}", self.entry)); }
         }
         Ok(())
@@ -73,6 +93,7 @@ struct Slice<'a> {
     parents: Vec<Vec<usize>>,
     reads: BTreeMap<Site, Vec<FieldRef>>,
     budget: usize,
+    call_boundary: bool,
 }
 
 impl<'a> Slice<'a> {
@@ -90,54 +111,59 @@ impl<'a> Slice<'a> {
         (bits.width().bits() <= 64).then(|| bits.low_u64())
     }
 
-    fn classify(&self, value: &Operand, width: u16) -> (Mutation, u64) {
+    fn classify(&self, value: &Operand, width: u16) -> (Mutation, u64, Option<Site>) {
         use Mutation::*;
-        if let Some(n) = self.constant(value) { return (if n == 0 { Zero } else { ConstWrite }, n); }
+        if let Some(n) = self.constant(value) { return (if n == 0 { Zero } else { ConstWrite }, n, None); }
         let mut arg = value;
         for _ in 0..16 {
-            let Some(((block,_), inst)) = self.instruction(arg) else { break };
+            let Some((site @ (block,_), inst)) = self.instruction(arg) else { break };
             match (&inst.op, inst.args.as_slice()) {
-                (Op::ReadMem(a), _) if a.width.bits() == width => return (DirectCopy, 0),
+                (Op::ReadMem(a), _) if a.width.bits() == width => return (DirectCopy, 0, Some(site)),
+                (Op::Binary(Binary::And), [x,y]) if self.constant(x).is_some() || self.constant(y).is_some() => {
+                    let input = if self.constant(x).is_some() { y } else { x };
+                    if let Some(base) = self.load_site(input, width) { return (Masked, 0, Some(base)); }
+                    break;
+                }
                 (Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::Extract { lo: 0, .. }, [x])
                     if inst.results[0].width.bits() >= width => arg = x,
                 (Op::Binary(op @ (Binary::Add | Binary::Sub)), [x, y])
                     if width <= 64 && inst.results[0].width.bits() >= width => {
                     let (input, step) = if *op == Binary::Add && self.constant(x).is_some() { (y,x) } else { (x,y) };
-                    if !self.is_load(input,width) { break; }
+                    let Some(base) = self.load_site(input,width) else { break };
                     let Some((lo,hi)) = self.ranges.operand(BlockId(block), step).and_then(|v| v.unsigned()) else { break };
                     let mask = u64::MAX >> (64 - width);
                     if lo == hi {
                         let delta = if *op == Binary::Sub { lo.wrapping_neg() } else { lo } & mask;
-                        if delta > mask / 2 { return (AffineDec, delta.wrapping_neg() & mask); }
-                        if delta != 0 { return (AffineInc, delta); }
-                    } else if hi <= mask / 2 { return (if *op == Binary::Sub { AffineDec } else { AffineInc }, hi); }
+                        if delta > mask / 2 + 1 { return (AffineDec, delta.wrapping_neg() & mask, Some(base)); }
+                        if (1..=mask / 2).contains(&delta) { return (AffineInc, delta, Some(base)); }
+                    } else if hi <= mask / 2 { return (if *op == Binary::Sub { AffineDec } else { AffineInc }, hi, Some(base)); }
                     break;
                 }
                 (Op::Select, [test, yes, no]) => {
                     if let Some((_,cmp)) = self.instruction(test)
                         && matches!(cmp.op, Op::Binary(Binary::ULt | Binary::ULe | Binary::SLt | Binary::SLe))
                         && let [a,b] = cmp.args.as_slice() && ((a == yes && b == no) || (a == no && b == yes)) {
-                        return (Clamp, 0);
+                        return (Clamp, 0, None);
                     }
                     break;
                 }
                 _ => break,
             }
         }
-        (Computed, 0)
+        (Computed, 0, None)
     }
 
-    fn is_load(&self, mut arg: &'a Operand, width: u16) -> bool {
+    fn load_site(&self, mut arg: &'a Operand, width: u16) -> Option<Site> {
         for _ in 0..8 {
-            let Some((_, inst)) = self.instruction(arg) else { return false };
+            let (site, inst) = self.instruction(arg)?;
             match (&inst.op, inst.args.as_slice()) {
-                (Op::ReadMem(a), _) => return a.width.bits() == width,
+                (Op::ReadMem(a), _) => return (a.width.bits() == width).then_some(site),
                 (Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::Extract { lo: 0, .. }, [x])
                     if inst.results[0].width.bits() >= width => arg = x,
-                _ => return false,
+                _ => return None,
             }
         }
-        false
+        None
     }
 
     fn sources(&mut self, value: &'a Operand) -> Option<BTreeSet<FieldRef>> {
@@ -172,7 +198,11 @@ impl<'a> Slice<'a> {
                         }
                         for &parent in &self.parents[b] {
                             let block = &self.f.blocks[parent];
-                            if !matches!(block.term, ir_core::ast::Term::Call { .. }) { work.push((parent, block.insts.len())); }
+                            if matches!(block.term, ir_core::ast::Term::Call { .. }) {
+                                // A getter's result may carry a memory payload. Do
+                                // not silently treat that call as a source-free write.
+                                self.call_boundary = true;
+                            } else { work.push((parent, block.insts.len())); }
                         }
                     }
                 }
@@ -190,7 +220,7 @@ pub(crate) fn collect(row: &mut FunctionSummary, f: &Function, ranges: &ValueAna
     row.field_deps_truncated = row.param_fields_truncated;
     if !row.accesses.iter().any(|a| a.write) && !row.param_fields.iter().any(|a| a.write) { return; }
     let mut slice = Slice { f, ranges, defs: BTreeMap::new(), phis: BTreeMap::new(), parents: vec![Vec::new(); f.blocks.len()],
-        reads: BTreeMap::new(), budget: 65_536 };
+        reads: BTreeMap::new(), budget: 65_536, call_boundary: false };
     let mut writes = Vec::new();
     for r in (0..row.accesses.len() as u32).map(FieldRef::Global).chain((0..row.param_fields.len() as u32).map(FieldRef::Parameter)) {
         let Some((site, write, width, _)) = r.geometry(row) else { continue };
@@ -210,9 +240,13 @@ pub(crate) fn collect(row: &mut FunctionSummary, f: &Function, ranges: &ValueAna
         let inst = &f.blocks[block as usize].insts[i as usize];
         let (Op::WriteMem(_), [_,value]) = (&inst.op, inst.args.as_slice()) else { continue };
         let Some(sources) = slice.sources(value) else { row.field_deps_truncated = true; break };
-        let (mut effect, amount) = slice.classify(value, width);
-        if sources.is_empty() && !matches!(effect, Mutation::Zero | Mutation::ConstWrite) { effect = Mutation::Computed; }
-        if effect.may_wrap() && sources.len() > 1 { effect = Mutation::Computed; }
+        row.field_deps_truncated |= slice.call_boundary;
+        let (mut effect, amount, base) = slice.classify(value, width);
+        if sources.is_empty() && !matches!(effect, Mutation::Zero | Mutation::ConstWrite)
+            || base.is_some_and(|site| sources.iter().any(|r| r.geometry(row).is_none_or(|g| g.0 != site)))
+            || effect.affine() && sources.len() != 1 {
+            effect = Mutation::Computed;
+        }
         for read in sources.is_empty().then_some(None).into_iter().chain(sources.into_iter().map(Some)) {
             if row.field_deps.len() == MAX_FIELD_DEPS { row.field_deps_truncated = true; return; }
             row.field_deps.push(FieldDep { write, read, effect, amount: if effect == Mutation::Computed { 0 } else { amount } });

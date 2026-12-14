@@ -220,7 +220,7 @@ fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Resul
 }
 
 #[test]
-fn omitted_components_do_not_leave_dangling_delegations_or_failed_callers() -> Result<(), String> {
+fn oversized_components_preserve_delegations_and_failed_callers() -> Result<(), String> {
     let mut index = crate::tests::delegation_fixture();
     let mut components: Vec<_> = index.functions.iter().cloned().enumerate().map(|(i,mut row)| {
         row.direct_globals = Default::default();
@@ -229,12 +229,15 @@ fn omitted_components_do_not_leave_dangling_delegations_or_failed_callers() -> R
             body: format!("{i:040x}"), contract: "2".repeat(40), declaration: "3".repeat(40),
             callee: "4".repeat(40), specialization: "5".repeat(40), evidence: "6".repeat(40),
         };
+        let edges: Vec<_> = std::mem::take(&mut row.calls).into_iter().map(|edge| {
+            let block = row.call_facts.direct.iter().find(|s| s.2 == Some(edge.source) && s.1 == edge.target).map(|s| BlockId(s.0));
+            (block,edge)
+        }).collect();
         SccRecord { digest: inputs.digest(), inputs,
-            members: vec![reuse::MemberRecord { summary_digest: reuse::summary_digest(&row), row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
+            members: vec![reuse::MemberRecord { summary_digest: reuse::summary_digest(&row,&edges), row, returning_saved: 0, edges, code: None, export: None }],
             uses: BTreeMap::new(), passed: Vec::new(), observations_digest: None, variant_nodes: 0, trampoline_lookups: 0 }
     }).collect();
-    // The oversized dependency is reached through the relay, not the
-    // caller's first edge. Retain the unrelated, independently valid relay.
+    // The oversized dependency is reached through a forwarding relay.
     components[2].members[0].row.name = "x".repeat(crate::MAX_RECORD_BYTES);
     index.reuse = Some(crate::ReuseTable { schedule: "a".repeat(40), components, ..Default::default() });
     let roundtrip = |index: &crate::Index| -> Result<Vec<Pc>,String> {
@@ -242,19 +245,18 @@ fn omitted_components_do_not_leave_dangling_delegations_or_failed_callers() -> R
         index.write(&mut bytes)?;
         Ok(crate::Index::read(bytes.as_slice())?.reuse.expect("table").components.iter().flat_map(SccRecord::entries).collect())
     };
-    assert_eq!(roundtrip(&index)?, [index.functions[1].entry]);
+    assert_eq!(roundtrip(&index)?, [index.functions[0].entry,index.functions[1].entry,index.functions[2].entry]);
     let table = index.reuse.as_mut().expect("table");
     table.components[2].members[0].row.name.clear();
     let failed = &mut table.components[0].members[0];
-    let mut edge = failed.row.calls[0].clone();
-    edge.args.clear();
-    failed.edges.push((Some(BlockId(0)), edge));
+    for (_,edge) in &mut failed.edges { edge.args.clear(); }
     failed.row.delegated_accesses.clear();
     failed.row.param_fields.clear();
     failed.row.method_slots.clear();
     (failed.row.param_fields_truncated, failed.row.method_slots_truncated) = (false, false);
     failed.row.failure = Some("failed analysis".into());
     failed.row.call_facts = Default::default();
+    failed.summary_digest = reuse::summary_digest(&failed.row,&failed.edges);
     assert_eq!(roundtrip(&index)?, [index.functions[0].entry, index.functions[1].entry, index.functions[2].entry]);
     let target = index.functions[1].entry;
     let table = index.reuse.as_mut().expect("table");
@@ -278,7 +280,7 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
         };
         let record = SccRecord {
             digest: inputs.digest(), inputs,
-            members: vec![reuse::MemberRecord { summary_digest: reuse::summary_digest(&row), row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
+            members: vec![reuse::MemberRecord { summary_digest: reuse::summary_digest(&row,&[]), row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
             uses: BTreeMap::new(), passed: Vec::new(), observations_digest: None, variant_nodes: 0, trampoline_lookups: 0,
         };
         let index = crate::Index {
@@ -367,6 +369,11 @@ fn numeric_dag_closed_open_and_replay() -> Result<(),String> {
     assert_eq!(observed.matches(|_| None),None);
     assert_eq!(getter.return_range.as_ref().expect("masked result").registers[0].unsigned,(0,7));
     assert_eq!(rows[1].return_range.as_ref().expect("imported result").registers[0].unsigned,(1,8));
+    let mut forged = crate::Index { functions:rows.clone(),..Default::default() };
+    crate::numeric::validate(&forged,&AAPCS)?;
+    forged.functions[1].calls.push(crate::CallEdge { target:getter.entry,source:CALLER.into(),
+        kind:crate::EdgeKind::IndirectConstant,reads:None,location:None,args:vec![] });
+    assert!(crate::numeric::validate(&forged,&AAPCS).is_err());
     let table = crate::ReuseTable { fingerprint:"numeric".into(),schedule:products.schedule,components:products.components,..Default::default() };
     for jobs in [1,4,12] {
         for reuse in [None,Some(&table)] {
@@ -397,6 +404,81 @@ fn numeric_dag_closed_open_and_replay() -> Result<(),String> {
     let (open,_,_) = build_exporting(&entries,&AAPCS,&[],limits,opts,load)?;
     assert!(!open[0].caller_ranges.as_ref().expect("root").callers_closed);
     Ok(())
+}
+
+#[test]
+fn closed_wrapper_forwards_numeric_lane_and_pointer_to_leaf() -> Result<(),String> {
+    let limits = Limits { max_functions:8,..Default::default() };
+    let load = |entry| discover(&[entry], &AAPCS, &[], limits, |a| {
+        let f = parse(match a {
+            BIG => "fn @outer() -> () { entry:
+                write_reg[0, bv32] 4294967288:bv32
+                write_reg[1, bv32] 7:bv32
+                call 0:bv32, 8192:bv32, done
+                done: ret }",
+            CALLER => "fn @wrapper() -> () { entry:
+                call 0:bv32, 4096:bv32, done
+                done: ret }",
+            GETTER => "fn @leaf() -> () { entry:
+                %p: bv32 = read_reg[0, bv32]
+                %x: bv32 = read_reg[1, bv32]
+                %field: bv32 = add %p, 16:bv32
+                write_mem[bv32, le, align=4] %field, %x
+                ret }",
+            _ => return Ok(None),
+        })?;
+        Ok(Some(Lifted::new(f,Provenance::new(),4)))
+    },None);
+    let opts = BuildOptions { all_image_roots:Some(true),reusable:Some("chain"),..Default::default() };
+    let entries = BTreeMap::from([(BIG,"outer".into())]);
+    let (rows,_,products) = build_exporting(&entries,&AAPCS,&[],limits,opts,load)?;
+    let index = crate::Index { functions:rows,header:crate::Header { semantic_contract:crate::SemanticContract::new(
+        &"a".repeat(40),"gba",AAPCS.name,Default::default()),..Default::default() },..Default::default() };
+    let leaf = &index.functions[0];
+    assert!(leaf.caller_ranges.as_ref().is_some_and(|c| c.callers_closed && c.registers.iter()
+        .any(|v| v.register == 1 && v.unsigned == (7,7))),"{:?}",index.functions);
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    let read = crate::Index::read(bytes.as_slice())?;
+    let mut output = Vec::new();
+    read.query_with_options("--field-deps",Some("0x8"),&mut output,None,None,crate::query::QueryOptions { json:true,..Default::default() })?;
+    let report:serde_json::Value = serde_json::from_slice(&output).map_err(|e|e.to_string())?;
+    assert_eq!(report["hops"][0]["call_path"].as_array().map(Vec::len),Some(2),"{report}");
+    let mut bad = products.components.iter().find(|r| r.entries().any(|e| e == GETTER.into())).expect("leaf").clone();
+    bad.members[0].row.param_fields[0].offset += 4;
+    assert!(bad.validate(&AAPCS).is_err());
+    let mut bad = products.components.iter().find(|r| !r.passed.is_empty()).expect("caller").clone();
+    bad.passed[0].block = BlockId(99);
+    bad.observations_digest = reuse::observations_digest(&bad.passed);
+    assert!(bad.validate(&AAPCS).is_err());
+    let (open,_,_) = build_exporting(&entries,&AAPCS,&[],limits,BuildOptions { all_image_roots:Some(false),..opts },load)?;
+    assert!(open[0].caller_ranges.is_none());
+    Ok(())
+}
+
+#[test]
+fn recursive_scalar_proof_reaches_only_finite_normal_exits() -> Result<(),String> {
+    let limits = Limits::default();
+    let load = |entry| discover(&[entry], &AAPCS, &[], limits, |a| {
+        if a != GETTER { return Ok(None); }
+        let f = parse("fn @recursive() -> () { entry:
+            %x: bv32 = read_reg[0, bv32]
+            %test: bv1 = eq %x, 0:bv32
+            br_if %test, base, recurse
+            base:
+            write_reg[0, bv32] 7:bv32
+            ret
+            recurse:
+            %next: bv32 = sub %x, 1:bv32
+            write_reg[0, bv32] %next
+            call 0:bv32, 4096:bv32, done
+            done: ret }")?;
+        Ok(Some(Lifted::new(f,Provenance::new(),4)))
+    },None);
+    let (rows,_,products) = build_exporting(&BTreeMap::from([(GETTER,"recursive".into())]),&AAPCS,&[],limits,
+        BuildOptions { reusable:Some("rec"),..Default::default() },load)?;
+    assert_eq!(rows[0].return_range.as_ref().and_then(|r| r.registers.first()).map(|r| r.unsigned),Some((7,7)),"{rows:?}");
+    products.components[0].validate(&AAPCS)
 }
 
 #[test]

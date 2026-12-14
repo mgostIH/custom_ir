@@ -14,7 +14,7 @@ mod flow_loss;
 pub use flow_loss::FlowLoss;
 mod globals;
 mod numeric;
-pub use numeric::{CallerRanges, ReturnRange};
+pub use numeric::{CallerRanges, EntryCoverage, ReturnRange};
 mod field_deps;
 pub use field_deps::{FieldDep, FieldRef, Mutation, MAX_FIELD_DEPS};
 pub mod overlay;
@@ -144,6 +144,13 @@ pub struct FunctionSummary {
     /// Post-SCC observations. Never implicit entry assumptions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_ranges: Option<CallerRanges>,
+    /// Loader and raw-image evidence, absent if any part of coverage was unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_coverage: Option<EntryCoverage>,
+    /// Per reachable direct site (block, destination, ABI lane, abstract value).
+    /// The caller is this row; call_facts.direct binds the machine PC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_observations: Vec<(u32,Pc,u16,Option<RegisterFact>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub field_deps: Vec<FieldDep>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1503,7 +1510,7 @@ const TRAILER_ALLOWANCE: usize = 8 * 1024;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Record<H, A, O, F, E, C, D, P> {
-    Header { version: u32, header: H, annotations: A },
+    Header { version: u32, header: H, annotations: A, query_digest: String },
     Object { data: O },
     Function { data: F },
     /// Image range and immutable dispatch table prefixes, followed by its symbols.
@@ -1516,6 +1523,9 @@ enum Record<H, A, O, F, E, C, D, P> {
     Reuse { leaf: bool, fingerprint: String, schedule: String, evicted: bool, evaluations_refused: bool, components: usize },
     /// One component's record, after its table's head.
     Component { data: C },
+    /// Consecutive fragments of one oversized component record. No replay
+    /// evidence may be dropped to make an optional cache row fit.
+    ComponentPart { json: String, last: bool },
     End {
         objects: usize,
         functions: usize,
@@ -1584,37 +1594,8 @@ pub struct ReuseTable {
     pub leaf: Option<Box<ReuseTable>>,
 }
 
-impl ReuseTable {
-    /// Omit an oversized component together with the transitive users of its
-    /// delegation certificates. Do not rely on record order.
-    fn publishable(&self, buffer: &mut Vec<u8>) -> Vec<&whole::SccRecord> {
-        let mut missing = Vec::new();
-        let mut keep: Vec<_> = self.components.iter().map(|data| {
-            buffer.clear();
-            let record: BorrowedRecord<'_> = Record::Component { data };
-            let ok = serde_json::to_writer(&mut *buffer, &record).is_ok() && buffer.len() < MAX_RECORD_BYTES;
-            if !ok { missing.extend(data.entries()); }
-            ok
-        }).collect();
-        if !missing.is_empty() {
-            let mut users = BTreeMap::<Pc,Vec<usize>>::new();
-            for (i, component) in self.components.iter().enumerate().filter(|(i,_)| keep[*i]) {
-                for d in component.rows().flat_map(|row| &row.delegated_accesses) {
-                    for target in std::iter::once(d.callee).chain(d.tail.iter().map(|t| t.0)) {
-                        let list = users.entry(target).or_default();
-                        if list.last() != Some(&i) { list.push(i); }
-                    }
-                }
-            }
-            while let Some(entry) = missing.pop() {
-                for &i in users.get(&entry).into_iter().flatten() {
-                    if std::mem::take(&mut keep[i]) { missing.extend(self.components[i].entries()); }
-                }
-            }
-        }
-        self.components.iter().zip(keep).filter_map(|(data,ok)| ok.then_some(data)).collect()
-    }
-}
+/// Bound reassembly independently of the archive and per-line caps.
+const MAX_COMPONENT_BYTES: usize = 128 << 20;
 
 /// Forty hexadecimal digits.
 fn is_sha1(text: &str) -> bool {
@@ -1953,15 +1934,24 @@ impl Index {
     /// it: every function row fitted to the record limit by dropping optional
     /// `via_call` evidence, still marked as truncated.
     pub fn fitted(&self) -> Cow<'_, Self> {
-        if self.functions.iter().all(fits_record) {
+        // The trailer and diagnostic both imply the typed flag on read.
+        // Fit and certify that same canonical row, not the pre-publication one.
+        let needs_marker = |f:&FunctionSummary| !f.delegation_truncated
+            && f.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED));
+        if self.functions.iter().all(|f| !needs_marker(f) && fits_record(f)) {
             return Cow::Borrowed(self);
         }
-        let functions = self.functions.iter().map(|f| {
-            let (row, trailer) = fit_record(f);
-            let mut row = row.into_owned();
+        let mut functions: Vec<_> = self.functions.iter().map(|f| {
+            let mut input = Cow::Borrowed(f);
+            if needs_marker(f) { input.to_mut().delegation_truncated = true; }
+            let (row, trailer) = fit_record(&input);
+            let mut row = match row { Cow::Borrowed(_) => input.into_owned(), Cow::Owned(row) => row };
             row.delegation_truncated |= trailer;
             row
         }).collect();
+        if let Some((_,abi)) = query::register_model(&self.header) {
+            numeric::refit(&mut functions,abi);
+        }
         Cow::Owned(Self {
             header: self.header.clone(),
             functions,
@@ -1980,7 +1970,7 @@ impl Index {
     /// whose index could not be written. The header's identity fields may
     /// still grow by `slack` bytes (an image digest, a view name).
     pub fn header_fits(header: &Header, annotations: &Annotations, slack: usize) -> Result<(), String> {
-        let row: BorrowedRecord<'_> = Record::Header { version: CURRENT_SCHEMA_VERSION, header, annotations };
+        let row: BorrowedRecord<'_> = Record::Header { version: CURRENT_SCHEMA_VERSION, header, annotations, query_digest:"0".repeat(64) };
         let bytes = serde_json::to_vec(&row).map_err(|e| e.to_string())?.len().saturating_add(slack);
         if bytes >= MAX_RECORD_BYTES {
             return Err(format!("the index header, with the project's annotations and declarations, takes {bytes} bytes: \
@@ -1989,35 +1979,45 @@ impl Index {
         Ok(())
     }
 
+    fn query_digest(&self) -> String {
+        let mut ordinals: Vec<_> = (0..self.functions.len()).collect();
+        ordinals.sort_unstable_by_key(|&i| self.functions[i].entry);
+        query::dependencies::Graph::build(self,&ordinals).certificate()
+    }
+
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
         let exports = self.exports.as_ref().map_or(0, |table| table.symbols.len() + 1);
         let components = self.reuse.as_ref().map_or(0, |table| {
             (table.components.len() + 1).saturating_add(table.leaf.as_ref().map_or(0, |leaf| leaf.components.len() + 1))
         });
         let linked = usize::from(!self.linked_dispatch.is_empty());
-        if self.functions.len().saturating_add(self.objects.len()).saturating_add(exports).saturating_add(components).saturating_add(linked) > MAX_INDEX_RECORDS - 2 {
+        let mut count = self.functions.len().saturating_add(self.objects.len()).saturating_add(exports).saturating_add(components).saturating_add(linked);
+        if count > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
         }
         self.validate()?;
-        let mut functions: Vec<_> = self.functions.iter().collect();
+        let published = self.fitted();
+        let was_fitted = matches!(published,Cow::Owned(_));
+        let mut functions: Vec<_> = published.functions.iter().collect();
         functions.sort_unstable_by_key(|f| f.entry);
         let mut objects: Vec<_> = self.objects.iter().collect();
         objects.sort_unstable();
         let mut buffer = Vec::new();
         let mut remaining = MAX_INDEX_BYTES;
         record(&mut out, &mut buffer, &mut remaining, Record::Header {
-            version: CURRENT_SCHEMA_VERSION, header: &self.header, annotations: &self.annotations,
+            version: CURRENT_SCHEMA_VERSION, header: &self.header, annotations: &self.annotations, query_digest:published.query_digest(),
         })?;
         for data in objects {
             record(&mut out, &mut buffer, &mut remaining, Record::Object { data })?;
         }
         let mut trailer = Vec::new();
         for data in functions {
-            let (data, moved) = fit_record(data);
-            if moved {
+            let mut row = Cow::Borrowed(data);
+            if was_fitted && data.delegation_truncated && !fits_record(data) {
                 trailer.push(data.entry);
+                row.to_mut().delegation_truncated = false;
             }
-            record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &data })?;
+            record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &row })?;
         }
         if !self.linked_dispatch.is_empty() {
             record(&mut out, &mut buffer, &mut remaining, Record::LinkedDispatch {
@@ -2053,14 +2053,32 @@ impl Index {
             if !is_sha1(&table.schedule) {
                 return Err("a reuse table's schedule digest is no SHA-1".into());
             }
-            let fits = table.publishable(&mut buffer);
             record(&mut out, &mut buffer, &mut remaining, Record::Reuse {
                 fingerprint: table.fingerprint.clone(), schedule: table.schedule.clone(), evicted: table.evicted,
                 leaf: partition != 0,
-                evaluations_refused: table.evaluations_refused, components: fits.len(),
+                evaluations_refused: table.evaluations_refused, components: table.components.len(),
             })?;
-            for data in fits {
-                record(&mut out, &mut buffer, &mut remaining, Record::Component { data })?;
+            for data in &table.components {
+                buffer.clear();
+                let row: BorrowedRecord<'_> = Record::Component { data };
+                serde_json::to_writer(&mut buffer,&row).map_err(|e| e.to_string())?;
+                if buffer.len() < MAX_RECORD_BYTES {
+                    buffer.push(b'\n');
+                    remaining = remaining.checked_sub(buffer.len()).ok_or("index exceeds total byte limit")?;
+                    out.write_all(&buffer).map_err(|e| e.to_string())?;
+                    continue;
+                }
+                if buffer.len() > MAX_COMPONENT_BYTES { return Err("reusable component exceeds byte limit".into()); }
+                let json = String::from_utf8(std::mem::take(&mut buffer)).expect("JSON is UTF-8");
+                let mut tail = json.as_str();
+                count -= 1;
+                while !tail.is_empty() {
+                    let (part,rest) = tail.split_at(tail.floor_char_boundary(MAX_RECORD_BYTES / 3));
+                    count += 1;
+                    if count > MAX_INDEX_RECORDS - 2 { return Err("index exceeds total record limit".into()); }
+                    record(&mut out,&mut buffer,&mut remaining,Record::ComponentPart { json:part.into(), last:rest.is_empty() })?;
+                    tail = rest;
+                }
             }
         }
         // Markers moved off oversize rows never compete with the rows for bytes.
@@ -2083,15 +2101,15 @@ impl Index {
 
     /// QIDX v8 has slot claims but no independent code witnesses. Read the
     /// source record under the normal framing limits, skipping function data.
-    fn read_metadata(mut input: impl BufRead) -> Result<Self, String> {
+    fn read_metadata(mut input: impl BufRead) -> Result<(Self,String), String> {
         #[derive(Deserialize)]
         struct Metadata {
-            kind: String, version: Option<u32>, header: Option<Header>,
+            kind: String, version: Option<u32>, header: Option<Header>, query_digest: Option<String>,
             tables: Option<Vec<DispatchTable>>, entries: Option<Vec<Pc>>,
         }
-        fn first(input: impl BufRead) -> Result<Index, String> {
+        fn first(input: impl BufRead) -> Result<(Index,String), String> {
             let mut rows = Records::<_,Metadata>::new(input);
-            let Some((Metadata { kind, version: Some(version), header: Some(header), .. }, _)) = rows.next()? else {
+            let Some((Metadata { kind, version: Some(version), header: Some(header), query_digest:Some(proof), .. }, _)) = rows.next()? else {
                 return Err("missing index header".into());
             };
             if kind != "header" { return Err("missing index header".into()); }
@@ -2110,7 +2128,7 @@ impl Index {
                     break;
                 }
             }
-            Ok(index)
+            Ok((index,proof))
         }
         if input.fill_buf().map_err(|e| e.to_string())?.first() == Some(&0x1f) {
             first(std::io::BufReader::new(flate2::bufread::MultiGzDecoder::new(input)))
@@ -2124,7 +2142,7 @@ impl Index {
         let within_rows = |remaining: usize| {
             if remaining < TRAILER_ALLOWANCE { Err("index exceeds total byte limit".to_owned()) } else { Ok(()) }
         };
-        let Some((Record::Header { version, header, annotations }, remaining)) = records.next()? else {
+        let Some((Record::Header { version, header, annotations, query_digest }, remaining)) = records.next()? else {
             return Err("missing index header".into());
         };
         within_rows(remaining)?;
@@ -2134,11 +2152,28 @@ impl Index {
         let (mut exports, mut components) = (0, 0);
         let mut reused_digests = BTreeSet::new();
         let mut reused_members = BTreeSet::new();
+        let mut fragments = String::new();
         for line in 2.. {
             let Some((record, remaining)) = records.next()? else {
                 return Err("missing index trailer".into());
             };
+            let record = if let Record::ComponentPart { json,last } = record {
+                within_rows(remaining)?;
+                if json.is_empty() || fragments.len() + json.len() > MAX_COMPONENT_BYTES {
+                    return Err("invalid reusable component extent".into());
+                }
+                fragments.push_str(&json);
+                if !last { continue; }
+                let part = serde_json::from_str::<OwnedRecord>(&fragments).map_err(|e| e.to_string())?;
+                fragments.clear();
+                if !matches!(part,Record::Component { .. }) { return Err("invalid component fragment".into()); }
+                part
+            } else {
+                if !fragments.is_empty() { return Err("interrupted component record".into()); }
+                record
+            };
             match record {
+                Record::ComponentPart { .. } => unreachable!("reassembled above"),
                 Record::Object { data } => {
                     within_rows(remaining)?;
                     index.objects.push(data);
@@ -2237,6 +2272,7 @@ impl Index {
                         row.delegation_truncated |= row.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED));
                     }
                     index.validate()?;
+                    if query_digest != index.query_digest() { return Err("query evidence digest disagrees with archive".into()); }
                     return Ok(index);
                 }
                 Record::Header { .. } => return Err(format!("unexpected index header at line {line}")),
@@ -2367,12 +2403,7 @@ impl FunctionSummary {
         };
         let key = |p: &ParamField| (p.site, p.register, p.offset);
         let step = u128::from(abi.pointer_displacement.word_width(abi.pointer_width).bits() / 8);
-        // Sorted sites imply a minimum number of operations in every
-        // represented block. No two blocks may spend the same operations.
-        let needed: u64 = self.param_fields.chunk_by(|a, b| a.site.0 == b.site.0)
-            .map(|block| 1 + u64::from(block.last().expect("nonempty chunk").site.1)).sum();
         if self.failure.is_some() || !self.inputs.is_sorted() || self.param_fields.len() > MAX_PARAM_FIELDS
-            || needed > u64::from(self.ops)
             || !self.param_fields.is_sorted_by(|a, b| key(a) < key(b))
             || self.param_fields.windows(2).any(|pair| {
                 let (a, b) = (&pair[0], &pair[1]);
@@ -2469,6 +2500,43 @@ impl FunctionSummary {
     }
 
     /// Validate facts that need only this row and the archive header.
+    /// Local and delegated accesses obey the same inventory rules before
+    /// replay, after the join and in a targeted row.
+    fn validate_accesses(&self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> Result<(),String> {
+        for access in &self.accesses {
+            globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", self.entry))?;
+            if access.places > MAX_ACCESS_PLACES {
+                return Err(format!("access in {}: invalid placed access", self.entry));
+            }
+            if access.guarded && !self.effects.guarded {
+                return Err(format!("access in {}: a guarded access in an unguarded row", self.entry));
+            }
+            if access.site.is_some() && access.source.is_some_and(|s| s.0 != self.entry.0) {
+                return Err(format!("access in {}: inconsistent source context",self.entry));
+            }
+            if let Some(reg) = access.index_register && (access.write || access.cell || access.stride <= 0
+                || access.index_kind.as_deref() != Some("value") || access.site.is_none() || !matches!(access.width,32 | 64)
+                || model.is_none_or(|(l,_)| l.register(ir_core::ast::RegId(reg)).is_none())) {
+                return Err(format!("invalid table entry-register provenance in {}",self.entry));
+            }
+        }
+        // A delegated witness is a callee's site, never a place of this row.
+        for delegated in &self.delegated_accesses {
+            let access = &delegated.access;
+            globals::Form::validate(access).map_err(|e| format!("delegated access in {}: {e}", self.entry))?;
+            if access.local_guard_upper.is_some() {
+                return Err(format!("delegated access of {} carries a local branch guard", self.entry));
+            }
+            if access.places != 0 {
+                return Err(format!("delegated access of {} carries a placed-access count", self.entry));
+            }
+            if access.index_register.is_some() || access.site.is_some() {
+                return Err(format!("delegated access of {} carries local source provenance", self.entry));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
         function.validate_refs()?;
@@ -2493,6 +2561,7 @@ impl FunctionSummary {
         }
         function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
         function.validate_fields(query::register_model(header))?;
+        function.validate_accesses(query::register_model(header))?;
         function.validate_numeric(query::register_model(header))?;
         function.validate_dependencies()?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
@@ -2585,30 +2654,10 @@ impl FunctionSummary {
         if function.failure.is_some() && function.calls.iter().any(|e| e.reads.is_some()) {
             return Err(format!("failed caller {} cannot certify continuation reads", function.entry));
         }
-        for access in &function.accesses {
-            globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", function.entry))?;
-            if access.places > MAX_ACCESS_PLACES {
-                return Err(format!("access in {}: invalid placed access", function.entry));
-            }
-            if access.guarded && !function.effects.guarded {
-                return Err(format!("access in {}: a guarded access in an unguarded row", function.entry));
-            }
-        }
         // Publishing a return fixed to one link mode makes every caller's view unknown.
         let unconditional = function.effects.unresolved_indirect && function.effects.unknown_read && function.effects.unknown_write;
         if function.effects_mode.is_some() && (function.failure.is_some() || !unconditional) {
             return Err(format!("link-mode effects of {} in a failed row or a row with known effects", function.entry));
-        }
-        // A delegated witness is a callee's site, never a place of this row.
-        for delegated in &function.delegated_accesses {
-            globals::Form::validate(&delegated.access)
-                .map_err(|e| format!("delegated access in {}: {e}", function.entry))?;
-            if delegated.access.local_guard_upper.is_some() {
-                return Err(format!("delegated access of {} carries a local branch guard", function.entry));
-            }
-            if delegated.access.places != 0 {
-                return Err(format!("delegated access of {} carries a placed-access count", function.entry));
-            }
         }
         if !function.unlisted.is_empty() && function.failure.is_some() {
             return Err(format!("unlisted places of {} in a failed row", function.entry));
@@ -2744,6 +2793,9 @@ impl Index {
                 return Err(format!("duplicate index function entry {}", function.entry));
             }
             function.validate_row(header)?;
+        }
+        if let Some((_,abi)) = query::register_model(header) {
+            numeric::validate(self,abi)?;
         }
         let linked = &header.semantic_contract.linked_exports;
         let mut witness_images = BTreeSet::new();
