@@ -112,6 +112,8 @@ macro_rules! query_usage {
         --xrefs TARGET | --refs-from FUNC | --call-sites TARGET\n      \
         --field-accesses SELECTOR [--offset +0xN] [--reads-only|--writes-only]\n      \
         --field-writers SELECTOR [--offset +0xN]  Shorthand for --field-accesses with --writes-only\n      \
+        --field-deps TARGET [--offset +0xN] [--direction backward|forward]\n        \
+            [--effect decrease|increase|zero|any] [--hops N]  Payload dependencies (1 hop by default, max 16)\n      \
         --layout SELECTOR          Observed fields of a global, table, or function (optional :rN input)\n      \
         --touches LANDMARK [--touches LANDMARK ...] [--hops N]  Intersect direct callers (default 2)\n      \
         LANDMARK: global, range, function, or SELECTOR+0xN; --trace filters observed entry PCs\n      \
@@ -281,6 +283,8 @@ pub struct IndexOptions {
     witnesses: WitnessOptions,
     max_depth: Option<usize>,
     hops: Option<usize>,
+    dep_direction: Option<&'static str>,
+    dep_effect: Option<&'static str>,
     landmarks: Vec<String>,
     /// `--format json` with a query that supports structured output.
     json: bool,
@@ -452,6 +456,20 @@ impl IndexOptions {
                     if result.queries.iter().any(|(q, _)| q == flag) { result.landmarks.push(landmark); }
                     else { result.queries.push((flag.into(), Some(landmark))); }
                 }
+                "--direction" => {
+                    let direction = match value()?.to_str() {
+                        Some("forward") => "forward", Some("backward") => "backward",
+                        _ => return Err("--direction expects forward or backward".into()),
+                    };
+                    if result.dep_direction.replace(direction).is_some() { return Err("repeated --direction".into()); }
+                }
+                "--effect" => {
+                    let effect = match value()?.to_str() {
+                        Some("decrease") => "decrease", Some("increase") => "increase", Some("zero") => "zero", Some("any") => "any",
+                        _ => return Err("--effect expects decrease, increase, zero or any".into()),
+                    };
+                    if result.dep_effect.replace(effect).is_some() { return Err("repeated --effect".into()); }
+                }
                 "--hops" => {
                     let hops = value()?.to_str().and_then(|s| s.parse().ok()).ok_or("--hops expects a nonnegative decimal depth")?;
                     if result.hops.replace(hops).is_some() { return Err("repeated --hops".into()); }
@@ -475,7 +493,7 @@ impl IndexOptions {
                     result.queries.push((flag.into(), count));
                 }
                 "--who-touches" | "--global-struct" | "--callers" | "--callees"
-                | "--field-accesses" | "--field-writers" | "--layout"
+                | "--field-accesses" | "--field-writers" | "--field-deps" | "--layout"
                 | "--find" | "--function" | "--address" | "--transitive-effects" | "--explain-unknown"
                 | "--xrefs" | "--refs-from" | "--call-sites" => {
                     let query = value()?
@@ -623,12 +641,17 @@ impl IndexOptions {
         if result.max_depth.is_some() && !reach {
             return Err("--max-depth requires --transitive-effects or --call-paths".into());
         }
-        if result.hops.is_some() && !result.queries.iter().any(|(q, _)| q == "--touches") {
-            return Err("--hops requires --touches".into());
+        let deps = result.queries.iter().any(|(q, _)| q == "--field-deps");
+        if !deps && (result.dep_direction.is_some() || result.dep_effect.is_some()) {
+            return Err("--direction and --effect require --field-deps".into());
+        }
+        if deps && result.hops.is_some_and(|h| h > 16) { return Err("--field-deps supports at most 16 hops".into()); }
+        if !deps && result.hops.is_some() && !result.queries.iter().any(|(q, _)| q == "--touches") {
+            return Err("--hops requires --touches or --field-deps".into());
         }
         let fields = result.queries.iter().any(|(q, _)| q == "--field-accesses");
         if !globals && (result.witnesses.include_possible || result.witnesses.selector_breakdown
-            || !fields && (result.witnesses.direction != Direction::Any || result.witnesses.offset.is_some())) {
+            || !fields && (result.witnesses.direction != Direction::Any || !deps && result.witnesses.offset.is_some())) {
             return Err("witness filters require --who-touches or --global-struct; direction and offset also support --field-accesses".into());
         }
         if (result.witnesses.all || result.witnesses.limit.is_some())
@@ -747,7 +770,7 @@ impl IndexOptions {
 
     fn query_options(&self) -> QueryOptions<'_> {
         QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth,
-            hops: self.hops, landmarks: &self.landmarks,
+            hops: self.hops, dep_direction: self.dep_direction, dep_effect: self.dep_effect, landmarks: &self.landmarks,
             json: self.json, ..Default::default() }
     }
 

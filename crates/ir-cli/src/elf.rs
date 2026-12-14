@@ -81,6 +81,9 @@ pub struct Executable {
     pub unwind: BTreeMap<u64, u64>,
     /// Code addresses held by init and fini arrays.
     pub constructors: BTreeSet<u64>,
+    /// True only when the loader has no other entry mechanisms and every
+    /// mapped byte is accounted for by the initial pointer scan.
+    pub entry_coverage: bool,
     /// Imports by the address each is bound to.
     pub imports: BTreeMap<u64, String>,
     /// Relocation slot and value for synthetic ABI RTTI vtable address points.
@@ -294,6 +297,7 @@ impl Executable {
             executable_segments,
             function_aliases: BTreeSet::new(),
             constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
+            entry_coverage: false,
             initial_data: Vec::new(),
             writable_segments: Vec::new(),
             relocation_spans: Vec::new(),
@@ -354,19 +358,57 @@ impl Executable {
         if let Some((at, len)) = unwind_header {
             image.unwind = image.unwind_table(at, len);
         }
+        // Even a static image can have loader callbacks (notably IFUNC
+        // resolvers). Without section metadata we cannot inventory them.
+        let mut callbacks_complete = file.sections().next().is_some();
         for section in file.sections() {
             let kind = section.elf_section_header().sh_type(endian);
-            if kind != elf::SHT_INIT_ARRAY && kind != elf::SHT_FINI_ARRAY { continue; }
-            let at = base.wrapping_add(section.address());
+            if matches!(kind,elf::SHT_RELA | elf::SHT_REL | elf::SHT_RELR) { callbacks_complete = false; }
+            if !matches!(kind,elf::SHT_INIT_ARRAY | elf::SHT_FINI_ARRAY | elf::SHT_PREINIT_ARRAY) { continue; }
+            let Some(at) = base.checked_add(section.address()) else { callbacks_complete = false; continue };
             let size = section.size().min(image.bytes(at).map_or(0, |mapped| mapped.len() as u64));
+            callbacks_complete &= size == section.size() && size.is_multiple_of(8);
             for slot in (0..size / 8).map(|n| at + 8 * n) {
                 if let Some(target) = image.word(slot) && image.code_end(target).is_some() {
                     image.constructors.insert(target);
-                }
+                } else { callbacks_complete = false; }
             }
         }
+        // Section headers are optional. Read callbacks from PT_DYNAMIC after
+        // relocation too. Imports, IFUNC resolvers and interposition prevent a
+        // complete entry proof for dynamic images even with these roots.
+        if let Some((at,len)) = dynamic { image.dynamic_roots(at,len); }
+        image.entry_coverage = callbacks_complete && dynamic.is_none() && !interpreter && image.code_end(image.entry.pc).is_some()
+            && image.exports.values().all(Option::is_some) && image.unverified_ranges.is_empty()
+            && image.memory.iter().all(|(start,data)| {
+                let end = *start + data.len() as u64;
+                image.readonly.iter().chain(&image.initial_data).any(|&(lo,hi)| lo <= *start && end <= hi)
+            });
         if image.digest.is_empty() { image.digest = hash(); }
         Ok(image)
+    }
+
+    fn dynamic_roots(&mut self, at:u64, len:u64) {
+        let mut tags = BTreeMap::new();
+        for n in 0..len / 16 {
+            let Some(tag) = self.word(at + 16*n).map(|t| elf::DynamicTag(t as i64)) else { break };
+            if tag == elf::DT_NULL { break; }
+            let Some(value) = self.word(at + 16*n + 8) else { break };
+            if matches!(tag,elf::DT_INIT | elf::DT_FINI) && value != 0
+                && let Some(pc) = self.base.checked_add(value).filter(|pc| self.code_end(*pc).is_some()) {
+                self.constructors.insert(pc);
+            }
+            tags.insert(tag,value);
+        }
+        for (addr,size) in [(elf::DT_PREINIT_ARRAY,elf::DT_PREINIT_ARRAYSZ),
+            (elf::DT_INIT_ARRAY,elf::DT_INIT_ARRAYSZ),(elf::DT_FINI_ARRAY,elf::DT_FINI_ARRAYSZ)] {
+            let (Some(&base),Some(&len)) = (tags.get(&addr),tags.get(&size)) else { continue };
+            let Some(start) = self.base.checked_add(base) else { continue };
+            let count = len.min(self.bytes(start).map_or(0, |s| s.len() as u64)) / 8;
+            for i in 0..count {
+                if let Some(pc) = self.word(start+8*i).filter(|pc| self.code_end(*pc).is_some()) { self.constructors.insert(pc); }
+            }
+        }
     }
 
     /// Apply the dynamic relocations the loader applies: the tables
@@ -1019,6 +1061,7 @@ mod tests {
             relocation_spans: Vec::new(),
             unverified_ranges: Vec::new(),
             unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),
+            entry_coverage: false,
             relocated: 0, unresolved: 0,
             rtti_import_vptrs: BTreeMap::new(),
         }
@@ -1082,6 +1125,18 @@ mod tests {
             bytes[at as usize..at as usize + 8].copy_from_slice(&word.to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn sectionless_dynamic_callbacks_are_loader_roots() -> Result<(),String> {
+        let words = tags(&[(elf::DT_INIT,0x500),(elf::DT_FINI,0x580),(elf::DT_PREINIT_ARRAY,0x600),(elf::DT_PREINIT_ARRAYSZ,8)]);
+        let mut bytes = relro_elf(false,&words);
+        bytes[0x704..0x708].copy_from_slice(&5u32.to_le_bytes());
+        bytes[0x600..0x608].copy_from_slice(&(BASE+0x550).to_le_bytes());
+        let loaded = Executable::load(&bytes,Some(BASE))?;
+        assert_eq!(loaded.constructors,BTreeSet::from([BASE+0x500,BASE+0x550,BASE+0x580]));
+        assert!(!loaded.entry_coverage);
+        Ok(())
     }
 
     #[test]

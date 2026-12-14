@@ -2286,7 +2286,7 @@ fn known_caller_arguments_are_evidence_that_never_changes_the_callee() -> Result
     let alone = summary(&alone, CALLEE);
     assert!(alone.caller_arguments.is_empty());
     let proved = |f: &FunctionSummary| FunctionSummary {
-        caller_arguments: vec![], caller_arguments_incomplete: false, caller_dead: vec![], ..f.clone()
+        caller_ranges: None, caller_arguments: vec![], caller_arguments_incomplete: false, caller_dead: vec![], ..f.clone()
     };
     assert_eq!(proved(seen), proved(alone));
     // No argument evidence became a return value: r0 depends on memory and r1.
@@ -2311,6 +2311,7 @@ fn known_caller_arguments_are_evidence_that_never_changes_the_callee() -> Result
     let seen = summary(&functions, CALLEE);
     assert_eq!(seen.caller_arguments.iter().map(|a| (a.register, a.sites)).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
     assert!(seen.caller_arguments_incomplete);
+    assert!(!seen.caller_ranges.as_ref().expect("direct evidence").callers_closed);
     let (index, _) = snapshot(functions)?;
     let mut out = Vec::new();
     index.query("--function", Some("callee"), &mut out)?;
@@ -2640,7 +2641,8 @@ fn proved_selectors_keep_only_reachable_arms() -> Result<(), String> {
     for pc in [0x1300, 0x1400, CALLEE] {
         // What the known call sites hold is evidence about those sites, not about the callee.
         let proved = |functions: &[FunctionSummary]| FunctionSummary {
-            caller_arguments: Vec::new(), caller_arguments_incomplete: false, caller_dead: Vec::new(), ..summary(functions, pc).clone()
+            caller_ranges: None, caller_arguments: Vec::new(), caller_arguments_incomplete: false,
+            caller_dead: Vec::new(), ..summary(functions, pc).clone()
         };
         assert_eq!(proved(&generic), proved(&functions), "{pc:#x}");
     }
@@ -3705,9 +3707,14 @@ fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), Str
     assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (3, 2));
     assert_eq!(profile.reuse_misses, ReuseMisses { body_changed: 1, unavailable: 1, ..Default::default() });
 
-    // Either an earlier refusal or a conservative current budget check
-    // declines replay, retaining the already classified body change.
+    // An earlier refusal declines replay, retaining the classified body change.
     let preflight = ir_index::ReuseTable { evaluations_refused: true, ..old.clone() };
+    let (again, profile, replayed) = reuse_build(&edited, &v1, None, Some(&preflight))?;
+    assert_eq!((&again, &replayed), (&cold.0, &cold.2));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (0, 5, true));
+    assert_eq!(profile.reuse_misses, ReuseMisses { body_changed: 1, unavailable: 4, ..Default::default() });
+
+    // An unauthenticated budget edit cannot force a late fallback.
     let mut budget = serde_json::to_value(&old.components).map_err(|error| error.to_string())?;
     for record in budget.as_array_mut().ok_or("missing records")? {
         record["trampoline_lookups"] = serde_json::json!(usize::MAX);
@@ -3715,12 +3722,10 @@ fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), Str
     let late = ir_index::ReuseTable {
         components: serde_json::from_value(budget).map_err(|error| error.to_string())?, ..old.clone()
     };
-    for fallback in [preflight, late] {
-        let (again, profile, replayed) = reuse_build(&edited, &v1, None, Some(&fallback))?;
-        assert_eq!((&again, &replayed), (&cold.0, &cold.2));
-        assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (0, 5, true));
-        assert_eq!(profile.reuse_misses, ReuseMisses { body_changed: 1, unavailable: 4, ..Default::default() });
-    }
+    let (again, profile, replayed) = reuse_build(&edited, &v1, None, Some(&late))?;
+    assert_eq!((&again, &replayed), (&cold.0, &cold.2));
+    assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs, profile.reuse_fallback), (0, 5, false));
+    assert_eq!(profile.reuse_misses, ReuseMisses { body_changed: 1, unavailable: 4, ..Default::default() });
 
     // A declared body replaces one, then another declaration replaces it.
     let body = |value: u32| parse(&format!("fn @c() -> () {{\nentry:\n    write_reg[0, bv32] {value}:bv32\n    ret\n}}"));
@@ -3733,17 +3738,16 @@ fn reuse_matches_a_cold_build_and_analyzes_only_what_changed() -> Result<(), Str
     assert_eq!((profile.reused_sccs, profile.reanalyzed_sccs), (4, 1));
     assert_eq!(profile.reuse_misses, ReuseMisses { declaration_changed: 1, ..Default::default() });
 
-    // Control: pretend the old records were derived from the new library.
-    // They pass the input check but give different results from a cold build.
+    // Transplanting fresh input keys must not authenticate old library results.
     let stale: Vec<whole::SccRecord> = records.iter().zip(&swapped.2).map(|(old, new)| {
         let mut record = serde_json::to_value(old)?;
         record["digest"] = serde_json::json!(&new.digest);
         record["inputs"] = serde_json::to_value(new)?["inputs"].clone();
         serde_json::from_value(record)
     }).collect::<Result<_, _>>().map_err(|error| error.to_string())?;
-    let (again, profile, _) = reuse_build(&host, &v2, None, Some(&table(&stale)))?;
-    assert_eq!(profile.reanalyzed_sccs, 0);
-    assert_ne!(again, swapped.0);
+    let (again, profile, replayed) = reuse_build(&host, &v2, None, Some(&table(&stale)))?;
+    assert_eq!(profile.reanalyzed_sccs, 2);
+    assert_eq!((again, replayed), (swapped.0, swapped.2));
     Ok(())
 }
 

@@ -153,6 +153,8 @@ pub struct SccRecord {
     pub(super) uses: BTreeMap<Address, CallerUse>,
     /// Register contents at its members' call sites, in the order observed.
     pub(super) passed: Vec<Passed>,
+    /// All pre-join results, including the uses shared by the component.
+    pub(super) summary_digest: [u8;32],
     /// Type-variant nodes it installed for its callers.
     pub(super) variant_nodes: usize,
     /// Distinct trampoline evaluations its members' code-pointer collection
@@ -161,6 +163,13 @@ pub struct SccRecord {
 }
 
 impl SccRecord {
+    pub(super) fn summary_digest(&self) -> [u8;32] {
+        #[derive(Serialize)]
+        struct Uses<'a>(#[serde(with="pairs")] &'a BTreeMap<Address,CallerUse>);
+        crate::session::sha256::serialized((&self.digest,&self.members,Uses(&self.uses),&self.passed,
+            self.variant_nodes,self.trampoline_lookups))
+    }
+
     /// A replayable record has a digest, members in ascending order, and
     /// valid code-pointer locations.
     pub fn validate(&self, abi: &arch_common::Abi<'_>) -> Result<(), String> {
@@ -177,6 +186,23 @@ impl SccRecord {
         if self.members.is_empty() || self.members.windows(2).any(|pair| pair[0].row.entry >= pair[1].row.entry) {
             return Err(format!("component record {} lists no members, or not in order", self.digest));
         }
+        let mut observed = BTreeMap::new();
+        let mut lanes = std::collections::BTreeSet::new();
+        for p in &self.passed {
+            let (lifter,abi) = model.ok_or("unknown observation register model")?;
+            let reg = ir_core::ast::RegId(p.register);
+            let member = self.members.binary_search_by_key(&p.caller.into(),|m| m.row.entry).ok()
+                .map(|i| &self.members[i]).ok_or("unknown observation caller")?;
+            if !lanes.insert((p.caller,p.block,p.register)) || member.row.failure.is_some()
+                || !member.row.has_call(p.block.0,p.callee.into(),None)
+                || lifter.register(reg).is_none_or(|d| p.value.is_some_and(|v| d.width != v.width()
+                    || v.width().bits() <= 64 && crate::RegisterFact::new(p.register,v).and_then(crate::RegisterFact::domain).is_none())) {
+                return Err("invalid component observation site or register".into());
+            }
+            if abi.is_arg_register(reg) {
+                observed.entry(member.row.entry).or_insert_with(Vec::new).push(p.observation());
+            }
+        }
         for code in self.members.iter().filter_map(|member| member.code.as_ref()) {
             code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
         }
@@ -188,24 +214,28 @@ impl SccRecord {
             if member.row.transitive_globals != crate::GlobalFootprint::default() || member.row.direct_globals != crate::GlobalFootprint::default() {
                 return Err(format!("post-join global footprints in component {}", self.digest));
             }
-            if member.row.delegated_accesses.iter().any(|d| d.access.local_guard_upper.is_some()) {
-                return Err("delegated access carries a local branch guard".into());
-            }
-            for access in member.row.accesses.iter().chain(member.row.delegated_accesses.iter().map(|d| &d.access)) {
-                crate::globals::Form::validate(access)?;
-            }
+            member.row.validate_accesses(model)?;
             if !member.row.fresh_stores.is_empty() || !member.row.publication_stores.is_empty() || !member.row.checked_uses.is_empty()
                 || !member.row.registry_checks.is_empty() || member.row.registry_catalog.is_some() || !member.row.callback_stores.is_empty()
                 || !member.row.confined_loads.is_empty() || member.row.confined_return.is_some()
-                || member.row.indirect_sites.iter().flatten().any(|s| s.evidence.fresh.is_some() || s.evidence.conditions.fresh_unaliased
-                || s.evidence.fat_pointer.is_some() || s.evidence.writer_accounting.is_some() || s.evidence.vptr_immutable_post_ctor.is_some()
-                || s.evidence.writers.iter().any(|w| w.conditions.fresh_unaliased)) {
-                return Err(format!("post-join freshness in component {}", self.digest));
+                || member.row.indirect_sites.is_some() || !member.row.calls.is_empty() {
+                return Err(format!("post-join calls or freshness in component {}", self.digest));
             }
             if !member.row.receiver_stamps.is_empty() || !member.row.method_slots.is_empty() || member.row.method_slots_truncated {
                 return Err(format!("post-join receiver stamps or method slots in component {}", self.digest));
             }
-            member.row.validate_out_writes()?;
+            if member.row.entry_coverage.is_some() || member.row.entry_witness.is_some() || member.row.caller_ranges.is_some()
+                || !member.row.caller_arguments.is_empty() || member.row.caller_arguments_incomplete
+                || !member.row.unknown_callers || !member.row.caller_dead.is_empty()
+                || member.row.declared_callers || member.row.proved_receipt_callers {
+                return Err("post-join caller ranges in component".into());
+            }
+            member.row.validate_values()?;
+            member.row.validate_numeric(model)?;
+            member.row.validate_dependencies()?;
+            if observed.remove(&member.row.entry).unwrap_or_default() != member.row.call_observations {
+                return Err("invalid component call-site numeric evidence".into());
+            }
             member.row.validate_refs()?;
             member.row.call_facts.validate(&member.row, model, member.edges.iter().map(|(_, edge)| edge), false)?;
             if !member.row.call_facts.computed.is_empty() {
@@ -228,7 +258,7 @@ impl SccRecord {
             }
             member.row.validate_fields(model)?;
             member.row.validate_input_observations(conservative)?;
-            if member.row.calls.iter().chain(member.edges.iter().map(|(_, edge)| edge))
+            if member.edges.iter().map(|(_, edge)| edge)
                 .any(|edge| !edge.validate_args(member.row.failure.is_some(), model))
             {
                 return Err(format!("invalid direct call-site arguments in component {}", self.digest));
@@ -245,6 +275,9 @@ impl SccRecord {
                 // export table; here validate the field's scope and shape.
                 export.validate_dispatch_tables(|_, _, _| true)?;
             }
+        }
+        if self.summary_digest != self.summary_digest() {
+            return Err("invalid component summary digest".into());
         }
         Ok(())
     }
@@ -283,10 +316,19 @@ pub(super) struct MemberRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Passed {
+    pub caller: Address,
+    pub block: BlockId,
     pub callee: Address,
     pub register: u16,
     pub value: Option<AbsVal>,
     pub place: Option<Place>,
+}
+
+impl Passed {
+    pub(super) fn observation(&self) -> (u32,crate::Pc,u16,Option<crate::RegisterFact>) {
+        let value = self.value.filter(|v| *v != AbsVal::top(v.width())).and_then(|v| crate::RegisterFact::new(self.register,v));
+        (self.block.0,self.callee.into(),self.register,value)
+    }
 }
 
 /// The digest of a byte string, as lowercase hex.

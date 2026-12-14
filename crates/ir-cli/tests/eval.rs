@@ -1281,14 +1281,11 @@ fn indexed_import_address_is_not_a_concrete_argument() {
     let fixture = Fixture::new(false);
     let mut bytes = fixture::relro_with_external_function();
     bytes[16] = 2; // Fixed placement for the synthetic import namespace.
+    // Plant the synthetic address in MOV EDI so the call operand, numeric
+    // observation and joined caller evidence all describe the same site.
+    bytes[0x1005..0x1009].copy_from_slice(&0x500008u32.to_le_bytes());
     fs::write(&fixture.elf, bytes).expect("ELF with external function");
     fixture::build_index(text(&fixture.elf), text(&fixture.index));
-    fixture.rewrite_index(|archive| {
-        let caller = archive.functions.iter_mut().find(|f| f.name == "first_caller").expect("first caller");
-        let call = caller.calls.iter_mut().find(|call| call.target.1 == fixture::DECRYPT).expect("decoder call");
-        call.args.iter_mut().find(|arg| arg.register == 7).expect("source argument").value =
-            ir_index::CallArgValue::Const { v: 0x500008 };
-    });
     let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt"]);
     assert_eq!(run["call_sites"][0]["verdict"], json!({
         "kind":"Skipped", "reason":"indexed argument rdi is a synthetic import address"
@@ -1485,6 +1482,7 @@ fn batch_provenance_and_eligibility_are_visible_in_json_and_text() {
                 row.declared = true;
                 row.proved_receipt = true;
                 row.linked_library = true;
+                row.return_range = None;
             }
             if row.name == "first_caller" { row.call_args_truncated = true; }
         }

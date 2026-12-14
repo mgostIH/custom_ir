@@ -243,6 +243,7 @@ impl<'a> PeDecoder<'a> {
 }
 
 struct Loaded<'a> {
+    entry_coverage: bool,
     kind: Kind,
     image: Image<'a>,
     decode_admission: super::DecodeAdmission<'a>,
@@ -327,6 +328,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let selected = select(options, |name| elf_symbol(&image, name), |pc| image.code_end(pc))?;
             let starts = image.functions.keys().copied()
                 .chain([image.entry])
+                .chain(image.exports.values().flatten().map(|&pc| Address { context:LONG,pc }))
                 .chain(image.constructors.iter().chain(image.unwind.keys()).map(|&pc| Address { context: LONG, pc }))
                 .filter(|at| image.code_end(at.pc).is_some())
                 .collect();
@@ -346,6 +348,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
                 decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes },
+                entry_coverage:image.entry_coverage,
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
@@ -414,6 +417,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
                 decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes },
+                entry_coverage:false, // PE TLS and exception callbacks are not an exhaustive entry inventory.
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,
                 local_tables: None,
@@ -462,7 +466,7 @@ fn run_loaded(
     out: &mut impl Write, options: &Options, loaded: Loaded<'_>,
     decode: impl Fn(Address, Address) -> Result<Option<Lifted>, String> + Sync,
 ) -> Result<(), String> {
-    let Loaded { kind, image, decode_admission, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, initial_data, leaf_loader, rtti_truncated, local_tables } = loaded;
+    let Loaded { kind, image, decode_admission, entry, starts, mut selected, functions, imports, objects, started, extent, exports, import_refs, dispatch_data, data_ranges, initial_data, leaf_loader, rtti_truncated, local_tables, entry_coverage } = loaded;
     let target = kind.target();
     let abi = target.abi();
     let names = names(functions, imports);
@@ -479,6 +483,7 @@ fn run_loaded(
         let leaf_vtables = leaf_loader.map(|(_, discover)| (ir_index::whole::LeafVtables { word: &word, leaf_end: &leaf_end }, discover));
         return super::index::build(out, options, super::index::Input {
             target, abi, image, roots, names: &names, objects, start: started, extent, exports, imports: import_refs,
+            entry_coverage:entry_coverage && selected.is_empty(),
             verified_entry: &|at| starts.contains(&at),
             decode_admission,
             dispatch_data: &dispatch_data, data_ranges, initial_data: &initial_data, leaf_vtables, rtti_truncated, local_tables,
@@ -506,7 +511,7 @@ fn run_loaded(
     }, decode, true, false)
 }
 
-pub(super) fn mxcsr(assumed: bool) -> ir_index::MxcsrAssumption {
+pub(crate) fn mxcsr(assumed: bool) -> ir_index::MxcsrAssumption {
     if assumed { ir_index::MxcsrAssumption::DefaultControlsAtOpSites } else { ir_index::MxcsrAssumption::Checked }
 }
 

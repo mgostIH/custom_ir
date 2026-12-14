@@ -749,6 +749,61 @@ fn analyze_impl(
         let mut skipped = false;
         let mut imported_widened = false;
         let mut locals = Vec::with_capacity(members.len());
+        // Induction on finite normal returns. During iteration only, a local
+        // edge starts at bottom (no completed calls of smaller depth). Larger
+        // depths join monotonically, then widen. Never export a provisional
+        // no-return or remainder proof; the ordinary pass below rechecks all
+        // exits using only the stabilized numeric postconditions.
+        if guard.is_none() && (members.len() > 1 || edges[members[0]].contains(&members[0])) {
+            use crate::value::{self, ReturnValues};
+            let modes: BTreeMap<_,_> = members.iter().filter_map(|&i| {
+                let a = addresses[i];
+                let interface = &known[&a];
+                if interface.unmodeled || interface.declared_noreturn { return None; }
+                let mode = interface.fixed_writes.as_ref().map(|(bit,_)| *bit);
+                (!interface.opaque || mode.is_some()).then_some((a,mode))
+            }).collect();
+            for (&addr,&mode) in &modes {
+                result.return_values.insert(addr,Arc::new(ReturnValues::from_parts(mode,Vec::new(),Vec::new(),true)));
+            }
+            for round in 0..8 {
+                let mut changed = false;
+                for (&addr,&mode) in &modes {
+                    let old = &result.return_values[&addr];
+                    if old.is_empty() { continue; } // absorbing Top
+                    let f = &fs[&addr];
+                    let frame = &result.frames[&addr];
+                    let preserves = |term: &Term, reg| destination(term).and_then(|a| known.get(&a))
+                        .is_some_and(|callee| callee.preserves(tokens[&addr].bit(term), reg));
+                    let returns = KnownReturns { values:&result.return_values,tokens:&tokens[&addr],receipt_bounds:None };
+                    let calls = value::CallFacts { preserves:Some(&preserves),returns:Some(&returns) };
+                    let next = value::analyze_frame_registers(f,image,abi,None,frame,calls,value::SpillFacts::Origins)
+                        .map(|ranges| value::return_values(f,&ranges,frame,abi,mode,value::RemainderBasis {
+                            trust:value::RemainderTrust::DerivedFromBody,
+                            evidence:value::RemainderEvidence::AbstractInterpretation,
+                            transport:value::RemainderTransport::Local,depends_on_declarations:false,
+                        },|block| dead(addr,block))).unwrap_or_default();
+                    if next.never() { continue; }
+                    let values = next.iter().filter_map(|(reg,v)| {
+                        if old.never() { return Some((reg,v)); }
+                        let prior = old.get(reg).filter(|p| p.width() == v.width())?;
+                        let joined = prior.join(v);
+                        Some((reg,if round >= 2 { prior.widen(joined) } else { joined }))
+                    }).collect();
+                    let joined = ReturnValues::from_parts(mode,values,Vec::new(),false);
+                    if **old != joined { changed = true; result.return_values.insert(addr,Arc::new(joined)); }
+                }
+                if !changed { break; }
+                if round == 7 { // No post-fixpoint within the work bound: widen the component to Top.
+                    for addr in modes.keys() { result.return_values.remove(addr); }
+                }
+            }
+            for addr in modes.keys() {
+                if result.return_values.get(addr).is_some_and(|v| v.never() || v.is_empty()) {
+                    result.return_values.remove(addr);
+                }
+            }
+        }
         let base = result.constraints.count;
         let remaining = limit.saturating_sub(base);
         for &i in &members {

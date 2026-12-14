@@ -1159,6 +1159,7 @@ fn copied_callbacks_replay_and_parallelize_without_closing_mutable_cells() -> Re
     assert_eq!(fs::read(&parallel)?, expected);
     assert_eq!(fs::read(&replay)?, expected);
     let index = read(&serial)?;
+    assert!(index.functions.iter().all(|f| f.entry_coverage.is_none()));
     for (caller, target) in [("use_first", "first_callback"), ("use_second", "second_callback")] {
         let [site] = row(&index, caller).indirect_sites.as_deref().unwrap_or(&[]) else { panic!("expected one site in {caller}") };
         assert_eq!(site.completeness, ir_index::Completeness::Corroborated);

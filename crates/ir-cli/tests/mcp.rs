@@ -509,6 +509,18 @@ fn check_tools_report_index_metadata_only_for_guest_queries() {
     let ir = "fn @identity(%arg: bv8) -> bv8 { entry:\nret %arg\n}";
     let mut mcp = Client::start(&["--elf", elf, "--index", archive]);
     let active = mcp.initialize("2025-11-25");
+    let schema = mcp.request("tools/list",json!({}));
+    for tool in ["check_reach","check_bounds"] {
+        let check = schema["result"]["tools"].as_array().expect("tools").iter().find(|v| v["name"] == tool).expect("check");
+        assert!(check["inputSchema"]["allOf"].as_array().expect("restrictions").iter().any(|r|
+            r["if"]["required"] == json!(["ir"]) && r["then"]["properties"]["use_caller_ranges"]["const"] == false
+                && r["then"]["properties"]["options"]["properties"]["use_caller_ranges"]["const"] == false));
+        let query = if tool == "check_reach" { "entry" } else { "entry:p0" };
+        let plain = mcp.tool(tool,json!({"ir":ir,"query":query}),false);
+        assert_eq!(mcp.tool(tool,json!({"ir":ir,"query":query,"use_caller_ranges":false}),false),plain);
+        let invalid = mcp.request("tools/call",json!({"name":tool,"arguments":{"ir":ir,"query":query,"options":{"use_caller_ranges":true}}}));
+        assert_eq!(invalid["error"]["code"],-32602);
+    }
     for (tool, guest, inline) in [
         ("check_reach", "0x401355", "entry"),
         ("check_bounds", "return:rax", "entry:p0"),
@@ -2138,6 +2150,200 @@ fn arithmetic_prefilter_and_failed_lifts_are_independently_bounded() {
 }
 
 #[test]
+fn static_x86_coverage_distinguishes_control_flushes_data_escapes_and_loader_gaps() {
+    let dir = TempDir::new();
+    let (path, archive) = (dir.join("static.elf"), dir.join("static.index"));
+    let (elf,index) = (path_text(&path),path_text(&archive));
+    let mut image = eval_elf::image();
+    // Only the entry is named by the loader. Both helpers consume EDI;
+    // the second address additionally escapes via a global store.
+    image[0x3510+16..0x3510+24].copy_from_slice(&24u64.to_le_bytes());
+    image[0x1000..0x1400].fill(0);
+    let code = [
+        0x48,0x83,0xec,8,                   // sub rsp,8
+        0xbf,7,0,0,0,0xe8,0x32,0,0,0,       // call 0x401040
+        0xc7,5,0xe8,0x1f,0,0,0x80,0x10,0x40,0, // [0x403000] = 0x401080
+        0xbf,9,0,0,0,0xe8,0x5e,0,0,0,       // call 0x401080
+        0x48,0x83,0xc4,8,0xc3,
+    ];
+    image[0x1000..0x1000+code.len()].copy_from_slice(&code);
+    for at in [0x1040,0x1080] { image[at..at+3].copy_from_slice(&[0x89,0xf8,0xc3]); }
+    let build = |bytes:&[u8]| {
+        fs::write(elf,bytes).expect("image");
+        eval_elf::build_index(elf,index);
+        Index::read(fs::read(index).expect("index").as_slice()).expect("validated static index")
+    };
+    let snapshot = build(&image);
+    let helper = |pc| snapshot.functions.iter().find(|f| f.entry.1 == pc).expect("discovered helper");
+    let direct = helper(0x401040);
+    let escaped = helper(0x401080);
+    assert_eq!(direct.entry_coverage,Some(ir_index::EntryCoverage::Internal),"{:?}",snapshot.functions);
+    assert!(direct.caller_ranges.as_ref().is_some_and(|r| r.callers_closed));
+    assert_eq!(escaped.entry_coverage,Some(ir_index::EntryCoverage::AddressTaken));
+    assert!(escaped.caller_ranges.as_ref().is_some_and(|r| !r.callers_closed));
+
+    // A second direct call lands just before the helper. Its local
+    // fallthrough enters the helper with a different value in EDI.
+    let mut overlap = image.clone();
+    overlap[0x101e..0x1022].copy_from_slice(&0x19u32.to_le_bytes()); // call 0x40103b
+    overlap[0x103b..0x1040].copy_from_slice(&[0xbf,11,0,0,0]);
+    let overlapping = build(&overlap);
+    let helper = overlapping.functions.iter().find(|f| f.entry.1 == 0x401040).expect("direct helper");
+    assert_eq!(helper.entry_coverage,Some(ir_index::EntryCoverage::AddressTaken));
+    assert!(helper.caller_ranges.as_ref().is_some_and(|r| !r.callers_closed));
+    assert!(helper.unknown_callers);
+    // Additional relocation sections (REL/RELA) and non-code callbacks
+    // leave the loader inventory open even for an ET_EXEC without PT_DYNAMIC.
+    for kind in [4u32,9,14,15,16] {
+        let mut bytes = image.clone();
+        bytes[60] = 8;
+        let section = 0x3400 + 7*64;
+        bytes[section+4..section+8].copy_from_slice(&kind.to_le_bytes());
+        bytes[section+16..section+24].copy_from_slice(&0x402000u64.to_le_bytes());
+        bytes[section+24..section+32].copy_from_slice(&0x2000u64.to_le_bytes());
+        bytes[section+32..section+40].copy_from_slice(&8u64.to_le_bytes());
+        assert!(build(&bytes).functions.iter().all(|f| f.entry_coverage.is_none()),"section {kind}");
+    }
+    image[40..48].fill(0);
+    image[60..64].fill(0);
+    assert!(build(&image).functions.iter().all(|f| f.entry_coverage.is_none()));
+}
+
+#[test]
+fn numeric_consumers_withhold_static_only_import_bytes_and_mismatched_code_scopes() {
+    let dir = TempDir::new();
+    let (path, archive) = (dir.join("admission.elf"),dir.join("admission.index"));
+    let (elf,index) = (path_text(&path),path_text(&archive));
+    for synthetic in [true,false] {
+        let image = if synthetic { eval_elf::relro_with_external_function() } else { eval_elf::image() };
+        fs::write(elf,image).expect("image");
+        eval_elf::build_index(elf,index);
+        let mut snapshot = Index::read(fs::read(index).expect("archive").as_slice()).expect("index");
+        assert!(snapshot.functions.iter().any(|f| f.name == "decrypt" && f.caller_ranges.is_some()));
+        if !synthetic {
+            snapshot.header.semantic_contract.admission.code_sha256 = Some([7;32]);
+            snapshot.write(File::create(index).expect("rewrite")).expect("altered code admission");
+        }
+        let check = eval_elf::invoke(&["check","--elf",elf,"--symbol","decrypt","--bounds","return:rax",
+            "--index",index,"--use-caller-ranges"]);
+        assert!(!check.status.success() && String::from_utf8_lossy(&check.stderr).contains("assumptions"),"{check:?}");
+        let report:Value = serde_json::from_str(&cli_output(&["audit",index,"--elf",elf,"--arithmetic-anomalies",
+            "--function","decrypt","--format","json"])).expect("audit");
+        assert_eq!(report["numeric_admitted"],false,"{report}");
+        assert_eq!(report["range_inspections"],json!([]));
+        assert_eq!(report["return_ranges"],json!([]));
+    }
+}
+
+#[test]
+fn conditional_entry_premises_and_audit_witnesses_match_cli() {
+    let dir = TempDir::new();
+    let (path, archive) = (dir.join("ranges.elf"), dir.join("ranges.index"));
+    let (elf,index) = (path_text(&path),path_text(&archive));
+    let mut image = eval_elf::image();
+    // All three calls pass 6 or 8 in ESI. Return RSI unless zero; that
+    // branch reaches a divide-by-zero only at an unconstrained entry.
+    image[0x10c0..0x10cd].copy_from_slice(&[0x85,0xf6,0x74,4,0x48,0x89,0xf0,0xc3,0x31,0xd2,0xf7,0xf6,0xc3]);
+    fs::write(elf,image).expect("image");
+    eval_elf::build_index(elf,index);
+    let mut client = Client::start(&["--index",index,"--elf",elf]);
+    client.initialize("2025-11-25");
+    for (flag,tool,query) in [("--reach","check_reach","0x4010c8"),("--bounds","check_bounds","return:rax")] {
+        for conditional in [false,true] {
+            let mut args = vec!["check","--elf",elf,"--symbol","decrypt",flag,query,"--format","json"];
+            if conditional { args.extend(["--index",index,"--use-caller-ranges"]); }
+            let run = eval_elf::invoke(&args);
+            let cli = String::from_utf8(run.stdout).expect("CLI UTF-8");
+            assert_tool_bytes(&client.tool(tool,json!({"target":"decrypt","query":query,"format":"json",
+                "use_caller_ranges":conditional}),false),&cli);
+            let result:Value = serde_json::from_str(&cli).expect("receipt");
+            let premise = &result["contract"]["caller_ranges"];
+            if conditional {
+                assert_eq!(premise["scope"],"observed_callers_only","{result}");
+                assert_eq!(premise["callers_closed"],false);
+                assert_eq!(premise["sites"],3);
+                assert_eq!(premise["image_sha1"],result["subject"]["source"]["sha1"]);
+            } else { assert!(premise.is_null()); }
+            if flag == "--reach" {
+                assert_eq!(result["verdict"],if conditional { "refuted" } else { "holds" },"{result}");
+            } else {
+                assert_eq!(result["observations"][0]["outer"]["unsigned"] == json!([6,8]),conditional,"{result}");
+            }
+        }
+    }
+    let report = cli_output(&["audit",index,"--elf",elf,"--arithmetic-anomalies","--function","decrypt","--format","json"]);
+    assert_tool_bytes(&client.tool("audit",json!({"mode":"arithmetic_anomalies","functions":["decrypt"],"format":"json"}),false),&report);
+    let report:Value = serde_json::from_str(&report).expect("report");
+    assert_eq!(report["div_zeros"][0]["matches_caller_ranges"],false,"{report}");
+    assert_eq!(report["div_zeros"][0]["callers_closed"],false);
+    assert_eq!(report["conditional_edges"][0]["callers_closed"],false);
+    assert_eq!(report["conditional_edge_count"],1);
+    assert_eq!(report["conditional_omitted"],0);
+    assert_eq!(report["conditional_truncated"],false);
+    let mismatched = eval_elf::invoke(&["check","--elf",elf,"--symbol","decrypt","--reach","return","--index",index,
+        "--use-caller-ranges","--assume-default-mxcsr"]);
+    assert!(!mismatched.status.success() && String::from_utf8_lossy(&mismatched.stderr).contains("assumptions"));
+    client.finish();
+
+    // Add a zero-length site and a competing unconstrained witness.
+    let mut bytes = fs::read(elf).expect("image");
+    bytes[0x100a..0x100e].copy_from_slice(&0u32.to_le_bytes());
+    bytes[0x1150..0x1155].copy_from_slice(&[0x31,0xd2,0xf7,0xf7,0xc3]);
+    fs::write(elf,bytes).expect("image");
+    eval_elf::build_index(elf,index);
+    let report = cli_output(&["audit",index,"--elf",elf,"--arithmetic-anomalies","--function","opaque",
+        "--function","decrypt","--max-results","1","--format","json"]);
+    let report:Value = serde_json::from_str(&report).expect("report");
+    assert_eq!(report["div_zero_count"],2,"{report}");
+    assert_eq!(report["div_zeros"][0]["matches_caller_ranges"],true,"{report}");
+}
+
+#[test]
+fn audit_separates_conditional_cap_and_matched_normal_returns() {
+    let dir = TempDir::new();
+    let (path, archive) = (dir.join("audit.elf"),dir.join("audit.index"));
+    let (elf,index) = (path_text(&path),path_text(&archive));
+    let mut image = eval_elf::image();
+    // Two distinct tests are dead only for the observed ESI values (6,8).
+    image[0x10c0..0x10cc].copy_from_slice(&[0x85,0xf6,0x74,6,0x83,0xfe,9,0x73,2,0xc3,0xc3,0xc3]);
+    // Direct call to masked_result. Its return is in [0,31]; the comparison
+    // against 32 cannot fail on any normal continuation.
+    image[0x1000..0x1014].copy_from_slice(&[0x48,0x83,0xec,8,0xe8,0x47,3,0,0,0x48,0x83,0xc4,8,0x83,0xf8,32,0x73,1,0xc3,0xc3]);
+    fs::write(elf,image).expect("image");
+    eval_elf::build_index(elf,index);
+    let run = |function| -> Value { serde_json::from_str(&cli_output(&["audit",index,"--elf",elf,"--arithmetic-anomalies",
+        "--function",function,"--max-results","1","--format","json"])).expect("audit") };
+    let report = run("decrypt");
+    assert_eq!(report["conditional_edge_count"],2,"{report}");
+    assert_eq!(report["conditional_omitted"],1);
+    assert_eq!(report["conditional_truncated"],true);
+    let report = run("first_caller");
+    assert_eq!(report["dead_edge_count"],0,"{report}");
+    assert_eq!(report["conditional_edge_count"],1,"{report}");
+    let edge = &report["conditional_edges"][0];
+    assert_eq!(edge["private_stack"],true);
+    assert_eq!(edge["return_ranges"],true);
+    assert_eq!(edge["normal_continuation_no_reentry"],true);
+    assert_eq!(edge["caller_ranges"],false);
+    assert_eq!(report["return_ranges"][0][2],json!([0,0x401350]));
+
+    // Keep the normal range, but visit the caller's comparison with EAX=32
+    // inside the callee. This direct target is not a call of first_caller.
+    let mut image = fs::read(elf).expect("image");
+    let callee = [0x48,0x83,0xec,8,0xb8,32,0,0,0,0xe8,0xaf,0xfc,0xff,0xff,
+        0x48,0x83,0xc4,8,0x83,0xe0,31,0xc3];
+    image[0x1350..0x1350+callee.len()].copy_from_slice(&callee);
+    let symbol = image[0x3600..0x3900].as_chunks_mut::<24>().0.iter_mut()
+        .find(|s| s[8..16] == 0x401350u64.to_le_bytes()).expect("callee symbol");
+    symbol[16..24].copy_from_slice(&(callee.len() as u64).to_le_bytes());
+    fs::write(elf,image).expect("reentrant image");
+    eval_elf::build_index(elf,index);
+    let report = run("first_caller");
+    assert_eq!(report["dead_edge_count"],0,"{report}");
+    assert_eq!(report["conditional_edges"][0]["normal_continuation_no_reentry"],true,"{report}");
+}
+
+#[test]
 fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     let dir = TempDir::new();
     let elf_path = dir.join("planted.elf");
@@ -2167,6 +2373,8 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     // Same dispatch through a mask: no local branch excludes slot 2.
     bytes[0x1000..0x100e].copy_from_slice(&[0x83, 0xe7, 1, 0x48, 0x8b, 0x04, 0xfd,
         0x40, 0x20, 0x40, 0, 0xff, 0xd0, 0xc3]);
+    // One observed call with EDI=1 into the masked dispatcher.
+    bytes[0x1080..0x108b].copy_from_slice(&[0xbf,1,0,0,0,0xe8,0x76,0xff,0xff,0xff,0xc3]);
     fs::write(elf, bytes).expect("write planted ELF");
     eval_elf::build_index(elf, index);
     let mut mcp = Client::start(&["--index", index, "--elf", elf]);
@@ -2221,7 +2429,38 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     assert_eq!(rom["ram_targets"][0]["guard"], "guarded_locally");
     let masked = cli_output(&["audit", index, "--rom-table-targets", "--elf", elf, "--function", "first_caller"]);
     assert_tool_bytes(&mcp.tool("audit", json!({"mode":"rom_table_targets", "functions":["first_caller"], "format":"text"}), false), &masked);
-    assert!(masked.contains("unguarded_or_caller_bound"), "{masked}");
+    assert!(masked.contains("observed_callers_only"), "{masked}");
+
+    for scope in [true,false] {
+        let mut mismatched = Index::read(fs::read(index).expect("archive").as_slice()).expect("index");
+        let contract = &mut mismatched.header.semantic_contract;
+        if scope { contract.admission.code_sha256 = Some([7;32]); }
+        else { contract.assumptions.assume_aligned_loads = true; }
+        let path = dir.join("mismatch.index");
+        mismatched.write(File::create(&path).expect("file")).expect("incompatible admission");
+        let report: Value = serde_json::from_str(&cli_output(&["audit",path_text(&path),"--rom-table-targets",
+            "--elf",elf,"--function","first_caller","--format","json"])).expect("raw table");
+        assert_eq!(report["caller_bound_tables"],0,"{report}");
+        assert_eq!(report["caller_bounds"],json!([]));
+        assert_eq!(report["ram_targets"][0]["target"],0x403000,"{report}");
+        assert_eq!(report["ram_targets"][0]["guard"],"unguarded_or_caller_bound");
+        assert!(report["ram_targets"][0]["caller_bound"].is_null());
+    }
+
+    // Remove the producer's actual bound. The observed caller still passes
+    // one, but that cannot create a two-element table or a RAM-target hit.
+    let mut unbounded = fs::read(elf).expect("image");
+    unbounded[0x1000..0x1003].fill(0x90);
+    let unbounded_path = dir.join("unbounded.elf");
+    let unbounded_index = dir.join("unbounded.index");
+    fs::write(&unbounded_path,unbounded).expect("unbounded dispatcher");
+    eval_elf::build_index(path_text(&unbounded_path),path_text(&unbounded_index));
+    let raw: Value = serde_json::from_str(&cli_output(&["audit",path_text(&unbounded_index),"--rom-table-targets","--elf",
+        path_text(&unbounded_path),"--function","first_caller","--format","json"])).expect("unbounded report");
+    assert_eq!(raw["caller_bound_tables"],1,"{raw}");
+    assert_eq!(raw["unknown_bound_tables"],1);
+    assert_eq!(raw["tables_checked"],0);
+    assert_eq!(raw["ram_target_count"],0);
 
     // C. Blast-radius on `mutate_initial` (writes & reads DATA at 0x403000).
     let cli_blast = cli_output(&["audit", index, "--blast-radius", "--function", "mutate_initial", "--format", "json"]);
@@ -3508,12 +3747,15 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
                 receiver_stamps: vec![stamp(0, 0x7000), stamp(8, 0x7200)], ..Default::default() },
             FunctionSummary { entry: pc(0x2000), name: "SetField".into(), blocks: 2, ops: 4, inputs: vec![0, 1],
                 method_slots: vec![(0x7000, 1)], param_fields: vec![param(false), param(true)],
+                field_deps: vec![ir_index::FieldDep { read:None, write:ir_index::FieldRef::Parameter(1),
+                    effect:ir_index::Mutation::ConstWrite, amount:7 }],
                 input_types: [(0, "ptr -> S0".into())].into(), shapes: vec!["S0 { +4 bv32 R:ptr; +4 bv32 W:ptr; }".into()],
                 ..Default::default() },
             FunctionSummary { entry: pc(0x3000), name: "Handler".into(), blocks: 2, ops: 2,
                 direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
                 accesses: vec![global(0x9000)], calls: vec![
-                    edge(0x3010, 0x2000, vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x107 } }]),
+                    edge(0x3010, 0x2000, vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: 0xa000 } },
+                        CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x107 } }]),
                     edge(0x3020, 0x4000, vec![])], ..Default::default() },
             FunctionSummary { entry: pc(0x4000), name: "Input".into(), blocks: 1, ops: 2,
                 direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
@@ -3567,6 +3809,11 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
                 assert_tool_bytes(&client.tool(tool, request, false), &cli);
                 if format == "json" { serde_json::from_str::<Value>(&cli).expect("query JSON") } else { Value::Null }
             };
+            let deps = compare(&mut client,"query_field_deps",json!({"selector":"0x7000","offset":"+0x4","hops":2,
+                "direction":"backward","effect":"any"}),&["--field-deps","0x7000","--offset","+0x4","--hops","2",
+                    "--direction","backward","--effect","any"]);
+            let bound = compare(&mut client,"query_field_deps",json!({"selector":"0xa000","offset":"+0x4"}),
+                &["--field-deps","0xa000","--offset","+0x4"]);
             let accesses = compare(&mut client, "query_field_accesses",
                 json!({"selector":"Construct","offset":"+0x4","writes_only":true}),
                 &["--field-accesses","Construct","--offset","+0x4","--writes-only"]);
@@ -3578,6 +3825,11 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
             if format == "json" {
                 assert_eq!(accesses["accesses"].as_array().expect("accesses").len(), 2);
                 assert_eq!(accesses["accesses"][0]["provenance"], "direct");
+                assert_eq!(deps["hops"][0]["effect"],"ConstWrite");
+                assert_eq!(bound["hops"][0]["provenance"],"via-dispatcher");
+                assert_eq!(bound["hops"][0]["call"],json!([pc(0x3000),pc(0x3010)]));
+                assert_eq!(accesses["accesses"][0]["effect"],"ConstWrite");
+                assert_eq!(accesses["accesses"][1]["effect"],"ConstWrite");
                 assert_eq!(accesses["accesses"][1]["provenance"], "via-dispatcher");
                 assert_eq!(accesses["accesses"][1]["selector_constants"], json!([[1, 0x107]]));
                 assert_eq!(layout["installations"][1]["stamp"]["offset"], 8);
@@ -3591,6 +3843,9 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
             }
         }
         for (name, arguments) in [
+            ("query_field_deps", json!({"selector":"Construct","hops":17})),
+            ("query_field_deps", json!({"selector":"Construct","index":path})),
+            ("query_field_deps", json!({"selector":"Construct","direction":"--project"})),
             ("query_field_accesses", json!({"selector":null})),
             ("query_field_accesses", json!({"selector":"x","offset":null})),
             ("query_field_accesses", json!({"selector":"x","writes_only":null})),

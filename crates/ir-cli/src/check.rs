@@ -65,6 +65,8 @@ function whose name contains it; --entry takes an absolute loaded address.
 reserved MXCSR bits clear at each modeled SSE instruction; RC and flags stay dynamic.
 
 Queries (repeatable):
+  --index INDEX --use-caller-ranges
+                           condition image --reach/--bounds on observed direct callers only
   --reach bbN|0xPC|return  reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
   --emit-seed FILE         export one replayed image-backed SMT reach witness to a new file
   --bounds bbN:%V          proved unsigned/signed bounds and known bits of %V (exit 0),
@@ -247,7 +249,10 @@ fn explicit_pc(text: &str) -> Option<u64> {
 #[derive(Clone, Copy)]
 enum SeedOutput<'a> { File(&'a Path), Inline }
 
+enum CallerSource<'a> { Archive(&'a Path), Bound(&'a ir_index::Index) }
+
 struct Options<'a> {
+    caller_index: Option<CallerSource<'a>>,
     source: Source<'a>,
     queries: Vec<Query<'a>>,
     limits: Limits,
@@ -271,7 +276,9 @@ pub(crate) struct Subject<'a, 'i> {
     pub(crate) label: String,
     pub(crate) entry: Option<Address>,
     image_sha1: Option<String>,
-    image_base: u64,
+    admission: Option<ir_index::ImageAdmission>,
+    placement: ir_index::ImagePlacement,
+    boot_mapping: Option<ir_index::GlobalRegion>,
     pub(crate) prepared: PreparedFunction<'a, 'i>,
     names: Option<Names>,
     pub(crate) provenance: Provenance,
@@ -338,6 +345,11 @@ impl std::fmt::Display for OpenCfg {
 
 /// Behavior not represented by explicit edges can reach retained machine code.
 pub(super) fn open_transfer(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>) -> Result<Option<OpenCfg>, String> {
+    open_transfer_except(subject,abi,|_,_| false)
+}
+
+pub(super) fn open_transfer_except(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>,
+    mut matched: impl FnMut(BlockId,Address) -> bool) -> Result<Option<OpenCfg>, String> {
     let f = subject.prepared.function();
     let open = |n, reason| {
         let block = BlockId(n as u32);
@@ -363,6 +375,7 @@ pub(super) fn open_transfer(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_
         if matches!(block.term, Term::Call { .. }) {
             // A continuation is not the callee body.
             let Some(target) = destination(&block.term) else { return Ok(Some(open(n, "unresolved indirect call"))); };
+            if matched(BlockId(n as u32),target) { continue; }
             let mut issue = open(n, "opaque direct call may re-enter retained code");
             issue.source = subject.provenance.get(&Site::Term(BlockId(n as u32)))
                 .and_then(|bundle| bundle.first()).map(|inst| inst.address);
@@ -532,6 +545,7 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<ReportSta
                 LiftMode { receipts: if project.is_some() { ReceiptUse::Project } else { ReceiptUse::Check },
                     solver: options.budget.map(|budget| (options.limits, budget)), bounded: true, phase: false })?;
             subject.image_sha1 = Some(crate::inspect::target::hex_digest(arch_common::image_sha1(&rom)));
+            subject.admission = options.caller_index.as_ref().map(|_| cartridge_admission(&cartridge,image.ranges()));
             report(out, options, &subject)
         }
         Source::Bound { .. } => unreachable!("MCP uses the startup-bound runner"),
@@ -543,7 +557,7 @@ fn report_standalone(out: &mut impl Write, options: &Options<'_>, function: Func
     let label = format!("standalone IR (@{})", function.name);
     let prepared = PreparedFunction::new(Cow::Owned(function), &image, None, options.ordinary_ram)?;
     let subject = Subject {
-        label, prepared, names: Some(names), entry: None, image_sha1: None, image_base: 0, provenance: Provenance::new(),
+        label, prepared, names: Some(names), entry: None, image_sha1: None, admission:None, placement:Default::default(), boot_mapping:None, provenance: Provenance::new(),
         reentry_call: None,
         redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
@@ -557,7 +571,7 @@ pub(super) fn check_inline(out: &mut impl Write, (function, names): (Function, N
 ) -> Result<ReportStatus, String> {
     let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
     let options = Options {
-        source: Source::Ir(None), queries: vec![parse_query(flag, query)?], limits: settings.limits,
+        caller_index: None, source: Source::Ir(None), queries: vec![parse_query(flag, query)?], limits: settings.limits,
         budget: Some(&budget), replay_steps: Some(settings.replay_steps), emit_ir: false,
         synthesize: settings.synthesize, telemetry: None, seed: None,
         require_reachable: settings.require_reachable, json: format == crate::format::TextFormat::Json,
@@ -569,12 +583,13 @@ pub(super) fn check_inline(out: &mut impl Write, (function, names): (Function, N
 fn with_n64_subject<T>(options: &Options<'_>, root: crate::n64::CheckRoot,
     use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let crate::n64::CheckRoot { function: f, entry: root, digest, provenance, reentry_call } = root;
+    let crate::n64::CheckRoot { function: f, entry: root, digest, provenance, reentry_call,boot_entry,mapping,admission } = root;
     let image = ReadOnlyImage::new(&[])?;
     let prepared = PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
     let aligned = options.source.aligned();
     let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
-        entry: Some(root), image_sha1: Some(digest), image_base: 0, prepared, names: None, provenance, reentry_call,
+        entry: Some(root), image_sha1: Some(digest), admission:Some(admission), prepared, names: None, provenance, reentry_call,
+        placement:ir_index::ImagePlacement::MappedBoot { entry:boot_entry, memory:ir_index::BootMemory::Mutable }, boot_mapping:Some(mapping),
         redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
         trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new() };
@@ -616,11 +631,30 @@ impl Default for BoundOptions {
 impl BoundImage<'_, '_> {
     pub(super) fn abi(&self) -> &'static arch_common::Abi<'static> { image_abi(self.image) }
 
-    pub(super) fn check(&self, out: &mut impl Write, root: BoundRoot<'_>, flag: &str, query: &str,
-        settings: BoundOptions, format: crate::format::TextFormat,
+    /// The arithmetic lifter uses concrete loader bytes, not the static
+    /// import model. Compute this once, outside the per-function budget.
+    pub(super) fn audit_admission(&self) -> Result<Option<ir_index::ImageAdmission>,String> {
+        Ok(match self.image {
+            Image::Elf(image) => LoadedExecutable::Elf(image).admission(None,&crate::eval::concrete_readonly(self.image)),
+            Image::Pe(image) => LoadedExecutable::Pe(image).admission(None,&crate::eval::concrete_readonly(self.image)),
+            Image::Real { .. } => {
+                let cartridge = self.cartridge.ok_or("numeric facts require a matched cartridge ELF and ROM")?;
+                Some(cartridge_admission(cartridge,cartridge.readonly()))
+            }
+            Image::N64 { image,.. } => {
+                let span = image.kernel_range();
+                Some(ir_index::ImageAdmission::from_ranges(&[ir_analysis::project::CodeRange {
+                    context:arch_mips::MIPS.0,start:span.start,end:span.end }],&[]))
+            }
+        })
+    }
+
+    pub(super) fn check(&self, out: &mut impl Write, root: BoundRoot<'_>, (flag, query): (&str, &str),
+        settings: BoundOptions, format: crate::format::TextFormat, index: Option<&ir_index::Index>,
     ) -> Result<ReportStatus, String> {
         let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
         let mut options = self.options(root, settings, &budget)?;
+        options.caller_index = index.map(CallerSource::Bound);
         options.json = format == crate::format::TextFormat::Json;
         options.queries.push(parse_query(flag, query)?);
         self.prepare_subject(&options, false, |subject| report(out, &options, subject))
@@ -648,7 +682,7 @@ impl BoundImage<'_, '_> {
             let lifter = crate::elf::analysis_lifter(false);
             let spans = crate::eval::concrete_readonly(self.image);
             return with_executable_subject(&options, entry, self.abi(), &spans,
-                (root.clone(), self.image.digest(), self.image.load_base()), (false, None),
+                (root.clone(), self.image.digest(), self.image.placement(), None), (false, None),
                 |root, at| {
                     let mut unit = crate::eval::guard_loader_bytes(self.image, at, || match self.image {
                         Image::Elf(image) => executable::elf_decode(image, root, at, &lifter),
@@ -687,7 +721,7 @@ impl BoundImage<'_, '_> {
             return Err("inlining requires a cartridge image without a project".into());
         }
         Ok(Options {
-            source: Source::Bound { image: self.image, root, aligned, mxcsr },
+            caller_index: None, source: Source::Bound { image: self.image, root, aligned, mxcsr },
             queries: Vec::new(), limits, budget: Some(budget), replay_steps: Some(replay_steps), emit_ir: false, json: false,
             synthesize, telemetry: None, seed: emit_seed.then_some(SeedOutput::Inline),
             require_reachable, private_stack: private_stack || self.receipts.is_some(), ordinary_ram, inline_depth, summaries: None,
@@ -715,6 +749,7 @@ impl BoundImage<'_, '_> {
                     LiftMode { receipts: if receipts.is_some() { ReceiptUse::Project } else { ReceiptUse::Check },
                         solver: options.budget.map(|budget| (options.limits, budget)), bounded: true, phase })?;
                 subject.image_sha1 = Some(digest.clone());
+                subject.admission = options.caller_index.as_ref().map(|_| cartridge_admission(cartridge,readonly.ranges()));
                 use_subject(&subject)
             }
             Image::N64 { image, .. } => {
@@ -726,14 +761,47 @@ impl BoundImage<'_, '_> {
     }
 }
 
+fn cartridge_admission(cartridge:&ExecutableRom<'_, '_>, spans:&[(u64,&[u8])]) -> ir_index::ImageAdmission {
+    // Check discovery admits the executable map, without symbol extents.
+    ir_index::ImageAdmission::from_ranges(&crate::inspect::cartridge_code(cartridge),spans)
+}
+
 enum LoadedExecutable<'a> {
     Elf(&'a crate::elf::Executable),
     Pe(&'a crate::pe::Executable),
 }
 
+impl LoadedExecutable<'_> {
+    fn admission(&self, project:Option<&Project>, spans:&[(u64,&[u8])]) -> Option<ir_index::ImageAdmission> {
+        let (ranges,scopes) = match self {
+            Self::Elf(image) => (image.decode_ranges(),image.decode_scopes()),
+            Self::Pe(image) => (image.decode_ranges(),image.decode_scopes()),
+        };
+        let clipped = project.filter(|p| !p.manifest.code.is_empty()).map(|p| p.intersect_code(&ranges));
+        let admitted = clipped.as_deref().unwrap_or(&ranges);
+        // Replay refuses instructions overlapping synthetic loader bytes.
+        // A digest of nominal code ranges alone does not encode those holes.
+        if admitted.iter().any(|r| {
+            let len = (r.end-r.start) as usize;
+            match self {
+                Self::Elf(image) => image.overlaps_unverified_bytes(r.start,len),
+                Self::Pe(image) => image.overlaps_import_slot(r.start,len),
+            }
+        }) { return None; }
+        Some(ir_index::ImageAdmission::from_scoped_ranges(admitted,&scopes,spans))
+    }
+}
+
 fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bool,
     loaded: LoadedExecutable<'_>, (phase, project): (bool, Option<&Project>), use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
+    let admission = if options.caller_index.is_some() {
+        let spans = match &loaded {
+            LoadedExecutable::Elf(image) => image.eval_readonly(),
+            LoadedExecutable::Pe(image) => image.eval_readonly(),
+        };
+        loaded.admission(project,&project_spans(project,&spans))
+    } else { None };
     let mxcsr_note = if mxcsr { crate::elf::DEFAULT_MXCSR_NOTE } else { "" };
     let label = |kind: Kind, entry: Address, functions: &BTreeMap<Address, (String, u64)>, digest: &str| {
         let name = functions.get(&entry)
@@ -750,7 +818,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
             let spans = project_spans(project, &spans);
             let lifter = crate::elf::analysis_lifter(mxcsr);
             with_executable_subject(options, entry, Kind::Elf.target().abi(), &spans,
-                (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.base), (phase, project),
+                (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.placement(), admission), (phase, project),
                 |root, at| executable::elf_decode(image, root, at, &lifter), use_subject)
         }
         LoadedExecutable::Pe(image) => {
@@ -763,7 +831,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
             let lifter = crate::pe::analysis_lifter(mxcsr);
             let decoder = PeDecoder::new(image, &spans, &lifter, project)?;
             with_executable_subject(options, entry, Kind::Pe.target().abi(), &spans,
-                (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.base), (phase, project),
+                (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.placement(), admission), (phase, project),
                 |root, at| decoder.decode(root, at), use_subject)
         }
     }
@@ -772,10 +840,14 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
 #[allow(clippy::too_many_arguments)]
 fn with_executable_subject<T>(
     options: &Options<'_>, entry: Address, abi: &arch_common::Abi<'_>,
-    spans: &[(u64, &[u8])], (label, digest, image_base): (String, &str, u64), (phase, project): (bool, Option<&Project>),
+    spans: &[(u64, &[u8])], (label, digest, placement, admission): (String, &str, ir_index::ImagePlacement, Option<ir_index::ImageAdmission>),
+    (phase, project): (bool, Option<&Project>),
     mut decode: impl FnMut(Address, Address) -> Result<Option<arch_common::Lifted>, String>,
     use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
+    if admission.is_some_and(|a| a.readonly_sha256 != ir_index::ImageAdmission::from_ranges(&[],spans).readonly_sha256) {
+        return Err("caller-range assumptions disagree with concrete immutable bytes".into());
+    }
     let limits = discovery_limits(true);
     let restricted = project.filter(|project| !project.manifest.code.is_empty());
     let decode = |root, address| {
@@ -793,7 +865,7 @@ fn with_executable_subject<T>(
     let readonly = ReadOnlyImage::new(spans)?;
     let prepared = PreparedFunction::new(Cow::Owned(f), &readonly, options.private_stack.then_some(abi), options.ordinary_ram)?;
     let subject = Subject {
-        entry: Some(entry), image_sha1: Some(digest.to_owned()), image_base, label, prepared, names: None, provenance,
+        entry: Some(entry), image_sha1: Some(digest.to_owned()), placement, admission, boot_mapping:None, label, prepared, names: None, provenance,
         reentry_call: discovered.reentry_call(entry),
         redirected_calls: discovered.take_redirected_calls(entry),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(),
@@ -1109,7 +1181,8 @@ fn lift_with_receipts<'a, 'i>(
                 spec_sha1: record.spec_sha1.clone(), receipt_sha1: record.receipt_sha1.clone(), verification: record.verification.clone() })
         }).collect()
     } else { Vec::new() };
-    Ok(Subject { entry: Some(root), image_sha1: None, image_base: 0, label, prepared, names: None, provenance: final_source, inlined, summarized, retained, windows,
+    Ok(Subject { entry: Some(root), image_sha1: None, admission:None, placement:ir_index::ImagePlacement::Cartridge { load_base:gba_image::ROM },
+        boot_mapping:None, label, prepared, names: None, provenance: final_source, inlined, summarized, retained, windows,
         reentry_call: discovered.discovery().reentry_call(root), redirected_calls: Vec::new(), trampolines: recognized, guarded_calls, receipts })
 }
 
@@ -1307,17 +1380,78 @@ impl Drop for QueryWork<'_> {
     }
 }
 
+pub(super) fn entry_domains(ranges: Option<&ir_index::CallerRanges>) -> Result<Vec<(RegId,AbsVal)>,String> {
+    ranges.into_iter().flat_map(|c| &c.registers).map(|f|
+        Ok((RegId(f.register),f.domain().ok_or("invalid caller range")?))).collect()
+}
+
+#[derive(serde::Serialize)]
+struct CallerPremise<'a> {
+    #[serde(flatten)]
+    ranges: &'a ir_index::CallerRanges,
+    scope: &'static str,
+    image_sha1: &'a str,
+    entry: ir_analysis::Pc,
+    contracts_sha256: String,
+    declared_callers: bool,
+    proved_receipt_callers: bool,
+}
+
+pub(super) fn numeric_assumptions(contract:&ir_index::SemanticContract,placement:ir_index::ImagePlacement,aligned:bool,mxcsr:bool) -> bool {
+    let a = contract.assumptions;
+    contract.placement == placement && a.assume_aligned_loads == aligned && a.assume_default_mxcsr == executable::mxcsr(mxcsr)
+        && !a.private_stack_values && a.memory == ir_core::MemoryContract::Normal
+        && a.memory_bus == ir_index::MemoryBusPolicy::PlainRam && a.frame == FrameContract::AbiPrivateLocals
+}
+
+fn caller_premise<'a>(index: &'a ir_index::Index, subject: &Subject<'_, '_>, source: &Source<'_>) -> Result<CallerPremise<'a>,String> {
+    let contract = &index.header.semantic_contract;
+    let identity = match source {
+        Source::Bound { image,.. } => { image.audit_boot_ranges(&index.header)?; None }
+        Source::Real { .. } => Some(crate::inspect::target::Target::Gba.identity()),
+        Source::N64 { .. } => Some(("mips",O32.name)),
+        Source::Executable { kind,.. } => Some(kind.target().identity()),
+        Source::Ir(_) => return Err("caller ranges require a guest image".into()),
+    };
+    if let Some(target) = identity {
+        Image::check_identity(&index.header,subject.image_sha1.as_deref().ok_or("missing image digest")?,target,subject.placement)?;
+    }
+    let mxcsr = matches!(source,Source::Bound { mxcsr:true,.. } | Source::Executable { assume_default_mxcsr:true,.. });
+    if subject.boot_mapping.is_some_and(|region|
+        contract.memory_regions != [region] || !contract.boot_rodata.is_empty() || contract.admission.readonly_sha256.is_some())
+        || subject.admission != Some(contract.admission)
+        || !numeric_assumptions(contract,subject.placement,source.aligned(),mxcsr) {
+        return Err("caller-range index mapping or analysis assumptions do not match check".into());
+    }
+    let entry = subject.entry.ok_or("caller ranges require a guest entry")?.into();
+    let f = index.functions.iter().find(|f| f.entry == entry).ok_or("function absent from caller-range index")?;
+    let ranges = f.caller_ranges.as_ref().ok_or("no observed caller ranges for this entry")?;
+    Ok(CallerPremise { ranges, scope: if ranges.callers_closed { "closed_callers" } else { "observed_callers_only" },
+        entry, image_sha1: &contract.sha1, contracts_sha256: ir_index::display::contracts_sha256(&index.header).map_err(|e|e.to_string())?,
+        declared_callers:f.declared_callers, proved_receipt_callers:f.proved_receipt_callers })
+}
+
 fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>) -> Result<ReportStatus, String> {
+    let mut session;
+    let premise = match options.caller_index {
+        Some(CallerSource::Archive(path)) => {
+            session = ir_index::WorkspaceSession::open(path)?;
+            Some(caller_premise(session.report_snapshot()?,subject,&options.source)?)
+        }
+        Some(CallerSource::Bound(index)) => Some(caller_premise(index,subject,&options.source)?),
+        None => None,
+    };
+    let ranges = premise.as_ref().map(|p| p.ranges);
     let mut extra_work = (0, 0);
     let mut seed = None;
     if !options.json {
-        return Ok(report_queries(out, options, subject, None, None, &mut extra_work, &mut seed)
+        return Ok(report_queries(out, options, subject, ranges, None, None, &mut extra_work, &mut seed)
             .map_or_else(ReportStatus::QueryError, ReportStatus::Verdict));
     }
     let mut observations = Vec::new();
     let mut detail = Vec::new();
     let mut guards = Vec::new();
-    let result = report_queries(&mut detail, options, subject, Some(&mut observations), Some(&mut guards), &mut extra_work, &mut seed);
+    let result = report_queries(&mut detail, options, subject, ranges, Some(&mut observations), Some(&mut guards), &mut extra_work, &mut seed);
     let (source, entry, isa) = if matches!(options.source, Source::Ir(_)) {
         (json!(crate::standalone::SOURCE), json!(subject.prepared.function().name), "ir")
     } else {
@@ -1376,6 +1510,11 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
         "observations":observations,"termination":"not_applicable",
         "verdict":match &result { Ok(Outcome::Holds)=>"holds", Ok(Outcome::Refuted)=>"refuted", Ok(Outcome::Unknown)=>"unknown", Err(_)=>"error" },
         "error":result.as_ref().err(),"report":String::from_utf8(detail).map_err(|e|e.to_string())?});
+    if let Some(premise) = premise {
+        let mut encoded = Vec::new();
+        ir_index::display::write_address_json(&mut encoded,&premise).map_err(|e|e.to_string())?;
+        record["contract"]["caller_ranges"] = serde_json::from_slice(&encoded).map_err(|e|e.to_string())?;
+    }
     if let Some(seed) = seed { record["seed"] = seed; }
     serde_json::to_writer(&mut *out, &record).map_err(|e| e.to_string())?;
     writeln!(out).map_err(|e|e.to_string())?;
@@ -1404,10 +1543,12 @@ pub(super) fn explain_steps(steps: &[Value]) -> String {
     text
 }
 
-fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, mut records: Option<&mut Vec<Value>>,
+#[allow(clippy::too_many_arguments)]
+fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, ranges: Option<&ir_index::CallerRanges>, mut records: Option<&mut Vec<Value>>,
     mut guards: Option<&mut Vec<Value>>, extra_work: &mut (usize, u64), seed: &mut Option<Value>) -> Result<Outcome, String> {
     let Subject { label, prepared, names, inlined, summarized, retained, trampolines, .. } = subject;
-    let scope = Scope::new(prepared, options.limits);
+    let domains = entry_domains(ranges)?;
+    let scope = Scope::new(prepared, options.limits).with_entry_ranges(&domains)?;
     let scope = if let Some(calls) = &subject.guarded_calls { scope.with_guarded_calls(calls)? } else { scope };
     let scope = options.budget.map_or(scope, |budget| scope.with_solver_budget(budget));
     let scope = options.replay_steps.map_or(scope, |steps| scope.with_replay_steps(steps));
@@ -1418,6 +1559,10 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     let names = names.as_ref();
     let w = |e: std::io::Error| e.to_string();
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;
+    if let Some(c) = ranges {
+        writeln!(out,"Conditional premise: caller_ranges callers_closed={} sites={} {} {:?}", c.callers_closed,c.sites,
+            if c.callers_closed { "closed_callers" } else { "observed_callers_only" },c.registers).map_err(w)?;
+    }
     let image = if readonly.is_empty() { "no immutable bytes" } else { "immutable bytes as ROM tables" };
     let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "no private frame contract" };
     let calls = if subject.uses_receipts() || options.summaries.is_some() {
@@ -2187,7 +2332,8 @@ fn reach_seed(options: &Options<'_>, subject: &Subject<'_, '_>, target: &str, w:
         "width":r.value.width(),"value":hex(&r.value)})).collect::<Vec<_>>();
     let pc = entry.pc | u64::from(isa == "gba" && entry.context == THUMB);
     Ok(json!({"seed_version":1,"provenance":SEED_PROVENANCE,"replayed":true,
-        "entry":format!("{pc:#x}"),"image_sha1":digest,"image_base":format!("{:#x}",subject.image_base),
+        "entry":format!("{pc:#x}"),"image_sha1":digest,"image_base":format!("{:#x}",
+            if matches!(subject.placement,ir_index::ImagePlacement::Cartridge { .. }) { 0 } else { subject.placement.load_base() }),
         "isa":isa,"abi":abi.name,"target":target,"registers":registers,"memory":w.memory,"inputs":inputs,
         "private_stack":subject.prepared.frame().is_some(),"ram":options.ordinary_ram,
         "aligned":options.source.aligned(),"inline_depth":options.inline_depth,
@@ -2272,6 +2418,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     }
     let mut args = args.iter().map(AsRef::as_ref);
     let (mut ir, mut real, mut symbol, mut dir) = (None, false, None, None);
+    let (mut caller_index,mut use_ranges) = (None,false);
     let (mut executable, mut base) = (None, None);
     let mut assume_default_mxcsr = false;
     let (mut emit_ir, mut private_stack, mut inline_depth, mut summaries) = (false, false, 0, None);
@@ -2287,6 +2434,12 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
         let mut value = || args.next().filter(|v| !v.starts_with("--") && !v.is_empty()).ok_or_else(|| format!("{flag} requires a value"));
         match flag {
             "--ir" => ir = Some(Path::new(value()?)),
+            "--index" => {
+                if caller_index.replace(Path::new(value()?)).is_some() { return Err("repeated --index".into()); }
+            }
+            "--use-caller-ranges" => {
+                if std::mem::replace(&mut use_ranges,true) { return Err("repeated --use-caller-ranges".into()); }
+            }
             "--real" => real = true,
             "--n64" => {
                 if rom.replace(Path::new(value().map_err(|_| crate::image_bytes::N64_PATH)?)).is_some() {
@@ -2402,7 +2555,11 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     }
     if telemetry.is_some() && !synthesize { return Err("--tactic-telemetry requires --synthesize".into()); }
     let replay_steps = Some(replay_steps.unwrap_or(DEFAULT_REPLAY_STEPS));
-    Ok(Some((Options { source, queries: Vec::new(), limits, budget: None, replay_steps, emit_ir, seed, require_reachable,
+    if caller_index.is_some() != use_ranges || use_ranges && (matches!(source, Source::Ir(_)) || queries.is_empty()
+        || queries.iter().any(|(q,_)| !matches!(*q,"--reach" | "--bounds"))) {
+        return Err("--use-caller-ranges requires --index INDEX and image-backed --reach or --bounds".into());
+    }
+    Ok(Some((Options { caller_index: caller_index.map(CallerSource::Archive), source, queries: Vec::new(), limits, budget: None, replay_steps, emit_ir, seed, require_reachable,
         json, private_stack, ordinary_ram, inline_depth, summaries, synthesize, telemetry }, queries)))
 }
 
@@ -2670,7 +2827,7 @@ mod tests {
             ret
         }")?;
         let subject = Subject {
-            entry: None, image_sha1: None, image_base: 0, label: "guarded projection".into(),
+            entry: None, image_sha1: None, admission:None, placement:Default::default(),boot_mapping:None, label: "guarded projection".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: Vec::new(), retained: Vec::new(),
             reentry_call: None,
@@ -2682,7 +2839,7 @@ mod tests {
         let limits = Limits { max_calls: 1, ..Limits::default() };
         let budget = SolverBudget::new(limits.max_calls, limits.max_ticks);
         let options = Options {
-            source: Source::Ir(None), queries: vec![Query::Reach("bb2")],
+            caller_index: None, source: Source::Ir(None), queries: vec![Query::Reach("bb2")],
             limits, budget: Some(&budget), replay_steps: None, emit_ir: false, require_reachable: false, json: true,
             synthesize: false, telemetry: None, seed: None,
             private_stack: false, ordinary_ram: false, inline_depth: 0, summaries: None,
@@ -2712,7 +2869,7 @@ mod tests {
             ret
         }")?;
         let subject = Subject {
-            entry: None, image_sha1: None, image_base: 0, label: "inlined caller".into(),
+            entry: None, image_sha1: None, admission:None, placement:Default::default(),boot_mapping:None, label: "inlined caller".into(),
             prepared: PreparedFunction::new(Cow::Owned(f), &image, None, false)?,
             names: None, provenance: Provenance::new(), inlined: vec!["callee".into()],
             reentry_call: None,
@@ -2724,7 +2881,7 @@ mod tests {
             let limits = Limits { max_calls, ..Limits::default() };
             let budget = SolverBudget::new(max_calls, limits.max_ticks);
             let options = Options {
-                source: Source::Ir(None), queries: vec![Query::Reach("return"), Query::Reach("return")],
+                caller_index: None, source: Source::Ir(None), queries: vec![Query::Reach("return"), Query::Reach("return")],
                 limits, budget: Some(&budget), replay_steps: None, emit_ir: false, require_reachable: false, json: true,
                 synthesize: false, telemetry: None, seed: None,
                 private_stack: false, ordinary_ram: false, inline_depth: 1, summaries: None,

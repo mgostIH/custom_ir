@@ -8,6 +8,7 @@ use ir_core::ast::{RegId, Width};
 use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, fmt, io::{self, Write}, ops::Range};
 
 mod lookup;
+pub(crate) mod dependencies;
 pub(crate) mod objects;
 mod reach;
 mod selector_evidence;
@@ -72,6 +73,8 @@ pub(super) struct QueryOptions<'a> {
     /// Call-depth bound of the call-graph queries.
     pub(super) max_depth: Option<usize>,
     pub(super) hops: Option<usize>,
+    pub(super) dep_direction: Option<&'static str>,
+    pub(super) dep_effect: Option<&'static str>,
     pub(super) landmarks: &'a [String],
     pub(super) atlas: Option<&'a objects::Atlas>,
     /// Print structured query output instead of its text view.
@@ -84,7 +87,7 @@ pub(super) struct QueryOptions<'a> {
 pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
     match option {
         "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown" | "--list-functions"
-        | "--field-accesses" | "--layout" | "--touches"
+        | "--field-accesses" | "--field-deps" | "--layout" | "--touches"
         | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--open-breakdown" => true,
         "--who-touches" => witnesses.selector_breakdown,
         _ => false,
@@ -137,6 +140,11 @@ impl Index {
             }
         }
         let result = match option {
+            "--field-deps" => {
+                let (selectors,ordinals) = workspace::Selectors::build(self);
+                return dependencies::Graph::build(self,&ordinals).plan(self,&selectors,required()?,options)?
+                    .render(|i| &self.functions[ordinals[i]],required()?,options,&mut out);
+            }
             "--field-accesses" | "--layout" | "--touches" =>
                 return objects::render(self, &names, option, required()?, options, &mut out),
             "--callers" | "--callees" => self.query_calls(&names, option, required()?, options.include_local, &mut out),

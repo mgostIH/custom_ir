@@ -125,6 +125,8 @@ fn signed_fields_and_abi_names_survive_text_and_json() -> Result<(), String> {
 fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), String> {
     let mut leaf = function(0x100, "Accessor");
     leaf.param_fields = vec![field(0, 4), field(2, 4)];
+    leaf.field_deps = [0,1].map(|i| crate::FieldDep { write:crate::FieldRef::Parameter(i),read:None,
+        effect:crate::Mutation::Computed,amount:0 }).to_vec();
     let bind = |caller: u64, name, base, tail: Vec<(Pc, u32, Option<Pc>)>| {
         let mut f = function(caller, name);
         let callee = if tail.is_empty() { 0x100 } else { 0x500 };
@@ -156,6 +158,7 @@ fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), Str
     assert_eq!(two[1]["witnesses"][0]["calls"], json!([pc(0x408), pc(0x508)]));
     let mut missing = idx.clone();
     missing.functions[0].param_fields.pop();
+    missing.functions[0].field_deps.pop();
     assert!(missing.validate().is_err());
     missing.functions[0].param_fields_truncated = true;
     missing.validate()?;
@@ -212,6 +215,8 @@ fn vptr_is_storage_not_adjustment_and_slot_ordinals_survive() -> Result<(), Stri
     let mut method = function(0x100, "Method");
     method.method_slots.push((0x7000, 3));
     method.param_fields.push(field(0, 4));
+    method.field_deps.push(crate::FieldDep { write:crate::FieldRef::Parameter(0),read:None,
+        effect:crate::Mutation::Computed,amount:0 });
     let mut idx = index(vec![method, ctor]);
     let layout = query(&idx, "--layout", "Ctor", 0)?;
     assert_eq!(layout["methods"], json!([[0x7000, 3, pc(0x100)]]));

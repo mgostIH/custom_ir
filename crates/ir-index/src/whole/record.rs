@@ -224,6 +224,8 @@ fn indexed_access(
         arithmetic: arithmetic(obs.arithmetic),
         bounds: obs.count_bound,
         local_guard_upper: None,
+        index_register: None,
+        site: None,
         index_kind: Some(index_kind(obs.index_kind).into()),
         write: obs.field.access == AccessKind::Store,
         cell: cell_width.is_some(),
@@ -297,6 +299,7 @@ fn record_globals(
     let mut recorded = BTreeSet::new();
     let mut add = |(owner, site), mut access: Access| {
         recorded.insert((owner, site));
+        if let Site::Inst(b, i) = site { access.site = Some((b.0, i as u32)); }
         access.source = source(sources, owner, site);
         if access.source.is_none() { access.local_guard_upper = None; }
         access.guarded = region.effects[&owner].guarded_sites.contains(&site);
@@ -326,8 +329,9 @@ fn record_globals(
                     // The grouping coordinate is not necessarily the encoded base.
                     let base = obs.constant_base.expect("absolute indexed access");
                     let mut access = indexed_access(base, obs.offset, obs.field.offset, indexed.address_width.bits(), None, obs);
-                    if obs.index_kind == IndexKind::Value && obs.count_bound.is_some() && !access.write
+                    if obs.index_kind == IndexKind::Value && !access.write
                         && access.stride > 0 && matches!(access.width, 32 | 64) && let (owner, Site::Inst(block, _)) = at {
+                        access.index_register = fields::index_lane(&fs[&owner], block, obs.index);
                         access.local_guard_upper = analysis.ranges[&owner].local_guard_upper(&fs[&owner], block, obs.index)
                             .filter(|&bound| access.bounds.is_some_and(|(_, hi)| hi <= bound));
                     }
@@ -380,6 +384,7 @@ fn record_globals(
                 match region_geometry(place, None, placed.width, placed.write) {
                     Some(access) => row.accesses.push(Access {
                         source: source(sources, owner, placed.site), places: placed.places,
+                        site: match placed.site { Site::Inst(b, i) => Some((b.0, i as u32)), Site::Term(_) => None },
                         guarded: effects.guarded_sites.contains(&placed.site),
                         type_hint: payload_hint(fs, analysis, layout, owner, placed.site), ..access
                     }),
@@ -795,6 +800,9 @@ pub(super) fn summarize(
         });
     }
     record_globals(fs, sources, analysis, &layout, region, &mut records);
+    for (&entry, row) in &mut records {
+        crate::field_deps::collect(row, &fs[&entry], &analysis.ranges[&entry]);
+    }
     Ok(records)
 }
 

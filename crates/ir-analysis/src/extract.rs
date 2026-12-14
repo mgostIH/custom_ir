@@ -112,10 +112,10 @@ pub fn destination(term: &Term) -> Option<Address> {
 /// A checked architectural link value on the call edge, not its callee's mode.
 /// Equal call terms share a key only if every such site establishes the same bit.
 #[derive(Default)]
-pub(crate) struct CallTokens(BTreeMap<(Address, BlockId), Option<bool>>);
+pub struct CallTokens(BTreeMap<(Address, BlockId), Option<bool>>);
 
 impl CallTokens {
-    pub(crate) fn collect(f: &Function, abi: &Abi<'_>) -> Self {
+    pub fn collect(f: &Function, abi: &Abi<'_>) -> Self {
         let arch_common::ReturnAddress::Interwork { reg: lr } = abi.return_address else { return Self::default() };
         let mut tokens = BTreeMap::new();
         for b in &f.blocks {
@@ -140,7 +140,7 @@ impl CallTokens {
         Some((destination(term)?, continuation.block))
     }
 
-    pub(crate) fn bit(&self, term: &Term) -> Option<bool> {
+    pub fn bit(&self, term: &Term) -> Option<bool> {
         *self.0.get(&Self::at(term)?)?
     }
 }
