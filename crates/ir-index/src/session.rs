@@ -142,7 +142,10 @@ impl WorkspaceSession {
                     }
                     stats.as_deref().expect("computed stats")
                 }
-                Backing::Seekable(snapshot) => snapshot.stats.as_bytes(),
+                Backing::Seekable(snapshot) => {
+                    snapshot.require_certificate()?;
+                    snapshot.stats.as_bytes()
+                }
             };
             return out.write_all(stats).map_err(|e| e.to_string());
         }

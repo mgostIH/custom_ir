@@ -327,7 +327,7 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     body.extend(dispatch(24));
     body.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
     pdata(LOCAL, put(LOCAL, &body), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
-    pdata(OTHER_MEMBER, put(OTHER_MEMBER, &[0xb8, 7, 0, 0, 0, 0xc3]), &[1, 0, 0, 0]); // eax = 7
+    pdata(OTHER_MEMBER, put(OTHER_MEMBER, &[0x89, 0xc8, 0x90, 0x90, 0x90, 0xc3]), &[1, 0, 0, 0]); // eax = ecx
     image.exports.push(pe_fixture::Export { name: Some("inside"), ordinal: 1, target: pe_fixture::ExportTarget::Code(INTERIOR_EXPORT) });
     let direct = |at, callee, mut body: Vec<u8>| {
         let next = at + body.len() as u32 + 5;
@@ -363,8 +363,8 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     pdata(MUTATING_HELPER, put(MUTATING_HELPER, &helper), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
 
     // This catalog caller discards the result; the separate leaf tail does not.
-    let mut caller = vec![0x48, 0x83, 0xec, 0x28, 0xe8];
-    caller.extend((OTHER_MEMBER as i32 - (CATALOG_CALLER + 9) as i32).to_le_bytes());
+    let mut caller = vec![0x48, 0x83, 0xec, 0x28, 0xb9, 7, 0, 0, 0, 0xe8]; // ecx = 7
+    caller.extend((OTHER_MEMBER as i32 - (CATALOG_CALLER + 14) as i32).to_le_bytes());
     caller.extend([0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
     pdata(CATALOG_CALLER, put(CATALOG_CALLER, &caller), &[1, 4, 1, 0, 4, 0x42, 0, 0]);
     put(ZERO, &[0x33, 0xc0, 0xc3]);
@@ -462,7 +462,21 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     assert!(restricted.functions.iter().all(|f| f.method_slots.is_empty()));
     let callee = catalog.functions.iter().find(|f| f.entry.1 == va(OTHER_MEMBER)).expect("catalog callee");
     assert!(callee.caller_dead.contains(&0), "{callee:?}");
-    assert!(row(OTHER_MEMBER).expect("merged callee").caller_dead.is_empty());
+    assert!(callee.caller_ranges.as_ref().is_some_and(|r| r.sites == 1 && r.registers.iter().any(|f| f.unsigned == (7,7))));
+    let merged = row(OTHER_MEMBER).expect("merged callee");
+    assert!(merged.caller_dead.is_empty() && merged.caller_arguments_incomplete);
+    assert!(merged.caller_arguments.iter().any(|a| a.sites == 2 && a.constants == [7] && a.value.is_none()));
+    let cold = scratch.0.join("cold.index");
+    let warm = scratch.0.join("warm.index");
+    custom_ir(&["pe", path_arg(&exe), "--index-all", "--index-reusable", "--index-out", path_arg(&cold)]);
+    custom_ir(&["pe", path_arg(&exe), "--index-all", "--index-reusable", "--reuse-index", path_arg(&cold),
+        "--jobs", "12", "--index-out", path_arg(&warm)]);
+    let cold = fs::read(cold)?;
+    let warm = fs::read(warm)?;
+    assert_eq!(cold, warm);
+    for bytes in [&cold, &warm] {
+        assert_eq!(Index::read(bytes.as_slice())?.functions.iter().find(|f| f.entry == merged.entry), Some(merged));
+    }
     let callers = custom_ir(&["query", path_arg(&scratch.0.join("j1.index")), "--callers", &format!("{:#x}", va(OTHER_MEMBER))]);
     assert!(callers.contains(&format!("{:#x}/ctx0 via", va(TAIL))) && !callers.contains("caller-dead outputs"), "{callers}");
 

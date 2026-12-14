@@ -67,6 +67,20 @@ pub(super) struct ArgumentUse {
 }
 
 impl ArgumentUse {
+    pub(super) fn resume(arg: CallerArgument) -> Self {
+        Self {
+            sites: arg.sites,
+            value: Some(arg.value.and_then(RegisterFact::domain)),
+            constants: arg.constants.into_iter().collect(),
+            constants_truncated: arg.constants_truncated,
+            nonconstant: arg.nonconstant_sites,
+            origins: arg.origins.into_iter().map(|origin| {
+                (ArgumentOrigin { sites: 0, bounds: None, ..origin }, (origin.sites, origin.bounds))
+            }).collect(),
+            origins_truncated: arg.origins_truncated,
+        }
+    }
+
     pub(super) fn observe(&mut self, value: Option<AbsVal>, place: Option<Place>) {
         let value = value.filter(|value| *value != AbsVal::top(value.width()) && value.width().bits() <= 64);
         self.sites = self.sites.saturating_add(1);

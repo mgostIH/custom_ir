@@ -1101,8 +1101,10 @@ pub(super) fn join(
             }
         };
         if !targets.is_empty() && (leaf.is_some() || row.reason.is_none()) { row.reason = Some(generic_reason.into()); }
+        row.evidence.receiver_scan = (scoped && !slot_scan_capped).then_some(crate::ReceiverScan::Scoped);
         let callback_cap = cap.saturating_sub(row.evidence.writers.len());
         if let Some((merged, initial, abi_targets)) = callback_targets(owner.1, site, callback_cap, Some(&targets), row) {
+            if merged != targets { row.evidence.receiver_scan = None; }
             abi_only.extend(abi_targets);
             initial_only.extend(initial);
             targets = merged;
@@ -1110,16 +1112,19 @@ pub(super) fn join(
         }
         // A capped catalog scan cannot exclude targets, but it does not
         // invalidate a leaf already corroborated without an open-call premise.
-        if let Some(leaf::Answer { target, writer, conditions, reason, relay, .. }) = leaf
-            && (!budget_empty || reason != leaf::CONDITIONAL_REASON)
+        if let Some(leaf::Answer { target, writer, conditions, receiver, relay, .. }) = leaf
+            && (!budget_empty || receiver != leaf::Receiver::Conditional)
             && fits(&targets, target)
             && let Some(merged) = union_targets(&targets, BTreeSet::from([target]), |work| callback_index.charge(work))
         {
             let competing = targets.iter().any(|&candidate| candidate != target);
-            row.reason = Some(match reason {
-                leaf::CONDITIONAL_REASON if slot_scan_capped => generic_reason,
-                leaf::REASON if slot_scan_capped || competing => leaf::MIXED_REASON,
-                reason => reason,
+            row.evidence.receiver_scan = (receiver == leaf::Receiver::Installed && !slot_scan_capped && !competing)
+                .then_some(crate::ReceiverScan::StructuralLeaf);
+            row.reason = Some(match receiver {
+                leaf::Receiver::Conditional if slot_scan_capped => generic_reason,
+                leaf::Receiver::Conditional => leaf::CONDITIONAL_REASON,
+                leaf::Receiver::Installed if row.evidence.receiver_scan.is_some() => leaf::REASON,
+                leaf::Receiver::Installed | leaf::Receiver::External => leaf::MIXED_REASON,
             }.into());
             if let Some(relay) = relay { leaf_relays.entry(owner.0).or_default().push((site.block, relay)); }
             row.evidence.writers_truncated |= multiple.contains(&(writer.base.wrapping_sub_signed(offset), vptr));
@@ -1127,7 +1132,7 @@ pub(super) fn join(
             else { row.evidence.writers_truncated = true; }
             join_conditions(&mut row.evidence.conditions, writer.conditions);
             join_conditions(&mut row.evidence.conditions, conditions);
-            if reason == leaf::CONDITIONAL_REASON {
+            if receiver == leaf::Receiver::Conditional {
                 if !targets.contains(&target) { abi_only.insert(target); }
             } else {
                 abi = row.evidence.conditions.abi();
@@ -1136,6 +1141,7 @@ pub(super) fn join(
             budget_empty = false;
         } else if scoped && !slot_scan_capped && leaf.is_some_and(|answer| !targets.contains(&answer.target)) {
             // The retained catalog candidates do not exclude an omitted leaf.
+            row.evidence.receiver_scan = None;
             if row.reason.as_deref() == Some(generic_reason) {
                 row.reason = Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan".into());
             }
@@ -1637,6 +1643,9 @@ pub(super) fn join(
             if row.kind != SiteKind::IndirectJump {
                 let proof = row.block.and_then(|b| item.discovery.call_proofs.get(&BlockId(b))).copied().unwrap_or_default();
                 publish_proof(row, proof, boot_memory);
+            }
+            if row.evidence.receiver_scan.is_some_and(|scan| !row.supports_receiver_scan(scan)) {
+                row.evidence.receiver_scan = None;
             }
             profile.leaf_vtable_sites += usize::from(matches!(row.reason.as_deref(),
                 Some(leaf::REASON | leaf::CONDITIONAL_REASON | leaf::MIXED_REASON)));

@@ -686,7 +686,7 @@ fn the_header_preflight_agrees_with_the_writer() {
     let mut index = make_index();
     index.header.contracts.push(String::new());
     let written = {
-        let row: BorrowedRecord<'_> = Record::Header { version: CURRENT_SCHEMA_VERSION, header: &index.header, annotations: &index.annotations, query_digest:index.query_digest() };
+        let row: BorrowedRecord<'_> = Record::Header { version: CURRENT_SCHEMA_VERSION, header: &index.header, annotations: &index.annotations, query_digest:index.query_digest().expect("query digest") };
         serde_json::to_vec(&row).expect("serializable header").len()
     };
     *index.header.contracts.last_mut().expect("padding") = "x".repeat(MAX_RECORD_BYTES - 1 - written);
@@ -1535,6 +1535,7 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     let witnesses: Vec<_> = (0..3).flat_map(|n| [witness(4, n), witness(8, n)]).collect();
     let base = FunctionSummary {
         call_facts: trace::CallFacts { direct: vec![(0,Pc(0,0x1000),None)], ..Default::default() },
+        transitive_globals: GlobalFootprint { reads: vec![GlobalSpan::UnknownGlobal], writes: Vec::new() },
         entry: Pc(0, 0x2000), blocks: 1, delegated_accesses: witnesses.clone(), ..FunctionSummary::default()
     };
     let bytes = |delegated_accesses: &[DelegatedAccess], diagnostics: &[&str]| record_bytes(&FunctionSummary {
@@ -2465,7 +2466,12 @@ fn guarded_effects_need_their_contract() -> Result<(), String> {
     }
     // An unmarked local access of a guarded row is not labeled.
     let text = String::from_utf8(wire(&delegated)).expect("UTF-8");
-    let reworded = text.replace(whole::PRIVATE_STACK_VALUE_CONTRACT, "other description");
+    // Prose isn't a premise, but it is rendered by --stats. Reissuing the
+    // archive must refresh its certificate; surgical text edits cannot.
+    let stale = text.replace(whole::PRIVATE_STACK_VALUE_CONTRACT, "other description");
+    assert!(Index::read(stale.as_bytes()).expect_err("stale stats").contains("digest disagrees"));
+    *delegated.header.contracts.last_mut().expect("description") = "other description".into();
+    let reworded = String::from_utf8(wire(&delegated)).expect("UTF-8");
     assert_eq!(Index::read(reworded.as_bytes())?.functions, delegated.functions);
     let without_contract = reworded.replace("\"private_stack_values\":true", "\"private_stack_values\":false");
     assert!(Index::read(without_contract.as_bytes()).expect_err("guarded row without contract").contains("private-stack value contract"));

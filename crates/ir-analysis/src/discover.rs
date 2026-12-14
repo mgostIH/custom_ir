@@ -481,13 +481,13 @@ pub(crate) fn discover_for_check(
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     limits: Limits,
-    mut decode: impl FnMut(Address) -> Result<Option<Lifted>, String>,
+    decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     resolver: Option<&mut dyn IndirectResolver>,
     observation: Observation,
 ) -> Result<Discovery, String> {
     // Proof preparation can select strict flat memory after discovery.
     let tails = Tails { contract: frame::FrameContract::StrictFlatMemory, ..Tails::REFUSED };
-    discover_inner(&[entry], abi, readonly, limits, |_, address| decode(address), resolver,
+    discover_inner(&[entry], abi, readonly, limits, decode, resolver,
         &ObservedTargets::default(), &[], Declared::NONE, tails, observation)
 }
 
@@ -589,8 +589,15 @@ fn discover_inner(
     tails: Tails<'_>,
     observation: Observation,
 ) -> Result<Discovery, String> {
+    let mut image = ReadOnlyImage::new(readonly)?;
+    let admits;
+    if let Some(policy) = tails.local_tables {
+        admits = move |addr: u64, bytes: u64| (policy.data_range)(addr, false)
+            .is_some_and(|(lo,hi)| lo <= addr && addr.checked_add(bytes).is_some_and(|end| end <= hi));
+        image = image.restrict_reads(&admits);
+    }
     let mut input = Inputs {
-        abi: *abi, limits, image: ReadOnlyImage::new(readonly)?, decode,
+        abi: *abi, limits, image, decode,
         thunk_leaves: BTreeMap::new(), resolver, observed, hints, declared, tails, observation,
     };
     let mut result = Discovery::default();
@@ -1750,6 +1757,21 @@ fn absolute_guarded_switch_can_tail_to_other_entries_but_requires_every_word() -
         if closed {
             assert_eq!(found.functions[&entry].blocks.iter().filter(|b| matches!(b.term, Term::Call { .. })).count(), 5);
         }
+    }
+    // call [rip + 0xffa] reads one aligned word from the same contiguous
+    // mapping. A section boundary halfway through must precede folding.
+    for size in [4,8] {
+        let code = [0xff,0x15,0xfa,0x0f,0,0,0xc3];
+        let found = discover_scoped(&[entry], &arch_x86::SYSV, &[(0x2000, &words)], Limits::default(), |_, address| {
+            let Some(bytes) = address.pc.checked_sub(entry.pc).and_then(|i| code.get(i as usize..))
+                .filter(|s| !s.is_empty()) else { return Ok(None) };
+            lifter.lift(arch_common::Window { address, bytes }).map(Some)
+        }, None, Tails {
+            local_tables: Some(LocalTables { instruction_starts: &|_| None,
+                data_range: &|_,_| Some((0x2000,0x2000+size)) }), ..Tails::REFUSED
+        })?;
+        assert_eq!(found.edges().iter().any(|e| e.target.pc == 0x4000), size == 8);
+        assert_eq!(found.folded_computed_calls(entry).is_empty(), size == 4);
     }
     // The image extends beyond the section. Exercise both a dense table and
     // an unscaled masked byte displacement (and edi,8; jmp/call [rdi+0x2000]).

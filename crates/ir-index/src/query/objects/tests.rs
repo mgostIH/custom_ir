@@ -258,6 +258,7 @@ fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), Str
         let call = caller + 8;
         f.calls.push(edge(call, callee, vec![CallSiteArg { register: 2, value: CallArgValue::Const { v: base } }]));
         f.call_facts.direct.push((0,pc(callee),Some(pc(call))));
+        f.transitive_globals.writes.push(crate::GlobalSpan::ExactRange { start:base+4,end:base+8 });
         f.delegated_accesses.push(DelegatedAccess { access: Access { source: Some(pc(call)), ..global(base, 4) },
             block: 0, callee: pc(callee), leaf: pc(0x100), leaf_site: (1, 0), leaf_source: Some(pc(0x108)),
             leaf_field: Some((2, 4)), tail });
@@ -353,6 +354,14 @@ fn vptr_is_storage_not_adjustment_and_slot_ordinals_survive() -> Result<(), Stri
     assert_eq!(layout["methods"], json!([[0x7000, 3, pc(0x100)]]));
     assert_eq!(layout["fields"][0]["offset"], 4);
     assert_eq!(layout["fields"][1]["offset"], 8);
+    let selected = live(&idx,"0x7000", json!([
+        {"kind":"vptr_sample","site_rva":8,"receiver_addr":4096,"vptr_rva":0x7000,"vptr_offset":8},
+        {"kind":"vptr_sample","site_rva":8,"receiver_addr":8192,"vptr_rva":0x7000,"vptr_offset":12}
+    ]))?;
+    assert_eq!(selected["runtime"]["unbound_vptr_samples"], 1);
+    assert_eq!(selected["fields"][1]["runtime"]["vptr_samples"], 1);
+    assert_eq!(selected["fields"][1]["runtime"]["samples"][0]["binding"]["vptr_offset"], 8);
+    assert_eq!(selected["fields"][0]["runtime"]["instances"], 0);
     for slots in [true, false] {
         idx.functions[0].method_slots_truncated = slots;
         idx.functions[0].param_fields_truncated = !slots;

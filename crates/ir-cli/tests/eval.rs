@@ -1447,6 +1447,7 @@ fn forced_target_without_summary_uses_lifted_inputs_and_skips_unknown_arguments(
         for caller in &mut archive.functions {
             *caller = ir_index::FunctionSummary {
                 entry: caller.entry, name: std::mem::take(&mut caller.name),
+                transitive_globals: ir_index::GlobalFootprint::unknown(),
                 calls: std::mem::take(&mut caller.calls), ..Default::default()
             };
         }

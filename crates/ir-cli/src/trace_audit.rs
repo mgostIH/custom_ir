@@ -185,13 +185,8 @@ impl Counts {
 fn excludes_unlisted(site: &IndirectRecord) -> bool {
     if site.evidence.boot_memory.is_some() { return false; }
     if site.completeness == Completeness::Exhaustive { return true; }
-    if site.completeness != Completeness::Corroborated || site.evidence.conditions.open_call_preservation { return false; }
-    match site.reason.as_deref() {
-        Some("receiver_scoped_readonly_dispatch_slot_complete_scan" | "receiver_corroborated_leaf_vtable") => true,
-        // Older indexes did not distinguish writer display caps from scan budgets.
-        Some("receiver_scoped_readonly_dispatch_slot") => !site.evidence.writers_truncated,
-        _ => false,
-    }
+    site.completeness == Completeness::Corroborated && site.evidence.receiver_scan.is_some()
+        && !site.evidence.conditions.open_call_preservation
 }
 
 /// No runtime evidence is attributed by "best match". Only an unambiguous

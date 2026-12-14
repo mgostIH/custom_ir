@@ -419,6 +419,7 @@ mod tests {
         assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot_complete_scan"));
         assert_eq!(row.targets, [owner.into(), at(0x4040).into()]);
         assert!(row.evidence.conditions.open_call_preservation);
+        assert!(row.evidence.receiver_scan.is_none());
         Ok(())
     }
 
@@ -501,6 +502,7 @@ mod tests {
             let reason = if scoped { "receiver_scoped_readonly_dispatch_slot_complete_scan" } else { "slot_of_stored_readonly_tables" };
             assert_eq!(row.reason.as_deref(), Some(reason), "{contract:?}: {save}");
             assert_eq!(row.evidence.conditions.stack_frame, scoped);
+            assert_eq!(row.evidence.receiver_scan, scoped.then_some(crate::ReceiverScan::Scoped));
             let expected = [owner, installed].map(ir_analysis::Pc::from);
             assert_eq!(row.targets, expected[..if scoped { 1 } else { 2 }]);
             if !scoped {

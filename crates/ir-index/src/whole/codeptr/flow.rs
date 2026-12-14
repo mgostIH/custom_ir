@@ -1450,7 +1450,55 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 profile.abi_conditional += usize::from(!prior && row.evidence.conditions.abi());
                 row.evidence.fat_pointer = Some(pair);
             }
-            if row.completeness != Completeness::Open { continue; }
+            if row.completeness == Completeness::Corroborated {
+                // The syntactic field join sees literal stores but not copies
+                // or selects. Merge the exact same cell's positive witnesses;
+                // neither producer can close the mutable registry by itself.
+                if row.origin == crate::SiteOrigin::Field && row.evidence.writer_accounting.is_none()
+                    && let Some(source) = row.source
+                    && let Some(site) = site_for(item, row)
+                    && let Some((cell, accounting, conditions)) = observed.lookup(&world, owner, site)
+                    && let crate::FieldBase::GlobalBase(base) = accounting.field.base
+                    && row.location == Some(base)
+                    && row.evidence.writers.iter().all(|w| w.base == base && w.stride == 0 && w.count == Some(1))
+                    && row.targets.iter().all(|&t| row.evidence.writers.iter().any(|w| w.target == t)
+                        || cell.targets.contains_key(&t.into())) {
+                    let extra_targets = cell.targets.keys().filter(|&&t| !row.targets.contains(&t.into())).count();
+                    let same = |a: &FieldWriter, b: &FieldWriter| (a.function,a.block,a.instruction,a.target,a.parameter)
+                        == (b.function,b.block,b.instruction,b.target,b.parameter);
+                    let extra_writers = cell.writers.iter().filter(|w| !row.evidence.writers.iter().any(|old| same(old,w))).count();
+                    if row.targets.len() + extra_targets > MAX_ALTERNATIVES || edges + extra_targets > MAX_FUNCTION_EDGES
+                        || row.evidence.writers.len() + extra_writers > MAX_WRITERS_PER_SITE
+                        || writers + extra_writers > MAX_WRITERS_PER_FUNCTION { continue; }
+                    let before = row.evidence.conditions.abi();
+                    join_conditions(&mut row.evidence.conditions, conditions);
+                    for &w in &cell.writers {
+                        if let Some(old) = row.evidence.writers.iter_mut().find(|old| same(old,&w)) {
+                            join_conditions(&mut old.conditions, w.conditions);
+                            old.source = old.source.or(w.source);
+                        } else { row.evidence.writers.push(w); }
+                    }
+                    let kind = if row.evidence.conditions.abi() { EdgeKind::IndirectAbi } else { EdgeKind::IndirectField };
+                    for &target in cell.targets.keys() {
+                        if row.targets.contains(&target.into()) { continue; }
+                        row.targets.push(target.into());
+                        joined.edges.entry(owner).or_default().push(CallEdge { target: target.into(), kind,
+                            source, reads: None, location: row.location, args: Vec::new() });
+                        joined.targets.insert(target);
+                    }
+                    row.targets.sort_unstable();
+                    row.evidence.writer_accounting = Some(accounting);
+                    row.evidence.derivation = Some(crate::TargetDerivation::All);
+                    row.reason = Some("observed_mutable_callback_writers".into());
+                    writers += extra_writers;
+                    edges += extra_targets;
+                    profile.edges += extra_targets;
+                    profile.writer_witnesses += extra_writers;
+                    profile.flow_sites += 1;
+                    profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
+                }
+                continue;
+            }
             let mut record = |mut loss: FlowLoss| {
                 if let Some(id) = loss.at_block && let Some((body, _)) = world.bodies.get(&loss.owner.into())
                     && let Some(block) = body.blocks.get(id as usize) {

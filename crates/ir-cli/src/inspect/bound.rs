@@ -174,17 +174,14 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 let mappings = real::cartridge_mappings(cartridge);
                 let code = real::cartridge_code(cartridge);
                 let scoped = executable::scoped_pseudo(&options, resources.index.is_some());
-                let scopes = if scoped { real::cartridge_scopes(&catalog) } else { Vec::new() };
+                let map = real::cartridge_map(cartridge, &catalog, scoped)?;
                 return super::inspect_static_with_audit(out, &options, Inspection {
                     label: real::QUERY_LABEL, target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
                     image: ReportImage { origin: real::QUERY_ORIGIN, digest, placement, mappings: &mappings, readonly: cartridge.readonly() },
-                    decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
+                    decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: map.scopes() }),
                     initial_data: &[], frame, index: resources.index,
                     starts: &|at| catalog.contains_key(&at), local_tables: None, resources: resources_opt,
-                }, |root, at| {
-                    if scoped { real::scoped_decode(cartridge, &catalog, lifter, root, at) }
-                    else { cartridge.decode(at, lifter) }
-                }, true, aligned, audit);
+                }, |root, at| map.decode_scoped(root, at, lifter), true, aligned, audit);
             }
             let readonly = bytes.get((gba_image::FOLDABLE_START - gba_image::ROM) as usize..).filter(|b| !b.is_empty())
                 .map(|bytes| (gba_image::FOLDABLE_START, bytes));

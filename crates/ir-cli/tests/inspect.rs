@@ -948,6 +948,25 @@ fn real_inspection_defaults_to_an_executable_elf_entry_without_known_symbols() -
 }
 
 #[test]
+fn cartridge_numeric_consumers_bind_nonempty_symbol_extents() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new();
+    // push {lr}; movs r0,7; bl odd_load; pop {pc}; pool; adds r0,1; bx lr
+    cartridge_fixture_with_code(&dir.0, &[0x00,0xb5,0x07,0x20,0x00,0xf0,0x03,0xf8,0x00,0xbd],
+        &[0x01,0x30,0x70,0x47]);
+    let index = dir.0.join("scoped.idx");
+    let path = index.to_str().ok_or("non-UTF8 path")?;
+    run(&["--real", "--checkout", dir.path(), "--index-all", "--index-out", path])?;
+    let report: Value = serde_json::from_slice(&custom_ir(&["check","--real","--checkout",dir.path(),
+        "--symbol","odd_load","--index",path,"--use-caller-ranges","--bounds","return:r0","--format","json"])?)?;
+    assert_eq!(report["observations"][0]["outer"]["unsigned"], json!([8,8]), "{report}");
+    assert_eq!(report["contract"]["caller_ranges"]["scope"], "observed_callers_only");
+    let audit: Value = serde_json::from_slice(&custom_ir(&["audit",path,"--real",dir.path(),
+        "--arithmetic-anomalies","--function","odd_load","--format","json"])?)?;
+    assert_eq!(audit["numeric_admitted"], true, "{audit}");
+    Ok(())
+}
+
+#[test]
 fn cartridge_index_binds_decode_ranges_not_rom_file_mapping() -> Result<(), String> {
     let dir = TestDir::new();
     let index = dir.0.join("decode.idx");

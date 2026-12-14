@@ -519,6 +519,43 @@ fn wide_callbacks_keep_distinct_lanes_and_require_bound_store_facts() -> Result<
 }
 
 #[test]
+fn literal_corroboration_keeps_select_alternatives_and_their_store_sites() -> Result<(),String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let owner = at(0x100);
+    let installer = at(0x500);
+    let catalog = [
+        local(owner, "%t: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64\ncall 0:bv32, %t, done\ndone: ret", &image)?,
+        local(at(0x200), "ret", &image)?, local(at(0x300), "ret", &image)?,
+        local(installer, "write_mem[bv64, le, align=1] 0x4000:bv64, 512:bv64
+            %flag: bv1 = read_reg[19, bv1]
+            %choice: bv64 = select %flag, 512:bv64, 768:bv64
+            write_mem[bv64, le, align=1] 0x4000:bv64, %choice
+            ret", &image)?,
+    ];
+    let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.wire.entry),collected())).collect();
+    let location = ir_analysis::codeptr::Location::cell(0x4000,8,false);
+    let call = items.get_mut(&owner).expect("reader");
+    call.sources.insert(BlockId(0),owner.into());
+    call.facts.sites.push(IndirectSite { block:BlockId(0), transfer:Some(Transfer::Context(owner.context)),
+        extension:None, conditions:Default::default(), origin:Some(Origin::Field(location)) });
+    let writer = items.get_mut(&installer).expect("writer");
+    let point = Site::Inst(BlockId(0),0);
+    writer.facts.stores.push((point,location,0x200));
+    writer.writer_sources.insert(point,installer.into());
+    let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
+        &|a| items.contains_key(&a),&|_| false,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
+    assert_eq!(joined.records[&owner][0].targets, [at(0x200).into()]);
+    resolve(&catalog,&items,&mut joined,&arch_x86::WIN64,&image,None,None,&|_| Default::default(),
+        Transport { all_image_roots:true,..Default::default() });
+    let row = &joined.records[&owner][0];
+    assert_eq!(row.targets,[at(0x200).into(),at(0x300).into()]);
+    assert_eq!(row.evidence.writers.len(),3);
+    assert_eq!(joined.edges[&owner].len(),2);
+    assert_eq!(row.evidence.writer_accounting.expect("positive writers").coverage,crate::WriterCoverage::OpaqueOrExternal);
+    Ok(())
+}
+
+#[test]
 fn observed_callback_cap_never_truncates_to_a_plausible_subset() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     for (n, single) in [(2,false), (MAX_ALTERNATIVES,false), (MAX_ALTERNATIVES+1,false),

@@ -520,20 +520,6 @@ pub(super) fn build(
             row.diagnostics.push(format!("pe-leaf-vtable: table={:#x} slot={:#x} vptr-store={:#x} body-end={:#x}",
                 leaf.table, leaf.writer.base, writer.1, leaf.end));
         }
-        // The catalog's continuation analysis never saw these callers. Keep
-        // its per-site argument evidence, but do not claim complete coverage.
-        let new_callees: BTreeSet<_> = rows.iter().flat_map(|row| row.calls.iter().map(|call| call.target)).collect();
-        for row in &mut functions {
-            if new_callees.contains(&row.entry) {
-                row.caller_dead.clear();
-                if row.caller_arguments.is_empty() {
-                    row.declared_callers = false;
-                    row.proved_receipt_callers = false;
-                } else {
-                    row.caller_arguments_incomplete = true;
-                }
-            }
-        }
         if !products.dispatch_tables.is_empty() {
             let successful: BTreeSet<_> = rows.iter().filter(|row| row.failure.is_none()).map(|row| row.entry).collect();
             reconcile_leaves(&mut products.dispatch_tables, products.exports.values_mut().filter_map(|s| s.flow.as_deref_mut()),
@@ -542,7 +528,7 @@ pub(super) fn build(
                 if summary.flow.as_ref().is_some_and(|f| f.stamps.is_empty() && f.extents.is_empty()) { summary.flow = None; }
             }
         }
-        functions.extend(rows);
+        whole::append_partition(&mut functions, rows, abi);
         profile.absorb_leaf_pass(leaf_profile);
     }
     for f in &mut profile.functions {

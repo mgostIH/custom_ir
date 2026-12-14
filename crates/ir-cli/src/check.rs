@@ -761,10 +761,7 @@ impl BoundImage<'_, '_> {
     }
 }
 
-fn cartridge_admission(cartridge:&ExecutableRom<'_, '_>, spans:&[(u64,&[u8])]) -> ir_index::ImageAdmission {
-    // Check discovery admits the executable map, without symbol extents.
-    ir_index::ImageAdmission::from_ranges(&crate::inspect::cartridge_code(cartridge),spans)
-}
+use crate::inspect::cartridge_admission;
 
 enum LoadedExecutable<'a> {
     Elf(&'a crate::elf::Executable),
@@ -1015,7 +1012,8 @@ fn lift_with_receipts<'a, 'i>(
     let summaries = validated.map(ValidatedSummaries::bound);
     let receipt_use = mode.receipts;
     let mut budget = mode.solver.map(|solver| DiscoveryBudget::new(solver, mode.bounded));
-    let code = ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
+    let catalog = cartridge.function_catalog();
+    let code = crate::inspect::cartridge_map(cartridge, &catalog, true)?;
     let mut discover = |at, observe| discover_one(&code, at, readonly, (observe, mode.phase), budget.as_mut(), mode.bounded);
     let selection = match selector {
         ElfRoot::Symbol(name) => cartridge.select(&[name.to_owned()], &[], None)?,
@@ -1112,7 +1110,6 @@ fn lift_with_receipts<'a, 'i>(
                 ));
             }
         }
-        let catalog = cartridge.function_catalog();
         let name = |at: Address| catalog.get(&at).map_or_else(|| format!("{:#010x}", at.pc), |(name, _)| name.clone());
         for application in &applied {
             // The receipt's proof returns through a same-mode BL link from outside the

@@ -469,6 +469,27 @@ fn merged_captures_reject_an_oversized_result_before_output() {
 }
 
 #[test]
+fn unplaced_mips_module_offsets_are_not_signed_addresses() -> Result<(),String> {
+    let high = 0x8000_1000u64;
+    let sha = "1".repeat(40);
+    let doc = json!({"trace_version":2,"image_sha1":sha,"arch":"mips","module_base":0,"records":[
+        {"kind":"hit","rva":high,"count":3},
+        {"kind":"vptr_sample","site_rva":high,"receiver_addr":10,"vptr_rva":high,"vptr_offset":0}
+    ]}).to_string();
+    let mut out = Vec::new();
+    diff(std::iter::once(Ok(doc.clone())),std::iter::empty(),None,1,TextFormat::Json,MAX_OUTPUT,&mut out)?;
+    let result:Value = serde_json::from_slice(&out).map_err(|e| e.to_string())?;
+    assert_eq!(result["trace"]["coordinates"],"rva");
+    assert_eq!(result["block_pcs"][0]["pc"],high);
+    assert_eq!(result["vptr_samples"][0]["site"]["pc"],high);
+    assert_eq!(Trace::parse_rvas(&doc)?.vptr_samples[&high][0].vptr,Vptr::Module(high));
+    let placed = Trace::parse(&doc,&sha,0)?.bind_isa("mips")?;
+    assert_eq!(placed.code(high,None).0,0xffff_ffff_8000_1000);
+    assert_eq!(placed.vptr_samples[&high][0].vptr,Vptr::Module(0xffff_ffff_8000_1000));
+    Ok(())
+}
+
+#[test]
 fn discarded_direct_calls_and_distinct_samples_spend_the_key_budget() {
     let capture = |records: Value| {
         let doc = json!({"trace_version":2,"image_sha1":"1".repeat(40),"arch":"x86","module_base":0,"records":records});
@@ -488,6 +509,28 @@ fn discarded_direct_calls_and_distinct_samples_spend_the_key_budget() {
     assert!(first.edges.is_empty());
     assert_eq!(first.functions.values().copied().collect::<Vec<_>>(), [2]);
     assert!(Inventory::observe(&samples, &catalog, &mut keys).is_err_and(|e| e.contains("aggregate key budget")));
+}
+
+#[test]
+fn static_fields_keep_pointee_geometry_and_parameter_word_arithmetic() {
+    use ir_analysis::stride::AddressArithmetic;
+    use ir_index::{Access, FieldDep, FieldRef, Mutation, ParamField};
+    let header = ir_index::Header { semantic_contract:ir_index::SemanticContract::new(&"a".repeat(40),"mips",
+        arch_mips::O32.name,Default::default()), ..Default::default() };
+    let f = FunctionSummary {
+        accesses:vec![Access { cell:true,cell_width:Some(32),address_bits:64,width:32,base:0x2000,stride:8,
+            bounds:Some((1,3)),arithmetic:"native".into(),site:Some((0,0)),..Default::default() }],
+        param_fields:vec![ParamField { site:(0,1),register:4,offset:0,width:32,write:true,source:None,
+            guarded:false,guards:vec![],type_hint:None,arithmetic:AddressArithmetic::SignExtended {
+                word:ir_core::ast::Width::B32,outer_offset:0 } }],
+        field_deps:vec![FieldDep { read:Some(FieldRef::Global(0)),write:FieldRef::Parameter(0),effect:Mutation::Computed,amount:0 }],
+        ..Default::default()
+    };
+    let d = &static_facts(&header,&f,&[])["field_deps"][0];
+    assert_eq!(d["read"]["stride"],8);
+    assert_eq!(d["read"]["bounds"],json!([1,3]));
+    assert_eq!(d["write"]["arithmetic"],json!(f.param_fields[0].arithmetic));
+    assert_ne!(d["write"]["arithmetic"], d["read"]["arithmetic"]);
 }
 
 #[test]

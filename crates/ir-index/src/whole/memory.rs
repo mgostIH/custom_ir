@@ -14,8 +14,15 @@ fn insert(set: &mut Vec<GlobalSpan>, span: GlobalSpan) {
     set.insert(i, span);
 }
 
-fn include(set: &mut Vec<GlobalSpan>, spans: &[GlobalSpan]) {
-    for &span in spans { insert(set, span); }
+fn footprint_spans(footprint: &GlobalFootprint, mut emit: impl FnMut(usize, GlobalSpan)) {
+    for (dir, spans) in [&footprint.reads, &footprint.writes].into_iter().enumerate() {
+        for &span in spans { emit(dir, span); }
+    }
+}
+
+fn covers(footprint: &GlobalFootprint, dir: usize, span: GlobalSpan) -> bool {
+    let set = if dir == 0 { &footprint.reads } else { &footprint.writes };
+    set.last() == Some(&GlobalSpan::UnknownGlobal) || set.binary_search(&span).is_ok()
 }
 
 
@@ -39,11 +46,46 @@ impl FunctionSummary {
 
     pub(crate) fn covers_local_accesses(&self, regions: &[GlobalRegion]) -> bool {
         let mut covered = true;
-        let sets = [&self.direct_globals.reads, &self.direct_globals.writes];
-        self.local_spans(regions, |dir, span| {
-            covered &= sets[dir].last() == Some(&GlobalSpan::UnknownGlobal) || sets[dir].binary_search(&span).is_ok();
-        });
+        self.local_spans(regions, |dir, span| covered &= covers(&self.direct_globals, dir, span));
         covered
+    }
+
+    fn closure_spans<'a>(&self, regions: &[GlobalRegion], boundary: bool,
+        callees: impl Iterator<Item = Option<&'a GlobalFootprint>>, mut emit: impl FnMut(usize, GlobalSpan)) {
+        footprint_spans(&self.direct_globals, &mut emit);
+        for via in &self.delegated_accesses {
+            let dir = usize::from(via.access.write);
+            if !globals::clipped(&via.access, regions, |span| emit(dir, span)) { emit(dir, GlobalSpan::UnknownGlobal); }
+        }
+        let mut opaque = boundary;
+        for callee in callees {
+            if let Some(fp) = callee { footprint_spans(fp, &mut emit); } else { opaque = true; }
+        }
+        for (dir, required) in self.required_global_top().into_iter().enumerate() {
+            if required || opaque { emit(dir, GlobalSpan::UnknownGlobal); }
+        }
+    }
+
+    pub(crate) fn global_callees(&self) -> impl Iterator<Item = Pc> + '_ {
+        // Canonical direct facts include transfers with no machine source.
+        self.call_facts.direct.iter().map(|s| s.1)
+            .chain(self.calls.iter().filter(|e| e.kind.is_direct()).map(|e| e.target))
+    }
+
+    pub(crate) fn globals_opaque(&self) -> bool {
+        [&self.transitive_globals.reads, &self.transitive_globals.writes].into_iter()
+            .all(|set| set.last() == Some(&GlobalSpan::UnknownGlobal))
+    }
+
+    // A post-fixed point on every edge covers the least SCC closure; extra
+    // conservative spans (including Top) need not be reproduced exactly.
+    pub(crate) fn validate_global_closure<'a>(&self, regions: &[GlobalRegion],
+        callees: impl Iterator<Item = Option<&'a GlobalFootprint>>) -> Result<(), String> {
+        if self.globals_opaque() { return Ok(()); }
+        let mut covered = true;
+        self.closure_spans(regions, false, callees, |dir, span| covered &= covers(&self.transitive_globals, dir, span));
+        if !covered { return Err(format!("incomplete transitive global footprint in {}", self.entry)); }
+        Ok(())
     }
 }
 
@@ -57,21 +99,12 @@ pub(super) fn summarize(rows: &mut [&mut FunctionSummary], regions: &[GlobalRegi
             let row = &mut rows[i];
             let mut local = GlobalFootprint::default();
             row.local_spans(regions, |dir, span| insert(if dir == 0 { &mut local.reads } else { &mut local.writes }, span));
-            include(&mut closure.reads, &local.reads);
-            include(&mut closure.writes, &local.writes);
             row.direct_globals = local;
-            for via in &row.delegated_accesses {
-                let spans = if via.access.write { &mut closure.writes } else { &mut closure.reads };
-                if !globals::clipped(&via.access, regions, |span| insert(spans, span)) { insert(spans, GlobalSpan::UnknownGlobal); }
-            }
-            let [reads, writes] = row.required_global_top();
-            if reads || boundary[i] { insert(&mut closure.reads, GlobalSpan::UnknownGlobal); }
-            if writes || boundary[i] { insert(&mut closure.writes, GlobalSpan::UnknownGlobal); }
-            for &j in &edges[i] {
-                // Intra-component closures are empty until the union is complete.
-                include(&mut closure.reads, &rows[j].transitive_globals.reads);
-                include(&mut closure.writes, &rows[j].transitive_globals.writes);
-            }
+            // Intra-component closures are empty until the union is complete.
+            let callees = edges[i].iter().map(|&j| Some(&rows[j].transitive_globals));
+            rows[i].closure_spans(regions, boundary[i], callees, |dir, span| {
+                insert(if dir == 0 { &mut closure.reads } else { &mut closure.writes }, span);
+            });
         }
         if let Some((&last, rest)) = members.split_last() {
             for &i in rest { rows[i].transitive_globals.clone_from(&closure); }

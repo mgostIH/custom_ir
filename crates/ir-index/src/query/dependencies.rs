@@ -1,17 +1,45 @@
 //! Field adjacency and shortest witnesses. Directory entries are locators:
 //! rendering always rebinds them to validated body ordinals.
 use super::{QueryOptions, workspace::Selectors};
-use crate::{FieldRef, FunctionSummary, Index, Mutation, Pc};
+use crate::{AddressArithmetic, CallArgValue, FieldRef, FunctionSummary, Index, Mutation, Pc};
 use serde::{Deserialize, Serialize};
 use std::{cell::OnceCell, collections::{BTreeMap, BTreeSet, VecDeque}, io::Write};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Base { Global(u64), Pointee(u64, u16), Array(u64, i64), Parameter(Pc,u16), Vtable(u64) }
+enum Base { Global(u64), Pointee(u64, u16), Array(u64), Parameter(Pc,u16), Vtable(u64) }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Key { base: Base, offset: i64 }
+struct Key {
+    base: Base,
+    offset: i64,
+    address_bits: u16,
+    arithmetic: AddressArithmetic,
+    stride: i64,
+    bounds: Option<(u64,u64)>,
+}
+
+impl Key {
+    fn scalar(base: Base, offset: i64, address_bits: u16) -> Self {
+        Self { base, offset:displacement(offset,address_bits), address_bits,
+            arithmetic:AddressArithmetic::Native, stride:0, bounds:None }
+    }
+
+    fn selects(self, offset: i64) -> bool {
+        if self.stride == 0 { return self.offset == offset; }
+        // Select an element start, not the bias of the address expression.
+        // Reuse the modular stride solver (including wrapped progressions).
+        let (form,outer) = match self.arithmetic {
+            AddressArithmetic::Native => (crate::globals::Form::Native,0),
+            AddressArithmetic::SignExtended { word,outer_offset } =>
+                (crate::globals::Form::SignExtended { word:word.bits(),outer:outer_offset },outer_offset),
+        };
+        let a = crate::Access { address_bits:self.address_bits, width:8, offset:self.offset.wrapping_sub(outer),
+            stride:self.stride, bounds:self.bounds, ..Default::default() };
+        form.strided_hits(&a,add(0,offset,self.address_bits))
+    }
+}
 
 // A direct address must join even if one function used a different anchor.
 // A loaded cell (and its storage width) is not the global that stores it.
@@ -19,14 +47,22 @@ fn key(row: &FunctionSummary, reference: FieldRef, table: Option<(u16,u64)>, bit
     match reference {
         FieldRef::Global(i) => {
             let a = &row.accesses[i as usize];
-            if let Some(at) = a.direct_addr() { return Key { base: Base::Global(at), offset: 0 }; }
-            Key { base: if a.cell { Base::Pointee(a.base,a.cell_width.unwrap_or(a.address_bits)) }
-                else { Base::Array(a.base,a.stride) }, offset: displacement(a.field_offset.unwrap_or(a.offset),a.address_bits) }
+            if let Some(at) = a.direct_addr() { return Key::scalar(Base::Global(at),0,a.address_bits); }
+            let arithmetic = match crate::globals::Form::validate(a).expect("validated access") {
+                crate::globals::Form::Native => AddressArithmetic::Native,
+                crate::globals::Form::SignExtended { word, outer } => AddressArithmetic::SignExtended {
+                    word:ir_core::ast::Width::new(word).expect("validated word"), outer_offset:outer },
+            };
+            let base = if a.cell { Base::Pointee(a.base,a.cell_width.unwrap_or(a.address_bits)) } else { Base::Array(a.base) };
+            // Use the physical bias, not a display-only logical field label.
+            let outer = match arithmetic { AddressArithmetic::Native => 0, AddressArithmetic::SignExtended { outer_offset,.. } => outer_offset };
+            Key { arithmetic, stride:a.stride, bounds:a.bounds,
+                ..Key::scalar(base,a.offset.wrapping_add(outer),a.address_bits) }
         }
         FieldRef::Parameter(i) => {
             let p = &row.param_fields[i as usize];
             let base = table.filter(|&(r,_)| r == p.register).map_or(Base::Parameter(row.entry,p.register), |(_,t)| Base::Vtable(t));
-            Key { base, offset: displacement(p.offset,bits) }
+            Key { arithmetic:p.arithmetic, ..Key::scalar(base,p.offset,bits) }
         }
     }
 }
@@ -47,9 +83,45 @@ fn add(base: u64, offset: i64, bits: u16) -> u64 {
 
 fn displacement(n: i64, bits: u16) -> i64 { (n << (64 - bits)) >> (64 - bits) }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route { Matched, Forwarded, Unknown, Excluded }
+
+fn route<'a>(row: &impl Fn(usize) -> &'a FunctionSummary, leaf: &FunctionSummary, d: &crate::FieldDep, path: &[Site]) -> Route {
+    let mut result = Route::Matched;
+    for field in std::iter::once(d.write).chain(d.read) {
+        let FieldRef::Parameter(i) = field else { continue };
+        for guard in &leaf.param_fields[i as usize].guards {
+            let mut reg = guard.register;
+            let mut bias = 0u64;
+            let mut resolved = false;
+            for &(owner,site) in path {
+                let args = &row(owner).calls[site].args;
+                match args.iter().find(|a| a.register == reg).map(|a| a.value) {
+                    Some(CallArgValue::Const { v }) => {
+                        let masked = v.wrapping_add(bias) & (u64::MAX >> (64 - guard.width));
+                        if (masked == guard.value) != guard.equal { return Route::Excluded; }
+                        resolved = true;
+                        break;
+                    }
+                    Some(CallArgValue::Param { reg: source, off, arithmetic }) => {
+                        reg = source;
+                        bias = bias.wrapping_add_signed(off);
+                        if let AddressArithmetic::SignExtended { word, outer_offset } = arithmetic {
+                            if word.bits() < guard.width { result = Route::Unknown; break; }
+                            bias = bias.wrapping_add_signed(outer_offset);
+                        }
+                    }
+                    _ => { result = Route::Unknown; break; }
+                }
+            }
+            if !resolved && result == Route::Matched { result = Route::Forwarded; }
+        }
+    }
+    result
+}
+
 fn bind<'a>(row: impl Fn(usize) -> &'a FunctionSummary, leaf: usize, n: usize, path: &[Site], bits: u16)
-    -> Result<Option<(Option<Key>,Key)>,()> {
-    use crate::{AddressArithmetic, CallArgValue};
+    -> Result<Option<(Option<Key>,Key,Route)>,()> {
     let callee = row(leaf);
     let dep = callee.field_deps.get(n).ok_or(())?;
     let mut target = callee.entry;
@@ -59,21 +131,17 @@ fn bind<'a>(row: impl Fn(usize) -> &'a FunctionSummary, leaf: usize, n: usize, p
         if !call.kind.is_direct() || call.target != target { return Err(()); }
         target = caller.entry;
     }
+    let route = route(&row, callee, dep, path);
+    if route == Route::Excluded { return Ok(None); }
     let place = |r| -> Result<Option<Key>,()> {
         let FieldRef::Parameter(i) = r else { return Ok(Some(key(callee,r,None,bits))) };
         let p = &callee.param_fields[i as usize];
         let mut register = p.register;
         let mut offset = p.offset;
         let mut arithmetic = p.arithmetic;
-        for (depth,&(owner,site)) in path.iter().enumerate() {
+        for &(owner,site) in path {
             let caller = row(owner);
             let args = &caller.calls[site].args;
-            if depth == 0 {
-                for guard in &p.guards {
-                    if let Some(CallArgValue::Const { v }) = args.iter().find(|a| a.register == guard.register).map(|a| a.value)
-                        && (v & (u64::MAX >> (64 - guard.width)) == guard.value) != guard.equal { return Ok(None); }
-                }
-            }
             match args.iter().find(|a| a.register == register).ok_or(())?.value {
                 CallArgValue::Const { v } => {
                     let at = match arithmetic {
@@ -83,10 +151,10 @@ fn bind<'a>(row: impl Fn(usize) -> &'a FunctionSummary, leaf: usize, n: usize, p
                             add(displacement(sum as i64,word.bits()) as u64,outer_offset,bits)
                         }
                     };
-                    return Ok(Some(Key { base:Base::Global(at),offset:0 }));
+                    return Ok(Some(Key::scalar(Base::Global(at),0,bits)));
                 }
                 CallArgValue::GlobalWord { base,off } if crate::native(&arithmetic) =>
-                    return Ok(Some(Key { base:Base::Pointee(base,bits),offset:displacement(off.wrapping_add(offset),bits) })),
+                    return Ok(Some(Key::scalar(Base::Pointee(base,bits),off.wrapping_add(offset),bits))),
                 CallArgValue::Param { reg,off,arithmetic: form } if crate::native(&arithmetic) => {
                     register = reg;
                     arithmetic = match form {
@@ -100,12 +168,11 @@ fn bind<'a>(row: impl Fn(usize) -> &'a FunctionSummary, leaf: usize, n: usize, p
                 CallArgValue::Frame { .. } | CallArgValue::GlobalWord { .. } | CallArgValue::Param { .. } => return Err(()),
             }
         }
-        if !crate::native(&arithmetic) { return Err(()); }
-        Ok(Some(Key { base:Base::Parameter(target,register),offset }))
+        Ok(Some(Key { arithmetic, ..Key::scalar(Base::Parameter(target,register),offset,bits) }))
     };
     let Some(write) = place(dep.write)? else { return Ok(None) };
     let read = if let Some(r) = dep.read { let Some(k) = place(r)? else { return Ok(None) }; Some(k) } else { None };
-    Ok(Some((read,write)))
+    Ok(Some((read,write,route)))
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -113,8 +180,12 @@ fn bind<'a>(row: impl Fn(usize) -> &'a FunctionSummary, leaf: usize, n: usize, p
 pub(crate) struct Graph {
     links: Vec<Link>,
     proofs: Vec<[u8;32]>,
+    // (callee, caller) body slots. Independent of field traversal budgets;
+    // includes direct calls with no source PC and multiple sites per caller.
+    incoming: Vec<(usize, usize)>,
     payload_incomplete: bool,
     catalog_incomplete: bool,
+    routing_incomplete: bool,
     work_truncated: bool,
     depth_truncated: bool,
     #[serde(skip)]
@@ -127,6 +198,67 @@ struct Adjacency { readers: BTreeMap<Key,Vec<usize>>, writers: BTreeMap<Key,Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_guards_require_a_matching_outer_lane() -> Result<(),String> {
+        use crate::{CallEdge, CallSiteArg, EdgeKind, FieldDep, FieldGuard, ParamField};
+        let mut index = crate::tests::delegation_fixture();
+        let [leaf,wrapper,outer] = [Pc(0,0x100),Pc(0,0x200),Pc(0,0x300)];
+        let edge = |target, args| CallEdge { target, args, source:target, kind:EdgeKind::Direct, location:None, reads:None };
+        let constant = |register,v| CallSiteArg { register, value:CallArgValue::Const { v } };
+        let forward = |register,reg| CallSiteArg { register, value:CallArgValue::Param { reg,off:0,arithmetic:AddressArithmetic::Native } };
+        index.functions = vec![
+            FunctionSummary { entry:leaf, param_fields:vec![ParamField { site:(1,0), register:0, width:32, offset:4,
+                source:None, guarded:false, type_hint:None, write:true, arithmetic:AddressArithmetic::Native,
+                guards:vec![FieldGuard { block:0,register:1,width:8,equal:true,value:7 }] }],
+                field_deps:vec![FieldDep { write:FieldRef::Parameter(0),read:None,effect:Mutation::Zero,amount:0 }],..Default::default() },
+            FunctionSummary { entry:wrapper,calls:vec![edge(leaf,vec![forward(0,0),forward(1,2)])],..Default::default() },
+            FunctionSummary { entry:outer,calls:vec![edge(wrapper,vec![constant(0,0x6000)])],..Default::default() },
+        ];
+        for value in [None,Some(8),Some(0x107)] {
+            let args = &mut index.functions[2].calls[0].args;
+            args.truncate(1);
+            if let Some(v) = value { args.push(constant(2,v)); }
+            let mut out = Vec::new();
+            index.query_with_options("--field-deps",Some("0x6004"),&mut out,None,None,QueryOptions { json:true,..Default::default() })?;
+            let report:serde_json::Value = serde_json::from_slice(&out).map_err(|e| e.to_string())?;
+            assert_eq!(report["routing_incomplete"],value.is_none());
+            assert_eq!(report["hops"].as_array().expect("hops").len(),usize::from(value == Some(0x107)));
+            if value == Some(0x107) { assert_eq!(report["hops"][0]["call_path"].as_array().expect("path").len(),2); }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn symbolic_field_identity_never_joins_disjoint_index_or_word_coordinates() -> Result<(),String> {
+        let mut index = crate::tests::delegation_fixture();
+        index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40),"mips",arch_mips::O32.name,Default::default());
+        let access = |cell:bool, base, write| crate::Access { base, cell, cell_width:cell.then_some(32), address_bits:64,
+            width:32, write, arithmetic:"native".into(), site:Some((0,u32::from(write))), ..Default::default() };
+        let dep = |read| crate::FieldDep { write:FieldRef::Global(0), read, effect:Mutation::Computed, amount:0 };
+        let cell = 0x4000;
+        index.functions = vec![
+            FunctionSummary { entry:Pc(0,0x100), accesses:vec![access(false,0x6000,true),access(true,cell,false)],
+                field_deps:vec![dep(Some(FieldRef::Global(1)))],..Default::default() },
+            FunctionSummary { entry:Pc(0,0x200), accesses:vec![access(true,cell,true)], field_deps:vec![dep(None)],..Default::default() },
+        ];
+        for kind in 0..3 {
+            let a = &mut index.functions[1].accesses[0];
+            a.stride = if kind == 1 { 8 } else { 0 };
+            a.bounds = (kind == 1).then_some((1,3));
+            a.arithmetic = if kind == 2 { "sext_word:32:0" } else { "native" }.into();
+            let mut out = Vec::new();
+            index.query_with_options("--field-deps",Some("0x6000"),&mut out,None,None,
+                QueryOptions { json:true,hops:Some(2),..Default::default() })?;
+            let report:serde_json::Value = serde_json::from_slice(&out).map_err(|e|e.to_string())?;
+            assert_eq!(report["hops"].as_array().expect("hops").len(), if kind == 0 { 2 } else { 1 }, "{report}");
+            let key = key(&index.functions[1], FieldRef::Global(0),None,64);
+            if kind == 1 {
+                assert!(!key.selects(0) && key.selects(8) && !key.selects(12) && key.selects(24));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn receiver_projection_budget_is_absorbing_and_cycles_stop() {
@@ -149,13 +281,13 @@ mod tests {
 
 impl Graph {
     pub(crate) fn certificate(&self, selectors:&Selectors, objects:&[crate::ObjectName],
-        annotations:&ir_analysis::project::Annotations) -> String {
+        annotations:&ir_analysis::project::Annotations, stats:&str) -> String {
         let digest = if objects.is_sorted() {
-            crate::session::sha256::serialized((selectors,objects,annotations,self))
+            crate::session::sha256::serialized((selectors,objects,annotations,self,stats))
         } else {
             let mut sorted: Vec<_> = objects.iter().collect();
             sorted.sort_unstable();
-            crate::session::sha256::serialized((selectors,sorted,annotations,self))
+            crate::session::sha256::serialized((selectors,sorted,annotations,self,stats))
         };
         digest.iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -180,6 +312,11 @@ impl Graph {
             // Empty adjacency is a claim too. Commit every row, not just
             // rows for which a dependency happened to be recovered.
             graph.proofs.push(crate::session::sha256::serialized(f));
+            for &(_, target, _) in &f.call_facts.direct {
+                if let Ok(slot) = ordinals.binary_search_by_key(&target, |&j| index.functions[j].entry) {
+                    graph.incoming.push((slot,owner));
+                }
+            }
             for (i,c) in f.calls.iter().enumerate().filter(|(_,c)| c.kind.is_direct()) {
                 if work == 0 { graph.work_truncated = true; break; }
                 work -= 1;
@@ -223,9 +360,14 @@ impl Graph {
                         let mut next = path.clone();
                         next.push(site);
                         match bind(row,slot,n,&next,abi.pointer_width.bits()) {
-                            Ok(None) => continue,
+                            Ok(None | Some((_,_,Route::Excluded))) => continue,
                             Err(()) => { graph.work_truncated = true; continue; }
-                            Ok(Some((read,write))) => {
+                            Ok(Some((_,_,Route::Unknown))) => graph.routing_incomplete = true,
+                            Ok(Some((_,_,Route::Forwarded))) => {
+                                if incoming.contains_key(&owner) { queue.push_back((owner,next)); }
+                                else { graph.routing_incomplete = true; }
+                            }
+                            Ok(Some((read,write,Route::Matched))) => {
                                 if matches!(write.base,Base::Parameter(..)) || read.is_some_and(|k| matches!(k.base,Base::Parameter(..))) {
                                     queue.push_back((owner,next.clone()));
                                 }
@@ -237,15 +379,27 @@ impl Graph {
             }
             work -= initial - budget;
         }
+        graph.incoming.sort_unstable();
+        graph.incoming.dedup();
         graph.links.sort_unstable();
         graph.links.dedup();
         graph
     }
 
+    pub(crate) fn callers(&self, slot: usize) -> std::ops::Range<usize> {
+        let start = self.incoming.partition_point(|s| s.0 < slot);
+        start..start + self.incoming[start..].partition_point(|s| s.0 == slot)
+    }
+
+    pub(crate) fn caller_slot(&self, edge: usize) -> usize { self.incoming[edge].1 }
+
     pub(crate) fn validate(&self, count: usize) -> Result<(), String> {
         if self.links.len() > MAX_LINKS || !self.links.is_sorted_by(|a,b| a < b)
             || self.proofs.len() != count
+            || !self.incoming.is_sorted_by(|a,b| a < b) || self.incoming.iter().any(|&(a,b)| a >= count || b >= count)
             || self.links.iter().any(|l| l.0 >= count || l.1 >= crate::MAX_FIELD_DEPS
+                || l.2.into_iter().chain([l.3]).any(|k| !(1..=64).contains(&k.address_bits)
+                    || k.bounds.is_some_and(|(lo,hi)| k.stride == 0 || lo > hi))
                 || l.4.len() > MAX_CHAIN || l.4.iter().any(|&(slot,_)| slot >= count)) {
             return Err("invalid field dependency directory".into());
         }
@@ -288,14 +442,15 @@ impl Graph {
             let matches = match (global,k.base) {
                 (Some(s),Base::Global(at)) => if let Some(off) = offset { add(s.start(),off,pointer_bits.unwrap_or(64)) == at }
                     else { s.start() == at || s.bytes(&index.header.semantic_contract.memory_regions).contains(&u128::from(at)) },
-                (Some(s),Base::Pointee(a,_) | Base::Array(a,_) | Base::Vtable(a)) => a == s.start() && offset.is_none_or(|o| o == k.offset),
+                (Some(s),Base::Pointee(a,_) | Base::Array(a) | Base::Vtable(a)) => a == s.start() && offset.is_none_or(|o| k.selects(o)),
                 (None,Base::Parameter(pc,r)) => Some(pc) == function && register.is_none_or(|arg| arg == r) && offset.is_none_or(|o| o == k.offset),
                 _ => false,
             };
             if matches { queue.push_back((k,None,0)); seen.insert(k); }
         }
         let mut plan = Plan { steps: Vec::new(), work_truncated:self.work_truncated, depth_truncated:self.depth_truncated,
-            payload_incomplete:self.payload_incomplete, catalog_incomplete:self.catalog_incomplete, pointer_bits };
+            payload_incomplete:self.payload_incomplete, catalog_incomplete:self.catalog_incomplete,
+            routing_incomplete:self.routing_incomplete, pointer_bits };
         let max_depth = options.hops.unwrap_or(1);
         while let Some((key,parent,depth)) = queue.pop_front() {
             if depth == max_depth { plan.depth_truncated = true; continue; }
@@ -316,7 +471,7 @@ impl Graph {
 
 pub(crate) struct Plan {
     steps: Vec<(Link,Option<usize>,usize)>, work_truncated: bool, depth_truncated: bool,
-    payload_incomplete: bool, catalog_incomplete: bool, pointer_bits: Option<u16>,
+    payload_incomplete: bool, catalog_incomplete: bool, routing_incomplete:bool, pointer_bits: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -367,7 +522,7 @@ impl Plan {
         for (i,&(Link(slot,n,..),parent,_)) in self.steps.iter().enumerate().rev() {
             let link = &self.steps[i].0;
             if n >= row(slot).field_deps.len() || !link.4.is_empty() && self.pointer_bits.and_then(|bits|
-                bind(&row,slot,n,&link.4,bits).ok().flatten()) != Some((link.2,link.3)) {
+                bind(&row,slot,n,&link.4,bits).ok().flatten()) != Some((link.2,link.3,Route::Matched)) {
                 return Err("invalid field dependency call projection".into());
             }
             keep[i] |= matches(row(slot).field_deps[n].effect);
@@ -385,17 +540,19 @@ impl Plan {
         const SCOPE: &str = "Observed payload flow, not execution or alias proof. Affine direction is relative to the source before modular wrap. Vtable membership is conditional.";
         let (work_truncated, depth_truncated) = (self.work_truncated, self.depth_truncated);
         let (payload_incomplete,catalog_incomplete) = (self.payload_incomplete,self.catalog_incomplete);
-        let truncated = work_truncated || depth_truncated || payload_incomplete || catalog_incomplete;
+        let routing_incomplete = self.routing_incomplete;
+        let truncated = work_truncated || depth_truncated || payload_incomplete || catalog_incomplete || routing_incomplete;
         if options.json {
             #[derive(Serialize)]
             struct Report<'a> { query: &'static str, selector: &'a str, direction: &'a str, effect: &'a str, scope: &'static str,
-                truncated: bool, work_truncated:bool, depth_truncated:bool, payload_incomplete:bool, catalog_incomplete:bool, hops: Vec<Hop<'a>> }
+                truncated: bool, work_truncated:bool, depth_truncated:bool, payload_incomplete:bool, catalog_incomplete:bool,
+                routing_incomplete:bool, hops: Vec<Hop<'a>> }
             crate::display::write_address_json(out,&Report { query:"field-deps",selector,direction,effect:filter,scope:SCOPE,
-                truncated,work_truncated,depth_truncated,payload_incomplete,catalog_incomplete,hops })
+                truncated,work_truncated,depth_truncated,payload_incomplete,catalog_incomplete,routing_incomplete,hops })
                 .map_err(|e| e.to_string())?;
             writeln!(out).map_err(|e| e.to_string())
         } else {
-            writeln!(out,"Field dependencies {selector} {direction} effect={filter} truncated={truncated} work_truncated={work_truncated} depth_truncated={depth_truncated} payload_incomplete={payload_incomplete} catalog_incomplete={catalog_incomplete}\n{SCOPE}").map_err(|e|e.to_string())?;
+            writeln!(out,"Field dependencies {selector} {direction} effect={filter} truncated={truncated} work_truncated={work_truncated} depth_truncated={depth_truncated} payload_incomplete={payload_incomplete} catalog_incomplete={catalog_incomplete} routing_incomplete={routing_incomplete}\n{SCOPE}").map_err(|e|e.to_string())?;
             for h in hops {
                 let d = h.dependency;
                 writeln!(out,"  hop={} id={} parent={:?} {} {} {} {:?} amount={} may_wrap={} {:x?} {:x?} -> {:x?} {:x?} call={:x?}",

@@ -67,6 +67,7 @@ fn fold(
 /// for the memory contract. Sorting and validation are shared by all reads.
 pub struct ReadOnlyImage<'a> {
     ranges: Cow<'a, [(u64, &'a [u8])]>,
+    admits: Option<&'a (dyn Fn(u64, u64) -> bool + Sync)>,
 }
 
 impl<'a> ReadOnlyImage<'a> {
@@ -94,7 +95,14 @@ impl<'a> ReadOnlyImage<'a> {
                     .ok_or("read-only range crosses the address space")?,
             );
         }
-        Ok(Self { ranges: ordered })
+        Ok(Self { ranges: ordered, admits: None })
+    }
+
+    /// Apply loader constraints to the entire word before substituting a
+    /// constant. A contiguous byte mapping may span several loader sections.
+    pub fn restrict_reads(mut self, admits: &'a (dyn Fn(u64, u64) -> bool + Sync)) -> Self {
+        self.admits = Some(admits);
+        self
     }
 
     /// Whether there are no immutable bytes in this image.
@@ -118,6 +126,7 @@ impl<'a> ReadOnlyImage<'a> {
         let (base, image) = self.ranges[i];
         let offset = usize::try_from(addr - base).ok()?;
         let bytes = image.get(offset..)?.get(..count as usize)?;
+        if self.admits.is_some_and(|admits| !admits(addr, count)) { return None; }
         Some(match access.endian {
             Endian::Little => Bits::from_le_bytes(access.width, bytes),
             Endian::Big => Bits::from_be_bytes(access.width, bytes),

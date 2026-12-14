@@ -43,15 +43,25 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
         row.evidence.writers_truncated = true;
         row
     };
+    let scanned = |src, scan| {
+        let mut row = capped(src, Corroborated, Some("display_only"));
+        row.origin = SiteOrigin::TableRun;
+        row.evidence.receiver_scan = Some(scan);
+        row.evidence.derivation = Some(ir_index::TargetDerivation::All);
+        row.evidence.slot = Some(ir_index::DispatchSlot { offset:8,vptr:Some(0) });
+        row.evidence.writers.push(ir_index::FieldWriter { function:Pc(0,0x5000),source:Some(Pc(0,0x5000)),
+            block:0,instruction:0,base:0x6008,stride:0,count:Some(1),parameter:None,target:row.targets[0],conditions:Default::default() });
+        row
+    };
     let conditional_leaf = site(11, Corroborated, Some("receiver_corroborated_leaf_vtable_assuming_vptr_unchanged"), &[30]);
     let mut conditional_scan = site(12, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_complete_scan"), &[30]);
     conditional_scan.evidence.conditions.open_call_preservation = true;
     let mixed_leaf = site(13, Corroborated, Some("receiver_corroborated_leaf_vtable_non_excluding"), &[30]);
     let sites = vec![site(1, Exhaustive, None, &[30]), site(2, Corroborated, None, &[31]),
         site(3, Open, None, &[]), capped(5, Exhaustive, None), narrowed(6), truncated,
-        capped(8, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_complete_scan")),
+        scanned(8, ir_index::ReceiverScan::Scoped),
         capped(9, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan")),
-        capped(10, Corroborated, Some("receiver_corroborated_leaf_vtable")), conditional_leaf, conditional_scan, mixed_leaf];
+        scanned(10, ir_index::ReceiverScan::StructuralLeaf), conditional_leaf, conditional_scan, mixed_leaf];
     let mut archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "x86", "sysv",
         ir_index::ImagePlacement::Elf64 { mode: ir_index::ElfPlacement::PositionIndependent, load_base: 0x5000,
             relro: ir_index::RelroModel::NotAssumed, pltgot: ir_index::PltGotModel::BoundPltMutableResolverSlots }),
@@ -108,15 +118,17 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     assert_eq!(fail.status.code(), Some(1));
     let text = String::from_utf8(fail.stdout).expect("audit text");
     assert!(text.contains("Trace truncated: capture stopped at its stop budget."), "{text}");
-    assert_eq!(text.matches("DISCREPANCY (observed-trace)").count(), 4, "{text}");
+    assert_eq!(text.matches("DISCREPANCY (observed-trace)").count(), 3, "{text}");
     assert!(text.contains("Closed (Exhaustive)") && text.contains("RTTI/receiver-scoped"), "{text}");
     archive.header.contracts.push(ir_index::whole::rtti::TRUNCATED_NOTE.into());
     write(&archive);
     let partial = fixture::invoke(&args);
     let report: Value = serde_json::from_slice(&partial.stdout).expect("audit JSON");
-    assert_eq!(report["counts"]["discrepancies"], 4, "{report}");
-    assert_eq!(report["counts"]["newly_witnessed_open"], 6, "{report}");
-    for target in [0x5021, 0x5022, 0x5023, 0x5025] {
+    assert_eq!(report["counts"]["discrepancies"], 3, "{report}");
+    assert_eq!(report["counts"]["newly_witnessed_open"], 7, "{report}");
+    assert!(report["edges"].as_array().expect("edges").iter()
+        .any(|row| row["target"] == 0x5022 && row["status"] == "newly_witnessed_open"), "{report}");
+    for target in [0x5021, 0x5023, 0x5025] {
         assert!(report["edges"].as_array().expect("edges").iter()
             .any(|row| row["target"] == target && row["status"] == "discrepancy"), "{report}");
     }

@@ -366,7 +366,7 @@ impl<'a> Lookup<'a, '_> {
             for s in self.atlas.stamps.get(&table).into_iter().flatten() {
                 view.charge()?;
                 view.stamps.insert(*s);
-                if !s.stamp.returned && (s.stamp.offset == 0 || subject == Subject::Function(s.owner)) {
+                if !s.stamp.returned && (view.selected_table == Some(table) || s.stamp.offset == 0 || subject == Subject::Function(s.owner)) {
                     let input = (s.owner, s.stamp.register);
                     if inputs.insert(input) {
                         // Sibling installations describe static layout, not

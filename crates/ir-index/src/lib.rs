@@ -759,6 +759,19 @@ impl IndirectRecord {
                     })))
     }
 
+    pub(crate) fn supports_receiver_scan(&self, scan: ReceiverScan) -> bool {
+        let e = &self.evidence;
+        self.completeness == Completeness::Corroborated && self.origin == SiteOrigin::TableRun
+            && self.kind != SiteKind::TrampolineCall && self.source.is_some()
+            && matches!(e.derivation, Some(TargetDerivation::All))
+            && e.slot.is_some_and(|s| s.offset >= 0 && s.vptr.is_some())
+            && !e.conditions.open_call_preservation && !e.conditions.initial_data_section
+            && e.boot_memory.is_none() && e.linked_table.is_none() && e.writer_accounting.is_none()
+            && !self.targets.is_empty() && (scan != ReceiverScan::StructuralLeaf || self.targets.len() == 1)
+            && self.targets.iter().all(|target| e.writers.iter().any(|w| w.target == *target))
+            && e.writers.iter().all(|w| !w.conditions.open_call_preservation && self.targets.contains(&w.target))
+    }
+
     /// Direct shape witnesses use signed object-relative offsets in `FieldWriter::base`.
     pub fn writer_uses_shape_offset(&self) -> bool {
         // Immutable parameter-table candidates have no store witnesses. Any
@@ -823,12 +836,20 @@ pub enum TargetDerivation {
     Subset(Vec<Pc>),
 }
 
+/// Completed receiver-specific search, independent of display text and of
+/// whether additional duplicate writer witnesses fit the display budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiverScan { Scoped, StructuralLeaf }
+
 /// Supplemental provenance, not a proof of target-set completeness.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndirectEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derivation: Option<TargetDerivation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_scan: Option<ReceiverScan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_accounting: Option<WriterAccounting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -863,7 +884,8 @@ pub struct IndirectEvidence {
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
-        self.derivation.is_none() && self.writer_accounting.is_none() && self.vptr_immutable_post_ctor.is_none() && self.fat_pointer.is_none()
+        self.derivation.is_none() && self.receiver_scan.is_none() && self.writer_accounting.is_none()
+            && self.vptr_immutable_post_ctor.is_none() && self.fat_pointer.is_none()
             && self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
             && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty() && self.fresh.is_none()
     }
@@ -2084,9 +2106,12 @@ impl Index {
         Ok(())
     }
 
-    fn query_digest(&self) -> String {
+    fn query_digest(&self) -> Result<String, String> {
         let (selectors,ordinals) = query::workspace::Selectors::build(self);
-        query::dependencies::Graph::build(self,&ordinals).certificate(&selectors,&self.objects,&self.annotations)
+        let mut stats = Vec::new();
+        self.query("--stats", None, &mut stats)?;
+        Ok(query::dependencies::Graph::build(self,&ordinals).certificate(&selectors,&self.objects,&self.annotations,
+            std::str::from_utf8(&stats).expect("stats are UTF-8")))
     }
 
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
@@ -2111,7 +2136,7 @@ impl Index {
         let mut buffer = Vec::new();
         let mut remaining = MAX_INDEX_BYTES;
         record(&mut out, &mut buffer, &mut remaining, Record::Header {
-            version: CURRENT_SCHEMA_VERSION, header: &self.header, annotations: &self.annotations, query_digest:published.query_digest(),
+            version: CURRENT_SCHEMA_VERSION, header: &self.header, annotations: &self.annotations, query_digest:published.query_digest()?,
         })?;
         for data in objects {
             record(&mut out, &mut buffer, &mut remaining, Record::Object { data })?;
@@ -2148,16 +2173,8 @@ impl Index {
                 record(&mut out, &mut buffer, &mut remaining, Record::Export { data })?;
             }
         }
-        if let Some(primary) = &self.reuse
-            && primary.leaf.as_ref().is_some_and(|leaf| leaf.leaf.is_some() || leaf.fingerprint != primary.fingerprint)
-        {
-            return Err("invalid leaf reuse table".into());
-        }
         let reuse = self.reuse.iter().flat_map(|table| std::iter::once(table).chain(table.leaf.as_deref()));
         for (partition, table) in reuse.enumerate() {
-            if !is_sha1(&table.schedule) {
-                return Err("a reuse table's schedule digest is no SHA-1".into());
-            }
             record(&mut out, &mut buffer, &mut remaining, Record::Reuse {
                 fingerprint: table.fingerprint.clone(), schedule: table.schedule.clone(), evicted: table.evicted,
                 leaf: partition != 0,
@@ -2255,8 +2272,6 @@ impl Index {
         let mut index = Self { header, annotations, version, ..Self::default() };
         // How many export and component records the heads announce.
         let (mut exports, mut components) = (0, 0);
-        let mut reused_digests = BTreeSet::new();
-        let mut reused_members = BTreeSet::new();
         let mut fragments = String::new();
         for line in 2.. {
             let Some((record, remaining)) = records.next()? else {
@@ -2313,20 +2328,15 @@ impl Index {
                 }
                 Record::Reuse { leaf, fingerprint, schedule, evicted, evaluations_refused, components: announced } => {
                     within_rows(remaining)?;
-                    if !is_sha1(&schedule) {
-                        return Err("a reuse table's schedule digest is no SHA-1".into());
-                    }
                     let table = ReuseTable {
                         fingerprint, schedule, evicted, evaluations_refused, components: Vec::new(), leaf: None,
                     };
                     if leaf {
                         let primary = index.reuse.as_mut().ok_or("a leaf reuse table precedes the primary table")?;
-                        if primary.components.len() != components || primary.leaf.is_some() || primary.fingerprint != table.fingerprint {
+                        if primary.components.len() != components || primary.leaf.is_some() {
                             return Err("invalid leaf reuse table".into());
                         }
                         primary.leaf = Some(Box::new(table));
-                        reused_digests.clear();
-                        reused_members.clear();
                     } else if index.reuse.replace(table).is_some() {
                         return Err("index carries two primary reuse tables".into());
                     }
@@ -2341,14 +2351,6 @@ impl Index {
                     };
                     if table.components.len() == components {
                         return Err("more component records than the table's head announces".into());
-                    }
-                    data.validate_with_model(query::register_model(&index.header),
-                        index.header.semantic_contract.assumptions.conservative_host_observations())?;
-                    if !reused_digests.insert(data.digest.clone()) {
-                        return Err(format!("two component records share the digest {}", data.digest));
-                    }
-                    if let Some(entry) = data.entries().find(|&entry| !reused_members.insert(entry)) {
-                        return Err(format!("two component records list member {entry}"));
                     }
                     table.components.push(data);
                 }
@@ -2377,7 +2379,7 @@ impl Index {
                         row.delegation_truncated |= row.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED));
                     }
                     index.validate()?;
-                    if query_digest != index.query_digest() { return Err("query evidence digest disagrees with archive".into()); }
+                    if query_digest != index.query_digest()? { return Err("query evidence digest disagrees with archive".into()); }
                     return Ok(index);
                 }
                 Record::Header { .. } => return Err(format!("unexpected index header at line {line}")),
@@ -2660,14 +2662,11 @@ impl FunctionSummary {
                 return Err(format!("invalid global footprint in {}", self.entry));
             }
         }
-        for ((direct, closure), required) in [(&self.direct_globals.reads, &self.transitive_globals.reads),
-            (&self.direct_globals.writes, &self.transitive_globals.writes)].into_iter().zip(self.required_global_top()) {
-            if closure.last() != Some(&GlobalSpan::UnknownGlobal)
-                && (required || direct.iter().any(|span| closure.binary_search(span).is_err())) {
-                return Err(format!("incomplete transitive global footprint in {}", self.entry));
-            }
-        }
+        self.validate_global_closure(&header.semantic_contract.memory_regions, std::iter::empty())?;
         for site in self.indirect_sites.iter().flatten() {
+            if site.evidence.receiver_scan.is_some_and(|scan| !site.supports_receiver_scan(scan)) {
+                return Err(format!("invalid receiver scan in {}", self.entry));
+            }
             if let Some(proof) = &site.evidence.derivation
                 && (site.completeness == Completeness::Open || site.targets.is_empty()
                     || !site.targets.is_sorted_by(|a,b| a < b) || match proof {
@@ -2946,6 +2945,8 @@ impl Index {
             ownership::validate_catalog(entries.values().copied())?;
         }
         for &function in entries.values() {
+            function.validate_global_closure(&header.semantic_contract.memory_regions,
+                function.global_callees().map(|pc| entries.get(&pc).map(|row| &row.transitive_globals)))?;
             function.validate_fresh_writers(header, |pc| entries.get(&pc).copied())?;
             function.validate_linked_row(&self.linked_dispatch, &window)?;
             for scope in function.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
@@ -2961,9 +2962,27 @@ impl Index {
         }
         for &caller in entries.values() { caller.validate_delegations(|pc| entries.get(&pc).copied())?; }
         if let Some(reuse) = &self.reuse {
+            if reuse.leaf.as_ref().is_some_and(|leaf| leaf.leaf.is_some() || leaf.fingerprint != reuse.fingerprint) {
+                return Err("invalid leaf reuse table".into());
+            }
             for table in std::iter::once(reuse).chain(reuse.leaf.as_deref()) {
-                let rows: BTreeMap<_,_> = table.components.iter().flat_map(whole::SccRecord::rows)
-                    .map(|row| (row.entry,row)).collect();
+                if !is_sha1(&table.schedule) {
+                    return Err("a reuse table's schedule digest is no SHA-1".into());
+                }
+                let mut digests = BTreeSet::new();
+                let mut rows = BTreeMap::new();
+                for data in &table.components {
+                    data.validate_with_model(query::register_model(header),
+                        header.semantic_contract.assumptions.conservative_host_observations())?;
+                    if !digests.insert(&data.digest) {
+                        return Err(format!("two component records share the digest {}", data.digest));
+                    }
+                    for row in data.rows() {
+                        if rows.insert(row.entry,row).is_some() {
+                            return Err(format!("two component records list member {}", row.entry));
+                        }
+                    }
+                }
                 for row in rows.values() {
                     row.validate_delegations(|pc| rows.get(&pc).copied())?;
                     // These observations precede the join. Check them even on

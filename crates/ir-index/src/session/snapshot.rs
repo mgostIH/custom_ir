@@ -103,7 +103,7 @@ impl Snapshot {
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
         let Directory { header: cache_header, annotations, objects, selectors, dependencies, stats, slots, linked_dispatch } = serde_json::from_slice(json)?;
         dependencies.validate(selectors.body_count()).map_err(invalid)?;
-        let certified = dependencies.certificate(&selectors,&objects,&annotations) == query_digest;
+        let certified = dependencies.certificate(&selectors,&objects,&annotations,&stats) == query_digest;
         Index::validate_slots(&slots).map_err(invalid)?;
         if linked_dispatch.iter().any(|t| t.targets.iter().enumerate()
             .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
@@ -199,6 +199,38 @@ impl Snapshot {
         plan.render(|i| &self.decoded[&i],value,options,out)
     }
 
+    // Ordinary queries check one layer. Only a preservation proof trusts
+    // transitive absence, so walk its actual callee cone, stopping at Top.
+    fn validate_closures(&mut self, slot: usize) -> Result<(), String> {
+        let mut pending = Vec::new();
+        for site in self.decoded[&slot].indirect_sites.iter().flatten() {
+            if let Some(escape) = site.evidence.fresh.as_ref().and_then(|f| f.fresh_except_escaped_to.as_ref()) {
+                pending.extend(escape.calls.iter().filter_map(|s| self.selectors.body_slot(s.callee)));
+            }
+        }
+        if let Some(escape) = self.decoded[&slot].confined_return.as_ref()
+            .and_then(|proof| proof.origin.fresh_except_escaped_to.as_ref()) {
+            pending.extend(escape.calls.iter().filter_map(|s| self.selectors.body_slot(s.callee)));
+        }
+        let mut visited = std::collections::BTreeSet::new();
+        let mut first = Some((slot,false));
+        while let Some((i,recurse)) = first.take().or_else(|| pending.pop().map(|j| (j,true))) {
+            if recurse && !visited.insert(i) { continue; }
+            self.decode(i).map_err(|e| e.to_string())?;
+            let row = &self.decoded[&i];
+            if row.globals_opaque() { continue; }
+            let deps: std::collections::BTreeSet<_> = row.global_callees().filter_map(|pc| self.selectors.body_slot(pc)).collect();
+            for j in deps {
+                self.decode(j).map_err(|e| e.to_string())?;
+                if recurse { pending.push(j); }
+            }
+            let row = &self.decoded[&i];
+            row.validate_global_closure(&self.index.header.semantic_contract.memory_regions,
+                row.global_callees().map(|pc| Some(&self.decoded.get(&self.selectors.body_slot(pc)?)?.transitive_globals)))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn query_function(
         &mut self, value: &str, hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,
     ) -> Result<(), String> {
@@ -206,6 +238,17 @@ impl Snapshot {
         let entry = self.selectors.select(&self.index, value)?;
         let body = if let Some(slot) = self.selectors.body_slot(entry) {
             self.decode(slot).map_err(|e| format!("{entry}: {e}"))?;
+            if self.decoded[&slot].caller_ranges.is_some() {
+                let incoming = self.dependencies.callers(slot);
+                for edge in incoming.clone() {
+                    let caller = self.dependencies.caller_slot(edge);
+                    self.decode(caller).map_err(|e| format!("{entry}: {e}"))?;
+                }
+                let (_,abi) = crate::query::register_model(&self.index.header).ok_or("missing numeric ABI")?;
+                crate::numeric::validate_incoming(&self.decoded[&slot], abi,
+                    incoming.map(|edge| &self.decoded[&self.dependencies.caller_slot(edge)]))?;
+            }
+            self.validate_closures(slot)?;
             // Closed registry evidence depends on every member of the
             // original catalog, including rows that did not write the cell.
             if !self.decoded[&slot].registry_checks.is_empty() {
@@ -384,6 +427,7 @@ mod tests {
             accesses:vec![crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,arithmetic:"native".into(),..Default::default() }],
             field_deps:vec![FieldDep { write:FieldRef::Global(0),read:None,effect:Mutation::ConstWrite,amount:7 }],..Default::default() };
         let mut caller = FunctionSummary { name:"caller".into(),entry:ir_analysis::Pc(0,0x1800),blocks:1,
+            transitive_globals:crate::GlobalFootprint::unknown(),
             call_observations:vec![(0,row.entry,0,Some(fact))],..Default::default() };
         caller.call_facts.direct.push((0,row.entry,Some(caller.entry)));
         caller.calls.push(crate::CallEdge { target:row.entry,source:caller.entry,kind:crate::EdgeKind::Direct,
@@ -418,6 +462,39 @@ mod tests {
                 assert_eq!(out.is_empty(),mutation != 0);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn repaired_directory_checksum_cannot_replace_stats() -> Result<(),Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive");
+        let cache = dir.path().join("cache");
+        let index = crate::tests::delegation_fixture();
+        index.write(File::create(&source)?)?;
+        WorkspaceSession::write_query_cache(&source,&cache)?;
+        {
+            let mut session = WorkspaceSession::open_with_cache(&source,&cache)?;
+            let mut expected = Vec::new();
+            index.query("--stats",None,&mut expected)?;
+            let mut actual = Vec::new();
+            session.query("--stats",None,&mut actual)?;
+            assert_eq!(actual,expected);
+            let crate::session::Backing::Seekable(s) = &session.backing else { unreachable!() };
+            assert!(s.full.is_none() && s.decoded.is_empty());
+        }
+        let mut bytes = std::fs::read(&cache)?;
+        let offset = u64::from_le_bytes(bytes[12..20].try_into()?) as usize;
+        let marker = b"functions: ";
+        let at = bytes[offset..].windows(marker.len()).position(|s| s == marker).expect("stats");
+        bytes[offset + at + marker.len()] = b'9';
+        let checksum = digest_parts([&bytes[20..52],&bytes[offset..]]);
+        bytes[52..84].copy_from_slice(&checksum);
+        std::fs::write(&cache,bytes)?;
+        let mut session = WorkspaceSession::open_with_cache(&source,&cache)?;
+        let mut out = Vec::new();
+        assert!(session.query("--stats",None,&mut out).expect_err("uncertified stats").contains("source archive"));
+        assert!(out.is_empty());
         Ok(())
     }
 
@@ -578,6 +655,8 @@ mod tests {
             assert_eq!(result.is_ok(), mutation == 0, "QIDX mutation {mutation}: {result:?}");
             if mutation == 0 {
                 let crate::session::Backing::Seekable(s) = &session.backing else { unreachable!() };
+                assert!(s.full.is_none());
+                assert_eq!(s.decoded.len(),1);
                 assert_eq!(s.decoded[&0], index.functions[0]);
                 assert_eq!(read?.functions, index.functions);
             } else { assert!(out.is_empty()); }
@@ -900,7 +979,7 @@ mod tests {
     fn replace_first(archive:&[u8], original:&Index, changed:&Index) -> Result<String,Box<dyn std::error::Error>> {
         Ok(std::str::from_utf8(archive)?
             .replacen(&serde_json::to_string(&original.functions[0])?,&serde_json::to_string(&changed.functions[0])?,1)
-            .replacen(&original.query_digest(),&changed.query_digest(),1))
+            .replacen(&original.query_digest()?,&changed.query_digest()?,1))
     }
 
     #[test]
@@ -1059,7 +1138,7 @@ mod tests {
             row.validate_row(&index.header)?;
             let row_json = serde_json::to_string(row)?;
             let text = std::str::from_utf8(&archive)?
-                .replace(&index.query_digest(), &altered.query_digest())
+                .replace(&index.query_digest()?, &altered.query_digest()?)
                 .replace(&serde_json::to_string(&index.functions[2])?, &row_json);
             let forged = dir.path().join(format!("forged-{case}"));
             std::fs::write(&forged, &text)?;
@@ -1191,6 +1270,7 @@ mod tests {
             if invalid_geometry {
                 row.blocks = 1;
                 row.ops = 1;
+                row.transitive_globals.reads.push(crate::GlobalSpan::UnknownGlobal);
                 row.delegated_accesses.push(crate::DelegatedAccess {
                     access: crate::Access { width: 8, address_bits: 64, arithmetic: "native".into(), ..Default::default() },
                     block: 0, callee: row.entry, leaf: row.entry, leaf_site: (0, 0), leaf_source: None,

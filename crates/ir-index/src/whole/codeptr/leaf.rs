@@ -68,11 +68,18 @@ pub(super) struct Relay {
     conditions: CodePtrConditions,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Receiver {
+    Installed,
+    External,
+    Conditional,
+}
+
 pub(super) struct Answer {
     pub target: Address,
     pub writer: FieldWriter,
     pub conditions: CodePtrConditions,
-    pub(super) reason: &'static str,
+    pub receiver: Receiver,
     pub relay: Option<Relay>,
     pub unchecked_membership: bool,
 }
@@ -266,15 +273,15 @@ impl Runs {
         if !slot.is_multiple_of(u64::from(access.align)) { return None; }
         let mut conditions = receiver_conditions.into();
         if let Some(relay) = from { super::join_conditions(&mut conditions, relay.conditions); }
-        let reason = if receiver == DispatchReceiver::Entry && receiver_conditions.open_call_preservation
+        let receiver = if receiver == DispatchReceiver::Entry && receiver_conditions.open_call_preservation
             && facts.register_only_receivers.binary_search(&site.block).is_err()
         {
-            CONDITIONAL_REASON
+            Receiver::Conditional
         } else if receiver == DispatchReceiver::Entry {
             // Observed stores do not pin the vptr passed by an external caller.
-            MIXED_REASON
-        } else { REASON };
-        Some(Answer { target, writer: witness(writer, slot, target), conditions, reason, relay: from, unchecked_membership })
+            Receiver::External
+        } else { Receiver::Installed };
+        Some(Answer { target, writer: witness(writer, slot, target), conditions, receiver, relay: from, unchecked_membership })
     }
 }
 

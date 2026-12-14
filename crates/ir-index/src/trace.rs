@@ -200,6 +200,7 @@ pub struct VptrSample {
 #[derive(Debug)]
 pub struct Trace {
     isa: &'static str,
+    rvas: bool,
     pub trace_version: u32,
     pub image_sha1: String,
     /// Runtime origin used by the producer. Memory and registers are not rebased.
@@ -426,7 +427,7 @@ impl Trace {
         }
         // Normalize module data only after validating both placements. No
         // instruction tags apply to data or to raw receiver addresses.
-        if isa == "mips" {
+        if isa == "mips" && !self.rvas {
             let canonical = |n: u64| n as i32 as i64 as u64;
             for sample in self.vptr_samples.values_mut().flatten() {
                 if let Vptr::Module(n) = &mut sample.vptr { *n = canonical(*n); }
@@ -442,7 +443,9 @@ impl Trace {
         Ok(self)
     }
 
-    pub fn code(&self, pc: u64, context: Option<u32>) -> Code { Code::new(self.isa, pc, context) }
+    pub fn code(&self, pc: u64, context: Option<u32>) -> Code {
+        if self.rvas && self.isa == "mips" { Code(pc, context) } else { Code::new(self.isa, pc, context) }
+    }
 
     /// An absent mode is a wildcard for candidate lookup, never evidence
     /// that one particular execution mode ran on a multi-context ISA.
@@ -463,7 +466,7 @@ impl Trace {
     fn spellings(&self, at: Pc) -> impl Iterator<Item=u64> {
         let other = match self.isa {
             "gba" if at.0 == arch_gba::THUMB.0 => Some(at.1 | 1),
-            "mips" => Some(u64::from(at.1 as u32)),
+            "mips" if !self.rvas => Some(u64::from(at.1 as u32)),
             _ => None,
         };
         std::iter::once(at.1).chain(other.filter(|&n| n != at.1))
@@ -511,7 +514,8 @@ impl Trace {
     /// Without an index, compare in RVA space. A missing architecture is not
     /// permission to assume x86, or to merge with an explicitly typed capture.
     pub fn parse_rvas(text: &str) -> Result<Self, String> {
-        let trace = Self::parse_with_binding(text, None, Some(0))?;
+        let mut trace = Self::parse_with_binding(text, None, Some(0))?;
+        trace.rvas = true;
         let isa = trace.isa;
         trace.validate_coordinates(isa)
     }
@@ -587,7 +591,7 @@ impl Trace {
             Architecture::X86 => "x86", Architecture::Gba => "gba", Architecture::Mips => "mips",
         };
         let module_base = header.module_base.get()?;
-        let trace = Self { isa, image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
+        let trace = Self { isa, rvas: false, image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
             trace_version: header.trace_version, call_samples: BTreeMap::new(), mem_ranges: BTreeMap::new(), vptr_samples: BTreeMap::new(),
             truncated: header.truncated, supplement_truncated: false, layout_snapshots: BTreeMap::new(),
             contextual_hits: BTreeMap::new(),

@@ -18,7 +18,7 @@ fn archive(index: &Index) -> std::result::Result<Vec<u8>, String> {
     let (mut bytes, mut buf, mut left) = (Vec::new(), Vec::new(), MAX_INDEX_BYTES);
     let mut emit = |row| crate::record(&mut bytes, &mut buf, &mut left, row);
     emit(Record::Header { version: CURRENT_SCHEMA_VERSION, header: &index.header, annotations: &index.annotations,
-        query_digest: index.query_digest() })?;
+        query_digest: index.query_digest()? })?;
     for data in &index.objects { emit(Record::Object { data })?; }
     for data in &index.functions { emit(Record::Function { data })?; }
     emit(Record::End { objects: index.objects.len(), functions: index.functions.len(), delegation_truncated: vec![] })?;
@@ -119,6 +119,51 @@ fn store(row: &mut FunctionSummary, base: u64) {
 }
 
 #[test]
+fn unsourced_recursive_and_external_calls_require_footprint_closure() -> Result {
+    let mut index = fixture(&["relay","setter"]);
+    let [relay,setter] = [index.functions[0].entry,index.functions[1].entry];
+    store(&mut index.functions[1],0x4800);
+    index.functions[0].call_facts.direct.push((0,setter,None));
+    index.functions[1].call_facts.direct.push((0,relay,None));
+    index.functions[0].transitive_globals = index.functions[1].transitive_globals.clone();
+    matrix(&index,&[
+        ("dropped recursive write",|i| i.functions[0].transitive_globals.writes.clear()),
+        ("missing unsourced callee",|i| i.functions[0].call_facts.direct[0].1 = Pc(0,0x3200)),
+    ],&[("--function","relay")])?;
+    let mut delegated = crate::tests::delegation_fixture();
+    delegated.functions[0].direct_globals.writes.clear();
+    for row in &mut delegated.functions[1..] {
+        row.direct_globals = GlobalFootprint::default();
+        row.transitive_globals = GlobalFootprint::default();
+    }
+    matrix(&delegated,&[
+        ("lost delegated writes",|i| i.functions[0].transitive_globals.writes.clear()),
+    ],&[("--function","Caller")])
+}
+
+#[test]
+fn receiver_scan_requires_static_witnesses_without_open_preservation() -> Result {
+    let mut index = fixture(&["reader","target"]);
+    let [reader,target] = [index.functions[0].entry,index.functions[1].entry];
+    let mut transfer = site(reader,target,"display only", IndirectEvidence {
+        slot:Some(DispatchSlot { offset:8,vptr:Some(0) }),
+        receiver_scan:Some(crate::ReceiverScan::Scoped),
+        writers:vec![writer(reader,target,0x4008)],
+        derivation:Some(crate::TargetDerivation::All),
+        ..Default::default()
+    });
+    transfer.origin = SiteOrigin::TableRun;
+    index.functions[0].indirect_sites = Some(vec![transfer]);
+    index.functions[0].transitive_globals = GlobalFootprint::unknown();
+    matrix(&index,&[
+        ("unbound writer",|i| evidence(i).writers.clear()),
+        ("open preservation",|i| evidence(i).conditions.open_call_preservation = true),
+        ("missing slot",|i| evidence(i).slot = None),
+        ("no static transfer proof",|i| evidence(i).derivation = None),
+    ],&[("--function","reader")])
+}
+
+#[test]
 fn folded_transfer_requires_the_same_canonical_direct_call() -> Result {
     let mut index = fixture(&["caller", "callee"]);
     let target = index.functions[1].entry;
@@ -144,8 +189,12 @@ fn folded_transfer_requires_the_same_canonical_direct_call() -> Result {
 
 #[test]
 fn confined_publications_calls_and_return_slots() -> Result {
-    let mut index = fixture(&["consumer", "factory", "helper"]);
+    let mut index = fixture(&["consumer", "factory", "helper", "nested"]);
     let (reader, factory, target) = (index.functions[0].entry, index.functions[1].entry, index.functions[2].entry);
+    let nested = index.functions[3].entry;
+    store(&mut index.functions[3], 0x4800);
+    call(&mut index.functions[2], 0, target, nested);
+    index.functions[2].transitive_globals.writes.push(GlobalSpan::ExactRange { start: 0x4800, end: 0x4808 });
     let allocator = Pc(0, 0x2000);
     let header = &mut index.header.semantic_contract;
     header.declared.push(crate::EntryIdentity { entry: allocator, sha1: "b".repeat(40) });
@@ -162,6 +211,7 @@ fn confined_publications_calls_and_return_slots() -> Result {
     f.blocks = 3;
     f.declared = true;
     store(f, publication.cell);
+    f.transitive_globals.writes.insert(0, GlobalSpan::ExactRange { start: 0x4800, end: 0x4808 });
     f.publication_stores.push(publication);
     f.fresh_stores.push(FreshStore { block: 0, instruction: 0, source: factory, table: 0x4000, receiver_offset: 0 });
     for step in calls {
@@ -189,6 +239,13 @@ fn confined_publications_calls_and_return_slots() -> Result {
         ("swapped call steps", |i| evidence(i).fresh.as_mut().expect("fresh").fresh_except_escaped_to.as_mut().expect("escape").calls.swap(0,1)),
         ("substituted installation", |i| i.functions[1].fresh_stores[0].table = 0x4100),
         ("unsealed load", |i| i.functions[0].confined_loads.clear()),
+        ("dropped callee writes", |i| i.functions[2].transitive_globals.writes.clear()),
+        ("hidden write behind disjoint callee", |i| {
+            let nested = &mut i.functions[3];
+            nested.accesses.clear();
+            nested.direct_globals.writes.clear();
+            store(nested, 0x5000);
+        }),
     ], &[("--function", "consumer")])
 }
 
@@ -332,6 +389,11 @@ fn full_object_views_validate_directory_and_rows() -> Result {
 #[test]
 fn sparse_dependency_plans_bind_to_the_validated_source() -> Result {
     let mut index = numeric();
+    // Unrelated bodies must never be needed for a one-caller numeric join.
+    index.functions.extend((0..32).map(|i| FunctionSummary { entry: Pc(0,0x3000+i*4), ..Default::default() }));
+    let roots = BTreeMap::from([(index.functions[1].entry.into(), "caller".to_string())]);
+    crate::numeric::join(&mut index.functions, &arch_gba::AAPCS, &roots, None, true,
+        (&ir_passes::ReadOnlyImage::new(&[]).expect("empty image"), None), Default::default());
     // Jointly forged source and cache: full admission and any targeted
     // decode of the writer must reject it. An empty plan reads no writer.
     matrix(&index, &[NO_DEPS], BODY)?;
@@ -341,7 +403,7 @@ fn sparse_dependency_plans_bind_to_the_validated_source() -> Result {
     let bytes = archive(&index)?;
     std::fs::write(&source, &bytes)?;
     WorkspaceSession::write_query_cache(&source, &cache)?;
-    for (flag, value, count) in [("--function", "Update", 1), ("--function", "caller", 1),
+    for (flag, value, count) in [("--function", "Update", 2), ("--function", "caller", 2),
         ("--field-deps", "Counter", 1), ("--field-deps", "0x3000", 0)] {
         let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
         let mut expected = Vec::new();
@@ -378,6 +440,13 @@ fn function_selector_requires_unique_annotations() -> Result {
 fn numeric_catalog_binds_closed_arguments_and_loader_roots() -> Result {
     matrix(&numeric(), &[
         BAD_CLOSED,
+        ("coordinated argument and range substitution", |i| {
+            let fact = RegisterFact::new(0, AbsVal::constant(ir_core::ast::Width::B32, 8)).expect("scalar");
+            let row = &mut i.functions[0];
+            row.caller_ranges.as_mut().expect("ranges").registers[0] = fact;
+            row.caller_arguments[0].value = Some(fact);
+            row.caller_arguments[0].constants[0] = 8;
+        }),
         ("inflated site count", |i| i.functions[0].caller_ranges.as_mut().expect("ranges").sites += 1),
         ("unobserved argument lane", |i| {
             let ranges = i.functions[0].caller_ranges.as_mut().expect("ranges");
@@ -385,5 +454,6 @@ fn numeric_catalog_binds_closed_arguments_and_loader_roots() -> Result {
         }),
         ("nonargument register", |i| i.functions[0].caller_ranges.as_mut().expect("ranges").registers[0].register = 4),
     ], BODY)?;
-    matrix(&numeric(), &[BAD_ROOT], &[("--function", "caller")])
+    matrix(&numeric(), &[BAD_ROOT, ("lost callee write", |i| i.functions[1].transitive_globals.writes.clear())],
+        &[("--function", "caller")])
 }

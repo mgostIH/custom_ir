@@ -342,6 +342,19 @@ fn component_records_reject_post_join_dispatch_slots_and_round_trip_partitions()
         let mut rewritten = Vec::new();
         read.write(&mut rewritten)?;
         assert_eq!(rewritten, text.as_bytes());
+        for case in 0..4 {
+            let mut invalid = read.clone();
+            let table = invalid.reuse.as_mut().expect("reuse table");
+            match case {
+                0 => table.components[0].digest.clear(),
+                1 => table.components[0].summary_digest[0] ^= 1,
+                2 => table.components.push(table.components[0].clone()),
+                _ => table.leaf.as_mut().expect("leaf").fingerprint.clear(),
+            }
+            let mut bytes = Vec::new();
+            assert!(invalid.write(&mut bytes).is_err());
+            assert!(bytes.is_empty());
+        }
         let table = read.reuse.expect("reuse table");
         let row = &table.components[0].members[0].row;
         assert!(row.indirect_sites.is_none());
@@ -464,14 +477,14 @@ fn numeric_dag_closed_open_and_replay() -> Result<(),String> {
             let mut bytes = Vec::new();
             index.write(&mut bytes)?;
             let original = String::from_utf8(bytes).map_err(|e|e.to_string())?;
-            let proof = index.query_digest();
+            let proof = index.query_digest()?;
             let target = &mut index.functions[0];
             let encoded = serde_json::to_string(target).expect("row");
             target.entry_coverage = Some(crate::EntryCoverage::Internal);
             target.caller_ranges.as_mut().expect("caller").callers_closed = true;
             target.unknown_callers = false;
             let forged = original.replacen(&encoded,&serde_json::to_string(target).expect("row"),1)
-                .replacen(&proof,&index.query_digest(),1);
+                .replacen(&proof,&index.query_digest()?,1);
             assert!(crate::Index::read(forged.as_bytes()).expect_err("forged closure").contains("entry coverage"));
         }
     }
@@ -500,7 +513,7 @@ fn return_only_and_field_evidence_agree_with_replay_even_after_recertifying_quer
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
     let original = String::from_utf8(bytes).map_err(|e| e.to_string())?;
-    let before = index.query_digest();
+    let before = index.query_digest()?;
     let row = index.functions[0].clone();
     assert!(row.return_range.is_some() && row.caller_ranges.is_none() && row.call_observations.is_empty());
     let encoded = |row:&FunctionSummary| serde_json::to_string(row).expect("row");
@@ -509,7 +522,7 @@ fn return_only_and_field_evidence_agree_with_replay_even_after_recertifying_quer
         if numeric { forged.return_range = None; }
         else { forged.field_deps[0].amount = 2; }
         index.functions[0] = forged.clone();
-        let altered = original.replacen(&encoded(&row),&encoded(&forged),1).replacen(&before,&index.query_digest(),1);
+        let altered = original.replacen(&encoded(&row),&encoded(&forged),1).replacen(&before,&index.query_digest()?,1);
         assert!(crate::Index::read(altered.as_bytes()).expect_err("replay disagreement").contains("replay observations"));
     }
     Ok(())

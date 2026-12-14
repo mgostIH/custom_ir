@@ -63,14 +63,15 @@ pub(super) fn cartridge_scopes(catalog: &BTreeMap<Address, (String, u64)>) -> Ve
         .map(|(&at, (_, len))| (at.into(), at.pc, at.pc.saturating_add(*len))).collect()
 }
 
-pub(super) fn scoped_decode(cartridge: &ExecutableRom<'_, '_>, catalog: &BTreeMap<Address, (String, u64)>,
-    lifter: &dyn Lifter, root: Address, at: Address,
-) -> Result<Option<Lifted>, String> {
-    let extent = catalog.get(&root).map(|(_, size)| *size).filter(|&size| size != 0);
-    let offset = at.pc.wrapping_sub(root.pc);
-    if extent.is_some_and(|size| offset >= size) { return Ok(None); }
-    Ok(cartridge.decode(at, lifter)?.filter(|unit| extent.is_none_or(|size|
-        offset.checked_add(unit.len as u64).is_some_and(|end| end <= size))))
+pub(crate) fn cartridge_map<'a>(cartridge: &ExecutableRom<'_, 'a>, catalog: &BTreeMap<Address,(String,u64)>,
+    scoped: bool) -> Result<ExecutableMap<'a>, String> {
+    let code = ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
+    Ok(if scoped { code.with_scopes(cartridge_scopes(catalog)) } else { code })
+}
+
+pub(crate) fn cartridge_admission(cartridge: &ExecutableRom<'_, '_>, spans: &[(u64,&[u8])]) -> ir_index::ImageAdmission {
+    super::DecodeAdmission { ranges: &cartridge_code(cartridge), scopes: &cartridge_scopes(&cartridge.function_catalog()) }
+        .capture(spans, None)
 }
 
 /// ELF data symbols as index names for observations, not bounds or types.
@@ -179,17 +180,17 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 if let Some(last) = spans.last_mut().filter(|last| start <= last.1) { last.1 = last.1.max(end); }
                 else { spans.push((start, end)); }
             }
-            let scopes = cartridge_scopes(&catalog);
+            let map = cartridge_map(&cartridge, &catalog, true)?;
             return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
                 verified_entry: &|at| catalog.contains_key(&at),
                 entry_coverage:false,
-                decode_admission: super::DecodeAdmission { ranges: &code, scopes: &scopes },
+                decode_admission: super::DecodeAdmission { ranges: &code, scopes: map.scopes() },
                 image,roots,names:&catalog_names,objects:object_names(&cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},true,
-                |root, at| scoped_decode(&cartridge, &catalog, lifter, root, at));
+                |root, at| map.decode_scoped(root, at, lifter));
         }
         let selection = selection.ok_or("no ELF entries selected; use --symbol NAME or --entry ADDR")?;
         let scoped = super::executable::scoped_pseudo(options, callee_index.is_some());
-        let scopes = if scoped { cartridge_scopes(&catalog) } else { Vec::new() };
+        let map = cartridge_map(&cartridge, &catalog, scoped)?;
         super::inspect_static(out, options, Inspection {
             label: QUERY_LABEL, target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {
@@ -197,17 +198,14 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 digest: Some(&digest), mappings: &mappings, readonly: cartridge.readonly(),
                 placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM },
             },
-            decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
+            decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: map.scopes() }),
             initial_data: &[],
             frame: FrameContract::AbiPrivateLocals,
             index: callee_index.as_ref(),
             starts: &|at| catalog.contains_key(&at),
             local_tables: None,
             resources: None,
-        }, |root, at| {
-            if scoped { scoped_decode(&cartridge, &catalog, lifter, root, at) }
-            else { cartridge.decode(at, lifter) }
-        }, true, options.assume_aligned_loads)
+        }, |root, at| map.decode_scoped(root, at, lifter), true, options.assume_aligned_loads)
     }
 }
 

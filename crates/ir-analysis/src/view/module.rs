@@ -1,6 +1,6 @@
 use crate::{
     Analysis,
-    discover::{Discovery, IndirectResolver, Limits, discover, discover_for_check},
+    discover::{Discovery, IndirectResolver, Limits, Tails, discover_scoped, discover_for_check},
     frame::{self, Frame, FrameContract},
     l3::{self, Application, RetainedCall, StatefulDisposition},
     project::BoundSummaries,
@@ -267,6 +267,7 @@ impl GuardedCalls {
 pub struct ExecutableMap<'i> {
     image: &'i [u8],
     spans: Vec<(Window<'i>, u8)>,
+    scopes: Vec<(crate::Pc, u64, u64)>,
 }
 
 impl<'i> ExecutableMap<'i> {
@@ -288,7 +289,23 @@ impl<'i> ExecutableMap<'i> {
             let end = span.address.pc.checked_add(span.bytes.len() as u64).ok_or("executable span crosses the address space")?;
             previous = Some((span.address.context, end));
         }
-        Ok(Self { image, spans })
+        Ok(Self { image, spans, scopes: Vec::new() })
+    }
+
+    /// Per-root extents constrain discovery, not the underlying executable
+    /// byte map used for validating separately bound receipt bodies.
+    pub fn with_scopes(mut self, scopes: Vec<(crate::Pc,u64,u64)>) -> Self {
+        self.scopes = scopes;
+        self
+    }
+
+    pub fn scopes(&self) -> &[(crate::Pc,u64,u64)] { &self.scopes }
+
+    pub fn decode_scoped(&self, root: Address, at: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>,String> {
+        let Ok(i) = self.scopes.binary_search_by_key(&root.into(), |s| s.0) else { return self.decode(at, lifter) };
+        let (_,start,end) = self.scopes[i];
+        if !(start..end).contains(&at.pc) { return Ok(None); }
+        Ok(self.decode(at, lifter)?.filter(|unit| unit.len as u64 <= end - at.pc))
     }
 
     /// Stable identity of all executable bytes' addresses, modes, backing
@@ -381,7 +398,7 @@ impl<'m, 'a, 'i> CheckDiscovery<'m, 'a, 'i> {
         if !image.ranges().iter().all(|(_,span)|crate::project::is_backed_by(code.image, span)) {
             return Err("discovery immutable ranges must be slices of the proof image".into());
         }
-        let body = discover_for_check(entry, abi, image.ranges(), limits, |at| code.decode(at, lifter), resolver, observation)?;
+        let body = discover_for_check(entry, abi, image.ranges(), limits, |root, at| code.decode_scoped(root, at, lifter), resolver, observation)?;
         Ok(Self { body, image, code, lifter, abi, observe_terminators: !matches!(observation, super::Observation::None) })
     }
 
@@ -408,7 +425,7 @@ impl<'m, 'a, 'i> CheckDiscovery<'m, 'a, 'i> {
             Some(set.bound)
         } else { None };
         let support = support_inputs_with_outputs(&self.body, abi, frame, bound, registers, |roots, limits|
-            discover(roots, abi, self.image.ranges(), limits, |at| self.code.decode(at, self.lifter), None));
+            discover_scoped(roots, abi, self.image.ranges(), limits, |root, at| self.code.decode_scoped(root, at, self.lifter), None, Tails::REFUSED));
         // Check can observe registers outside the ABI result set, at any block.
         let module = prepare_module_with_observation(&self.body, abi, frame, IrView::Canonical, bound, support, true)?;
         let source = module.provenance.get(&entry).cloned().ok_or("missing proof provenance")?;

@@ -1096,6 +1096,48 @@ fn reload_uncached(
     Ok((f, found.provenance.remove(&entry)))
 }
 
+/// Independent structural roots were solved without the other partition's
+/// signatures or continuations. Merge their ABI observations, but never infer
+/// dead outputs or complete loader coverage across that boundary.
+pub fn append_partition(primary: &mut Vec<FunctionSummary>, mut leaves: Vec<FunctionSummary>, abi: &Abi<'_>) {
+    fn incoming(rows: &mut [FunctionSummary], other: &[FunctionSummary]) {
+        let mut sites = BTreeMap::<Pc, Vec<_>>::new();
+        for caller in other {
+            for target in caller.calls.iter().map(|edge| edge.target)
+                .chain(caller.call_facts.direct.iter().map(|s| s.1)) {
+                sites.entry(target).or_default();
+            }
+            for &(_, target, reg, value) in &caller.call_observations {
+                sites.entry(target).or_default().push((reg, value));
+            }
+        }
+        for row in rows {
+            let Some(extra) = sites.get(&row.entry) else { continue };
+            row.caller_dead.clear();
+            if row.failure.is_none() && !extra.is_empty() {
+                let mut args: BTreeMap<_,_> = std::mem::take(&mut row.caller_arguments).into_iter()
+                    .map(|arg| (arg.register, record::ArgumentUse::resume(arg))).collect();
+                for &(reg, value) in extra {
+                    args.entry(reg).or_default().observe(value.and_then(crate::RegisterFact::domain), None);
+                }
+                row.caller_arguments = row.inputs.iter().filter_map(|&reg| {
+                    let pointer = row.input_types.get(&reg).is_some_and(|ty| ty.starts_with("ptr") || ty.starts_with("code"));
+                    Some(args.get(&reg)?.finish(reg, pointer))
+                }).collect();
+            }
+            row.caller_arguments_incomplete = !row.caller_arguments.is_empty();
+            if !row.caller_arguments_incomplete {
+                row.declared_callers = false;
+                row.proved_receipt_callers = false;
+            }
+        }
+    }
+    incoming(primary, &leaves);
+    incoming(&mut leaves, primary);
+    primary.extend(leaves);
+    crate::numeric::open_partition(primary, abi);
+}
+
 fn finalize(
     mut catalog: Vec<CatalogEntry>,
     indices: &BTreeMap<Address, usize>,
@@ -2788,7 +2830,8 @@ fn build_once(
         &|a| premises(&catalog, a), linked_tables, leaf_vtables, initial_data);
     // Close global footprints before ownership decisions, after freezing
     // reusable rows. Corroboration never removes an open boundary.
-    let boundary: Vec<_> = catalog.iter().map(|item| item.edges.iter().any(|e| e.wire.kind == EdgeKind::DirectExternal
+    let boundary: Vec<_> = catalog.iter().map(|item| item.direct.iter().any(|(_, target)| !indices.contains_key(target))
+        || item.edges.iter().any(|e| e.wire.kind == EdgeKind::DirectExternal
         || e.wire.kind == EdgeKind::Direct && indices.get(&e.wire.target.into()).is_none_or(|&j| catalog[j].wire.failure.is_some()))
         || joined.records.get(&item.wire.entry.into()).is_some_and(|sites| sites.iter().any(|s|
             s.completeness == crate::Completeness::Open || s.kind != crate::SiteKind::IndirectJump))).collect();
