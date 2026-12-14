@@ -109,6 +109,90 @@ fn global_witnesses_stay_with_the_memory_operation_across_calls() -> Result<(), 
 }
 
 #[test]
+fn payload_effects_and_bidirectional_shortest_paths() -> Result<(), String> {
+    use crate::Mutation::*;
+    let fs = BTreeMap::from([
+        (at(0x1000),parse("fn @a() -> () { entry:
+            %x: bv32 = read_mem[bv32, le, align=4] 8192:bv32
+            %y: bv32 = add %x, 2:bv32
+            write_mem[bv32, le, align=4] 8196:bv32, %y
+            write_mem[bv32, le, align=4] 8204:bv32, %x
+            write_mem[bv32, le, align=4] 8208:bv32, 0:bv32
+            write_mem[bv32, le, align=4] 8212:bv32, 42:bv32
+            %small: bv1 = ult %x, 5:bv32
+            %sat: bv32 = select %small, %x, 5:bv32
+            write_mem[bv32, le, align=4] 8216:bv32, %sat
+            %z: bv32 = mul %x, %x
+            write_mem[bv32, le, align=4] 8220:bv32, %z
+            ret }")?),
+        (at(0x1100),parse("fn @b() -> () { entry:
+            %x: bv32 = read_mem[bv32, le, align=4] 8196:bv32
+            %y: bv32 = sub %x, 1:bv32
+            write_mem[bv32, le, align=4] 8200:bv32, %y
+            ret }")?),
+        (at(0x1200),parse("fn @cycle() -> () { entry:
+            %x: bv32 = read_mem[bv32, le, align=4] 8200:bv32
+            write_mem[bv32, le, align=4] 8192:bv32, %x
+            ret }")?),
+    ]);
+    let analysis = analyze(&fs,&AAPCS)?;
+    let sources = BTreeMap::new();
+    let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
+    let records = summarize(&fs,&sources,&analysis,&region,&AAPCS)?;
+    let mut index = crate::Index { functions:records.into_values().collect(),..Default::default() };
+    index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40),"gba",AAPCS.name,Default::default());
+    for row in &mut index.functions {
+        row.name = format!("fn{}",row.entry.1);
+        row.direct_globals = crate::GlobalFootprint::unknown();
+        row.transitive_globals = crate::GlobalFootprint::unknown();
+        row.validate_dependencies()?;
+    }
+    let effects: BTreeSet<_> = index.functions.iter().flat_map(|f| f.field_deps.iter().map(|d| d.effect)).collect();
+    assert_eq!(effects,BTreeSet::from([Zero,ConstWrite,DirectCopy,AffineInc,AffineDec,Clamp,Computed]));
+    let query = |target,direction,effect,hops| -> Result<serde_json::Value,String> {
+        let mut out = Vec::new();
+        index.query_with_options("--field-deps",Some(target),&mut out,None,None,crate::query::QueryOptions {
+            dep_direction: Some(direction), dep_effect: Some(effect), hops:Some(hops),json:true,..Default::default()
+        })?;
+        serde_json::from_slice(&out).map_err(|e|e.to_string())
+    };
+    let forward = query("0x2000","forward","decrease",2)?;
+    assert_eq!(forward["hops"][0]["effect"],"AffineInc");
+    assert_eq!(forward["hops"][1]["effect"],"AffineDec");
+    assert_eq!(forward["hops"][1]["may_wrap"],true);
+    assert_eq!(forward["hops"][1]["parent"],forward["hops"][0]["id"]);
+    let backward = query("0x2008","backward","increase",2)?;
+    assert_eq!(backward["hops"][0]["effect"],"AffineDec");
+    assert_eq!(backward["hops"][1]["effect"],"AffineInc");
+    assert_eq!(query("0x2010","backward","zero",1)?["hops"][0]["effect"],"Zero");
+    assert_eq!(query("0x2000","forward","decrease",1)?["hops"],serde_json::json!([]));
+    assert_eq!(query("0x2000","forward","any",16)?["hops"].as_array().expect("bounded cycle").len(),6);
+    Ok(())
+}
+
+#[test]
+fn store_inventory_overflow_has_a_validated_marker() -> Result<(), String> {
+    let count = crate::MAX_FIELD_DEPS + 1;
+    let body = format!("fn @many() -> () {{ entry:\n{} ret }}",
+        "write_mem[bv8, le, align=1] 8192:bv32, 0:bv8\n".repeat(count));
+    let f = parse(&body)?;
+    let owner = at(0x1000);
+    let fs = BTreeMap::from([(owner,f)]);
+    let analysis = analyze(&fs,&AAPCS)?;
+    let mut row = FunctionSummary { blocks:1,ops:count as u32,accesses:(0..count).map(|i| Access {
+        write:true,width:8,site:Some((0,i as u32)),..Default::default()
+    }).collect(), ..Default::default() };
+    crate::field_deps::collect(&mut row,&fs[&owner],&analysis.ranges[&owner]);
+    assert!(row.field_deps_truncated);
+    assert_eq!(row.field_deps.len(),crate::MAX_FIELD_DEPS);
+    row.validate_dependencies()?;
+    row.field_deps.push(crate::FieldDep { write:crate::FieldRef::Global(crate::MAX_FIELD_DEPS as u32),
+        read:None,effect:crate::Mutation::Zero,amount:0 });
+    assert!(row.validate_dependencies().is_err());
+    Ok(())
+}
+
+#[test]
 fn direct_site_arguments_keep_exact_frame_loaded_word_and_forwarded_register_origins() -> Result<(), String> {
     use crate::{CallArgValue, CallSiteArg};
     let (a, b) = (at(0x1000), at(0x1100));

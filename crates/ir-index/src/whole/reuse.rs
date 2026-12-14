@@ -153,6 +153,8 @@ pub struct SccRecord {
     pub(super) uses: BTreeMap<Address, CallerUse>,
     /// Register contents at its members' call sites, in the order observed.
     pub(super) passed: Vec<Passed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) observations_digest: Option<String>,
     /// Type-variant nodes it installed for its callers.
     pub(super) variant_nodes: usize,
     /// Distinct trampoline evaluations its members' code-pointer collection
@@ -176,6 +178,11 @@ impl SccRecord {
         }
         if self.members.is_empty() || self.members.windows(2).any(|pair| pair[0].row.entry >= pair[1].row.entry) {
             return Err(format!("component record {} lists no members, or not in order", self.digest));
+        }
+        if self.observations_digest != observations_digest(&self.passed)
+            || self.passed.iter().any(|p| p.value.is_some_and(|v| v.width().bits() <= 64
+                && crate::RegisterFact::new(p.register,v).and_then(crate::RegisterFact::domain).is_none())) {
+            return Err("invalid component call-site numeric evidence".into());
         }
         for code in self.members.iter().filter_map(|member| member.code.as_ref()) {
             code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
@@ -201,7 +208,17 @@ impl SccRecord {
             if !member.row.receiver_stamps.is_empty() || !member.row.method_slots.is_empty() || member.row.method_slots_truncated {
                 return Err(format!("post-join receiver stamps or method slots in component {}", self.digest));
             }
-            member.row.validate_out_writes()?;
+            if member.row.caller_ranges.is_some() || !member.row.caller_arguments.is_empty() || member.row.caller_arguments_incomplete {
+                return Err("post-join caller ranges in component".into());
+            }
+            member.row.validate_values()?;
+            member.row.validate_numeric(model)?;
+            member.row.validate_dependencies()?;
+            if member.summary_digest != summary_digest(&member.row)
+                || member.row.return_range.is_some() && (self.members.len() != 1
+                    || member.edges.iter().any(|(_, edge)| edge.target == member.row.entry && edge.kind.is_direct())) {
+                return Err("invalid component return range or field dependency digest".into());
+            }
             member.row.validate_refs()?;
             member.row.call_facts.validate(&member.row, model, member.edges.iter().map(|(_, edge)| edge), false)?;
             if !member.row.call_facts.computed.is_empty() {
@@ -268,6 +285,8 @@ impl SccRecord {
 #[serde(deny_unknown_fields)]
 pub(super) struct MemberRecord {
     pub row: FunctionSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_digest: Option<String>,
     pub returning_saved: u64,
     pub edges: Vec<(Option<BlockId>, CallEdge)>,
     pub code: Option<Collected>,
@@ -283,6 +302,17 @@ pub(super) struct Passed {
     pub register: u16,
     pub value: Option<AbsVal>,
     pub place: Option<Place>,
+}
+
+pub(super) fn observations_digest(passed: &[Passed]) -> Option<String> {
+    (!passed.is_empty()).then(|| hex_sha1(&serde_json::to_vec(passed).expect("call observations serialize")))
+}
+
+pub(super) fn summary_digest(row: &FunctionSummary) -> Option<String> {
+    (row.return_range.is_some() || !row.field_deps.is_empty() || row.field_deps_truncated).then(|| {
+        hex_sha1(&serde_json::to_vec(&(&row.return_range, &row.field_deps, row.field_deps_truncated))
+            .expect("scalar and field summaries serialize"))
+    })
 }
 
 /// The digest of a byte string, as lowercase hex.

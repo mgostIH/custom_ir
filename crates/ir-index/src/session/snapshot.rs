@@ -15,6 +15,7 @@ use ir_analysis::project::Annotations;
 use serde::{Deserialize, Serialize};
 
 use super::sha256::{DigestReader, digest, digest_parts};
+use crate::query::{QueryOptions, dependencies::Graph};
 use crate::{CURRENT_SCHEMA_VERSION, FunctionSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
 const MAGIC: [u8; 8] = *b"IRQIDX\x08\0";
@@ -29,6 +30,7 @@ struct Directory {
     annotations: Annotations,
     objects: Vec<ObjectName>,
     selectors: Selectors,
+    dependencies: Graph,
     stats: String,
     slots: Vec<(u64, u16, crate::Pc)>,
     linked_dispatch: Vec<crate::DispatchTable>,
@@ -43,6 +45,7 @@ pub(super) struct Snapshot {
     pub(super) index: Index,
     pub(super) stats: String,
     pub(super) selectors: Selectors,
+    dependencies: Graph,
     rows: Vec<Row>,
     slots: Vec<(u64, u16, crate::Pc)>,
     windows: crate::LinkedWindows,
@@ -97,7 +100,8 @@ impl Snapshot {
         let (size, bytes) = bytes.split_first_chunk().ok_or_else(|| invalid("missing query directory size"))?;
         let json_size = usize::try_from(u64::from_le_bytes(*size)).map_err(invalid)?;
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
-        let Directory { header: cache_header, annotations, objects, selectors, stats, slots, linked_dispatch } = serde_json::from_slice(json)?;
+        let Directory { header: cache_header, annotations, objects, selectors, dependencies, stats, slots, linked_dispatch } = serde_json::from_slice(json)?;
+        dependencies.validate(selectors.body_count()).map_err(invalid)?;
         Index::validate_slots(&slots).map_err(invalid)?;
         if linked_dispatch.iter().any(|t| t.targets.iter().enumerate()
             .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
@@ -125,7 +129,7 @@ impl Snapshot {
         index.annotations = annotations;
         index.objects = objects;
         let windows = index.validate_linked_layout().map_err(invalid)?;
-        Ok(Self { index, stats, selectors, rows, slots, windows, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
+        Ok(Self { index, stats, selectors, dependencies, rows, slots, windows, cache, archive, archive_digest, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
     }
 
     pub(super) fn write(source: &Path, output: &Path) -> Result<(), String> {
@@ -168,6 +172,7 @@ impl Snapshot {
                 return Err(invalid("query body identity does not match directory"));
             }
             body.validate_row(&self.index.header).map_err(invalid)?;
+            self.dependencies.check(&self.index, slot, &body).map_err(invalid)?;
             body.validate_linked_row(&self.index.linked_dispatch, &self.windows).map_err(invalid)?;
             if body.slot_claims().any(|claim| self.slots.binary_search(&claim).is_err()) {
                 return Err(invalid("query body disagrees with immutable slot directory"));
@@ -175,6 +180,12 @@ impl Snapshot {
             row.insert(body);
         }
         Ok(())
+    }
+
+    pub(super) fn query_dependencies(&mut self, value: &str, options: QueryOptions<'_>, out: &mut impl Write) -> Result<(), String> {
+        let plan = self.dependencies.plan(&self.index,&self.selectors,value,options)?;
+        for slot in plan.slots() { self.decode(slot).map_err(|e| e.to_string())?; }
+        plan.render(|i| &self.decoded[&i],value,options,out)
     }
 
     pub(super) fn query_function(
@@ -209,6 +220,7 @@ fn write_snapshot(index: Index, fingerprint: [u8; 32], out: &mut (impl Write + S
     let mut buffer = Vec::new();
     let mut offset = PREFIX_LEN;
     let mut rows = Vec::with_capacity(ordinals.len() * ROW_ENTRY_LEN);
+    let dependencies = Graph::build(&index,&ordinals);
     for ordinal in ordinals {
         buffer.clear();
         serde_json::to_writer(&mut buffer, &index.functions[ordinal])?;
@@ -222,6 +234,7 @@ fn write_snapshot(index: Index, fingerprint: [u8; 32], out: &mut (impl Write + S
     }
     let directory = Directory {
         slots: index.slot_inventory(),
+        dependencies,
         linked_dispatch: index.linked_dispatch,
         header: index.header, annotations: index.annotations, objects: index.objects, selectors,
         stats: String::from_utf8(stats).map_err(invalid)?,
@@ -315,6 +328,53 @@ mod tests {
             let mut session = WorkspaceSession::open_with_cache(&source, &cache)?;
             let result = session.query("--function", Some("Caller"), &mut Vec::new());
             assert_eq!(result.is_ok(), case == 0, "QIDX case {case}: {result:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_and_targeted_reads_reject_corrupt_numeric_and_flow_rows() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{FieldDep,FieldRef,Mutation,RegisterFact,ReturnRange};
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("archive");
+        let cache = temp.path().join("cache");
+        let fact = RegisterFact::new(0,ir_analysis::value::AbsVal::constant(ir_core::ast::Width::B32,7)).expect("scalar");
+        let row = FunctionSummary { name:"value".into(), entry:ir_analysis::Pc(0,0x1000),blocks:1,ops:1,
+            returns:vec![fact],return_range:Some(ReturnRange { registers:vec![fact],link_mode:None }),
+            inputs:vec![0],unknown_callers:true,
+            caller_ranges:Some(crate::CallerRanges { sites:1,callers_closed:false,registers:vec![fact] }),
+            caller_arguments:vec![crate::CallerArgument { register:0,sites:1,value:Some(fact),constants:vec![7],
+                origins:Vec::new(),origins_truncated:false,constants_truncated:false,nonconstant_sites:0 }],
+            direct_globals:crate::GlobalFootprint::unknown(),transitive_globals:crate::GlobalFootprint::unknown(),
+            accesses:vec![crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,arithmetic:"native".into(),..Default::default() }],
+            field_deps:vec![FieldDep { write:FieldRef::Global(0),read:None,effect:Mutation::ConstWrite,amount:7 }],..Default::default() };
+        let index = Index { header: Header { semantic_contract:crate::SemanticContract::new(&"a".repeat(40),"gba",arch_gba::AAPCS.name,Default::default()),..Default::default() },
+            functions:vec![row],..Default::default() };
+        let mut archive = Vec::new();
+        index.write(&mut archive)?;
+        std::fs::write(&source,&archive)?;
+        for mutation in 0..8 {
+            let mut changed = index.clone();
+            let f = &mut changed.functions[0];
+            match mutation {
+                0 => {}
+                1 => f.return_range.as_mut().expect("fact").registers[0].unsigned = (8,7),
+                2 => f.field_deps[0].effect = Mutation::AffineDec,
+                3 => f.field_deps.push(f.field_deps[0]),
+                4 => f.field_deps[0].amount = 1 << 32,
+                5 => f.caller_ranges.as_mut().expect("caller").registers[0].known_zero = 1,
+                6 => f.caller_ranges.as_mut().expect("caller").callers_closed = true,
+                _ => f.caller_ranges.as_mut().expect("caller").sites = 2,
+            }
+            let bytes = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?,&serde_json::to_string(f)?);
+            assert_eq!(Index::read(bytes.as_bytes()).is_ok(),mutation == 0);
+            write_snapshot(changed,digest(&archive),&mut File::create(&cache)?)?;
+            let mut session = WorkspaceSession::open_with_cache(&source,&cache)?;
+            for (q,v) in [("--function","value"),("--field-deps","0x2000")] {
+                let mut out = Vec::new();
+                assert_eq!(session.query(q,Some(v),&mut out).is_ok(),mutation == 0);
+                assert_eq!(out.is_empty(),mutation != 0);
+            }
         }
         Ok(())
     }

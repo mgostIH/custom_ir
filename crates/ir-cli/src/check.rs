@@ -65,6 +65,8 @@ function whose name contains it; --entry takes an absolute loaded address.
 reserved MXCSR bits clear at each modeled SSE instruction; RC and flags stay dynamic.
 
 Queries (repeatable):
+  --index INDEX --use-caller-ranges
+                           condition image --reach/--bounds on observed direct callers only
   --reach bbN|0xPC|return  reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
   --emit-seed FILE         export one replayed image-backed SMT reach witness to a new file
   --bounds bbN:%V          proved unsigned/signed bounds and known bits of %V (exit 0),
@@ -247,7 +249,10 @@ fn explicit_pc(text: &str) -> Option<u64> {
 #[derive(Clone, Copy)]
 enum SeedOutput<'a> { File(&'a Path), Inline }
 
+enum CallerSource<'a> { Archive(&'a Path), Bound(&'a ir_index::Index) }
+
 struct Options<'a> {
+    caller_index: Option<CallerSource<'a>>,
     source: Source<'a>,
     queries: Vec<Query<'a>>,
     limits: Limits,
@@ -557,7 +562,7 @@ pub(super) fn check_inline(out: &mut impl Write, (function, names): (Function, N
 ) -> Result<ReportStatus, String> {
     let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
     let options = Options {
-        source: Source::Ir(None), queries: vec![parse_query(flag, query)?], limits: settings.limits,
+        caller_index: None, source: Source::Ir(None), queries: vec![parse_query(flag, query)?], limits: settings.limits,
         budget: Some(&budget), replay_steps: Some(settings.replay_steps), emit_ir: false,
         synthesize: settings.synthesize, telemetry: None, seed: None,
         require_reachable: settings.require_reachable, json: format == crate::format::TextFormat::Json,
@@ -616,11 +621,12 @@ impl Default for BoundOptions {
 impl BoundImage<'_, '_> {
     pub(super) fn abi(&self) -> &'static arch_common::Abi<'static> { image_abi(self.image) }
 
-    pub(super) fn check(&self, out: &mut impl Write, root: BoundRoot<'_>, flag: &str, query: &str,
-        settings: BoundOptions, format: crate::format::TextFormat,
+    pub(super) fn check(&self, out: &mut impl Write, root: BoundRoot<'_>, (flag, query): (&str, &str),
+        settings: BoundOptions, format: crate::format::TextFormat, index: Option<&ir_index::Index>,
     ) -> Result<ReportStatus, String> {
         let budget = SolverBudget::new(settings.limits.max_calls, settings.limits.max_ticks);
         let mut options = self.options(root, settings, &budget)?;
+        options.caller_index = index.map(CallerSource::Bound);
         options.json = format == crate::format::TextFormat::Json;
         options.queries.push(parse_query(flag, query)?);
         self.prepare_subject(&options, false, |subject| report(out, &options, subject))
@@ -687,7 +693,7 @@ impl BoundImage<'_, '_> {
             return Err("inlining requires a cartridge image without a project".into());
         }
         Ok(Options {
-            source: Source::Bound { image: self.image, root, aligned, mxcsr },
+            caller_index: None, source: Source::Bound { image: self.image, root, aligned, mxcsr },
             queries: Vec::new(), limits, budget: Some(budget), replay_steps: Some(replay_steps), emit_ir: false, json: false,
             synthesize, telemetry: None, seed: emit_seed.then_some(SeedOutput::Inline),
             require_reachable, private_stack: private_stack || self.receipts.is_some(), ordinary_ram, inline_depth, summaries: None,
@@ -1307,17 +1313,62 @@ impl Drop for QueryWork<'_> {
     }
 }
 
+pub(super) fn entry_domains(ranges: Option<&ir_index::CallerRanges>) -> Result<Vec<(RegId,AbsVal)>,String> {
+    ranges.into_iter().flat_map(|c| &c.registers).map(|f|
+        Ok((RegId(f.register),f.domain().ok_or("invalid caller range")?))).collect()
+}
+
+#[derive(serde::Serialize)]
+struct CallerPremise<'a> {
+    #[serde(flatten)]
+    ranges: &'a ir_index::CallerRanges,
+    scope: &'static str,
+    image_sha1: &'a str,
+    entry: ir_analysis::Pc,
+    contracts_sha256: String,
+    declared_callers: bool,
+    proved_receipt_callers: bool,
+}
+
+fn caller_premise<'a>(index: &'a ir_index::Index, subject: &Subject<'_, '_>, source: &Source<'_>) -> Result<CallerPremise<'a>,String> {
+    let contract = &index.header.semantic_contract;
+    let base = match source {
+        Source::Real { .. } | Source::Bound { image: Image::Real { .. }, .. } => gba_image::ROM,
+        Source::Ir(_) | Source::N64 { .. } | Source::Executable { .. } | Source::Bound { .. } => subject.image_base,
+    };
+    if !subject.image_sha1.as_deref().is_some_and(|sha| sha.eq_ignore_ascii_case(&contract.sha1))
+        || source.abi().is_none_or(|a| a.name != contract.abi) || contract.placement.load_base() != base {
+        return Err("caller-range index image, ABI or placement mismatch".into());
+    }
+    let entry = subject.entry.ok_or("caller ranges require a guest entry")?.into();
+    let f = index.functions.iter().find(|f| f.entry == entry).ok_or("function absent from caller-range index")?;
+    let ranges = f.caller_ranges.as_ref().ok_or("no observed caller ranges for this entry")?;
+    Ok(CallerPremise { ranges, scope: if ranges.callers_closed { "closed_callers" } else { "observed_callers_only" },
+        entry, image_sha1: &contract.sha1, contracts_sha256: ir_index::display::contracts_sha256(&index.header).map_err(|e|e.to_string())?,
+        declared_callers:f.declared_callers, proved_receipt_callers:f.proved_receipt_callers })
+}
+
 fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>) -> Result<ReportStatus, String> {
+    let mut session;
+    let premise = match options.caller_index {
+        Some(CallerSource::Archive(path)) => {
+            session = ir_index::WorkspaceSession::open(path)?;
+            Some(caller_premise(session.report_snapshot()?,subject,&options.source)?)
+        }
+        Some(CallerSource::Bound(index)) => Some(caller_premise(index,subject,&options.source)?),
+        None => None,
+    };
+    let ranges = premise.as_ref().map(|p| p.ranges);
     let mut extra_work = (0, 0);
     let mut seed = None;
     if !options.json {
-        return Ok(report_queries(out, options, subject, None, None, &mut extra_work, &mut seed)
+        return Ok(report_queries(out, options, subject, ranges, None, None, &mut extra_work, &mut seed)
             .map_or_else(ReportStatus::QueryError, ReportStatus::Verdict));
     }
     let mut observations = Vec::new();
     let mut detail = Vec::new();
     let mut guards = Vec::new();
-    let result = report_queries(&mut detail, options, subject, Some(&mut observations), Some(&mut guards), &mut extra_work, &mut seed);
+    let result = report_queries(&mut detail, options, subject, ranges, Some(&mut observations), Some(&mut guards), &mut extra_work, &mut seed);
     let (source, entry, isa) = if matches!(options.source, Source::Ir(_)) {
         (json!(crate::standalone::SOURCE), json!(subject.prepared.function().name), "ir")
     } else {
@@ -1376,6 +1427,11 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
         "observations":observations,"termination":"not_applicable",
         "verdict":match &result { Ok(Outcome::Holds)=>"holds", Ok(Outcome::Refuted)=>"refuted", Ok(Outcome::Unknown)=>"unknown", Err(_)=>"error" },
         "error":result.as_ref().err(),"report":String::from_utf8(detail).map_err(|e|e.to_string())?});
+    if let Some(premise) = premise {
+        let mut encoded = Vec::new();
+        ir_index::display::write_address_json(&mut encoded,&premise).map_err(|e|e.to_string())?;
+        record["contract"]["caller_ranges"] = serde_json::from_slice(&encoded).map_err(|e|e.to_string())?;
+    }
     if let Some(seed) = seed { record["seed"] = seed; }
     serde_json::to_writer(&mut *out, &record).map_err(|e| e.to_string())?;
     writeln!(out).map_err(|e|e.to_string())?;
@@ -1404,10 +1460,12 @@ pub(super) fn explain_steps(steps: &[Value]) -> String {
     text
 }
 
-fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, mut records: Option<&mut Vec<Value>>,
+#[allow(clippy::too_many_arguments)]
+fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>, ranges: Option<&ir_index::CallerRanges>, mut records: Option<&mut Vec<Value>>,
     mut guards: Option<&mut Vec<Value>>, extra_work: &mut (usize, u64), seed: &mut Option<Value>) -> Result<Outcome, String> {
     let Subject { label, prepared, names, inlined, summarized, retained, trampolines, .. } = subject;
-    let scope = Scope::new(prepared, options.limits);
+    let domains = entry_domains(ranges)?;
+    let scope = Scope::new(prepared, options.limits).with_entry_ranges(&domains)?;
     let scope = if let Some(calls) = &subject.guarded_calls { scope.with_guarded_calls(calls)? } else { scope };
     let scope = options.budget.map_or(scope, |budget| scope.with_solver_budget(budget));
     let scope = options.replay_steps.map_or(scope, |steps| scope.with_replay_steps(steps));
@@ -1418,6 +1476,10 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
     let names = names.as_ref();
     let w = |e: std::io::Error| e.to_string();
     writeln!(out, "Function: {label}, {} blocks", function.blocks.len()).map_err(w)?;
+    if let Some(c) = ranges {
+        writeln!(out,"Conditional premise: caller_ranges callers_closed={} sites={} {} {:?}", c.callers_closed,c.sites,
+            if c.callers_closed { "closed_callers" } else { "observed_callers_only" },c.registers).map_err(w)?;
+    }
     let image = if readonly.is_empty() { "no immutable bytes" } else { "immutable bytes as ROM tables" };
     let stack = if frame.is_some() { "proved private frame (AbiPrivateLocals)" } else { "no private frame contract" };
     let calls = if subject.uses_receipts() || options.summaries.is_some() {
@@ -2272,6 +2334,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     }
     let mut args = args.iter().map(AsRef::as_ref);
     let (mut ir, mut real, mut symbol, mut dir) = (None, false, None, None);
+    let (mut caller_index,mut use_ranges) = (None,false);
     let (mut executable, mut base) = (None, None);
     let mut assume_default_mxcsr = false;
     let (mut emit_ir, mut private_stack, mut inline_depth, mut summaries) = (false, false, 0, None);
@@ -2287,6 +2350,12 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
         let mut value = || args.next().filter(|v| !v.starts_with("--") && !v.is_empty()).ok_or_else(|| format!("{flag} requires a value"));
         match flag {
             "--ir" => ir = Some(Path::new(value()?)),
+            "--index" => {
+                if caller_index.replace(Path::new(value()?)).is_some() { return Err("repeated --index".into()); }
+            }
+            "--use-caller-ranges" => {
+                if std::mem::replace(&mut use_ranges,true) { return Err("repeated --use-caller-ranges".into()); }
+            }
             "--real" => real = true,
             "--n64" => {
                 if rom.replace(Path::new(value().map_err(|_| crate::image_bytes::N64_PATH)?)).is_some() {
@@ -2402,7 +2471,11 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     }
     if telemetry.is_some() && !synthesize { return Err("--tactic-telemetry requires --synthesize".into()); }
     let replay_steps = Some(replay_steps.unwrap_or(DEFAULT_REPLAY_STEPS));
-    Ok(Some((Options { source, queries: Vec::new(), limits, budget: None, replay_steps, emit_ir, seed, require_reachable,
+    if caller_index.is_some() != use_ranges || use_ranges && (matches!(source, Source::Ir(_)) || queries.is_empty()
+        || queries.iter().any(|(q,_)| !matches!(*q,"--reach" | "--bounds"))) {
+        return Err("--use-caller-ranges requires --index INDEX and image-backed --reach or --bounds".into());
+    }
+    Ok(Some((Options { caller_index: caller_index.map(CallerSource::Archive), source, queries: Vec::new(), limits, budget: None, replay_steps, emit_ir, seed, require_reachable,
         json, private_stack, ordinary_ram, inline_depth, summaries, synthesize, telemetry }, queries)))
 }
 
@@ -2682,7 +2755,7 @@ mod tests {
         let limits = Limits { max_calls: 1, ..Limits::default() };
         let budget = SolverBudget::new(limits.max_calls, limits.max_ticks);
         let options = Options {
-            source: Source::Ir(None), queries: vec![Query::Reach("bb2")],
+            caller_index: None, source: Source::Ir(None), queries: vec![Query::Reach("bb2")],
             limits, budget: Some(&budget), replay_steps: None, emit_ir: false, require_reachable: false, json: true,
             synthesize: false, telemetry: None, seed: None,
             private_stack: false, ordinary_ram: false, inline_depth: 0, summaries: None,
@@ -2724,7 +2797,7 @@ mod tests {
             let limits = Limits { max_calls, ..Limits::default() };
             let budget = SolverBudget::new(max_calls, limits.max_ticks);
             let options = Options {
-                source: Source::Ir(None), queries: vec![Query::Reach("return"), Query::Reach("return")],
+                caller_index: None, source: Source::Ir(None), queries: vec![Query::Reach("return"), Query::Reach("return")],
                 limits, budget: Some(&budget), replay_steps: None, emit_ir: false, require_reachable: false, json: true,
                 synthesize: false, telemetry: None, seed: None,
                 private_stack: false, ordinary_ram: false, inline_depth: 1, summaries: None,

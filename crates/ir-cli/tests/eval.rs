@@ -1485,6 +1485,7 @@ fn batch_provenance_and_eligibility_are_visible_in_json_and_text() {
                 row.declared = true;
                 row.proved_receipt = true;
                 row.linked_library = true;
+                row.return_range = None;
             }
             if row.name == "first_caller" { row.call_args_truncated = true; }
         }

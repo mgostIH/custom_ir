@@ -230,8 +230,8 @@ fn omitted_components_do_not_leave_dangling_delegations_or_failed_callers() -> R
             callee: "4".repeat(40), specialization: "5".repeat(40), evidence: "6".repeat(40),
         };
         SccRecord { digest: inputs.digest(), inputs,
-            members: vec![reuse::MemberRecord { row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
-            uses: BTreeMap::new(), passed: Vec::new(), variant_nodes: 0, trampoline_lookups: 0 }
+            members: vec![reuse::MemberRecord { summary_digest: reuse::summary_digest(&row), row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
+            uses: BTreeMap::new(), passed: Vec::new(), observations_digest: None, variant_nodes: 0, trampoline_lookups: 0 }
     }).collect();
     // The oversized dependency is reached through the relay, not the
     // caller's first edge. Retain the unrelated, independently valid relay.
@@ -278,8 +278,8 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
         };
         let record = SccRecord {
             digest: inputs.digest(), inputs,
-            members: vec![reuse::MemberRecord { row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
-            uses: BTreeMap::new(), passed: Vec::new(), variant_nodes: 0, trampoline_lookups: 0,
+            members: vec![reuse::MemberRecord { summary_digest: reuse::summary_digest(&row), row, returning_saved: 0, edges: Vec::new(), code: None, export: None }],
+            uses: BTreeMap::new(), passed: Vec::new(), observations_digest: None, variant_nodes: 0, trampoline_lookups: 0,
         };
         let index = crate::Index {
             header: crate::Header {
@@ -323,6 +323,96 @@ fn component_records_round_trip_dispatch_slots() -> Result<(), String> {
         let old = text.replacen(&format!("\"version\":{current}"), &format!("\"version\":{}", current - 1), 1);
         assert_eq!(crate::Index::read(old.as_bytes()).expect_err("previous component index"),
             format!("unsupported index version {} (expected {current})", current - 1));
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_dag_closed_open_and_replay() -> Result<(),String> {
+    let limits = Limits { max_functions: 8, ..Default::default() };
+    let load = |entry| discover(&[entry], &AAPCS, &[], limits, |a| {
+        let f = parse(match a {
+            GETTER => "fn @getter() -> () { entry:
+                %x: bv32 = read_reg[0, bv32]
+                %v: bv32 = and %x, 7:bv32
+                write_reg[0, bv32] %v
+                ret }",
+            CALLER => "fn @caller() -> () { entry:
+                write_reg[0, bv32] 3:bv32
+                call 0:bv32, 4096:bv32, after
+                after:
+                %x: bv32 = read_reg[0, bv32]
+                %y: bv32 = add %x, 1:bv32
+                write_reg[0, bv32] %y
+                ret }",
+            BIG => "fn @second() -> () { entry:
+                %x: bv32 = read_reg[1, bv32]
+                %y: bv32 = and %x, 15:bv32
+                write_reg[0, bv32] %y
+                call 0:bv32, 4096:bv32, after
+                after: ret }",
+            _ => return Ok(None),
+        })?;
+        Ok(Some(Lifted::new(f, Provenance::new(), 4)))
+    }, None);
+    let mut entries = BTreeMap::from([(CALLER,"caller".into()),(BIG,"second".into())]);
+    let opts = BuildOptions { all_image_roots:Some(true), reusable:Some("numeric"), ..Default::default() };
+    let (rows,_,products) = build_exporting(&entries,&AAPCS,&[],limits,opts,load)?;
+    let getter = &rows[0];
+    let observed = getter.caller_ranges.as_ref().expect("two known calls");
+    assert!(observed.callers_closed, "{getter:?}");
+    assert_eq!((observed.sites,observed.registers[0].unsigned),(2,(0,15)));
+    assert_eq!(observed.matches(|_| Some(16)),Some(false));
+    assert_eq!(observed.matches(|_| Some(7)),Some(true));
+    assert_eq!(observed.matches(|_| None),None);
+    assert_eq!(getter.return_range.as_ref().expect("masked result").registers[0].unsigned,(0,7));
+    assert_eq!(rows[1].return_range.as_ref().expect("imported result").registers[0].unsigned,(1,8));
+    let table = crate::ReuseTable { fingerprint:"numeric".into(),schedule:products.schedule,components:products.components,..Default::default() };
+    for jobs in [1,4,12] {
+        for reuse in [None,Some(&table)] {
+            let (got,run,out) = build_exporting(&entries,&AAPCS,&[],limits,BuildOptions { jobs,reuse,..opts },load)?;
+            assert_eq!(got,rows);
+            assert_eq!(out.components,table.components);
+            if reuse.is_some() { assert_eq!(run.reanalyzed_sccs,0); assert_eq!(run.reused_sccs,3); }
+        }
+    }
+    let record = table.components.iter().find(|r| r.entries().any(|pc| pc == getter.entry)).expect("getter component");
+    let mut bad = record.clone();
+    bad.members[0].row.caller_ranges = Some(observed.clone());
+    assert!(bad.validate(&AAPCS).expect_err("post-join ranges").contains("post-join"));
+    let mut bad = record.clone();
+    bad.members[0].row.return_range.as_mut().expect("return").registers[0].unsigned = (7,2);
+    assert!(bad.validate(&AAPCS).is_err());
+    let mut bad = table.components.iter().find(|r| !r.passed.is_empty()).expect("caller").clone();
+    bad.passed.clear();
+    assert!(bad.validate(&AAPCS).is_err());
+    let export = BTreeSet::from([GETTER]);
+    let pointer = GETTER.pc.to_le_bytes();
+    for (options,image) in [(BuildOptions { exports:Some(&export),..opts },vec![]),
+        (opts,vec![(0x5000,&pointer[..])]),(BuildOptions { all_image_roots:Some(false),..opts },vec![])] {
+        let (open,_,_) = build_exporting(&entries,&AAPCS,&image,limits,options,load)?;
+        assert!(!open[0].caller_ranges.as_ref().expect("observed").callers_closed);
+    }
+    entries.insert(GETTER,"getter".into());
+    let (open,_,_) = build_exporting(&entries,&AAPCS,&[],limits,opts,load)?;
+    assert!(!open[0].caller_ranges.as_ref().expect("root").callers_closed);
+    Ok(())
+}
+
+#[test]
+fn recursive_and_external_calls_do_not_export_scalar_bounds() -> Result<(),String> {
+    for dest in [GETTER.pc,0x9900] {
+        let limits = Limits { max_functions: 2, ..Default::default() };
+        let load = |entry| discover(&[entry], &AAPCS, &[], limits, |a| {
+            if a != GETTER { return Ok(None); }
+            let f = parse(&format!("fn @f() -> () {{ entry:
+                call 0:bv32, {dest}:bv32, after
+                after: ret }}"))?;
+            Ok(Some(Lifted::new(f, Provenance::new(), 4)))
+        },None);
+        let entries = BTreeMap::from([(GETTER,"f".into())]);
+        let (rows,_,_) = build_exporting(&entries,&AAPCS,&[],limits,Default::default(),load)?;
+        assert!(rows[0].return_range.is_none());
     }
     Ok(())
 }

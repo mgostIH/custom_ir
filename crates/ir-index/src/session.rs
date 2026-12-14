@@ -34,6 +34,7 @@ pub struct QueryPresentation<'a> {
 pub struct WorkspaceSession {
     backing: Backing,
     atlas: Option<Box<crate::query::objects::Atlas>>,
+    dependencies: Option<Box<crate::query::dependencies::Graph>>,
 }
 
 enum Backing {
@@ -48,7 +49,7 @@ impl WorkspaceSession {
         let index = File::open(path).map(BufReader::new).map_err(|e| e.to_string())
             .and_then(Index::read).map_err(|e| format!("{}: {e}", path.display()))?;
         let (selectors, ordinals) = Selectors::build(&index);
-        Ok(Self { backing: Backing::Archive { index: Box::new(index), selectors, ordinals, stats: None }, atlas: None })
+        Ok(Self { backing: Backing::Archive { index: Box::new(index), selectors, ordinals, stats: None }, atlas: None, dependencies: None })
     }
 
     /// Open an explicit cache after checking its schema, directory integrity
@@ -56,7 +57,7 @@ impl WorkspaceSession {
     /// decoding or rendering; unrequested body bytes are not read.
     pub fn open_with_cache(source: impl AsRef<Path>, cache: impl AsRef<Path>) -> Result<Self, String> {
         let snapshot = Snapshot::open(source.as_ref(), cache.as_ref())?;
-        Ok(Self { backing: Backing::Seekable(Box::new(snapshot)), atlas: None })
+        Ok(Self { backing: Backing::Seekable(Box::new(snapshot)), atlas: None, dependencies: None })
     }
 
     /// Build a deterministic cache at a new path. Never replaces an existing
@@ -158,6 +159,16 @@ impl WorkspaceSession {
                     selectors.render_function(index, entry, row, hardware, options.json, &mut out)
                 }
                 Backing::Seekable(snapshot) => snapshot.query_function(value, hardware, options.json, &mut out),
+            };
+        }
+        if option == "--field-deps" {
+            let value = arg.filter(|s| !s.is_empty()).ok_or("--field-deps requires a selector")?;
+            return match &mut self.backing {
+                Backing::Archive { index, selectors, ordinals, .. } => {
+                    let graph = self.dependencies.get_or_insert_with(|| Box::new(crate::query::dependencies::Graph::build(index,ordinals)));
+                    graph.plan(index,selectors,value,options)?.render(|i| &index.functions[ordinals[i]],value,options,&mut out)
+                }
+                Backing::Seekable(snapshot) => snapshot.query_dependencies(value, options, &mut out),
             };
         }
         if matches!(option, "--field-accesses" | "--layout" | "--touches") {

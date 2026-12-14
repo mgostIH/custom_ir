@@ -214,6 +214,9 @@ fn plan_selected<'i, 'abi>(
     scope: &Scope<'_, 'i>, provenance: &Provenance, abi: &'abi Abi<'abi>, sites: usize, context: Option<ContextId>,
     branch: Option<BlockId>,
 ) -> Result<Proofs<'i, 'abi>, String> {
+    if !scope.entry_ranges.is_empty() {
+        return Err("conditional entry premises cannot justify a detached rewrite".into());
+    }
     if scope.guarded_calls.is_some() || scope.receipt_projection {
         return Err("pruning does not admit scoped call relations or receipt-only projections".into());
     }

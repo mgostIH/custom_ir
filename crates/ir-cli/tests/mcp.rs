@@ -1944,6 +1944,63 @@ fn arithmetic_prefilter_and_failed_lifts_are_independently_bounded() {
 }
 
 #[test]
+fn conditional_entry_premises_and_audit_witnesses_match_cli() {
+    let dir = TempDir::new();
+    let (path, archive) = (dir.join("ranges.elf"), dir.join("ranges.index"));
+    let (elf,index) = (path_text(&path),path_text(&archive));
+    let mut image = eval_elf::image();
+    // All three calls pass 6 or 8 in ESI. Return RSI unless zero; that
+    // branch reaches a divide-by-zero only at an unconstrained entry.
+    image[0x10c0..0x10cd].copy_from_slice(&[0x85,0xf6,0x74,4,0x48,0x89,0xf0,0xc3,0x31,0xd2,0xf7,0xf6,0xc3]);
+    fs::write(elf,image).expect("image");
+    eval_elf::build_index(elf,index);
+    let mut client = Client::start(&["--index",index,"--elf",elf]);
+    client.initialize("2025-11-25");
+    for (flag,tool,query) in [("--reach","check_reach","0x4010c8"),("--bounds","check_bounds","return:rax")] {
+        for conditional in [false,true] {
+            let mut args = vec!["check","--elf",elf,"--symbol","decrypt",flag,query,"--format","json"];
+            if conditional { args.extend(["--index",index,"--use-caller-ranges"]); }
+            let run = eval_elf::invoke(&args);
+            let cli = String::from_utf8(run.stdout).expect("CLI UTF-8");
+            assert_tool_bytes(&client.tool(tool,json!({"target":"decrypt","query":query,"format":"json",
+                "use_caller_ranges":conditional}),false),&cli);
+            let result:Value = serde_json::from_str(&cli).expect("receipt");
+            let premise = &result["contract"]["caller_ranges"];
+            if conditional {
+                assert_eq!(premise["scope"],"observed_callers_only","{result}");
+                assert_eq!(premise["callers_closed"],false);
+                assert_eq!(premise["sites"],3);
+                assert_eq!(premise["image_sha1"],result["subject"]["source"]["sha1"]);
+            } else { assert!(premise.is_null()); }
+            if flag == "--reach" {
+                assert_eq!(result["verdict"],if conditional { "refuted" } else { "holds" },"{result}");
+            } else {
+                assert_eq!(result["observations"][0]["outer"]["unsigned"] == json!([6,8]),conditional,"{result}");
+            }
+        }
+    }
+    let report = cli_output(&["audit",index,"--elf",elf,"--arithmetic-anomalies","--function","decrypt","--format","json"]);
+    assert_tool_bytes(&client.tool("audit",json!({"mode":"arithmetic_anomalies","functions":["decrypt"],"format":"json"}),false),&report);
+    let report:Value = serde_json::from_str(&report).expect("report");
+    assert_eq!(report["div_zeros"][0]["matches_caller_ranges"],false,"{report}");
+    assert_eq!(report["div_zeros"][0]["callers_closed"],false);
+    assert_eq!(report["conditional_edges"][0]["callers_closed"],false);
+    client.finish();
+
+    // Add a zero-length site and a competing unconstrained witness.
+    let mut bytes = fs::read(elf).expect("image");
+    bytes[0x100a..0x100e].copy_from_slice(&0u32.to_le_bytes());
+    bytes[0x1150..0x1155].copy_from_slice(&[0x31,0xd2,0xf7,0xf7,0xc3]);
+    fs::write(elf,bytes).expect("image");
+    eval_elf::build_index(elf,index);
+    let report = cli_output(&["audit",index,"--elf",elf,"--arithmetic-anomalies","--function","opaque",
+        "--function","decrypt","--max-results","1","--format","json"]);
+    let report:Value = serde_json::from_str(&report).expect("report");
+    assert_eq!(report["div_zero_count"],2,"{report}");
+    assert_eq!(report["div_zeros"][0]["matches_caller_ranges"],true,"{report}");
+}
+
+#[test]
 fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     let dir = TempDir::new();
     let elf_path = dir.join("planted.elf");
@@ -1973,6 +2030,8 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     // Same dispatch through a mask: no local branch excludes slot 2.
     bytes[0x1000..0x100e].copy_from_slice(&[0x83, 0xe7, 1, 0x48, 0x8b, 0x04, 0xfd,
         0x40, 0x20, 0x40, 0, 0xff, 0xd0, 0xc3]);
+    // One observed call with EDI=1 into the masked dispatcher.
+    bytes[0x1080..0x108b].copy_from_slice(&[0xbf,1,0,0,0,0xe8,0x76,0xff,0xff,0xff,0xc3]);
     fs::write(elf, bytes).expect("write planted ELF");
     eval_elf::build_index(elf, index);
     let mut mcp = Client::start(&["--index", index, "--elf", elf]);
@@ -2027,7 +2086,7 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     assert_eq!(rom["ram_targets"][0]["guard"], "guarded_locally");
     let masked = cli_output(&["audit", index, "--rom-table-targets", "--elf", elf, "--function", "first_caller"]);
     assert_tool_bytes(&mcp.tool("audit", json!({"mode":"rom_table_targets", "functions":["first_caller"], "format":"text"}), false), &masked);
-    assert!(masked.contains("unguarded_or_caller_bound"), "{masked}");
+    assert!(masked.contains("observed_callers_only"), "{masked}");
 
     // C. Blast-radius on `mutate_initial` (writes & reads DATA at 0x403000).
     let cli_blast = cli_output(&["audit", index, "--blast-radius", "--function", "mutate_initial", "--format", "json"]);
@@ -3314,12 +3373,15 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
                 receiver_stamps: vec![stamp(0, 0x7000), stamp(8, 0x7200)], ..Default::default() },
             FunctionSummary { entry: pc(0x2000), name: "SetField".into(), blocks: 2, ops: 4, inputs: vec![0, 1],
                 method_slots: vec![(0x7000, 1)], param_fields: vec![param(false), param(true)],
+                field_deps: vec![ir_index::FieldDep { read:None, write:ir_index::FieldRef::Parameter(1),
+                    effect:ir_index::Mutation::ConstWrite, amount:7 }],
                 input_types: [(0, "ptr -> S0".into())].into(), shapes: vec!["S0 { +4 bv32 R:ptr; +4 bv32 W:ptr; }".into()],
                 ..Default::default() },
             FunctionSummary { entry: pc(0x3000), name: "Handler".into(), blocks: 2, ops: 2,
                 direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
                 accesses: vec![global(0x9000)], calls: vec![
-                    edge(0x3010, 0x2000, vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x107 } }]),
+                    edge(0x3010, 0x2000, vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: 0xa000 } },
+                        CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x107 } }]),
                     edge(0x3020, 0x4000, vec![])], ..Default::default() },
             FunctionSummary { entry: pc(0x4000), name: "Input".into(), blocks: 1, ops: 2,
                 direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
@@ -3373,6 +3435,11 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
                 assert_tool_bytes(&client.tool(tool, request, false), &cli);
                 if format == "json" { serde_json::from_str::<Value>(&cli).expect("query JSON") } else { Value::Null }
             };
+            let deps = compare(&mut client,"query_field_deps",json!({"selector":"0x7000","offset":"+0x4","hops":2,
+                "direction":"backward","effect":"any"}),&["--field-deps","0x7000","--offset","+0x4","--hops","2",
+                    "--direction","backward","--effect","any"]);
+            let bound = compare(&mut client,"query_field_deps",json!({"selector":"0xa000","offset":"+0x4"}),
+                &["--field-deps","0xa000","--offset","+0x4"]);
             let accesses = compare(&mut client, "query_field_accesses",
                 json!({"selector":"Construct","offset":"+0x4","writes_only":true}),
                 &["--field-accesses","Construct","--offset","+0x4","--writes-only"]);
@@ -3384,6 +3451,11 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
             if format == "json" {
                 assert_eq!(accesses["accesses"].as_array().expect("accesses").len(), 2);
                 assert_eq!(accesses["accesses"][0]["provenance"], "direct");
+                assert_eq!(deps["hops"][0]["effect"],"ConstWrite");
+                assert_eq!(bound["hops"][0]["provenance"],"via-dispatcher");
+                assert_eq!(bound["hops"][0]["call"],json!([pc(0x3000),pc(0x3010)]));
+                assert_eq!(accesses["accesses"][0]["effect"],"ConstWrite");
+                assert_eq!(accesses["accesses"][1]["effect"],"ConstWrite");
                 assert_eq!(accesses["accesses"][1]["provenance"], "via-dispatcher");
                 assert_eq!(accesses["accesses"][1]["selector_constants"], json!([[1, 0x107]]));
                 assert_eq!(layout["installations"][1]["stamp"]["offset"], 8);
@@ -3397,6 +3469,9 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
             }
         }
         for (name, arguments) in [
+            ("query_field_deps", json!({"selector":"Construct","hops":17})),
+            ("query_field_deps", json!({"selector":"Construct","index":path})),
+            ("query_field_deps", json!({"selector":"Construct","direction":"--project"})),
             ("query_field_accesses", json!({"selector":null})),
             ("query_field_accesses", json!({"selector":"x","offset":null})),
             ("query_field_accesses", json!({"selector":"x","writes_only":null})),

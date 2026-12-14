@@ -37,8 +37,9 @@ Arithmetic anomalies: dead conditional edges (UNSAT) and reachable division or
 modulo by zero (SAT with ir-eval replay verification). Re-lift the matching
 image (--real DIR requires the matched cartridge ELF and ROM). Skip declared
 bodies and open CFGs. Check up to 16 branches and 16 div/rem ops per function
-in context/PC order, default 16 functions (max 64), 2000000 SAT ticks across
-the request.
+in context/PC order within each body. Prefer candidates with observed caller
+ranges. Conditional exclusions are separate from unconditional proofs.
+Default 16 functions (max 64), 2000000 SAT ticks across the request.
 
 ROM-table targets: scan indexed read-only dispatch tables over up to N
 (default 64, max 4096) out-of-range indices and flag decoded entries landing
@@ -228,15 +229,22 @@ impl Request {
                 writeln!(out, "Lift attempts: {}/{}; prefiltered: {}{}", report.lift_attempts, report.max_lift_attempts,
                     report.prefiltered, if report.lift_limit_reached { " (attempt cap reached)" } else { "" }).map_err(|e| e.to_string())?;
                 for pc in &report.inspected { writeln!(out, "Inspected {pc}").map_err(|e| e.to_string())?; }
+                writeln!(out,"Observed caller ranges: {} inspected; conditional branch exclusions: {}",
+                    report.range_inspections.len(),report.conditional_edges.len()).map_err(|e|e.to_string())?;
+                for r in report.conditional_edges {
+                    writeln!(out,"{} bb{}: condition={} -> bb{} excluded under caller ranges only; callers_closed={:?}",
+                        r.function,r.block,r.dead_condition,r.dead_target,r.callers_closed).map_err(|e|e.to_string())?;
+                }
                 for r in report.dead_edges {
                     write!(out, "{} bb{}", r.function, r.block).map_err(|e| e.to_string())?;
                     if let Some(pc) = r.pc { write!(out, " at {pc}").map_err(|e| e.to_string())?; }
-                    writeln!(out, ": condition={} -> bb{} UNSAT", r.dead_condition, r.dead_target).map_err(|e| e.to_string())?;
+                    writeln!(out, ": condition={} -> bb{} UNSAT callers_closed={:?}", r.dead_condition, r.dead_target, r.callers_closed).map_err(|e| e.to_string())?;
                 }
                 for d in report.div_zeros {
                     write!(out, "{} bb{}:{}", d.function, d.block, d.instruction).map_err(|e| e.to_string())?;
                     if let Some(pc) = d.pc { write!(out, " at {pc}").map_err(|e| e.to_string())?; }
-                    writeln!(out, ": {} divisor==0 SAT (replayed={})", d.op, d.replayed).map_err(|e| e.to_string())?;
+                    writeln!(out, ": {} divisor==0 SAT (replayed={}) matches_caller_ranges={:?} callers_closed={:?}",
+                        d.op, d.replayed,d.matches_caller_ranges,d.callers_closed).map_err(|e| e.to_string())?;
                 }
                 for (pc, why) in report.skipped { writeln!(out, "Skipped {pc}: {why}").map_err(|e| e.to_string())?; }
             }
@@ -252,12 +260,16 @@ impl Request {
                 for (start, end) in &report.boot_rodata {
                     writeln!(out, "Immutable boot premise [{start:#x}, {end:#x})").map_err(|e| e.to_string())?;
                 }
+                for bound in report.caller_bounds {
+                    writeln!(out,"table {:#x} in {}: caller_bound={:?}",bound.table_base,bound.function,bound.caller_bound)
+                        .map_err(|e|e.to_string())?;
+                }
                 for hit in report.ram_targets {
                     write!(out, "table {:#x} (stride {}, in-bounds {}..={}) idx {} at {:#x} -> ctx{}:{:#x} ({}) in {}",
                         hit.table_base, hit.stride, hit.in_bounds_range.0, hit.in_bounds_range.1, hit.index,
                         hit.entry_addr, hit.target_context, hit.target, hit.region, hit.function).map_err(|e| e.to_string())?;
                     if let Some(pc) = hit.site_pc { write!(out, " site {pc}").map_err(|e| e.to_string())?; }
-                    writeln!(out, " {}", hit.guard).map_err(|e| e.to_string())?;
+                    writeln!(out, " {} caller_bound={:?}", hit.guard,hit.caller_bound).map_err(|e| e.to_string())?;
                 }
             }
             Mode::BlastRadius => {
@@ -316,10 +328,13 @@ struct DeadEdge {
     pc: Option<Pc>,
     dead_condition: bool,
     dead_target: u32,
+    callers_closed: Option<bool>,
 }
 
 #[derive(Serialize)]
 struct DivZero {
+    matches_caller_ranges: Option<bool>,
+    callers_closed: Option<bool>,
     function: Pc,
     block: u32,
     instruction: usize,
@@ -336,6 +351,8 @@ struct BranchReport {
     max_functions: usize,
     visited: usize,
     inspected: Vec<Pc>,
+    range_inspections: Vec<(Pc,bool)>,
+    conditional_edges: Vec<DeadEdge>,
     lift_attempts: usize,
     max_lift_attempts: usize,
     lift_limit_reached: bool,
@@ -369,6 +386,8 @@ struct RomTableHit {
     target: u64,
     region: &'static str,
     guard: &'static str,
+    caller_bound: Option<ir_index::audit::CallerBound>,
+    bounds_from_callers: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -378,6 +397,8 @@ struct RomTableReport {
     max_oob_indices: usize,
     tables_checked: usize,
     unknown_bound_tables: usize,
+    caller_bound_tables: usize,
+    caller_bounds: Vec<ir_index::audit::RomTableCandidate>,
     entries_checked: usize,
     work_truncated: bool,
     ram_target_count: usize,
@@ -405,7 +426,11 @@ fn rom_tables(
         if image.image.read_readonly_word(first_probe, ptr_bytes, c.big_endian, boot).is_none() {
             continue;
         }
-        let Some(bounds @ (_, hi)) = c.in_bounds_range else {
+        if c.caller_bound.is_some() {
+            report.caller_bound_tables += 1;
+            if report.caller_bounds.len() < limit { report.caller_bounds.push(c.clone()); }
+        }
+        let Some(bounds @ (_, hi)) = c.in_bounds_range.or_else(|| c.caller_bound.map(|b| (0,b.upper))) else {
             report.unknown_bound_tables += 1;
             continue;
         };
@@ -432,8 +457,12 @@ fn rom_tables(
                         stride: c.stride, in_bounds_range: bounds, index: idx,
                         entry_addr, raw_word, target_context: decoded.context.0,
                         target: decoded.pc, region,
+                        caller_bound: c.caller_bound, bounds_from_callers: c.in_bounds_range.is_none(),
                         guard: if c.local_guard_upper.is_some_and(|upper| idx > upper) {
                             "guarded_locally"
+                        } else if let Some(b) = c.caller_bound.filter(|b| idx > b.upper) {
+                            if !b.exact_producer { "possible_caller_bound_by_table_geometry" }
+                            else if b.callers_closed { "guarded_by_closed_callers" } else { "observed_callers_only" }
                         } else { "unguarded_or_caller_bound" },
                     });
                 }
@@ -448,7 +477,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
     let mut functions: Vec<_> = index.functions.iter().filter(|f| selected.is_empty() || selected.contains(&f.entry)).collect();
-    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, f.entry));
+    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, f.caller_ranges.is_none(), f.entry));
     if !selected.is_empty() && functions.len() != selected.len() { return Err("selector requires an indexed function body".into()); }
     let mut report = BranchReport { selected: functions.len(), max_functions, max_ticks,
         max_lift_attempts: 4 * max_functions, ..Default::default() };
@@ -474,34 +503,55 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
             if subject.entry != Some(address) { return Err("lifted entry context does not match index".into()); }
             if let Some(open) = check::open_transfer(subject, image.abi())? { return Err(open.to_string()); }
             let scope = Scope::new(&subject.prepared, policy.per_site).with_solver_budget(&budget);
+            let callers_closed = f.caller_ranges.as_ref().map(|c| c.callers_closed);
+            let ranges = check::entry_domains(f.caller_ranges.as_ref())?;
+            let constrained = scope.with_entry_ranges(&ranges)?;
             let candidates = ordered_branches(scope.function(), &subject.provenance, policy.sites, &mut report);
             let div_sites = ordered_divisions(scope.function(), &subject.provenance, policy.sites, &mut report);
             // A closed fallback may have no obligations after re-lifting.
             // Count the inspection but never report it as a solver check.
             report.visited += 1;
             if report.inspected.len() < limit { report.inspected.push(f.entry); }
+            if let Some(closed) = callers_closed && report.range_inspections.len() < limit {
+                report.range_inspections.push((f.entry,closed));
+            }
             for (pc, at) in candidates {
                 if exhausted() { report.omitted_branches += 1; continue; }
                 report.checked_branches += 1;
-                let Some(live) = prune::constant_branch(&scope, at)? else { continue; };
-                report.dead_edge_count += 1;
-                if report.dead_edges.len() + report.div_zeros.len() < limit {
-                    let Term::BranchIf { yes, no, .. } = &scope.function().blocks[at.0 as usize].term else { unreachable!() };
-                    report.dead_edges.push(DeadEdge { function: f.entry, block: at.0, pc, dead_condition: !live,
-                        dead_target: if live { no.block.0 } else { yes.block.0 } });
-                }
+                let unconditional = prune::constant_branch(&scope, at)?;
+                let live = if let Some(live) = unconditional {
+                    report.dead_edge_count += 1;
+                    live
+                } else if !ranges.is_empty() && !exhausted() && report.conditional_edges.len() < limit
+                    && let Some(live) = prune::constant_branch(&constrained, at)? { live }
+                else { continue };
+                let Term::BranchIf { yes, no, .. } = &scope.function().blocks[at.0 as usize].term else { unreachable!() };
+                let edge = DeadEdge { function: f.entry, block: at.0, pc, dead_condition: !live,
+                    callers_closed, dead_target: if live { no.block.0 } else { yes.block.0 } };
+                if unconditional.is_none() { report.conditional_edges.push(edge); }
+                else if report.dead_edges.len() + report.div_zeros.len() < limit { report.dead_edges.push(edge); }
             }
             for (pc, at, idx, op_name, marked_div0) in div_sites {
                 if exhausted() { report.omitted_divisions += 1; continue; }
                 report.checked_divisions += 1;
-                let verdict = if marked_div0 {
-                    ir_sat::check::reach(&scope, at)?
+                let solve = |s: &Scope<'_, '_>| if marked_div0 {
+                    ir_sat::check::reach(s, at)
                 } else {
-                    check_division_zero(&scope, at, idx)?
+                    check_division_zero(s, at, idx)
+                };
+                // Prefer a concrete observed-domain witness, but never erase
+                // an unconstrained finding merely because callers are open.
+                let verdict = if ranges.is_empty() { solve(&scope)? } else {
+                    match solve(&constrained)? {
+                        hit @ Verdict::Witnessed(_) => hit,
+                        Verdict::Unknown(_) | Verdict::Proved => solve(&scope)?,
+                    }
                 };
                 let Verdict::Witnessed(witness) = verdict else { continue; };
+                let matches_caller_ranges = f.caller_ranges.as_ref().and_then(|c| c.matches(|r|
+                    witness.registers.get(&ir_core::ast::RegId(r)).map(|v| v.low_u64())));
                 report.div_zero_count += 1;
-                if report.dead_edges.len() + report.div_zeros.len() < limit {
+                if limit != 0 {
                     let entry_registers = witness.registers.iter()
                         .map(|(r, v)| (format!("reg{}", r.0), check::hex(v)))
                         .collect();
@@ -510,8 +560,14 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                         .collect();
                     report.div_zeros.push(DivZero {
                         function: f.entry, block: at.0, instruction: idx, pc, op: op_name,
-                        replayed: true, entry_registers, entry_memory,
+                        replayed: true, entry_registers, entry_memory, callers_closed, matches_caller_ranges,
                     });
+                    report.div_zeros.sort_by_key(|d| d.matches_caller_ranges != Some(true));
+                    if report.div_zeros.len() + report.dead_edges.len() > limit {
+                        if report.div_zeros.last().is_some_and(|d| d.matches_caller_ranges == Some(true)) {
+                            if report.dead_edges.pop().is_none() { report.div_zeros.pop(); }
+                        } else { report.div_zeros.pop(); }
+                    }
                 }
             }
             Ok(())

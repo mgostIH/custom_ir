@@ -2286,7 +2286,7 @@ fn known_caller_arguments_are_evidence_that_never_changes_the_callee() -> Result
     let alone = summary(&alone, CALLEE);
     assert!(alone.caller_arguments.is_empty());
     let proved = |f: &FunctionSummary| FunctionSummary {
-        caller_arguments: vec![], caller_arguments_incomplete: false, caller_dead: vec![], ..f.clone()
+        caller_ranges: None, caller_arguments: vec![], caller_arguments_incomplete: false, caller_dead: vec![], ..f.clone()
     };
     assert_eq!(proved(seen), proved(alone));
     // No argument evidence became a return value: r0 depends on memory and r1.
@@ -2311,6 +2311,7 @@ fn known_caller_arguments_are_evidence_that_never_changes_the_callee() -> Result
     let seen = summary(&functions, CALLEE);
     assert_eq!(seen.caller_arguments.iter().map(|a| (a.register, a.sites)).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
     assert!(seen.caller_arguments_incomplete);
+    assert!(!seen.caller_ranges.as_ref().expect("direct evidence").callers_closed);
     let (index, _) = snapshot(functions)?;
     let mut out = Vec::new();
     index.query("--function", Some("callee"), &mut out)?;
@@ -2640,7 +2641,8 @@ fn proved_selectors_keep_only_reachable_arms() -> Result<(), String> {
     for pc in [0x1300, 0x1400, CALLEE] {
         // What the known call sites hold is evidence about those sites, not about the callee.
         let proved = |functions: &[FunctionSummary]| FunctionSummary {
-            caller_arguments: Vec::new(), caller_arguments_incomplete: false, caller_dead: Vec::new(), ..summary(functions, pc).clone()
+            caller_ranges: None, caller_arguments: Vec::new(), caller_arguments_incomplete: false,
+            caller_dead: Vec::new(), ..summary(functions, pc).clone()
         };
         assert_eq!(proved(&generic), proved(&functions), "{pc:#x}");
     }

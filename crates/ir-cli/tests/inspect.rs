@@ -1787,6 +1787,9 @@ use ir_analysis::Pc;
     let mut mismatch = snapshot.clone();
     for f in &mut mismatch.functions {
         f.param_fields.clear();
+        f.return_range = None;
+        f.caller_ranges = None;
+        f.field_deps.clear();
         f.method_slots.clear();
         f.delegated_accesses.clear();
         (f.param_fields_truncated, f.method_slots_truncated) = (false, false);
@@ -1810,6 +1813,9 @@ use ir_analysis::Pc;
     callee.failure = Some("unavailable body".into());
     callee.calls.clear();
     // A failed row may not carry register or field inventories.
+    callee.return_range = None;
+    callee.caller_ranges = None;
+    callee.field_deps.clear();
     callee.direct_inputs.clear();
     callee.param_fields.clear();
     callee.method_slots.clear();

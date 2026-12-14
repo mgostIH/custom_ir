@@ -471,6 +471,8 @@ struct CatalogEntry {
     dead: BTreeSet<BlockId>,
     /// Discovery reported a gap not accounted for by a retained opaque terminator.
     missing_register_paths: bool,
+    /// Non-control constants collected from fresh discovery even on replay.
+    data_literals: Vec<u64>,
     /// SHA-1 of the canonical body and its provenance, where reuse needs it.
     content: Option<String>,
 }
@@ -496,6 +498,7 @@ impl CatalogEntry {
             returning_saved: 0,
             dead: BTreeSet::new(),
             missing_register_paths: false,
+            data_literals: Vec::new(),
             content: None,
         }
     }
@@ -519,6 +522,9 @@ impl CatalogEntry {
         self.returning_saved = 0;
         // A failed function certifies no register value and describes no body.
         self.wire.returns.clear();
+        self.wire.return_range = None;
+        self.wire.field_deps.clear();
+        self.wire.field_deps_truncated = false;
         self.wire.direct_inputs.clear();
         self.wire.direct_inputs_incomplete = false;
         self.wire.returns_mode = None;
@@ -657,6 +663,9 @@ fn catalog_entry(
             redirects.dedup();
         }
         if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+            if guarded.image.is_some() {
+                item.data_literals = crate::numeric::data_literals(f);
+            }
             if guarded.image.is_some() && let Some(source) = found.provenance.get(&entry) {
                 let start = Instant::now();
                 item.flow = ir_analysis::codeptr::flow::collect(f, guarded.abi, contract, source, &|_, _| None);
@@ -1818,7 +1827,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v3/projected-call-footprint-v1/flow-v2/param-fields-v3/canonical-calls-v2\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
+                "arch-host-observer-v3/projected-call-footprint-v1/flow-v2/param-fields-v3/canonical-calls-v2/numeric-fields-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
@@ -2351,6 +2360,9 @@ fn build_once(
                             summary.name = std::mem::take(&mut item.wire.name);
                             summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
                             summary.local_unresolved = item.wire.local_unresolved;
+                            if components[component[i]].len() == 1 && !edges[i].contains(&i) {
+                                summary.return_range = crate::ReturnRange::project(&summary, abi);
+                            }
                             summary.diagnostics.append(&mut item.wire.diagnostics);
                             item.wire = summary;
                             let preserves_entry_vptr = |block| {
@@ -2589,20 +2601,26 @@ fn build_once(
         // What this component leaves behind, as a later build replays it.
         let record = fingerprint.is_some().then(|| Box::new(match replayed {
             Some(record) => record.clone(),
-            None => SccRecord {
+            None => {
+                let observations: Vec<_> = passed.iter().map(|&(callee, register, value, place)|
+                    reuse::Passed { callee, register, value, place }).collect();
+                SccRecord {
                 digest: digests[id].1.clone(),
                 inputs: digests[id].0.clone(),
                 members: members.iter().map(|&i| reuse::MemberRecord {
                     row: catalog[i].wire.clone(),
+                    summary_digest: reuse::summary_digest(&catalog[i].wire),
                     returning_saved: catalog[i].returning_saved,
                     edges: catalog[i].edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect(),
                     code: catalog[i].code.clone(),
                     export: None,
                 }).collect(),
                 uses: scc_uses.clone(),
-                passed: passed.iter().map(|&(callee, register, value, place)| reuse::Passed { callee, register, value, place }).collect(),
+                observations_digest: reuse::observations_digest(&observations),
+                passed: observations,
                 variant_nodes: scc_nodes,
                 trampoline_lookups: scc_lookups,
+                }
             },
         }));
         for &i in &members {
@@ -2828,7 +2846,15 @@ fn build_once(
             (item.wire.proved_receipt, item.wire.proved_receipt_here) = (true, true);
         }
     }
+    let complete = all_image_roots && rejected_seeds.is_empty() && seeded == 0;
+    let mut exposed = BTreeSet::new();
+    if complete && catalog.len() > entries.len() {
+        for v in catalog.iter().flat_map(|f| &f.data_literals) {
+            if known_entry_pc(*v) || known_entry_pc(*v & !1) { exposed.insert(*v & !1); }
+        }
+    }
     let (mut rows, profile) = finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile);
+    crate::numeric::join(&mut rows, abi, entries, exports, complete, (&immutable, initial_data), exposed);
     memory::summarize(&mut rows, memory_regions, &components, &edges);
     Ok((rows, profile))
 }

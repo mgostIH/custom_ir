@@ -190,12 +190,23 @@ pub struct Scope<'a, 'i> {
     pub(crate) replay_steps: Option<usize>,
     synthesis: Option<&'a Synthesis>,
     smt_witness_only: bool,
+    pub(crate) entry_ranges: &'a [(RegId, ir_analysis::value::AbsVal)],
 }
 
 impl<'a, 'i> Scope<'a, 'i> {
     pub fn new(prepared: &'a PreparedFunction<'a, 'i>, limits: Limits) -> Self {
         Self { prepared, limits, budget: None, model_ram_values: prepared.ordinary_ram(), guarded_calls: None,
-            receipt_projection: false, replay_steps: None, synthesis: None, smt_witness_only: false }
+            receipt_projection: false, replay_steps: None, synthesis: None, smt_witness_only: false, entry_ranges: &[] }
+    }
+
+    /// Conditional, not proved, entry premises. Include even lanes outside the
+    /// slice so a concrete SAT witness always records a satisfying assignment.
+    pub fn with_entry_ranges(mut self, ranges: &'a [(RegId, ir_analysis::value::AbsVal)]) -> Result<Self, String> {
+        if ranges.iter().any(|(_,v)| v.width().bits() > 64) || !ranges.is_sorted_by(|a,b| a.0 < b.0) {
+            return Err("invalid entry range order or width".into());
+        }
+        self.entry_ranges = ranges;
+        Ok(self)
     }
 
     /// Try goal-directed induction on residual loop queries. The trace is output only.
@@ -704,7 +715,7 @@ fn search(
     let selected = &outputs.operands[outputs.operands.len() - selected_count..];
     let observed = replay::Outputs { operands: selected, registers: outputs.registers };
     let sample = |looping, evidence: &mut Evidence| {
-        if scope.smt_witness_only { return None; }
+        if scope.smt_witness_only || !scope.entry_ranges.is_empty() { return None; }
         const ZERO_RAM: &[(u64, u8)] = &[(0, 0), (1, 0), (u64::MAX, 0)];
         const NONZERO_RAM: &[(u64, u8)] = &[(1, 1), (u64::MAX, u8::MAX)];
         let extra = if looping { NONZERO_RAM } else { &[] };
@@ -743,6 +754,9 @@ fn search(
                 Verdict::Proved => unreachable!("a first-visit hint cannot prove absence"),
             }
         }
+        // Induction can sample an unrestricted entry state. Keep only the
+        // constrained first-visit witness until induction supports premises.
+        if !scope.entry_ranges.is_empty() { return Ok(Verdict::Unknown(first_failure.unwrap_or(Unknown::Loop))); }
         // The inductive block guard overapproximates every instruction
         // prefix. Replay must still visit the requested pre-effect site.
         if !outputs.registers.is_empty() || (matches!(site, Site::Inst(..)) && (checked != 0 || scope.synthesis.is_none())) {

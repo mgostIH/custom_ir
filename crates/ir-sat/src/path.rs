@@ -283,6 +283,7 @@ impl Target<'_> {
 
 /// Private encoder inputs, also used by discovery before a proof subject exists.
 struct Inputs<'a, 'i> {
+    entry_ranges: &'a [(RegId, AbsVal)],
     guarded_calls: Option<&'a BTreeMap<BlockId, GuardedCall>>,
     function: &'a Function,
     facts: &'a ValueAnalysis,
@@ -369,6 +370,7 @@ fn encode_scope<'a>(
         frame: scope.frame(), ordinary_ram: target.first_visit || scope.ordinary_ram() && (coupled_ram || scope.model_ram_values),
         check_completion: true,
         guarded_calls: scope.guarded_calls,
+        entry_ranges: scope.entry_ranges,
         receipt_projection: scope.receipt_projection && !coupled_ram,
     };
     encode_target(inputs, target, options, resume)
@@ -387,7 +389,7 @@ pub(crate) fn encode<'a>(
     options: impl Into<EncodeOptions<'a>>,
 ) -> Result<Encode<'a>, String> {
     let options = options.into();
-    let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None,
+    let inputs = Inputs { function: f, facts, readonly, frame, ordinary_ram: false, check_completion: false, guarded_calls: None, entry_ranges: &[],
         receipt_projection: false };
     encode_target(inputs, Target { block: at, before: None, outputs, register_outputs: &[], bypass: false, first_visit: false, selected_register: None }, options, None)
 }
@@ -423,7 +425,7 @@ fn build<'a>(
     options: EncodeOptions<'a>,
     resume: Option<(Solver, QueryBudget<'a>)>,
 ) -> ResultOf<Projection<'a>> {
-    let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion, guarded_calls, receipt_projection } = inputs;
+    let Inputs { function: f, facts, readonly, frame, ordinary_ram, check_completion, guarded_calls, receipt_projection, entry_ranges } = inputs;
     let EncodeOptions { limits, discovery, coupled_ram, budget } = options;
     if let Some(budget) = budget {
         let (calls, ticks) = budget.remaining();
@@ -535,6 +537,12 @@ fn build<'a>(
     if let Some((reg, width)) = target.selected_register {
         let index = enc.regs.len();
         enc.regs.entry(reg).or_insert((index, width));
+    }
+    for &(reg, value) in entry_ranges {
+        let index = enc.regs.len();
+        if enc.regs.entry(reg).or_insert((index, value.width())).1 != value.width() {
+            return Err(Stop::Unsupported);
+        }
     }
     if plan.vacuous {
         let never = enc.s.ff();
@@ -844,7 +852,13 @@ impl<'b> Encoder<'_, '_, 'b> {
                 let mut state = State { array: self.initial_array, ..Default::default() };
                 self.clobber_regs(&mut state, true)?;
                 self.entry = self.regs.iter().map(|(&reg, &(index, _))| (reg, state.regs[index])).collect();
-                (self.s.tt(), self.s.tt(), state)
+                let mut premise = self.s.tt();
+                for &(reg, value) in inputs.entry_ranges {
+                    let word = state.regs[self.regs[&reg].0];
+                    let test = constraints::scalar(&mut self.s, word, value);
+                    premise = self.s.and2(premise, test);
+                }
+                (premise, premise, state)
             } else if live.is_empty() || ((id != at || target.before.is_none()) && !facts.reachable(id)) {
                 (self.s.ff(), self.s.ff(), State::default())
             } else {

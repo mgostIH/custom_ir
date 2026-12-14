@@ -13,6 +13,10 @@ pub mod driver;
 mod flow_loss;
 pub use flow_loss::FlowLoss;
 mod globals;
+mod numeric;
+pub use numeric::{CallerRanges, ReturnRange};
+mod field_deps;
+pub use field_deps::{FieldDep, FieldRef, Mutation, MAX_FIELD_DEPS};
 pub mod overlay;
 mod query;
 pub mod scorecard;
@@ -134,6 +138,16 @@ pub struct FunctionSummary {
     /// Presence of conditional control or a partial arithmetic operator in the body.
     #[serde(default, skip_serializing_if = "is_false")]
     pub arithmetic_candidate: bool,
+    /// ABI scalar projection of the closed, bottom-up normal-return summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_range: Option<ReturnRange>,
+    /// Post-SCC observations. Never implicit entry assumptions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_ranges: Option<CallerRanges>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_deps: Vec<FieldDep>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub field_deps_truncated: bool,
     /// Sparse directory of canonical installations referenced by local fresh dispatches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fresh_stores: Vec<FreshStore>,
@@ -1284,6 +1298,11 @@ pub struct Access {
     /// Unsigned index ceiling tightened by a dominating, function-local branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_guard_upper: Option<u64>,
+    /// Entry lane from which this index is obtained by unsigned non-increasing operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_register: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<(u32, u32)>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub write: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1729,6 +1748,11 @@ fn fit_record(summary: &FunctionSummary) -> (Cow<'_, FunctionSummary>, bool) {
         return (Cow::Borrowed(summary), false);
     }
     let mut fitted = summary.clone();
+    if !fitted.field_deps.is_empty() {
+        fitted.field_deps.clear();
+        fitted.field_deps_truncated = true;
+        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+    }
     if !fitted.param_fields.is_empty() {
         fitted.param_fields.clear();
         fitted.param_fields_truncated = true;
@@ -2469,6 +2493,8 @@ impl FunctionSummary {
         }
         function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
         function.validate_fields(query::register_model(header))?;
+        function.validate_numeric(query::register_model(header))?;
+        function.validate_dependencies()?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
         if !self.fresh_stores.is_empty() && (!self.eligible_fresh_writer()
             || !self.fresh_stores.is_sorted_by(|a, b| (a.block, a.instruction) < (b.block, b.instruction))
