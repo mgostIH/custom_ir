@@ -1085,6 +1085,9 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     let cert = confined.exports.as_ref().expect("exports").symbols.iter()
         .find_map(|e| e.summary.as_ref()?.flow.as_ref()?.fresh.as_ref()?.fresh_except_escaped_to.as_ref()).expect("confined");
     assert_eq!(cert.publications[0].cell, LIBRARY_BASE + 0x7000);
+    assert!(cert.derived_access_only_through_load);
+    assert_eq!(cert.publications[0].bits, 64);
+    assert_eq!(cert.publications[0].store.1, LIBRARY_BASE + 0x105a);
     fs::write(&host, intervening_host(false))?;
     let link = format!("factory.dll={index}");
     let serial = scratch.path("serial.idx");
@@ -1104,6 +1107,8 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     let placed = site.evidence.fresh.as_ref().expect("factory").fresh_except_escaped_to.as_ref().expect("placed escape");
     assert_eq!(placed.publications[0].cell, site.evidence.linked_exports[0].entry.1 + 0x6000);
     assert_eq!(placed.calls.len(), 1);
+    assert!(placed.derived_access_only_through_load);
+    assert_eq!(placed.calls[0].source.1, site.source.expect("transfer").1 - 11);
     why_fresh(&serial, site.source.expect("source").1)?;
     Ok(())
 }

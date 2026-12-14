@@ -34,11 +34,13 @@ fn evidence(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, tables
     for b in &callee.flow.as_ref()?.blocks {
         if b.indirect_call || b.unresolved_tail || b.clobber.is_some() { return None; }
         for s in &b.stores {
+            // A missing binding (including a non-ABI entry register) is
+            // not a distinct object. Require a common coordinate system.
             let addr = s.address?;
-            if let Base::Entry(r) = addr.base && let Some(arg) = call.argument(r) && arg.base == receiver.base
-                && (arg.index.stride != 0 || addr.index.stride != 0 || overlap(arg.offset.checked_add(addr.offset)?, s.access.width.bits())) {
-                return None;
-            }
+            let Base::Entry(r) = addr.base else { return None };
+            let arg = call.argument(r)?;
+            if arg.base != receiver.base || arg.index.stride != 0 || addr.index.stride != 0
+                || overlap(arg.offset.checked_add(addr.offset)?, s.access.width.bits()) { return None; }
         }
     }
     if after.clobber.is_some_and(|i| i < at.index) || call.clobber.is_some()
@@ -80,7 +82,7 @@ pub(in crate::whole) fn apply(catalog: &[CatalogEntry], indices: &BTreeMap<Addre
         let mut edges = rows.iter().map(|r| r.targets.len()).sum::<usize>();
         let mut writers = rows.iter().map(|r| r.evidence.writers.len()).sum::<usize>();
         for row in rows {
-            if row.completeness == Completeness::Exhaustive || row.evidence.fresh.is_some() || row.evidence.writers_truncated
+            if !admitted(row) || row.evidence.fresh.is_some()
                 || row.evidence.writer_accounting.is_some() || !row.evidence.linked_exports.is_empty() || row.evidence.linked_table.is_some()
                 || row.evidence.fat_pointer.is_some() || row.targets.len() > 1 || writers >= MAX_WRITERS_PER_FUNCTION
                 || edges >= MAX_FUNCTION_EDGES { continue; }
@@ -107,7 +109,8 @@ pub(in crate::whole) fn apply(catalog: &[CatalogEntry], indices: &BTreeMap<Addre
                 joined.profile.flow_sites += 1;
                 joined.profile.open -= 1;
                 joined.profile.partial += 1;
-                if site.origin.is_some() { joined.profile.uncorroborated -= 1; }
+                joined.uncorroborated.remove(&(owner, site.block));
+                joined.profile.uncorroborated = joined.uncorroborated.len();
             }
             if row.evidence.writers.is_empty() {
                 row.evidence.writers.push(witness);

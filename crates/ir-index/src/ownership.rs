@@ -1,7 +1,7 @@
 //! Row-local checks run on full and targeted reads. The latter must fetch the
 //! source and footprint rows, not trust a serialized disjointness verdict.
 use crate::{FunctionSummary, GlobalRegion, GlobalSpan, Header, LinkedStamp, Pc};
-use ir_analysis::memory::{Freshness, Preservation};
+use ir_analysis::{frame::FrameContract, memory::{ConfinedEscape, Freshness, Preservation, PreservationStep, Publication}};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -19,7 +19,22 @@ pub struct FieldKey { pub base: FieldBase, pub byte_offset: i64 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WriterCoverage { ClosedImageObserved, OpaqueOrExternal }
+pub enum WriterCoverage {
+    ClosedImageObserved { initializer: Option<Pc> },
+    OpaqueOrExternal,
+}
+
+/// Output of the two-pass registry closure, keyed by the exact reader.
+/// A site cannot promote a shape observation by changing its reason.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryCheck {
+    pub block: u32,
+    pub source: Pc,
+    pub cell: u64,
+    pub initializer: Option<Pc>,
+    pub writers: Vec<crate::FieldWriter>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +76,9 @@ impl crate::IndirectRecord {
             for &target in &self.targets { add(target); }
         }
         if e.writer_accounting.is_some() { for w in &e.writers { add(w.function); } }
+        if matches!(e.writer_accounting.map(|a| a.coverage), Some(WriterCoverage::ClosedImageObserved { .. })) {
+            for &target in &self.targets { add(target); }
+        }
     }
 
     pub(super) fn validate_ownership_refs<'a>(&self, header: &Header, owner: &FunctionSummary,
@@ -80,6 +98,10 @@ impl crate::IndirectRecord {
         }
         if let Some(WriterAccounting { field: FieldKey { base: FieldBase::Object(pc), .. }, .. }) = e.writer_accounting
             && owner.entry != pc { return Err("unbound callback shape".into()); }
+        if matches!(e.writer_accounting.map(|a| a.coverage), Some(WriterCoverage::ClosedImageObserved { .. }))
+            && self.targets.iter().any(|&t| lookup(t).is_none_or(|r| r.failure.is_some() || r.unmodeled_here || r.declared)) {
+            return Err("unbound closed registry target".into());
+        }
         if e.writer_accounting.is_some() && e.writers.iter().any(|w| lookup(w.function).is_none_or(|r|
             r.failure.is_some() || w.block >= r.blocks || w.instruction >= r.ops as usize)) {
             return Err("unbound callback field writer".into());
@@ -103,15 +125,32 @@ impl crate::IndirectRecord {
         }
         if let Some(a) = e.writer_accounting {
             let closed = self.reason.as_deref() == Some("singleton_global_assuming_no_external_runtime_registration_override");
+            let initializer = match a.coverage {
+                WriterCoverage::ClosedImageObserved { initializer } => {
+                    let FieldBase::GlobalBase(cell) = a.field.base else { return Err("closed registry requires a global cell".into()) };
+                    if !closed || a.field.byte_offset != 0 || self.location != Some(cell)
+                        || self.origin != crate::SiteOrigin::Field || self.kind != crate::SiteKind::ComputedCall
+                        || self.block.is_none() || self.source.is_none()
+                        || crate::query::register_model(header).is_none_or(|(_, abi)| !cell.is_multiple_of(u64::from(abi.pointer_width.bits()/8)))
+                        || initializer.is_some_and(|t| !e.conditions.initial_data_section || !self.targets.contains(&t))
+                        || e.writers.iter().any(|w| w.source.is_none() || w.parameter.is_some()) {
+                        return Err("invalid closed registry provenance".into());
+                    }
+                    initializer
+                }
+                WriterCoverage::OpaqueOrExternal => {
+                    if closed || e.writers.is_empty() { return Err("invalid observed registry coverage".into()); }
+                    None
+                }
+            };
             let coordinate = match a.field.base {
                 FieldBase::GlobalBase(base) => base.checked_add_signed(a.field.byte_offset).filter(|&p| self.location == Some(p)),
                 FieldBase::Object(_) | FieldBase::Vtable(_) => Some(a.field.byte_offset as u64),
             };
-            if closed != (a.coverage == WriterCoverage::ClosedImageObserved) || self.targets.len() > 16 || e.writers.len() > 32
-                || e.writers_truncated || !closed && e.writers.is_empty() || coordinate.is_none()
+            if self.targets.len() > 16 || e.writers.len() > 32 || e.writers_truncated || coordinate.is_none()
                 || e.writers.iter().any(|w| Some(w.base) != coordinate || !self.targets.contains(&w.target) || w.stride != 0 || w.count != Some(1))
-                || self.reason.as_deref() == Some("observed_mutable_callback_writers")
-                    && self.targets.iter().any(|&t| !e.writers.iter().any(|w| w.target == t)) {
+                || (closed || self.reason.as_deref() == Some("observed_mutable_callback_writers"))
+                    && self.targets.iter().any(|&t| Some(t) != initializer && !e.writers.iter().any(|w| w.target == t)) {
                 return Err("invalid mutable callback writer accounting".into());
             }
         }
@@ -132,7 +171,7 @@ impl crate::IndirectRecord {
                 PairSource::Registers { data, table } => abi.args.windows(2).any(|a| a[0].0 == data && a[1].0 == table),
                 PairSource::Fields { data, table } => data.checked_add(width) == Some(table),
             };
-            if !valid || pair.slot < 0 || pair.slot % width != 0 || !abi.args.iter().any(|r| r.0 == pair.data_argument)
+            if !valid || pair.slot < 0 || pair.slot % width != 0 || abi.args.first().is_none_or(|r| r.0 != pair.data_argument)
                 || e.slot.map(|s| s.offset).or_else(|| e.parameter_table.as_ref().map(|s| s.offset)) != Some(pair.slot) {
                 return Err("invalid separated pointer pair".into());
             }
@@ -141,25 +180,112 @@ impl crate::IndirectRecord {
     }
 }
 
+/// Sparse L1 proof directory on the calling row, independent of the
+/// consumer's reason/step. The same call can have several input scopes.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckedUses {
+    pub step: PreservationStep,
+    pub publications: Vec<Publication>,
+    pub slots: Vec<i64>,
+}
+
 impl FunctionSummary {
+    pub(super) fn validate_registries(&self) -> Result<(), String> {
+        let mut verified = self.registry_checks.iter();
+        for site in self.indirect_sites.iter().flatten() {
+            let Some(WriterCoverage::ClosedImageObserved { initializer }) = site.evidence.writer_accounting.map(|a| a.coverage)
+                else { continue };
+            if verified.next().is_none_or(|check| site.block != Some(check.block) || site.source != Some(check.source)
+                || site.location != Some(check.cell) || initializer != check.initializer || site.evidence.writers != check.writers) {
+                return Err("missing checked registry closure".into());
+            }
+        }
+        if verified.next().is_some() { return Err("unbound registry closure".into()); }
+        Ok(())
+    }
+
     pub(crate) fn immutable_barrier(&self) -> bool {
         self.eligible_fresh_writer() && !self.declared && !self.linked_library && !self.effects.unknown_call
             && !self.effects.unresolved_indirect && !self.effects.host_observer && self.method_slots.is_empty()
             && !self.method_slots_truncated && self.receiver_stamps.is_empty() && self.calls.is_empty()
     }
 
-    /// P1 deliberately includes unlisted frame loads in global top. Only
-    /// discharge that *read* uncertainty when L1 independently accounts for
-    /// every access, with no possible incoming effect from another body.
-    pub(crate) fn only_frame_reads_unplaced(&self) -> bool {
-        let flags = &self.effects;
-        self.unlisted.frame[0] != 0 && self.unlisted.entry[0] == 0 && self.unlisted.other[0] == 0
-            && self.unknown_sites.read.is_empty() && !self.unknown_sites.read_truncated
-            && self.accesses.is_empty() && self.delegated_accesses.is_empty()
-            && self.calls.is_empty() && self.indirect_sites.iter().flatten().next().is_none()
-            && !self.local_unresolved && !self.unmodeled_here && !self.linked_library
-            && !flags.unknown_call && !flags.unresolved_indirect && !flags.device_read && !flags.trap_resumes
-            && self.direct_globals.reads == [GlobalSpan::UnknownGlobal] && self.transitive_globals == self.direct_globals
+    /// Never change P1's top. Only a closed leaf with a complete accounting
+    /// of its top contributors can be refined by a second, exact L1 walk.
+    pub(crate) fn preservation(&self, publications: &[Publication], regions: &[GlobalRegion],
+        frame: FrameContract) -> Option<Preservation> {
+        if !self.eligible_fresh_writer() || self.effects.host_observer || self.direct_inputs_incomplete
+            || self.effects.unknown_call || self.effects.unresolved_indirect || self.local_unresolved
+            || self.effects.device_read || self.effects.device_write || self.effects.trap_resumes { return None; }
+        let fp = &self.transitive_globals;
+        let top = [fp.reads.contains(&GlobalSpan::UnknownGlobal), fp.writes.contains(&GlobalSpan::UnknownGlobal)];
+        let refined = top != [false; 2];
+        let mut element = false;
+        if refined {
+            if self.direct_globals != *fp || self.linked_library || !self.calls.is_empty()
+                || !self.call_facts.direct.is_empty() || self.indirect_sites.iter().flatten().next().is_some()
+                || !self.delegated_accesses.is_empty() || !self.unknown_sites.is_empty()
+                || self.unlisted.entry != [0; 2] || self.unlisted.other != [0; 2]
+                || self.unlisted.frame != [0; 2] && frame != FrameContract::AbiPrivateLocals { return None; }
+            let mut accounted = self.unlisted.frame.map(|count| count != 0);
+            let mut spans = [0usize; 2];
+            for a in &self.accesses {
+                let dir = usize::from(a.write);
+                if a.cell {
+                    if a.stride != 0 || !publications.iter().any(|p| p.cell == a.base && a.cell_width == Some(p.bits)) {
+                        return None;
+                    }
+                    accounted[dir] = true;
+                    element = true;
+                } else if !crate::globals::clipped(a, regions, |span| {
+                    spans[dir] += 1;
+                    if !(if a.write { &fp.writes } else { &fp.reads }).contains(&span) {
+                        spans[dir] = crate::GlobalFootprint::LIMIT + 1;
+                    }
+                }) || spans[dir] > crate::GlobalFootprint::LIMIT { return None; }
+            }
+            if accounted != top { return None; }
+        }
+        for p in publications {
+            let bytes = p.cell..p.cell.checked_add(u64::from(p.bits/8))?;
+            if !refined {
+                if fp.may_write(bytes.clone()) { return None; }
+                element |= fp.may_read(bytes.clone());
+            }
+            if fp.writes.iter().any(|s| *s != GlobalSpan::UnknownGlobal && s.may_overlap(bytes.clone())) { return None; }
+            for &span in &fp.reads {
+                if span == GlobalSpan::UnknownGlobal || !span.may_overlap(bytes.clone()) { continue; }
+                if matches!(span, GlobalSpan::UnboundedRegion { .. }) { return None; }
+                element = true;
+            }
+        }
+        Some(if element { Preservation::CheckedElementUses }
+            else if refined { Preservation::CheckedFrameUses } else { Preservation::DisjointGlobals })
+    }
+
+    pub(super) fn validate_confined_witnesses(&self, header: &Header) -> Result<(), String> {
+        if self.publication_stores.is_empty() && self.checked_uses.is_empty() { return Ok(()); }
+        let Some((_, abi)) = crate::query::register_model(header) else { return Err("missing publication ABI".into()) };
+        let bits = abi.pointer_width.bits();
+        let bytes = u64::from(bits/8);
+        let valid = |p: &Publication| p.bits == bits && p.writer.0 == p.store.0 && p.cell != 0
+            && p.cell.is_multiple_of(bytes) && p.cell.checked_add(bytes).is_some();
+        if !self.eligible_fresh_writer() || !self.publication_stores.is_sorted_by(|a,b| a < b)
+            || self.publication_stores.iter().any(|p| !valid(p) || p.writer != self.entry
+                || p.block >= self.blocks || p.instruction >= self.ops as usize
+                || !self.accesses.iter().any(|a| a.write && a.width == bits && !a.cell && a.stride == 0
+                    && a.source == Some(p.store) && a.base.checked_add_signed(a.offset) == Some(p.cell)))
+            || !self.checked_uses.is_sorted_by(|a,b| a < b)
+            || self.checked_uses.iter().any(|w| w.step.caller != self.entry
+                || !self.has_call(w.step.block, w.step.callee, Some(w.step.source))
+                || !(1..=ConfinedEscape::MAX_REGIONS).contains(&w.publications.len())
+                || w.publications.len() != usize::from(w.step.regions) || !w.publications.iter().all(valid)
+                || !(1..=16).contains(&w.slots.len()) || !w.slots.is_sorted_by(|a,b| a < b)
+                || w.slots.iter().any(|&s| !(0..=65535).contains(&s) || s % bytes as i64 != 0)) {
+            return Err(format!("invalid confinement witness in {}", self.entry));
+        }
+        Ok(())
     }
 }
 
@@ -179,7 +305,7 @@ pub(super) fn validate_escape<'a>(origin: &Freshness, link: Option<&LinkedStamp>
         for p in &e.publications {
             let end = p.cell + bytes;
             if GlobalRegion::containing(&contract.memory_regions, p.cell).is_none_or(|r| end > r.end)
-                || lookup(p.writer).is_none_or(|r| r.failure.is_some() || !r.direct_globals.may_write(p.cell..end)) {
+                || lookup(p.writer).is_none_or(|r| r.publication_stores.binary_search(p).is_err()) {
                 return false;
             }
         }
@@ -187,20 +313,16 @@ pub(super) fn validate_escape<'a>(origin: &Freshness, link: Option<&LinkedStamp>
     };
     for step in &e.calls[skip..] {
         let Some(callee) = lookup(step.callee) else { return false };
-        if callee.failure.is_some() || callee.unmodeled || callee.effects.host_observer || callee.direct_inputs_incomplete
-            || lookup(step.caller).is_none_or(|r| step.block >= r.blocks
-                || !r.calls.iter().any(|edge| edge.kind.is_direct() && edge.target == step.callee)) { return false; }
-        let fp = &callee.transitive_globals;
-        let frame_only = step.basis == Preservation::CheckedFrameUses;
-        if frame_only && (!callee.only_frame_reads_unplaced()
-            || contract.assumptions.frame != ir_analysis::frame::FrameContract::AbiPrivateLocals) { return false; }
-        for p in &e.publications[..usize::from(step.regions)] {
-            let range = p.cell..p.cell + bytes;
-            if fp.may_write(range.clone()) || fp.reads.iter().any(|span|
-                (matches!(span, GlobalSpan::UnboundedRegion { .. }) || !frame_only && *span == GlobalSpan::UnknownGlobal)
-                    && span.may_overlap(range.clone()))
-                || step.basis == Preservation::DisjointGlobals && fp.may_read(range) { return false; }
-        }
+        let Some(caller) = lookup(step.caller) else { return false };
+        let publications = &e.publications[..usize::from(step.regions)];
+        if !caller.has_call(step.block, step.callee, Some(step.source))
+            || caller.checked_uses.binary_search_by(|w| (&w.step, w.publications.as_slice(), &w.slots)
+                .cmp(&(step, publications, &e.slots_preserved))).is_err() { return false; }
+        let Some(required) = callee.preservation(publications, &contract.memory_regions, contract.assumptions.frame)
+            else { return false };
+        // A live register alias forces inspection even for disjoint globals.
+        if step.basis != required && !(required == Preservation::DisjointGlobals
+            && step.basis == Preservation::CheckedElementUses) { return false; }
     }
     true
 }

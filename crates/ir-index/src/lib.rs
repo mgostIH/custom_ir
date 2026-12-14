@@ -141,6 +141,12 @@ pub struct FunctionSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fresh_stores: Vec<FreshStore>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publication_stores: Vec<ir_analysis::memory::Publication>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked_uses: Vec<ownership::CheckedUses>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registry_checks: Vec<ownership::RegistryCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<u16>,
     /// Sorted, distinct subset of `inputs` witnessed locally or through closed calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -737,6 +743,7 @@ impl LinkedStamp {
                 }
                 for step in &mut e.calls {
                     step.caller = place(step.caller)?;
+                    step.source = place(step.source)?;
                     step.callee = place(step.callee)?;
                 }
                 if !origin.valid_escape() { return None; }
@@ -914,6 +921,7 @@ pub struct FreshStore {
     pub instruction: usize,
     pub source: Pc,
     pub table: u64,
+    pub receiver_offset: i64,
 }
 
 impl IndirectRecord {
@@ -922,7 +930,7 @@ impl IndirectRecord {
         let [w] = self.evidence.writers.as_slice() else { return None };
         let offset = u64::try_from(self.evidence.slot?.offset).ok()?;
         Some((w.function, FreshStore { block: w.block, instruction: w.instruction, source: w.source?,
-            table: w.base.checked_sub(offset)? }))
+            receiver_offset: self.evidence.slot?.vptr?, table: w.base.checked_sub(offset)? }))
     }
 }
 
@@ -2506,10 +2514,13 @@ impl FunctionSummary {
         function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
         function.validate_fields(query::register_model(header))?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
+        function.validate_confined_witnesses(header)?;
+        function.validate_registries()?;
         if !self.fresh_stores.is_empty() && (!self.eligible_fresh_writer()
             || !self.fresh_stores.is_sorted_by(|a, b| (a.block, a.instruction) < (b.block, b.instruction))
             || self.fresh_stores.iter().any(|s| s.block >= self.blocks || s.instruction >= self.ops as usize
-                || s.source.0 != self.entry.0 || s.table == 0)) {
+                || s.source.0 != self.entry.0 || s.table == 0 || !(0..=65535).contains(&s.receiver_offset)
+                || query::register_model(header).is_none_or(|(_, abi)| s.receiver_offset % i64::from(abi.pointer_width.bits()/8) != 0))) {
             return Err(format!("invalid local fresh store in {}", self.entry));
         }
         if function.receiver_stamps.len() > 16 || !function.receiver_stamps.is_sorted_by(|a, b| a < b)

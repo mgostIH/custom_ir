@@ -17,7 +17,7 @@ fn proof_crossing(program: &str, source: Source, helper: Option<&str>, preserves
         Ok((local_abi(at(2), text, abi)?.flow.expect("callee"), f))
     }).transpose()?;
     Ok(analyze(at(10), &f, &body, abi, FrameContract::AbiPrivateLocals,
-        &flow::fresh::Environment { regions: &[], globals: &|_| None },
+        &flow::fresh::Environment { regions: &[], preservation: &|_, _| None },
         |entry| (entry == at(1)).then(|| source.clone()), preserves,
         |entry| helper.as_ref().filter(|_| entry == at(2)).map(|(body, f)| (body, f.clone()))))
 }
@@ -368,7 +368,7 @@ fn nested_direct_borrow_propagates_aliases_and_vetoes_publication() -> Result<()
         let leaf = format!("%p: bv64 = read_reg[1, bv64]\n{STAMP}\n{publish}\nwrite_reg[0, bv64] %p\nret");
         let inner = local_abi(at(3), &leaf, abi)?.flow.expect("inner");
         let result = analyze(at(10), &function(&program)?, &caller, abi, FrameContract::AbiPrivateLocals,
-            &flow::fresh::Environment { regions: &[], globals: &|_| None },
+            &flow::fresh::Environment { regions: &[], preservation: &|_, _| None },
             |entry| (entry == at(1)).then_some(birth()), |_, _| false, |entry| {
                 if entry == at(2) { Some((&outer, function(middle).ok()?)) }
                 else if entry == at(3) { Some((&inner, function(&leaf).ok()?)) } else { None }

@@ -3,17 +3,21 @@
 use super::*;
 
 impl Local<'_> {
-    pub(super) fn alternatives(&self, operand: &Operand, fuel: &mut usize) -> Option<Vec<CopySource>> {
+    pub(super) fn alternatives(&self, operand: &Operand, fuel: &mut usize) -> Option<Alternatives> {
         let mut pending = vec![(operand, false)];
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
         let width = self.abi.pointer_width;
         while let Some((arg, load)) = pending.pop() {
             *fuel = fuel.checked_sub(1)?;
-            if out.len() >= 16 || pending.len() > 64 { return None; }
+            if pending.len() > 64 { return Some(Alternatives::Overflow); }
             let id = match arg {
                 Operand::Imm(bits) if bits.width() == width => {
-                    out.push(if load { CopySource::Memory(bits.low_u64()) } else { CopySource::Literal(bits.low_u64().into()) });
+                    let source = if load { CopySource::Memory(bits.low_u64()) } else { CopySource::Literal(bits.low_u64().into()) };
+                    if !out.contains(&source) {
+                        if out.len() == 16 { return Some(Alternatives::Overflow); }
+                        out.push(source);
+                    }
                     continue;
                 }
                 Operand::Imm(_) => return None,
@@ -59,6 +63,6 @@ impl Local<'_> {
                 _ => return None,
             }
         }
-        (!out.is_empty()).then_some(out)
+        (!out.is_empty()).then_some(Alternatives::Complete(out))
     }
 }

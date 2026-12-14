@@ -132,6 +132,7 @@ pub struct Block {
     pub clobber: Option<usize>,
     pub machine_exit: Option<Address>,
     pub callee: Option<Address>,
+    pub call_source: Option<Address>,
     pub arguments: Vec<(RegId, Path)>,
     pub target: Option<Path>,
     pub target_loss: Option<(Blocker, At)>,
@@ -169,9 +170,17 @@ impl Block {
 }
 
 /// Same-width static copy before or after immutable-load folding.
+#[derive(Eq, PartialEq)]
 pub enum CopySource {
     Memory(u64),
     Literal(u128),
+}
+
+/// Absent when the payload is unsupported; overflow is absorbing for the
+/// entire destination, including other independently extracted stores.
+pub enum Alternatives {
+    Complete(Vec<CopySource>),
+    Overflow,
 }
 
 #[derive(Default)]
@@ -187,7 +196,7 @@ pub struct Body {
     pub reads: BTreeMap<At, (Path, Access)>,
     /// The consumer must check the entire source lane is stable.
     pub copies: BTreeMap<At, CopySource>,
-    pub alternatives: BTreeMap<At, Vec<CopySource>>,
+    pub alternatives: BTreeMap<At, Alternatives>,
     /// Function-local SSA operands of a scaled address addition. Absent
     /// for loop cursors: a repeated cursor may name a different element.
     pub indexed_addresses: BTreeMap<At, [ValueId; 2]>,
@@ -437,6 +446,20 @@ impl Local<'_> {
     }
 }
 
+impl Local<'_> {
+    /// A pair must have one observation epoch. Check the original IR,
+    /// including private stores elided from the sparse catalog. Crossing a
+    /// block could cross a call or re-enter a loop with a different cursor.
+    fn coherent_lanes(&self, data: At, table: At) -> bool {
+        if data.block != table.block || data.index >= table.index { return false; }
+        let ops = &self.f.blocks[data.block.0 as usize].insts;
+        [data, table].iter().all(|at| matches!(ops[at.index].op, Op::ReadMem(a)
+            if a.width == self.abi.pointer_width && a.endian == Endian::Little))
+            && ops[data.index+1..table.index].iter().all(|i| i.op.is_total_pure()
+                || matches!(i.op, Op::ReadReg(..) | Op::WriteReg(..) | Op::ReadMem(_)))
+    }
+}
+
 struct Slice<'s, 'f> {
     trace: &'s Local<'f>,
     stack: Option<&'s Stack>,
@@ -482,14 +505,11 @@ impl Slice<'_, '_> {
         };
         let (base, offset) = field(table)?;
         let data = offset.checked_sub(i64::from(width.bits()/8))?;
-        for &reg in t.abi.args {
-            let Some(path) = self.register(At::end(block), reg, 24, false) else { continue };
-            if let Base::Load(at) = path.base && at.block == table.block && path.offset == 0 && path.index.stride == 0
-                && field(at) == Some((base, data)) {
-                return Some((reg, data, path.conditions));
-            }
-        }
-        None
+        let &reg = t.abi.args.first()?;
+        let path = self.register(At::end(block), reg, 24, false)?;
+        let Base::Load(at) = path.base else { return None };
+        (path.offset == 0 && path.index.stride == 0 && field(at) == Some((base, data))
+            && t.coherent_lanes(at, table)).then_some((reg, data, path.conditions))
     }
 
     fn spend(&mut self, n: usize) -> Option<()> {
@@ -691,7 +711,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 && (address.is_some() || matches!(inst.args[1], Operand::Imm(_))) {
                 slice.operand(&inst.args[1], id, 24, false)
             } else { None };
-            if matches!(address, Some(Path { base: Base::Static(_), .. })) && value.is_none()
+            if matches!(address, Some(Path { base: Base::Static(_) | Base::Entry(_), .. })) && value.is_none()
                 && access.width == abi.pointer_width && access.endian == Endian::Little
                 && let Some(sources) = trace.alternatives(&inst.args[1], &mut alternatives_fuel) {
                 out.alternatives.insert(at, sources);
@@ -750,6 +770,9 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
         }
         if let Term::Call { target, .. } | Term::IndirectJump { target, .. } = &b.term {
             block.callee = destination(&b.term);
+            block.call_source = sources.get(&Site::Term(id)).and_then(|bundle| match bundle.as_ref() {
+                [single] => Some(single.address), _ => None,
+            });
             if block.callee.is_none() {
                 block.indirect_call = matches!(b.term, Term::Call { .. });
                 block.unresolved_tail = matches!(b.term, Term::IndirectJump { .. }) && block.machine_exit.is_none();
@@ -778,7 +801,13 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 let mut lane = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
                     indexed_addresses: BTreeMap::new(), work: 2048, loss: None, stop_at_load: false };
                 if let Some(data) = lane.register(At::end(id), first, 24, false) {
-                    block.arguments.push((first, data));
+                    let coherent = match data.base {
+                        Base::Load(d) => block.target.is_some_and(|target| matches!(target.base, Base::Load(at)
+                            if slice.reads.get(&at).is_some_and(|(path, _)| matches!(path.base, Base::Load(t) if trace.coherent_lanes(d, t))))),
+                        Base::Entry(_) => true,
+                        Base::Static(_) | Base::Result(..) => false,
+                    };
+                    if coherent { block.arguments.push((first, data)); }
                     slice.reads.append(&mut lane.reads);
                     slice.indexed_addresses.append(&mut lane.indexed_addresses);
                 }

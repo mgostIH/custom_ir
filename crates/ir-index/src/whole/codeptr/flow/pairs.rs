@@ -24,6 +24,7 @@ pub(super) fn pair(body: &Body, block: BlockId, abi: &Abi<'_>) -> Option<FatPoin
     let bytes = i64::from(width.bits() / 8);
     if let Some(read) = body.dispatches.get(&block)
         && let Some((reg, data, mut conditions)) = read.data_lane
+        && read.access.width == width && read.access.endian == Endian::Little && abi.args.first() == Some(&reg)
         && read.offset >= 0 && read.offset % bytes == 0 && read.offset / bytes < MAX_DISPATCH_WORDS as i64 {
         conditions.open_call_preservation |= read.conditions.open_call_preservation;
         conditions.stack_frame |= read.conditions.stack_frame;
@@ -42,7 +43,7 @@ pub(super) fn pair(body: &Body, block: BlockId, abi: &Abi<'_>) -> Option<FatPoin
         (Base::Entry(d), Base::Entry(t)) if abi.args.windows(2).any(|a| a == [d,t]) => {
             PairSource::Registers { data: d.0, table: t.0 }
         }
-        (Base::Load(d), Base::Load(t)) if d != t => {
+        (Base::Load(d), Base::Load(t)) if d.block == t.block && d.index < t.index => {
             let &(a, da) = body.reads.get(&d)?;
             let &(b, ta) = body.reads.get(&t)?;
             if [da, ta].iter().any(|a| a.width != width || a.endian != Endian::Little) || a.index != b.index

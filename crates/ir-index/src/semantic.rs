@@ -322,6 +322,7 @@ pub struct AnalysisAssumptions {
     pub private_stack_values: bool,
     pub sat_indirect: bool,
     pub leaf_vtables: bool,
+    #[serde(default)]
     pub vptr_immutable_post_ctor: bool,
     pub seed_parameter_tables: bool,
     pub rtti_catalog_truncated: bool,

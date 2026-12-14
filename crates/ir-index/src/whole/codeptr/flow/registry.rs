@@ -7,6 +7,7 @@ use ir_analysis::codeptr::flow::CopySource;
 pub(super) struct Cell {
     /// True only when every witness for this PC uses writable initial bytes.
     pub targets: BTreeMap<Address, bool>,
+    pub initializer: Option<crate::Pc>,
     pub writers: Vec<FieldWriter>,
     pub conditions: CodePtrConditions,
 }
@@ -81,7 +82,9 @@ impl Registry {
                 let value = initial.read(addr, access)?.low_u64();
                 let cell = out.cells.entry(addr).or_default();
                 if value != 0 {
-                    cell.targets.insert(target(value)?, true);
+                    let initial = target(value)?;
+                    cell.initializer = Some(initial.into());
+                    cell.targets.insert(initial, true);
                     cell.conditions.initial_data_section = true;
                 }
                 out.calls.insert((owner, id), addr);

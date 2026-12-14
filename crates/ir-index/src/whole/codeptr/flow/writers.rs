@@ -2,7 +2,7 @@
 //! Keep the exact cell (or installed class) and every contributing instruction.
 use super::*;
 use crate::{FieldBase, FieldKey, WriterAccounting, WriterCoverage};
-use ir_analysis::codeptr::flow::CopySource;
+use ir_analysis::codeptr::flow::{Alternatives, CopySource};
 
 #[derive(Default)]
 pub(super) struct Observed(BTreeMap<FieldKey, Option<registry::Cell>>);
@@ -20,8 +20,13 @@ impl Observed {
                     let Some(addr) = store.address else { continue };
                     if store.local.is_some() || addr.index.stride != 0 || store.access.endian != Endian::Little
                         || store.access.width.bits() % world.width.bits() != 0 { continue; }
-                    let Some(writer) = Writer::new(owner, BlockId(i as u32), store) else { continue };
                     let Some(mut key) = world.field_key(owner, addr) else { continue };
+                    let alternatives = match body.alternatives.get(&At { block: BlockId(i as u32), index: store.index }) {
+                        Some(Alternatives::Overflow) => { out.0.insert(key, None); continue; }
+                        Some(Alternatives::Complete(list)) => list.as_slice(),
+                        None => &[],
+                    };
+                    let Some(writer) = Writer::new(owner, BlockId(i as u32), store) else { continue };
                     let mut conditions = (world.premises)(owner);
                     conditions.stack_frame |= body.assumes_private_frame;
                     join_conditions(&mut conditions, addr.conditions.into());
@@ -52,7 +57,7 @@ impl Observed {
                             join_conditions(&mut cell.conditions, conditions);
                         };
                         if let Some(value) = store.value && let Base::Static(raw) = value.base { add(raw); }
-                        for source in body.copies.get(&writer.at).into_iter().chain(body.alternatives.get(&writer.at).into_iter().flatten()) {
+                        for source in body.copies.get(&writer.at).into_iter().chain(alternatives) {
                             if fuel == 0 { return Self::default(); }
                             fuel -= 1;
                             match source {

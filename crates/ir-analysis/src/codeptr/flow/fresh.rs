@@ -2,7 +2,7 @@
 //! the transfer. Losing the proof is absorbing; an SSA slice alone is never
 //! evidence that there were no other uses of the same value.
 use super::*;
-use crate::{memory::{ConfinedEscape, Freshness, GlobalFootprint, GlobalRegion, Publication}, project::Allocation};
+use crate::{memory::{ConfinedEscape, Freshness, GlobalRegion, Preservation, Publication}, project::Allocation};
 
 mod call;
 mod forward;
@@ -11,9 +11,9 @@ use forward::Forwarded;
 
 pub struct Environment<'a> {
     pub regions: &'a [GlobalRegion],
-    /// True only when the entire unresolved contribution is a closed leaf's
-    /// ABI frame. It still requires a successful full instruction walk.
-    pub globals: &'a dyn Fn(Address) -> Option<(&'a GlobalFootprint, bool)>,
+    /// A refined global footprint is only permission to attempt the full
+    /// instruction walk, never evidence of preservation on its own.
+    pub preservation: &'a dyn Fn(Address, &[Publication]) -> Option<Preservation>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -182,13 +182,20 @@ impl Walk<'_, '_> {
         if state.object.binding.is_some() || !state.success || state.object.stamps.is_empty()
             || cell == 0 || !cell.is_multiple_of(bytes) || cell.checked_add(bytes)? > region.end { return None; }
         let stores = &self.body.blocks[at.block.0 as usize].stores;
-        let store = stores[stores.binary_search_by_key(&at.index, |s| s.index).ok()?].source?;
+        let store = &stores[stores.binary_search_by_key(&at.index, |s| s.index).ok()?];
+        let address = store.address?;
+        if address.base != Base::Static(cell) || address.index.stride != 0 || address.offset != 0
+            || store.access.width != self.trace.abi.pointer_width || store.access.endian != Endian::Little
+            || !state.object.origin.fresh_unaliased { return None; }
         let e = state.object.origin.fresh_except_escaped_to.get_or_insert_with(|| Box::new(ConfinedEscape {
-            publications: Vec::new(), calls: Vec::new(),
+            // This strengthens, rather than follows from, exclusive birth.
+            // Every consumer must carry this conditional premise to the load.
+            derived_access_only_through_load: true, publications: Vec::new(), calls: Vec::new(),
             slots_preserved: state.object.stamps.iter().map(|(s, _)| s.offset).collect(),
         }));
         if e.publications.len() == ConfinedEscape::MAX_REGIONS || e.publications.iter().any(|p| p.cell == cell) { return None; }
-        e.publications.push(Publication { cell, writer: self.owner.into(), store: store.into() });
+        e.publications.push(Publication { cell, writer: self.owner.into(), block: at.block.0, instruction: at.index,
+            bits: store.access.width.bits(), store: store.source?.into() });
         Some(())
     }
 
@@ -196,6 +203,7 @@ impl Walk<'_, '_> {
     /// another alias. Only exact, intact reads of a publication reconstitute it.
     fn external(&mut self, state: &mut State, addr: &Operand, access: Access, read: bool) -> Option<Option<Value>> {
         let Some(e) = &state.object.origin.fresh_except_escaped_to else { return Some(None) };
+        if !e.derived_access_only_through_load { return None; }
         let Operand::Imm(k) = addr else {
             self.recover_stack()?;
             let cell = self.cell(addr, access.width)?;

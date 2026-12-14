@@ -791,7 +791,12 @@ that the sole visible pointer is the result or out-cell, with no copies in
 other registers, home slots, or shared state. Fresh dispatch evidence is
 corroborating only. Its `fresh_unaliased` premise excludes access through
 unrelated numeric addresses or calls until escape; this is not a theorem of
-flat memory. `why --indirect-site` records the premise and allocator origin.
+flat memory. A confined publication additionally assumes
+`derived_access_only_through_load`: through the dispatch-table load, only
+derived pointers (including reloads of the listed cells) can access the
+allocation. This excludes independent numeric access, for example through a
+fixed-address arena. `why --indirect-site` records both premises and the
+allocator origin. Do not rely on this corroboration for such arenas.
 
 Indexes use Schema V23. Each function includes direct and transitive global
 read/write footprints: exact or bounded strided spans within one memory region,

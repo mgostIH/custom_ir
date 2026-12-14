@@ -83,6 +83,8 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         });
         json!({"basis":"declared-contract","allocator":format!("{allocator:#x}"),"factory_depth":proof.depth,
             "fresh_unaliased":"only derived references can access this allocation; unrelated addresses and calls cannot read or write it before escape",
+            "continuing_provenance":proof.fresh_except_escaped_to.as_ref().map(|_|
+                "assumes only derived pointers, including publication reloads, can access the allocation through dispatch-table load; excludes independent numeric access"),
             "min_bytes":proof.min_bytes,"non_escape":if proof.fresh_except_escaped_to.is_some() {
                 "confined to the listed publication cells through dispatch-table load"
             } else { "through dispatch-table load" }, "fresh_except_escaped_to":proof.fresh_except_escaped_to,

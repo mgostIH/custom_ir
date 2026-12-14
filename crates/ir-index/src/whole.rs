@@ -2742,11 +2742,10 @@ fn build_once(
         || joined.records.get(&item.wire.entry.into()).is_some_and(|sites| sites.iter().any(|s|
             s.completeness == crate::Completeness::Open || s.kind != crate::SiteKind::IndirectJump))).collect();
     memory::summarize(&mut catalog.iter_mut().map(|e| &mut e.wire).collect::<Vec<_>>(), memory_regions, &components, &edges, &boundary);
-    let marked = |a| premises(&catalog, a);
     if leaf_vtables.is_none() && let Some(loader) = layout_loader {
         // Limited PE indexing disables new roots, not callback rejection
         // or the receiver/store evidence required for layout membership.
-        joined.recover_layouts(loader, &collected, &known_entry, &marked);
+        joined.recover_layouts(loader, &collected, &known_entry, &|a| premises(&catalog, a));
     }
     if let Some(image) = image {
         let mut transport = codeptr::flow::Transport { all_image_roots, imports: linked, sources: linked_sources, tables: Some(linked_tables),
@@ -2756,10 +2755,15 @@ fn build_once(
             let item = &catalog[indices[&entry]];
             (Footprint::of(&f) == item.size && direct_calls(&f).eq(item.direct.iter().copied())).then_some(f)
         });
+        transport.facts.record_checks(&mut catalog, &indices);
+        let marked = |a| premises(&catalog, a);
         // Prefix validation still needs leaf boundaries in a limited catalog;
         // flow may use its validated words but must not publish new roots.
         let loader = leaf_vtables.or_else(|| layout_loader.map(|l| LeafVtables { word: l.word, leaf_end: &|_| None }));
         codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, loader, &marked, transport);
+        for (owner, checks) in std::mem::take(&mut joined.registry_checks) {
+            catalog[indices[&owner]].wire.registry_checks = checks;
+        }
         for (owner, store) in joined.records.values().flatten().filter_map(crate::IndirectRecord::fresh_writer) {
             catalog[indices[&owner.into()]].wire.fresh_stores.push(store);
         }

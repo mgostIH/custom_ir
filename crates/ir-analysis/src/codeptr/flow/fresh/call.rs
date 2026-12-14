@@ -1,7 +1,7 @@
 //! Interpret verified direct callees in a separate SSA and frame namespace.
 //! Every reachable path must return the same stamp and register aliases.
 use super::*;
-use crate::memory::{GlobalSpan, Preservation, PreservationStep};
+use crate::memory::PreservationStep;
 
 impl Walk<'_, '_> {
     pub(super) fn call<'a>(&mut self, id: BlockId, state: &mut State, depth: u8,
@@ -24,28 +24,13 @@ impl Walk<'_, '_> {
         let live = state.registers.values().any(|v| v.alias());
         let mut inspect = hidden || live || depth != 0;
         if let Some(e) = &mut state.object.origin.fresh_except_escaped_to {
-            let (footprint, frame_only) = (self.env.globals)(callee)?;
-            if frame_only && self.frame != FrameContract::AbiPrivateLocals { return None; }
-            inspect |= frame_only;
-            let bytes = u64::from(state.object.origin.bits / 8);
-            if e.calls.len() == ConfinedEscape::MAX_CALLS { return None; }
-            for p in &e.publications {
-                let range = p.cell..p.cell.checked_add(bytes)?;
-                if footprint.reads.iter().chain(&footprint.writes).any(|s|
-                    (matches!(s, GlobalSpan::UnboundedRegion { .. }) || !frame_only && *s == GlobalSpan::UnknownGlobal)
-                        && s.may_overlap(range.clone())) {
-                    return None;
-                }
-                // A pool write might drain, partially overwrite or replace the
-                // publication. Never infer continued ownership from its absence
-                // in the read set alone.
-                if footprint.may_write(range.clone()) { return None; }
-                inspect |= footprint.may_read(range);
-            }
-            e.calls.push(PreservationStep { caller: self.owner.into(), block: id.0, callee: callee.into(),
-                regions: e.publications.len() as u8, basis: if frame_only { Preservation::CheckedFrameUses }
-                    else if inspect { Preservation::CheckedElementUses }
-                    else { Preservation::DisjointGlobals } });
+            if !e.derived_access_only_through_load || e.calls.len() == ConfinedEscape::MAX_CALLS { return None; }
+            let source = self.body.blocks[id.0 as usize].call_source?;
+            let mut basis = (self.env.preservation)(callee, &e.publications)?;
+            if inspect && basis == Preservation::DisjointGlobals { basis = Preservation::CheckedElementUses; }
+            inspect |= basis != Preservation::DisjointGlobals;
+            e.calls.push(PreservationStep { caller: self.owner.into(), block: id.0, source: source.into(),
+                callee: callee.into(), regions: e.publications.len() as u8, basis });
         }
         if !inspect {
             // Nothing reachable by the callee: only caller SSA carries the

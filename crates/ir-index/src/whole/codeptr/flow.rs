@@ -1114,6 +1114,11 @@ struct Query {
     lookup: bool,
 }
 
+fn admitted(row: &IndirectRecord) -> bool {
+    row.completeness != Completeness::Exhaustive && !row.evidence.writers_truncated
+        && !matches!(row.reason.as_deref(), Some("join_budget_capped" | "target_budget_capped"))
+}
+
 fn site_for<'a>(item: &'a Collected, row: &IndirectRecord) -> Option<&'a IndirectSite> {
     let block = BlockId(row.block?);
     match row.kind {
@@ -1396,8 +1401,14 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
         let mut edges = rows.iter().map(|r| r.targets.len()).sum::<usize>();
         let mut writers = rows.iter().map(|r| r.evidence.writers.len()).sum::<usize>();
         for row in rows {
+            if !admitted(row) {
+                if row.completeness == Completeness::Open {
+                    joined.leaf_relays.entry(owner).or_default().push(FlowLoss::new(row, owner.into(), Blocker::BudgetExhausted).encode());
+                }
+                continue;
+            }
             if row.completeness == Completeness::Corroborated && row.writer_uses_shape_offset()
-                && !row.evidence.writers_truncated && !row.evidence.writers.is_empty() && row.targets.len() <= MAX_ALTERNATIVES
+                && !row.evidence.writers.is_empty() && row.targets.len() <= MAX_ALTERNATIVES
                 && row.evidence.writers.iter().all(|w| w.base == row.evidence.writers[0].base) {
                 row.evidence.writer_accounting = Some(crate::WriterAccounting {
                     field: crate::FieldKey { base: crate::FieldBase::Object(owner.into()), byte_offset: row.evidence.writers[0].base as i64 },
@@ -1409,7 +1420,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 if site.transfer != Some(Transfer::Context(owner.context)) || site.extension.is_some() { return None; }
                 pairs::pair(world.bodies.get(&owner)?.0, site.block, abi)
             };
-            let pair = if row.completeness == Completeness::Exhaustive { None } else { pair() };
+            let pair = pair();
             if row.completeness == Completeness::Corroborated && let Some(pair) = pair
                 && row.evidence.slot.map(|s| s.offset).or_else(|| row.evidence.parameter_table.map(|p| p.offset)) == Some(pair.slot) {
                 row.evidence.fat_pointer = Some(pair);
@@ -1431,21 +1442,23 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 }
                 joined.leaf_relays.entry(owner).or_default().push(loss.encode());
             };
-            if row.evidence.writers_truncated || matches!(row.reason.as_deref(), Some("join_budget_capped" | "target_budget_capped")) {
-                record(FlowLoss::new(row, owner.into(), Blocker::BudgetExhausted));
-                continue;
-            }
             let site = site_for(item, row);
             if let Some(site) = site && let Some(source) = row.source && row.targets.is_empty()
                 && let Some((cell, accounting)) = registry.lookup(owner, site).and_then(|cell| Some((cell, crate::WriterAccounting {
                     field: crate::FieldKey { base: crate::FieldBase::GlobalBase(row.location?), byte_offset: 0 },
-                    coverage: crate::WriterCoverage::ClosedImageObserved,
+                    coverage: crate::WriterCoverage::ClosedImageObserved { initializer: cell.initializer },
                 }))).or_else(|| observed.lookup(&world, owner, site))
                 && writers + cell.writers.len() <= MAX_WRITERS_PER_FUNCTION && edges + cell.targets.len() <= MAX_FUNCTION_EDGES {
                 let before = row.evidence.conditions.abi();
                 join_conditions(&mut row.evidence.conditions, cell.conditions);
                 row.reason = Some(match accounting.coverage {
-                    crate::WriterCoverage::ClosedImageObserved => "singleton_global_assuming_no_external_runtime_registration_override",
+                    crate::WriterCoverage::ClosedImageObserved { initializer } => {
+                        joined.registry_checks.entry(owner).or_default().push(crate::ownership::RegistryCheck {
+                            block: site.block.0, source, cell: row.location.expect("registry cell"), initializer,
+                            writers: cell.writers.clone(),
+                        });
+                        "singleton_global_assuming_no_external_runtime_registration_override"
+                    }
                     crate::WriterCoverage::OpaqueOrExternal => "observed_mutable_callback_writers",
                 }.into());
                 row.evidence.writer_accounting = Some(accounting);
@@ -1465,7 +1478,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 profile.writer_witnesses += cell.writers.len();
                 profile.flow_sites += 1;
                 profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
-                if site.origin.is_some() { profile.uncorroborated -= 1; }
+                joined.uncorroborated.remove(&(owner, site.block));
+                profile.uncorroborated = joined.uncorroborated.len();
                 profile.partial += 1;
                 profile.open -= 1;
                 continue;
@@ -1505,13 +1519,12 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 join_conditions(&mut conditions, receiver.conditions.into());
                 shapes.entry((owner, receiver.base, receiver.offset)).or_insert(conditions);
             }
-            if let Some(pair) = pair {
-                query.start.proof.include(pair.conditions.into());
-                // A separated table need not have an uninterrupted method
-                // prefix: metadata words may precede the actual code slots.
-                query.dispatch = false;
-                query.lookup = false;
-            }
+            // Metadata may annotate an ordinary dispatch, never relax its
+            // prefix or lookup obligations. Only pairs::query independently
+            // derives a spilled register-table demand.
+            let pair = pair.filter(|p| p.slot == query.offset
+                && !matches!(query.start.value.base, Base::Load(at) if transport.facts.certified(owner, at)));
+            if let Some(pair) = pair { query.start.proof.include(pair.conditions.into()); }
             let budget = MAX_SITE_WORK.min(remaining);
             let mut work = Work::new(budget);
             work.lookup = query.lookup.then_some(query.offset);
@@ -1570,9 +1583,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             }
             let original = row.evidence.conditions;
             let before = original.abi();
-            if matches!(site.origin, Some(Origin::Slot { .. } | Origin::ParameterTable(_))) {
-                profile.uncorroborated -= 1;
-            }
+            joined.uncorroborated.remove(&(owner, site.block));
+            profile.uncorroborated = joined.uncorroborated.len();
             row.completeness = Completeness::Corroborated;
             let reason = first.reason(query.dispatch);
             if let Some(pair) = pair {

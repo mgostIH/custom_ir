@@ -45,8 +45,7 @@ impl Transport<'_> {
             // Use the resolver's shapes, provisionally allowing a raw load;
             // the normal slice can also see through a private slot reload.
             let read = joined.records.get(&owner).zip(collected.get(&owner)).is_some_and(|(rows, facts)| rows.iter()
-                .filter(|r| r.completeness == Completeness::Open && r.targets.is_empty() && r.source.is_some()
-                    && !r.evidence.writers_truncated && !matches!(r.reason.as_deref(), Some("join_budget_capped" | "target_budget_capped")))
+                .filter(|r| admitted(r) && r.completeness == Completeness::Open && r.targets.is_empty() && r.source.is_some())
                 .filter_map(|row| site_for(facts, row))
                 .any(|site| Query::from_site(owner, body, site, abi.pointer_width, |_| true)
                     .is_some_and(|q| q.dispatch && matches!(q.start.value.base, Base::Load(_)))));
@@ -84,11 +83,8 @@ impl Transport<'_> {
             let Some(left) = budget.checked_sub(item.size.items) else { continue };
             budget = left;
             let Some(f) = load(owner) else { continue };
-            let env = fresh::Environment { regions: options.memory_regions, globals: &|callee| {
-                let row = &catalog[*indices.get(&callee)?].wire;
-                (row.failure.is_none() && !row.unmodeled && !row.effects.host_observer && !row.direct_inputs_incomplete
-                    && !row.declared_here && !row.proved_receipt && row.effects_mode.is_none() && row.returns_mode.is_none())
-                    .then(|| (&row.transitive_globals, row.only_frame_reads_unplaced()))
+            let env = fresh::Environment { regions: options.memory_regions, preservation: &|callee, publications| {
+                catalog[*indices.get(&callee)?].wire.preservation(publications, options.memory_regions, options.frame_contract)
             }};
             let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, &env, |a| sources.get(&a).cloned(), preserves, |callee| {
                 let item = &catalog[*indices.get(&callee)?];
@@ -113,6 +109,32 @@ impl Transport<'_> {
 }
 
 impl Facts {
+    /// Capture completed L1 walks before the resolver selects dispatch
+    /// candidates. Replays regenerate these directories, never import them.
+    pub(in crate::whole) fn record_checks(&self, catalog: &mut [CatalogEntry], indices: &BTreeMap<Address, usize>) {
+        for object in self.reads.values().chain(self.exports.values()) {
+            let Some(e) = &object.origin.fresh_except_escaped_to else { continue };
+            if object.binding.is_none() {
+                for &publication in &e.publications {
+                    catalog[indices[&publication.writer.into()]].wire.publication_stores.push(publication);
+                }
+            }
+            for &step in &e.calls {
+                let Some(&i) = indices.get(&step.caller.into()) else { continue };
+                catalog[i].wire.checked_uses.push(crate::ownership::CheckedUses {
+                    step, publications: e.publications[..usize::from(step.regions)].to_vec(),
+                    slots: e.slots_preserved.clone(),
+                });
+            }
+        }
+        for item in catalog {
+            item.wire.publication_stores.sort_unstable();
+            item.wire.publication_stores.dedup();
+            item.wire.checked_uses.sort_unstable();
+            item.wire.checked_uses.dedup();
+        }
+    }
+
     pub(super) fn witness(&self, owner: Address, at: At) -> &ObjectState {
         &self.reads[&(owner, at)]
     }

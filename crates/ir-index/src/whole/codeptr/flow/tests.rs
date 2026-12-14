@@ -16,6 +16,9 @@ fn local_abi(owner: Address, text: &str, abi: &Abi<'_>) -> Result<CatalogEntry, 
     let body = parse(&format!("fn @local() -> () {{ entry: {text} }}"))?;
     let mut sources = Provenance::new();
     for (i, b) in body.blocks.iter().enumerate() {
+        sources.insert(Site::Term(BlockId(i as u32)), vec![SourceInst {
+            address: at(owner.pc + b.insts.len() as u64), bytes: Box::default(),
+        }].into());
         for (j, op) in b.insts.iter().enumerate() {
             if matches!(op.op, Op::WriteMem(_)) {
                 sources.insert(Site::Inst(BlockId(i as u32), j), vec![SourceInst {
@@ -2489,7 +2492,30 @@ fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() ->
             let edges = &joined.edges[&at(0x100)];
             assert_eq!(edges[0].kind, EdgeKind::IndirectAbi);
             assert_eq!(edges[1].kind, EdgeKind::IndirectInitialData);
-            assert_eq!(site.evidence.writer_accounting.expect("closed").coverage, crate::WriterCoverage::ClosedImageObserved);
+            assert_eq!(site.evidence.writer_accounting.expect("closed").coverage,
+                crate::WriterCoverage::ClosedImageObserved { initializer: Some(at(0x200).into()) });
+            let header = crate::Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()),
+                ..Default::default() };
+            site.validate_ownership(&header)?;
+            let mut reader = FunctionSummary { indirect_sites: Some(vec![site.clone()]), ..Default::default() };
+            assert!(reader.validate_registries().is_err());
+            reader.registry_checks.clone_from(&joined.registry_checks[&at(0x100)]);
+            reader.validate_registries()?;
+            for mutation in 0..5 {
+                let mut altered = site.clone();
+                let a = altered.evidence.writer_accounting.as_mut().expect("closed");
+                match mutation {
+                    0 => a.field.base = crate::FieldBase::Object(at(0x100).into()),
+                    1 => a.field.base = crate::FieldBase::Vtable(0x4000),
+                    2 => altered.location = Some(0x4008),
+                    3 => altered.targets.push(at(0x500).into()),
+                    _ => {
+                        altered.evidence.writers.clear();
+                        a.coverage = crate::WriterCoverage::ClosedImageObserved { initializer: None };
+                    }
+                }
+                assert!(altered.validate_ownership(&header).is_err(), "{mutation}");
+            }
         } else if all_image_roots {
             assert_eq!(site.completeness, Completeness::Corroborated);
             assert_eq!(site.targets, [at(0x200).into()]);

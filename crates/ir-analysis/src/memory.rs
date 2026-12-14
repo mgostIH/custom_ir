@@ -38,15 +38,18 @@ pub struct AccessExtent {
 }
 
 /// An exact pointer-sized publication, not the entire enclosing data section.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publication {
     pub cell: u64,
     pub writer: crate::Pc,
+    pub block: u32,
+    pub instruction: usize,
+    pub bits: u16,
     pub store: crate::Pc,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Preservation {
     DisjointGlobals,
@@ -56,10 +59,11 @@ pub enum Preservation {
     CheckedFrameUses,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreservationStep {
     pub caller: crate::Pc,
+    pub source: crate::Pc,
     pub block: u32,
     pub callee: crate::Pc,
     /// Number of publications in scope on entry to this call.
@@ -72,6 +76,10 @@ pub struct PreservationStep {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfinedEscape {
+    /// Conditional, not inferred from a global footprint: publication does
+    /// not enable independent numeric access to the allocation. Only derived
+    /// pointers (including reloads from these cells) can reach its bytes.
+    pub derived_access_only_through_load: bool,
     pub publications: Vec<Publication>,
     pub slots_preserved: Vec<i64>,
     pub calls: Vec<PreservationStep>,
@@ -95,8 +103,8 @@ pub struct Freshness {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_except_escaped_to: Option<Box<ConfinedEscape>>,
     pub allocator: crate::Pc,
-    /// Explicit provenance premise: until escape, unrelated addresses
-    /// and calls cannot access this allocation, even in flat RAM.
+    /// Excludes independent access before publication. Confined dispatch
+    /// additionally requires the continuing premise in `ConfinedEscape`.
     pub fresh_unaliased: bool,
     pub bits: u16,
     pub register: u16,
@@ -118,21 +126,21 @@ impl Freshness {
         let inside = |pc: crate::Pc| (start..end).contains(&pc.1);
         self.fresh_except_escaped_to.as_ref().is_none_or(|e| e.publications.iter().all(|p|
             inside(p.writer) && inside(p.store) && p.cell >= start && p.cell.checked_add(u64::from(self.bits / 8)).is_some_and(|last| last <= end))
-            && e.calls.iter().all(|s| inside(s.caller) && inside(s.callee)))
+            && e.calls.iter().all(|s| inside(s.caller) && inside(s.callee) && inside(s.source)))
     }
 
     pub fn valid_escape(&self) -> bool {
         let Some(e) = &self.fresh_except_escaped_to else { return true };
         let bytes = u64::from(self.bits / 8);
-        matches!(self.bits, 32 | 64)
+        e.derived_access_only_through_load && matches!(self.bits, 32 | 64)
             && (1..=ConfinedEscape::MAX_REGIONS).contains(&e.publications.len())
             && (1..=16).contains(&e.slots_preserved.len()) && e.slots_preserved.is_sorted_by(|a,b| a < b)
             && e.slots_preserved.iter().all(|&off| self.contains_slot(off))
             && e.publications.iter().enumerate().all(|(i, p)| p.cell != 0 && p.cell.is_multiple_of(bytes)
                 && p.cell.checked_add(bytes).is_some_and(|end| self.bits == 64 || end <= 1 << 32)
-                && p.writer.0 == p.store.0 && !e.publications[..i].iter().any(|q| q.cell == p.cell))
+                && p.bits == self.bits && p.writer.0 == p.store.0 && !e.publications[..i].iter().any(|q| q.cell == p.cell))
             && e.calls.len() <= ConfinedEscape::MAX_CALLS && e.calls.is_sorted_by_key(|s| s.regions)
-            && e.calls.iter().all(|s| (1..=e.publications.len()).contains(&usize::from(s.regions)))
+            && e.calls.iter().all(|s| s.source.0 == s.caller.0 && (1..=e.publications.len()).contains(&usize::from(s.regions)))
     }
 
     pub fn valid_for(&self, abi: &arch_common::Abi<'_>) -> bool {

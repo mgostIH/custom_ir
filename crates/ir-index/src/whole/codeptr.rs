@@ -1156,6 +1156,9 @@ pub(super) fn join(
         (EdgeKind::IndirectParam, targets)
     };
     let mut profile = IndirectProfile::default();
+    // Discovery refusals and unclassified sites never entered this count.
+    // Keep the actual charged site keys until every post-join pass is done.
+    let mut uncorroborated = BTreeSet::new();
     let (mut tables, mut locations) = (BTreeSet::new(), BTreeSet::new());
     let (mut edges, mut targets_seen): (BTreeMap<Address, Vec<CallEdge>>, BTreeSet<Address>) = Default::default();
     // Decoded parameter targets per (callee, register, transfer, extension): sites
@@ -1227,7 +1230,7 @@ pub(super) fn join(
                             row.reason = Some(if conditions.initial_data_section { "initial_data_callback_field" }
                                 else if targets.is_empty() { "no_admitted_stored_code_pointers" }
                                 else { "candidates_not_exhaustive" }.into());
-                            profile.uncorroborated += usize::from(targets.is_empty());
+                            if targets.is_empty() { uncorroborated.insert((function, site.block)); }
                             targets_seen.extend(targets.iter().copied());
                             (Some(EdgeKind::IndirectField), Some(Rc::new(targets)), Some(location.base))
                         } else {
@@ -1246,17 +1249,16 @@ pub(super) fn join(
                             });
                         conditional |= abi;
                         if budget_empty {
+                            row.reason = Some("join_budget_capped".into());
                             profile.join_limited += 1;
-                        } else {
-                            profile.uncorroborated += usize::from(targets.is_empty() && jump.targets.is_empty());
-                        }
+                        } else if targets.is_empty() && jump.targets.is_empty() { uncorroborated.insert((function, site.block)); }
                         targets_seen.extend(targets.iter().copied());
                         (if budget_empty { None } else { Some(EdgeKind::IndirectTableRun) }, Some(targets), None)
                     }
                     Some(Origin::ParameterTable(table)) => {
                         let (kind, targets) = join_parameter_table((function, item), site, table, cap, &mut parameter_values, &mut row);
                         conditional |= row.evidence.conditions.abi();
-                        profile.uncorroborated += usize::from(targets.is_empty() && jump.targets.is_empty());
+                        if targets.is_empty() && jump.targets.is_empty() { uncorroborated.insert((function, site.block)); }
                         targets_seen.extend(targets.iter().copied());
                         (Some(kind), Some(targets), None)
                     }
@@ -1426,7 +1428,7 @@ pub(super) fn join(
                         row.evidence.writers = writers;
                         row.evidence.writers_truncated = truncated;
                         if conditions.initial_data_section { row.reason = Some("initial_data_callback_field".into()); }
-                        profile.uncorroborated += usize::from(targets.is_empty());
+                        if targets.is_empty() { uncorroborated.insert((function, site.block)); }
                         targets_seen.extend(targets.iter().copied());
                         (Some(EdgeKind::IndirectField), Some(Rc::new(targets)))
                     } else {
@@ -1459,7 +1461,7 @@ pub(super) fn join(
                         targets
                     };
                     if let Some((targets, premised)) = targets {
-                        profile.uncorroborated += usize::from(targets.is_empty());
+                        if targets.is_empty() { uncorroborated.insert((function, site.block)); }
                         join_conditions(&mut row.evidence.conditions, premised);
                         (Some(EdgeKind::IndirectParam), Some(targets))
                     } else {
@@ -1474,7 +1476,7 @@ pub(super) fn join(
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
                     let (kind, targets) = join_parameter_table((function, item), site, table, cap, &mut parameter_values, row);
                     conditional |= row.evidence.conditions.abi();
-                    profile.uncorroborated += usize::from(targets.is_empty());
+                    if targets.is_empty() { uncorroborated.insert((function, site.block)); }
                     targets_seen.extend(targets.iter().copied());
                     (Some(kind), Some(targets))
                 }
@@ -1495,10 +1497,9 @@ pub(super) fn join(
                     };
                     conditional |= abi;
                     if budget_empty {
+                        row.reason = Some("join_budget_capped".into());
                         profile.join_limited += 1;
-                    } else {
-                        profile.uncorroborated += usize::from(targets.is_empty());
-                    }
+                    } else if targets.is_empty() { uncorroborated.insert((function, site.block)); }
                     targets_seen.extend(targets.iter().copied());
                     (if budget_empty { None } else { Some(EdgeKind::IndirectTableRun) }, Some(targets))
                 }
@@ -1628,7 +1629,8 @@ pub(super) fn join(
         }).collect();
         (owner, witnesses)
     }).collect();
-    Joined { edges, targets: targets_seen, profile, records, leaf_vtables: leaf_runs.entries,
+    profile.uncorroborated = uncorroborated.len();
+    Joined { edges, targets: targets_seen, profile, records, uncorroborated, registry_checks: BTreeMap::new(), leaf_vtables: leaf_runs.entries,
         prefixes: leaf_runs.tables, leaf_relays }
 }
 
@@ -1694,6 +1696,8 @@ pub(super) struct Joined {
     /// Every evidenced target, including those of unwritten edges.
     pub targets: BTreeSet<Address>,
     pub records: BTreeMap<Address, Vec<IndirectRecord>>,
+    pub registry_checks: BTreeMap<Address, Vec<crate::ownership::RegistryCheck>>,
+    uncorroborated: BTreeSet<(Address, BlockId)>,
     pub profile: IndirectProfile,
     pub leaf_vtables: BTreeMap<Address, leaf::LeafVtableEntry>,
     prefixes: BTreeMap<u64, leaf::Run>,
