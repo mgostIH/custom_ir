@@ -52,7 +52,7 @@ pub(super) fn cartridge_mappings(cartridge: &ExecutableRom<'_, '_>) -> Vec<Image
     }).collect()
 }
 
-pub(super) fn cartridge_code(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_analysis::project::CodeRange> {
+pub(crate) fn cartridge_code(cartridge: &ExecutableRom<'_, '_>) -> Vec<ir_analysis::project::CodeRange> {
     cartridge.code_ranges().map(|(start, end)| ir_analysis::project::CodeRange {
         context: start.context.0, start: start.pc, end,
     }).collect()
@@ -182,6 +182,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             let scopes = cartridge_scopes(&catalog);
             return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
                 verified_entry: &|at| catalog.contains_key(&at),
+                entry_coverage:false,
                 decode_admission: super::DecodeAdmission { ranges: &code, scopes: &scopes },
                 image,roots,names:&catalog_names,objects:object_names(&cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},true,
                 |root, at| scoped_decode(&cartridge, &catalog, lifter, root, at));

@@ -272,6 +272,7 @@ pub struct Discovery {
     folded_calls: BTreeMap<Address, Vec<(BlockId, Address)>>,
     call_proofs: BTreeMap<Address, BTreeMap<BlockId, TransferProof>>,
     reentry_calls: BTreeMap<Address, DirectCallSite>,
+    admitted_windows: BTreeMap<Address, Vec<(Address, u64)>>,
     redirected_calls: BTreeMap<Address, Vec<DirectCallSite>>,
     edges: BTreeSet<DiscoveredEdge>,
     /// Entries admitted as a declared body, never decoded.
@@ -300,8 +301,17 @@ impl Discovery {
 
     /// First direct call into an admitted window of its own function. Window
     /// membership includes machine instructions removed by canonicalization.
+    /// Absence rules out only this direct case: callees may still visit any
+    /// retained window transitively before resuming the normal continuation.
     pub fn reentry_call(&self, function: Address) -> Option<DirectCallSite> {
         self.reentry_calls.get(&function).copied()
+    }
+
+    /// Sorted, disjoint local machine windows (inclusive last PC). These
+    /// include fallthroughs and windows erased during canonicalization,
+    /// unlike the surviving instruction and terminator provenance.
+    pub fn take_admitted_windows(&mut self, function: Address) -> Vec<(Address, u64)> {
+        self.admitted_windows.remove(&function).unwrap_or_default()
     }
 
     pub fn take_redirected_calls(&mut self, function: Address) -> Vec<DirectCallSite> {
@@ -630,7 +640,20 @@ fn discover_inner(
         let Recovered { linked, mut analysis } = local.recover(&mut input)?;
         result.canonical_time += local.canonical_time;
         let mut definitions = None;
-        let mut max_window = None;
+        let mut windows: Vec<(Address, u64)> = Vec::new();
+        for (&at, unit) in &local.units {
+            let last = at.pc.saturating_add(unit.len.saturating_sub(1) as u64);
+            if let Some((start, end)) = windows.last_mut()
+                && start.context == at.context && at.pc <= end.saturating_add(1) {
+                *end = (*end).max(last);
+            } else {
+                windows.push((at, last));
+            }
+        }
+        let admits = |target: Address| {
+            let n = windows.partition_point(|&(start, _)| start <= target);
+            n != 0 && windows[n-1].0.context == target.context && target.pc <= windows[n-1].1
+        };
         let mut reentry = None;
         for (index, block) in linked.function.blocks.iter().enumerate() {
             if let Term::Call { context, target, .. } = &block.term {
@@ -646,15 +669,8 @@ fn discover_inner(
                     if original_target != target {
                         result.redirected_calls.entry(entry).or_default().push(call);
                     }
-                    if reentry.is_none() {
-                        let width = *max_window.get_or_insert_with(|| local.units.values().map(|unit| unit.len).max().unwrap_or(0));
-                        let admits = |target: Address| {
-                            let start = Address { pc: target.pc.saturating_sub(width.saturating_sub(1) as u64), ..target };
-                            local.units.range(start..=target).any(|(at, unit)| target.pc - at.pc < unit.len as u64)
-                        };
-                        if admits(target) || (original_target != target && admits(original_target)) {
-                            reentry = Some(call);
-                        }
+                    if reentry.is_none() && (admits(target) || original_target != target && admits(original_target)) {
+                        reentry = Some(call);
                     }
                     let original = &unit.function.blocks[location.1.0 as usize].term;
                     if matches!(original, Term::Call { context: Operand::Value(_), .. }
@@ -762,6 +778,7 @@ fn discover_inner(
                 }
             }
         }
+        result.admitted_windows.insert(entry, windows);
         if let Some(call) = reentry { result.reentry_calls.insert(entry, call); }
         let sites = linked.terminators.iter().enumerate()
             .map(|(index, &location)| (location, Site::Term(BlockId(index as u32))))

@@ -30,6 +30,12 @@ impl<R: Read> Read for DigestReader<R> {
     }
 }
 
+pub(crate) fn serialized(value: impl serde::Serialize) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &value).expect("index evidence serializes");
+    hash.finish()
+}
+
 pub(crate) struct Sha256 {
     state: [u32; 8],
     tail: [u8; 64],

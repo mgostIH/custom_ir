@@ -66,8 +66,7 @@ struct ComponentOutput {
     counts: specialization::Counts,
     audited: Vec<(Address, Effects)>,
 }
-/// Register contents at a call site, by callee (see [`reuse::Passed`]).
-type Passed = (Address, u16, Option<ir_analysis::value::AbsVal>, Option<effects::Place>);
+use reuse::Passed;
 
 /// One component's catalog entries, out of the shared slots while it is analyzed.
 struct Members(Vec<(usize, CatalogEntry)>);
@@ -472,6 +471,10 @@ struct CatalogEntry {
     dead: BTreeSet<BlockId>,
     /// Discovery reported a gap not accounted for by a retained opaque terminator.
     missing_register_paths: bool,
+    /// Non-control constants collected from fresh discovery even on replay.
+    data_literals: Vec<u64>,
+    /// Inclusive ranges from local discovery, before any CFG simplification.
+    admitted_windows: Vec<(Address, u64)>,
     /// SHA-1 of the canonical body and its provenance, where reuse needs it.
     content: Option<String>,
 }
@@ -497,6 +500,8 @@ impl CatalogEntry {
             returning_saved: 0,
             dead: BTreeSet::new(),
             missing_register_paths: false,
+            data_literals: Vec::new(),
+            admitted_windows: Vec::new(),
             content: None,
         }
     }
@@ -520,6 +525,11 @@ impl CatalogEntry {
         self.returning_saved = 0;
         // A failed function certifies no register value and describes no body.
         self.wire.returns.clear();
+        self.wire.return_range = None;
+        self.wire.call_observations.clear();
+        self.wire.field_deps.clear();
+        self.wire.field_deps_truncated = false;
+        self.wire.field_payload_incomplete = false;
         self.wire.direct_inputs.clear();
         self.wire.direct_inputs_incomplete = false;
         self.wire.returns_mode = None;
@@ -651,6 +661,7 @@ fn catalog_entry(
     if let Ok(found) = &mut found {
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
         if item.wire.failure.is_none() {
+            item.admitted_windows = found.take_admitted_windows(entry);
             let redirects = &mut item.wire.call_facts.redirects;
             redirects.extend(found.take_redirected_calls(entry).into_iter().map(|call|
                 (call.source.into(), call.linked_target.into(), call.original_target.into())));
@@ -658,6 +669,9 @@ fn catalog_entry(
             redirects.dedup();
         }
         if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+            if guarded.image.is_some() {
+                item.data_literals = crate::numeric::data_literals(f,guarded.abi);
+            }
             if guarded.image.is_some() && let Some(source) = found.provenance.get(&entry) {
                 let start = Instant::now();
                 item.flow = ir_analysis::codeptr::flow::collect(f, guarded.abi, contract, source, &|_, _| None);
@@ -1316,6 +1330,10 @@ pub struct BuildOptions<'a> {
     /// Some(true) certifies all loader roots, Some(false) a restricted set.
     /// None supplies no coverage certificate (e.g. cartridge RAM).
     pub all_image_roots: Option<bool>,
+    /// All available catalog roots were admitted. This weaker property may
+    /// corroborate callback registrations under an explicit no-override
+    /// assumption, but never proves the set of possible callers is closed.
+    pub unrestricted_catalog: bool,
     /// Sorted, disjoint mapped non-executable byte extents `[start, end)`.
     pub data_ranges: &'a [(u64, u64)],
     /// Sorted disjoint address regions; adjacent boundaries remain distinct.
@@ -1538,7 +1556,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, memory_regions, immutable_vtables, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, unrestricted_catalog, data_ranges, memory_regions, immutable_vtables, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
     let mut arg_registers: Vec<_> = abi.all_arg_registers().collect();
     arg_registers.sort_unstable();
     arg_registers.dedup();
@@ -1597,11 +1615,11 @@ fn build_once(
     }
     // A mapped image without any initialized writable bytes is still an
     // image. Don't fall back to the unscoped field join for its BSS.
-    let coverage = all_image_roots;
+    let catalog_coverage = unrestricted_catalog || all_image_roots == Some(true);
+    let coverage = (all_image_roots,catalog_coverage);
     let initial_data = (!initial_data.is_empty() || all_image_roots.is_some()).then_some(&initial_data);
-    let all_image_roots = all_image_roots == Some(true);
     // The registry needs every body, even in a writable-only image.
-    let image = (!immutable.is_empty() || all_image_roots).then_some(&immutable);
+    let image = (!immutable.is_empty() || catalog_coverage).then_some(&immutable);
     let mut peaks=memory::Tracker::new(sample_memory);
     peaks.sample("image_loaded",None,0);
     let guarded = specialization::RegisterContext { abi, image };
@@ -1821,7 +1839,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v3/projected-call-footprint-v1/flow-v2/param-fields-v3/canonical-calls-v2\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
+                "arch-host-observer-v3/projected-call-footprint-v1/flow-v2/param-fields-v3/canonical-calls-v2/numeric-fields-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
@@ -1966,6 +1984,13 @@ fn build_once(
                 record.validate_with_model(Some(model), frame_contract == FrameContract::StrictFlatMemory)
                     .map_err(|_| Miss::Unavailable)?;
                 for (member, &i) in record.members.iter().zip(&ordered) {
+                    // Reads and arguments are analysis results. The entire
+                    // machine transfer inventory must come from this build.
+                    let identity = |site, e:&CallEdge| (site,e.source,e.target,e.kind,e.location);
+                    if !member.edges.iter().map(|(site,e)| identity(*site,e))
+                        .eq(catalog[i].edges.iter().map(|e| identity(e.site,&e.wire))) {
+                        return Err(Miss::GlobalEvidence);
+                    }
                     if let Some(code) = &member.code {
                         if !code.discovery.matches_catalog(&catalog[i].code_discovery) { return Err(Miss::GlobalEvidence); }
                     } else if member.row.failure.is_none() && !catalog[i].code_discovery.matches_catalog(&Default::default()) {
@@ -2132,14 +2157,17 @@ fn build_once(
                 let item = &mut st.catalog[i];
                 item.wire = member.row.clone();
                 item.returning_saved = member.returning_saved;
-                item.edges = member.edges.iter().map(|(site, wire)| LocatedEdge { site: *site, wire: wire.clone() }).collect();
+                for (edge,(_,saved)) in item.edges.iter_mut().zip(&member.edges) {
+                    edge.wire.reads.clone_from(&saved.reads);
+                    edge.wire.args.clone_from(&saved.args);
+                }
                 item.code = member.code.clone();
                 if export_set.is_some_and(|set| set.contains(&addresses[i])) {
                     cached_exports.push((addresses[i], member.export.clone()));
                 }
             }
             st.scc_uses.clone_from(&record.uses);
-            st.passed = record.passed.iter().map(|p| (p.callee, p.register, p.value, p.place)).collect();
+            st.passed.clone_from(&record.passed);
         } else {
             st.profile.reanalyzed_sccs += 1;
             st.profile.reuse_misses.record(plan[id].expect_err("component is not replayed"));
@@ -2273,6 +2301,7 @@ fn build_once(
                                 item.returning_saved = reuse::saved_mask(abi, |r| effect.preserves(r));
                             }
                             let unobserved = !effect.linked && !item.direct.is_empty() && record::holds_unmodeled(&fs[&a]);
+                            let mut observations = Vec::new();
                             for &(block, callee) in &item.direct {
                                 let uses = scc_uses.entry(callee).or_default();
                                 // Evidence resting on another image's summary has no
@@ -2295,7 +2324,9 @@ fn build_once(
                                     let places = region.arguments.get(&(a, block)).map_or(&[][..], Vec::as_slice);
                                     for &reg in call.signature.inputs.keys() {
                                         let place = places.iter().find(|(at, _)| *at == reg).map(|&(_, place)| place);
-                                        passed.push((callee, reg.0, ranges.register(block, reg), place));
+                                        let p = Passed { caller:a, block, callee, register:reg.0, value:ranges.register(block,reg), place };
+                                        if abi.is_arg_register(reg) { observations.push(p.observation()); }
+                                        passed.push(p);
                                     }
                                 }
                             }
@@ -2354,6 +2385,8 @@ fn build_once(
                             summary.name = std::mem::take(&mut item.wire.name);
                             summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
                             summary.local_unresolved = item.wire.local_unresolved;
+                            summary.call_observations = observations;
+                            summary.return_range = crate::ReturnRange::project(&summary, abi);
                             summary.diagnostics.append(&mut item.wire.diagnostics);
                             item.wire = summary;
                             let preserves_entry_vptr = |block| {
@@ -2592,20 +2625,27 @@ fn build_once(
         // What this component leaves behind, as a later build replays it.
         let record = fingerprint.is_some().then(|| Box::new(match replayed {
             Some(record) => record.clone(),
-            None => SccRecord {
+            None => {
+                SccRecord {
                 digest: digests[id].1.clone(),
                 inputs: digests[id].0.clone(),
-                members: members.iter().map(|&i| reuse::MemberRecord {
-                    row: catalog[i].wire.clone(),
-                    returning_saved: catalog[i].returning_saved,
-                    edges: catalog[i].edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect(),
-                    code: catalog[i].code.clone(),
-                    export: None,
+                members: members.iter().map(|&i| {
+                    let item = &catalog[i];
+                    let edges: Vec<_> = item.edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect();
+                    reuse::MemberRecord {
+                        row: item.wire.clone(),
+                        returning_saved: item.returning_saved,
+                        edges,
+                        code: item.code.clone(),
+                        export: None,
+                    }
                 }).collect(),
                 uses: scc_uses.clone(),
-                passed: passed.iter().map(|&(callee, register, value, place)| reuse::Passed { callee, register, value, place }).collect(),
+                summary_digest: [0;32],
+                passed: passed.clone(),
                 variant_nodes: scc_nodes,
                 trampoline_lookups: scc_lookups,
+                }
             },
         }));
         for &i in &members {
@@ -2653,8 +2693,8 @@ fn build_once(
         for (callee, uses) in &out.uses {
             caller_use.entry(*callee).or_default().merge(uses);
         }
-        for (callee, reg, value, place) in out.passed {
-            caller_arguments.entry(callee).or_default().entry(reg).or_default().observe(value, place);
+        for p in out.passed {
+            caller_arguments.entry(p.callee).or_default().entry(p.register).or_default().observe(p.value, p.place);
         }
         if let Some(record) = out.record {
             records.push(*record);
@@ -2690,10 +2730,13 @@ fn build_once(
         if let Some(summary) = &mut summary { summary.flow = None; }
         export_summaries.insert(*export, summary);
     }
-    for member in records.iter_mut().flat_map(|record| &mut record.members) {
-        if let Some(summary) = export_summaries.get(&member.row.entry.into()) {
-            member.export.clone_from(summary);
+    for record in &mut records {
+        for member in &mut record.members {
+            if let Some(summary) = export_summaries.get(&member.row.entry.into()) {
+                member.export.clone_from(summary);
+            }
         }
+        record.summary_digest = record.summary_digest();
     }
     if let Some(products) = products.as_deref_mut() {
         products.exports = export_summaries.into_iter().filter_map(|(export, summary)| Some((export, summary?))).collect();
@@ -2756,7 +2799,7 @@ fn build_once(
         joined.recover_layouts(loader, &collected, &known_entry, &|a| premises(&catalog, a));
     }
     if let Some(image) = image {
-        let mut transport = codeptr::flow::Transport { all_image_roots, imports: linked, sources: linked_sources, tables: Some(linked_tables),
+        let mut transport = codeptr::flow::Transport { all_image_roots:catalog_coverage, imports: linked, sources: linked_sources, tables: Some(linked_tables),
             products: products.as_deref_mut().filter(|_| exports.is_some()), ..Default::default() };
         transport.certify(options, abi, &joined, &collected, &catalog, &components, &indices, |entry| {
             let f = load(entry).ok()?.functions.remove(&entry)?;
@@ -2868,7 +2911,26 @@ fn build_once(
             (item.wire.proved_receipt, item.wire.proved_receipt_here) = (true, true);
         }
     }
-    Ok(finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile))
+    let complete = all_image_roots == Some(true) && rejected_seeds.is_empty() && seeded == 0
+        && catalog.iter().all(|f| !f.admitted_windows.is_empty());
+    let mut exposed = BTreeSet::new();
+    if complete && catalog.len() > entries.len() {
+        for (&owner, item) in addresses.iter().zip(&catalog) {
+            // A foreign body can enter a helper without a call or an
+            // address literal. Recompute this evidence even on SCC replay.
+            for &(start, last) in &item.admitted_windows {
+                for (&entry, _) in indices.range(start..=Address { pc:last, ..start }) {
+                    if entry != owner { exposed.insert(entry.into()); }
+                }
+            }
+            for v in &item.data_literals {
+                if let Some(entry) = (abi.code_pointer)(*v).filter(|a| known_entry(*a)) { exposed.insert(entry.into()); }
+            }
+        }
+    }
+    let (mut rows, profile) = finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile);
+    crate::numeric::join(&mut rows, abi, entries, exports, complete, (&immutable, initial_data), exposed);
+    Ok((rows, profile))
 }
 
 fn publish_type_diagnostics(times: &AnalysisTimes, profile: &mut RunProfile, mut emit: impl FnMut(Address, bool, &str)) {

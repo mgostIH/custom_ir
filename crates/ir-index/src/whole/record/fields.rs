@@ -63,6 +63,41 @@ fn route(f: &Function, parents: &[Option<usize>], mut child: usize, budget: &mut
     Some(guards)
 }
 
+/// Trace an unsigned index only through operations which cannot increase it.
+/// A re-entered entry, join or clobbered lane has no such certificate.
+pub(super) fn index_lane(f: &Function, block: BlockId, index: ir_core::ast::ValueId) -> Option<u16> {
+    let mut parents = vec![None; f.blocks.len()];
+    for (i,b) in f.blocks.iter().enumerate() {
+        for e in b.term.edges() {
+            let p = &mut parents[e.block.0 as usize];
+            *p = Some(if p.is_some() { usize::MAX } else { i });
+        }
+    }
+    if parents[0].is_some() { return None; }
+    let mut budget = 2048;
+    let mut slice = Slice { f, parents: &parents, block: block.0 as usize,
+        end: f.blocks[block.0 as usize].insts.len(), budget: &mut budget };
+    let root = Operand::Value(index);
+    let mut arg = &root;
+    loop {
+        let inst = slice.definition(arg)?;
+        match (&inst.op, inst.args.as_slice()) {
+            (Op::ZExt(_) | Op::Trunc(_) | Op::Extract { .. }, [x])
+            | (Op::Binary(Binary::And | Binary::LShr | Binary::URem), [x, Operand::Imm(_)])
+            | (Op::Binary(Binary::And), [Operand::Imm(_), x]) => arg = x,
+            (Op::ReadReg(reg, _), []) => {
+                while slice.has_instruction()? {
+                    let op = &slice.previous()?.op;
+                    if matches!(op, Op::WriteReg(dst, _) if dst == reg)
+                        || MemoryContract::Normal.register_effect(op) == RegisterEffect::Clobber { return None; }
+                }
+                return Some(reg.0);
+            }
+            _ => return None,
+        }
+    }
+}
+
 // Move strictly backwards along the same prefix. In particular a read_reg
 // after a register definition is not an observation of the ABI entry lane.
 struct Slice<'a, 'b> {

@@ -37,8 +37,12 @@ Arithmetic anomalies: dead conditional edges (UNSAT) and reachable division or
 modulo by zero (SAT with ir-eval replay verification). Re-lift the matching
 image (--real DIR requires the matched cartridge ELF and ROM). Skip declared
 bodies and open CFGs. Check up to 16 branches and 16 div/rem ops per function
-in context/PC order, default 16 functions (max 64), 2000000 SAT ticks across
-the request.
+in context/PC order within each body. Prefer candidates with observed caller
+ranges. Only closed flat-memory exclusions are unconditional. Direct-call
+proofs assume private stack slots, indexed normal returns and no re-entry
+before the continuation. Numeric premises require matching immutable bytes
+and code admission.
+Default 16 functions (max 64), 2000000 SAT ticks across the request.
 
 ROM-table targets: scan indexed read-only dispatch tables over up to N
 (default 64, max 4096) out-of-range indices and flag decoded entries landing
@@ -209,7 +213,11 @@ impl Request {
             }
             Mode::ArithmeticAnomalies => {
                 let image = bound.ok_or("arithmetic anomaly proofs require a matching guest image")?;
-                image.image.check_index(session.header())?;
+                image.image.audit_boot_ranges(session.header())?;
+                let contract = &session.header().semantic_contract;
+                if !check::numeric_assumptions(contract,image.image.placement(),false,false) {
+                    return Err("arithmetic audit requires matching mapping and analysis assumptions".into());
+                }
                 // CLI and MCP both prove against the machine image alone.
                 // A server's project may label the index, not change SAT premises.
                 if image.project_data.is_some() {
@@ -228,15 +236,30 @@ impl Request {
                 writeln!(out, "Lift attempts: {}/{}; prefiltered: {}{}", report.lift_attempts, report.max_lift_attempts,
                     report.prefiltered, if report.lift_limit_reached { " (attempt cap reached)" } else { "" }).map_err(|e| e.to_string())?;
                 for pc in &report.inspected { writeln!(out, "Inspected {pc}").map_err(|e| e.to_string())?; }
+                if !report.numeric_admitted {
+                    writeln!(out,"Index numeric facts withheld: immutable bytes or code admission differ").map_err(|e|e.to_string())?;
+                }
+                writeln!(out,"Observed caller ranges: {} inspected; conditional attempts: {}; branch exclusions: {} (showing {}, omitted {}, truncated={})",
+                    report.range_inspections.len(),report.conditional_attempts,report.conditional_edge_count,report.conditional_edges.len(),
+                    report.conditional_omitted,report.conditional_truncated).map_err(|e|e.to_string())?;
+                for (pc,block,target) in report.return_ranges {
+                    writeln!(out,"{pc} bb{block}: normal return range from {target} (not replay evidence)").map_err(|e|e.to_string())?;
+                }
+                for r in report.conditional_edges {
+                    writeln!(out,"{} bb{}: condition={} -> bb{} excluded conditionally; caller_ranges={} callers_closed={:?} return_ranges={} private_stack={} normal_continuation_no_reentry={}",
+                        r.edge.function,r.edge.block,r.edge.dead_condition,r.edge.dead_target,r.caller_ranges,r.edge.callers_closed,
+                        r.return_ranges,r.private_stack,r.normal_continuation_no_reentry).map_err(|e|e.to_string())?;
+                }
                 for r in report.dead_edges {
                     write!(out, "{} bb{}", r.function, r.block).map_err(|e| e.to_string())?;
                     if let Some(pc) = r.pc { write!(out, " at {pc}").map_err(|e| e.to_string())?; }
-                    writeln!(out, ": condition={} -> bb{} UNSAT", r.dead_condition, r.dead_target).map_err(|e| e.to_string())?;
+                    writeln!(out, ": condition={} -> bb{} UNSAT callers_closed={:?}", r.dead_condition, r.dead_target, r.callers_closed).map_err(|e| e.to_string())?;
                 }
                 for d in report.div_zeros {
                     write!(out, "{} bb{}:{}", d.function, d.block, d.instruction).map_err(|e| e.to_string())?;
                     if let Some(pc) = d.pc { write!(out, " at {pc}").map_err(|e| e.to_string())?; }
-                    writeln!(out, ": {} divisor==0 SAT (replayed={})", d.op, d.replayed).map_err(|e| e.to_string())?;
+                    writeln!(out, ": {} divisor==0 SAT (replayed={}) matches_caller_ranges={:?} callers_closed={:?}",
+                        d.op, d.replayed,d.matches_caller_ranges,d.callers_closed).map_err(|e| e.to_string())?;
                 }
                 for (pc, why) in report.skipped { writeln!(out, "Skipped {pc}: {why}").map_err(|e| e.to_string())?; }
             }
@@ -252,12 +275,16 @@ impl Request {
                 for (start, end) in &report.boot_rodata {
                     writeln!(out, "Immutable boot premise [{start:#x}, {end:#x})").map_err(|e| e.to_string())?;
                 }
+                for bound in report.caller_bounds {
+                    writeln!(out,"table {:#x} in {}: caller_bound={:?}",bound.table_base,bound.function,bound.caller_bound)
+                        .map_err(|e|e.to_string())?;
+                }
                 for hit in report.ram_targets {
                     write!(out, "table {:#x} (stride {}, in-bounds {}..={}) idx {} at {:#x} -> ctx{}:{:#x} ({}) in {}",
                         hit.table_base, hit.stride, hit.in_bounds_range.0, hit.in_bounds_range.1, hit.index,
                         hit.entry_addr, hit.target_context, hit.target, hit.region, hit.function).map_err(|e| e.to_string())?;
                     if let Some(pc) = hit.site_pc { write!(out, " site {pc}").map_err(|e| e.to_string())?; }
-                    writeln!(out, " {}", hit.guard).map_err(|e| e.to_string())?;
+                    writeln!(out, " {} caller_bound={:?}", hit.guard,hit.caller_bound).map_err(|e| e.to_string())?;
                 }
             }
             Mode::BlastRadius => {
@@ -316,10 +343,23 @@ struct DeadEdge {
     pc: Option<Pc>,
     dead_condition: bool,
     dead_target: u32,
+    callers_closed: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ConditionalEdge {
+    #[serde(flatten)]
+    edge: DeadEdge,
+    caller_ranges: bool,
+    return_ranges: bool,
+    private_stack: bool,
+    normal_continuation_no_reentry: bool,
 }
 
 #[derive(Serialize)]
 struct DivZero {
+    matches_caller_ranges: Option<bool>,
+    callers_closed: Option<bool>,
     function: Pc,
     block: u32,
     instruction: usize,
@@ -336,6 +376,14 @@ struct BranchReport {
     max_functions: usize,
     visited: usize,
     inspected: Vec<Pc>,
+    range_inspections: Vec<(Pc,bool)>,
+    numeric_admitted: bool,
+    conditional_edges: Vec<ConditionalEdge>,
+    conditional_attempts: usize,
+    conditional_edge_count: usize,
+    conditional_omitted: usize,
+    conditional_truncated: bool,
+    return_ranges: Vec<(Pc,u32,Pc)>,
     lift_attempts: usize,
     max_lift_attempts: usize,
     lift_limit_reached: bool,
@@ -369,6 +417,7 @@ struct RomTableHit {
     target: u64,
     region: &'static str,
     guard: &'static str,
+    caller_bound: Option<ir_index::audit::CallerBound>,
 }
 
 #[derive(Default, Serialize)]
@@ -378,6 +427,8 @@ struct RomTableReport {
     max_oob_indices: usize,
     tables_checked: usize,
     unknown_bound_tables: usize,
+    caller_bound_tables: usize,
+    caller_bounds: Vec<ir_index::audit::RomTableCandidate>,
     entries_checked: usize,
     work_truncated: bool,
     ram_target_count: usize,
@@ -391,7 +442,11 @@ fn rom_tables(
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
     let boot = image.image.audit_boot_ranges(&index.header)?;
-    let candidates = rom_table_candidates(index, &selected);
+    let contract = &index.header.semantic_contract;
+    let numeric_admitted = check::numeric_assumptions(contract,image.image.placement(),false,false)
+        && (!matches!(image.image,Image::Real { .. }) || image.cartridge.is_some())
+        && image.audit_admission()? == Some(contract.admission);
+    let candidates = rom_table_candidates(index, &selected, numeric_admitted);
     let mut report = RomTableReport { max_oob_indices, boot_rodata: boot.to_vec(), ..Default::default() };
     for c in candidates {
         let ptr_bytes = usize::from(c.ptr_bits / 8);
@@ -404,6 +459,10 @@ fn rom_tables(
         };
         if image.image.read_readonly_word(first_probe, ptr_bytes, c.big_endian, boot).is_none() {
             continue;
+        }
+        if c.caller_bound.is_some() {
+            report.caller_bound_tables += 1;
+            if report.caller_bounds.len() < limit { report.caller_bounds.push(c.clone()); }
         }
         let Some(bounds @ (_, hi)) = c.in_bounds_range else {
             report.unknown_bound_tables += 1;
@@ -432,8 +491,12 @@ fn rom_tables(
                         stride: c.stride, in_bounds_range: bounds, index: idx,
                         entry_addr, raw_word, target_context: decoded.context.0,
                         target: decoded.pc, region,
+                        caller_bound: c.caller_bound,
                         guard: if c.local_guard_upper.is_some_and(|upper| idx > upper) {
                             "guarded_locally"
+                        } else if let Some(b) = c.caller_bound.filter(|b| idx > b.upper) {
+                            if !b.exact_producer { "possible_caller_bound_by_table_geometry" }
+                            else if b.callers_closed { "guarded_by_closed_callers" } else { "observed_callers_only" }
                         } else { "unguarded_or_caller_bound" },
                     });
                 }
@@ -447,18 +510,21 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     max_functions: usize, max_ticks: u64, limit: usize) -> Result<BranchReport, String> {
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
+    let by_entry: BTreeMap<_,_> = index.functions.iter().map(|f| (f.entry,f)).collect();
     let mut functions: Vec<_> = index.functions.iter().filter(|f| selected.is_empty() || selected.contains(&f.entry)).collect();
-    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, f.entry));
+    let numeric_admitted = image.audit_admission()? == Some(index.header.semantic_contract.admission);
+    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, numeric_admitted && f.caller_ranges.is_none(), f.entry));
     if !selected.is_empty() && functions.len() != selected.len() { return Err("selector requires an indexed function body".into()); }
     let mut report = BranchReport { selected: functions.len(), max_functions, max_ticks,
-        max_lift_attempts: 4 * max_functions, ..Default::default() };
+        numeric_admitted, max_lift_attempts: 4 * max_functions, ..Default::default() };
     let budget = SolverBudget::new(Limits::default().max_calls, max_ticks);
     let exhausted = || matches!(budget.remaining(), (0, _) | (_, 0..=3));
     let policy = prune::Budget::default();
     for f in functions {
         if exhausted() || report.visited == max_functions { break; }
         if f.declared_here || f.failure.is_some() || f.local_unresolved || f.unmodeled_here || f.effects.unknown_call
-            || f.calls.iter().any(|c| matches!(c.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal))
+            || f.calls.iter().any(|c| c.kind == ir_index::EdgeKind::DirectExternal || c.kind == ir_index::EdgeKind::Direct
+                && (!numeric_admitted || by_entry.get(&c.target).is_none_or(|callee| callee.return_range.is_none())))
             || matches!(&image.image, Image::Elf(elf) if elf.linkage_stub(f.entry.1)) {
             report.prefiltered += 1;
             if !selected.is_empty() && report.skipped.len() < limit {
@@ -469,39 +535,106 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
         if report.lift_attempts == report.max_lift_attempts { report.lift_limit_reached = true; break; }
         report.lift_attempts += 1;
         let address = Address::from(f.entry);
-        let settings = BoundOptions { limits: policy.per_site, ..Default::default() };
+        // A body with calls is eligible only for a conditional proof. A
+        // matched return bounds the normal continuation, not intermediate
+        // visits to this body by a callee or any of its descendants.
+        let conditional_call = f.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct);
+        let settings = BoundOptions { limits: policy.per_site, private_stack: conditional_call, ..Default::default() };
         let result = image.with_budget(address, settings, &budget, |subject| {
             if subject.entry != Some(address) { return Err("lifted entry context does not match index".into()); }
-            if let Some(open) = check::open_transfer(subject, image.abi())? { return Err(open.to_string()); }
+            if !conditional_call && subject.prepared.frame().is_some() {
+                return Err("unconditional audit requires flat memory".into());
+            }
+            let body = subject.prepared.function();
+            let mut returns = Vec::new();
+            let mut premises = Vec::new();
+            let open = if !conditional_call {
+                check::open_transfer(subject,image.abi())?
+            } else {
+                let tokens = ir_analysis::extract::CallTokens::collect(body,image.abi());
+                check::open_transfer_except(subject,image.abi(),|block,target| {
+                    let target = Pc::from(target);
+                    let Some(callee) = by_entry.get(&target) else { return false };
+                    let Some(range) = &callee.return_range else { return false };
+                    let Some(source) = subject.provenance.get(&Site::Term(block)).and_then(|b| b.last()).map(|i| Pc::from(i.address)) else { return false };
+                    if callee.declared || callee.proved_receipt || callee.linked_library || target == f.entry
+                        || range.link_mode.is_some_and(|mode| tokens.bit(&body.blocks[block.0 as usize].term) != Some(mode))
+                        || !f.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct && e.target == target && e.source == source) {
+                        return false;
+                    }
+                    returns.extend(range.registers.iter().filter_map(|fact| Some((block,ir_core::ast::RegId(fact.register),fact.domain()?))));
+                    premises.push((f.entry,block.0,target));
+                    true
+                })?
+            };
+            if let Some(open) = open { return Err(open.to_string()); }
+            let has_returns = !premises.is_empty();
+            report.return_ranges.extend(premises);
             let scope = Scope::new(&subject.prepared, policy.per_site).with_solver_budget(&budget);
+            let caller_ranges = f.caller_ranges.as_ref().filter(|_| numeric_admitted);
+            let callers_closed = caller_ranges.map(|c| c.callers_closed);
+            let ranges = check::entry_domains(caller_ranges)?;
+            let constrained = scope.with_entry_ranges(&ranges)?;
             let candidates = ordered_branches(scope.function(), &subject.provenance, policy.sites, &mut report);
-            let div_sites = ordered_divisions(scope.function(), &subject.provenance, policy.sites, &mut report);
+            let div_sites = if conditional_call { Vec::new() }
+                else { ordered_divisions(scope.function(), &subject.provenance, policy.sites, &mut report) };
             // A closed fallback may have no obligations after re-lifting.
             // Count the inspection but never report it as a solver check.
             report.visited += 1;
             if report.inspected.len() < limit { report.inspected.push(f.entry); }
+            if let Some(closed) = callers_closed && report.range_inspections.len() < limit {
+                report.range_inspections.push((f.entry,closed));
+            }
             for (pc, at) in candidates {
                 if exhausted() { report.omitted_branches += 1; continue; }
                 report.checked_branches += 1;
-                let Some(live) = prune::constant_branch(&scope, at)? else { continue; };
-                report.dead_edge_count += 1;
-                if report.dead_edges.len() + report.div_zeros.len() < limit {
-                    let Term::BranchIf { yes, no, .. } = &scope.function().blocks[at.0 as usize].term else { unreachable!() };
-                    report.dead_edges.push(DeadEdge { function: f.entry, block: at.0, pc, dead_condition: !live,
-                        dead_target: if live { no.block.0 } else { yes.block.0 } });
+                let unconditional = if conditional_call { None } else { prune::excluded_branch(&scope, at, &[])? };
+                let live = if let Some(live) = unconditional {
+                    report.dead_edge_count += 1;
+                    live
+                } else {
+                    if !conditional_call && ranges.is_empty() { continue; }
+                    if exhausted() { report.conditional_truncated = true; continue; }
+                    report.conditional_attempts += 1;
+                    let Some(live) = prune::excluded_branch(&constrained, at, &returns)? else { continue };
+                    report.conditional_edge_count += 1;
+                    if report.conditional_edges.len() == limit {
+                        report.conditional_omitted += 1;
+                        report.conditional_truncated = true;
+                        continue;
+                    }
+                    live
+                };
+                let Term::BranchIf { yes, no, .. } = &scope.function().blocks[at.0 as usize].term else { unreachable!() };
+                let edge = DeadEdge { function: f.entry, block: at.0, pc, dead_condition: !live,
+                    callers_closed, dead_target: if live { no.block.0 } else { yes.block.0 } };
+                if unconditional.is_none() {
+                    report.conditional_edges.push(ConditionalEdge { edge, caller_ranges:!ranges.is_empty(),
+                        return_ranges:has_returns, private_stack:conditional_call, normal_continuation_no_reentry:has_returns });
                 }
+                else if report.dead_edges.len() + report.div_zeros.len() < limit { report.dead_edges.push(edge); }
             }
             for (pc, at, idx, op_name, marked_div0) in div_sites {
                 if exhausted() { report.omitted_divisions += 1; continue; }
                 report.checked_divisions += 1;
-                let verdict = if marked_div0 {
-                    ir_sat::check::reach(&scope, at)?
+                let solve = |s: &Scope<'_, '_>| if marked_div0 {
+                    ir_sat::check::reach(s, at)
                 } else {
-                    check_division_zero(&scope, at, idx)?
+                    check_division_zero(s, at, idx)
+                };
+                // Prefer a concrete observed-domain witness, but never erase
+                // an unconstrained finding merely because callers are open.
+                let verdict = if ranges.is_empty() { solve(&scope)? } else {
+                    match solve(&constrained)? {
+                        hit @ Verdict::Witnessed(_) => hit,
+                        Verdict::Unknown(_) | Verdict::Proved => solve(&scope)?,
+                    }
                 };
                 let Verdict::Witnessed(witness) = verdict else { continue; };
+                let matches_caller_ranges = caller_ranges.and_then(|c| c.matches(|r|
+                    witness.registers.get(&ir_core::ast::RegId(r)).map(|v| v.low_u64())));
                 report.div_zero_count += 1;
-                if report.dead_edges.len() + report.div_zeros.len() < limit {
+                if limit != 0 {
                     let entry_registers = witness.registers.iter()
                         .map(|(r, v)| (format!("reg{}", r.0), check::hex(v)))
                         .collect();
@@ -510,8 +643,14 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                         .collect();
                     report.div_zeros.push(DivZero {
                         function: f.entry, block: at.0, instruction: idx, pc, op: op_name,
-                        replayed: true, entry_registers, entry_memory,
+                        replayed: true, entry_registers, entry_memory, callers_closed, matches_caller_ranges,
                     });
+                    report.div_zeros.sort_by_key(|d| d.matches_caller_ranges != Some(true));
+                    if report.div_zeros.len() + report.dead_edges.len() > limit {
+                        if report.div_zeros.last().is_some_and(|d| d.matches_caller_ranges == Some(true)) {
+                            if report.dead_edges.pop().is_none() { report.div_zeros.pop(); }
+                        } else { report.div_zeros.pop(); }
+                    }
                 }
             }
             Ok(())

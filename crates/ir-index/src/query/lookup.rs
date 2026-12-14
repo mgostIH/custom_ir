@@ -254,6 +254,13 @@ pub(super) fn write_regular_accesses(
 /// The bottom-up return values and the top-down caller argument evidence,
 /// each under its own scope.
 fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) -> io::Result<()> {
+    if let Some(c) = &f.caller_ranges {
+        writeln!(out,"  CallerRanges: sites={} callers_closed={} ({})", c.sites,c.callers_closed,
+            if c.callers_closed { "closed image" } else { "observed_callers_only" })?;
+    }
+    if let Some(r) = &f.return_range {
+        writeln!(out,"  ReturnRange: {} scalar result lanes, link_mode={:?}",r.registers.len(),r.link_mode)?;
+    }
     if f.unmodeled {
         let place = if f.unmodeled_here { "this body holds" } else { "a body this one calls, directly or below, holds" };
         writeln!(out, "  {place} an instruction the lifter does not model (present in the analyzed code; not a proof that it executes): \

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::Abi;
 use ir_analysis::frame::{self, FrameContract};
-use ir_core::{ast::{Bits, BlockId, ContextId, Function, Op, Operand, Term, TrapReason, ValueId}, provenance::{Address, Provenance, Site}};
+use ir_core::{ast::{Bits, BlockId, ContextId, Function, Op, Operand, RegId, Term, TrapReason, ValueId}, provenance::{Address, Provenance, Site}};
 
 use ir_passes::ReadOnlyImage;
 
@@ -157,7 +157,7 @@ impl Proofs<'_, '_> {
 /// the second query must rule out every different value. Inexact paths are never used.
 fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<Option<Bits>, String> {
     let Encode::Projected(p) = path::encode_site(scope, site, &[value], false, None)? else { return Ok(None); };
-    if !p.exact { return Ok(None); }
+    if !p.exact && scope.continuation_ranges.is_empty() { return Ok(None); }
     let word = p.outputs[0];
     let mut q = Queries::from_budget(p.solver, p.query_budget);
     let Answer::Sat(model) = q.solve(&[p.guard])? else { return Ok(None); };
@@ -179,6 +179,16 @@ pub fn constant_branch(scope: &Scope<'_, '_>, at: BlockId) -> Result<Option<bool
         return Err(format!("bb{} is not a conditional branch", at.0));
     };
     Ok(unique(scope, Site::Term(at), cond)?.map(|bit| bit.low_u64() != 0))
+}
+
+/// Audit-only exclusion under supplied normal-continuation postconditions.
+/// UNSAT is sound on the overapproximation, but the other edge need not be
+/// feasible. Never use these assumptions for replay or detached rewrites.
+pub fn excluded_branch(scope: &Scope<'_, '_>, at: BlockId,
+    returns: &[(BlockId,RegId,ir_analysis::value::AbsVal)]) -> Result<Option<bool>,String> {
+    let mut scoped = *scope;
+    scoped.continuation_ranges = returns;
+    constant_branch(&scoped,at)
 }
 
 /// Select branch conditions first, then candidate SSA values consumed by returns
@@ -214,6 +224,9 @@ fn plan_selected<'i, 'abi>(
     scope: &Scope<'_, 'i>, provenance: &Provenance, abi: &'abi Abi<'abi>, sites: usize, context: Option<ContextId>,
     branch: Option<BlockId>,
 ) -> Result<Proofs<'i, 'abi>, String> {
+    if !scope.entry_ranges.is_empty() {
+        return Err("conditional entry premises cannot justify a detached rewrite".into());
+    }
     if scope.guarded_calls.is_some() || scope.receipt_projection {
         return Err("pruning does not admit scoped call relations or receipt-only projections".into());
     }
@@ -317,6 +330,26 @@ mod tests {
         assert_eq!(constant_branch(&scope, BlockId(2))?, None);
         let budget = path::SolverBudget::new(1, Limits::default().max_ticks);
         assert_eq!(constant_branch(&scope.with_solver_budget(&budget), BlockId(1))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn normal_return_constraints_do_not_make_call_paths_replayable() -> Result<(),String> {
+        let f = parse("fn @caller() -> () { entry:
+ call 0:bv32, 4096:bv32, after
+ after:
+ %x: bv32 = read_reg[0, bv32]
+ %test: bv1 = ult %x, 8:bv32
+ br_if %test, yes, no
+ yes: ret
+ no: ret }")?;
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f),&image,None,false)?;
+        let scope = Scope::new(&prepared,Limits::default());
+        let result = ir_analysis::value::AbsVal::top(ir_core::ast::Width::B32).restrict_unsigned(0,7).expect("bounded");
+        assert_eq!(excluded_branch(&scope,BlockId(1),&[(BlockId(0),RegId(0),result)])?,Some(true));
+        assert_eq!(constant_branch(&scope,BlockId(1))?,None);
+        assert!(!matches!(crate::check::reach(&scope,BlockId(2))?,crate::check::Verdict::Witnessed(_)));
         Ok(())
     }
 

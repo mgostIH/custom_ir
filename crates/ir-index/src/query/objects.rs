@@ -96,7 +96,7 @@ impl Atlas {
         }
         for (i, f) in index.functions.iter().enumerate() {
             a.rows.insert(f.entry, i);
-            a.truncated |= f.param_fields_truncated || f.method_slots_truncated || f.delegation_truncated;
+            a.truncated |= f.param_fields_truncated || f.method_slots_truncated || f.delegation_truncated || f.field_deps_truncated;
             for (j, edge) in f.calls.iter().enumerate().filter(|(_, e)| e.kind.is_call()) {
                 a.incoming.entry(edge.target).or_default().push((i, CallRef::Edge(j)));
                 if edge.kind.is_direct() {
@@ -152,7 +152,7 @@ impl Atlas {
                     let mut hit = Hit { offset, root: if access.cell { "pointee" } else { "global" },
                         cell: storage,
                         width: field.width, write: access.write, function: site.function.entry, source: access.source,
-                        provenance: "direct", register: None, site: None, type_hint: access.type_hint, guarded: access.guarded,
+                        provenance: "direct", register: None, site: access.site, type_hint: access.type_hint, guarded: access.guarded,
                         stride: field.stride, dispatcher: None, binding: None, field: None, route: None, tail: None };
                     if let Some(via) = site.via_call {
                         // A placement alone never makes the caller a reader or
@@ -456,6 +456,10 @@ fn parameter(function: Pc, p: &ParamField, field: usize, offset: i128) -> Hit {
 
 #[derive(Serialize)]
 struct AccessRow<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effect: Option<crate::Mutation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    may_wrap: Option<bool>,
     #[serde(flatten)]
     hit: Hit,
     label: String,
@@ -488,7 +492,12 @@ impl Lookup<'_, '_> {
         let guard_text = guards.iter().map(|g| format!("{}:{}{}{:#x}", self.names.register(g.register), g.width,
             if g.equal { "==" } else { "!=" }, g.value)).collect();
         let selector_text = selector_constants.iter().map(|&(reg, value)| format!("{}={value:#x}", self.names.register(reg))).collect();
-        AccessRow { hit, label: self.label(hit.function), guards, register_name, guard_text, selector_text, selector_constants }
+        let effect = self.atlas.row(self.index,owner).and_then(|row| {
+            let site = hit.site.filter(|_| hit.write)?;
+            row.field_deps.iter().find(|d| d.write.geometry(row).is_some_and(|(s,..)| s == site)).map(|d| d.effect)
+        });
+        AccessRow { effect, may_wrap: effect.map(crate::Mutation::may_wrap), hit, label: self.label(hit.function), guards,
+            register_name, guard_text, selector_text, selector_constants }
     }
 }
 
@@ -497,6 +506,7 @@ impl AccessRow<'_> {
         let h = self.hit;
         write!(out, "  {} {} {}b {} {} {}", h.root, Offset(h.offset), h.width,
             if h.write { "write" } else { "read" }, h.provenance, self.label)?;
+        if let Some(effect) = self.effect { write!(out, " {effect:?} may_wrap={}",effect.may_wrap())?; }
         if let Some(cell) = h.cell { write!(out, " cell={:#x}:{}b", cell.address, cell.width)?; }
         if let Some(site) = h.source { write!(out, " at {site}")?; }
         if let Some(reg) = &self.register_name { write!(out, " {reg}")?; }

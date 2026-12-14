@@ -146,7 +146,7 @@ impl Source {
         let settings = BoundOptions { synthesize: true, require_reachable: true, ..settings() };
         match self {
             Self::Ir(pair) => check::check_inline(&mut bytes, pair, flag, query, settings, TextFormat::Json)?,
-            Self::Machine(img, target) => bound(&img).check(&mut bytes, target.root(), flag, query, settings, TextFormat::Json)?,
+            Self::Machine(img, target) => bound(&img).check(&mut bytes, target.root(), (flag, query), settings, TextFormat::Json, None)?,
         };
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }

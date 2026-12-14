@@ -113,6 +113,10 @@ pub fn tighten(
     let outputs: Vec<_> = params.iter().chain(operands).collect();
     let encoded = path::encode_site(scope, site, &outputs, false, None)?;
     if matches!(encoded, Encode::Loop) {
+        if !scope.entry_ranges.is_empty() {
+            report.stopped = Some(Unknown::Loop);
+            return Ok(report);
+        }
         // A caller without a request ledger still gets exact induction costs.
         let local = path::SolverBudget::new(limits.max_calls, limits.max_ticks);
         let scope = &scope.with_solver_budget(scope.budget.unwrap_or(&local));

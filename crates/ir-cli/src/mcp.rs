@@ -430,6 +430,10 @@ fn tools(writable: bool) -> Value {
         tool("query_index", "Run a read-only index query; --call-paths takes FROM and TO separated by a newline.",
             json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string, "format": format,
                 "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &["option"]),
+        tool("query_field_deps", "Follow observed read-to-write payload dependencies in the startup index.",
+            json!({"selector":subject,"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
+                "direction":{"enum":["backward","forward"]},"effect":{"enum":["decrease","increase","zero","any"]},
+                "hops":{"type":"integer","minimum":0,"maximum":MAX_HOPS},"format":format}), &["selector"]),
         tool("query_field_accesses", "Observed direct sites and constant-routed callers of a global, table or function input.",
             json!({"selector":subject,"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
                 "writes_only":boolean,"reads_only":boolean,"format":format}), &["selector"]),
@@ -513,6 +517,10 @@ fn tools(writable: bool) -> Value {
             "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
         }), &["query"]);
         check["inputSchema"]["oneOf"].as_array_mut().expect("functional selectors").push(json!({"required":["ir"]}));
+        if matches!(name,"check_reach" | "check_bounds") {
+            check["inputSchema"]["properties"]["use_caller_ranges"] = json!({"type":"boolean",
+                "description":"Condition the result on observed argument ranges from the startup index."});
+        }
         if name == "check_reach" {
             check["inputSchema"]["properties"]["emit_seed"] = json!({"type":"boolean",
                 "description":"Include a replayed guest witness seed inline (JSON output only)."});
@@ -541,6 +549,13 @@ fn tools(writable: bool) -> Value {
             let exclusions: Vec<_> = options.keys().filter(|key| tool["inputSchema"]["properties"].get(*key).is_some())
                 .map(|key| json!({"not":{"required":["options",key],"properties":{"options":{"required":[key]}}}})).collect();
             if !exclusions.is_empty() { tool["inputSchema"]["allOf"] = Value::Array(exclusions); }
+            if matches!(tool["name"].as_str(),Some("check_reach" | "check_bounds")) {
+                tool["inputSchema"]["allOf"].as_array_mut().expect("grouped check options").push(json!({
+                    "if":{"required":["ir"]},
+                    "then":{"properties":{"use_caller_ranges":{"const":false},
+                        "options":{"properties":{"use_caller_ranges":{"const":false}}}}}
+                }));
+            }
         }
         if has_index_metadata(tool["name"].as_str().expect("tool name")) {
             tool["inputSchema"]["properties"]["include_contracts"] = json!({"type": "boolean",
@@ -826,6 +841,7 @@ struct Check {
     #[serde(default, deserialize_with = "present_string")]
     block: Option<String>,
     emit_seed: bool,
+    use_caller_ranges: bool,
     max_steps: usize,
     max_blocks: usize,
     max_ops: usize,
@@ -846,7 +862,7 @@ struct Check {
 impl Default for Check {
     fn default() -> Self {
         let limits = ir_sat::path::Limits::default();
-        Self { target: None, ir: None, query: String::new(), block: None, emit_seed: false, max_steps: MAX_CHECK_STEPS, max_blocks: limits.max_blocks,
+        Self { target: None, ir: None, query: String::new(), block: None, emit_seed: false, use_caller_ranges:false, max_steps: MAX_CHECK_STEPS, max_blocks: limits.max_blocks,
             max_ops: limits.max_ops, max_gates: limits.max_gates, max_calls: limits.max_calls, max_ticks: limits.max_ticks,
             max_table_bytes: limits.max_table_cells, inline_depth: 0, private_stack: false, ram: false,
             assume_aligned_loads: false, assume_default_mxcsr: false, format: Format::Json, require_reachable: false, synthesize: false }
@@ -1038,11 +1054,37 @@ struct Touches {
     format: Format,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FieldDeps {
+    selector: String,
+    #[serde(default, deserialize_with = "present_string")]
+    offset: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    direction: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    effect: Option<String>,
+    #[serde(default, deserialize_with = "present_number")]
+    hops: Option<usize>,
+    #[serde(default)]
+    format: Format,
+}
+
 fn object_query(name: &str, arguments: Value) -> Result<ir_index::driver::IndexOptions, InvalidParams> {
     // Construct only the supported flag/value pairs, never accept a flag
     // vector or project/image path from a request.
     let mut flags = Vec::new();
     let format = match name {
+        "query_field_deps" => {
+            let f: FieldDeps = parse(arguments)?;
+            selector(&f.selector)?;
+            flags.extend(["--field-deps".into(), f.selector]);
+            for (key,value) in [("--offset",f.offset),("--direction",f.direction),("--effect",f.effect)] {
+                if let Some(value) = value { flags.extend([key.into(),value]); }
+            }
+            if let Some(hops) = f.hops { flags.extend(["--hops".into(),hops.to_string()]); }
+            f.format
+        }
         "query_field_accesses" => {
             let f: Fields = parse(arguments)?;
             selector(&f.selector)?;
@@ -1190,7 +1232,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             let CallSites { target } = parse(arguments)?;
             query("--call-sites", Some(&function_target(target)?), Format::Json, None)
         }
-        "query_field_accesses" | "query_layout" | "query_touches" => {
+        "query_field_accesses" | "query_field_deps" | "query_layout" | "query_touches" => {
             let options = object_query(&name, arguments)?;
             with_active(active, |active| {
                 let hardware = crate::inspect::indexed_hardware(&active.session.header().semantic_contract.isa);
@@ -1247,6 +1289,10 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             if name != "check_reach" && arguments.get("emit_seed").is_some() {
                 return Err(invalid("emit_seed requires check_reach"));
             }
+            if let Some(value) = arguments.get("use_caller_ranges")
+                && (!matches!(name.as_str(),"check_reach" | "check_bounds") || value == true && arguments.get("ir").is_some()) {
+                return Err(invalid("caller ranges require image-backed check_reach or check_bounds"));
+            }
             let request: Check = parse(arguments)?;
             if request.emit_seed && (request.ir.is_some() || request.format != Format::Json) {
                 return Err(invalid("emit_seed requires an image-backed JSON check_reach"));
@@ -1278,8 +1324,12 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 crate::check::check_inline(&mut out, parsed, flag, query, settings, request.format)
             } else {
                 let target = function_target(request.target)?;
-                bound.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|bound|
-                    bound.check(&mut out, target.as_str().into(), flag, query, settings, request.format))
+                bound.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|bound| {
+                    let index = if request.use_caller_ranges {
+                        Some(active.as_mut().ok_or("no active index; use --index at startup")?.session.report_snapshot()?)
+                    } else { None };
+                    bound.check(&mut out, target.as_str().into(), (flag, query), settings, request.format, index)
+                })
             };
             match status {
                 Ok(crate::check::ReportStatus::Verdict(_)) => Ok(()),
