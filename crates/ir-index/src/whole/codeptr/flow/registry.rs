@@ -7,6 +7,7 @@ use ir_analysis::codeptr::flow::CopySource;
 pub(super) struct Cell {
     /// True only when every witness for this PC uses writable initial bytes.
     pub targets: BTreeMap<Address, bool>,
+    pub initializer: Option<crate::Pc>,
     pub writers: Vec<FieldWriter>,
     pub conditions: CodePtrConditions,
 }
@@ -72,6 +73,7 @@ impl Registry {
                 let Base::Load(at) = pointer.base else { return None };
                 let &(path, read) = body.reads.get(&at)?;
                 let Base::Static(addr) = path.base else { return None };
+                let addr = addr.checked_add_signed(path.offset)?;
                 let Some(Origin::Field(location)) = &site.origin else { return None };
                 if *location != ir_analysis::codeptr::Location::cell(addr, out.bytes, false) { return None; }
                 join_conditions(&mut closure, pointer.conditions.into());
@@ -81,7 +83,9 @@ impl Registry {
                 let value = initial.read(addr, access)?.low_u64();
                 let cell = out.cells.entry(addr).or_default();
                 if value != 0 {
-                    cell.targets.insert(target(value)?, true);
+                    let initial = target(value)?;
+                    cell.initializer = Some(initial.into());
+                    cell.targets.insert(initial, true);
                     cell.conditions.initial_data_section = true;
                 }
                 out.calls.insert((owner, id), addr);
@@ -102,6 +106,7 @@ impl Registry {
                     let addr = store.address?;
                     join_conditions(&mut closure, addr.conditions.into());
                     let Base::Static(base) = addr.base else { return None };
+                    let base = base.checked_add_signed(addr.offset)?;
                     if addr.index.stride != 0 { return None; }
                     let end = base.checked_add(u64::from(store.access.width.bits().div_ceil(8)))?;
                     if world.width == Width::B32 && end > 1u64 << 32 { return None; }
@@ -131,6 +136,7 @@ impl Registry {
                                 if world.width == Width::B32 { word & 0xffff_ffff } else { word }
                             }
                             None => {
+                                if store.access.width != world.width { return None; }
                                 let value = store.value?;
                                 join_conditions(&mut conditions, value.conditions.into());
                                 let Base::Static(pc) = value.base else { return None };

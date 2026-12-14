@@ -4,6 +4,7 @@
 mod cache;
 mod codeptr;
 pub use codeptr::IndirectProfile;
+pub(crate) use codeptr::MAX_DISPATCH_WORDS;
 mod record;
 mod reuse;
 pub mod rtti;
@@ -1319,6 +1320,8 @@ pub struct BuildOptions<'a> {
     pub data_ranges: &'a [(u64, u64)],
     /// Sorted disjoint address regions; adjacent boundaries remain distinct.
     pub memory_regions: &'a [crate::GlobalRegion],
+    /// Sorted validated RTTI address points, empty without the L3 opt-in.
+    pub immutable_vtables: &'a [u64],
     /// Conditional backing of the read-only input, if any.
     pub boot_memory: Option<crate::BootMemory>,
     /// Exact object labels, including import and vtable address points.
@@ -1535,7 +1538,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, memory_regions, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, data_ranges, memory_regions, immutable_vtables, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
     let mut arg_registers: Vec<_> = abi.all_arg_registers().collect();
     arg_registers.sort_unstable();
     arg_registers.dedup();
@@ -2729,7 +2732,7 @@ fn build_once(
             &|entry| indices.get(&entry).is_some_and(|&i| catalog[i].wire.failure.is_none()),
             linked_tables, collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)));
     }
-    let marked = |a: Address| {
+    let premises = |catalog: &[CatalogEntry], a: Address| {
         let row = indices.get(&a).map(|&i| &catalog[i].wire);
         crate::CodePtrConditions {
             declared_body: declared_body(&a).is_some() || row.is_some_and(|row| row.declared),
@@ -2738,11 +2741,19 @@ fn build_once(
             ..Default::default()
         }
     };
-    let mut joined = codeptr::join(boot_memory, &collected, &evaluations, &known_entry, &known_entry_pc, image, &marked, linked_tables, leaf_vtables, initial_data);
+    let mut joined = codeptr::join(boot_memory, &collected, &evaluations, &known_entry, &known_entry_pc, image,
+        &|a| premises(&catalog, a), linked_tables, leaf_vtables, initial_data);
+    // Close global footprints before ownership decisions, after freezing
+    // reusable rows. Corroboration never removes an open boundary.
+    let boundary: Vec<_> = catalog.iter().map(|item| item.edges.iter().any(|e| e.wire.kind == EdgeKind::DirectExternal
+        || e.wire.kind == EdgeKind::Direct && indices.get(&e.wire.target.into()).is_none_or(|&j| catalog[j].wire.failure.is_some()))
+        || joined.records.get(&item.wire.entry.into()).is_some_and(|sites| sites.iter().any(|s|
+            s.completeness == crate::Completeness::Open || s.kind != crate::SiteKind::IndirectJump))).collect();
+    memory::summarize(&mut catalog.iter_mut().map(|e| &mut e.wire).collect::<Vec<_>>(), memory_regions, &components, &edges, &boundary);
     if leaf_vtables.is_none() && let Some(loader) = layout_loader {
         // Limited PE indexing disables new roots, not callback rejection
         // or the receiver/store evidence required for layout membership.
-        joined.recover_layouts(loader, &collected, &known_entry, &marked);
+        joined.recover_layouts(loader, &collected, &known_entry, &|a| premises(&catalog, a));
     }
     if let Some(image) = image {
         let mut transport = codeptr::flow::Transport { all_image_roots, imports: linked, sources: linked_sources, tables: Some(linked_tables),
@@ -2752,14 +2763,43 @@ fn build_once(
             let item = &catalog[indices[&entry]];
             (Footprint::of(&f) == item.size && direct_calls(&f).eq(item.direct.iter().copied())).then_some(f)
         });
+        transport.facts.record_checks(&mut catalog, &indices);
+        let marked = |a| premises(&catalog, a);
         // Prefix validation still needs leaf boundaries in a limited catalog;
         // flow may use its validated words but must not publish new roots.
         let loader = leaf_vtables.or_else(|| layout_loader.map(|l| LeafVtables { word: l.word, leaf_end: &|_| None }));
         codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, loader, &marked, transport);
-        for (owner, store) in joined.records.values().flatten().filter_map(crate::IndirectRecord::fresh_writer) {
-            catalog[indices[&owner.into()]].wire.fresh_stores.push(store);
+        for (&owner, records) in &joined.records {
+            for site in records {
+                if let Some((writer, store)) = site.fresh_writer() {
+                    catalog[indices[&writer.into()]].wire.fresh_stores.push(store);
+                }
+                if let Some(load) = site.confined_load(owner.into()) {
+                    catalog[indices[&owner]].wire.confined_loads.push(load);
+                }
+                if let Some(a) = site.evidence.writer_accounting {
+                    use crate::ownership::CallbackStore;
+                    if let Some((pc, store)) = a.installation {
+                        catalog[indices[&pc.into()]].wire.callback_stores.push(CallbackStore::Installation(store));
+                    }
+                    for writer in &site.evidence.writers {
+                        catalog[indices[&writer.function.into()]].wire.callback_stores.push(CallbackStore::write(a.field, writer));
+                    }
+                }
+            }
         }
         codeptr::flow::record_layouts(&mut catalog, &mut joined, abi, image, &options, &indices);
+        // Only now are all contributing stores sorted and deduplicated.
+        if !joined.registry_checks.is_empty() {
+            let digest = crate::ownership::catalog_digest(indices.values().map(|&i| &catalog[i].wire))
+                .ok_or("incomplete closed registry catalog")?;
+            for (owner, checks) in std::mem::take(&mut joined.registry_checks) {
+                let row = &mut catalog[indices[&owner]].wire;
+                row.registry_checks = checks;
+                row.registry_catalog = Some(Box::new(digest));
+            }
+        }
+        codeptr::flow::immutable::apply(&catalog, &indices, immutable_vtables, &mut joined, &collected, abi);
     }
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
@@ -2828,9 +2868,7 @@ fn build_once(
             (item.wire.proved_receipt, item.wire.proved_receipt_here) = (true, true);
         }
     }
-    let (mut rows, profile) = finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile);
-    memory::summarize(&mut rows, memory_regions, &components, &edges);
-    Ok((rows, profile))
+    Ok(finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile))
 }
 
 fn publish_type_diagnostics(times: &AnalysisTimes, profile: &mut RunProfile, mut emit: impl FnMut(Address, bool, &str)) {

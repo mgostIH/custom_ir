@@ -47,8 +47,8 @@ impl FunctionSummary {
     }
 }
 
-pub(super) fn summarize(rows: &mut [FunctionSummary], regions: &[GlobalRegion], components: &[Vec<usize>],
-    edges: &[Vec<usize>]) {
+pub(super) fn summarize(rows: &mut [&mut FunctionSummary], regions: &[GlobalRegion], components: &[Vec<usize>],
+    edges: &[Vec<usize>], boundary: &[bool]) {
     // Rebuild after replay as well as a cold solve. The SCC cache contains
     // operation witnesses, never a closure tied to a previous caller graph.
     for members in components {
@@ -65,8 +65,8 @@ pub(super) fn summarize(rows: &mut [FunctionSummary], regions: &[GlobalRegion], 
                 if !globals::clipped(&via.access, regions, |span| insert(spans, span)) { insert(spans, GlobalSpan::UnknownGlobal); }
             }
             let [reads, writes] = row.required_global_top();
-            if reads { insert(&mut closure.reads, GlobalSpan::UnknownGlobal); }
-            if writes { insert(&mut closure.writes, GlobalSpan::UnknownGlobal); }
+            if reads || boundary[i] { insert(&mut closure.reads, GlobalSpan::UnknownGlobal); }
+            if writes || boundary[i] { insert(&mut closure.writes, GlobalSpan::UnknownGlobal); }
             for &j in &edges[i] {
                 // Intra-component closures are empty until the union is complete.
                 include(&mut closure.reads, &rows[j].transitive_globals.reads);
@@ -96,7 +96,7 @@ mod tests {
         rows[2].accesses.push(access(0x0203_fff0, 8, Some((0, 0x20_0002)), false));
         rows[3].accesses.push(access(0x0200_0000, 4, None, true));
         let edges = [vec![1], vec![0], vec![0], vec![2]];
-        summarize(&mut rows, regions, &ir_analysis::module::components::callee_first(&edges), &edges);
+        summarize(&mut rows.iter_mut().collect::<Vec<_>>(), regions, &ir_analysis::module::components::callee_first(&edges), &edges, &[false; 4]);
         assert_eq!(rows[0].transitive_globals, rows[1].transitive_globals);
         let fp = &rows[0].transitive_globals;
         assert!(fp.may_read(0x0200_0009..0x0200_000a));

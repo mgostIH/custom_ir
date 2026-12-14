@@ -551,6 +551,9 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                         writeln!(out, ": {} ({})", site["completeness"], site["reason"])?;
                         writeln!(out, "    Evidence: {}; targets: {}", site["evidence"], site["targets"])?;
                         if !row["freshness"].is_null() { writeln!(out, "    Freshness: {}", row["freshness"])?; }
+                        for key in ["writer_accounting", "vptr_immutable_post_ctor", "fat_pointer"] {
+                            if !row[key].is_null() { writeln!(out, "    {key}: {}", row[key])?; }
+                        }
                         if !row["linked_table"].is_null() { writeln!(out, "    Linked table: {}", row["linked_table"])?; }
                         for (key, label) in [("linked_exports", "Linked export"), ("object_layouts", "Observed layout"),
                             ("function_stack_extents", "Function stack extent")] {

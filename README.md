@@ -217,7 +217,20 @@ stores and unresolved transfers disable this inference. Candidates assume
 no external runtime registration override. All value-flow candidates are `Corroborated`,
 never `Exhaustive`; they cannot exclude other runtime targets.
 
-V18 carries bounded fresh-object evidence. Runtime packs are opt-in declarations,
+In V23, `why --indirect-site` distinguishes observations of mutable callback
+writers from a closed image catalog. It shows when a data pointer travels
+separately from a method table, and which primary or secondary words survive
+publication of a fresh object. `fresh_except_escaped_to` lists the publication
+cells and intervening calls. An unknown alias, drain, or unresolved use ends
+that derivation. None of these observations excludes other targets.
+
+`--vptr-immutable-post-ctor` is off by default. It opts an ELF/PE index into
+an L3 promise about validated RTTI slots on live objects across non-destructor
+calls. Use the same setting for linked indexes. `trace-audit` reports a
+contradiction for a different table sampled at the identified load and offset
+in a witnessed owner.
+
+Runtime packs are opt-in declarations,
 not proofs of runtime bytes: `noreturn` ends the normal continuation and
 `FreshRegion` describes bounded allocation results. `make_project.py
 --include-local-symbols --elf ELF` opts into binding unambiguous local runtime
@@ -778,7 +791,12 @@ that the sole visible pointer is the result or out-cell, with no copies in
 other registers, home slots, or shared state. Fresh dispatch evidence is
 corroborating only. Its `fresh_unaliased` premise excludes access through
 unrelated numeric addresses or calls until escape; this is not a theorem of
-flat memory. `why --indirect-site` records the premise and allocator origin.
+flat memory. A confined publication additionally assumes
+`derived_access_only_through_load`: through the dispatch-table load, only
+derived pointers (including reloads of the listed cells) can access the
+allocation. This excludes independent numeric access, for example through a
+fixed-address arena. `why --indirect-site` records both premises and the
+allocator origin. Do not rely on this corroboration for such arenas.
 
 Indexes use Schema V23. Each function includes direct and transitive global
 read/write footprints: exact or bounded strided spans within one memory region,

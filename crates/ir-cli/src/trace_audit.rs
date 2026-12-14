@@ -280,6 +280,13 @@ impl<'index> Audit<'index> {
                 // A later probe can observe a replacement table. Only the
                 // load actually feeding this transfer is refuting evidence.
                 let decisive = at_load && row.root_witnessed;
+                if let Some(proof) = evidence.vptr_immutable_post_ctor
+                    && ptr != Vptr::Module(proof.installation.table) {
+                    if decisive {
+                        row.reasons.push(format!("vptr_immutable_post_ctor violated: expected {:#x} at receiver offset {offset}, observed {ptr:?}",
+                            proof.installation.table));
+                    } else { gap = true; }
+                }
                 if decisive && evidence.linked_table.is_some() && matches!(ptr, Vptr::Module(_)) {
                     row.reasons.push("in-module vptr disagrees with linked-image dispatch table".into());
                 }

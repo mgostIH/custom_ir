@@ -358,7 +358,7 @@ impl IndexOptions {
         writeln!(digest, "{} {} {modified:?} {file:?}", exe.display(), meta.len()).map_err(|error| error.to_string())?;
         serde_json::to_writer(&mut digest, &(
             &semantic.isa, &semantic.abi, semantic.execution_mode, semantic.view, semantic.placement, semantic.assumptions,
-            semantic.admission.code_sha256,
+            semantic.admission.code_sha256, &semantic.immutable_vtables,
         )).map_err(|error| error.to_string())?;
         let fingerprint = arch_common::image_sha1(&digest.finish()).iter().map(|byte| format!("{byte:02x}")).collect();
         let old = self.reuse_index.as_ref().map(|file| {
@@ -941,6 +941,9 @@ mod tests {
         header.contracts = vec!["reworded".into()];
         header.semantic_contract.proved.push(EntryIdentity { entry: Pc(0, 0x100), sha1: "1".repeat(40) });
         assert_eq!(options.reuse(&header)?.fingerprint, plain);
+        header.semantic_contract.assumptions.vptr_immutable_post_ctor = true;
+        assert_ne!(options.reuse(&header)?.fingerprint, plain);
+        header.semantic_contract.assumptions.vptr_immutable_post_ctor = false;
         header.semantic_contract.assumptions.assume_default_mxcsr = MxcsrAssumption::DefaultControlsAtOpSites;
         assert_ne!(options.reuse(&header)?.fingerprint, plain);
         Ok(())

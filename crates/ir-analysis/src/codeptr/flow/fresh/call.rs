@@ -1,8 +1,9 @@
 //! Interpret verified direct callees in a separate SSA and frame namespace.
 //! Every reachable path must return the same stamp and register aliases.
 use super::*;
+use crate::memory::PreservationStep;
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
     pub(super) fn call<'a>(&mut self, id: BlockId, state: &mut State, depth: u8,
         load: &mut impl FnMut(Address) -> Option<(&'a Body, Function)>) -> Option<()> {
         if state.slot.is_some() || depth >= 5 { return None; }
@@ -21,7 +22,17 @@ impl Walk<'_> {
             if cell.start() < sp || stack.outgoing[next].intersects(cell) { return None; }
         }
         let live = state.registers.values().any(|v| v.alias());
-        if depth == 0 && !hidden && !live {
+        let mut inspect = hidden || live || depth != 0;
+        if let Some(e) = &mut state.object.origin.fresh_except_escaped_to {
+            if !e.derived_access_only_through_load || e.calls.len() == ConfinedEscape::MAX_CALLS { return None; }
+            let source = self.body.blocks[id.0 as usize].call_source?;
+            let mut basis = (self.env.preservation)(callee, &e.publications)?;
+            if inspect && basis == Preservation::DisjointGlobals { basis = Preservation::CheckedElementUses; }
+            inspect |= basis != Preservation::DisjointGlobals;
+            e.calls.push(PreservationStep { caller: self.owner.into(), block: id.0, source: source.into(),
+                callee: callee.into(), regions: e.publications.len() as u8, basis });
+        }
+        if !inspect {
             // Nothing reachable by the callee: only caller SSA carries the
             // generation. Discard tests, since machine flags may change.
             state.registers.clear();
@@ -30,10 +41,10 @@ impl Walk<'_> {
             if body.blocks.is_empty() || f.blocks.len() != body.blocks.len() || body.blocks.len() > 64
                 || !body.blocks[0].predecessors.is_empty() { return None; }
             let trace = Local { f: &f, abi, defs: definitions(&f), pred: Vec::new(), params: OnceCell::new() };
-            let mut child = Walk { owner: callee, trace, body, stack: None, frame: self.frame, hidden, work: self.work };
+            let mut child = Walk { owner: callee, env: self.env, trace, body, stack: None, frame: self.frame, hidden, work: self.work };
             if hidden { child.recover_stack()?; }
             state.object.include(Conditions { stack_frame: hidden || body.assumes_private_frame, ..Default::default() });
-            let mut pending = vec![(BlockId(0), State { object: state.object,
+            let mut pending = vec![(BlockId(0), State { object: state.object.clone(),
                 registers: std::mem::take(&mut state.registers), values: BTreeMap::new(), slot: None,
                 spill: None, success: state.success })];
             let mut result = None;

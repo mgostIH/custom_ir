@@ -45,8 +45,7 @@ impl Transport<'_> {
             // Use the resolver's shapes, provisionally allowing a raw load;
             // the normal slice can also see through a private slot reload.
             let read = joined.records.get(&owner).zip(collected.get(&owner)).is_some_and(|(rows, facts)| rows.iter()
-                .filter(|r| r.completeness == Completeness::Open && r.targets.is_empty() && r.source.is_some()
-                    && !r.evidence.writers_truncated && !matches!(r.reason.as_deref(), Some("join_budget_capped" | "target_budget_capped")))
+                .filter(|r| admitted(r) && r.completeness == Completeness::Open && r.targets.is_empty() && r.source.is_some())
                 .filter_map(|row| site_for(facts, row))
                 .any(|site| Query::from_site(owner, body, site, abi.pointer_width, |_| true)
                     .is_some_and(|q| q.dispatch && matches!(q.start.value.base, Base::Load(_)))));
@@ -84,7 +83,10 @@ impl Transport<'_> {
             let Some(left) = budget.checked_sub(item.size.items) else { continue };
             budget = left;
             let Some(f) = load(owner) else { continue };
-            let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, |a| sources.get(&a).copied(), preserves, |callee| {
+            let env = fresh::Environment { regions: options.memory_regions, preservation: &|callee, publications| {
+                catalog[*indices.get(&callee)?].wire.preservation(publications, options.memory_regions, options.frame_contract)
+            }};
+            let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, &env, |a| sources.get(&a).cloned(), preserves, |callee| {
                 let item = &catalog[*indices.get(&callee)?];
                 let row = &item.wire;
                 let body = item.flow.as_ref()?;
@@ -98,22 +100,59 @@ impl Transport<'_> {
             self.facts.reads.extend(verified.reads.into_iter().map(|(at, obj)| ((owner, at), obj)));
             let Some(result) = verified.returned else { continue };
             self.facts.sources.insert(owner);
-            sources.insert(owner, Source::Factory(result));
-            if result.binding.is_none() && result.stamp.is_some() && options.exports.is_some_and(|set| set.contains(&owner)) {
-                self.facts.exports.insert(owner, result);
+            if result.binding.is_none() && !result.stamps.is_empty() && options.exports.is_some_and(|set| set.contains(&owner)) {
+                self.facts.exports.insert(owner, result.clone());
             }
+            sources.insert(owner, Source::Factory(result));
         }
     }
 }
 
 impl Facts {
+    /// Capture completed L1 walks before the resolver selects dispatch
+    /// candidates. Replays regenerate these directories, never import them.
+    pub(in crate::whole) fn record_checks(&self, catalog: &mut [CatalogEntry], indices: &BTreeMap<Address, usize>) {
+        for (entry, object) in &self.exports {
+            if object.origin.fresh_except_escaped_to.is_some() {
+                catalog[indices[entry]].wire.confined_return = Some(Box::new(crate::ownership::ConfinedReturn {
+                    origin: object.origin.clone(), stamps: object.stamps.iter().map(|&(s, _)| s).collect(),
+                }));
+            }
+        }
+        for object in self.reads.values().chain(self.exports.values()) {
+            let Some(e) = &object.origin.fresh_except_escaped_to else { continue };
+            if object.binding.is_none() {
+                for &publication in &e.publications {
+                    catalog[indices[&publication.writer.into()]].wire.publication_stores.push(publication);
+                }
+            }
+            for &step in &e.calls {
+                let Some(&i) = indices.get(&step.caller.into()) else { continue };
+                catalog[i].wire.checked_uses.push(crate::ownership::CheckedUses {
+                    step, publications: e.publications[..usize::from(step.regions)].to_vec(),
+                    slots: e.slots_preserved.clone(),
+                });
+            }
+        }
+        for item in catalog {
+            item.wire.publication_stores.sort_unstable();
+            item.wire.publication_stores.dedup();
+            item.wire.checked_uses.sort_unstable();
+            item.wire.checked_uses.dedup();
+        }
+    }
+
+    pub(super) fn witness(&self, owner: Address, at: At) -> &ObjectState {
+        &self.reads[&(owner, at)]
+    }
+
     pub(super) fn certified(&self, owner: Address, at: At) -> bool {
         self.reads.contains_key(&(owner, at))
     }
 
     pub(super) fn publish(&self, products: &mut Products, abi: &Abi<'_>, checked: impl Fn(u64) -> bool) {
         for (&entry, object) in &self.exports {
-            if object.stamp.is_some_and(|s| checked(s.table)) {
+            if object.stamps.iter().any(|(s, _)| checked(s.table)) {
                 products.exports.entry(entry).or_insert_with(|| ExportSummary::opaque_declared(abi));
             }
         }
@@ -129,21 +168,21 @@ impl Facts {
             return matches!(receiver.map(|p| p.base), Some(Base::Result(block, _)) if body.blocks[block.0 as usize].callee
                 .is_some_and(|callee| self.sources.contains(&callee)));
         };
-        let Some(stamp) = object.stamp else { return true };
+        let &[(stamp, installation)] = object.stamps.as_slice() else { return true };
         let mut proof = start.proof;
         proof.include((world.premises)(start.owner));
         proof.include(object.conditions.into());
         proof.conditions.fresh_unaliased = true;
         proof.conditions.declared_body = true;
-        proof.fresh = Some(object.origin);
+        proof.fresh = Some(at);
         if let Some(binding) = object.binding {
-            let Some(&linked) = world.links.fresh_stamps.get(&binding) else { return true };
+            let Some(&linked) = world.links.fresh_stamps.get(&(binding, stamp.offset)) else { return true };
             if stamp.table != linked.stamp.table { return true; }
             proof.conditions.linked_library = true;
             proof.linked = Some(linked);
         } else {
             let owner = Address::from(stamp.writer);
-            let Some(at) = object.installation else { return true };
+            let Some(at) = installation else { return true };
             if !world.bodies.get(&owner).is_some_and(|(_, row)| row.eligible_fresh_writer()) { return true; }
             proof.writer = Some(Writer { owner, at, source: stamp.store.into() });
             proof.installation = true;

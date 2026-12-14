@@ -638,11 +638,14 @@ impl ExportSummary {
     pub fn validate(&self) -> Result<(), String> {
         let wire = &self.effects;
         if let Some(flow) = &self.flow && (self.uses_declared_contract() != flow.fresh.is_some()
-            || flow.fresh.is_some_and(|origin| {
+            || flow.fresh.as_ref().is_some_and(|origin| {
                 !wire.flags.iter().any(|name| name == "declared") || self.returns.never
                     || !origin.fresh_unaliased || !flow.extents.is_empty() || origin.depth == 0 || origin.depth > 8
                     || !matches!(origin.bits, 32 | 64) || origin.min_bytes < u64::from(origin.bits / 8)
-                    || !matches!(flow.stamps.as_slice(), [s] if s.returned && s.register == origin.register && s.offset == 0)
+                    || !origin.valid_escape() || flow.stamps.is_empty() || !flow.stamps.is_sorted_by(|a,b| a.offset < b.offset)
+                    || flow.stamps.iter().any(|s| !s.returned || s.register != origin.register || !origin.contains_slot(s.offset))
+                    || origin.fresh_except_escaped_to.as_ref().is_some_and(|e|
+                        !e.slots_preserved.iter().copied().eq(flow.stamps.iter().map(|s| s.offset)))
             })
             || self.interface.unmodeled && !flow.extents.is_empty()
             || flow.extents.len() > 16 || !flow.extents.is_sorted_by(|a, b| a.register < b.register)

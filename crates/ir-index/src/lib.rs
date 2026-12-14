@@ -17,6 +17,9 @@ pub mod overlay;
 mod query;
 pub mod scorecard;
 mod semantic;
+mod ownership;
+use ownership::validate_escape;
+pub use ownership::{FieldBase, FieldKey, WriterAccounting, WriterCoverage, FatPointer, PairSource, VptrPreservation};
 pub use semantic::{AnalysisAssumptions, BootMemory, ElfPlacement, EntryIdentity, ExecutionMode, ImageAdmission, ImagePlacement, MemoryBusPolicy, MxcsrAssumption, PeLoaderModel, PltGotModel, RelroModel, SemanticContract, SnapshotView};
 mod session;
 pub use session::{QueryPresentation, WorkspaceSession};
@@ -137,6 +140,21 @@ pub struct FunctionSummary {
     /// Sparse directory of canonical installations referenced by local fresh dispatches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fresh_stores: Vec<FreshStore>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publication_stores: Vec<ir_analysis::memory::Publication>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked_uses: Vec<ownership::CheckedUses>,
+    /// Independent, ordered binding of each confined load to its installation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confined_loads: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confined_return: Option<Box<ownership::ConfinedReturn>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callback_stores: Vec<ownership::CallbackStore>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registry_checks: Vec<ownership::RegistryCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_catalog: Option<Box<[u8; 32]>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<u16>,
     /// Sorted, distinct subset of `inputs` witnessed locally or through closed calls.
@@ -699,6 +717,7 @@ impl IndirectRecord {
         // Immutable parameter-table candidates have no store witnesses. Any
         // writers alongside them come from the shape callback join.
         self.reason.as_deref() == Some("shape_scoped_callback_field")
+            || self.evidence.writer_accounting.is_some_and(|a| matches!(a.field.base, FieldBase::Object(_) | FieldBase::Vtable(_)))
             || (self.evidence.parameter_table.is_some() && self.evidence.slot.is_none())
     }
 }
@@ -721,8 +740,24 @@ impl LinkedStamp {
             if !(p.start..p.end).contains(&pc.1) { return None; }
             Some(Pc(pc.0, p.window.checked_add(pc.1 - p.start)?))
         };
-        let mut fresh = flow.fresh;
-        if let Some(origin) = &mut fresh { origin.allocator = place(origin.allocator)?; }
+        let mut fresh = flow.fresh.clone();
+        if let Some(origin) = &mut fresh {
+            if !origin.valid_escape() || !origin.escape_in_window(p.start, p.end) || !origin.contains_slot(stamp.offset) { return None; }
+            origin.allocator = place(origin.allocator)?;
+            if let Some(e) = &mut origin.fresh_except_escaped_to {
+                for publication in &mut e.publications {
+                    publication.cell = place(Pc(0, publication.cell))?.1;
+                    publication.writer = place(publication.writer)?;
+                    publication.store = place(publication.store)?;
+                }
+                for step in &mut e.calls {
+                    step.caller = place(step.caller)?;
+                    step.source = place(step.source)?;
+                    step.callee = place(step.callee)?;
+                }
+                if !origin.valid_escape() { return None; }
+            }
+        }
         let stamp = ir_analysis::codeptr::flow::Stamp {
             writer: place(stamp.writer)?, store: place(stamp.store)?, table: place(Pc(0, stamp.table))?.1, ..stamp
         };
@@ -734,6 +769,12 @@ impl LinkedStamp {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndirectEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_accounting: Option<WriterAccounting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vptr_immutable_post_ctor: Option<VptrPreservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fat_pointer: Option<FatPointer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_memory: Option<BootMemory>,
     /// Exact pointer-producing memory instruction, distinct from the transfer.
@@ -762,7 +803,8 @@ pub struct IndirectEvidence {
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
-        self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
+        self.writer_accounting.is_none() && self.vptr_immutable_post_ctor.is_none() && self.fat_pointer.is_none()
+            && self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
             && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty() && self.fresh.is_none()
     }
 }
@@ -888,15 +930,20 @@ pub struct FreshStore {
     pub instruction: usize,
     pub source: Pc,
     pub table: u64,
+    pub receiver_offset: i64,
+}
+
+impl FreshStore {
+    fn key(&self) -> (u32, usize, i64) { (self.block, self.instruction, self.receiver_offset) }
 }
 
 impl IndirectRecord {
     fn fresh_writer(&self) -> Option<(Pc, FreshStore)> {
-        self.evidence.fresh?;
+        self.evidence.fresh.as_ref()?;
         let [w] = self.evidence.writers.as_slice() else { return None };
         let offset = u64::try_from(self.evidence.slot?.offset).ok()?;
         Some((w.function, FreshStore { block: w.block, instruction: w.instruction, source: w.source?,
-            table: w.base.checked_sub(offset)? }))
+            receiver_offset: self.evidence.slot?.vptr?, table: w.base.checked_sub(offset)? }))
     }
 }
 
@@ -1659,9 +1706,11 @@ impl ExportTable {
                 })?;
                 if let Some(flow) = &summary.flow && (Some(flow.entry) != export.entry
                     || !(start..end).contains(&flow.entry.1) || entries.get(&flow.entry).is_none_or(|row| row.failure.is_some())
-                    || flow.fresh.is_some_and(|origin| {
+                    || flow.fresh.as_ref().is_some_and(|origin| {
                         !entries[&flow.entry].declared || !header.semantic_contract.exclusive_allocator(origin.allocator)
                             || !(start..end).contains(&origin.allocator.1)
+                            || !origin.escape_in_window(start, end)
+                            || !entries[&flow.entry].validate_return_escape(origin, &flow.stamps, header, |pc| entries.get(&pc).copied())
                             || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi))
                             || flow.stamps.iter().any(|s| dispatch::layout(&self.tables, s.table)
                                 .is_none_or(|layout| !layout.matches(origin.bits, false)))
@@ -1724,7 +1773,7 @@ fn fits_record(summary: &FunctionSummary) -> bool {
 /// to the bare marker. If even the typed marker does not fit, the second
 /// result is true and [`Index::write`] puts the mark in the trailer.
 /// A row whose primary content is still too large fails to publish.
-fn fit_record(summary: &FunctionSummary) -> (Cow<'_, FunctionSummary>, bool) {
+fn fit_record<'a>(summary: &'a FunctionSummary, required: &BTreeSet<(Pc, u64, u16)>) -> (Cow<'a, FunctionSummary>, bool) {
     if fits_record(summary) {
         return (Cow::Borrowed(summary), false);
     }
@@ -1735,8 +1784,9 @@ fn fit_record(summary: &FunctionSummary) -> (Cow<'_, FunctionSummary>, bool) {
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
     if !fitted.method_slots.is_empty() {
-        fitted.method_slots.clear();
-        fitted.method_slots_truncated = true;
+        let count = fitted.method_slots.len();
+        fitted.method_slots.retain(|&(base, index)| required.contains(&(summary.entry, base, index)));
+        fitted.method_slots_truncated |= count != fitted.method_slots.len();
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
     if !fitted.data_refs.is_empty() {
@@ -1925,6 +1975,21 @@ impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
 }
 
 impl Index {
+    fn required_slots(&self) -> BTreeSet<(Pc, u64, u16)> {
+        let mut required = BTreeSet::new();
+        if self.header.semantic_contract.assumptions.vptr_immutable_post_ctor
+            && let Some((_, abi)) = query::register_model(&self.header) {
+            for site in self.functions.iter().flat_map(|f| f.indirect_sites.iter().flatten()) {
+                if let Some(p) = site.evidence.vptr_immutable_post_ctor
+                    && let Some(&target) = site.targets.first()
+                    && let Some(index) = site.evidence.slot.and_then(|s| dispatch::slot_index(s.offset, abi.pointer_width.bits())) {
+                    required.insert((target, p.installation.table, index as u16));
+                }
+            }
+        }
+        required
+    }
+
     /// This index as [`Index::write`] publishes it and [`Index::read`] returns
     /// it: every function row fitted to the record limit by dropping optional
     /// `via_call` evidence, still marked as truncated.
@@ -1932,8 +1997,9 @@ impl Index {
         if self.functions.iter().all(fits_record) {
             return Cow::Borrowed(self);
         }
+        let required = self.required_slots();
         let functions = self.functions.iter().map(|f| {
-            let (row, trailer) = fit_record(f);
+            let (row, trailer) = fit_record(f, &required);
             let mut row = row.into_owned();
             row.delegation_truncated |= trailer;
             row
@@ -1975,7 +2041,17 @@ impl Index {
             return Err("index exceeds total record limit".into());
         }
         self.validate()?;
-        let mut functions: Vec<_> = self.functions.iter().collect();
+        let required = self.required_slots();
+        let mut trailer = Vec::new();
+        let mut fitted = BTreeMap::new();
+        for row in &self.functions {
+            let (data, moved) = fit_record(row, &required);
+            if moved { trailer.push(row.entry); }
+            if let Cow::Owned(data) = data { fitted.insert(row.entry, data); }
+        }
+        if !fitted.is_empty() { self.validate_with(&fitted)?; }
+        trailer.sort_unstable();
+        let mut functions: Vec<_> = self.functions.iter().map(|row| fitted.get(&row.entry).unwrap_or(row)).collect();
         functions.sort_unstable_by_key(|f| f.entry);
         let mut objects: Vec<_> = self.objects.iter().collect();
         objects.sort_unstable();
@@ -1987,13 +2063,8 @@ impl Index {
         for data in objects {
             record(&mut out, &mut buffer, &mut remaining, Record::Object { data })?;
         }
-        let mut trailer = Vec::new();
         for data in functions {
-            let (data, moved) = fit_record(data);
-            if moved {
-                trailer.push(data.entry);
-            }
-            record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &data })?;
+            record(&mut out, &mut buffer, &mut remaining, Record::Function { data })?;
         }
         if !self.linked_dispatch.is_empty() {
             record(&mut out, &mut buffer, &mut remaining, Record::LinkedDispatch {
@@ -2265,7 +2336,7 @@ impl FunctionSummary {
         for site in self.indirect_sites.iter().flatten() {
             if site.evidence.linked_exports.iter().any(|e| {
                 dispatch::layout(tables, e.stamp.table)
-                    .filter(|t| site.evidence.fresh.is_none_or(|o| t.matches(o.bits, false)))
+                    .filter(|t| site.evidence.fresh.as_ref().is_none_or(|o| t.matches(o.bits, false)))
                     .and_then(|t| t.slot(site.evidence.slot?.offset))
                     .is_none_or(|target| !site.targets.contains(&target))
             }) {
@@ -2380,9 +2451,17 @@ impl FunctionSummary {
             && !self.proved_receipt && !self.proved_receipt_here && self.effects_mode.is_none() && self.returns_mode.is_none()
     }
 
-    fn validate_fresh_writers<'a>(&self, lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Result<(), String> {
+    fn validate_fresh_writers<'a>(&self, header: &Header, lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Result<(), String> {
+        for site in self.indirect_sites.iter().flatten() {
+            if let Some(origin) = &site.evidence.fresh
+                && !validate_escape(origin, site.evidence.linked_exports.first(), header, &lookup) {
+                return Err(format!("invalid confined escape in {}", self.entry));
+            }
+            site.validate_ownership_refs(header, self, &lookup)?;
+        }
         for (entry, store) in self.indirect_sites.iter().flatten().filter_map(IndirectRecord::fresh_writer) {
-            if lookup(entry).is_none_or(|writer| writer.fresh_stores.binary_search(&store).is_err()) {
+            if lookup(entry).is_none_or(|writer| !writer.fresh_stores.binary_search_by_key(&store.key(), FreshStore::key)
+                .is_ok_and(|i| writer.fresh_stores[i] == store)) {
                 return Err(format!("invalid fresh writer reference in {} to {entry}", self.entry));
             }
         }
@@ -2470,10 +2549,13 @@ impl FunctionSummary {
         function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
         function.validate_fields(query::register_model(header))?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
+        function.validate_confined_witnesses(header)?;
+        function.validate_registries()?;
         if !self.fresh_stores.is_empty() && (!self.eligible_fresh_writer()
-            || !self.fresh_stores.is_sorted_by(|a, b| (a.block, a.instruction) < (b.block, b.instruction))
+            || !self.fresh_stores.is_sorted_by(|a, b| a.key() < b.key())
             || self.fresh_stores.iter().any(|s| s.block >= self.blocks || s.instruction >= self.ops as usize
-                || s.source.0 != self.entry.0 || s.table == 0)) {
+                || s.source.0 != self.entry.0 || s.table == 0 || !(0..=65535).contains(&s.receiver_offset)
+                || query::register_model(header).is_none_or(|(_, abi)| s.receiver_offset % i64::from(abi.pointer_width.bits()/8) != 0))) {
             return Err(format!("invalid local fresh store in {}", self.entry));
         }
         if function.receiver_stamps.len() > 16 || !function.receiver_stamps.is_sorted_by(|a, b| a < b)
@@ -2490,14 +2572,15 @@ impl FunctionSummary {
         // Enforce all row-local witness constraints on that path too.
         for site in function.indirect_sites.iter().flatten() {
             let evidence = &site.evidence;
-            if let Some(origin) = evidence.fresh {
+            site.validate_ownership(header)?;
+            if let Some(origin) = &evidence.fresh {
                 let scoped = match evidence.linked_exports.as_slice() {
                     [] => header.semantic_contract.exclusive_allocator(origin.allocator)
                         && site.fresh_writer().is_some() && !evidence.writers_truncated
                         && matches!(evidence.writers.as_slice(), [writer] if writer.conditions == evidence.conditions
                             && writer.stride == 0 && writer.count == Some(1) && writer.parameter.is_none()
                             && site.targets.as_slice() == [writer.target]),
-                    [link] => origin.depth > 0 && link.stamp.returned && link.stamp.offset == 0
+                    [link] => origin.depth > 0 && link.stamp.returned && evidence.slot.and_then(|s| s.vptr) == Some(link.stamp.offset)
                         && link.stamp.register == origin.register && evidence.writers.is_empty()
                         && (!link.stamp.stack_frame || evidence.conditions.stack_frame)
                         && (!link.stamp.open_call_preservation || evidence.conditions.open_call_preservation)
@@ -2508,7 +2591,8 @@ impl FunctionSummary {
                     || site.completeness != Completeness::Corroborated || site.targets.len() != 1
                     || site.reason.as_deref() != Some("fresh_object_declared_contract")
                     || !evidence.conditions.fresh_unaliased || evidence.linked_table.is_some()
-                    || evidence.slot.is_none_or(|s| dispatch::slot_index(s.offset, origin.bits).is_none())
+                    || evidence.slot.is_none_or(|s| dispatch::slot_index(s.offset, origin.bits).is_none()
+                        || !s.vptr.is_some_and(|off| origin.contains_slot(off)))
                     || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi)) {
                     return Err(format!("invalid fresh object witness in {}", function.entry));
                 }
@@ -2709,11 +2793,16 @@ impl Index {
     }
 
     fn validate(&self) -> Result<(), String> {
+        self.validate_with(&BTreeMap::new())
+    }
+
+    fn validate_with(&self, fitted: &BTreeMap<Pc, FunctionSummary>) -> Result<(), String> {
         let header = &self.header;
         header.semantic_contract.validate(&self.objects)?;
         self.annotations.validate()?;
         let mut entries = BTreeMap::new();
-        for function in &self.functions {
+        for original in &self.functions {
+            let function = fitted.get(&original.entry).unwrap_or(original);
             if entries.insert(function.entry, function).is_some() {
                 return Err(format!("duplicate index function entry {}", function.entry));
             }
@@ -2728,8 +2817,11 @@ impl Index {
         if let Some(exports) = &self.exports {
             exports.validate(&entries, &self.linked_dispatch, header)?;
         }
-        for function in &self.functions {
-            function.validate_fresh_writers(|pc| entries.get(&pc).copied())?;
+        if entries.values().any(|row| !row.registry_checks.is_empty()) {
+            ownership::validate_catalog(entries.values().copied())?;
+        }
+        for &function in entries.values() {
+            function.validate_fresh_writers(header, |pc| entries.get(&pc).copied())?;
             function.validate_linked_row(&self.linked_dispatch, &window)?;
             for scope in function.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
                 .chain(function.remainder_uses.iter().map(|site| &site.claim.scoped)) {
@@ -2742,7 +2834,7 @@ impl Index {
         for summary in self.exports.iter().flat_map(|t| &t.symbols).filter_map(|e| e.summary.as_ref()) {
             summary.validate_witness_sources(|image| witness_images.contains(&image))?;
         }
-        for caller in &self.functions { caller.validate_delegations(|pc| entries.get(&pc).copied())?; }
+        for &caller in entries.values() { caller.validate_delegations(|pc| entries.get(&pc).copied())?; }
         if let Some(reuse) = &self.reuse {
             for table in std::iter::once(reuse).chain(reuse.leaf.as_deref()) {
                 let rows: BTreeMap<_,_> = table.components.iter().flat_map(whole::SccRecord::rows)

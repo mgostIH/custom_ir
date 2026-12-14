@@ -76,14 +76,22 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     let registration = (row.reason.as_deref() == Some("singleton_global_assuming_no_external_runtime_registration_override"))
         .then_some("assuming no external runtime registration override");
     let bounded: Vec<_> = function.diagnostics.iter().filter(|s| s.starts_with("bounded-stack-access ")).collect();
-    let freshness = row.evidence.fresh.map(|proof| {
+    let freshness = row.evidence.fresh.as_ref().map(|proof| {
         let allocator = library_for(proof.allocator.1).map_or(proof.allocator.1, |library| {
             let p = library.placement;
             p.start + (proof.allocator.1 - p.window)
         });
         json!({"basis":"declared-contract","allocator":format!("{allocator:#x}"),"factory_depth":proof.depth,
             "fresh_unaliased":"only derived references can access this allocation; unrelated addresses and calls cannot read or write it before escape",
-            "min_bytes":proof.min_bytes,"non_escape":"through dispatch-table load"})
+            "continuing_provenance":proof.fresh_except_escaped_to.as_ref().map(|_|
+                "assumes only derived pointers, including publication reloads, can access the allocation through dispatch-table load; excludes independent numeric access"),
+            "min_bytes":proof.min_bytes,"non_escape":if proof.fresh_except_escaped_to.is_some() {
+                "confined to the listed publication cells through dispatch-table load"
+            } else { "through dispatch-table load" }, "fresh_except_escaped_to":proof.fresh_except_escaped_to,
+            "footprints":proof.fresh_except_escaped_to.iter().flat_map(|e| &e.calls).map(|step| {
+                let fp = snapshot.functions.iter().find(|f| f.entry == step.callee).map(|f| &f.transitive_globals);
+                json!({"step":step,"transitive_globals":fp,"exported":library_for(step.callee.1).is_some()})
+            }).collect::<Vec<_>>()})
     });
     let mut report = json!({"schema":"custom-ir-why-v1", "kind":"indirect-site", "entry":function.entry,
         "function":function.name,"image_sha1":contract.sha1,
@@ -93,6 +101,15 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         "observations":[{"block":row.block, "pc":row.source.map(|p| format!("{:#x}",p.1)),
             "linked_exports":linked,"linked_table":linked_table,"object_layouts":layouts,
             "freshness":freshness,"registration_assumption":registration,"function_stack_extents":bounded,
+            "writer_accounting":row.evidence.writer_accounting.map(|accounting|json!({
+                "accounting":accounting, "writers":row.evidence.writers,
+                "scope":"observed code-pointer stores only; opaque or external writers may add targets"
+            })),
+            "vptr_immutable_post_ctor":contract.assumptions.vptr_immutable_post_ctor.then(||json!({
+                "level":"L3","applied":row.evidence.vptr_immutable_post_ctor,
+                "scope":"validated RTTI slots on live objects across non-destructor calls"
+            })),
+            "fat_pointer":row.evidence.fat_pointer,
             "site":row,"blocker":loss.as_ref().map(|l| l.blocker),"missing_premise":missing,"frontier":loss}],
         "note": if row.completeness == Completeness::Open && loss.is_none() {
             "This snapshot has no recorded value-flow derivation for the open site."

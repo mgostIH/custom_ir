@@ -835,7 +835,7 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     Ok(())
 }
 
-fn factory_dll() -> Vec<u8> {
+fn factory_dll(confined: bool) -> Vec<u8> {
     let mut image = PeBuilder::new(true);
     image.base = LIBRARY_BASE;
     image.module_name = "factory.dll";
@@ -854,7 +854,8 @@ fn factory_dll() -> Vec<u8> {
     code.extend([0x48, 0x85, 0xc0, 0x74, 0]); // test rax,rax; jz null
     let null_edge = code.len() - 1;
     code.extend([0x48, 0x89, 0xc3, 0x48, 0x89, 0xc1]); // mov rbx,rax; mov rcx,rax
-    relative(&mut code, &[0xe8], 0x1060); // call ctor
+    let ctor = if confined { 0x1050 } else { 0x1060 };
+    relative(&mut code, &[0xe8], ctor); // call ctor
     code.extend([0x85, 0xf6, 0x74, 0x09]); // test esi,esi; jz release
     code.extend([0x48, 0x89, 0xd8, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]); // return rbx
     code.extend([0x48, 0x89, 0xd9]); // mov rcx,rbx
@@ -863,11 +864,15 @@ fn factory_dll() -> Vec<u8> {
     code.extend([0x31, 0xc0, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]); // return null
     image.runtime_functions = vec![
         RuntimeFunction { code: 0x1000..0x1000 + code.len() as u32, unwind: Unwind::Info(&[1, 5, 2, 0, 5, 0x32, 1, 0x30]) },
-        RuntimeFunction { code: 0x1060..0x106b, unwind: Unwind::Info(&[1, 0, 0, 0]) },
+        RuntimeFunction { code: ctor as u32..ctor as u32 + if confined { 18 } else { 11 }, unwind: Unwind::Info(&[1, 0, 0, 0]) },
     ];
-    code.resize(0x60, 0xcc);
+    code.resize(ctor as usize - 0x1000, 0xcc);
     relative(&mut code, &[0x48, 0x8d, 0x05], 0x6000); // lea rax,[table]
-    code.extend([0x48, 0x89, 0x01, 0xc3]); // mov [rcx],rax; ret
+    code.extend([0x48, 0x89, 0x01]); // mov [rcx],rax
+    if confined { relative(&mut code, &[0x48, 0x89, 0x0d], 0x7000); }
+    // Keep the import binding window identical for both contract fixtures.
+    image.section(".data", 0x7000, 0x100, READ_WRITE, vec![0; 8]);
+    code.push(0xc3);
     code.resize(0x70, 0xcc);
     code.extend([0xb8, 42, 0, 0, 0, 0xc3]); // method
     image.section(".text", 0x1000, 0x200, CODE, code);
@@ -951,7 +956,7 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     let scratch = Scratch::new()?;
     let (library, host, bare_path, index, reused) = (scratch.path("factory.dll"), scratch.path("host.exe"),
         scratch.path("bare.index"), scratch.path("factory.index"), scratch.path("reuse.index"));
-    fs::write(&library, factory_dll())?;
+    fs::write(&library, factory_dll(false))?;
     custom_ir(&["pe", &library, "--index-all", "--index-exports", "--index-out", &bare_path]);
     let bare = read(&bare_path)?;
     assert!(row(&bare, "make").out_writes.is_empty() && !row(&bare, "make").declared);
@@ -1017,7 +1022,7 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     assert_eq!(exports.tables.iter().map(|t| t.base).collect::<Vec<_>>(), [LIBRARY_BASE + 0x6000]);
     let flow = exports.symbols.iter().find(|e| e.name.as_deref() == Some("make"))
         .and_then(|e| e.summary.as_ref()?.flow.as_ref()).expect("fresh export");
-    let origin = flow.fresh.expect("declared provenance");
+    let origin = flow.fresh.as_ref().expect("declared provenance");
     assert_eq!((origin.min_bytes, origin.depth, origin.nullable), (16, 1, true));
     assert!(origin.fresh_unaliased && flow.stamps[0].stack_frame && flow.stamps[0].open_call_preservation);
     let mut invalid = read(&index)?;
@@ -1042,7 +1047,7 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
         let site = row(&linked, "use_object").indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("slot");
         if expect {
             assert_eq!(site.completeness, ir_index::Completeness::Corroborated, "{site:?}");
-            assert_eq!(site.evidence.fresh.expect("fresh witness").depth, 1);
+            assert_eq!(site.evidence.fresh.as_ref().expect("fresh witness").depth, 1);
             assert_eq!(site.targets[0].1 - site.evidence.linked_exports[0].entry.1, 0x70);
             why_fresh(&path, site.source.expect("source").1)?;
             assert!(site.evidence.conditions.fresh_unaliased && site.evidence.conditions.stack_frame);
@@ -1070,6 +1075,41 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
             assert!(dispatched.evidence.conditions.declared_body && dispatched.evidence.conditions.linked_library);
         }
     }
+    fs::write(&library, factory_dll(true))?;
+    custom_ir(&["pe", &library, "--index-all", "--index-out", &bare_path]);
+    let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(project.join("manifest.json"))?)?;
+    manifest["sha1"] = read(&bare_path)?.header.semantic_contract.sha1.into();
+    fs::write(project.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+    custom_ir(&["pe", &library, "--index-all", "--index-exports", "--project", p, "--index-out", &index]);
+    let confined = read(&index)?;
+    let cert = confined.exports.as_ref().expect("exports").symbols.iter()
+        .find_map(|e| e.summary.as_ref()?.flow.as_ref()?.fresh.as_ref()?.fresh_except_escaped_to.as_ref()).expect("confined");
+    assert_eq!(cert.publications[0].cell, LIBRARY_BASE + 0x7000);
+    assert!(cert.derived_access_only_through_load);
+    assert_eq!(cert.publications[0].bits, 64);
+    assert_eq!(cert.publications[0].store.1, LIBRARY_BASE + 0x105a);
+    fs::write(&host, intervening_host(false))?;
+    let link = format!("factory.dll={index}");
+    let serial = scratch.path("serial.idx");
+    for (jobs, out) in [("1", &serial), ("4", &parallel), ("12", &parallel)] {
+        custom_ir(&["pe", &host, "--index-all", "--link", &link, "--jobs", jobs, "--index-reusable", "--index-out", out]);
+        assert_eq!(fs::read(&serial)?, fs::read(out)?);
+    }
+    custom_ir(&["pe", &host, "--index-all", "--link", &link, "--jobs", "12", "--reuse-index", &parallel,
+        "--index-out", &reused, "--profile-out", &profile]);
+    assert_eq!(fs::read(&serial)?, fs::read(&reused)?);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&profile)?)?["run"]["reanalyzed_sccs"], 0);
+    let linked = read(&serial)?;
+    let site = row(&linked, "use_object").indirect_sites.iter().flatten().find(|s| s.evidence.fresh.is_some())
+        .unwrap_or_else(|| panic!("missing dispatch: {:?}", linked.functions.iter()
+            .map(|r| (r.entry, &r.transitive_globals, &r.indirect_sites)).collect::<Vec<_>>()));
+    assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
+    let placed = site.evidence.fresh.as_ref().expect("factory").fresh_except_escaped_to.as_ref().expect("placed escape");
+    assert_eq!(placed.publications[0].cell, site.evidence.linked_exports[0].entry.1 + 0x6000);
+    assert_eq!(placed.calls.len(), 1);
+    assert!(placed.derived_access_only_through_load);
+    assert_eq!(placed.calls[0].source.1, site.source.expect("transfer").1 - 11);
+    why_fresh(&serial, site.source.expect("source").1)?;
     Ok(())
 }
 
@@ -1192,7 +1232,7 @@ fn aligned_out_proves_the_lifted_call_push_but_not_publication_of_the_cell() -> 
         custom_ir(&args);
         let made = read(&index)?;
         let found = made.exports.as_ref().expect("exports").symbols.iter()
-            .find_map(|e| e.summary.as_ref()?.flow.as_ref()?.fresh);
+            .find_map(|e| e.summary.as_ref()?.flow.as_ref()?.fresh.as_ref());
         assert_eq!(found.is_some(), expected, "{:?}", row(&made, "make"));
         contract["memory_writes"] = serde_json::json!("unknown");
         fs::write(path, serde_json::to_vec(&contract)?)?;
