@@ -57,7 +57,9 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
             relro: ir_index::RelroModel::NotAssumed, pltgot: ir_index::PltGotModel::BoundPltMutableResolverSlots }),
         contracts: vec!["test image at base 0x5000: mapped".into()] }, functions: vec![FunctionSummary {
             transitive_globals: ir_index::GlobalFootprint::unknown(),
-            name: "owner".into(), entry: Pc(0, 0x5000), indirect_sites: Some(sites), ..Default::default()
+            name: "owner".into(), entry: Pc(0, 0x5000), indirect_sites: Some(sites),
+            calls: [(2,31),(13,30)].map(|(src,dst)| ir_index::CallEdge { source:Pc(0,0x5000+src),target:Pc(0,0x5000+dst),
+                kind:ir_index::EdgeKind::IndirectField,reads:None,location:None,args:vec![] }).into(), ..Default::default()
         }, FunctionSummary {
             name: "other_owner".into(), entry: Pc(0, 0x5010),
             transitive_globals: ir_index::GlobalFootprint::unknown(),
@@ -186,6 +188,13 @@ fn contextless_returns_are_candidates_and_local_layouts_cannot_satisfy_linked_id
     assert_eq!(report["counts"]["discrepancies"],2,"{report}");
     assert!(report.to_string().contains("callee register bound"));
     assert!(report.to_string().contains("linked-image dispatch table"));
+    fs::write(&trace,json!({"trace_version":2,"image_sha1":sha,"module_base":0,"records":[
+        {"kind":"edge","src_rva":4100,"src_context":0,"owner_rva":4096,"owner_context":0,
+         "edge_kind":"indirect_call","dst_rva":linked.1,"dst_context":0,"count":1}
+    ]}).to_string()).expect("collision");
+    let run = fixture::invoke(&["why","--indirect-site","--site","0x1004","--index",path(&index),"--trace",path(&trace),"--verify","--format","json"]);
+    let report: Value = serde_json::from_slice(&run.stdout).expect("linked verdict");
+    assert_eq!(report["observations"][0]["verification"]["verdicts"][0]["blocker"], "unbound_linked_image_placement");
 }
 
 #[test]

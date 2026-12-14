@@ -45,10 +45,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     let loss = if row.completeness == Completeness::Open { FlowLoss::for_site(row, &function.diagnostics) } else { None };
     let missing = loss.as_ref().map(|l| premise(l.blocker));
     let contract = &snapshot.header.semantic_contract;
-    let library_for = |pc: u64| contract.linked_exports.iter().find(|lib| {
-        let p = lib.placement;
-        pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start)
-    });
+    let library_for = |pc| contract.library_for(pc);
     let linked_table = row.evidence.linked_table.and_then(|table| {
         let library = library_for(table)?;
         let p = library.placement;
@@ -67,7 +64,8 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         for writer in &row.evidence.writers {
             let Some(owner) = snapshot.functions.iter().find(|f| f.entry == writer.function) else { continue };
             for stamp in &owner.receiver_stamps {
-                if Some(stamp.store) != writer.source || slot.table(writer.base) != stamp.table { continue; }
+                if Some(stamp.store) != writer.source || slot.vptr != Some(stamp.offset)
+                    || stamp.table.checked_add_signed(slot.offset) != Some(writer.base) { continue; }
                 let Some(ty) = owner.input_types.get(&stamp.register) else { continue };
                 let Some((id, displacement)) = shape_view(ty) else { continue };
                 let Some(shape) = owner.shapes.get(id) else { continue };

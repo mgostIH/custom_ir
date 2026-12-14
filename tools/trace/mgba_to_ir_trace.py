@@ -87,7 +87,7 @@ def parse(infile):
                 if nsteps > 1 << 18:
                     raise ValueError('mGBA step count exceeds cap')
                 if ROM <= pc < ROM_END:
-                    hits[pc] += 1
+                    hits[step] += 1
             case ['state', *fields] if step and result is None:
                 pc, mode, _ = cpu(fields)
                 result = (pc, mode)
@@ -102,7 +102,7 @@ def parse(infile):
                 if size not in (1, 2, 4) or not 0 <= addr <= (1 << 32) - size or not 0 <= int(value, 16) < 1 << (size * 8):
                     raise ValueError('invalid bus access')
                 if ROM <= step[0] < ROM_END:
-                    accesses.add((step[0], addr, addr + size - 1, operation == 'write'))
+                    accesses.add((step, addr, addr + size - 1, operation == 'write'))
             case ['dma' | 'irq', *_] if not step or result:
                 pass
             case _:
@@ -136,13 +136,15 @@ def convert(src, dst):
     output = [dict(trace_version=2, image_sha1=digest, module_base=hex(ROM), arch='gba')]
     if snapshot:
         output.append(snapshot)
-    output.extend(dict(kind='hit', rva=hex(pc - ROM), count=n) for pc, n in sorted(hits.items()))
+    output.extend(dict(kind='hit', rva=hex(pc - ROM), context=int(mode == 't'), count=n)
+                  for (pc, mode), n in sorted(hits.items()))
     # The mGBA stream witnesses dynamic PC updates, not an ABI call/link classification.
     output.extend(dict(kind='edge', src_rva=hex(src - ROM), dst_rva=hex(dst - ROM), edge_kind='indirect_jump',
                        src_context=int(smode == 't'), dst_context=int(dmode == 't'), count=n)
                   for (src, dst, smode, dmode), n in sorted(edges.items()))
-    output.extend(dict(kind='mem_range', pc_rva=hex(pc - ROM), min_addr=hex(lo), max_addr=hex(hi), write=write)
-                  for pc, lo, hi, write in sorted(accesses))
+    output.extend(dict(kind='mem_range', pc_rva=hex(pc - ROM), context=int(mode == 't'),
+                       min_addr=hex(lo), max_addr=hex(hi), write=write)
+                  for (pc, mode), lo, hi, write in sorted(accesses))
     text = ''.join(json.dumps(row, separators=(',', ':'), sort_keys=True) + '\n' for row in output)
     if len(text) > 16 << 20:
         raise ValueError('ir-trace output exceeds 16 MiB')

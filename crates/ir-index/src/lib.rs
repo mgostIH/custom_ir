@@ -739,6 +739,19 @@ pub struct IndirectRecord {
 }
 
 impl IndirectRecord {
+    /// Discovery inventories include trace edges. Membership alone is not
+    /// independent corroboration: require a proof for this transfer and target.
+    pub fn statically_supports<'a>(&self, target: Pc, mut calls: impl Iterator<Item = &'a CallEdge>) -> bool {
+        self.targets.contains(&target) && (self.completeness == Completeness::Exhaustive
+            || self.evidence.writers.iter().any(|w| w.target == target)
+            || calls.any(|edge| Some(edge.source) == self.source && edge.target == target
+                && (edge.kind.indirect_confidence().is_some() || match self.kind {
+                    SiteKind::ComputedCall => edge.kind == EdgeKind::StaticCall,
+                    SiteKind::IndirectJump => matches!(edge.kind, EdgeKind::StaticLocal | EdgeKind::SatLocal | EdgeKind::ResolverLocal),
+                    SiteKind::TrampolineCall => false,
+                })))
+    }
+
     /// Direct shape witnesses use signed object-relative offsets in `FieldWriter::base`.
     pub fn writer_uses_shape_offset(&self) -> bool {
         // Immutable parameter-table candidates have no store witnesses. Any

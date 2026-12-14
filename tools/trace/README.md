@@ -88,21 +88,35 @@ Each included capture contributes its hit count per key. A key survives
 if the sum reaches `--min-hits` (default 1) and **no** exclusion contains
 it. `block_pcs` are explicit hit PCs, not inferred CFG boundaries.
 `indirect_edges` key on source, destination, contexts and kind. Call samples
-count as indirect calls unless the site is known direct. An edge and its
+count as indirect calls unless the same capture identifies the transfer as
+only a direct call. Folding a computed call in the index never changes this
+classification. An edge and its
 samples can represent the same transfers; use the larger of the two totals
 per capture, not their sum. Functions use call destinations, observed indexed
 entry PCs (including jump landings), and witnessed owners or snapshot entries (presence counts once;
 take the maximum across channels). No enclosing function is guessed from
 a nearby PC. Each identical vptr sample or range contributes one, keeping
 module and external pointers distinct. A truncated capture is flagged;
-absence never proves non-execution. At most 64 captures per comparison.
+absence never proves non-execution. Comparisons reject more than 64 captures,
+64 MiB total input, 262,144 accumulated per-capture keys, 4 million index
+join steps, 65,536 result units (including nested facts), or 4 MiB output.
+
+With an index, matched functions include `static.field_deps`: local read
+and write coordinates, sites, effect, amount and `may_wrap` as in
+`query --field-deps`. `field_deps_truncated` and `field_payload_incomplete`
+qualify this static inventory. It does not imply the writes ran. `call_sites`
+counts a folded machine call once and includes `unsourced_call_sites` whose
+blocks lack a unique instruction PC.
 
 `--verify` checks each nomination against the selected site's recorded
 derivation. `CorroboratedWithPremise` reports membership under the listed
 static conditions, including any required entry; it does not close a site.
 `BlockedBy` distinguishes recorded flow losses from missing attribution or
 evidence. `StaticConflict` requires a grounded exclusion by an exhaustive
-bound. Separate samples aren't paired by order; a receiver probe alone
+bound. A missing destination mode can refute the bound only when every
+mode is excluded. It cannot confirm membership. Trace-only candidates
+and synthetic library addresses without a runtime library binding cannot
+corroborate a nomination. Separate samples aren't paired by order; a receiver probe alone
 doesn't attest to the load or its offset. Changing the static contract
 requires a new index, not a trace.
 
@@ -111,6 +125,11 @@ are recorded access-PC counts; ranges count observed intersections, not
 inferred accesses to every byte. Receivers, table matches and captured input
 registers only nominate candidate instances. Values are bounded to eight
 examples per field, including up to 16 snapshot bytes in memory order.
+Adjacent snapshot rows can cover one field; gaps cannot. A truncated
+supplement also marks the layout truncated. Fixed guest RAM addresses stay
+absolute. `pc_only_ranges` and `unbound_vptr_samples` are not field
+intersections. Strided fields with no witnessed element index explicitly
+withhold the projection instead of displaying the first element.
 Embedded snapshots work directly. A separate `--snapshot` is another v2
 capture from the same run (matching SHA-1, architecture and runtime base,
 unique snapshot IDs); only its snapshot records are used. Use the same

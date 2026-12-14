@@ -14,6 +14,16 @@ Code and module vptrs use static coordinates with an index, RVAs otherwise. Raw 
 Only witnessed entries (calls, owners, snapshots or observed indexed entry PCs) count as functions; hit records identify block PCs.";
 
 const MAX_TRACES: usize = 64;
+const MAX_INPUT_BYTES: usize = 64 << 20;
+const MAX_KEYS: usize = 1 << 18;
+const MAX_JOIN: usize = 4_000_000;
+const MAX_RESULT: usize = 1 << 16;
+const MAX_OUTPUT: usize = 4 << 20;
+
+fn charge(left: &mut usize, work: usize, what: &str) -> Result<(), String> {
+    *left = left.checked_sub(work).ok_or_else(|| format!("trace-diff aggregate {what} budget exceeded"))?;
+    Ok(())
+}
 
 pub(super) fn schema(format: &Value) -> Value {
     let payload = json!({"oneOf":[{"type":"object","required":["trace_version","image_sha1","module_base","records"]},
@@ -126,7 +136,6 @@ struct Inventory {
 #[derive(Default)]
 struct Catalog<'a> {
     entries: BTreeMap<Pc, &'a FunctionSummary>,
-    direct: BTreeSet<Pc>,
 }
 
 impl Catalog<'_> {
@@ -152,14 +161,12 @@ impl Inventory {
         for observation in t.observations.values() {
             catalog.record_entry(&mut result.functions, at(observation.site.unwrap_or(observation.entry), None));
         }
-        let mut direct = BTreeSet::new();
         for (&pc, edges) in &t.edges {
             for (e, &n) in edges {
                 let site = at(pc, e.src_context);
                 catalog.record_entry(&mut result.functions, site);
                 let target = at(e.dst, e.dst_context);
                 if let Some(owner) = e.owner { result.functions.entry(at(owner, e.owner_context)).or_insert(1); }
-                if e.kind == EdgeKind::DirectCall { direct.insert(site); }
                 add(&mut result.edges, Edge { site, target, kind: e.kind }, n)?;
             }
         }
@@ -169,11 +176,15 @@ impl Inventory {
                 let site = at(pc, c.site_context);
                 catalog.record_entry(&mut result.functions, site);
                 let target = at(c.callee, c.callee_context);
-                let kind = if direct.contains(&site) || site.exact().is_some_and(|s| catalog.direct.contains(&s)) {
-                    EdgeKind::DirectCall
-                } else { EdgeKind::IndirectCall };
+                // A folded ComputedCall also has a canonical Direct edge.
+                // Only an explicit machine observation can classify a sample
+                // as direct; never change a transfer key in the static join.
+                let mut edge = Edge { site, target, kind: EdgeKind::IndirectCall };
+                if !result.edges.contains_key(&edge) && result.edges.contains_key(&Edge { site, target, kind: EdgeKind::DirectCall }) {
+                    edge.kind = EdgeKind::DirectCall;
+                }
                 if let Some(owner) = c.owner { result.functions.entry(at(owner, c.owner_context)).or_insert(1); }
-                add(&mut samples, Edge { site, target, kind }, 1)?;
+                add(&mut samples, edge, 1)?;
             }
         }
         // Adapters may emit both an aggregated edge and individual samples
@@ -221,6 +232,19 @@ impl Inventory {
         Ok(result)
     }
 
+    fn size(&self) -> usize {
+        self.functions.len() + self.blocks.len() + self.edges.len() + self.receivers.len() + self.ranges.len()
+    }
+
+    fn threshold(&mut self, min: u64) {
+        if min == 1 { return; }
+        self.functions.retain(|_, n| *n >= min);
+        self.blocks.retain(|_, n| *n >= min);
+        self.edges.retain(|_, n| *n >= min);
+        self.receivers.retain(|_, n| *n >= min);
+        self.ranges.retain(|_, n| *n >= min);
+    }
+
     fn combine(&mut self, other: Self, exclude: bool) -> Result<(), String> {
         merge(&mut self.functions, other.functions, exclude)?;
         merge(&mut self.blocks, other.blocks, exclude)?;
@@ -242,14 +266,27 @@ struct WriterSite<'a> {
     store: &'a ir_index::FieldWriter,
 }
 
-fn writer_sites<'a>(index: &'a Index, functions: &Counts<Address>, min: u64) -> BTreeMap<Pc, Vec<WriterSite<'a>>> {
+fn writer_sites<'a>(index: &'a Index, functions: &Counts<Address>, remaining: &mut usize,
+    work: &mut usize) -> Result<BTreeMap<Pc, Vec<WriterSite<'a>>>, String> {
     let mut writers = BTreeMap::new();
+    let observed = |Pc(context, pc)| functions.contains_key(&Address { pc, context: Some(context) });
     for reader in &index.functions {
-        for s in reader.indirect_sites.iter().flatten() {
+        let sites = reader.indirect_sites.as_deref().unwrap_or_default();
+        charge(work, 1 + sites.len(), "join")?;
+        let selected = observed(reader.entry);
+        if selected {
+            charge(work, reader.calls.len() + reader.call_facts.direct.len() + reader.field_deps.len(), "join")?;
+            let footprint = |g: &ir_index::GlobalFootprint| g.reads.len() + g.writes.len();
+            charge(remaining, reader.name.len().div_ceil(64) + reader.callback_stores.len() + reader.field_deps.len()
+                + footprint(&reader.direct_globals) + footprint(&reader.transitive_globals), "result")?;
+        }
+        for s in sites {
             let Some(accounting) = s.evidence.writer_accounting else { continue };
+            charge(work, s.evidence.writers.len(), "join")?;
+            if selected { charge(remaining, 1 + s.evidence.writers.len(), "result")?; }
             for store in &s.evidence.writers {
-                let key = Address { pc: store.function.1, context: Some(store.function.0) };
-                if functions.get(&key).is_some_and(|&n| n >= min) {
+                if observed(store.function) {
+                    charge(remaining, 1, "result")?;
                     writers.entry(store.function).or_insert_with(Vec::new).push(WriterSite {
                         reader: reader.entry, site: s.source, accounting, store,
                     });
@@ -257,65 +294,107 @@ fn writer_sites<'a>(index: &'a Index, functions: &Counts<Address>, min: u64) -> 
             }
         }
     }
-    writers
+    Ok(writers)
 }
 
-fn static_facts(f: &FunctionSummary, sites: &[WriterSite<'_>]) -> Value {
-    let mut calls: BTreeSet<_> = f.calls.iter().filter(|e| direct(e.kind)).map(|e| e.source).collect();
+// A folded direct terminator and computed transfer name one block. PCs
+// supply fallback identities only when a canonical block was not published.
+fn call_counts(f: &FunctionSummary) -> (usize, usize) {
+    let mut blocks = BTreeMap::<u32, Option<Pc>>::new();
+    let mut pcs = BTreeSet::new();
+    let mut anonymous = 0;
+    for &(block, _, source) in &f.call_facts.direct { blocks.insert(block, source); }
+    for s in f.indirect_sites.iter().flatten().filter(|s| s.kind != ir_index::SiteKind::IndirectJump) {
+        if let Some(b) = s.block {
+            blocks.entry(b).and_modify(|pc| *pc = pc.or(s.source)).or_insert(s.source);
+        } else if let Some(pc) = s.source { pcs.insert(pc); }
+        else { anonymous += 1; }
+    }
+    pcs.extend(f.calls.iter().filter(|e| direct(e.kind)).map(|e| e.source));
+    for &source in blocks.values().flatten() { pcs.remove(&source); }
+    (anonymous + blocks.len() + pcs.len(), anonymous + blocks.values().filter(|p| p.is_none()).count())
+}
+
+fn static_facts(header: &ir_index::Header, f: &FunctionSummary, sites: &[WriterSite<'_>]) -> Value {
+    let (calls, unsourced) = call_counts(f);
     let mut accounting = Vec::new();
     for s in f.indirect_sites.iter().flatten() {
-        if s.kind != ir_index::SiteKind::IndirectJump { calls.extend(s.source); }
         if let Some(a) = s.evidence.writer_accounting {
             accounting.push(json!({"site":s.source,"accounting":a,"writers":s.evidence.writers,"truncated":s.evidence.writers_truncated}));
         }
     }
-    json!({"name":f.name,"writer_accounting":accounting,"callback_stores":f.callback_stores,"field_writers":sites,
+    let mut facts = json!({"name":f.name,"callback_stores":f.callback_stores,"field_writers":sites,
         "direct_globals":f.direct_globals,"transitive_globals":f.transitive_globals,
-        "call_sites":calls.len(),"indirect_sites":f.indirect_sites.as_ref().map(Vec::len)})
+        "field_deps_truncated":f.field_deps_truncated,"field_payload_incomplete":f.field_payload_incomplete,
+        "call_sites":calls,"unsourced_call_sites":unsourced,"indirect_sites":f.indirect_sites.as_ref().map(Vec::len)});
+    facts["writer_accounting"] = Value::Array(accounting);
+    facts["field_deps"] = Value::Array(f.field_effects(header).map(|d| json!(d)).collect());
+    facts
 }
 
 fn diff(include: impl Iterator<Item=Result<String, String>>, exclude: impl Iterator<Item=Result<String, String>>,
     session: Option<&mut WorkspaceSession>, min_hits: u64, format: TextFormat, out: &mut impl Write) -> Result<(), String> {
     let index = session.map(|s| s.report_snapshot()).transpose()?;
     let mut catalog = Catalog::default();
+    let (mut bytes, mut keys, mut work) = (MAX_INPUT_BYTES, MAX_KEYS, MAX_JOIN);
     if let Some(index) = index {
-        for f in &index.functions {
-            catalog.entries.insert(f.entry, f);
-            catalog.direct.extend(f.calls.iter().filter(|e| direct(e.kind)).map(|e| e.source));
-        }
+        charge(&mut work, index.functions.len(), "join")?;
+        catalog.entries.extend(index.functions.iter().map(|f| (f.entry, f)));
     }
     let mut identity: Option<(String, Option<&str>)> = None;
     let mut truncated = false;
     let mut result = Inventory::default();
     for (exclude, text) in include.map(|t| (false,t)).chain(exclude.map(|t| (true,t))) {
-        let trace = parse(&text?, index)?;
+        let text = text?;
+        charge(&mut bytes, text.len(), "input")?;
+        let trace = parse(&text, index)?;
         if let Some((sha, arch)) = &identity {
             trace.check_image(sha)?;
             if trace.architecture() != *arch { return Err("trace architecture mismatch".into()); }
         } else { identity = Some((trace.image_sha1.clone(), trace.architecture())); }
         truncated |= trace.truncated;
-        result.combine(Inventory::observe(&trace, &catalog)?, exclude)?;
+        let observed = Inventory::observe(&trace, &catalog)?;
+        charge(&mut keys, observed.size(), "key")?;
+        result.combine(observed, exclude)?;
     }
     let (sha, arch) = identity.expect("nonempty include");
     let header = json!({"provenance":"observed-runtime","image_sha1":sha,"architecture":arch,"min_hits":min_hits,
         "truncated":truncated,"coordinates":if index.is_some() { "static" } else { "rva" }});
     let json = format == TextFormat::Json;
+    result.threshold(min_hits);
+    let mut remaining = MAX_RESULT;
+    charge(&mut remaining, result.size(), "result")?;
     let writers = index.filter(|_| !result.functions.is_empty())
-        .map(|idx| writer_sites(idx, &result.functions, min_hits)).unwrap_or_default();
+        .map(|idx| writer_sites(idx, &result.functions, &mut remaining, &mut work)).transpose()?.unwrap_or_default();
+    // Avoid partial CLI responses and MCP prefix truncation on large joins.
+    let mut buffer = Output::default();
     let render = || -> io::Result<()> {
+        let out = &mut buffer;
         if json { write!(out, "{{\"trace\":{header}")?; } else { writeln!(out, "Trace difference: {header}")?; }
-        section(out, json, "functions", result.functions, min_hits, |entry| {
+        section(out, json, "functions", result.functions, |entry| {
             let pc = entry.exact()?;
-            Some(static_facts(catalog.entries.get(&pc)?, writers.get(&pc).map_or(&[], Vec::as_slice)))
+            Some(static_facts(&index?.header, catalog.entries.get(&pc)?, writers.get(&pc).map_or(&[], Vec::as_slice)))
         })?;
-        section(out, json, "block_pcs", result.blocks, min_hits, |_| None)?;
-        section(out, json, "indirect_edges", result.edges, min_hits, |_| None)?;
-        section(out, json, "vptr_samples", result.receivers, min_hits, |_| None)?;
-        section(out, json, "mem_ranges", result.ranges, min_hits, |_| None)?;
+        section(out, json, "block_pcs", result.blocks, |_| None)?;
+        section(out, json, "indirect_edges", result.edges, |_| None)?;
+        section(out, json, "vptr_samples", result.receivers, |_| None)?;
+        section(out, json, "mem_ranges", result.ranges, |_| None)?;
         if json { writeln!(out, "}}")?; }
         Ok(())
     };
-    render().map_err(|e| e.to_string())
+    render().and_then(|()| out.write_all(&buffer.0)).map_err(|e| e.to_string())
+}
+
+#[derive(Default)]
+struct Output(Vec<u8>);
+
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > MAX_OUTPUT - self.0.len() { return Err(io::Error::other("trace-diff aggregate output budget exceeded")); }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
 fn parse(text: &str, index: Option<&Index>) -> Result<Trace, String> {
@@ -328,10 +407,10 @@ fn parse(text: &str, index: Option<&Index>) -> Result<Trace, String> {
     Ok(trace)
 }
 
-fn section<K: Serialize>(out: &mut impl Write, json: bool, name: &str, counts: Counts<K>, min: u64,
+fn section<K: Serialize>(out: &mut impl Write, json: bool, name: &str, counts: Counts<K>,
     join: impl Fn(&K) -> Option<Value>) -> io::Result<()> {
     if json { write!(out, ",\"{name}\":[")?; } else { writeln!(out, "{name}:")?; }
-    for (i, (key, hits)) in counts.into_iter().filter(|(_, hits)| *hits >= min).enumerate() {
+    for (i, (key, hits)) in counts.into_iter().enumerate() {
         let mut row = serde_json::to_value(&key)?;
         row["hits"] = hits.into();
         if let Some(facts) = join(&key) { row["static"] = facts; }
@@ -342,4 +421,40 @@ fn section<K: Serialize>(out: &mut impl Write, json: bool, name: &str, counts: C
     }
     if json { write!(out, "]")?; }
     Ok(())
+}
+
+#[test]
+fn merged_captures_reject_an_oversized_result_before_output() {
+    use std::fmt::Write as _;
+    let captures = (0..2).map(|n| {
+        let mut text = format!("{}\n", json!({"trace_version":2,"image_sha1":"1".repeat(40),"arch":"x86","module_base":0}));
+        for pc in (n..MAX_RESULT+1).step_by(2) {
+            writeln!(text, r#"{{"kind":"hit","rva":{pc},"count":1}}"#).expect("string");
+        }
+        Ok(text)
+    });
+    let mut bytes = vec![];
+    let error = diff(captures,std::iter::empty(),None,1,TextFormat::Json,&mut bytes).expect_err("oversize");
+    assert!(error.contains("aggregate result budget") && bytes.is_empty(),"{error}");
+}
+
+#[test]
+fn writer_fanout_is_charged_before_rendering() {
+    let target = Pc(0, 0x100);
+    let writer = ir_index::FieldWriter { function:target, source:None, block:0, instruction:0, target, base:0,
+        stride:0, count:Some(1), parameter:None, conditions:Default::default() };
+    let accounting = ir_index::WriterAccounting {
+        field:ir_index::FieldKey { base:ir_index::FieldBase::GlobalBase(8),byte_offset:0 },
+        coverage:ir_index::WriterCoverage::OpaqueOrExternal, installation:None };
+    let site = ir_index::IndirectRecord { block:Some(0),source:None,kind:ir_index::SiteKind::ComputedCall,
+        origin:ir_index::SiteOrigin::Field, completeness:ir_index::Completeness::Corroborated, location:None,
+        targets:vec![target],reason:None,evidence:ir_index::IndirectEvidence {
+            writers:vec![writer;3],writer_accounting:Some(accounting),..Default::default() } };
+    let index = Index { functions:vec![FunctionSummary { entry:Pc(0,1),indirect_sites:Some(vec![site]),..Default::default() }],
+        ..Default::default() };
+    let functions = BTreeMap::from([(Address { pc:target.1,context:Some(0) },1)]);
+    for (mut result, mut work, cause) in [(2,5,"result"),(3,4,"join")] {
+        let failure = writer_sites(&index,&functions,&mut result,&mut work).err().expect("budget refusal");
+        assert!(failure.contains(cause), "{failure}");
+    }
 }

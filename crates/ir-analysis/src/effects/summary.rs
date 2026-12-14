@@ -190,6 +190,11 @@ impl Place {
     /// Project the byte at a logical field offset using exactly the same
     /// truncation, shift and extension rules as delegated memory evidence.
     pub fn project_field(self, arithmetic: AddressArithmetic, logical: i64) -> Option<i64> {
+        self.project_field_form(arithmetic, logical).map(|(offset, _)| offset)
+    }
+
+    /// Keep the composed arithmetic for consumers evaluating a concrete input.
+    pub fn project_field_form(self, arithmetic: AddressArithmetic, logical: i64) -> Option<(i64, AddressArithmetic)> {
         if self.stride.is_some() { return None; }
         let offset = match arithmetic {
             AddressArithmetic::Native => logical,
@@ -199,7 +204,7 @@ impl Place {
             ..super::origin::Location::new(self.base, self.width) };
         let field = MemoryRegion { base: self.base, offset, arithmetic, address_width: self.width,
             width: Width::B8, stride: None }.based(base)?;
-        field.arithmetic.object_offset(field.offset)
+        Some((field.arithmetic.object_offset(field.offset)?, field.arithmetic))
     }
 }
 

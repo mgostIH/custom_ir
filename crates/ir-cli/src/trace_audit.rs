@@ -96,6 +96,14 @@ impl Witness<'_> {
         }
     }
 
+    fn pointer(self) -> Option<(Vptr, Option<i64>, bool)> {
+        match self {
+            Self::Edge { vptr: Some(p), vptr_offset, vptr_at_load, .. } => Some((Vptr::Module(p), vptr_offset, vptr_at_load)),
+            Self::VptrSample { sample } => Some((sample.vptr, sample.vptr_offset, sample.vptr_at_load)),
+            Self::CallSample { .. } | Self::Edge { .. } => None,
+        }
+    }
+
     fn contexts(self) -> (Option<u32>, Option<u32>) {
         match self {
             Self::Edge { src_context, dst_context, .. } => (src_context, dst_context),
@@ -133,6 +141,9 @@ fn witnesses(trace: &Trace, pc: u64) -> impl Iterator<Item = Witness<'_>> {
     edges.chain(calls).chain(receivers)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nomination { Unknown, LinkedWindow, Disjoint, Unsupported, Supported }
+
 #[derive(Serialize)]
 struct Row<'a> {
     source: u64,
@@ -143,6 +154,8 @@ struct Row<'a> {
     root_witnessed: bool,
     #[serde(skip)]
     slot_target: Option<Pc>,
+    #[serde(skip)]
+    nomination: Nomination,
     reasons: Vec<String>,
 }
 
@@ -187,6 +200,7 @@ fn excludes_unlisted(site: &IndirectRecord) -> bool {
 struct Sites<'a> {
     indirect: Vec<(&'a FunctionSummary, &'a IndirectRecord)>,
     direct: Vec<(&'a FunctionSummary, &'a ir_index::CallEdge)>,
+    evidence: Vec<(Pc, &'a ir_index::CallEdge)>,
 }
 
 struct Audit<'a> {
@@ -217,11 +231,13 @@ impl<'index> Audit<'index> {
         let at = self.trace.code(raw, src_ctx);
         let source = at.0;
         let dst = witness.target().map(|n| self.trace.code(n, dst_ctx));
-        let matches = |p: Pc| dst.is_some_and(|d| d.matches(p));
+        let contract = &self.index.header.semantic_contract;
+        let linked = dst.is_some_and(|d| contract.library_for(d.0).is_some());
+        let matches = |p: Pc| !linked && dst.is_some_and(|d| d.matches(p));
         let root = witness.owner(self.trace);
         let candidate = |f: &FunctionSummary| root.is_none_or(|r| r.matches(f.entry));
         let mut row = Row { source, witness, status: Status::UnmatchedSite, owner: None, root_witnessed: false,
-            slot_target: None, reasons: Vec::new() };
+            slot_target: None, nomination: Nomination::Unknown, reasons: Vec::new() };
         let mut indirect = sites.indirect.iter().copied().filter(|(f, s)| candidate(f) && witness.matches(s)
             && s.source.is_some_and(|p| at.matches(p)));
         let mut direct = sites.direct.iter().copied().filter(|(f, e)| candidate(f) && matches!(witness, Witness::CallSample { .. })
@@ -243,19 +259,18 @@ impl<'index> Audit<'index> {
         // A missing destination mode withholds target and return conclusions,
         // not argument facts witnessed independently at the caller.
         let unknown_mode = dst.is_some_and(|d| self.trace.exact(d).is_none());
-        let callee = self.observed_callee(dst);
+        let callee = self.observed_callee(dst.filter(|_| !linked));
         if let Some((owner, site)) = site {
             row.owner = Some(owner.entry);
             // A single *indexed* owner does not exclude entering a shared
             // tail via an unindexed root. Never borrow that owner's bounds.
             row.root_witnessed = root_pc == Some(owner.entry) || at.matches(owner.entry);
             let evidence = &site.evidence;
-            self.charge(site.targets.len() * 2)?;
-            let mut matching = site.targets.iter().copied().filter(|&p| matches(p));
-            let target = matching.next();
+            self.charge(site.targets.len() * 3 + sites.evidence.len() + evidence.writers.len())?;
+            let target = site.targets.iter().copied().find(|&p| matches(p));
             let mut gap = site.completeness == Completeness::Open;
             let excludes = row.root_witnessed && excludes_unlisted(site);
-            if !unknown_mode && dst.is_some() && target.is_none() {
+            if !linked && dst.is_some() && target.is_none() {
                 if excludes {
                     row.reasons.push(if site.completeness == Completeness::Exhaustive { "target excluded by Closed (Exhaustive) site" }
                         else { "target excluded by static RTTI/receiver-scoped narrowing" }.into());
@@ -268,20 +283,16 @@ impl<'index> Audit<'index> {
                 self.charge(args.len() + callee.map_or(0, |f| f.returns.len()))?;
                 sample.check(&self.index.header, self.trace, args.iter().copied(), callee, &mut row.reasons);
             }
-            let ptr = match witness {
-                Witness::Edge { vptr: Some(p), vptr_offset, vptr_at_load, .. } => Some((Vptr::Module(p), vptr_offset, vptr_at_load)),
-                Witness::VptrSample { sample } => Some((sample.vptr, sample.vptr_offset, sample.vptr_at_load)),
-                Witness::Edge { .. } | Witness::CallSample { .. } => None,
-            };
+            let ptr = witness.pointer();
             // A writer proves an installation, not that the slot remains
             // immutable. Only validated layouts can contradict the transfer.
             if let (Some((ptr, Some(offset), at_load)), Some(slot)) = (ptr, evidence.slot)
                 && slot.vptr == Some(offset) {
-                let local = match ptr {
-                    Vptr::Module(base) => self.methods.get(&(base,slot.offset)).copied(),
-                    Vptr::External(_) => None,
+                let word = match ptr {
+                    Vptr::Module(base) if contract.library_for(base).is_none() => self.methods.get(&(base,slot.offset)).copied()
+                        .or_else(|| ptr.recorded_target(self.index, slot)),
+                    Vptr::Module(_) | Vptr::External(_) => None,
                 };
-                let word = local.or_else(|| ptr.recorded_target(self.index, slot));
                 // A later probe can observe a replacement table. Only the
                 // load actually feeding this transfer is refuting evidence.
                 let decisive = at_load && row.root_witnessed;
@@ -297,7 +308,7 @@ impl<'index> Audit<'index> {
                     row.reasons.push("in-module vptr disagrees with linked-image dispatch table".into());
                 }
                 if let Some(word) = word {
-                    if !unknown_mode && dst.is_some() && !matches(word) || excludes && !site.targets.contains(&word) {
+                    if !linked && !unknown_mode && dst.is_some() && !matches(word) || excludes && !site.targets.contains(&word) {
                         if decisive { row.reasons.push(format!("vptr disagrees with recorded dispatch slot target {word}")); }
                         else { gap = true; }
                     }
@@ -308,6 +319,18 @@ impl<'index> Audit<'index> {
                     gap |= !evidence.writers.iter().any(|w| Vptr::Module(slot.table(w.base)) == ptr);
                 }
             } else if dst.is_none() { gap = true; }
+            // Missing mode is a wildcard for exclusion, never for membership.
+            // V2 RVAs attest only to the main image, not a synthetic window.
+            let nominated = dst.and_then(|d| self.trace.exact(d)).or(row.slot_target.filter(|_| dst.is_none()));
+            row.nomination = if linked || nominated.is_some_and(|p| contract.library_for(p.1).is_some()) {
+                Nomination::LinkedWindow
+            } else if dst.is_some() && target.is_none() || dst.is_none() && row.slot_target.is_some_and(|p| !site.targets.contains(&p)) {
+                Nomination::Disjoint
+            } else if let Some(p) = nominated {
+                let edges = sites.evidence.iter().filter_map(|&(entry, edge)| (entry == owner.entry).then_some(edge));
+                if site.statically_supports(p, edges) { Nomination::Supported } else { Nomination::Unsupported }
+            } else { Nomination::Unknown };
+            gap |= matches!(row.nomination, Nomination::Unsupported | Nomination::LinkedWindow);
             row.status = if gap { Status::NewlyWitnessedOpen }
                 else if site.completeness == Completeness::Exhaustive { Status::MatchedClosed }
                 else { Status::MatchedCorroborated };
@@ -319,7 +342,7 @@ impl<'index> Audit<'index> {
             let machine = original.unwrap_or(edge.target);
             let legacy_external = original.is_none() && edge.kind == ir_index::EdgeKind::DirectExternal
                 && matches!(self.index.header.semantic_contract.placement, ir_index::ImagePlacement::Pe32Plus { .. });
-            if !unknown_mode && !matches(machine) && !legacy_external { row.reasons.push("callee disagrees with machine call target".into()); }
+            if !linked && !unknown_mode && !matches(machine) && !legacy_external { row.reasons.push("callee disagrees with machine call target".into()); }
             self.charge(edge.args.len() + callee.map_or(0, |f| f.returns.len()))?;
             let args = edge.args.iter().filter(|_| row.root_witnessed).filter_map(|a| {
                 if let ir_index::CallArgValue::Const { v } = a.value { Some((a.register, v)) } else { None }
@@ -393,11 +416,11 @@ fn compare<'a>(index: &Index, trace: &'a Trace, selected: Option<(Pc,&IndirectRe
         for site in f.indirect_sites.iter().flatten() {
             if let Some(src) = site.source && let Some(s) = sites.get_mut(&src.1) { s.indirect.push((f, site)); }
         }
-        if !trace.call_samples.is_empty() {
-            for edge in &f.calls {
-                if matches!(edge.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal)
-                    && let Some(s) = sites.get_mut(&edge.source.1) { s.direct.push((f,edge)); }
-            }
+        for edge in &f.calls {
+            let Some(s) = sites.get_mut(&edge.source.1) else { continue };
+            if matches!(edge.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal) {
+                if !trace.call_samples.is_empty() { s.direct.push((f,edge)); }
+            } else { s.evidence.push((f.entry,edge)); }
         }
     }
     let mut result = Comparison::default();

@@ -16,6 +16,7 @@ pub struct CalleeIndex {
     functions: Vec<FunctionSummary>,
     objects: ObjectLabels<Vec<ObjectName>>,
     continuation_reads: BTreeMap<Pc, BTreeSet<u16>>,
+    static_singletons: BTreeSet<(Pc, Pc, Pc)>,
 }
 
 impl CalleeIndex {
@@ -44,16 +45,29 @@ impl CalleeIndex {
                 continuation_reads.entry(edge.target).or_default().extend(reads);
             }
         }
+        let mut static_singletons = BTreeSet::new();
         for function in &mut functions {
+            // Check before filtering local jump evidence out of the call index.
+            function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
+            for site in function.indirect_sites.iter().flatten() {
+                if let (ir_index::Completeness::Corroborated, Some(source), &[target]) =
+                    (site.completeness, site.source, site.targets.as_slice())
+                    && site.statically_supports(target, Self::candidates_at(Some(function), source.into())) {
+                    static_singletons.insert((function.entry, source, target));
+                }
+            }
             function.calls.retain(|edge| {
                 use ir_index::EdgeKind::*;
                 edge.kind.indirect_confidence().is_some() || matches!(edge.kind,
                     Direct | DirectExternal | StaticCall | HumanCall | TraceCall | TraceProjectCall
                     | HumanEntry | TraceEntry | TraceProjectEntry)
             });
-            function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
         }
-        Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads }
+        Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads, static_singletons }
+    }
+
+    pub(crate) fn static_singleton(&self, owner: Address, source: Pc, target: Pc) -> bool {
+        self.static_singletons.contains(&(owner.into(), source, target))
     }
 
     pub fn contract(&self) -> &ir_index::SemanticContract { &self.header.semantic_contract }

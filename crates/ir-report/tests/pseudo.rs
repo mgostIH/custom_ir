@@ -1178,6 +1178,11 @@ fn observer_index_with_semantics(semantic_contract: ir_index::SemanticContract, 
     CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap()
 }
 
+fn joined_edge(source: u64, target: Pc) -> ir_index::CallEdge {
+    ir_index::CallEdge { target, source: address(source).into(), kind: ir_index::EdgeKind::IndirectTableRun,
+        reads: None, location: None, args: vec![] }
+}
+
 fn observer_site(source: u64, kind: SiteKind, targets: &[Address]) -> IndirectRecord {
     IndirectRecord {
         block: Some(0), source: Some(address(source).into()), kind, origin: SiteOrigin::Table,
@@ -1384,7 +1389,7 @@ done:
     let index = observer_index(vec![
         FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
             observer_site(0x1010, SiteKind::ComputedCall, &[CALLEE]),
-        ]), ..Default::default() },
+        ]), calls: vec![joined_edge(0x1010, CALLEE.into())], ..Default::default() },
         FunctionSummary { entry: CALLEE.into(), inputs: vec![2], linked_library: true, ..Default::default() },
     ]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
@@ -1421,7 +1426,7 @@ done:
             calls: vec![ir_index::CallEdge {
                 target: address(0x3000).into(), kind: ir_index::EdgeKind::Direct, source: address(0x1010).into(),
                 reads: None, location: None, args: vec![],
-            }],
+            }, joined_edge(0x1010, CALLEE.into())],
             indirect_sites: Some(vec![observer_site(0x1010, SiteKind::TrampolineCall, &[CALLEE])]),
             ..Default::default()
         },
@@ -1539,6 +1544,7 @@ done:
                 name: "entry".into(),
                 blocks: 3,
                 ops: 5,
+                calls: vec![ir_index::CallEdge { kind: ir_index::EdgeKind::IndirectField, ..joined_edge(0x1050, other) }],
                 indirect_sites: Some(vec![IndirectRecord {
                     block: Some(1),
                     source: Some(Pc(0, 0x1050)),
@@ -1637,10 +1643,13 @@ done:
         s.block = Some(i as u32);
         s.evidence.conditions.stack_frame = true;
         s.evidence.conditions.declared_body = true;
+        s.reason = Some("singleton_global_assuming_no_external_runtime_registration_override".into());
+        s.evidence.boot_memory = Some(ir_index::BootMemory::ImmutablePayload);
         s
     }).collect();
     let index = observer_index(vec![
-        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(sites), ..Default::default() },
+        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(sites),
+            calls: vec![joined_edge(ENTRY.pc, CALLEE.into()), joined_edge(ENTRY.pc + 8, CALLEE.into())], ..Default::default() },
         FunctionSummary { entry: CALLEE.into(), name: "callback".into(), ..Default::default() },
     ]);
     let render = |strict| fixture.render(&PseudoOptions { strict, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
@@ -1649,10 +1658,33 @@ done:
     assert_eq!(compact.matches("found in a row resting on a declared body").count(), 1);
     assert!(compact.find("[frame] ABI-conditional").unwrap() < compact.find("bb0:").unwrap());
     assert_eq!(compact.matches("[frame] [declared-contract]").count(), 2);
+    assert_eq!(compact.matches("no_external_runtime_registration_override").count(), 1);
+    assert_eq!(compact.matches("immutable_boot_rodata_contract").count(), 1);
+    assert_eq!(compact.matches("[boot] [registration]").count(), 2);
     let strict = render(true);
     assert_eq!(strict.matches("corroborated: 1 table targets").count(), 2, "{strict}");
     assert_eq!(strict.matches("found in a row resting on a declared body").count(), 2);
     assert!(!strict.contains("[frame]") && !strict.contains("corroborated ->"));
+}
+
+#[test]
+fn trace_only_singleton_is_not_a_static_call_derivation() {
+    let fixture = Fixture::new("fn @dispatch(%target: bv64) -> () {
+entry:
+    call 0:bv32, %target, done
+done:
+    ret
+}").pc(term(0), ENTRY.pc);
+    let site = observer_site(ENTRY.pc, SiteKind::ComputedCall, &[CALLEE]);
+    let trace = ir_index::CallEdge { kind: ir_index::EdgeKind::TraceCall, ..joined_edge(ENTRY.pc, CALLEE.into()) };
+    for (calls, supported) in [(vec![trace.clone(), joined_edge(ENTRY.pc + 1, CALLEE.into())], false),
+        (vec![trace, joined_edge(ENTRY.pc, CALLEE.into())], true)] {
+        let index = observer_index(vec![FunctionSummary { entry: ENTRY.into(), calls,
+            indirect_sites: Some(vec![site.clone()]), ..Default::default() }]);
+        let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+        assert_eq!(text.contains("corroborated ->"), supported, "{text}");
+        assert_eq!(text.contains("no independent static derivation"), !supported, "{text}");
+    }
 }
 
 #[test]
@@ -1671,6 +1703,7 @@ done:
             header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Default::default() },
             functions: vec![FunctionSummary {
                 entry: ENTRY.into(),
+                calls: vec![joined_edge(ENTRY.pc, CALLEE.into())],
                 indirect_sites: Some(vec![IndirectRecord {
                     block: Some(0),
                     source: Some(ENTRY.into()),

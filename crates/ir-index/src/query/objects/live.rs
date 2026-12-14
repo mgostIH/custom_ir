@@ -1,30 +1,27 @@
-//! Presentation only: a sampled base is not an allocation identity or a
-//! statement about the lifetime of the bytes at that address.
+//! A sampled base is a candidate, not an allocation or lifetime certificate.
 use super::{BTreeMap, BTreeSet, Field, FieldKey, Lookup, MAX_JOIN, Pc, Serialize, View, io};
-use crate::trace::{MemRange, Trace, Vptr};
+use crate::{AddressArithmetic, GlobalRegion, ImagePlacement, SemanticContract, trace::{MemRange, Snapshot, Trace, Vptr}};
 
-pub(super) const NOTE: &str = "Candidate instances only. Hits count sampled access PCs; read/write counts are overlapping range records, not instruction counts. Snapshots and probes need not be simultaneous.";
+const NOTE: &str = "Candidate instances only. Hits count sampled access PCs; read/write counts require address intersections. PC-only ranges and unbound receiver probes do not establish field activity. Snapshots and probes need not be simultaneous.";
 const LABEL: &str = "observed-runtime";
 const MAX_VALUES: usize = 8;
 const MAX_BYTES: usize = 16;
+type Input = (Pc, u16);
 
 #[derive(Serialize)]
 pub(super) struct Scope {
     provenance: &'static str,
-    note: &'static str,
-    truncated: bool,
-}
-
-impl Scope {
-    pub(super) fn new(t: &Trace) -> Self { Self { provenance: LABEL, note: NOTE, truncated: t.truncated } }
+    pub(super) note: &'static str,
+    pub(super) truncated: bool,
+    pub(super) unbound_vptr_samples: usize,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Sample {
     Vptr { base: u64, site: u64, value: Vptr, offset_attested: bool, at_load: bool },
-    Snapshot { base: u64, id: String, bytes_hex: String },
-    Range { base: u64, site: u64, write: bool, min_addr: u64, max_addr: u64 },
+    Snapshot { base: u64, address: u64, id: String, bytes_hex: String },
+    Range { base: u64, address: u64, site: u64, write: bool, min_addr: u64, max_addr: u64 },
 }
 
 #[derive(Default, Serialize)]
@@ -33,10 +30,13 @@ pub(super) struct Activity {
     hits: u64,
     read_ranges: usize,
     write_ranges: usize,
+    pc_only_ranges: usize,
     vptr_samples: usize,
     instances: usize,
     samples: Vec<Sample>,
     samples_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projection_withheld: Option<&'static str>,
 }
 
 impl Activity {
@@ -53,8 +53,54 @@ fn overlaps(range: &MemRange, start: u64, end: u64) -> bool {
     delta.div_ceil(stride) <= (end.min(range.max_addr) - range.min_addr) / stride
 }
 
-fn runtime(t: &Trace, addr: u64) -> Option<u64> {
-    t.module_base.checked_add(addr.checked_sub(t.image_base)?)
+/// The cartridge aperture moves with the image, not with the RAM banks.
+/// Classify the actual field, which may have a different anchor in a query.
+fn runtime(c: &SemanticContract, t: &Trace, addr: u64, span: u64) -> Option<u64> {
+    let end = addr.checked_add(span)?;
+    if c.library_for(addr).is_some() || c.library_for(end).is_some() { return None; }
+    let regions = &c.memory_regions;
+    let region = GlobalRegion::containing(regions, addr);
+    if region != GlobalRegion::containing(regions, end) { return None; }
+    let module = match c.placement {
+        ImagePlacement::Cartridge { .. } => {
+            let banks = if regions.is_empty() { GlobalRegion::gba() } else { regions };
+            GlobalRegion::containing(banks, t.image_base).is_some_and(|r| r.start <= addr && end < r.end)
+        }
+        ImagePlacement::Unmapped | ImagePlacement::Elf64 { .. } | ImagePlacement::Pe32Plus { .. } | ImagePlacement::MappedBoot { .. } =>
+            addr >= t.image_base && (regions.is_empty() || region.is_some()),
+    };
+    if module { t.module_base.checked_add(addr.checked_sub(t.image_base)?) } else { Some(addr) }
+}
+
+/// ParamField offsets already include the outer displacement. Only the
+/// architectural low-word operation wraps; never wrap a sampled byte span.
+fn project(base: u64, offset: i128, form: AddressArithmetic, span: u64, limit: u64) -> Option<u64> {
+    let start = match form {
+        AddressArithmetic::Native => i128::from(base) + offset,
+        AddressArithmetic::SignExtended { word, outer_offset } => {
+            let inner = i64::try_from(offset - i128::from(outer_offset)).ok()?;
+            let shift = 64 - word.bits();
+            let low = base.wrapping_add_signed(inner);
+            let signed = ((low << shift) as i64 >> shift) as u64;
+            i128::from(signed.wrapping_add_signed(outer_offset))
+        }
+    };
+    let start = u64::try_from(start).ok()?;
+    (start.checked_add(span)? <= limit).then_some(start)
+}
+
+fn snapshot_bytes(s: &Snapshot, mut start: u64, mut dst: &mut [u8]) -> Option<()> {
+    let first = s.memory.partition_point(|m| m.addr <= start).checked_sub(1)?;
+    for m in &s.memory[first..] {
+        let at = usize::try_from(start.checked_sub(m.addr)?).ok()?;
+        let src = m.bytes.get(at..)?;
+        let n = src.len().min(dst.len());
+        dst[..n].copy_from_slice(&src[..n]);
+        dst = &mut dst[n..];
+        if dst.is_empty() { return Some(()); }
+        start = start.checked_add(n as u64)?;
+    }
+    None
 }
 
 fn charge(left: &mut usize, n: usize) -> io::Result<()> {
@@ -62,122 +108,141 @@ fn charge(left: &mut usize, n: usize) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct Origins { pcs: BTreeSet<Pc>, inputs: BTreeSet<Input>, globals: BTreeSet<u64> }
+
 pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
-    fields: &mut BTreeMap<FieldKey, Field<'_>>) -> io::Result<()> {
+    fields: &mut BTreeMap<FieldKey, Field<'_>>) -> io::Result<Scope> {
     let mut left = MAX_JOIN;
-    let mut sources = BTreeMap::<FieldKey, BTreeSet<Pc>>::new();
+    let mut scope = Scope { provenance: LABEL, note: NOTE, truncated: t.truncated || t.supplement_truncated, unbound_vptr_samples: 0 };
+    let mut sources = BTreeMap::<FieldKey, Origins>::new();
     for &hit in &view.fields {
+        let origins = sources.entry(hit.key()).or_default();
+        origins.inputs.extend(hit.input);
+        origins.globals.extend(hit.address);
         // A routed hit's PC is a call, not the memory instruction.
-        if hit.dispatcher.is_none() && hit.binding.is_none() && let Some(pc) = hit.source {
-            sources.entry(hit.key()).or_default().insert(pc);
-        }
+        if hit.dispatcher.is_none() && hit.binding.is_none() && let Some(pc) = hit.source { origins.pcs.insert(pc); }
     }
-    let mut tables: BTreeSet<_> = view.methods.iter().map(|m| m.0).chain(view.stamps.iter().map(|s| s.stamp.table)).collect();
-    let mut sites = BTreeMap::<Pc, BTreeSet<Pc>>::new();
-    let mut inputs = BTreeMap::<Pc, Vec<String>>::new();
-    for &(entry, reg) in &view.inputs {
-        inputs.entry(entry).or_default().push(lookup.names.register(reg).to_string());
+    let contract = &lookup.index.header.semantic_contract;
+    let abi = lookup.names.abi;
+    let limit = abi.map_or(u64::MAX, |a| u64::MAX >> (64 - a.pointer_width.bits()));
+    let pointer_width = abi.map(|a| a.pointer_displacement.word_width(a.pointer_width).bits());
+    let mut tables = BTreeMap::<(u64, i64), BTreeSet<Input>>::new();
+    let mut inputs = BTreeMap::<Pc, Vec<(u16, String)>>::new();
+    for &input @ (entry, reg) in &view.inputs {
+        inputs.entry(entry).or_default().push((reg, lookup.names.register(reg).to_string()));
         if let Some(f) = lookup.atlas.row(lookup.index, entry) {
-            // An explicit :rN selector suppresses expansion into related
-            // methods. It does not erase this input's own table evidence.
-            if view.methods.is_empty() && view.stamps.is_empty() {
-                if lookup.names.abi.and_then(|a| a.args.first()).is_some_and(|r| r.0 == reg) {
-                    tables.extend(f.method_slots.iter().map(|s| s.0));
-                }
-                tables.extend(f.receiver_stamps.iter().filter(|s| !s.returned && s.register == reg).map(|s| s.table));
+            if abi.and_then(|a| a.args.first()).is_some_and(|r| r.0 == reg) {
+                for &(table, _) in &f.method_slots { tables.entry((table, 0)).or_default().insert(input); }
             }
-            for site in f.indirect_sites.iter().flatten() {
-                charge(&mut left, 1)?;
-                if let Some(pc) = site.source { sites.entry(pc).or_default().insert(entry); }
+            for s in &f.receiver_stamps {
+                if !s.returned && s.register == reg { tables.entry((s.table, s.offset)).or_default().insert(input); }
             }
         }
     }
-    let mut bases = BTreeSet::new();
+    let mut bases = BTreeMap::<Input, BTreeSet<u64>>::new();
     let mut probes = BTreeMap::<i128, Vec<_>>::new();
     for (&pc, rows) in &t.vptr_samples {
         for v in rows {
-            let known_table = matches!(v.vptr, Vptr::Module(table) if tables.contains(&table));
-            let known_site = t.exact(t.code(pc, v.site_context)).and_then(|at| sites.get(&at)).is_some_and(|owners| {
-                v.owner.map_or(owners.len() == 1, |o| t.exact(t.code(o, v.owner_context)).is_some_and(|p| owners.contains(&p)))
-            });
-            if !known_table && !(tables.is_empty() && known_site) { continue; }
-            bases.insert(v.receiver_addr);
-            // Generic probes read the receiver word. Keep the lack of an
-            // attested displacement explicit, even at offset zero.
-            probes.entry(i128::from(v.vptr_offset.unwrap_or(0))).or_default().push((pc, v));
+            let offset = v.vptr_offset.unwrap_or(0);
+            let bound = match v.vptr {
+                Vptr::Module(table) if contract.library_for(table).is_none() => tables.get(&(table, offset)),
+                Vptr::Module(_) | Vptr::External(_) => None,
+            };
+            let Some((bound, width)) = bound.zip(pointer_width) else { scope.unbound_vptr_samples += 1; continue };
+            let span = u64::from(width.div_ceil(8)) - 1;
+            let Some(address) = project(v.receiver_addr, offset.into(), AddressArithmetic::Native, span, limit) else {
+                scope.unbound_vptr_samples += 1;
+                continue;
+            };
+            charge(&mut left, bound.len())?;
+            for &input in bound { bases.entry(input).or_default().insert(v.receiver_addr); }
+            probes.entry(offset.into()).or_default().push((pc, v, address, bound));
         }
     }
     for c in t.call_samples.values().flatten() {
-        let Some(regs) = t.exact(t.code(c.callee, c.callee_context)).and_then(|p| inputs.get(&p)) else { continue };
+        let Some((entry, regs)) = t.exact(t.code(c.callee, c.callee_context)).and_then(|p| inputs.get_key_value(&p)) else { continue };
         charge(&mut left, regs.len())?;
-        bases.extend(regs.iter().filter_map(|reg| c.regs.get(reg).copied()).filter(|&v| v != 0));
+        for (reg, name) in regs {
+            if let Some(&v) = c.regs.get(name) && v != 0 { bases.entry((*entry,*reg)).or_default().insert(v); }
+        }
     }
     for s in t.snapshots.values() {
-        let Some(regs) = t.exact(t.snapshot_pc(s)).and_then(|p| inputs.get(&p)) else { continue };
+        let Some((entry, regs)) = t.exact(t.snapshot_pc(s)).and_then(|p| inputs.get_key_value(&p)) else { continue };
         charge(&mut left, regs.len())?;
-        bases.extend(regs.iter().filter_map(|reg| u64::from_str_radix(&s.regs.get(reg)?[2..], 16).ok()).filter(|&v| v != 0));
+        for (reg, name) in regs {
+            if let Some(raw) = s.regs.get(name) && let Ok(v) = u64::from_str_radix(&raw[2..], 16) && v != 0 {
+                bases.entry((*entry,*reg)).or_default().insert(v);
+            }
+        }
     }
-    let globals: BTreeSet<_> = view.global_base.and_then(|a| runtime(t, a)).into_iter().collect();
-    let empty = BTreeSet::new();
-    let pointer_width = lookup.names.abi.map(|abi| abi.pointer_displacement.word_width(abi.pointer_width).bits());
     let ranges: Vec<_> = t.mem_ranges.iter().flat_map(|(&pc, rows)| rows.iter().map(move |r| (pc, r))).collect();
     for (key, field) in fields {
         let mut a = Activity { provenance: LABEL, ..Default::default() };
-        let pcs = sources.get(key).unwrap_or(&empty);
+        let Origins { pcs, inputs, globals } = &sources[key];
         for &pc in pcs {
             a.hits = a.hits.checked_add(t.hits_at(pc).unwrap_or(0)).ok_or_else(|| io::Error::other("layout hit count overflow"))?;
         }
+        let len = usize::from(field.width.div_ceil(8));
+        let span = (len - 1) as u64;
         let mut observed = BTreeSet::new();
-        let candidates = match field.root {
-            "receiver" => &bases,
-            "global" => &globals,
-            _ => &BTreeSet::new(), // Never treat a pointer cell as its pointee.
-        };
-        if field.root == "receiver" && Some(field.width) == pointer_width && let Some(rows) = probes.get(&field.offset) {
-            charge(&mut left, rows.len())?;
-            for &(site, v) in rows {
-                observed.insert(v.receiver_addr);
-                a.vptr_samples += 1;
-                a.sample(|| Sample::Vptr { base: v.receiver_addr, site, value: v.vptr,
-                    offset_attested: v.vptr_offset.is_some(), at_load: v.vptr_at_load });
+        // Sort by effective address, not by input: a low-word extension can
+        // reverse the order or map several distinct bases to the same field.
+        let mut candidates = BTreeSet::new();
+        if field.stride != 0 {
+            a.projection_withheld = Some("strided field requires an element index");
+        } else if field.root == "global" {
+            let base = view.global_base.and_then(|anchor| runtime(contract, t, anchor, 0));
+            for &addr in globals {
+                if let Some(start) = runtime(contract, t, addr, span)
+                    && start.checked_add(span).is_some_and(|end| end <= limit) {
+                    candidates.insert((start, base.unwrap_or(start)));
+                }
+            }
+        } else if field.root == "receiver" {
+            for set in inputs.iter().filter_map(|input| bases.get(input)) {
+                charge(&mut left, set.len())?;
+                for &base in set {
+                    if let Some(start) = project(base, field.offset, field.arithmetic, span, limit) { candidates.insert((start, base)); }
+                }
+            }
+            if Some(field.width) == pointer_width && let Some(rows) = probes.get(&field.offset) {
+                for &(site, v, address, bound) in rows {
+                    charge(&mut left, bound.len().min(inputs.len()))?;
+                    if inputs.is_disjoint(bound) || !candidates.contains(&(address, v.receiver_addr)) { continue; }
+                    observed.insert(v.receiver_addr);
+                    a.vptr_samples += 1;
+                    a.sample(|| Sample::Vptr { base: v.receiver_addr, site, value: v.vptr,
+                        offset_attested: v.vptr_offset.is_some(), at_load: v.vptr_at_load });
+                }
             }
         }
-        let len = usize::from(field.width.div_ceil(8));
-        let span = i128::from(field.width.div_ceil(8)) - 1;
         charge(&mut left, ranges.len())?;
         for &(site, range) in &ranges {
-            let clamp = |x: i128| x.clamp(0, i128::from(u64::MAX)) as u64;
-            let lo = clamp(i128::from(range.min_addr) - field.offset - span);
-            let hi = clamp(i128::from(range.max_addr) - field.offset);
             let mut matched = false;
-            for &base in candidates.range(lo..=hi) {
+            for &(start, base) in candidates.range((range.min_addr.saturating_sub(span), 0)..=(range.max_addr, u64::MAX)) {
                 charge(&mut left, 1)?;
-                let Ok(start) = u64::try_from(i128::from(base) + field.offset) else { continue };
-                let Ok(end) = u64::try_from(i128::from(start) + span) else { continue };
-                if !overlaps(range, start, end) { continue; }
+                if !overlaps(range, start, start + span) { continue; }
                 matched = true;
                 observed.insert(base);
-                a.sample(|| Sample::Range { base, site, write: range.write, min_addr: range.min_addr, max_addr: range.max_addr });
+                a.sample(|| Sample::Range { base, address: start, site, write: range.write, min_addr: range.min_addr, max_addr: range.max_addr });
             }
-            if matched || candidates.is_empty() && t.exact(t.code(site, range.context)).is_some_and(|p| pcs.contains(&p)) {
+            if matched {
                 if range.write { a.write_ranges += 1; } else { a.read_ranges += 1; }
-            }
+            } else if t.exact(t.code(site, range.context)).is_some_and(|p| pcs.contains(&p)) { a.pc_only_ranges += 1; }
         }
         if len <= MAX_BYTES && field.width.is_multiple_of(8) && !t.snapshots.is_empty() {
             charge(&mut left, candidates.len().saturating_mul(t.snapshots.len()))?;
-            for &base in candidates {
-                let Ok(start) = u64::try_from(i128::from(base) + field.offset) else { continue };
+            let mut bytes = [0; MAX_BYTES];
+            for &(start, base) in &candidates {
                 for (id, s) in &t.snapshots {
-                    let Some(i) = s.memory.partition_point(|m| m.addr <= start).checked_sub(1) else { continue };
-                    let m = &s.memory[i];
-                    let Ok(at) = usize::try_from(start - m.addr) else { continue };
-                    let Some(bytes) = m.bytes.get(at..).and_then(|tail| tail.get(..len)) else { continue };
+                    if snapshot_bytes(s, start, &mut bytes[..len]).is_none() { continue; }
                     observed.insert(base);
                     a.sample(|| {
                         use std::fmt::Write as _;
                         let mut bytes_hex = String::with_capacity(len * 2);
-                        for b in bytes { write!(bytes_hex, "{b:02x}").expect("string write"); }
-                        Sample::Snapshot { base, id: id.clone(), bytes_hex }
+                        for b in &bytes[..len] { write!(bytes_hex, "{b:02x}").expect("string write"); }
+                        Sample::Snapshot { base, address: start, id: id.clone(), bytes_hex }
                     });
                 }
             }
@@ -185,5 +250,5 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
         a.instances = observed.len();
         field.runtime = Some(Box::new(a));
     }
-    Ok(())
+    Ok(scope)
 }

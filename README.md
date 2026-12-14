@@ -286,6 +286,8 @@ effects; a possible clobber is not a definite result.
   data, not proof premises.
 - `trace-diff --include TRACE... [--exclude TRACE...] [--min-hits N] [--index INDEX]`
   isolates observed functions, PCs, transfers, receiver probes and memory ranges.
+  With `--index`, each matched function also lists its static `--field-deps`
+  effects, writers, global accesses and call counts, including unsourced calls.
   Use `why --indirect-site --trace FILE --verify` to check nominations against
   recorded static premises, and `query INDEX --layout SELECTOR --trace FILE`
   for observed-runtime field activity and optional `--snapshot FILE` values.

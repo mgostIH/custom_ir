@@ -68,6 +68,12 @@ struct Hit {
     type_hint: Option<FieldType>,
     guarded: bool,
     stride: i64,
+    #[serde(skip_serializing_if = "crate::native")]
+    arithmetic: crate::AddressArithmetic,
+    #[serde(skip)]
+    input: Option<(Pc, u16)>,
+    #[serde(skip)]
+    address: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dispatcher: Option<Pc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,7 +160,8 @@ impl Atlas {
                         cell: storage,
                         width: field.width, write: access.write, function: site.function.entry, source: access.source,
                         provenance: "direct", register: None, site: access.site, type_hint: access.type_hint, guarded: access.guarded,
-                        stride: field.stride, dispatcher: None, binding: None, field: None, route: None, tail: None };
+                        stride: field.stride, arithmetic: Default::default(), input: None, address: access.direct_addr(),
+                        dispatcher: None, binding: None, field: None, route: None, tail: None };
                     if let Some(via) = site.via_call {
                         // A placement alone never makes the caller a reader or
                         // writer. Keep the actual operation and its binding.
@@ -394,8 +401,10 @@ impl<'a> Lookup<'a, '_> {
                         if p.register != arg.register { continue; }
                         let route = route(p, edge);
                         if matches!(route, Route::Excluded) { continue; }
-                        let Some(relative) = base.project_field(p.arithmetic, p.offset) else { continue };
+                        let Some((relative, form)) = base.project_field_form(p.arithmetic, p.offset) else { continue };
                         let mut hit = parameter(callee.entry, p, n, relative.into());
+                        hit.input = Some((owner, reg));
+                        hit.arithmetic = form;
                         hit.binding = Some((owner, Some(edge.source)));
                         view.fields.insert(hit);
                         if matches!(route, Route::Matched) { view.fields.insert(hit.routed(owner, edge.source, j)); }
@@ -414,7 +423,7 @@ impl<'a> Lookup<'a, '_> {
                 view.fields.insert(Hit { offset: stamp.offset.into(), root: "receiver", cell: None, width,
                     write: true, function: stamp.writer, source: Some(stamp.store), provenance: "direct", register: Some(stamp.register),
                     site: None, type_hint: None, guarded: stamp.stack_frame, stride: 0, dispatcher: None, binding: None,
-                    field: None, route: None, tail: None });
+                    arithmetic: Default::default(), input: Some((s.owner, stamp.register)), address: None, field: None, route: None, tail: None });
             }
         }
         view.fields.retain(|h| direction.accepts(h.write) && offset.is_none_or(|o| h.offset == o));
@@ -454,7 +463,8 @@ impl<'a> Lookup<'a, '_> {
 fn parameter(function: Pc, p: &ParamField, field: usize, offset: i128) -> Hit {
     Hit { offset, root: "receiver", cell: None, width: p.width, write: p.write, function, source: p.source,
         provenance: "direct", register: Some(p.register), site: Some(p.site), type_hint: p.type_hint,
-        guarded: p.guarded, stride: 0, dispatcher: None, binding: None, field: Some(field), route: None, tail: None }
+        guarded: p.guarded, stride: 0, arithmetic: p.arithmetic, input: Some((function, p.register)),
+        address: None, dispatcher: None, binding: None, field: Some(field), route: None, tail: None }
 }
 
 #[derive(Serialize)]
@@ -536,10 +546,10 @@ struct Shape<'a> {
     shape: &'a str,
 }
 
-type FieldKey = (i128, &'static str, Option<CellStorage>, u16, i64);
+type FieldKey = (i128, &'static str, Option<CellStorage>, u16, i64, crate::AddressArithmetic);
 
 impl Hit {
-    fn key(self) -> FieldKey { (self.offset, self.root, self.cell, self.width, self.stride) }
+    fn key(self) -> FieldKey { (self.offset, self.root, self.cell, self.width, self.stride, self.arithmetic) }
 }
 
 #[derive(Serialize)]
@@ -550,6 +560,8 @@ struct Field<'a> {
     cell: Option<CellStorage>,
     width: u16,
     stride: i64,
+    #[serde(skip_serializing_if = "crate::native")]
+    arithmetic: crate::AddressArithmetic,
     type_hints: BTreeSet<FieldType>,
     readers: Vec<AccessRow<'a>>,
     writers: Vec<AccessRow<'a>>,
@@ -569,7 +581,7 @@ impl Lookup<'_, '_> {
         let mut fields = BTreeMap::new();
         for &hit in &view.fields {
             let field = fields.entry(hit.key()).or_insert_with(|| Field { offset: hit.offset, root: hit.root, cell: hit.cell, width: hit.width,
-                stride: hit.stride, type_hints: BTreeSet::new(), readers: Vec::new(), writers: Vec::new(), runtime: None });
+                stride: hit.stride, arithmetic: hit.arithmetic, type_hints: BTreeSet::new(), readers: Vec::new(), writers: Vec::new(), runtime: None });
             field.type_hints.extend(hit.type_hint);
             let top = if hit.write { &mut field.writers } else { &mut field.readers };
             if top.iter().filter(|r| r.hit.provenance == hit.provenance).count() < 5
@@ -577,7 +589,7 @@ impl Lookup<'_, '_> {
                 top.push(self.access(hit));
             }
         }
-        if let Some(trace) = options.trace { live::annotate(self, view, trace, &mut fields)?; }
+        let runtime = options.trace.map(|trace| live::annotate(self, view, trace, &mut fields)).transpose()?;
         if options.json {
             #[derive(Serialize)]
             struct Layout<'a> {
@@ -597,12 +609,13 @@ impl Lookup<'_, '_> {
             }).collect();
             crate::display::write_address_json(out, &Layout { query: "layout", selector, scope: SCOPE, installations,
                 truncated: self.atlas.truncated, methods: &view.methods, retypd: shapes, fields: fields.into_values().collect(),
-                runtime: options.trace.map(live::Scope::new) })?;
+                runtime })?;
             return writeln!(out);
         }
         writeln!(out, "Layout {selector}\n{SCOPE}")?;
-        if let Some(trace) = options.trace {
-            writeln!(out, "observed-runtime: {} (truncated={})", live::NOTE, trace.truncated)?;
+        if let Some(runtime) = runtime {
+            writeln!(out, "observed-runtime: {} (truncated={}, unbound_vptr_samples={})",
+                runtime.note, runtime.truncated, runtime.unbound_vptr_samples)?;
         }
         if self.atlas.truncated { writeln!(out, "Image field or slot inventory truncated")?; }
         for s in &view.stamps {

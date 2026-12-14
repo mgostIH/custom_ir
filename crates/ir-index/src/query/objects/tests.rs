@@ -74,6 +74,103 @@ fn live_fields_bound_probes_and_do_not_mix_unrelated_tables_or_relocate_receiver
     Ok(())
 }
 
+fn live(index: &Index, selector: &str, records: Value) -> Result<Value,String> {
+    let c = &index.header.semantic_contract;
+    let doc = json!({"trace_version":2,"image_sha1":c.sha1,"module_base":0x1000,"records":records});
+    let trace = crate::trace::Trace::parse(&doc.to_string(),&c.sha1,c.placement.load_base())?.bind_isa(&c.isa)?;
+    let mut out = Vec::new();
+    index.query_with_options("--layout",Some(selector),&mut out,None,None,
+        QueryOptions { json:true,trace:Some(&trace),..Default::default() })?;
+    serde_json::from_slice(&out).map_err(|e| e.to_string())
+}
+
+#[test]
+fn cartridge_ram_is_fixed_and_snapshot_reads_require_contiguous_coverage() -> Result<(),String> {
+    let mut f = function(0x0800_0100,"Read");
+    f.accesses = vec![global(0x0200_0000,4),global(0x0300_0010,0),global(0x0800_0200,0)];
+    let mut idx = index(vec![f]);
+    idx.header.semantic_contract.placement = crate::ImagePlacement::Cartridge { load_base:0x0800_0000 };
+    idx.header.semantic_contract.memory_regions = crate::GlobalRegion::gba().to_vec();
+    for (selector,addr) in [("0x2000004",0x0200_0004),("0x3000010",0x0300_0010),("0x8000200",0x1200)] {
+        let layout = live(&idx,selector,json!([
+            {"kind":"mem_range","pc_rva":260,"min_addr":addr,"max_addr":addr+3,"write":false},
+            {"kind":"snapshot","id":"adjacent","entry_rva":0,"regs":{},"memory":[
+                {"addr":addr,"bytes_hex":"01","writable":true},{"addr":addr+1,"bytes_hex":"020304","writable":true}]},
+            {"kind":"snapshot","id":"gap","entry_rva":0,"regs":{},"memory":[
+                {"addr":addr,"bytes_hex":"aa","writable":true},{"addr":addr+2,"bytes_hex":"bbccdd","writable":true}]}
+        ]))?;
+        let activity = &layout["fields"][0]["runtime"];
+        assert_eq!(activity["read_ranges"],1,"{layout}");
+        assert_eq!(activity["samples"][1]["bytes_hex"],"01020304");
+        assert_eq!(activity["samples"][1]["address"],addr);
+        assert_eq!(activity["samples"].as_array().expect("samples").len(),2);
+    }
+    Ok(())
+}
+
+#[test]
+fn unbound_receiver_and_pc_coincidence_are_not_field_intersections() -> Result<(),String> {
+    let mut f = function(0x100,"Method");
+    f.param_fields = vec![field(0,0),field(1,0)];
+    f.method_slots = vec![(0x500,0)];
+    f.indirect_sites = Some(vec![crate::IndirectRecord { source:Some(pc(0x108)),block:Some(1),kind:crate::SiteKind::ComputedCall,
+        origin:crate::SiteOrigin::Unclassified,completeness:crate::Completeness::Open,location:None,reason:None,
+        targets:vec![],evidence:Default::default() }]);
+    let idx = index(vec![f]);
+    for selector in ["Method:r0","Method:r1"] {
+        let layout = live(&idx,selector,json!([
+            {"kind":"vptr_sample","site_rva":264,"site_context":0,"receiver_addr":4096,"vptr_rva":1280},
+            {"kind":"vptr_sample","site_rva":264,"site_context":0,"receiver_addr":"0xffffffff","vptr_rva":1280},
+            {"kind":"mem_range","pc_rva":264,"context":0,"min_addr":4096,"max_addr":4099,"write":false},
+            {"kind":"mem_range","pc_rva":264,"context":0,"min_addr":42,"max_addr":45,"write":true}
+        ]))?;
+        let activity = &layout["fields"][0]["runtime"];
+        let expected = usize::from(selector == "Method:r0");
+        assert_eq!(activity["vptr_samples"],expected);
+        assert_eq!(layout["runtime"]["unbound_vptr_samples"],2-expected);
+        assert_eq!(activity["read_ranges"],expected);
+        assert_eq!(activity["write_ranges"],0);
+        assert_eq!(activity["pc_only_ranges"],2-expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn strided_storage_never_displays_unwitnessed_element_zero() -> Result<(),String> {
+    let mut f = function(0x100,"Array");
+    f.accesses.push(Access { stride:8,bounds:Some((1,2)),..global(0x4000,0) });
+    let layout = live(&index(vec![f]),"0x4000",json!([
+        {"kind":"snapshot","id":"s","entry_rva":0,"regs":{},"memory":[{"addr":20480,"bytes_hex":"00010203","writable":true}]},
+        {"kind":"mem_range","pc_rva":264,"context":0,"min_addr":20480,"max_addr":20483,"write":true}
+    ]))?;
+    let field = &layout["fields"][0];
+    assert_eq!(field["stride"],8,"{layout}");
+    assert!(field["runtime"]["projection_withheld"].is_string());
+    assert_eq!(field["runtime"]["samples"],json!([]));
+    Ok(())
+}
+
+#[test]
+fn mips_field_uses_sign_extended_inner_sum_before_outer_displacement() -> Result<(),String> {
+    let mut f = function(0x100,"Receiver");
+    f.inputs = vec![4];
+    f.param_fields = vec![ParamField { arithmetic:crate::AddressArithmetic::SignExtended {
+        word:ir_core::ast::Width::B32,outer_offset:4 },..field(4,8) }];
+    let mut idx = index(vec![f]);
+    idx.header.semantic_contract = SemanticContract::new(&"a".repeat(40),"mips",arch_mips::O32.name,Default::default());
+    let name = idx.query_names(None,None).register(4).to_string();
+    let layout = live(&idx,"Receiver:r4",json!([
+        {"kind":"call_sample","site_rva":4,"callee_rva":256,"callee_context":0,"regs":{(name):"0x7ffffffc"}},
+        {"kind":"mem_range","pc_rva":264,"min_addr":"0xffffffff80000004","max_addr":"0xffffffff80000007","write":true},
+        {"kind":"snapshot","id":"s","entry_rva":0,"regs":{},"memory":[
+            {"addr":"0x80000004","bytes_hex":"00010203","writable":true},
+            {"addr":"0xffffffff80000004","bytes_hex":"f0f1f2f3","writable":true}]}
+    ]))?;
+    let activity = &layout["fields"][0]["runtime"];
+    assert_eq!(activity["write_ranges"],1,"{layout}");
+    assert_eq!(activity["samples"][1]["bytes_hex"],"f0f1f2f3");
+    Ok(())
+}
 #[test]
 fn symbol_identity_never_expands_physical_query_coverage() -> Result<(), String> {
     let mut writer = function(0x1000, "Writer");

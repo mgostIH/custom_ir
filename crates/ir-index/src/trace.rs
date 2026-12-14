@@ -206,6 +206,8 @@ pub struct Trace {
     pub module_base: u64,
     pub image_base: u64,
     pub truncated: bool,
+    // Only consumers of the supplemental memory depend on its completeness.
+    pub(crate) supplement_truncated: bool,
     pub edges: BTreeMap<u64, BTreeMap<Edge, u64>>,
     pub hits: BTreeMap<u64, u64>,
     pub contextual_hits: BTreeMap<Pc, u64>,
@@ -531,6 +533,7 @@ impl Trace {
                 .map(|m| m.bytes.len()).sum::<usize>() > MAX_TOTAL_MEMORY {
             return Err("combined snapshots exceed trace caps".into());
         }
+        self.supplement_truncated |= other.truncated;
         self.snapshots.extend(other.snapshots);
         Ok(())
     }
@@ -577,7 +580,7 @@ impl Trace {
         let module_base = header.module_base.get()?;
         let trace = Self { isa, image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
             trace_version: header.trace_version, call_samples: BTreeMap::new(), mem_ranges: BTreeMap::new(), vptr_samples: BTreeMap::new(),
-            truncated: header.truncated,
+            truncated: header.truncated, supplement_truncated: false,
             contextual_hits: BTreeMap::new(),
             edges: BTreeMap::new(), hits: BTreeMap::new(), snapshots: BTreeMap::new(), observations: BTreeMap::new() };
         Ok(trace)

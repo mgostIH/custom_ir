@@ -42,6 +42,14 @@ impl SemanticContract {
         }
     }
 
+    /// Synthetic export windows name another image, not main-module RVAs.
+    pub fn library_for(&self, pc: u64) -> Option<&LinkedLibrary> {
+        self.linked_exports.iter().find(|lib| {
+            let p = lib.placement;
+            pc.checked_sub(p.window).is_some_and(|off| off < p.end - p.start)
+        })
+    }
+
     pub fn has_declarations(&self) -> bool {
         !self.declared.is_empty() || self.linked_exports.iter().any(|library| library.declared)
     }

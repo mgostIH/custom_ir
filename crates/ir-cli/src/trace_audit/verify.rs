@@ -2,6 +2,7 @@
 //! a witness into flow analysis, or infer joint events from adjacent samples.
 use super::{Completeness, FlowLoss, Index, IndirectRecord, Pc, Row, Status, Trace, Witness, Value, json};
 use serde::Serialize;
+use super::{Nomination, Vptr};
 
 #[derive(Serialize)]
 #[serde(tag = "kind")]
@@ -16,7 +17,7 @@ enum Verdict<'a> {
         writer: Option<&'a ir_index::FieldWriter>,
     },
     BlockedBy { blocker: Block<'a>, pc: Option<Pc>, coordinate: &'static str },
-    StaticConflict { target: Pc, bound: Completeness },
+    StaticConflict { target: Option<Pc>, bound: Completeness },
 }
 
 #[derive(Serialize)]
@@ -39,8 +40,27 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
     // A site may have many installations of the same target. In that case
     // leave the complete inventory on the site; never select one by order.
     let mut writers = std::collections::BTreeMap::new();
-    for writer in &evidence.writers {
-        writers.entry(writer.target).and_modify(|unique| *unique = None).or_insert(Some(writer));
+    if !evidence.writers_truncated && !evidence.writers.is_empty()
+        && let Some(slot) = evidence.slot && let Some(offset) = slot.vptr {
+        for writer in &evidence.writers {
+            let Some(table) = writer.base.checked_sub_signed(slot.offset) else { continue };
+            if writer.stride != 0 || writer.count != Some(1) || writer.parameter.is_some() { continue; }
+            writers.entry((writer.target, table)).and_modify(|unique| *unique = None).or_insert(Some(writer));
+        }
+        // A displayed store may have been joined by target or by shape.
+        // Only a certificate for this installation binds it to the load.
+        let mut owners: std::collections::BTreeMap<_, _> = writers.values().flatten().map(|w| (w.function, None)).collect();
+        for f in &index.functions {
+            if let Some(owner) = owners.get_mut(&f.entry) { *owner = Some(f); }
+        }
+        writers.retain(|&(_, table), w| {
+            let Some(w) = *w else { return false };
+            let Some(f) = owners[&w.function] else { return false };
+            f.receiver_stamps.iter().any(|s| !s.returned && s.offset == offset && s.table == table
+                && s.writer == w.function && Some(s.store) == w.source)
+                || f.fresh_stores.iter().any(|s| s.receiver_offset == offset && s.table == table && Some(s.source) == w.source
+                    && s.block == w.block && s.instruction == w.instruction)
+        });
     }
     let blocked = |reason| Verdict::BlockedBy { blocker: Block::Other(reason), pc: site.source, coordinate: "site" };
     let diagnose = |row: &Row<'_>| {
@@ -48,9 +68,10 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
             return blocked("ambiguous_owner_or_context");
         }
         let destination = row.witness.target().and_then(|n| trace.exact(trace.code(n, row.witness.contexts().1)));
-        let target = destination.or(row.slot_target);
+        let target = destination.or(row.slot_target.filter(|_| row.witness.target().is_none()));
+        if row.nomination == Nomination::LinkedWindow { return blocked("unbound_linked_image_placement"); }
         if site.completeness == Completeness::Exhaustive && row.root_witnessed && evidence.boot_memory.is_none()
-            && let Some(target) = target && !site.targets.contains(&target) {
+            && row.nomination == Nomination::Disjoint {
             return Verdict::StaticConflict { target, bound: site.completeness };
         }
         if site.completeness == Completeness::Open {
@@ -62,11 +83,16 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
         }
         if row.status == Status::Discrepancy { return blocked("static_premise_disagrees_with_observation"); }
         let Some(target) = target else { return blocked("unverified_vptr_load_or_slot"); };
-        if !site.targets.contains(&target) {
+        if row.nomination == Nomination::Disjoint {
             return blocked(if site.completeness != Completeness::Exhaustive { "outside_non_exhaustive_inventory" }
                 else if !row.root_witnessed { "unwitnessed_owner" } else { "conditional_boot_memory" });
         }
-        let writer = writers.get(&target).copied().flatten();
+        if row.nomination != Nomination::Supported { return blocked("no_independent_static_derivation"); }
+        let writer = match row.witness.pointer() {
+            Some((Vptr::Module(table), Some(offset), true)) if row.slot_target == Some(target)
+                && evidence.slot.is_some_and(|slot| slot.vptr == Some(offset)) => writers.get(&(target,table)).copied().flatten(),
+            _ => None,
+        };
         Verdict::CorroboratedWithPremise { target, requires_entry: (!row.root_witnessed).then_some(owner),
             completeness: site.completeness, premise: evidence.conditions, writer }
     };
@@ -94,4 +120,83 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
             "linked_table":evidence.linked_table,"linked_exports":evidence.linked_exports,
             "parameter_table":evidence.parameter_table,"writer_accounting":evidence.writer_accounting,
             "fat_pointer":evidence.fat_pointer,"boot_memory":evidence.boot_memory,"frontier":loss}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_index::{EdgeKind, FunctionSummary, Header, SemanticContract, SiteKind, SiteOrigin};
+
+    fn fixture() -> Index {
+        let owner = Pc(1,0x100);
+        let target = Pc(1,0x200);
+        let site = IndirectRecord { source:Some(owner),block:Some(0),kind:SiteKind::ComputedCall,
+            origin:SiteOrigin::TableRun,completeness:Completeness::Corroborated,location:None,
+            targets:vec![target],reason:None,evidence:Default::default() };
+        let edge = ir_index::CallEdge { source:owner,target,kind:EdgeKind::TraceCall,reads:None,location:None,args:vec![] };
+        Index { header: Header { semantic_contract:SemanticContract::new(&"a".repeat(40),"gba","",Default::default()),
+            ..Default::default() }, functions:vec![FunctionSummary { entry:owner,calls:vec![edge],
+                indirect_sites:Some(vec![site]),..Default::default() }], ..Default::default() }
+    }
+
+    fn verdict(index: &Index, record: Value) -> Value {
+        let c = &index.header.semantic_contract;
+        let doc = json!({"trace_version":2,"image_sha1":c.sha1,"module_base":0,"records":[record]});
+        let trace = Trace::parse(&doc.to_string(),&c.sha1,0).expect("trace").bind_isa(&c.isa).expect("isa");
+        let f = &index.functions[0];
+        let site = &f.indirect_sites.as_ref().expect("site")[0];
+        let rows = super::super::compare(index,&trace,Some((f.entry,site))).expect("compare").rows;
+        report(index,&trace,f.entry,site,None,&rows)["verdicts"][0].take()
+    }
+
+    #[test]
+    fn trace_candidate_needs_an_independent_target_specific_derivation() {
+        let mut index = fixture();
+        let edge = json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":512,"dst_context":1,
+            "edge_kind":"indirect_call","count":1});
+        let mut support = index.functions[0].calls[0].clone();
+        support.kind = EdgeKind::StaticCall;
+        support.target = Pc(1,0x204);
+        index.functions[0].calls.push(support);
+        assert_eq!(verdict(&index,edge.clone())["blocker"],"no_independent_static_derivation");
+        index.functions[0].calls[1].target = Pc(1,0x200);
+        assert_eq!(verdict(&index,edge)["kind"],"CorroboratedWithPremise");
+    }
+
+    #[test]
+    fn partial_target_can_disprove_but_not_establish_membership() {
+        let mut index = fixture();
+        index.functions[0].indirect_sites.as_mut().expect("site")[0].completeness = Completeness::Exhaustive;
+        for isa in ["gba","mips"] {
+            index.header.semantic_contract.isa = isa.into();
+            for (dst, expected) in [(0x200,"BlockedBy"),(0x204,"StaticConflict")] {
+                let v = verdict(&index,json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":dst,
+                    "edge_kind":"indirect_call","count":1}));
+                assert_eq!(v["kind"],expected,"{v}");
+                assert!(v["target"].is_null());
+                assert_eq!(v["target_pc"],dst);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_target_does_not_identify_a_writer() {
+        let mut index = fixture();
+        let target = Pc(1,0x200);
+        let stamp = ir_analysis::codeptr::flow::Stamp { returned:false,register:0,offset:8,table:0x1000,
+            writer:Pc(1,0x100),store:Pc(1,0x102),stack_frame:false,open_call_preservation:false };
+        index.functions[0].receiver_stamps.push(stamp);
+        index.functions.push(FunctionSummary { entry:target,method_slots:vec![(0x1000,1),(0x2000,1)],..Default::default() });
+        let evidence = &mut index.functions[0].indirect_sites.as_mut().expect("site")[0].evidence;
+        evidence.slot = Some(ir_index::DispatchSlot { offset:4,vptr:Some(8) });
+        evidence.writers.push(ir_index::FieldWriter { function:stamp.writer,source:Some(stamp.store),block:0,instruction:1,
+            target,base:0x1004,stride:0,count:Some(1),parameter:None,conditions:Default::default() });
+        for (table,offset,truncated,expected) in [(0x1000,8,false,true),(0x2000,8,false,false),(0x1000,4,false,false),(0x1000,8,true,false)] {
+            index.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.writers_truncated = truncated;
+            let v = verdict(&index,json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":512,"dst_context":1,
+                "edge_kind":"indirect_call","count":1,"vptr_rva":table,"vptr_offset":offset,"vptr_at_load":true}));
+            assert_eq!(v["kind"],"CorroboratedWithPremise","{v}");
+            assert_eq!(v["writer"].is_object(),expected,"{v}");
+        }
+    }
 }

@@ -789,6 +789,59 @@ fn trace_diff_subtracts_keys_after_rebasing_and_merges_sample_channels_once() {
 }
 
 #[test]
+fn folded_machine_calls_do_not_change_trace_keys_or_pass_a_false_threshold() {
+    let dir = TempDir::new();
+    let (index, trace, excluded) = (dir.join("index"), dir.join("trace"), dir.join("excluded"));
+    let sha = "e".repeat(40);
+    let owner = Pc(0,0x100);
+    let pc = Pc(0,0x108);
+    let target = Pc(0,0x200);
+    let site = ir_index::IndirectRecord { source:Some(pc),block:Some(0),kind:ir_index::SiteKind::ComputedCall,
+        origin:ir_index::SiteOrigin::Constant,completeness:ir_index::Completeness::Exhaustive,
+        location:None,reason:None,targets:vec![target],evidence:Default::default() };
+    let archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha,"x86","sysv",
+        ir_index::ImagePlacement::Elf64 { mode:ir_index::ElfPlacement::PositionIndependent,load_base:0,
+            relro:ir_index::RelroModel::NotAssumed,pltgot:ir_index::PltGotModel::BoundPltMutableResolverSlots }), ..Default::default() },
+        functions: vec![FunctionSummary { entry:owner,name:"owner".into(),blocks:2,ops:3,
+            calls:vec![ir_index::CallEdge { source:pc,target,kind:ir_index::EdgeKind::Direct,reads:None,location:None,args:vec![] }],
+            call_facts:ir_index::trace::CallFacts { direct:vec![(0,target,Some(pc))],..Default::default() },
+            indirect_sites:Some(vec![site.clone(),ir_index::IndirectRecord { source:None,block:Some(1),..site }]),
+            transitive_globals:ir_index::GlobalFootprint::unknown(),..Default::default() },
+            FunctionSummary { entry:target,name:"callee".into(),blocks:1,ops:1,..Default::default() }], ..Default::default() };
+    archive.write(File::create(&index).expect("index")).expect("folded index");
+    let sample = json!({"kind":"call_sample","site_rva":pc.1,"callee_rva":target.1,"regs":{"rdi":42}});
+    let sample_only = json!({"trace_version":2,"arch":"x86","image_sha1":sha,"module_base":0,"records":[sample]});
+    let mut capture = sample_only.clone();
+    capture["records"].as_array_mut().expect("observations").push(json!({"kind":"edge","src_rva":pc.1,"dst_rva":target.1,
+        "edge_kind":"indirect_call","owner_rva":owner.1,"count":1}));
+    fs::write(&trace,capture.to_string()).expect("capture");
+    fs::write(&excluded,sample_only.to_string()).expect("exclusion");
+    let (index,trace,excluded) = (path_text(&index),path_text(&trace),path_text(&excluded));
+    let mut mcp = Client::start(&["--index",index]);
+    let plain: Value = serde_json::from_str(&cli_output(&["trace-diff","--include",trace,"--format","json"])).expect("plain");
+    for (min, subtract) in [(1,false),(2,false),(1,true)] {
+        let n = min.to_string();
+        let mut args = vec!["trace-diff","--index",index,"--include",trace,"--format","json","--min-hits",&n];
+        let mut params = json!({"include":[capture],"format":"json","min_hits":min});
+        if subtract { args.extend(["--exclude",excluded]); params["exclude"] = json!([sample_only]); }
+        let cli = cli_output(&args);
+        assert_tool_bytes(&mcp.tool("trace_diff",params,false), &cli);
+        let report: Value = serde_json::from_str(&cli).expect("folded");
+        if min == 1 && !subtract {
+            assert_eq!(report["indirect_edges"], plain["indirect_edges"]);
+            assert_eq!(report["indirect_edges"][0]["hits"],1);
+            assert_eq!(report["functions"][0]["static"]["call_sites"],2);
+            assert_eq!(report["functions"][0]["static"]["unsourced_call_sites"],1);
+            assert_eq!(report["functions"][1]["hits"],1);
+        } else {
+            assert_eq!(report["indirect_edges"],json!([]));
+            assert!(!report["functions"].as_array().expect("functions").iter().any(|f| f["pc"] == target.1));
+        }
+    }
+    mcp.finish();
+}
+
+#[test]
 fn trace_feedback_is_presentation_only_and_identical_in_mcp() {
     use ir_index::{Completeness, IndirectRecord, SiteKind, SiteOrigin};
     let dir = TempDir::new();
@@ -814,12 +867,17 @@ fn trace_feedback_is_presentation_only_and_identical_in_mcp() {
         ir_index::ImagePlacement::Elf64 { mode:ir_index::ElfPlacement::PositionIndependent,load_base:0x5000,
             relro:ir_index::RelroModel::NotAssumed,pltgot:ir_index::PltGotModel::BoundPltMutableResolverSlots }), ..Default::default() },
         functions: vec![FunctionSummary { entry:pc(0),name:"owner".into(),blocks:1,ops:3,indirect_sites:Some(sites),
+            calls:vec![ir_index::CallEdge { source:pc(16),target:pc(256),kind:ir_index::EdgeKind::IndirectField,
+                args:vec![],location:None,reads:None }],
             diagnostics:vec![format!("value-flow-open {}",serde_json::to_string(&loss).expect("frontier"))],
             transitive_globals:ir_index::GlobalFootprint::unknown(),..Default::default() },
             FunctionSummary { entry:pc(256),name:"method".into(),blocks:1,ops:2,inputs:vec![7],method_slots:vec![(0x6000,0)],
                 param_fields:vec![ir_index::ParamField { site:(0,0),register:7,offset:8,width:32,write:false,
                     arithmetic:Default::default(),source:Some(pc(260)),type_hint:Some(ir_index::FieldType::Ptr),
-                    guarded:false,guards:vec![] }],..Default::default() }], ..Default::default() };
+                    guarded:false,guards:vec![] }, ir_index::ParamField { site:(0,1),register:7,offset:16,width:32,write:true,
+                    arithmetic:Default::default(),source:Some(pc(264)),type_hint:None,guarded:false,guards:vec![] }],
+                field_deps:vec![ir_index::FieldDep { write:ir_index::FieldRef::Parameter(1),read:Some(ir_index::FieldRef::Parameter(0)),
+                    effect:ir_index::Mutation::AffineDec,amount:2 }], ..Default::default() }], ..Default::default() };
     archive.write(File::create(&index).expect("archive")).expect("write fixture");
     let original = fs::read(&index).expect("original");
     records.push(json!({"kind":"hit","rva":260,"count":9}));
@@ -830,9 +888,10 @@ fn trace_feedback_is_presentation_only_and_identical_in_mcp() {
     records.push(json!({"kind":"mem_range","pc_rva":260,"min_addr":32768,"max_addr":32784,"stride":16,"write":false}));
     let capture = json!({"trace_version":2,"arch":"x86_64","image_sha1":sha,"module_base":65536,"records":records});
     fs::write(&trace,capture.to_string()).expect("capture");
-    let snapshot = json!({"trace_version":2,"image_sha1":sha,"module_base":65536,"records":[
+    let snapshot = json!({"trace_version":2,"image_sha1":sha,"module_base":65536,"truncated":true,"records":[
         {"kind":"snapshot","entry_rva":0,"id":"s","regs":{},"memory":[
-            {"addr":"0x8008","bytes_hex":"11223344","writable":true},{"addr":"0x9008","bytes_hex":"aabbccdd","writable":true}]}]});
+            {"addr":"0x8008","bytes_hex":"1122","writable":true},{"addr":"0x800a","bytes_hex":"3344","writable":false},
+            {"addr":"0x9008","bytes_hex":"aabbccdd","writable":true}]}]});
     fs::write(&snap,snapshot.to_string()).expect("snapshot");
     let (index,trace,snap) = (path_text(&index),path_text(&trace),path_text(&snap));
     let mut mcp = Client::start(&["--index",index,"--trace",trace,"--snapshot",snap]);
@@ -844,6 +903,13 @@ fn trace_feedback_is_presentation_only_and_identical_in_mcp() {
     assert_eq!(facts["name"],"owner");
     assert_eq!(facts["indirect_sites"],3);
     assert_eq!(facts["call_sites"],3);
+    let dep = &diff["functions"][1]["static"]["field_deps"][0];
+    assert_eq!(dep["effect"],"AffineDec");
+    assert_eq!(dep["amount"],2);
+    assert_eq!(dep["may_wrap"],true);
+    assert_eq!(dep["read"]["offset"],8);
+    assert_eq!(dep["write"]["offset"],16);
+    assert_eq!(dep["write_site"],json!([[0,1],32,pc(264)]));
     for field in ["direct_globals","transitive_globals","callback_stores","writer_accounting","field_writers"] { assert!(!facts[field].is_null()); }
     for (field, bad) in [("arch",json!("gba")),("image_sha1",json!("e".repeat(40)))] {
         let mut wrong = capture.clone();
@@ -889,7 +955,9 @@ fn trace_feedback_is_presentation_only_and_identical_in_mcp() {
         assert_tool_bytes(&mcp.tool("query_layout",json!({"selector":"method","format":format}),false), &cli);
         assert!(cli.contains("observed-runtime") && cli.contains("11223344") && cli.contains("aabbccdd"),"{cli}");
         if format == "json" {
-            let mut field = serde_json::from_str::<Value>(&cli).expect("layout")["fields"][0].take();
+            let mut report = serde_json::from_str::<Value>(&cli).expect("layout");
+            assert_eq!(report["runtime"]["truncated"],true);
+            let mut field = report["fields"][0].take();
             let live = field.as_object_mut().expect("field").remove("runtime").expect("runtime");
             assert_eq!(live["provenance"],"observed-runtime");
             assert_eq!(live["hits"],9);
@@ -942,7 +1010,9 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
         ir_index::ImagePlacement::Cartridge { load_base: 0x1000 }), ..Default::default() },
         functions: vec![FunctionSummary { entry: pc(0x1000), name: "owner".into(), blocks: 1, ops: 4,
             transitive_globals: ir_index::GlobalFootprint::unknown(),
-            calls: vec![CallEdge { source: pc(0x1020), target: pc(0x1100), kind: EdgeKind::Direct, location: None, reads: None,
+            calls: vec![CallEdge { source: pc(0x1010), target: pc(0x1104), kind: EdgeKind::IndirectTableRun,
+                location: None, reads: None, args: vec![] },
+                CallEdge { source: pc(0x1020), target: pc(0x1100), kind: EdgeKind::Direct, location: None, reads: None,
                 args: vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 42 } }] }],
             indirect_sites: Some(sites), ..Default::default() },
             FunctionSummary { entry: pc(0x1100), name: "callee".into(), blocks: 1, ops: 1, inputs: vec![1],

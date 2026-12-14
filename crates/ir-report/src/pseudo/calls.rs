@@ -834,6 +834,8 @@ impl<'a> Listing<'a, '_, '_> {
 fn tags(record: &ir_index::IndirectRecord) -> impl Iterator<Item = (&'static str, ir_index::CodePtrConditions)> {
     use ir_index::CodePtrConditions as C;
     let c = record.evidence.conditions;
+    let reason = record.reason.as_deref().unwrap_or_default();
+    let assumption = reason.split_once("_assuming_").map(|(_, premise)| premise);
     [
         (c.open_call_preservation, "preserve", C { open_call_preservation: true, ..C::default() }),
         (c.stack_frame, "frame", C { stack_frame: true, ..C::default() }),
@@ -843,6 +845,14 @@ fn tags(record: &ir_index::IndirectRecord) -> impl Iterator<Item = (&'static str
         (c.initial_data_section, "initial-data", C { initial_data_section: true, ..C::default() }),
         (c.fresh_unaliased, "fresh", C { fresh_unaliased: true, ..C::default() }),
         (record.evidence.vptr_immutable_post_ctor.is_some(), "vptr", C::default()),
+        (record.evidence.boot_memory.is_some() || reason == "immutable_boot_rodata_contract", "boot", C::default()),
+        (assumption == Some("no_external_runtime_registration_override"), "registration", C::default()),
+        (assumption == Some("fields_unchanged"), "fields", C::default()),
+        (assumption == Some("elements_unchanged"), "elements", C::default()),
+        (assumption == Some("vptr_unchanged"), "stable-vptr", C::default()),
+        (record.evidence.fresh.as_ref().is_some_and(|p| p.fresh_except_escaped_to.is_some()), "confined", C::default()),
+        (reason == "immutable_table_from_known_callers_only", "known-callers", C::default()),
+        (reason == "observed_mutable_callback_writers", "mutable", C::default()),
     ].into_iter().filter_map(|(active, tag, condition)| active.then_some((tag, condition)))
 }
 
@@ -879,11 +889,19 @@ impl Listing<'_, '_, '_> {
                 sites += 1;
                 for (tag, condition) in tags(record) {
                     if !seen.insert(tag) { continue; }
-                    if tag == "vptr" {
-                        writeln!(out, "  // [vptr] vptr_immutable_post_ctor: validated RTTI slots on live objects across non-destructor calls (L3)")?;
-                    } else {
-                        writeln!(out, "  // [{tag}] {condition}")?;
-                    }
+                    let text = match tag {
+                        "vptr" => "vptr_immutable_post_ctor: validated RTTI slots on live objects across non-destructor calls (L3)",
+                        "boot" => "immutable_boot_rodata_contract: assumes the specified boot memory remains immutable",
+                        "registration" => "no_external_runtime_registration_override: assumes no external runtime registration override",
+                        "fields" => "assumes published fields remain unchanged",
+                        "elements" => "assumes container elements remain unchanged",
+                        "stable-vptr" => "assumes the receiver vptr remains unchanged",
+                        "confined" => "assumes only derived pointers or publication reloads access the allocation through dispatch",
+                        "known-callers" => "immutable table from known callers only",
+                        "mutable" => "observed mutable callback writers only; opaque or external writers may add targets",
+                        _ => { writeln!(out, "  // [{tag}] {condition}")?; continue; }
+                    };
+                    writeln!(out, "  // [{tag}] {text}")?;
                 }
             }
         }
@@ -1152,10 +1170,14 @@ impl Listing<'_, '_, '_> {
                 SiteOrigin::Constant | SiteOrigin::Param | SiteOrigin::Unclassified => "",
             };
             notes.field(out)?;
-            let singleton = !self.opts.strict && record.completeness == Completeness::Corroborated && record.targets.len() == 1;
+            let candidate = !self.opts.strict && record.completeness == Completeness::Corroborated && record.targets.len() == 1;
+            let singleton = candidate && index.zip(record.source).is_some_and(|(idx, source)|
+                idx.static_singleton(self.entry, source, record.targets[0]));
             if singleton {
                 self.singleton(out, record.targets[0].into())?;
                 write!(out, "{scope}")?;
+            } else if candidate {
+                write!(out, "observed{scope} target; no independent static derivation")?;
             } else {
                 write!(out, "{confidence}: {}{scope} targets", record.targets.len())?;
             }

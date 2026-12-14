@@ -320,10 +320,34 @@ pub(crate) struct Plan {
 }
 
 #[derive(Serialize)]
+struct Effect {
+    read: Option<Key>, write: Key, read_site: Option<((u32,u32),u16,Option<Pc>)>, write_site: ((u32,u32),u16,Option<Pc>),
+    provenance: &'static str, effect: Mutation, amount: u64, may_wrap: bool,
+}
+
+fn effect(f: &FunctionSummary, d: crate::FieldDep, read: Option<Key>, write: Key, delegated: bool) -> Effect {
+    let site = |r: FieldRef| { let (at,_,width,pc) = r.geometry(f).expect("validated dependency"); (at,width,pc) };
+    let table = |k: Key| matches!(k.base, Base::Vtable(_));
+    Effect { read, write, read_site: d.read.map(site), write_site: site(d.write),
+        provenance: if delegated { "via-dispatcher" } else if table(write) || read.is_some_and(table) { "vtable-receiver" } else { "direct" },
+        effect: d.effect, amount: d.amount, may_wrap: d.effect.may_wrap() }
+}
+
+impl FunctionSummary {
+    /// Row-local --field-deps effects, with resolved fields rather than opaque ordinals.
+    pub fn field_effects(&self, header: &crate::Header) -> impl Iterator<Item = impl Serialize> {
+        let bits = super::register_model(header).map_or(64, |(_, abi)| abi.pointer_width.bits());
+        let resolve = move |r| key(self, r, None, bits);
+        self.field_deps.iter().map(move |&d| effect(self, d, d.read.map(resolve), resolve(d.write), false))
+    }
+}
+
+#[derive(Serialize)]
 struct Hop<'a> {
     id: usize, parent: Option<usize>, hop: usize, function: Pc, name: &'a str,
-    read: Option<Key>, write: Key, read_site: Option<((u32,u32),u16,Option<Pc>)>, write_site: ((u32,u32),u16,Option<Pc>),
-    provenance: &'static str, effect: Mutation, amount: u64, may_wrap: bool, matches_effect: bool,
+    #[serde(flatten)]
+    dependency: Effect,
+    matches_effect: bool,
     call: Option<(Pc, Pc)>,
     call_path: Vec<(Pc,Pc)>,
 }
@@ -354,14 +378,9 @@ impl Plan {
             if !keep[id] { continue; }
             let f = row(slot);
             let d = f.field_deps[n];
-            let site = |r: FieldRef| { let (at,_,width,pc) = r.geometry(f).expect("validated dependency"); (at,width,pc) };
-            let table = |k: Key| matches!(k.base, Base::Vtable(_));
             let call_path: Vec<_> = path.iter().rev().map(|&(owner,i)| (row(owner).entry,row(owner).calls[i].source)).collect();
-            hops.push(Hop { id, parent, hop, function: f.entry, name: &f.name, read, write, read_site: d.read.map(site), write_site: site(d.write),
-                call: call_path.first().copied(), call_path,
-                provenance: if !path.is_empty() { "via-dispatcher" }
-                    else if table(write) || read.is_some_and(table) { "vtable-receiver" } else { "direct" },
-                effect: d.effect, amount: d.amount, may_wrap: d.effect.may_wrap(), matches_effect: matches(d.effect) });
+            hops.push(Hop { id, parent, hop, function: f.entry, name: &f.name, dependency: effect(f, d, read, write, !path.is_empty()),
+                call: call_path.first().copied(), call_path, matches_effect: matches(d.effect) });
         }
         const SCOPE: &str = "Observed payload flow, not execution or alias proof. Affine direction is relative to the source before modular wrap. Vtable membership is conditional.";
         let (work_truncated, depth_truncated) = (self.work_truncated, self.depth_truncated);
@@ -378,8 +397,9 @@ impl Plan {
         } else {
             writeln!(out,"Field dependencies {selector} {direction} effect={filter} truncated={truncated} work_truncated={work_truncated} depth_truncated={depth_truncated} payload_incomplete={payload_incomplete} catalog_incomplete={catalog_incomplete}\n{SCOPE}").map_err(|e|e.to_string())?;
             for h in hops {
+                let d = h.dependency;
                 writeln!(out,"  hop={} id={} parent={:?} {} {} {} {:?} amount={} may_wrap={} {:x?} {:x?} -> {:x?} {:x?} call={:x?}",
-                    h.hop,h.id,h.parent,h.function,h.name,h.provenance,h.effect,h.amount,h.may_wrap,h.read,h.read_site,h.write,h.write_site,h.call_path).map_err(|e|e.to_string())?;
+                    h.hop,h.id,h.parent,h.function,h.name,d.provenance,d.effect,d.amount,d.may_wrap,d.read,d.read_site,d.write,d.write_site,h.call_path).map_err(|e|e.to_string())?;
             }
             Ok(())
         }

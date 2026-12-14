@@ -1003,10 +1003,12 @@ mod tests {
         assert!(row(3).evidence.writers.iter().any(|w| w.target == at(0x110).into() && w.base == 0x208));
         assert_eq!(row(4).targets, [at(0x100).into(), at(0x108).into(), at(0x118).into()]);
         assert_eq!(row(4).evidence.writers[0].target, at(0x108).into());
-        for (source, target) in [(0xc2, 0x108), (0xc3, 0x110), (0xc4, 0x108)] {
+        // Both table joins independently derive 0x118. The third jump
+        // only discovers it, so it must have no such corroborating edge.
+        for (source, expected) in [(0xc2, &[0x108, 0x118][..]), (0xc3, &[0x110, 0x118]), (0xc4, &[0x108])] {
             let tail_edges: Vec<_> = joined.edges[&at(0xc0)].iter().filter(|e| e.source == Pc::from(at(source)))
                 .map(|e| e.target).collect();
-            assert_eq!(tail_edges, [at(target).into()]);
+            assert_eq!(tail_edges, expected.iter().map(|&pc| Pc::from(at(pc))).collect::<Vec<_>>());
         }
         assert_eq!((joined.profile.sites, joined.profile.parameter, joined.profile.parameter_tables,
             joined.profile.slots, joined.profile.field, joined.profile.tail_jumps), (2, 1, 1, 1, 0, 2));

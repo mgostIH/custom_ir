@@ -332,8 +332,21 @@ class MgbaTraceTests(unittest.TestCase):
                                      ('0xc', '0xc', 'indirect_jump')])
             self.assertEqual([(r['src_context'], r['dst_context']) for r in rows if r['kind'] == 'edge'][0], (1, 0))
             self.assertEqual([r for r in rows if r['kind'] == 'mem_range'], [
-                dict(kind='mem_range', pc_rva='0x0', min_addr='0x2000000', max_addr='0x2000003', write=False),
-                dict(kind='mem_range', pc_rva='0x2', min_addr='0x3000004', max_addr='0x3000007', write=True)])
+                dict(kind='mem_range', pc_rva='0x0', context=1, min_addr='0x2000000', max_addr='0x2000003', write=False),
+                dict(kind='mem_range', pc_rva='0x2', context=1, min_addr='0x3000004', max_addr='0x3000007', write=True)])
+
+    def test_same_pc_different_modes_keep_distinct_hits_and_bus_witnesses(self):
+        with tempfile.TemporaryDirectory() as work:
+            src, dst = Path(work) / 'input', Path(work) / 'output'
+            state = '0 ' * 16 + '08000000'
+            lines = ['mgba-trace 1 gba-le', f'meta rom {"a" * 40} 0 0', f'initial {state}', 'ram 02000000 00']
+            for mode in ('a', 't', 't'):
+                lines.extend([f'step 08000000 {mode} 0', 'read 1 02000000 0', f'state {state}'])
+            src.write_text('\n'.join([*lines, f'final {state}', 'end']))
+            mgba_to_ir_trace.convert(src, dst)
+            rows = [json.loads(row) for row in dst.read_text().splitlines()[1:]]
+            self.assertEqual([(r['context'], r['count']) for r in rows if r['kind'] == 'hit'], [(0, 1), (1, 2)])
+            self.assertEqual([r['context'] for r in rows if r['kind'] == 'mem_range'], [0, 1])
 
     def test_lua_adapter_schema(self):
         # Exercise its actual NDJSON templates even on hosts without Lua/mGBA.

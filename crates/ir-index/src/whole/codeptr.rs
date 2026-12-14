@@ -1301,8 +1301,8 @@ pub(super) fn join(
                 let kind = if conditional { kind.map(|_| EdgeKind::IndirectAbi) } else { kind };
                 let local = targets.as_deref().unwrap_or(&no_targets);
                 let linked_target = row.evidence.linked_table.and_then(|_| local.first().copied());
-                // Keep discovery's edges and add joined provenance for the
-                // linked target even when it is already in the row's union.
+                // Discovery may only have observed the target. Preserve the
+                // independent join edge even on overlap, as for computed calls.
                 let new_targets = || local.iter().filter(|target| !jump.targets.contains(target));
                 let added = if jump.targets.len() <= MAX_FUNCTION_EDGES && local.len() <= MAX_FUNCTION_EDGES {
                     if jump.targets.is_empty() { local.len() } else { new_targets().count() }
@@ -1324,11 +1324,9 @@ pub(super) fn join(
                         row.targets.reserve_exact(count);
                         row.targets.extend(jump.targets.iter().chain(new_targets()).copied().map(Pc::from));
                         row.targets.sort_unstable();
-                        let overlap = linked_target.filter(|target| jump.targets.contains(target));
-                        let added_edges = added + usize::from(overlap.is_some());
-                        if let (Some(kind), Some(source)) = (kind, row.source) && added_edges != 0 {
-                            profile.edges += added_edges;
-                            edges.entry(function).or_default().extend(new_targets().copied().chain(overlap).map(|target| CallEdge {
+                        if let (Some(kind), Some(source)) = (kind, row.source) && !local.is_empty() {
+                            profile.edges += local.len();
+                            edges.entry(function).or_default().extend(local.iter().copied().map(|target| CallEdge {
                                 target: target.into(), source, reads: None, location, args: Vec::new(),
                                 kind: joined_edge_kind(if abi_only.contains(&target) { EdgeKind::IndirectAbi } else { kind },
                                     initial_only.contains(&target), Some(target) == linked_target),
