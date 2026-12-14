@@ -753,11 +753,18 @@ impl Effects {
     /// Name this function's own witness sites by `blocks[n]` instead of block
     /// `n`: a summary of a sliced body, in the numbering of the whole one.
     pub fn relabel_leaf_blocks(&mut self, function: Address, blocks: &[BlockId]) {
-        self.relabel_leaf_sites(function, blocks, None);
+        self.relabel_leaf_sites(function, blocks, None, None);
     }
 
-    pub(crate) fn relabel_leaf_sites(&mut self, function: Address, blocks: &[BlockId], insts: Option<&[Vec<usize>]>) {
-        self.parameter_accesses = std::mem::take(&mut self.parameter_accesses).into_iter().map(|(mut access, distance)| {
+    pub(crate) fn relabel_leaf_sites(
+        &mut self,
+        function: Address,
+        blocks: &[BlockId],
+        insts: Option<&[Vec<usize>]>,
+        generic: Option<&Self>,
+    ) {
+        let mut remapped = BTreeMap::new();
+        for (mut access, distance) in std::mem::take(&mut self.parameter_accesses) {
             let (block, inst) = access.leaf.site;
             if access.leaf.function == function && let Some(mapped) = blocks.get(block as usize) {
                 access.leaf.site.0 = mapped.0;
@@ -765,8 +772,22 @@ impl Effects {
                     access.leaf.site.1 = insts[block as usize][inst as usize] as u32;
                 }
             }
-            (access, distance)
-        }).collect();
+            // A specialized variant can collapse a loop/dynamic address into a
+            // fixed field offset that the unspecialized row never recorded in
+            // `param_fields`. Only keep `leaf.field` when the generic summary
+            // certifies the exact same local field access.
+            if access.leaf.function == function && access.leaf.field.is_some()
+                && !generic.is_some_and(|g| g.parameter_accesses.iter().any(|(a, path)| {
+                    path.is_empty() && a.leaf == access.leaf
+                }))
+            {
+                access.leaf.field = None;
+            }
+            remapped.entry(access)
+                .and_modify(|prev: &mut AccessPath| if distance.len() < prev.len() { *prev = distance.clone(); })
+                .or_insert(distance);
+        }
+        self.parameter_accesses = remapped;
     }
 
     /// Parameter-access witnesses [`Self::for_import`] omits under the
@@ -782,6 +803,45 @@ fn guarded_memory_overlay_preserves_receipt_provenance_from_either_summary() {
     let receipt = || Effects { proved_receipt: true, ..Effects::default() };
     assert!(receipt().memory_over(&Effects::default()).for_import().proved_receipt);
     assert!(Effects::default().memory_over(&receipt()).for_import().proved_receipt);
+}
+
+#[cfg(test)]
+#[test]
+fn relabel_leaf_sites_keeps_only_generic_certified_local_fields() {
+    let f = Address { context: ir_core::ast::ContextId(0), pc: 0x1000 };
+    let callee = Address { context: ir_core::ast::ContextId(0), pc: 0x2000 };
+    let region = MemoryRegion {
+        base: RegionBase::Register(RegId(4)),
+        offset: 4,
+        width: Width::B16,
+        address_width: Width::B64,
+        arithmetic: AddressArithmetic::Native,
+        stride: None,
+    };
+    let mk = |function, site, field| ParameterAccess {
+        region,
+        terminal: None,
+        leaf: LeafAccess { function, site, source: None, width: Width::B16, write: true, field },
+    };
+    let certified = mk(f, (2, 1), Some((4, 4)));
+    let variant_only = mk(f, (2, 2), Some((4, 4)));
+    let from_callee = mk(callee, (0, 0), Some((4, 8)));
+
+    let mut generic = Effects::default();
+    generic.parameter_accesses.insert(certified, Box::default());
+    generic.parameter_accesses.insert(mk(f, (2, 2), None), Box::default());
+
+    let mut variant = Effects::default();
+    variant.parameter_accesses.insert(mk(f, (0, 1), Some((4, 4))), Box::default());
+    variant.parameter_accesses.insert(mk(f, (0, 2), Some((4, 4))), Box::default());
+    variant.parameter_accesses.insert(from_callee, Box::from([(f, BlockId(0))]));
+
+    variant.relabel_leaf_sites(f, &[BlockId(2)], None, Some(&generic));
+    let keys: Vec<_> = variant.parameter_accesses.keys().copied().collect();
+    assert!(keys.contains(&certified));
+    assert!(keys.contains(&mk(f, (2, 2), None)));
+    assert!(!keys.contains(&variant_only));
+    assert!(keys.contains(&from_callee));
 }
 
 /// Whether [`exported`] cuts `regions`.

@@ -1384,8 +1384,8 @@ pub fn footprints(
         let Ok(analysis) = analysis else { continue };
         let _timer = Timer::new(Some(&mut times.functions.entry(addr).or_default().abstract_analysis));
         if let Ok(mut summary) = crate::effects::summarize_variant(&fs, &analysis, context.abi, effects, Some(variants), &provenance, limits) {
-            summary.relabel_leaf_sites(addr, &slice.canonical_blocks, slice.canonical_insts.as_deref());
             let Some(generic) = effects.get(&addr) else { continue };
+            summary.relabel_leaf_sites(addr, &slice.canonical_blocks, slice.canonical_insts.as_deref(), Some(generic));
             let range_improves = range_candidate && (summary.return_origins != generic.return_origins
                 || summary.memory_reads != generic.memory_reads || summary.memory_writes != generic.memory_writes
                 || summary.unknown_memory_read != generic.unknown_memory_read
