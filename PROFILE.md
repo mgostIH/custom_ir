@@ -3750,3 +3750,79 @@ All 8/8 cold/warm pairs matched byte for byte with `reuse_fallback: false` and *
 | `rust_hard` | 180 | 0 | 0 | 1 | 0 | 9 | 0 | 170 |
 | `c_sys_medium` | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
 | `cpp_hard` | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 9 |
+
+## 37 — Round 35
+
+Frozen Rust commit: `46a619df1d78b8c8bf4fda38b284f2b877e98f0d` (`target/release/custom-ir` SHA-256 `b6d77116db503aeb3848565e19714a3ccde35b3a7b5a70f557032ecfc909eae4`), Schema V22 + QIDX v7, pinned `../sat_solver` `654294b6df8c20b06e9b47a5ca0f4b84568e3b1e`, quiet host under `systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0`.
+
+### Scaling determinism (`j1` == `j4` == `j12`, 39/39 byte-identical)
+
+All 13/13 real targets matched byte for byte across `--jobs 1`, `--jobs 4`, and `--jobs 12`.
+
+| Target | Functions | Failures | Index bytes | `open_indirect` | `partial_indirect` | `flow_sites` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| zlib1.alone | 185 | 0 | 225,713 | 63 | 1 | 0 |
+| sqlite3.alone | 1,611 | 0 | 1,958,037 | 2,436 | 49 | 0 |
+| fmod.alone | 3,880 | 2 | 4,999,223 | 1,540 | 435 | 3 |
+| libcocos2d.alone | 5,360 | 0 | 11,394,891 | 763 | 2,155 | 0 |
+| libcocos2d.linked | 5,360 | 0 | 11,462,775 | 763 | 2,155 | 0 |
+| libExtensions.alone | 1,024 | 0 | 883,290 | 358 | 526 | 166 |
+| libExtensions.linked | 1,024 | 0 | 1,875,062 | 358 | 526 | 164 |
+| GeometryDash.alone | 15,934 | 2 | 8,661,236 | 25,670 | 8,866 | 5,171 |
+| GeometryDash.linked | 15,934 | 2 | 8,832,998 | 25,643 | 8,874 | 5,179 |
+| cpp_hard | 100 | 0 | 24,812 | 9 | 14 | 0 |
+| rust_hard | 621 | 0 | 306,716 | 180 | 161 | 0 |
+| emerald | 15,913 | 0 | 5,183,722 | 845 | 317 | 0 |
+| sm64-default | 2,301 | 0 | 794,012 | 328 | 0 | 0 |
+
+### Synthetic determinism (`j1` vs `j12`)
+
+All 7/7 pairs matched byte for byte; 14/14 scorecards had zero failures (`obf_easy/medium/hard`, `c_sys_easy/medium/hard`, `abi_hard`).
+
+### Cold and warm SCC reuse (`--jobs 12`, serial)
+
+All 8/8 cold/warm pairs matched byte for byte with `reuse_fallback: false` and **0 warm misses** (`41,627` reused SCCs total).
+
+| Target | Cold s / KiB | Warm s / KiB | Bytes | Warm reused / reanalyzed SCCs |
+| --- | --- | --- | ---: | ---: |
+| rust_hard | 7.58 / 1,140,648 | 0.92 / 360,996 | 847,488 | 577 / 0 |
+| cpp_hard | 0.07 / 65,032 | 0.03 / 51,300 | 70,805 | 100 / 0 |
+| sqlite3.alone | 14.86 / 2,604,224 | 1.36 / 523,528 | 5,055,667 | 1,466 / 0 |
+| libcocos2d.alone | 4.48 / 1,604,276 | 2.86 / 945,208 | 23,816,302 | 5,352 / 0 |
+| c_sys_hard | 0.04 / 47,840 | 0.01 / 47,840 | 11,371 | 18 / 0 |
+| emerald | 11.65 / 1,696,900 | 3.52 / 855,200 | 14,715,808 | 15,903 / 0 |
+| sm64-default | 3.91 / 1,582,772 | 0.94 / 721,024 | 2,265,287 | 2,300 / 0 |
+| GeometryDash.linked | 43.82 / 3,487,548 | 15.41 / 1,639,076 | 21,657,662 | 15,911 / 0 |
+
+### Paired A/B vs Round 34 `b4a4876` (`--jobs 12`, serial)
+
+| Target | R34 Cold s / KiB | R35 Cold s / KiB | Cold Wall Δ / RSS Δ | R34 Warm s / KiB | R35 Warm s / KiB | Warm Wall Δ / RSS Δ | Scorecard totals Δ (R35 − R34) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| libcocos2d.alone | 4.40 / 1,658,080 | 4.49 / 1,602,640 | +2.0% / -3.3% | 2.87 / 918,100 | 2.90 / 955,784 | +1.0% / +4.1% | identical |
+| sqlite3.alone | 15.06 / 2,609,484 | 14.86 / 2,517,136 | -1.3% / -3.5% | 1.50 / 667,484 | 1.43 / 528,528 | -4.7% / -20.8% | identical |
+| rust_hard | 7.58 / 1,148,800 | 7.57 / 1,018,756 | -0.1% / -11.3% | 0.92 / 369,316 | 0.98 / 369,168 | +6.5% / -0.0% | identical |
+| cpp_hard | 0.07 / 64,596 | 0.07 / 64,592 | +0.0% / -0.0% | 0.03 / 47,956 | 0.03 / 50,560 | +0.0% / +5.4% | sound tail-call boundary tightening (`resolved_calls` 218→211, `unknown_call` 87→84) |
+| GeometryDash.linked | 43.51 / 3,531,896 | 43.52 / 3,715,176 | +0.0% / +5.2% | 15.17 / 1,517,032 | 15.43 / 1,595,672 | +1.7% / +5.2% | identical (`flow_sites` 5,179→5,179) |
+| emerald | 11.53 / 1,732,260 | 11.70 / 1,866,452 | +1.5% / +7.7% | 3.22 / 785,620 | 3.50 / 855,780 | +8.7% / +8.9% | `resolved_calls` 53,228→53,227 |
+
+### Paired Opt-In `win64.jsonl` Runtime-Pack A/B vs Round 34 `b4a4876` (`--jobs 12`)
+
+| Target + `win64.jsonl` | R34 Cold s / KiB | R35 Cold s / KiB | R34 → R35 Warm s | R34 → R35 `open_indirect` | R34 → R35 `partial_indirect` | R34 → R35 `flow_sites` | R35 Warm Reused |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| sqlite3.alone | 16.74 / 2,704,860 | 16.54 / 2,694,760 | 1.24 → 1.26 | 2,436 → 2,436 | 49 → 49 | 0 → 0 | 1,474 / 0 |
+| fmod.alone | 23.22 / 3,185,624 | 23.33 / 3,276,780 | 3.41 → 3.41 | 1,543 → 1,543 | 432 → 432 | 0 → 0 | 3,818 / 0 |
+| libcocos2d.linked | 6.43 / 2,038,912 | 7.15 / 2,153,260 | 2.13 → 2.82 | 763 → 763 | 2,154 → 2,154 | 0 → 0 | 5,372 / 0 |
+| libExtensions.linked | 1.23 / 428,976 | 1.26 / 440,996 | 1.10 → 1.20 | 560 → 366 (-194) | 324 → 518 (+194) | 0 → 156 | 1,039 / 0 |
+| GeometryDash.linked | 52.45 / 3,743,744 | 65.21 / 3,673,492 | 13.27 → 26.37 | 30,866 → 25,903 (-4,963) | 3,648 → 8,614 (+4,966) | 0 → 4,918 | 15,931 / 0 |
+
+### Round 35 7-binary `--open-breakdown` census (`30,576` open sites; `-88` net vs R34)
+
+| Binary | Open | A | P | C | X | M | L | O |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `GeometryDash.linked` | 25,643 | 0 | 0 | 0 | 0 | 2 | 1,401 | 24,240 |
+| `sqlite3.alone` | 2,436 | 0 | 0 | 0 | 0 | 952 | 48 | 1,436 |
+| `fmod.alone` | 1,540 | 0 | 0 | 1 | 0 | 63 | 142 | 1,334 |
+| `libcocos2d.alone` | 763 | 1 | 0 | 0 | 0 | 177 | 1 | 584 |
+| `rust_hard` | 180 | 0 | 0 | 1 | 0 | 9 | 0 | 170 |
+| `c_sys_medium` | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
+| `cpp_hard` | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 9 |

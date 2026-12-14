@@ -9,6 +9,61 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 35 freeze and live certification
+
+Frozen Rust commit on `master`: `46a619df1d78b8c8bf4fda38b284f2b877e98f0d`.
+Release `custom-ir` SHA-256:
+`b6d77116db503aeb3848565e19714a3ccde35b3a7b5a70f557032ecfc909eae4`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+Clean single-version cutover to **Schema V22** (`CURRENT_SCHEMA_VERSION = 22`)
+and **QIDX v7** (zero legacy V21 shims).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round35-46a619d-evidence.tar.gz`
+(6,322,072 bytes; SHA-256
+`40ca6c0e74ea1990ff499dd2a50eb847edb00d5c1a5d29690add01b5ef945dd5`).
+Fresh extraction passed `sha256sum --quiet -c contents.sha256` (exit 0):
+14 regular files (all 11 approved non-PE `j1` indexes, `cert_summary.md`,
+`r35_evaluation_summary.md`, and `contents.sha256`), 0 forbidden members,
+0 commercial PE indexes, and 0 guest magic headers. See
+[PROFILE §37](PROFILE.md#37--round-35) for full measurement tables.
+
+### Implementation summary (4 architectural pillars, V22 + QIDX v7)
+
+- **Pillar 1 — Sound allocator / factory freshness certificates, linked transport & Schema V22 / QIDX v7 (`815da57`, `9b88d7e`, `13c436b`, `a58e343`, `cd714c7`, `0fc7f43`, `9943f11`):**
+  - Implemented sound non-escaping allocation freshness certificates with explicit `allocator.exclusive: true` opt-in isolation contracts in `contracts/runtime/win64.jsonl` / `sysv.jsonl`, symbolic size-forwarding proofs across retry loops, loader-placed `STT_FUNC` (non-`IFUNC`) validation in `contracts/runtime/make_project.py`, cross-DLL linked freshness transport, and strict single-version **Schema V22 + QIDX v7** validation.
+  - **Empirical PE finding:** All 3 live MSVC static `operator new` retry wrappers (`0x140673710`, `0x1800e4b60`, `0x18001f040`) prove symbolic size forwarding, while `260/261` (`libcocos2d.dll`) and `25/25` (`libExtensions.dll`) exported `create()` factories (and `18/18` manually audited factory/caller pairs covering `3,203` external-boundary sites) genuinely publish `this` into a global autorelease pool (`0x1800a1340`) before returning; sound non-escape analysis therefore abstains (`0` false-fresh certificates).
+  - **Baseline R34 bug fixed:** Passing `win64.jsonl` previously suppressed PE relocation-checked leaf-vtable discovery. Fixing this unlocked `flow_sites` **`0 → 4,918`** (`open_indirect` `30,866 → 25,903`, `-4,963`; `partial_indirect` `3,648 → 8,614`, `+4,966`; `+270` discovered leaf functions; peak cold RSS `-1.9%`; `0` warm misses `15,931/0`) on `GeometryDash.linked + win64.jsonl`, and `flow_sites` **`0 → 156`** (`open_indirect` `560 → 366`, `-194`; `+178` leaf functions) on `libExtensions.linked + win64.jsonl`.
+- **Pillar 2 — Whole-image static field index, multi-landmark triangulation & observed layout view (`787e64f`, `fac6a32`, `6a44de8`, `7c34b5a`, `b48b520`, `d4defbd`, `13526e7`, `d0cd059`, `46a619d`):**
+  - Added indexed `query --field-accesses` / `--field-writers` (`direct` vs. `via-dispatcher` constant-argument routing), multi-landmark `query --touches [--hops N] [--trace FILE]`, and upgraded `query --layout` (installations, methods, Retypd capabilities, observed fields) with full CLI == MCP parity and QIDX v7 acceleration.
+  - Tightened specialized-variant delegation relabeling (`Effects::relabel_leaf_sites`) to certify `leaf.field` against generic summaries, remap sliced delegation hops/terminals to canonical blocks, and drop specialization-folded indirect hops, while retaining validated failed SCC records for zero-miss warm reuse.
+  - **Live results:** Pokémon Emerald `--touches 0x04000130 --touches 0x030022e8` isolates `2` candidates (`ReadKeys@0x80005e4/ctx1` at `0` hops and `AgbMain@0x80003a4/ctx1`); `GeometryDash.linked --layout 0x1407037a8` recovers `9` observed fields + installations/methods/Retypd view (`< 2 ms` retained-session, `635 ms` cold-process QIDX open + query); `sqlite3.alone --field-accesses sqlite3_step` reports observed field accesses with exact provenance.
+- **Pillar 3 — Round 34 live-lab fixes & whole-binary `custom-ir audit` (`6eb0a6e`, `6277735`, `eec03aa`, `c73425a`, `fa1faf6`, `a5f26cb`, `a86a4db`, `7f3796b`):**
+  - **3.1 Live-lab fixes:** Exact `RomTable` modeling in `ir-sat::compare` proves 1,024-byte table-driven CRC-32 (`crc_step`, GCC `-O0`/`-O1` vs. Clang `-O2`) `PROVED EQUIVALENT` (single-byte mutated table `DIVERGENT`); non-strict `--specialize --format pseudo` dead-flag/undefined-flag elision collapses `obf_easy::mba_add` to a **1-line return body** (`18` lines w/ header) and `obf_medium::cff_checksum_transform` to `299` body lines (`328` w/ header, vs. `1,141` in R34); private-frame-safe `--inline-leaves` (with `--closed-image`) inlines `obf_hard::vm_exec` leaf handlers with `eval --ir` parity; 32-bit GBA/MIPS `--specialize --closed-image` works end-to-end (`emerald::ReadKeys` `118` lines w/ header).
+  - **3.2 Whole-binary semantic audit (`custom-ir audit`, full sandboxed CLI == MCP parity):**
+    - `--outlier-callers`: `sqlite3.alone` `59` outliers across `40` majority groups (`9,356` direct sites); `emerald` `843` outliers across `547` groups (`53,133` direct sites).
+    - `--arithmetic-anomalies`: bounded SAT dead-edge (`UNSAT`) + lifter-guard-aware reachable `div0` (`SAT` verified by `ir-eval` replay, cleanly separating x86 `#DE` quotient overflow and MIPS `MIN/-1`).
+    - `--rom-table-targets`: scans bounded read-only dispatch tables over out-of-range indices; on live `emerald`, checks `86` bounded tables (`5,504` OOB entries) and flags `35` OOB entries landing in writable EWRAM/IWRAM.
+    - `--blast-radius`: intersects stride-preserving bounded global writes against the indexed RAM map (failing closed on unbounded writes) and reports overlapped globals + downstream readers (`emerald --function ReadKeys`: `11` writes, `2` bounded, `61` overlapped global spans).
+- **Pillar 4 — Static ↔ dynamic unification foundation (`f834fe1`, `c8ead1a`, `7c34b5a`, `b48b520`, `d4defbd`):**
+  - Upgraded `ir-trace` to v2 (`tools/trace/linux_trace.py`, `tools/trace/mgba_trace.lua`, `15/15` Python tests), wired `--trace` into `why --indirect-site` and `query --touches`, enforced strict existential `W ⊆ T ⊆ U` semantics in `trace-audit` v2 (separating `newly_witnessed_open` inventory gaps from true `discrepancies`), and added `check --reach --emit-seed` → `eval --seed` (including sandboxed inline MCP seed replay).
+  - **Live `trace-audit` v2 results:** `c_sys_medium` (`matched_corroborated=8, newly_witnessed_open=4, discrepancies=0`), `cpp_hard` (`newly_witnessed_open=11, discrepancies=0` — cleanly surfacing 3 multiple-inheritance secondary-base destructor vtables at `this+24`), `obf_medium` (`newly_witnessed_open=1, discrepancies=0`).
+
+### Certification gates (quiet host, `MemoryMax=32G`, `MemorySwapMax=0`, exit 0)
+
+- `../sat_solver`: untouched at `654294b6df8c20b06e9b47a5ca0f4b84568e3b1e`; `tools/check_solver_pin.sh` exit `0`.
+- `custom_ir`: Locked Clippy (`--all-targets -- -D warnings`): `0` diagnostics; full unfiltered `cargo test --locked --workspace`: **2,514 passed, 0 failed**.
+- Lean 4 proofs (`ir-lean -- --ignored`): **17/17 passed**, `lean_escapes = 0`.
+- Native x86 differential: **1/1 passed** (`0` mismatches).
+- Release fuzz & mutants (`IR_FUZZ_CASES=256 IR_FUZZ_SEED=0xdee95eed`): **46 passed, 0 failed**.
+- Extended `codeptr` & `slot_join` ×3 seeds (`0x1`, `0x5eed2121`, `0xdee95eed`): **342 passed, 0 failed**.
+- Targeted live & integration suites (`emerald_receipt` 3/3, `x86_benchmarks` 3/3, targeted `ir-cli` + `ir-sat` 253/253, `tools/trace` 15/15, `contracts/runtime` 7/7): all passed.
+- Hygiene: `0` Lean escapes, `0` new `unsafe` outside `crates/ir-cranelift/`, `0` new external crate dependencies (`Cargo.lock` untouched), `0` production target/game/benchmark/symbol literals.
+- Scaling determinism: **39/39** `j1 == j4 == j12` byte-identical; synthetics: **7/7** `j1 == j12` byte-identical (`14/14` zero failures); cold/warm SCC reuse: **8/8** byte-identical, **0 warm misses**, `reuse_fallback: false` (`41,627` reused SCCs total).
+- Paired quiet-host A/B vs. R34 (`b4a4876`, `--jobs 12`): `GeometryDash.linked` cold `+0.0%` (`43.51s → 43.52s`), warm `+1.7%` (`15.17s → 15.43s`); `sqlite3.alone` cold `-1.3%` / warm `-4.7%` (`-20.8%` warm RSS); `rust_hard` cold `-0.1%` (`-11.3%` cold RSS).
+
 ## Round 34 freeze and live certification
 
 Frozen Rust commit on `master`: `b4a48761ef7334c942d5d760afb19f70818ffdec`.

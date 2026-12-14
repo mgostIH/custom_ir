@@ -65,7 +65,7 @@ graph LR
 | `ir-cranelift` | Native JIT/AOT from verified IR; the only `unsafe` block in the workspace |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
 | `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
-| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `eval`, `overlay`, `trace-audit`, `read-bytes`, `verify`, `check`, `mcp`, `n64`, `elf`, `pe` |
+| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `audit`, `eval`, `overlay`, `trace-audit`, `read-bytes`, `verify`, `check`, `why`, `compare`, `mcp`, `n64`, `elf`, `pe` |
 | `arch-*` | Lifters: `arch-gba` (ARMv4T plus GBA bus), `arch-mips` (VR4300), `arch-x86` (x86-64 subset) |
 | `gba-image` | Verified GBA cartridge images: ARM32 ELF admission, ROM/ELF byte agreement, executable ARM/Thumb ranges, `--checkout` resolution |
 | `gba-replay` | mGBA trace replay through L0, canonical and fact-guided L1, and native code |
@@ -235,8 +235,9 @@ effects; a possible clobber is not a definite result.
 - `eval` runs sandboxed IR with explicit inputs. `eval --eval-call-sites`
   evaluates indexed call sites in a batch; combine it with `--write-overlay`
   to save presentation findings. `--snapshot TRACE --snapshot-id ID` replays
-  an `ir-trace` v1 snapshot (optional `--reg` overrides, failing closed on
-  unmapped reads and stale code overlap). Snapshot base is adopted by default;
+  an `ir-trace` v2 snapshot (optional `--reg` overrides, failing closed on
+  unmapped reads and stale code overlap); `--seed FILE` replays a SAT seed
+  emitted by `check --reach --emit-seed` (also supported inline in MCP). Snapshot base is adopted by default;
   use `--base auto` explicitly or supply a base to override. `--stop-at`
   observes an intermediate PC; `--smt-concretize` attempts to resolve
   symbolic outputs. A stopped or unmodeled run is not a return.
@@ -249,8 +250,16 @@ effects; a possible clobber is not a definite result.
 - `custom-ir challenge` checks a register observation at the selected
   instruction's pre-effect phase. Counterexamples are verified by replay;
   open control flow can make the result unknown.
+- `custom-ir audit INDEX` runs whole-binary semantic property audits (also
+  exposed over sandboxed MCP): `--outlier-callers` (statistical call-site
+  constant-argument outliers), `--arithmetic-anomalies` (bounded SAT dead
+  conditional edges and replay-verified reachable `div0`), `--rom-table-targets`
+  (bounded OOB dispatch-table scans for writable RAM landings), and
+  `--blast-radius --function SELECTOR` (stride-preserving global write overlap
+  and downstream readers, failing closed on unbounded writes).
 - `custom-ir why` explains analysis decisions, including guarded return
-  facts, SMT proofs, and L3 refusals. It reports the projection, bounds
+  facts, SMT proofs, L3 refusals, and `--indirect-site --trace FILE` dynamic
+  witness integration. It reports the projection, bounds
   evidence, and pruning policy behind the explanation.
 - `learn` learns finite-state machines from lifted code across ELF, PE, GBA,
   and N64 images (`o32`, `aapcs`, `sysv`, and `win64`). It supports stack
@@ -261,10 +270,11 @@ effects; a possible clobber is not a definite result.
   `"observed-hypothesis"`, never proof premises) bring in declarations and
   hypotheses. Pass `--overlay` to apply names, types and notes as presentation
   data, not proof premises.
-- `trace-audit INDEX TRACE` compares `image_sha1`-bound `ir-trace` v1 runtime
-  edges against indexed `indirect_sites`, flagging any target excluded by an
-  `Exhaustive` site or complete receiver narrowing as a `DISCREPANCY`. Thin
-  starter shims live in `tools/trace/` (`linux_trace.py`,
+- `trace-audit INDEX TRACE` compares `image_sha1`-bound `ir-trace` v2 runtime
+  edges, vptr samples, and call samples against indexed `indirect_sites` under
+  strict existential (`W ⊆ T ⊆ U`) semantics, separating `newly_witnessed_open`
+  inventory gaps from true `DISCREPANCY` exclusions of closed/proved sets. Thin
+  starter shims live in `tools/trace/` (`linux_trace.py`, `mgba_trace.lua`,
   `mgba_to_ir_trace.py`, `win64_frida.js`). The Linux adapter supports
   graceful `--max-stops` flushing with `truncated=true`, opt-in `--keep-aslr`,
   and `tools/trace/linux_trace.py --pointer-chase-depth` to follow aligned
@@ -887,6 +897,7 @@ their regeneration commands.
 
 ## Further reading
 
+- [Round 35 report](REPORT.md#round-35-freeze-and-live-certification) and [measurements](PROFILE.md#37--round-35): V22/QIDX v7, sound allocator freshness & `win64.jsonl` PE leaf-vtable fix, whole-image `--field-accesses`/`--touches`/`--layout`, `RomTable` CRC-32 `compare` & `custom-ir audit`, and `ir-trace` v2 + `--emit-seed`/`eval --seed`
 - [Round 34 report](REPORT.md#round-34-freeze-and-live-certification) and [measurements](PROFILE.md#36--round-34): V21/QIDX v6, `sat-smt` modular affine & prepared families, symbolic stack specialization + Probe-then-Prove, rolled-vs-unrolled `compare`, cross-DLL flow, bounded extents, and singleton global write accounting
 - [Round 33 report](REPORT.md#round-33-freeze-and-live-certification) and [measurements](PROFILE.md#35--round-33): object-lifetime heap flow, tactic engine, polyvariant specialization, and `compare`
 - [Round 29 report](REPORT.md#round-29-freeze-and-live-certification) and [measurements](PROFILE.md#31-round-29-certification-scaling-reuse-ab-and-kuna-comparison): L1 workbench, FSM learning, slicing, specialization, and CLI/MCP parity
