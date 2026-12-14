@@ -25,7 +25,10 @@ pub(crate) fn premise(reason: Blocker) -> &'static str {
 }
 
 pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site: &str,
-    trace: Option<&ir_index::trace::Trace>) -> Result<Value, String> {
+    trace: Option<&ir_index::trace::Trace>, verify: bool) -> Result<Value, String> {
+    if verify && trace.is_none_or(|t| t.trace_version != ir_index::trace::VERSION) {
+        return Err("--verify requires an ir-trace v2 capture".into());
+    }
     let entry = target.map(|t| session.select_entry(t, None)).transpose()?;
     let snapshot = session.report_snapshot()?;
     let block = block_selector(site);
@@ -117,7 +120,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     });
     if let Some(trace) = trace {
         let observation = &mut report["observations"][0];
-        crate::trace_audit::explain(snapshot, trace, function.entry, row, observation)?;
+        crate::trace_audit::explain(snapshot, trace, function.entry, row, observation, verify, loss.as_ref())?;
         if row.completeness == Completeness::Open && missing.is_none() && observation["trace_consistency"] == "open" {
             observation["missing_premise"] = "Establish a static reaching definition for the observed transfer; no narrower derivation was recorded.".into();
         }

@@ -65,7 +65,7 @@ graph LR
 | `ir-cranelift` | Native JIT/AOT from verified IR; the only `unsafe` block in the workspace |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
 | `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
-| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `audit`, `eval`, `overlay`, `trace-audit`, `read-bytes`, `verify`, `check`, `why`, `compare`, `mcp`, `n64`, `elf`, `pe` |
+| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `audit`, `eval`, `overlay`, `trace-audit`, `trace-diff`, `read-bytes`, `verify`, `check`, `why`, `compare`, `mcp`, `n64`, `elf`, `pe` |
 | `arch-*` | Lifters: `arch-gba` (ARMv4T plus GBA bus), `arch-mips` (VR4300), `arch-x86` (x86-64 subset) |
 | `gba-image` | Verified GBA cartridge images: ARM32 ELF admission, ROM/ELF byte agreement, executable ARM/Thumb ranges, `--checkout` resolution |
 | `gba-replay` | mGBA trace replay through L0, canonical and fact-guided L1, and native code |
@@ -284,6 +284,12 @@ effects; a possible clobber is not a definite result.
   `"observed-hypothesis"`, never proof premises) bring in declarations and
   hypotheses. Pass `--overlay` to apply names, types and notes as presentation
   data, not proof premises.
+- `trace-diff --include TRACE... [--exclude TRACE...] [--min-hits N] [--index INDEX]`
+  isolates observed functions, PCs, transfers, receiver probes and memory ranges.
+  Use `why --indirect-site --trace FILE --verify` to check nominations against
+  recorded static premises, and `query INDEX --layout SELECTOR --trace FILE`
+  for observed-runtime field activity and optional `--snapshot FILE` values.
+  See [trace semantics and MCP inputs](tools/trace/README.md#comparing-captures-checking-nominations-and-inspecting-live-fields).
 - `trace-audit INDEX TRACE` compares `image_sha1`-bound `ir-trace` v2 runtime
   edges, vptr samples, and call samples against indexed `indirect_sites` under
   strict existential (`W ⊆ T ⊆ U`) semantics, separating `newly_witnessed_open`
@@ -304,6 +310,8 @@ effects; a possible clobber is not a definite result.
   JSON (`ir_json_version: 1`), attaching indirect-site evidence to blocks.
   Multi-return calls render dataflow-derived multi-register outputs, and
   frame-ready open virtual tails lower as tail calls when sound.
+  Compact indirect calls show statically corroborated singleton targets
+  inline and reference shared contract notes in the function header.
   `--root-only` limits printed bodies to the requested roots; field-budget
   fallback retains lifted IR and effects with partial types. MXCSR-control
   guards are separate from unmodeled instructions; `--assume-default-mxcsr`

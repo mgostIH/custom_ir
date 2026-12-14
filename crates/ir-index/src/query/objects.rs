@@ -6,6 +6,7 @@ use ir_analysis::codeptr::flow::Stamp;
 use serde::Serialize;
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
+mod live;
 mod touches;
 #[cfg(test)]
 mod tests;
@@ -230,6 +231,7 @@ impl Hit {
 
 #[derive(Default)]
 struct View {
+    global_base: Option<u64>,
     fields: BTreeSet<Hit>,
     stamps: BTreeSet<Installation>,
     inputs: BTreeSet<(Pc, u16)>,
@@ -334,6 +336,7 @@ impl<'a> Lookup<'a, '_> {
             if self.atlas.methods.contains_key(&base) || self.atlas.stamps.contains_key(&base) {
                 tables.insert(base);
             } else {
+                view.global_base = Some(base);
                 self.global(selector, offset, &mut view)?;
             }
         }
@@ -523,6 +526,12 @@ struct Shape<'a> {
     shape: &'a str,
 }
 
+type FieldKey = (i128, &'static str, Option<CellStorage>, u16, i64);
+
+impl Hit {
+    fn key(self) -> FieldKey { (self.offset, self.root, self.cell, self.width, self.stride) }
+}
+
 #[derive(Serialize)]
 struct Field<'a> {
     offset: i128,
@@ -534,10 +543,12 @@ struct Field<'a> {
     type_hints: BTreeSet<FieldType>,
     readers: Vec<AccessRow<'a>>,
     writers: Vec<AccessRow<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime: Option<Box<live::Activity>>,
 }
 
 impl Lookup<'_, '_> {
-    fn layout(&self, selector: &str, view: &View, json: bool, out: &mut impl Write) -> io::Result<()> {
+    fn layout(&self, selector: &str, view: &View, options: QueryOptions<'_>, out: &mut impl Write) -> io::Result<()> {
         let shapes: Vec<_> = view.inputs.iter().filter_map(|&(owner, register)| {
             let f = self.atlas.row(self.index, owner)?;
             let input = f.input_types.get(&register)?;
@@ -547,9 +558,8 @@ impl Lookup<'_, '_> {
         }).collect();
         let mut fields = BTreeMap::new();
         for &hit in &view.fields {
-            let key = (hit.offset, hit.root, hit.cell, hit.width, hit.stride);
-            let field = fields.entry(key).or_insert_with(|| Field { offset: hit.offset, root: hit.root, cell: hit.cell, width: hit.width,
-                stride: hit.stride, type_hints: BTreeSet::new(), readers: Vec::new(), writers: Vec::new() });
+            let field = fields.entry(hit.key()).or_insert_with(|| Field { offset: hit.offset, root: hit.root, cell: hit.cell, width: hit.width,
+                stride: hit.stride, type_hints: BTreeSet::new(), readers: Vec::new(), writers: Vec::new(), runtime: None });
             field.type_hints.extend(hit.type_hint);
             let top = if hit.write { &mut field.writers } else { &mut field.readers };
             if top.iter().filter(|r| r.hit.provenance == hit.provenance).count() < 5
@@ -557,12 +567,15 @@ impl Lookup<'_, '_> {
                 top.push(self.access(hit));
             }
         }
-        if json {
+        if let Some(trace) = options.trace { live::annotate(self, view, trace, &mut fields)?; }
+        if options.json {
             #[derive(Serialize)]
             struct Layout<'a> {
                 query: &'static str, selector: &'a str, scope: &'static str,
                 truncated: bool, installations: Vec<NamedInstallation<'a>>, methods: &'a BTreeSet<(u64, u16, Pc)>,
                 retypd: Vec<Shape<'a>>, fields: Vec<Field<'a>>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                runtime: Option<live::Scope>,
             }
             #[derive(Serialize)]
             struct NamedInstallation<'a> {
@@ -573,10 +586,14 @@ impl Lookup<'_, '_> {
                 installation, register_name: self.names.register(installation.stamp.register).to_string(),
             }).collect();
             crate::display::write_address_json(out, &Layout { query: "layout", selector, scope: SCOPE, installations,
-                truncated: self.atlas.truncated, methods: &view.methods, retypd: shapes, fields: fields.into_values().collect() })?;
+                truncated: self.atlas.truncated, methods: &view.methods, retypd: shapes, fields: fields.into_values().collect(),
+                runtime: options.trace.map(live::Scope::new) })?;
             return writeln!(out);
         }
         writeln!(out, "Layout {selector}\n{SCOPE}")?;
+        if let Some(trace) = options.trace {
+            writeln!(out, "observed-runtime: {} (truncated={})", live::NOTE, trace.truncated)?;
+        }
         if self.atlas.truncated { writeln!(out, "Image field or slot inventory truncated")?; }
         for s in &view.stamps {
             let stamp = s.stamp;
@@ -590,6 +607,11 @@ impl Lookup<'_, '_> {
         for s in shapes { writeln!(out, "  Retypd {} {} {}: {}", s.owner, s.register_name, s.input, s.shape)?; }
         for field in fields.into_values() {
             for row in field.readers.iter().chain(&field.writers) { row.text(out)?; }
+            if let Some(activity) = field.runtime {
+                write!(out, "  observed-runtime {} {} {}b: ", field.root, Offset(field.offset), field.width)?;
+                crate::display::write_address_json(out, &activity)?;
+                writeln!(out)?;
+            }
         }
         Ok(())
     }
@@ -606,7 +628,7 @@ pub(super) fn render<'a>(index: &'a Index, names: &Names<'a>, option: &str, sele
     if option == "--touches" { return touches::render(&lookup, selector, options, out); }
     if option == "--layout" {
         let view = lookup.subject(selector, None, Direction::Any)?;
-        return lookup.layout(selector, &view, options.json, out).map_err(|e| e.to_string());
+        return lookup.layout(selector, &view, options, out).map_err(|e| e.to_string());
     }
     let view = lookup.subject(selector, options.witnesses.offset, options.witnesses.direction)?;
     let write = || -> io::Result<()> {

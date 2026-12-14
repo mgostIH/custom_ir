@@ -35,7 +35,7 @@ function irTrace(config)
     assert(#sha == 40 and sha:match('^%x+$'), 'expected ROM SHA-1')
     local steps = config.steps or 4096
     assert(steps >= 1 and steps <= 16384 and steps % 1 == 0, 'invalid step budget')
-    local rows = {string.format('{"trace_version":2,"image_sha1":"%s","module_base":"0x8000000","truncated":true}', sha)}
+    local rows = {string.format('{"trace_version":2,"image_sha1":"%s","module_base":"0x8000000","arch":"gba","truncated":true}', sha)}
     local function emit(fmt, ...) rows[#rows + 1] = string.format(fmt, ...) end
     for _ = 1, steps do
         local pc, thumb = instruction()

@@ -345,7 +345,7 @@ impl Index {
                     let mut observed = trace.edges_at(at, f.entry).filter(|(edge, _)| edge.kind.matches(site.kind));
                     for (edge, count) in observed.by_ref().take(opts.limit()) {
                         let dst = trace.code(edge.dst, edge.dst_context);
-                        write!(out, "  Corroborated ({}) -> {:#x}", crate::trace::PROVENANCE, dst.0)?;
+                        write!(out, "  Observed ({}) -> {:#x}", crate::trace::PROVENANCE, dst.0)?;
                         if let Some(ctx) = dst.1 { write!(out,"/ctx{ctx}")?; }
                         write!(out," hit {count}×")?;
                         if let Some(vptr) = edge.vptr { write!(out, " vptr={vptr:#x}")?; }

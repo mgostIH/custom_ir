@@ -14,7 +14,7 @@ pub(crate) mod indirect;
 
 pub(crate) const USAGE: &str = "Usage: custom-ir why --kind guarded-return|l3-projection|smt-proof (--real [DIR] | --n64 PATH | --elf FILE | --pe FILE) \
 (--symbol NAME | --entry ADDR) [--project DIR] [--index FILE] [--site bbN|0xPC|return] [--value %N|REG] [--format text|json]\n\
-Or: custom-ir why --indirect-site --index FILE [--symbol NAME | --entry ADDR] --site bbN|0xPC [--trace FILE] [--format text|json]\n\
+Or: custom-ir why --indirect-site --index FILE [--symbol NAME | --entry ADDR] --site bbN|0xPC [--trace FILE [--verify]] [--format text|json]\n\
 Aliases: --guarded-return, --l3-projection, --smt-prune, --bounds SITE:VALUE [--synthesize]. Without a value, smt-proof explains pruning.\n\
 For L3, bbN refers to the ABI-private view and selects the corresponding machine call in both projections.";
 
@@ -42,10 +42,12 @@ pub(crate) struct Request<'a> {
     pub kind: Kind,
     pub site: Option<&'a str>,
     pub value: Option<&'a str>,
+    pub verify: bool,
 }
 
 impl Request<'_> {
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.verify && !matches!(self.kind, Kind::IndirectSite) { return Err("--verify requires --indirect-site".into()); }
         if matches!(self.kind, Kind::IndirectSite) && self.site.is_none() {
             return Err("indirect-site requires --site bbN or 0xPC".into());
         }
@@ -109,6 +111,7 @@ fn operation_site(f: &Function, source: &Provenance, text: &str, operation: Oper
 pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let (mut input, mut kind, mut site, mut operand, mut index) = (guest::Input::default(), None, None, None, None);
     let mut synthesize = false;
+    let mut verify = false;
     let mut trace = None;
     let mut trace_base = None;
     let mut args = args.into_iter().peekable();
@@ -116,6 +119,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         let next = match flag.as_str() {
             "--help" | "-h" => return writeln!(out, "{USAGE}").map_err(|e| e.to_string()),
             "--synthesize" => { synthesize = true; continue; }
+            "--verify" if !verify => { verify = true; continue; }
             "--kind" => Kind::parse(&value(&flag, &mut args)?)?,
             "--guarded-return" | "--l3-projection" | "--smt-prune" | "--indirect-site" => Kind::parse(&flag[2..])?,
             "--site" | "--at" | "--value" | "--index" | "--trace" | "--trace-base" => {
@@ -139,7 +143,8 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         };
         if kind.replace(next).is_some() { return Err("select just one why kind".into()); }
     }
-    let request = Request { kind: kind.ok_or("why requires --kind (or a kind alias)")?, site: site.as_deref(), value: operand.as_deref() };
+    let request = Request { kind: kind.ok_or("why requires --kind (or a kind alias)")?, site: site.as_deref(), value: operand.as_deref(), verify };
+    if verify && trace.is_none() { return Err("--verify requires --trace".into()); }
     if synthesize && request.value.is_none() { return Err("synthesis requires SMT bounds".into()); }
     request.validate()?;
     let mut session = index.map(WorkspaceSession::open).transpose()?;
@@ -150,7 +155,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     }).transpose()?;
     if matches!(request.kind, Kind::IndirectSite) && let Some((target, format)) = input.index_only() {
         let session = session.as_mut().ok_or("indirect-site requires --index")?;
-        return write(out, &indirect::report(session, target, request.site.expect("validated site"), trace.as_ref())?, format);
+        return write(out, &indirect::report(session, target, request.site.expect("validated site"), trace.as_ref(), verify)?, format);
     }
     input.run(|image, target, mut settings, format| {
         settings.synthesize = synthesize;
@@ -167,7 +172,7 @@ pub(crate) fn bound(
         image.image.check_index(session.header())?;
     }
     if matches!(request.kind, Kind::IndirectSite) {
-        return indirect::report(session.ok_or("indirect-site requires --index")?, target, request.site.expect("validated site"), trace);
+        return indirect::report(session.ok_or("indirect-site requires --index")?, target, request.site.expect("validated site"), trace, request.verify);
     }
     let target = target.ok_or("why requires a function selector")?;
     if matches!(request.kind, Kind::L3) {
@@ -569,6 +574,12 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                         if let Some(status) = row["trace_consistency"].as_str() {
                             writeln!(out, "    {}: {status}; targets: {}; calls: {}; vptrs: {}",
                                 ir_index::trace::PROVENANCE, row["observed_targets"], row["call_samples"], row["vptr_samples"])?;
+                            if let Some(verification) = row["verification"].as_object() {
+                                writeln!(out, "    Static verification: {}", row["verification"]["chain"])?;
+                                for verdict in verification["verdicts"].as_array().into_iter().flatten() {
+                                    writeln!(out, "    observed-runtime: {verdict}")?;
+                                }
+                            }
                             for issue in row["discrepancies"].as_array().into_iter().flatten() {
                                 writeln!(out, "    DISCREPANCY: {issue}")?;
                             }

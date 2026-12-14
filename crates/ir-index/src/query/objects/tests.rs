@@ -34,6 +34,47 @@ fn query(index: &Index, option: &str, name: &str, hops: usize) -> Result<Value, 
 }
 
 #[test]
+fn live_fields_bound_probes_and_do_not_mix_unrelated_tables_or_relocate_receivers() -> Result<(), String> {
+    let mut method = function(0x100, "Method");
+    method.method_slots.push((0x7000, 0));
+    method.param_fields = vec![field(0, 0), field(0, -4)];
+    method.accesses.push(global(0x4000, 0));
+    let index = index(vec![method]);
+    let mut rows: Vec<_> = (0..10).map(|i| json!({"kind":"vptr_sample","site_rva":16,"receiver_addr":0x8000+i*16,
+        "vptr_rva":0x7000,"vptr_offset":0})).collect();
+    rows.extend([
+        json!({"kind":"vptr_sample","site_rva":16,"receiver_addr":0xa000,"vptr_rva":0x7010}),
+        json!({"kind":"mem_range","pc_rva":264,"min_addr":0x7ffc,"max_addr":0x7fff,"write":false}),
+        json!({"kind":"mem_range","pc_rva":264,"min_addr":0x9ffc,"max_addr":0x9fff,"write":true}),
+        json!({"kind":"mem_range","pc_rva":264,"min_addr":0x5000,"max_addr":0x5003,"write":true}),
+        json!({"kind":"hit","rva":264,"context":1,"count":22}),
+        json!({"kind":"hit","rva":264,"context":0,"count":5}),
+    ]);
+    let sha = &index.header.semantic_contract.sha1;
+    let doc = json!({"trace_version":2,"image_sha1":sha,"arch":"gba","module_base":0x1000,"records":rows});
+    let trace = crate::trace::Trace::parse(&doc.to_string(),sha,0)?.bind_isa("gba")?;
+    let run = |subject| -> Result<Value,String> {
+        let mut out = Vec::new();
+        index.query_with_options("--layout", Some(subject), &mut out, None, None,
+            QueryOptions { json:true, trace:Some(&trace), ..Default::default() })?;
+        serde_json::from_slice(&out).map_err(|e| e.to_string())
+    };
+    let layout = run("Method")?;
+    let negative = &layout["fields"][0]["runtime"];
+    assert_eq!(negative["hits"],5);
+    assert_eq!(negative["read_ranges"],1);
+    assert_eq!(negative["write_ranges"],0);
+    let at_zero = &layout["fields"][1]["runtime"];
+    assert_eq!(at_zero["instances"],10);
+    assert_eq!(at_zero["vptr_samples"],10);
+    assert_eq!(at_zero["samples"].as_array().expect("samples").len(),8);
+    assert_eq!(at_zero["samples_truncated"],true);
+    assert_eq!(run("Method:r0")?["fields"][1]["runtime"],*at_zero);
+    assert_eq!(run("0x4000")?["fields"][0]["runtime"]["write_ranges"],1);
+    Ok(())
+}
+
+#[test]
 fn symbol_identity_never_expands_physical_query_coverage() -> Result<(), String> {
     let mut writer = function(0x1000, "Writer");
     writer.accesses = [100, 104, 112].map(|base| global(base, 0)).to_vec();

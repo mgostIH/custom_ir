@@ -174,7 +174,7 @@ pub struct MemRange {
 
 /// Module coordinates have already been normalized. External values have no
 /// static image coordinate, even if they alias a static address numerically.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Vptr { Module(u64), External(u64) }
 
@@ -239,6 +239,8 @@ struct Header {
     module_base: Address,
     #[serde(default)]
     truncated: bool,
+    #[serde(default, alias = "isa", alias = "architecture")]
+    arch: Architecture,
 }
 
 #[derive(Deserialize)]
@@ -251,6 +253,20 @@ struct Document {
     _records: IgnoredAny,
     #[serde(default)]
     truncated: bool,
+    #[serde(default, alias = "isa", alias = "architecture")]
+    arch: Architecture,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Architecture {
+    #[default]
+    #[serde(skip)]
+    Unspecified,
+    #[serde(alias = "x86_64", alias = "x86-64", alias = "amd64")]
+    X86,
+    Gba,
+    Mips,
 }
 
 /// The validated document's only possible top-level array is `records`.
@@ -370,14 +386,24 @@ impl Code {
 impl Trace {
     /// Check both coordinate systems before any architecture-specific cast.
     pub fn bind_isa(mut self, isa: &str) -> Result<Self, String> {
-        self.isa = match isa { "gba" => "gba", "mips" => "mips", _ => "x86" };
+        if !self.isa.is_empty() && self.isa != isa {
+            return Err(format!("trace architecture mismatch: {} vs {isa}", self.isa));
+        }
+        self.isa = match isa {
+            "gba" => "gba", "mips" => "mips", "x86" => "x86",
+            _ => return Err(format!("unsupported trace architecture {isa}")),
+        };
+        self.validate_coordinates(isa)
+    }
+
+    fn validate_coordinates(mut self, isa: &str) -> Result<Self, String> {
         let word = |n: u64| isa != "gba" || u32::try_from(n).is_ok();
         let coordinate = |n: u64| match isa {
             "mips" => Code::selector(isa,n).is_ok(),
             _ => word(n),
         };
         let pc = |n: u64| coordinate(n) && coordinate(self.module_base + (n - self.image_base));
-        let context = |c: Option<u32>| c.is_none_or(|c| c == 0 || matches!(isa,"gba"|"mips") && c == 1);
+        let context = |c: Option<u32>| c.is_none_or(|c| c == 0 || isa != "x86" && c == 1);
         let code = |n, c| pc(n) && context(c) && !(isa == "gba" && n & 1 != 0 && c == Some(0));
         let owner = |o: Option<u64>, c: Option<u32>| o.map_or(c.is_none(), |n| code(n,c));
         if !coordinate(self.module_base) || !coordinate(self.image_base) || !self.hits.keys().copied().all(pc)
@@ -462,22 +488,54 @@ impl Trace {
     }
 
     fn load_with_binding(path: &Path, image_sha1: &str, image_base: Option<u64>) -> Result<Self, String> {
-        let load = || -> Result<Self, String> {
-            let meta = fs::metadata(path).map_err(|e| e.to_string())?;
-            if !meta.is_file() || meta.len() > MAX_FILE as u64 { return Err("expected a regular trace file of at most 16 MiB".into()); }
-            let mut text = String::new();
-            fs::File::open(path).map_err(|e| e.to_string())?.take(MAX_FILE as u64 + 1)
-                .read_to_string(&mut text).map_err(|e| e.to_string())?;
-            Self::parse_with_binding(&text, image_sha1, image_base)
-        };
-        load().map_err(|e| format!("{}: {e}", path.display()))
+        Self::read_text(path).and_then(|text| Self::parse_with_binding(&text, Some(image_sha1), image_base))
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn read_text(path: &Path) -> Result<String, String> {
+        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() > MAX_FILE as u64 { return Err("expected a regular trace file of at most 16 MiB".into()); }
+        let mut text = String::new();
+        fs::File::open(path).map_err(|e| e.to_string())?.take(MAX_FILE as u64 + 1)
+            .read_to_string(&mut text).map_err(|e| e.to_string())?;
+        Ok(text)
     }
 
     pub fn parse(text: &str, image_sha1: &str, image_base: u64) -> Result<Self, String> {
-        Self::parse_with_binding(text, image_sha1, Some(image_base))
+        Self::parse_with_binding(text, Some(image_sha1), Some(image_base))
     }
 
-    fn parse_with_binding(text: &str, expected: &str, image_base: Option<u64>) -> Result<Self, String> {
+    /// Without an index, compare in RVA space. A missing architecture is not
+    /// permission to assume x86, or to merge with an explicitly typed capture.
+    pub fn parse_rvas(text: &str) -> Result<Self, String> {
+        let trace = Self::parse_with_binding(text, None, Some(0))?;
+        let isa = trace.isa;
+        trace.validate_coordinates(isa)
+    }
+
+    pub fn architecture(&self) -> Option<&'static str> {
+        (!self.isa.is_empty()).then_some(self.isa)
+    }
+
+    pub fn attach_snapshots(&mut self, path: &Path) -> Result<(), String> {
+        let other = Self::load(path, &self.image_sha1, self.image_base)?.bind_isa(self.isa)?;
+        if self.module_base != other.module_base { return Err("snapshot module_base mismatch".into()); }
+        if other.trace_version != VERSION || other.snapshots.is_empty() {
+            return Err("--snapshot requires an ir-trace v2 file with snapshot records".into());
+        }
+        if other.snapshots.keys().any(|id| self.snapshots.contains_key(id)) {
+            return Err("duplicate trace snapshot id".into());
+        }
+        if self.snapshots.len() + other.snapshots.len() > MAX_RECORDS ||
+            self.snapshots.values().chain(other.snapshots.values()).flat_map(|s| &s.memory)
+                .map(|m| m.bytes.len()).sum::<usize>() > MAX_TOTAL_MEMORY {
+            return Err("combined snapshots exceed trace caps".into());
+        }
+        self.snapshots.extend(other.snapshots);
+        Ok(())
+    }
+
+    fn parse_with_binding(text: &str, expected: Option<&str>, image_base: Option<u64>) -> Result<Self, String> {
         if text.len() > MAX_FILE { return Err("trace exceeds 16 MiB".into()); }
         let mut lines = text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty());
         let (_, first) = lines.next().ok_or("empty trace")?;
@@ -494,9 +552,9 @@ impl Trace {
             }
             Ok(trace)
         } else {
-            let Document { trace_version, image_sha1, module_base, truncated, .. } =
+            let Document { trace_version, image_sha1, module_base, truncated, arch, .. } =
                 serde_json::from_str(text).map_err(|e| format!("invalid trace JSON or NDJSON header: {e}"))?;
-            let mut trace = Self::new(Header { trace_version, image_sha1, module_base, truncated }, expected, image_base)?;
+            let mut trace = Self::new(Header { trace_version, image_sha1, module_base, truncated, arch }, expected, image_base)?;
             document_records(record_array(text).ok_or("trace records must be an array")?,
                 |i, raw, row| trace.push(i, raw, row, &mut memory_left))?;
             Ok(trace)
@@ -507,12 +565,17 @@ impl Trace {
         check_digest(&self.image_sha1, expected)
     }
 
-    fn new(header: Header, expected: &str, image_base: Option<u64>) -> Result<Self, String> {
+    fn new(header: Header, expected: Option<&str>, image_base: Option<u64>) -> Result<Self, String> {
         if !(1..=VERSION).contains(&header.trace_version) { return Err(format!("unsupported trace_version {}; expected 1 or {VERSION}", header.trace_version)); }
         if !crate::is_sha1(&header.image_sha1) { return Err("trace image_sha1 must be 40 hexadecimal digits".into()); }
-        check_digest(&header.image_sha1, expected)?;
+        if let Some(expected) = expected { check_digest(&header.image_sha1, expected)?; }
+        let isa = match header.arch {
+            Architecture::Unspecified => "",
+            _ if header.trace_version != VERSION => return Err("trace architecture requires version 2".into()),
+            Architecture::X86 => "x86", Architecture::Gba => "gba", Architecture::Mips => "mips",
+        };
         let module_base = header.module_base.get()?;
-        let trace = Self { isa: "", image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
+        let trace = Self { isa, image_sha1: header.image_sha1.to_ascii_lowercase(), module_base, image_base: image_base.unwrap_or(module_base),
             trace_version: header.trace_version, call_samples: BTreeMap::new(), mem_ranges: BTreeMap::new(), vptr_samples: BTreeMap::new(),
             truncated: header.truncated,
             contextual_hits: BTreeMap::new(),

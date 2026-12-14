@@ -1390,7 +1390,7 @@ done:
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     let call = text.lines().find(|line| line.contains("indirect(")).unwrap();
     assert!(call.contains("rdx = entry_rdx") && call.contains("linked-library")
-        && call.contains("corroborated: 1 table targets"), "{text}");
+        && call.contains("corroborated -> 0x2000 table"), "{text}");
 }
 
 #[test]
@@ -1430,7 +1430,7 @@ done:
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     let call = text.lines().find(|line| line.contains("sub_3000(")).unwrap();
     assert!(call.contains("rdx = entry_rdx") && call.contains("linked-library")
-        && call.contains("corroborated: 1 table targets"), "{text}");
+        && call.contains("corroborated -> 0x2000 table"), "{text}");
 }
 
 #[test]
@@ -1587,7 +1587,7 @@ done:
         "0x3008 /* .rdata: \"decoded string\" */",
         "Record::get(rdx",
         "@0x1040",
-        "corroborated: 1 field targets",
+        "corroborated -> Record::handler (0x2100) field",
         "unknown effects",
         "@0x1050",
     ] {
@@ -1603,7 +1603,7 @@ done:
         Some(&index),
     );
     assert!(
-        !capped.contains("via modeled calls:") && !capped.contains("Record::handler"),
+        !capped.contains("via modeled calls:") && capped.contains("corroborated -> Record::handler (0x2100)"),
         "{capped}"
     );
     let verbose = fixture.render(
@@ -1620,6 +1620,39 @@ done:
         verbose.contains("via modeled calls: 1: Record::get") && verbose.contains("Record::handler"),
         "{verbose}"
     );
+}
+
+#[test]
+fn repeated_dispatch_contracts_are_scoped_once_and_strict_keeps_per_site_evidence() {
+    let fixture = Fixture::new("fn @dispatch(%target: bv64) -> () {
+entry:
+    call 0:bv32, %target, next
+next:
+    call 0:bv32, %target, done
+done:
+    ret
+}").pc(term(0), ENTRY.pc).pc(term(1), ENTRY.pc + 8);
+    let sites = (0..2).map(|i| {
+        let mut s = observer_site(ENTRY.pc + i * 8, SiteKind::ComputedCall, &[CALLEE]);
+        s.block = Some(i as u32);
+        s.evidence.conditions.stack_frame = true;
+        s.evidence.conditions.declared_body = true;
+        s
+    }).collect();
+    let index = observer_index(vec![
+        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(sites), ..Default::default() },
+        FunctionSummary { entry: CALLEE.into(), name: "callback".into(), ..Default::default() },
+    ]);
+    let render = |strict| fixture.render(&PseudoOptions { strict, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
+    let compact = render(false);
+    assert_eq!(compact.matches("corroborated -> callback (0x2000)").count(), 2, "{compact}");
+    assert_eq!(compact.matches("found in a row resting on a declared body").count(), 1);
+    assert!(compact.find("[frame] ABI-conditional").unwrap() < compact.find("bb0:").unwrap());
+    assert_eq!(compact.matches("[frame] [declared-contract]").count(), 2);
+    let strict = render(true);
+    assert_eq!(strict.matches("corroborated: 1 table targets").count(), 2, "{strict}");
+    assert_eq!(strict.matches("found in a row resting on a declared body").count(), 2);
+    assert!(!strict.contains("[frame]") && !strict.contains("corroborated ->"));
 }
 
 #[test]
@@ -1664,10 +1697,10 @@ done:
             let line = text.lines().find(|line| line.contains("indirect(") && line.contains("(rcx = entry_rcx, rbx);")).unwrap();
             assert_eq!(line.matches("/*").count(), 1, "{text}");
             assert_eq!(line.matches("*/").count(), 1, "{text}");
-            assert!(line.contains("arity unproved") && line.contains("corroborated: 1 table targets")
+            assert!(line.contains("arity unproved") && line.contains("corroborated -> 0x2000 table")
                 && line.contains(premise), "{text}");
             assert_eq!(line.contains("from 0x3090"), verbose, "{text}");
-            assert_eq!(line.contains("0x2000"), verbose, "{text}");
+            assert_eq!(line.matches("0x2000").count(), 1, "{text}");
         }
     }
 }

@@ -9,6 +9,8 @@ use serde::Serialize;
 
 use crate::{image_bytes::Image, overlay::argument};
 
+mod verify;
+
 pub(super) const USAGE: &str = "Usage: custom-ir trace-audit INDEX TRACE [--base HEX] [--format text|json]\n\
 Compare runtime edges, calls and receiver samples with the static inventory; discrepancies exit nonzero.";
 
@@ -139,6 +141,8 @@ struct Row<'a> {
     status: Status,
     owner: Option<Pc>,
     root_witnessed: bool,
+    #[serde(skip)]
+    slot_target: Option<Pc>,
     reasons: Vec<String>,
 }
 
@@ -216,7 +220,8 @@ impl<'index> Audit<'index> {
         let matches = |p: Pc| dst.is_some_and(|d| d.matches(p));
         let root = witness.owner(self.trace);
         let candidate = |f: &FunctionSummary| root.is_none_or(|r| r.matches(f.entry));
-        let mut row = Row { source, witness, status: Status::UnmatchedSite, owner: None, root_witnessed: false, reasons: Vec::new() };
+        let mut row = Row { source, witness, status: Status::UnmatchedSite, owner: None, root_witnessed: false,
+            slot_target: None, reasons: Vec::new() };
         let mut indirect = sites.indirect.iter().copied().filter(|(f, s)| candidate(f) && witness.matches(s)
             && s.source.is_some_and(|p| at.matches(p)));
         let mut direct = sites.direct.iter().copied().filter(|(f, e)| candidate(f) && matches!(witness, Witness::CallSample { .. })
@@ -280,6 +285,7 @@ impl<'index> Audit<'index> {
                 // A later probe can observe a replacement table. Only the
                 // load actually feeding this transfer is refuting evidence.
                 let decisive = at_load && row.root_witnessed;
+                if decisive { row.slot_target = word; }
                 if let Some(proof) = evidence.vptr_immutable_post_ctor
                     && ptr != Vptr::Module(proof.installation.table) {
                     if decisive {
@@ -330,11 +336,14 @@ impl<'index> Audit<'index> {
     }
 }
 
-pub(super) fn explain(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRecord, row: &mut Value) -> Result<(), String> {
+pub(super) fn explain(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRecord, row: &mut Value,
+    verify: bool, loss: Option<&FlowLoss>) -> Result<(), String> {
     let mut targets = BTreeSet::new();
     let (mut calls, mut receivers, mut discrepancies, mut edges) = (Vec::new(),Vec::new(),Vec::new(),Vec::new());
     let (mut ambiguous, mut newly) = (false, false);
-    for r in compare(index, trace, Some((owner,site)))?.rows {
+    let comparison = compare(index, trace, Some((owner,site)))?;
+    if verify { row["verification"] = verify::report(index, trace, owner, site, loss, &comparison.rows); }
+    for r in comparison.rows {
         targets.extend(r.witness.target());
         match r.witness {
             Witness::CallSample { sample } => calls.push(sample),

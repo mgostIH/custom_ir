@@ -18,7 +18,7 @@ mod overlay;
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir mcp [--index PATH [--cache PATH]] [(--pe|--elf|--real|--n64) PATH] [--max-output-bytes N]
-                     [--project PATH] [--overlay PATH [--writable-overlay]] [--trace FILE [--trace-base HEX]]
+                     [--project PATH] [--overlay PATH [--writable-overlay]] [--trace FILE [--trace-base HEX] [--snapshot FILE]]
 
 Serve one read-only index bound by --index. An explicit QIDX cache must match that index.
 read_image_bytes reads only the guest image loaded at startup, if supplied.
@@ -34,7 +34,7 @@ file-backed bodies are forbidden. These analysis tools accept no filesystem path
 MCP startup does not admit executable summary projects on ELF, PE or N64, or
 N64 projects that declare immutable-boot-ranges.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
-Trace and snapshot reads use only --trace FILE from startup, bound to the guest image and index.
+Trace and snapshot files are bound only at startup. trace_diff accepts inline JSON/NDJSON, never paths.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
 newlines inside strings as JSON escapes. Blank lines are ignored; lines over
 1 MiB are rejected and drained before the next request.
@@ -61,6 +61,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut project = None;
     let mut overlay_path = None;
     let mut trace_path = None;
+    let mut snapshot = None;
     let mut trace_base = None;
     let mut writable_overlay = false;
     let mut image = ImageOptions::default();
@@ -80,6 +81,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             "--index" => &mut index,
             "--cache" => &mut cache,
             "--trace" => &mut trace_path,
+            "--snapshot" => &mut snapshot,
             "--trace-base" => &mut trace_base,
             "--overlay" => &mut overlay_path,
             "--project" => &mut project,
@@ -120,7 +122,7 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             Ok(base)
         }), project.is_some())?
     } else { image.load_for_project(project.is_some())? };
-    let trace = if let Some(trace) = capture {
+    let mut trace = if let Some(trace) = capture {
         let image = image.as_ref().ok_or("missing executable")?;
         if let Some(header) = header { image.check_index(header)?; }
         if trace.image_base != image.load_base() { return Err("trace base does not match fixed image".into()); }
@@ -131,6 +133,9 @@ pub(super) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             _ => crate::trace_audit::load_bound(path, image.as_ref(), header),
         }).transpose()?
     };
+    if let Some(path) = snapshot {
+        trace.as_mut().ok_or("--snapshot requires --trace")?.attach_snapshots(Path::new(&path))?;
+    }
     let project = project.as_deref().map(Path::new);
     let index_project = if image.is_none() && let Some(path) = project {
         let contract = &header.ok_or("--project requires a startup image or index")?.semantic_contract;
@@ -412,6 +417,8 @@ fn tools(writable: bool) -> Value {
             }}}), &["left_ir","right_ir"]),
         tool("index_stats", "Report index statistics and full index metadata.", json!({}), &[]),
         tool("trace_audit", "Compare startup-bound runtime witnesses with the active static index.", json!({"format":format}), &[]),
+        tool("trace_diff", "Subtract inline traces (JSON documents or NDJSON strings). Joins the startup index when present. No paths.",
+            crate::trace_diff::schema(&format), &["include"]),
         tool("audit", "Caller statistics, dead-branch & div0 SAT proofs, ROM-table target checks, or global write blast-radius on the startup image/index. No paths.",
             json!({"mode":{"enum":["outlier_callers","arithmetic_anomalies","rom_table_targets","blast_radius"]},"format":format,
                 "min_callers":{"type":"integer","minimum":2},"min_majority":{"type":"number","exclusiveMinimum":0.5,"maximum":1},
@@ -433,7 +440,7 @@ fn tools(writable: bool) -> Value {
         tool("query_field_accesses", "Observed direct sites and constant-routed callers of a global, table or function input.",
             json!({"selector":subject,"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
                 "writes_only":boolean,"reads_only":boolean,"format":format}), &["selector"]),
-        tool("query_layout", "Observed installations, Retypd shapes and field readers/writers.",
+        tool("query_layout", "Static fields and shapes, plus observed-runtime overlays from startup --trace and optional --snapshot.",
             json!({"selector":subject,"format":format}), &["selector"]),
         tool("query_touches", "Intersect direct-call neighborhoods of globals, ranges, entries and fields. Filters by the startup trace when bound.",
             json!({"landmarks":{"type":"array","minItems":1,"maxItems":MAX_LANDMARKS,"items":subject},
@@ -494,7 +501,7 @@ fn tools(writable: bool) -> Value {
                 "kind": {"type": "string", "enum": ["guarded_return", "guarded-return", "l3_projection", "l3-projection",
                     "smt_proof", "smt-proof", "smt-prune", "indirect_site", "indirect-site"]},
                 "site": string, "value": string, "format": format, "ram": boolean, "private_stack": boolean,
-                "synthesize": boolean,
+                "synthesize": boolean, "verify": boolean,
                 "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
             }), &["kind"]),
     ];
@@ -958,6 +965,8 @@ struct Why {
     assume_default_mxcsr: bool,
     #[serde(default)]
     synthesize: bool,
+    #[serde(default)]
+    verify: bool,
 }
 
 fn selector(target: &str) -> Result<(), InvalidParams> {
@@ -1160,6 +1169,11 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         "index_stats" | "index_scorecard" if arguments.as_object().is_none_or(|a| !a.is_empty()) =>
             return Err(invalid("tool takes no arguments")),
         "index_stats" => query("--stats", None, Format::Text, None),
+        "trace_diff" => {
+            let request: crate::trace_diff::Inline = parse(arguments)?;
+            request.validate().map_err(invalid)?;
+            request.write(active.as_mut().map(|a| &mut a.session), &mut out)
+        }
         "trace_audit" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -1308,13 +1322,14 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 .and_then(|report| report.write(&mut out, format == Format::Json).map(|_| ()))
         }
         "explain_why" => {
-            let Why { target, kind, site, value, format, ram, private_stack, synthesize,
+            let Why { target, kind, site, value, format, ram, private_stack, synthesize, verify,
                 assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr } = parse(arguments)?;
             if let Some(target) = &target { selector(target)?; }
             if let Some(site) = &site { selector(site)?; }
             if let Some(value) = &value { selector(value)?; }
             let request = why::Request { kind: why::Kind::parse(&kind).map_err(invalid)?,
-                site: site.as_deref(), value: value.as_deref() };
+                site: site.as_deref(), value: value.as_deref(), verify };
+            if verify && trace.is_none() { return Err(invalid("verify requires a startup trace")); }
             if synthesize && request.value.is_none() { return Err(invalid("synthesis requires SMT bounds")); }
             request.validate().map_err(invalid)?;
             if target.is_none() && !(matches!(request.kind, why::Kind::IndirectSite)
@@ -1325,7 +1340,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             let report = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
                 active.as_mut().ok_or_else(|| "indirect-site requires a startup index".to_owned())
                     .and_then(|active| why::indirect::report(&mut active.session, target.as_deref(),
-                        request.site.expect("validated site"), trace.map(|t| t.trace)))
+                        request.site.expect("validated site"), trace.map(|t| t.trace), verify))
             } else {
                 bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
                     .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), target.as_deref(), request, settings,

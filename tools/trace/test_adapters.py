@@ -284,6 +284,7 @@ target:
                 self.assertIn('snapshot=entry native_rax=none truncated=true', run.stdout)
                 head, *rows = [json.loads(line) for line in out.read_text().splitlines()]
                 self.assertEqual(head['trace_version'], 2)
+                self.assertEqual(head['arch'], 'x86')
                 self.assertEqual(head['image_sha1'], linux_trace.digest_file(image))
                 self.assertIs(head['truncated'], True)
                 self.assertEqual(rows[0]['entry_rva'], rvas['capture'])
@@ -323,7 +324,7 @@ class MgbaTraceTests(unittest.TestCase):
             self.assertEqual(mgba_to_ir_trace.convert(FIXTURE, out), (5, 3, True))
             head, snapshot, *rows = [json.loads(row) for row in out.read_text().splitlines()]
             self.assertEqual(head, {'trace_version': 2, 'image_sha1': '3484e9f6f3355023fb7bfc51c454e01291d6277c',
-                                    'module_base': '0x8000000'})
+                                    'module_base': '0x8000000', 'arch': 'gba'})
             self.assertEqual((snapshot['entry_rva'], snapshot['regs']['sp'], snapshot['regs']['t']), ('0x0', '0x3000020', '0x1'))
             self.assertEqual(snapshot['memory'][0], {'addr': '0x2000000', 'bytes_hex': '0000000000000000', 'writable': True})
             edges = [(row['src_rva'], row['dst_rva'], row['edge_kind']) for row in rows if row['kind'] == 'edge']

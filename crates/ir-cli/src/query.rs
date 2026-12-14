@@ -18,13 +18,14 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     let mut project = None;
     let mut trace_path = None;
     let mut trace_base = None;
+    let mut snapshot = None;
     let mut flags = Vec::new();
     while let Some(arg) = args.next() {
         if image.take(&arg, &mut args)? { continue; }
         if overlay.take(&arg, &mut args)? { continue; }
         match arg.as_str() {
-            "--trace" | "--trace-base" => {
-                let slot = if arg == "--trace" { &mut trace_path } else { &mut trace_base };
+            "--trace" | "--trace-base" | "--snapshot" => {
+                let slot = match arg.as_str() { "--trace" => &mut trace_path, "--snapshot" => &mut snapshot, _ => &mut trace_base };
                 if slot.replace(crate::overlay::argument(&arg, &mut args)?).is_some() {
                     return Err(format!("repeated {arg}"));
                 }
@@ -58,6 +59,9 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
         }
     }
     let trace_base = crate::trace_audit::trace_base(trace_base.as_deref(), trace_path.is_some())?;
+    if snapshot.is_some() && (trace_path.is_none() || !batch && !flags.iter().any(|f| f == "--layout")) {
+        return Err("--snapshot requires --trace and --layout".into());
+    }
     if !batch && (keep_going || batch_format.is_some()) {
         return Err("--keep-going and --batch-format require --batch".into());
     }
@@ -86,7 +90,8 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     let image = image.load()?;
     let mut session = open(&source, cache.as_deref())?;
     if let Some(image) = &image { image.check_index(session.header())?; }
-    let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_at(path, session.header(), trace_base)).transpose()?;
+    let mut trace = trace_path.as_deref().map(|path| crate::trace_audit::load_at(path, session.header(), trace_base)).transpose()?;
+    if let (Some(trace), Some(path)) = (&mut trace, snapshot) { trace.attach_snapshots(std::path::Path::new(&path))?; }
     let sidecar = overlay.load(project.as_deref().map(std::path::Path::new), Some(&session.header().semantic_contract.sha1))?;
     if let Some(overlay) = &sidecar {
         overlay.check_base(image.as_ref().map(Image::load_base).or_else(|| crate::overlay::index_base(session.header())))?;

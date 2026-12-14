@@ -88,7 +88,7 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let query = fixture::invoke(&["query", path(&index), "--indirect-sites", "--trace", path(&trace)]);
     assert!(query.status.success(), "{}", String::from_utf8_lossy(&query.stderr));
     let query = String::from_utf8(query.stdout).expect("query text");
-    assert!(query.contains("0x5003/ctx0 ComputedCall Field Open targets=0\n  Corroborated (observed-trace) -> 0x5020 hit 1×"), "{query}");
+    assert!(query.contains("0x5003/ctx0 ComputedCall Field Open targets=0\n  Observed (observed-trace) -> 0x5020 hit 1×"), "{query}");
     // Missing non-exclusive candidates add witnesses, never contradictions.
     // Neither a complete-looking catalog nor a single indexed owner
     // excludes an unindexed entry into this tail. V1 lacks that evidence.

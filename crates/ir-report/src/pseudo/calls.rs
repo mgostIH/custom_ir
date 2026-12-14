@@ -830,6 +830,22 @@ impl<'a> Listing<'a, '_, '_> {
     }
 }
 
+// Spell each premise once, even when sites require overlapping subsets.
+fn tags(record: &ir_index::IndirectRecord) -> impl Iterator<Item = (&'static str, ir_index::CodePtrConditions)> {
+    use ir_index::CodePtrConditions as C;
+    let c = record.evidence.conditions;
+    [
+        (c.open_call_preservation, "preserve", C { open_call_preservation: true, ..C::default() }),
+        (c.stack_frame, "frame", C { stack_frame: true, ..C::default() }),
+        (c.declared_body, "declared-contract", C { declared_body: true, ..C::default() }),
+        (c.proved_receipt, "proved-receipt", C { proved_receipt: true, ..C::default() }),
+        (c.linked_library, "linked-library", C { linked_library: true, ..C::default() }),
+        (c.initial_data_section, "initial-data", C { initial_data_section: true, ..C::default() }),
+        (c.fresh_unaliased, "fresh", C { fresh_unaliased: true, ..C::default() }),
+        (record.evidence.vptr_immutable_post_ctor.is_some(), "vptr", C::default()),
+    ].into_iter().filter_map(|(active, tag, condition)| active.then_some((tag, condition)))
+}
+
 struct CallNotes {
     strict: bool,
     started: bool,
@@ -853,6 +869,50 @@ impl CallNotes {
 }
 
 impl Listing<'_, '_, '_> {
+    pub(super) fn call_legend(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.input.supplements.index.is_none() { return Ok(()); }
+        let mut seen = BTreeSet::new();
+        let mut sites = 0;
+        for (n, b) in self.body.blocks.iter().enumerate() {
+            if !matches!(b.term, Term::Call { .. } | Term::IndirectJump { .. }) { continue; }
+            for record in self.indirect_records(n) {
+                sites += 1;
+                for (tag, condition) in tags(record) {
+                    if !seen.insert(tag) { continue; }
+                    if tag == "vptr" {
+                        writeln!(out, "  // [vptr] vptr_immutable_post_ctor: validated RTTI slots on live objects across non-destructor calls (L3)")?;
+                    } else {
+                        writeln!(out, "  // [{tag}] {condition}")?;
+                    }
+                }
+            }
+        }
+        self.short_call_notes = sites > 1 && !self.opts.verbose;
+        if self.short_call_notes {
+            writeln!(out, "  // [open] arity unproved; suspected {}. [ABI] preservation assumed. [args] snapshot arguments under index ABI/memory.", self.input.abi_name)?;
+        }
+        Ok(())
+    }
+
+    fn singleton(&self, out: &mut impl Write, target: Address) -> io::Result<()> {
+        write!(out, "corroborated -> ")?;
+        let label = name(self.input, self.overlay, target);
+        let display = self.input.supplements.display_entry(target);
+        let pc = display.pc;
+        let numeric = label.trim_matches('"');
+        let generated = numeric.strip_prefix("sub_").and_then(|s| match s.split_once('_') {
+            Some((ctx, hex)) => (ctx.parse() == Ok(display.context.0)).then_some(hex),
+            None => Some(s),
+        });
+        if numeric.is_empty() || generated.or_else(|| numeric.strip_prefix("0x")).is_some_and(|s| u64::from_str_radix(s, 16) == Ok(pc)) {
+            write!(out, "{pc:#x}")?;
+        } else {
+            write!(out, "{} ({pc:#x})", super::render::note_text(&label))?;
+        }
+        if display.context.0 != 0 { write!(out, " ctx{}", display.context.0)?; }
+        Ok(())
+    }
+
     pub fn call(&self, out: &mut impl Write, n: usize, term: &Term) -> io::Result<()> {
         let (context, target) = match term {
             Term::Call { context, target, .. } | Term::IndirectJump { context, target } => (context, target),
@@ -1005,7 +1065,8 @@ impl Listing<'_, '_, '_> {
             }
             if !args.known {
                 notes.field(out)?;
-                write!(out, "open call: arity unproved; suspected {}", self.input.abi_name)?;
+                if self.short_call_notes { write!(out, "[open]")?; }
+                else { write!(out, "open call: arity unproved; suspected {}", self.input.abi_name)?; }
             }
             if args.observes_host {
                 notes.field(out)?;
@@ -1016,6 +1077,8 @@ impl Listing<'_, '_, '_> {
                 if self.opts.verbose {
                     write!(out, "assumed preserved:")?;
                     for &reg in &args.assumed_preserved { write!(out, " {}", self.reg(reg))?; }
+                } else if self.short_call_notes {
+                    write!(out, "[ABI]")?;
                 } else {
                     write!(out, "ABI preservation assumed")?;
                 }
@@ -1060,7 +1123,8 @@ impl Listing<'_, '_, '_> {
         }
         if !self.opts.strict && let Some(premises) = &self.call_args[n].snapshot_args {
             notes.field(out)?;
-            write!(out, "snapshot arguments: index ABI/memory")?;
+            if self.short_call_notes { write!(out, "[args]")?; }
+            else { write!(out, "snapshot arguments: index ABI/memory")?; }
             for (applies, premise) in [
                 (premises.declared, "declared-contract"),
                 (premises.receipt, "proved-receipt"),
@@ -1088,13 +1152,19 @@ impl Listing<'_, '_, '_> {
                 SiteOrigin::Constant | SiteOrigin::Param | SiteOrigin::Unclassified => "",
             };
             notes.field(out)?;
-            write!(out, "{confidence}: {}{scope} targets", record.targets.len())?;
+            let singleton = !self.opts.strict && record.completeness == Completeness::Corroborated && record.targets.len() == 1;
+            if singleton {
+                self.singleton(out, record.targets[0].into())?;
+                write!(out, "{scope}")?;
+            } else {
+                write!(out, "{confidence}: {}{scope} targets", record.targets.len())?;
+            }
+            if !self.opts.strict {
+                for (tag, _) in tags(record) { write!(out, " [{tag}]")?; }
+            }
             if !detailed {
                 if let Some(slot) = record.evidence.slot {
                     write!(out, " ({slot})")?;
-                }
-                if !record.evidence.conditions.is_empty() {
-                    write!(out, "; {}", record.evidence.conditions)?;
                 }
                 continue;
             }
@@ -1105,8 +1175,8 @@ impl Listing<'_, '_, '_> {
                 write!(out, " from ")?;
                 write!(out, "{location:#x}")?;
             }
-            self.targets(out, record.targets.iter().copied().map(Address::from))?;
-            if !record.evidence.conditions.is_empty() {
+            if !singleton { self.targets(out, record.targets.iter().copied().map(Address::from))?; }
+            if self.opts.strict && !record.evidence.conditions.is_empty() {
                 write!(out, " {}", record.evidence.conditions)?;
             }
             if let Some(reason) = &record.reason {

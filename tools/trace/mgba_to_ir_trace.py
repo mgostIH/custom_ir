@@ -133,7 +133,7 @@ def parse(infile):
 def convert(src, dst):
     with src.open('rb') as infile:
         digest, snapshot, hits, edges, accesses = parse(infile)
-    output = [dict(trace_version=2, image_sha1=digest, module_base=hex(ROM))]
+    output = [dict(trace_version=2, image_sha1=digest, module_base=hex(ROM), arch='gba')]
     if snapshot:
         output.append(snapshot)
     output.extend(dict(kind='hit', rva=hex(pc - ROM), count=n) for pc, n in sorted(hits.items()))

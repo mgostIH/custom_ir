@@ -112,6 +112,7 @@ pub(super) struct Listing<'a, 'i, 'o> {
     pub(super) mechanics: Mechanics<'a>,
     pub(super) rendered: Vec<Vec<&'a Operand>>,
     pub(super) call_args: Vec<calls::CallArgs>,
+    pub(super) short_call_notes: bool,
     live_params: HashSet<ValueId>,
     addresses: HashMap<Site, MemoryAddress<'a>>,
     stack_reads: HashMap<ValueId, i64>,
@@ -241,6 +242,7 @@ pub(super) fn function<'i>(
         mechanics,
         rendered,
         call_args,
+        short_call_notes: false,
         live_params: HashSet::new(),
         addresses: HashMap::new(),
         stack_reads: HashMap::new(),
@@ -308,6 +310,7 @@ pub(super) fn function<'i>(
         }).min();
     }
     listing.header(out, elided)?;
+    if !opts.strict { listing.call_legend(out)?; }
     if let Some(proofs) = listing.proofs() {
         for note in &proofs.branches { writeln!(out, "  // {}", note_text(note))?; }
     }
@@ -1795,7 +1798,8 @@ impl<'a> Listing<'a, '_, '_> {
         if observed.peek().is_some() {
             for (edge, count) in observed.by_ref().take(8) {
                 let dst = trace.code(edge.dst,edge.dst_context);
-                write!(out, " /* Corroborated ({}) -> {:#x}", ir_index::trace::PROVENANCE, dst.0)?;
+                let label = if self.opts.strict { "Corroborated" } else { "Observed" };
+                write!(out, " /* {label} ({}) -> {:#x}", ir_index::trace::PROVENANCE, dst.0)?;
                 if let Some(ctx) = dst.1 { write!(out,"/ctx{ctx}")?; }
                 write!(out," hit {count}×")?;
                 if let Some(vptr) = edge.vptr {

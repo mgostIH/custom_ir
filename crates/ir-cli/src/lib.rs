@@ -34,6 +34,7 @@ mod query;
 mod scorecard;
 mod standalone;
 mod trace_audit;
+mod trace_diff;
 pub mod verify;
 mod why;
 
@@ -55,6 +56,7 @@ Commands:
   eval     Evaluate guest functions, recorded call sites, or standalone IR in a bounded sandbox
   opt      Verify and optionally optimize a standalone L1 IR function
   trace-audit  Compare runtime witnesses with recorded static indirect sites
+  trace-diff   Isolate runtime witnesses across captures of the same image
   diff     Compare two whole-image index snapshots without lifting
   scorecard  Extract deterministic evaluation metrics from an index
   mcp      Serve index and inspection tools over stdio JSON-RPC (read-only by default)
@@ -82,6 +84,7 @@ Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
        custom-ir query INDEX --global-struct SELECTOR (--pe|--elf|--real|--n64) PATH
        custom-ir query INDEX QUERY... [--overlay PATH] [--project DIR] [--allow-sha1-mismatch]
        custom-ir query INDEX --indirect-sites [SELECTOR] [--trace FILE]
+       custom-ir query INDEX --layout SELECTOR [--trace FILE [--snapshot FILE]]
 
 Query an existing snapshot without lifting. --cache reads an explicit,
 source-checked query cache. --write-query-cache creates a new file without
@@ -128,6 +131,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 CliOutput::run_to_verdict(io::stdout().lock(), |out| opt::run(args, out)));
             finish("opt", result.and_then(opt::Outcome::into_result))
         }
+        Some((Some("trace-diff"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("trace-diff"), _)) => finish("trace-diff", strings(rest).and_then(|args| stdout(|out| trace_diff::run(args, out)))),
         Some((Some("trace-audit"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("trace-audit"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| trace_audit::run(args, out))) {
@@ -218,6 +223,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         Some((Some("eval"), _)) => eval::USAGE,
         Some((Some("opt"), _)) => opt::USAGE,
         Some((Some("trace-audit"), _)) => trace_audit::USAGE,
+        Some((Some("trace-diff"), _)) => trace_diff::USAGE,
         Some((Some("diff"), _)) => diff::USAGE,
         Some((Some("scorecard"), _)) => scorecard::USAGE,
         Some((Some("mcp"), _)) => mcp::USAGE,

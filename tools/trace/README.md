@@ -14,7 +14,7 @@ hex strings; use hex strings for 64-bit values. Register values are `0x`-prefixe
 hex, including vectors. Unknown fields and mismatched SHA-1 are rejected.
 
 ```jsonl
-{"trace_version":2,"image_sha1":"0123456789abcdef0123456789abcdef01234567","module_base":"0x9000"}
+{"trace_version":2,"image_sha1":"0123456789abcdef0123456789abcdef01234567","module_base":"0x9000","arch":"x86"}
 {"kind":"hit","rva":"0x100","count":142}
 {"kind":"edge","src_rva":"0x100","dst_rva":"0x180","edge_kind":"indirect_call","count":7,"vptr_rva":"0x300"}
 {"kind":"snapshot","id":"entry","entry_rva":"0x180","regs":{"rsp":"0x90001008","rdi":"0x90002000"},"memory":[{"addr":"0x90001008","bytes_hex":"0090000000000000","writable":true}]}
@@ -68,6 +68,57 @@ snapshots set architectural register `t` to `0x1`.
 
 Caps: 16 MiB per sidecar, 131072 records, 3 MiB per NDJSON record, 1 MiB per
 snapshot, and 4 MiB total decoded snapshot memory. Counts must be positive.
+
+## Comparing captures, checking nominations and inspecting live fields
+
+```sh
+custom-ir trace-diff --include a.ndjson b.json --exclude control.ndjson --min-hits 2 --index "$INDEX" --format json
+custom-ir why --indirect-site --index "$INDEX" --site "$SITE_PC" --trace a.ndjson --verify
+custom-ir query "$INDEX" --layout "$SELECTOR" --trace a.ndjson --snapshot memory.ndjson
+```
+
+`trace-diff` uses v2 captures with the same digest. The optional v2 `arch`
+header (`x86`, `gba`, `mips`) must match the index. Without an index, all
+headers must agree, including on omission: untyped captures retain the
+wire context and report no inferred architecture. Module coordinates use
+RVAs without an index, static addresses with one. Raw addresses are compared
+literally, so ASLR and allocator differences can change the result.
+
+Each included capture contributes its hit count per key. A key survives
+if the sum reaches `--min-hits` (default 1) and **no** exclusion contains
+it. `block_pcs` are explicit hit PCs, not inferred CFG boundaries.
+`indirect_edges` key on source, destination, contexts and kind. Call samples
+count as indirect calls unless the site is known direct. An edge and its
+samples can represent the same transfers; use the larger of the two totals
+per capture, not their sum. Functions use call destinations, observed indexed
+entry PCs (including jump landings), and witnessed owners or snapshot entries (presence counts once;
+take the maximum across channels). No enclosing function is guessed from
+a nearby PC. Each identical vptr sample or range contributes one, keeping
+module and external pointers distinct. A truncated capture is flagged;
+absence never proves non-execution. At most 64 captures per comparison.
+
+`--verify` checks each nomination against the selected site's recorded
+derivation. `CorroboratedWithPremise` reports membership under the listed
+static conditions, including any required entry; it does not close a site.
+`BlockedBy` distinguishes recorded flow losses from missing attribution or
+evidence. `StaticConflict` requires a grounded exclusion by an exhaustive
+bound. Separate samples aren't paired by order; a receiver probe alone
+doesn't attest to the load or its offset. Changing the static contract
+requires a new index, not a trace.
+
+`--layout` keeps `observed-runtime` data separate from static fields. Hits
+are recorded access-PC counts; ranges count observed intersections, not
+inferred accesses to every byte. Receivers, table matches and captured input
+registers only nominate candidate instances. Values are bounded to eight
+examples per field, including up to 16 snapshot bytes in memory order.
+Embedded snapshots work directly. A separate `--snapshot` is another v2
+capture from the same run (matching SHA-1, architecture and runtime base,
+unique snapshot IDs); only its snapshot records are used. Use the same
+`--trace` and `--snapshot` at **MCP startup** for `query_layout` and
+`explain_why` (`kind: "indirect_site", verify: true`). `trace_diff` takes
+`include` and optional `exclude` arrays of inline JSON documents or escaped
+NDJSON strings, optional `min_hits` and `format`, never paths. The MCP
+request cap applies to the whole request.
 
 ## Linux ELF (GDB and perf)
 

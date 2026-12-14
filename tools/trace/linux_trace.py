@@ -187,7 +187,7 @@ def samples(config, site, dst, regs, receiver, observed, vptr, sp):
 
 def write_trace(path, sha, base, rows, *, truncated=False):
     # Check before publishing; do not replace existing traces.
-    header = dict(trace_version=2, image_sha1=sha, module_base=hex(base))
+    header = dict(trace_version=2, image_sha1=sha, module_base=hex(base), arch='x86')
     if truncated:
         header['truncated'] = True
     wire = [json.dumps(header, separators=(',', ':'))]
