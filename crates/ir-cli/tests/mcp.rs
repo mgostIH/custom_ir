@@ -1987,6 +1987,17 @@ fn static_x86_coverage_distinguishes_control_flushes_data_escapes_and_loader_gap
     assert!(direct.caller_ranges.as_ref().is_some_and(|r| r.callers_closed));
     assert_eq!(escaped.entry_coverage,Some(ir_index::EntryCoverage::AddressTaken));
     assert!(escaped.caller_ranges.as_ref().is_some_and(|r| !r.callers_closed));
+
+    // A second direct call lands just before the helper. Its local
+    // fallthrough enters the helper with a different value in EDI.
+    let mut overlap = image.clone();
+    overlap[0x101e..0x1022].copy_from_slice(&0x19u32.to_le_bytes()); // call 0x40103b
+    overlap[0x103b..0x1040].copy_from_slice(&[0xbf,11,0,0,0]);
+    let overlapping = build(&overlap);
+    let helper = overlapping.functions.iter().find(|f| f.entry.1 == 0x401040).expect("direct helper");
+    assert_eq!(helper.entry_coverage,Some(ir_index::EntryCoverage::AddressTaken));
+    assert!(helper.caller_ranges.as_ref().is_some_and(|r| !r.callers_closed));
+    assert!(helper.unknown_callers);
     // Additional relocation sections (REL/RELA) and non-code callbacks
     // leave the loader inventory open even for an ET_EXEC without PT_DYNAMIC.
     for kind in [4u32,9,14,15,16] {
@@ -2225,6 +2236,22 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     let masked = cli_output(&["audit", index, "--rom-table-targets", "--elf", elf, "--function", "first_caller"]);
     assert_tool_bytes(&mcp.tool("audit", json!({"mode":"rom_table_targets", "functions":["first_caller"], "format":"text"}), false), &masked);
     assert!(masked.contains("observed_callers_only"), "{masked}");
+
+    for scope in [true,false] {
+        let mut mismatched = Index::read(fs::read(index).expect("archive").as_slice()).expect("index");
+        let contract = &mut mismatched.header.semantic_contract;
+        if scope { contract.admission.code_sha256 = Some([7;32]); }
+        else { contract.assumptions.assume_aligned_loads = true; }
+        let path = dir.join("mismatch.index");
+        mismatched.write(File::create(&path).expect("file")).expect("incompatible admission");
+        let report: Value = serde_json::from_str(&cli_output(&["audit",path_text(&path),"--rom-table-targets",
+            "--elf",elf,"--function","first_caller","--format","json"])).expect("raw table");
+        assert_eq!(report["caller_bound_tables"],0,"{report}");
+        assert_eq!(report["caller_bounds"],json!([]));
+        assert_eq!(report["ram_targets"][0]["target"],0x403000,"{report}");
+        assert_eq!(report["ram_targets"][0]["guard"],"unguarded_or_caller_bound");
+        assert!(report["ram_targets"][0]["caller_bound"].is_null());
+    }
 
     // Remove the producer's actual bound. The observed caller still passes
     // one, but that cannot create a two-element table or a RAM-target hit.

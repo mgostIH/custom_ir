@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(rename_all="snake_case")]
 pub enum EntryCoverage { Root, AddressTaken, Internal }
 
-/// Inputs to the coverage join, collected from the loader and code/data
-/// literals, not inferred from the published classification. Every member
+/// Inputs to the coverage join, collected from the loader, code/data
+/// literals and foreign local windows, not the classification. Every member
 /// carries the same commitment to the complete, ordered catalog.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

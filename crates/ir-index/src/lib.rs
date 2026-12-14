@@ -158,7 +158,7 @@ pub struct FunctionSummary {
     pub field_deps: Vec<FieldDep>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub field_deps_truncated: bool,
-    /// Payload reached an entry lane or opaque register boundary.
+    /// A payload reached an unplaced load, entry lane or opaque register boundary.
     #[serde(default, skip_serializing_if = "is_false")]
     pub field_payload_incomplete: bool,
     /// Sparse directory of canonical installations referenced by local fresh dispatches.
@@ -1987,9 +1987,7 @@ impl Index {
 
     fn query_digest(&self) -> String {
         let (selectors,ordinals) = query::workspace::Selectors::build(self);
-        let mut objects: Vec<_> = self.objects.iter().collect();
-        objects.sort_unstable();
-        query::dependencies::Graph::build(self,&ordinals).certificate(&selectors,&objects,&self.annotations)
+        query::dependencies::Graph::build(self,&ordinals).certificate(&selectors,&self.objects,&self.annotations)
     }
 
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {

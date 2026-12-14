@@ -238,7 +238,9 @@ fn find_matching_table_read<'a>(
 /// Collect indexed dispatch-table candidates (`ROM[base + idx * stride]`) that carry
 /// an explicit non-slot indirect-site witness and positive stride geometry.
 /// Missing index bounds are preserved as `None` (never synthesized from target counts).
-pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTableCandidate> {
+/// Caller bounds require matching numeric assumptions and image admission;
+/// the table geometry and raw probes remain available without them.
+pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>, numeric_admitted: bool) -> Vec<RomTableCandidate> {
     let isa = index.header.semantic_contract.isa.as_str();
     let (default_bits, native_bits) = pointer_widths(isa);
     let default_be = isa == "mips";
@@ -270,7 +272,7 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
                 None => (table_base, default_stride, default_bits, None, None),
             };
             if stride == 0 { continue; }
-            let caller = transfer.and_then(|s| caller_bound(f,&bounded_ptr_reads,s,default_bits,native_bits));
+            let caller = transfer.filter(|_| numeric_admitted).and_then(|s| caller_bound(f,&bounded_ptr_reads,s,default_bits,native_bits));
             record((base, f.entry, Some(edge.source), stride, ptr_bits, in_bounds_range), local_guard_upper,caller);
         }
         for site in f.indirect_sites.iter().flatten() {
@@ -286,7 +288,7 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>) -> Vec<RomTa
             } else { continue };
             if stride == 0 { continue; }
             record((table_base, f.entry, site.source, stride, ptr_bits, in_bounds_range), local_guard_upper,
-                caller_bound(f,&bounded_ptr_reads,site,default_bits,native_bits));
+                if numeric_admitted { caller_bound(f,&bounded_ptr_reads,site,default_bits,native_bits) } else { None });
         }
     }
     candidates.into_iter().map(|((table_base, function, site_pc, stride, ptr_bits, in_bounds_range), (local_guard_upper,caller_bound))| {
@@ -742,7 +744,7 @@ mod tests {
             reason: None, targets: vec![], evidence: Default::default() };
         idx.functions.push(FunctionSummary { blocks: 1, accesses: vec![read.clone()], indirect_sites: Some(vec![site]),
             direct_globals: crate::GlobalFootprint::unknown(), transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() });
-        let guard = |idx: &Index| rom_table_candidates(idx, &BTreeSet::new())[0].local_guard_upper;
+        let guard = |idx: &Index| rom_table_candidates(idx, &BTreeSet::new(), true)[0].local_guard_upper;
         assert_eq!(guard(&idx), None, "no fallback to a coincident transfer PC");
         idx.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.load_source = read.source;
         assert_eq!(guard(&idx), Some(3));
@@ -757,7 +759,7 @@ mod tests {
             second.evidence.load_source = source;
             sites.push(second);
             for _ in 0..2 {
-                let result = rom_table_candidates(&pair, &BTreeSet::new());
+                let result = rom_table_candidates(&pair, &BTreeSet::new(), true);
                 assert_eq!(result.len(), 1);
                 assert_eq!(result[0].local_guard_upper, other);
                 pair.functions[0].indirect_sites.as_mut().expect("sites").reverse();
@@ -932,7 +934,7 @@ mod tests {
         let sparse_report = blast_radius(&sparse_index, gap_writer, None, None, 16)?;
         assert!(sparse_report.overlaps.iter().all(|o| o.downstream_readers.is_empty()), "{sparse_report:?}");
         // ROM table candidate collection picks up 0x0800_1000 with honest None bounds (no fabricated count).
-        let tables = rom_table_candidates(&index, &BTreeSet::new());
+        let tables = rom_table_candidates(&index, &BTreeSet::new(), true);
         assert_eq!(tables.len(), 1);
         assert_eq!((tables[0].table_base, tables[0].in_bounds_range), (0x0800_1000, None));
 
@@ -1047,7 +1049,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let rom_cands = rom_table_candidates(&rom_idx, &BTreeSet::new());
+        let rom_cands = rom_table_candidates(&rom_idx, &BTreeSet::new(), true);
         assert_eq!(rom_cands.len(), 1, "{rom_cands:?}");
         assert_eq!((rom_cands[0].table_base, rom_cands[0].in_bounds_range), (0x402000, Some((1, 2))));
         Ok(())

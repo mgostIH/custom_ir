@@ -443,6 +443,36 @@ mod tests {
     }
 
     #[test]
+    fn noncanonical_object_order_round_trips_through_the_query_cache() -> Result<(),Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("source");
+        let cache = tmp.path().join("cache");
+        let mut index = crate::tests::delegation_fixture();
+        index.objects.push(ObjectName { base:0x800,size:4,name:"Last".into(),..Default::default() });
+        let mut archive = Vec::new();
+        index.write(&mut archive)?;
+        let text = std::str::from_utf8(&archive)?;
+        let mut lines: Vec<_> = text.lines().collect();
+        let first = lines.iter().position(|line| line.contains("\"Pointer\"")).expect("first object");
+        let last = lines.iter().position(|line| line.contains("\"Last\"")).expect("second object");
+        lines.swap(first,last);
+        let text = lines.join("\n") + "\n";
+        std::fs::write(&source,&text)?;
+        let reordered = Index::read(text.as_bytes())?;
+        assert!(!reordered.objects.is_sorted());
+        WorkspaceSession::write_query_cache(&source,&cache)?;
+        let mut session = WorkspaceSession::open_with_cache(&source,&cache)?;
+        for (flag,name) in [("--function","Caller"),("--field-deps","Pointer")] {
+            let mut expected = Vec::new();
+            reordered.query(flag,Some(name),&mut expected)?;
+            let mut actual = Vec::new();
+            session.query(flag,Some(name),&mut actual)?;
+            assert_eq!(actual,expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repaired_directory_cannot_redirect_even_an_empty_named_plan() -> Result<(),Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let source = tmp.path().join("source");

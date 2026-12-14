@@ -101,7 +101,7 @@ struct Slice<'a> {
     parents: Vec<Vec<usize>>,
     reads: BTreeMap<Site, Vec<FieldRef>>,
     budget: usize,
-    call_boundary: bool,
+    payload_incomplete: bool,
 }
 
 impl<'a> Slice<'a> {
@@ -188,12 +188,13 @@ impl<'a> Slice<'a> {
             if !seen.insert(id) { continue; }
             let Some((site, inst)) = self.instruction(arg) else {
                 if let Some(inputs) = self.phis.get(id) { pending.extend(inputs); }
-                else { self.call_boundary = true; }
+                else { self.payload_incomplete = true; }
                 continue;
             };
             match &inst.op {
                 Op::ReadMem(_) => {
                     if let Some(refs) = self.reads.get(&site) { found.extend(refs); }
+                    else { self.payload_incomplete = true; }
                 }
                 Op::ReadReg(reg, _) => {
                     let mut work = vec![(site.0 as usize, site.1 as usize)];
@@ -208,18 +209,18 @@ impl<'a> Slice<'a> {
                                 continue 'path;
                             }
                             if MemoryContract::Normal.register_effect(&op.op) == RegisterEffect::Clobber {
-                                self.call_boundary = true;
+                                self.payload_incomplete = true;
                                 continue 'path;
                             }
                         }
                         // Entry is a predecessor even in a loop with a back edge.
-                        if b == 0 { self.call_boundary = true; }
+                        if b == 0 { self.payload_incomplete = true; }
                         for &parent in &self.parents[b] {
                             let block = &self.f.blocks[parent];
                             if matches!(block.term, ir_core::ast::Term::Call { .. }) {
                                 // A getter's result may carry a memory payload. Do
                                 // not silently treat that call as a source-free write.
-                                self.call_boundary = true;
+                                self.payload_incomplete = true;
                             } else { work.push((parent, block.insts.len())); }
                         }
                     }
@@ -238,7 +239,7 @@ pub(crate) fn collect(row: &mut FunctionSummary, f: &Function, ranges: &ValueAna
     row.field_deps_truncated = row.param_fields_truncated;
     if !row.accesses.iter().any(|a| a.write) && !row.param_fields.iter().any(|a| a.write) { return; }
     let mut slice = Slice { f, ranges, defs: BTreeMap::new(), phis: BTreeMap::new(), parents: vec![Vec::new(); f.blocks.len()],
-        reads: BTreeMap::new(), budget: 65_536, call_boundary: false };
+        reads: BTreeMap::new(), budget: 65_536, payload_incomplete: false };
     let mut writes = Vec::new();
     for r in (0..row.accesses.len() as u32).map(FieldRef::Global).chain((0..row.param_fields.len() as u32).map(FieldRef::Parameter)) {
         let Some((site, write, width, _)) = r.geometry(row) else { continue };
@@ -258,7 +259,7 @@ pub(crate) fn collect(row: &mut FunctionSummary, f: &Function, ranges: &ValueAna
         let inst = &f.blocks[block as usize].insts[i as usize];
         let (Op::WriteMem(_), [_,value]) = (&inst.op, inst.args.as_slice()) else { continue };
         let Some(sources) = slice.sources(value) else { row.field_deps_truncated = true; break };
-        row.field_payload_incomplete |= slice.call_boundary;
+        row.field_payload_incomplete |= slice.payload_incomplete;
         let (mut effect, amount, base) = slice.classify(value, width);
         if sources.is_empty() && !matches!(effect, Mutation::Zero | Mutation::ConstWrite)
             || base.is_some_and(|site| sources.iter().any(|r| r.geometry(row).is_none_or(|g| g.0 != site)))

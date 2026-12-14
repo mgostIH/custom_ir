@@ -255,10 +255,14 @@ fn wrapping_and_narrowed_minima_are_not_clamps() -> Result<(),String> {
 #[test]
 fn payload_and_catalog_gaps_survive_empty_forward_queries() -> Result<(),String> {
     let owner = at(0x1000);
-    for barrier in ["","barrier[fence]"] {
+    for payload in [
+        "%x: bv32 = read_reg[0, bv32]",
+        "barrier[fence]\n %x: bv32 = read_reg[0, bv32]",
+        "%p: bv32 = read_reg[1, bv32]\n %q: bv32 = read_reg[2, bv32]\n %ptr: bv32 = xor %p, %q\n \
+         %x: bv32 = read_mem[bv32, le, align=4] %ptr",
+    ] {
         let fs = BTreeMap::from([(owner,parse(&format!("fn @callee() -> () {{ entry:
-            {barrier}
-            %x: bv32 = read_reg[0, bv32]
+            {payload}
             write_mem[bv32, le, align=4] 8196:bv32, %x
             ret }}"))?),
             (at(0x1100),parse("fn @caller() -> () { entry:
@@ -285,10 +289,21 @@ fn payload_and_catalog_gaps_survive_empty_forward_queries() -> Result<(),String>
             assert_eq!(report["payload_incomplete"],true,"{report}");
             assert_eq!(report["truncated"],true);
         }
-        index.functions[0] = FunctionSummary { failure:Some("unavailable".into()),..Default::default() };
-        let report = query(&index,"forward","0x2000")?;
-        assert_eq!(report["catalog_incomplete"],true,"{report}");
-        assert_eq!(report["truncated"],true);
+        if payload.contains("read_mem") {
+            assert!(index.functions[0].effects.unknown_read);
+            assert!(index.functions[0].field_deps.iter().any(|d| d.read.is_none()));
+        }
+        for gap in 0..3 {
+            index.functions[0] = FunctionSummary { entry:owner.into(),..Default::default() };
+            match gap {
+                0 => index.functions[0].failure = Some("unavailable".into()),
+                1 => index.functions[0].effects.unknown_read = true,
+                _ => index.functions[0].unlisted.other[0] = 1,
+            }
+            let report = query(&index,"forward","0x2000")?;
+            assert_eq!(report["catalog_incomplete"],true,"{report}");
+            assert_eq!(report["truncated"],true);
+        }
     }
     Ok(())
 }

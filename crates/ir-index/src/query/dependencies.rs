@@ -148,10 +148,16 @@ mod tests {
 }
 
 impl Graph {
-    pub(crate) fn certificate(&self, selectors:&Selectors, objects:impl Serialize,
+    pub(crate) fn certificate(&self, selectors:&Selectors, objects:&[crate::ObjectName],
         annotations:&ir_analysis::project::Annotations) -> String {
-        crate::session::sha256::serialized((selectors,objects,annotations,self))
-            .iter().map(|b| format!("{b:02x}")).collect()
+        let digest = if objects.is_sorted() {
+            crate::session::sha256::serialized((selectors,objects,annotations,self))
+        } else {
+            let mut sorted: Vec<_> = objects.iter().collect();
+            sorted.sort_unstable();
+            crate::session::sha256::serialized((selectors,sorted,annotations,self))
+        };
+        digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     pub(crate) fn build(index: &Index, ordinals: &[usize]) -> Self {
@@ -166,7 +172,8 @@ impl Graph {
             graph.work_truncated |= f.field_deps_truncated || f.param_fields_truncated || f.method_slots_truncated || f.call_args_truncated;
             graph.payload_incomplete |= f.field_payload_incomplete;
             graph.catalog_incomplete |= f.failure.is_some() || f.local_unresolved || f.unmodeled
-                || f.effects.unknown_call || f.effects.unresolved_indirect || f.effects.unknown_write
+                || f.effects.unknown_call || f.effects.unresolved_indirect
+                || f.effects.unknown_read || f.effects.unknown_write || !f.unlisted.is_empty()
                 || f.calls.iter().any(|e| e.kind.independent_target() || e.kind == crate::EdgeKind::DirectExternal)
                 || f.indirect_sites.iter().flatten().any(|s| s.kind == crate::SiteKind::ComputedCall
                     || s.completeness != crate::Completeness::Exhaustive);

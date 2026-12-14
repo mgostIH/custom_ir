@@ -472,6 +472,8 @@ struct CatalogEntry {
     missing_register_paths: bool,
     /// Non-control constants collected from fresh discovery even on replay.
     data_literals: Vec<u64>,
+    /// Inclusive ranges from local discovery, before any CFG simplification.
+    admitted_windows: Vec<(Address, u64)>,
     /// SHA-1 of the canonical body and its provenance, where reuse needs it.
     content: Option<String>,
 }
@@ -498,6 +500,7 @@ impl CatalogEntry {
             dead: BTreeSet::new(),
             missing_register_paths: false,
             data_literals: Vec::new(),
+            admitted_windows: Vec::new(),
             content: None,
         }
     }
@@ -657,6 +660,7 @@ fn catalog_entry(
     if let Ok(found) = &mut found {
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
         if item.wire.failure.is_none() {
+            item.admitted_windows = found.take_admitted_windows(entry);
             let redirects = &mut item.wire.call_facts.redirects;
             redirects.extend(found.take_redirected_calls(entry).into_iter().map(|call|
                 (call.source.into(), call.linked_target.into(), call.original_target.into())));
@@ -2867,11 +2871,21 @@ fn build_once(
             (item.wire.proved_receipt, item.wire.proved_receipt_here) = (true, true);
         }
     }
-    let complete = all_image_roots == Some(true) && rejected_seeds.is_empty() && seeded == 0;
+    let complete = all_image_roots == Some(true) && rejected_seeds.is_empty() && seeded == 0
+        && catalog.iter().all(|f| !f.admitted_windows.is_empty());
     let mut exposed = BTreeSet::new();
     if complete && catalog.len() > entries.len() {
-        for v in catalog.iter().flat_map(|f| &f.data_literals) {
-            if let Some(entry) = (abi.code_pointer)(*v).filter(|a| known_entry(*a)) { exposed.insert(entry.into()); }
+        for (&owner, item) in addresses.iter().zip(&catalog) {
+            // A foreign body can enter a helper without a call or an
+            // address literal. Recompute this evidence even on SCC replay.
+            for &(start, last) in &item.admitted_windows {
+                for (&entry, _) in indices.range(start..=Address { pc:last, ..start }) {
+                    if entry != owner { exposed.insert(entry.into()); }
+                }
+            }
+            for v in &item.data_literals {
+                if let Some(entry) = (abi.code_pointer)(*v).filter(|a| known_entry(*a)) { exposed.insert(entry.into()); }
+            }
         }
     }
     let (mut rows, profile) = finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile);

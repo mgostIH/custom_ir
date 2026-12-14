@@ -442,7 +442,11 @@ fn rom_tables(
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
     let boot = image.image.audit_boot_ranges(&index.header)?;
-    let candidates = rom_table_candidates(index, &selected);
+    let contract = &index.header.semantic_contract;
+    let numeric_admitted = check::numeric_assumptions(contract,image.image.placement(),false,false)
+        && (!matches!(image.image,Image::Real { .. }) || image.cartridge.is_some())
+        && image.audit_admission()? == Some(contract.admission);
+    let candidates = rom_table_candidates(index, &selected, numeric_admitted);
     let mut report = RomTableReport { max_oob_indices, boot_rodata: boot.to_vec(), ..Default::default() };
     for c in candidates {
         let ptr_bytes = usize::from(c.ptr_bits / 8);
