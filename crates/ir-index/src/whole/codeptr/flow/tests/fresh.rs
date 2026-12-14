@@ -33,6 +33,31 @@ const ALLOCATE: &str = "write_reg[1, bv64] 32:bv64
 const STAMP: &str = "write_mem[bv64, le, align=1] %p, 0x4000:bv64";
 
 #[test]
+fn abstention_factory_interference_before_dispatch() -> Result<(), String> {
+    let source = proof(&format!("{ALLOCATE}\n{STAMP}\nret"), birth(), None)?.returned.expect("factory");
+    for (delta, escape, intact) in [(8,false,true), (7,false,false), (0,false,false), (8,true,false)] {
+        let expose = if escape { "write_reg[1, bv64] %p" } else { "" };
+        let program = format!("call 0:bv32, 1:bv64, allocated
+            allocated:
+                %p: bv64 = read_reg[0, bv64]
+                %alias: bv64 = add %p, {delta}:bv64
+                write_mem[bv8, le, align=1] %alias, 1:bv8
+                write_reg[0, bv64] 0:bv64
+                {expose}
+                call 0:bv32, 3:bv64, use
+            use:
+                %v: bv64 = read_mem[bv64, le, align=1] %p
+                write_reg[0, bv64] %v
+                ret");
+        let facts = proof(&program, Source::Factory(source.clone()), None)?;
+        let stamps: Vec<_> = facts.reads.values().flat_map(|o| o.stamps.iter().map(|s| s.0.table)).collect();
+        if intact { assert_eq!(stamps, [0x4000]); }
+        else { assert!(stamps.is_empty(), "{program}: {stamps:?}"); }
+    }
+    Ok(())
+}
+
+#[test]
 fn fresh_transitive_return_and_unrelated_call_require_all_uses() -> Result<(), String> {
     let factory = proof(&format!("{ALLOCATE}\n{STAMP}\nret"), birth(), None)?.returned.expect("factory");
     let wrapper = proof("call 0:bv32, 1:bv64, done\ndone: ret", Source::Factory(factory), None)?.returned.expect("wrapper");

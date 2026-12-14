@@ -90,6 +90,25 @@ impl CallerRanges {
         result
     }
 
+    /// Closed propagation can fill an untracked lane via a wrapper, but
+    /// cannot change a directly observed join or introduce another lane.
+    /// Both inventories are ordered by register, including any ABI gaps.
+    fn agrees_with_arguments(&self, row: &FunctionSummary, abi: &Abi<'_>) -> bool {
+        let mut ranges = self.registers.iter().peekable();
+        for arg in &row.caller_arguments {
+            if arg.sites != self.sites { return false; }
+            if !abi.is_arg_register(RegId(arg.register)) { continue; }
+            let claimed = ranges.next_if(|f| f.register == arg.register);
+            if let Some(value) = arg.value {
+                let observed = value.domain().filter(|v| *v != AbsVal::top(v.width())).map(|_| value);
+                if claimed.copied() != observed { return false; }
+            } else if claimed.is_some_and(|f| arg.constants.iter().any(|&v| !f.admits(v))) {
+                return false;
+            }
+        }
+        ranges.next().is_none()
+    }
+
     fn project(row: &FunctionSummary, abi: &Abi<'_>, closed: bool) -> Option<Self> {
         let sites = row.caller_arguments.iter().map(|a| a.sites).max()?;
         let registers: Vec<_> = row.caller_arguments.iter().filter(|a| a.sites == sites && abi.is_arg_register(RegId(a.register)))
@@ -104,6 +123,11 @@ impl FunctionSummary {
             && self.entry_coverage.is_none() && self.entry_witness.is_none() { return Ok(()); }
         if self.entry_coverage.is_some() != self.entry_witness.is_some() {
             return Err(format!("missing loader or coverage witness at {}",self.entry));
+        }
+        if let (Some(coverage), Some(w)) = (self.entry_coverage, self.entry_witness)
+            && (w.root != (coverage == EntryCoverage::Root)
+                || !w.root && w.escaped && coverage != EntryCoverage::AddressTaken) {
+            return Err(format!("unbound entry coverage at {}", self.entry));
         }
         let (lifter, abi) = model.ok_or("unknown scalar register model")?;
         let invalid = |facts: &[RegisterFact]| facts.is_empty() || facts.len() > 32
@@ -124,7 +148,7 @@ impl FunctionSummary {
                 || self.unmodeled || self.direct_inputs_incomplete || self.declared || self.proved_receipt || self.linked_library
                 || self.effects.unknown_call || self.local_unresolved || self.effects.unresolved_indirect
                 || !self.method_slots.is_empty() || self.method_slots_truncated)
-            || c.callers_closed && self.entry_coverage != Some(EntryCoverage::Internal)
+            || c.callers_closed && (self.entry_coverage != Some(EntryCoverage::Internal) || !c.agrees_with_arguments(self, abi))
             || !c.callers_closed && CallerRanges::project(self, abi, false).as_ref() != Some(c)) {
             return Err(format!("invalid caller ranges at {}", self.entry));
         }

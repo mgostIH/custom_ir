@@ -109,7 +109,9 @@ impl Snapshot {
             .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
             return Err(invalid("linked dispatch disagrees with immutable slot directory"));
         }
-        index.header.semantic_contract.validate(&objects).map_err(invalid)?;
+        index.annotations = annotations;
+        index.objects = objects;
+        index.validate_directory().map_err(invalid)?;
         if version != index.version || cache_header.semantic_contract != index.header.semantic_contract {
             return Err(invalid("query cache directory header disagrees with source archive"));
         }
@@ -128,8 +130,6 @@ impl Snapshot {
         }).collect::<io::Result<_>>()?;
         if previous != offset { return Err(invalid("query body extents do not reach the directory")); }
         if index.linked_dispatch != linked_dispatch { return Err(invalid("linked tables disagree with source archive")); }
-        index.annotations = annotations;
-        index.objects = objects;
         let windows = index.validate_linked_layout().map_err(invalid)?;
         Ok(Self { index, stats, selectors, dependencies, rows, slots, windows, cache, archive, archive_digest, certified, decoded: BTreeMap::new(), buffer: Vec::new(), full: None })
     }
@@ -317,6 +317,8 @@ fn read_array<const N: usize>(file: &mut File) -> io::Result<[u8; N]> {
 mod tests {
     use super::*;
     use crate::WorkspaceSession;
+
+    mod semantic_matrix;
 
     #[test]
     fn both_readers_check_each_forwarding_owner_and_leaf() -> Result<(), Box<dyn std::error::Error>> {

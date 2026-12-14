@@ -1,5 +1,7 @@
 use super::*;
 
+mod concrete_oracle;
+
 fn query(text: &str, ranges: &[(u64, &[u8])]) -> TargetSet {
     let f = ir_core::text::parse(text).expect("parse target fixture");
     let facts = crate::value::analyze(&f).expect("analyze target fixture");
