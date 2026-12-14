@@ -230,8 +230,7 @@ fn unsourced_recursive_and_external_calls_require_footprint_closure() -> Result 
     ],&[("--function","Caller")])
 }
 
-#[test]
-fn receiver_scan_requires_static_witnesses_without_open_preservation() -> Result {
+fn receiver_index() -> Index {
     let mut index = fixture(&["reader","target"]);
     let [reader,target] = [index.functions[0].entry,index.functions[1].entry];
     let mut transfer = site(reader,target,"display only", IndirectEvidence {
@@ -249,6 +248,54 @@ fn receiver_scan_requires_static_witnesses_without_open_preservation() -> Result
         words:vec![(0x4008,target)] });
     index.functions[0].indirect_sites = Some(vec![transfer]);
     index.functions[0].transitive_globals = GlobalFootprint::unknown();
+    index
+}
+
+#[test]
+fn fitting_drops_only_membership_dependent_receiver_exclusions() -> Result {
+    let mut index = receiver_index();
+    let row = &mut index.functions[0];
+    row.method_slots.push((0x4000,0));
+    // Keep an installed receiver on another transfer in the same row.
+    row.blocks = 2;
+    let sites = row.indirect_sites.as_mut().expect("transfers");
+    let mut other = sites[0].clone();
+    other.block = Some(1);
+    other.source = Some(Pc(0,0x1004));
+    let mut local = row.receiver_scopes[0].clone();
+    local.block = 1;
+    local.source = other.source.expect("source");
+    row.receiver_scopes[0].installation = None;
+    row.receiver_scopes.push(local);
+    sites.push(other);
+    row.diagnostics.push(String::new());
+    row.diagnostics[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(row).expect("row"));
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    let round_trip = Index::read(bytes.as_slice())?;
+    let fitted = &round_trip.functions[0];
+    assert!(fitted.method_slots_truncated && fitted.method_slots.is_empty());
+    let scans = fitted.indirect_sites.as_ref().expect("positive transfers");
+    assert_eq!(scans[0].evidence.receiver_scan,None);
+    assert_eq!(scans[0].targets,[index.functions[1].entry]);
+    assert_eq!(scans[1].evidence.receiver_scan,Some(crate::ReceiverScan::Scoped));
+    assert_eq!(fitted.receiver_scopes,index.functions[0].receiver_scopes[1..]);
+    Ok(())
+}
+
+#[test]
+fn receiver_and_method_must_agree_on_the_immutable_word() -> Result {
+    let mut index = receiver_index();
+    index.functions[1].method_slots.push((0x4000,1));
+    matrix(&index,&[("receiver contradicts the slot owner",|i| {
+        i.functions[1].method_slots.clear();
+        i.functions[0].method_slots.push((0x4000,1));
+    })],&[("--function","reader"),("--function","target")])
+}
+
+#[test]
+fn receiver_scan_requires_static_witnesses_without_open_preservation() -> Result {
+    let index = receiver_index();
     matrix(&index,&[
         ("ordinary table run promoted to scoped",|i| i.functions[0].receiver_scopes.clear()),
         ("missing receiver",|i| i.functions[0].receiver_scopes[0].installation = None),
@@ -496,6 +543,61 @@ const BAD_CLOSED: Case = ("forged closed argument", |i| i.functions[0].caller_ra
 #[test]
 fn full_object_views_validate_directory_and_rows() -> Result {
     matrix(&numeric(), &[BAD_OBJECT, BAD_ANNOTATION, BAD_CLOSED, BAD_ROOT, NO_DEPS], OBJECT)
+}
+
+#[test]
+fn section_split_pointer_exposes_an_otherwise_closed_helper() -> Result {
+    let abi = &arch_x86::SYSV;
+    let mut index = fixture(&["helper","root"]);
+    index.header.semantic_contract = SemanticContract::new(&"a".repeat(40),"x86",abi.name,Default::default());
+    let reg = abi.args[0].0;
+    let fact = RegisterFact::new(reg,AbsVal::constant(ir_core::ast::Width::B64,7)).expect("scalar");
+    let helper = &mut index.functions[0];
+    helper.entry = Pc(arch_x86::LONG.0,0x401140);
+    helper.inputs.push(reg);
+    helper.caller_arguments.push(crate::CallerArgument { register:reg,sites:1,value:Some(fact),constants:vec![7],
+        origins:vec![],origins_truncated:false,constants_truncated:false,nonconstant_sites:0 });
+    let target = helper.entry;
+    let root = &mut index.functions[1];
+    root.entry = Pc(arch_x86::LONG.0,0x401200);
+    call(root,0,root.entry,target);
+    root.call_observations.push((0,target,reg,Some(fact)));
+    root.calls[0].args.push(crate::CallSiteArg { register:reg,value:crate::CallArgValue::Const { v:7 } });
+    let roots = BTreeMap::from([(root.entry.into(),"root".into())]);
+    let bytes = target.1.to_le_bytes();
+    for gap in [0,1] {
+        let spans = [(0x402000,&bytes[..3]),(0x402003,&bytes[3..4]),(0x402004+gap,&bytes[4..])];
+        let image = ir_passes::ReadOnlyImage::new(&spans)?;
+        assert!(image.read(0x402000,ir_core::ast::Access { width:ir_core::ast::Width::B64,
+            endian:ir_core::ast::Endian::Little,align:1 }).is_none());
+        crate::numeric::join(&mut index.functions,abi,&roots,None,true,(&image,None),Default::default());
+        let helper = &index.functions[0];
+        let expected = if gap == 0 { crate::EntryCoverage::AddressTaken } else { crate::EntryCoverage::Internal };
+        assert_eq!(helper.entry_coverage,Some(expected));
+        assert_eq!(helper.caller_ranges.as_ref().expect("observed").callers_closed,gap != 0);
+        sparse_function(&index,"helper",2)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_numeric_exposures_include_unrelated_bodies() -> Result {
+    let mut index = numeric();
+    index.functions.extend((0..32).map(|i| FunctionSummary { entry:Pc(0,0x3000+i*4),..Default::default() }));
+    let roots = BTreeMap::from([(index.functions[1].entry.into(),"caller".into())]);
+    let join = |index:&mut Index| crate::numeric::join(&mut index.functions,&arch_gba::AAPCS,&roots,None,true,
+        (&ir_passes::ReadOnlyImage::new(&[]).expect("empty image"),None),Default::default());
+    join(&mut index);
+    let reference = crate::DataRef { addr:0x1000,source:None };
+    matrix(&index,&[
+        ("address taken by caller",|i| i.functions[1].data_refs.push(crate::DataRef { addr:0x1000,source:None })),
+        ("address taken outside caller cone",|i| i.functions[29].data_refs.push(crate::DataRef { addr:0x1000,source:None })),
+    ],&[("--function","Update")])?;
+    index.functions[29].data_refs.push(reference);
+    join(&mut index);
+    assert_eq!(index.functions[0].entry_coverage,Some(crate::EntryCoverage::AddressTaken));
+    assert!(!index.functions[0].caller_ranges.as_ref().expect("observed").callers_closed);
+    sparse_function(&index,"Update",2)
 }
 
 #[test]

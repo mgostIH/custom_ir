@@ -193,7 +193,7 @@ pub(crate) struct Graph {
     // (callee, caller) body slots. Independent of field traversal budgets;
     // includes direct calls with no source PC and multiple sites per caller.
     incoming: Vec<(usize, usize)>,
-    pub(crate) numeric: bool,
+    pub(crate) numeric: crate::numeric::Directory,
     payload_incomplete: bool,
     catalog_incomplete: bool,
     routing_incomplete: bool,
@@ -304,21 +304,21 @@ mod tests {
 
 impl Graph {
     pub(crate) fn certificate(&self, selectors:&Selectors, objects:&[crate::ObjectName],
-        annotations:&ir_analysis::project::Annotations, stats:&str) -> String {
+        annotations:&ir_analysis::project::Annotations, stats:&str, slots:&[(u64,u16,Pc)]) -> String {
         let digest = if objects.is_sorted() {
-            crate::session::sha256::serialized((selectors,objects,annotations,self,stats))
+            crate::session::sha256::serialized((selectors,objects,annotations,self,stats,slots))
         } else {
             let mut sorted: Vec<_> = objects.iter().collect();
             sorted.sort_unstable();
-            crate::session::sha256::serialized((selectors,sorted,annotations,self,stats))
+            crate::session::sha256::serialized((selectors,sorted,annotations,self,stats,slots))
         };
         digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     pub(crate) fn build(index: &Index, ordinals: &[usize]) -> Self {
-        let mut graph = Self::default();
         let row = |slot:usize| &index.functions[ordinals[slot]];
         let abi = super::register_model(&index.header).map(|(_,abi)| abi);
+        let mut graph = Self { numeric:crate::numeric::Directory::build(index,ordinals,abi), ..Self::default() };
         let bits = abi.map_or(64, |a| a.pointer_width.bits());
         let mut incoming = BTreeMap::<usize,Vec<Site>>::new();
         let mut work = MAX_LINKS * 4;
@@ -335,7 +335,6 @@ impl Graph {
             // Empty adjacency is a claim too. Commit every row, not just
             // rows for which a dependency happened to be recovered.
             graph.proofs.push(crate::session::sha256::serialized(f));
-            graph.numeric |= crate::numeric::has_evidence(f);
             for &(_, target, _) in &f.call_facts.direct {
                 if let Ok(slot) = ordinals.binary_search_by_key(&target, |&j| index.functions[j].entry) {
                     graph.incoming.push((slot,owner));

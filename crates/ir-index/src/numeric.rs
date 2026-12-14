@@ -207,18 +207,65 @@ fn complete_rows(rows: &[FunctionSummary]) -> bool {
         && f.indirect_sites.iter().flatten().all(|s| s.completeness == crate::Completeness::Exhaustive))
 }
 
-fn exposures(rows: &[FunctionSummary], abi: &Abi<'_>, exposed: &mut BTreeSet<Pc>) {
-    for f in rows {
-        let values = f.calls.iter().flat_map(|e| &e.args).filter_map(|a| match a.value {
-            CallArgValue::Const { v } => Some(v),
-            CallArgValue::Frame { .. } | CallArgValue::GlobalWord { .. } | CallArgValue::Param { .. } => None,
-        }).chain(f.data_refs.iter().map(|r| r.addr))
-            .chain(f.field_deps.iter().filter(|d| d.effect == crate::Mutation::ConstWrite).map(|d| d.amount))
-            .chain(f.returns.iter().filter(|r| r.unsigned.0 == r.unsigned.1).map(|r| r.unsigned.0));
-        exposed.extend(values.filter_map(abi.code_pointer).map(Pc::from));
-        // Control targets already carry the decoded execution context.
-        exposed.extend(f.calls.iter().filter(|e| !e.kind.is_direct()).map(|e| e.target));
-        exposed.extend(f.indirect_sites.iter().flatten().flat_map(|s| s.targets.iter().copied()));
+fn exposures<'a>(f: &'a FunctionSummary, abi: &Abi<'_>) -> impl Iterator<Item=Pc> + 'a {
+    let values = f.calls.iter().flat_map(|e| &e.args).filter_map(|a| match a.value {
+        CallArgValue::Const { v } => Some(v),
+        CallArgValue::Frame { .. } | CallArgValue::GlobalWord { .. } | CallArgValue::Param { .. } => None,
+    }).chain(f.data_refs.iter().map(|r| r.addr))
+        .chain(f.field_deps.iter().filter(|d| d.effect == crate::Mutation::ConstWrite).map(|d| d.amount))
+        .chain(f.returns.iter().filter(|r| r.unsigned.0 == r.unsigned.1).map(|r| r.unsigned.0));
+    // Control targets already carry the decoded execution context.
+    values.filter_map(abi.code_pointer).map(Pc::from)
+        .chain(f.calls.iter().filter(|e| !e.kind.is_direct()).map(|e| e.target))
+        .chain(f.indirect_sites.iter().flatten().flat_map(|s| s.targets.iter().copied()))
+        .chain(f.entry_witness.filter(|w| w.escaped).map(|_| f.entry))
+}
+
+fn catalog_exposures<'a>(index: &'a crate::Index, abi: &'a Abi<'_>) -> impl Iterator<Item=Pc> + 'a {
+    index.functions.iter().flat_map(move |f| exposures(f,abi))
+        .chain(index.exports.iter().flat_map(|e| &e.symbols).filter_map(|s| s.entry))
+}
+
+fn coverage(f: &FunctionSummary, exposed: &BTreeSet<Pc>) -> EntryCoverage {
+    if f.entry_witness.is_some_and(|w| w.root) { EntryCoverage::Root }
+    else if exposed.contains(&f.entry) { EntryCoverage::AddressTaken }
+    else { EntryCoverage::Internal }
+}
+
+/// Certified reverse exposure facts, independent of the claimed classification.
+/// Keep only catalog destinations, not every literal in the image.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Directory {
+    pub(crate) enabled: bool,
+    covered: bool,
+    pub(crate) exposed: BTreeSet<Pc>,
+}
+
+impl Directory {
+    pub(crate) fn build(index: &crate::Index, ordinals: &[usize], abi: Option<&Abi<'_>>) -> Self {
+        let covered = index.functions.iter().any(|f| f.entry_coverage.is_some());
+        let enabled = covered || index.functions.iter().any(has_evidence);
+        let mut exposed = BTreeSet::new();
+        if covered && let Some(abi) = abi {
+            exposed.extend(catalog_exposures(index,abi).filter(|pc|
+                ordinals.binary_search_by_key(pc,|&i| index.functions[i].entry).is_ok()));
+        }
+        Self { enabled,covered,exposed }
+    }
+
+    pub(crate) fn check(&self, row: &FunctionSummary, header: &crate::Header, indexed: impl Fn(Pc)->bool) -> Result<(),String> {
+        if self.covered != row.entry_coverage.is_some() || !self.enabled && has_evidence(row) {
+            return Err(format!("inconsistent numeric directory at {}",row.entry));
+        }
+        if let Some(claim) = row.entry_coverage {
+            let (_,abi) = crate::query::register_model(header).ok_or("missing numeric ABI")?;
+            if claim != coverage(row,&self.exposed)
+                || exposures(row,abi).any(|pc| !self.exposed.contains(&pc) && indexed(pc)) {
+                return Err(format!("unbound numeric exposure at {}",row.entry));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -316,7 +363,7 @@ fn can_forward(f: &FunctionSummary) -> bool {
     f.entry_coverage == Some(EntryCoverage::Internal) && f.method_slots.is_empty() && !f.caller_arguments_incomplete
 }
 
-pub(crate) fn has_evidence(f: &FunctionSummary) -> bool {
+fn has_evidence(f: &FunctionSummary) -> bool {
     f.entry_coverage.is_some() || f.caller_ranges.is_some() || f.return_range.is_some() || !f.call_observations.is_empty()
 }
 
@@ -366,15 +413,10 @@ pub(crate) fn validate(index: &crate::Index, abi: &Abi<'_>) -> Result<(),String>
             return Err("incomplete loader or exposure coverage".into());
         }
         let catalog = catalog_digest(rows);
-        exposures(rows,abi,&mut exposed);
-        exposed.extend(index.exports.iter().flat_map(|e| &e.symbols).filter_map(|s| s.entry));
+        exposed.extend(catalog_exposures(index,abi));
         for f in rows {
             let w = f.entry_witness.expect("checked above");
-            if w.escaped { exposed.insert(f.entry); }
-            let expected = if w.root { EntryCoverage::Root }
-                else if exposed.contains(&f.entry) { EntryCoverage::AddressTaken }
-                else { EntryCoverage::Internal };
-            if w.catalog != catalog || f.entry_coverage != Some(expected) {
+            if w.catalog != catalog || f.entry_coverage != Some(coverage(f,&exposed)) {
                 return Err(format!("unbound entry coverage at {}",f.entry));
             }
             let calls: BTreeSet<_> = f.call_facts.direct.iter().filter_map(|&(_,target,pc)| Some((target,pc?))).collect();
@@ -403,36 +445,48 @@ pub(crate) fn open_partition(rows: &mut [FunctionSummary], abi: &Abi<'_>) {
     }
 }
 
+/// Section fences constrain typed loads, not the existence of pointer bytes.
+/// Merge the two ordered, disjoint mappings and carry a rolling word across
+/// adjacent fragments, even when a word spans more than two sections.
+fn pointer_words(rom: &ReadOnlyImage<'_>, data: Option<&ReadOnlyImage<'_>>, bits: u16, mut mark: impl FnMut(u64)) {
+    let shift = 64 - bits;
+    let mut word = 0u64;
+    let mut next = None;
+    let mut skip = 0;
+    let mut scan = |base: u64, region: &[u8]| {
+        if next != Some(base) { skip = bits / 8 - 1; }
+        for &byte in region {
+            word = (word << 8) | u64::from(byte);
+            if skip != 0 { skip -= 1; continue; }
+            mark(word.swap_bytes() >> shift);
+            mark(word & (u64::MAX >> shift));
+        }
+        next = base.checked_add(region.len() as u64);
+    };
+    let mut writable = data.into_iter().flat_map(|d| d.ranges()).peekable();
+    for &(base,region) in rom.ranges() {
+        while let Some(&(at,bytes)) = writable.next_if(|&&(at,_)| at < base) { scan(at,bytes); }
+        scan(base,region);
+    }
+    for &(at,bytes) in writable { scan(at,bytes); }
+}
+
 pub(crate) fn join(rows: &mut [FunctionSummary], abi: &Abi<'_>, roots: &BTreeMap<Address, String>,
     exports: Option<&BTreeSet<Address>>, complete: bool, (rom,data): (&ReadOnlyImage<'_>,Option<&ReadOnlyImage<'_>>),
     mut exposed: BTreeSet<Pc>) {
     if complete && !roots.is_empty() && complete_rows(rows) && rows.len() > roots.len()
         && roots.keys().all(|root| rows.binary_search_by_key(&Pc::from(*root),|f| f.entry).is_ok()) {
         let addresses: BTreeSet<_> = rows.iter().map(|f| f.entry).collect();
-        let mut mark = |v| {
+        pointer_words(rom,data,abi.pointer_displacement.word_width(abi.pointer_width).bits(),|v| {
             if let Some(pc) = (abi.code_pointer)(v).map(Pc::from).filter(|pc| addresses.contains(pc)) { exposed.insert(pc); }
-        };
-        let bytes = usize::from(abi.pointer_displacement.word_width(abi.pointer_width).bits() / 8);
-        for region in rom.ranges().iter().map(|r| r.1).chain(data.into_iter().flat_map(|d| d.ranges().iter().map(|r|r.1))) {
-            for word in region.windows(bytes) {
-                let mut raw = [0; 8];
-                raw[..bytes].copy_from_slice(word);
-                mark(u64::from_le_bytes(raw));
-                raw[..bytes].reverse();
-                mark(u64::from_le_bytes(raw));
-            }
-        }
+        });
         exposed.extend(exports.into_iter().flatten().copied().map(Pc::from));
         for f in rows.iter_mut() {
             f.entry_witness = Some(EntryWitness { root:roots.contains_key(&f.entry.into()),
                 escaped:exposed.contains(&f.entry),catalog:[0;32] });
         }
-        exposures(rows,abi,&mut exposed);
-        for f in rows.iter_mut() {
-            f.entry_coverage = Some(if roots.contains_key(&f.entry.into()) { EntryCoverage::Root }
-                else if exposed.contains(&f.entry) { EntryCoverage::AddressTaken }
-                else { EntryCoverage::Internal });
-        }
+        for f in rows.iter() { exposed.extend(exposures(f,abi)); }
+        for f in rows.iter_mut() { f.entry_coverage = Some(coverage(f,&exposed)); }
         let catalog = catalog_digest(rows);
         for f in rows.iter_mut() { f.entry_witness.as_mut().expect("installed above").catalog = catalog; }
     }

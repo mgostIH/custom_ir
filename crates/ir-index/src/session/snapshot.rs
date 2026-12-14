@@ -103,7 +103,7 @@ impl Snapshot {
         let (json, rows) = bytes.split_at_checked(json_size).ok_or_else(|| invalid("invalid query metadata size"))?;
         let Directory { header: cache_header, annotations, objects, selectors, dependencies, stats, slots, linked_dispatch } = serde_json::from_slice(json)?;
         dependencies.validate(selectors.body_count()).map_err(invalid)?;
-        let certified = dependencies.certificate(&selectors,&objects,&annotations,&stats) == query_digest;
+        let certified = dependencies.certificate(&selectors,&objects,&annotations,&stats,&slots) == query_digest;
         Index::validate_slots(&slots).map_err(invalid)?;
         if linked_dispatch.iter().any(|t| t.targets.iter().enumerate()
             .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
@@ -178,8 +178,9 @@ impl Snapshot {
             }
             body.validate_row(&self.index.header).map_err(invalid)?;
             self.dependencies.check(slot, &body).map_err(invalid)?;
+            self.dependencies.numeric.check(&body,&self.index.header,|pc| self.selectors.body_slot(pc).is_some()).map_err(invalid)?;
             body.validate_linked_row(&self.index.linked_dispatch, &self.windows).map_err(invalid)?;
-            if body.slot_claims().any(|claim| self.slots.binary_search(&claim).is_err()) {
+            if body.slot_claims(&self.index.header).any(|claim| self.slots.binary_search(&claim).is_err()) {
                 return Err(invalid("query body disagrees with immutable slot directory"));
             }
             row.insert(body);
@@ -201,7 +202,7 @@ impl Snapshot {
 
     fn validate_ranges(&mut self, slot: usize) -> Result<(),String> {
         let root = &self.decoded[&slot];
-        if !self.dependencies.numeric || root.caller_arguments.is_empty() && root.caller_ranges.is_none() { return Ok(()); }
+        if !self.dependencies.numeric.enabled || root.caller_arguments.is_empty() && root.caller_ranges.is_none() { return Ok(()); }
         let (_,abi) = crate::query::register_model(&self.index.header).ok_or("missing numeric ABI")?;
         let mut rows = std::collections::BTreeSet::from([slot]);
         let mut claims = std::collections::BTreeSet::from([(slot,None)]);
@@ -218,7 +219,7 @@ impl Snapshot {
             }
         }
         crate::numeric::validate_projections(rows.iter().map(|i| &self.decoded[i]),
-            claims.iter().map(|(i,lane)| (&self.decoded[i],*lane)),abi,&Default::default())
+            claims.iter().map(|(i,lane)| (&self.decoded[i],*lane)),abi,&self.dependencies.numeric.exposed)
     }
 
     // Returned footprints and preservation proofs both assert transitive

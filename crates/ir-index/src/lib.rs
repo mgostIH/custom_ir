@@ -1899,7 +1899,19 @@ fn fit_record<'a>(summary: &'a FunctionSummary, required: &BTreeSet<(Pc, u64, u1
     if !fitted.method_slots.is_empty() {
         let count = fitted.method_slots.len();
         fitted.method_slots.retain(|&(base, index)| required.contains(&(summary.entry, base, index)));
-        fitted.method_slots_truncated |= count != fitted.method_slots.len();
+        if count != fitted.method_slots.len() {
+            fitted.method_slots_truncated = true;
+            // An incoming receiver needs a complete membership inventory.
+            // Keep positive targets but retire the exclusion and its binding
+            // together. Locally installed receivers do not use membership.
+            let mut scans = fitted.indirect_sites.iter_mut().flatten().filter(|s| s.evidence.receiver_scan.is_some());
+            fitted.receiver_scopes.retain(|scope| {
+                let site = scans.next();
+                if scope.installation.is_some() { return true; }
+                if let Some(site) = site { site.evidence.receiver_scan = None; }
+                false
+            });
+        }
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
     if !fitted.data_refs.is_empty() {
@@ -2158,7 +2170,7 @@ impl Index {
         let mut stats = Vec::new();
         self.query("--stats", None, &mut stats)?;
         Ok(query::dependencies::Graph::build(self,&ordinals).certificate(&selectors,&self.objects,&self.annotations,
-            std::str::from_utf8(&stats).expect("stats are UTF-8")))
+            std::str::from_utf8(&stats).expect("stats are UTF-8"), &self.slot_inventory()))
     }
 
     pub fn write(&self, mut out: impl Write) -> Result<(), String> {
@@ -2454,8 +2466,14 @@ impl FunctionSummary {
 
     // A conditional writer is not evidence that the underlying word was
     // immutable, relocated or part of an admitted dispatch prefix.
-    fn slot_claims(&self) -> impl Iterator<Item = (u64, u16, Pc)> + '_ {
-        self.method_slots.iter().map(|&(table, slot)| (table, slot, self.entry))
+    fn slot_claims<'a>(&'a self, header: &'a Header) -> impl Iterator<Item = (u64, u16, Pc)> + 'a {
+        let words = self.receiver_scopes.iter().flat_map(move |scope| {
+            let index = query::register_model(header).and_then(|(_,abi)|
+                dispatch::slot_index(scope.slot.offset,dispatch::word_format(abi).0));
+            scope.words.iter().filter_map(move |&(address,pc)|
+                Some((address.checked_sub(u64::try_from(scope.slot.offset).ok()?)?,index? as u16,pc)))
+        });
+        self.method_slots.iter().map(|&(table, slot)| (table, slot, self.entry)).chain(words)
     }
 
     fn validate_linked_row(&self, tables: &[DispatchTable], windows: &LinkedWindows) -> Result<(), String> {
@@ -2919,7 +2937,7 @@ impl FunctionSummary {
 impl Index {
     /// A single ordering and identity for row, linked and export claims.
     fn slot_inventory(&self) -> Vec<(u64, u16, Pc)> {
-        let mut slots: Vec<_> = self.functions.iter().flat_map(FunctionSummary::slot_claims).collect();
+        let mut slots: Vec<_> = self.functions.iter().flat_map(|row| row.slot_claims(&self.header)).collect();
         for table in self.linked_dispatch.iter().chain(self.exports.iter().flat_map(|e| &e.tables)) {
             slots.extend(table.targets.iter().enumerate().map(|(i, &pc)| (table.base, i as u16, pc)));
         }
