@@ -59,7 +59,7 @@ const MAX_PARAMETER_SEED_ROOTS: usize = 1024;
 
 const MAX_WRITERS_PER_SITE: usize = 32;
 /// Leading words of a read-only table examined for its dispatch extent.
-const MAX_DISPATCH_WORDS: u64 = 1024;
+pub(crate) const MAX_DISPATCH_WORDS: u64 = 1024;
 const MAX_WRITERS_PER_FUNCTION: usize = 4096;
 
 type TableBases = BTreeMap<(Address, RegId), BTreeMap<u64, Address>>;

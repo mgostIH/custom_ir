@@ -144,6 +144,13 @@ pub struct FunctionSummary {
     pub publication_stores: Vec<ir_analysis::memory::Publication>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checked_uses: Vec<ownership::CheckedUses>,
+    /// Independent, ordered binding of each confined load to its installation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confined_loads: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confined_return: Option<Box<ir_analysis::memory::Freshness>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callback_stores: Vec<ownership::CallbackStore>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registry_checks: Vec<ownership::RegistryCheck>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -924,6 +931,10 @@ pub struct FreshStore {
     pub receiver_offset: i64,
 }
 
+impl FreshStore {
+    fn key(&self) -> (u32, usize, i64) { (self.block, self.instruction, self.receiver_offset) }
+}
+
 impl IndirectRecord {
     fn fresh_writer(&self) -> Option<(Pc, FreshStore)> {
         self.evidence.fresh.as_ref()?;
@@ -1697,7 +1708,7 @@ impl ExportTable {
                         !entries[&flow.entry].declared || !header.semantic_contract.exclusive_allocator(origin.allocator)
                             || !(start..end).contains(&origin.allocator.1)
                             || !origin.escape_in_window(start, end)
-                            || !validate_escape(origin, None, header, |pc| entries.get(&pc).copied())
+                            || !entries[&flow.entry].validate_return_escape(origin, header, |pc| entries.get(&pc).copied())
                             || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi))
                             || flow.stamps.iter().any(|s| dispatch::layout(&self.tables, s.table)
                                 .is_none_or(|layout| !layout.matches(origin.bits, false)))
@@ -1760,7 +1771,7 @@ fn fits_record(summary: &FunctionSummary) -> bool {
 /// to the bare marker. If even the typed marker does not fit, the second
 /// result is true and [`Index::write`] puts the mark in the trailer.
 /// A row whose primary content is still too large fails to publish.
-fn fit_record(summary: &FunctionSummary) -> (Cow<'_, FunctionSummary>, bool) {
+fn fit_record<'a>(summary: &'a FunctionSummary, required: &BTreeSet<(Pc, u64, u16)>) -> (Cow<'a, FunctionSummary>, bool) {
     if fits_record(summary) {
         return (Cow::Borrowed(summary), false);
     }
@@ -1771,8 +1782,9 @@ fn fit_record(summary: &FunctionSummary) -> (Cow<'_, FunctionSummary>, bool) {
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
     if !fitted.method_slots.is_empty() {
-        fitted.method_slots.clear();
-        fitted.method_slots_truncated = true;
+        let count = fitted.method_slots.len();
+        fitted.method_slots.retain(|&(base, index)| required.contains(&(summary.entry, base, index)));
+        fitted.method_slots_truncated |= count != fitted.method_slots.len();
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
     if !fitted.data_refs.is_empty() {
@@ -1961,6 +1973,21 @@ impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
 }
 
 impl Index {
+    fn required_slots(&self) -> BTreeSet<(Pc, u64, u16)> {
+        let mut required = BTreeSet::new();
+        if self.header.semantic_contract.assumptions.vptr_immutable_post_ctor
+            && let Some((_, abi)) = query::register_model(&self.header) {
+            for site in self.functions.iter().flat_map(|f| f.indirect_sites.iter().flatten()) {
+                if let Some(p) = site.evidence.vptr_immutable_post_ctor
+                    && let Some(&target) = site.targets.first()
+                    && let Some(index) = site.evidence.slot.and_then(|s| dispatch::slot_index(s.offset, abi.pointer_width.bits())) {
+                    required.insert((target, p.installation.table, index as u16));
+                }
+            }
+        }
+        required
+    }
+
     /// This index as [`Index::write`] publishes it and [`Index::read`] returns
     /// it: every function row fitted to the record limit by dropping optional
     /// `via_call` evidence, still marked as truncated.
@@ -1968,8 +1995,9 @@ impl Index {
         if self.functions.iter().all(fits_record) {
             return Cow::Borrowed(self);
         }
+        let required = self.required_slots();
         let functions = self.functions.iter().map(|f| {
-            let (row, trailer) = fit_record(f);
+            let (row, trailer) = fit_record(f, &required);
             let mut row = row.into_owned();
             row.delegation_truncated |= trailer;
             row
@@ -2011,7 +2039,17 @@ impl Index {
             return Err("index exceeds total record limit".into());
         }
         self.validate()?;
-        let mut functions: Vec<_> = self.functions.iter().collect();
+        let required = self.required_slots();
+        let mut trailer = Vec::new();
+        let mut fitted = BTreeMap::new();
+        for row in &self.functions {
+            let (data, moved) = fit_record(row, &required);
+            if moved { trailer.push(row.entry); }
+            if let Cow::Owned(data) = data { fitted.insert(row.entry, data); }
+        }
+        if !fitted.is_empty() { self.validate_with(&fitted)?; }
+        trailer.sort_unstable();
+        let mut functions: Vec<_> = self.functions.iter().map(|row| fitted.get(&row.entry).unwrap_or(row)).collect();
         functions.sort_unstable_by_key(|f| f.entry);
         let mut objects: Vec<_> = self.objects.iter().collect();
         objects.sort_unstable();
@@ -2023,13 +2061,8 @@ impl Index {
         for data in objects {
             record(&mut out, &mut buffer, &mut remaining, Record::Object { data })?;
         }
-        let mut trailer = Vec::new();
         for data in functions {
-            let (data, moved) = fit_record(data);
-            if moved {
-                trailer.push(data.entry);
-            }
-            record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &data })?;
+            record(&mut out, &mut buffer, &mut remaining, Record::Function { data })?;
         }
         if !self.linked_dispatch.is_empty() {
             record(&mut out, &mut buffer, &mut remaining, Record::LinkedDispatch {
@@ -2425,7 +2458,8 @@ impl FunctionSummary {
             site.validate_ownership_refs(header, self, &lookup)?;
         }
         for (entry, store) in self.indirect_sites.iter().flatten().filter_map(IndirectRecord::fresh_writer) {
-            if lookup(entry).is_none_or(|writer| writer.fresh_stores.binary_search(&store).is_err()) {
+            if lookup(entry).is_none_or(|writer| !writer.fresh_stores.binary_search_by_key(&store.key(), FreshStore::key)
+                .is_ok_and(|i| writer.fresh_stores[i] == store)) {
                 return Err(format!("invalid fresh writer reference in {} to {entry}", self.entry));
             }
         }
@@ -2517,7 +2551,7 @@ impl FunctionSummary {
         function.validate_confined_witnesses(header)?;
         function.validate_registries()?;
         if !self.fresh_stores.is_empty() && (!self.eligible_fresh_writer()
-            || !self.fresh_stores.is_sorted_by(|a, b| (a.block, a.instruction) < (b.block, b.instruction))
+            || !self.fresh_stores.is_sorted_by(|a, b| a.key() < b.key())
             || self.fresh_stores.iter().any(|s| s.block >= self.blocks || s.instruction >= self.ops as usize
                 || s.source.0 != self.entry.0 || s.table == 0 || !(0..=65535).contains(&s.receiver_offset)
                 || query::register_model(header).is_none_or(|(_, abi)| s.receiver_offset % i64::from(abi.pointer_width.bits()/8) != 0))) {
@@ -2747,11 +2781,16 @@ impl Index {
     }
 
     fn validate(&self) -> Result<(), String> {
+        self.validate_with(&BTreeMap::new())
+    }
+
+    fn validate_with(&self, fitted: &BTreeMap<Pc, FunctionSummary>) -> Result<(), String> {
         let header = &self.header;
         header.semantic_contract.validate(&self.objects)?;
         self.annotations.validate()?;
         let mut entries = BTreeMap::new();
-        for function in &self.functions {
+        for original in &self.functions {
+            let function = fitted.get(&original.entry).unwrap_or(original);
             if entries.insert(function.entry, function).is_some() {
                 return Err(format!("duplicate index function entry {}", function.entry));
             }
@@ -2766,7 +2805,10 @@ impl Index {
         if let Some(exports) = &self.exports {
             exports.validate(&entries, &self.linked_dispatch, header)?;
         }
-        for function in &self.functions {
+        if entries.values().any(|row| !row.registry_checks.is_empty()) {
+            ownership::validate_catalog(entries.values().copied())?;
+        }
+        for &function in entries.values() {
             function.validate_fresh_writers(header, |pc| entries.get(&pc).copied())?;
             function.validate_linked_row(&self.linked_dispatch, &window)?;
             for scope in function.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
@@ -2780,7 +2822,7 @@ impl Index {
         for summary in self.exports.iter().flat_map(|t| &t.symbols).filter_map(|e| e.summary.as_ref()) {
             summary.validate_witness_sources(|image| witness_images.contains(&image))?;
         }
-        for caller in &self.functions { caller.validate_delegations(|pc| entries.get(&pc).copied())?; }
+        for &caller in entries.values() { caller.validate_delegations(|pc| entries.get(&pc).copied())?; }
         if let Some(reuse) = &self.reuse {
             for table in std::iter::once(reuse).chain(reuse.leaf.as_deref()) {
                 let rows: BTreeMap<_,_> = table.components.iter().flat_map(whole::SccRecord::rows)

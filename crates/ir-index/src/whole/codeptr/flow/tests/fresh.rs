@@ -89,6 +89,33 @@ fn fresh_nested_installation_requires_bounded_non_escaping_uses() -> Result<(), 
 }
 
 #[test]
+fn nullable_factory_cannot_prove_success_with_a_stale_publication() -> Result<(), String> {
+    use ir_analysis::memory::{ConfinedEscape, Publication};
+    let mut factory = proof(&format!("{ALLOCATE}\n{STAMP}\nret"), birth(), None)?.returned.expect("factory");
+    factory.origin.nullable = true;
+    factory.origin.fresh_except_escaped_to = Some(Box::new(ConfinedEscape {
+        derived_access_only_through_load: true, slots_preserved: vec![0], calls: vec![],
+        publications: vec![Publication { cell: 0x5000, writer: at(1).into(), block: 1, instruction: 2,
+            bits: 64, store: at(3).into() }],
+    }));
+    for (guard, allowed) in [("", false), ("%new: bv64 = read_reg[0, bv64]\n%failed: bv1 = eq %new, 0:bv64
+        br_if %failed, end, success\nsuccess:", true)] {
+        let program = format!("call 0:bv32, 1:bv64, after
+          after: {guard}
+            %old: bv64 = read_mem[bv64, le, align=1] 0x5000:bv64
+            %null: bv1 = eq %old, 0:bv64
+            br_if %null, end, use
+          use: %v: bv64 = read_mem[bv64, le, align=1] %old
+            write_reg[0, bv64] %v
+            ret
+          end: ret");
+        let facts = proof(&program, Source::Factory(factory.clone()), None)?;
+        assert_eq!(facts.reads.values().next().map(|o| o.stamps[0].0.table), allowed.then_some(0x4000));
+    }
+    Ok(())
+}
+
+#[test]
 fn fresh_rejects_repeated_birth_unknown_size_and_unchecked_null() -> Result<(), String> {
     let normal = format!("{ALLOCATE}\n{STAMP}\nret");
     for program in [normal.replace("32:bv64", "0:bv64"), normal.replace("32:bv64", "7:bv64"),

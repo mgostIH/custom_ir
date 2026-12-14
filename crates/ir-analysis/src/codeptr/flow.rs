@@ -711,10 +711,14 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 && (address.is_some() || matches!(inst.args[1], Operand::Imm(_))) {
                 slice.operand(&inst.args[1], id, 24, false)
             } else { None };
-            if matches!(address, Some(Path { base: Base::Static(_) | Base::Entry(_), .. })) && value.is_none()
-                && access.width == abi.pointer_width && access.endian == Endian::Little
-                && let Some(sources) = trace.alternatives(&inst.args[1], &mut alternatives_fuel) {
-                out.alternatives.insert(at, sources);
+            let field = matches!(address, Some(Path { base: Base::Static(_) | Base::Entry(_), .. }));
+            if field && access.width.bits().is_multiple_of(abi.pointer_width.bits()) && access.endian == Endian::Little {
+                if alternatives_fuel == 0 {
+                    out.alternatives.insert(at, Alternatives::Overflow);
+                } else if value.is_none() && !matches!(inst.args[1], Operand::Imm(_))
+                    && let Some(sources) = trace.alternatives(&inst.args[1], access.width, &mut alternatives_fuel) {
+                    out.alternatives.insert(at, sources);
+                }
             }
             let pointer_word = match abi.pointer_displacement {
                 arch_common::PointerDisplacement::SignExtended(word) if access.width == word => {
@@ -730,14 +734,12 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 }
                 arch_common::PointerDisplacement::Native | arch_common::PointerDisplacement::SignExtended(_) => None,
             };
-            if matches!(address, Some(Path { base: Base::Static(_), .. }))
-                && let Some(read) = trace.defining(&inst.args[1])
+            if field && let Some(read) = trace.defining(&inst.args[1])
                 && let Op::ReadMem(src) = read.op && src.width == access.width && src.endian == access.endian
                 && let [Operand::Imm(base)] = read.args.as_slice() && base.width() == abi.pointer_width
             {
                 out.copies.insert(at, CopySource::Memory(base.low_u64()));
-            } else if matches!(address, Some(Path { base: Base::Static(_), .. }))
-                && access.width.bits() > abi.pointer_width.bits() && access.width.bits() <= 128
+            } else if field && access.width.bits() > abi.pointer_width.bits() && access.width.bits() <= 128
                 && let Operand::Imm(bits) = &inst.args[1] && bits.width() == access.width
             {
                 let high = bits.as_biguint().and_then(|b| b.iter_u64_digits().nth(1)).unwrap_or_default();

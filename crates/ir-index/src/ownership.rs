@@ -29,6 +29,7 @@ pub enum WriterCoverage {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistryCheck {
+    pub catalog: [u8; 32],
     pub block: u32,
     pub source: Pc,
     pub cell: u64,
@@ -38,11 +39,53 @@ pub struct RegistryCheck {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WriterAccounting { pub field: FieldKey, pub coverage: WriterCoverage }
+pub struct WriterAccounting {
+    pub field: FieldKey,
+    pub coverage: WriterCoverage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation: Option<(Pc, crate::FreshStore)>,
+}
+
+/// Sparse facts on the originating store row. A wide store may contribute
+/// several fields and each select arm may contribute a different target.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallbackStore {
+    Installation(crate::FreshStore),
+    Write { block: u32, instruction: usize, source: Option<Pc>, field: FieldKey, target: Pc },
+}
+
+impl CallbackStore {
+    pub(crate) fn write(field: FieldKey, w: &crate::FieldWriter) -> Self {
+        Self::Write { block: w.block, instruction: w.instruction, source: w.source, field, target: w.target }
+    }
+}
+
+/// Only the complete registry walk emits this identity, before resolver
+/// edges are added. Bind it to every eligible body, including non-writers.
+pub(crate) fn catalog_digest<'a>(rows: impl Iterator<Item = &'a FunctionSummary>) -> Option<[u8; 32]> {
+    let mut sha = crate::session::sha256::Sha256::new();
+    for row in rows {
+        if row.failure.is_some() || row.unmodeled_here || row.effects_mode.is_some()
+            || row.declared || row.proved_receipt || row.effects.arch_host_observer { return None; }
+        serde_json::to_writer(&mut sha, &(row.entry, row.blocks, row.ops, &row.call_facts.direct)).ok()?;
+    }
+    Some(sha.finish())
+}
+
+pub(super) fn validate_catalog<'a>(rows: impl Iterator<Item = &'a FunctionSummary> + Clone) -> Result<(), String> {
+    let digest = catalog_digest(rows.clone()).ok_or("incomplete closed registry catalog")?;
+    if rows.flat_map(|r| &r.registry_checks).any(|c| c.catalog != digest) {
+        return Err("closed registry catalog mismatch".into());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VptrPreservation {
+    pub constructor_call: (u32, Pc),
+    pub barrier_call: (u32, Pc),
     pub installation: ir_analysis::codeptr::flow::Stamp,
     pub across: Pc,
 }
@@ -64,6 +107,17 @@ pub struct FatPointer {
 }
 
 impl crate::IndirectRecord {
+    /// Seal the whole ordered L1 trace, not just independently valid steps.
+    /// Include the consuming transfer and its local or linked installation.
+    pub(crate) fn confined_load(&self, owner: Pc) -> Option<[u8; 32]> {
+        let origin = self.evidence.fresh.as_ref()?;
+        origin.fresh_except_escaped_to.as_ref()?;
+        let mut sha = crate::session::sha256::Sha256::new();
+        serde_json::to_writer(&mut sha, &(owner, self.block, self.source, self.fresh_writer(),
+            &self.evidence.linked_exports, self.evidence.slot, origin)).expect("serializable confinement facts");
+        Some(sha.finish())
+    }
+
     pub(super) fn ownership_dependencies(&self, mut add: impl FnMut(Pc)) {
         let e = &self.evidence;
         if let Some(escape) = e.fresh.as_ref().and_then(|o| o.fresh_except_escaped_to.as_ref()) {
@@ -75,7 +129,10 @@ impl crate::IndirectRecord {
             add(p.across);
             for &target in &self.targets { add(target); }
         }
-        if e.writer_accounting.is_some() { for w in &e.writers { add(w.function); } }
+        if let Some(a) = e.writer_accounting {
+            for w in &e.writers { add(w.function); }
+            if let Some((pc, _)) = a.installation { add(pc); }
+        }
         if matches!(e.writer_accounting.map(|a| a.coverage), Some(WriterCoverage::ClosedImageObserved { .. })) {
             for &target in &self.targets { add(target); }
         }
@@ -87,9 +144,14 @@ impl crate::IndirectRecord {
         if let Some(p) = e.vptr_immutable_post_ctor {
             let Some((_, abi)) = crate::query::register_model(header) else { return Err("missing receiver ABI".into()) };
             let index = e.slot.and_then(|s| crate::dispatch::slot_index(s.offset, abi.pointer_width.bits()));
-            let calls = |pc| owner.calls.iter().any(|edge| edge.kind == crate::EdgeKind::Direct && edge.target == pc);
-            if !calls(p.installation.writer) || !calls(p.across)
-                || lookup(p.installation.writer).is_none_or(|r| !r.receiver_stamps.contains(&p.installation))
+            let [w] = e.writers.as_slice() else { return Err("missing immutable installation".into()) };
+            let calls = |(block, source), target| owner.has_call(block, target, Some(source))
+                && owner.calls.iter().any(|edge| edge.kind == crate::EdgeKind::Direct && edge.target == target && edge.source == source);
+            if !calls(p.constructor_call, p.installation.writer) || !calls(p.barrier_call, p.across)
+                || p.constructor_call.0 == p.barrier_call.0 || [p.constructor_call.0, p.barrier_call.0].into_iter().any(|b| Some(b) == self.block)
+                || lookup(p.installation.writer).is_none_or(|r| !r.eligible_fresh_writer() || r.blocks != 1
+                    || !r.calls.is_empty() || !r.call_facts.direct.is_empty() || r.indirect_sites.iter().flatten().next().is_some()
+                    || w.block >= r.blocks || w.instruction >= r.ops as usize || !r.receiver_stamps.contains(&p.installation))
                 || lookup(p.across).is_none_or(|r| !r.immutable_barrier())
                 || self.targets.first().and_then(|&target| lookup(target)).is_none_or(|r|
                     index.is_none_or(|slot| !r.method_slots.contains(&(p.installation.table, slot as u16)))) {
@@ -102,9 +164,15 @@ impl crate::IndirectRecord {
             && self.targets.iter().any(|&t| lookup(t).is_none_or(|r| r.failure.is_some() || r.unmodeled_here || r.declared)) {
             return Err("unbound closed registry target".into());
         }
-        if e.writer_accounting.is_some() && e.writers.iter().any(|w| lookup(w.function).is_none_or(|r|
-            r.failure.is_some() || w.block >= r.blocks || w.instruction >= r.ops as usize)) {
-            return Err("unbound callback field writer".into());
+        if let Some(a) = e.writer_accounting {
+            if let Some((pc, store)) = a.installation && lookup(pc).is_none_or(|r|
+                r.callback_stores.binary_search(&CallbackStore::Installation(store)).is_err()) {
+                return Err("unbound callback vtable installation".into());
+            }
+            if e.writers.iter().any(|w| lookup(w.function).is_none_or(|r|
+                r.callback_stores.binary_search(&CallbackStore::write(a.field, w)).is_err())) {
+                return Err("unbound callback field writer".into());
+            }
         }
         Ok(())
     }
@@ -144,8 +212,15 @@ impl crate::IndirectRecord {
                 }
             };
             let coordinate = match a.field.base {
-                FieldBase::GlobalBase(base) => base.checked_add_signed(a.field.byte_offset).filter(|&p| self.location == Some(p)),
-                FieldBase::Object(_) | FieldBase::Vtable(_) => Some(a.field.byte_offset as u64),
+                FieldBase::GlobalBase(base) => Some(base).filter(|&p| a.installation.is_none() && a.field.byte_offset == 0
+                    && self.location == Some(p) && self.origin == crate::SiteOrigin::Field
+                    && crate::query::register_model(header).is_some_and(|(_, abi)| {
+                        let bits = abi.pointer_width.bits();
+                        p.is_multiple_of(u64::from(bits / 8)) && (bits == 64 || bits == 32 && p <= u64::from(u32::MAX))
+                    })),
+                FieldBase::Object(_) => a.installation.is_none().then_some(a.field.byte_offset as u64),
+                FieldBase::Vtable(table) => a.installation.filter(|(_, store)| store.table == table
+                    && store.receiver_offset == 0).map(|_| a.field.byte_offset as u64),
             };
             if self.targets.len() > 16 || e.writers.len() > 32 || e.writers_truncated || coordinate.is_none()
                 || e.writers.iter().any(|w| Some(w.base) != coordinate || !self.targets.contains(&w.target) || w.stride != 0 || w.count != Some(1))
@@ -156,7 +231,8 @@ impl crate::IndirectRecord {
         }
         if let Some(p) = e.vptr_immutable_post_ctor {
             let s = p.installation;
-            if !header.semantic_contract.assumptions.vptr_immutable_post_ctor || s.returned
+            if !header.semantic_contract.assumptions.vptr_immutable_post_ctor || s.returned || s.open_call_preservation
+                || s.stack_frame && !e.conditions.stack_frame
                 || header.semantic_contract.immutable_vtables.binary_search(&s.table).is_err()
                 || self.reason.as_deref() != Some("vptr_immutable_post_ctor") || self.targets.len() != 1
                 || !matches!(e.writers.as_slice(), [w] if w.function == s.writer && w.source == Some(s.store)
@@ -168,10 +244,14 @@ impl crate::IndirectRecord {
             let Some((_, abi)) = crate::query::register_model(header) else { return Err("missing pair ABI".into()) };
             let width = i64::from(abi.pointer_width.bits() / 8);
             let valid = match pair.source {
-                PairSource::Registers { data, table } => abi.args.windows(2).any(|a| a[0].0 == data && a[1].0 == table),
+                PairSource::Registers { data, table } => abi.args.windows(2).any(|a| a[0].0 == data && a[1].0 == table)
+                    && e.parameter_table.is_none_or(|param| param.register == table && param.offset == pair.slot),
                 PairSource::Fields { data, table } => data.checked_add(width) == Some(table),
             };
-            if !valid || pair.slot < 0 || pair.slot % width != 0 || abi.args.first().is_none_or(|r| r.0 != pair.data_argument)
+            if !valid || pair.slot < 0 || pair.slot % width != 0 || pair.slot / width >= crate::whole::MAX_DISPATCH_WORDS as i64
+                || pair.conditions.open_call_preservation && !e.conditions.open_call_preservation
+                || pair.conditions.stack_frame && !e.conditions.stack_frame
+                || abi.args.first().is_none_or(|r| r.0 != pair.data_argument)
                 || e.slot.map(|s| s.offset).or_else(|| e.parameter_table.as_ref().map(|s| s.offset)) != Some(pair.slot) {
                 return Err("invalid separated pointer pair".into());
             }
@@ -192,6 +272,17 @@ pub struct CheckedUses {
 
 impl FunctionSummary {
     pub(super) fn validate_registries(&self) -> Result<(), String> {
+        if !self.callback_stores.is_sorted_by(|a, b| a < b) || self.callback_stores.iter().any(|s| {
+            let (block, instruction, source) = match *s {
+                CallbackStore::Installation(s) => {
+                    if s.table == 0 || s.receiver_offset != 0 { return true; }
+                    (s.block, s.instruction, Some(s.source))
+                }
+                CallbackStore::Write { block, instruction, source, .. } => (block, instruction, source),
+            };
+            self.failure.is_some() || block >= self.blocks || instruction >= self.ops as usize
+                || source.is_some_and(|pc| pc.0 != self.entry.0)
+        }) { return Err("invalid callback store directory".into()); }
         let mut verified = self.registry_checks.iter();
         for site in self.indirect_sites.iter().flatten() {
             let Some(WriterCoverage::ClosedImageObserved { initializer }) = site.evidence.writer_accounting.map(|a| a.coverage)
@@ -264,14 +355,31 @@ impl FunctionSummary {
             else if refined { Preservation::CheckedFrameUses } else { Preservation::DisjointGlobals })
     }
 
+    pub(super) fn validate_return_escape<'a>(&self, origin: &Freshness, header: &Header,
+        lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> bool {
+        match (&origin.fresh_except_escaped_to, self.confined_return.as_deref()) {
+            (None, None) => true,
+            (Some(current), Some(original)) => original.fresh_except_escaped_to.as_ref().is_some_and(|e| current.projects(e))
+                && original.allocator == origin.allocator && original.register == origin.register
+                && original.depth == origin.depth && original.min_bytes == origin.min_bytes
+                && original.aliases == origin.aliases && original.nullable == origin.nullable
+                && validate_escape(original, None, header, lookup),
+            _ => false,
+        }
+    }
+
     pub(super) fn validate_confined_witnesses(&self, header: &Header) -> Result<(), String> {
-        if self.publication_stores.is_empty() && self.checked_uses.is_empty() { return Ok(()); }
+        if !self.indirect_sites.iter().flatten().filter_map(|s| s.confined_load(self.entry))
+            .eq(self.confined_loads.iter().copied()) { return Err("confined load certificate mismatch".into()); }
+        if self.publication_stores.is_empty() && self.checked_uses.is_empty() && self.confined_return.is_none() { return Ok(()); }
         let Some((_, abi)) = crate::query::register_model(header) else { return Err("missing publication ABI".into()) };
         let bits = abi.pointer_width.bits();
         let bytes = u64::from(bits/8);
         let valid = |p: &Publication| p.bits == bits && p.writer.0 == p.store.0 && p.cell != 0
             && p.cell.is_multiple_of(bytes) && p.cell.checked_add(bytes).is_some();
         if !self.eligible_fresh_writer() || !self.publication_stores.is_sorted_by(|a,b| a < b)
+            || self.confined_return.as_ref().is_some_and(|o| !self.declared || !o.valid_for(abi)
+                || o.fresh_except_escaped_to.is_none() || !header.semantic_contract.exclusive_allocator(o.allocator))
             || self.publication_stores.iter().any(|p| !valid(p) || p.writer != self.entry
                 || p.block >= self.blocks || p.instruction >= self.ops as usize
                 || !self.accesses.iter().any(|a| a.write && a.width == bits && !a.cell && a.stride == 0

@@ -192,7 +192,8 @@ impl SccRecord {
                 crate::globals::Form::validate(access)?;
             }
             if !member.row.fresh_stores.is_empty() || !member.row.publication_stores.is_empty() || !member.row.checked_uses.is_empty()
-                || !member.row.registry_checks.is_empty()
+                || !member.row.registry_checks.is_empty() || !member.row.callback_stores.is_empty()
+                || !member.row.confined_loads.is_empty() || member.row.confined_return.is_some()
                 || member.row.indirect_sites.iter().flatten().any(|s| s.evidence.fresh.is_some() || s.evidence.conditions.fresh_unaliased
                 || s.evidence.fat_pointer.is_some() || s.evidence.writer_accounting.is_some() || s.evidence.vptr_immutable_post_ctor.is_some()
                 || s.evidence.writers.iter().any(|w| w.conditions.fresh_unaliased)) {

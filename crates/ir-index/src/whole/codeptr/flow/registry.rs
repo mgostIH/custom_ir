@@ -14,6 +14,7 @@ pub(super) struct Cell {
 
 #[derive(Default)]
 pub(super) struct Registry {
+    pub(super) catalog: [u8; 32],
     cells: BTreeMap<u64, Cell>,
     bytes: u8,
     calls: BTreeMap<(Address, BlockId), u64>,
@@ -73,6 +74,7 @@ impl Registry {
                 let Base::Load(at) = pointer.base else { return None };
                 let &(path, read) = body.reads.get(&at)?;
                 let Base::Static(addr) = path.base else { return None };
+                let addr = addr.checked_add_signed(path.offset)?;
                 let Some(Origin::Field(location)) = &site.origin else { return None };
                 if *location != ir_analysis::codeptr::Location::cell(addr, out.bytes, false) { return None; }
                 join_conditions(&mut closure, pointer.conditions.into());
@@ -105,6 +107,7 @@ impl Registry {
                     let addr = store.address?;
                     join_conditions(&mut closure, addr.conditions.into());
                     let Base::Static(base) = addr.base else { return None };
+                    let base = base.checked_add_signed(addr.offset)?;
                     if addr.index.stride != 0 { return None; }
                     let end = base.checked_add(u64::from(store.access.width.bits().div_ceil(8)))?;
                     if world.width == Width::B32 && end > 1u64 << 32 { return None; }
@@ -134,6 +137,7 @@ impl Registry {
                                 if world.width == Width::B32 { word & 0xffff_ffff } else { word }
                             }
                             None => {
+                                if store.access.width != world.width { return None; }
                                 let value = store.value?;
                                 join_conditions(&mut conditions, value.conditions.into());
                                 let Base::Static(pc) = value.base else { return None };
@@ -157,6 +161,7 @@ impl Registry {
         // An always-null cell contributes no in-image successor or evidence.
         out.cells.retain(|_, cell| !cell.targets.is_empty());
         for cell in out.cells.values_mut() { join_conditions(&mut cell.conditions, closure); }
+        out.catalog = crate::ownership::catalog_digest(world.bodies.values().map(|&(_, row)| row))?;
         Some(out)
     }
 }

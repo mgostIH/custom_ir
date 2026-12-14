@@ -114,9 +114,26 @@ fn paired_argument_requires_both_lanes_and_the_forwarded_data() -> Result<(), St
             write_reg[1, bv64] {data}
             call 0:bv32, %callee, done
           done: ret");
-        let body = local_abi(at(0x100), &text, abi)?.flow.expect("pair");
-        let proof = pairs::pair(&body, BlockId((body.blocks.len()-2) as u32), abi);
+        let mut body = local_abi(at(0x100), &text, abi)?.flow.expect("pair");
+        let block = BlockId((body.blocks.len()-2) as u32);
+        let proof = pairs::pair(&body, block, abi);
         assert_eq!(proof.map(|p| (p.source, p.slot)), expected.map(|e| (e, 24)), "{lane}");
+        if matches!(expected, Some(crate::PairSource::Fields { .. })) {
+            // Exercise the fallback SSA path independently of data_lane.
+            let raw = body.dispatches.remove(&block).expect("raw dispatch");
+            let data = At { block, index: 1 };
+            body.reads.insert(data, (Path::new(Base::Entry(abi.args[0])), raw.access));
+            body.blocks[0].arguments.push((abi.args[0], Path::new(Base::Load(data))));
+            assert_eq!(pairs::pair(&body, block, abi).map(|p| p.source), expected);
+            body.blocks[0].clobber = Some(2);
+            assert!(pairs::pair(&body, block, abi).is_none());
+            body.blocks[0].clobber = None;
+            let mut store = local_abi(at(1), "write_mem[bv8, le, align=1] 8:bv64, 0:bv8\nret", abi)?
+                .flow.expect("writer").blocks[0].stores.remove(0);
+            store.index = 2;
+            body.blocks[0].stores.push(store);
+            assert!(pairs::pair(&body, block, abi).is_none());
+        }
     }
     Ok(())
 }
@@ -156,6 +173,30 @@ fn spilled_table_gets_the_actual_callers_metadata_word_only() -> Result<(), Stri
             assert_eq!(row.targets, [at(0x400).into()]);
             assert_eq!(row.completeness, Completeness::Corroborated);
             assert_eq!(row.evidence.fat_pointer.expect("pair").slot, 24);
+            let row = &mut joined.records.get_mut(&owner).expect("reader")[0];
+            row.evidence.fat_pointer = None;
+            row.evidence.slot = None;
+            row.evidence.parameter_table = Some(crate::ParameterTable { register: 2, offset: 24, stride: 0,
+                base_conversion: None, sign_extended_sum: None });
+            row.evidence.conditions.stack_frame = false;
+            resolve(&catalog, &items, &mut joined, abi, &image, None, None, &|_| Default::default(), Transport::default());
+            let row = &joined.records[&owner][0];
+            assert!(row.evidence.conditions.stack_frame);
+            let header = ownership_header();
+            row.validate_ownership(&header)?;
+            for mutation in 0..3 {
+                let mut changed = row.clone();
+                let parameter = changed.evidence.parameter_table.as_mut().expect("table");
+                match mutation {
+                    0 => changed.evidence.conditions.stack_frame = false,
+                    1 => parameter.register = 8,
+                    _ => {
+                        parameter.offset = MAX_DISPATCH_WORDS as i64 * 8;
+                        changed.evidence.fat_pointer.as_mut().expect("pair").slot = parameter.offset;
+                    }
+                }
+                assert!(changed.validate_ownership(&header).is_err());
+            }
         } else { assert_eq!(row.completeness, Completeness::Open); }
     }
     Ok(())
@@ -178,9 +219,12 @@ fn immutable_requires_opt_in_rtti_and_no_receiver_rebinding() -> Result<(), Stri
         %ptr: bv64 = read_mem[bv64, le, align=1] %v
         call 0:bv32, %ptr, end
       end: ret";
-    for (enabled, reg, offset, allowed) in [
-        (false, None, 0, false), (true, None, 0, true), (true, Some(1), 24, false),
-        (true, Some(3), 24, false), (true, Some(2), 8, false), (true, Some(1), 8, true),
+    for (enabled, reg, offset, change, allowed) in [
+        (false, None, 0, "", false), (true, None, 0, "", true), (true, Some(1), 24, "", false),
+        (true, Some(3), 24, "", false), (true, Some(2), 8, "", false), (true, Some(1), 8, "frame", true),
+        (true, Some(1), 8, "saved", false), (true, None, 0, "receiver", false),
+        (true, None, 0, "exit", false), (true, None, 0, "tail", false),
+        (true, None, 0, "call", false), (true, None, 0, "indirect", false),
     ] {
         let mut constructor = local_abi(ctor, "%p: bv64 = read_reg[1, bv64]\n%q: bv64 = add %p, 24:bv64\nwrite_mem[bv64, le, align=1] %q, 0x4000:bv64\nret", abi)?;
         constructor.wire.receiver_stamps.push(flow::Stamp { returned: false, register: 1, offset: 24, table: 0x4000,
@@ -189,7 +233,22 @@ fn immutable_requires_opt_in_rtti_and_no_receiver_rebinding() -> Result<(), Stri
         target.wire.method_slots.push((0x4000, 0));
         let barrier = reg.map_or_else(|| "ret".to_owned(), |reg| format!(
             "%p: bv64 = read_reg[{reg}, bv64]\n%q: bv64 = add %p, {offset}:bv64\nwrite_mem[bv8, le, align=1] %q, 0:bv8\nret"));
-        let catalog = [local_abi(owner, text, abi)?, constructor, local_abi(at(0x300), &barrier, abi)?, target];
+        let mut catalog = [local_abi(owner, text, abi)?, constructor, local_abi(at(0x300), &barrier, abi)?, target];
+        let body = catalog[0].flow.as_mut().expect("reader");
+        match change {
+            "frame" | "saved" => {
+                let arg = &mut body.blocks[1].arguments.iter_mut().find(|(r, _)| r.0 == 1).expect("binding").1;
+                arg.conditions.open_call_preservation = change == "saved";
+                arg.conditions.stack_frame = change == "frame";
+            }
+            "receiver" => body.reads.get_mut(&At { block: BlockId(2), index: 1 }).expect("receiver").0
+                .conditions.open_call_preservation = true,
+            "exit" => catalog[1].flow.as_mut().expect("ctor").exits.clear(),
+            "tail" => catalog[1].flow.as_mut().expect("ctor").blocks[0].unresolved_tail = true,
+            "call" => catalog[1].flow.as_mut().expect("ctor").blocks[0].callee = Some(method),
+            "indirect" => catalog[1].flow.as_mut().expect("ctor").blocks[0].indirect_call = true,
+            _ => {}
+        }
         let indices = catalog.iter().enumerate().map(|(i,f)| (Address::from(f.wire.entry),i)).collect();
         let mut call = collected();
         call.sources.insert(BlockId(2), owner.into());
@@ -213,7 +272,190 @@ fn immutable_requires_opt_in_rtti_and_no_receiver_rebinding() -> Result<(), Stri
             assert_eq!(row.targets, [method.into()]);
             assert_eq!(row.completeness, Completeness::Corroborated);
             assert_eq!(row.evidence.vptr_immutable_post_ctor.expect("premise").installation.offset, 24);
+            if change == "frame" { assert!(row.evidence.conditions.stack_frame); }
+            else { immutable_archive(row)?; }
         } else { assert_eq!(row.completeness, Completeness::Open); }
+    }
+    Ok(())
+}
+
+fn ownership_header() -> crate::Header {
+    crate::Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()),
+        ..Default::default() }
+}
+
+fn immutable_archive(site: &IndirectRecord) -> Result<(), String> {
+    let proof = site.evidence.vptr_immutable_post_ctor.expect("premise");
+    let stamp = proof.installation;
+    let mut index = crate::Index { header: ownership_header(), ..Default::default() };
+    index.header.semantic_contract.assumptions.vptr_immutable_post_ctor = true;
+    index.header.semantic_contract.immutable_vtables.push(stamp.table);
+    index.objects.push(crate::ObjectName { base: stamp.table, size: 0, name: "class".into(),
+        provenance: Some(crate::ObjectProvenance::Rtti) });
+    let mut caller = FunctionSummary { entry: at(0x100).into(), blocks: 4, ops: 5, name: "caller".into(),
+        transitive_globals: crate::GlobalFootprint::unknown(), indirect_sites: Some(vec![site.clone()]), ..Default::default() };
+    for ((block, source), target) in [(proof.constructor_call, stamp.writer), (proof.barrier_call, proof.across)] {
+        caller.calls.push(CallEdge { target, source, kind: EdgeKind::Direct, location: None, reads: None, args: Vec::new() });
+        caller.call_facts.direct.push((block, target, Some(source)));
+    }
+    let mut ctor = FunctionSummary { entry: stamp.writer, name: "constructor".into(), blocks: 1, ops: 3,
+        receiver_stamps: vec![stamp], inputs: vec![1], ..Default::default() };
+    ctor.input_types.insert(1, "ptr -> S0".into());
+    let barrier = FunctionSummary { entry: proof.across, name: "leaf".into(), blocks: 1, ..Default::default() };
+    let method = FunctionSummary { entry: site.targets[0], blocks: 1,
+        method_slots: (0..32).map(|i| (stamp.table, i)).collect(), ..Default::default() };
+    index.functions = vec![caller, ctor, barrier, method];
+    index.validate()?;
+    for mutation in 0..5 {
+        let mut bad = index.clone();
+        let e = &mut bad.functions[0].indirect_sites.as_mut().expect("sites")[0].evidence;
+        let p = e.vptr_immutable_post_ctor.as_mut().expect("proof");
+        match mutation {
+            0 => p.constructor_call.0 = 3,
+            1 => p.barrier_call.1.1 += 1,
+            2 => e.writers[0].block = 1,
+            3 => e.writers[0].instruction = 3,
+            _ => {
+                p.installation.open_call_preservation = true;
+                bad.functions[1].receiver_stamps[0].open_call_preservation = true;
+            }
+        }
+        assert!(bad.validate().is_err(), "immutable mutation {mutation}");
+    }
+    let method = &mut index.functions[3];
+    method.name = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(method).expect("row"));
+    let mut bytes = Vec::new();
+    index.write(&mut bytes)?;
+    let read = crate::Index::read(bytes.as_slice())?;
+    assert_eq!(read.functions[3].method_slots, [(stamp.table, 0)]);
+    assert!(read.functions[3].method_slots_truncated);
+    Ok(())
+}
+
+fn method_prefix() -> leaf::Runs {
+    let mut stores = collected();
+    let site = Site::Inst(BlockId(0), 1);
+    stores.facts.table_stores.push((site, 0x4000));
+    stores.facts.table_store_offsets.push((site, 0));
+    let items = BTreeMap::from([(at(1), stores)]);
+    let word = |slot| match slot { 0x4000 => Some(at(2)), 0x4008 => Some(at(3)), _ => None };
+    leaf::Runs::recover(leaf::LeafVtables { word: &word, leaf_end: &|_| None }, &items,
+        &|_| true, &|_| Default::default(), None)
+}
+
+#[test]
+fn secondary_anchor_overflow_refuses_primary_membership_and_leaf_inference() -> Result<(), String> {
+    let runs = method_prefix();
+    let image = ReadOnlyImage::new(&[])?;
+    for (count, primary_first) in [(1, true), (MAX_SITE_WORK, true), (MAX_SITE_WORK, false)] {
+        let primary = "write_mem[bv64, le, align=1] %p, 0x4000:bv64\n";
+        let secondary = "write_mem[bv64, le, align=1] %q, 0x4000:bv64\n".repeat(count);
+        let text = if primary_first { format!("{primary}{secondary}") } else { format!("{secondary}{primary}") };
+        let ctor = local(at(1), &format!("%p: bv64 = read_reg[1, bv64]\n%q: bv64 = add %p, 24:bv64\n{text}ret"), &image)?;
+        let catalog = [ctor, local(at(2), "ret", &image)?];
+        let mut world = test_world(&catalog, &image, &runs.tables);
+        assert_eq!(world.members.contains_key(&at(2)), count == 1);
+        world.loader = Some(leaf::LeafVtables { word: &|slot| (slot == 0x4008).then_some(at(3)), leaf_end: &|_| Some(4) });
+        let mut leaves = BTreeMap::new();
+        let shapes = BTreeMap::from([((at(2), Base::Entry(world.this), 0), Default::default())]);
+        world.structural_leaves(&shapes, &mut leaves, &|a| a == at(2), 1);
+        assert_eq!(leaves.contains_key(&at(3)), count == 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn exhausted_alternative_walk_poisons_the_current_and_later_stores() -> Result<(), String> {
+    let mut text = String::from("%flag: bv1 = read_reg[19, bv1]\n");
+    for i in 0..160 {
+        text.push_str(&format!("%arg{i}: bv64 = read_reg[2, bv64]\n%sel{i}: bv64 = select %flag, %arg{i}, 16:bv64
+            write_mem[bv64, le, align=1] 0x4000:bv64, %sel{i}\n"));
+    }
+    text.push_str("write_mem[bv64, le, align=1] 0x4100:bv64, 32:bv64\nret");
+    let body = local_abi(at(1), &text, &arch_x86::WIN64)?.flow.expect("writer");
+    let last = body.blocks[0].stores.last().expect("last store").index;
+    for index in [last - 1, last] {
+        assert!(matches!(body.alternatives.get(&At { block: BlockId(0), index }), Some(flow::Alternatives::Overflow)));
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_callbacks_keep_distinct_lanes_and_require_bound_store_facts() -> Result<(), String> {
+    use crate::{FieldBase, FieldKey, ownership::CallbackStore};
+    let runs = method_prefix();
+    let image = ReadOnlyImage::new(&[])?;
+    let abi = &arch_x86::WIN64;
+    let known = |a| [at(0x100), at(0x200), at(0x300)].contains(&a);
+    for global in [false, true] {
+        let prefix = "%p: bv64 = read_reg[1, bv64]\n%q: bv64 = add %p, 16:bv64\n";
+        let dst = if global { "0x5000:bv64" } else { "%q" };
+        let writer = format!("{prefix}write_mem[bv128, le, align=1] {dst}, 0x2000000000000000100:bv128\nret");
+        let mut catalog = vec![
+            local(at(1), "%p: bv64 = read_reg[1, bv64]\nwrite_mem[bv64, le, align=1] %p, 0x4000:bv64\nret", &image)?,
+            local(at(2), &writer, &image)?,
+        ];
+        for offset in [0, 8] {
+            let addr = if global { format!("{}:bv64", 0x5000 + offset) } else { "%cell".into() };
+            catalog.push(local(at(3 + offset), &format!("{prefix}%cell: bv64 = add %q, {offset}:bv64
+                %fn: bv64 = read_mem[bv64, le, align=1] {addr}\ncall 0:bv32, %fn, end\nend: ret"), &image)?);
+        }
+        let body = catalog[1].flow.as_mut().expect("writer");
+        let store = &mut body.blocks[0].stores[0];
+        let index = store.index;
+        // A scalar slice of the source must not count as another lane.
+        store.value = Some(Path::new(Base::Static(0x300)));
+        if global {
+            let addr = store.address.as_mut().expect("address");
+            addr.base = Base::Static(0x4ff8);
+            addr.offset = 8;
+        }
+        for overflow in [false, true] {
+            if overflow {
+                catalog[1].flow.as_mut().expect("writer").alternatives
+                    .insert(At { block: BlockId(0), index }, flow::Alternatives::Overflow);
+            }
+            let mut world = test_world(&catalog, &image, &runs.tables);
+            let member = world.members[&at(3)].clone();
+            world.members.insert(at(11), member);
+            let observed = writers::Observed::build(&world, abi, &known);
+            for (offset, expected) in [(0, at(0x100)), (8, at(0x200))] {
+                let owner = at(3 + offset);
+                let site = IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+                    conditions: Default::default(), extension: None, origin: global.then(||
+                        Origin::Field(ir_analysis::codeptr::Location::cell(0x5000 + offset, 8, false))) };
+                let result = observed.lookup(&world, owner, &site);
+                if overflow { assert!(result.is_none()); continue; }
+                let (cell, accounting) = result.expect("observed field");
+                let field = if global { FieldKey { base: FieldBase::GlobalBase(0x5000 + offset), byte_offset: 0 } }
+                    else { FieldKey { base: FieldBase::Vtable(0x4000), byte_offset: 16 + offset as i64 } };
+                assert_eq!(accounting.field, field);
+                assert_eq!(cell.writers.iter().map(|w| w.target).collect::<Vec<_>>(), [expected.into()]);
+                let mut record = IndirectRecord { block: Some(0), source: Some(owner.into()), kind: SiteKind::ComputedCall,
+                    origin: if global { crate::SiteOrigin::Field } else { crate::SiteOrigin::Unclassified },
+                    completeness: Completeness::Corroborated, location: global.then_some(0x5000 + offset),
+                    targets: vec![expected.into()], reason: Some("observed_mutable_callback_writers".into()),
+                    evidence: crate::IndirectEvidence { writer_accounting: Some(accounting), writers: cell.writers.clone(), ..Default::default() } };
+                let header = ownership_header();
+                record.validate_ownership(&header)?;
+                let mut installer = FunctionSummary { entry: at(1).into(), blocks: 1, ops: 2, ..Default::default() };
+                if let Some((_, store)) = accounting.installation { installer.callback_stores.push(CallbackStore::Installation(store)); }
+                let writer = FunctionSummary { entry: at(2).into(), blocks: 1, ops: 5,
+                    callback_stores: vec![CallbackStore::write(field, &cell.writers[0])], ..Default::default() };
+                let refs = |r: &IndirectRecord| r.validate_ownership_refs(&header, &catalog[2].wire,
+                    |pc| if pc == writer.entry { Some(&writer) } else { Some(&installer) });
+                refs(&record)?;
+                record.evidence.writers[0].instruction = 0;
+                assert!(refs(&record).is_err());
+                record.evidence.writers[0] = cell.writers[0];
+                let key = &mut record.evidence.writer_accounting.as_mut().expect("accounting").field;
+                if global {
+                    key.base = FieldBase::GlobalBase(0x4ff8 + offset);
+                    key.byte_offset = 8;
+                } else { key.base = FieldBase::Vtable(0x4100); }
+                assert!(record.validate_ownership(&header).is_err());
+            }
+        }
     }
     Ok(())
 }

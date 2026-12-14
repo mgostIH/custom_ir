@@ -4,6 +4,7 @@
 mod cache;
 mod codeptr;
 pub use codeptr::IndirectProfile;
+pub(crate) use codeptr::MAX_DISPATCH_WORDS;
 mod record;
 mod reuse;
 pub mod rtti;
@@ -2764,8 +2765,24 @@ fn build_once(
         for (owner, checks) in std::mem::take(&mut joined.registry_checks) {
             catalog[indices[&owner]].wire.registry_checks = checks;
         }
-        for (owner, store) in joined.records.values().flatten().filter_map(crate::IndirectRecord::fresh_writer) {
-            catalog[indices[&owner.into()]].wire.fresh_stores.push(store);
+        for (&owner, records) in &joined.records {
+            for site in records {
+                if let Some((writer, store)) = site.fresh_writer() {
+                    catalog[indices[&writer.into()]].wire.fresh_stores.push(store);
+                }
+                if let Some(load) = site.confined_load(owner.into()) {
+                    catalog[indices[&owner]].wire.confined_loads.push(load);
+                }
+                if let Some(a) = site.evidence.writer_accounting {
+                    use crate::ownership::CallbackStore;
+                    if let Some((pc, store)) = a.installation {
+                        catalog[indices[&pc.into()]].wire.callback_stores.push(CallbackStore::Installation(store));
+                    }
+                    for writer in &site.evidence.writers {
+                        catalog[indices[&writer.function.into()]].wire.callback_stores.push(CallbackStore::write(a.field, writer));
+                    }
+                }
+            }
         }
         codeptr::flow::record_layouts(&mut catalog, &mut joined, abi, image, &options, &indices);
         codeptr::flow::immutable::apply(&catalog, &indices, immutable_vtables, &mut joined, &collected, abi);

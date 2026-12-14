@@ -89,6 +89,15 @@ impl ConfinedEscape {
     pub const MAX_REGIONS: usize = 4;
     pub const MAX_CALLS: usize = 8;
 
+    /// Export admission may discard tables, but cannot change a publication
+    /// or omit, insert or permute a call on the way to the return.
+    pub fn projects(&self, original: &Self) -> bool {
+        self.derived_access_only_through_load && original.derived_access_only_through_load
+            && self.publications == original.publications && self.calls == original.calls
+            && !self.slots_preserved.is_empty() && self.slots_preserved.is_sorted_by(|a, b| a < b)
+            && self.slots_preserved.iter().all(|off| original.slots_preserved.binary_search(off).is_ok())
+    }
+
     pub fn extends(&self, earlier: &Self) -> bool {
         self.publications.starts_with(&earlier.publications) && self.calls.starts_with(&earlier.calls)
             && self.slots_preserved.iter().all(|off| earlier.slots_preserved.contains(off))

@@ -207,19 +207,22 @@ fn audit_installation(installed: i64) {
     let target = Pc(0,0x3000);
     let witness = ir_index::FieldWriter { function: stamp.writer, source: Some(stamp.store), block: 0, instruction: 1,
         target, base: stamp.table, stride: 0, count: Some(1), parameter: None, conditions: Default::default() };
-    let site = IndirectRecord { source:Some(Pc(0,0x1010)), block:Some(0), kind:SiteKind::ComputedCall,
+    let site = IndirectRecord { source:Some(Pc(0,0x1010)), block:Some(2), kind:SiteKind::ComputedCall,
         origin: SiteOrigin::TableRun, completeness: Completeness::Corroborated, location: None,
         reason: Some("vptr_immutable_post_ctor".into()), targets:vec![target], evidence: ir_index::IndirectEvidence {
             writers: vec![witness], slot:Some(ir_index::DispatchSlot { offset:0, vptr: Some(installed) }),
-            vptr_immutable_post_ctor:Some(ir_index::VptrPreservation { installation:stamp, across:Pc(0,0x2500) }),
+            vptr_immutable_post_ctor:Some(ir_index::VptrPreservation { installation:stamp, across:Pc(0,0x2500),
+                constructor_call:(0,Pc(0,0x1000)), barrier_call:(1,Pc(0,0x1008)) }),
             ..Default::default()
         } };
     let direct = |pc, to| ir_index::CallEdge { target: Pc(0,to), source: Pc(0,pc), kind: ir_index::EdgeKind::Direct,
         args: vec![], reads: None, location: None };
     let mut snapshot = Index { header: Header { semantic_contract: contract, ..Default::default() },
         objects: vec![ir_index::ObjectName { base: 0x4000, size: 0, name:"type".into(), provenance:Some(ir_index::ObjectProvenance::Rtti) }],
-        functions: vec![FunctionSummary { entry:Pc(0,0x1000), name:"owner".into(), blocks:1,ops:3,
+        functions: vec![FunctionSummary { entry:Pc(0,0x1000), name:"owner".into(), blocks:3,ops:3,
             calls: vec![direct(0x1000,0x2000), direct(0x1008,0x2500)],
+            call_facts: ir_index::trace::CallFacts { direct: vec![(0,stamp.writer,Some(Pc(0,0x1000))),
+                (1,Pc(0,0x2500),Some(Pc(0,0x1008)))], ..Default::default() },
             transitive_globals:ir_index::GlobalFootprint::unknown(), indirect_sites:Some(vec![site]), ..Default::default() },
             FunctionSummary { entry:stamp.writer, name:"ctor".into(), blocks:1,ops:2,inputs:vec![1],
                 input_types: [(1,"ptr -> S0".into())].into(), receiver_stamps:vec![stamp], ..Default::default() },

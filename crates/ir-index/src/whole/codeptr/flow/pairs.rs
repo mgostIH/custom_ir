@@ -44,6 +44,9 @@ pub(super) fn pair(body: &Body, block: BlockId, abi: &Abi<'_>) -> Option<FatPoin
             PairSource::Registers { data: d.0, table: t.0 }
         }
         (Base::Load(d), Base::Load(t)) if d.block == t.block && d.index < t.index => {
+            let epoch = body.blocks.get(d.block.0 as usize)?;
+            let between = |i| d.index < i && i < t.index;
+            if epoch.clobber.is_some_and(between) || epoch.stores.iter().any(|s| between(s.index)) { return None; }
             let &(a, da) = body.reads.get(&d)?;
             let &(b, ta) = body.reads.get(&t)?;
             if [da, ta].iter().any(|a| a.width != width || a.endian != Endian::Little) || a.index != b.index

@@ -927,7 +927,10 @@ pub(super) fn abi_lifter(abi: &Abi<'_>) -> Option<&'static dyn Lifter> {
 
 /// The register names and ABI of the image an index was built for.
 pub(super) fn register_model(header: &Header) -> Option<(&'static dyn Lifter, &'static Abi<'static>)> {
-    let contract = &header.semantic_contract;
+    contract_model(&header.semantic_contract)
+}
+
+pub(super) fn contract_model(contract: &crate::SemanticContract) -> Option<(&'static dyn Lifter, &'static Abi<'static>)> {
     REGISTER_MODELS.iter().find_map(|&(isa, lifter, abi)|
         (isa == contract.isa && abi.name == contract.abi).then_some((lifter, abi)))
 }

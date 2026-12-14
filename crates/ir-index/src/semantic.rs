@@ -140,6 +140,15 @@ impl SemanticContract {
             return Err("invalid linked factory binding in index header".into());
         }
         if !self.linked_factories.is_empty() {
+            let (_, abi) = crate::query::contract_model(self).ok_or("linked factory without a known ABI")?;
+            for group in self.linked_factories.chunk_by(|a,b| a.0.binding == b.0.binding) {
+                let origin = &group[0].1;
+                if group.len() > 16 || !origin.valid_for(abi)
+                    || origin.fresh_except_escaped_to.as_ref().is_some_and(|e|
+                        !e.slots_preserved.iter().copied().eq(group.iter().map(|(link, _)| link.stamp.offset))) {
+                    return Err("invalid linked factory ABI or preserved slot scope".into());
+                }
+            }
             let mut bound = vec![false; self.linked_factories.len()];
             for object in objects {
                 if let Some(pc) = object.import_entry() && object.size == 0 && !object.name.trim().is_empty()

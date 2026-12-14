@@ -255,7 +255,8 @@ struct World<'a, 'i, 'data> {
     bodies: BTreeMap<Address, (&'a Body, &'a FunctionSummary)>,
     callers: BTreeMap<Address, Vec<(Address, BlockId)>>,
     members: BTreeMap<Address, Vec<Anchor>>,
-    anchors: BTreeMap<u64, Vec<Anchor>>,
+    /// None is absorbing: even primary membership may depend on omitted stores.
+    anchors: BTreeMap<u64, Option<Vec<Anchor>>>,
     rebound: BTreeSet<Address>,
     writes: BTreeMap<Address, WriteSummary>,
     heap: heap::Heap,
@@ -326,12 +327,14 @@ impl World<'_, '_, '_> {
                     } else if let Base::Static(table) = value.base && self.prefixes.contains_key(&table)
                         && self.vptr_field(object.offset) && (object.base == Base::Entry(self.this) || matches!(object.base, Base::Result(..)))
                     {
-                        let set = self.anchors.entry(table).or_default();
+                        let bucket = self.anchors.entry(table).or_insert_with(|| Some(Vec::new()));
+                        let Some(set) = bucket else { continue };
+                        if set.len() == MAX_SITE_WORK { *bucket = None; continue; }
                         let mut conditions = (self.premises)(owner);
                         conditions.stack_frame |= body.assumes_private_frame;
                         join_conditions(&mut conditions, object.conditions.into());
                         join_conditions(&mut conditions, value.conditions.into());
-                        if set.len() <= MAX_SITE_WORK { set.push(Anchor { object, table, writer, conditions }); }
+                        set.push(Anchor { object, table, writer, conditions });
                     }
                 }
             }
@@ -402,6 +405,7 @@ impl World<'_, '_, '_> {
         }
         // Unlike the family scan, never look past an unvalidated prefix word.
         for (&table, anchors) in &self.anchors {
+            let Some(anchors) = anchors else { continue };
             let run = &self.prefixes[&table];
             if run.words.len() < 2 { continue; }
             // A secondary base is not the complete object: member/child
@@ -612,7 +616,7 @@ impl World<'_, '_, '_> {
                     self.mutations(next, Some(anchor.table), offset, work)?;
                     if next.requires_element() { continue; }
                     next.proof.parent = Some((anchor.table, offset));
-                    if let Some(stamps) = self.anchors.get(&anchor.table) {
+                    if let Some(Some(stamps)) = self.anchors.get(&anchor.table) {
                         work.charge(stamps.len())?;
                         for &stamp in stamps.iter().filter(|a| a.object.offset == 0) { self.child(next, stamp, offset, work)?; }
                     }
@@ -1190,6 +1194,7 @@ impl World<'_, '_, '_> {
         leaves: &mut BTreeMap<Address, leaf::LeafVtableEntry>, known: &dyn Fn(Address) -> bool, capacity: usize) {
         let Some(loader) = self.loader else { return };
         for (&table, stamps) in &self.anchors {
+            let Some(stamps) = stamps else { continue };
             let run = &self.prefixes[&table];
             if run.words.len() < 2 { continue; }
             let local = stamps.iter().find_map(|stamp| {
@@ -1292,8 +1297,10 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
     }
     for item in &mut *catalog {
         let row = &mut item.wire;
-        row.fresh_stores.sort_unstable();
-        row.fresh_stores.dedup();
+        row.fresh_stores.sort_unstable_by_key(crate::FreshStore::key);
+        row.fresh_stores.dedup_by_key(|s| s.key());
+        row.callback_stores.sort_unstable();
+        row.callback_stores.dedup();
         if !row.eligible_receiver(this.0) { continue; }
         let Some(body) = &item.flow else { continue };
         for store in body.blocks.iter().flat_map(|b| &b.stores) {
@@ -1412,7 +1419,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 && row.evidence.writers.iter().all(|w| w.base == row.evidence.writers[0].base) {
                 row.evidence.writer_accounting = Some(crate::WriterAccounting {
                     field: crate::FieldKey { base: crate::FieldBase::Object(owner.into()), byte_offset: row.evidence.writers[0].base as i64 },
-                    coverage: crate::WriterCoverage::OpaqueOrExternal,
+                    coverage: crate::WriterCoverage::OpaqueOrExternal, installation: None,
                 });
             }
             let pair = || {
@@ -1420,9 +1427,13 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 if site.transfer != Some(Transfer::Context(owner.context)) || site.extension.is_some() { return None; }
                 pairs::pair(world.bodies.get(&owner)?.0, site.block, abi)
             };
-            let pair = pair();
+            let pair = pair().filter(|pair| !matches!(pair.source, crate::PairSource::Registers { table, .. }
+                if row.evidence.parameter_table.is_some_and(|p| p.register != table || p.offset != pair.slot)));
             if row.completeness == Completeness::Corroborated && let Some(pair) = pair
                 && row.evidence.slot.map(|s| s.offset).or_else(|| row.evidence.parameter_table.map(|p| p.offset)) == Some(pair.slot) {
+                let prior = row.evidence.conditions.abi();
+                join_conditions(&mut row.evidence.conditions, pair.conditions.into());
+                profile.abi_conditional += usize::from(!prior && row.evidence.conditions.abi());
                 row.evidence.fat_pointer = Some(pair);
             }
             if row.completeness != Completeness::Open { continue; }
@@ -1446,7 +1457,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             if let Some(site) = site && let Some(source) = row.source && row.targets.is_empty()
                 && let Some((cell, accounting)) = registry.lookup(owner, site).and_then(|cell| Some((cell, crate::WriterAccounting {
                     field: crate::FieldKey { base: crate::FieldBase::GlobalBase(row.location?), byte_offset: 0 },
-                    coverage: crate::WriterCoverage::ClosedImageObserved { initializer: cell.initializer },
+                    coverage: crate::WriterCoverage::ClosedImageObserved { initializer: cell.initializer }, installation: None,
                 }))).or_else(|| observed.lookup(&world, owner, site))
                 && writers + cell.writers.len() <= MAX_WRITERS_PER_FUNCTION && edges + cell.targets.len() <= MAX_FUNCTION_EDGES {
                 let before = row.evidence.conditions.abi();
@@ -1455,7 +1466,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     crate::WriterCoverage::ClosedImageObserved { initializer } => {
                         joined.registry_checks.entry(owner).or_default().push(crate::ownership::RegistryCheck {
                             block: site.block.0, source, cell: row.location.expect("registry cell"), initializer,
-                            writers: cell.writers.clone(),
+                            writers: cell.writers.clone(), catalog: registry.catalog,
                         });
                         "singleton_global_assuming_no_external_runtime_registration_override"
                     }

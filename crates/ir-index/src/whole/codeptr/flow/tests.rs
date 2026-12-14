@@ -244,7 +244,7 @@ fn sibling_fields_remain_separate_and_an_unknown_child_does_not_inherit_the_pare
     let object = Path::new(Base::Entry(RegId(1)));
     let stamp = Anchor { object, table: 0x4000, writer, conditions: CodePtrConditions::default() };
     world.members.insert(at(4), vec![stamp]);
-    world.anchors.insert(stamp.table, vec![stamp]);
+    world.anchors.insert(stamp.table, Some(vec![stamp]));
     for (offset, expected) in [(8, vec![0x5000]), (16, vec![0x6000]), (24, vec![])] {
         let query = Demand::new(at(4), At::end(BlockId(0)), object).prepend(0)
             .and_then(|d| d.prepend(offset)).expect("two loads");
@@ -677,7 +677,7 @@ fn nonterminal_outwrite_reenters_setter_and_supersedes_constructor_child() -> Re
     let writer = Writer::new(at(1), BlockId(0), store).expect("stamp");
     let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
     world.members.insert(at(3), vec![stamp]);
-    world.anchors.insert(stamp.table, vec![stamp]);
+    world.anchors.insert(stamp.table, Some(vec![stamp]));
     let d = Demand::new(at(3), At::end(BlockId(0)), stamp.object).prepend(0)
         .and_then(|d| d.prepend(8)).expect("child vptr");
     let mut work = Work::new(MAX_SITE_WORK);
@@ -779,7 +779,7 @@ fn shared_constructor_exit_does_not_mix_child_and_stamp_from_opposite_arms() -> 
         let writer = Writer::new(at(1), BlockId(0), store).expect("stamp");
         let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
         world.members.insert(at(2), vec![stamp]);
-        world.anchors.insert(stamp.table, vec![stamp]);
+        world.anchors.insert(stamp.table, Some(vec![stamp]));
         let d = Demand::new(at(2), At::end(BlockId(0)), stamp.object)
             .prepend(0).and_then(|d| d.prepend(8)).expect("child vptr");
         let mut work = Work::new(MAX_SITE_WORK);
@@ -914,7 +914,7 @@ fn shared_child_store_cannot_mix_distinct_parent_stamps() -> Result<(), String> 
     let writer = Writer::new(at(1), BlockId(1), store).expect("left stamp");
     let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
     world.members.insert(at(2), vec![stamp]);
-    world.anchors.insert(stamp.table, vec![stamp]);
+    world.anchors.insert(stamp.table, Some(vec![stamp]));
     let d = Demand::new(at(2), At::end(BlockId(0)), stamp.object)
         .prepend(0).and_then(|d| d.prepend(8)).expect("child vptr");
     let mut work = Work::new(MAX_SITE_WORK);
@@ -1124,7 +1124,7 @@ fn constructor_setter_with_two_writing_arguments_cannot_select_the_first() -> Re
     let writer = Writer::new(at(1), BlockId(0), store).expect("stamp");
     let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
     world.members.insert(at(3), vec![stamp]);
-    world.anchors.insert(stamp.table, vec![stamp]);
+    world.anchors.insert(stamp.table, Some(vec![stamp]));
     let d = Demand::new(at(3), At::end(BlockId(0)), stamp.object)
         .prepend(0).and_then(|d| d.prepend(8)).expect("child vptr");
     let mut work = Work::new(MAX_SITE_WORK);
@@ -1518,7 +1518,7 @@ fn result_publication_before_a_shared_exit_keeps_sibling_fields_distinct() -> Re
         let writer = Writer::new(at(1), BlockId(1), store).expect("stamp");
         let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
         world.members.insert(at(2), vec![stamp]);
-        world.anchors.insert(stamp.table, vec![stamp]);
+        world.anchors.insert(stamp.table, Some(vec![stamp]));
         let d = Demand::new(at(2), At::end(BlockId(0)), Path::new(Base::Entry(world.this)))
             .prepend(displacement).and_then(|d| d.prepend(field)).expect("child vptr");
         let mut work = Work::new(MAX_SITE_WORK);
@@ -2098,7 +2098,7 @@ fn indexed_parent_overwrite_blocks_the_ordinary_child_walk() -> Result<(), Strin
         let writer = Writer::new(at(1), BlockId(0), store).expect("stamp");
         let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
         world.members.insert(at(2), vec![stamp]);
-        world.anchors.insert(stamp.table, vec![stamp]);
+        world.anchors.insert(stamp.table, Some(vec![stamp]));
         let d = Demand::new(at(2), At::end(BlockId(0)), stamp.object).prepend(0)
             .and_then(|d| d.prepend(16)).expect("child vptr");
         let mut work = Work::new(MAX_SITE_WORK);
@@ -2501,6 +2501,11 @@ fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() ->
             assert!(reader.validate_registries().is_err());
             reader.registry_checks.clone_from(&joined.registry_checks[&at(0x100)]);
             reader.validate_registries()?;
+            catalog[0].wire.registry_checks.clone_from(&reader.registry_checks);
+            crate::ownership::validate_catalog(catalog.iter().map(|f| &f.wire))?;
+            assert!(crate::ownership::validate_catalog(catalog[..5].iter().map(|f| &f.wire)).is_err());
+            catalog[5].wire.unmodeled_here = true;
+            assert!(crate::ownership::validate_catalog(catalog.iter().map(|f| &f.wire)).is_err());
             for mutation in 0..5 {
                 let mut altered = site.clone();
                 let a = altered.evidence.writer_accounting.as_mut().expect("closed");

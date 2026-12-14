@@ -7,6 +7,17 @@ use ir_analysis::codeptr::flow::{Alternatives, CopySource};
 #[derive(Default)]
 pub(super) struct Observed(BTreeMap<FieldKey, Option<registry::Cell>>);
 
+impl FieldKey {
+    fn lane(self, delta: u64) -> Option<Self> {
+        Some(match self.base {
+            FieldBase::GlobalBase(base) => Self { base: FieldBase::GlobalBase(base.checked_add(delta)?), byte_offset: 0 },
+            FieldBase::Vtable(_) | FieldBase::Object(_) => Self {
+                byte_offset: self.byte_offset.checked_add(i64::try_from(delta).ok()?)?, ..self
+            },
+        })
+    }
+}
+
 impl Observed {
     pub(super) fn build(world: &World<'_, '_, '_>, abi: &Abi<'_>, known: &dyn Fn(Address) -> bool) -> Self {
         let mut out = Self::default();
@@ -20,9 +31,19 @@ impl Observed {
                     let Some(addr) = store.address else { continue };
                     if store.local.is_some() || addr.index.stride != 0 || store.access.endian != Endian::Little
                         || store.access.width.bits() % world.width.bits() != 0 { continue; }
-                    let Some(mut key) = world.field_key(owner, addr) else { continue };
+                    let Some(start) = world.field_key(owner, addr) else { continue };
+                    let lanes = (0..store.access.width.bits() / world.width.bits()).map_while(|lane| {
+                        let key = start.lane(u64::from(lane) * bytes)?;
+                        if matches!(key.base, FieldBase::GlobalBase(cell) if world.width == Width::B32 && cell > u64::from(u32::MAX)) {
+                            return None;
+                        }
+                        Some((lane, key))
+                    });
                     let alternatives = match body.alternatives.get(&At { block: BlockId(i as u32), index: store.index }) {
-                        Some(Alternatives::Overflow) => { out.0.insert(key, None); continue; }
+                        Some(Alternatives::Overflow) => {
+                            for (_, key) in lanes { out.0.insert(key, None); }
+                            continue;
+                        }
                         Some(Alternatives::Complete(list)) => list.as_slice(),
                         None => &[],
                     };
@@ -31,12 +52,7 @@ impl Observed {
                     conditions.stack_frame |= body.assumes_private_frame;
                     join_conditions(&mut conditions, addr.conditions.into());
                     if let Some(value) = store.value { join_conditions(&mut conditions, value.conditions.into()); }
-                    for lane in 0..store.access.width.bits() / world.width.bits() {
-                        if lane != 0 {
-                            let FieldBase::GlobalBase(base) = &mut key.base else { break };
-                            let Some(next) = base.checked_add(bytes) else { break };
-                            *base = next;
-                        }
+                    for (lane, key) in lanes {
                         let base = match key.base {
                             FieldBase::GlobalBase(cell) => cell,
                             FieldBase::Object(_) | FieldBase::Vtable(_) => key.byte_offset as u64,
@@ -56,7 +72,8 @@ impl Observed {
                             cell.writers.push(witness);
                             join_conditions(&mut cell.conditions, conditions);
                         };
-                        if let Some(value) = store.value && let Base::Static(raw) = value.base { add(raw); }
+                        if lane == 0 && store.access.width == world.width
+                            && let Some(value) = store.value && let Base::Static(raw) = value.base { add(raw); }
                         for source in body.copies.get(&writer.at).into_iter().chain(alternatives) {
                             if fuel == 0 { return Self::default(); }
                             fuel -= 1;
@@ -95,19 +112,30 @@ impl Observed {
             _ => return None,
         }
         let cell = self.0.get(&key)?.as_ref()?;
-        Some((cell, WriterAccounting { field: key, coverage: WriterCoverage::OpaqueOrExternal }))
+        let installation = if let FieldBase::Vtable(table) = key.base {
+            let [anchor] = world.members.get(&owner)?.as_slice() else { return None };
+            let w = anchor.writer;
+            Some((w.owner.into(), crate::FreshStore { block: w.at.block.0, instruction: w.at.index,
+                source: w.source.into(), table, receiver_offset: anchor.object.offset }))
+        } else { None };
+        Some((cell, WriterAccounting { field: key, coverage: WriterCoverage::OpaqueOrExternal, installation }))
     }
 }
 
 impl World<'_, '_, '_> {
     fn field_key(&self, owner: Address, path: Path) -> Option<FieldKey> {
         let base = match path.base {
-            Base::Static(cell) if cell.is_multiple_of(u64::from(self.width.bits()/8)) => FieldBase::GlobalBase(cell),
+            Base::Static(base) => {
+                let cell = base.checked_add_signed(path.offset)?;
+                if !cell.is_multiple_of(u64::from(self.width.bits()/8))
+                    || self.width == Width::B32 && cell > u64::from(u32::MAX) { return None; }
+                return Some(FieldKey { base: FieldBase::GlobalBase(cell), byte_offset: 0 });
+            }
             Base::Entry(reg) if reg == self.this && !self.rebound.contains(&owner) => {
                 let [anchor] = self.members.get(&owner)?.as_slice() else { return None };
                 FieldBase::Vtable(anchor.table)
             }
-            Base::Entry(_) | Base::Result(..) | Base::Load(_) | Base::Static(_) => return None,
+            Base::Entry(_) | Base::Result(..) | Base::Load(_) => return None,
         };
         Some(FieldKey { base, byte_offset: path.offset })
     }

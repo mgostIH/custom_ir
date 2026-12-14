@@ -17,7 +17,8 @@ fn evidence(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, tables
     let query = Query::from_site(owner, body, site, abi.pointer_width, |_| false)?;
     let Base::Load(at) = query.start.value.base else { return None };
     let &(receiver, read) = body.reads.get(&at)?;
-    if !query.dispatch || receiver.index.stride != 0 || !matches!(receiver.base, Base::Entry(_) | Base::Result(..))
+    if !query.dispatch || receiver.conditions.open_call_preservation || receiver.index.stride != 0
+        || !matches!(receiver.base, Base::Entry(_) | Base::Result(..))
         || read.width != abi.pointer_width || read.endian != Endian::Little { return None; }
     let after = &body.blocks[at.block.0 as usize];
     let &[prev] = after.predecessors.as_slice() else { return None };
@@ -31,7 +32,11 @@ fn evidence(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, tables
     if !row.immutable_barrier() || !callee.direct.is_empty() { return None; }
     let width = abi.pointer_width;
     let overlap = |off, bits| Span::scalar(off, bits).overlaps(Span::scalar(receiver.offset, width.bits()), width);
-    for b in &callee.flow.as_ref()?.blocks {
+    let mut conditions = query.start.proof.conditions;
+    join_conditions(&mut conditions, receiver.conditions.into());
+    let barrier = callee.flow.as_ref()?;
+    conditions.stack_frame |= barrier.assumes_private_frame;
+    for b in &barrier.blocks {
         if b.indirect_call || b.unresolved_tail || b.clobber.is_some() { return None; }
         for s in &b.stores {
             // A missing binding (including a non-ABI entry register) is
@@ -39,8 +44,11 @@ fn evidence(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, tables
             let addr = s.address?;
             let Base::Entry(r) = addr.base else { return None };
             let arg = call.argument(r)?;
-            if arg.base != receiver.base || arg.index.stride != 0 || addr.index.stride != 0
+            if arg.conditions.open_call_preservation || addr.conditions.open_call_preservation
+                || arg.base != receiver.base || arg.index.stride != 0 || addr.index.stride != 0
                 || overlap(arg.offset.checked_add(addr.offset)?, s.access.width.bits()) { return None; }
+            join_conditions(&mut conditions, arg.conditions.into());
+            join_conditions(&mut conditions, addr.conditions.into());
         }
     }
     if after.clobber.is_some_and(|i| i < at.index) || call.clobber.is_some()
@@ -48,11 +56,15 @@ fn evidence(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, tables
     let &[ctor_block] = call.predecessors.as_slice() else { return None };
     let ctor = &body.blocks[ctor_block.0 as usize];
     let actual = ctor.argument(this)?;
-    if actual.base != receiver.base || actual.index.stride != 0 || actual.offset != 0 { return None; }
+    if actual.conditions.open_call_preservation || actual.base != receiver.base || actual.index.stride != 0
+        || actual.offset != 0 { return None; }
     let constructor = ctor.callee?;
     let item = &catalog[*indices.get(&constructor)?];
-    let [block] = item.flow.as_ref()?.blocks.as_slice() else { return None };
-    if block.clobber.is_some() || !item.wire.eligible_fresh_writer() || item.wire.method_slots_truncated { return None; }
+    let ctor_body = item.flow.as_ref()?;
+    let [block] = ctor_body.blocks.as_slice() else { return None };
+    if ctor_body.exits != [BlockId(0)] || block.callee.is_some() || block.indirect_call || block.unresolved_tail
+        || block.clobber.is_some() || !item.direct.is_empty() || !item.wire.eligible_fresh_writer()
+        || item.wire.method_slots_truncated { return None; }
     let stamp = *item.wire.receiver_stamps.iter().find(|s| s.offset == receiver.offset && s.register == this.0)?;
     if tables.binary_search(&stamp.table).is_err() || stamp.open_call_preservation { return None; }
     let store = block.stores.iter().rev().find(|s| s.address.is_none_or(|a| a.base != Base::Entry(this)
@@ -62,12 +74,12 @@ fn evidence(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, tables
         || store.access.width != width || store.access.endian != Endian::Little { return None; }
     let writer = Writer::new(constructor, BlockId(0), store)?;
     let slot = DispatchSlot { offset: query.offset, vptr: Some(stamp.offset) };
-    let mut conditions = query.start.proof.conditions;
     join_conditions(&mut conditions, actual.conditions.into());
-    join_conditions(&mut conditions, receiver.conditions.into());
     conditions.stack_frame |= stamp.stack_frame || body.assumes_private_frame;
     // Method slots, not a byte scan, supply the final target.
-    Some(Installation { proof: VptrPreservation { installation: stamp, across: across.into() }, writer, slot, conditions })
+    let proof = VptrPreservation { installation: stamp, across: across.into(),
+        constructor_call: (ctor_block.0, ctor.call_source?.into()), barrier_call: (prev.0, call.call_source?.into()) };
+    Some(Installation { proof, writer, slot, conditions })
 }
 
 pub(in crate::whole) fn apply(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, tables: &[u64],

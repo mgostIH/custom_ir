@@ -216,7 +216,10 @@ impl Walk<'_, '_> {
         if state.object.origin.bits == 32 && end > 1 << 32 { return None; }
         for p in &e.publications {
             if p.cell < end && start < p.cell.checked_add(u64::from(state.object.origin.bits / 8))? {
-                if !read || start != p.cell || access.width != self.trace.abi.pointer_width || access.endian != Endian::Little { return None; }
+                // A failed nullable birth can leave the preceding generation
+                // in the cell. Its non-nullness cannot establish this birth.
+                if !state.success || !read || start != p.cell || access.width != self.trace.abi.pointer_width
+                    || access.endian != Endian::Little { return None; }
                 return Some(Some(Value::Pointer(0)));
             }
         }
