@@ -20,4 +20,4 @@ unwrap_used = "warn"
 wildcard_enum_match_arm = "deny"
 
 [profile.dev]
-debug = "line-tables-only"
+debug = 0
