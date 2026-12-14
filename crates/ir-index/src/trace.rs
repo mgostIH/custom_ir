@@ -406,7 +406,8 @@ impl Trace {
             "mips" => Code::selector(isa,n).is_ok(),
             _ => word(n),
         };
-        let pc = |n: u64| coordinate(n) && coordinate(self.module_base + (n - self.image_base));
+        let pc = |n: u64| (self.rvas && isa == "mips" || coordinate(n))
+            && n.checked_sub(self.image_base).and_then(|rva| self.module_base.checked_add(rva)).is_some_and(coordinate);
         let context = |c: Option<u32>| c.is_none_or(|c| c == 0 || isa != "x86" && c == 1);
         let code = |n, c| pc(n) && context(c) && !(isa == "gba" && n & 1 != 0 && c == Some(0));
         let owner = |o: Option<u64>, c: Option<u32>| o.map_or(c.is_none(), |n| code(n,c));

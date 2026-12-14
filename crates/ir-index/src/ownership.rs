@@ -130,18 +130,33 @@ impl crate::IndirectRecord {
             add(p.across);
             for &target in &self.targets { add(target); }
         }
-        if let Some(a) = e.writer_accounting {
+        if e.receiver_scan.is_some() || e.writer_accounting.is_some() {
             for w in &e.writers { add(w.function); }
-            if let Some((pc, _)) = a.installation { add(pc); }
         }
+        if let Some((pc,_)) = e.writer_accounting.and_then(|a| a.installation) { add(pc); }
         if matches!(e.writer_accounting.map(|a| a.coverage), Some(WriterCoverage::ClosedImageObserved { .. })) {
             for &target in &self.targets { add(target); }
         }
     }
 
+    pub(crate) fn receiver_stores_bound<'a>(&self, lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> bool {
+        let Some(slot) = self.evidence.slot else { return false };
+        let Some(receiver_offset) = slot.vptr else { return false };
+        self.evidence.writers.iter().all(|w| {
+            let (Some(row),Some(source),Some(table)) = (lookup(w.function),w.source,w.base.checked_sub(slot.offset as u64))
+                else { return false };
+            row.receiver_stores.binary_search(&crate::FreshStore {
+                block:w.block, instruction:w.instruction, source, table, receiver_offset,
+            }).is_ok()
+        })
+    }
+
     pub(super) fn validate_ownership_refs<'a>(&self, header: &Header, owner: &FunctionSummary,
         lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Result<(), String> {
         let e = &self.evidence;
+        if e.receiver_scan.is_some() && !self.receiver_stores_bound(&lookup) {
+            return Err(format!("unbound receiver installation in {}",owner.entry));
+        }
         if let Some(p) = e.vptr_immutable_post_ctor {
             let Some((_, abi)) = crate::query::register_model(header) else { return Err("missing receiver ABI".into()) };
             let index = e.slot.and_then(|s| crate::dispatch::slot_index(s.offset, abi.pointer_width.bits()));

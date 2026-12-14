@@ -60,6 +60,83 @@ pub(super) fn at(item: &Collected, block: BlockId) -> Option<(DispatchReceiver, 
     Some((receiver, conditions))
 }
 
+/// Freeze canonical receiver flow separately from the downstream join. A
+/// candidate lacking store provenance or a rereadable word stays positive
+/// evidence but cannot exclude a later trace observation.
+pub(in crate::whole) fn record_scopes(catalog: &mut [crate::whole::CatalogEntry], indices: &BTreeMap<Address,usize>,
+    collected: &BTreeMap<Address,Collected>, joined: &mut super::Joined, abi: &arch_common::Abi<'_>, image: &ReadOnlyImage<'_>) {
+    use ir_core::provenance::Site;
+    let (bits,big) = crate::dispatch::word_format(abi);
+    let step = u64::from(bits/8);
+    let mut needed = BTreeSet::new();
+    for (&owner,sites) in &joined.records {
+        for site in sites.iter().filter(|s| s.evidence.receiver_scan.is_some()) {
+            if let Some((DispatchReceiver::Store(store),_)) = site.block.and_then(|b| at(collected.get(&owner)?,BlockId(b))) {
+                needed.insert((owner,store));
+            }
+            needed.extend(site.evidence.writers.iter().map(|w| (Address::from(w.function),Site::Inst(BlockId(w.block),w.instruction))));
+        }
+    }
+    for (owner,store) in needed {
+        let (Some(item),Some(&i)) = (collected.get(&owner),indices.get(&owner)) else { continue };
+        let row = &mut catalog[i].wire;
+        if row.failure.is_some() { continue; }
+        let facts = &item.facts;
+        let Site::Inst(block,instruction) = store else { continue };
+        let Some(&source) = item.writer_sources.get(&store) else { continue };
+        let Ok(k) = facts.table_stores.binary_search_by_key(&store, |s| s.0) else { continue };
+        let Ok(j) = facts.table_store_offsets.binary_search_by_key(&store, |s| s.0) else { continue };
+        let table = facts.table_stores[k].1;
+        let receiver_offset = facts.table_store_offsets[j].1;
+        if block.0 < row.blocks && instruction < row.ops as usize && source.0 == row.entry.0
+            && table != 0 && table.is_multiple_of(step) && receiver_offset % step as i64 == 0 {
+            row.receiver_stores.push(crate::FreshStore { block:block.0,instruction,source,table,receiver_offset });
+        }
+    }
+    let access = ir_core::ast::Access { width:abi.pointer_displacement.word_width(abi.pointer_width),
+        endian:if big { ir_core::ast::Endian::Big } else { ir_core::ast::Endian::Little }, align:1 };
+    for (&owner,sites) in &mut joined.records {
+        for site in sites.iter_mut().filter(|s| s.evidence.receiver_scan.is_some()) {
+            let i = indices[&owner];
+            let scope = (|| {
+                let row = &catalog[i].wire;
+                let block = site.block?;
+                let item = collected.get(&owner)?;
+                let source = *item.sources.get(&BlockId(block))?;
+                let transfers = match site.kind {
+                    crate::SiteKind::ComputedCall => &item.facts.sites,
+                    crate::SiteKind::IndirectJump => &item.facts.tail_sites,
+                    crate::SiteKind::TrampolineCall => return None,
+                };
+                let k = transfers.binary_search_by_key(&BlockId(block),|s| s.block).ok()?;
+                let Some(ir_analysis::codeptr::Origin::Slot { offset,vptr,access:load,linked_table:None }) =
+                    transfers[k].origin.as_ref() else { return None };
+                if load.width != access.width || load.endian != access.endian { return None; }
+                let slot = crate::DispatchSlot { offset:*offset,vptr:*vptr };
+                let installation = match at(item,BlockId(block))?.0 {
+                    DispatchReceiver::EntryShape => return None,
+                    DispatchReceiver::Entry => None,
+                    DispatchReceiver::Store(Site::Inst(b,k)) => {
+                        let j = row.receiver_stores.binary_search_by_key(&(b.0,k),|s| (s.block,s.instruction)).ok()?;
+                        Some(row.receiver_stores[j])
+                    }
+                    DispatchReceiver::Store(_) => return None,
+                };
+                if !site.receiver_stores_bound(|pc| Some(&catalog[*indices.get(&pc.into())?].wire)) { return None; }
+                let words = site.evidence.writers.iter().map(|w| {
+                    let raw = image.read(w.base,access)?.low_u64();
+                    Some((w.base,(abi.code_pointer)(raw)?.into()))
+                }).collect::<Option<Vec<_>>>()?;
+                let proof = crate::ReceiverScope { block,source,kind:site.kind,scan:site.evidence.receiver_scan?,
+                    slot,installation,words };
+                proof.matches(row,site,bits).then_some(proof)
+            })();
+            if let Some(scope) = scope { catalog[i].wire.receiver_scopes.push(scope); }
+            else { site.evidence.receiver_scan = None; }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Scopes {
     tables: BTreeMap<u64, Hierarchy>,
@@ -493,10 +570,10 @@ mod tests {
             facts.table_stores.push((constructor, table));
             facts.table_store_offsets.push((constructor, 0));
             let collected = BTreeMap::from([(owner, Collected {
-                facts, sources: BTreeMap::from([(block, owner.into())]), writer_sources: BTreeMap::new(),
+                facts, sources: BTreeMap::from([(block, owner.into())]), writer_sources: BTreeMap::from([(constructor, owner.into())]),
                 discovery: Default::default(), callbacks: Default::default(),
             })]);
-            let joined = super::super::join(None, &collected, &trampolines, &entry, &entry_pc, Some(&image),
+            let mut joined = super::super::join(None, &collected, &trampolines, &entry, &entry_pc, Some(&image),
                 &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
             let row = &joined.records[&owner][0];
             let reason = if scoped { "receiver_scoped_readonly_dispatch_slot_complete_scan" } else { "slot_of_stored_readonly_tables" };
@@ -509,6 +586,18 @@ mod tests {
                 assert!(row.evidence.writers.iter().any(|writer| {
                     writer.base == other_table && writer.target == installed.into() && writer.instruction == 4
                 }));
+            }
+            let mut dispatcher = crate::whole::CatalogEntry::new(owner,"dispatch".into());
+            dispatcher.wire.blocks = 2;
+            dispatcher.wire.ops = 10;
+            dispatcher.wire.method_slots.push((table,0));
+            let mut catalog = [dispatcher];
+            record_scopes(&mut catalog,&BTreeMap::from([(owner,0)]),&collected,&mut joined,abi,&image);
+            let row = &joined.records[&owner][0];
+            assert_eq!(row.evidence.receiver_scan,scoped.then_some(crate::ReceiverScan::Scoped),"{row:?}");
+            if scoped {
+                assert_eq!(catalog[0].wire.receiver_scopes[0].words,[(table,owner.into())]);
+                assert_eq!(catalog[0].wire.receiver_stores[0].table,table);
             }
         }
         Ok(())

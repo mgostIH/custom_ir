@@ -486,6 +486,14 @@ fn unplaced_mips_module_offsets_are_not_signed_addresses() -> Result<(),String> 
     let placed = Trace::parse(&doc,&sha,0)?.bind_isa("mips")?;
     assert_eq!(placed.code(high,None).0,0xffff_ffff_8000_1000);
     assert_eq!(placed.vptr_samples[&high][0].vptr,Vptr::Module(0xffff_ffff_8000_1000));
+    let rva = 0xffff_ffff_7fff_f000u64;
+    let capture = |base:u64| json!({"trace_version":2,"image_sha1":sha,"arch":"mips","module_base":base,
+        "records":[{"kind":"hit","rva":rva,"count":3}]}).to_string();
+    let trace = Trace::parse_rvas(&capture(0x1000))?;
+    assert_eq!(trace.hits[&rva],3);
+    assert_eq!(trace.code(rva,None).0,rva);
+    assert!(Trace::parse_rvas(&capture(0xfff)).is_err());
+    assert!(Trace::parse_rvas(&capture(0xffff_ffff_8000_0000)).is_err());
     Ok(())
 }
 

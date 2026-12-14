@@ -199,8 +199,30 @@ impl Snapshot {
         plan.render(|i| &self.decoded[&i],value,options,out)
     }
 
-    // Ordinary queries check one layer. Only a preservation proof trusts
-    // transitive absence, so walk its actual callee cone, stopping at Top.
+    fn validate_ranges(&mut self, slot: usize) -> Result<(),String> {
+        let root = &self.decoded[&slot];
+        if !self.dependencies.numeric || root.caller_arguments.is_empty() && root.caller_ranges.is_none() { return Ok(()); }
+        let (_,abi) = crate::query::register_model(&self.index.header).ok_or("missing numeric ABI")?;
+        let mut rows = std::collections::BTreeSet::from([slot]);
+        let mut claims = std::collections::BTreeSet::from([(slot,None)]);
+        let mut pending = vec![(slot,None)];
+        while let Some((target,lane)) = pending.pop() {
+            for edge in self.dependencies.callers(target) {
+                let caller = self.dependencies.caller_slot(edge);
+                if rows.insert(caller) { self.decode(caller).map_err(|e| e.to_string())?; }
+                if caller == slot { continue; } // all lanes of the root are already requested
+                crate::numeric::forwarding_inputs(&self.decoded[&caller],&self.decoded[&target],lane,abi,|r| {
+                    let claim = (caller,Some(r));
+                    if claims.insert(claim) { pending.push(claim); }
+                });
+            }
+        }
+        crate::numeric::validate_projections(rows.iter().map(|i| &self.decoded[i]),
+            claims.iter().map(|(i,lane)| (&self.decoded[i],*lane)),abi,&Default::default())
+    }
+
+    // Returned footprints and preservation proofs both assert transitive
+    // absence. Validate the reachable post-fixed point, stopping at Top.
     fn validate_closures(&mut self, slot: usize) -> Result<(), String> {
         let mut pending = Vec::new();
         for site in self.decoded[&slot].indirect_sites.iter().flatten() {
@@ -212,18 +234,18 @@ impl Snapshot {
             .and_then(|proof| proof.origin.fresh_except_escaped_to.as_ref()) {
             pending.extend(escape.calls.iter().filter_map(|s| self.selectors.body_slot(s.callee)));
         }
+        let root = &self.decoded[&slot];
+        if pending.is_empty() && (root.globals_opaque() || root.global_callees().next().is_none()) { return Ok(()); }
+        pending.push(slot);
         let mut visited = std::collections::BTreeSet::new();
-        let mut first = Some((slot,false));
-        while let Some((i,recurse)) = first.take().or_else(|| pending.pop().map(|j| (j,true))) {
-            if recurse && !visited.insert(i) { continue; }
+        pending.retain(|&i| visited.insert(i));
+        while let Some(i) = pending.pop() {
             self.decode(i).map_err(|e| e.to_string())?;
             let row = &self.decoded[&i];
             if row.globals_opaque() { continue; }
-            let deps: std::collections::BTreeSet<_> = row.global_callees().filter_map(|pc| self.selectors.body_slot(pc)).collect();
-            for j in deps {
-                self.decode(j).map_err(|e| e.to_string())?;
-                if recurse { pending.push(j); }
-            }
+            pending.extend(row.global_callees().filter_map(|pc| self.selectors.body_slot(pc)).filter(|&j| visited.insert(j)));
+        }
+        for i in visited {
             let row = &self.decoded[&i];
             row.validate_global_closure(&self.index.header.semantic_contract.memory_regions,
                 row.global_callees().map(|pc| Some(&self.decoded.get(&self.selectors.body_slot(pc)?)?.transitive_globals)))?;
@@ -238,16 +260,7 @@ impl Snapshot {
         let entry = self.selectors.select(&self.index, value)?;
         let body = if let Some(slot) = self.selectors.body_slot(entry) {
             self.decode(slot).map_err(|e| format!("{entry}: {e}"))?;
-            if self.decoded[&slot].caller_ranges.is_some() {
-                let incoming = self.dependencies.callers(slot);
-                for edge in incoming.clone() {
-                    let caller = self.dependencies.caller_slot(edge);
-                    self.decode(caller).map_err(|e| format!("{entry}: {e}"))?;
-                }
-                let (_,abi) = crate::query::register_model(&self.index.header).ok_or("missing numeric ABI")?;
-                crate::numeric::validate_incoming(&self.decoded[&slot], abi,
-                    incoming.map(|edge| &self.decoded[&self.dependencies.caller_slot(edge)]))?;
-            }
+            self.validate_ranges(slot)?;
             self.validate_closures(slot)?;
             // Closed registry evidence depends on every member of the
             // original catalog, including rows that did not write the cell.

@@ -41,7 +41,7 @@ mod callback;
 pub(super) mod flow;
 pub(super) mod leaf;
 mod receiver;
-pub(super) use receiver::call_preserves_entry_vptr;
+pub(super) use receiver::{call_preserves_entry_vptr, record_scopes};
 
 /// Total retained site targets in one function, including targets with no source PC.
 pub const MAX_FUNCTION_EDGES: usize = 4096;

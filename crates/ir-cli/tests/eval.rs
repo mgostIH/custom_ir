@@ -49,6 +49,51 @@ impl Drop for Fixture {
 
 fn text(path: &Path) -> &str { path.to_str().expect("UTF-8 path") }
 
+#[test]
+fn elf_index_cannot_read_a_pointer_across_adjacent_sections() -> Result<(),Box<dyn std::error::Error>> {
+    let fixture = Fixture::new(false);
+    let warm = fixture.dir.join("replayed.index");
+    let mut image = fixture::image();
+    // call [rip + 0xffa]; ret, with a pointer to a catalog function.
+    image[0x1000..0x1007].copy_from_slice(&[0xff,0x15,0xfa,0x0f,0,0,0xc3]);
+    let target = 0x401140u64;
+    image[0x2000..0x2008].copy_from_slice(&target.to_le_bytes());
+    for split in [false,true] {
+        if split {
+            // The very same PT_LOAD now consists of two adjacent SHF_ALLOC
+            // sections, neither containing the full eight-byte pointer.
+            image[60] = 8;
+            image[0x34a0..0x34a8].copy_from_slice(&4u64.to_le_bytes());
+            image.copy_within(0x3480..0x34c0,0x35c0);
+            for (field,n) in [(16,fixture::RODATA+4),(24,0x2004),(32,0x7c),(48,4)] {
+                image[0x35c0+field..0x35c8+field].copy_from_slice(&n.to_le_bytes());
+            }
+        }
+        fs::write(&fixture.elf,&image)?;
+        for sat in [false,true] {
+            let build = |path:&Path,reuse:bool| -> Result<Vec<u8>,Box<dyn std::error::Error>> {
+                let mut args = vec!["inspect","--elf",text(&fixture.elf),"--index-all","--index-reusable","--index-out",text(path)];
+                if sat { args.push("--index-sat-indirect"); }
+                if reuse { args.extend(["--jobs","12","--reuse-index",text(&fixture.index)]); }
+                let run = fixture::invoke(&args);
+                assert!(run.status.success(),"{args:?}: {}",String::from_utf8_lossy(&run.stderr));
+                Ok(fs::read(path)?)
+            };
+            let bytes = build(&fixture.index,false)?;
+            assert_eq!(build(&warm,true)?,bytes);
+            let index = ir_index::Index::read(bytes.as_slice())?;
+            let f = index.functions.iter().find(|f| f.entry.1 == 0x401000).expect("caller");
+            let sites = f.indirect_sites.as_deref().expect("transfer inventory");
+            assert_eq!(f.calls.iter().any(|e| e.target.1 == target), !split,"sat={sat}: {sites:?}");
+            if split {
+                assert!(sites.iter().any(|s| s.kind == ir_index::SiteKind::ComputedCall
+                    && s.completeness == ir_index::Completeness::Open && s.targets.is_empty()),"sat={sat}: {sites:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn export(fixture: &Fixture, entry: &str) -> PathBuf {
     let path = fixture.dir.join("root.ir");
     let run = fixture::invoke(&["inspect", "--elf", text(&fixture.elf), "--entry", entry, "--export-ir", text(&path)]);

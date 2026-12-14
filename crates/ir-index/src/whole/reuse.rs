@@ -221,7 +221,8 @@ impl SccRecord {
                 || member.row.indirect_sites.is_some() || !member.row.calls.is_empty() {
                 return Err(format!("post-join calls or freshness in component {}", self.digest));
             }
-            if !member.row.receiver_stamps.is_empty() || !member.row.method_slots.is_empty() || member.row.method_slots_truncated {
+            if !member.row.receiver_scopes.is_empty() || !member.row.receiver_stores.is_empty()
+                || !member.row.receiver_stamps.is_empty() || !member.row.method_slots.is_empty() || member.row.method_slots_truncated {
                 return Err(format!("post-join receiver stamps or method slots in component {}", self.digest));
             }
             if member.row.entry_coverage.is_some() || member.row.entry_witness.is_some() || member.row.caller_ranges.is_some()

@@ -214,10 +214,6 @@ impl Request {
             Mode::ArithmeticAnomalies => {
                 let image = bound.ok_or("arithmetic anomaly proofs require a matching guest image")?;
                 image.image.audit_boot_ranges(session.header())?;
-                let contract = &session.header().semantic_contract;
-                if !check::numeric_assumptions(contract,image.image.placement(),false,false) {
-                    return Err("arithmetic audit requires matching mapping and analysis assumptions".into());
-                }
                 // CLI and MCP both prove against the machine image alone.
                 // A server's project may label the index, not change SAT premises.
                 if image.project_data.is_some() {
@@ -237,7 +233,7 @@ impl Request {
                     report.prefiltered, if report.lift_limit_reached { " (attempt cap reached)" } else { "" }).map_err(|e| e.to_string())?;
                 for pc in &report.inspected { writeln!(out, "Inspected {pc}").map_err(|e| e.to_string())?; }
                 if !report.numeric_admitted {
-                    writeln!(out,"Index numeric facts withheld: immutable bytes or code admission differ").map_err(|e|e.to_string())?;
+                    writeln!(out,"Index numeric facts withheld: analysis assumptions, immutable bytes or code admission differ").map_err(|e|e.to_string())?;
                 }
                 writeln!(out,"Observed caller ranges: {} inspected; conditional attempts: {}; branch exclusions: {} (showing {}, omitted {}, truncated={})",
                     report.range_inspections.len(),report.conditional_attempts,report.conditional_edge_count,report.conditional_edges.len(),
@@ -435,6 +431,13 @@ struct RomTableReport {
     ram_targets: Vec<RomTableHit>,
 }
 
+fn admits_numeric(index: &ir_index::Index, image: &BoundImage<'_, '_>) -> Result<bool, String> {
+    let contract = &index.header.semantic_contract;
+    Ok(check::numeric_assumptions(contract,image.image.placement(),false,false)
+        && (!matches!(image.image,Image::Real { .. }) || image.cartridge.is_some())
+        && image.audit_admission()? == Some(contract.admission))
+}
+
 fn rom_tables(
     session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selectors: &[String],
     max_oob_indices: usize, limit: usize,
@@ -442,10 +445,7 @@ fn rom_tables(
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
     let boot = image.image.audit_boot_ranges(&index.header)?;
-    let contract = &index.header.semantic_contract;
-    let numeric_admitted = check::numeric_assumptions(contract,image.image.placement(),false,false)
-        && (!matches!(image.image,Image::Real { .. }) || image.cartridge.is_some())
-        && image.audit_admission()? == Some(contract.admission);
+    let numeric_admitted = admits_numeric(index,image)?;
     let candidates = rom_table_candidates(index, &selected, numeric_admitted);
     let mut report = RomTableReport { max_oob_indices, boot_rodata: boot.to_vec(), ..Default::default() };
     for c in candidates {
@@ -512,7 +512,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     let index = session.report_snapshot()?;
     let by_entry: BTreeMap<_,_> = index.functions.iter().map(|f| (f.entry,f)).collect();
     let mut functions: Vec<_> = index.functions.iter().filter(|f| selected.is_empty() || selected.contains(&f.entry)).collect();
-    let numeric_admitted = image.audit_admission()? == Some(index.header.semantic_contract.admission);
+    let numeric_admitted = admits_numeric(index,image)?;
     functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, numeric_admitted && f.caller_ranges.is_none(), f.entry));
     if !selected.is_empty() && functions.len() != selected.len() { return Err("selector requires an indexed function body".into()); }
     let mut report = BranchReport { selected: functions.len(), max_functions, max_ticks,

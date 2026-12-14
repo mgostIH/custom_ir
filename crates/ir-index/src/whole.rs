@@ -2886,6 +2886,7 @@ fn build_once(
             }
         }
         codeptr::flow::immutable::apply(&catalog, &indices, immutable_vtables, &mut joined, &collected, abi);
+        codeptr::record_scopes(&mut catalog,&indices,&collected,&mut joined,abi,image);
     }
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without

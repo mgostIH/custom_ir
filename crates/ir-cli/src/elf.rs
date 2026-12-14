@@ -265,8 +265,8 @@ impl Executable {
             if flags & elf::SHF_WRITE == elf::SHF_WRITE {
                 writable_sections.push((start, end));
             }
-            let name = s.name().ok()?.to_owned();
-            Some((start, end, name))
+            // A missing section name does not erase the load boundary.
+            Some((start, end, s.name().unwrap_or_default().to_owned()))
         }).collect();
         sections.sort_unstable();
         if !sections.is_empty() {
@@ -384,6 +384,26 @@ impl Executable {
                 let end = *start + data.len() as u64;
                 image.readonly.iter().chain(&image.initial_data).any(|&(lo,hi)| lo <= *start && end <= hi)
             });
+        // Carry the physical word boundaries with the bytes. This includes
+        // concrete evaluation, SAT, module reanalysis and SCC replay, which
+        // cannot recover a discovery-local section predicate from a slice.
+        if !image.sections.is_empty() {
+            let mut fences: Vec<_> = image.sections.iter().flat_map(|&(lo,hi,_)| [lo,hi]).collect();
+            fences.sort_unstable();
+            fences.dedup();
+            for spans in [&mut image.readonly, &mut image.eval_readonly] {
+                let mut split = Vec::with_capacity(spans.len());
+                for &(mut start,end) in spans.iter() {
+                    let first = fences.partition_point(|&at| at <= start);
+                    for &cut in fences[first..].iter().take_while(|&&at| at < end) {
+                        split.push((start,cut));
+                        start = cut;
+                    }
+                    split.push((start,end));
+                }
+                *spans = split;
+            }
+        }
         if image.digest.is_empty() { image.digest = hash(); }
         Ok(image)
     }
@@ -718,7 +738,7 @@ impl Executable {
     }
 
     /// The immutable spans with their loaded bytes.
-    /// A span crossing loaded segments yields one piece per segment.
+    /// Each piece stays within one segment and crosses no section boundary.
     pub fn readonly(&self) -> Vec<(u64, &[u8])> {
         self.memory_spans(&self.readonly)
     }

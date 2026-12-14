@@ -26,8 +26,18 @@ impl Key {
             arithmetic:AddressArithmetic::Native, stride:0, bounds:None }
     }
 
-    fn selects(self, offset: i64) -> bool {
-        if self.stride == 0 { return self.offset == offset; }
+    fn selects(self, offset: i64) -> Option<bool> {
+        // A cell address is not the value loaded from the cell. Without the
+        // actual pointer, truncation followed by sign extension may move the
+        // result by a whole word modulus relative to that unknown anchor.
+        let base = match self.base {
+            Base::Array(base) => base,
+            Base::Global(_) | Base::Pointee(..) | Base::Parameter(..) | Base::Vtable(_) => {
+                if !crate::native(&self.arithmetic) { return None; }
+                0
+            }
+        };
+        if self.stride == 0 { return Some(self.offset == offset); }
         // Select an element start, not the bias of the address expression.
         // Reuse the modular stride solver (including wrapped progressions).
         let (form,outer) = match self.arithmetic {
@@ -35,9 +45,9 @@ impl Key {
             AddressArithmetic::SignExtended { word,outer_offset } =>
                 (crate::globals::Form::SignExtended { word:word.bits(),outer:outer_offset },outer_offset),
         };
-        let a = crate::Access { address_bits:self.address_bits, width:8, offset:self.offset.wrapping_sub(outer),
+        let a = crate::Access { base, address_bits:self.address_bits, width:8, offset:self.offset.wrapping_sub(outer),
             stride:self.stride, bounds:self.bounds, ..Default::default() };
-        form.strided_hits(&a,add(0,offset,self.address_bits))
+        Some(form.strided_hits(&a,add(base,offset,self.address_bits)))
     }
 }
 
@@ -183,6 +193,7 @@ pub(crate) struct Graph {
     // (callee, caller) body slots. Independent of field traversal budgets;
     // includes direct calls with no source PC and multiple sites per caller.
     incoming: Vec<(usize, usize)>,
+    pub(crate) numeric: bool,
     payload_incomplete: bool,
     catalog_incomplete: bool,
     routing_incomplete: bool,
@@ -254,10 +265,22 @@ mod tests {
             assert_eq!(report["hops"].as_array().expect("hops").len(), if kind == 0 { 2 } else { 1 }, "{report}");
             let key = key(&index.functions[1], FieldRef::Global(0),None,64);
             if kind == 1 {
-                assert!(!key.selects(0) && key.selects(8) && !key.selects(12) && key.selects(24));
+                assert_eq!([0,8,12,24].map(|o| key.selects(o)),[Some(false),Some(true),Some(false),Some(true)]);
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn array_selectors_apply_sign_extension_at_the_original_anchor() {
+        let anchor = 0x7fff_fffcu64;
+        let key = Key { base:Base::Array(anchor),offset:0,address_bits:64,
+            arithmetic:AddressArithmetic::SignExtended { word:ir_core::ast::Width::B32,outer_offset:0 },
+            stride:4,bounds:Some((1,1)) };
+        assert_eq!(key.selects(4),Some(false));
+        assert_eq!(key.selects(0xffff_ffff_8000_0000u64.wrapping_sub(anchor) as i64),Some(true));
+        assert_eq!(Key { base:Base::Pointee(anchor,32),..key }.selects(4),None);
+        assert_eq!(Key { arithmetic:AddressArithmetic::Native,..key }.selects(4),Some(true));
     }
 
     #[test]
@@ -312,6 +335,7 @@ impl Graph {
             // Empty adjacency is a claim too. Commit every row, not just
             // rows for which a dependency happened to be recovered.
             graph.proofs.push(crate::session::sha256::serialized(f));
+            graph.numeric |= crate::numeric::has_evidence(f);
             for &(_, target, _) in &f.call_facts.direct {
                 if let Ok(slot) = ordinals.binary_search_by_key(&target, |&j| index.functions[j].entry) {
                     graph.incoming.push((slot,owner));
@@ -438,18 +462,20 @@ impl Graph {
         let offset = offset.map(|off| displacement(off,pointer_bits.unwrap_or(64)));
         let mut queue = VecDeque::new();
         let mut seen = BTreeSet::new();
+        let mut catalog_incomplete = self.catalog_incomplete;
         for &k in map.keys() {
             let matches = match (global,k.base) {
                 (Some(s),Base::Global(at)) => if let Some(off) = offset { add(s.start(),off,pointer_bits.unwrap_or(64)) == at }
                     else { s.start() == at || s.bytes(&index.header.semantic_contract.memory_regions).contains(&u128::from(at)) },
-                (Some(s),Base::Pointee(a,_) | Base::Array(a) | Base::Vtable(a)) => a == s.start() && offset.is_none_or(|o| k.selects(o)),
+                (Some(s),Base::Pointee(a,_) | Base::Array(a) | Base::Vtable(a)) => a == s.start()
+                    && offset.is_none_or(|o| k.selects(o).unwrap_or_else(|| { catalog_incomplete = true; false })),
                 (None,Base::Parameter(pc,r)) => Some(pc) == function && register.is_none_or(|arg| arg == r) && offset.is_none_or(|o| o == k.offset),
                 _ => false,
             };
             if matches { queue.push_back((k,None,0)); seen.insert(k); }
         }
         let mut plan = Plan { steps: Vec::new(), work_truncated:self.work_truncated, depth_truncated:self.depth_truncated,
-            payload_incomplete:self.payload_incomplete, catalog_incomplete:self.catalog_incomplete,
+            payload_incomplete:self.payload_incomplete, catalog_incomplete,
             routing_incomplete:self.routing_incomplete, pointer_bits };
         let max_depth = options.hops.unwrap_or(1);
         while let Some((key,parent,depth)) = queue.pop_front() {

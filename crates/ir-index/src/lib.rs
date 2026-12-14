@@ -167,6 +167,12 @@ pub struct FunctionSummary {
     /// Sparse directory of canonical installations referenced by local fresh dispatches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fresh_stores: Vec<FreshStore>,
+    /// Canonical table installations referenced by receiver-specific searches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receiver_stores: Vec<FreshStore>,
+    /// Independent L1 receiver and immutable-word witnesses in transfer order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receiver_scopes: Vec<ReceiverScope>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publication_stores: Vec<ir_analysis::memory::Publication>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -841,6 +847,47 @@ pub enum TargetDerivation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiverScan { Scoped, StructuralLeaf }
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiverScope {
+    pub block: u32,
+    pub source: Pc,
+    pub kind: SiteKind,
+    pub scan: ReceiverScan,
+    pub slot: DispatchSlot,
+    /// Reaching local installation, or an incoming receiver independently
+    /// witnessed by the dispatching method's own table memberships.
+    pub installation: Option<FreshStore>,
+    pub words: Vec<(u64,Pc)>,
+}
+
+impl ReceiverScope {
+    fn matches(&self, row: &FunctionSummary, site: &IndirectRecord, bits: u16) -> bool {
+        let step = i64::from(bits / 8);
+        let Some(vptr) = self.slot.vptr else { return false };
+        if !site.supports_receiver_scan(self.scan) || self.block >= row.blocks || self.source.0 != row.entry.0
+            || Some(self.block) != site.block || Some(self.source) != site.source || self.kind != site.kind
+            || Some(self.scan) != site.evidence.receiver_scan || Some(self.slot) != site.evidence.slot
+            || dispatch::slot_index(self.slot.offset,bits).is_none() || vptr % step != 0
+            || self.words.len() != site.evidence.writers.len() { return false; }
+        if let Some(store) = self.installation {
+            if store.receiver_offset != vptr || row.receiver_stores.binary_search(&store).is_err() { return false; }
+        } else if self.scan != ReceiverScan::Scoped || row.method_slots_truncated || row.method_slots.is_empty() {
+            return false;
+        }
+        self.words.iter().zip(&site.evidence.writers).all(|(&(address,target),w)| {
+            let Some(table) = address.checked_sub(self.slot.offset as u64) else { return false };
+            w.source.is_some() && w.parameter.is_none() && w.stride == 0 && w.count == Some(1)
+                && w.base == address && w.target == target && table != 0 && table.is_multiple_of(step as u64)
+                && address.checked_add(step as u64).is_some()
+                && match self.installation {
+                    Some(store) => table == store.table,
+                    None => row.method_slots.binary_search_by_key(&table, |s| s.0).is_ok(),
+                }
+        })
+    }
+}
 
 /// Supplemental provenance, not a proof of target-set completeness.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -2663,9 +2710,23 @@ impl FunctionSummary {
             }
         }
         self.validate_global_closure(&header.semantic_contract.memory_regions, std::iter::empty())?;
+        if !self.receiver_stores.is_empty() {
+            let (_,abi) = query::register_model(header).ok_or("missing receiver ABI")?;
+            let step = u64::from(dispatch::word_format(abi).0 / 8);
+            if self.failure.is_some() || !self.receiver_stores.is_sorted_by(|a,b| (a.block,a.instruction) < (b.block,b.instruction))
+                || self.receiver_stores.iter().any(|s| s.block >= self.blocks || s.instruction >= self.ops as usize
+                    || s.source.0 != self.entry.0 || s.table == 0 || !s.table.is_multiple_of(step)
+                    || s.receiver_offset % step as i64 != 0) {
+                return Err(format!("invalid receiver store in {}",self.entry));
+            }
+        }
+        let mut scopes = self.receiver_scopes.iter();
         for site in self.indirect_sites.iter().flatten() {
-            if site.evidence.receiver_scan.is_some_and(|scan| !site.supports_receiver_scan(scan)) {
-                return Err(format!("invalid receiver scan in {}", self.entry));
+            if site.evidence.receiver_scan.is_some() {
+                let (_,abi) = query::register_model(header).ok_or("missing receiver ABI")?;
+                if !scopes.next().is_some_and(|scope| scope.matches(self,site,dispatch::word_format(abi).0)) {
+                    return Err(format!("invalid receiver scan in {}", self.entry));
+                }
             }
             if let Some(proof) = &site.evidence.derivation
                 && (site.completeness == Completeness::Open || site.targets.is_empty()
@@ -2685,6 +2746,7 @@ impl FunctionSummary {
                 return Err(format!("invalid immutable boot premise in {}", self.entry));
             }
         }
+        if scopes.next().is_some() { return Err(format!("unbound receiver scope in {}",self.entry)); }
         function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
         function.validate_fields(query::register_model(header))?;
         function.validate_accesses(query::register_model(header))?;

@@ -963,6 +963,16 @@ fn cartridge_numeric_consumers_bind_nonempty_symbol_extents() -> Result<(), Box<
     let audit: Value = serde_json::from_slice(&custom_ir(&["audit",path,"--real",dir.path(),
         "--arithmetic-anomalies","--function","odd_load","--format","json"])?)?;
     assert_eq!(audit["numeric_admitted"], true, "{audit}");
+    let aligned = dir.0.join("aligned.idx");
+    let aligned = aligned.to_str().ok_or("non-UTF8 path")?;
+    let mut altered = ir_index::Index::read(std::io::BufReader::new(fs::File::open(path)?))?;
+    altered.header.semantic_contract.assumptions.assume_aligned_loads = true;
+    altered.write(fs::File::create(aligned)?)?;
+    let audit: Value = serde_json::from_slice(&custom_ir(&["audit",aligned,"--real",dir.path(),
+        "--arithmetic-anomalies","--format","json"])?)?;
+    assert_eq!(audit["numeric_admitted"],false,"{audit}");
+    assert_eq!(audit["return_ranges"],json!([]));
+    assert_eq!(audit["range_inspections"],json!([]));
     Ok(())
 }
 

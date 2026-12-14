@@ -118,6 +118,95 @@ fn store(row: &mut FunctionSummary, base: u64) {
     row.transitive_globals.clone_from(&row.direct_globals);
 }
 
+fn sparse_function(index: &Index, name: &str, decoded: usize) -> Result {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("archive");
+    let cache = dir.path().join("cache");
+    index.write(File::create(&source)?)?;
+    WorkspaceSession::write_query_cache(&source,&cache)?;
+    let mut session = WorkspaceSession::open_with_cache(&source,&cache)?;
+    let mut expected = Vec::new();
+    index.query("--function",Some(name),&mut expected)?;
+    let mut actual = Vec::new();
+    session.query("--function",Some(name),&mut actual)?;
+    assert_eq!(actual,expected);
+    let crate::session::Backing::Seekable(s) = session.backing else { unreachable!() };
+    assert!(s.full.is_none());
+    assert_eq!(s.decoded.len(),decoded);
+    Ok(())
+}
+
+#[test]
+fn sparse_non_top_footprint_walks_only_reachable_callees() -> Result {
+    let mut index = fixture(&["first","relay","setter"]);
+    index.functions.extend((0..32).map(|i| FunctionSummary { entry:Pc(0,0x3000+i*4),..Default::default() }));
+    store(&mut index.functions[2],0x4800);
+    for i in 0..2 {
+        let target = index.functions[i+1].entry;
+        let f = &mut index.functions[i];
+        call(f,0,f.entry,target);
+        f.transitive_globals.writes.push(GlobalSpan::ExactRange { start:0x4800,end:0x4808 });
+    }
+    matrix(&index,&[("two missing transitive writes",|i| {
+        i.functions[0].transitive_globals.writes.clear();
+        i.functions[1].transitive_globals.writes.clear();
+    })],&[("--function","first")])?;
+    sparse_function(&index,"first",3)?;
+    index.functions[0].transitive_globals = GlobalFootprint::unknown();
+    sparse_function(&index,"first",1)
+}
+
+#[test]
+fn sparse_forwarded_ranges_require_an_independent_seed() -> Result {
+    let fact = RegisterFact::new(0,AbsVal::constant(ir_core::ast::Width::B32,7)).expect("scalar");
+    for cycle in [false,true] {
+        let mut index = fixture(&["seed","one","two","last"]);
+        index.header.semantic_contract = SemanticContract::new(&"a".repeat(40),"gba",arch_gba::AAPCS.name,Default::default());
+        index.functions.extend((0..32).map(|i| FunctionSummary { entry:Pc(0,0x3000+i*4),..Default::default() }));
+        for dst in 1..=3 {
+            let from = if cycle && dst == 1 { 3 } else { dst-1 };
+            let value = (from == 0).then_some(fact);
+            let f = &mut index.functions[dst];
+            f.inputs.push(0);
+            f.caller_arguments.push(crate::CallerArgument { register:0,sites:1,value,
+                constants:if from == 0 { vec![7] } else { vec![] }, nonconstant_sites:u32::from(from != 0),
+                origins:vec![],origins_truncated:false,constants_truncated:false });
+            let target = f.entry;
+            let caller = &mut index.functions[from];
+            call(caller,0,caller.entry,target);
+            caller.call_observations.push((0,target,0,value));
+            caller.calls[0].args.push(crate::CallSiteArg { register:0,value:if from == 0 { crate::CallArgValue::Const { v:7 } }
+                else { crate::CallArgValue::Param { reg:0,off:0,arithmetic:Default::default() } } });
+        }
+        let roots = BTreeMap::from([(index.functions[0].entry.into(),"seed".into())]);
+        crate::numeric::join(&mut index.functions,&arch_gba::AAPCS,&roots,None,true,
+            (&ir_passes::ReadOnlyImage::new(&[])?,None),Default::default());
+        assert_eq!(index.functions[3].caller_ranges.is_none(),cycle);
+        sparse_function(&index,"last",if cycle { 3 } else { 4 })?;
+        let cases: &[Case] = if cycle {
+            &[("invented unseeded cycle", |i| {
+                for f in &mut i.functions[1..4] {
+                    f.unknown_callers = false;
+                    f.caller_ranges = Some(crate::CallerRanges { sites:1,callers_closed:true,
+                        registers:vec![RegisterFact::new(0,AbsVal::constant(ir_core::ast::Width::B32,7)).expect("scalar")] });
+                }
+            })]
+        } else {
+            &[("missing propagated range", |i| {
+                i.functions[3].caller_ranges = None;
+                i.functions[3].unknown_callers = true;
+            }), ("consistently forged forwarded lanes", |i| {
+                for f in &mut i.functions[2..4] {
+                    f.caller_ranges.as_mut().expect("range").registers[0] =
+                        RegisterFact::new(0,AbsVal::constant(ir_core::ast::Width::B32,8)).expect("scalar");
+                }
+            })]
+        };
+        matrix(&index,cases,&[("--function","last")])?;
+    }
+    Ok(())
+}
+
 #[test]
 fn unsourced_recursive_and_external_calls_require_footprint_closure() -> Result {
     let mut index = fixture(&["relay","setter"]);
@@ -153,10 +242,33 @@ fn receiver_scan_requires_static_witnesses_without_open_preservation() -> Result
         ..Default::default()
     });
     transfer.origin = SiteOrigin::TableRun;
+    let installation = crate::FreshStore { block:0,instruction:0,source:reader,table:0x4000,receiver_offset:0 };
+    index.functions[0].receiver_stores.push(installation);
+    index.functions[0].receiver_scopes.push(crate::ReceiverScope { block:0,source:reader,kind:transfer.kind,
+        scan:crate::ReceiverScan::Scoped,slot:transfer.evidence.slot.expect("slot"),installation:Some(installation),
+        words:vec![(0x4008,target)] });
     index.functions[0].indirect_sites = Some(vec![transfer]);
     index.functions[0].transitive_globals = GlobalFootprint::unknown();
     matrix(&index,&[
+        ("ordinary table run promoted to scoped",|i| i.functions[0].receiver_scopes.clear()),
+        ("missing receiver",|i| i.functions[0].receiver_scopes[0].installation = None),
         ("unbound writer",|i| evidence(i).writers.clear()),
+        ("misaligned slot",|i| {
+            let slot = DispatchSlot { offset:1,vptr:Some(0) };
+            i.functions[0].receiver_scopes[0].slot = slot;
+            i.functions[0].receiver_scopes[0].words[0].0 = 0x4001;
+            evidence(i).slot = Some(slot);
+            evidence(i).writers[0].base = 0x4001;
+        }),
+        ("writer stride",|i| evidence(i).writers[0].stride = 8),
+        ("writer count",|i| evidence(i).writers[0].count = Some(2)),
+        ("writer parameter",|i| evidence(i).writers[0].parameter = Some(1)),
+        ("writer address",|i| evidence(i).writers[0].base = 0x4010),
+        ("wrong writer site",|i| evidence(i).writers[0].instruction = 1),
+        ("wrong writer source",|i| evidence(i).writers[0].source = Some(Pc(0,0x1004))),
+        ("nonexistent writer",|i| evidence(i).writers[0].function = Pc(0,0x8000)),
+        ("other function has no store",|i| evidence(i).writers[0].function = i.functions[1].entry),
+        ("unavailable writer",|i| i.functions[0].receiver_stores.clear()),
         ("open preservation",|i| evidence(i).conditions.open_call_preservation = true),
         ("missing slot",|i| evidence(i).slot = None),
         ("no static transfer proof",|i| evidence(i).derivation = None),

@@ -46,6 +46,7 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let scanned = |src, scan| {
         let mut row = capped(src, Corroborated, Some("display_only"));
         row.origin = SiteOrigin::TableRun;
+        row.block = Some((src-8) as u32);
         row.evidence.receiver_scan = Some(scan);
         row.evidence.derivation = Some(ir_index::TargetDerivation::All);
         row.evidence.slot = Some(ir_index::DispatchSlot { offset:8,vptr:Some(0) });
@@ -62,12 +63,18 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
         scanned(8, ir_index::ReceiverScan::Scoped),
         capped(9, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan")),
         scanned(10, ir_index::ReceiverScan::StructuralLeaf), conditional_leaf, conditional_scan, mixed_leaf];
+    let installation = ir_index::FreshStore { block:0,instruction:0,source:Pc(0,0x5000),table:0x6000,receiver_offset:0 };
+    let receiver_scopes = sites.iter().filter_map(|s| Some(ir_index::ReceiverScope {
+        block:s.block?,source:s.source?,kind:s.kind,scan:s.evidence.receiver_scan?,slot:s.evidence.slot?,
+        installation:Some(installation),words:vec![(0x6008,Pc(0,0x501e))],
+    })).collect();
     let mut archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "x86", "sysv",
         ir_index::ImagePlacement::Elf64 { mode: ir_index::ElfPlacement::PositionIndependent, load_base: 0x5000,
             relro: ir_index::RelroModel::NotAssumed, pltgot: ir_index::PltGotModel::BoundPltMutableResolverSlots }),
         contracts: vec!["test image at base 0x5000: mapped".into()] }, functions: vec![FunctionSummary {
             transitive_globals: ir_index::GlobalFootprint::unknown(),
             name: "owner".into(), entry: Pc(0, 0x5000), indirect_sites: Some(sites),
+            blocks:3,ops:4,receiver_stores:vec![installation],receiver_scopes,
             calls: [(2,31),(13,30)].map(|(src,dst)| ir_index::CallEdge { source:Pc(0,0x5000+src),target:Pc(0,0x5000+dst),
                 kind:ir_index::EdgeKind::IndirectField,reads:None,location:None,args:vec![] }).into(), ..Default::default()
         }, FunctionSummary {

@@ -235,17 +235,16 @@ fn forwarded_lane(f: &FunctionSummary, block: u32, target: Pc, r: u16, abi: &Abi
 /// Only an all-sites, closed lane can be substituted into a forwarding call.
 /// Each unresolved input contributes Top until *every* predecessor is known;
 /// unseeded cycles widen to Top rather than assuming a recursive precondition.
-fn projections(rows: &[FunctionSummary], abi: &Abi<'_>, exposed: &BTreeSet<Pc>) -> BTreeMap<Pc,CallerRanges> {
+fn projections<'a>(rows: impl Iterator<Item=&'a FunctionSummary> + Clone, abi: &Abi<'_>, exposed: &BTreeSet<Pc>) -> BTreeMap<Pc,CallerRanges> {
     let mut result = BTreeMap::new();
     let mut sites = BTreeMap::<Pc,u32>::new();
     let mut sealed = BTreeMap::new();
-    for f in rows {
+    for f in rows.clone() {
         for &(_,target,_) in &f.call_facts.direct { *sites.entry(target).or_default() += 1; }
         if let Some(c) = CallerRanges::project(f,abi,false) { result.insert(f.entry,c); }
     }
-    for f in rows {
-        if f.entry_coverage == Some(EntryCoverage::Internal) && !exposed.contains(&f.entry)
-            && f.method_slots.is_empty() && !f.caller_arguments_incomplete
+    for f in rows.clone() {
+        if can_forward(f) && !exposed.contains(&f.entry)
             && let Some(&count) = sites.get(&f.entry) && f.caller_arguments.iter().all(|a| a.sites == count) {
             sealed.insert(f.entry,&f.caller_arguments);
             if let Some(c) = result.get_mut(&f.entry) { c.callers_closed = true; }
@@ -288,9 +287,8 @@ fn projections(rows: &[FunctionSummary], abi: &Abi<'_>, exposed: &BTreeSet<Pc>) 
 
 type Observations = BTreeMap<(Pc,u16),(u32,Option<AbsVal>)>;
 
-fn observe(evidence: &mut Observations, f: &FunctionSummary, only: Option<Pc>) -> Result<(),String> {
+fn observe(evidence: &mut Observations, f: &FunctionSummary) -> Result<(),String> {
     for &(block,target,r,value) in &f.call_observations {
-        if only.is_some_and(|entry| entry != target) { continue; }
         let v = value.and_then(RegisterFact::domain);
         let (n,joined) = evidence.entry((target,r)).or_default();
         *joined = if *n == 0 { v } else { joined.zip(v).map(|(a,b)| a.join(b)) };
@@ -314,55 +312,52 @@ fn check_observations(f: &FunctionSummary, abi: &Abi<'_>, evidence: &Observation
     Ok(())
 }
 
-pub(crate) fn validate_incoming<'a>(row: &FunctionSummary, abi: &Abi<'_>,
-    callers: impl Iterator<Item = &'a FunctionSummary>) -> Result<(), String> {
+fn can_forward(f: &FunctionSummary) -> bool {
+    f.entry_coverage == Some(EntryCoverage::Internal) && f.method_slots.is_empty() && !f.caller_arguments_incomplete
+}
+
+pub(crate) fn has_evidence(f: &FunctionSummary) -> bool {
+    f.entry_coverage.is_some() || f.caller_ranges.is_some() || f.return_range.is_some() || !f.call_observations.is_empty()
+}
+
+/// Follow only unknown observations on identity-forwarded ABI lanes. Neither
+/// the presence nor the value of a serialized range guides this traversal.
+pub(crate) fn forwarding_inputs(f: &FunctionSummary, target: &FunctionSummary, lane: Option<u16>,
+    abi: &Abi<'_>, mut add: impl FnMut(u16)) {
+    if !can_forward(target) || !can_forward(f) { return; }
+    for &(block,entry,r,value) in &f.call_observations {
+        if entry == target.entry && value.is_none() && lane.is_none_or(|reg| r == reg)
+            && target.caller_arguments.iter().any(|a| a.register == r)
+            && let Some(input) = forwarded_lane(f,block,entry,r,abi)
+            && f.caller_arguments.iter().any(|a| a.register == input) {
+            add(input);
+        }
+    }
+}
+
+/// A targeted cone includes every predecessor of each claimed lane. Other
+/// lanes on intermediate rows may have predecessors outside that cone.
+pub(crate) fn validate_projections<'a>(rows: impl Iterator<Item=&'a FunctionSummary> + Clone,
+    claims: impl Iterator<Item=(&'a FunctionSummary,Option<u16>)>, abi: &Abi<'_>, exposed: &BTreeSet<Pc>) -> Result<(),String> {
     let mut evidence = Observations::new();
-    let mut sites = 0usize;
-    let ranges = row.caller_ranges.as_ref().expect("targeted numeric query");
-    // Open projections are already completely determined by caller_arguments.
-    // Closed projections may additionally use a zero-bias forwarded lane.
-    let mut forwarded = BTreeMap::<u16,(u32,Option<AbsVal>)>::new();
-    if ranges.callers_closed {
-        for arg in &row.caller_arguments {
-            if arg.value.is_none() && abi.is_arg_register(RegId(arg.register)) {
-                forwarded.insert(arg.register,(0,None));
-            }
-        }
+    for f in rows.clone() { observe(&mut evidence, f)?; }
+    let expected = projections(rows,abi,exposed);
+    for (f,lane) in claims {
+        let projected = expected.get(&f.entry);
+        let claimed = f.caller_ranges.as_ref();
+        let agrees = if let Some(r) = lane {
+            let at = |c: &CallerRanges| c.registers.iter().find(|v| v.register == r).map(|v| (c.sites,c.callers_closed,*v));
+            projected.and_then(at) == claimed.and_then(at)
+        } else { projected == claimed };
+        if !agrees { return Err(format!("unbound caller ranges at {}",f.entry)); }
+        if claimed.is_some() || f.entry_coverage.is_some() { check_observations(f, abi, &evidence)?; }
     }
-    for caller in callers {
-        observe(&mut evidence, caller, Some(row.entry))?;
-        sites += caller.call_facts.direct.iter().filter(|s| s.1 == row.entry).count();
-        if forwarded.is_empty() { continue; }
-        for &(block,target,r,value) in &caller.call_observations {
-            if target != row.entry { continue; }
-            let Some((count,join)) = forwarded.get_mut(&r) else { continue };
-            if let Some(v) = value.or_else(|| {
-                let input = caller.caller_ranges.as_ref().filter(|c| c.callers_closed)?;
-                let lane = forwarded_lane(caller,block,target,r,abi)?;
-                input.registers.iter().find(|f| f.register == lane).copied()
-            }).and_then(RegisterFact::domain) {
-                *count += 1;
-                *join = Some(join.map_or(v,|old| old.join(v)));
-            }
-        }
-    }
-    if ranges.callers_closed && sites != ranges.sites as usize {
-        return Err(format!("unbound closed caller inventory at {}",row.entry));
-    }
-    for (r,(n,join)) in forwarded {
-        let expected = join.filter(|v| n == ranges.sites && *v != AbsVal::top(v.width()))
-            .and_then(|v| RegisterFact::new(r,v));
-        if ranges.registers.iter().find(|f| f.register == r).copied() != expected {
-            return Err(format!("unbound forwarded caller range at {}",row.entry));
-        }
-    }
-    check_observations(row, abi, &evidence)
+    Ok(())
 }
 
 pub(crate) fn validate(index: &crate::Index, abi: &Abi<'_>) -> Result<(),String> {
     let rows = &index.functions;
-    if !rows.iter().any(|f| f.entry_coverage.is_some() || f.caller_ranges.is_some() || f.return_range.is_some()
-        || !f.call_observations.is_empty()) { return Ok(()); }
+    if !rows.iter().any(has_evidence) { return Ok(()); }
     let mut exposed = BTreeSet::new();
     if rows.iter().any(|f| f.entry_coverage.is_some()) {
         if !complete_rows(rows) || !rows.is_sorted_by_key(|r| r.entry)
@@ -388,14 +383,7 @@ pub(crate) fn validate(index: &crate::Index, abi: &Abi<'_>) -> Result<(),String>
             }
         }
     }
-    let mut evidence = Observations::new();
-    for f in rows { observe(&mut evidence, f, None)?; }
-    let expected = projections(rows,abi,&exposed);
-    for f in rows {
-        if expected.get(&f.entry) != f.caller_ranges.as_ref() { return Err(format!("unbound caller ranges at {}",f.entry)); }
-        if f.caller_ranges.is_some() || f.entry_coverage.is_some() { check_observations(f, abi, &evidence)?; }
-    }
-    Ok(())
+    validate_projections(rows.iter(),rows.iter().map(|f| (f,None)),abi,&exposed)
 }
 
 /// Dropping optional call or exposure facts during record fitting breaks
@@ -448,7 +436,7 @@ pub(crate) fn join(rows: &mut [FunctionSummary], abi: &Abi<'_>, roots: &BTreeMap
         let catalog = catalog_digest(rows);
         for f in rows.iter_mut() { f.entry_witness.as_mut().expect("installed above").catalog = catalog; }
     }
-    let mut expected = projections(rows,abi,&exposed);
+    let mut expected = projections(rows.iter(),abi,&exposed);
     for f in rows {
         f.caller_ranges = expected.remove(&f.entry);
         f.unknown_callers = !f.caller_ranges.as_ref().is_some_and(|c| c.callers_closed);
