@@ -123,6 +123,14 @@ pub(crate) enum Image {
     N64 { image: crate::n64::image::Image, digest: String },
 }
 
+/// The exact normalized slices and loader admission used together by both
+/// audit modes. A mutable boot mapping has no immutable slices.
+pub(crate) struct VerifiedBoot<'a> {
+    pub spans: Vec<(u64, &'a [u8])>,
+    pub admission: ir_index::ImageAdmission,
+    pub placement: ir_index::ImagePlacement,
+}
+
 impl Image {
     pub(crate) fn digest(&self) -> &str {
         match self {
@@ -209,9 +217,9 @@ impl Image {
 
     /// Recompute admission against the actual, normalized boot payload, not
     /// just the policy name or a range list supplied by the index.
-    pub(crate) fn audit_boot_ranges<'a>(&self, header: &'a Header) -> Result<&'a [(u64, u64)], String> {
+    pub(crate) fn audit_boot_ranges(&self, header: &Header) -> Result<Option<VerifiedBoot<'_>>, String> {
         self.check_index(header)?;
-        let Self::N64 { image, .. } = self else { return Ok(&[]) };
+        let Self::N64 { image, .. } = self else { return Ok(None) };
         let c = &header.semantic_contract;
         let payload = image.kernel_range();
         if c.memory_regions != [ir_index::GlobalRegion { start: payload.start, end: payload.end }] {
@@ -221,10 +229,15 @@ impl Image {
             let (_, span) = self.locate(start).ok_or("unmapped boot contract")?;
             Ok((start, span.bytes.get(..(end - start) as usize).ok_or("boot range exceeds payload")?))
         }).collect::<Result<Vec<_>, &str>>()?;
-        if ir_index::ImageAdmission::from_ranges(&[], &spans).readonly_sha256 != c.admission.readonly_sha256 {
+        let code = [ir_analysis::project::CodeRange {
+            context: arch_mips::MIPS.0, start: payload.start, end: payload.end,
+        }];
+        let admission = ir_index::ImageAdmission::from_ranges(&code, &spans);
+        if admission.readonly_sha256 != c.admission.readonly_sha256
+            || admission.eval_readonly_sha256 != c.admission.eval_readonly_sha256 {
             return Err("boot contract bytes disagree with index admission".into());
         }
-        Ok(&c.boot_rodata)
+        Ok(Some(VerifiedBoot { spans, admission, placement: c.placement }))
     }
 
     pub(crate) fn read_readonly_word(&self, address: u64, bytes: usize, big_endian: bool, boot: &[(u64, u64)]) -> Option<u64> {

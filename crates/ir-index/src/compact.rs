@@ -7,6 +7,209 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::{Error, Ignore
 use crate::{CallArgValue, CallSiteArg, DataRef, MAX_CALL_SITE_ARGS, MAX_DATA_REFS};
 use crate::{CallEdge, EdgeKind};
 
+/// Delta code, never merge: span identity participates in both the bounded
+/// SCC union and post-fixed-point checks. One flat sequence per direction.
+pub(super) mod footprint {
+    use super::*;
+    use crate::{GlobalFootprint, GlobalRegion, GlobalSpan};
+
+    struct Spans<'a>(&'a [GlobalSpan]);
+
+    impl Serialize for Spans<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut out = serializer.serialize_seq(None)?;
+            let mut prev = 0;
+            for &span in self.0 {
+                match span {
+                    GlobalSpan::ExactRange { start, end } => {
+                        out.serialize_element(&0)?;
+                        let delta = start.checked_sub(prev).ok_or_else(|| serde::ser::Error::custom("unsorted global spans"))?;
+                        let width = end.checked_sub(start).ok_or_else(|| serde::ser::Error::custom("reversed global span"))?;
+                        out.serialize_element(&delta)?;
+                        out.serialize_element(&width)?;
+                        prev = start;
+                    }
+                    GlobalSpan::StridedRange { base, stride, count_bound, width } => {
+                        out.serialize_element(&1)?;
+                        out.serialize_element(&base)?;
+                        out.serialize_element(&stride)?;
+                        out.serialize_element(&count_bound)?;
+                        out.serialize_element(&width)?;
+                    }
+                    GlobalSpan::UnboundedRegion { region } => {
+                        out.serialize_element(&2)?;
+                        out.serialize_element(&region.start)?;
+                        out.serialize_element(&region.end)?;
+                    }
+                    GlobalSpan::UnknownGlobal => out.serialize_element(&3)?,
+                }
+            }
+            out.end()
+        }
+    }
+
+    pub(crate) fn serialize<S: Serializer>(fp: &GlobalFootprint, s: S) -> Result<S::Ok, S::Error> {
+        (Spans(&fp.reads), Spans(&fp.writes)).serialize(s)
+    }
+
+    #[test]
+    fn exact_spans_reject_unrepresentable_deltas() {
+        use GlobalSpan::ExactRange;
+        for reads in [vec![ExactRange { start: 5, end: 7 }, ExactRange { start: 2, end: 3 }],
+            vec![ExactRange { start: 4, end: 3 }]] {
+            let row = crate::FunctionSummary {
+                direct_globals: GlobalFootprint { reads, ..Default::default() }, ..Default::default()
+            };
+            assert!(serde_json::to_vec(&row).is_err());
+        }
+    }
+
+    struct Direction(Vec<GlobalSpan>);
+
+    impl<'de> Deserialize<'de> for Direction {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Decode;
+            impl<'de> Visitor<'de> for Decode {
+                type Value = Direction;
+
+                fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.write_str("bounded global spans") }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Direction, A::Error> {
+                    fn word<'de, A: SeqAccess<'de>, T: Deserialize<'de>>(a: &mut A) -> Result<T, A::Error> {
+                        a.next_element()?.ok_or_else(|| A::Error::custom("incomplete global span"))
+                    }
+                    let mut spans = Vec::new();
+                    let mut prev = 0u64;
+                    while let Some(kind) = seq.next_element::<u8>()? {
+                        if spans.len() == GlobalFootprint::LIMIT { return Err(A::Error::custom("too many global spans")); }
+                        spans.push(match kind {
+                            0 => {
+                                let start = prev.checked_add(word(&mut seq)?).ok_or_else(|| A::Error::custom("global delta overflow"))?;
+                                let end = start.checked_add(word(&mut seq)?).ok_or_else(|| A::Error::custom("global end overflow"))?;
+                                prev = start;
+                                GlobalSpan::ExactRange { start, end }
+                            }
+                            1 => GlobalSpan::StridedRange { base: word(&mut seq)?, stride: word(&mut seq)?,
+                                count_bound: word(&mut seq)?, width: word(&mut seq)? },
+                            2 => GlobalSpan::UnboundedRegion { region: GlobalRegion { start: word(&mut seq)?, end: word(&mut seq)? } },
+                            3 => GlobalSpan::UnknownGlobal,
+                            _ => return Err(A::Error::custom("unknown global span kind")),
+                        });
+                    }
+                    Ok(Direction(spans))
+                }
+            }
+            d.deserialize_seq(Decode)
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<GlobalFootprint, D::Error> {
+        let (Direction(reads), Direction(writes)) = Deserialize::deserialize(d)?;
+        Ok(GlobalFootprint { reads, writes })
+    }
+}
+
+/// A site supplies several lanes. Preserve their order and the independent
+/// fact register so a mismatched register cannot disappear on serialization.
+pub(super) mod observations {
+    use super::*;
+    use crate::RegisterFact;
+    type Observation = (u32, Pc, u16, Option<RegisterFact>);
+    type Fact = (u16, u16, (u64, u64), (i64, i64), u64, u64);
+
+    struct Lanes<'a>(&'a [Observation]);
+    impl Serialize for Lanes<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(self.0.iter().map(|&(_, _, r, fact)| {
+                (r, fact.map(|v| (v.register, v.bits, v.unsigned, v.signed, v.known_zero, v.known_one)))
+            }))
+        }
+    }
+
+    pub(crate) fn serialize<S: Serializer>(sites: &[Observation], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(sites.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1).map(|site| (site[0].0, site[0].1, Lanes(site))))
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Observation>, D::Error> {
+        let sites = Vec::<(u32, Pc, Vec<(u16, Option<Fact>)>)>::deserialize(d)?;
+        let mut result = Vec::with_capacity(sites.iter().map(|s| s.2.len()).sum());
+        for (block, pc, lanes) in sites {
+            if lanes.is_empty() { return Err(D::Error::custom("empty call observation")); }
+            result.extend(lanes.into_iter().map(|(r, fact)| {
+                let value = fact.map(|(register, bits, unsigned, signed, known_zero, known_one)| {
+                    RegisterFact { register, bits, unsigned, signed, known_zero, known_one }
+                });
+                (block, pc, r, value)
+            }));
+        }
+        Ok(result)
+    }
+}
+
+pub(super) mod delegations {
+    use super::*;
+    use crate::{Access, DelegatedAccess};
+
+    // A caller frequently forwards dozens of fields along the same path.
+    // Group consecutive runs only; changing witness order changes queries.
+    #[derive(Serialize, Deserialize)]
+    struct Path<T, R>(u32, Pc, Pc, T, R);
+    #[derive(Serialize, Deserialize)]
+    struct Field<A>(Geometry<A>, (u32, u32), Option<Pc>, Option<(u16, i64)>);
+    #[derive(Serialize, Deserialize)]
+    enum Geometry<A> {
+        N(u64, i64, i64, u16, u16, Option<(u64, u64)>, bool, Option<Pc>),
+        A(A),
+    }
+
+    struct Fields<'a>(&'a [DelegatedAccess]);
+
+    impl Serialize for Fields<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(self.0.iter().map(|d| {
+                let geometry = match &d.access {
+                    Access { base, offset, stride, width, address_bits, arithmetic, bounds, write, source,
+                        local_guard_upper: None, index_register: None, site: None, cell: false, field_offset: None,
+                        cell_width: None, index_kind: None, places: 0, guarded: false, type_hint: None }
+                        if arithmetic == "native" =>
+                            Geometry::N(*base, *offset, *stride, *width, *address_bits, *bounds, *write, *source),
+                    other => Geometry::A(other),
+                };
+                Field(geometry, d.leaf_site, d.leaf_source, d.leaf_field)
+            }))
+        }
+    }
+
+    pub(crate) fn serialize<S: Serializer>(rows: &[DelegatedAccess], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(rows.chunk_by(|a,b| a.block == b.block && a.callee == b.callee && a.leaf == b.leaf && a.tail == b.tail)
+            .map(|run| {
+                let d = &run[0];
+                Path(d.block, d.callee, d.leaf, &d.tail, Fields(run))
+            }))
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<DelegatedAccess>, D::Error> {
+        type Run = Path<Vec<(Pc, u32, Option<Pc>)>, Vec<Field<Box<Access>>>>;
+        let runs = Vec::<Run>::deserialize(d)?;
+        let mut rows = Vec::with_capacity(runs.iter().map(|run| run.4.len()).sum());
+        for Path(block, callee, leaf, tail, fields) in runs {
+            if fields.is_empty() || tail.len() >= 8 {
+                return Err(serde::de::Error::custom("invalid delegated field path"));
+            }
+            for Field(geometry, leaf_site, leaf_source, leaf_field) in fields {
+                let access = match geometry {
+                    Geometry::N(base, offset, stride, width, address_bits, bounds, write, source) =>
+                        Access { base, offset, stride, width, address_bits, bounds, write, source,
+                            arithmetic: "native".into(), ..Default::default() },
+                    Geometry::A(access) => *access,
+                };
+                rows.push(DelegatedAccess { access, block, callee, leaf, leaf_site, leaf_source, leaf_field, tail: tail.clone() });
+            }
+        }
+        Ok(rows)
+    }
+}
+
 pub(super) mod calls {
     use super::*;
 

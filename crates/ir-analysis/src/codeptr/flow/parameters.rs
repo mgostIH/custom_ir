@@ -1,19 +1,47 @@
 //! Solve forwarding equations without treating a backedge as a fresh value.
 use super::*;
 
+impl Local<'_> {
+    pub(super) fn parameters(&self) -> &BTreeMap<ValueId, (BlockId, usize)> {
+        self.params.get_or_init(|| self.f.blocks.iter().enumerate().flat_map(|(n, b)| {
+            b.params.iter().enumerate().map(move |(i, v)| (v.id, (BlockId(n as u32), i)))
+        }).collect())
+    }
+}
+
 impl Slice<'_, '_> {
+    // Lowered loops may forward a block parameter through a nonvolatile
+    // register on a call edge. Treat only a unique, unmodified copy as
+    // another equation in the phi closure, never a fresh result.
+    fn carried_parameter(&mut self, input: &Operand, params: &BTreeMap<ValueId,(BlockId,usize)>) -> Option<ValueId> {
+        let t = self.trace;
+        let Operand::Value(id) = input else { return None };
+        let &(block, index) = t.defs.get(id)?;
+        let Op::ReadReg(r, w) = t.f.blocks[block.0 as usize].insts[index].op else { return None };
+        if w != t.abi.pointer_width || !t.abi.callee_saved.contains(&r) { return None; }
+        let &[parent] = t.pred[block.0 as usize].as_slice() else { return None };
+        let body = &t.f.blocks[parent.0 as usize];
+        if !matches!(body.term, Term::Call { .. }) { return None; }
+        self.spend(index + body.insts.len())?;
+        let defines = |op: &Op| matches!(op, Op::WriteReg(reg, _) if *reg == r)
+            || MemoryContract::Normal.register_effect(op) == RegisterEffect::Clobber;
+        if t.f.blocks[block.0 as usize].insts[..index].iter().any(|i| defines(&i.op)) { return None; }
+        let inst = body.insts.iter().rev().find(|i| defines(&i.op))?;
+        let (Op::WriteReg(_, width), [Operand::Value(source)]) = (&inst.op, inst.args.as_slice()) else { return None };
+        (*width == w && params.contains_key(source)).then_some(*source)
+    }
+
     /// A finite closure of parameter copies. Every nonrecursive input must
     /// agree. A uniform byte step on the root is permitted for a read only:
     /// its first few iterations supply witnesses, never a may-write bound.
     pub(super) fn parameter(&mut self, root: ValueId, depth: u8, nullable: bool, read: bool) -> Option<Path> {
         let t = self.trace;
-        let params = t.params.get_or_init(|| t.f.blocks.iter().enumerate().flat_map(|(n, b)| {
-            b.params.iter().enumerate().map(move |(i, v)| (v.id, (BlockId(n as u32), i)))
-        }).collect());
+        let params = t.parameters();
         let mut pending = [root; 32];
         let (mut cursor, mut count) = (0, 1);
         let mut found = None;
         let mut step = None;
+        let mut conditions = Conditions::default();
         while cursor < count {
             let &(at, i) = params.get(&pending[cursor])?;
             cursor += 1;
@@ -23,9 +51,26 @@ impl Slice<'_, '_> {
                 let term = &t.f.blocks[prev.0 as usize].term;
                 for edge in term.edges().filter(|e| e.block == at && taken(term, e)) {
                     let input = &edge.args[i];
-                    if let Operand::Value(id) = input && params.contains_key(id) {
-                        if !pending[..count].contains(id) {
-                            *pending.get_mut(count)? = *id;
+                    // A nullable object may be forwarded on the zero arm of
+                    // its own guard into a shared failure epilogue. Resolve
+                    // that *edge*, never the value on all uses of the phi.
+                    if self.guarded_edges && let Term::BranchIf { cond, yes, no } = term
+                        && let Some(test) = t.defining(cond)
+                        && matches!(test.args.as_slice(), [value, Operand::Imm(z)] if value == input
+                            && z.width() == t.abi.pointer_width && z.low_u64() == 0)
+                        && matches!(test.op, Op::Binary(Binary::Eq | Binary::Ne))
+                        && std::ptr::eq(edge, if matches!(test.op, Op::Binary(Binary::Eq)) { yes } else { no }) {
+                        combine(&mut found, Path::new(Base::Static(0)), nullable)?;
+                        continue;
+                    }
+                    let copy = match input {
+                        Operand::Value(id) if params.contains_key(id) => Some(*id),
+                        _ if self.guarded_edges => self.carried_parameter(input, params).inspect(|_| conditions.open_call_preservation = true),
+                        Operand::Value(_) | Operand::Imm(_) => None,
+                    };
+                    if let Some(id) = copy {
+                        if !pending[..count].contains(&id) {
+                            *pending.get_mut(count)? = id;
                             count += 1;
                         }
                         continue;
@@ -47,6 +92,7 @@ impl Slice<'_, '_> {
             }
         }
         let mut result = found?;
+        result.conditions.include(conditions);
         if let Some(delta) = step {
             if !matches!(result.base, Base::Load(_)) || result.index.stride != 0 { return None; }
             let stride = u16::try_from(delta.unsigned_abs()).ok()?;

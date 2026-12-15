@@ -23,7 +23,7 @@ pub mod scorecard;
 mod semantic;
 mod ownership;
 use ownership::validate_escape;
-pub use ownership::{FieldBase, FieldKey, WriterAccounting, WriterCoverage, FatPointer, PairSource, VptrPreservation};
+pub use ownership::{FieldBase, FieldKey, WriterAccounting, WriterCoverage, FatPointer, PairSource, VptrPreservation, VptrCheck, VptrTrace};
 pub use semantic::{AnalysisAssumptions, BootMemory, ElfPlacement, EntryIdentity, ExecutionMode, ImageAdmission, ImagePlacement, MemoryBusPolicy, MxcsrAssumption, PeLoaderModel, PltGotModel, RelroModel, SemanticContract, SnapshotView};
 mod session;
 pub use session::{QueryPresentation, WorkspaceSession};
@@ -136,7 +136,9 @@ pub struct FunctionSummary {
     pub blocks: u32,
     pub ops: u32,
     /// Direct memory operations and their closure under the indexed call graph.
+    #[serde(with = "compact::footprint")]
     pub direct_globals: GlobalFootprint,
+    #[serde(with = "compact::footprint")]
     pub transitive_globals: GlobalFootprint,
     /// Presence of conditional control or a partial arithmetic operator in the body.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -155,7 +157,7 @@ pub struct FunctionSummary {
     pub entry_witness: Option<numeric::EntryWitness>,
     /// Per reachable direct site (block, destination, ABI lane, abstract value).
     /// The caller is this row; call_facts.direct binds the machine PC.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::observations")]
     pub call_observations: Vec<(u32,Pc,u16,Option<RegisterFact>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub field_deps: Vec<FieldDep>,
@@ -170,6 +172,21 @@ pub struct FunctionSummary {
     /// Canonical table installations referenced by receiver-specific searches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receiver_stores: Vec<FreshStore>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returning_tails: Vec<(u32, Pc, Pc)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vptr_checks: Vec<VptrCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counter_stores: Vec<ownership::CounterStore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory_check: Option<Box<ownership::FactoryCheck>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callback_checks: Vec<ownership::CallbackCheck>,
+    /// Actual operands from the supplying calls, independent of consumers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callback_actuals: Vec<ownership::Actual>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callback_bindings: Vec<ownership::Binding>,
     /// Independent L1 receiver and immutable-word witnesses in transfer order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receiver_scopes: Vec<ReceiverScope>,
@@ -239,7 +256,7 @@ pub struct FunctionSummary {
     pub method_slots: Vec<(u64, u16)>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub method_slots_truncated: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::delegations")]
     pub delegated_accesses: Vec<DelegatedAccess>,
     /// Places of this function's own memory operations that `accesses`
     /// lists no coordinate for, by what they are relative to: an entry
@@ -794,6 +811,8 @@ impl IndirectRecord {
 #[serde(deny_unknown_fields)]
 pub struct LinkedStamp {
     pub binding: Pc,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vptr_immutable_post_ctor: bool,
     pub entry: Pc,
     pub stamp: ir_analysis::codeptr::flow::Stamp,
 }
@@ -827,7 +846,7 @@ impl LinkedStamp {
         let stamp = ir_analysis::codeptr::flow::Stamp {
             writer: place(stamp.writer)?, store: place(stamp.store)?, table: place(Pc(0, stamp.table))?.1, ..stamp
         };
-        Some((Self { binding, entry: place(flow.entry)?, stamp }, fresh))
+        Some((Self { binding, vptr_immutable_post_ctor: flow.vptr_immutable_post_ctor, entry: place(flow.entry)?, stamp }, fresh))
     }
 }
 
@@ -1121,7 +1140,38 @@ mod ports {
     }
 }
 
+// V24 carries analysis limitations in the row diagnostics. This one applies
+// to the entire SCC and its callers, not just the instruction doing the load.
+const STATIC_ONLY_READS: &str = "static-only ELF reads: register transfers and semantic exports withheld";
+
 impl FunctionSummary {
+    /// Static dispatch analysis folded a word absent from the concrete image,
+    /// here or in a dependency. The row cannot certify register dataflow.
+    pub fn static_only_reads(&self) -> bool {
+        self.diagnostics.iter().any(|d| d == STATIC_ONLY_READS)
+    }
+
+    fn validate_static_only<'a>(&self, calls: impl Iterator<Item=&'a CallEdge>) -> Result<(), String> {
+        if self.static_only_reads() && (self.return_range.is_some() || !self.returns.is_empty()
+            || self.returns_mode.is_some() || !self.return_origins.is_empty() || !self.return_remainders.is_empty()
+            || !self.remainder_uses.is_empty() || !self.preserved.is_empty() || !self.must_write_regs.is_empty()
+            || self.call_observations.iter().any(|o| o.3.is_some()) || !self.call_facts.computed.is_empty()
+            || self.factory_check.is_some() || !self.vptr_checks.is_empty()
+            || self.indirect_sites.iter().flatten().any(|s| s.completeness == Completeness::Exhaustive
+                || s.evidence.receiver_scan.is_some())
+            || calls.into_iter().any(|e| !e.args.is_empty() || e.reads.is_some() || e.kind.exhaustive())) {
+            return Err(format!("invalid proof from static-only ELF reads at {}", self.entry));
+        }
+        Ok(())
+    }
+
+    fn validate_static_closure(&self, marked: impl Fn(Pc) -> bool) -> Result<(), String> {
+        if !self.static_only_reads() && self.global_callees().any(marked) {
+            return Err(format!("missing static-only ELF dependency at {}", self.entry));
+        }
+        Ok(())
+    }
+
     /// Return values and caller argument evidence of an analyzed function.
     fn validate_values(&self) -> Result<(), String> {
         let facts = !self.returns.is_empty() || self.returns_mode.is_some()
@@ -1499,6 +1549,9 @@ pub struct Access {
 const MAX_PARAM_FIELDS: usize = 1024;
 const MAX_FIELD_GUARDS: usize = 8;
 const MAX_METHOD_SLOTS: usize = 64;
+// Shared implementations can occupy many admitted RTTI tables. Retain the
+// exact positive coordinates needed to cross-check conditional exports.
+const MAX_RTTI_METHOD_SLOTS: usize = 1024;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1642,7 +1695,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 23;
+pub const CURRENT_SCHEMA_VERSION: u32 = 24;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -1804,6 +1857,12 @@ impl ExportTable {
                 return Err(format!("export {:?}/{:?}: needs a name or ordinal, and at most one function or forwarder", export.name, export.ordinal));
             }
             if let Some(summary) = &export.summary {
+                if header.semantic_contract.admission.elf_views_sha256.is_some() {
+                    let row = export.entry.and_then(|entry| entries.get(&entry)).ok_or("missing split ELF export row")?;
+                    if row.static_only_reads() && query::register_model(header).is_none_or(|(_,abi)| !summary.is_dispatch_only(abi)) {
+                        return Err(format!("semantic export from static-only ELF reads at {}", row.entry));
+                    }
+                }
                 summary.validate()?;
                 if conservative {
                     summary.validate_conservative_unmodeled()?;
@@ -1813,6 +1872,13 @@ impl ExportTable {
                         .is_some_and(|i| self.tables[i].matches(bits, big_endian))
                 })?;
                 if let Some(flow) = &summary.flow && (Some(flow.entry) != export.entry
+                    || flow.vptr_immutable_post_ctor != entries.get(&flow.entry).is_some_and(|row| row.factory_check.is_some() && !flow.stamps.is_empty())
+                    || flow.vptr_immutable_post_ctor && (!header.semantic_contract.assumptions.vptr_immutable_post_ctor || flow.fresh.is_some()
+                        || flow.stamps.iter().any(|s| header.semantic_contract.immutable_vtables.binary_search(&s.table).is_err()
+                            || query::register_model(header).is_none_or(|(_,abi)| entries.get(&flow.entry).and_then(|r| r.factory_check.as_ref())
+                                .is_none_or(|c| !c.valid(flow.entry, *s, abi, |pc| entries.get(&pc).copied())))
+                            || dispatch::layout(&self.tables, s.table).is_none_or(|t| t.targets.iter().enumerate().any(|(i,target)|
+                                entries.get(target).is_none_or(|r| !r.method_slots.contains(&(s.table, i as u16)))))))
                     || !(start..end).contains(&flow.entry.1) || entries.get(&flow.entry).is_none_or(|row| row.failure.is_some())
                     || flow.fresh.as_ref().is_some_and(|origin| {
                         !entries[&flow.entry].declared || !header.semantic_contract.exclusive_allocator(origin.allocator)
@@ -1834,8 +1900,62 @@ impl ExportTable {
     }
 }
 
-type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::SccRecord, Vec<DispatchTable>, Vec<Pc>>;
-type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, &'a whole::SccRecord, &'a [DispatchTable], &'a [Pc]>;
+type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::archive::Owned, Vec<DispatchTable>, Vec<Pc>>;
+type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, whole::archive::Borrowed<'a>, &'a [DispatchTable], &'a [Pc]>;
+
+// Canonical data rows already identify their type before the payload. Decode
+// directly into it instead of building serde's internally tagged content tree.
+// Keep the full envelope check (including duplicate/unknown fields), and the
+// generic decoder for arbitrary JSON field order.
+fn decode_record(bytes: &[u8]) -> serde_json::Result<OwnedRecord> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Payload<T> {
+        #[serde(rename = "kind")]
+        _kind: serde::de::IgnoredAny,
+        data: T,
+    }
+    if bytes.starts_with(br#"{"kind":"function","#) {
+        Ok(Record::Function { data: serde_json::from_slice::<Payload<_>>(bytes)?.data })
+    } else if bytes.starts_with(br#"{"kind":"component","#) {
+        Ok(Record::Component { data: serde_json::from_slice::<Payload<_>>(bytes)?.data })
+    } else if bytes.starts_with(br#"{"kind":"export","#) {
+        Ok(Record::Export { data: serde_json::from_slice::<Payload<_>>(bytes)?.data })
+    } else {
+        serde_json::from_slice(bytes)
+    }
+}
+
+/// Independent work, assembled in input order (including the first error).
+/// Small tables stay serial; no global pool or nested scheduling is needed.
+fn ordered_map<T: Send>(len: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let jobs = jobs.min(len / 64 + 1).clamp(1, 16);
+    if jobs == 1 { return (0..len).map(f).collect(); }
+    let size = len.div_ceil(jobs);
+    std::thread::scope(|scope| {
+        let f = &f;
+        // The calling thread owns the final chunk and every chunk for
+        // which a worker could not be started.
+        let mut workers = Vec::with_capacity(jobs - 1);
+        let mut start = 0;
+        while start + size < len {
+            let chunk = start..start + size;
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || chunk.map(f).collect::<Vec<_>>()) else { break };
+            workers.push(worker);
+            start += size;
+        }
+        let mut tail: Vec<_> = (start..len).map(f).collect();
+        if workers.is_empty() { return tail; }
+        let mut results = Vec::with_capacity(len);
+        for worker in workers { results.append(&mut worker.join().expect("index worker panicked")); }
+        results.append(&mut tail);
+        results
+    })
+}
+
+fn archive_jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(12)
+}
 
 /// Check the compact `LinkedDispatch` row size after checking table geometry.
 /// The envelopes include the longest decimal fields, the optional endian
@@ -1875,13 +1995,20 @@ fn fits_record(summary: &FunctionSummary) -> bool {
     record_bytes(summary).is_some_and(|bytes| bytes < MAX_RECORD_BYTES)
 }
 
+#[derive(Default)]
+struct RequiredSlots {
+    words: BTreeSet<(Pc, u64, u16)>,
+    complete: BTreeSet<Pc>,
+    layouts: BTreeSet<Pc>,
+}
+
 /// Optional evidence never stops a row from publishing. Drop exact address
 /// operands and call argument values before reducing delegated witnesses.
 /// Delegated witnesses shrink by per-field depth, then their notes shrink
 /// to the bare marker. If even the typed marker does not fit, the second
 /// result is true and [`Index::write`] puts the mark in the trailer.
 /// A row whose primary content is still too large fails to publish.
-fn fit_record<'a>(summary: &'a FunctionSummary, required: &BTreeSet<(Pc, u64, u16)>) -> (Cow<'a, FunctionSummary>, bool) {
+fn fit_record<'a>(summary: &'a FunctionSummary, required: &RequiredSlots) -> (Cow<'a, FunctionSummary>, bool) {
     if fits_record(summary) {
         return (Cow::Borrowed(summary), false);
     }
@@ -1891,14 +2018,14 @@ fn fit_record<'a>(summary: &'a FunctionSummary, required: &BTreeSet<(Pc, u64, u1
         fitted.field_deps_truncated = true;
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
-    if !fitted.param_fields.is_empty() {
+    if !fitted.param_fields.is_empty() && !required.layouts.contains(&summary.entry) {
         fitted.param_fields.clear();
         fitted.param_fields_truncated = true;
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
-    if !fitted.method_slots.is_empty() {
+    if !fitted.method_slots.is_empty() && (summary.method_slots_truncated || !required.complete.contains(&summary.entry)) {
         let count = fitted.method_slots.len();
-        fitted.method_slots.retain(|&(base, index)| required.contains(&(summary.entry, base, index)));
+        fitted.method_slots.retain(|&(base, index)| required.words.contains(&(summary.entry, base, index)));
         if count != fitted.method_slots.len() {
             fitted.method_slots_truncated = true;
             // An incoming receiver needs a complete membership inventory.
@@ -1978,7 +2105,9 @@ enum Stop {
 /// parsed a batch at a time on several threads. Records and errors surface in
 /// the order a one-line-at-a-time reader meets them.
 struct Records<R, T = OwnedRecord> {
+    parse: fn(&[u8]) -> serde_json::Result<T>,
     input: R,
+    jobs: usize,
     line: usize,
     remaining: usize,
     /// Each parsed line with the byte budget left after it.
@@ -1993,7 +2122,8 @@ impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
     fn new(input: R) -> Self {
         // Header and data rows share MAX_INDEX_BYTES, as when writing; only the
         // trailer may use the extra allowance.
-        Self { input, line: 1, remaining: MAX_INDEX_BYTES + TRAILER_ALLOWANCE, ready: Default::default(), stop: None, partial: false, end: false }
+        Self { input, jobs: archive_jobs(), line: 1, remaining: MAX_INDEX_BYTES + TRAILER_ALLOWANCE, ready: Default::default(), stop: None,
+            partial: false, end: false, parse: |bytes| serde_json::from_slice(bytes) }
     }
 
     fn next(&mut self) -> Result<Option<(T, usize)>, String> {
@@ -2028,51 +2158,43 @@ impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
     fn fill(&mut self) {
         let mut bytes = Vec::new();
         let mut lines = Vec::new();
-        'batch: while bytes.len() < BATCH_BYTES {
+        while bytes.len() < BATCH_BYTES {
             if self.line > MAX_INDEX_RECORDS {
                 self.stop = Some(Stop::Records);
                 break;
             }
             let start = bytes.len();
-            loop {
-                let stop = match self.input.fill_buf() {
-                    Err(error) => {
-                        self.partial = bytes.len() != start;
-                        Stop::Io(error.to_string())
-                    }
-                    Ok([]) if bytes.len() == start => {
-                        self.end = true;
-                        break 'batch;
-                    }
-                    Ok([]) => Stop::Frame(format!("unterminated index record at line {}", self.line)),
-                    Ok(chunk) => {
-                        let newline = chunk.iter().position(|&b| b == b'\n');
-                        let count = newline.map_or(chunk.len(), |n| n + 1);
-                        if count > MAX_RECORD_BYTES - (bytes.len() - start) {
-                            Stop::Frame(format!("index record exceeds byte limit at line {}", self.line))
-                        } else if let Some(left) = self.remaining.checked_sub(count) {
-                            self.remaining = left;
-                            bytes.extend_from_slice(&chunk[..count]);
-                            self.input.consume(count);
-                            if newline.is_none() { continue; }
-                            lines.push((start..bytes.len(), self.line, left));
-                            self.line += 1;
-                            // Validate the header before framing rows. Leave bytes
-                            // following the trailer unread for the trailing check.
-                            if self.line == 2 || bytes[start..].starts_with(br#"{"kind":"end""#) { break 'batch; }
-                            break;
-                        } else {
-                            Stop::Frame("index exceeds total byte limit".into())
-                        }
-                    }
-                };
-                self.stop = Some(stop);
-                break 'batch;
-            }
+            // Use BufRead's optimized delimiter search without letting an
+            // unterminated record allocate past either framing limit.
+            let cap = self.remaining.min(MAX_RECORD_BYTES) + 1;
+            let mut input = std::io::Read::take(&mut self.input, cap as u64);
+            let stop = match input.read_until(b'\n', &mut bytes) {
+                Err(error) => {
+                    self.partial = bytes.len() != start;
+                    Stop::Io(error.to_string())
+                }
+                Ok(0) => {
+                    self.end = true;
+                    break;
+                }
+                Ok(n) if n > MAX_RECORD_BYTES => Stop::Frame(format!("index record exceeds byte limit at line {}", self.line)),
+                Ok(n) if n > self.remaining => Stop::Frame("index exceeds total byte limit".into()),
+                Ok(_) if bytes.last() != Some(&b'\n') => Stop::Frame(format!("unterminated index record at line {}", self.line)),
+                Ok(n) => {
+                    self.remaining -= n;
+                    lines.push((start..bytes.len(), self.line, self.remaining));
+                    self.line += 1;
+                    if self.line == 2 || bytes[start..].starts_with(br#"{"kind":"end""#) { break; }
+                    continue;
+                }
+            };
+            self.stop = Some(stop);
+            break;
         }
+        let decode = self.parse;
         let parse = |(range, line, _): &(Range<usize>, usize, usize)| {
             let bytes = &bytes[range.clone()];
-            serde_json::from_slice::<T>(bytes).or_else(|error| {
+            decode(bytes).or_else(|error| {
                 if *line == 1 {
                     // Report the wire version even when a foreign schema's header
                     // cannot be decoded into this version's header fields.
@@ -2085,30 +2207,34 @@ impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
                 Err(format!("index line {line}: {error}"))
             })
         };
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(lines.len() / 64 + 1);
-        let parsed: Vec<_> = if threads == 1 {
-            lines.iter().map(parse).collect()
-        } else {
-            std::thread::scope(|scope| {
-                let workers: Vec<_> = lines.chunks(lines.len().div_ceil(threads))
-                    .map(|chunk| scope.spawn(|| chunk.iter().map(parse).collect::<Vec<_>>())).collect();
-                workers.into_iter().flat_map(|worker| worker.join().expect("index record parser panicked")).collect()
-            })
-        };
+        let parsed = ordered_map(lines.len(), self.jobs, |i| parse(&lines[i]));
         self.ready.extend(parsed.into_iter().zip(lines.iter().map(|&(_, _, remaining)| remaining)));
     }
 }
 
 impl Index {
-    fn required_slots(&self) -> BTreeSet<(Pc, u64, u16)> {
-        let mut required = BTreeSet::new();
+    fn required_slots(&self) -> RequiredSlots {
+        let mut required = RequiredSlots::default();
+        for row in &self.functions {
+            for check in &row.vptr_checks { check.trace.required_slots(&mut required); }
+            for check in &row.callback_checks { check.required_layouts(row.entry,&mut required.layouts); }
+            if let Some(check) = &row.factory_check {
+                check.trace.required_slots(&mut required);
+                required.complete.insert(check.stamp.writer);
+                let base = check.stamp.table;
+                if let Some(table) = self.exports.as_ref().and_then(|e| dispatch::layout(&e.tables,base)) {
+                    required.words.extend(table.targets.iter().enumerate().map(|(i,&target)| (target,base,i as u16)));
+                }
+            }
+        }
         if self.header.semantic_contract.assumptions.vptr_immutable_post_ctor
             && let Some((_, abi)) = query::register_model(&self.header) {
             for site in self.functions.iter().flat_map(|f| f.indirect_sites.iter().flatten()) {
                 if let Some(p) = site.evidence.vptr_immutable_post_ctor
                     && let Some(&target) = site.targets.first()
                     && let Some(index) = site.evidence.slot.and_then(|s| dispatch::slot_index(s.offset, abi.pointer_width.bits())) {
-                    required.insert((target, p.installation.table, index as u16));
+                    required.complete.insert(p.installation.writer);
+                    required.words.insert((target, p.installation.table, index as u16));
                 }
             }
         }
@@ -2119,11 +2245,19 @@ impl Index {
     /// it: every function row fitted to the record limit by dropping optional
     /// `via_call` evidence, still marked as truncated.
     pub fn fitted(&self) -> Cow<'_, Self> {
+        self.fitted_with_jobs(archive_jobs())
+    }
+
+    fn fitted_with_jobs(&self, jobs: usize) -> Cow<'_, Self> {
         // The trailer and diagnostic both imply the typed flag on read.
         // Fit and certify that same canonical row, not the pre-publication one.
         let needs_marker = |f:&FunctionSummary| !f.delegation_truncated
             && f.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED));
-        if self.functions.iter().all(|f| !needs_marker(f) && fits_record(f)) {
+        let fits = ordered_map(self.functions.len(), jobs, |i| {
+            let f = &self.functions[i];
+            !needs_marker(f) && fits_record(f)
+        });
+        if fits.into_iter().all(|ok| ok) {
             return Cow::Borrowed(self);
         }
         let required = self.required_slots();
@@ -2165,15 +2299,19 @@ impl Index {
         Ok(())
     }
 
-    fn query_digest(&self) -> Result<String, String> {
+    fn query_digest(&self, jobs: usize) -> Result<String, String> {
         let (selectors,ordinals) = query::workspace::Selectors::build(self);
         let mut stats = Vec::new();
         self.query("--stats", None, &mut stats)?;
-        Ok(query::dependencies::Graph::build(self,&ordinals).certificate(&selectors,&self.objects,&self.annotations,
+        Ok(query::dependencies::Graph::build_with_jobs(self,&ordinals,jobs).certificate(&selectors,&self.objects,&self.annotations,
             std::str::from_utf8(&stats).expect("stats are UTF-8"), &self.slot_inventory()))
     }
 
-    pub fn write(&self, mut out: impl Write) -> Result<(), String> {
+    pub fn write(&self, out: impl Write) -> Result<(), String> {
+        self.write_with_jobs(out, archive_jobs())
+    }
+
+    fn write_with_jobs(&self, mut out: impl Write, jobs: usize) -> Result<(), String> {
         let exports = self.exports.as_ref().map_or(0, |table| table.symbols.len() + 1);
         let components = self.reuse.as_ref().map_or(0, |table| {
             (table.components.len() + 1).saturating_add(table.leaf.as_ref().map_or(0, |leaf| leaf.components.len() + 1))
@@ -2183,10 +2321,10 @@ impl Index {
         if count > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
         }
-        self.validate()?;
-        let published = self.fitted();
+        self.validate(jobs)?;
+        let published = self.fitted_with_jobs(jobs);
         let was_fitted = matches!(published, Cow::Owned(_));
-        if was_fitted { published.validate()?; }
+        if was_fitted { published.validate(jobs)?; }
         let mut trailer = Vec::new();
         let mut functions: Vec<_> = published.functions.iter().collect();
         functions.sort_unstable_by_key(|f| f.entry);
@@ -2195,12 +2333,12 @@ impl Index {
         let mut buffer = Vec::new();
         let mut remaining = MAX_INDEX_BYTES;
         record(&mut out, &mut buffer, &mut remaining, Record::Header {
-            version: CURRENT_SCHEMA_VERSION, header: &self.header, annotations: &self.annotations, query_digest:published.query_digest()?,
+            version: CURRENT_SCHEMA_VERSION, header: &self.header, annotations: &self.annotations, query_digest:published.query_digest(jobs)?,
         })?;
         for data in objects {
             record(&mut out, &mut buffer, &mut remaining, Record::Object { data })?;
         }
-        for data in functions {
+        for &data in &functions {
             let mut row = Cow::Borrowed(data);
             if was_fitted && data.delegation_truncated && !fits_record(data) {
                 trailer.push(data.entry);
@@ -2213,9 +2351,10 @@ impl Index {
                 tables: &self.linked_dispatch, entries: &self.linked_dispatch_entries,
             })?;
         }
+        let mut shared_exports = BTreeMap::new();
         if let Some(table) = &self.exports {
             record(&mut out, &mut buffer, &mut remaining, Record::Exports { image: table.image, symbols: table.symbols.len(), tables: &table.tables })?;
-            for data in &table.symbols {
+            for (i, data) in table.symbols.iter().enumerate() {
                 // Structure is optional: don't discard a linkable ABI/effect
                 // summary merely because its additional graph exceeded the cap.
                 let fits = |data: &Export| {
@@ -2223,7 +2362,12 @@ impl Index {
                     serde_json::to_vec(&row).is_ok_and(|bytes| bytes.len() < MAX_RECORD_BYTES)
                 };
                 let mut smaller;
-                let data = if fits(data) { data } else {
+                let data = if fits(data) {
+                    if self.reuse.is_some() && let (Some(entry), Some(summary)) = (data.entry, &data.summary) {
+                        shared_exports.insert(entry, (i, summary));
+                    }
+                    data
+                } else {
                     smaller = data.clone();
                     if let Some(summary) = &mut smaller.summary { summary.omit_oversized_structure(); }
                     if !fits(&smaller) { smaller.summary = None; }
@@ -2241,7 +2385,7 @@ impl Index {
             })?;
             for data in &table.components {
                 buffer.clear();
-                let row: BorrowedRecord<'_> = Record::Component { data };
+                let row: BorrowedRecord<'_> = Record::Component { data: data.archive(&functions, &shared_exports) };
                 serde_json::to_writer(&mut buffer,&row).map_err(|e| e.to_string())?;
                 if buffer.len() < MAX_RECORD_BYTES {
                     buffer.push(b'\n');
@@ -2270,46 +2414,89 @@ impl Index {
         out.flush().map_err(|e| e.to_string())
     }
 
-    pub fn read(mut input: impl BufRead) -> Result<Self, String> {
+    pub fn read(input: impl BufRead) -> Result<Self, String> {
+        Self::read_with_jobs(input, archive_jobs())
+    }
+
+    /// Decode and validate an archive within a build's worker budget.
+    pub fn read_with_jobs(mut input: impl BufRead, jobs: usize) -> Result<Self, String> {
         // Even a one-byte BufRead window suffices: 0x1f cannot begin JSON.
         // Check the decoded trailer and gzip CRC before accepting the index.
         if input.fill_buf().map_err(|e| e.to_string())?.first() == Some(&0x1f) {
-            Self::read_jsonl(std::io::BufReader::new(flate2::bufread::MultiGzDecoder::new(input)))
+            Self::read_jsonl(std::io::BufReader::new(flate2::bufread::MultiGzDecoder::new(input)), jobs)
         } else {
-            Self::read_jsonl(input)
+            Self::read_jsonl(input, jobs)
         }
     }
 
-    /// QIDX v8 has slot claims but no independent code witnesses. Read the
-    /// source record under the normal framing limits, skipping function data.
-    fn read_metadata(mut input: impl BufRead) -> Result<(Self,String), String> {
+    /// QIDX v9 has slot claims but no independent code witnesses or ELF
+    /// markers. Project just the latter from split-image function records.
+    fn read_metadata(mut input: impl BufRead) -> Result<(Self, String, BTreeSet<Pc>), String> {
+        use serde::de::IgnoredAny;
         #[derive(Deserialize)]
-        struct Metadata {
-            kind: String, version: Option<u32>, header: Option<Header>, query_digest: Option<String>,
-            tables: Option<Vec<DispatchTable>>, entries: Option<Vec<Pc>>,
+        struct Marker {
+            entry: Pc,
+            #[serde(default, with = "compact::diagnostics")]
+            diagnostics: Vec<String>,
         }
-        fn first(input: impl BufRead) -> Result<(Index,String), String> {
+        type Metadata = Record<Header, IgnoredAny, IgnoredAny, Option<Marker>, Export, IgnoredAny, Vec<DispatchTable>, Vec<Pc>>;
+        fn metadata<const SPLIT: bool>(bytes: &[u8]) -> serde_json::Result<Metadata> {
+            // Avoid buffering the large function and replay payloads. Never
+            // skip an export record, including noncanonical JSON spellings.
+            #[derive(Deserialize)]
+            struct Envelope<'a> { #[serde(borrow)] kind: Cow<'a, str> }
+            #[derive(Deserialize)]
+            struct Function { data: Marker }
+            let function = || Ok(Record::Function { data: Some(serde_json::from_slice::<Function>(bytes)?.data) });
+            if SPLIT && bytes.starts_with(br#"{"kind":"function","#) { return function(); }
+            match serde_json::from_slice::<Envelope<'_>>(bytes)?.kind.as_ref() {
+                "function" if SPLIT => function(),
+                "function" | "component" | "component_part" | "object" | "reuse" => Ok(Record::Function { data: None }),
+                _ => serde_json::from_slice(bytes),
+            }
+        }
+        fn first(input: impl BufRead) -> Result<(Index, String, BTreeSet<Pc>), String> {
             let mut rows = Records::<_,Metadata>::new(input);
-            let Some((Metadata { kind, version: Some(version), header: Some(header), query_digest:Some(proof), .. }, _)) = rows.next()? else {
+            rows.parse = metadata::<false>;
+            let Some((Record::Header { version, header, query_digest: proof, .. }, _)) = rows.next()? else {
                 return Err("missing index header".into());
             };
-            if kind != "header" { return Err("missing index header".into()); }
             check_schema_version(version)?;
+            if header.semantic_contract.admission.elf_views_sha256.is_some() { rows.parse = metadata::<true>; }
+            let mut marked = BTreeSet::new();
             let mut index = Index { version, header, ..Default::default() };
-            if !index.header.semantic_contract.linked_exports.is_empty() {
-                while let Some((r,_)) = rows.next()? {
-                    match r.kind.as_str() {
-                        "end" => break,
-                        "linked_dispatch" => {
-                            index.linked_dispatch = r.tables.ok_or("missing linked tables")?;
-                            index.linked_dispatch_entries = r.entries.ok_or("missing linked code witnesses")?;
-                        }
-                        _ => continue,
+            let mut count = 0;
+            loop {
+                let (r,_) = rows.next()?.ok_or("missing index trailer")?;
+                match r {
+                    Record::End { .. } => break,
+                    Record::LinkedDispatch { tables, entries } => {
+                        if tables.is_empty() || !index.linked_dispatch.is_empty() { return Err("empty or duplicate linked dispatch record".into()); }
+                        index.linked_dispatch = tables;
+                        index.linked_dispatch_entries = entries;
                     }
-                    break;
+                    Record::Exports { image, symbols, tables } => {
+                        if index.exports.is_some() { return Err("index carries two export tables".into()); }
+                        count = symbols;
+                        index.exports = Some(ExportTable { image, symbols: Vec::new(), tables });
+                    }
+                    Record::Export { data } => {
+                        let table = index.exports.as_mut().ok_or("missing export table")?;
+                        if table.symbols.len() == count { return Err("too many export records".into()); }
+                        table.symbols.push(data);
+                    }
+                    Record::Header { .. } => return Err("repeated index header".into()),
+                    Record::Function { data: Some(row) } => {
+                        if row.diagnostics.iter().any(|d| d == STATIC_ONLY_READS) { marked.insert(row.entry); }
+                    }
+                    Record::Object { .. } | Record::Function { data: None } | Record::Reuse { .. } | Record::Component { .. }
+                    | Record::ComponentPart { .. } => {}
                 }
             }
-            Ok((index,proof))
+            if index.exports.as_ref().is_some_and(|t| t.symbols.len() != count) || rows.trailing()? {
+                return Err("invalid index trailer or export count".into());
+            }
+            Ok((index,proof,marked))
         }
         if input.fill_buf().map_err(|e| e.to_string())?.first() == Some(&0x1f) {
             first(std::io::BufReader::new(flate2::bufread::MultiGzDecoder::new(input)))
@@ -2318,8 +2505,10 @@ impl Index {
         }
     }
 
-    fn read_jsonl(input: impl BufRead) -> Result<Self, String> {
+    fn read_jsonl(input: impl BufRead, jobs: usize) -> Result<Self, String> {
         let mut records = Records::<_>::new(input);
+        records.jobs = jobs;
+        records.parse = decode_record;
         let within_rows = |remaining: usize| {
             if remaining < TRAILER_ALLOWANCE { Err("index exceeds total byte limit".to_owned()) } else { Ok(()) }
         };
@@ -2332,6 +2521,11 @@ impl Index {
         // How many export and component records the heads announce.
         let (mut exports, mut components) = (0, 0);
         let mut fragments = String::new();
+        // A shared pre-join row must see the published marker even when
+        // fitting moved it into the trailer. Keep both partitions encoded
+        // until all function rows have their canonical flags.
+        let mut pending = [Vec::new(), Vec::new()];
+        let mut partition = 0;
         for line in 2.. {
             let Some((record, remaining)) = records.next()? else {
                 return Err("missing index trailer".into());
@@ -2343,7 +2537,7 @@ impl Index {
                 }
                 fragments.push_str(&json);
                 if !last { continue; }
-                let part = serde_json::from_str::<OwnedRecord>(&fragments).map_err(|e| e.to_string())?;
+                let part = decode_record(fragments.as_bytes()).map_err(|e| e.to_string())?;
                 fragments.clear();
                 if !matches!(part,Record::Component { .. }) { return Err("invalid component fragment".into()); }
                 part
@@ -2392,7 +2586,7 @@ impl Index {
                     };
                     if leaf {
                         let primary = index.reuse.as_mut().ok_or("a leaf reuse table precedes the primary table")?;
-                        if primary.components.len() != components || primary.leaf.is_some() {
+                        if pending[0].len() != components || primary.leaf.is_some() {
                             return Err("invalid leaf reuse table".into());
                         }
                         primary.leaf = Some(Box::new(table));
@@ -2400,23 +2594,20 @@ impl Index {
                         return Err("index carries two primary reuse tables".into());
                     }
                     components = announced;
+                    partition = usize::from(leaf);
                 }
                 Record::Component { data } => {
                     within_rows(remaining)?;
-                    let table = match index.reuse.as_mut() {
-                        Some(ReuseTable { leaf: Some(leaf), .. }) => leaf.as_mut(),
-                        Some(table) => table,
-                        None => return Err("a component record precedes its table's head".into()),
-                    };
-                    if table.components.len() == components {
+                    if index.reuse.is_none() { return Err("a component record precedes its table's head".into()); }
+                    if pending[partition].len() == components {
                         return Err("more component records than the table's head announces".into());
                     }
-                    table.components.push(data);
+                    pending[partition].push(data);
                 }
                 Record::End { objects, functions, delegation_truncated } => {
                     if objects != index.objects.len() || functions != index.functions.len()
                         || index.exports.as_ref().is_some_and(|table| table.symbols.len() != exports)
-                        || index.reuse.as_ref().is_some_and(|table| table.leaf.as_deref().unwrap_or(table).components.len() != components)
+                        || pending[partition].len() != components
                     {
                         return Err("index trailer counts do not match records".into());
                     }
@@ -2437,8 +2628,18 @@ impl Index {
                     for row in &mut index.functions {
                         row.delegation_truncated |= row.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED));
                     }
-                    index.validate()?;
-                    if query_digest != index.query_digest()? { return Err("query evidence digest disagrees with archive".into()); }
+                    if let Some(primary) = &mut index.reuse {
+                        let tables = std::iter::once(&mut primary.components).chain(primary.leaf.iter_mut().map(|t| &mut t.components));
+                        for (table, encoded) in tables.zip(pending) {
+                            let mut members = BTreeSet::new();
+                            table.reserve(encoded.len());
+                            for component in encoded {
+                                table.push(component.expand(&index.functions, index.exports.as_ref(), &mut members)?);
+                            }
+                        }
+                    }
+                    index.validate(jobs)?;
+                    if query_digest != index.query_digest(jobs)? { return Err("query evidence digest disagrees with archive".into()); }
                     return Ok(index);
                 }
                 Record::Header { .. } => return Err(format!("unexpected index header at line {line}")),
@@ -2457,11 +2658,12 @@ impl FunctionSummary {
 
     /// Combine independently admitted catalog and leaf-pass memberships.
     pub fn merge_method_slots(&mut self, slots: &mut Vec<(u64, u16)>, truncated: bool) {
+        let limit = if self.method_slots.len().max(slots.len()) > MAX_METHOD_SLOTS { MAX_RTTI_METHOD_SLOTS } else { MAX_METHOD_SLOTS };
         self.method_slots.append(slots);
         self.method_slots.sort_unstable();
         self.method_slots.dedup();
-        self.method_slots_truncated |= truncated || self.method_slots.len() > MAX_METHOD_SLOTS;
-        self.method_slots.truncate(MAX_METHOD_SLOTS);
+        self.method_slots_truncated |= truncated || self.method_slots.len() > limit;
+        self.method_slots.truncate(limit);
     }
 
     // A conditional writer is not evidence that the underlying word was
@@ -2594,7 +2796,7 @@ impl FunctionSummary {
                     g.block >= self.blocks || g.block == p.site.0 || g.register == p.register
                     || !(1..=64).contains(&g.width) || u128::from(g.value) >> g.width != 0
                     || !valid_reg(g.register, g.width) || p.guards[..i].iter().any(|h| h.block == g.block)))
-            || self.method_slots.len() > MAX_METHOD_SLOTS || !self.method_slots.is_sorted_by(|a, b| a < b)
+            || self.method_slots.len() > MAX_RTTI_METHOD_SLOTS || !self.method_slots.is_sorted_by(|a, b| a < b)
             || self.method_slots.iter().any(|&(base, slot)| base == 0 || !u128::from(base).is_multiple_of(step)
                 || usize::from(slot) >= dispatch::MAX_WORDS
                 || u128::from(base) + (u128::from(slot) + 1) * step > 1u128 << abi.pointer_width.bits())
@@ -2610,6 +2812,7 @@ impl FunctionSummary {
     }
 
     fn validate_fresh_writers<'a>(&self, header: &Header, lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Result<(), String> {
+        self.validate_proofs(header, &lookup)?;
         for site in self.indirect_sites.iter().flatten() {
             if let Some(origin) = &site.evidence.fresh
                 && !validate_escape(origin, site.evidence.linked_exports.first(), header, &lookup) {
@@ -2722,12 +2925,15 @@ impl FunctionSummary {
     fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
         function.validate_refs()?;
+        function.validate_proof_inventory(header)?;
         for footprint in [&self.direct_globals, &self.transitive_globals] {
             if !footprint.valid(&header.semantic_contract.memory_regions) {
                 return Err(format!("invalid global footprint in {}", self.entry));
             }
         }
         self.validate_global_closure(&header.semantic_contract.memory_regions, std::iter::empty())?;
+        if !self.returning_tails.is_sorted_by(|a,b| a.0 < b.0) || self.returning_tails.iter().any(|&(block,source,_)|
+            self.failure.is_some() || block >= self.blocks || source.0 != self.entry.0) { return Err("invalid returning tail".into()); }
         if !self.receiver_stores.is_empty() {
             let (_,abi) = query::register_model(header).ok_or("missing receiver ABI")?;
             let step = u64::from(dispatch::word_format(abi).0 / 8);
@@ -2752,7 +2958,8 @@ impl FunctionSummary {
                         TargetDerivation::All => false,
                         TargetDerivation::FoldedCall => site.kind != SiteKind::ComputedCall || site.origin != SiteOrigin::Constant
                             || site.targets.len() != 1 || site.block.is_none_or(|block| !self.has_call(block, site.targets[0], site.source))
-                            || site.completeness != Completeness::Exhaustive && site.evidence.boot_memory.is_none(),
+                            || site.completeness != Completeness::Exhaustive && site.evidence.boot_memory.is_none()
+                                && !(self.static_only_reads() && site.reason.as_deref() == Some("static_only_elf_reads")),
                         TargetDerivation::Subset(targets) => !targets.is_sorted_by(|a,b| a < b)
                             || targets.iter().any(|p| site.targets.binary_search(p).is_err()),
                     }) {
@@ -2766,8 +2973,20 @@ impl FunctionSummary {
         }
         if scopes.next().is_some() { return Err(format!("unbound receiver scope in {}",self.entry)); }
         function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
+        if self.method_slots.len() > MAX_METHOD_SLOTS && !header.semantic_contract.assumptions.vptr_immutable_post_ctor {
+            return Err("oversized method inventory without immutable vptr contract".into());
+        }
         function.validate_fields(query::register_model(header))?;
         function.validate_accesses(query::register_model(header))?;
+        if header.semantic_contract.admission.elf_views_sha256.is_some() {
+            if self.entry_coverage.is_some() || self.entry_witness.is_some()
+                || self.caller_ranges.as_ref().is_some_and(|c| c.callers_closed) {
+                return Err(format!("split ELF cannot certify caller coverage at {}", self.entry));
+            }
+            self.validate_static_only(self.calls.iter())?;
+        } else if self.static_only_reads() {
+            return Err(format!("static-only reads without split ELF views at {}", self.entry));
+        }
         function.validate_numeric(query::register_model(header))?;
         function.validate_dependencies()?;
         function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
@@ -2843,6 +3062,8 @@ impl FunctionSummary {
                 || evidence.linked_exports.iter().any(|e| {
                     let stamp = e.stamp;
                     !placed(stamp.table, &[e.entry.1, stamp.writer.1, stamp.store.1])
+                        || e.vptr_immutable_post_ctor && (!header.semantic_contract.assumptions.vptr_immutable_post_ctor
+                            || !stamp.returned || !stamp.open_call_preservation || stamp.offset != 0 || evidence.fresh.is_some())
                         || !(0..=65535).contains(&stamp.offset)
                         || stamp.stack_frame && !evidence.conditions.stack_frame
                         || stamp.open_call_preservation && !evidence.conditions.open_call_preservation
@@ -2994,16 +3215,11 @@ impl Index {
         Ok(windows)
     }
 
-    fn validate(&self) -> Result<(), String> {
-        self.validate_with(&BTreeMap::new())
-    }
-
-    fn validate_with(&self, fitted: &BTreeMap<Pc, FunctionSummary>) -> Result<(), String> {
+    fn validate(&self, jobs: usize) -> Result<(), String> {
         let header = &self.header;
         self.validate_directory()?;
         let mut entries = BTreeMap::new();
-        for original in &self.functions {
-            let function = fitted.get(&original.entry).unwrap_or(original);
+        for function in &self.functions {
             if entries.insert(function.entry, function).is_some() {
                 return Err(format!("duplicate index function entry {}", function.entry));
             }
@@ -3025,6 +3241,9 @@ impl Index {
             ownership::validate_catalog(entries.values().copied())?;
         }
         for &function in entries.values() {
+            if header.semantic_contract.admission.elf_views_sha256.is_some() {
+                function.validate_static_closure(|pc| entries.get(&pc).is_some_and(|f| f.static_only_reads()))?;
+            }
             function.validate_global_closure(&header.semantic_contract.memory_regions,
                 function.global_callees().map(|pc| entries.get(&pc).map(|row| &row.transitive_globals)))?;
             function.validate_fresh_writers(header, |pc| entries.get(&pc).copied())?;
@@ -3051,9 +3270,12 @@ impl Index {
                 }
                 let mut digests = BTreeSet::new();
                 let mut rows = BTreeMap::new();
-                for data in &table.components {
-                    data.validate_with_model(query::register_model(header),
-                        header.semantic_contract.assumptions.conservative_host_observations())?;
+                let checked = ordered_map(table.components.len(), jobs, |i| {
+                    table.components[i].validate_with_model(query::register_model(header),
+                        header.semantic_contract.assumptions.conservative_host_observations())
+                });
+                for (data, result) in table.components.iter().zip(checked) {
+                    result?;
                     if !digests.insert(&data.digest) {
                         return Err(format!("two component records share the digest {}", data.digest));
                     }
@@ -3075,7 +3297,8 @@ impl Index {
                         continue;
                     };
                     let omitted = f.field_deps_truncated && f.field_deps.is_empty();
-                    if row.return_range != f.return_range || row.returns != f.returns || row.returns_mode != f.returns_mode
+                    if row.static_only_reads() != f.static_only_reads()
+                        || row.return_range != f.return_range || row.returns != f.returns || row.returns_mode != f.returns_mode
                         || row.call_observations != f.call_observations || row.accesses != f.accesses
                         || row.field_payload_incomplete != f.field_payload_incomplete
                         || !(f.param_fields_truncated && f.param_fields.is_empty())

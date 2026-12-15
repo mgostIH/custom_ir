@@ -9,6 +9,8 @@ use ir_core::ast::Function;
 pub(in crate::whole) struct Facts {
     sources: BTreeSet<Address>,
     reads: BTreeMap<(Address, At), ObjectState>,
+    exclusive_receivers: Vec<(Address, BlockId, ir_analysis::codeptr::Conditions)>,
+    exclusive_results: Vec<(Address, BlockId, ir_analysis::codeptr::Conditions)>,
     pub(super) exports: BTreeMap<Address, ObjectState>,
 }
 
@@ -83,24 +85,39 @@ impl Transport<'_> {
             let Some(left) = budget.checked_sub(item.size.items) else { continue };
             budget = left;
             let Some(f) = load(owner) else { continue };
-            let env = fresh::Environment { regions: options.memory_regions, preservation: &|callee, publications| {
-                catalog[*indices.get(&callee)?].wire.preservation(publications, options.memory_regions, options.frame_contract)
-            }};
+            let env = fresh::Environment {
+                regions: options.memory_regions,
+                method: &|table, offset| {
+                    let slot = crate::dispatch::slot_index(offset, abi.pointer_width.bits())?;
+                    let run = joined.prefixes.get(&table)?;
+                    if !run.admitted() { return None; }
+                    run.words.get(slot).copied()
+                },
+                buffer: &|p| indices.get(&p.writer.into()).is_some_and(|&i| catalog[i].wire.binds_publication(p)),
+                preservation: &|callee, publications| {
+                    catalog[*indices.get(&callee)?].wire.preservation(publications, options.memory_regions, options.frame_contract)
+                },
+            };
             let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, &env, |a| sources.get(&a).cloned(), preserves, |callee| {
                 let item = &catalog[*indices.get(&callee)?];
                 let row = &item.wire;
                 let body = item.flow.as_ref()?;
                 if row.failure.is_some() || row.unmodeled_here || row.effects.host_observer || row.direct_inputs_incomplete
                     || row.effects_mode.is_some() || row.returns_mode.is_some() || row.proved_receipt || row.declared_here
-                    || body.exits.is_empty() || body.blocks.len() > 64 { return None; }
+                    || body.exits.is_empty() || body.blocks.len() > 512 { return None; }
                 budget = budget.checked_sub(item.size.items)?;
                 Some((body, load(callee)?))
             });
             if let Some(summary) = verified.forwarded { sources.insert(owner, Source::Forwarded(summary)); }
+            if !options.immutable_vtables.is_empty() {
+                self.facts.exclusive_receivers.extend(verified.exclusive_receivers.into_iter().map(|(id,c)| (owner,id,c)));
+                self.facts.exclusive_results.extend(verified.exclusive_results.into_iter().map(|(id,c)| (owner,id,c)));
+            }
             self.facts.reads.extend(verified.reads.into_iter().map(|(at, obj)| ((owner, at), obj)));
             let Some(result) = verified.returned else { continue };
             self.facts.sources.insert(owner);
-            if result.binding.is_none() && !result.stamps.is_empty() && options.exports.is_some_and(|set| set.contains(&owner)) {
+            if result.binding.is_none() && !result.stamps.is_empty() && options.exports.is_some_and(|set| set.contains(&owner))
+                && !catalog[*i].wire.static_only_reads() {
                 self.facts.exports.insert(owner, result.clone());
             }
             sources.insert(owner, Source::Factory(result));
@@ -112,6 +129,16 @@ impl Facts {
     /// Capture completed L1 walks before the resolver selects dispatch
     /// candidates. Replays regenerate these directories, never import them.
     pub(in crate::whole) fn record_checks(&self, catalog: &mut [CatalogEntry], indices: &BTreeMap<Address, usize>) {
+        for &(owner,id,conditions) in &self.exclusive_receivers {
+            if let Some(body) = &mut catalog[indices[&owner]].flow {
+                body.blocks[id.0 as usize].exclusive_receiver = Some(conditions);
+            }
+        }
+        for &(owner,id,conditions) in &self.exclusive_results {
+            if let Some(body) = &mut catalog[indices[&owner]].flow {
+                body.blocks[id.0 as usize].exclusive_result = Some(conditions);
+            }
+        }
         for (entry, object) in &self.exports {
             if object.origin.fresh_except_escaped_to.is_some() {
                 catalog[indices[entry]].wire.confined_return = Some(Box::new(crate::ownership::ConfinedReturn {

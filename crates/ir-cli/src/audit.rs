@@ -213,7 +213,6 @@ impl Request {
             }
             Mode::ArithmeticAnomalies => {
                 let image = bound.ok_or("arithmetic anomaly proofs require a matching guest image")?;
-                image.image.audit_boot_ranges(session.header())?;
                 // CLI and MCP both prove against the machine image alone.
                 // A server's project may label the index, not change SAT premises.
                 if image.project_data.is_some() {
@@ -231,6 +230,9 @@ impl Request {
                     report.div_zero_count, report.div_zeros.len()).map_err(|e| e.to_string())?;
                 writeln!(out, "Lift attempts: {}/{}; prefiltered: {}{}", report.lift_attempts, report.max_lift_attempts,
                     report.prefiltered, if report.lift_limit_reached { " (attempt cap reached)" } else { "" }).map_err(|e| e.to_string())?;
+                for (start, end) in &report.boot_rodata {
+                    writeln!(out, "Immutable boot premise [{start:#x}, {end:#x})").map_err(|e| e.to_string())?;
+                }
                 for pc in &report.inspected { writeln!(out, "Inspected {pc}").map_err(|e| e.to_string())?; }
                 if !report.numeric_admitted {
                     writeln!(out,"Index numeric facts withheld: analysis assumptions, immutable bytes or code admission differ").map_err(|e|e.to_string())?;
@@ -374,6 +376,8 @@ struct BranchReport {
     inspected: Vec<Pc>,
     range_inspections: Vec<(Pc,bool)>,
     numeric_admitted: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    boot_rodata: Vec<(u64, u64)>,
     conditional_edges: Vec<ConditionalEdge>,
     conditional_attempts: usize,
     conditional_edge_count: usize,
@@ -431,11 +435,12 @@ struct RomTableReport {
     ram_targets: Vec<RomTableHit>,
 }
 
-fn admits_numeric(index: &ir_index::Index, image: &BoundImage<'_, '_>) -> Result<bool, String> {
+fn admits_numeric(index: &ir_index::Index, image: &BoundImage<'_, '_>, boot: Option<&image_bytes::VerifiedBoot<'_>>) -> Result<bool, String> {
     let contract = &index.header.semantic_contract;
-    Ok(check::numeric_assumptions(contract,image.image.placement(),false,false)
+    let placement = boot.map_or_else(|| image.image.placement(), |b| b.placement);
+    Ok(check::numeric_assumptions(contract,placement,false,false)
         && (!matches!(image.image,Image::Real { .. }) || image.cartridge.is_some())
-        && image.audit_admission()? == Some(contract.admission))
+        && image.audit_admission(boot)? == Some(contract.admission))
 }
 
 fn rom_tables(
@@ -444,8 +449,9 @@ fn rom_tables(
 ) -> Result<RomTableReport, String> {
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
-    let boot = image.image.audit_boot_ranges(&index.header)?;
-    let numeric_admitted = admits_numeric(index,image)?;
+    let verified = image.image.audit_boot_ranges(&index.header)?;
+    let numeric_admitted = admits_numeric(index,image,verified.as_ref())?;
+    let boot = &index.header.semantic_contract.boot_rodata;
     let candidates = rom_table_candidates(index, &selected, numeric_admitted);
     let mut report = RomTableReport { max_oob_indices, boot_rodata: boot.to_vec(), ..Default::default() };
     for c in candidates {
@@ -510,13 +516,15 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     max_functions: usize, max_ticks: u64, limit: usize) -> Result<BranchReport, String> {
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
+    let boot = image.image.audit_boot_ranges(&index.header)?;
+    let numeric_admitted = admits_numeric(index,image,boot.as_ref())?;
     let by_entry: BTreeMap<_,_> = index.functions.iter().map(|f| (f.entry,f)).collect();
     let mut functions: Vec<_> = index.functions.iter().filter(|f| selected.is_empty() || selected.contains(&f.entry)).collect();
-    let numeric_admitted = admits_numeric(index,image)?;
     functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, numeric_admitted && f.caller_ranges.is_none(), f.entry));
     if !selected.is_empty() && functions.len() != selected.len() { return Err("selector requires an indexed function body".into()); }
     let mut report = BranchReport { selected: functions.len(), max_functions, max_ticks,
-        numeric_admitted, max_lift_attempts: 4 * max_functions, ..Default::default() };
+        numeric_admitted, boot_rodata: index.header.semantic_contract.boot_rodata.clone(),
+        max_lift_attempts: 4 * max_functions, ..Default::default() };
     let budget = SolverBudget::new(Limits::default().max_calls, max_ticks);
     let exhausted = || matches!(budget.remaining(), (0, _) | (_, 0..=3));
     let policy = prune::Budget::default();
@@ -540,7 +548,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
         // visits to this body by a callee or any of its descendants.
         let conditional_call = f.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct);
         let settings = BoundOptions { limits: policy.per_site, private_stack: conditional_call, ..Default::default() };
-        let result = image.with_budget(address, settings, &budget, |subject| {
+        let result = image.with_budget(address, settings, &budget, boot.as_ref(), |subject| {
             if subject.entry != Some(address) { return Err("lifted entry context does not match index".into()); }
             if !conditional_call && subject.prepared.frame().is_some() {
                 return Err("unconditional audit requires flat memory".into());

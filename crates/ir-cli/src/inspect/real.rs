@@ -70,8 +70,7 @@ pub(crate) fn cartridge_map<'a>(cartridge: &ExecutableRom<'_, 'a>, catalog: &BTr
 }
 
 pub(crate) fn cartridge_admission(cartridge: &ExecutableRom<'_, '_>, spans: &[(u64,&[u8])]) -> ir_index::ImageAdmission {
-    super::DecodeAdmission { ranges: &cartridge_code(cartridge), scopes: &cartridge_scopes(&cartridge.function_catalog()) }
-        .capture(spans, None)
+    ir_index::ImageAdmission::from_scoped_ranges(&cartridge_code(cartridge), &cartridge_scopes(&cartridge.function_catalog()), spans)
 }
 
 /// ELF data symbols as index names for observations, not bounds or types.
@@ -184,12 +183,12 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             return super::index::build(out,options,super::index::Input {target:Target::Gba,abi:&AAPCS,
                 verified_entry: &|at| catalog.contains_key(&at),
                 entry_coverage:false,
-                decode_admission: super::DecodeAdmission { ranges: &code, scopes: map.scopes() },
+                decode_admission: super::DecodeAdmission { ranges: &code, scopes: map.scopes(), ..Default::default() },
                 image,roots,names:&catalog_names,objects:object_names(&cartridge),start:started,extent:(0,0),exports:Vec::new(),imports:Vec::new(),dispatch_data:&[],data_ranges:&spans,initial_data:&[],leaf_vtables:None,rtti_truncated:false,local_tables:None},true,
                 |root, at| map.decode_scoped(root, at, lifter));
         }
         let selection = selection.ok_or("no ELF entries selected; use --symbol NAME or --entry ADDR")?;
-        let scoped = super::executable::scoped_pseudo(options, callee_index.is_some());
+        let scoped = callee_index.is_some() && super::executable::compact_pseudo(options);
         let map = cartridge_map(&cartridge, &catalog, scoped)?;
         super::inspect_static(out, options, Inspection {
             label: QUERY_LABEL, target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
@@ -198,7 +197,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 digest: Some(&digest), mappings: &mappings, readonly: cartridge.readonly(),
                 placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM },
             },
-            decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: map.scopes() }),
+            decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: map.scopes(), ..Default::default() }),
             initial_data: &[],
             frame: FrameContract::AbiPrivateLocals,
             index: callee_index.as_ref(),

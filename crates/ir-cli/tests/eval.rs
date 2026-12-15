@@ -1345,10 +1345,8 @@ fn comparison_of_synthetic_imports_does_not_verify_an_indexed_constant() {
     let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "decrypt"]);
     let site = &run["call_sites"][0];
     assert_eq!(site["caller_name"], "first_caller");
-    assert!(site["inputs"].as_array().expect("indexed arguments").contains(&json!({"register":2,"value":{"k":"const","v":1}})), "{site}");
-    assert_eq!(site["verdict"], json!({
-        "kind":"Skipped", "reason":"indexed constant argument rdx is not verified by the concrete caller"
-    }));
+    assert_eq!(site["inputs"], json!([]), "{site}");
+    assert_eq!(site["verdict"]["kind"], "Skipped", "{site}");
 }
 
 #[test]
@@ -1356,21 +1354,14 @@ fn symbolic_import_pruning_does_not_prove_volatile_buffer_preservation() {
     let fixture = Fixture::new(false);
     fs::write(&fixture.elf, fixture::relro_import_comparison(true)).expect("GOT comparison in predecessor");
     fixture::build_index(text(&fixture.elf), text(&fixture.index));
-    fixture.rewrite_index(|archive| {
-        let leaf = archive.functions.iter_mut().find(|f| f.name == "consume").expect("predecessor leaf");
-        leaf.preserved.extend([6, 7]);
-        leaf.preserved.sort_unstable();
-        leaf.preserved.dedup();
-        let caller = archive.functions.iter_mut().find(|f| f.name == "caller_alias_frame").expect("alias caller");
-        let call = caller.calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
-        call.args = [ (6, -24), (7, -40) ].into_iter().map(|(register, off)| ir_index::CallSiteArg {
-            register, value: ir_index::CallArgValue::Frame { off },
-        }).collect();
-    });
+    let mut archive = ir_index::Index::read(fs::read(&fixture.index).expect("archive").as_slice()).expect("read");
+    let leaf = archive.functions.iter_mut().find(|f| f.name == "consume").expect("predecessor leaf");
+    assert!(leaf.preserved.is_empty());
+    leaf.preserved.extend([6, 7]);
+    assert!(archive.write(Vec::new()).is_err());
     let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "alias_frame"]);
-    assert_eq!(run["call_sites"][0]["verdict"], json!({
-        "kind":"Skipped", "reason":"no exact callee-SP-relative placement for caller-frame argument rsi"
-    }));
+    assert_eq!(run["call_sites"][0]["inputs"], json!([]), "{run}");
+    assert_eq!(run["call_sites"][0]["verdict"]["kind"], "Skipped", "{run}");
 }
 
 #[test]

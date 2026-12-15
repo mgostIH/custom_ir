@@ -58,6 +58,13 @@ class LocalElfSymbols(unittest.TestCase):
         self.assertIn(placed, bind(index, pack, True, elf=elf)[1])
         with gzip.open(index, "wt", encoding="utf-8") as out:
             out.write(json.dumps({"kind": "header", "version": INDEX_VERSION - 1}) + "\n")
+        with self.assertRaisesRegex(ValueError, rf"unsupported index version {INDEX_VERSION - 1} \(expected {INDEX_VERSION}\)"):
+            bind(index, pack)
+
+    def test_rejects_float_schema_even_when_numerically_equal(self):
+        index, pack, _, _ = self.fixture()
+        with gzip.open(index, "wt", encoding="utf-8") as out:
+            out.write(json.dumps({"kind": "header", "version": float(INDEX_VERSION)}) + "\n")
         with self.assertRaisesRegex(ValueError, "unsupported index version"):
             bind(index, pack)
 

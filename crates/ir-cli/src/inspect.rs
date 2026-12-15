@@ -43,16 +43,37 @@ impl Target {
 struct DecodeAdmission<'a> {
     ranges: &'a [ir_analysis::project::CodeRange],
     scopes: &'a [(ir_analysis::Pc, u64, u64)],
+    numeric_readonly: Option<&'a [(u64, &'a [u8])]>,
+    elf: Option<&'a crate::elf::Executable>,
 }
 
 impl<'a> DecodeAdmission<'a> {
     fn ranges(ranges: &'a [ir_analysis::project::CodeRange]) -> Self {
-        Self { ranges, scopes: &[] }
+        Self { ranges, ..Self::default() }
     }
 
-    fn capture(self, readonly: &[(u64, &[u8])], project: Option<&Project>) -> ir_index::ImageAdmission {
-        let restricted = project.filter(|project| !project.manifest.code.is_empty()).map(|project| project.intersect_code(self.ranges));
-        ir_index::ImageAdmission::from_scoped_ranges(restricted.as_deref().unwrap_or(self.ranges), self.scopes, readonly)
+    fn code(self, project: Option<&Project>) -> std::borrow::Cow<'a, [ir_analysis::project::CodeRange]> {
+        match project.filter(|p| !p.manifest.code.is_empty()) {
+            Some(p) => std::borrow::Cow::Owned(p.intersect_code(self.ranges)),
+            None => std::borrow::Cow::Borrowed(self.ranges),
+        }
+    }
+
+    /// Recording the archive's actual inputs does not grant permission to
+    /// consume them. In particular an empty concrete view has a real digest
+    /// representation but cannot certify indexed register dataflow.
+    fn capture(self, readonly: &[(u64, &[u8])], code: &[ir_analysis::project::CodeRange]) -> ir_index::ImageAdmission {
+        let admission = ir_index::ImageAdmission::from_scoped_ranges(code, self.scopes, readonly);
+        self.numeric_readonly.map_or(admission, |spans| admission.with_eval_readonly(spans))
+    }
+
+    fn register_admission(self, readonly: &[(u64, &[u8])], project: Option<&Project>) -> Option<ir_index::ImageAdmission> {
+        let code = self.code(project);
+        if let Some(elf) = self.elf {
+            let concrete = if elf.split_readonly() { self.numeric_readonly? } else { readonly };
+            if !elf.admits_numeric(&code, concrete) { return None; }
+        }
+        Some(self.capture(readonly, &code))
     }
 }
 
@@ -76,6 +97,16 @@ struct Inspection<'a> {
 }
 
 impl<'a> Inspection<'a> {
+    // Keep the dispatch view for matching the snapshot contract. Never
+    // substitute its synthetic bindings into the compact listing itself.
+    fn report_image(self, options: &Options) -> Image<'a> {
+        let mut image = self.image;
+        if executable::compact_pseudo(options) && let Some(concrete) = self.decode_admission.and_then(|a| a.numeric_readonly) {
+            image.readonly = concrete;
+        }
+        image
+    }
+
     fn project(self, options: &'a Options) -> Option<&'a Project> {
         self.resources.and_then(|r| r.project).or(options.project.as_ref())
     }
@@ -191,13 +222,15 @@ fn inspect_static_with_audit(
         .as_ref().map_err(Clone::clone)?;
     let indexed_roots = options.root_only && module.index.is_some() || options.directional_or_specialized();
     let limits = root_limits(options.limits, roots, indexed_roots);
-    let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled, local_tables };
+    let tails = ir_analysis::discover::Tails { starts, contract: frame, enabled: tails_enabled, local_tables, numeric_readonly: None };
     if let Some(audit) = audit {
         let [entry] = *roots else { return Err("L3 explanation requires exactly one root".into()); };
         return audit.run(l3_audit::Source { entry, abi, view: IrView::Canonical, readonly: image.readonly,
             project, bodies: &declared.bodies, limits, tails, resolve_indirect, restrict_support: true }, decode);
     }
-    let mut lift = SpecializationLift::new(Inspection { frame, ..module }, options);
+    let module = Inspection { image, frame, ..module };
+    let image = module.report_image(options);
+    let mut lift = SpecializationLift::new(module, options);
     let mut resolver = PathSatResolver::default();
     let mut discover_decode = |root, at| {
         if indexed_roots && !roots.contains(&root) { return Ok(None); }
@@ -219,7 +252,7 @@ fn inspect_static_with_audit(
     };
     discovered.diagnostics.retain(|d| !lift.status_guard(d));
     discovered.mark_proved_receipts(proved.bodies.keys().copied());
-    report_discovery(out, options, Inspection { image, frame, ..module }, &discovered, declared, decode, aligned)
+    report_discovery(out, options, module, &discovered, declared, decode, aligned)
 }
 
 struct SpecializationLift {
@@ -279,7 +312,8 @@ fn report_discovery(
     mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     aligned: bool,
 ) -> Result<(), String> {
-    let Inspection { label, target, abi, names, roots, image, frame, index: callee_index, .. } = module;
+    let Inspection { label, target, abi, names, roots, frame, index: callee_index, .. } = module;
+    let image = module.report_image(options);
     let project = module.project(options);
     let view = match options.view {
         View::Canonical => IrView::Canonical,
@@ -367,7 +401,7 @@ fn report_discovery(
         proved_receipt_contracts: &declared.proved_contracts, proved_receipts: Some(&module.proved(options).receipts),
         assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
         register_admission: callee_index.filter(|_| options.format == Format::Pseudo)
-            .and(module.decode_admission).map(|admission| admission.capture(image.readonly, project)),
+            .and(module.decode_admission).and_then(|admission| admission.register_admission(module.image.readonly, project)),
         register_declarations: &declared.identities,
         assume_aligned_loads: aligned && matches!(target, Target::Gba), ..Default::default() };
     if options.emit_ir && options.format == Format::Text && options.slices.is_empty() {

@@ -316,12 +316,19 @@ impl Graph {
     }
 
     pub(crate) fn build(index: &Index, ordinals: &[usize]) -> Self {
+        Self::build_with_jobs(index, ordinals, crate::archive_jobs())
+    }
+
+    pub(crate) fn build_with_jobs(index: &Index, ordinals: &[usize], jobs: usize) -> Self {
         let row = |slot:usize| &index.functions[ordinals[slot]];
         let abi = super::register_model(&index.header).map(|(_,abi)| abi);
         let mut graph = Self { numeric:crate::numeric::Directory::build(index,ordinals,abi), ..Self::default() };
         let bits = abi.map_or(64, |a| a.pointer_width.bits());
         let mut incoming = BTreeMap::<usize,Vec<Site>>::new();
         let mut work = MAX_LINKS * 4;
+        // Empty adjacency is a claim too. Commit every row, not just
+        // rows for which a dependency happened to be recovered.
+        graph.proofs = crate::ordered_map(ordinals.len(), jobs, |i| crate::session::sha256::serialized(row(i)));
         for owner in 0..ordinals.len() {
             let f = row(owner);
             graph.work_truncated |= f.field_deps_truncated || f.param_fields_truncated || f.method_slots_truncated || f.call_args_truncated;
@@ -332,13 +339,16 @@ impl Graph {
                 || f.calls.iter().any(|e| e.kind.independent_target() || e.kind == crate::EdgeKind::DirectExternal)
                 || f.indirect_sites.iter().flatten().any(|s| s.kind == crate::SiteKind::ComputedCall
                     || s.completeness != crate::Completeness::Exhaustive);
-            // Empty adjacency is a claim too. Commit every row, not just
-            // rows for which a dependency happened to be recovered.
-            graph.proofs.push(crate::session::sha256::serialized(f));
-            for &(_, target, _) in &f.call_facts.direct {
+            let mut add_caller = |target| {
                 if let Ok(slot) = ordinals.binary_search_by_key(&target, |&j| index.functions[j].entry) {
                     graph.incoming.push((slot,owner));
                 }
+            };
+            if index.header.semantic_contract.admission.elf_views_sha256.is_some() {
+                // Failed rows can retain a direct edge without canonical facts.
+                f.global_callees().for_each(add_caller);
+            } else {
+                for &(_, target, _) in &f.call_facts.direct { add_caller(target); }
             }
             for (i,c) in f.calls.iter().enumerate().filter(|(_,c)| c.kind.is_direct()) {
                 if work == 0 { graph.work_truncated = true; break; }

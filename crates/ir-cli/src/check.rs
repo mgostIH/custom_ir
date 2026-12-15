@@ -38,7 +38,7 @@ use ir_sat::{
 };
 
 use crate::inspect::executable::{self, Kind, PeDecoder};
-use crate::image_bytes::Image;
+use crate::image_bytes::{Image, VerifiedBoot};
 
 pub const USAGE: &str = "\
 Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR] | --n64 PATH --entry ADDR
@@ -513,7 +513,7 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<ReportSta
         Source::Ir(None) => unreachable!("inline IR is already parsed"),
         Source::N64 { rom, entry, project, aligned } => {
             let root = crate::n64::check_root(rom, entry, *project, *aligned, discovery_limits(true))?;
-            with_n64_subject(options, root, |subject| report(out, options, subject))
+            with_n64_subject(options, root, None, |subject| report(out, options, subject))
         }
         Source::Executable { kind, path, root, base, assume_default_mxcsr } => {
             let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -580,16 +580,17 @@ pub(super) fn check_inline(out: &mut impl Write, (function, names): (Function, N
     report_standalone(out, &options, function, names)
 }
 
-fn with_n64_subject<T>(options: &Options<'_>, root: crate::n64::CheckRoot,
+fn with_n64_subject<T>(options: &Options<'_>, root: crate::n64::CheckRoot, boot: Option<&VerifiedBoot<'_>>,
     use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let crate::n64::CheckRoot { function: f, entry: root, digest, provenance, reentry_call,boot_entry,mapping,admission } = root;
-    let image = ReadOnlyImage::new(&[])?;
+    let image = ReadOnlyImage::new(boot.map_or(&[][..], |b| &b.spans))?;
     let prepared = PreparedFunction::new(Cow::Owned(f), &image, options.private_stack.then_some(&O32), options.ordinary_ram)?;
     let aligned = options.source.aligned();
     let subject = Subject { label: format!("N64 {:#018x} sha1={digest} aligned_loads={aligned}", root.pc),
         entry: Some(root), image_sha1: Some(digest), admission:Some(admission), prepared, names: None, provenance, reentry_call,
-        placement:ir_index::ImagePlacement::MappedBoot { entry:boot_entry, memory:ir_index::BootMemory::Mutable }, boot_mapping:Some(mapping),
+        placement:boot.map_or(ir_index::ImagePlacement::MappedBoot { entry:boot_entry, memory:ir_index::BootMemory::Mutable }, |b| b.placement),
+        boot_mapping:Some(mapping),
         redirected_calls: Vec::new(),
         inlined: Vec::new(), summarized: Vec::new(), retained: Vec::new(), windows: Vec::new(),
         trampolines: BTreeMap::new(), guarded_calls: None, receipts: Vec::new() };
@@ -633,7 +634,7 @@ impl BoundImage<'_, '_> {
 
     /// The arithmetic lifter uses concrete loader bytes, not the static
     /// import model. Compute this once, outside the per-function budget.
-    pub(super) fn audit_admission(&self) -> Result<Option<ir_index::ImageAdmission>,String> {
+    pub(super) fn audit_admission(&self, boot: Option<&VerifiedBoot<'_>>) -> Result<Option<ir_index::ImageAdmission>,String> {
         Ok(match self.image {
             Image::Elf(image) => LoadedExecutable::Elf(image).admission(None,&crate::eval::concrete_readonly(self.image)),
             Image::Pe(image) => LoadedExecutable::Pe(image).admission(None,&crate::eval::concrete_readonly(self.image)),
@@ -641,11 +642,7 @@ impl BoundImage<'_, '_> {
                 let cartridge = self.cartridge.ok_or("numeric facts require a matched cartridge ELF and ROM")?;
                 Some(cartridge_admission(cartridge,cartridge.readonly()))
             }
-            Image::N64 { image,.. } => {
-                let span = image.kernel_range();
-                Some(ir_index::ImageAdmission::from_ranges(&[ir_analysis::project::CodeRange {
-                    context:arch_mips::MIPS.0,start:span.start,end:span.end }],&[]))
-            }
+            Image::N64 { .. } => boot.filter(|b| !b.spans.is_empty()).map(|b| b.admission),
         })
     }
 
@@ -671,6 +668,7 @@ impl BoundImage<'_, '_> {
 
     /// Keep discovery and all projections for an index prefix on one allowance.
     pub(super) fn with_budget<T>(&self, entry: Address, settings: BoundOptions, budget: &SolverBudget,
+        boot: Option<&VerifiedBoot<'_>>,
         use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
     ) -> Result<T, String> {
         let thumb = matches!(self.image, Image::Real { .. }) && entry.context == arch_gba::THUMB;
@@ -697,11 +695,10 @@ impl BoundImage<'_, '_> {
                 }, use_subject);
         }
         if let Image::N64 { image, .. } = self.image {
-            let root = crate::n64::check_loaded_root_with_hook(
-                image, &root, self.project_data, options.source.aligned(), discovery_limits(true), false,
-                Some(crate::audit::mark_div_zero_guards),
+            let root = crate::n64::check_loaded_root(
+                image, &root, self.project_data, options.source.aligned(), discovery_limits(true), false, boot,
             )?;
-            return with_n64_subject(&options, root, use_subject);
+            return with_n64_subject(&options, root, boot, use_subject);
         }
         self.prepare_subject(&options, false, use_subject)
     }
@@ -754,8 +751,8 @@ impl BoundImage<'_, '_> {
             }
             Image::N64 { image, .. } => {
                 let BoundRoot::Auto(target) = root else { return Err("N64 requires a raw entry selector".into()); };
-                let root = crate::n64::check_loaded_root(image, target, self.project_data, aligned, discovery_limits(true), phase)?;
-                with_n64_subject(options, root, use_subject)
+                let root = crate::n64::check_loaded_root(image, target, self.project_data, aligned, discovery_limits(true), phase, None)?;
+                with_n64_subject(options, root, None, use_subject)
             }
         }
     }
@@ -776,15 +773,17 @@ impl LoadedExecutable<'_> {
         };
         let clipped = project.filter(|p| !p.manifest.code.is_empty()).map(|p| p.intersect_code(&ranges));
         let admitted = clipped.as_deref().unwrap_or(&ranges);
-        // Replay refuses instructions overlapping synthetic loader bytes.
-        // A digest of nominal code ranges alone does not encode those holes.
-        if admitted.iter().any(|r| {
-            let len = (r.end-r.start) as usize;
-            match self {
-                Self::Elf(image) => image.overlaps_unverified_bytes(r.start,len),
-                Self::Pe(image) => image.overlaps_import_slot(r.start,len),
+        if let Self::Pe(image) = self
+            && admitted.iter().any(|r| image.overlaps_import_slot(r.start, (r.end-r.start) as usize)) { return None; }
+        if let Self::Elf(image) = self {
+            if !image.admits_numeric(admitted, spans) { return None; }
+            if image.split_readonly() {
+                let static_spans = image.readonly();
+                let dispatch = project_spans(project, &static_spans);
+                return Some(ir_index::ImageAdmission::from_scoped_ranges(admitted, &scopes, &dispatch)
+                    .with_eval_readonly(spans));
             }
-        }) { return None; }
+        }
         Some(ir_index::ImageAdmission::from_scoped_ranges(admitted,&scopes,spans))
     }
 }
@@ -792,13 +791,7 @@ impl LoadedExecutable<'_> {
 fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bool,
     loaded: LoadedExecutable<'_>, (phase, project): (bool, Option<&Project>), use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let admission = if options.caller_index.is_some() {
-        let spans = match &loaded {
-            LoadedExecutable::Elf(image) => image.eval_readonly(),
-            LoadedExecutable::Pe(image) => image.eval_readonly(),
-        };
-        loaded.admission(project,&project_spans(project,&spans))
-    } else { None };
+    let use_ranges = options.caller_index.is_some();
     let mxcsr_note = if mxcsr { crate::elf::DEFAULT_MXCSR_NOTE } else { "" };
     let label = |kind: Kind, entry: Address, functions: &BTreeMap<Address, (String, u64)>, digest: &str| {
         let name = functions.get(&entry)
@@ -811,8 +804,9 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
                 ElfRoot::Symbol(name) => executable::elf_symbol(image, name)?,
                 ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
             };
-            let spans = image.readonly();
+            let spans = if use_ranges { image.eval_readonly() } else { image.readonly() };
             let spans = project_spans(project, &spans);
+            let admission = if use_ranges { loaded.admission(project, &spans) } else { None };
             let lifter = crate::elf::analysis_lifter(mxcsr);
             with_executable_subject(options, entry, Kind::Elf.target().abi(), &spans,
                 (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.placement(), admission), (phase, project),
@@ -826,6 +820,9 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
             let spans = image.readonly();
             let spans = project_spans(project, &spans);
             let lifter = crate::pe::analysis_lifter(mxcsr);
+            let admission = if use_ranges {
+                loaded.admission(project, &project_spans(project, &image.eval_readonly()))
+            } else { None };
             let decoder = PeDecoder::new(image, &spans, &lifter, project)?;
             with_executable_subject(options, entry, Kind::Pe.target().abi(), &spans,
                 (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.placement(), admission), (phase, project),
@@ -842,7 +839,7 @@ fn with_executable_subject<T>(
     mut decode: impl FnMut(Address, Address) -> Result<Option<arch_common::Lifted>, String>,
     use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    if admission.is_some_and(|a| a.readonly_sha256 != ir_index::ImageAdmission::from_ranges(&[],spans).readonly_sha256) {
+    if admission.is_some_and(|a| a.eval_readonly_sha256 != ir_index::ImageAdmission::from_ranges(&[],spans).readonly_sha256) {
         return Err("caller-range assumptions disagree with concrete immutable bytes".into());
     }
     let limits = discovery_limits(true);

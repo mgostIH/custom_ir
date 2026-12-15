@@ -293,10 +293,17 @@ pub(crate) fn bound_trace_classes(image: &crate::image_bytes::Image) -> Result<B
     Ok(trace_classes(objects))
 }
 
-/// Indexed compact reports use the same decoder admission as indexing.
-/// Strict and unindexed reports retain their original L1 decode.
-pub(super) fn scoped_pseudo(options: &Options, indexed: bool) -> bool {
-    indexed && options.format == crate::format::Format::Pseudo && !options.pseudo_strict
+pub(super) fn compact_pseudo(options: &Options) -> bool {
+    options.format == crate::format::Format::Pseudo && !options.pseudo_strict
+}
+
+// Indexed compact listings need the dispatch bytes to reproduce the
+// archive digest, then analyze with the concrete subset (report_image).
+// Other pseudo listings, including strict L1, can use it from the outset.
+pub(super) fn elf_readonly<'a>(image: &'a elf::Executable, options: &Options, scoped: bool) -> Vec<(u64, &'a [u8])> {
+    if options.specialize.enabled() || !scoped && options.format == crate::format::Format::Pseudo {
+        image.eval_readonly()
+    } else { image.readonly() }
 }
 
 pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
@@ -310,7 +317,9 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let mut objects = std::mem::take(&mut image.objects);
             let lifter = elf::analysis_lifter(assume_mxcsr);
             let specializing = options.specialize.enabled();
-            let readonly = if specializing { image.eval_readonly() } else { image.readonly() };
+            let scoped = indexing || compact_pseudo(options) && options.index_file.is_some();
+            let readonly = elf_readonly(&image, options, scoped);
+            let numeric = if scoped { image.numeric_subset(options.project.as_ref()) } else { None };
             let mappings = image.mappings();
             let dispatch_data = readonly.iter().filter_map(|&(base, bytes)| {
                 let end = base.checked_add(bytes.len() as u64)?;
@@ -343,18 +352,17 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 data_range: &|base, stop| image.table_data_range(base, stop),
             };
             let ranges = image.decode_ranges();
-            let scoped = indexing || scoped_pseudo(options, options.index_file.is_some());
             let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
-                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes },
+                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, numeric_readonly: numeric.as_deref(), elf: Some(&image) },
                 entry_coverage:image.entry_coverage,
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
                 local_tables: Some(local_tables),
             }, |root, at| {
-                if specializing {
+                if specializing || indexing {
                     admitted_elf_decode(&image, root, at, &lifter)
                 } else if scoped { elf_decode(&image, root, at, &lifter) }
                 else { image.decode(at, None, &lifter) }
@@ -416,7 +424,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let scopes = image.decode_scopes();
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
-                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes },
+                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, ..Default::default() },
                 entry_coverage:false, // PE TLS and exception callbacks are not an exhaustive entry inventory.
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,

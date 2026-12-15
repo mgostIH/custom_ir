@@ -107,11 +107,12 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
     match image {
         Image::Elf(image) => {
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
-            let readonly = if options.specialize.enabled() { image.eval_readonly() } else { image.readonly() };
+            let scoped = executable::compact_pseudo(&options) && resources.index.is_some();
+            let readonly = executable::elf_readonly(image, &options, scoped);
             let mappings = image.mappings();
             let code = image.decode_ranges();
-            let scoped = executable::scoped_pseudo(&options, resources.index.is_some());
             let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
+            let numeric = if scoped { image.numeric_subset(resources.project) } else { None };
             let origin = origin.as_deref().expect("ELF origin");
             let names = executable::names(&image.functions, &image.imports);
             let lifter = crate::elf::analysis_lifter(mxcsr);
@@ -121,7 +122,8 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
             super::inspect_static_with_audit(out, &options, Inspection {
                 label: &executable::label(Kind::Elf, mxcsr), target: Target::X86, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
-                decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
+                decode_admission: scoped.then_some(super::DecodeAdmission { ranges: &code, scopes: &scopes,
+                    numeric_readonly: numeric.as_deref(), elf: Some(image) }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| executable::elf_start(image, at),
                 local_tables: Some(LocalTables {
@@ -152,7 +154,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
             super::inspect_static_with_audit(out, &options, Inspection {
                 label: &executable::label(Kind::Pe, mxcsr), target: Target::Win64, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
-                decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes }),
+                decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes, ..Default::default() }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.roots.contains(&at), local_tables: None, resources: resources_opt,
             }, |root, at| {
@@ -173,12 +175,12 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 let catalog = cartridge.function_catalog();
                 let mappings = real::cartridge_mappings(cartridge);
                 let code = real::cartridge_code(cartridge);
-                let scoped = executable::scoped_pseudo(&options, resources.index.is_some());
+                let scoped = resources.index.is_some() && executable::compact_pseudo(&options);
                 let map = real::cartridge_map(cartridge, &catalog, scoped)?;
                 return super::inspect_static_with_audit(out, &options, Inspection {
                     label: real::QUERY_LABEL, target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
                     image: ReportImage { origin: real::QUERY_ORIGIN, digest, placement, mappings: &mappings, readonly: cartridge.readonly() },
-                    decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: map.scopes() }),
+                    decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: map.scopes(), ..Default::default() }),
                     initial_data: &[], frame, index: resources.index,
                     starts: &|at| catalog.contains_key(&at), local_tables: None, resources: resources_opt,
                 }, |root, at| map.decode_scoped(root, at, lifter), true, aligned, audit);

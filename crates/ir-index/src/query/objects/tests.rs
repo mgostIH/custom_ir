@@ -291,9 +291,9 @@ fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), Str
     let mut missing = idx.clone();
     missing.functions[0].param_fields.pop();
     missing.functions[0].field_deps.pop();
-    assert!(missing.validate().is_err());
+    assert!(missing.validate(1).is_err());
     missing.functions[0].param_fields_truncated = true;
-    missing.validate()?;
+    missing.validate(1)?;
     assert_eq!(query(&missing,"--touches","0x9000+0x4",2)?["candidates"], json!([]));
     Ok(())
 }

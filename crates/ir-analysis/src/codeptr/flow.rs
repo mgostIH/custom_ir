@@ -17,6 +17,10 @@ mod stack;
 #[serde(deny_unknown_fields)]
 pub struct ExportFlow {
     pub entry: crate::Pc,
+    /// Conditional, non-fresh factory observations require the same L3
+    /// contract in both images. Never an allocator declaration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vptr_immutable_post_ctor: bool,
     pub extents: Vec<crate::memory::AccessExtent>,
     pub stamps: Vec<Stamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,6 +30,7 @@ pub struct ExportFlow {
 impl ExportFlow {
     /// Leaf admission can remove a provisional table after the ownership pass.
     pub fn sync_preserved_slots(&mut self) {
+        if self.stamps.is_empty() { self.vptr_immutable_post_ctor = false; }
         if let Some(e) = self.fresh.as_mut().and_then(|o| o.fresh_except_escaped_to.as_mut()) {
             e.slots_preserved.retain(|off| self.stamps.iter().any(|s| s.offset == *off));
         }
@@ -56,7 +61,8 @@ pub enum Blocker {
     PartialStackOverwrite, CallbackSlotOverwrite,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct At {
     pub block: BlockId,
     pub index: usize,
@@ -66,7 +72,8 @@ impl At {
     pub fn end(block: BlockId) -> Self { Self { block, index: usize::MAX } }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all="snake_case", deny_unknown_fields)]
 pub enum Base {
     Entry(RegId),
     Result(BlockId, RegId),
@@ -133,6 +140,19 @@ pub struct Block {
     pub machine_exit: Option<Address>,
     pub callee: Option<Address>,
     pub call_source: Option<Address>,
+    /// Actuals for the conditional lifetime walk, separate from ordinary
+    /// (must-alias) arguments. Includes non-this lanes of virtual transfers.
+    pub projected: Vec<(RegId, Projection)>,
+    /// The principal result on this exit is proved to be exactly zero,
+    /// not merely missing from the non-null path slice.
+    pub returns_null: bool,
+    /// The principal return equation dropped a null arm at this exit.
+    pub nullable_return: bool,
+    /// Unescaped, non-null ownership at the transfer, independently for
+    /// the first argument on entry and the principal result on return.
+    /// Populated only by the post-SCC freshness walk.
+    pub exclusive_receiver: Option<Conditions>,
+    pub exclusive_result: Option<Conditions>,
     pub arguments: Vec<(RegId, Path)>,
     pub target: Option<Path>,
     pub target_loss: Option<(Blocker, At)>,
@@ -142,9 +162,29 @@ pub struct Block {
     first_escape: usize,
 }
 
+/// Only a must binding can establish an update. A nullable binding may
+/// still destroy the object; an unresolved lane carries every possible root.
+pub enum Projection {
+    Exact(Path),
+    Nullable(Path),
+    Unresolved(Option<Vec<Base>>),
+}
+
 impl Block {
     pub fn argument(&self, reg: RegId) -> Option<Path> {
         self.arguments.iter().find(|(r, _)| *r == reg).map(|&(_, path)| path)
+    }
+
+    pub fn actuals(&self) -> impl Iterator<Item = (RegId, Path, bool)> + '_ {
+        self.arguments.iter().map(|&(r,p)| (r,p,true)).chain(self.projected.iter().filter_map(|(r,p)| match p {
+            Projection::Exact(p) => Some((*r,*p,true)),
+            Projection::Nullable(p) => Some((*r,*p,false)),
+            Projection::Unresolved(_) => None,
+        }))
+    }
+
+    pub fn exact(&self, reg: RegId) -> Option<Path> {
+        self.actuals().find_map(|(r,p,exact)| (r == reg && exact).then_some(p))
     }
 
     fn call_setup(&self, trace: &Local<'_>, id: BlockId, start: usize, stack: &Stack, sp: i64) -> bool {
@@ -192,6 +232,19 @@ pub struct Body {
     pub blocks: Vec<Block>,
     /// Raw load pair per transfer, independent of receiver reconstruction.
     pub dispatches: BTreeMap<BlockId, DispatchRead>,
+    /// Opt-in receiver checks only. Addresses of nullable receiver loads
+    /// and stores, plus the guarded principal return at an exit terminator.
+    pub conditional: BTreeMap<At, Path>,
+    /// Complete base dependencies for stores with an unbounded displacement.
+    /// Absence is unknown, not an empty set. These are never exact addresses.
+    pub store_bases: BTreeMap<At, Vec<Base>>,
+    /// Entry-relative scalar stores, for the L3 lifetime check only.
+    pub counters: BTreeMap<At, Counter>,
+    pub direct_tails: Vec<BlockId>,
+    /// ABI argument area, keyed by byte displacement from *callee* entry SP.
+    /// These are observations only; never feed them to a private reload.
+    pub stack_targets: BTreeMap<BlockId, (i64, Conditions)>,
+    pub stack_writers: Vec<StackWriter>,
     pub may_return_pointer: bool,
     pub reads: BTreeMap<At, (Path, Access)>,
     /// The consumer must check the entire source lane is stable.
@@ -206,7 +259,71 @@ pub struct Body {
 }
 
 #[derive(Clone, Copy)]
+pub enum Counter {
+    Constant(u64),
+    Adjust { delta: i8, zero: Option<BlockId> },
+}
+
+impl Local<'_> {
+    /// Recognize a single exact read/modify/write. The zero successor is
+    /// recorded only when the branch tests the actual stored SSA value.
+    fn counter(&self, at: At, width: Width, args: &[Operand]) -> Option<Counter> {
+        if !matches!(width.bits(), 8 | 16 | 32 | 64) { return None; }
+        let [address, value] = args else { return None };
+        if let Operand::Imm(k) = value { return Some(Counter::Constant(k.low_u64())); }
+        let update = self.defining(value)?;
+        let [load @ Operand::Value(id), Operand::Imm(k), carry @ ..] = update.args.as_slice() else { return None };
+        if !(matches!(update.op, Op::Binary(Binary::Add | Binary::Sub)) && carry.is_empty()
+            || matches!(update.op, Op::Adc | Op::Sbb) && matches!(carry, [Operand::Imm(c)] if c.low_u64() == 0)) {
+            return None;
+        }
+        let sub = matches!(update.op, Op::Binary(Binary::Sub) | Op::Sbb);
+        let unit = match k.low_u64() {
+            1 => 1,
+            v if v == u64::MAX >> (64 - width.bits()) => -1,
+            _ => return None,
+        };
+        let delta = if sub { -unit } else { unit };
+        let read = self.defining(load)?;
+        if !matches!(read.op, Op::ReadMem(a) if a.width == width && a.endian == Endian::Little)
+            || read.args.as_slice() != std::slice::from_ref(address) { return None; }
+        let &(block, index) = self.defs.get(id)?;
+        let b = &self.f.blocks[at.block.0 as usize];
+        if block != at.block || index >= at.index || b.insts[index+1..at.index].iter().any(|i| !i.op.is_total_pure()) { return None; }
+        let zero = (|| {
+            let Term::BranchIf { cond, yes, no } = &b.term else { return None };
+            if yes.block == no.block { return None; }
+            let mut test = self.defining(cond)?;
+            let inverted = matches!(test.op, Op::Unary(ir_core::ast::Unary::Not));
+            if inverted { test = self.defining(&test.args[0])?; }
+            if !matches!(test.args.as_slice(), [result, Operand::Imm(z)] if result == value && z.low_u64() == 0)
+                || !matches!(test.op, Op::Binary(Binary::Eq | Binary::Ne)) { return None; }
+            Some(if matches!(test.op, Op::Binary(Binary::Eq)) != inverted { yes.block } else { no.block })
+        })();
+        Some(Counter::Adjust { delta, zero })
+    }
+}
+
+pub fn stack_argument(abi: &Abi<'_>, offset: i64) -> bool {
+    let start = i64::from(abi.call_return_stack_adjust) + i64::from(abi.call_stack_home);
+    let word = i64::from(abi.pointer_width.bits() / 8);
+    (start..start + 64 * word).contains(&offset) && (offset - start) % word == 0
+}
+
+pub struct StackWriter {
+    pub callee: Address,
+    pub offset: i64,
+    pub at: At,
+    pub source: Address,
+    pub target: Address,
+}
+
+#[derive(Clone, Copy)]
 pub struct DispatchRead {
+    pub context: Option<ContextId>,
+    /// The table address and the actual receiver are the identical SSA
+    /// operand, independently of any nullable projection of their value.
+    pub same_receiver: bool,
     /// A data lane forwarded from the very same SSA cursor as the table
     /// load. This identifies the pair even when the cursor is loop-carried.
     pub data_lane: Option<(RegId, i64, Conditions)>,
@@ -217,12 +334,55 @@ pub struct DispatchRead {
     pub conditions: Conditions,
 }
 
+impl DispatchRead {
+    /// A raw two-load cursor has no extension: Slice::operand accepts only
+    /// native reads, copies and unextended pointer arithmetic. Bind the PC
+    /// *and* consuming mode, never the PC alone.
+    pub fn accepts(&self, table: u64, target: Address, width: Width) -> bool {
+        self.context == Some(target.context) && dispatch_word(table, self.offset, self.access, (width.bits(),false)).is_some()
+    }
+}
+
+/// Common admission for both raw and reconstructed dispatches.
+pub fn dispatch_word(table: u64, offset: i64, access: Access, (bits,big_endian): (u16,bool)) -> Option<u64> {
+    let slot = table.checked_add_signed(offset)?;
+    let bytes = match bits { 32 => 4, 64 => 8, _ => return None };
+    (access.width.bits() == bits && (access.endian == Endian::Big) == big_endian && offset >= 0
+        && (offset as u64).is_multiple_of(bytes) && slot.is_multiple_of(u64::from(access.align.max(1)))
+        && u128::from(slot) + u128::from(bytes) <= 1u128 << bits).then_some(slot)
+}
+
 impl Body {
+    /// A static result or load may be used as an identity only if there is
+    /// no path from the definition back to itself. Loops downstream of the
+    /// definition are fine: all iterations then see the very same value.
+    pub fn single_instance(&self, def: BlockId, budget: &mut usize) -> Option<()> {
+        let mut pending = vec![def];
+        let mut seen = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) { continue; }
+            let parents = &self.blocks[id.0 as usize].predecessors;
+            *budget = budget.checked_sub(1 + parents.len())?;
+            if parents.contains(&def) { return None; }
+            pending.extend_from_slice(parents);
+        }
+        Some(())
+    }
+
+    pub fn returning_paths(&self) -> Option<impl Iterator<Item = BlockId> + '_> {
+        (!self.blocks.iter().any(|b| b.unresolved_tail))
+            .then(|| self.exits.iter().chain(&self.direct_tails).copied())
+    }
+
     /// A later publication cannot turn a previously captured non-frame
     /// object into an alias of a fresh local. In contrast a call result
     /// or load *after* publication could point anywhere in the frame.
     pub fn disjoint_local(&self, store: &Store, base: Base) -> bool {
-        store.local.is_some() && match base {
+        store.local.is_some() && self.frame_disjoint(base)
+    }
+
+    pub fn frame_disjoint(&self, base: Base) -> bool {
+        match base {
             Base::Entry(_) | Base::Static(_) => true,
             Base::Result(block, _) => self.blocks[block.0 as usize].first_escape == usize::MAX,
             Base::Load(at) => self.blocks[at.block.0 as usize].first_escape > at.index,
@@ -357,6 +517,42 @@ impl Stack {
         Interval::new(base.checked_add(displacement)?, width.bits().div_ceil(8), trace.abi.pointer_width)
     }
 
+    fn argument_offset(abi: &Abi<'_>, region: Interval, sp: i64) -> Option<i64> {
+        let offset = region.start().checked_sub(sp)?;
+        (region.end() - region.start() == i64::from(abi.pointer_width.bits() / 8)
+            && stack_argument(abi,offset)).then_some(offset)
+    }
+
+    /// An observation (not a must-value) needs at least one complete path
+    /// carrying the entry word. Stop each path at a possible kill, including
+    /// partial writes, calls, and writes whose address cannot be placed.
+    fn entry_reaches(&self, trace: &Local<'_>, load: At, cell: Interval) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![load];
+        let mut fuel = 4096usize;
+        'paths: while let Some(at) = pending.pop() {
+            if !seen.insert(at) { continue; }
+            let b = &trace.f.blocks[at.block.0 as usize];
+            if at.index == usize::MAX && matches!(b.term, Term::Call { .. }) { continue; }
+            let parents = &trace.pred[at.block.0 as usize];
+            let end = at.index.min(b.insts.len());
+            let Some(left) = fuel.checked_sub(1 + end + parents.len()) else { return false };
+            fuel = left;
+            for inst in &b.insts[..end] {
+                if let Op::WriteMem(write) = inst.op {
+                    if self.interval(trace, &inst.args[0], write.width).is_none_or(|other| cell.overlaps(other)) {
+                        continue 'paths;
+                    }
+                } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber {
+                    continue 'paths;
+                }
+            }
+            if at.block == BlockId(0) { return true; }
+            pending.extend(parents.iter().copied().map(At::end));
+        }
+        false
+    }
+
     fn frame_region(abi: &Abi<'_>, region: Interval) -> bool {
         let home = i64::from(abi.call_return_stack_adjust);
         region.end() <= 0 || (home > 0 && region.start() >= home && region.end() <= home + i64::from(abi.call_stack_home))
@@ -460,21 +656,31 @@ impl Local<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum LoadMode {
+    /// A dispatch candidate needs the identity of the raw load pair.
+    Raw,
+    /// Alias dependencies must forward private spills; a non-stack load is
+    /// a distinct root even if its own addressing expression is not bounded.
+    Identity,
+    Addressed,
+}
+
 struct Slice<'s, 'f> {
     trace: &'s Local<'f>,
     stack: Option<&'s Stack>,
     reads: BTreeMap<At, (Path, Access)>,
     indexed_addresses: BTreeMap<At, [ValueId; 2]>,
     work: usize,
-    stop_at_load: bool,
+    loads: LoadMode,
+    guarded_edges: bool,
     loss: Option<(Blocker, At)>,
 }
 
 impl Slice<'_, '_> {
     /// Stop at each pointer load. Never use these paths in ordinary
     /// resolution: only an exact forward certificate can bind the receiver.
-    fn dispatch(&mut self, target: &Operand, id: BlockId) -> Option<DispatchRead> {
-        let target = self.operand(target, id, 24, false)?;
+    fn dispatch(&mut self, target: Path, id: BlockId) -> Option<DispatchRead> {
         let Base::Load(at) = target.base else { return None };
         if target.offset != 0 || target.index.stride != 0 { return None; }
         let inst = &self.trace.f.blocks[at.block.0 as usize].insts[at.index];
@@ -485,7 +691,19 @@ impl Slice<'_, '_> {
         let mut conditions = target.conditions;
         conditions.include(address.conditions);
         let data_lane = self.data_lane(table, id);
-        Some(DispatchRead { target: at, table, offset: address.offset, access, conditions, data_lane })
+        let context = match &self.trace.f.blocks[id.0 as usize].term {
+            Term::Call { context: Operand::Imm(c), .. } | Term::IndirectJump { context: Operand::Imm(c), .. } =>
+                u32::try_from(c.low_u64()).ok().map(ContextId),
+            Term::Jump(_) | Term::BranchIf { .. } | Term::IndirectJump { .. } | Term::Call { .. } | Term::Return(_) | Term::TrapExit(_) => None,
+        };
+        let same_receiver = table.block == id && self.trace.abi.args.first().is_some_and(|&this| {
+            let b = &self.trace.f.blocks[id.0 as usize];
+            b.insts.iter().rev().find(|i| matches!(i.op, Op::WriteReg(r, _) if r == this)
+                || MemoryContract::Normal.register_effect(&i.op) == RegisterEffect::Clobber)
+                .is_some_and(|i| matches!(i.op, Op::WriteReg(_,w) if w == self.trace.abi.pointer_width)
+                    && i.args == b.insts[table.index].args)
+        });
+        Some(DispatchRead { context, target: at, table, offset: address.offset, access, conditions, data_lane, same_receiver })
     }
 
     fn data_lane(&mut self, table: At, block: BlockId) -> Option<(RegId, i64, Conditions)> {
@@ -536,7 +754,9 @@ impl Slice<'_, '_> {
                 self.spend(1)?;
                 if let Op::WriteReg(r, w) = inst.op && reg == r {
                     if w != t.abi.pointer_width { return None; }
-                    written = Some(self.operand(&inst.args[0], block, depth - 1, nullable)?);
+                    written = Some(if nullable && self.guarded_edges && self.loads == LoadMode::Addressed {
+                        self.projected_address(&inst.args[0],block,depth-1)?
+                    } else { self.operand(&inst.args[0],block,depth-1,nullable)? });
                     break;
                 }
                 if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return None; }
@@ -595,7 +815,7 @@ impl Slice<'_, '_> {
             (Op::ReadReg(reg, _), []) => self.register(at, *reg, depth - 1, nullable),
             (Op::ReadMem(access), [address]) => {
                 if access.endian != Endian::Little || access.width != width { return None; }
-                if self.stop_at_load { return Some(Path::new(Base::Load(at))); }
+                if self.loads == LoadMode::Raw { return Some(Path::new(Base::Load(at))); }
                 if let Some(stack) = self.stack && let Some(region) = stack.interval(t, address, width) {
                     if let Err(reason) = stack.private(t.abi, at, region) {
                         self.loss = Some((reason, at));
@@ -603,6 +823,7 @@ impl Slice<'_, '_> {
                     }
                     return self.reload(at, region, depth - 1, nullable);
                 }
+                if self.loads == LoadMode::Identity { return Some(Path::new(Base::Load(at))); }
                 if !self.reads.contains_key(&at) {
                     let path = if let Operand::Value(id) = address && !t.defs.contains_key(id) {
                         self.parameter(*id, depth - 1, false, true)?
@@ -621,6 +842,158 @@ impl Slice<'_, '_> {
             }
             _ => None,
         }
+    }
+
+    /// Keep a byte displacement outside a nullable projection. The nullable
+    /// exception applies to the receiver, not to the result of the add.
+    fn projected_address(&mut self, address: &Operand, block: BlockId, depth: u8) -> Option<Path> {
+        if depth == 0 { return None; }
+        if let Some(path) = self.operand(address, block, depth, true) { return Some(path); }
+        let inst = self.trace.defining(address)?;
+        let (Op::Binary(Binary::Add), [base, Operand::Imm(k)]) = (&inst.op, inst.args.as_slice()) else { return None };
+        let width = self.trace.abi.pointer_width;
+        if k.width() != width { return None; }
+        let shift = 64 - width.bits();
+        let delta = ((k.low_u64() << shift) as i64) >> shift;
+        self.operand(base, block, depth-1, true)?.shift(delta,width)
+    }
+
+    // A scaled index can defeat `address` while the object it indexes is
+    // still unambiguous. Follow every input, including a possible second
+    // pointer. A reload is a new identity unless it forwards a private spill.
+    fn dependencies(&mut self, value: &Operand, block: BlockId, depth: u8, bases: &mut Vec<Base>,
+        seen: &mut BTreeSet<u32>) -> Option<()> {
+        if depth == 0 { return None; }
+        self.spend(1)?;
+        let id = match value {
+            Operand::Imm(bits) => {
+                let base = Base::Static(bits.low_u64());
+                if !bases.contains(&base) { bases.push(base); }
+                return Some(());
+            }
+            Operand::Value(id) => id,
+        };
+        // A loop-carried arithmetic value contributes its external inputs
+        // once. Revisiting the backedge cannot introduce another origin.
+        if !seen.insert(id.0) { return Some(()); }
+        if let Some(p) = self.operand(value, block, depth, false) {
+            if !bases.contains(&p.base) { bases.push(p.base); }
+            return Some(());
+        }
+        let t = self.trace;
+        let Some(&(def, index)) = t.defs.get(id) else {
+            let &(def, lane) = t.parameters().get(id)?;
+            if def == BlockId(0) { return None; }
+            for &prev in &t.pred[def.0 as usize] {
+                let term = &t.f.blocks[prev.0 as usize].term;
+                for edge in term.edges().filter(|e| e.block == def && taken(term, e)) {
+                    self.dependencies(&edge.args[lane], prev, depth - 1, bases, seen)?;
+                }
+            }
+            return Some(());
+        };
+        let inst = &t.f.blocks[def.0 as usize].insts[index];
+        if let Op::ReadReg(r, _) = inst.op {
+            self.register_dependencies(At { block: def, index }, r, depth, bases, seen)?;
+        } else if let Op::ReadMem(access) = inst.op {
+            if let Some(stack) = self.stack && let Some(region) = stack.interval(t, &inst.args[0], access.width) {
+                // An untouched incoming ABI stack word is a distinct input,
+                // not an unresolved spill that may contain a protected root.
+                if def != BlockId(0) || !t.pred[0].is_empty() || access.width != t.abi.pointer_width
+                    || !stack_argument(t.abi,region.start()) { return None; }
+                for prior in &t.f.blocks[0].insts[..index] {
+                    self.spend(1)?;
+                    if MemoryContract::Normal.register_effect(&prior.op) == RegisterEffect::Clobber { return None; }
+                    if let Op::WriteMem(write) = prior.op && stack.interval(t,&prior.args[0],write.width)?.overlaps(region) {
+                        return None;
+                    }
+                }
+            }
+            bases.push(Base::Load(At { block:def, index }));
+        } else {
+            if inst.args.is_empty() { return None; }
+            for arg in &inst.args { self.dependencies(arg, def, depth-1, bases, seen)?; }
+        }
+        Some(())
+    }
+
+    // The boolean distinguishes untouched incoming values (possibly on
+    // only some arms) from opaque expressions over the very same roots.
+    fn register_dependencies(&mut self, start: At, r: RegId, depth: u8, bases: &mut Vec<Base>,
+        values: &mut BTreeSet<u32>) -> Option<bool> {
+        let t = self.trace;
+        if r == t.abi.stack_pointer {
+            bases.push(Base::Entry(r));
+            return Some(false);
+        }
+        let mut untouched = true;
+        let mut pending = vec![start];
+        let mut seen = BTreeSet::new();
+        'next: while let Some(at) = pending.pop() {
+            if !seen.insert(at) { continue; }
+            let body = &t.f.blocks[at.block.0 as usize];
+            for op in body.insts[..at.index.min(body.insts.len())].iter().rev() {
+                self.spend(1)?;
+                if let Op::WriteReg(reg, width) = op.op && reg == r {
+                    if width != t.abi.pointer_width { return None; }
+                    self.dependencies(&op.args[0], at.block, depth - 1, bases, values)?;
+                    untouched = false;
+                    continue 'next;
+                }
+                if MemoryContract::Normal.register_effect(&op.op) == RegisterEffect::Clobber { return None; }
+            }
+            if at.block == BlockId(0) && !bases.contains(&Base::Entry(r)) { bases.push(Base::Entry(r)); }
+            for &prev in &t.pred[at.block.0 as usize] {
+                self.spend(1)?;
+                if matches!(t.f.blocks[prev.0 as usize].term, Term::Call { .. }) {
+                    if t.abi.results.contains(&r) {
+                        let base = Base::Result(prev, r);
+                        if !bases.contains(&base) { bases.push(base); }
+                        untouched = false;
+                        continue;
+                    }
+                    // An intervening call kills prior volatile inputs. A
+                    // non-result scratch lane (including upper padding of a
+                    // narrow argument) does not carry an ABI pointer root.
+                    if !t.abi.callee_saved.contains(&r) { continue; }
+                }
+                pending.push(At::end(prev));
+            }
+        }
+        Some(untouched)
+    }
+
+    // The branch must test the actual SSA operand. Equal projections are
+    // insufficient: two phis of (p, null) can select opposite arms.
+    fn nonnull_actual(&mut self, mut id: BlockId, reg: RegId) -> bool {
+        let t = self.trace;
+        let mut operand = None;
+        let mut wanted = Some(reg);
+        for _ in 0..MAX_TRACE_STEPS {
+            let b = &t.f.blocks[id.0 as usize];
+            if self.spend(1 + b.insts.len()).is_none() { break; }
+            for i in b.insts.iter().rev() {
+                if let Op::WriteReg(r, _) = i.op && wanted == Some(r) {
+                    operand = Some(&i.args[0]);
+                    wanted = None;
+                } else if let Op::ReadReg(r, _) = i.op && matches!(operand,Some(Operand::Value(v)) if *v == i.results[0].id) {
+                    wanted = Some(r);
+                }
+            }
+            let &[prev] = t.pred[id.0 as usize].as_slice() else { break };
+            let term = &t.f.blocks[prev.0 as usize].term;
+            if matches!(term,Term::Call { .. }) && wanted.is_some_and(|r| !t.abi.callee_saved.contains(&r)) { break; }
+            if let Term::BranchIf { cond, yes, no } = term && yes.block != no.block
+                && let Some(test) = t.defining(cond)
+                && matches!(test.args.as_slice(), [value, Operand::Imm(z)] if Some(value) == operand
+                    && z.width() == t.abi.pointer_width && z.low_u64() == 0)
+                && matches!(test.op, Op::Binary(Binary::Eq | Binary::Ne))
+                && id == if matches!(test.op, Op::Binary(Binary::Eq)) { no.block } else { yes.block } {
+                return true;
+            }
+            id = prev;
+        }
+        false
     }
 
     fn address(&mut self, value: &Operand, at: At, depth: u8) -> Option<Path> {
@@ -678,15 +1051,24 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
     let trace = Local { f, abi, defs: definitions(f), pred, params: OnceCell::new() };
     let stack = if contract == FrameContract::AbiPrivateLocals { Stack::recover(&trace, &order, lookup) } else { None };
     let mut slice = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-        indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None, stop_at_load: false };
+        indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None, loads: LoadMode::Addressed, guarded_edges: false };
     let mut out = Body { extents: extent::extents(&trace), ..Default::default() };
     let mut alternatives_fuel = 1 << 14;
+    let mut address_inputs = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
+        indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None, loads: LoadMode::Identity, guarded_edges: true };
+    let mut store_inputs = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
+        indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None, loads: LoadMode::Identity, guarded_edges: true };
+    let mut factory = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
+        indexed_addresses: BTreeMap::new(), work: 1 << 14, loss: None, loads: LoadMode::Addressed, guarded_edges: true };
     out.blocks.resize_with(f.blocks.len(), Block::default);
     for (n, b) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
         if !reached[n] { continue; }
         let block = &mut out.blocks[n];
         block.first_escape = stack.as_ref().map_or(0, |s| s.exposed[n]);
+        let outgoing = if matches!(b.term, Term::Call { .. }) {
+            destination(&b.term).zip(stack.as_ref().and_then(|s| s.exit_sp(&trace, id)))
+        } else { None };
         for (index, inst) in b.insts.iter().enumerate() {
             if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { block.clobber.get_or_insert(index); }
             let Op::WriteMem(access) = inst.op else { continue };
@@ -694,6 +1076,22 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             let interval = stack.as_ref().and_then(|s| s.interval(&trace, &inst.args[0], access.width));
             let at = At { block: id, index };
             let region = interval.zip(stack.as_ref()).map(|(r, s)| s.private(abi, at, r));
+            // The caller's local stack argument word becomes a formal of
+            // this specific call. Do this before dropping private stores.
+            if let Some((callee, sp)) = outgoing && let Some(cell) = interval && cell.end() <= 0
+                && access.width == abi.pointer_width && access.endian == Endian::Little
+                && let Some(offset) = Stack::argument_offset(abi, cell, sp)
+                && let Operand::Imm(bits) = &inst.args[1] && bits.width() == abi.pointer_width && bits.low_u64() != 0
+                && let Some(target) = (abi.code_pointer)(bits.low_u64())
+                && let Some([source]) = sources.get(&site).map(AsRef::as_ref)
+                && let Some(stack) = &stack && b.insts.len() - index <= 256
+                && b.insts[index + 1..].iter().all(|later| {
+                    if let Op::WriteMem(write) = later.op {
+                        stack.interval(&trace, &later.args[0], write.width).is_some_and(|other| !cell.overlaps(other))
+                    } else { MemoryContract::Normal.register_effect(&later.op) != RegisterEffect::Clobber }
+                }) {
+                out.stack_writers.push(StackWriter { callee, offset, at, source: source.address, target });
+            }
             let control = matches!(region, Some(Ok(()) | Err(Blocker::UnknownStackExtent)))
                 && access.width == abi.pointer_width && access.endian == Endian::Little
                 && interval.zip(stack.as_ref()).is_some_and(|(r, s)| s.control_word(&trace, at, r, sources));
@@ -704,6 +1102,24 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             }
             slice.loss = None;
             let address = slice.address(&inst.args[0], at, 24);
+            if address.is_none() && interval.is_none()
+                && let Some(projected) = factory.projected_address(&inst.args[0], id, 24)
+                && matches!(projected.base, Base::Result(..) | Base::Entry(_)) {
+                out.conditional.insert(at, projected);
+            }
+            if address.is_none() && !out.conditional.contains_key(&at) {
+                if interval.is_some() {
+                    // Only disjoint_local can exclude an escaped interval.
+                    out.store_bases.insert(at, vec![Base::Entry(abi.stack_pointer)]);
+                } else if let Some(p) = store_inputs.operand(&inst.args[0], id, 24, false) {
+                    out.conditional.insert(at, p);
+                } else {
+                    let mut bases = Vec::new();
+                    if store_inputs.dependencies(&inst.args[0], id, 24, &mut bases, &mut BTreeSet::new()).is_some() {
+                        out.store_bases.insert(at, bases);
+                    }
+                }
+            }
             let address_loss = region.and_then(Result::err).or_else(|| slice.loss.map(|(reason, _)| reason));
             // A forward proof may identify the destination even when the
             // backward slice stopped at an out-parameter load.
@@ -711,7 +1127,11 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 && (address.is_some() || matches!(inst.args[1], Operand::Imm(_))) {
                 slice.operand(&inst.args[1], id, 24, false)
             } else { None };
-            let field = matches!(address, Some(Path { base: Base::Static(_) | Base::Entry(_), .. }));
+            let field = address.is_some_and(|p| p.index.stride == 0) && interval.is_none();
+            if field && access.endian == Endian::Little && address.is_some_and(|a| matches!(a.base, Base::Entry(_) | Base::Result(..)))
+                && let Some(counter) = trace.counter(at, access.width, &inst.args) {
+                out.counters.insert(at, counter);
+            }
             if field && access.width.bits().is_multiple_of(abi.pointer_width.bits()) && access.endian == Endian::Little {
                 if alternatives_fuel == 0 {
                     out.alternatives.insert(at, Alternatives::Overflow);
@@ -752,7 +1172,12 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             out.assumes_private_frame |= local.is_some();
             block.stores.push(Store { index, address, address_loss, local, value, pointer_word, access, source });
         }
-        if matches!(b.term, Term::IndirectJump { .. })
+        // destination() denotes a call with a continuation only. A direct
+        // jump out of the function has no local result register definition.
+        if let Term::IndirectJump { context: Operand::Imm(c), target: Operand::Imm(t) } = &b.term {
+            block.callee = Some(Address { context: ContextId(u32::try_from(c.low_u64()).ok()?), pc: t.low_u64() });
+            out.direct_tails.push(id);
+        } else if matches!(b.term, Term::IndirectJump { .. })
             && let Some(bundle) = sources.get(&Site::Term(id))
             && let [single] = bundle.as_ref()
         {
@@ -767,11 +1192,24 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                         && matches!(i.args[0], Operand::Value(_)));
             }
             for &reg in abi.results {
-                if let Some(result) = slice.register(At::end(id), reg, 24, true) { out.results.push((id, reg, result)); }
+                if let Some(result) = slice.register(At::end(id), reg, 24, true) {
+                    out.results.push((id, reg, result));
+                }
+                if Some(&reg) == abi.results.first() {
+                    let end = At::end(id);
+                    let exact = factory.register(end, reg, 32, false);
+                    block.returns_null = exact.is_some_and(|p| p.base == Base::Static(0) && p.offset == 0 && p.index.stride == 0);
+                    if !block.returns_null && let Some(value) = exact.or_else(|| factory.register(end, reg, 32, true))
+                        .or_else(|| address_inputs.register(end,reg,32,true).filter(|p| matches!(p.base,Base::Load(_))))
+                        && matches!(value.base, Base::Entry(_) | Base::Result(..) | Base::Load(_)) {
+                        block.nullable_return = exact.is_none();
+                        out.conditional.insert(end, value);
+                    }
+                }
             }
         }
         if let Term::Call { target, .. } | Term::IndirectJump { target, .. } = &b.term {
-            block.callee = destination(&b.term);
+            block.callee = block.callee.or_else(|| destination(&b.term));
             block.call_source = sources.get(&Site::Term(id)).and_then(|bundle| match bundle.as_ref() {
                 [single] => Some(single.address), _ => None,
             });
@@ -794,14 +1232,34 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             // Independent fuel: an unsupported receiver must not change
             // the ordinary slice or consume its remaining budget.
             let mut raw = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-                indexed_addresses: BTreeMap::new(), work: 4096, loss: None, stop_at_load: true };
-            if let Some(read) = raw.dispatch(target, id) { out.dispatches.insert(id, read); }
+                indexed_addresses: BTreeMap::new(), work: 4096, loss: None, loads: LoadMode::Raw, guarded_edges: false };
+            if let Some(path) = raw.operand(target, id, 24, false) {
+                if let Some(read) = raw.dispatch(path, id) {
+                    let load = &f.blocks[read.table.block.0 as usize].insts[read.table.index];
+                    if !slice.reads.contains_key(&read.table)
+                        && let Some(addr) = factory.projected_address(&load.args[0], read.table.block, 24).or_else(||
+                            address_inputs.operand(&load.args[0], read.table.block, 24, false)
+                                .filter(|p| matches!(p.base, Base::Load(_)))) {
+                        out.conditional.insert(read.table, addr);
+                    }
+                    out.dispatches.insert(id, read);
+                }
+                if let Some(stack) = &stack && path.index.stride == 0 && path.offset == 0
+                    && let Base::Load(load) = path.base {
+                    let inst = &f.blocks[load.block.0 as usize].insts[load.index];
+                    if let Some(cell) = stack.interval(&trace, &inst.args[0], abi.pointer_width)
+                        && let Some(offset) = Stack::argument_offset(abi, cell, 0)
+                        && stack.entry_reaches(&trace, load, cell) {
+                        out.stack_targets.insert(id, (offset, path.conditions));
+                    }
+                }
+            }
             if block.callee.is_none() && block.target.is_some() && let Some(&first) = abi.args.first()
                 && !out.dispatches.get(&id).is_some_and(|r| r.data_lane.is_some()) {
                 // Capture the data lane separately. Never let a failed optional
                 // slice exhaust the budget for an ordinary transfer.
                 let mut lane = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-                    indexed_addresses: BTreeMap::new(), work: 2048, loss: None, stop_at_load: false };
+                    indexed_addresses: BTreeMap::new(), work: 2048, loss: None, loads: LoadMode::Addressed, guarded_edges: false };
                 if let Some(data) = lane.register(At::end(id), first, 24, false) {
                     let coherent = match data.base {
                         Base::Load(d) => block.target.is_some_and(|target| matches!(target.base, Base::Load(at)
@@ -819,6 +1277,25 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                     if let Some(arg) = slice.register(At::end(id), reg, 24, false) { block.arguments.push((reg, arg)); }
                 }
             }
+            if matches!(b.term, Term::Call { .. }) || block.callee.is_some() || out.dispatches.contains_key(&id) {
+                for &reg in abi.args {
+                    if block.argument(reg).is_some() { continue; }
+                    let at = At::end(id);
+                    let projection = if let Some(p) = address_inputs.register(at, reg, 24, false) {
+                        Projection::Exact(p)
+                    } else if let Some(p) = factory.register(at, reg, 24, true) {
+                        if p.offset == 0 && factory.nonnull_actual(id, reg) { Projection::Exact(p) } else { Projection::Nullable(p) }
+                    } else {
+                        let mut bases = Vec::new();
+                        let complete = address_inputs.register_dependencies(at, reg, 24, &mut bases, &mut BTreeSet::new());
+                        if complete.is_some() && bases.is_empty() { continue; }
+                        if complete == Some(true) {
+                            Projection::Nullable(Path::new(Base::Entry(reg)))
+                        } else { Projection::Unresolved(complete.map(|_| bases)) }
+                    };
+                    block.projected.push((reg, projection));
+                }
+            }
         }
         if slice.work == 0 { return None; }
     }
@@ -830,5 +1307,31 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
         out.assumes_private_frame |= !out.bounded.is_empty();
     }
     for (b, parents) in out.blocks.iter_mut().zip(trace.pred) { b.predecessors = parents; }
+    // A nullable phi can carry yesterday's result across today's call.
+    // The projected value alone has forgotten that edge. Check the dynamic
+    // generation before supplying such a projection to any backwards walk.
+    let mut verified = BTreeMap::new();
+    let mut fuel = 1 << 14;
+    let mut stable = |p: &Path| match p.base {
+        Base::Result(def, _) => *verified.entry(def).or_insert_with(|| out.single_instance(def, &mut fuel).is_some()),
+        Base::Entry(_) | Base::Load(_) | Base::Static(_) => true,
+    };
+    for p in out.conditional.values() { stable(p); }
+    for (_, _, p) in &out.results { stable(p); }
+    for b in &out.blocks {
+        for (_, p) in &b.projected {
+            if let Projection::Exact(p) | Projection::Nullable(p) = p { stable(p); }
+        }
+    }
+    for b in &mut out.blocks {
+        for (_, p) in &mut b.projected {
+            if let Projection::Exact(path) | Projection::Nullable(path) = p
+                && let Base::Result(def, _) = path.base && !verified[&def] {
+                *p = Projection::Unresolved(Some(vec![path.base]));
+            }
+        }
+    }
+    out.conditional.retain(|_, p| !matches!(p.base, Base::Result(def, _) if !verified[&def]));
+    out.results.retain(|(_, _, p)| !matches!(p.base, Base::Result(def, _) if !verified[&def]));
     Some(out)
 }

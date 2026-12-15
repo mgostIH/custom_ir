@@ -37,11 +37,14 @@ pub struct AccessExtent {
     pub alias: Option<u16>,
 }
 
-/// An exact pointer-sized publication, not the entire enclosing data section.
+/// One pointer-sized publication. For a buffer, `cell` is the address
+/// of the captured cursor, not the element or the enclosing data section.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publication {
     pub cell: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_offset: Option<u16>,
     pub writer: crate::Pc,
     pub block: u32,
     pub instruction: usize,
@@ -86,6 +89,19 @@ pub struct ConfinedEscape {
 }
 
 impl ConfinedEscape {
+    pub fn valid_scope(publications: &[Publication], bits: u16, calls: &[PreservationStep]) -> bool {
+        let bytes = u64::from(bits / 8);
+        let buffer = publications.iter().any(|p| p.buffer_offset.is_some());
+        matches!(bits, 32 | 64) && (1..=Self::MAX_REGIONS).contains(&publications.len())
+            && publications.iter().enumerate().all(|(i, p)| p.cell != 0 && p.cell.is_multiple_of(bytes)
+                && p.cell.checked_add(bytes).is_some_and(|end| bits == 64 || end <= 1 << 32)
+                && p.buffer_offset.is_none_or(|off| publications.len() == 1 && u64::from(off).is_multiple_of(bytes))
+                && p.bits == bits && p.writer.0 == p.store.0 && !publications[..i].iter().any(|q| q.cell == p.cell))
+            && calls.len() <= Self::MAX_CALLS && calls.is_sorted_by_key(|s| s.regions)
+            && calls.iter().all(|s| s.source.0 == s.caller.0 && (1..=publications.len()).contains(&usize::from(s.regions))
+                && (!buffer || s.basis == Preservation::CheckedElementUses))
+    }
+
     pub const MAX_REGIONS: usize = 4;
     pub const MAX_CALLS: usize = 8;
 
@@ -140,16 +156,9 @@ impl Freshness {
 
     pub fn valid_escape(&self) -> bool {
         let Some(e) = &self.fresh_except_escaped_to else { return true };
-        let bytes = u64::from(self.bits / 8);
-        e.derived_access_only_through_load && matches!(self.bits, 32 | 64)
-            && (1..=ConfinedEscape::MAX_REGIONS).contains(&e.publications.len())
+        e.derived_access_only_through_load && ConfinedEscape::valid_scope(&e.publications, self.bits, &e.calls)
             && (1..=16).contains(&e.slots_preserved.len()) && e.slots_preserved.is_sorted_by(|a,b| a < b)
             && e.slots_preserved.iter().all(|&off| self.contains_slot(off))
-            && e.publications.iter().enumerate().all(|(i, p)| p.cell != 0 && p.cell.is_multiple_of(bytes)
-                && p.cell.checked_add(bytes).is_some_and(|end| self.bits == 64 || end <= 1 << 32)
-                && p.bits == self.bits && p.writer.0 == p.store.0 && !e.publications[..i].iter().any(|q| q.cell == p.cell))
-            && e.calls.len() <= ConfinedEscape::MAX_CALLS && e.calls.is_sorted_by_key(|s| s.regions)
-            && e.calls.iter().all(|s| s.source.0 == s.caller.0 && (1..=e.publications.len()).contains(&usize::from(s.regions)))
     }
 
     pub fn valid_for(&self, abi: &arch_common::Abi<'_>) -> bool {

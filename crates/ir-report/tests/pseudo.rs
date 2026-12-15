@@ -352,10 +352,12 @@ fn compare_predicates_match_l1_for_every_bv8_pair_and_wider_edges() {
                 .unwrap();
             let signed = case >= 6;
             let prefix = format!("{}{}", if signed { 's' } else { 'u' }, w);
-            assert!(
-                line.contains(&format!("if ({prefix}(%0) {expected} {prefix}(%1))")),
-                "{text}"
-            );
+            let expected = if matches!(*expected, "==" | "!=") {
+                format!("if (%0 {expected} %1)")
+            } else {
+                format!("if ({prefix}(%0) {expected} {prefix}(%1))")
+            };
+            assert!(line.contains(&expected), "{text}");
             let op = line.split_whitespace().nth(2).unwrap();
             let compare = |x: u64| {
                 if signed && x & sign != 0 {
@@ -406,7 +408,7 @@ fn compare_predicates_match_l1_for_every_bv8_pair_and_wider_edges() {
                 let expression = if test {
                     format!("(u{w}(%0) & u{w}(%1)) {operator} 0")
                 } else {
-                    format!("u{w}(%0) {operator} u{w}(%1)")
+                    format!("%0 {operator} %1")
                 };
                 assert!(fixture.show(false).contains(&format!("if ({expression})")));
                 let check = |a, b| {
@@ -775,6 +777,298 @@ fallback:
     ] {
         assert!(paired.contains(fragment), "{paired}");
     }
+}
+
+#[test]
+fn equality_infers_width_but_keeps_extensions_and_ordered_comparisons() {
+    let source = "fn @widths(%a: bv32, %b: bv64) -> (bv1, bv1, bv1, bv1) {
+entry:
+    %low: bv32 = trunc[bv32] %b
+    %high: bv32 = extract[32, bv32] %b
+    %negative: bv64 = sext[bv64] %a
+    %unsigned: bv64 = zext[bv64] %a
+    %eq: bv1 = eq %low, 0:bv32
+    %ne: bv1 = ne %a, %high
+    %lt: bv1 = slt %negative, %b
+    %le: bv1 = ule %unsigned, %b
+    ret %eq, %ne, %lt, %le
+}";
+    let fixture = Fixture::new(source);
+    let text = fixture.show(false);
+    for expected in ["(trunc32(%1) == 0)", "(%0 != extract<32, bv32>(%1))",
+        "(s64(sext64(%0)) < s64(%1))", "(u64(zext64(%0)) <= u64(%1))"]
+    {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    let strict = fixture.render(&PseudoOptions { strict: true, infix: true, ..Default::default() },
+        MemoryContract::Normal, None, None);
+    assert!(strict.contains("u32(%2) == u32(0x0:bv32)"), "{strict}");
+}
+
+#[test]
+fn only_a_single_use_return_merge_can_disappear() {
+    let source = |extra| format!("fn @choose(%a: bv1, %b: bv1, %p: bv64) -> bv64 {{
+entry:
+    br_if %a, done(11:bv64), test
+test:
+    br_if %b, left, right
+left:
+    write_mem[bv64, le, align=1] %p, 1:bv64
+    jump done(22:bv64)
+right:
+    write_reg[3, bv64] %p
+    jump done(33:bv64)
+done(%x: bv64):
+    {extra}
+    ret %x
+}}");
+    let text = Fixture::new(&source("")).show(false);
+    for expected in ["return 0xb:bv64;", "return 0x16:bv64;", "return 0x21:bv64;",
+        " = 0x1:bv64;", "rbx:bv64 = %2;"] {
+        assert_eq!(text.matches(expected).count(), 1, "{text}");
+    }
+    assert!(text.contains("} else if (") && !text.contains("bb4"), "{text}");
+    for extra in ["write_mem[bv64, le, align=1] %p, 7:bv64", "write_reg[3, bv64] %x",
+        "trap[2]", "%y: bv64 = add %x, 1:bv64", "%y: bv64 = read_mem[bv64, le, align=1] %p"] {
+        let text = Fixture::new(&source(extra)).show(false);
+        assert!(text.contains("bb4(%3: bv64):") && text.contains("return (%3);"), "{extra}: {text}");
+        assert_eq!(text.matches("bind bb4(").count(), 3, "{text}");
+    }
+}
+
+#[test]
+fn bounded_switch_preserves_the_outer_guard_load_and_unequal_default() {
+    let source = |context| format!("fn @bounded(%i: bv64, %table: bv64) -> bv64 {{
+entry:
+    %outside: bv1 = ult 2:bv64, %i
+    br_if %outside, outside, load
+load:
+    %addr: bv64 = add %table, %i
+    %target: bv64 = read_mem[bv64, le, align=1] %addr
+    %one: bv1 = eq %target, 16:bv64
+    %first: bv1 = and {context}:bv1, %one
+    br_if %first, a, next
+next:
+    %two: bv1 = eq %target, 32:bv64
+    %second: bv1 = and %two, {context}:bv1
+    br_if %second, b, fallback
+outside:
+    ret 99:bv64
+a:
+    write_reg[3, bv64] 1:bv64
+    jump join
+b:
+    write_reg[3, bv64] 2:bv64
+    jump join
+fallback:
+    write_reg[3, bv64] 3:bv64
+    jump join
+join:
+    ret %target
+}}");
+    let text = Fixture::new(&source(1)).show(false);
+    let guard = text.find("if (u64(0x2:bv64) < u64(%0))").expect(&text);
+    let load = text.find("%4: bv64 = *").expect(&text);
+    let switch = text.find("switch (").expect(&text);
+    assert!(guard < load && load < switch && text.contains("return (0x63:bv64);"), "{text}");
+    let (_, cases) = text.split_once("case 0x10:").expect(&text);
+    let (a, cases) = cases.split_once("case 0x20:").expect(&text);
+    let (b, default) = cases.split_once("default:").expect(&text);
+    for (arm, value) in [(a, 1), (b, 2), (default, 3)] {
+        assert!(arm.contains(&format!("rbx:bv64 = 0x{value}:bv64;")) && arm.contains("break;"), "{text}");
+    }
+    assert_eq!(text.matches("return (%4);").count(), 1, "{text}");
+    let disabled = Fixture::new(&source(0)).show(false);
+    assert!(!disabled.contains("switch ("), "{disabled}");
+    let nested = source(1).replace("ret 99:bv64", "jump join").replace("ret %target", "ret %i");
+    let nested = Fixture::new(&nested).show(false);
+    let guard = nested.find("if (u64(0x2:bv64) >= u64(%0)) {").expect(&nested);
+    let switch = nested.find("switch (u64(%4))").expect(&nested);
+    let default = nested.find("default:").expect(&nested);
+    assert!(guard < switch && switch < default && nested.matches("break;").count() == 2, "{nested}");
+}
+
+#[test]
+fn switch_binds_parallel_arguments_in_each_edges_own_order() {
+    let text = Fixture::new("fn @permute(%key: bv32, %x: bv64, %y: bv64) -> (bv64, bv64) {
+entry:
+    %first: bv1 = eq %key, 1:bv32
+    br_if %first, join(%x, %y), next
+next:
+    %second: bv1 = eq %key, 2:bv32
+    br_if %second, join(%y, %x), fallback
+fallback:
+    jump join(7:bv64, 8:bv64)
+join(%a: bv64, %b: bv64):
+    ret %a, %b
+}").show(false);
+    let (_, cases) = text.split_once("case 0x1:").expect(&text);
+    let (a, cases) = cases.split_once("case 0x2:").expect(&text);
+    let (b, default) = cases.split_once("default:").expect(&text);
+    for (arm, args) in [(a, "%1, %2"), (b, "%2, %1"), (default, "0x7:bv64, 0x8:bv64")] {
+        assert!(arm.contains(&format!("bind bb3({args});\n        break;")), "{text}");
+    }
+    assert_eq!(text.matches("bind bb3(").count(), 3, "{text}");
+    assert!(text.contains("bb3(%5: bv64, %6: bv64):\n    return (%5, %6);"), "{text}");
+}
+
+#[test]
+fn switch_does_not_route_a_nonterminating_default_to_the_cases_exit() {
+    let text = Fixture::new("fn @partial(%key: bv32) -> bv32 {
+entry:
+    %first: bv1 = eq %key, 1:bv32
+    br_if %first, a, next
+next:
+    %second: bv1 = eq %key, 2:bv32
+    br_if %second, b, spin
+a:
+    barrier[1]
+    jump done
+b:
+    barrier[2]
+    jump done
+spin:
+    barrier[3]
+    jump spin
+done:
+    ret %key
+}").show(false);
+    let (cases, rest) = text.split_once("default:").expect(&text);
+    assert_eq!(cases.matches("goto bb5;").count(), 2, "{text}");
+    let (default, later) = rest.split_once('}').expect(&text);
+    assert_eq!(default.trim(), "goto bb4;", "{text}");
+    assert!(later.contains("bb4:\n    barrier[3]();\n    goto bb4;"), "{text}");
+    assert_eq!(text.matches("barrier[3]();").count(), 1, "{text}");
+    assert!(!text.contains("break;") && !text.contains("while ("), "{text}");
+}
+
+#[test]
+fn switch_stops_before_a_duplicate_key_or_effectful_test() {
+    for (third, effect) in [(2, ""), (3, "barrier[7]")] {
+        let text = Fixture::new(&format!("fn @partial(%key: bv32) -> bv32 {{
+entry:
+    %first: bv1 = eq %key, 1:bv32
+    br_if %first, a, next
+next:
+    %second: bv1 = eq %key, 2:bv32
+    br_if %second, b, last
+last:
+    {effect}
+    %third: bv1 = eq %key, {third}:bv32
+    br_if %third, c, other
+a:
+    ret 11:bv32
+b:
+    ret 22:bv32
+c:
+    ret 33:bv32
+other:
+    ret 44:bv32
+}}")).show(false);
+        let (cases, rest) = text.split_once("default:").expect(&text);
+        assert_eq!(cases.matches("case 0x2:").count(), 1, "{text}");
+        assert!(cases.contains("return (0x16:bv32);") && !cases.contains("case 0x3:"), "{text}");
+        let (default, later) = rest.split_once('}').expect(&text);
+        assert_eq!(default.trim(), "goto bb2;", "{text}");
+        let (before, after) = later.split_once(&format!("if (%0 == 0x{third}:bv32)")).expect(&text);
+        assert!(before.contains("bb2:") && after.contains("return (0x21:bv32);")
+            && after.contains("return (0x2c:bv32);"), "{text}");
+        let count = usize::from(!effect.is_empty());
+        assert_eq!(before.matches("barrier[7]();").count(), count, "{text}");
+        assert_eq!(text.matches("barrier[7]();").count(), count, "{text}");
+    }
+}
+
+#[test]
+fn dead_flag_input_still_orders_the_captured_call_target() {
+    let fixture = Fixture::new("fn @dispatch(%object: bv64) -> () {
+entry:
+    %slot: bv64 = add %object, 0x60:bv64
+    %target: bv64 = read_mem[bv64, le, align=1] %slot
+    %u: bv16 = read_input[0, bv16]
+    %af: bv1 = extract[4, bv1] %u
+    write_reg[19, bv1] %af
+    call 0:bv32, %target, done
+done:
+    ret
+}").source(inst(0, 2), 0x1110, &[0x85, 0xc0]);
+    let text = fixture.show(false);
+    assert!(!text.contains("read_input[0, bv16]()"), "{text}");
+    let capture = text.find("%2: bv64 = %0->field_60;").expect(&text);
+    assert!(capture < text.find("%2(").expect(&text), "{text}");
+    assert!(text.contains("captured dispatch: %0->field_60"), "{text}");
+}
+
+#[test]
+fn same_named_overlay_callbacks_preserve_their_byte_displacements() {
+    struct Aliases;
+    impl PresentationOverlay for Aliases {
+        fn struct_field(&self, hint: &str, off: i64) -> Option<(&str, Option<&str>)> {
+            (hint == "rcx" && matches!(off, 0x28 | 0x38)).then_some(("callback", None))
+        }
+    }
+    for offset in [0x28, 0x38] {
+        let text = Fixture::new(&format!("fn @dispatch() -> () {{
+entry:
+    %receiver: bv64 = read_reg[1, bv64]
+    %slot: bv64 = add %receiver, {offset}:bv64
+    %target: bv64 = read_mem[bv64, le, align=1] %slot
+    call 0:bv32, %target, done
+done:
+    ret
+}}")).render(&PseudoOptions::default(), MemoryContract::Normal, Some(&Aliases), None);
+        assert!(text.contains(&format!("%2: bv64 = entry_rcx->callback /* +{offset:#x}:bv64 (overlay)")), "{text}");
+        assert!(text.contains("%2(rcx = entry_rcx);") && !text.contains("field_N:"), "{text}");
+    }
+}
+
+#[test]
+fn dispatch_never_delays_a_load_across_an_observable_operation() {
+    let source = |between, after| format!("fn @call(%object: bv64) -> () {{
+entry:
+    %table: bv64 = read_mem[bv64, le, align=1] %object
+    {between}
+    %slot: bv64 = add %table, 0x60:bv64
+    %method: bv64 = read_mem[bv64, le, align=1] %slot
+    {after}
+    call 0:bv32, %method, done
+done:
+    ret
+}}");
+    let mut fixture = Fixture::new(&source("", "")).pc(inst(0, 0), 0x1110).pc(inst(0, 2), 0x1120)
+        .pc(term(1), 0x1120);
+    fixture.provenance.get_mut(&ENTRY).unwrap().insert(term(0), Arc::from([
+        SourceInst { address: address(0x1120), bytes: Box::default() },
+        SourceInst { address: Address { context: ContextId(1), pc: 0x1120 }, bytes: Box::default() },
+        SourceInst { address: address(0x1110), bytes: Box::default() },
+    ]));
+    let compact = fixture.show(false);
+    assert!(compact.contains("%0->vtable->slot_60(") && !compact.contains(" = *%0;")
+        && !compact.contains("%3: bv64 =") && !compact.contains("field_N:"), "{compact}");
+    let call = compact.lines().find(|line| line.contains("->slot_60(")).expect(&compact);
+    assert!(call.ends_with(" // @0x1110 @0x1120 @0x1120:c1"), "{compact}");
+    assert!(compact.contains("return; // @0x1120"), "{compact}");
+    let precise = fixture.render(&PseudoOptions::default(), MemoryContract::PreciseFaults, None, None);
+    assert!(precise.contains("%1: bv64 = *%0;") && precise.contains("%3: bv64 ="), "{precise}");
+    let verbose = fixture.render(&PseudoOptions { verbose: true, ..Default::default() }, MemoryContract::Normal, None, None);
+    assert!(verbose.contains("/* +0x60:bv64 (Retypd); base=%1 */") && verbose.contains("captured dispatch:"), "{verbose}");
+    for (barrier, marker) in [
+        ("write_mem[bv64, le, align=1] %object, 0:bv64", " = 0x0:bv64;"),
+        ("trap[3]", "trap[3]();"),
+        ("call 0:bv32, 0x2000:bv64, resume\nresume:", "sub_2000("),
+    ] {
+        for first in [true, false] {
+            let code = if first { source(barrier, "") } else { source("", barrier) };
+            let text = Fixture::new(&code).show(false);
+            let capture = text.find(if first { "%1: bv64 = *%0;" } else { "%3: bv64 =" }).expect(&text);
+            assert!(capture < text.find(marker).expect(&text), "{text}");
+            assert!(!text.lines().any(|line| line.trim_start().starts_with("%0->vtable->slot_60(")), "{text}");
+            if !first { assert!(text.contains("%3("), "{text}"); }
+        }
+    }
+    let saved = Fixture::new(&source("", "write_reg[3, bv64] %table")).show(false);
+    assert!(saved.contains("%1: bv64 = *%0;") && saved.contains("rbx:bv64 = %1;")
+        && saved.contains("%1->slot_60("), "{saved}");
 }
 
 struct Overlay;
@@ -1668,6 +1962,28 @@ done:
 }
 
 #[test]
+fn verbose_exhaustive_singleton_keeps_the_explicit_target_and_context() {
+    let fixture = Fixture::new("fn @dispatch(%target: bv64) -> () {
+entry:
+    call 0:bv32, %target, done
+done:
+    ret
+}").pc(term(0), ENTRY.pc);
+    let mut record = observer_site(ENTRY.pc, SiteKind::ComputedCall, &[CALLEE]);
+    record.completeness = Completeness::Exhaustive;
+    record.evidence.derivation = Some(ir_index::TargetDerivation::All);
+    let index = observer_index(vec![FunctionSummary {
+        entry: ENTRY.into(), indirect_sites: Some(vec![record]), ..Default::default()
+    }]);
+    let render = |verbose| fixture.render(&PseudoOptions { verbose, ..Default::default() },
+        MemoryContract::Normal, None, Some(&index));
+    let compact = render(false);
+    assert!(compact.contains("exhaustive -> 0x2000 table"), "{compact}");
+    let verbose = render(true);
+    assert!(verbose.contains("exhaustive: 1 table targets: sub_2000 (0x2000:c0)"), "{verbose}");
+}
+
+#[test]
 fn trace_only_singleton_is_not_a_static_call_derivation() {
     let fixture = Fixture::new("fn @dispatch(%target: bv64) -> () {
 entry:
@@ -1882,16 +2198,16 @@ done:
     .pc(term(1), 0x1040);
     let pretty = fixture.show(false);
     assert!(
-        pretty.contains("entry_rcx->field_28 /* +0x28:bv64 (Retypd)"),
+        pretty.contains("entry_rcx->field_28 /* be align=8 */") && !pretty.contains("(Retypd)"),
         "{pretty}"
     );
     assert!(pretty.contains("be align=8 */; // @0x1010"), "{pretty}");
     assert!(
-        pretty.contains("entry_rcx->field_28(rcx = entry_rcx); /* open call: arity unproved; suspected win64"),
+        pretty.contains("%2(rcx = entry_rcx); /* [open-call]; captured dispatch: entry_rcx->field_28"),
         "{pretty}"
     );
     assert!(
-        pretty.contains("%6(); /* open call: arity unproved; suspected win64; captured dispatch: entry_rcx->vtable_10->slot_58"),
+        pretty.contains("%6(); /* [open-call]; captured dispatch: entry_rcx->vtable_10->slot_58"),
         "{pretty}"
     );
     assert!(
@@ -2297,20 +2613,20 @@ done:
                 Some(&Overlay),
                 None,
             );
+            // The compact call syntax cannot express an alignment check.
+            assert!(text.contains("/* le align=8 */"), "{text}");
+            assert!(text.lines().any(|line| line.trim_start().starts_with(&format!("%{capture}("))
+                && line.contains(&format!("captured dispatch: receiver->{shape}"))), "{text}");
+            let mut plain = fixture;
+            for inst in &mut plain.functions.get_mut(&ENTRY).unwrap().blocks[0].insts {
+                if let Op::ReadMem(access) = &mut inst.op { access.align = 1; }
+            }
+            let text = plain.render(&PseudoOptions::default(), MemoryContract::Normal, Some(&Overlay), None);
             if change.is_empty() {
-                assert!(
-                    text.lines()
-                        .any(|line| line.trim_start().starts_with(&format!("receiver->{shape}("))),
-                    "{text}"
-                );
+                assert!(text.lines().any(|line| line.trim_start().starts_with(&format!("receiver->{shape}("))), "{text}");
             } else {
-                assert!(
-                    text.lines().any(
-                        |line| line.trim_start().starts_with(&format!("%{capture}("))
-                            && line.contains(&format!("captured dispatch: receiver->{shape}"))
-                    ),
-                    "{text}"
-                );
+                assert!(text.lines().any(|line| line.trim_start().starts_with(&format!("%{capture}("))
+                    && line.contains(&format!("captured dispatch: receiver->{shape}"))), "{text}");
             }
         }
     }
@@ -2367,8 +2683,9 @@ done:
     ret %data
 }");
     let text = fixture.source(inst(2, 0), 0x1010, &[0x85, 0xc0]).show(false);
-    assert!(text.contains("(rcx); /* open call: arity unproved; suspected win64"), "{text}");
-    assert!(text.contains(")(); /* open call: arity unproved; suspected win64"), "{text}");
+    assert_eq!(text.matches("[open-call] arity unproved; suspected win64").count(), 1, "{text}");
+    assert!(text.contains("(rcx); /* [open-call]"), "{text}");
+    assert!(text.contains(")(); /* [open-call]"), "{text}");
     assert_eq!(text.matches("read_input[0, bv16]()").count(), 1, "{text}");
     assert!(!text.contains("af:bv1 = "), "{text}");
 }
@@ -4048,6 +4365,7 @@ entry:
     ret %first, %second
 }").show(false);
     assert!(text.contains("->field_0") && text.matches("->field_18").count() == 2, "{text}");
+    assert_eq!(text.matches("field_N: inferred hex byte offset N").count(), 1, "{text}");
     assert!(!text.contains("= bv64(") && !text.contains("*(bv64*)"), "{text}");
 }
 

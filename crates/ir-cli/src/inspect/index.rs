@@ -77,9 +77,9 @@ struct Linking {
     code_entries: BTreeSet<ir_analysis::Pc>,
 }
 
-fn read_index(path: &Path) -> Result<Index, String> {
+fn read_index(path: &Path, jobs: usize) -> Result<Index, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Index::read(std::io::BufReader::new(file)).map_err(|e| format!("{}: {e}", path.display()))
+    Index::read_with_jobs(std::io::BufReader::new(file), jobs).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Bind `imports` to the exports of the linked indexes (`--link`, then the
@@ -87,7 +87,7 @@ fn read_index(path: &Path) -> Result<Index, String> {
 /// same MXCSR and private-stack contracts, with an export table; a PE import
 /// binds only in the DLL it names, an ELF import in exactly one library (two
 /// that define it refuse). An export with no summary leaves its import unbound.
-fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, u64), imports: &[ImportRef]) -> Result<Linking, String> {
+fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, u64), imports: &[ImportRef], jobs: usize) -> Result<Linking, String> {
     if links.is_empty() { return Ok(Linking::default()); }
     if extent.1 > WINDOWS || extent.0 >= extent.1 {
         return Err("linking applies to ELF and PE images below the address windows linked libraries take".into());
@@ -96,7 +96,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
     let assumptions = semantic.assumptions;
     let mut libraries: Vec<(LinkedLibrary, Index)> = Vec::new();
     for (name, path) in links {
-        let index = read_index(path)?;
+        let index = read_index(path, jobs)?;
         let header = &index.header.semantic_contract;
         let what = format!("linked library {name}={}", path.display());
         if (header.isa.as_str(), header.abi.as_str()) != (isa, abi) {
@@ -351,7 +351,7 @@ pub(super) fn build(
     let high = imports.iter().map(|import| import.at.pc.saturating_add(1)).max().unwrap_or(0);
     let extent = (extent.0.min(low), extent.1.max(high));
     let mut semantic = SemanticContract::new(sha1, isa, abi_name, image.placement);
-    semantic.admission = decode_admission.capture(readonly, project);
+    semantic.admission = decode_admission.capture(readonly, &decode_admission.code(project));
     semantic.code_ranges = decode_admission.ranges.iter().map(|r| (r.start, r.end)).collect();
     semantic.code_ranges.sort_unstable();
     // ARM and Thumb can admit the same bytes. This union is only for
@@ -374,7 +374,7 @@ pub(super) fn build(
         rtti_catalog_truncated: rtti_truncated, ..Default::default()
     };
     if options.vptr_immutable_post_ctor {
-        contracts.push("L3 vptr_immutable_post_ctor: validated RTTI slots installed by constructors are preserved across non-destructor calls on live objects; corroboration only".into());
+        contracts.push("L3 vptr_immutable_post_ctor: opaque helpers and unrelated aliases preserve installed RTTI slots and visible constructor-initialized lifetime counter balances on live objects; corroboration only".into());
         semantic.immutable_vtables = objects.iter().filter(|o| o.provenance == Some(ir_index::ObjectProvenance::Rtti)).map(|o| o.base).collect();
         semantic.immutable_vtables.sort_unstable();
         semantic.immutable_vtables.dedup();
@@ -382,7 +382,7 @@ pub(super) fn build(
     semantic.declared = ir_index::driver::declaration_identities(&declared, &allocators);
     semantic.allocators = allocators.iter().map(|(&entry, &op)| (entry.into(), op)).collect();
     semantic.proved = ir_index::driver::receipt_identities(&options.proved);
-    let linking = link(&links, &semantic, extent, &imports)?;
+    let linking = link(&links, &semantic, extent, &imports, build.jobs)?;
     if declared.is_empty() && linking.libraries.iter().any(|library| library.declared) {
         contracts.push(whole::DECLARED_BODY_CONTRACT.into());
     }
@@ -396,7 +396,15 @@ pub(super) fn build(
         }));
     }
     for (&binding, (summary, places)) in &linking.imports {
-        let Some(flow) = summary.flow.as_ref().filter(|flow| flow.fresh.is_some()) else { continue };
+        let Some(flow) = summary.flow.as_ref() else { continue };
+        if semantic.assumptions.vptr_immutable_post_ctor && flow.vptr_immutable_post_ctor {
+            let [stamp] = flow.stamps.as_slice() else { return Err("invalid conditional factory".into()) };
+            let Some((link, None)) = ir_index::LinkedStamp::place(binding.into(), flow, *stamp, places[0]) else {
+                return Err("unplaced conditional export".into());
+            };
+            semantic.conditional_imports.push(link);
+        }
+        if flow.fresh.is_none() { continue; }
         for &stamp in &flow.stamps {
             let Some((link, Some(origin))) = ir_index::LinkedStamp::place(binding.into(), flow, stamp, places[0]) else {
                 return Err("unplaced fresh export".into());
@@ -409,7 +417,7 @@ pub(super) fn build(
     ir_index::driver::header_preflight(&header, project)?;
     let reuse = options.index.reuse(&header)?;
     build.reusable = reuse.fingerprint.as_deref();
-    build.reuse = reuse.old.as_ref();
+    build.replay_input = reuse.old.as_ref();
     build.declared = (!declared.is_empty()).then_some(&declared);
     build.declared_allocators = (!allocators.is_empty()).then_some(&allocators);
     build.proved = (!options.proved.bodies.is_empty()).then_some(&options.proved.bodies);
@@ -418,6 +426,7 @@ pub(super) fn build(
     build.linked_sources = Some(&linking.sources);
     build.linked_tables = Some(&linking.tables);
     build.dispatch_data = dispatch_data;
+    build.numeric_readonly = decode_admission.numeric_readonly;
     let object_bases: BTreeSet<_> = objects.iter().map(|o| o.base).filter(|&addr| {
         // A cartridge ELF can name layout-only offsets. Preserve those names
         // for inspection, but do not use them to promote integers to addresses.
@@ -428,6 +437,7 @@ pub(super) fn build(
     build.data_ranges = data_ranges;
     build.memory_regions = &header.semantic_contract.memory_regions;
     build.immutable_vtables = &header.semantic_contract.immutable_vtables;
+    build.vptr_immutable_post_ctor = header.semantic_contract.assumptions.vptr_immutable_post_ctor;
     build.initial_data = initial_data;
     build.leaf_vtables = leaf_vtables;
     build.layout_loader = layout_loader;
@@ -462,7 +472,8 @@ pub(super) fn build(
         };
         let mut resolver = sat_indirect.then(|| PathSatResolver::new(sat_limits).with_discovery_projection());
         let resolver = resolver.as_mut().map(|resolver| resolver as &mut dyn IndirectResolver);
-        let tails = ir_analysis::discover::Tails { starts: verified_entry, contract: frame, local_tables, ..ir_analysis::discover::Tails::REFUSED };
+        let tails = ir_analysis::discover::Tails { starts: verified_entry, contract: frame, local_tables,
+            numeric_readonly: decode_admission.numeric_readonly, ..ir_analysis::discover::Tails::REFUSED };
         let d = if let Some(p) = project {
             p.discover_with_declared(&[root], abi, readonly, one, &mut decoder, resolver, proved_bodies, tails)?
         } else {
@@ -500,7 +511,7 @@ pub(super) fn build(
             layout_loader,
             discover: concurrent.then_some(whole::Discoverer(&discover)),
             reusable: build.reusable,
-            reuse: build.reuse.and_then(|table| table.leaf.as_deref().or_else(|| {
+            reuse: reuse.old.as_ref().map(|input| input.load(build.jobs)).transpose()?.and_then(|table| table.leaf.as_deref().or_else(|| {
                 (Some(table.fingerprint.as_str()) != build.reusable).then_some(table)
             })),
             ..Default::default()
@@ -602,7 +613,7 @@ fn failed_leaf_truncates_slots_and_invalidates_empty_stamps() {
     let mut tables = vec![layout(0x1000, vec![first, failed, later]), layout(0x2000, vec![failed, later])];
     let stamp = |table| Stamp { register: 0, returned: true, offset: 0, writer: first, store: first, table,
         stack_frame: false, open_call_preservation: false };
-    let mut flow = ExportFlow { entry: first, stamps: vec![stamp(0x1000), stamp(0x2000)], extents: vec![], fresh: None };
+    let mut flow = ExportFlow { entry: first, vptr_immutable_post_ctor: false, stamps: vec![stamp(0x1000), stamp(0x2000)], extents: vec![], fresh: None };
     reconcile_leaves(&mut tables, [&mut flow].into_iter(), |pc| pc != failed);
     assert_eq!(tables, [layout(0x1000, vec![first])]);
     assert_eq!(flow.stamps, [stamp(0x1000)]);

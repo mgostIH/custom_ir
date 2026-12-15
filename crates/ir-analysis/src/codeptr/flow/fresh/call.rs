@@ -3,11 +3,40 @@
 use super::*;
 use crate::memory::PreservationStep;
 
+/// A normal-return method summary is relative to the incoming generation,
+/// slots and register aliases. Conflicting installations or escapes lose the
+/// proof; differing scratch copies remain may-aliases, never definite pointers.
+struct MethodEffects {
+    object: ObjectState,
+    registers: BTreeMap<RegId, Value>,
+}
+
+impl MethodEffects {
+    fn join(&mut self, other: State) -> Option<()> {
+        if self.object != other.object { return None; }
+        self.registers.retain(|reg, value| {
+            if other.registers.get(reg) == Some(value) { return true; }
+            if value.alias() { *value = Value::Derived; true } else { false }
+        });
+        for (reg, value) in other.registers {
+            if value.alias() { self.registers.entry(reg).or_insert(Value::Derived); }
+        }
+        Some(())
+    }
+}
+
 impl Walk<'_, '_> {
     pub(super) fn call<'a>(&mut self, id: BlockId, state: &mut State, depth: u8,
         load: &mut impl FnMut(Address) -> Option<(&'a Body, Function)>) -> Option<()> {
         if state.slot.is_some() || depth >= 5 { return None; }
-        let callee = self.body.blocks[id.0 as usize].callee?;
+        let block = &self.body.blocks[id.0 as usize];
+        let callee = match block.callee {
+            Some(target) => target,
+            // A virtual call needs the same full effect proof as a direct
+            // call. Never interpret an open target as preserving freshness.
+            None if block.indirect_call && state.object.origin.fresh_except_escaped_to.is_none() => state.method?,
+            None => return None,
+        };
         let abi = self.trace.abi;
         let hidden = self.hidden || state.spill.is_some();
         if self.hidden {
@@ -38,20 +67,20 @@ impl Walk<'_, '_> {
             state.registers.clear();
         } else {
             let (body, f) = load(callee)?;
-            if body.blocks.is_empty() || f.blocks.len() != body.blocks.len() || body.blocks.len() > 64
+            if body.blocks.is_empty() || f.blocks.len() != body.blocks.len() || body.blocks.len() > 512
                 || !body.blocks[0].predecessors.is_empty() { return None; }
             let trace = Local { f: &f, abi, defs: definitions(&f), pred: Vec::new(), params: OnceCell::new() };
             let mut child = Walk { owner: callee, env: self.env, trace, body, stack: None, frame: self.frame, hidden, work: self.work };
             if hidden { child.recover_stack()?; }
             state.object.include(Conditions { stack_frame: hidden || body.assumes_private_frame, ..Default::default() });
-            let mut pending = vec![(BlockId(0), State { object: state.object.clone(),
+            let mut pending = vec![(BlockId(0), State { object: state.object.clone(), method: None,
                 registers: std::mem::take(&mut state.registers), values: BTreeMap::new(), slot: None,
                 spill: None, success: state.success })];
-            let mut result = None;
+            let mut result: Option<MethodEffects> = None;
             let mut visits = 0usize;
             while let Some((at, mut borrowed)) = pending.pop() {
                 visits += 1;
-                if visits > 128 { return None; }
+                if visits > 1024 { return None; }
                 let b = &f.blocks[at.0 as usize];
                 if !b.params.is_empty() || body.blocks[at.0 as usize].unresolved_tail { return None; }
                 child.block(at, &mut borrowed, None)?;
@@ -60,9 +89,8 @@ impl Walk<'_, '_> {
                         return None;
                     }
                     if borrowed.spill.is_some() { return None; }
-                    let returned = (borrowed.object, borrowed.registers);
-                    if result.as_ref().is_some_and(|r| r != &returned) { return None; }
-                    result = Some(returned);
+                    if let Some(summary) = &mut result { summary.join(borrowed)?; }
+                    else { result = Some(MethodEffects { object: borrowed.object, registers: borrowed.registers }); }
                     continue;
                 }
                 match &b.term {
@@ -79,7 +107,9 @@ impl Walk<'_, '_> {
                 }
             }
             self.work = child.work;
-            (state.object, state.registers) = result?;
+            let summary = result?;
+            state.object = summary.object;
+            state.registers = summary.registers;
         }
         state.object.include(Conditions { open_call_preservation: true, ..Default::default() });
         Some(())

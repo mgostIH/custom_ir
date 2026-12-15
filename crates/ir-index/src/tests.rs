@@ -686,7 +686,7 @@ fn the_header_preflight_agrees_with_the_writer() {
     let mut index = make_index();
     index.header.contracts.push(String::new());
     let written = {
-        let row: BorrowedRecord<'_> = Record::Header { version: CURRENT_SCHEMA_VERSION, header: &index.header, annotations: &index.annotations, query_digest:index.query_digest().expect("query digest") };
+        let row: BorrowedRecord<'_> = Record::Header { version: CURRENT_SCHEMA_VERSION, header: &index.header, annotations: &index.annotations, query_digest:index.query_digest(1).expect("query digest") };
         serde_json::to_vec(&row).expect("serializable header").len()
     };
     *index.header.contracts.last_mut().expect("padding") = "x".repeat(MAX_RECORD_BYTES - 1 - written);
@@ -1248,16 +1248,27 @@ fn malformed_delegation_is_rejected_on_write_and_read() {
     let valid = delegation_fixture();
     let bytes = wire(&valid);
     let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
-    for (old, new) in [
-        ("\"block\":0,\"callee\"", "\"block\":2,\"callee\""),
-        ("\"callee\":[0,512]", "\"callee\":[0,513]"),
-        ("\"leaf_site\":[0,0]", "\"leaf_site\":[0,4]"),
-        ("\"leaf_source\":[1,772]", "\"other_pc\":[1,772]"),
-        ("\"cell\":true,\"source\":[0,272]", "\"cell\":true,\"stride\":1,\"bounds\":[3,1],\"source\":[0,272]"),
-    ] {
-        assert!(text.contains(old), "fixture does not contain {old}");
-        let invalid = text.replacen(old, new, 1);
-        assert!(Index::read(Cursor::new(invalid)).is_err(), "accepted malformed delegation: {new}");
+    let row = &valid.functions[0];
+    let encoded = serde_json::to_string(row).expect("row");
+    for case in 0..5 {
+        let mut forged = row.clone();
+        let via = &mut forged.delegated_accesses[0];
+        match case {
+            0 => via.block = 2,
+            1 => via.callee = Pc(0, 513),
+            2 => via.leaf_site = (0, 4),
+            3 => via.leaf_source = Some(Pc(1, 773)),
+            _ => { via.access.stride = 1; via.access.bounds = Some((3, 1)); }
+        }
+        let mut replacement = serde_json::to_string(&forged).expect("row");
+        if case == 3 {
+            // The source is required on the wire, even when its value is null.
+            assert!(replacement.contains("[1,773]"));
+            replacement = replacement.replacen("[1,773]", "{}", 1);
+        }
+        let invalid = text.replacen(&encoded, &replacement, 1);
+        let err = Index::read(Cursor::new(invalid)).expect_err("malformed delegation");
+        assert!(!err.contains("digest disagrees"), "{case}: {err}");
     }
     // Both strided and global-based delegation are valid geometry.
     let strided = |access: &mut Access| access.stride = 1;

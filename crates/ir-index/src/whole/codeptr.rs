@@ -1679,6 +1679,7 @@ pub(super) fn join(
     }).collect();
     profile.uncorroborated = uncorroborated.len();
     Joined { edges, targets: targets_seen, profile, records, uncorroborated, registry_checks: BTreeMap::new(), leaf_vtables: leaf_runs.entries,
+        vptr_checks: BTreeMap::new(), callback_checks: BTreeMap::new(),
         prefixes: leaf_runs.tables, leaf_relays }
 }
 
@@ -1754,6 +1755,8 @@ pub(super) struct Joined {
     pub targets: BTreeSet<Address>,
     pub records: BTreeMap<Address, Vec<IndirectRecord>>,
     pub registry_checks: BTreeMap<Address, Vec<crate::ownership::RegistryCheck>>,
+    pub vptr_checks: BTreeMap<Address, Vec<crate::VptrCheck>>,
+    pub callback_checks: BTreeMap<Address, Vec<crate::ownership::CallbackCheck>>,
     uncorroborated: BTreeSet<(Address, BlockId)>,
     pub profile: IndirectProfile,
     pub leaf_vtables: BTreeMap<Address, leaf::LeafVtableEntry>,
@@ -1762,6 +1765,33 @@ pub(super) struct Joined {
 }
 
 impl Joined {
+    /// These are candidates in the static image, not exclusions in every
+    /// relocation. Keep the provenance (including the direct call matching
+    /// a folded transfer), but never let it close a machine target set.
+    pub(super) fn restrict_static_only(&mut self, tainted: impl Fn(Address) -> bool) {
+        for (&owner, sites) in &mut self.records {
+            if !tainted(owner) { continue; }
+            for site in sites {
+                site.evidence.receiver_scan = None;
+                if site.completeness == Completeness::Exhaustive {
+                    site.completeness = Completeness::Corroborated;
+                    site.reason = Some("static_only_elf_reads".into());
+                    self.profile.closed -= 1;
+                    self.profile.partial += 1;
+                }
+            }
+            if let Some(edges) = self.edges.get_mut(&owner) {
+                for edge in edges {
+                    if edge.kind == EdgeKind::IndirectTable {
+                        edge.kind = EdgeKind::IndirectTableRun;
+                    } else if edge.kind == EdgeKind::IndirectConstant {
+                        edge.kind = EdgeKind::StaticCall;
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn recover_layouts(&mut self, loader: leaf::LeafVtables<'_>, collected: &BTreeMap<Address, Collected>,
         known: &dyn Fn(Address) -> bool, premises: &dyn Fn(Address) -> CodePtrConditions) {
         self.prefixes = leaf::Runs::recover(loader, collected, known, premises, None).tables;

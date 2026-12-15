@@ -7,6 +7,7 @@ pub use codeptr::IndirectProfile;
 pub(crate) use codeptr::MAX_DISPATCH_WORDS;
 mod record;
 mod reuse;
+pub(crate) use reuse::archive;
 pub mod rtti;
 pub use reuse::{ReuseMisses, SccRecord};
 mod schedule;
@@ -23,7 +24,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::{Index, IndexMut},
-    sync::{Arc, Mutex, PoisonError, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -442,6 +443,8 @@ fn direct_calls(f: &Function) -> impl Iterator<Item = (BlockId, Address)> + '_ {
 
 struct LocatedEdge {
     site: Option<BlockId>,
+    // Survives even when a block limit prevents code-pointer collection.
+    folded_call: bool,
     wire: CallEdge,
 }
 
@@ -473,6 +476,8 @@ struct CatalogEntry {
     missing_register_paths: bool,
     /// Non-control constants collected from fresh discovery even on replay.
     data_literals: Vec<u64>,
+    /// Canonical discovery read a static-only word, possibly now folded away.
+    static_only_reads: bool,
     /// Inclusive ranges from local discovery, before any CFG simplification.
     admitted_windows: Vec<(Address, u64)>,
     /// SHA-1 of the canonical body and its provenance, where reuse needs it.
@@ -501,6 +506,7 @@ impl CatalogEntry {
             dead: BTreeSet::new(),
             missing_register_paths: false,
             data_literals: Vec::new(),
+            static_only_reads: false,
             admitted_windows: Vec::new(),
             content: None,
         }
@@ -607,6 +613,8 @@ impl CatalogEntry {
             };
             self.edges.push(LocatedEdge {
                 site: block,
+                folded_call: kind == EdgeKind::Direct && block.is_some_and(|b|
+                    found.folded_computed_calls(entry).binary_search_by_key(&b, |c| c.0).is_ok()),
                 wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind, reads: None, location: None, args: Vec::new() },
             });
         }
@@ -660,6 +668,7 @@ fn catalog_entry(
     let mut encoded = None;
     if let Ok(found) = &mut found {
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
+        item.static_only_reads = found.static_only_reads;
         if item.wire.failure.is_none() {
             item.admitted_windows = found.take_admitted_windows(entry);
             let redirects = &mut item.wire.call_facts.redirects;
@@ -742,7 +751,7 @@ impl<'a> Prefetcher<'a> {
         self.work.notify_all();
     }
 
-    fn take(&self, entry: Address) -> Prefetched {
+    fn take(&self, entry: Address) -> Option<Prefetched> {
         let mut state = schedule::lock(&self.state);
         if !state.done.contains_key(&entry) && !state.running.contains(&entry) {
             if state.submitted.insert(entry) {
@@ -755,12 +764,13 @@ impl<'a> Prefetcher<'a> {
         state.wanted = Some(entry);
         self.work.notify_all();
         loop {
+            if state.closed { return None; }
             if let Some(found) = state.done.remove(&entry) {
                 state.bytes -= found.encoded.as_ref().map_or(0, cache::Encoded::bytes);
                 state.submitted.remove(&entry);
                 state.wanted = None;
                 self.work.notify_all();
-                return found;
+                return Some(found);
             }
             if state.panicked {
                 drop(state);
@@ -810,6 +820,7 @@ impl<'a> Prefetcher<'a> {
     fn close(&self) {
         schedule::lock(&self.state).closed = true;
         self.work.notify_all();
+        self.ready.notify_all();
     }
 }
 
@@ -819,6 +830,7 @@ fn collect_catalog(
     limits: Limits,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
     parallel: Option<(&Discover<'_>, usize)>,
+    replay: Option<&crate::driver::ReplayInput>,
     peaks: &mut memory::Tracker,
     cache: &mut cache::Cache,
     guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
@@ -827,8 +839,9 @@ fn collect_catalog(
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
     digests: bool,
 ) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
+    let cancelled = AtomicBool::new(false);
     let Some((discover, jobs)) = parallel.filter(|_| !entries.is_empty()) else {
-        return catalog_loop(entries, limits, load, None, peaks, cache, guarded, contract, planning, seed_code, digests);
+        return catalog_loop(entries, limits, load, None, &cancelled, peaks, cache, guarded, contract, planning, seed_code, digests);
     };
     let encode = cache.enabled().then(|| cache.ahead_limit());
     let run = |a: Address| catalog_entry(a, entry_name(entries, a), &mut |a| discover(a), limits, guarded, contract, digests, encode);
@@ -841,10 +854,31 @@ fn collect_catalog(
             }
         }
         let closing = Closing(&pool);
-        let workers = (0..jobs.min(DISCOVERY_AHEAD))
+        let spawn = |n: usize| (0..n)
             .take_while(|_| std::thread::Builder::new().spawn_scoped(scope, || pool.worker()).is_ok()).count();
-        let pool = (workers != 0).then_some(closing.0);
-        catalog_loop(entries, limits, load, pool, peaks, cache, guarded, contract, planning, seed_code, digests)
+        // Lend a share of the discovery workers to the reader. Its calling
+        // thread counts as one job, and joins discovery after validation.
+        let mut available = jobs.min(DISCOVERY_AHEAD);
+        if let Some(input) = replay {
+            let readers = available.div_ceil(3).min(12);
+            let (pool, cancelled) = (&pool, &cancelled);
+            let read = move || {
+                if input.load(readers).is_ok() {
+                    spawn(readers - 1);
+                    pool.worker();
+                } else {
+                    cancelled.store(true, Ordering::Relaxed);
+                    pool.close();
+                }
+            };
+            if std::thread::Builder::new().spawn_scoped(scope, read).is_ok() {
+                available -= readers;
+            } else if input.load(available).is_err() {
+                return Default::default();
+            }
+        }
+        let pool = (spawn(available) != 0).then_some(closing.0);
+        catalog_loop(entries, limits, load, pool, &cancelled, peaks, cache, guarded, contract, planning, seed_code, digests)
     })
 }
 
@@ -859,6 +893,7 @@ fn catalog_loop(
     limits: Limits,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
     pool: Option<&Prefetcher<'_>>,
+    cancelled: &AtomicBool,
     peaks: &mut memory::Tracker,
     cache: &mut cache::Cache,
     guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
@@ -885,6 +920,9 @@ fn catalog_loop(
     let mut external = 0;
     let mut refused = VecDeque::new();
     loop {
+        // Even when spawning a discovery worker failed, stop promptly and
+        // let the caller propagate the reader's original archive error.
+        if cancelled.load(Ordering::Relaxed) { return Default::default(); }
         let Some(entry) = pending.pop_front() else {
             let Some((frame, in_code)) = seed_code.take() else { break };
             let free = limits.max_functions.saturating_sub(admitted.len() - external);
@@ -896,6 +934,7 @@ fn catalog_loop(
                 let evaluations = ir_analysis::codeptr::Evaluations::new(&trampolines, codeptr::MAX_TRAMPOLINE_EVALUATIONS);
                 let mut facts = codeptr::ParameterSeeds::default();
                 for (&a, item) in &mut catalog {
+                    if cancelled.load(Ordering::Relaxed) { return Default::default(); }
                     if item.wire.failure.is_some() || (item.direct.is_empty() && !item.wire.local_unresolved) { continue; }
                     let start = Instant::now();
                     let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
@@ -916,7 +955,10 @@ fn catalog_loop(
             continue;
         };
         let prefetched = match pool {
-            Some(pool) => pool.take(entry),
+            Some(pool) => match pool.take(entry) {
+                Some(found) => found,
+                None => return Default::default(),
+            },
             None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded, contract, digests, None),
         };
         let Prefetched { found, mut item, encoded, elapsed } = prefetched;
@@ -1090,7 +1132,8 @@ fn reload_uncached(
             .filter(|d| d.function == entry && d.kind != DiagnosticKind::MxcsrControlGuard).map(diagnostic_message));
         return Err(format!("missing reloaded body at {}", address(entry)));
     };
-    if Footprint::of(&f) != item.size || !direct_calls(&f).eq(item.direct.iter().copied()) {
+    if found.static_only_reads != item.static_only_reads
+        || Footprint::of(&f) != item.size || !direct_calls(&f).eq(item.direct.iter().copied()) {
         return Err(format!("canonical discovery changed at {} between passes", address(entry)));
     }
     Ok((f, found.provenance.remove(&entry)))
@@ -1173,9 +1216,15 @@ fn finalize(
             && (!item.wire.caller_dead.is_empty() || !item.wire.caller_arguments.is_empty());
         item.wire.proved_receipt_callers = uses.is_some_and(|uses| uses.proved_receipt)
             && (!item.wire.caller_dead.is_empty() || !item.wire.caller_arguments.is_empty());
+        // Without a joined site the legacy edge alone drives trace comparison.
+        // A folded callee in the static view is only a candidate, even when
+        // its canonical destination happens to be an admitted function.
+        let failed_static = item.wire.failure.is_some() && item.wire.static_only_reads();
         for edge in std::mem::take(&mut item.edges) {
             let mut wire = edge.wire;
-            if wire.kind == EdgeKind::Direct && !indices.get(&wire.target.into()).is_some_and(|&i| available[i]) {
+            if failed_static && edge.folded_call {
+                wire.kind = EdgeKind::StaticCall;
+            } else if wire.kind == EdgeKind::Direct && !indices.get(&wire.target.into()).is_some_and(|&i| available[i]) {
                 wire.kind = EdgeKind::DirectExternal;
             }
             item.wire.calls.push(wire);
@@ -1364,6 +1413,9 @@ pub struct BuildOptions<'a> {
     pub linked_tables: Option<&'a BTreeMap<u64, crate::DispatchTable>>,
     /// Immutable data section extents eligible to publish local dispatch tables.
     pub dispatch_data: &'a [(u64, u64)],
+    /// A stricter immutable image for value analysis. Discovery must report
+    /// any substitutions outside it via `Discovery::static_only_reads`.
+    pub numeric_readonly: Option<&'a [(u64, &'a [u8])]>,
     /// Loader-provided, relocated initial bytes of mapped writable, non-executable
     /// data. These ranges must be disjoint from `readonly`; they are only used
     /// to corroborate observed callback loads, never as semantic memory.
@@ -1382,6 +1434,8 @@ pub struct BuildOptions<'a> {
     pub memory_regions: &'a [crate::GlobalRegion],
     /// Sorted validated RTTI address points, empty without the L3 opt-in.
     pub immutable_vtables: &'a [u64],
+    /// The consumer can opt in without having any local RTTI.
+    pub vptr_immutable_post_ctor: bool,
     /// Conditional backing of the read-only input, if any.
     pub boot_memory: Option<crate::BootMemory>,
     /// Exact object labels, including import and vtable address points.
@@ -1398,6 +1452,9 @@ pub struct BuildOptions<'a> {
     /// must match before any record can replay. Otherwise use this table's
     /// fingerprint for new records.
     pub reuse: Option<&'a crate::ReuseTable>,
+    /// Driver archive to load during discovery, instead of an in-memory table.
+    /// Requires the current executable's `reusable` fingerprint.
+    pub replay_input: Option<&'a crate::driver::ReplayInput>,
     /// Worker threads for component analysis; 0 or 1 analyzes them on one.
     /// The rows, records and exports do not depend on it.
     pub jobs: usize,
@@ -1598,7 +1655,10 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, initial_data, all_image_roots, unrestricted_catalog, data_ranges, memory_regions, immutable_vtables, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, numeric_readonly, initial_data, all_image_roots, unrestricted_catalog, data_ranges, memory_regions, immutable_vtables, vptr_immutable_post_ctor, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, replay_input, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
+    if replay_input.is_some() && (reuse.is_some() || reusable.is_none()) {
+        return Err("archive replay needs a build fingerprint and no other reuse source".into());
+    }
     let mut arg_registers: Vec<_> = abi.all_arg_registers().collect();
     arg_registers.sort_unstable();
     arg_registers.dedup();
@@ -1662,13 +1722,19 @@ fn build_once(
     let initial_data = (!initial_data.is_empty() || all_image_roots.is_some()).then_some(&initial_data);
     // The registry needs every body, even in a writable-only image.
     let image = (!immutable.is_empty() || catalog_coverage).then_some(&immutable);
+    let numeric = numeric_readonly.map(ReadOnlyImage::new).transpose()?;
+    let numeric_image = numeric.as_ref().or(image);
     let mut peaks=memory::Tracker::new(sample_memory);
     peaks.sample("image_loaded",None,0);
-    let guarded = specialization::RegisterContext { abi, image };
+    let guarded = specialization::RegisterContext { abi, image: numeric_image };
     let mut planning = Planning::default();
     let seed_code = seed_code.map(|in_code| (frame_contract, in_code));
-    let (catalog, rejected_seeds, seeded) =
-        collect_catalog(entries, limits, &mut load, parallel, &mut peaks, &mut cache, guarded, frame_contract, &mut planning, seed_code, fingerprint.is_some());
+    if parallel.is_none() && let Some(input) = replay_input {
+        input.load(jobs)?;
+    }
+    let (catalog, rejected_seeds, seeded) = collect_catalog(entries, limits, &mut load, parallel, replay_input,
+        &mut peaks, &mut cache, guarded, frame_contract, &mut planning, seed_code, fingerprint.is_some());
+    let reuse = replay_input.map(|input| input.load(jobs)).transpose()?.or(reuse);
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
@@ -1736,7 +1802,7 @@ fn build_once(
         let Some(body) = body else { continue };
         let start = Instant::now();
         let known = |target: Address| known_entry(target) && target != a;
-        if let Ok(sites) = ir_analysis::codeptr::catalog_trampoline_targets(&body, a, abi, image, frame_contract, &evaluations, &known) {
+        if let Ok(sites) = ir_analysis::codeptr::catalog_trampoline_targets(&body, a, abi, numeric_image, frame_contract, &evaluations, &known) {
             through[i] = sites;
         }
         item.times.abstract_analysis += start.elapsed();
@@ -1861,6 +1927,19 @@ fn build_once(
     let component_callees: Vec<BTreeSet<usize>> = components.iter().enumerate().map(|(id, members)| {
         members.iter().flat_map(|&i| &edges[i]).map(|&j| component[j]).filter(|&c| c != id).collect()
     }).collect();
+    // Static dispatch can already have folded a load (or pruned a branch)
+    // before region analysis. Such an SCC and its reverse dependency cone
+    // may still supply dispatch evidence, never numeric premises.
+    let mut static_only = Vec::new();
+    if numeric.is_some() {
+        static_only.reserve_exact(components.len());
+        for (members, callees) in components.iter().zip(&component_callees) {
+            let tainted = members.iter().any(|&i| catalog[i].static_only_reads)
+                || callees.iter().any(|&callee| static_only[callee]);
+            static_only.push(tainted);
+        }
+    }
+    let numeric_safe = |id: usize| !static_only.get(id).copied().unwrap_or(false);
     let linked_declares = |target| linked.and_then(|bound| bound.get(target))
         .is_some_and(|(summary, _)| summary.uses_declared_contract());
     let declares = declared.is_some_and(|bodies| !bodies.is_empty())
@@ -1893,7 +1972,7 @@ fn build_once(
             evidence.push(u8::from(layout_loader.is_some()));
             serde_json::to_writer(&mut evidence, &(data_ranges, object_bases.filter(|bases| !bases.is_empty()), linked_tables))
                 .map_err(|e| e.to_string())?;
-            for ranges in [image, initial_data] {
+            for ranges in [image, initial_data, numeric.as_ref()] {
                 evidence.push(u8::from(ranges.is_some()));
                 let ranges = ranges.map_or(&[][..], ReadOnlyImage::ranges);
                 evidence.extend((ranges.len() as u64).to_le_bytes());
@@ -1909,8 +1988,11 @@ fn build_once(
                 (String::new(), String::new(), String::new(), String::new());
             let mut evidence = String::new();
             let mut sorted = Vec::new();
+            // The same library summary may be imported by thousands of sites.
+            // Hash its full canonical payload once, not once per reference.
+            let mut imports = BTreeMap::new();
             for (id, members) in components.iter().enumerate() {
-                let _ = writeln!(evidence, "{global_evidence}");
+                let _ = writeln!(evidence, "{global_evidence} {:?}", static_only.get(id));
                 sorted.clear();
                 sorted.extend(members.iter().copied());
                 sorted.sort_unstable();
@@ -1944,8 +2026,10 @@ fn build_once(
                         if indices.contains_key(&target) { continue; }
                         let _ = match linked.and_then(|bound| bound.get(&target)) {
                             Some((summary, places)) => {
-                                let summary = serde_json::to_string(summary).map_err(|e| e.to_string())?;
-                                writeln!(callee, "linked {target:?} {summary} {places:?} {:?}", linked_source(target))
+                                let hash = imports.entry(target).or_insert_with(|| {
+                                    crate::session::sha256::serialized((summary, places))
+                                });
+                                writeln!(callee, "linked {target:?} {hash:?} {:?}", linked_source(target))
                             }
                             None => writeln!(callee, "external {target:?}"),
                         };
@@ -1982,6 +2066,13 @@ fn build_once(
         }
         None => Vec::new(),
     };
+    // Failed members can retain direct edges too. Mark the entire reverse
+    // cone before replay or analysis, independently of summary success.
+    for (members, &tainted) in components.iter().zip(&static_only) {
+        if tainted {
+            for &i in members { catalog[i].wire.diagnostics.push(crate::STATIC_ONLY_READS.into()); }
+        }
+    }
     // Every component's digest in analysis order, failed ones too: two
     // builds with the same schedule analyze the same inputs in the same order.
     let schedule = fingerprint.map(|_| {
@@ -2010,10 +2101,9 @@ fn build_once(
             // Match on the stable, sorted entries actually analyzed instead.
             let by_entry: BTreeMap<_, _> = old.components.iter()
                 .filter_map(|record| Some((record.entries().next()?, record))).collect();
-            let mut ordered = Vec::new();
-            components.iter().zip(&digests).map(|(members, (inputs, digest))| {
-                ordered.clear();
-                ordered.extend(members.iter().copied().filter(|&i| catalog[i].wire.failure.is_none()));
+            crate::ordered_map(components.len(), jobs, |id| {
+                let (inputs, digest) = &digests[id];
+                let mut ordered: Vec<_> = components[id].iter().copied().filter(|&i| catalog[i].wire.failure.is_none()).collect();
                 ordered.sort_unstable();
                 let first = *ordered.first().ok_or(Miss::Unavailable)?;
                 let record = *by_entry.get(&Pc::from(addresses[first])).ok_or(Miss::Unavailable)?;
@@ -2021,6 +2111,9 @@ fn build_once(
                     return Err(Miss::Unavailable);
                 }
                 let record = record.compare(inputs, digest)?;
+                if record.members.iter().any(|m| m.row.static_only_reads() == numeric_safe(id)) {
+                    return Err(Miss::GlobalEvidence);
+                }
                 // Without a width model we cannot certify cached arguments.
                 let model = model.ok_or(Miss::Unavailable)?;
                 record.validate_with_model(Some(model), frame_contract == FrameContract::StrictFlatMemory)
@@ -2065,7 +2158,7 @@ fn build_once(
                     }
                 }
                 Ok(record)
-            }).collect()
+            })
         }
     };
     // Analyzed callers need live callee summaries, which replay does not
@@ -2174,6 +2267,7 @@ fn build_once(
     // One component, analyzed from its members' bodies and the summaries its
     // callees published (or replayed from an earlier build's record).
     let task = |id: usize, reloader: &schedule::Reloader, permits: &schedule::Permits<'_>| -> Result<ComponentOutput, String> {
+        let numeric_safe = numeric_safe(id);
         let mut catalog = Members::take(&slots, &components[id]);
         let mut members = components[id].clone();
         members.retain(|&i| catalog[i].wire.failure.is_none());
@@ -2260,7 +2354,7 @@ fn build_once(
                 let result: Result<(), String> = (|| {
                     let (fs, sources) = resident?;
                     let analyze_types = |footprint_only, times: &mut AnalysisTimes, counts: &mut specialization::Counts, exports: &mut BTreeMap<Address, Scheme>| {
-                        module::analyze_region(fs, abi, max_region_nodes, sources, image,
+                        module::analyze_region(fs, abi, max_region_nodes, sources, numeric_image,
                             module::Region {
                                 imports: &schemes, wanted: &wanted, exports, times,
                                 frame_contract, guard: None, counts, code: Some(&code_facts), footprint_only,
@@ -2334,12 +2428,14 @@ fn build_once(
                         for &i in members {
                             let a = addresses[i];
                             let start = Instant::now();
-                            let reads = record::continuation_reads(&fs[&a], a, &analysis, abi,
-                                |target| effects.get(&target).or_else(|| imports.get(&target).map(Arc::as_ref)));
+                            let reads = if numeric_safe {
+                                record::continuation_reads(&fs[&a], a, &analysis, abi,
+                                    |target| effects.get(&target).or_else(|| imports.get(&target).map(Arc::as_ref)))
+                            } else { BTreeMap::new() };
                             let item = &mut catalog[i];
                             let ranges = &analysis.ranges[&a];
                             let effect = &effects[&a];
-                            if track_sizes {
+                            if track_sizes && numeric_safe {
                                 item.returning_saved = reuse::saved_mask(abi, |r| effect.preserves(r));
                             }
                             let unobserved = !effect.linked && !item.direct.is_empty() && record::holds_unmodeled(&fs[&a]);
@@ -2365,14 +2461,18 @@ fn build_once(
                                 if ranges.reachable(block) && let Some(call) = analysis.calls.get(&(a, block)) {
                                     let places = region.arguments.get(&(a, block)).map_or(&[][..], Vec::as_slice);
                                     for &reg in call.signature.inputs.keys() {
-                                        let place = places.iter().find(|(at, _)| *at == reg).map(|&(_, place)| place);
-                                        let p = Passed { caller:a, block, callee, register:reg.0, value:ranges.register(block,reg), place };
+                                        // Count a static-only caller as unknown, not absent:
+                                        // dropping it would narrow the remaining sites' join.
+                                        let (value, place) = if numeric_safe {
+                                            (ranges.register(block,reg), places.iter().find(|(at, _)| *at == reg).map(|&(_, place)| place))
+                                        } else { (None, None) };
+                                        let p = Passed { caller:a, block, callee, register:reg.0, value, place };
                                         if abi.is_arg_register(reg) { observations.push(p.observation()); }
                                         passed.push(p);
                                     }
                                 }
                             }
-                            for edge in &mut item.edges {
+                            for edge in item.edges.iter_mut().filter(|_| numeric_safe) {
                                 if edge.wire.kind.is_direct()
                                     && let Some(block) = edge.site.filter(|&b| ranges.reachable(b))
                                 {
@@ -2393,7 +2493,7 @@ fn build_once(
                             }).collect();
                             // Site facts survive the SCC cache before the whole-image
                             // join supplies targets. Never propagate these into caller joins.
-                            if !effect.linked && declared_body(&a).is_none() && proved_body(&a).is_none() {
+                            if numeric_safe && !effect.linked && declared_body(&a).is_none() && proved_body(&a).is_none() {
                                 for (i, body) in fs[&a].blocks.iter().enumerate() {
                                     if !matches!(body.term, Term::Call { .. }) { continue; }
                                     let block = BlockId(i as u32);
@@ -2428,7 +2528,17 @@ fn build_once(
                             summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
                             summary.local_unresolved = item.wire.local_unresolved;
                             summary.call_observations = observations;
-                            summary.return_range = crate::ReturnRange::project(&summary, abi);
+                            if numeric_safe {
+                                summary.return_range = crate::ReturnRange::project(&summary, abi);
+                            } else {
+                                summary.returns.clear();
+                                summary.returns_mode = None;
+                                summary.return_origins.clear();
+                                summary.return_remainders.clear();
+                                summary.remainder_uses.clear();
+                                summary.must_write_regs.clear();
+                                summary.preserved.clear();
+                            }
                             summary.diagnostics.append(&mut item.wire.diagnostics);
                             item.wire = summary;
                             let preserves_entry_vptr = |block| {
@@ -2756,6 +2866,10 @@ fn build_once(
     profile.reuse_fallback = declined;
     let mut export_summaries = BTreeMap::new();
     for export in exports.into_iter().flatten() {
+        // A branch folded using distinct synthetic bindings can leave a
+        // perfectly ordinary scalar outside every relocation window. No
+        // part of that scheme is an unconditional cross-image interface.
+        if indices.get(export).is_some_and(|&i| !numeric_safe(component[i])) { continue; }
         let scheme = published.schemes.remove(export);
         let mut summary = published.imports.get(export).filter(|e| !e.proved_receipt).zip(scheme.as_deref())
             .and_then(|(effects, scheme)| {
@@ -2772,16 +2886,30 @@ fn build_once(
         if let Some(summary) = &mut summary { summary.flow = None; }
         export_summaries.insert(*export, summary);
     }
-    for record in &mut records {
-        for member in &mut record.members {
-            if let Some(summary) = export_summaries.get(&member.row.entry.into()) {
-                member.export.clone_from(summary);
+    // Replayed records were verified before admission and already contain
+    // their pre-flow exports. Only new results need sealing.
+    if !same_build || !replaying {
+        for record in &mut records {
+            for member in &mut record.members {
+                if let Some(summary) = export_summaries.get(&member.row.entry.into()) {
+                    member.export.clone_from(summary);
+                }
             }
         }
-        record.summary_digest = record.summary_digest();
+        let hashes = crate::ordered_map(records.len(), jobs, |i| records[i].summary_digest());
+        for (record, hash) in records.iter_mut().zip(hashes) { record.summary_digest = hash; }
     }
     if let Some(products) = products.as_deref_mut() {
         products.exports = export_summaries.into_iter().filter_map(|(export, summary)| Some((export, summary?))).collect();
+        // Keep the binding, but no facts derived from a possibly pruned CFG.
+        if !static_only.is_empty() {
+            for &export in exports.into_iter().flatten() {
+                if indices.get(&export).is_some_and(|&i| !numeric_safe(component[i])
+                    && catalog[i].wire.failure.is_none() && !catalog[i].wire.proved_receipt && !catalog[i].wire.declared) {
+                    products.exports.insert(export, effects::ExportSummary::dispatch_only(abi));
+                }
+            }
+        }
         // Replayed rows rest on the evictions of an earlier build that evicted by
         // residency; this one's evictions follow from each function's own variants.
         products.evicted = replaying && reuse.is_some_and(|table| table.evicted);
@@ -2817,6 +2945,12 @@ fn build_once(
             &|entry| indices.get(&entry).is_some_and(|&i| catalog[i].wire.failure.is_none()),
             linked_tables, collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)));
     }
+    // Replay snapshots describe pre-join facts. Mark body identities once
+    // replay is done, before evaluating any proof eligibility predicate.
+    for (address,item) in addresses.iter().zip(&mut catalog) {
+        if declared_body(address).is_some() { (item.wire.declared,item.wire.declared_here) = (true,true); }
+        if proved_body(address).is_some() { (item.wire.proved_receipt,item.wire.proved_receipt_here) = (true,true); }
+    }
     let premises = |catalog: &[CatalogEntry], a: Address| {
         let row = indices.get(&a).map(|&i| &catalog[i].wire);
         crate::CodePtrConditions {
@@ -2828,6 +2962,9 @@ fn build_once(
     };
     let mut joined = codeptr::join(boot_memory, &collected, &evaluations, &known_entry, &known_entry_pc, image,
         &|a| premises(&catalog, a), linked_tables, leaf_vtables, initial_data);
+    if !static_only.is_empty() {
+        joined.restrict_static_only(|a| !numeric_safe(component[indices[&a]]));
+    }
     // Close global footprints before ownership decisions, after freezing
     // reusable rows. Corroboration never removes an open boundary.
     let boundary: Vec<_> = catalog.iter().map(|item| item.direct.iter().any(|(_, target)| !indices.contains_key(target))
@@ -2854,6 +2991,7 @@ fn build_once(
         // Prefix validation still needs leaf boundaries in a limited catalog;
         // flow may use its validated words but must not publish new roots.
         let loader = leaf_vtables.or_else(|| layout_loader.map(|l| LeafVtables { word: l.word, leaf_end: &|_| None }));
+        let conditional = codeptr::flow::immutable::Links::new(&transport, linked_tables, abi, vptr_immutable_post_ctor);
         codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, loader, &marked, transport);
         for (&owner, records) in &joined.records {
             for site in records {
@@ -2875,6 +3013,26 @@ fn build_once(
             }
         }
         codeptr::flow::record_layouts(&mut catalog, &mut joined, abi, image, &options, &indices);
+        let mut bindings = BTreeMap::new();
+        if vptr_immutable_post_ctor {
+            for (&owner, sites) in &joined.records {
+                for site in sites {
+                    if let Some(block) = site.block && let Some(bound) = crate::ownership::BoundMethod::from_site(site) {
+                        bindings.insert((owner,block), bound);
+                    }
+                }
+            }
+        }
+        if let Some(out) = products.as_deref_mut().filter(|_| exports.is_some()) {
+            let mut checks = BTreeMap::new();
+            codeptr::flow::immutable::publish(&catalog, &indices, immutable_vtables, out, abi, &mut checks, &bindings);
+            for (entry, proof) in checks {
+                for (owner, store) in proof.trace.counters() {
+                    catalog[indices[&owner.into()]].wire.counter_stores.push(store);
+                }
+                catalog[indices[&entry]].wire.factory_check = Some(Box::new(proof));
+            }
+        }
         // Only now are all contributing stores sorted and deduplicated.
         if !joined.registry_checks.is_empty() {
             let digest = crate::ownership::catalog_digest(indices.values().map(|&i| &catalog[i].wire))
@@ -2885,8 +3043,50 @@ fn build_once(
                 row.registry_catalog = Some(Box::new(digest));
             }
         }
-        codeptr::flow::immutable::apply(&catalog, &indices, immutable_vtables, &mut joined, &collected, abi);
+        codeptr::flow::immutable::apply(&catalog, &indices, immutable_vtables, &mut joined, &collected, abi, &conditional, &bindings);
         codeptr::record_scopes(&mut catalog,&indices,&collected,&mut joined,abi,image);
+        for (entry, checks) in joined.vptr_checks {
+            for (owner, store) in checks.iter().flat_map(|c| c.trace.counters()) {
+                catalog[indices[&owner.into()]].wire.counter_stores.push(store);
+            }
+            catalog[indices[&entry]].wire.vptr_checks = checks;
+        }
+        for (entry, checks) in joined.callback_checks {
+            for (check,site) in checks.iter().zip(joined.records[&entry].iter().filter(|s| s.observed_callback())) {
+                check.bindings(entry.into(),site,|b| catalog[indices[&b.owner().into()]].wire.callback_bindings.push(b.clone()));
+            }
+            for arg in checks.iter().flat_map(|c| &c.actuals) {
+                catalog[indices[&arg.caller.into()]].wire.callback_actuals.push(*arg);
+            }
+            catalog[indices[&entry]].wire.callback_checks = checks;
+        }
+        for item in &mut catalog {
+            let row = &mut item.wire;
+            if row.failure.is_some() { continue; }
+            row.counter_stores.sort_unstable();
+            row.counter_stores.dedup();
+            row.callback_actuals.sort_unstable();
+            row.callback_actuals.dedup();
+            row.callback_bindings.sort_unstable();
+            row.callback_bindings.dedup();
+            let Some(body) = &item.flow else { continue };
+            row.record_returning_tails(body);
+            if row.receiver_stamps.is_empty() { continue; }
+            for (i,b) in body.blocks.iter().enumerate() {
+                for store in &b.stores {
+                    let (Some(source), Some(addr), Some(value)) = (store.source, store.address, store.value) else { continue };
+                    use ir_analysis::codeptr::flow::Base;
+                    let (Base::Entry(reg), Base::Static(table)) = (addr.base, value.base) else { continue };
+                    if addr.index.stride == 0 && value.index.stride == 0 && value.offset == 0 && store.access.width == abi.pointer_width
+                        && store.access.endian == ir_core::ast::Endian::Little && addr.offset % i64::from(abi.pointer_width.bits()/8) == 0
+                        && row.receiver_stamps.iter().any(|s| s.table == table && s.register == reg.0 && s.offset == addr.offset && s.store == source.into()) {
+                        row.receiver_stores.push(crate::FreshStore { block: i as u32, instruction: store.index, source: source.into(), table, receiver_offset: addr.offset });
+                    }
+                }
+            }
+            row.receiver_stores.sort_unstable();
+            row.receiver_stores.dedup();
+        }
     }
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
@@ -2932,9 +3132,8 @@ fn build_once(
     profile.indirect = joined.profile;
     profile.indirect.parameter_seeded = seeded;
     profile.sat_dead_transfers = catalog.iter().map(|item| item.dead.len()).sum();
-    for (address, item) in addresses.iter().zip(&mut catalog) {
-        if declared_body(address).is_some() {
-            (item.wire.declared, item.wire.declared_here) = (true, true);
+    for item in &mut catalog {
+        if item.wire.declared_here {
             // In a declared body the only unconstrained memory addresses
             // represent the declaration's explicit `unknown` footprint.
             for causes in [&mut item.wire.unknown_causes.read, &mut item.wire.unknown_causes.write] {
@@ -2951,11 +3150,9 @@ fn build_once(
                 sites.dedup();
             }
         }
-        if proved_body(address).is_some() {
-            (item.wire.proved_receipt, item.wire.proved_receipt_here) = (true, true);
-        }
     }
-    let complete = all_image_roots == Some(true) && rejected_seeds.is_empty() && seeded == 0
+    // Static-only words cannot witness an exhaustive inventory of pointers.
+    let complete = numeric.is_none() && all_image_roots == Some(true) && rejected_seeds.is_empty() && seeded == 0
         && catalog.iter().all(|f| !f.admitted_windows.is_empty());
     let mut exposed = BTreeSet::new();
     if complete && catalog.len() > entries.len() {
@@ -2973,7 +3170,7 @@ fn build_once(
         }
     }
     let (mut rows, profile) = finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile);
-    crate::numeric::join(&mut rows, abi, entries, exports, complete, (&immutable, initial_data), exposed);
+    crate::numeric::join(&mut rows, abi, entries, exports, complete, (numeric_image.unwrap_or(&immutable), initial_data), exposed);
     Ok((rows, profile))
 }
 

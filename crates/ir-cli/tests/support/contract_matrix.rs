@@ -67,18 +67,21 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     let archive = fs::read(source)?;
     let index = Index::read(archive.as_slice())?;
     let contract = &index.header.semantic_contract;
-    assert_eq!(index.version, 23);
+    assert_eq!(index.version, 24);
     assert_eq!(contract.assumptions.vptr_immutable_post_ctor, enabled && case.loader == ELF.loader);
     assert_eq!(!contract.boot_rodata.is_empty(), enabled && case.loader == BOOT.loader);
     let row = index.functions.iter().find(|f| f.name == case.selector || format!("{:#x}",f.entry.1) == case.selector).expect("witness");
     if case.loader == BOOT.loader {
+        let report: Value = serde_json::from_str(&cli_output(&["audit",source,"--arithmetic-anomalies",
+            "--n64",image,"--format","json"]))?;
+        assert_eq!(report["numeric_admitted"], enabled, "{report}");
         let site = &row.indirect_sites.as_ref().expect("boot switch")[0];
         assert_eq!(site.evidence.boot_memory.is_some(), enabled);
         assert_eq!(site.targets.len(), if enabled { 2 } else { 0 });
     }
     WorkspaceSession::write_query_cache(source, cache)?;
     let mut qidx = fs::read(cache)?;
-    assert_eq!(&qidx[..8], b"IRQIDX\x08\0");
+    assert_eq!(&qidx[..8], b"IRQIDX\x09\0");
     assert_eq!(u32::from_le_bytes(qidx[8..12].try_into()?), index.version);
     assert!(WorkspaceSession::open_with_cache(other, cache).is_err());
     let mut seekable = WorkspaceSession::open_with_cache(source, cache)?;
@@ -129,6 +132,257 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     }
     let altered = std::str::from_utf8(&archive)?.replacen(std::str::from_utf8(&encoded)?, &serde_json::to_string(&changed)?, 1);
     assert!(Index::read(altered.as_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn boot_arithmetic_binds_the_actual_payload_and_immutable_slices() -> Result<()> {
+    let dir = TempDir::new();
+    let (rom, index) = (dir.join("boot.z64"), dir.join("boot.jsonl"));
+    let (rom, index) = (path_text(&rom), path_text(&index));
+    // lui at,0x8000; lw t0,0x4220(at); divu a0,t0; mflo v0; jr ra; nop.
+    // The verified word at 0x80004220 supplies a concrete zero divisor.
+    fs::write(rom, boot_payload(&[0x3c01_8000, 0x8c28_4220, 0x0088_001b, 0x0000_1012, 0x03e0_0008, 0, 0, 0, 0]))?;
+    let audit = ["audit",index,"--n64",rom,"--arithmetic-anomalies","--format","json"];
+    for flags in [&[][..], &["--immutable-boot-rodata","80004220..80004224"], &["--immutable-boot-payload"]] {
+        let mut build = vec!["n64","--n64",rom,"--index-all","--index-out",index];
+        build.extend_from_slice(flags);
+        cli_output(&build);
+        let report: Value = serde_json::from_str(&cli_output(&audit))?;
+        assert_eq!(report["numeric_admitted"], !flags.is_empty(), "{report}");
+        if flags.is_empty() {
+            assert!(report.get("boot_rodata").is_none());
+            continue;
+        }
+        let original = Index::read(fs::read(index)?.as_slice())?;
+        assert!(report["boot_rodata"].as_array().is_some_and(|ranges| !ranges.is_empty()));
+        assert_eq!(report["div_zero_count"], 1, "{report}");
+        assert_eq!(report["div_zeros"][0]["replayed"], true, "{report}");
+        for change_range in [false, true] {
+            let mut altered = original.clone();
+            let c = &mut altered.header.semantic_contract;
+            if change_range {
+                // Keep geometry and placement internally consistent. Only
+                // the live boot payload can disprove the recorded digest.
+                let start = c.memory_regions[0].start + 4;
+                c.boot_rodata = vec![(start, start + 8)];
+                let geometry = [start.to_le_bytes(), 8u64.to_le_bytes()].concat();
+                c.placement = ir_index::ImagePlacement::MappedBoot {
+                    entry: c.memory_regions[0].start,
+                    memory: ir_index::BootMemory::ImmutableRanges { ranges_sha1: arch_common::image_sha1(&geometry) },
+                };
+            } else {
+                c.admission.readonly_sha256 = Some([7;32]);
+                c.admission.eval_readonly_sha256 = Some([7;32]);
+            }
+            altered.write(File::create(index)?)?;
+            let result = eval_elf::invoke(&audit);
+            assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains("boot contract bytes"), "{result:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn split_elf_pseudo_requires_concrete_data_and_verified_code() -> Result<()> {
+    let dir = TempDir::new();
+    let (elf, index) = (dir.join("split.elf"), dir.join("split.jsonl"));
+    let (elf, index) = (path_text(&elf), path_text(&index));
+    let mut unverified_code = eval_elf::split_relro(true);
+    // Keep an independent RELRO section, but move one binding into an
+    // unused part of the executable mapping outside the selected caller.
+    unverified_code[0x2300..0x2308].copy_from_slice(&0x4013e0u64.to_le_bytes());
+    for (bytes, eligible) in [(eval_elf::split_relro(true), true), (eval_elf::split_relro(false), false),
+        (eval_elf::relro_with_external_function(), false), (unverified_code, false)] {
+        fs::write(elf, bytes)?;
+        eval_elf::build_index(elf, index);
+        let snapshot = Index::read(fs::read(index)?.as_slice())?;
+        assert!(snapshot.functions.iter().any(|f| f.name == "decrypt" && f.caller_ranges.is_some()));
+        let pseudo = cli_output(&["inspect","--elf",elf,"--index",index,"--symbol","first_caller","--root-only","--format","pseudo"]);
+        // Only a matched canonical register contract enables indexed
+        // preservation and overwrite proofs in compact pseudo output.
+        assert_eq!(pseudo.contains("rest on the matched canonical snapshot"), eligible, "{pseudo}");
+        let mut client = Client::start(&["--elf",elf,"--index",index]);
+        client.initialize("2025-11-25");
+        assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":"first_caller"}),false), &pseudo);
+        client.finish();
+    }
+    Ok(())
+}
+
+#[test]
+fn split_elf_numeric_contract() -> Result<()> {
+    let dir = TempDir::new();
+    let (elf, source, cache, out, profile) = (dir.join("elf"), dir.join("source.jsonl"), dir.join("qidx"),
+        dir.join("out.jsonl"), dir.join("profile"));
+    let (elf, source, cache, out, profile) = (path_text(&elf), path_text(&source), path_text(&cache), path_text(&out), path_text(&profile));
+    fs::write(elf, eval_elf::split_relro(true))?;
+    cli_output(&["inspect","--elf",elf,"--index-all","--jobs","1","--index-reusable","--index-out",source]);
+    let reuse = ["inspect","--elf",elf,"--index-all","--jobs","4","--reuse-index",source,"--index-out",out,"--profile-out",profile];
+    cli_output(&reuse);
+    let archive = fs::read(source)?;
+    assert!(archive == fs::read(out)?);
+    let run: Value = serde_json::from_slice(&fs::read(profile)?)?;
+    assert_eq!(run["run"]["reanalyzed_sccs"], 0, "{run}");
+    let index = Index::read(archive.as_slice())?;
+    let admission = index.header.semantic_contract.admission;
+    assert!(admission.eval_readonly_sha256.is_some() && admission.readonly_sha256 != admission.eval_readonly_sha256);
+    let row = |name| index.functions.iter().find(|f| f.name == name).expect("reader");
+    assert_eq!(row("inline_decode").return_range.as_ref().expect("verified RELATIVE").registers[0].unsigned, (0x1234,0x1234));
+    for name in ["opaque","mutate_initial","undefined_branch","backward_stop"] {
+        let reader = row(name);
+        assert!(reader.failure.is_none() && reader.return_range.is_none(), "{name}: {reader:?}");
+    }
+    WorkspaceSession::write_query_cache(source, cache)?;
+    let mut mcp = Client::start(&["--index",source,"--cache",cache,"--elf",elf]);
+    mcp.initialize("2025-11-25");
+    let audit = ["audit",source,"--elf",elf,"--arithmetic-anomalies","--format","json"];
+    let cli = cli_output(&audit);
+    let report: Value = serde_json::from_str(&cli)?;
+    assert_eq!(report["numeric_admitted"], true, "{report}");
+    assert_tool_bytes(&mcp.tool("audit",json!({"mode":"arithmetic_anomalies","format":"json"}),false), &cli);
+    assert_tool_bytes(&mcp.tool("query_function",json!({"selector":"inline_decode","format":"json"}),false),
+        &cli_output(&["query",source,"--function","inline_decode","--format","json"]));
+    assert_tool_bytes(&mcp.tool("index_stats", json!({}), false), &cli_output(&["query",source,"--stats"]));
+    let pseudo = cli_output(&["inspect","--elf",elf,"--index",source,"--symbol","first_caller","--root-only",
+        "--format","pseudo","--pseudo-strict"]);
+    assert!(pseudo.contains("indexed callees"), "{pseudo}");
+    query_premises(&mut mcp, elf, source, "decrypt")?;
+    mcp.finish();
+    let (header, rest) = std::str::from_utf8(&archive)?.split_once('\n').expect("header");
+    let mut header: Value = serde_json::from_str(header)?;
+    header["header"]["semantic_contract"]["admission"].as_object_mut().expect("admission").remove("eval_readonly_sha256");
+    assert!(Index::read(format!("{header}\n{rest}").as_bytes()).is_err());
+    header["header"]["semantic_contract"]["admission"]["eval_readonly_sha256"] = json!(vec![7;32]);
+    fs::write(source, format!("{header}\n{rest}"))?;
+    assert!(WorkspaceSession::open_with_cache(source, cache).is_err());
+    for args in [&reuse[..], &audit, &["query",source,"--stats"],
+        &["inspect","--elf",elf,"--index",source,"--symbol","decrypt","--format","pseudo"]] {
+        assert!(!eval_elf::invoke(args).status.success(), "{args:?}");
+    }
+
+    // A caller that loads RSI from a synthetic GLOB_DAT joins as unknown.
+    // It must neither inject the synthetic address nor leave only the two
+    // known sites (which would incorrectly constrain the callee to [6,8]).
+    fs::write(elf, eval_elf::split_callers())?;
+    eval_elf::build_index(elf, source);
+    let joined = Index::read(fs::read(source)?.as_slice())?;
+    let decrypt = joined.functions.iter().find(|f| f.name == "decrypt").expect("callee");
+    let rsi = decrypt.caller_arguments.iter().find(|a| a.register == 6).expect("observed RSI");
+    assert_eq!(rsi.sites, 3);
+    assert!(rsi.value.is_none(), "{rsi:?}");
+    assert!(decrypt.caller_ranges.as_ref().is_none_or(|r| r.registers.iter().all(|f| f.register != 6)));
+    let caller = joined.functions.iter().find(|f| f.name == "first_caller").expect("direct caller");
+    assert!(caller.calls[0].args.is_empty());
+    let mut client = Client::start(&["--elf",elf,"--index",source]);
+    client.initialize("2025-11-25");
+    for name in ["first_caller", "caller_unavailable"] {
+        let listing = cli_output(&["inspect","--elf",elf,"--index",source,"--symbol",name,"--root-only","--format","pseudo"]);
+        assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":name}),false), &listing);
+        if name == "first_caller" {
+            assert!(listing.contains("decrypt") && listing.contains("0x402500"), "{listing}");
+            assert!(!listing.contains("0x50000"), "{listing}");
+            let plain = cli_output(&["inspect","--elf",elf,"--symbol",name,"--root-only","--format","pseudo"]);
+            assert!(plain.contains("0x402500") && !plain.contains("0x50000"), "{plain}");
+            let strict = cli_output(&["inspect","--elf",elf,"--index",source,"--symbol",name,"--root-only","--format","pseudo","--pseudo-strict"]);
+            // The image contract still names the synthetic namespace.
+            // No instruction may use one of those addresses as its value.
+            assert!(!strict.contains("500000:bv64"), "{strict}");
+            assert!(strict.contains("write_reg[rsi, bv64] %"), "{strict}");
+            assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":name,"strict":true}),false), &strict);
+        } else {
+            assert!(listing.contains("opaque") && listing.contains("arity unproved"), "{listing}");
+            assert!(!listing.contains("snapshot arguments"), "{listing}");
+        }
+    }
+    client.finish();
+
+    fs::write(elf, eval_elf::split_relro(false))?;
+    eval_elf::build_index(elf, source);
+    let empty = Index::read(fs::read(source)?.as_slice())?;
+    assert!(empty.header.semantic_contract.admission.eval_readonly_sha256.is_none());
+    let report: Value = serde_json::from_str(&cli_output(&audit))?;
+    assert_eq!(report["numeric_admitted"], false);
+    assert_eq!(report["return_ranges"], json!([]));
+    assert_eq!(report["range_inspections"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn linked_elf_returns_do_not_freeze_synthetic_got_inequality() -> Result<()> {
+    let dir = TempDir::new();
+    let (elf, source, out, profile) = (dir.join("elf"), dir.join("source"), dir.join("out"), dir.join("profile"));
+    let (elf, source, out, profile) = (path_text(&elf), path_text(&source), path_text(&out), path_text(&profile));
+    fs::write(elf, eval_elf::split_exports())?;
+    cli_output(&["inspect","--elf",elf,"--index-all","--index-exports","--index-reusable","--index-out",source]);
+    cli_output(&["inspect","--elf",elf,"--index-all","--index-exports","--reuse-index",source,"--index-out",out,"--profile-out",profile]);
+    let archive = fs::read(source)?;
+    assert!(archive == fs::read(out)?);
+    let run: Value = serde_json::from_slice(&fs::read(profile)?)?;
+    assert_eq!(run["run"]["reanalyzed_sccs"], 0, "{run}");
+    let index = Index::read(archive.as_slice())?;
+    let exports = index.exports.as_ref().expect("library");
+    let (start,end) = exports.image;
+    let placement = ir_analysis::effects::Placement { start, end, window:0x800000 };
+    for (name, verified) in [("opaque",false), ("inline_decode",true)] {
+        let row = index.functions.iter().find(|f| f.name == name).expect("leaf");
+        assert_eq!(row.return_range.is_some(), verified);
+        let wire = exports.symbols.iter().find(|s| s.entry == Some(row.entry)).expect("export").summary.as_ref().expect("summary");
+        let (effects, scheme) = wire.import_with_source(&[placement], Some(&index.header.semantic_contract.sha1))?;
+        assert_eq!(effects.unknown_call, !verified);
+        assert_eq!(scheme.return_values().get(ir_core::ast::RegId(0)).is_some(), verified);
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_pseudo_labels_imported_conditional_factory() -> Result<()> {
+    use ir_index::{Completeness, IndirectRecord, SiteKind, SiteOrigin};
+    let dir = TempDir::new();
+    let (elf, source) = (dir.join("elf"), dir.join("source"));
+    let (elf, source) = (path_text(&elf), path_text(&source));
+    let mut bytes = eval_elf::image();
+    // Call the factory, then call a target resolved from its returned object.
+    bytes[0x1000..0x100d].copy_from_slice(&[0xe8,0xfb,4,0,0, 0x48,0x8b,0x00, 0xff,0x10,0xc3,0x90,0x90]);
+    fs::write(elf, bytes)?;
+    eval_elf::build_index(elf, source);
+    let mut header = Index::read(fs::read(source)?.as_slice())?.header;
+    let contract = &mut header.semantic_contract;
+    contract.assumptions.vptr_immutable_post_ctor = true;
+    contract.linked_exports.push(ir_index::whole::LinkedLibrary { name:"library".into(), declared:false,
+        sha1:"b".repeat(40), exports_sha256:"c".repeat(64), bound:1,
+        placement:ir_analysis::effects::Placement { start:0,end:0x1000,window:0x8000 } });
+    let (owner,binding,target) = (Pc(0,0x401000),Pc(0,0x401500),Pc(0,0x8400));
+    let stamp = ir_analysis::codeptr::flow::Stamp { returned:true, register:0, offset:0, table:0x8800,
+        writer:Pc(0,0x8200), store:Pc(0,0x8204), stack_frame:false, open_call_preservation:true };
+    let link = ir_index::LinkedStamp { binding, vptr_immutable_post_ctor:true, entry:Pc(0,0x8100), stamp };
+    contract.conditional_imports.push(link);
+    let site = IndirectRecord { source:Some(Pc(0,0x401008)), block:Some(1), kind:SiteKind::ComputedCall, origin:SiteOrigin::Field,
+        completeness:Completeness::Corroborated, location:None, reason:Some("linked_factory_vptr_immutable_post_ctor".into()),
+        targets:vec![target], evidence:ir_index::IndirectEvidence {
+            linked_exports:vec![link], slot:Some(ir_index::DispatchSlot { offset:0,vptr:Some(0) }),
+            derivation:Some(ir_index::TargetDerivation::All),
+            conditions:ir_index::CodePtrConditions { linked_library:true, open_call_preservation:true, ..Default::default() },
+            ..Default::default() } };
+    Index { header, objects:vec![ir_index::ObjectName { base:binding.1, size:0, name:"library!factory".into(),
+            provenance:Some(ir_index::ObjectProvenance::ElfImport) }],
+        functions:vec![FunctionSummary { entry:owner, name:"first_caller".into(), blocks:3, ops:3, linked_library:true,
+            calls:vec![ir_index::CallEdge { target:binding, source:owner, kind:ir_index::EdgeKind::Direct, args:vec![], reads:None, location:None }],
+            call_facts:ir_index::trace::CallFacts { direct:vec![(0,binding,Some(owner))], ..Default::default() },
+            vptr_checks:vec![ir_index::VptrCheck::new(owner,&site,(0,owner),Default::default())],
+            transitive_globals:ir_index::GlobalFootprint::unknown(), indirect_sites:Some(vec![site]), ..Default::default() }],
+        linked_dispatch:vec![ir_index::DispatchTable { base:stamp.table,bits:64,big_endian:false,targets:vec![target] }],
+        linked_dispatch_entries:vec![target], ..Default::default() }.write(File::create(source)?)?;
+    let mut args = vec!["inspect","--elf",elf,"--index",source,"--symbol","first_caller","--root-only","--format","pseudo"];
+    let listing = cli_output(&args);
+    assert!(listing.lines().any(|line| line.contains("corroborated") && line.contains("vptr")), "{listing}");
+    assert!(listing.contains("lifetime counter"), "{listing}");
+    let mut client = Client::start(&["--elf",elf,"--index",source]);
+    client.initialize("2025-11-25");
+    assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":"first_caller"}),false), &listing);
+    client.finish();
+    args.push("--pseudo-strict");
+    assert!(!cli_output(&args).contains("lifetime counter"));
     Ok(())
 }
 

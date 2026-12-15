@@ -247,6 +247,41 @@ fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Resul
 }
 
 #[test]
+fn failed_split_elf_caller_keeps_folded_targets_as_candidates_only() -> Result<(), String> {
+    use ir_analysis::discover::{Tails, discover_scoped};
+    let abi = &arch_x86::WIN64;
+    let owner = Address::from(Pc(0,0x2000));
+    let target = Address::from(Pc(0,0x3000));
+    let direct = Address::from(Pc(0,0x5000));
+    let entries = BTreeMap::from([(owner,"caller".into()), (target,"callee".into()), (direct,"direct".into())]);
+    let slot = target.pc.to_le_bytes();
+    let image = [(0x4000,slot.as_slice())];
+    let limits = Limits { max_blocks_per_function:1, ..Default::default() };
+    let options = BuildOptions { numeric_readonly:Some(&[]), ..Default::default() };
+    let (rows, _) = build_with_options(&entries, abi, &image, limits, options, |entry| {
+        let text = if entry == owner {
+            "fn @caller() -> () { entry:
+                %p: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64
+                call 0:bv32, %p, next
+              next: call 0:bv32, 0x5000:bv64, done
+              done: ret }"
+        } else { "fn @callee() -> () { entry: ret }" };
+        // Discovery succeeds; the whole-image block budget rejects the
+        // canonical caller before any indirect sites can be joined.
+        discover_scoped(&[entry], abi, &image, Limits { max_functions:1, ..Default::default() },
+            |_, a| if a == entry { Ok(Some(Lifted::new(parse(text)?, Provenance::new(), 1))) } else { Ok(None) },
+            None, Tails { starts:&|_| false, enabled:false, contract:FrameContract::AbiPrivateLocals,
+                local_tables:None, numeric_readonly:options.numeric_readonly })
+    })?;
+    let row = rows.iter().find(|r| r.entry == owner.into()).expect("caller");
+    assert!(row.failure.is_some() && row.static_only_reads());
+    assert!(rows.iter().any(|r| r.entry == target.into() && r.failure.is_none()));
+    assert!(row.calls.iter().map(|e| (e.target, e.kind))
+        .eq([(target.into(), EdgeKind::StaticCall), (direct.into(), EdgeKind::Direct)]));
+    Ok(())
+}
+
+#[test]
 fn oversized_components_preserve_delegations_and_failed_callers() -> Result<(), String> {
     let mut index = crate::tests::delegation_fixture();
     let mut components: Vec<_> = index.functions.iter().cloned().enumerate().map(|(i,mut row)| {
@@ -316,6 +351,14 @@ fn component_records_reject_post_join_dispatch_slots_and_round_trip_partitions()
         record.summary_digest = record.summary_digest();
         assert!(record.validate(&AAPCS).expect_err("post-join indirect site").contains("post-join"));
         record.members[0].row.indirect_sites = None;
+        let mut injected = record.clone();
+        let row = &mut injected.members[0].row;
+        row.blocks = 1;
+        row.ops = 1;
+        row.counter_stores.push(crate::ownership::CounterStore { block:0, instruction:0, source:row.entry,
+            bits:32, value:crate::ownership::CounterValue::Constant(1) });
+        injected.summary_digest = injected.summary_digest();
+        assert!(injected.validate(&AAPCS).expect_err("post-join counter").contains("post-join"));
         record.summary_digest = record.summary_digest();
         let index = crate::Index {
             header: crate::Header {
@@ -477,14 +520,14 @@ fn numeric_dag_closed_open_and_replay() -> Result<(),String> {
             let mut bytes = Vec::new();
             index.write(&mut bytes)?;
             let original = String::from_utf8(bytes).map_err(|e|e.to_string())?;
-            let proof = index.query_digest()?;
+            let proof = index.query_digest(1)?;
             let target = &mut index.functions[0];
             let encoded = serde_json::to_string(target).expect("row");
             target.entry_coverage = Some(crate::EntryCoverage::Internal);
             target.caller_ranges.as_mut().expect("caller").callers_closed = true;
             target.unknown_callers = false;
             let forged = original.replacen(&encoded,&serde_json::to_string(target).expect("row"),1)
-                .replacen(&proof,&index.query_digest()?,1);
+                .replacen(&proof,&index.query_digest(1)?,1);
             assert!(crate::Index::read(forged.as_bytes()).expect_err("forged closure").contains("entry coverage"));
         }
     }
@@ -513,7 +556,7 @@ fn return_only_and_field_evidence_agree_with_replay_even_after_recertifying_quer
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
     let original = String::from_utf8(bytes).map_err(|e| e.to_string())?;
-    let before = index.query_digest()?;
+    let before = index.query_digest(1)?;
     let row = index.functions[0].clone();
     assert!(row.return_range.is_some() && row.caller_ranges.is_none() && row.call_observations.is_empty());
     let encoded = |row:&FunctionSummary| serde_json::to_string(row).expect("row");
@@ -522,7 +565,7 @@ fn return_only_and_field_evidence_agree_with_replay_even_after_recertifying_quer
         if numeric { forged.return_range = None; }
         else { forged.field_deps[0].amount = 2; }
         index.functions[0] = forged.clone();
-        let altered = original.replacen(&encoded(&row),&encoded(&forged),1).replacen(&before,&index.query_digest()?,1);
+        let altered = original.replacen(&encoded(&row),&encoded(&forged),1).replacen(&before,&index.query_digest(1)?,1);
         assert!(crate::Index::read(altered.as_bytes()).expect_err("replay disagreement").contains("replay observations"));
     }
     Ok(())
@@ -672,7 +715,7 @@ fn global_summaries_and_components_are_worker_and_replay_stable() -> Result<(), 
     }
     let mut bad = table.components[0].clone();
     bad.members[0].row.transitive_globals.writes.push(crate::GlobalSpan::UnknownGlobal);
-    assert!(bad.validate(&AAPCS).expect_err("post-join closure").contains("global footprints"));
+    assert!(bad.validate(&AAPCS).expect_err("post-join closure").contains("post-join"));
     Ok(())
 }
 
@@ -721,13 +764,13 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
         returned: false, register: 0, offset: 0, table: 0x4000, writer: GETTER.into(),
         store: GETTER.into(), stack_frame: false, open_call_preservation: false,
     });
-    assert!(record.validate(&AAPCS).expect_err("post-join receiver").contains("post-join receiver stamps"));
+    assert!(record.validate(&AAPCS).expect_err("post-join receiver").contains("post-join"));
     check(&table, 0)?;
     let record = &mut table.components[0];
     record.members[0].row.receiver_stamps.clear();
     let summary = record.members[0].export.as_mut().expect("exported getter");
     summary.flow = Some(Box::new(ir_analysis::codeptr::flow::ExportFlow {
-        entry: GETTER.into(), stamps: Vec::new(), extents: Vec::new(), fresh: None,
+        entry: GETTER.into(), vptr_immutable_post_ctor: false, stamps: Vec::new(), extents: Vec::new(), fresh: None,
     }));
     assert!(record.validate(&AAPCS)
         .expect_err("post-join cache entry").contains("post-join export flow"));

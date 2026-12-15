@@ -78,7 +78,11 @@ graph LR
 # CI checks out exactly this commit in the sibling sat_solver checkout.
 sh tools/check_solver_pin.sh --print
 sh tools/check_solver_pin.sh
-cargo test --locked --workspace
+# Pre-review shortcut: fast unit and invariant harnesses, MCP contract matrix,
+# and runtime contracts. Omits standalone archive stress and solver proofs.
+tools/fast_gate.sh
+# Full certification:
+cargo test --locked --workspace --no-fail-fast
 cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # Inspect the embedded fixtures (no external files)
@@ -217,16 +221,28 @@ stores and unresolved transfers disable this inference. Candidates assume
 no external runtime registration override. All value-flow candidates are `Corroborated`,
 never `Exhaustive`; they cannot exclude other runtime targets.
 
-In V23, `why --indirect-site` distinguishes observations of mutable callback
-writers from a closed image catalog. It shows when a data pointer travels
+`why --indirect-site` distinguishes observations of mutable callback
+writers from a closed image catalog. A callback may be grounded by the
+same object passed to a setter and reader or by matching typed field
+layouts, never just the callback's byte offset. It shows when a data pointer travels
 separately from a method table, and which primary or secondary words survive
 publication of a fresh object. `fresh_except_escaped_to` lists the publication
-cells and intervening calls. An unknown alias, drain, or unresolved use ends
+cells and intervening calls. A `buffer_offset` identifies a slot relative to
+the pointer loaded from the cell. An unknown alias, drain, or unresolved use ends
 that derivation. None of these observations excludes other targets.
 
 `--vptr-immutable-post-ctor` is off by default. It opts an ELF/PE index into
 an L3 promise about validated RTTI slots on live objects across non-destructor
-calls. Use the same setting for linked indexes. `trace-audit` reports a
+calls. This assumes unrelated writes and opaque helpers do not change the
+installed pointer. A visible overlapping write, re-construction, or destructor
+call on that receiver invalidates the observation. Use the same setting for
+linked indexes. A returned object may carry its constructor's table through
+a virtual initializer and pool publication under this promise. A zero-count
+retirement branch can be ruled out only from a constructor-initialized field
+and matching visible updates. This assumes opaque helpers and other aliases
+do not perturb that balance. These are conditional observations only;
+`why` labels these linked observations separately. They do not establish
+freshness or exclusive ownership. `trace-audit` reports a
 contradiction for a different table sampled at the identified load and offset
 in a witnessed owner.
 
@@ -342,7 +358,7 @@ effects; a possible clobber is not a definite result.
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.
-- `mcp` serves a retained Schema V23 archive or QIDX v8 session over stdio.
+- `mcp` serves a retained Schema V24 archive or QIDX v9 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
   analysis accepts zero request-supplied filesystem paths. Tools include
@@ -808,11 +824,11 @@ allocation. This excludes independent numeric access, for example through a
 fixed-address arena. `why --indirect-site` records both premises and the
 allocator origin. Do not rely on this corroboration for such arenas.
 
-Indexes use Schema V23. Each function includes direct and transitive global
+Indexes use Schema V24. Each function includes direct and transitive global
 read/write footprints: exact or bounded strided spans within one memory region,
 whole-region uncertainty, or unknown global access. Rebuild older indexes.
 `custom-ir query INDEX --write-query-cache PATH` builds a
-QIDX v8 sidecar bound to the archive's exact bytes, schema, and typed
+QIDX v9 sidecar bound to the archive's exact bytes, schema, and typed
 `SemanticContract`. It does not rewrite the archive. Use
 `custom-ir query INDEX --cache PATH --function NAME` for a
 targeted lookup or `custom-ir query INDEX --cache PATH --batch` for a

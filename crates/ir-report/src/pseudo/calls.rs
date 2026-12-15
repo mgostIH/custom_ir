@@ -105,7 +105,7 @@ pub(super) fn indexed_speculative_input(input: &Input<'_>, reg: RegId) -> bool {
 
 pub(super) fn indexed_callee<'a>(input: &'a Input<'_>, callee: Address) -> Option<&'a FunctionSummary> {
     if locally_replaced(input, callee) { return None; }
-    input.supplements.index?.summary(callee).filter(|r| r.failure.is_none())
+    input.supplements.index?.summary(callee).filter(|r| r.failure.is_none() && !r.static_only_reads())
 }
 
 pub(super) fn indexed_inputs<'a>(input: &'a Input<'_>, callee: Address) -> Option<&'a FunctionSummary> {
@@ -115,7 +115,7 @@ pub(super) fn indexed_inputs<'a>(input: &'a Input<'_>, callee: Address) -> Optio
 /// register transfer fact about an out-of-scope image body.
 fn indexed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
     input.supplements.index.is_some_and(|index| index.matches_canonical_register_contract(input))
-        && !locally_replaced(input, row.entry.into())
+        && !row.static_only_reads() && !locally_replaced(input, row.entry.into())
         && !row.declared && !row.declared_here && !row.proved_receipt && !row.proved_receipt_here && !row.linked_library
 }
 
@@ -621,7 +621,7 @@ impl<'a> Listing<'a, '_, '_> {
             | Term::Return(_) | Term::TrapExit(_) => return None,
         };
         let slot = self.indirect_records(n).find_map(|r| r.evidence.slot);
-        self.dispatch(target, Site::Term(BlockId(n as u32)), slot)
+        self.dispatch(target, slot)
     }
 
     fn plumbing(&self, reg: RegId) -> bool {
@@ -637,7 +637,6 @@ impl<'a> Listing<'a, '_, '_> {
                 Term::IndirectJump { .. } | Term::Jump(_) | Term::BranchIf { .. }
                 | Term::Return(_) | Term::TrapExit(_) => continue,
             };
-            let block = BlockId(n as u32);
             let call = &self.call_args[n];
             let known = call.known;
             let witnessed = &call.regs;
@@ -660,7 +659,7 @@ impl<'a> Listing<'a, '_, '_> {
                         integer.is_some_and(|slot| later(abi.args, slot)) || fp.is_some_and(|slot| later(abi.fp_args, slot)),
                 }
             };
-            let receiver = call.target.is_none().then(|| self.dispatch(target, Site::Term(block), None))
+            let receiver = call.target.is_none().then(|| self.dispatch(target, None))
                 .flatten().and_then(|dispatch| self.entry_param(dispatch.base));
             let mut regs = ordered_args(abi, |r| {
                 witnessed.iter().any(|arg| arg.reg == r) || !known && match prep(r) {
@@ -839,7 +838,7 @@ impl<'a> Listing<'a, '_, '_> {
 }
 
 // Spell each premise once, even when sites require overlapping subsets.
-fn tags(record: &ir_index::IndirectRecord) -> impl Iterator<Item = (&'static str, ir_index::CodePtrConditions)> {
+fn tags(record: &ir_index::IndirectRecord, strict: bool) -> impl Iterator<Item = (&'static str, ir_index::CodePtrConditions)> {
     use ir_index::CodePtrConditions as C;
     let c = record.evidence.conditions;
     let reason = record.reason.as_deref().unwrap_or_default();
@@ -852,8 +851,10 @@ fn tags(record: &ir_index::IndirectRecord) -> impl Iterator<Item = (&'static str
         (c.linked_library, "linked-library", C { linked_library: true, ..C::default() }),
         (c.initial_data_section, "initial-data", C { initial_data_section: true, ..C::default() }),
         (c.fresh_unaliased, "fresh", C { fresh_unaliased: true, ..C::default() }),
-        (record.evidence.vptr_immutable_post_ctor.is_some(), "vptr", C::default()),
+        (record.evidence.vptr_immutable_post_ctor.is_some()
+            || !strict && record.evidence.linked_exports.iter().any(|link| link.vptr_immutable_post_ctor), "vptr", C::default()),
         (record.evidence.boot_memory.is_some() || reason == "immutable_boot_rodata_contract", "boot", C::default()),
+        (!strict && reason == "static_only_elf_reads", "static-elf", C::default()),
         (assumption == Some("no_external_runtime_registration_override"), "registration", C::default()),
         (assumption == Some("fields_unchanged"), "fields", C::default()),
         (assumption == Some("elements_unchanged"), "elements", C::default()),
@@ -888,20 +889,28 @@ impl CallNotes {
 
 impl Listing<'_, '_, '_> {
     pub(super) fn call_legend(&mut self, out: &mut impl Write) -> io::Result<()> {
-        let Some(index) = self.input.supplements.index else { return Ok(()) };
         let mut seen = BTreeSet::new();
-        let mut sites = 0;
+        let (mut sites, mut open, mut preserved, mut snapshot) = (0, false, false, false);
         for (n, b) in self.body.blocks.iter().enumerate() {
-            if !matches!(b.term, Term::Call { .. } | Term::IndirectJump { .. }) { continue; }
-            for record in self.indirect_records(n) {
+            if !matches!(b.term, Term::Call { .. }) && !self.mechanics.tails[n] { continue; }
+            let args = &self.call_args[n];
+            if !args.known || !args.assumed_preserved.is_empty() || args.snapshot_args.is_some() {
                 sites += 1;
+                open |= !args.known;
+                preserved |= !args.assumed_preserved.is_empty();
+                snapshot |= args.snapshot_args.is_some();
+            }
+            let Some(index) = self.input.supplements.index else { continue; };
+            for record in self.indirect_records(n) {
                 if !self.opts.strict && !record.targets.is_empty()
                     && !record.targets.iter().any(|&p| index.static_target(self.entry, record, p)) { continue; }
-                for (tag, condition) in tags(record) {
+                for (tag, condition) in tags(record, self.opts.strict) {
                     if !seen.insert(tag) { continue; }
                     let text = match tag {
-                        "vptr" => "vptr_immutable_post_ctor: validated RTTI slots on live objects across non-destructor calls (L3)",
+                        "vptr" if self.opts.strict => "vptr_immutable_post_ctor: validated RTTI slots on live objects across non-destructor calls (L3)",
+                        "vptr" => "vptr_immutable_post_ctor: opaque helpers and unrelated aliases preserve installed RTTI slots and visible constructor-initialized lifetime counter balances on live objects (L3)",
                         "boot" => "immutable_boot_rodata_contract: assumes the specified boot memory remains immutable",
+                        "static-elf" => "static ELF candidates only; runtime symbol aliases or relocations can change the target",
                         "registration" => "no_external_runtime_registration_override: assumes no external runtime registration override",
                         "fields" => "assumes published fields remain unchanged",
                         "elements" => "assumes container elements remain unchanged",
@@ -917,13 +926,16 @@ impl Listing<'_, '_, '_> {
         }
         self.short_call_notes = sites > 1 && !self.opts.verbose;
         if self.short_call_notes {
-            writeln!(out, "  // [open] arity unproved; suspected {}. [ABI] preservation assumed. [args] snapshot arguments under index ABI/memory.", self.input.abi_name)?;
+            write!(out, "  //")?;
+            if open { write!(out, " [open-call] arity unproved; suspected {}.", self.input.abi_name)?; }
+            if preserved { write!(out, " [ABI] preservation assumed.")?; }
+            if snapshot { write!(out, " [args] snapshot arguments under index ABI/memory.")?; }
+            writeln!(out)?;
         }
         Ok(())
     }
 
     fn singleton(&self, out: &mut impl Write, target: Address) -> io::Result<()> {
-        write!(out, "corroborated -> ")?;
         let label = name(self.input, self.overlay, target);
         let display = self.input.supplements.display_entry(target);
         let pc = display.pc;
@@ -976,7 +988,7 @@ impl Listing<'_, '_, '_> {
             .or_else(|| (!self.opts.strict).then(|| self.call_args[n].target).flatten());
         let indexed = callee
             .and_then(|c| index?.summary(c))
-            .filter(|r| r.failure.is_none());
+            .filter(|r| r.failure.is_none() && !r.static_only_reads());
         let signature = call.map(|c| &c.signature);
         let live = callee.and_then(|c| self.effects.get(&c));
         let dispatch = self.call_dispatch(n, term);
@@ -1093,7 +1105,7 @@ impl Listing<'_, '_, '_> {
             }
             if !args.known {
                 notes.field(out)?;
-                if self.short_call_notes { write!(out, "[open]")?; }
+                if self.short_call_notes { write!(out, "[open-call]")?; }
                 else { write!(out, "open call: arity unproved; suspected {}", self.input.abi_name)?; }
             }
             if args.observes_host {
@@ -1183,8 +1195,13 @@ impl Listing<'_, '_, '_> {
             let supported = |p| index.is_some_and(|idx| idx.static_target(self.entry, record, p));
             let count = if self.opts.strict { record.targets.len() } else { record.targets.iter().filter(|&&p| supported(p)).count() };
             let observed = record.targets.len() - count;
-            let singleton = !self.opts.strict && record.completeness == Completeness::Corroborated && count == 1 && observed == 0;
+            let singleton = !self.opts.strict && count == 1 && observed == 0 && match record.completeness {
+                Completeness::Corroborated => true,
+                Completeness::Exhaustive => !self.opts.verbose,
+                Completeness::Open => false,
+            };
             if singleton {
+                write!(out, "{confidence} -> ")?;
                 self.singleton(out, record.targets[0].into())?;
                 write!(out, "{scope}")?;
             } else if count != 0 || observed == 0 {
@@ -1192,7 +1209,7 @@ impl Listing<'_, '_, '_> {
                 write!(out, "{confidence}: {count}{scope} targets")?;
             }
             if !self.opts.strict && (count != 0 || observed == 0) {
-                for (tag, _) in tags(record) { write!(out, " [{tag}]")?; }
+                for (tag, _) in tags(record, false) { write!(out, " [{tag}]")?; }
             }
             if observed != 0 {
                 if count != 0 {

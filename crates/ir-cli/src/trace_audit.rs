@@ -299,9 +299,17 @@ impl<'index> Audit<'index> {
                             proof.installation.table));
                     } else { gap = true; }
                 }
-                if decisive && evidence.linked_table.is_some() && matches!(ptr, Vptr::Module(_)) {
-                    row.reasons.push("in-module vptr disagrees with linked-image dispatch table".into());
+                let conditional = evidence.linked_exports.iter().any(|link| link.vptr_immutable_post_ctor);
+                if decisive && matches!(ptr, Vptr::Module(_)) {
+                    if conditional {
+                        row.reasons.push("vptr_immutable_post_ctor violated: in-module vptr disagrees with linked factory".into());
+                    } else if evidence.linked_table.is_some() {
+                        row.reasons.push("in-module vptr disagrees with linked-image dispatch table".into());
+                    }
                 }
+                // External captures have no library identity or relocation base.
+                // A synthetic window is not a runtime address.
+                if conditional && matches!(ptr, Vptr::External(_)) { gap = true; }
                 if let Some(word) = word {
                     if !linked && !unknown_mode && dst.is_some() && !matches(word) || excludes && !site.targets.contains(&word) {
                         if decisive { row.reasons.push(format!("vptr disagrees with recorded dispatch slot target {word}")); }
@@ -331,6 +339,17 @@ impl<'index> Audit<'index> {
                 else if site.completeness == Completeness::Exhaustive { Status::MatchedClosed }
                 else { Status::MatchedCorroborated };
         } else if let (Some((owner, edge)), Witness::CallSample { sample }) = (edge, witness) {
+            // A failed caller may retain a folded computed call only as a
+            // static candidate. Its source can coincide with a real direct
+            // call; neither the observed target nor the direct edge breaks
+            // that tie. A candidate alone is never a machine-call proof.
+            self.charge(sites.evidence.len())?;
+            if sites.evidence.iter().any(|&(entry, e)| e.kind == ir_index::EdgeKind::StaticCall
+                && at.matches(e.source) && root.is_none_or(|r| r.matches(entry))) {
+                row.status = Status::Ambiguous;
+                row.reasons.push("direct and computed calls share the source PC".into());
+                return Ok(row);
+            }
             row.owner = Some(owner.entry);
             row.root_witnessed = root_pc == Some(owner.entry) || at.matches(owner.entry);
             let redirects = &owner.call_facts.redirects;

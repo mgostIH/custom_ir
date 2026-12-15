@@ -11,6 +11,10 @@ use forward::Forwarded;
 
 pub struct Environment<'a> {
     pub regions: &'a [GlobalRegion],
+    /// Only exact, loader-validated words from the immutable table prefix.
+    pub method: &'a dyn Fn(u64, i64) -> Option<Address>,
+    /// Independent global access witness for a captured buffer slot.
+    pub buffer: &'a dyn Fn(&Publication) -> bool,
     /// A refined global footprint is only permission to attempt the full
     /// instruction walk, never evidence of preservation on its own.
     pub preservation: &'a dyn Fn(Address, &[Publication]) -> Option<Preservation>,
@@ -48,6 +52,8 @@ pub struct Certificates {
     pub forwarded: Option<Forwarded>,
     pub returned: Option<ObjectState>,
     pub reads: BTreeMap<At, ObjectState>,
+    pub exclusive_receivers: Vec<(BlockId, Conditions)>,
+    pub exclusive_results: Vec<(BlockId, Conditions)>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -65,6 +71,9 @@ impl Value {
 #[derive(Clone)]
 struct State {
     object: ObjectState,
+    /// Callee selected at a witnessed vptr load in this block, not from
+    /// the potentially different contents at the time of the transfer.
+    method: Option<Address>,
     registers: BTreeMap<RegId, Value>,
     values: BTreeMap<ValueId, Value>,
     // An aligned out-parameter must be read on the zero-status arm and
@@ -75,6 +84,12 @@ struct State {
 }
 
 impl State {
+    fn exclusive(&self, reg: Option<&RegId>) -> bool {
+        self.success && self.slot.is_none() && self.object.origin.fresh_unaliased
+            && self.object.origin.fresh_except_escaped_to.is_none() && self.object.binding.is_none()
+            && reg.is_some_and(|r| self.registers.get(r) == Some(&Value::Pointer(0)))
+    }
+
     fn value(&self, arg: &Operand) -> Option<Value> {
         match arg { Operand::Value(id) => self.values.get(id).copied(), Operand::Imm(_) => None }
     }
@@ -176,38 +191,60 @@ impl Walk<'_, '_> {
         Some(())
     }
 
-    fn publish(&self, state: &mut State, at: At, cell: u64) -> Option<()> {
+    fn publish(&self, state: &mut State, at: At) -> Option<()> {
         let bytes = u64::from(state.object.origin.bits / 8);
-        let region = GlobalRegion::containing(self.env.regions, cell)?;
-        if state.object.binding.is_some() || !state.success || state.object.stamps.is_empty()
-            || cell == 0 || !cell.is_multiple_of(bytes) || cell.checked_add(bytes)? > region.end { return None; }
         let stores = &self.body.blocks[at.block.0 as usize].stores;
         let store = &stores[stores.binary_search_by_key(&at.index, |s| s.index).ok()?];
         let address = store.address?;
-        if address.base != Base::Static(cell) || address.index.stride != 0 || address.offset != 0
-            || store.access.width != self.trace.abi.pointer_width || store.access.endian != Endian::Little
-            || !state.object.origin.fresh_unaliased { return None; }
+        let width = self.trace.abi.pointer_width;
+        if address.index.stride != 0 || address.conditions.open_call_preservation
+            || store.access.width != width || store.access.endian != Endian::Little
+            || !state.object.origin.fresh_unaliased || state.object.binding.is_some()
+            || !state.success || state.object.stamps.is_empty() { return None; }
+        let (cell, buffer_offset) = match address.base {
+            Base::Static(cell) if address.offset == 0 => (cell, None),
+            Base::Load(capture) => {
+                let &(cursor, access) = self.body.reads.get(&capture)?;
+                let Base::Static(cell) = cursor.base else { return None };
+                let offset = u16::try_from(address.offset).ok()?;
+                if cursor.offset != 0 || cursor.index.stride != 0 || cursor.conditions.open_call_preservation
+                    || !u64::from(offset).is_multiple_of(bytes) || access.width != width
+                    || access.endian != Endian::Little || state.object.origin.fresh_except_escaped_to.is_some() { return None; }
+                state.object.include(cursor.conditions);
+                (cell, Some(offset))
+            }
+            Base::Entry(_) | Base::Result(..) | Base::Static(_) => return None,
+        };
+        let region = GlobalRegion::containing(self.env.regions, cell)?;
+        if cell == 0 || !cell.is_multiple_of(bytes) || cell.checked_add(bytes)? > region.end { return None; }
+        let publication = Publication { cell, buffer_offset, writer: self.owner.into(), block: at.block.0,
+            instruction: at.index, bits: store.access.width.bits(), store: store.source?.into() };
+        if buffer_offset.is_some() && !(self.env.buffer)(&publication) { return None; }
+        state.object.include(address.conditions);
         let e = state.object.origin.fresh_except_escaped_to.get_or_insert_with(|| Box::new(ConfinedEscape {
             // This strengthens, rather than follows from, exclusive birth.
             // Every consumer must carry this conditional premise to the load.
             derived_access_only_through_load: true, publications: Vec::new(), calls: Vec::new(),
             slots_preserved: state.object.stamps.iter().map(|(s, _)| s.offset).collect(),
         }));
-        if e.publications.len() == ConfinedEscape::MAX_REGIONS || e.publications.iter().any(|p| p.cell == cell) { return None; }
-        e.publications.push(Publication { cell, writer: self.owner.into(), block: at.block.0, instruction: at.index,
-            bits: store.access.width.bits(), store: store.source?.into() });
+        if e.publications.len() == ConfinedEscape::MAX_REGIONS
+            || e.publications.iter().any(|p| p.cell == cell || p.buffer_offset.is_some()) { return None; }
+        e.publications.push(publication);
         Some(())
     }
 
     /// After publication even a load through an unknown address could be
     /// another alias. Only exact, intact reads of a publication reconstitute it.
-    fn external(&mut self, state: &mut State, addr: &Operand, access: Access, read: bool) -> Option<Option<Value>> {
+    fn external(&mut self, state: &mut State, at: At, addr: &Operand, access: Access, read: bool) -> Option<Option<Value>> {
         let Some(e) = &state.object.origin.fresh_except_escaped_to else { return Some(None) };
         if !e.derived_access_only_through_load { return None; }
         let Operand::Imm(k) = addr else {
             self.recover_stack()?;
             let cell = self.cell(addr, access.width)?;
             if cell.end() > i64::from(self.trace.abi.call_return_stack_adjust) { return None; }
+            if e.publications.iter().any(|p| p.buffer_offset.is_some()) && cell.start() < 0 {
+                self.stack.as_ref()?.private(self.trace.abi, at, cell).ok()?;
+            }
             state.object.include(Conditions { stack_frame: true, ..Default::default() });
             return Some(None);
         };
@@ -215,6 +252,9 @@ impl Walk<'_, '_> {
         let end = start.checked_add(u64::from(access.width.bits().div_ceil(8)))?;
         if state.object.origin.bits == 32 && end > 1 << 32 { return None; }
         for p in &e.publications {
+            // The cursor can advance. No static word, including the cursor
+            // itself, identifies the published element on a later reload.
+            if p.buffer_offset.is_some() { return (!read).then_some(None); }
             if p.cell < end && start < p.cell.checked_add(u64::from(state.object.origin.bits / 8))? {
                 // A failed nullable birth can leave the preceding generation
                 // in the cell. Its non-nullness cannot establish this birth.
@@ -289,12 +329,13 @@ impl Walk<'_, '_> {
         object.include(Conditions { stack_frame: self.body.assumes_private_frame, ..Default::default() });
         if slot.is_none() { registers.insert(RegId(object.origin.register), Value::Pointer(0)); }
         let success = !object.origin.nullable && slot.is_none();
-        Some(State { object, registers, values: BTreeMap::new(), slot, spill: None, success })
+        Some(State { object, method: None, registers, values: BTreeMap::new(), slot, spill: None, success })
     }
 
     fn block(&mut self, id: BlockId, state: &mut State, mut out: Option<&mut Certificates>) -> Option<()> {
         let width = self.trace.abi.pointer_width;
         let b = &self.trace.f.blocks[id.0 as usize];
+        state.method = None;
         self.work = self.work.checked_sub(1 + b.insts.len())?;
         for (index, inst) in b.insts.iter().enumerate() {
             let at = At { block: id, index };
@@ -321,13 +362,15 @@ impl Walk<'_, '_> {
                 Op::WriteMem(access) => {
                     if let Some(alias) = arg(1).filter(|v| v.alias()) {
                         if arg(0).is_some() || state.slot.is_some() || access.width != width || access.endian != Endian::Little { return None; }
-                        if let Operand::Imm(k) = &inst.args[0] {
+                        let cell = if matches!(inst.args[0], Operand::Imm(_)) { None } else {
+                            self.recover_stack();
+                            self.cell(&inst.args[0], width)
+                        };
+                        let Some(cell) = cell else {
                             if alias != Value::Pointer(0) || self.hidden || state.spill.is_some() { return None; }
-                            self.publish(state, at, k.low_u64())?;
+                            self.publish(state, at)?;
                             continue;
-                        }
-                        self.recover_stack()?;
-                        let cell = self.cell(&inst.args[0], width)?;
+                        };
                         self.stack.as_ref()?.private(self.trace.abi, at, cell).ok()?;
                         if cell.end() > 0 || state.spill.is_some_and(|(prev, _)| prev != cell) { return None; }
                         state.object.include(Conditions { stack_frame: true, ..Default::default() });
@@ -343,7 +386,7 @@ impl Walk<'_, '_> {
                         state.spill = None;
                     } else {
                         self.disjoint(&inst.args[0], access.width, state)?;
-                        self.external(state, &inst.args[0], access, false)?;
+                        self.external(state, at, &inst.args[0], access, false)?;
                     }
                     None
                 }
@@ -361,15 +404,23 @@ impl Walk<'_, '_> {
                             let Value::Pointer(offset) = value else { return None };
                             state.access(offset, access.width.bits().div_ceil(8))?;
                             if access.width == width && access.endian == Endian::Little
-                                && let Some(out) = out.as_deref_mut()
                                 && let Some(&installed) = state.object.stamps.iter().find(|(s, _)| s.offset == offset) {
-                                out.reads.insert(at, ObjectState { stamps: vec![installed], origin: state.object.origin.clone(),
-                                    binding: state.object.binding, conditions: state.object.conditions });
+                                if let Some(out) = out.as_deref_mut() {
+                                    out.reads.insert(at, ObjectState { stamps: vec![installed], origin: state.object.origin.clone(),
+                                        binding: state.object.binding, conditions: state.object.conditions });
+                                }
+                                if let Some(read) = self.body.dispatches.get(&id)
+                                    && read.table == at && read.access.width == width && read.access.endian == Endian::Little
+                                    && !read.conditions.open_call_preservation && state.object.binding.is_none() {
+                                    state.method = (self.env.method)(installed.0.table, read.offset)
+                                        .filter(|&target| read.accepts(installed.0.table, target, width));
+                                    state.object.include(read.conditions);
+                                }
                             }
                             None
                         } else {
                             self.disjoint(&inst.args[0], access.width, state)?;
-                            self.external(state, &inst.args[0], access, true)?
+                            self.external(state, at, &inst.args[0], access, true)?
                         }
                     }
                 }
@@ -431,6 +482,9 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
         if repeated.contains(&n) { continue; }
         if matches!(birth, Source::Declared(Allocation::AlignedOut { .. })) && walk.recover_stack().is_none() { continue; }
         let Some(state) = walk.start(id, callee, birth) else { continue };
+        if state.exclusive(abi.results.first()) {
+            out.exclusive_results.push((id,state.object.conditions));
+        }
         let mut paths = vec![(id, continuation, state)];
         while let Some((prev, edge, mut state)) = paths.pop() {
             let id = edge.block;
@@ -459,6 +513,11 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             }
             match &b.term {
                 Term::Call { continuation, .. } => {
+                    // A callee may publish or otherwise consume the object.
+                    // Capture its entry premise before walking those effects.
+                    if state.exclusive(abi.args.first()) {
+                        out.exclusive_receivers.push((id,state.object.conditions));
+                    }
                     if walk.call(id, &mut state, 0, &mut load).is_some() { paths.push((id, continuation, state)); }
                 }
                 Term::Jump(edge) => paths.push((id, edge, state)),

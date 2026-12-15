@@ -39,9 +39,13 @@ fn bodies(graph: &Graph, seed: usize, edit: Option<usize>) -> Result<Vec<Functio
 }
 
 fn run(bodies: &[Function], jobs: usize, reuse: Option<&ReuseTable>) -> Result<(Index, RunProfile), String> {
+    run_exporting(bodies, jobs, reuse, None)
+}
+
+fn run_exporting(bodies: &[Function], jobs: usize, reuse: Option<&ReuseTable>, exports: Option<&BTreeSet<Address>>) -> Result<(Index, RunProfile), String> {
     let entries: BTreeMap<_,_> = (0..N).map(|i| (address(i),format!("n{i}"))).collect();
     let limits = Limits { max_functions: N, ..Default::default() };
-    let options = BuildOptions { jobs, reusable: Some(KEY), reuse, ..Default::default() };
+    let options = BuildOptions { jobs, reusable: Some(KEY), reuse, exports, ..Default::default() };
     let (functions, profile, products) = build_exporting(&entries, &AAPCS, &[], limits, options, |entry| {
         discover(&[entry], &AAPCS, &[], Limits { max_functions: 1, ..limits }, |a| {
             let node = ((a.pc - address(0).pc) / 0x100) as usize;
@@ -54,13 +58,95 @@ fn run(bodies: &[Function], jobs: usize, reuse: Option<&ReuseTable>) -> Result<(
         evicted: products.evicted, evaluations_refused: products.evaluations_refused, ..Default::default() };
     let header = Header { semantic_contract: SemanticContract::new(&"a".repeat(40), "gba", AAPCS.name, Default::default()),
         ..Default::default() };
-    Ok((Index { functions, header, reuse: Some(table), ..Default::default() }, profile))
+    let exports = exports.map(|entries| crate::ExportTable {
+        image: (0x1000, 0x2000), tables: Vec::new(),
+        symbols: entries.iter().enumerate().map(|(i, entry)| crate::Export {
+            ordinal: Some(i as u32 + 1), name: None, entry: Some((*entry).into()), forward: None,
+            summary: Some(products.exports[entry].clone()),
+        }).collect(),
+    });
+    Ok((Index { functions, header, exports, reuse: Some(table), ..Default::default() }, profile))
 }
 
 fn bytes(index: &Index) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     index.write(&mut out)?;
     Ok(out)
+}
+
+fn forge_member(wire: &[u8], edit: impl Fn(&mut serde_json::Value) -> bool) -> Result<String, String> {
+    let mut forged = Vec::new();
+    let mut changed = false;
+    for line in wire.split_inclusive(|&byte| byte == b'\n') {
+        if !changed && line.starts_with(br#"{"kind":"component","#) {
+            let mut record: serde_json::Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
+            if record["data"]["members"].as_array_mut().expect("members").iter_mut().any(&edit) {
+                serde_json::to_writer(&mut forged, &record).map_err(|e| e.to_string())?;
+                forged.push(b'\n');
+                changed = true;
+                continue;
+            }
+        }
+        forged.extend_from_slice(line);
+    }
+    assert!(changed);
+    Ok(Index::read(forged.as_slice()).expect_err("forged shared member"))
+}
+
+#[test]
+fn shared_prejoin_rows_are_bound_to_their_member() -> Result<(), String> {
+    let exports = BTreeSet::from([address(7), address(9)]);
+    let (index, _) = run_exporting(&bodies(&graph(0), 0, None)?, 1, None, Some(&exports))?;
+    let wire = bytes(&index)?;
+    assert_eq!(Index::read(wire.as_slice())?.reuse, index.reuse);
+    let missing = forge_member(&wire, |m| {
+        let Some(fields) = m["row"]["shared"].as_array_mut() else { return false };
+        fields[0] = serde_json::json!([0, 0xdead]);
+        true
+    })?;
+    assert!(missing.contains("missing shared replay row"), "{missing}");
+    let renamed = forge_member(&wire, |m| {
+        let Some(fields) = m["row"]["shared"].as_array_mut() else { return false };
+        fields[1] = serde_json::json!("unsealed name");
+        true
+    })?;
+    assert!(renamed.contains("invalid component summary digest"), "{renamed}");
+    let redirected = forge_member(&wire, |m| {
+        if m["export"]["shared"] != 0 { return false; }
+        m["export"]["shared"] = serde_json::json!(1);
+        true
+    })?;
+    assert!(redirected.contains("missing shared replay export"), "{redirected}");
+    Ok(())
+}
+
+#[test]
+fn reusable_trailer_only_delegation_marker_round_trips() -> Result<(), String> {
+    let mut functions = bodies(&graph(0), 0, None)?;
+    // No optional payload other than the marker may be dropped to make room.
+    functions[9] = parse("fn @n9() -> () {\nentry:\nret\n}")?;
+    let (mut index, _) = run(&functions, 1, None)?;
+    let row = index.functions.iter_mut().find(|f| f.entry == address(9).into()).expect("leaf");
+    assert!(row.delegated_accesses.is_empty());
+    row.name.clear();
+    let bare = crate::record_bytes(row).expect("leaf row");
+    row.name = "x".repeat(crate::MAX_RECORD_BYTES - 1 - bare);
+    row.delegation_truncated = true;
+    let entry = row.entry;
+    let components = &mut index.reuse.as_mut().expect("reusable").components;
+    let record = components.iter_mut().find(|c| c.members[0].row.entry == entry).expect("leaf record");
+    record.members[0].row.delegation_truncated = true;
+    record.summary_digest = record.summary_digest();
+    let wire = bytes(&index)?;
+    let text = std::str::from_utf8(&wire).expect("JSONL");
+    let key = serde_json::to_string(&entry).expect("entry");
+    let end = text.lines().last().expect("trailer");
+    assert!(end.contains(&format!("\"delegation_truncated\":[{key}]")), "{end}");
+    assert!(text.contains(&format!("\"row\":{{\"shared\":[{key},")));
+    let decoded = Index::read(wire.as_slice())?;
+    assert!(decoded.functions.iter().any(|f| f.entry == entry && f.delegation_truncated));
+    assert_eq!(decoded.reuse, index.reuse);
+    Ok(())
 }
 
 fn check_cone(edges: &Graph, changed: usize, marked: &Index, profile: &RunProfile) {

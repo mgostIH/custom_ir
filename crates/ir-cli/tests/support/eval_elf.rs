@@ -244,6 +244,100 @@ pub fn relro_with_external_function() -> Vec<u8> {
     image
 }
 
+/// Independent verified RELRO data, two bound imports and a loader-owned
+/// reserved GOT word. Each reader is a single RIP-relative load and return.
+#[allow(dead_code, reason = "only the contract matrix uses this variant")]
+pub fn split_relro(concrete: bool) -> Vec<u8> {
+    let mut image = relro_with_external_function();
+    image[16] = 2;
+    u64_at(&mut image, 0x20a8, 72);
+    u64_at(&mut image, 0x2300, RODATA + 0x500);
+    u64_at(&mut image, 0x2318, RODATA + 0x508);
+    u64_at(&mut image, 0x2320, (1 << 32) | 7); // JUMP_SLOT
+    u64_at(&mut image, 0x2330, RODATA + 0x70);
+    u64_at(&mut image, 0x2338, 8); // RELATIVE
+    u64_at(&mut image, 0x2340, 0x1234);
+    u64_at(&mut image, 0x2510, 0x5678);
+    image[60] = 8;
+    image[0x3c40..0x3c49].copy_from_slice(b".got.plt\0");
+    u64_at(&mut image, 0x3400 + 6*64 + 32, 0x49);
+    let got = 0x3400 + 7*64;
+    u32_at(&mut image, got, 64);
+    u32_at(&mut image, got + 4, 1);
+    for (field, n) in [(8, 3), (16, RODATA + 0x500), (24, 0x2500), (32, 24), (48, 8)] {
+        u64_at(&mut image, got + field, n);
+    }
+    for (i, offset, target) in [(5, 0x100, RODATA + 0x70), (7, 0x150, RODATA + 0x500),
+        (13, 0x240, RODATA + 0x508), (14, 0x280, RODATA + 0x510), (20, 0x300, DATA)] {
+        let mut code = vec![0x48, 0x8b, 5];
+        displacement(&mut code, TEXT + offset, target);
+        code.push(0xc3);
+        let at = 0x1000 + offset as usize;
+        image[at..at + 8].copy_from_slice(&code);
+        u64_at(&mut image, 0x3600 + i*24 + 16, 8);
+    }
+    image[0x10c0..0x10c3].copy_from_slice(&[0x89, 0xf0, 0xc3]); // decrypt: eax = esi
+    if !concrete {
+        u32_at(&mut image, 64 + 4, 7); // no PF_R && !PF_W mapping
+        u64_at(&mut image, 0x2080, 30); // DT_FLAGS=0: no verified eager RELRO
+    }
+    image
+}
+
+#[allow(dead_code, reason = "shared by trace and contract tests")]
+pub fn split_callers() -> Vec<u8> {
+    let mut image = split_relro(true);
+    // Both direct and computed callers pass the runtime binding of f in RSI.
+    for (offset, call) in [(0, &[0xe8,0xb4,0,0,0][..]), (0x180, &[0xff,0xd0][..])] {
+        let mut code = vec![0x48,0x8b,0x35];
+        displacement(&mut code, TEXT + offset, RODATA + 0x500);
+        code.extend_from_slice(call);
+        code.push(0xc3);
+        let start = 0x1000 + offset as usize;
+        image[start..start+code.len()].copy_from_slice(&code);
+    }
+    u64_at(&mut image, 0x3600 + 8*24 + 16, 10);
+    // Exercise compact transfer proofs about a tainted *callee* as well.
+    image[0x1190..0x119b].copy_from_slice(&[0xbf,42,0,0,0, 0xe8,0xb6,0xff,0xff,0xff, 0xc3]);
+    image
+}
+
+#[allow(dead_code, reason = "only the contract matrix exports this variant")]
+pub fn split_exports() -> Vec<u8> {
+    let mut image = split_relro(true);
+    u32_at(&mut image, 0x3504, 11); // Publish the global functions as SHT_DYNSYM.
+    // Bind the second GOT slot to g. Different symbol names need not mean
+    // different runtime addresses (aliases, interposition).
+    u64_at(&mut image, 0x20f8, 5);
+    u64_at(&mut image, 0x2320, (2 << 32) | 6);
+    u32_at(&mut image, 0x2430, 3);
+    image[0x2434] = 0x12;
+    image[0x2443..0x2445].copy_from_slice(b"g\0");
+    let mut code = vec![0x48,0x8b,5];
+    displacement(&mut code, TEXT + 0x150, RODATA + 0x500);
+    code.extend([0x48,0x3b,5]);
+    displacement(&mut code, TEXT + 0x150, RODATA + 0x508);
+    code.extend([0x74,6, 0xb8,42,0,0,0,0xc3, 0xb8,99,0,0,0,0xc3]);
+    image[0x1150..0x1150+code.len()].copy_from_slice(&code);
+    u64_at(&mut image, 0x3600 + 7*24 + 16, code.len() as u64);
+    image
+}
+
+#[allow(dead_code, reason = "only the trace suite uses this variant")]
+pub fn split_dispatch() -> Vec<u8> {
+    let mut image = split_exports();
+    // Preserve the two GOT reads and comparison. Distinct slots select
+    // decrypt; aliases select the other internal function at 0x401180.
+    let mut code = vec![0xb8];
+    code.extend((DECRYPT as u32).to_le_bytes());
+    code.push(0xb9);
+    code.extend(((TEXT + 0x180) as u32).to_le_bytes());
+    code.extend([0x48,0x0f,0x44,0xc1, 0xff,0xd0, 0xc3]); // cmove rax,rcx; call rax; ret
+    image[0x115e..0x115e+code.len()].copy_from_slice(&code);
+    u64_at(&mut image, 0x3600 + 7*24 + 16, 14 + code.len() as u64);
+    image
+}
+
 #[allow(dead_code, reason = "only the eval integration suite uses this variant")]
 pub fn relro_import_comparison(in_leaf: bool) -> Vec<u8> {
     let mut image = relro_with_external_function();

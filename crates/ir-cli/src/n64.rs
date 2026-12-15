@@ -236,17 +236,12 @@ pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std:
     -> Result<CheckRoot, String> {
     let image = image::Image::read(path)?;
     let project = project.map(Project::load).transpose()?;
-    check_loaded_root(&image, at, project.as_ref(), aligned, limits, false)
+    check_loaded_root(&image, at, project.as_ref(), aligned, limits, false, None)
 }
 
-pub(crate) fn check_loaded_root(image: &image::Image, at: &str, project: Option<&Project>, aligned: bool, limits: Limits, phase: bool)
-    -> Result<CheckRoot, String> {
-    check_loaded_root_with_hook(image, at, project, aligned, limits, phase, None)
-}
-
-pub(crate) fn check_loaded_root_with_hook(
+pub(crate) fn check_loaded_root(
     image: &image::Image, at: &str, project: Option<&Project>, aligned: bool, limits: Limits, phase: bool,
-    hook: Option<fn(&mut Lifted)>,
+    audit: Option<&crate::image_bytes::VerifiedBoot<'_>>,
 ) -> Result<CheckRoot, String> {
     let root = match address(at) {
         Ok(root) => root,
@@ -278,17 +273,19 @@ pub(crate) fn check_loaded_root_with_hook(
             Some(end) => image.decode_with_contract(addr, Some(end), aligned)?,
             None => None,
         };
-        if let (Some(f), Some(u)) = (hook, unit.as_mut()) { f(u); }
+        if audit.is_some() && let Some(u) = unit.as_mut() { crate::audit::mark_div_zero_guards(u); }
         Ok(unit)
     };
+    let readonly = audit.map_or(&[][..], |b| b.spans.as_slice());
     let mut discovery = match (phase, project) {
-        (true, _) => ir_analysis::discover::discover_scoped_phase(&[root], &O32, &[], limits,
+        (true, _) => ir_analysis::discover::discover_scoped_phase(&[root], &O32, readonly, limits,
             |_, at| decode(at), None, ir_analysis::discover::Tails::REFUSED)?,
-        (false, Some(p)) => p.discover(&[root], &O32, &[], limits, decode, None)?,
-        (false, None) => discover(&[root], &O32, &[], limits, decode, None)?,
+        (false, Some(p)) => p.discover(&[root], &O32, readonly, limits, decode, None)?,
+        (false, None) => discover(&[root], &O32, readonly, limits, decode, None)?,
     };
     let function = discovery.functions.remove(&root).ok_or("no lifted root function")?;
-    Ok(CheckRoot { admission:ImageAdmission::from_ranges(code,&[]),boot_entry:image.entry.pc,mapping:ir_index::GlobalRegion { start:span.start,end:span.end },
+    let admission = audit.map_or_else(|| ImageAdmission::from_ranges(code,readonly), |b| b.admission);
+    Ok(CheckRoot { admission,boot_entry:image.entry.pc,mapping:ir_index::GlobalRegion { start:span.start,end:span.end },
         function, entry: root, digest, provenance: discovery.provenance.remove(&root).unwrap_or_default(),
         reentry_call: discovery.reentry_call(root) })
 }
@@ -960,7 +957,7 @@ pub fn run(
         driver::header_preflight(&header, project)?;
         let reuse = index.reuse(&header)?;
         build.reusable = reuse.fingerprint.as_deref();
-        build.reuse = reuse.old.as_ref();
+        build.replay_input = reuse.old.as_ref();
         build.declared = (!declared.is_empty()).then_some(&declared);
         build.declared_allocators = (!allocators.is_empty()).then_some(&allocators);
         build.proved = (!proved.bodies.is_empty()).then_some(&proved.bodies);

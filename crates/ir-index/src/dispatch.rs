@@ -54,9 +54,9 @@ impl DispatchTable {
     }
 
     pub(crate) fn target(&self, offset: i64, access: Access, site: &IndirectSite) -> Option<Address> {
-        if site.extension.is_some() || !self.matches(access.width.bits(), access.endian == Endian::Big) { return None; }
+        if site.extension.is_some() { return None; }
+        ir_analysis::codeptr::flow::dispatch_word(self.base,offset,access,(self.bits,self.big_endian))?;
         let target = Address::from(self.slot(offset)?);
-        if access.align != 0 && !self.base.checked_add_signed(offset)?.is_multiple_of(u64::from(access.align)) { return None; }
         (site.transfer == Some(Transfer::Context(target.context))).then_some(target)
     }
 

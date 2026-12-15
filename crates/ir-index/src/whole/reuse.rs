@@ -8,6 +8,8 @@
 //! Live type schemes and effects are not recorded: a component analyzed again
 //! needs any analyzable callees to publish those summaries again.
 
+pub(crate) mod archive;
+
 use std::collections::BTreeMap;
 
 use ir_analysis::effects::{ExportSummary, Place};
@@ -162,6 +164,26 @@ pub struct SccRecord {
     pub(super) trampoline_lookups: usize,
 }
 
+impl FunctionSummary {
+    // The SCC snapshot precedes every image-wide join. Replaying a joined
+    // inventory would append new facts to evidence from a different image.
+    fn has_post_join_fields(&self) -> bool {
+        self.transitive_globals != crate::GlobalFootprint::default() || self.direct_globals != crate::GlobalFootprint::default()
+            || !self.fresh_stores.is_empty() || !self.publication_stores.is_empty() || !self.checked_uses.is_empty()
+            || !self.registry_checks.is_empty() || self.registry_catalog.is_some() || !self.callback_stores.is_empty()
+            || !self.confined_loads.is_empty() || self.confined_return.is_some()
+            || !self.vptr_checks.is_empty() || self.factory_check.is_some() || !self.counter_stores.is_empty()
+            || !self.callback_checks.is_empty() || !self.callback_actuals.is_empty() || !self.callback_bindings.is_empty()
+            || !self.returning_tails.is_empty() || self.declared_here || self.proved_receipt_here
+            || self.indirect_sites.is_some() || !self.calls.is_empty()
+            || !self.receiver_scopes.is_empty() || !self.receiver_stores.is_empty()
+            || !self.receiver_stamps.is_empty() || !self.method_slots.is_empty() || self.method_slots_truncated
+            || self.entry_coverage.is_some() || self.entry_witness.is_some() || self.caller_ranges.is_some()
+            || !self.caller_arguments.is_empty() || self.caller_arguments_incomplete
+            || !self.unknown_callers || !self.caller_dead.is_empty() || self.declared_callers || self.proved_receipt_callers
+    }
+}
+
 impl SccRecord {
     pub(super) fn summary_digest(&self) -> [u8;32] {
         #[derive(Serialize)]
@@ -186,6 +208,12 @@ impl SccRecord {
         if self.members.is_empty() || self.members.windows(2).any(|pair| pair[0].row.entry >= pair[1].row.entry) {
             return Err(format!("component record {} lists no members, or not in order", self.digest));
         }
+        if self.members.iter().any(|m| m.row.static_only_reads())
+            && (self.members.iter().any(|m| m.export.is_some() || !m.row.static_only_reads())
+                || self.passed.iter().any(|p| p.value.is_some() || p.place.is_some())
+                || self.uses.values().any(|u| !u.incomplete || !u.observed.is_empty())) {
+            return Err("semantic results in static-only ELF component".into());
+        }
         let mut observed = BTreeMap::new();
         let mut lanes = std::collections::BTreeSet::new();
         for p in &self.passed {
@@ -207,32 +235,17 @@ impl SccRecord {
             code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
         }
         for member in &self.members {
-            if member.returning_saved != 0 && (member.row.failure.is_some() || model.is_some_and(|(_, abi)|
+            if member.returning_saved != 0 && (member.row.failure.is_some() || member.row.static_only_reads() || model.is_some_and(|(_, abi)|
                 member.returning_saved & !saved_mask(abi, |_| true) != 0)) {
                 return Err(format!("invalid saved register proof in component {}", self.digest));
             }
-            if member.row.transitive_globals != crate::GlobalFootprint::default() || member.row.direct_globals != crate::GlobalFootprint::default() {
-                return Err(format!("post-join global footprints in component {}", self.digest));
+            if member.row.has_post_join_fields() {
+                return Err(format!("post-join fields in component {}", self.digest));
             }
             member.row.validate_accesses(model)?;
-            if !member.row.fresh_stores.is_empty() || !member.row.publication_stores.is_empty() || !member.row.checked_uses.is_empty()
-                || !member.row.registry_checks.is_empty() || member.row.registry_catalog.is_some() || !member.row.callback_stores.is_empty()
-                || !member.row.confined_loads.is_empty() || member.row.confined_return.is_some()
-                || member.row.indirect_sites.is_some() || !member.row.calls.is_empty() {
-                return Err(format!("post-join calls or freshness in component {}", self.digest));
-            }
-            if !member.row.receiver_scopes.is_empty() || !member.row.receiver_stores.is_empty()
-                || !member.row.receiver_stamps.is_empty() || !member.row.method_slots.is_empty() || member.row.method_slots_truncated {
-                return Err(format!("post-join receiver stamps or method slots in component {}", self.digest));
-            }
-            if member.row.entry_coverage.is_some() || member.row.entry_witness.is_some() || member.row.caller_ranges.is_some()
-                || !member.row.caller_arguments.is_empty() || member.row.caller_arguments_incomplete
-                || !member.row.unknown_callers || !member.row.caller_dead.is_empty()
-                || member.row.declared_callers || member.row.proved_receipt_callers {
-                return Err("post-join caller ranges in component".into());
-            }
             member.row.validate_values()?;
             member.row.validate_numeric(model)?;
+            member.row.validate_static_only(member.edges.iter().map(|(_,edge)| edge))?;
             member.row.validate_dependencies()?;
             if observed.remove(&member.row.entry).unwrap_or_default() != member.row.call_observations {
                 return Err("invalid component call-site numeric evidence".into());
@@ -278,7 +291,7 @@ impl SccRecord {
             }
         }
         if self.summary_digest != self.summary_digest() {
-            return Err("invalid component summary digest".into());
+            return Err("invalid component summary digest or replay observations".into());
         }
         Ok(())
     }
@@ -314,8 +327,7 @@ pub(super) struct MemberRecord {
 }
 
 /// A register's content at a call site: `callee`'s known-caller evidence.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Passed {
     pub caller: Address,
     pub block: BlockId,

@@ -2385,6 +2385,34 @@ fn exporting_a_stamp_requires_preservation_inside_the_exporter() -> Result<(), S
 }
 
 #[test]
+fn linked_result_across_method_needs_every_write_bound_and_disjoint() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let prefixes = BTreeMap::new();
+    for (reg, delta, expected) in [(1, 8, true), (1, 7, false), (2, 8, false)] {
+        let catalog = [
+            local(at(1), "call 0:bv32, 2:bv64, after
+              after:
+                %q: bv64 = read_reg[0, bv64]
+                write_reg[1, bv64] %q
+                call 0:bv32, 3:bv64, dispatch
+              dispatch:
+                %table: bv64 = read_mem[bv64, le, align=1] %q
+                write_reg[0, bv64] %table
+                ret", &image)?,
+            local(at(3), "call 0:bv32, 4:bv64, out\nout: ret", &image)?,
+            local(at(4), &format!("%p: bv64 = read_reg[{reg}, bv64]\n%field: bv64 = add %p, {delta}:bv64
+                write_mem[bv8, le, align=1] %field, 7:bv8\nret"), &image)?,
+        ];
+        let mut world = test_world(&catalog, &image, &prefixes);
+        world.links.stamps.insert(at(2), vec![crate::LinkedStamp { binding: at(2).into(), entry: at(8).into(), vptr_immutable_post_ctor: false,
+            stamp: flow::Stamp { register: 0, returned: true, offset: 0, table: 0x2000, writer: at(8).into(),
+                store: at(9).into(), stack_frame: false, open_call_preservation: false } }]);
+        assert_eq!(returned(&world, at(1)).contains_key(&0x2000), expected, "{reg} {delta}");
+    }
+    Ok(())
+}
+
+#[test]
 fn linked_return_may_alias_argument_overwritten_before_dereference() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let prefixes = BTreeMap::new();
@@ -2401,7 +2429,7 @@ fn linked_return_may_alias_argument_overwritten_before_dereference() -> Result<(
                 write_reg[0, bv64] %table
                 ret"), &image)?];
             let mut world = test_world(&catalog, &image, &prefixes);
-            world.links.stamps.insert(at(2), vec![crate::LinkedStamp { binding: at(2).into(), entry: at(3).into(),
+            world.links.stamps.insert(at(2), vec![crate::LinkedStamp { binding: at(2).into(), entry: at(3).into(), vptr_immutable_post_ctor: false,
                 stamp: flow::Stamp { register: 0, returned: true, offset: 0, table: 0x2000, writer: at(3).into(),
                     store: at(4).into(), stack_frame: false, open_call_preservation: false } }]);
             assert_eq!(returned(&world, at(1)).contains_key(&0x2000), !overwritten, "{arg} {kill}");

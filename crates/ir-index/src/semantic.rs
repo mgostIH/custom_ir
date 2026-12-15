@@ -32,6 +32,9 @@ pub struct SemanticContract {
     /// Placed identity of each bound, declaration-backed factory, sorted by import PC.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_factories: Vec<(crate::LinkedStamp, ir_analysis::memory::Freshness)>,
+    /// Separate from allocator contracts; each binding has exactly one returned table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditional_imports: Vec<crate::LinkedStamp>,
 }
 
 impl SemanticContract {
@@ -87,6 +90,12 @@ impl SemanticContract {
         {
             return Err("index boot memory policy disagrees with effective readonly admission".into());
         }
+        if self.admission.elf_views_sha256 != self.admission.split_digest()
+            || self.admission.elf_views_sha256.is_some() && (!matches!(self.placement, ImagePlacement::Elf64 { .. })
+                || self.admission.readonly_sha256.is_none() || self.admission.code_sha256.is_none())
+        {
+            return Err("unbound concrete readonly admission".into());
+        }
         if self.memory_regions.iter().any(|r| r.start >= r.end)
             || self.memory_regions.windows(2).any(|p| p[0].end > p[1].start)
             || [&self.code_ranges, &self.boot_rodata].into_iter().any(|ranges|
@@ -132,11 +141,25 @@ impl SemanticContract {
             return Err("immutable vtables without opt-in contract".into());
         }
         for library in &self.linked_exports { library.validate()?; }
+        if !self.conditional_imports.is_empty() {
+            let (_, abi) = crate::query::contract_model(self).ok_or("conditional factory without ABI")?;
+            let imports: std::collections::BTreeSet<_> = objects.iter().filter(|o| o.size == 0 && !o.name.trim().is_empty())
+                .filter_map(|o| o.import_entry()).collect();
+            if !self.assumptions.vptr_immutable_post_ctor || !self.conditional_imports.is_sorted_by(|a,b| a.binding < b.binding)
+                || self.conditional_imports.iter().any(|link| {
+                    let s = link.stamp;
+                    !link.vptr_immutable_post_ctor || !imports.contains(&link.binding) || !s.returned || !s.open_call_preservation
+                        || s.offset != 0 || abi.results.first().is_none_or(|r| r.0 != s.register)
+                        || self.linked_factories.iter().any(|(l,_)| l.binding == link.binding)
+                        || self.library_for(s.table).is_none_or(|lib| lib.bound == 0 || [link.entry, s.writer, s.store].iter()
+                            .any(|p| p.0 != link.entry.0 || self.library_for(p.1) != Some(lib)))
+                }) { return Err("invalid conditional factory import".into()); }
+        }
         if !self.linked_factories.is_sorted_by(|a, b| a.0.binding < b.0.binding || a.0.binding == b.0.binding
             && a.0.entry == b.0.entry && a.1 == b.1 && a.0.stamp.offset < b.0.stamp.offset)
             || self.linked_factories.iter().any(|(link, origin)| {
             let s = link.stamp;
-            !s.returned || !origin.valid_escape() || !origin.contains_slot(s.offset) || s.register != origin.register
+            link.vptr_immutable_post_ctor || !s.returned || !origin.valid_escape() || !origin.contains_slot(s.offset) || s.register != origin.register
                 || !(1..=8).contains(&origin.depth) || !origin.fresh_unaliased || !matches!(origin.bits, 32 | 64)
                 || !self.linked_exports.iter().any(|lib| {
                     let p = lib.placement;
@@ -179,11 +202,35 @@ impl SemanticContract {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageAdmission {
+    /// Static discovery, including any analysis-only dispatch bindings.
     pub readonly_sha256: Option<[u8; 32]>,
+    /// Effective numeric input. Require an explicit null for an empty view:
+    /// a pre-split archive cannot certify how its numeric rows were produced.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub eval_readonly_sha256: Option<[u8; 32]>,
+    /// An ELF with distinct views commits to the ordered pair. This lets
+    /// image-free readers reject a substituted or missing half of the pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elf_views_sha256: Option<[u8; 32]>,
     pub code_sha256: Option<[u8; 32]>,
 }
 
 impl ImageAdmission {
+    fn split_digest(&self) -> Option<[u8; 32]> {
+        (self.readonly_sha256 != self.eval_readonly_sha256).then(||
+            // Earlier split snapshots did not separate static-only register
+            // transfers and exports. They cannot establish this contract.
+            crate::session::sha256::serialized(("elf-views-v2", self.readonly_sha256, self.eval_readonly_sha256)))
+    }
+
+    /// The caller must enforce this view during analysis, not merely when
+    /// consuming the archive. Static-only substitutions are not numeric facts.
+    pub fn with_eval_readonly(mut self, spans: &[(u64, &[u8])]) -> Self {
+        self.eval_readonly_sha256 = Self::from_ranges(&[], spans).readonly_sha256;
+        self.elf_views_sha256 = self.split_digest();
+        self
+    }
+
     pub fn from_ranges(code: &[CodeRange], readonly: &[(u64, &[u8])]) -> Self {
         Self::from_scoped_ranges(code, &[], readonly)
     }
@@ -230,7 +277,7 @@ impl ImageAdmission {
             }
             digest.finish()
         });
-        Self { readonly_sha256, code_sha256 }
+        Self { readonly_sha256, eval_readonly_sha256: readonly_sha256, elf_views_sha256: None, code_sha256 }
     }
 }
 
@@ -339,7 +386,7 @@ pub struct AnalysisAssumptions {
     pub private_stack_values: bool,
     pub sat_indirect: bool,
     pub leaf_vtables: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vptr_immutable_post_ctor: bool,
     pub seed_parameter_tables: bool,
     pub rtti_catalog_truncated: bool,

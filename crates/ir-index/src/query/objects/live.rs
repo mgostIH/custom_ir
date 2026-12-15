@@ -4,7 +4,8 @@ use crate::{AddressArithmetic, GlobalRegion, ImagePlacement, SemanticContract, t
 
 const NOTE: &str = "Candidate instances only. Hits count sampled leaf access PCs, not execution through any specific binding. Read/write counts require address intersections. PC-only ranges and unbound receiver probes do not establish field activity. Method bindings assume an unadjusted receiver; installation offsets locate storage only. Snapshots and probes need not be simultaneous.";
 const LABEL: &str = "observed-runtime";
-const MAX_VALUES: usize = 8;
+const MAX_PER_KIND: u8 = 8;
+enum Kind { Vptr, Range, Snapshot }
 const MAX_BYTES: usize = 16;
 type Input = (Pc, u16);
 
@@ -42,15 +43,19 @@ pub(super) struct Activity {
     vptr_samples: usize,
     instances: usize,
     samples: Vec<Sample>,
+    #[serde(skip)]
+    retained: [u8; 3],
     samples_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     projection_withheld: Option<&'static str>,
 }
 
 impl Activity {
-    fn sample(&mut self, value: impl FnOnce() -> Sample) {
-        if self.samples.len() < MAX_VALUES { self.samples.push(value()); }
-        else { self.samples_truncated = true; }
+    fn sample(&mut self, kind: Kind, value: impl FnOnce() -> Sample) {
+        let count = &mut self.retained[kind as usize];
+        if *count == MAX_PER_KIND { self.samples_truncated = true; return; }
+        *count += 1;
+        self.samples.push(value());
     }
 }
 
@@ -220,7 +225,7 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
                         if !set.contains(&(v.receiver_addr, Some(binding))) { continue; }
                         matched = true;
                         observed.insert(v.receiver_addr);
-                        a.sample(|| Sample::Vptr { base: v.receiver_addr, site, value: v.vptr, binding, at_load: v.vptr_at_load });
+                        a.sample(Kind::Vptr, || Sample::Vptr { base: v.receiver_addr, site, value: v.vptr, binding, at_load: v.vptr_at_load });
                     }
                     a.vptr_samples += usize::from(matched);
                 }
@@ -235,7 +240,7 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
                 matched = true;
                 for &(base, binding) in placements {
                     observed.insert(base);
-                    a.sample(|| Sample::Range { base, address: start, site, write: range.write,
+                    a.sample(Kind::Range, || Sample::Range { base, address: start, site, write: range.write,
                         min_addr: range.min_addr, max_addr: range.max_addr, binding });
                 }
             }
@@ -251,7 +256,7 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
                     if snapshot_bytes(s, start, &mut bytes[..len]).is_none() { continue; }
                     for &(base, binding) in placements {
                         observed.insert(base);
-                        a.sample(|| {
+                        a.sample(Kind::Snapshot, || {
                             use std::fmt::Write as _;
                             let mut bytes_hex = String::with_capacity(len * 2);
                             for b in &bytes[..len] { write!(bytes_hex, "{b:02x}").expect("string write"); }
@@ -265,4 +270,18 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
         field.runtime = Some(Box::new(a));
     }
     Ok(scope)
+}
+
+#[test]
+fn hot_ranges_leave_room_for_snapshot_bytes() {
+    let mut a = Activity::default();
+    let range = || Sample::Range { base: 1, address: 2, site: 3, write: false, min_addr: 1, max_addr: 4, binding: None };
+    for _ in 0..8 { a.sample(Kind::Range, range); }
+    a.sample(Kind::Snapshot, || Sample::Snapshot { base: 1, address: 2, id: "first".into(), bytes_hex: "12".into(), binding: None });
+    assert!(!a.samples_truncated);
+    a.sample(Kind::Range, range);
+    a.sample(Kind::Snapshot, || Sample::Snapshot { base: 1, address: 2, id: "second".into(), bytes_hex: "ab".into(), binding: None });
+    assert!(a.samples_truncated);
+    assert_eq!(a.samples.len(), 10);
+    assert!(matches!(&a.samples[9], Sample::Snapshot { bytes_hex, .. } if bytes_hex == "ab"));
 }

@@ -4,6 +4,9 @@ use crate::{FunctionSummary, GlobalRegion, GlobalSpan, Header, LinkedStamp, Pc};
 use ir_analysis::{codeptr::flow::Stamp, frame::FrameContract, memory::{ConfinedEscape, Freshness, Preservation, PreservationStep, Publication}};
 use serde::{Deserialize, Serialize};
 
+mod proof;
+pub use proof::*;
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum FieldBase {
@@ -51,12 +54,15 @@ pub struct WriterAccounting {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CallbackStore {
     Installation(crate::FreshStore),
-    Write { block: u32, instruction: usize, source: Option<Pc>, field: FieldKey, target: Pc },
+    Write { block: u32, instruction: usize, source: Option<Pc>, field: FieldKey, target: Pc,
+        #[serde(default, skip_serializing_if="Option::is_none")] parameter: Option<u16>,
+        #[serde(default, skip_serializing_if="crate::CodePtrConditions::is_empty")] conditions: crate::CodePtrConditions },
 }
 
 impl CallbackStore {
     pub(crate) fn write(field: FieldKey, w: &crate::FieldWriter) -> Self {
-        Self::Write { block: w.block, instruction: w.instruction, source: w.source, field, target: w.target }
+        Self::Write { block: w.block, instruction: w.instruction, source: w.source, field, target: w.target,
+            parameter: w.parameter, conditions: w.conditions }
     }
 }
 
@@ -85,10 +91,13 @@ pub(super) fn validate_catalog<'a>(rows: impl Iterator<Item = &'a FunctionSummar
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VptrPreservation {
-    pub constructor_call: (u32, Pc),
-    pub barrier_call: (u32, Pc),
+    /// Call in the consumer, either to the writer or to its factory.
+    pub origin_call: (u32, Pc),
+    pub factory: Option<Pc>,
     pub installation: ir_analysis::codeptr::flow::Stamp,
-    pub across: Pc,
+    /// An intervening direct call when one exists. An open virtual call
+    /// does not manufacture a direct edge.
+    pub barrier: Option<((u32, Pc), Pc)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -127,7 +136,8 @@ impl crate::IndirectRecord {
         }
         if let Some(p) = e.vptr_immutable_post_ctor {
             add(p.installation.writer);
-            add(p.across);
+            if let Some(factory) = p.factory { add(factory); }
+            if let Some((_, across)) = p.barrier { add(across); }
             for &target in &self.targets { add(target); }
         }
         if e.receiver_scan.is_some() || e.writer_accounting.is_some() {
@@ -163,12 +173,16 @@ impl crate::IndirectRecord {
             let [w] = e.writers.as_slice() else { return Err("missing immutable installation".into()) };
             let calls = |(block, source), target| owner.has_call(block, target, Some(source))
                 && owner.calls.iter().any(|edge| edge.kind == crate::EdgeKind::Direct && edge.target == target && edge.source == source);
-            if !calls(p.constructor_call, p.installation.writer) || !calls(p.barrier_call, p.across)
-                || p.constructor_call.0 == p.barrier_call.0 || [p.constructor_call.0, p.barrier_call.0].into_iter().any(|b| Some(b) == self.block)
-                || lookup(p.installation.writer).is_none_or(|r| !r.eligible_fresh_writer() || r.blocks != 1
-                    || !r.calls.is_empty() || !r.call_facts.direct.is_empty() || r.indirect_sites.iter().flatten().next().is_some()
-                    || w.block >= r.blocks || w.instruction >= r.ops as usize || !r.receiver_stamps.contains(&p.installation))
-                || lookup(p.across).is_none_or(|r| !r.immutable_barrier())
+            if !calls(p.origin_call, p.factory.unwrap_or(p.installation.writer)) || Some(p.origin_call.0) == self.block
+                || p.factory.is_some_and(|factory| p.installation.offset != 0 || !e.conditions.open_call_preservation
+                    || lookup(factory).is_none_or(|r| r.failure.is_some()))
+                || p.barrier.is_some_and(|(call, across)| !calls(call, across)
+                    || call.0 == p.origin_call.0 || Some(call.0) == self.block
+                    || lookup(across).is_none_or(|r| !r.method_eligible(None)))
+                || lookup(p.installation.writer).is_none_or(|r| !r.immutable_constructor()
+                    || w.block >= r.blocks || w.instruction >= r.ops as usize || !r.receiver_stamps.contains(&p.installation)
+                    || !r.receiver_stores.contains(&crate::FreshStore { block: w.block, instruction: w.instruction,
+                        source: p.installation.store, table: p.installation.table, receiver_offset: p.installation.offset }))
                 || self.targets.first().and_then(|&target| lookup(target)).is_none_or(|r|
                     index.is_none_or(|slot| !r.method_slots.contains(&(p.installation.table, slot as u16)))) {
                 return Err("unbound immutable vptr installation or call".into());
@@ -195,6 +209,20 @@ impl crate::IndirectRecord {
 
     pub(super) fn validate_ownership(&self, header: &Header) -> Result<(), String> {
         let e = &self.evidence;
+        let linked = e.linked_exports.iter().any(|s| s.vptr_immutable_post_ctor);
+        if linked != (self.reason.as_deref() == Some("linked_factory_vptr_immutable_post_ctor"))
+            || e.linked_exports.iter().any(|s| {
+                let imports = &header.semantic_contract.conditional_imports;
+                match imports.binary_search_by_key(&s.binding, |l| l.binding) {
+                    Ok(i) => *s != imports[i],
+                    Err(_) => s.vptr_immutable_post_ctor,
+                }
+            }) || linked && (self.completeness != crate::Completeness::Corroborated || self.targets.len() != 1
+                || e.linked_exports.len() != 1 || !e.writers.is_empty() || e.fresh.is_some() || e.writer_accounting.is_some()
+                || e.linked_table.is_some() || e.slot.is_none_or(|slot| slot.vptr != Some(0))
+                || !e.conditions.linked_library || !e.conditions.open_call_preservation || e.conditions.fresh_unaliased) {
+            return Err("invalid linked factory premise".into());
+        }
         if matches!(self.reason.as_deref(), Some("observed_mutable_callback_writers" | "singleton_global_assuming_no_external_runtime_registration_override"))
                 && e.writer_accounting.is_none()
             || self.reason.as_deref() == Some("vptr_immutable_post_ctor") && e.vptr_immutable_post_ctor.is_none()
@@ -240,14 +268,16 @@ impl crate::IndirectRecord {
             };
             if self.targets.len() > 16 || e.writers.len() > 32 || e.writers_truncated || coordinate.is_none()
                 || e.writers.iter().any(|w| Some(w.base) != coordinate || !self.targets.contains(&w.target) || w.stride != 0 || w.count != Some(1))
-                || (closed || self.reason.as_deref() == Some("observed_mutable_callback_writers"))
-                    && self.targets.iter().any(|&t| Some(t) != initializer && !e.writers.iter().any(|w| w.target == t)) {
+                || self.targets.iter().any(|&t| Some(t) != initializer && !e.writers.iter().any(|w| w.target == t)) {
                 return Err("invalid mutable callback writer accounting".into());
             }
         }
         if let Some(p) = e.vptr_immutable_post_ctor {
             let s = p.installation;
-            if !header.semantic_contract.assumptions.vptr_immutable_post_ctor || s.returned || s.open_call_preservation
+            if !header.semantic_contract.assumptions.vptr_immutable_post_ctor || s.returned || e.fresh.is_some()
+                || e.conditions.fresh_unaliased || e.writer_accounting.is_some() || !e.linked_exports.is_empty()
+                || crate::query::register_model(header).is_none_or(|(_,abi)| abi.args.first().is_none_or(|r| r.0 != s.register))
+                || s.open_call_preservation && !e.conditions.open_call_preservation
                 || s.stack_frame && !e.conditions.stack_frame
                 || header.semantic_contract.immutable_vtables.binary_search(&s.table).is_err()
                 || self.reason.as_deref() != Some("vptr_immutable_post_ctor") || self.targets.len() != 1
@@ -336,10 +366,31 @@ impl FunctionSummary {
         Ok(())
     }
 
+    /// The backwards exit proof stops at the last installation, so an
+    /// opaque base constructor *before* that store is not a barrier.
+    pub(crate) fn immutable_constructor(&self) -> bool {
+        self.failure.is_none() && !self.unmodeled_here && !self.declared_here
+            && !self.proved_receipt_here && self.effects_mode.is_none() && self.returns_mode.is_none()
+            && !self.method_slots_truncated && !self.receiver_stamps.is_empty()
+            && !self.method_slots.iter().any(|&(_, slot)| slot < 2)
+    }
+
+    pub(crate) fn method_eligible(&self, membership: Option<(u64, u16, [Pc; 2])>) -> bool {
+        self.failure.is_none() && !self.unmodeled_here && !self.declared_here && !self.proved_receipt_here
+            && self.effects_mode.is_none() && self.returns_mode.is_none() && !self.effects.arch_host_observer
+            && self.receiver_stamps.is_empty() && !self.method_slots.iter().any(|&(_, slot)| slot < 2)
+            && match membership {
+                None => !self.method_slots_truncated,
+                Some((table,slot,reserved)) => self.method_slots_truncated && slot >= 2
+                    && self.method_slots.contains(&(table,slot)) && !reserved.contains(&self.entry),
+            }
+    }
+
     pub(crate) fn immutable_barrier(&self) -> bool {
         self.eligible_fresh_writer() && !self.declared && !self.linked_library && !self.effects.unknown_call
-            && !self.effects.unresolved_indirect && !self.effects.host_observer && self.method_slots.is_empty()
-            && !self.method_slots_truncated && self.receiver_stamps.is_empty() && self.calls.is_empty()
+            && !self.effects.unresolved_indirect && !self.effects.host_observer && !self.local_unresolved
+            && !self.method_slots_truncated && self.receiver_stamps.is_empty()
+            && !self.method_slots.iter().any(|&(_, slot)| slot < 2)
     }
 
     /// Never change P1's top. Only a closed leaf with a complete accounting
@@ -352,7 +403,9 @@ impl FunctionSummary {
         let fp = &self.transitive_globals;
         let top = [fp.reads.contains(&GlobalSpan::UnknownGlobal), fp.writes.contains(&GlobalSpan::UnknownGlobal)];
         let refined = top != [false; 2];
-        let mut element = false;
+        // Disjoint global footprints do not exclude an independent access
+        // to an element behind a cursor. Force the exact L1 walk.
+        let mut element = publications.iter().any(|p| p.buffer_offset.is_some());
         if refined {
             if self.direct_globals != *fp || self.linked_library || !self.calls.is_empty()
                 || !self.call_facts.direct.is_empty() || self.indirect_sites.iter().flatten().next().is_some()
@@ -414,6 +467,16 @@ impl FunctionSummary {
         }
     }
 
+    pub(crate) fn binds_publication(&self, p: &Publication) -> bool {
+        self.accesses.iter().any(|a| a.write && a.width == p.bits && a.stride == 0 && a.source == Some(p.store)
+            && a.site == Some((p.block, p.instruction as u32)) && u32::try_from(p.instruction).is_ok()
+            && match p.buffer_offset {
+                None => !a.cell && a.base.checked_add_signed(a.offset) == Some(p.cell),
+                Some(offset) => a.cell && a.base == p.cell && a.cell_width == Some(p.bits)
+                    && a.offset == i64::from(offset) && a.arithmetic == "native" && !a.guarded && a.places <= 1,
+            })
+    }
+
     pub(super) fn validate_confined_witnesses(&self, header: &Header) -> Result<(), String> {
         if !self.indirect_sites.iter().flatten().filter_map(|s| s.confined_load(self.entry))
             .eq(self.confined_loads.iter().copied()) { return Err("confined load certificate mismatch".into()); }
@@ -421,20 +484,19 @@ impl FunctionSummary {
         let Some((_, abi)) = crate::query::register_model(header) else { return Err("missing publication ABI".into()) };
         let bits = abi.pointer_width.bits();
         let bytes = u64::from(bits/8);
-        let valid = |p: &Publication| p.bits == bits && p.writer.0 == p.store.0 && p.cell != 0
-            && p.cell.is_multiple_of(bytes) && p.cell.checked_add(bytes).is_some();
+        let valid = |p: &Publication| ConfinedEscape::valid_scope(std::slice::from_ref(p), bits, &[])
+            && GlobalRegion::containing(&header.semantic_contract.memory_regions, p.cell).is_some_and(|r| p.cell + bytes <= r.end);
         if !self.eligible_fresh_writer() || !self.publication_stores.is_sorted_by(|a,b| a < b)
             || self.confined_return.as_ref().is_some_and(|proof| !self.declared || !proof.valid(abi)
                 || !header.semantic_contract.exclusive_allocator(proof.origin.allocator))
             || self.publication_stores.iter().any(|p| !valid(p) || p.writer != self.entry
                 || p.block >= self.blocks || p.instruction >= self.ops as usize
-                || !self.accesses.iter().any(|a| a.write && a.width == bits && !a.cell && a.stride == 0
-                    && a.source == Some(p.store) && a.base.checked_add_signed(a.offset) == Some(p.cell)))
+                || !self.binds_publication(p))
             || !self.checked_uses.is_sorted_by(|a,b| a < b)
             || self.checked_uses.iter().any(|w| w.step.caller != self.entry
                 || !self.has_call(w.step.block, w.step.callee, Some(w.step.source))
-                || !(1..=ConfinedEscape::MAX_REGIONS).contains(&w.publications.len())
-                || w.publications.len() != usize::from(w.step.regions) || !w.publications.iter().all(valid)
+                || !ConfinedEscape::valid_scope(&w.publications, bits, std::slice::from_ref(&w.step))
+                || w.publications.len() != usize::from(w.step.regions)
                 || !(1..=16).contains(&w.slots.len()) || !w.slots.is_sorted_by(|a,b| a < b)
                 || w.slots.iter().any(|&s| !(0..=65535).contains(&s) || s % bytes as i64 != 0)) {
             return Err(format!("invalid confinement witness in {}", self.entry));

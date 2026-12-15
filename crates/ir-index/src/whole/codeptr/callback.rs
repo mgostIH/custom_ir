@@ -45,12 +45,7 @@ pub(super) fn initialized_word(
         .or_else(|| images.0.and_then(|image| table_word(image, base, read.offset, read.access)).map(|raw| (raw, false)))
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
-struct Field {
-    offset: i64,
-    width: Width,
-    big: bool,
-}
+use crate::ownership::{ShapeField as Field, Signature};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 enum Key {
@@ -69,6 +64,14 @@ pub(super) struct Facts {
 impl Facts {
     pub(super) fn is_empty(&self) -> bool {
         self.stores.is_empty() && self.loads.is_empty() && self.initial_alignments.is_empty()
+    }
+
+    pub(super) fn shape(&self, block: BlockId, instruction: Option<usize>, offset: i64) -> Option<Signature> {
+        let key = if let Some(i) = instruction {
+            &self.stores.iter().find(|(site,_,_,table)| *site == Site::Inst(block,i) && !table)?.1
+        } else { &self.loads.iter().find(|(b,_)| *b == block)?.1 };
+        let Key::Shape { field, features } = key else { return None };
+        (field.offset == offset).then(|| Signature { field:*field, features:features.clone() })
     }
 
     pub(super) fn initial_alignment(&self, block: BlockId) -> Option<u16> {
@@ -176,6 +179,15 @@ fn split(op: &Operand, defs: &BTreeMap<ValueId, &ir_core::ast::Inst>) -> Option<
         }
     }
     Some((*id, 0))
+}
+
+impl Signature {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        let valid = |s: &Self| !s.features.is_empty() && s.features.len() <= MAX_SHAPE_FIELDS
+            && s.features.is_sorted_by(|a,b| a.0 < b.0)
+            && s.features.iter().all(|&(other,tag)| tag < 16 && !overlaps(s.field,other));
+        self.field == other.field && valid(self) && valid(other) && compatible(&self.features,&other.features)
+    }
 }
 
 fn compatible(reader: &[(Field, u8)], writer: &[(Field, u8)]) -> bool {

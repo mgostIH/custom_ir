@@ -606,6 +606,18 @@ impl ExportSummary {
         Self::opaque_interface(abi, true, WireReturns::default())
     }
 
+    /// An opaque binding. No declaration, inferred registers, return scalars,
+    /// structure, dispatch flow or memory promises cross images.
+    pub fn dispatch_only(abi: &arch_common::Abi<'_>) -> Self {
+        let mut summary = Self::opaque_interface(abi, true, WireReturns::default());
+        summary.effects.flags.retain(|flag| flag != "declared");
+        summary
+    }
+
+    pub fn is_dispatch_only(&self, abi: &arch_common::Abi<'_>) -> bool {
+        self == &Self::dispatch_only(abi)
+    }
+
     fn opaque_interface(abi: &arch_common::Abi<'_>, arch_host_observer: bool, returns: WireReturns) -> Self {
         let declared_noreturn = returns.never;
         let mut unknown_causes = UnknownCauses::default();
@@ -638,6 +650,8 @@ impl ExportSummary {
     pub fn validate(&self) -> Result<(), String> {
         let wire = &self.effects;
         if let Some(flow) = &self.flow && (self.uses_declared_contract() != flow.fresh.is_some()
+            || flow.vptr_immutable_post_ctor && (flow.fresh.is_some() || self.returns.never
+                || !matches!(flow.stamps.as_slice(), [s] if s.returned && s.open_call_preservation && s.offset == 0))
             || flow.fresh.as_ref().is_some_and(|origin| {
                 !wire.flags.iter().any(|name| name == "declared") || self.returns.never
                     || !origin.fresh_unaliased || !flow.extents.is_empty() || origin.depth == 0 || origin.depth > 8

@@ -301,7 +301,27 @@ pub struct Reuse {
     /// The tool and global contracts the records hold under, when the build records any.
     pub fingerprint: Option<String>,
     /// The earlier build's records (`--reuse-index`).
-    pub old: Option<crate::ReuseTable>,
+    pub old: Option<ReplayInput>,
+}
+
+/// The archive is independent of discovery. Decode and validate it once, even
+/// when a budget fallback retries the build or a leaf pass needs the same file.
+#[derive(Debug)]
+pub struct ReplayInput {
+    path: PathBuf,
+    file: File,
+    records: std::sync::OnceLock<Result<crate::ReuseTable, String>>,
+}
+
+impl ReplayInput {
+    pub fn load(&self, jobs: usize) -> Result<&crate::ReuseTable, String> {
+        self.records.get_or_init(|| {
+            let file = &self.path;
+            let index = Index::read_with_jobs(BufReader::new(&self.file), jobs)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            index.reuse.ok_or_else(|| format!("{}: the index holds no reuse records (build it with --index-reusable)", file.display()))
+        }).as_ref().map_err(Clone::clone)
+    }
 }
 
 /// Microseconds in image admission, per-instruction lifting and linking/canonicalization.
@@ -362,13 +382,13 @@ impl IndexOptions {
         writeln!(digest, "{} {} {modified:?} {file:?}", exe.display(), meta.len()).map_err(|error| error.to_string())?;
         serde_json::to_writer(&mut digest, &(
             &semantic.isa, &semantic.abi, semantic.execution_mode, semantic.view, semantic.placement, semantic.assumptions,
-            semantic.admission.code_sha256, &semantic.immutable_vtables,
+            semantic.admission.code_sha256, semantic.admission.elf_views_sha256, &semantic.immutable_vtables,
         )).map_err(|error| error.to_string())?;
         let fingerprint = arch_common::image_sha1(&digest.finish()).iter().map(|byte| format!("{byte:02x}")).collect();
-        let old = self.reuse_index.as_ref().map(|file| {
-            let index = Index::read(BufReader::new(File::open(file).map_err(|e| format!("{}: {e}", file.display()))?))
-                .map_err(|e| format!("{}: {e}", file.display()))?;
-            index.reuse.ok_or_else(|| format!("{}: the index holds no reuse records (build it with --index-reusable)", file.display()))
+        // Bind the file before starting discovery, not on the reader thread.
+        let old = self.reuse_index.as_ref().map(|path| {
+            let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok::<_, String>(ReplayInput { path: path.clone(), file, records: std::sync::OnceLock::new() })
         }).transpose()?;
         Ok(Reuse { fingerprint: Some(fingerprint), old })
     }
@@ -794,9 +814,10 @@ impl IndexOptions {
         // shape projection. Persist site evidence once rather than duplicating
         // potentially huge field memberships in both layouts and functions.
         // The census counts the rows as published, after record fitting.
+        let jobs = self.jobs();
         let census = self.profile_out.as_ref().map(|_| {
             let start=Instant::now();
-            let published = index.fitted();
+            let published = index.fitted_with_jobs(jobs);
             let layouts=super::globals::synthesize(&published)?;
             let counts=super::globals::counts(&layouts);
             Ok::<_,String>((counts,start.elapsed().as_micros()))
@@ -804,11 +825,11 @@ impl IndexOptions {
         let start = Instant::now();
         atomic_write(path, |out| {
             if path.extension().is_some_and(|ext| ext == "jsonl") {
-                return index.write(out);
+                return index.write_with_jobs(out, jobs);
             }
             // Reproducible gzip members; no CLI compressor or C library.
-            let mut members = GzipMembers::new(out, self.jobs());
-            index.write(&mut members)?;
+            let mut members = GzipMembers::new(out, jobs);
+            index.write_with_jobs(&mut members, jobs)?;
             members.finish()
         })?;
         let serialization_us = start.elapsed().as_micros();

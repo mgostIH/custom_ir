@@ -100,11 +100,12 @@ fn elf_host_binds_shared_object_exports_by_name_and_keeps_callbacks_unknown() ->
     custom_ir(&["elf", &host, "--link", &link, "--index-all", "--index-out", &again]);
     assert_eq!(fs::read(&linked_path)?, fs::read(&again)?, "linked builds must be byte-identical");
     let linked = read(&linked_path)?;
-    for name in ["host_fill", "host_peek"] {
-        let row = row(&linked, name);
-        assert!(!unknown(row) && row.linked_library, "{name}: {row:?}");
-        assert!(!row.effects.host_observer, "{name}: {row:?}");
-    }
+    let peek = row(&linked, "host_peek");
+    assert!(!unknown(peek) && peek.linked_library && !peek.effects.host_observer, "{peek:?}");
+    // fill reads the preemptible fill_count through a static-only GLOB_DAT.
+    // The name still binds, but cannot provide a closed semantic interface.
+    let fill = row(&linked, "host_fill");
+    assert!(unknown(fill) && fill.linked_library && fill.effects.host_observer, "{fill:?}");
     // The library calls whatever the host passes: nothing about it is known.
     let visit = row(&linked, "host_visit");
     assert!(visit.effects.unknown_call && visit.effects.unknown_write && visit.linked_library, "{visit:?}");
@@ -344,7 +345,24 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
         assert_eq!(scoped.basis.transport, RemainderTransport::Local);
         let host_index = scratch.path(&format!("linked-{format}.index"));
         custom_ir(&[format, &host, "--link", &format!("{module}={export_index}"), "--index-all", "--index-out", &host_index]);
-        let linked = read(&host_index)?;
+        let mut linked = read(&host_index)?;
+        if format == "elf" {
+            // The lazy PLT reads from the static-only view, so its callers
+            // cannot discharge a numeric obligation. Call the same binding
+            // directly as the positive control for ELF claim transport.
+            let via_plt = row(&linked, caller);
+            assert!(via_plt.linked_library && via_plt.declared && via_plt.remainder_uses.is_empty());
+            let site = via_plt.calls[0].source.1;
+            let target = row(&linked, "peek@plt").calls[0].target.1;
+            let offset = usize::try_from(site - linked.header.semantic_contract.placement.load_base())?;
+            let mut image = fs::read(&host)?;
+            assert_eq!(image[offset], 0xe8);
+            image[offset+1..offset+5].copy_from_slice(&i32::try_from(target - (site+5))?.to_le_bytes());
+            let direct = scratch.path("direct.elf");
+            fs::write(&direct, image)?;
+            custom_ir(&[format, &direct, "--link", &format!("{module}={export_index}"), "--index-all", "--index-out", &host_index]);
+            linked = read(&host_index)?;
+        }
         let row = row(&linked, caller);
         let [site] = row.remainder_uses.as_slice() else { panic!("no linked discharge in {row:?}") };
         assert_eq!((site.claim.register, site.claim.divisor, site.claim.scoped.bits), (result, divisor, 64));
@@ -422,9 +440,15 @@ fn reuse_index_matches_cold_builds_across_a_library_swap() -> Result<()> {
     let scratch = Scratch::new()?;
     let host = fixture("host.elf");
     let mut links = Vec::new();
-    for (name, library) in [("v1", "libfill.so"), ("v2", "libfill2.so")] {
+    // Keep an untainted v1 for the known-to-unknown transition: return
+    // after slot[2] = 42, before the GOT load of fill_count.
+    let mut image = fs::read(fixture("libfill.so"))?;
+    image[0x1007] = 0xc3;
+    let direct = scratch.path("direct.so");
+    fs::write(&direct, image)?;
+    for (name, library) in [("v1", direct), ("v2", fixture("libfill2.so"))] {
         let index = scratch.path(&format!("{name}.lib.index"));
-        custom_ir(&["elf", &fixture(library), "--index-all", "--index-exports", "--index-out", &index]);
+        custom_ir(&["elf", &library, "--index-all", "--index-exports", "--index-out", &index]);
         links.push(format!("libfill.so={index}"));
     }
     let build = |link: &str, out: &str, extra: &[&str]| -> Result<serde_json::Value> {
@@ -902,6 +926,8 @@ fn factory_host(checked: bool, overwrite: bool) -> Vec<u8> {
 
 // Keep the factory result in a nonvolatile register. The unrelated leaf
 // neither reads the register nor observes any copy of the object.
+// Its global write can alias a bare returned stamp, but not a proven
+// unescaped allocation. A no-op would preserve both kinds of result.
 fn intervening_host(escape: bool) -> Vec<u8> {
     let mut image = PeBuilder::new(false);
     image.entry = 0x1000;
@@ -920,12 +946,14 @@ fn intervening_host(escape: bool) -> Vec<u8> {
     code.extend([0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]);
     image.runtime_functions = vec![
         RuntimeFunction { code: 0x1000..0x1000 + code.len() as u32, unwind: Unwind::Info(&[1, 5, 2, 0, 5, 0x32, 1, 0x30]) },
-        RuntimeFunction { code: 0x1060..0x1061, unwind: Unwind::Info(&[1, 0, 0, 0]) },
+        RuntimeFunction { code: 0x1060..0x1068, unwind: Unwind::Info(&[1, 0, 0, 0]) },
     ];
     code.resize(0x60, 0xcc);
+    code.extend([0x48, 0x89, 0x0d]);
+    code.extend((0x5008 - code.len() as i32 - 4).to_le_bytes());
     code.push(0xc3);
     image.section(".text", 0x1000, 0x200, CODE, code);
-    image.section(".data", 0x6000, 0x100, READ_WRITE, vec![0; 8]);
+    image.section(".data", 0x6000, 0x100, READ_WRITE, vec![0; 16]);
     image.build()
 }
 

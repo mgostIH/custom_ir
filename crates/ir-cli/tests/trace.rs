@@ -142,6 +142,95 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
 }
 
 #[test]
+fn split_elf_relocated_arguments_do_not_disagree_with_static_placeholders() {
+    let scratch = Scratch::new();
+    let (elf, trace, index) = (scratch.0.join("split.elf"), scratch.0.join("runtime.json"), scratch.0.join("index"));
+    fs::write(&elf, fixture::split_callers()).expect("fixture");
+    fixture::build_index(path(&elf), path(&index));
+    let archive = Index::read(fs::read(&index).expect("index").as_slice()).expect("read");
+    let row = |pc| archive.functions.iter().find(|f| f.entry == Pc(0,pc)).expect("caller");
+    let direct = row(0x401000);
+    assert_eq!(direct.calls[0].target, Pc(0,fixture::DECRYPT));
+    assert!(direct.calls[0].args.is_empty() && direct.calls[0].reads.is_none());
+    assert!(row(0x401180).call_facts.computed.is_empty());
+    fs::write(&trace, json!({"trace_version":2,"image_sha1":archive.header.semantic_contract.sha1,"module_base":0,
+        "records":[
+            {"kind":"call_sample","owner_rva":0x401000,"site_rva":0x401007,"callee_rva":fixture::DECRYPT,"regs":{"rsi":0x77abcd}},
+            {"kind":"call_sample","owner_rva":0x401180,"site_rva":0x401187,"callee_rva":fixture::DECRYPT,"regs":{"rsi":0x77abcd}}
+        ]}).to_string()).expect("trace");
+    let audit = fixture::invoke(&["trace-audit",path(&index),path(&trace),"--format","json"]);
+    assert!(audit.status.success(), "{audit:?}");
+    let report: Value = serde_json::from_slice(&audit.stdout).expect("audit");
+    assert_eq!(report["counts"]["matched_closed"], 1, "{report}");
+    assert_eq!(report["counts"]["newly_witnessed_open"], 1, "{report}");
+    assert_eq!(report["counts"]["discrepancies"], 0, "{report}");
+}
+
+#[test]
+fn split_elf_folded_computed_calls_do_not_exclude_runtime_aliases() {
+    let scratch = Scratch::new();
+    let (elf, trace, index) = (scratch.0.join("split.elf"), scratch.0.join("runtime.json"), scratch.0.join("index"));
+    fs::write(&elf, fixture::split_dispatch()).expect("fixture");
+    fixture::build_index(path(&elf), path(&index));
+    let archive = Index::read(fs::read(&index).expect("index").as_slice()).expect("read");
+    let row = archive.functions.iter().find(|f| f.entry == Pc(0,0x401150)).expect("caller");
+    assert!(row.static_only_reads());
+    let site = row.indirect_sites.iter().flatten().find(|s| s.source == Some(Pc(0,0x40116c))).expect("call rax");
+    assert_eq!(site.targets, [Pc(0,fixture::DECRYPT)]);
+    assert_eq!(site.evidence.derivation, Some(ir_index::TargetDerivation::FoldedCall));
+    assert_eq!(site.completeness, Completeness::Corroborated);
+    fs::write(&trace, json!({"trace_version":2,"image_sha1":archive.header.semantic_contract.sha1,"module_base":0,
+        "records":[{"kind":"call_sample","owner_rva":0x401150,"site_rva":0x40116c,"callee_rva":0x401180,"regs":{"rcx":0x401180}}]
+    }).to_string()).expect("trace");
+    let audit = fixture::invoke(&["trace-audit",path(&index),path(&trace),"--format","json"]);
+    assert!(audit.status.success(), "{audit:?}");
+    let report: Value = serde_json::from_slice(&audit.stdout).expect("audit");
+    assert_eq!(report["counts"]["newly_witnessed_open"], 1, "{report}");
+    assert_eq!(report["counts"]["discrepancies"], 0, "{report}");
+    let pseudo = fixture::invoke(&["inspect","--elf",path(&elf),"--index",path(&index),
+        "--symbol","opaque","--root-only","--format","pseudo"]);
+    assert!(pseudo.status.success(), "{pseudo:?}");
+    let listing = String::from_utf8(pseudo.stdout).expect("pseudo");
+    assert!(listing.lines().any(|l| l.contains("corroborated") && l.contains("[static-elf]")), "{listing}");
+    assert!(!listing.contains("exhaustive ->"), "{listing}");
+}
+
+#[test]
+fn folded_candidate_and_direct_call_sharing_a_pc_are_ambiguous() {
+    use ir_index::{CallEdge, EdgeKind, GlobalFootprint};
+    let scratch = Scratch::new();
+    let (elf, trace, index) = (scratch.0.join("split.elf"), scratch.0.join("runtime.json"), scratch.0.join("index"));
+    fs::write(&elf, fixture::split_dispatch()).expect("fixture");
+    fixture::build_index(path(&elf), path(&index));
+    let archive = Index::read(fs::read(&index).expect("index").as_slice()).expect("read");
+    let caller = archive.functions.into_iter().find(|f| f.entry == Pc(0,0x401150)).expect("caller");
+    assert!(caller.static_only_reads());
+    let edge = |target, kind| CallEdge { source:Pc(0,0x40116c), target:Pc(0,target), kind,
+        reads:None, location:None, args:vec![] };
+    // Failed analysis leaves only legacy edges. A second owner of this PC
+    // has just the direct call and is distinguishable by a witnessed root.
+    let failed = FunctionSummary { name:caller.name, entry:caller.entry, diagnostics:caller.diagnostics,
+        failure:Some("canonical function exceeds block limit".into()),
+        direct_globals:GlobalFootprint::unknown(), transitive_globals:GlobalFootprint::unknown(),
+        calls:vec![edge(fixture::DECRYPT,EdgeKind::StaticCall), edge(0x401180,EdgeKind::Direct)], ..Default::default() };
+    let other = FunctionSummary { name:"other".into(), entry:Pc(0,0x401000), transitive_globals:GlobalFootprint::unknown(),
+        calls:vec![edge(0x401180,EdgeKind::Direct)], ..Default::default() };
+    let snapshot = Index { header:archive.header, functions:vec![other,failed], ..Default::default() };
+    snapshot.write(fs::File::create(&index).expect("index")).expect("archive");
+    let sample = |owner, target| json!({"kind":"call_sample","owner_rva":owner,"site_rva":0x40116c,
+        "callee_rva":target,"regs":{"rcx":0x401180}});
+    fs::write(&trace, json!({"trace_version":2,"image_sha1":snapshot.header.semantic_contract.sha1,"module_base":0,
+        "records":[sample(0x401150,fixture::DECRYPT),sample(0x401150,0x401180),sample(0x401000,0x401180)]
+    }).to_string()).expect("trace");
+    let audit = fixture::invoke(&["trace-audit",path(&index),path(&trace),"--format","json"]);
+    assert!(audit.status.success(), "{audit:?}");
+    let report: Value = serde_json::from_slice(&audit.stdout).expect("audit");
+    assert_eq!(report["counts"]["ambiguous"], 2, "{report}");
+    assert_eq!(report["counts"]["matched_closed"], 1, "{report}");
+    assert_eq!(report["counts"]["discrepancies"], 0, "{report}");
+}
+
+#[test]
 fn computed_call_argument_is_a_site_fact_even_without_a_known_target() {
     let scratch = Scratch::new();
     let elf = scratch.0.join("computed.elf");
@@ -264,8 +353,8 @@ fn audit_installation(installed: i64) {
         origin: SiteOrigin::TableRun, completeness: Completeness::Corroborated, location: None,
         reason: Some("vptr_immutable_post_ctor".into()), targets:vec![target], evidence: ir_index::IndirectEvidence {
             writers: vec![witness], slot:Some(ir_index::DispatchSlot { offset:0, vptr: Some(installed) }),
-            vptr_immutable_post_ctor:Some(ir_index::VptrPreservation { installation:stamp, across:Pc(0,0x2500),
-                constructor_call:(0,Pc(0,0x1000)), barrier_call:(1,Pc(0,0x1008)) }),
+            vptr_immutable_post_ctor:Some(ir_index::VptrPreservation { installation:stamp, factory:None,
+                origin_call:(0,Pc(0,0x1000)), barrier:Some(((1,Pc(0,0x1008)),Pc(0,0x2500))) }),
             ..Default::default()
         } };
     let direct = |pc, to| ir_index::CallEdge { target: Pc(0,to), source: Pc(0,pc), kind: ir_index::EdgeKind::Direct,
@@ -276,8 +365,11 @@ fn audit_installation(installed: i64) {
             calls: vec![direct(0x1000,0x2000), direct(0x1008,0x2500)],
             call_facts: ir_index::trace::CallFacts { direct: vec![(0,stamp.writer,Some(Pc(0,0x1000))),
                 (1,Pc(0,0x2500),Some(Pc(0,0x1008)))], ..Default::default() },
+            vptr_checks:vec![ir_index::VptrCheck::new(Pc(0,0x1000), &site, (0,Pc(0,0x1000)),
+                ir_index::VptrTrace::direct(Pc(0,0x1000),site.evidence.vptr_immutable_post_ctor.expect("proof").barrier.expect("helper")))],
             transitive_globals:ir_index::GlobalFootprint::unknown(), indirect_sites:Some(vec![site]), ..Default::default() },
             FunctionSummary { entry:stamp.writer, name:"ctor".into(), blocks:1,ops:2,inputs:vec![1],
+                receiver_stores:vec![ir_index::FreshStore { block:0,instruction:1,source:stamp.store,table:stamp.table,receiver_offset:installed }],
                 input_types: [(1,"ptr -> S0".into())].into(), receiver_stamps:vec![stamp], ..Default::default() },
             FunctionSummary { entry:Pc(0,0x2500), name:"barrier".into(), blocks:1,ops:1, ..Default::default() },
             FunctionSummary { entry:target,name:"member".into(),blocks:1,ops:1,method_slots:vec![(0x4000,0)],..Default::default() }],
@@ -291,6 +383,48 @@ fn audit_installation(installed: i64) {
         fs::write(&trace, json!({"trace_version":2,"image_sha1":sha,"module_base":0,"records":[
             {"kind":"vptr_sample","site_rva":4112,"owner_rva":4096,"receiver_addr":8,
              "vptr_rva":table,"vptr_offset":offset,"vptr_at_load":load}]}).to_string()).expect("trace");
+        let run = fixture::invoke(&["trace-audit",path(&index),path(&trace),"--base","0","--format","json"]);
+        let report: Value = serde_json::from_slice(&run.stdout).expect("audit");
+        assert_eq!(report.to_string().contains("vptr_immutable_post_ctor violated"),bad,"{report}");
+        assert_eq!(run.status.code(),Some(i32::from(bad)));
+    }
+}
+
+#[test]
+fn conditional_imports_distinguish_runtime_words_from_module_addresses() {
+    let scratch = Scratch::new();
+    let index = scratch.0.join("linked.index");
+    let trace = scratch.0.join("trace.json");
+    let sha = "e".repeat(40);
+    let mut contract = ir_index::SemanticContract::new(&sha,"x86","win64",Default::default());
+    contract.assumptions.vptr_immutable_post_ctor = true;
+    contract.linked_exports.push(ir_index::whole::LinkedLibrary { name:"library".into(), declared:false,
+        sha1:"b".repeat(40), exports_sha256:"c".repeat(64), bound:1,
+        placement:ir_analysis::effects::Placement { start:0,end:0x1000,window:0x8000 } });
+    let (owner,binding,target) = (Pc(0,0x1000),Pc(0,0x1500),Pc(0,0x8400));
+    let stamp = ir_analysis::codeptr::flow::Stamp { returned:true, register:0, offset:0, table:0x8800,
+        writer:Pc(0,0x8200), store:Pc(0,0x8204), stack_frame:false, open_call_preservation:true };
+    let link = ir_index::LinkedStamp { binding, vptr_immutable_post_ctor:true, entry:Pc(0,0x8100), stamp };
+    contract.conditional_imports.push(link);
+    let site = IndirectRecord { source:Some(Pc(0,0x1010)), block:Some(1), kind:SiteKind::ComputedCall, origin:SiteOrigin::Field,
+        completeness:Completeness::Corroborated, location:None, reason:Some("linked_factory_vptr_immutable_post_ctor".into()),
+        targets:vec![target], evidence:ir_index::IndirectEvidence {
+            linked_exports:vec![link], slot:Some(ir_index::DispatchSlot { offset:0,vptr:Some(0) }),
+            conditions:ir_index::CodePtrConditions { linked_library:true, open_call_preservation:true, ..Default::default() },
+            ..Default::default() } };
+    Index { header:Header { semantic_contract:contract, ..Default::default() },
+        objects:vec![ir_index::ObjectName { base:binding.1, size:0, name:"library!factory".into(), provenance:Some(ir_index::ObjectProvenance::PeImport) }],
+        functions:vec![FunctionSummary { entry:owner, name:"owner".into(), blocks:2, ops:3, linked_library:true,
+            calls:vec![ir_index::CallEdge { target:binding, source:owner, kind:ir_index::EdgeKind::Direct, args:vec![], reads:None, location:None }],
+            call_facts:ir_index::trace::CallFacts { direct:vec![(0,binding,Some(owner))], ..Default::default() },
+            vptr_checks:vec![ir_index::VptrCheck::new(owner,&site,(0,owner),Default::default())],
+            transitive_globals:ir_index::GlobalFootprint::unknown(), indirect_sites:Some(vec![site]), ..Default::default() }],
+        linked_dispatch:vec![ir_index::DispatchTable { base:stamp.table,bits:64,big_endian:false,targets:vec![target] }],
+        linked_dispatch_entries:vec![target], ..Default::default() }.write(fs::File::create(&index).expect("index")).expect("archive");
+    for (field,word,bad) in [("vptr_value",0x8800,false),("vptr_value",0xab00,false),("vptr_rva",0x4400,true)] {
+        fs::write(&trace,json!({"trace_version":2,"image_sha1":sha,"module_base":0,"records":[
+            {"kind":"vptr_sample","site_rva":4112,"owner_rva":4096,"receiver_addr":8,
+             (field):word,"vptr_offset":0,"vptr_at_load":true}]}).to_string()).expect("trace");
         let run = fixture::invoke(&["trace-audit",path(&index),path(&trace),"--base","0","--format","json"]);
         let report: Value = serde_json::from_slice(&run.stdout).expect("audit");
         assert_eq!(report.to_string().contains("vptr_immutable_post_ctor violated"),bad,"{report}");

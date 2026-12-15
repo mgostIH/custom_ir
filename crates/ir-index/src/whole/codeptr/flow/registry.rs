@@ -10,6 +10,10 @@ pub(super) struct Cell {
     pub initializer: Option<crate::Pc>,
     pub writers: Vec<FieldWriter>,
     pub conditions: CodePtrConditions,
+    pub actuals: Vec<crate::ownership::Actual>,
+    pub layouts: Vec<(Address, RegId)>,
+    pub destinations: Vec<crate::ownership::Grounding>,
+    pub supplies: Vec<crate::ownership::Supply>,
 }
 
 #[derive(Default)]

@@ -48,6 +48,12 @@ struct FieldLabel<'a> {
     evidence: &'static str,
 }
 
+impl FieldLabel<'_> {
+    fn inferred(&self) -> bool {
+        matches!(self.evidence, "Retypd" | "indexed Retypd")
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MemoryAddress<'a> {
     Field(&'a Operand, i64),
@@ -106,6 +112,7 @@ pub(super) struct Listing<'a, 'i, 'o> {
     pub(super) values: &'a Values<'a>,
     pub(super) dead: Vec<Vec<bool>>,
     folded: HashMap<ValueId, expr::Size>,
+    return_joins: HashMap<usize, usize>,
     uses: HashMap<ValueId, (Site, usize)>,
     comparisons: Vec<Option<Predicate<'a>>>,
     guards: Vec<Option<GuardEdges<'a>>>,
@@ -125,6 +132,7 @@ pub(super) struct Listing<'a, 'i, 'o> {
     folded_call_reads: bool,
     noted_sites: RefCell<HashSet<Address>>,
     trace_sites: RefCell<HashSet<Address>>,
+    statement_sites: RefCell<HashSet<Address>>,
 }
 
 #[allow(
@@ -234,6 +242,7 @@ pub(super) fn function<'i>(
         values: &values,
         dead,
         folded: HashMap::new(),
+        return_joins: HashMap::new(),
         uses: HashMap::new(),
         comparisons,
         guards,
@@ -255,6 +264,7 @@ pub(super) fn function<'i>(
         folded_call_reads: false,
         noted_sites: RefCell::default(),
         trace_sites: RefCell::default(),
+        statement_sites: RefCell::default(),
     };
     if !opts.strict {
         let host_observed = observations.reads.observes_host(entry);
@@ -333,6 +343,9 @@ pub(super) fn function<'i>(
                 writeln!(out)?;
             }
         }
+    }
+    if !opts.strict && !opts.verbose {
+        listing.plan_return_joins(&mut emitted);
     }
     let mut fallthrough = None;
     for n in 0..body.blocks.len() {
@@ -438,9 +451,9 @@ impl<'a> Listing<'a, '_, '_> {
             // Aliasing loses the history of the bytes, not their addresses.
             // Only project those addresses through calls with recognized
             // machine setup, and never through a host-observable function.
-            let stack = !host_observed && self.mechanics.call_pushes.contains(&true)
-                && self.body.blocks.iter().zip(&self.mechanics.call_pushes).all(|(block, &push)| {
-                    !matches!(block.term, Term::Call { .. }) || push
+            let stack = !host_observed && self.mechanics.call_pushes.iter().any(Option::is_some)
+                && self.body.blocks.iter().zip(&self.mechanics.call_pushes).all(|(block, push)| {
+                    !matches!(block.term, Term::Call { .. }) || push.is_some()
                 });
             let sp = self.input.abi.stack_pointer;
             let width = self.input.abi.pointer_width;
@@ -787,6 +800,9 @@ impl<'a> Listing<'a, '_, '_> {
                 }
             }
         }
+        if !self.opts.verbose && self.input.memory == ir_core::memory::MemoryContract::Normal {
+            self.fold_dispatches();
+        }
         for (n, b) in self.body.blocks.iter().enumerate() {
             let block = BlockId(n as u32);
             for (i, inst) in b.insts.iter().enumerate() {
@@ -812,6 +828,72 @@ impl<'a> Listing<'a, '_, '_> {
                 }
             }
         }
+    }
+
+    // Fold only the final, single-use suffix of a dispatch chain. A saved
+    // table pointer can have other uses even when the slot itself does not.
+    fn fold_dispatches(&mut self) {
+        for (n, block) in self.body.blocks.iter().enumerate() {
+            let (Term::Call { context, target, .. } | Term::IndirectJump { context, target }) = &block.term else { continue; };
+            let site = Site::Term(BlockId(n as u32));
+            if !matches!(block.term, Term::Call { .. }) && !self.mechanics.tails[n]
+                || self.call_args[n].observes_host || self.proofs().is_some()
+                || !matches!(context, Operand::Imm(bits) if bits.low_u64() == u64::from(self.entry.context.0))
+            { continue; }
+            let Some(slot_id) = self.foldable_load(n, target, site) else { continue; };
+            let Some(dispatch) = self.call_dispatch(n, &block.term) else {
+                // Global callback slots have no receiver; keep the explicit
+                // indirect transfer and the load's exact address.
+                if self.values.def(target).is_some_and(|d| matches!(d.inst.args[0], Operand::Imm(_))) {
+                    self.folded.insert(slot_id, expr::Size::ATOM);
+                }
+                continue;
+            };
+            // Overlay field names need not be unique. Keep the annotated
+            // capture so the byte displacement remains part of its identity.
+            if dispatch.field.as_ref().is_some_and(|field| field.evidence == "overlay") { continue; }
+            let Some((ptr, _, slot)) = self.loaded_field(target) else { continue; };
+            let table_id = if dispatch.vptr.is_some() {
+                self.foldable_load(n, ptr, slot)
+            } else { None };
+            if (dispatch.vptr.is_none() || table_id.is_some()) && !self.register_current(dispatch.base, site) {
+                continue;
+            }
+            self.folded.insert(slot_id, expr::Size::ATOM);
+            if let Some(id) = table_id { self.folded.insert(id, expr::Size::ATOM); }
+        }
+    }
+
+    fn foldable_load(&self, n: usize, arg: &Operand, user: Site) -> Option<ValueId> {
+        let id = value(arg)?;
+        let Def { inst, site: Site::Inst(b, i), .. } = self.values.def(arg)? else { return None; };
+        let Op::ReadMem(access) = inst.op else { return None; };
+        if index(b) != n || access.width != self.input.abi.pointer_width || access.endian != Endian::Little || access.align != 1
+            || self.dead[n][i] || self.addresses.get(&Site::Inst(b, i)).is_some_and(|a| !matches!(a, MemoryAddress::Field(..)))
+        { return None; }
+        // Address arithmetic may have already been replaced by a field
+        // spelling, or may still be a single folded add.
+        let &(use_site, 1) = self.uses.get(&id)? else { return None; };
+        if use_site != user {
+            let Site::Inst(block, add) = use_site else { return None; };
+            if block != b { return None; }
+            let address = self.body.blocks[n].insts[add].results.first()?.id;
+            if !self.folded.contains_key(&address) || self.uses.get(&address) != Some(&(user, 1)) {
+                return None;
+            }
+        }
+        let block = &self.body.blocks[n];
+        let end = match user { Site::Inst(_, j) => j, Site::Term(_) => block.insts.len() };
+        for (j, inst) in block.insts.iter().enumerate().take(end).skip(i + 1) {
+            let op = &inst.op;
+            if op.is_total_pure() || matches!(op, Op::ReadReg(..) | Op::WriteReg(..)) { continue; }
+            // The target of a machine call is evaluated BEFORE its implicit
+            // return-address push. No other store, even a hidden spill, moves.
+            if matches!(user, Site::Term(_)) && self.mechanics.call_pushes[n] == Some(j) { continue; }
+            // Even a discarded ReadInput can fault before transfer.
+            return None;
+        }
+        Some(id)
     }
 
     fn register_fold_use(
@@ -997,7 +1079,21 @@ impl<'a> Listing<'a, '_, '_> {
             let Site::Inst(b, i) = site else { return false; };
             !self.dead[index(b)][i] && matches!(rewrite, expr::Rewrite::MxcsrRounding(_))
         });
+        let fields = !self.opts.verbose && self.addresses.iter().any(|(&site, address)| {
+            let (Site::Inst(b, i), &MemoryAddress::Field(base, offset)) = (site, address) else { return false; };
+            let n = index(b);
+            let block = &self.body.blocks[n];
+            if self.visible(n, i, &block.insts[i]) {
+                return self.overlay.is_none() || self.field(base, offset).is_some_and(|field| field.inferred());
+            }
+            // A folded single-level call still spells field_N; a vtable
+            // dispatch instead spells its two offsets as vtable_N/slot_N.
+            block.insts[i].results.first().is_some_and(|r| self.folded.contains_key(&r.id)
+                && self.uses.get(&r.id) == Some(&(Site::Term(b), 1)))
+                && self.call_dispatch(n, &block.term).is_some_and(|d| d.field.is_some_and(|field| field.inferred()))
+        });
         let notes = [
+            fields.then_some("field_N: inferred hex byte offset N (mN = -N)."),
             elided.then_some("ABI-dead flags elided (assumes ABI-conforming callers)."),
             open_abi_call.then_some("The standard ABI does not pass arithmetic flags as arguments to suspected open calls."),
             self.elided_mxcsr_status.then_some("Unobserved MXCSR sticky-status updates elided; control checks and rounding kept (opaque ABI calls do not observe incoming status)."),
@@ -1338,6 +1434,11 @@ impl<'a> Listing<'a, '_, '_> {
             }
         }
         if op.is_comparison() {
+            if !self.opts.strict && matches!(op, Binary::Eq | Binary::Ne) && width == self.values.width(b) {
+                write!(out, "(")?;
+                self.equality(out, a, operator, b)?;
+                return write!(out, ")");
+            }
             let ty = if matches!(op, Binary::SLt | Binary::SLe) {
                 's'
             } else {
@@ -1355,6 +1456,21 @@ impl<'a> Listing<'a, '_, '_> {
         write!(out, " {operator} ")?;
         self.operand(out, b, false)?;
         write!(out, ")")
+    }
+
+    fn equality(&self, out: &mut impl Write, lhs: &Operand, op: &str, rhs: &Operand) -> io::Result<()> {
+        for (i, (arg, other)) in [(lhs, rhs), (rhs, lhs)].into_iter().enumerate() {
+            if i != 0 { write!(out, " {op} ")?; }
+            if self.values.small(arg) == Some(0) && self.values.bits(other).is_none()
+                && !self.has_address_label(0) && self.overlay.is_none_or(|o| o.image_preview(0).is_none())
+                && !value(arg).is_some_and(|id| self.proofs().is_some_and(|p| p.constants.contains_key(&id)))
+            {
+                write!(out, "0")?;
+            } else {
+                self.operand(out, arg, false)?;
+            }
+        }
+        Ok(())
     }
 
     fn memory(
@@ -1382,20 +1498,19 @@ impl<'a> Listing<'a, '_, '_> {
             if offset == 0 { write!(out, ")")?; }
         } else if let Some(&MemoryAddress::Field(base, offset)) = site.and_then(|site| self.addresses.get(&site)) {
             let field = self.field(base, offset).expect("planned field spelling");
+            let compact = !self.opts.verbose && field.inferred();
+            if compact && store { write!(out, "{width} ")?; }
             self.object(out, base)?;
-            write!(
-                out,
-                "->{} /* {}:{width} ({})",
-                identifier(&field.name),
-                Offset(offset.into()),
-                field.evidence
-            )?;
-            if let Some(ty) = field.ty {
-                write!(out, " ({})", note_text(ty))?;
+            write!(out, "->{}", identifier(&field.name))?;
+            if !compact {
+                write!(out, " /* {}:{width} ({})", Offset(offset.into()), field.evidence)?;
+                if let Some(ty) = field.ty {
+                    write!(out, " ({})", note_text(ty))?;
+                }
+                write!(out, "; base=")?;
+                self.exact_value(out, base)?;
+                write!(out, " */")?;
             }
-            write!(out, "; base=")?;
-            self.exact_value(out, base)?;
-            write!(out, " */")?;
         } else if !self.opts.strict && store && width == self.input.abi.pointer_width
             && let Some(reg) = self.entry_param(addr)
         {
@@ -1571,41 +1686,28 @@ impl<'a> Listing<'a, '_, '_> {
         }
     }
 
-    /// The captured loads remain separate L1 statements. Only use the direct
-    /// field spelling when a reload at the call cannot pick a different target.
+    /// A dispatch shape is evidence about captured loads, not permission
+    /// to reload them. Only fold_dispatches can authorize the inline form.
     pub fn dispatch(
         &self,
         target: &Operand,
-        site: Site,
         slot: Option<ir_index::DispatchSlot>,
     ) -> Option<Dispatch<'a, '_>> {
         if self.opts.strict {
             return None;
         }
-        let (ptr, offset, load) = self.loaded_field(target)?;
-        let unchanged = |from| {
-            unchanged_between(
-                self.body,
-                self.cfg,
-                from,
-                site,
-                |op| {
-                    matches!(op, Op::WriteMem(_))
-                        || self.input.memory.register_effect(op)
-                            == ir_core::memory::RegisterEffect::Clobber
-                },
-                |_| true,
-            )
-        };
-        if let Some((base, vptr, table_load)) = self.loaded_field(ptr)
+        let (ptr, offset, _) = self.loaded_field(target)?;
+        let inline = self.folded.contains_key(&value(target)?);
+        if let Some((base, vptr, _)) = self.loaded_field(ptr)
             && slot.is_none_or(|s| s.offset == offset && s.vptr.is_none_or(|off| off == vptr))
         {
+            let captured = inline && !self.folded.contains_key(&value(ptr)?);
             return Some(Dispatch {
-                base,
-                vptr: Some(vptr),
+                base: if captured { ptr } else { base },
+                vptr: (!captured).then_some(vptr),
                 offset,
                 field: None,
-                inline: unchanged(table_load) && self.register_current(base, site),
+                inline,
             });
         }
         let field = self.field(ptr, offset)?;
@@ -1614,7 +1716,7 @@ impl<'a> Listing<'a, '_, '_> {
             vptr: None,
             offset,
             field: Some(field),
-            inline: unchanged(load) && self.register_current(ptr, site),
+            inline,
         })
     }
 
@@ -1652,8 +1754,10 @@ impl<'a> Listing<'a, '_, '_> {
             }
             write!(out, "->{}", field_name("slot", dispatch.offset))
         } else {
-            let field = dispatch.field.as_ref().expect("a one-level dispatch field");
-            write!(out, "->{}", identifier(&field.name))
+            match &dispatch.field {
+                Some(field) => write!(out, "->{}", identifier(&field.name)),
+                None => write!(out, "->{}", field_name("slot", dispatch.offset)),
+            }
         }
     }
 
@@ -1707,10 +1811,17 @@ impl<'a> Listing<'a, '_, '_> {
         write!(out, ")")
     }
 
-    fn trace(&self, out: &mut impl Write, site: Site, mut started: bool) -> io::Result<bool> {
+    fn trace(&self, out: &mut impl Write, site: Site, started: bool) -> io::Result<bool> {
+        self.statement_sites.borrow_mut().clear();
+        self.trace_part(out, site, started)
+    }
+
+    // Folded operands and any additional sites on this same statement
+    // share one first-seen address set. A new printed statement resets it.
+    fn trace_part(&self, out: &mut impl Write, site: Site, mut started: bool) -> io::Result<bool> {
         let visit = |out: &mut _, arg: &Operand, started| {
             if value(arg).is_some_and(|id| self.folded.contains_key(&id)) {
-                self.trace(out, self.values.def(arg).expect("a folded SSA definition").site, started)
+                self.trace_part(out, self.values.def(arg).expect("a folded SSA definition").site, started)
             } else {
                 Ok(started)
             }
@@ -1722,6 +1833,11 @@ impl<'a> Listing<'a, '_, '_> {
                     let mut fuel = 8;
                     for arg in args { started = self.trace_condition(out, arg, started, &mut fuel)?; }
                     started = visit(out, resolve_alias(&self.aliases, rewrite.operand()), started)?;
+                } else if let Some(MemoryAddress::Field(base, _)) = self.addresses.get(&site)
+                    && value(base).is_some_and(|id| self.folded.contains_key(&id))
+                    && matches!(self.values.def(base).map(|d| &d.inst.op), Some(Op::ReadMem(_)))
+                {
+                    started = visit(out, base, started)?;
                 } else {
                     for arg in args { started = visit(out, arg, started)?; }
                 }
@@ -1768,6 +1884,9 @@ impl<'a> Listing<'a, '_, '_> {
             }
             started = true;
             for src in bundle.iter() {
+                if !self.opts.strict && !self.opts.verbose && !self.statement_sites.borrow_mut().insert(src.address) {
+                    continue;
+                }
                 write!(out, " @{:#x}", src.address.pc)?;
                 if src.address.context != self.entry.context {
                     write!(out, ":c{}", src.address.context.0)?;
@@ -1873,6 +1992,9 @@ impl<'a> Listing<'a, '_, '_> {
             let sign = if pred.signed() { 's' } else { 'u' };
             let width = self.values.width(pred.lhs).bits();
             let op = complement.unwrap_or_else(|| pred.operator().expect("a renderable predicate"));
+            if pred.equality().is_some() && self.values.width(pred.lhs) == self.values.width(pred.rhs) {
+                return self.equality(out, pred.lhs, op, pred.rhs);
+            }
             if pred.test {
                 write!(out, "(")?;
             }
@@ -1926,7 +2048,7 @@ impl<'a> Listing<'a, '_, '_> {
             Term::Call { continuation, .. } => {
                 indent(out, depth)?;
                 self.call(out, n, term)?;
-                if !self.opts.strict && !self.opts.verbose {
+                if !self.opts.strict && !self.opts.verbose && !self.return_joins.contains_key(&index(continuation.block)) {
                     write!(out, " goto bb{}", continuation.block.0)?;
                     self.edge_operands(out, continuation)?;
                     write!(out, ";")?;
@@ -2051,10 +2173,75 @@ impl<'a> Listing<'a, '_, '_> {
         write!(out, "; bb{} trap bb{}", n, trap.block.0)?;
         let mut started = self.trace(out, Site::Term(BlockId(n as u32)), started)?;
         if let Some(i) = resumes {
-            started = self.trace(out, Site::Inst(trap.block, i), started)?;
+            started = self.trace_part(out, Site::Inst(trap.block, i), started)?;
         }
-        self.trace(out, Site::Term(trap.block), started)?;
+        self.trace_part(out, Site::Term(trap.block), started)?;
         Ok(())
+    }
+
+    // A return-only merge is an edge operation. Do this after liveness and
+    // frame recovery so visible restores, callbacks and even unused loads
+    // prevent the fold. A discharged alignment guard is not a second exit.
+    fn plan_return_joins(&mut self, emitted: &mut [bool]) {
+        for (start, block) in self.body.blocks.iter().enumerate().skip(1) {
+            let [param] = block.params.as_slice() else { continue; };
+            // A resuming trap and its bypass are one rendered predecessor.
+            if emitted[start] || self.cfg.pred[start].len() < 2
+                || self.cfg.pred[start].iter().any(|&p| emitted[p]) { continue; }
+            let Some(&(Site::Term(end), 1)) = self.uses.get(&param.id) else { continue; };
+            let end = index(end);
+            let result = match (&self.mechanics.returns[end], &self.body.blocks[end].term) {
+                (Some(results), _) => match results.as_slice() {
+                    [ReturnValue::Expr(arg)] => *arg,
+                    _ => continue,
+                },
+                (None, Term::Return(args)) => match args.as_slice() {
+                    [arg] => arg,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if value(result) != Some(param.id) { continue; }
+            let mut n = start;
+            loop {
+                let b = &self.body.blocks[n];
+                if self.has_visible_instructions(n)
+                    || b.insts.iter().flat_map(|i| &i.args).any(|arg| {
+                        value(arg) == Some(param.id) && !std::ptr::eq(arg, result)
+                    })
+                { break; }
+                if n == end {
+                    self.return_joins.insert(start, end);
+                    emitted[start] = true;
+                    while n != start {
+                        emitted[n] = true;
+                        n = self.cfg.pred[n][0];
+                    }
+                    break;
+                }
+                let Some((Guard::Alignment { proved: true, .. }, _, go, _)) = self.guards[n] else { break; };
+                let k = index(go.block);
+                if k == 0 || !go.args.is_empty() || self.cfg.pred[k].as_slice() != [n] { break; }
+                n = k;
+            }
+        }
+    }
+
+    fn edge_return(&self, out: &mut impl Write, edge: &Edge, depth: usize, site: Option<Site>) -> io::Result<bool> {
+        let Some(&end) = self.return_joins.get(&index(edge.block)) else { return Ok(false); };
+        indent(out, depth)?;
+        write!(out, "return ")?;
+        self.operand(out, &edge.args[0], false)?;
+        write!(out, ";")?;
+        let ret = Site::Term(BlockId(end as u32));
+        if let Some(site) = site {
+            let started = self.trace(out, site, false)?;
+            self.trace_part(out, ret, started)?;
+        } else {
+            self.trace(out, ret, false)?;
+        }
+        writeln!(out)?;
+        Ok(true)
     }
 
     fn edge_args<'b>(&'b self, edge: &'b Edge) -> impl Iterator<Item = &'b Operand> + 'b {
@@ -2080,6 +2267,7 @@ impl<'a> Listing<'a, '_, '_> {
         depth: usize,
         site: Option<Site>,
     ) -> io::Result<()> {
+        if self.edge_return(out, edge, depth, site)? { return Ok(()); }
         indent(out, depth)?;
         write!(out, "goto bb{}", edge.block.0)?;
         self.edge_operands(out, edge)?;
@@ -2098,6 +2286,7 @@ impl<'a> Listing<'a, '_, '_> {
         depth: usize,
         site: Option<Site>,
     ) -> io::Result<()> {
+        if self.edge_return(out, edge, depth, site)? { return Ok(()); }
         let empty = self.edge_args(edge).next().is_none();
         if !self.opts.verbose && empty {
             let Some(site @ Site::Term(b)) = site else { return Ok(()); };
@@ -2254,8 +2443,56 @@ impl<'a> Listing<'a, '_, '_> {
     }
 
     fn region_branch(&self, out: &mut impl Write, shape: &BranchShape, depth: usize, emitted: &mut [bool]) -> io::Result<()> {
+        if self.region_switch(out, shape, depth, emitted)? { return Ok(()); }
         indent(out, depth)?;
         self.region_conditional(out, shape, depth, emitted)
+    }
+
+    // An enclosing diamond or natural loop may already own the ladder.
+    // Follow only the non-matching arm, and only through empty test blocks.
+    fn region_switch(&self, out: &mut impl Write, shape: &BranchShape, depth: usize, emitted: &mut [bool]) -> io::Result<bool> {
+        if !matches!(shape.yes.as_slice(), [RegionNode::Branch(_)])
+            && !matches!(shape.no.as_slice(), [RegionNode::Branch(_)])
+        { return Ok(false); }
+        let Some(mut test) = self.case_test(shape.block) else { return Ok(false); };
+        let selector = test.selector;
+        let mut current = shape;
+        let mut keys = BTreeSet::new();
+        let mut arms = Vec::new();
+        let fallback = loop {
+            let Term::BranchIf { yes, .. } = &self.body.blocks[current.block].term else { unreachable!() };
+            let (case, rest) = if std::ptr::eq(yes, test.case) {
+                (&current.yes, &current.no)
+            } else {
+                (&current.no, &current.yes)
+            };
+            keys.insert(test.key);
+            arms.push((current.block, test.key, test.case, case));
+            let [RegionNode::Branch(next)] = rest.as_slice() else { break rest; };
+            if self.edge_args(test.next).next().is_some() || self.has_visible_instructions(next.block) { break rest; }
+            let Some(candidate) = self.case_test(next.block) else { break rest; };
+            if candidate.selector != selector || keys.contains(&candidate.key) { break rest; }
+            current = next;
+            test = candidate;
+        };
+        if arms.len() < 2 { return Ok(false); }
+        let returns = self.cfg.join(shape.block).is_some_and(|k| self.return_joins.contains_key(&k));
+        self.switch_header(out, selector, depth)?;
+        for (block, key, edge, nodes) in arms {
+            emitted[block] = true;
+            self.case_label(out, block, key, depth + 1)?;
+            self.region_arm(out, edge, nodes, depth + 2, emitted)?;
+            if !returns {
+                indent(out, depth + 2)?;
+                writeln!(out, "break;")?;
+            }
+        }
+        indent(out, depth + 1)?;
+        writeln!(out, "default:")?;
+        self.region_arm(out, test.next, fallback, depth + 2, emitted)?;
+        indent(out, depth)?;
+        writeln!(out, "}}")?;
+        Ok(true)
     }
 
     fn region_conditional(&self, out: &mut impl Write, shape: &BranchShape, depth: usize, emitted: &mut [bool]) -> io::Result<()> {
@@ -2365,6 +2602,31 @@ impl<'a> Listing<'a, '_, '_> {
             return Ok(false);
         }
         let Some(join) = self.cfg.join(n) else {
+            if !self.opts.verbose && self.cfg.loops[n].is_none() {
+                for (early, next, inverted) in [(yes, no, false), (no, yes, true)] {
+                    let k = index(early.block);
+                    let go = index(next.block);
+                    if k == 0 || go == 0 || emitted[k] || emitted[go] || k == go
+                        || self.cfg.pred[k].as_slice() != [n] || self.cfg.pred[go].as_slice() != [n]
+                        || self.edge_args(next).next().is_some() || self.cfg.loops[go].is_some()
+                        || !matches!(self.body.blocks[k].term, Term::Return(_) | Term::TrapExit(_))
+                        || matches!(self.body.blocks[go].term, Term::Return(_) | Term::TrapExit(_))
+                        || (0..go).any(|p| !emitted[p] && p != k)
+                    { continue; }
+                    write!(out, "    if (")?;
+                    self.condition(out, n, cond, inverted)?;
+                    write!(out, ") {{")?;
+                    self.trace(out, Site::Term(BlockId(n as u32)), false)?;
+                    writeln!(out)?;
+                    emitted[k] = true;
+                    self.bind(out, early, 3, None)?;
+                    let depth = self.region_instructions(out, k, 3)?;
+                    self.term(out, k, depth)?;
+                    writeln!(out, "    }}")?;
+                    *fallthrough = Some(go);
+                    return Ok(true);
+                }
+            }
             return self.terminal_if(out, n, cond, yes, no, emitted);
         };
         if !self.opts.verbose && yes.block != no.block {
@@ -2382,7 +2644,7 @@ impl<'a> Listing<'a, '_, '_> {
                 self.region_branch(out, &BranchShape { block: n, yes: y, no: z }, 2, emitted)?;
                 if can_fall_through {
                     *fallthrough = Some(join);
-                } else {
+                } else if !self.return_joins.contains_key(&join) {
                     writeln!(out, "    goto bb{join};")?;
                 }
                 return Ok(true);
@@ -2414,7 +2676,8 @@ impl<'a> Listing<'a, '_, '_> {
             self.bind(out, no, 3, None)?;
             self.chain(out, &z, 3, emitted)?;
         }
-        writeln!(out, "    }}\n    goto bb{join};")?;
+        writeln!(out, "    }}")?;
+        if !self.return_joins.contains_key(&join) { writeln!(out, "    goto bb{join};")?; }
         Ok(true)
     }
 
@@ -2452,8 +2715,13 @@ impl<'a> Listing<'a, '_, '_> {
             let k = index(edge.block);
             emitted[k] = true;
             self.bind(out, edge, 3, None)?;
-            self.block(out, k, 3)?;
-            self.term(out, k, 4)?;
+            let depth = if self.opts.verbose {
+                self.block(out, k, 3)?;
+                4
+            } else {
+                self.region_instructions(out, k, 3)?
+            };
+            self.term(out, k, depth)?;
         }
         writeln!(out, "    }}")?;
         Ok(true)
@@ -2572,8 +2840,8 @@ impl<'a> Listing<'a, '_, '_> {
             let next = test.next;
             let k = index(next.block);
             let block = &self.body.blocks[k];
-            if self.cfg.pred[k].as_slice() != [current]
-                || emitted[k]
+            if k == 0 || self.cfg.pred[k].as_slice() != [current]
+                || emitted[k] || self.cfg.join(n) == Some(k)
                 || !next.args.is_empty()
                 || !block.params.is_empty()
                 || block
@@ -2596,8 +2864,26 @@ impl<'a> Listing<'a, '_, '_> {
         if chain.len() < 2 {
             return Ok(false);
         }
-        let (context, target) = selector;
-        write!(out, "    switch (")?;
+        let join = self.cfg.join(n).filter(|k| !self.return_joins.contains_key(k));
+        self.switch_header(out, selector, 2)?;
+        let mut breaks = false;
+        for (block, key, edge) in chain {
+            emitted[block] = true;
+            self.case_label(out, block, key, 3)?;
+            breaks |= self.switch_arm(out, block, edge, join, emitted)?;
+        }
+        writeln!(out, "      default:")?;
+        breaks |= self.switch_arm(out, current, fallback, join, emitted)?;
+        writeln!(out, "    }}")?;
+        if let Some(join) = join.filter(|_| breaks) {
+            writeln!(out, "    goto bb{join};")?;
+        }
+        Ok(true)
+    }
+
+    fn switch_header(&self, out: &mut impl Write, (context, target): (Option<&Operand>, &Operand), depth: usize) -> io::Result<()> {
+        indent(out, depth)?;
+        write!(out, "switch (")?;
         if let Some(context) = context {
             write!(out, "(u{}(", self.values.width(context).bits())?;
             self.operand(out, context, false)?;
@@ -2608,25 +2894,62 @@ impl<'a> Listing<'a, '_, '_> {
         if context.is_some() {
             write!(out, ")")?;
         }
-        writeln!(out, ")) {{")?;
-        for (block, (context, target), edge) in chain {
-            emitted[block] = true;
-            if let Some(context) = context {
-                write!(out, "      case ({context:#x}, {target:#x}): // bb{block}")?;
-            } else {
-                write!(out, "      case {target:#x}: // bb{block}")?;
-            }
-            self.trace(out, Site::Term(BlockId(block as u32)), true)?;
-            writeln!(out)?;
-            self.goto(out, edge, 4, None)?;
-        }
-        writeln!(out, "      default:")?;
-        self.goto(out, fallback, 4, None)?;
-        writeln!(out, "    }}")?;
-        Ok(true)
+        writeln!(out, ")) {{")
     }
 
-    fn case_test(&self, n: usize) -> Option<CaseTest<'_>> {
+    fn case_label(&self, out: &mut impl Write, block: usize, (context, target): (Option<u64>, u64), depth: usize) -> io::Result<()> {
+        indent(out, depth)?;
+        if let Some(context) = context {
+            write!(out, "case ({context:#x}, {target:#x}): // bb{block}")?;
+        } else {
+            write!(out, "case {target:#x}: // bb{block}")?;
+        }
+        self.trace(out, Site::Term(BlockId(block as u32)), true)?;
+        writeln!(out)
+    }
+
+    // Consume exclusively owned straight-line case bodies, never a shared
+    // target. A break transfers to the actual postdominator, not the last key.
+    fn switch_arm(&self, out: &mut impl Write, mut from: usize, mut edge: &'a Edge, join: Option<usize>, emitted: &mut [bool]) -> io::Result<bool> {
+        let mut site = None;
+        loop {
+            let n = index(edge.block);
+            if Some(n) == join {
+                self.bind(out, edge, 4, site)?;
+                writeln!(out, "        break;")?;
+                return Ok(true);
+            }
+            let term = &self.body.blocks[n].term;
+            if n == 0 || emitted[n] || self.cfg.pred[n].as_slice() != [from] || self.opts.verbose
+                || self.cfg.loops[n].is_some() || matches!(term, Term::BranchIf { .. })
+            {
+                self.goto(out, edge, 4, site)?;
+                return Ok(false);
+            }
+            emitted[n] = true;
+            self.bind(out, edge, 4, site)?;
+            let depth = self.region_instructions(out, n, 4)?;
+            site = Some(Site::Term(edge.block));
+            from = n;
+            match term {
+                Term::Jump(next) => edge = next,
+                Term::Call { continuation, .. } => {
+                    indent(out, depth)?;
+                    self.call(out, n, term)?;
+                    self.trace(out, Site::Term(edge.block), false)?;
+                    writeln!(out)?;
+                    site = None;
+                    edge = continuation;
+                }
+                Term::BranchIf { .. } | Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => {
+                    self.term(out, n, depth)?;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    fn case_test(&self, n: usize) -> Option<CaseTest<'a>> {
         let Term::BranchIf { cond, yes, no } = &self.body.blocks[n].term else {
             return None;
         };

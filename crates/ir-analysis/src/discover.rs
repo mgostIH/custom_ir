@@ -255,6 +255,9 @@ pub struct DirectCallSite {
 #[derive(Default)]
 pub struct Discovery {
     pub functions: BTreeMap<Address, Function>,
+    /// At least one successful substitution in this discovery (including
+    /// earlier recovery rounds) used a word outside the numeric image.
+    pub static_only_reads: bool,
     /// Time spent linking and canonicalizing all recovery rounds. Not serialized
     /// in reproducible artifacts and not a property of the guest program.
     pub canonical_time: std::time::Duration,
@@ -384,6 +387,9 @@ pub struct Tails<'a> {
     pub enabled: bool,
     /// Optional image bounds for corroborating dense local jump tables without an index bound.
     pub local_tables: Option<LocalTables<'a>>,
+    /// If distinct from the static image, track substitutions outside this
+    /// verified subset and give only this subset to the SAT resolver.
+    pub numeric_readonly: Option<&'a [(u64, &'a [u8])]>,
 }
 
 #[derive(Clone, Copy)]
@@ -414,7 +420,7 @@ fn resolver_ranges<'a>(ranges: &'a [(u64, &'a [u8])], extent: Option<(u64, u64)>
 impl Tails<'_> {
     /// Only transfers to an address the decoder refuses, under the ABI-private frame contract.
     pub const REFUSED: Tails<'static> = Tails {
-        starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals, enabled: true, local_tables: None,
+        starts: &|_| false, contract: frame::FrameContract::AbiPrivateLocals, enabled: true, local_tables: None, numeric_readonly: None,
     };
 }
 
@@ -590,10 +596,28 @@ fn discover_inner(
     observation: Observation,
 ) -> Result<Discovery, String> {
     let mut image = ReadOnlyImage::new(readonly)?;
+    let static_only = std::sync::atomic::AtomicBool::new(false);
     let admits;
-    if let Some(policy) = tails.local_tables {
-        admits = move |addr: u64, bytes: u64| (policy.data_range)(addr, false)
-            .is_some_and(|(lo,hi)| lo <= addr && addr.checked_add(bytes).is_some_and(|end| end <= hi));
+    if tails.local_tables.is_some() || tails.numeric_readonly.is_some() {
+        let local = tails.local_tables;
+        let numeric = tails.numeric_readonly;
+        let static_only = &static_only;
+        admits = move |addr: u64, bytes: u64| {
+            if local.is_some_and(|policy| !(policy.data_range)(addr, false)
+                .is_some_and(|(lo,hi)| lo <= addr && addr.checked_add(bytes).is_some_and(|end| end <= hi))) {
+                return false;
+            }
+            // ReadOnlyImage invokes the filter only for an available word.
+            // Track the whole read, not merely its first byte or the loads
+            // still visible after constant folding and branch pruning.
+            if let Some(spans) = numeric {
+                let i = spans.partition_point(|&(base, _)| base <= addr);
+                if i == 0 || bytes > (spans[i-1].1.len() as u64).saturating_sub(addr - spans[i-1].0) {
+                    static_only.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            true
+        };
         image = image.restrict_reads(&admits);
     }
     let mut input = Inputs {
@@ -836,6 +860,7 @@ fn discover_inner(
         }
     }
     result.diagnostics.extend(diagnostics);
+    result.static_only_reads = static_only.load(std::sync::atomic::Ordering::Relaxed);
     Ok(result)
 }
 
@@ -1372,7 +1397,7 @@ impl Local {
                 }
                 if !exhaustive && let Some(resolver) = input.resolver.as_deref_mut() {
                     let proof_kind = resolver.proof_kind();
-                    let readonly = resolver_ranges(input.image.ranges(), sections.common());
+                    let readonly = resolver_ranges(input.tails.numeric_readonly.unwrap_or(input.image.ranges()), sections.common());
                     match resolver.resolve(IndirectRequest {
                         function: &linked.function, block: id, source, context, target,
                         readonly: &readonly, max_targets: input.limits.max_indirect_targets,

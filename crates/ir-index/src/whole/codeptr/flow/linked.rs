@@ -29,6 +29,9 @@ impl<'a> Transport<'a> {
         let Some(tables) = self.tables else { return bindings };
         for (&binding, (summary, places)) in self.imports.into_iter().flatten() {
             let (Some(flow), Some(p)) = (&summary.flow, places.first()) else { continue };
+            // Conditional observations must never enter the ordinary
+            // solver (including fresh certification or re-export).
+            if flow.vptr_immutable_post_ctor { continue; }
             if !self.sources.is_some_and(|sources| sources.contains_key(&binding)) { continue; }
             let binding_pc = Pc::from(binding);
             for &stamp in &flow.stamps {
@@ -146,7 +149,7 @@ impl World<'_, '_, '_> {
         for (&entry, summary) in &mut products.exports {
             summary.flow = None;
             let Some(&(body, row)) = self.bodies.get(&entry) else { continue };
-            if row.unmodeled_here || row.proved_receipt || row.effects_mode.is_some()
+            if row.static_only_reads() || row.unmodeled_here || row.proved_receipt || row.effects_mode.is_some()
                 || row.returns_mode.is_some() || body.exits.is_empty() { continue; }
             let fresh = facts.exports.get(&entry);
             let mut stamps = if let Some(object) = fresh {
@@ -179,7 +182,8 @@ impl World<'_, '_, '_> {
             });
             let extents = if row.unmodeled || fresh.is_some() { Vec::new() } else { body.extents.clone() };
             if !stamps.is_empty() || !extents.is_empty() {
-                let mut flow = ExportFlow { entry: entry.into(), extents, stamps, fresh: fresh.map(|obj| obj.origin.clone()) };
+                let mut flow = ExportFlow { entry: entry.into(), vptr_immutable_post_ctor: false, extents, stamps,
+                    fresh: fresh.map(|obj| obj.origin.clone()) };
                 flow.sync_preserved_slots();
                 summary.flow = Some(Box::new(flow));
             }

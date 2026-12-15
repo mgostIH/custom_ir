@@ -165,6 +165,15 @@ impl<'a> Match<'a, '_> {
                     Binary::SLt => (Order::Signed, LT),
                     Binary::SLe => (Order::Signed, LT | EQ),
                     Binary::And | Binary::Or | Binary::Xor => {
+                        // A recovered (context, PC) lane can have an already
+                        // discharged context test. Only a true bv1 is neutral.
+                        if *op == Binary::And {
+                            for (test, other) in [(a, b), (b, a)] {
+                                if self.values.small(test) == Some(1) {
+                                    return self.recognize(other, budget);
+                                }
+                            }
+                        }
                         return self
                             .recognize(a, budget)?
                             .combine(self.recognize(b, budget)?, *op);

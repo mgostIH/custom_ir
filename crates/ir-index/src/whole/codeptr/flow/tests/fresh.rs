@@ -17,7 +17,7 @@ fn proof_crossing(program: &str, source: Source, helper: Option<&str>, preserves
         Ok((local_abi(at(2), text, abi)?.flow.expect("callee"), f))
     }).transpose()?;
     Ok(analyze(at(10), &f, &body, abi, FrameContract::AbiPrivateLocals,
-        &flow::fresh::Environment { regions: &[], preservation: &|_, _| None },
+        &flow::fresh::Environment { regions: &[], method: &|_, _| None, buffer: &|_| false, preservation: &|_, _| None },
         |entry| (entry == at(1)).then(|| source.clone()), preserves,
         |entry| helper.as_ref().filter(|_| entry == at(2)).map(|(body, f)| (body, f.clone()))))
 }
@@ -31,6 +31,90 @@ const ALLOCATE: &str = "write_reg[1, bv64] 32:bv64
   allocated:
     %p: bv64 = read_reg[0, bv64]";
 const STAMP: &str = "write_mem[bv64, le, align=1] %p, 0x4000:bv64";
+
+#[test]
+fn virtual_init_and_buffer_publication_require_intact_fresh_slots() -> Result<(), String> {
+    let abi = &arch_x86::WIN64;
+    let function = |text: &str| parse(&format!("fn @local() -> () {{ entry: {text} }}"));
+    for (known, delta, off, suffix, allowed) in [
+        (true, 8, 0, "", true),
+        (true, 8, 16, "write_mem[bv64, le, align=1] 0x5000:bv64, %next", true),
+        (true, 7, 0, "", false),
+        (false, 8, 0, "", false),
+        (true, 8, 1, "", false),
+        (true, 8, 0, "write_mem[bv64, le, align=1] 0x5100:bv64, %p", false),
+        (true, 8, 0, "%alias: bv64 = read_mem[bv64, le, align=1] %slot\nwrite_mem[bv8, le, align=1] %alias, 0:bv8", false),
+        (true, 8, 0, "call 0:bv32, 3:bv64, unknown\nunknown:", false),
+        (true, 8, 0, "call 0:bv32, 4:bv64, next\nnext:", true),
+        (true, 8, 0, "call 0:bv32, 5:bv64, next\nnext:", false),
+    ] {
+        let program = format!("{ALLOCATE}\n{STAMP}
+            write_reg[1, bv64] %p
+            %table: bv64 = read_mem[bv64, le, align=1] %p
+            %slotfn: bv64 = add %table, 16:bv64
+            %init: bv64 = read_mem[bv64, le, align=1] %slotfn
+            call 0:bv32, %init, publish
+          publish:
+            %cursor: bv64 = read_mem[bv64, le, align=1] 0x5000:bv64
+            %slot: bv64 = add %cursor, {off}:bv64
+            %next: bv64 = add %cursor, 8:bv64
+            write_mem[bv64, le, align=1] %slot, %p
+            {suffix}
+            write_reg[0, bv64] %p
+            ret");
+        let init = format!("%this: bv64 = read_reg[1, bv64]
+            %field: bv64 = add %this, {delta}:bv64
+            write_mem[bv8, le, align=1] %field, 1:bv8
+            %cond: bv1 = read_reg[19, bv1]
+            br_if %cond, first, second
+          first: write_reg[2, bv64] %this
+            ret
+          second: ret");
+        let caller = local_abi(at(10), &program, abi)?.flow.expect("factory");
+        let helper = local_abi(at(2), &init, abi)?.flow.expect("method");
+        let after = "ret";
+        let reload = "%buffer: bv64 = read_mem[bv64, le, align=1] 0x5000:bv64
+            %alias: bv64 = read_mem[bv64, le, align=1] %buffer
+            write_mem[bv8, le, align=1] %alias, 1:bv8\nret";
+        let disjoint = local_abi(at(4), after, abi)?.flow.expect("disjoint");
+        let alias = local_abi(at(5), reload, abi)?.flow.expect("alias");
+        let env = flow::fresh::Environment {
+            regions: &[crate::GlobalRegion { start: 0x5000, end: 0x6000 }],
+            method: &|t, s| (known && t == 0x4000 && s == 16).then_some(at(2)),
+            buffer: &|p| p.cell == 0x5000 && p.writer == at(10).into(),
+            preservation: &|a, p| (a == at(4) || a == at(5)).then(|| FunctionSummary::default()
+                .preservation(p, &[], FrameContract::AbiPrivateLocals)).flatten(),
+        };
+        let verified = analyze(at(10), &function(&program)?, &caller, abi, FrameContract::AbiPrivateLocals,
+            &env, |a| (a == at(1)).then(birth), |_, _| false, |a| {
+                if a == at(4) { return Some((&disjoint, function(after).ok()?)); }
+                if a == at(5) { return Some((&alias, function(reload).ok()?)); }
+                (a == at(2)).then_some((&helper, function(&init).ok()?))
+            });
+        assert_eq!(verified.returned.is_some(), allowed, "{program}");
+        if allowed && off == 0 && suffix.is_empty() {
+            for changed in [program.replace("call 0:bv32, %init", "call 1:bv32, %init"),
+                program.replace("align=1] %slotfn", "align=32] %slotfn")] {
+                let caller = local_abi(at(10), &changed, abi)?.flow.expect("factory");
+                let failed = analyze(at(10), &function(&changed)?, &caller, abi, FrameContract::AbiPrivateLocals,
+                    &env, |a| (a == at(1)).then(birth), |_, _| false, |a|
+                        (a == at(2)).then_some((&helper, function(&init).ok()?)));
+                assert!(failed.returned.is_none());
+                assert!(failed.reads.contains_key(&caller.dispatches[&BlockId(1)].table));
+            }
+        }
+        if let Some(object) = verified.returned {
+            assert_eq!(object.stamps[0].0.table, 0x4000);
+            let escape = object.origin.fresh_except_escaped_to.expect("buffer");
+            assert_eq!(escape.publications[0].buffer_offset, Some(off));
+            assert_ne!(object.origin.aliases & (1 << 2), 0);
+            if suffix.contains("call") {
+                assert_eq!(escape.calls[0].basis, ir_analysis::memory::Preservation::CheckedElementUses);
+            }
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn abstention_factory_interference_before_dispatch() -> Result<(), String> {
@@ -120,7 +204,7 @@ fn nullable_factory_cannot_prove_success_with_a_stale_publication() -> Result<()
     factory.origin.nullable = true;
     factory.origin.fresh_except_escaped_to = Some(Box::new(ConfinedEscape {
         derived_access_only_through_load: true, slots_preserved: vec![0], calls: vec![],
-        publications: vec![Publication { cell: 0x5000, writer: at(1).into(), block: 1, instruction: 2,
+        publications: vec![Publication { cell: 0x5000, buffer_offset: None, writer: at(1).into(), block: 1, instruction: 2,
             bits: 64, store: at(3).into() }],
     }));
     for (guard, allowed) in [("", false), ("%new: bv64 = read_reg[0, bv64]\n%failed: bv1 = eq %new, 0:bv64
@@ -420,12 +504,90 @@ fn nested_direct_borrow_propagates_aliases_and_vetoes_publication() -> Result<()
         let leaf = format!("%p: bv64 = read_reg[1, bv64]\n{STAMP}\n{publish}\nwrite_reg[0, bv64] %p\nret");
         let inner = local_abi(at(3), &leaf, abi)?.flow.expect("inner");
         let result = analyze(at(10), &function(&program)?, &caller, abi, FrameContract::AbiPrivateLocals,
-            &flow::fresh::Environment { regions: &[], preservation: &|_, _| None },
+            &flow::fresh::Environment { regions: &[], method: &|_, _| None, buffer: &|_| false, preservation: &|_, _| None },
             |entry| (entry == at(1)).then_some(birth()), |_, _| false, |entry| {
                 if entry == at(2) { Some((&outer, function(middle).ok()?)) }
                 else if entry == at(3) { Some((&inner, function(&leaf).ok()?)) } else { None }
             });
         assert_eq!(result.returned.and_then(|o| o.stamps.first().map(|s| s.0)).map(|s| s.writer), expected.then_some(at(3).into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn only_an_unescaped_exclusive_receiver_separates_constructor_literals() -> Result<(),String> {
+    let abi = &arch_x86::WIN64;
+    let owner = at(10);
+    let ctor = at(2);
+    let method = at(20);
+    for (exclusive, nullable, publish, second, expected) in [
+        (true,false,false,None,true), (false,false,false,None,false), (true,true,false,None,false),
+        (true,false,true,None,false), (true,false,false,Some(true),true), (true,false,false,Some(false),false),
+    ] {
+        let text = format!("{ALLOCATE}
+            {}
+            write_reg[1, bv64] %p
+            call 0:bv32, 2:bv64, read
+          read:
+            %q: bv64 = read_reg[0, bv64]
+            {}
+            %table: bv64 = read_mem[bv64, le, align=1] %q
+            %field: bv64 = add %table, 16:bv64
+            %ptr: bv64 = read_mem[bv64, le, align=1] %field
+            call 0:bv32, %ptr, end
+          end: ret", if publish { "write_mem[bv64, le, align=1] 0x5000:bv64, %p" } else { "" },
+            if second.is_some() {
+                "write_reg[1, bv64] 32:bv64
+                 write_reg[2, bv64] 0:bv64
+                 write_reg[8, bv64] 0:bv64
+                 write_reg[9, bv64] 0:bv64
+                 call 0:bv32, 3:bv64, store
+               store:
+                 %other: bv64 = read_reg[0, bv64]
+                 write_mem[bv8, le, align=1] %other, 0:bv8"
+            } else { "" });
+        let mut caller = local_abi(owner,&text,abi)?;
+        caller.wire.declared = true;
+        caller.direct.extend([(BlockId(0),at(1)),(BlockId(1),ctor)]);
+        if second.is_some() { caller.direct.push((BlockId(2),at(3))); }
+        let mut constructor = local_abi(ctor,&format!("%p: bv64 = read_reg[1, bv64]
+            {STAMP}
+            %flag: bv1 = read_reg[19, bv1]
+            %dest: bv64 = select %flag, 0x6008:bv64, 0x7000:bv64
+            write_mem[bv8, le, align=1] %dest, 0:bv8
+            write_reg[0, bv64] %p
+            ret"),abi)?;
+        constructor.wire.receiver_stamps.push(flow::Stamp { returned:false, register:1, offset:0,
+            table:0x4000, writer:ctor.into(), store:at(3).into(), stack_frame:false, open_call_preservation:false });
+        let mut target = local_abi(method,"ret",abi)?;
+        target.wire.method_slots.push((0x4000,2));
+        let mut catalog = [caller,constructor,target];
+        let indices = BTreeMap::from([(owner,0),(ctor,1),(method,2)]);
+        let mut reader = collected();
+        let block = BlockId(if second.is_some() { 3 } else { 2 });
+        reader.sources.insert(block,owner.into());
+        reader.facts.sites.push(IndirectSite { block, transfer:Some(Transfer::Context(owner.context)),
+            conditions:Default::default(), extension:None, origin:None });
+        let items = BTreeMap::from([(owner,reader)]);
+        let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
+            &|_| true,&|_| false,None,&|_| Default::default(),&BTreeMap::new(),None,None);
+        let mut declared = BTreeMap::from([(at(1),parse("fn @allocator() -> () { entry: ret }")?)]);
+        let mut allocators = BTreeMap::from([(at(1),Allocation::Allocate { bytes:1, count:None, result:0, nullable, zeroed:false, exclusive })]);
+        if let Some(exclusive) = second {
+            declared.insert(at(3),parse("fn @other() -> () { entry: ret }")?);
+            allocators.insert(at(3),Allocation::Allocate { bytes:1, count:None, result:0, nullable:false, zeroed:false, exclusive });
+        }
+        let options = crate::whole::BuildOptions { declared:Some(&declared), declared_allocators:Some(&allocators),
+            immutable_vtables:&[0x4000], frame_contract:FrameContract::AbiPrivateLocals, ..Default::default() };
+        let mut transport = Transport::default();
+        let body = parse(&format!("fn @local() -> () {{ entry: {text} }}"))?;
+        transport.certify(options,abi,&joined,&items,&catalog,&[vec![1],vec![2],vec![0]],&indices,
+            |entry| (entry == owner).then(|| body.clone()));
+        transport.facts.record_checks(&mut catalog,&indices);
+        immutable::apply(&catalog,&indices,&[0x4000],&mut joined,&items,abi,&Default::default(),&BTreeMap::new());
+        let row = &joined.records[&owner][0];
+        assert_eq!(row.targets, if expected { vec![method.into()] } else { vec![] }, "{exclusive} {nullable} {publish} {second:?}");
+        if expected { assert!(row.evidence.conditions.declared_body); }
     }
     Ok(())
 }

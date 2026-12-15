@@ -750,7 +750,7 @@ mod tests {
         assert_eq!(guard(&idx), None, "no fallback to a coincident transfer PC");
         idx.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.load_source = read.source;
         assert_eq!(guard(&idx), Some(3));
-        idx.validate().expect("unique load");
+        idx.validate(1).expect("unique load");
         for other in [None, Some(7)] {
             let mut pair = idx.clone();
             let row = &mut pair.functions[0];
@@ -770,11 +770,11 @@ mod tests {
         for extra in [Access { base: 0x3000, ..read.clone() }, Access { width: 8, local_guard_upper: None, ..read.clone() }] {
             idx.functions[0].accesses.push(extra);
             assert_eq!(guard(&idx), None);
-            assert!(idx.validate().is_err());
+            assert!(idx.validate(1).is_err());
             idx.functions[0].accesses.pop();
         }
         idx.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.load_source = Some(Pc(0, 16));
-        assert!(idx.validate().is_err());
+        assert!(idx.validate(1).is_err());
         let reads = [(&read, read.base)];
         assert_eq!(find_matching_table_read(&reads, read.base, Some(Pc(0, 16))).expect("geometry").2, None);
         assert_eq!(find_matching_table_read(&reads, read.base, read.source).expect("load").2, Some(3));

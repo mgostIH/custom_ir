@@ -61,7 +61,12 @@ fn cache_binds_typed_semantics_not_header_prose() -> Result<(), Box<dyn std::err
     let metadata_end = offset + 8 + metadata_len;
     let change = |path: &str, value| -> Result<(), Box<dyn std::error::Error>> {
         let mut metadata: serde_json::Value = serde_json::from_slice(&bytes[offset+8..metadata_end])?;
-        *metadata.pointer_mut(path).expect("cache metadata field") = value;
+        if let Some(field) = metadata.pointer_mut(path) {
+            *field = value;
+        } else {
+            let (parent, name) = path.rsplit_once('/').expect("metadata path");
+            metadata.pointer_mut(parent).expect("cache metadata field")[name] = value;
+        }
         let metadata = serde_json::to_vec(&metadata)?;
         let mut changed = bytes[..offset].to_vec();
         changed.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
@@ -85,6 +90,8 @@ fn cache_binds_typed_semantics_not_header_prose() -> Result<(), Box<dyn std::err
         ("placement/relro", json!("protected_full_pages")),
         ("assumptions/frame", json!("strict_flat_memory")),
         ("admission/readonly_sha256", json!(vec![1; 32])),
+        ("admission/eval_readonly_sha256", json!(vec![3; 32])),
+        ("admission/elf_views_sha256", json!(vec![4; 32])),
         ("admission/code_sha256", json!(vec![2; 32])),
         ("assumptions/memory", json!("precise_faults")),
         ("assumptions/memory_bus", json!("generic_bus")),
@@ -224,12 +231,12 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     reject("source SHA-256 mismatch");
     fs::write(&source, &bytes).expect("restore source");
     let mut previous_format = valid.clone();
-    assert_eq!(&previous_format[..8], b"IRQIDX\x08\0");
-    previous_format[6] = 7;
+    assert_eq!(&previous_format[..8], b"IRQIDX\x09\0");
+    previous_format[6] = 8;
     fs::write(&cache, previous_format).expect("write previous cache format");
     reject("not a supported query cache");
     let mut wrong_schema = valid.clone();
-    wrong_schema[8..12].copy_from_slice(&22u32.to_le_bytes());
+    wrong_schema[8..12].copy_from_slice(&23u32.to_le_bytes());
     fs::write(&cache, wrong_schema).expect("write wrong schema");
     reject("unsupported index version");
     fs::write(&cache, &valid[..valid.len() - 1]).expect("truncate cache");

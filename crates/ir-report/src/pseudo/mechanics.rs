@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 pub(super) struct Mechanics<'a> {
     pub returns: Vec<Option<Vec<ReturnValue<'a>>>>,
     pub call_stack: Vec<Option<(&'a Operand, i64)>>,
-    pub call_pushes: Vec<bool>,
+    pub call_pushes: Vec<Option<usize>>,
     pub reads: BTreeSet<Site>,
     pub spilled: BTreeSet<RegId>,
     pub implicit_restores: BTreeSet<RegId>,
@@ -154,7 +154,7 @@ impl<'a> Mechanics<'a> {
         let mut plan = Self {
             returns: vec![None; body.blocks.len()],
             call_stack: vec![None; body.blocks.len()],
-            call_pushes: vec![false; body.blocks.len()],
+            call_pushes: vec![None; body.blocks.len()],
             reads: BTreeSet::new(),
             spilled: BTreeSet::new(),
             implicit_restores: BTreeSet::new(),
@@ -315,7 +315,7 @@ impl<'a> Mechanics<'a> {
                             && input.memory.register_effect(&i.op) == RegisterEffect::Preserve
                     })
                 {
-                    plan.call_pushes[n] = true;
+                    plan.call_pushes[n] = Some(push);
                     dead[n][push] = true;
                     dead[n][sp] = true;
                     let pre_push = offset.wrapping_add(i64::from(abi.call_return_stack_adjust));
@@ -709,7 +709,8 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
         if let Some(body) = input.functions.get(&callee) {
             if returning_clobber(input, callee, body, reg, &mut reach) { return Preservation::Clobbered; }
         } else if !replaced && let Some(index) = input.supplements.index && let Some(row) = index.summary(callee) {
-            let compatible = !replacements || *compatible_index.get_or_insert_with(|| index.matches_canonical_register_contract(input));
+            let compatible = !row.static_only_reads()
+                && (!replacements || *compatible_index.get_or_insert_with(|| index.matches_canonical_register_contract(input)));
             if compatible && row.failure.is_none() {
                 if snapshot_preserves(input, row, reg) { continue; }
                 if (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0))

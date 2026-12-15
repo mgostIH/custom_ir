@@ -57,6 +57,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         let native = |pc: u64| pc.checked_sub(p.window).filter(|off| *off < p.end - p.start).map(|off| format!("{:#x}", p.start + off));
         Some(json!({"library":library.name,"image_sha1":library.sha1,"binding":e.binding,
             "export":native(e.entry.1),"writer":native(e.stamp.writer.1),"store":native(e.stamp.store.1),
+            "vptr_immutable_post_ctor":e.vptr_immutable_post_ctor,
             "vtable":native(e.stamp.table),"returned":e.stamp.returned,"register":e.stamp.register,"offset":e.stamp.offset}))
     }).collect();
     let mut layouts = Vec::new();
@@ -108,6 +109,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             })),
             "vptr_immutable_post_ctor":contract.assumptions.vptr_immutable_post_ctor.then(||json!({
                 "level":"L3","applied":row.evidence.vptr_immutable_post_ctor,
+                "linked_factory":row.evidence.linked_exports.iter().any(|e| e.vptr_immutable_post_ctor),
                 "scope":"validated RTTI slots on live objects across non-destructor calls"
             })),
             "fat_pointer":row.evidence.fat_pointer,

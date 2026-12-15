@@ -307,7 +307,9 @@ impl Executable {
             static_relro: false,
             rtti_import_vptrs: BTreeMap::new(),
         };
-        let (mut holes, slots, bind_now, external) = image.relocate(dynamic, end)?;
+        let (mut holes, slots, bind_now, mut bindings) = image.relocate(dynamic, end)?;
+        // A named PLT GOT can include loader-owned words without a relocation.
+        bindings.extend(image.sections.iter().filter(|s| s.2 == ".got.plt").map(|s| (s.0, s.1)));
         let declared_relro = relro.map(|(start, len)| (start, start + len));
         // The Linux loader protects through the last full page regardless of binding mode.
         let relro = declared_relro.and_then(|(start, end)| {
@@ -318,7 +320,8 @@ impl Executable {
             && writable.iter().any(|&(lo, hi)| lo <= start && end <= hi));
         // The loader may update dynamic words without a relocation record.
         holes.extend(dynamic.map(|(start, len)| (start, start + len)));
-        image.unverified_ranges = immutable(holes.iter().chain(&external).copied().collect(), &[]);
+        bindings.extend_from_slice(&holes);
+        image.unverified_ranges = immutable(bindings, &[]);
         writable_sections.extend(image.unverified_ranges.iter().copied());
         let concrete_relro = immutable(eval_relro.into_iter().collect(), &image.unverified_ranges);
         image.eval_relro = !concrete_relro.is_empty();
@@ -528,13 +531,16 @@ impl Executable {
             (false, _, false) => Some(if s.absolute { s.value } else { base.wrapping_add(s.value) }),
         };
         let mut holes = Vec::new();
-        // With lazy binding the loader writes resolver metadata without relocation records.
-        if !bind_now && rela[1].is_some() && let Some(pltgot) = tag(elf::DT_PLTGOT) {
+        let mut external = Vec::new();
+        // Without section headers, DT_PLTGOT still identifies the loader's
+        // three reserved words. Only the lazy resolver pair also punches a
+        // hole in the static dispatch model.
+        if let Some(pltgot) = tag(elf::DT_PLTGOT) {
             let pltgot = base.checked_add(pltgot).ok_or("DT_PLTGOT address overflows")?;
             let end = pltgot.checked_add(24).ok_or("DT_PLTGOT resolver metadata overflows")?;
-            holes.push((pltgot + 8, end));
+            external.push((pltgot, end));
+            if !bind_now && rela[1].is_some() { holes.push((pltgot + 8, end)); }
         }
-        let mut external = Vec::new();
         let mut slots = BTreeMap::new();
         for r in &relocations {
             let (value, extent) = match r.kind {
@@ -548,7 +554,10 @@ impl Executable {
                 other => return Err(format!("dynamic relocation type {:#x} at {:#x} is not modeled", other.0, r.slot)),
             };
             self.relocation_spans.push((r.slot, r.slot.saturating_add(extent)));
-            if r.symbol.as_ref().is_some_and(|s| s.undefined) {
+            // A loader binding is not a verified integer, even if a local
+            // definition let static dispatch resolve its address.
+            if matches!(r.kind, elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT | elf::R_X86_64_64)
+                || r.symbol.as_ref().is_some_and(|s| s.undefined) {
                 external.push((r.slot, r.slot.saturating_add(extent)));
             }
             if let (Some(_), Some(symbol), elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT) = (value, &r.symbol, r.kind) {
@@ -745,6 +754,31 @@ impl Executable {
 
     pub(crate) fn eval_readonly(&self) -> Vec<(u64, &[u8])> {
         self.memory_spans(&self.eval_readonly)
+    }
+
+    /// Both views borrow the same loaded memory; their boundaries completely
+    /// determine whether a second mapping and digest are needed.
+    pub(crate) fn split_readonly(&self) -> bool { self.readonly != self.eval_readonly }
+
+    pub(crate) fn numeric_subset(&self, project: Option<&ir_analysis::project::Project>) -> Option<Vec<(u64, &[u8])>> {
+        self.split_readonly().then(|| {
+            let spans = self.eval_readonly();
+            if let Some(p) = project.filter(|p| !p.manifest.memory.is_empty()) { p.readonly(&spans) } else { spans }
+        })
+    }
+
+    /// A split image must have an independently verified data region.
+    /// Executable bytes, padding and fragments of the import-bearing region
+    /// alone are not a positive loader witness for numeric tables.
+    pub(crate) fn admits_numeric(&self, code: &[ir_analysis::project::CodeRange], concrete: &[(u64, &[u8])]) -> bool {
+        if concrete.is_empty() || code.iter().any(|r| self.overlaps_unverified_bytes(r.start, (r.end-r.start) as usize)) {
+            return false;
+        }
+        if !self.split_readonly() { return true; }
+        self.data_ranges.iter().any(|&(lo, hi)| {
+            let i = concrete.partition_point(|&(base, _)| base <= lo);
+            i != 0 && hi - concrete[i-1].0 <= concrete[i-1].1.len() as u64
+        })
     }
 
     pub(crate) fn executable_bytes(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
@@ -1160,20 +1194,42 @@ mod tests {
     }
 
     #[test]
-    fn pltgot_resolver_metadata_is_excluded_only_with_lazy_binding() -> Result<(), String> {
+    fn sectionless_pltgot_header_is_never_numeric_even_with_eager_binding() -> Result<(), String> {
         let mut dynamic = vec![(elf::DT_PLTGOT, 0x320), (elf::DT_JMPREL, 0x600), (elf::DT_PLTRELSZ, 0)];
         let lazy = Executable::load_bound(&relro_elf(true, &tags(&dynamic)), Some(BASE), false, None)?;
         assert_eq!(lazy.readonly, [(BASE + 0x300, BASE + 0x328), (BASE + 0x338, BASE + 0x1000)]);
-        assert_eq!(lazy.unverified_ranges, [(BASE + 0x100, BASE + 0x200), (BASE + 0x328, BASE + 0x338)]);
+        assert_eq!(lazy.unverified_ranges, [(BASE + 0x100, BASE + 0x200), (BASE + 0x320, BASE + 0x338)]);
 
         dynamic.push((elf::DT_BIND_NOW, 0));
         let eager = Executable::load_bound(&relro_elf(true, &tags(&dynamic)), Some(BASE), false, None)?;
         let expected = [(BASE + 0x300, BASE + 0x1000)];
         assert_eq!(eager.readonly, expected);
-        assert_eq!(eager.eval_readonly, expected);
+        assert!(eager.sections.is_empty());
+        assert_eq!(eager.eval_readonly, [(BASE + 0x300, BASE + 0x320), (BASE + 0x338, BASE + 0x1000)]);
+        for offset in [0x320, 0x328, 0x330] {
+            assert!(eager.overlaps_unverified_bytes(BASE + offset, 8));
+            assert!(!eager.immutable_bytes(BASE + offset, 8));
+        }
 
         let no_plt = Executable::load_bound(&relro_elf(true, &tags(&dynamic[..1])), Some(BASE), false, None)?;
         assert_eq!(no_plt.readonly, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn even_defined_eager_bindings_are_not_concrete_words() -> Result<(), String> {
+        let mut words = tags(&[(elf::DT_BIND_NOW, 0), (elf::DT_RELA, 0x600), (elf::DT_RELASZ, 48),
+            (elf::DT_SYMTAB, 0x400), (elf::DT_STRTAB, 0x480), (elf::DT_STRSZ, 3)]);
+        words.extend([(0x600, 0x320), (0x608, 1 << 32 | u64::from(elf::R_X86_64_JUMP_SLOT.0)),
+            (0x618, 0x328), (0x620, 1 << 32 | u64::from(elf::R_X86_64_GLOB_DAT.0)),
+            (0x418, 1 | (0x12 << 32) | (1 << 48)), (0x420, 0x500), (0x480, 0x6600)]);
+        let loaded = Executable::load_bound(&relro_elf(true, &words), Some(BASE), false, None)?;
+        for offset in [0x320, 0x328] {
+            assert_eq!(loaded.word(BASE + offset), Some(BASE + 0x500));
+            assert!(!loaded.immutable_bytes(BASE + offset, 8));
+        }
+        assert!(!loaded.immutable_bytes(BASE + 0x31c, 8));
+        assert!(loaded.immutable_bytes(BASE + 0x330, 8));
         Ok(())
     }
 
