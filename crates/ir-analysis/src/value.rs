@@ -17,7 +17,7 @@ pub use analysis::ValueAnalysis;
 pub(crate) use analysis::stored_value;
 pub use inputs::{analyze, analyze_call_registers, analyze_with_entry_stack_alignment, analyze_with_plain_ram_cell, PlainRamCell};
 pub(crate) use inputs::{
-    analyze_frame_registers, analyze_registers, analyze_verified, analyze_verified_with_image, before_register_write,
+    analyze_frame_registers, analyze_invocation, analyze_registers, analyze_verified, analyze_verified_with_image, before_register_write,
     CallFacts, has_private_spills, Preserves, private_reloads, Returns, SpillFacts,
 };
 pub use returns::ReturnValues;

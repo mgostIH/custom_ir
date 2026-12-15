@@ -457,6 +457,39 @@ impl WireInterface {
 }
 
 impl ExportSummary {
+    pub fn may_retire(&self) -> bool {
+        self.effects.flags.iter().any(|flag| flag == "may_retire")
+    }
+
+    /// The ordinary field walk cannot presume that a closed set of write
+    /// coordinates exists merely because this import has a bound name.
+    pub fn receiver_writes_known(&self) -> bool {
+        !self.interface.unmodeled && !self.effects.flags.iter().any(|flag| matches!(flag.as_str(),
+            "may_retire" | "unresolved_indirect" | "unknown_call" | "unknown_memory_write" | "guarded"
+            | "device_write" | "trap_resumes" | "declared" | "host_observer" | "barrier"))
+            && !self.effects.memory_writes.iter().any(|w| matches!(w.base,WireBase::Loaded {..} | WireBase::LoadedFrom {..}))
+    }
+
+    /// A conditional live-object assumption cannot override a recorded
+    /// lifetime operation or a write through one of this call's actuals.
+    pub fn conflicts_with_receiver(&self, args: &[RegId], overlaps: impl FnMut(RegId,i64,u16,bool)->bool) -> bool {
+        self.may_retire() || self.writes_through_actuals(args,overlaps)
+    }
+
+    /// A lifetime operation alone is not a write to an unrelated global
+    /// cell. Check the recorded argument-relative coordinates separately.
+    pub fn writes_through_actuals(&self, args: &[RegId], mut overlaps: impl FnMut(RegId,i64,u16,bool)->bool) -> bool {
+        self.effects.out_writes.iter().any(|w| w.return_min_bytes.is_none() && overlaps(RegId(w.register),w.offset,w.bits,false))
+            || self.effects.memory_writes.iter().any(|w| {
+                let reg = match w.base {
+                    WireBase::Register(r) => RegId(r),
+                    WireBase::Parameter(i) => match args.get(i) {Some(&reg) => reg,None => return true},
+                    WireBase::Global(_) | WireBase::Stack | WireBase::Loaded { .. } | WireBase::LoadedFrom { .. } => return false,
+                };
+                overlaps(reg,w.offset,w.bits,w.stride.is_some() || w.arithmetic != WireArithmetic::Native)
+            })
+    }
+
     /// Exact pointer-shaped payloads for the index builder to check against
     /// its own immutable image and the dispatch tables of its dependencies.
     pub fn dispatch_candidates(&self) -> impl Iterator<Item = (u64, u16, bool, bool)> + '_ {
@@ -650,8 +683,8 @@ impl ExportSummary {
     pub fn validate(&self) -> Result<(), String> {
         let wire = &self.effects;
         if let Some(flow) = &self.flow && (self.uses_declared_contract() != flow.fresh.is_some()
-            || flow.vptr_immutable_post_ctor && (flow.fresh.is_some() || self.returns.never
-                || !matches!(flow.stamps.as_slice(), [s] if s.returned && s.open_call_preservation && s.offset == 0))
+            || flow.installed.as_ref().is_some_and(|p| flow.fresh.is_some() || self.returns.never
+                || !p.valid(flow.entry, &flow.stamps))
             || flow.fresh.as_ref().is_some_and(|origin| {
                 !wire.flags.iter().any(|name| name == "declared") || self.returns.never
                     || !origin.fresh_unaliased || !flow.extents.is_empty() || origin.depth == 0 || origin.depth > 8

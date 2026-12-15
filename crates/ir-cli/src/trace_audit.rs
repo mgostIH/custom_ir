@@ -156,6 +156,8 @@ struct Row<'a> {
     slot_target: Option<Pc>,
     #[serde(skip)]
     nomination: Nomination,
+    #[serde(skip_serializing_if="Option::is_none")]
+    assumed_live_vptr: Option<&'static str>,
     reasons: Vec<String>,
 }
 
@@ -232,7 +234,7 @@ impl<'index> Audit<'index> {
         let root = witness.owner(self.trace);
         let candidate = |f: &FunctionSummary| root.is_none_or(|r| r.matches(f.entry));
         let mut row = Row { source, witness, status: Status::UnmatchedSite, owner: None, root_witnessed: false,
-            slot_target: None, nomination: Nomination::Unknown, reasons: Vec::new() };
+            slot_target: None, nomination: Nomination::Unknown, assumed_live_vptr:None, reasons: Vec::new() };
         let mut indirect = sites.indirect.iter().copied().filter(|(f, s)| candidate(f) && witness.matches(s)
             && s.source.is_some_and(|p| at.matches(p)));
         let mut direct = sites.direct.iter().copied().filter(|(f, e)| candidate(f) && matches!(witness, Witness::CallSample { .. })
@@ -262,6 +264,7 @@ impl<'index> Audit<'index> {
             row.root_witnessed = root_pc == Some(owner.entry) || at.matches(owner.entry);
             let evidence = &site.evidence;
             self.charge(site.targets.len() * 3 + sites.evidence.len() + evidence.writers.len())?;
+            row.assumed_live_vptr = evidence.conditions.observed_vptr_stability.then_some(ir_index::InstalledLoad::PREMISE);
             let target = site.targets.iter().copied().find(|&p| matches(p));
             let mut gap = site.completeness == Completeness::Open;
             let excludes = row.root_witnessed && excludes_unlisted(site);
@@ -284,32 +287,17 @@ impl<'index> Audit<'index> {
             if let (Some((ptr, Some(offset), at_load)), Some(slot)) = (ptr, evidence.slot)
                 && slot.vptr == Some(offset) {
                 let word = match ptr {
-                    Vptr::Module(base) if contract.library_for(base).is_none() => self.methods.get(&(base,slot.offset)).copied()
+                    Vptr::Module(base) => self.methods.get(&(base,slot.offset)).copied()
                         .or_else(|| ptr.recorded_target(self.index, slot)),
-                    Vptr::Module(_) | Vptr::External(_) => None,
+                    Vptr::External(_) => None,
                 };
                 // A later probe can observe a replacement table. Only the
                 // load actually feeding this transfer is refuting evidence.
                 let decisive = at_load && row.root_witnessed;
                 if decisive { row.slot_target = word; }
-                if let Some(proof) = evidence.vptr_immutable_post_ctor
-                    && ptr != Vptr::Module(proof.installation.table) {
-                    if decisive {
-                        row.reasons.push(format!("vptr_immutable_post_ctor violated: expected {:#x} at receiver offset {offset}, observed {ptr:?}",
-                            proof.installation.table));
-                    } else { gap = true; }
+                if decisive && matches!(ptr, Vptr::Module(base) if contract.library_for(base).is_none()) && evidence.linked_table.is_some() {
+                    row.reasons.push("in-module vptr disagrees with linked-image dispatch table".into());
                 }
-                let conditional = evidence.linked_exports.iter().any(|link| link.vptr_immutable_post_ctor);
-                if decisive && matches!(ptr, Vptr::Module(_)) {
-                    if conditional {
-                        row.reasons.push("vptr_immutable_post_ctor violated: in-module vptr disagrees with linked factory".into());
-                    } else if evidence.linked_table.is_some() {
-                        row.reasons.push("in-module vptr disagrees with linked-image dispatch table".into());
-                    }
-                }
-                // External captures have no library identity or relocation base.
-                // A synthetic window is not a runtime address.
-                if conditional && matches!(ptr, Vptr::External(_)) { gap = true; }
                 if let Some(word) = word {
                     if !linked && !unknown_mode && dst.is_some() && !matches(word) || excludes && !site.targets.contains(&word) {
                         if decisive { row.reasons.push(format!("vptr disagrees with recorded dispatch slot target {word}")); }
@@ -428,6 +416,11 @@ fn compare<'a>(index: &Index, trace: &'a Trace, selected: Option<(Pc,&IndirectRe
         for &(table, slot) in &f.method_slots {
             audit.methods.insert((table, i64::from(slot) * word), f.entry);
         }
+        for table in &f.installed_tables {
+            for (slot, &target) in table.targets.iter().enumerate() {
+                audit.methods.insert((table.base, slot as i64 * word), target);
+            }
+        }
         for site in f.indirect_sites.iter().flatten() {
             if let Some(src) = site.source && let Some(s) = sites.get_mut(&src.1) { s.indirect.push((f, site)); }
         }
@@ -452,8 +445,8 @@ fn compare<'a>(index: &Index, trace: &'a Trace, selected: Option<(Pc,&IndirectRe
                 && let Some(&(f, site)) = candidates.indirect.iter().find(|(f, site)| f.entry == owner && witness.matches(site)
                     && site.completeness == Completeness::Open && context.is_none_or(|c| site.source.is_some_and(|p| p.0 == c)))
                 && explained.insert((owner, source, site.block)) {
-                audit.charge(f.diagnostics.len())?;
-                let loss = FlowLoss::for_site(site, &f.diagnostics);
+                audit.charge(f.flow_losses.len())?;
+                let loss = FlowLoss::for_site(site, &f.flow_losses);
                 let missing = loss.as_ref().map(|l| crate::why::indirect::premise(l.blocker))
                     .unwrap_or("Establish a static reaching definition for the observed transfer; no narrower derivation was recorded.");
                 result.open_sites.push(json!({"source":source,"owner":owner,"block":site.block,"frontier":loss,
@@ -507,6 +500,7 @@ pub(super) fn write(index: &Index, trace: &Trace, json: bool, out: &mut impl Wri
                 Witness::CallSample { .. } | Witness::VptrSample { .. } => serde_json::to_writer(&mut *out, &row.witness).map_err(|e| e.to_string())?,
             }
             if let Some(owner) = row.owner { write!(out, " in {owner}").map_err(|e| e.to_string())?; }
+            if let Some(premise) = row.assumed_live_vptr { write!(out, " [{premise}]").map_err(|e| e.to_string())?; }
             for reason in row.reasons { write!(out, ": {reason}").map_err(|e| e.to_string())?; }
             writeln!(out).map_err(|e| e.to_string())?;
         }

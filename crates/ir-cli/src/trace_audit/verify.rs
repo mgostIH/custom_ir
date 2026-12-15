@@ -62,6 +62,8 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
                 && s.writer == w.function && Some(s.store) == w.source)
                 || f.fresh_stores.iter().any(|s| s.receiver_offset == offset && s.table == table && Some(s.source) == w.source
                     && s.block == w.block && s.instruction == w.instruction)
+                || evidence.installed.is_some() && f.installations.iter().any(|s| s.stamp.offset == offset
+                    && s.stamp.table == table && Some(s.stamp.store) == w.source && s.block == w.block && s.instruction == w.instruction)
         });
     }
     let blocked = |reason| Verdict::BlockedBy { blocker: Block::Other(reason), pc: site.source, coordinate: "site" };
@@ -118,7 +120,10 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
     json!({"provenance":"observed-runtime", "verdicts":verdicts,
         "chain":{"entry":owner,"source":site.source,"origin":site.origin,"reason":site.reason,
             "load_source":evidence.load_source,"slot":evidence.slot,"active_conditions":evidence.conditions,
-            "vptr_immutable_post_ctor":evidence.vptr_immutable_post_ctor,"freshness":evidence.fresh,
+            "freshness":evidence.fresh,
+            "installed_load":evidence.installed,
+            "installed_return":evidence.installed.as_ref().and_then(|load|load.producer(index)),
+            "stability_premise":evidence.conditions.observed_vptr_stability.then_some(ir_index::InstalledLoad::PREMISE),
             "linked_table":evidence.linked_table,"linked_exports":evidence.linked_exports,
             "parameter_table":evidence.parameter_table,"writer_accounting":evidence.writer_accounting,
             "fat_pointer":evidence.fat_pointer,"boot_memory":evidence.boot_memory,"frontier":loss}})

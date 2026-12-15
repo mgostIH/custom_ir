@@ -77,6 +77,47 @@ struct Linking {
     code_entries: BTreeSet<ir_analysis::Pc>,
 }
 
+impl Linking {
+    fn prune_overlaps(&mut self, mut conflicting: BTreeSet<u64>) {
+        // Both records are suspect if independently published prefixes overlap.
+        let mut extent: Option<(u64, u64)> = None;
+        for table in self.tables.values() {
+            let end = table.base + u64::from(table.bits / 8) * table.targets.len() as u64;
+            if let Some((base, past)) = extent && table.base < past {
+                conflicting.extend([base, table.base]);
+                if end <= past { continue; }
+            }
+            extent = Some((table.base, end));
+        }
+        self.tables.retain(|base, _| !conflicting.contains(base));
+    }
+
+    fn admit_factories(&mut self, semantic: &mut SemanticContract, abi: &Abi<'_>) {
+        for (&binding, (summary, places)) in &mut self.imports {
+            let Some(flow) = &summary.flow else { continue };
+            if flow.installed.is_some() {
+                if let Some(p) = ir_index::InstalledProducer::place(binding.into(), flow, places[0], &self.tables, abi) {
+                    semantic.linked_installations.push((binding.into(),p));
+                } else { summary.flow = None; }
+                continue;
+            }
+            if flow.fresh.is_none() { continue; }
+            // All preserved slots belong to a single certificate. If conflicting
+            // prefixes removed any of them, retain the semantic import only.
+            let before = semantic.linked_factories.len();
+            for &stamp in &flow.stamps {
+                let Some((link, ir_index::ExportLane::Fresh(origin))) =
+                    ir_index::LinkedStamp::place(binding.into(), flow, stamp, places[0], &self.tables, abi) else {
+                    semantic.linked_factories.truncate(before);
+                    summary.flow = None;
+                    break;
+                };
+                semantic.linked_factories.push((link, origin));
+            }
+        }
+    }
+}
+
 fn read_index(path: &Path, jobs: usize) -> Result<Index, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Index::read_with_jobs(std::io::BufReader::new(file), jobs).map_err(|e| format!("{}: {e}", path.display()))
@@ -110,7 +151,6 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
             || library.private_stack_values != assumptions.private_stack_values
             || library.assume_default_mxcsr != assumptions.assume_default_mxcsr
             || library.assume_aligned_loads != assumptions.assume_aligned_loads
-            || library.vptr_immutable_post_ctor != assumptions.vptr_immutable_post_ctor
             || header.view != semantic.view || header.execution_mode != semantic.execution_mode
         {
             return Err(format!("{what}: built under other frame, private-stack or MXCSR contracts than this index"));
@@ -219,17 +259,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
             }
         }
     }
-    // Both records are suspect if independently published prefixes overlap.
-    let mut extent: Option<(u64, u64)> = None;
-    for table in linking.tables.values() {
-        let end = table.base + u64::from(table.bits / 8) * table.targets.len() as u64;
-        if let Some((base, past)) = extent && table.base < past {
-            conflicting.extend([base, table.base]);
-            if end <= past { continue; }
-        }
-        extent = Some((table.base, end));
-    }
-    linking.tables.retain(|base, _| !conflicting.contains(base));
+    linking.prune_overlaps(conflicting);
     for import in imports {
         let mut found = None;
         for (n, (library, index)) in libraries.iter().enumerate() {
@@ -325,6 +355,9 @@ pub(super) fn build(
     if leaf_vtables.is_some() {
         contracts.push("PE leaf-vtable rows: bounded Win64 bodies at receiver-corroborated relocated entries; structural roots are analyzed separately and receiver matches are not exhaustive".into());
     }
+    if options.observed_vptr_stability {
+        contracts.push(ir_index::InstalledLoad::PREMISE.into());
+    }
     if options.index_sat_indirect {
         contracts.push("sat_local: bounded exhaustive SAT projection of unresolved local transfers; targets may overapproximate execution".into());
     }
@@ -370,19 +403,13 @@ pub(super) fn build(
         frame, assume_aligned_loads: options.assume_aligned_loads && matches!(target, Target::Gba),
         assume_default_mxcsr: super::executable::mxcsr(options.assume_default_mxcsr), private_stack_values: build.private_stack_values,
         sat_indirect: options.index_sat_indirect, leaf_vtables: leaf_vtables.is_some(),
-        vptr_immutable_post_ctor: options.vptr_immutable_post_ctor,
+        observed_vptr_stability: options.observed_vptr_stability,
         rtti_catalog_truncated: rtti_truncated, ..Default::default()
     };
-    if options.vptr_immutable_post_ctor {
-        contracts.push("L3 vptr_immutable_post_ctor: opaque helpers and unrelated aliases preserve installed RTTI slots and visible constructor-initialized lifetime counter balances on live objects; corroboration only".into());
-        semantic.immutable_vtables = objects.iter().filter(|o| o.provenance == Some(ir_index::ObjectProvenance::Rtti)).map(|o| o.base).collect();
-        semantic.immutable_vtables.sort_unstable();
-        semantic.immutable_vtables.dedup();
-    }
     semantic.declared = ir_index::driver::declaration_identities(&declared, &allocators);
     semantic.allocators = allocators.iter().map(|(&entry, &op)| (entry.into(), op)).collect();
     semantic.proved = ir_index::driver::receipt_identities(&options.proved);
-    let linking = link(&links, &semantic, extent, &imports, build.jobs)?;
+    let mut linking = link(&links, &semantic, extent, &imports, build.jobs)?;
     if declared.is_empty() && linking.libraries.iter().any(|library| library.declared) {
         contracts.push(whole::DECLARED_BODY_CONTRACT.into());
     }
@@ -395,23 +422,7 @@ pub(super) fn build(
             provenance: Some(ir_index::ObjectProvenance::Export),
         }));
     }
-    for (&binding, (summary, places)) in &linking.imports {
-        let Some(flow) = summary.flow.as_ref() else { continue };
-        if semantic.assumptions.vptr_immutable_post_ctor && flow.vptr_immutable_post_ctor {
-            let [stamp] = flow.stamps.as_slice() else { return Err("invalid conditional factory".into()) };
-            let Some((link, None)) = ir_index::LinkedStamp::place(binding.into(), flow, *stamp, places[0]) else {
-                return Err("unplaced conditional export".into());
-            };
-            semantic.conditional_imports.push(link);
-        }
-        if flow.fresh.is_none() { continue; }
-        for &stamp in &flow.stamps {
-            let Some((link, Some(origin))) = ir_index::LinkedStamp::place(binding.into(), flow, stamp, places[0]) else {
-                return Err("unplaced fresh export".into());
-            };
-            semantic.linked_factories.push((link, origin));
-        }
-    }
+    linking.admit_factories(&mut semantic, abi);
     semantic.linked_exports = linking.libraries;
     let header = Header { semantic_contract: semantic, contracts };
     ir_index::driver::header_preflight(&header, project)?;
@@ -425,6 +436,8 @@ pub(super) fn build(
     build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);
     build.linked_sources = Some(&linking.sources);
     build.linked_tables = Some(&linking.tables);
+    let import_bindings = options.observed_vptr_stability.then(|| imports.iter().map(|i| i.at).collect());
+    build.observed_vptr_stability = import_bindings.as_ref();
     build.dispatch_data = dispatch_data;
     build.numeric_readonly = decode_admission.numeric_readonly;
     let object_bases: BTreeSet<_> = objects.iter().map(|o| o.base).filter(|&addr| {
@@ -436,8 +449,6 @@ pub(super) fn build(
     build.object_bases = Some(&object_bases);
     build.data_ranges = data_ranges;
     build.memory_regions = &header.semantic_contract.memory_regions;
-    build.immutable_vtables = &header.semantic_contract.immutable_vtables;
-    build.vptr_immutable_post_ctor = header.semantic_contract.assumptions.vptr_immutable_post_ctor;
     build.initial_data = initial_data;
     build.leaf_vtables = leaf_vtables;
     build.layout_loader = layout_loader;
@@ -528,8 +539,9 @@ pub(super) fn build(
             if row.failure.is_none() {
                 row.merge_method_slots(&mut leaf.method_slots, leaf.method_slots_truncated);
             }
-            let writer = leaf.writer.source.expect("structural entry has a sourced vptr store");
-            row.diagnostics.push(format!("pe-leaf-vtable: table={:#x} slot={:#x} vptr-store={:#x} body-end={:#x}",
+            let writer = leaf.writer.source.expect("structural entry has a sourced store");
+            let (kind, store) = if leaf.writer.parameter.is_some() { ("callback", "copy-store") } else { ("vtable", "vptr-store") };
+            row.diagnostics.push(format!("pe-leaf-{kind}: table={:#x} slot={:#x} {store}={:#x} body-end={:#x}",
                 leaf.table, leaf.writer.base, writer.1, leaf.end));
         }
         if !products.dispatch_tables.is_empty() {
@@ -551,6 +563,13 @@ pub(super) fn build(
             f.name.clone_from(name);
         }
     }
+    for row in &mut functions {
+        if let Some(p) = &mut row.installed_return
+            && let Some(flow) = products.exports.get(&Address::from(row.entry)).and_then(|s| s.flow.as_deref())
+            && flow.installed.is_some() {
+            p.bind_prefix(flow, &products.dispatch_tables);
+        }
+    }
     let exports = options.index_exports.then(|| {
         let mut symbols: Vec<Export> = exports.into_iter().map(|export| Export {
             summary: export.entry.and_then(|entry| products.exports.get(&Address::from(entry)).cloned()), ..export
@@ -562,6 +581,7 @@ pub(super) fn build(
     let linked_bases: BTreeSet<_> = functions.iter().flat_map(|row| row.indirect_sites.iter().flatten())
         .flat_map(|site| site.evidence.linked_table.into_iter().chain(site.evidence.linked_exports.iter().map(|e| e.stamp.table)))
         .chain(exports.iter().flat_map(|exports| exports.tables.iter()).map(|table| table.base))
+        .chain(header.semantic_contract.linked_installations.iter().flat_map(|(_,p)| p.stamps.iter().map(|s| s.table)))
         .collect();
     let linked_dispatch: Vec<_> = linking.tables.into_values().filter(|table| linked_bases.contains(&table.base)).collect();
     let needed: BTreeSet<_> = linked_dispatch.iter().flat_map(|table| table.targets.iter().copied()).collect();
@@ -601,6 +621,7 @@ fn reconcile_leaves<'a>(tables: &mut Vec<DispatchTable>,
     });
     for flow in flows {
         flow.stamps.retain(|stamp| tables.binary_search_by_key(&stamp.table, |t| t.base).is_ok());
+        if flow.stamps.is_empty() { flow.installed = None; }
         flow.sync_preserved_slots();
     }
 }
@@ -613,8 +634,39 @@ fn failed_leaf_truncates_slots_and_invalidates_empty_stamps() {
     let mut tables = vec![layout(0x1000, vec![first, failed, later]), layout(0x2000, vec![failed, later])];
     let stamp = |table| Stamp { register: 0, returned: true, offset: 0, writer: first, store: first, table,
         stack_frame: false, open_call_preservation: false };
-    let mut flow = ExportFlow { entry: first, vptr_immutable_post_ctor: false, stamps: vec![stamp(0x1000), stamp(0x2000)], extents: vec![], fresh: None };
+    let mut flow = ExportFlow { entry: first, stamps: vec![stamp(0x1000), stamp(0x2000)], extents: vec![], fresh: None, installed: None };
     reconcile_leaves(&mut tables, [&mut flow].into_iter(), |pc| pc != failed);
     assert_eq!(tables, [layout(0x1000, vec![first])]);
     assert_eq!(flow.stamps, [stamp(0x1000)]);
+}
+
+#[test]
+fn conflicting_prefix_drops_whole_factory_but_preserves_the_import() {
+    use ir_analysis::{Pc, codeptr::flow::{ExportFlow, Stamp}, memory::Freshness};
+    let abi = &arch_x86::WIN64;
+    let mut linking = Linking::default();
+    let mut semantic = SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());
+    let place = Placement { start: 0, end: 0x1000, window: 0x2000 };
+    let entry = Pc(0, 0x80);
+    let good = Stamp { returned: true, register: 0, writer: entry, store: entry, table: 0x200, offset: 0,
+        stack_frame: false, open_call_preservation: false };
+    for (base, count) in [(0x2200, 1), (0x2300, 2), (0x2308, 1)] {
+        linking.tables.insert(base, DispatchTable { base, bits: 64, big_endian: false, targets: vec![Pc(0, 0x2500); count] });
+    }
+    let (partial, valid) = (Pc(0, 0x100), Pc(0, 0x110));
+    for binding in [partial, valid] {
+        let mut stamps = vec![good];
+        if binding == partial { stamps.push(Stamp { offset: 8, table: 0x300, ..good }); }
+        let mut summary = ExportSummary::opaque_declared(abi);
+        summary.flow = Some(Box::new(ExportFlow { entry, stamps, extents: vec![], installed: None, fresh: Some(Freshness {
+            allocator: Pc(0, 0x40), bits: 64, register: 0, min_bytes: 32, depth: 1, aliases: 0,
+            nullable: false, fresh_unaliased: true, fresh_except_escaped_to: None,
+        }) }));
+        linking.imports.insert(binding.into(), (summary, vec![place]));
+    }
+    linking.prune_overlaps(BTreeSet::new());
+    linking.admit_factories(&mut semantic, abi);
+    assert_eq!(linking.imports[&Address::from(partial)].0, ExportSummary::opaque_declared(abi));
+    assert!(linking.imports[&Address::from(valid)].0.flow.as_ref().is_some_and(|f| f.fresh.is_some()));
+    assert!(matches!(semantic.linked_factories.as_slice(), [(link, _)] if link.binding == valid && link.stamp.table == 0x2200));
 }

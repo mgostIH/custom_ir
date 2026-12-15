@@ -1510,6 +1510,7 @@ struct IndexMetadata<'a> {
     view: &'static str,
     contracts_sha256: &'a str,
     contracts_count: usize,
+    observed_vptr_stability: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     contracts: Option<&'a [String]>,
 }
@@ -1518,6 +1519,7 @@ impl<'a> IndexMetadata<'a> {
     fn new(header: &'a Header, contracts_sha256: &'a str, full: bool) -> Self {
         let semantic = &header.semantic_contract;
         Self { sha1: &semantic.sha1, isa: &semantic.isa, abi: &semantic.abi, view: semantic.view.as_str(),
+            observed_vptr_stability: semantic.assumptions.observed_vptr_stability,
             contracts_sha256, contracts_count: header.contracts.len(), contracts: full.then_some(header.contracts.as_slice()) }
     }
 }

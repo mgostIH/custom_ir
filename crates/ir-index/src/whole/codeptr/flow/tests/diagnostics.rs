@@ -14,8 +14,59 @@ fn frontier(item: CatalogEntry, block: BlockId, capped: bool) -> Result<(FlowLos
         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
     if capped { joined.records.get_mut(&owner).expect("owner")[0].evidence.writers_truncated = true; }
     resolve(&[item], &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
-    let notes = joined.leaf_relays.remove(&owner).expect("site diagnostics");
-    Ok((FlowLoss::for_site(&joined.records[&owner][0], &notes).expect("frontier"), notes))
+    let notes = joined.leaf_relays.remove(&owner).unwrap_or_default();
+    Ok((FlowLoss::for_site(&joined.records[&owner][0], &joined.losses[&owner]).expect("frontier").clone(), notes))
+}
+
+#[test]
+fn unmapped_big_endian_words_report_origins_without_admitting_targets() {
+    let owner = at(0x100);
+    let cell = 0xffff_ffff_8000_1000;
+    let mut reader = collected();
+    for (i,bytes) in [4,8].into_iter().enumerate() {
+        let block = BlockId(i as u32);
+        reader.sources.insert(block, at(owner.pc + i as u64 * 4).into());
+        reader.facts.sites.push(IndirectSite { block, transfer:Some(Transfer::Context(owner.context)),
+            conditions:Default::default(), extension:None, origin:Some(Origin::Field(ir_analysis::codeptr::Location::cell(cell,bytes,true))) });
+    }
+    let items = BTreeMap::from([(owner,reader)]);
+    let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(),0),
+        &|_| true, &|_| false, None, &|_| Default::default(), &BTreeMap::new(), None, None);
+    diagnose_unmapped(&mut joined,&items,&arch_mips::O32);
+    let losses = &joined.losses[&owner];
+    assert_eq!(losses[0].coordinate,Some(cell));
+    assert_eq!(losses[0].blocker,Blocker::MutableRegistrationLookup);
+    assert_eq!(losses[1].blocker,Blocker::UnsupportedWidth);
+    assert!(joined.records[&owner].iter().all(|r| r.completeness == Completeness::Open && r.targets.is_empty()));
+}
+
+#[test]
+fn writable_only_and_unmapped_dispatch_share_slot_diagnostics() -> Result<(),String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let owner = at(0x100);
+    let mut reader = collected();
+    for (i,width) in [Width::B64,Width::B32].into_iter().enumerate() {
+        let block = BlockId(i as u32);
+        reader.sources.insert(block,at(owner.pc+i as u64).into());
+        reader.facts.sites.push(IndirectSite { block, transfer:Some(Transfer::Context(owner.context)),
+            conditions:Default::default(),extension:None,origin:Some(Origin::Slot { offset:24,
+                access:Access { width,endian:Endian::Little,align:1 },vptr:None,linked_table:None }) });
+    }
+    let items = BTreeMap::from([(owner,reader)]);
+    let abi = &arch_x86::WIN64;
+    for mapped in [false,true] {
+        let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
+            &|_| true,&|_| false,mapped.then_some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
+        if mapped {
+            let body = local(owner,"call 0:bv32, 1:bv64, next\nnext: ret",&image)?;
+            resolve(&[body],&items,&mut joined,abi,&image,Some(&image),None,&|_| Default::default(),
+                Transport { all_image_roots:true,..Default::default() });
+        } else { diagnose_unmapped(&mut joined,&items,abi); }
+        let losses = &joined.losses[&owner];
+        assert_eq!((losses[0].field,losses[0].blocker),(Some(24),Blocker::UnvalidatedTablePrefix));
+        assert_eq!((losses[1].field,losses[1].blocker),(Some(24),Blocker::UnsupportedWidth));
+    }
+    Ok(())
 }
 
 #[test]
@@ -88,7 +139,7 @@ fn global_work_and_capacity_failures_never_drop_their_tags() -> Result<(), Strin
     let loss = work.failure(&row, &query, result.is_none());
     assert_eq!((loss.owner, loss.at_block, loss.instruction, loss.receiver.as_deref(), loss.field),
         (at(1).into(), Some(0), None, Some("entry:r1"), Some(query.offset)));
-    assert_eq!(FlowLoss::for_site(&row, &[loss.encode()]).expect("budget frontier").budget.as_deref(), Some("work"));
+    assert_eq!(FlowLoss::for_site(&row, &[loss]).expect("budget frontier").budget.as_deref(), Some("work"));
     let catalog = [local(at(2), "call 0:bv32, 3:bv64, out\nout: ret", &image)?, local(at(3), "ret", &image)?];
     let prefixes = BTreeMap::new();
     let world = test_world(&catalog, &image, &prefixes);
@@ -116,7 +167,7 @@ fn global_work_and_capacity_failures_never_drop_their_tags() -> Result<(), Strin
     ] {
         let tag = capacity_limit(edges, writers, leaves, site).expect("limit");
         let loss = FlowLoss::limited(&row, at(1).into(), tag);
-        assert_eq!(FlowLoss::for_site(&row, &[loss.encode()]).expect("budget frontier").budget.as_deref(), Some(expected));
+        assert_eq!(FlowLoss::for_site(&row, &[loss]).expect("budget frontier").budget.as_deref(), Some(expected));
     }
     Ok(())
 }
@@ -167,13 +218,13 @@ fn exhausted_store_addresses_cannot_supply_fallback_aliases_or_payloads() -> Res
         let point = At { block: BlockId(id as u32), index: store.index };
         assert!(matches!(store.address_loss, Some((SliceFailure::Budget(tag), _)) if tag == reason));
         assert!(store.address.is_none() && store.value.is_none() && store.local.is_none());
-        assert!(!body.conditional.contains_key(&point) && !body.store_bases.contains_key(&point));
+        assert!(!body.conditional.contains_key(&point));
     }
     Ok(())
 }
 
 #[test]
-fn guarded_jump_factory_notes_use_the_published_block_for_both_walks() -> Result<(), String> {
+fn guarded_jump_factory_notes_use_the_published_block() -> Result<(), String> {
     let owner = at(0x100);
     let image = ReadOnlyImage::new(&[])?;
     let catalog = [local(owner, "call 0:bv32, 0x200:bv64, guard
@@ -200,14 +251,11 @@ fn guarded_jump_factory_notes_use_the_published_block_for_both_walks() -> Result
     transport.facts.rejections.insert((owner, BlockId(0)), "fresh escape".into());
     let abi = &arch_x86::WIN64;
     resolve(&catalog, &items, &mut joined, abi, &image, None, None, &|_| Default::default(), transport);
-    immutable::apply(&catalog, &BTreeMap::from([(owner, 0)]), &[0x4000], &mut joined, &items, abi,
-        &Default::default(), &BTreeMap::new());
     let site = &joined.records[&owner][0];
     assert_eq!((site.block, site.completeness), (Some(1), Completeness::Open));
     let f = FunctionSummary { diagnostics: joined.leaf_relays.remove(&owner).expect("notes"), ..Default::default() };
     let notes = f.site_rejections(site);
     assert!(notes.iter().any(|d| d.contains("fresh escape")), "{notes:?}");
-    assert!(notes.iter().any(|d| d.contains("immutable no_export_summary")), "{notes:?}");
     Ok(())
 }
 
@@ -249,8 +297,8 @@ fn loss_emission_keeps_the_first_sites_in_inventory_order() -> Result<(), String
         reason: (id % 2 == 0).then(|| "join_budget_capped".into()), targets: Vec::new(), evidence: Default::default(),
     }).collect());
     resolve(&[], &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
-    let notes = &joined.leaf_relays[&owner];
-    assert!(notes.iter().filter_map(|line| FlowLoss::parse(line)?.block).eq(0..cap as u32));
+    let notes = &joined.losses[&owner];
+    assert!(notes.iter().filter_map(|loss| loss.block).eq(0..cap as u32));
     Ok(())
 }
 
@@ -351,7 +399,7 @@ fn all_rejections_are_byte_identical_on_cold_parallel_and_reused_sccs() -> Resul
         assert!(has(0x2000,"stack-reject bb0 exposed"), "{:?}", row(0x2000).diagnostics);
         let budget = row(0x3000);
         let site = &budget.indirect_sites.as_ref().expect("budget inventory")[0];
-        let loss = FlowLoss::for_site(site, &budget.diagnostics).expect("budget loss");
+        let loss = FlowLoss::for_site(site, &budget.flow_losses).expect("budget loss");
         assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some("operand_depth")));
         assert!(has(0x4000,"factory-reject bb1 fresh escape"), "{:?}", row(0x4000).diagnostics);
         let consumer = row(0x4000);

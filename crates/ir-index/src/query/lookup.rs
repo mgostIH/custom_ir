@@ -743,9 +743,14 @@ impl Index {
             }
             writeln!(out)?;
         }
-        writeln!(out, "  diagnostics ({}):", f.diagnostics.len())?;
+        writeln!(out, "  diagnostics ({}):", f.diagnostics.len() + f.flow_losses.len())?;
         for diagnostic in &f.diagnostics {
             writeln!(out, "    {diagnostic}")?;
+        }
+        for loss in &f.flow_losses {
+            write!(out, "    value-flow-open ")?;
+            serde_json::to_writer(&mut *out, loss)?;
+            writeln!(out)?;
         }
         Ok(())
     }

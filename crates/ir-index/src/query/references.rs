@@ -86,6 +86,7 @@ impl Reference {
                 if matches!(edge.kind, EdgeKind::IndirectAbi | EdgeKind::IndirectLinked | EdgeKind::IndirectInitialData) {
                     merged.open_call_preservation |= c.open_call_preservation;
                     merged.stack_frame |= c.stack_frame;
+                    merged.observed_vptr_stability |= c.observed_vptr_stability;
                 }
                 merged.linked_library |= c.linked_library;
                 merged.declared_body |= c.declared_body;

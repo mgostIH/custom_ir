@@ -46,7 +46,7 @@ impl Slice<'_, '_> {
             let &(at, i) = params.get(&pending[cursor])?;
             cursor += 1;
             if at == BlockId(0) || t.f.blocks[at.0 as usize].params[i].width != t.abi.pointer_width { return None; }
-            for &prev in &t.pred[at.0 as usize] {
+            for &prev in arms::parents(t, at, self.route) {
                 self.spend(1)?;
                 let term = &t.f.blocks[prev.0 as usize].term;
                 for edge in term.edges().filter(|e| e.block == at && taken(term, e)) {
@@ -115,10 +115,7 @@ impl Local<'_> {
         let inst = self.defining(value)?;
         let [Operand::Value(base), Operand::Imm(k)] = inst.args.as_slice() else { return None };
         if *base != root || k.width() != self.abi.pointer_width { return None; }
-        let shift = 64 - k.width().bits();
-        let delta = ((k.low_u64() << shift) as i64) >> shift;
-        if matches!(inst.op, Op::Binary(Binary::Add)) { Some(delta) }
-        else if matches!(inst.op, Op::Binary(Binary::Sub)) { delta.checked_neg() }
-        else { None }
+        if !matches!(inst.op, Op::Binary(Binary::Add | Binary::Sub)) { return None; }
+        displaced(0, &inst.op, k.width(), k.low_u64())
     }
 }

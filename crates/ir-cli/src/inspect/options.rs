@@ -24,7 +24,6 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 or a relocatable PE (default: its preferred image base)
   --assume-default-mxcsr         ELF/PE only: assume exception masks set, DAZ/FTZ off and reserved MXCSR
                                 bits clear at each modeled SSE instruction; RC and flags stay dynamic
-  --vptr-immutable-post-ctor    ELF/PE index only: assume RTTI vptr stability after construction (L3)
   --index-exports               ELF/PE index only: record each exported function's summary for images
                                 that call it (an export table after the rows)
   --link NAME=INDEX             ELF/PE only (repeatable): take the exports INDEX records for calls bound to
@@ -51,6 +50,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
   --index FILE                  Enrich brief/pseudo with matched index evidence (report only)
   --root-only                   Print only root bodies; with --index, do not lift nonroot bodies
+  --observed-vptr-stability     ELF/PE index: assume live installed vptrs survive imports and nonzero
+                                virtual calls; corroboration only, never exhaustive or fresh
   --index-sat-indirect           Opt in to bounded SAT closure where static index discovery gets stuck.
                                 Requires a complete projection; targets may overapproximate execution
   --emit-ir                     Text: list the selected L1 before type inference. Report formats: include annotated IR
@@ -114,7 +115,7 @@ pub(crate) struct Options {
     pub root_only: bool,
     pub index: ir_index::driver::IndexOptions,
     pub index_sat_indirect: bool,
-    pub vptr_immutable_post_ctor: bool,
+    pub observed_vptr_stability: bool,
     pub index_file: Option<PathBuf>,
     pub project: Option<ir_analysis::project::Project>,
     /// Built after image validation, shared by independent reports for that image.
@@ -235,7 +236,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--assume-default-mxcsr" => options.assume_default_mxcsr = true,
             "--use-summaries" => options.use_summaries = true,
             "--index-sat-indirect" => options.index_sat_indirect = true,
-            "--vptr-immutable-post-ctor" => options.vptr_immutable_post_ctor = true,
+            "--observed-vptr-stability" => options.observed_vptr_stability = true,
             "--index-exports" => options.index_exports = true,
             "--link" => {
                 let raw = value()?;
@@ -366,8 +367,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if (options.index_exports || !options.links.is_empty()) && !executable {
         return Err("--index-exports and --link require --elf or --pe".into());
     }
-    if options.vptr_immutable_post_ctor && (!executable || options.index.index_out.is_none()) {
-        return Err("--vptr-immutable-post-ctor requires an ELF or PE index build".into());
+    if options.observed_vptr_stability && (!executable || options.index.index_out.is_none()) {
+        return Err("--observed-vptr-stability requires ELF or PE and --index-all/--index-out".into());
     }
     if options.index_exports && options.index.index_out.is_none() {
         return Err("--index-exports requires --index-all/--index-out".into());

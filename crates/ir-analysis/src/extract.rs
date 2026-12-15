@@ -58,6 +58,8 @@ pub struct CodeFacts<'a> {
     /// Indirect terminators `(function, canonical block)` proved to have no feasible
     /// target: never taken, so they require nothing of their target.
     pub dead: &'a dyn Fn(Address, BlockId) -> bool,
+    /// Canonical machine exits proved using the catalog's bounded link loans.
+    pub bounded_returns: Option<&'a BTreeMap<Address, Box<[BlockId]>>>,
     /// A declaration replaced the lifted body at this entry.
     pub declared_body: &'a dyn Fn(Address) -> bool,
     /// Analysis of this body may rely on a declared callee, directly or below.

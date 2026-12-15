@@ -47,6 +47,29 @@ impl CallFacts {
         let direct: BTreeSet<_> = calls.into_iter().filter(|e| e.kind.is_direct()).map(|e| (e.source, e.target)).collect();
         if !self.direct.is_sorted_by(|a,b| a.0 < b.0) || self.direct.iter().any(|&(block,target,source)|
             block >= row.blocks || source.is_some_and(|pc| !direct.contains(&(pc,target)))) { return Err(error()); }
+        // Folds get first claim on the target budget, in block order. Only
+        // a function with more folds than the entire budget can have an
+        // empty capped companion row. Such a row proves no crossing.
+        let mut folds = 0;
+        if joined && !self.direct.is_empty() && row.indirect_sites.iter().flatten().any(|site| {
+            if site.kind != crate::SiteKind::ComputedCall { return false; }
+            let Some(block) = site.block else { return false };
+            let Ok(i) = self.direct.binary_search_by_key(&block, |s| s.0) else { return false };
+            let (_,target,source) = self.direct[i];
+            if site.source != source || site.origin != crate::SiteOrigin::Constant { return true; }
+            if folds == crate::whole::MAX_FUNCTION_EDGES {
+                return site.completeness != crate::Completeness::Open || !site.targets.is_empty()
+                    || site.evidence.derivation.is_some() || site.reason.as_deref() != Some("target_budget_capped");
+            }
+            folds += 1;
+            site.evidence.derivation != Some(crate::TargetDerivation::FoldedCall) || site.targets != [target]
+        }) { return Err(error()); }
+        // Once folds occupy the whole budget, no other site (including
+        // an installed load) can retain an edge.
+        if folds == crate::whole::MAX_FUNCTION_EDGES && row.indirect_sites.iter().flatten().any(|site|
+            !site.targets.is_empty() && site.evidence.derivation != Some(crate::TargetDerivation::FoldedCall)) {
+            return Err(error());
+        }
         if self.computed.is_empty() && self.redirects.is_empty() { return Ok(()); }
         let (arch, abi) = model.ok_or_else(error)?;
         let blocks = (joined && !self.computed.is_empty()).then(|| Self::blocks(row.indirect_sites.as_deref().unwrap_or_default()));
@@ -182,7 +205,8 @@ impl Vptr {
     /// The table prefix may be absent, or too short. Absence isn't exclusion.
     pub fn recorded_target(self, index: &crate::Index, slot: crate::DispatchSlot) -> Option<crate::Pc> {
         let Self::Module(base) = self else { return None };
-        crate::dispatch::layout(&index.exports.as_ref()?.tables, base)?.slot(slot.offset)
+        crate::dispatch::layout(&index.linked_dispatch, base)
+            .or_else(|| crate::dispatch::layout(&index.exports.as_ref()?.tables, base))?.slot(slot.offset)
     }
 }
 

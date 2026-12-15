@@ -8,10 +8,10 @@ use super::super::CatalogEntry;
 use crate::{CallEdge, CodePtrConditions, Completeness, EdgeKind, FieldWriter, FunctionSummary,
     IndirectRecord, PlaceRoot, SiteKind};
 use arch_common::Abi;
-use ir_analysis::codeptr::{IndirectSite, InitialRead, Origin, Transfer, flow::{At, Base, Body, Path, Store}};
+use ir_analysis::codeptr::{IndirectSite, InitialRead, Origin, Transfer, flow::{At, Base, Block, Body, Path, Store}};
 use ir_analysis::codeptr::flow::{Blocker, SliceFailure};
 use crate::FlowLoss;
-use ir_analysis::memory::{Object, Root};
+use ir_analysis::memory::{Object, Root, Span, native};
 use ir_core::{ast::{Access, BlockId, Endian, RegId, Width}, provenance::Address};
 use ir_passes::ReadOnlyImage;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,12 +19,12 @@ use std::collections::{BTreeMap, BTreeSet};
 mod constructor;
 mod fresh;
 mod heap;
+mod installed;
 mod linked;
 mod registry;
 mod rejection;
 mod writers;
 mod pairs;
-pub(in crate::whole) mod immutable;
 pub(in crate::whole) use linked::Transport;
 
 const MAX_ALTERNATIVES: usize = 16;
@@ -34,7 +34,7 @@ const MAX_IMAGE_WORK: usize = 1 << 26;
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
-enum Mutant { Argument, Field, Invocation, StrongUpdate, PartialStore, Retirement, Freshness, HomeExtent }
+enum Mutant { Field, Invocation, StrongUpdate, PartialStore, Freshness, HomeExtent, Retirement, Replacement, SecondaryBase, NullReturn, Prefix }
 
 #[cfg(test)]
 thread_local! {
@@ -115,7 +115,6 @@ impl Evidence {
 
     fn reason(self, dispatch: bool) -> &'static str {
         if self.fresh.is_some() { return "fresh_object_declared_contract"; }
-        if self.linked.is_some_and(|s| s.vptr_immutable_post_ctor) { return "linked_factory_vptr_immutable_post_ctor"; }
         if self.linked.is_some() { return "linked_export_stamp_assuming_fields_unchanged"; }
         if self.registration.is_some() && !dispatch { return "registration_flow_assuming_fields_unchanged"; }
         if self.container.is_some() { "container_flow_assuming_elements_unchanged" }
@@ -214,51 +213,34 @@ enum WriteRoot { Unknown, OpaqueCall, Static, Entry(RegId) }
 struct WriteSummary {
     conditions: CodePtrConditions,
     roots: BTreeMap<WriteRoot, Option<BTreeSet<Span>>>,
+    installs_receiver: bool,
 }
 
-// Signed representative of a native displacement. Subtract before
-// reducing: adjacent byte ranges may straddle either signed endpoint.
-fn native(n: i128, width: Width) -> i64 {
-    if width == Width::B32 { i64::from(n as i32) } else { n as i64 }
+impl WriteSummary {
+    fn unaccounted(&self) -> bool {
+        self.roots.contains_key(&WriteRoot::Unknown) || self.roots.contains_key(&WriteRoot::OpaqueCall)
+    }
+    fn opaque_constructor(&self) -> bool {
+        self.installs_receiver && self.unaccounted()
+    }
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct Span {
-    start: i128,
-    bytes: u64,
-    indexed: bool,
+fn bind_span(span: Span, path: Path, width: Width) -> Option<(WriteRoot, Option<Span>)> {
+    let span = span.extend(path.offset, path.index.stride, path.index.last);
+    match path.base {
+        Base::Entry(reg) => Some((WriteRoot::Entry(reg), Some(span.relative(width)))),
+        Base::Static(base) => Some((WriteRoot::Static, span.at(base, width))),
+        Base::Load(_) | Base::Result(..) => None,
+    }
 }
 
-impl Span {
-    fn scalar(offset: i64, bits: u16) -> Self {
-        Self { start: i128::from(offset), bytes: u64::from(bits.div_ceil(8)), indexed: false }
-    }
+// A linear walk inspects only the unique predecessor. Fan-out walks must
+// pay for every edge, including duplicates and branches pruned later.
+enum Walk { Chain, Branches }
 
-    fn fits(self, base: u64, width: Width) -> bool {
-        let start = i128::from(base) + self.start;
-        start >= 0 && start + i128::from(self.bytes) <= 1i128 << width.bits()
-    }
-
-    fn overlaps(self, other: Self, width: Width) -> bool {
-        let delta = i128::from(native(other.start - self.start, width));
-        delta < i128::from(self.bytes) && -delta < i128::from(other.bytes)
-    }
-
-    fn bind(mut self, path: Path, width: Width) -> Option<(WriteRoot, Option<Self>)> {
-        self.start += i128::from(path.offset);
-        self.bytes += u64::from(path.index.stride) * u64::from(path.index.last);
-        self.indexed |= path.index.stride != 0;
-        match path.base {
-            Base::Entry(reg) => {
-                self.start = i128::from(native(self.start, width));
-                Some((WriteRoot::Entry(reg), Some(self)))
-            }
-            Base::Static(base) => {
-                self.start += i128::from(base);
-                Some((WriteRoot::Static, self.fits(0, width).then_some(self)))
-            }
-            Base::Load(_) | Base::Result(..) => None,
-        }
+impl Walk {
+    fn cost(self, block: &Block) -> usize {
+        1 + block.stores.len() + match self { Self::Chain => 0, Self::Branches => block.predecessors.len() }
     }
 }
 
@@ -286,6 +268,7 @@ struct World<'a, 'i, 'data> {
     loader: Option<leaf::LeafVtables<'a>>,
     premises: &'a dyn Fn(Address) -> CodePtrConditions,
     this: RegId,
+    args: &'a [RegId],
     width: Width,
     links: linked::Bindings<'a>,
 }
@@ -324,7 +307,7 @@ impl World<'_, '_, '_> {
                     if let Some(address) = store.address { join_conditions(&mut conditions, address.conditions.into()); }
                     if store.local.is_none() {
                         let (root, span) = store.address
-                            .and_then(|addr| Span::scalar(0, store.access.width.bits()).bind(addr, self.width))
+                            .and_then(|addr| bind_span(Span::scalar(0, store.access.width.bits()), addr, self.width))
                             .unwrap_or((WriteRoot::Unknown, None));
                         effects.push((owner, root, span));
                     }
@@ -345,6 +328,9 @@ impl World<'_, '_, '_> {
                     } else if let Base::Static(table) = value.base && self.prefixes.contains_key(&table)
                         && self.vptr_field(object.offset) && (object.base == Base::Entry(self.this) || matches!(object.base, Base::Result(..)))
                     {
+                        if object.base == Base::Entry(self.this) {
+                            self.writes.get_mut(&owner).expect("catalogued body").installs_receiver = true;
+                        }
                         let bucket = self.anchors.entry(table).or_insert_with(|| Some(Vec::new()));
                         let Some(set) = bucket else { continue };
                         if set.len() == MAX_SITE_WORK { *bucket = None; continue; }
@@ -357,6 +343,20 @@ impl World<'_, '_, '_> {
                 }
             }
             self.writes.get_mut(&owner).expect("catalogued body").conditions = conditions;
+        }
+        // Include direct helpers wrapping an explicit release or resize.
+        // Imported callees need not be present in the local caller index.
+        if !self.links.retiring.is_empty() {
+            let mut pending = Vec::new();
+            for (&owner, &(body,_)) in &self.bodies {
+                if body.blocks.iter().any(|b| b.callee.is_some_and(|t| self.links.retiring.contains(&t)))
+                    && self.links.retiring.insert(owner) { pending.push(owner); }
+            }
+            while let Some(owner) = pending.pop() {
+                for &(caller,_) in self.callers.get(&owner).into_iter().flatten() {
+                    if self.links.retiring.insert(caller) { pending.push(caller); }
+                }
+            }
         }
         // Propagate novel effects all the way through forwarding wrappers.
         // Binding an argument to a constant changes its coordinate to
@@ -382,7 +382,7 @@ impl World<'_, '_, '_> {
                             let summary = self.writes.get_mut(&caller).expect("catalogued caller");
                             join_conditions(&mut summary.conditions, arg.conditions.into());
                             match effect {
-                                Some(span) => span.bind(arg, self.width),
+                                Some(span) => bind_span(span, arg, self.width),
                                 None => match arg.base {
                                     Base::Entry(r) => Some((WriteRoot::Entry(r), None)),
                                     Base::Static(_) => Some((WriteRoot::Static, None)),
@@ -396,18 +396,21 @@ impl World<'_, '_, '_> {
                 }
             }
         }
-        // Close premises separately: a wrapper may add no new spans, or
-        // have hit its span cap before a conditional binding was seen.
+        // Close premises and receiver installations separately: a wrapper
+        // may add no new spans or have saturated its write inventory.
         let mut pending: Vec<_> = self.writes.iter().filter_map(|(&owner, summary)|
-            summary.conditions.abi().then_some(owner)).collect();
+            (summary.conditions.abi() || summary.installs_receiver).then_some(owner)).collect();
         while let Some(owner) = pending.pop() {
             let Some(callers) = self.callers.get(&owner) else { continue };
-            let conditions = self.writes[&owner].conditions;
-            for &(caller, _) in callers {
+            let callee = &self.writes[&owner];
+            let (conditions,installs) = (callee.conditions,callee.installs_receiver);
+            for &(caller, id) in callers {
                 let summary = self.writes.get_mut(&caller).expect("catalogued caller");
-                let before = summary.conditions;
+                let before = (summary.conditions,summary.installs_receiver);
                 join_conditions(&mut summary.conditions, conditions);
-                if summary.conditions != before { pending.push(caller); }
+                summary.installs_receiver |= installs && self.bodies[&caller].0.blocks[id.0 as usize]
+                    .argument(self.this).is_some_and(|p| p.base == Base::Entry(self.this));
+                if (summary.conditions,summary.installs_receiver) != before { pending.push(caller); }
             }
         }
         // Any function whose modeled effects (including through direct callees)
@@ -421,11 +424,14 @@ impl World<'_, '_, '_> {
                 self.rebound.insert(owner);
             }
         }
+        // Omitted ELF prefixes could contain any of the admitted methods.
+        // Mark membership incomplete without discarding independent stores.
+        let truncated_members = self.loader.is_none() && self.tables.len() > crate::dispatch::MAX_TABLES;
         // Unlike the family scan, never look past an unvalidated prefix word.
         for (&table, anchors) in &self.anchors {
             let run = &self.prefixes[&table];
             if run.words.len() < 2 { continue; }
-            let Some(anchors) = anchors else {
+            let Some(anchors) = anchors.as_ref().filter(|_| !truncated_members) else {
                 for &member in &run.words {
                     if self.bodies.contains_key(&member) { self.members.insert(member, None); }
                 }
@@ -501,15 +507,32 @@ impl World<'_, '_, '_> {
     }
 
     fn enter_result(&self, d: Demand, block: BlockId, reg: RegId, work: &mut Work) -> Option<()> {
+        if work.check_return {
+            work.reached_return = !d.possible_alias_write;
+            return Some(());
+        }
         if work.exporting && d.possible_alias_write { return Some(()); }
         let call = &self.bodies[&d.owner].0.blocks[block.0 as usize];
         let Some(callee) = call.callee else { return work.stop(d, At::end(block), Blocker::ExternalBoundary) };
+        // A rejected forwarding suffix cannot be bypassed by following
+        // legacy return coordinates down to the same installed child.
+        if d.depth != 0 && d.possible_alias_write && self.links.local.contains_key(&callee) {
+            return work.stop(d, At::end(block), Blocker::InterveningCallClobber);
+        }
         let Some(&(body, row)) = self.bodies.get(&callee) else {
             if self.linked_stamp(call, Some(reg), d, work)? { return Some(()); }
             return work.stop(d, At::end(block), Blocker::ExternalBoundary);
         };
         if row.effects_mode.is_some() || row.returns_mode.is_some() || row.unmodeled_here {
             return work.stop(d, At::end(block), Blocker::ExternalBoundary);
+        }
+        // A virtual initializer or wrapper suffix rejected by the producer
+        // check is not an ordinary direct return. In particular following a
+        // constructor result past a failed initializer would revive its old
+        // table despite an intervening replacement through another formal.
+        if d.count == 1 && !self.links.local.contains_key(&callee) && body.return_paths.iter().any(|path|
+            matches!(path.value.base, Base::Result(..)) && path.route.iter().any(|id| body.blocks[id.0 as usize].indirect_call)) {
+            return work.stop(d, At::end(block), Blocker::InterveningCallClobber);
         }
         if d.depth >= MAX_CALLS { return work.limit("call_depth", &d, At::end(block)); }
         let mut next = d;
@@ -628,8 +651,15 @@ impl World<'_, '_, '_> {
         if d.depth != 0 {
             d.depth -= 1;
             let (caller, block) = d.bindings[d.depth].take()?;
-            if let Some(next) = self.apply_call(d, caller, block, reg) { work.push(next)?; }
-            else { work.stop(Demand { owner: caller, ..d }, At::end(block), Blocker::MissingCallerBinding)?; }
+            if let Some(next) = self.apply_call(d, caller, block, reg) {
+                // A returning constructor can supply its own final store,
+                // but an unaccounted call precludes inheriting older bytes.
+                if d.count != 0 && reg == self.this && matches!(next.value.base, Base::Result(..))
+                    && self.writes[&d.owner].opaque_constructor() {
+                    return work.stop(next, At::end(block), Blocker::InterveningCallClobber);
+                }
+                work.push(next)?;
+            } else { work.stop(Demand { owner: caller, ..d }, At::end(block), Blocker::MissingCallerBinding)?; }
             return Some(());
         }
         if work.exporting { return Some(()); }
@@ -688,8 +718,7 @@ impl World<'_, '_, '_> {
             let mut id = exit;
             let mut child = None;
             loop {
-                let b = &body.blocks[id.0 as usize];
-                work.charge(1 + b.stores.len(), &parent, At::end(id))?;
+                let b = work.slice(body, &parent, At::end(id), Walk::Chain)?;
                 if b.clobber.is_some() { continue 'exit; }
                 for store in b.stores.iter().rev() {
                     work.examine(store);
@@ -755,9 +784,9 @@ impl World<'_, '_, '_> {
         Some(())
     }
 
-    fn preserves_result(&self, call: &ir_analysis::codeptr::flow::Block, base: Base, offset: i64, work: &mut Work) -> Option<bool> {
+    fn preserves_result(&self, call: &Block, base: Base, offset: i64, work: &mut Work) -> Option<bool> {
         let Some((_, row)) = call.callee.and_then(|a| self.bodies.get(&a)) else { return Some(false) };
-        if !row.immutable_barrier() { return Some(false); }
+        if !row.immutable_barrier() || self.links.retiring.contains(&row.entry.into()) { return Some(false); }
         let exporting = std::mem::replace(&mut work.exporting, true);
         let probe = self.coordinate(call, base, offset, work);
         work.exporting = exporting;
@@ -780,7 +809,7 @@ impl World<'_, '_, '_> {
         let offset = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
         #[cfg(test)]
         let offset = if ignoring(Mutant::Field) { d.fields[0] } else { offset };
-        if let Base::Static(base) = d.value.base && !Span::scalar(offset, self.width.bits()).fits(base, self.width) {
+        if let Base::Static(base) = d.value.base && Span::scalar(offset, self.width.bits()).at(base, self.width).is_none() {
             return work.stop(d, d.at, Blocker::UnknownAddressStore);
         }
         // A setter's entry-relative coordinate can still name a registry
@@ -791,8 +820,7 @@ impl World<'_, '_, '_> {
         let mut visited = BTreeSet::new();
         let mut fallback = None;
         'path: while let Some((at, mut killed, mut local_defs)) = pending.pop() {
-            let b = &body.blocks[at.block.0 as usize];
-            work.charge(1 + b.stores.len() + b.predecessors.len(), &d, at)?;
+            let b = work.slice(body, &d, at, Walk::Branches)?;
             if !visited.insert((at, killed, local_defs.clone())) {
                 if b.predecessors.contains(&at.block) { work.stop(d, at, Blocker::LoopCarriedSummary)?; }
                 continue;
@@ -806,7 +834,7 @@ impl World<'_, '_, '_> {
             let definition = if let Base::Load(point) = d.value.base && point.block == at.block {
                 Some(point.index)
             } else { None };
-            for store in b.stores.iter().rev().filter(|s| s.index < at.index) {
+            for store in b.stores_before(at.index).iter().rev() {
                 if definition.is_some_and(|index| store.index <= index) { break; }
                 work.examine(store);
                 // Exported stamps carry no disjointness premise. A caller
@@ -821,7 +849,7 @@ impl World<'_, '_, '_> {
                     continue 'path;
                 };
                 if let Base::Static(base) = address.base
-                    && !Span::scalar(address.offset, store.access.width.bits()).fits(base, self.width) {
+                    && Span::scalar(address.offset, store.access.width.bits()).at(base, self.width).is_none() {
                     work.stop(d, At { index: store.index, ..at }, Blocker::UnknownAddressStore)?;
                     continue 'path;
                 }
@@ -903,7 +931,7 @@ impl World<'_, '_, '_> {
                         // transitively closed writes all bind to disjoint bytes
                         // of this very receiver. Ordinary heap probes also
                         // allow different roots; that is insufficient here.
-                        let linked = body.blocks[origin.0 as usize].callee.is_some_and(|c| self.links.stamps.contains_key(&c));
+                        let linked = work.check_return || body.blocks[origin.0 as usize].callee.is_some_and(|c| self.links.stamps.contains_key(&c));
                         d.possible_alias_write = !(work.exporting || linked)
                             || d.value.index.stride != 0
                             || !self.preserves_result(call, d.value.base, offset, work)
@@ -1122,13 +1150,17 @@ struct Work {
     publications: usize,
     lookup: Option<i64>,
     exporting: bool,
+    check_return: bool,
+    reached_return: bool,
+    installed: Option<crate::InstalledLoad>,
     conditions: CodePtrConditions,
 }
 
 impl Work {
     fn new(remaining: usize) -> Self {
         Self { remaining, fuel_tag: "work", pending: Vec::new(), tables: BTreeMap::new(), exhausted: None, stop: None,
-            publications: 0, lookup: None, exporting: false, conditions: Default::default() }
+            publications: 0, lookup: None, exporting: false, conditions: Default::default(),
+            check_return:false, reached_return:false, installed:None }
     }
 
     fn for_site(image_remaining: usize) -> Self {
@@ -1203,6 +1235,12 @@ impl Work {
         self.spend(n).or_else(|| self.out_of_fuel(d, at))
     }
 
+    fn slice<'a>(&mut self, body: &'a Body, d: &Demand, at: At, walk: Walk) -> Option<&'a Block> {
+        let block = &body.blocks[at.block.0 as usize];
+        self.charge(walk.cost(block), d, at)?;
+        Some(block)
+    }
+
     fn push(&mut self, demand: Demand) -> Option<()> {
         self.charge(1, &demand, demand.at)?;
         self.pending.push(demand);
@@ -1241,14 +1279,60 @@ fn admitted(row: &IndirectRecord) -> bool {
 fn site_for<'a>(item: &'a Collected, row: &IndirectRecord) -> Option<&'a IndirectSite> {
     let block = BlockId(row.block?);
     match row.kind {
-        SiteKind::TrampolineCall => None,
-        SiteKind::ComputedCall => item.facts.sites.iter().find(|site| site.block == block),
+        SiteKind::ComputedCall | SiteKind::TrampolineCall => item.facts.sites.iter().find(|site| site.block == block),
         SiteKind::IndirectJump => {
             let mut matching = item.discovery.jumps.iter().filter(|jump| jump.block == Some(block) && jump.source == row.source);
             let residual = matching.next()?.residual?;
             if matching.next().is_some() { return None; }
             item.facts.tail_sites.iter().find(|site| site.block == residual)
         }
+    }
+}
+
+/// Without immutable data the value-flow solver cannot supply candidates.
+/// Keep the local origin frontier from the canonical transfer inventory.
+/// Location already accounts for load extension and byte order: the word
+/// of a sign-extended ABI is narrower than its register.
+pub(in crate::whole) fn diagnose_unmapped(joined: &mut Joined, collected: &BTreeMap<Address, Collected>, abi: &Abi<'_>) {
+    for (&owner, rows) in &joined.records {
+        for row in rows.iter().filter(|row| row.completeness == Completeness::Open).take(crate::flow_loss::MAX_PER_FUNCTION) {
+            let origin = collected.get(&owner).and_then(|item| site_for(item, row)).and_then(|s| s.origin.as_ref());
+            let mut loss = FlowLoss::new(row, owner.into(), Blocker::UnresolvedReceiver);
+            if let Some(tag) = admission_limit(row) {
+                loss = FlowLoss::limited(row, owner.into(), tag);
+            } else {
+                classify_unmapped(&mut loss,origin,row.origin,abi);
+            }
+            joined.losses.entry(owner).or_default().push(loss);
+        }
+    }
+}
+
+fn classify_unmapped(loss: &mut FlowLoss, origin: Option<&Origin>, kind: crate::SiteOrigin, abi: &Abi<'_>) {
+    let width = abi.pointer_displacement.word_width(abi.pointer_width);
+    match origin {
+        Some(Origin::Field(loc) | Origin::Table { location:loc,.. }) => {
+            loss.coordinate = Some(loc.base);
+            loss.blocker = if u16::from(loc.bytes) != width.bits()/8 { Blocker::UnsupportedWidth }
+                else if matches!(origin,Some(Origin::Table { .. })) { Blocker::UnvalidatedTablePrefix }
+                else { Blocker::MutableRegistrationLookup };
+            if let Some(b) = loss.block { loss.point(At::end(BlockId(b)),Some(Base::Static(loc.base))); }
+        }
+        Some(Origin::Slot { offset,access,.. }) => {
+            loss.field = Some(*offset);
+            loss.blocker = if access.width == width { Blocker::UnvalidatedTablePrefix } else { Blocker::UnsupportedWidth };
+        }
+        Some(Origin::Parameter(reg)) => {
+            loss.blocker = Blocker::MissingCallerBinding;
+            loss.receiver = Some(format!("entry:r{}",reg.0));
+        }
+        Some(Origin::ParameterTable(table)) => {
+            loss.blocker = Blocker::MissingCallerBinding;
+            loss.receiver = Some(format!("entry:r{}",table.register.0));
+            loss.field = Some(table.offset);
+        }
+        _ if kind == crate::SiteOrigin::Table => loss.blocker = Blocker::UnvalidatedTablePrefix,
+        _ => {}
     }
 }
 
@@ -1338,9 +1422,7 @@ impl World<'_, '_, '_> {
     }
 
     fn static_callback_unwritten(&self, table: u64, offset: i64, proof: &mut Evidence) -> bool {
-        let mut slot = Span::scalar(offset, self.width.bits());
-        if !slot.fits(table, self.width) { return false; }
-        slot.start += i128::from(table);
+        let Some(slot) = Span::scalar(offset, self.width.bits()).at(table, self.width) else { return false };
         for summary in self.writes.values() {
             proof.include(summary.conditions);
             let Some(writes) = summary.roots.get(&WriteRoot::Static) else { continue };
@@ -1374,6 +1456,11 @@ impl World<'_, '_, '_> {
         // membership in a truncated suffix nor a raw executable word suffices.
         if let Some(loader) = self.loader {
             let run = self.prefixes.get(&table)?;
+            #[cfg(test)]
+            if ignoring(Mutant::Prefix) {
+                let raw = self.image.read(slot,query.access)?.low_u64();
+                return Some((Address {pc:raw,context:owner.context},None));
+            }
             if run.words.len() < 2 { return None; }
             let &target = run.words.get(index as usize)?;
             if target.context != owner.context { return None; }
@@ -1385,18 +1472,28 @@ impl World<'_, '_, '_> {
             if !proof.installation || (loader.word)(slot) != Some(target) { return None; }
             return Some((target, Some((loader.leaf_end)(target)?)));
         }
-        if !self.tables.contains(&table) { return None; }
-        let mut answer = None;
-        for i in 0..=index.max(1) {
-            let address = table.checked_add(i * bytes)?;
-            if i != 0 && self.tables.contains(&address) { return None; }
-            let raw = self.image.read(address, query.access)?.low_u64();
-            let target = Address { pc: raw, context: owner.context };
-            if !known(target) { return None; }
-            if index == i { answer = Some(target); }
-        }
-        answer.map(|target| (target, None))
+        // Every candidate, including an over-budget one, participates in
+        // the family. Only admitted prefixes can supply dispatch words.
+        let target = *self.prefixes.get(&table)?.words.get(index as usize)?;
+        (target.context == owner.context && known(target)).then_some((target,None))
     }
+}
+
+fn immutable_prefix(table: u64, access: Access, abi: &Abi<'_>, image: &ReadOnlyImage<'_>,
+    ranges: &[(u64,u64)], bases: Option<&BTreeSet<u64>>, admit: impl Fn(u64,Address)->bool) -> Vec<Address> {
+    let end = ranges.partition_point(|&(start,_)| start <= table).checked_sub(1)
+        .map(|i| ranges[i].1).filter(|&end| table < end);
+    if !ranges.is_empty() && end.is_none() { return Vec::new(); }
+    let next = bases.and_then(|b| b.range((std::ops::Bound::Excluded(table),std::ops::Bound::Unbounded)).next().copied());
+    let limit = end.into_iter().chain(next).min().map_or(1u128 << abi.pointer_width.bits(),u128::from);
+    let step = u64::from(access.width.bits()/8);
+    (0..=crate::dispatch::MAX_WORDS).map_while(|slot| {
+        let at = table.checked_add(step * slot as u64)?;
+        if u128::from(at) + u128::from(step) > limit { return None; }
+        let raw = image.read(at,access)?.low_u64();
+        let target = (abi.code_pointer)(raw)?;
+        (admit(at,target) && (access.width != abi.pointer_width || target.pc == raw)).then_some(target)
+    }).collect()
 }
 
 pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mut Joined, abi: &Abi<'_>,
@@ -1413,6 +1510,16 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
     }
     for item in &mut *catalog {
         let row = &mut item.wire;
+        row.installations.sort_unstable();
+        row.installations.dedup();
+        for installation in &row.installations {
+            let base = installation.stamp.table;
+            if let Err(i) = row.installed_tables.binary_search_by_key(&base, |t| t.base) {
+                let targets = joined.prefixes[&base].words.iter().take(crate::dispatch::MAX_WORDS)
+                    .copied().map(crate::Pc::from).collect();
+                row.installed_tables.insert(i, crate::DispatchTable { base, bits:word.bits(), big_endian:false, targets });
+            }
+        }
         row.fresh_stores.sort_unstable_by_key(crate::FreshStore::key);
         row.fresh_stores.dedup_by_key(|s| s.key());
         row.callback_stores.sort_unstable();
@@ -1433,21 +1540,9 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
                 row.method_slots_truncated = true;
                 continue;
             }
-            let prefix = prefixes.entry(table).or_insert_with(|| {
-                let end = options.data_ranges.partition_point(|&(start, _)| start <= table).checked_sub(1)
-                    .map(|i| options.data_ranges[i].1).filter(|&end| table < end);
-                if !options.data_ranges.is_empty() && end.is_none() { return Default::default(); }
-                let next = options.object_bases.and_then(|bases| bases.range((std::ops::Bound::Excluded(table),
-                    std::ops::Bound::Unbounded)).next().copied());
-                let limit = end.into_iter().chain(next).min().map_or(1u128 << abi.pointer_width.bits(), u128::from);
-                (0..=crate::dispatch::MAX_WORDS).map_while(|slot| {
-                    let at = table.checked_add(step * slot as u64)?;
-                    if u128::from(at) + u128::from(step) > limit { return None; }
-                    let raw = image.read(at, store.access)?.low_u64();
-                    let target = (abi.code_pointer)(raw)?;
-                    (indices.contains_key(&target) || joined.leaf_vtables.contains_key(&target)).then_some(target)
-                }).collect::<Vec<_>>().into()
-            });
+            let prefix = prefixes.entry(table).or_insert_with(|| immutable_prefix(table,store.access,abi,image,
+                options.data_ranges,options.object_bases,|_,target| indices.contains_key(&target)
+                    || joined.leaf_vtables.contains_key(&target)).into());
             if prefix.len() < 2 { continue; }
             // Truncation of this table concerns its omitted *targets*, not
             // the constructor which stores the table's base.
@@ -1461,20 +1556,6 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
         }
         row.receiver_stamps.sort_unstable();
         row.receiver_stamps.dedup();
-    }
-    // A dispatch on a secondary object may be witnessed by a bound
-    // site even when it did not supply a leaf or constructor. Its checked
-    // loader prefix can certify membership, not another installation.
-    if options.vptr_immutable_post_ctor {
-        for site in joined.records.values().flatten() {
-            if let Some(bound) = crate::ownership::BoundMethod::from_site(site) {
-                for method in bound {
-                    if let Some(run) = joined.prefixes.get(&method.table) {
-                        prefixes.entry(method.table).or_insert_with(|| std::borrow::Cow::Borrowed(&run.words));
-                    }
-                }
-            }
-        }
     }
     // Two adjacent table starts may have no intervening null word.
     let mut admitted = BTreeSet::new();
@@ -1492,11 +1573,7 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
             } else if let Some(leaf) = joined.leaf_vtables.get_mut(&target) {
                 (&mut leaf.method_slots, &mut leaf.method_slots_truncated)
             } else { continue };
-            // Intermediate bound methods can use a secondary table even
-            // when only the outer receiver is rooted in RTTI.
-            let limit = if options.vptr_immutable_post_ctor { crate::MAX_RTTI_METHOD_SLOTS }
-                else { crate::MAX_METHOD_SLOTS };
-            if slot < crate::dispatch::MAX_WORDS && slots.len() < limit {
+            if slot < crate::dispatch::MAX_WORDS && slots.len() < crate::MAX_METHOD_SLOTS {
                 slots.push((table, slot as u16));
             } else { *truncated = true; }
         }
@@ -1517,12 +1594,25 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
         .filter_map(|item| Some((Address::from(item.wire.entry), (item.flow.as_ref()?, &item.wire)))).collect();
     let rejected: BTreeMap<_, _> = catalog.iter().filter(|item| item.flow.is_none() && item.flow_rejection != "no_body")
         .map(|item| (Address::from(item.wire.entry), item.flow_rejection)).collect();
-    let tables = collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)).collect();
+    let tables: BTreeSet<_> = collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)).collect();
+    if loader.is_none() && abi.pointer_displacement.word_width(abi.pointer_width) == abi.pointer_width
+        && !crate::dispatch::word_format(abi).1 {
+        let bytes = abi.pointer_width.bits()/8;
+        let access = Access {width:abi.pointer_width,endian:Endian::Little,align:bytes};
+        for &table in tables.iter().take(crate::dispatch::MAX_TABLES) {
+            if !table.is_multiple_of(u64::from(bytes)) { continue; }
+            let mut words = immutable_prefix(table,access,abi,image,transport.data_ranges,transport.object_bases,
+                |slot,target| (slot == table || !tables.contains(&slot)) && collected.contains_key(&target));
+            words.truncate(crate::dispatch::MAX_WORDS);
+            if words.len() >= 2 { joined.prefixes.insert(table,leaf::Run::immutable(words)); }
+        }
+    }
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
-        writes: BTreeMap::new(), links: transport.bind(abi),
-        prefixes: &joined.prefixes, tables, image, initial, loader, premises, this, width: abi.pointer_width };
+        writes: BTreeMap::new(), links: transport.links,
+        prefixes: &joined.prefixes, tables, image, initial, loader, premises, this, args:abi.args, width: abi.pointer_width };
     world.index(catalog);
+    world.producers(abi);
     let registry = if transport.all_image_roots && joined.leaf_vtables.is_empty() {
         registry::Registry::build(&world, catalog, collected, abi)
     } else { registry::Registry::default() };
@@ -1536,7 +1626,12 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     let known = |a| collected.contains_key(&a) || joined.leaf_vtables.contains_key(&a);
     // Keep the original admission set frozen for every demand. A new
     // structural root cannot provide evidence for another demand.
-    let observed = if transport.all_image_roots { writers::Observed::build(&world, abi, &known) } else { Default::default() };
+    let trampolines = transport.evaluations.filter(|_| collected.values().any(|c| {
+        c.facts.sites.iter().any(|s| matches!(s.transfer, Some(Transfer::Trampoline(_))) && matches!(s.origin, Some(Origin::Field(_))))
+    }));
+    let observed = if transport.all_image_roots || trampolines.is_some() {
+        writers::Observed::build(&world, abi, &known, &transport.excluded_copies)
+    } else { Default::default() };
     let mut leaves = BTreeMap::new();
     let mut shapes = BTreeMap::new();
     let mut remaining = MAX_IMAGE_WORK;
@@ -1552,11 +1647,13 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             if let Some(tag) = admission_limit(row) {
                 if row.completeness == Completeness::Open && losses != 0 {
                     losses -= 1;
-                    joined.leaf_relays.entry(owner).or_default().push(FlowLoss::limited(row, owner.into(), tag).encode());
+                    joined.losses.entry(owner).or_default().push(FlowLoss::limited(row, owner.into(), tag));
                 }
                 continue;
             }
-            if row.completeness == Completeness::Corroborated && row.writer_uses_shape_offset()
+            // A shape says nothing about how a direct veneer consumes the
+            // word. Only the trampoline path can certify that transfer.
+            if row.kind != SiteKind::TrampolineCall && row.completeness == Completeness::Corroborated && row.writer_uses_shape_offset()
                 && row.targets.iter().all(|t| row.evidence.writers.iter().any(|w| w.target == *t))
                 && row.evidence.writers.iter().all(|w| w.parameter.is_none())
                 && !row.evidence.writers.is_empty() && row.targets.len() <= MAX_ALTERNATIVES
@@ -1591,7 +1688,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 // The syntactic field join sees literal stores but not copies
                 // or selects. Merge the exact same cell's positive witnesses;
                 // neither producer can close the mutable registry by itself.
-                if row.origin == crate::SiteOrigin::Field && row.evidence.writer_accounting.is_none()
+                if transport.all_image_roots && row.origin == crate::SiteOrigin::Field && row.evidence.writer_accounting.is_none()
                     && let Some(source) = row.source
                     && let Some(site) = site_for(item, row)
                     && let Some((cell, accounting, conditions, crate::ownership::CallbackBasis::Grounded { reader,writers:paths }))
@@ -1607,7 +1704,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     let extra_writers = cell.writers.iter().filter(|w| !row.evidence.writers.iter().any(|old| same(old,w))).count();
                     if row.targets.len() + extra_targets > MAX_ALTERNATIVES || edges + extra_targets > MAX_FUNCTION_EDGES
                         || row.evidence.writers.len() + extra_writers > MAX_WRITERS_PER_SITE
-                        || writers + extra_writers > MAX_WRITERS_PER_FUNCTION { continue; }
+                        || writers + extra_writers > MAX_WRITERS_PER_FUNCTION
+                        || !observed.admit_leaves(cell,&mut leaves,leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len())) { continue; }
                     let before = row.evidence.conditions.abi();
                     join_conditions(&mut row.evidence.conditions, conditions);
                     for &w in &cell.writers {
@@ -1644,6 +1742,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 continue;
             }
             let site = site_for(item, row);
+            let origin = row.origin;
             let mut record = |mut loss: FlowLoss| {
                 if losses == 0 { return; }
                 losses -= 1;
@@ -1692,7 +1791,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                         }
                     }
                 }
-                joined.leaf_relays.entry(owner).or_default().push(loss.encode());
+                if image.is_empty() && loss.budget.is_none() && loss.owner == owner.into() {
+                    classify_unmapped(&mut loss,site.and_then(|s| s.origin.as_ref()),origin,abi);
+                }
+                joined.losses.entry(owner).or_default().push(loss);
             };
             if transport.all_image_roots && let Some(site) = site && let Some(source) = row.source && row.targets.is_empty()
                 && let Some(Origin::Parameter(reg)) = site.origin
@@ -1724,8 +1826,15 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 && let Some((cell, accounting, conditions,basis)) = registry.lookup(owner, site).and_then(|cell| Some((cell, crate::WriterAccounting {
                     field: crate::FieldKey { base: crate::FieldBase::GlobalBase(row.location?), byte_offset: 0 },
                     coverage: crate::WriterCoverage::ClosedImageObserved { initializer: cell.initializer }, installation: None,
-                }, cell.conditions,None))).or_else(|| observed.lookup(&world, owner, site).map(|(c,a,p,b)| (c,a,p,Some(b))))
-                && writers + cell.writers.len() <= MAX_WRITERS_PER_FUNCTION && edges + cell.targets.len() <= MAX_FUNCTION_EDGES {
+                }, cell.conditions,None))).or_else(|| {
+                    if matches!(site.transfer, Some(Transfer::Trampoline(_))) {
+                        observed.trampoline(&world, owner, site, source, item.callbacks.initial_alignment(site.block)?, trampolines?)
+                    } else if transport.all_image_roots {
+                        observed.lookup(&world, owner, site)
+                    } else { None }.map(|(c,a,p,b)| (c,a,p,Some(b)))
+                })
+                && writers + cell.writers.len() <= MAX_WRITERS_PER_FUNCTION && edges + cell.targets.len() <= MAX_FUNCTION_EDGES
+                && observed.admit_leaves(cell,&mut leaves,leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len())) {
                 let before = row.evidence.conditions.abi();
                 join_conditions(&mut row.evidence.conditions, conditions);
                 row.reason = Some(match accounting.coverage {
@@ -1822,7 +1931,9 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             let mut work = Work::for_site(remaining);
             let budget = work.remaining;
             work.lookup = query.lookup.then_some(query.offset);
-            let complete = transport.facts.resolve(&world, &query, &mut work) || world.providers(query.start, &mut work).is_some();
+            let complete = transport.facts.resolve(&world, &query, &mut work)
+                || pair.is_none() && world.installed_query(site,&query,abi,transport.observed_vptr_stability,&mut work)
+                || world.providers(query.start, &mut work).is_some();
             remaining -= budget - work.remaining;
             if !complete {
                 profile.flow_limited += 1;
@@ -1888,7 +1999,12 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 row.evidence.fat_pointer = Some(pair);
                 row.evidence.slot = Some(crate::DispatchSlot { offset: query.offset, vptr: None });
             }
-            row.reason = Some(if pair.is_some() { "separated_fat_pointer" }
+            if let Some(load) = work.installed {
+                row.evidence.slot = Some(crate::DispatchSlot { offset:query.offset,vptr:Some(load.displacement) });
+                row.evidence.installed = Some(Box::new(load));
+            }
+            row.reason = Some(if row.evidence.installed.is_some() { crate::installed::REASON }
+                else if pair.is_some() { "separated_fat_pointer" }
                 else if candidates.values().all(|(_, p, _)| p.reason(query.dispatch) == reason) { reason }
                 else { "value_flow_assuming_fields_unchanged" }.into());
             edges += candidates.len();
@@ -1939,12 +2055,14 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
         }
     }
     world.structural_leaves(&shapes, &mut leaves, &known, leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len()));
+    world.installed_leaves(&mut leaves, &known, leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len()));
     profile.leaf_vtable_roots += leaves.len();
     joined.leaf_vtables.append(&mut leaves);
     if let Some(products) = transport.products {
         transport.facts.publish(products, abi, |table| world.prefixes.contains_key(&table), &mut joined.leaf_relays);
         world.publish(products, collected, &joined.leaf_vtables, &transport.facts, &mut joined.leaf_relays);
     }
+    joined.producers = world.links.local;
 }
 
 #[cfg(test)]

@@ -64,7 +64,7 @@ fn frame_reload_preserves_the_saved_register_premise_but_not_an_exact_size() -> 
         assert_eq!(body.frame_conditions.open_call_preservation, !extra.is_empty());
         let facts = proof(&program, birth(), None)?;
         assert_eq!(facts.returned.map(|o| o.origin.min_bytes), (!guarded).then_some(32));
-        if guarded { assert!(facts.exclusive_results.is_empty() && facts.forwarded.is_none()); }
+        if guarded { assert!(facts.forwarded.is_none()); }
     }
     Ok(())
 }
@@ -697,84 +697,6 @@ fn nested_direct_borrow_propagates_aliases_and_vetoes_publication() -> Result<()
                 else if entry == at(3) { Ok((&inner, function(&leaf).map_err(|_| "parse")?)) } else { Err("load_failed") }
             });
         assert_eq!(result.returned.and_then(|o| o.stamps.first().map(|s| s.0)).map(|s| s.writer), expected.then_some(at(3).into()));
-    }
-    Ok(())
-}
-
-#[test]
-fn only_an_unescaped_exclusive_receiver_separates_constructor_literals() -> Result<(),String> {
-    let abi = &arch_x86::WIN64;
-    let owner = at(10);
-    let ctor = at(2);
-    let method = at(20);
-    for (exclusive, nullable, publish, second, expected) in [
-        (true,false,false,None,true), (false,false,false,None,false), (true,true,false,None,false),
-        (true,false,true,None,false), (true,false,false,Some(true),true), (true,false,false,Some(false),false),
-    ] {
-        let text = format!("{ALLOCATE}
-            {}
-            write_reg[1, bv64] %p
-            call 0:bv32, 2:bv64, read
-          read:
-            %q: bv64 = read_reg[0, bv64]
-            {}
-            %table: bv64 = read_mem[bv64, le, align=1] %q
-            %field: bv64 = add %table, 16:bv64
-            %ptr: bv64 = read_mem[bv64, le, align=1] %field
-            call 0:bv32, %ptr, end
-          end: ret", if publish { "write_mem[bv64, le, align=1] 0x5000:bv64, %p" } else { "" },
-            if second.is_some() {
-                "write_reg[1, bv64] 32:bv64
-                 write_reg[2, bv64] 0:bv64
-                 write_reg[8, bv64] 0:bv64
-                 write_reg[9, bv64] 0:bv64
-                 call 0:bv32, 3:bv64, store
-               store:
-                 %other: bv64 = read_reg[0, bv64]
-                 write_mem[bv8, le, align=1] %other, 0:bv8"
-            } else { "" });
-        let mut caller = local_abi(owner,&text,abi)?;
-        caller.wire.declared = true;
-        caller.direct.extend([(BlockId(0),at(1)),(BlockId(1),ctor)]);
-        if second.is_some() { caller.direct.push((BlockId(2),at(3))); }
-        let mut constructor = local_abi(ctor,&format!("%p: bv64 = read_reg[1, bv64]
-            {STAMP}
-            %flag: bv1 = read_reg[19, bv1]
-            %dest: bv64 = select %flag, 0x6008:bv64, 0x7000:bv64
-            write_mem[bv8, le, align=1] %dest, 0:bv8
-            write_reg[0, bv64] %p
-            ret"),abi)?;
-        constructor.wire.receiver_stamps.push(flow::Stamp { returned:false, register:1, offset:0,
-            table:0x4000, writer:ctor.into(), store:at(3).into(), stack_frame:false, open_call_preservation:false });
-        let mut target = local_abi(method,"ret",abi)?;
-        target.wire.method_slots.push((0x4000,2));
-        let mut catalog = [caller,constructor,target];
-        let indices = BTreeMap::from([(owner,0),(ctor,1),(method,2)]);
-        let mut reader = collected();
-        let block = BlockId(if second.is_some() { 3 } else { 2 });
-        reader.sources.insert(block,owner.into());
-        reader.facts.sites.push(IndirectSite { block, transfer:Some(Transfer::Context(owner.context)),
-            conditions:Default::default(), extension:None, origin:None });
-        let items = BTreeMap::from([(owner,reader)]);
-        let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
-            &|_| true,&|_| false,None,&|_| Default::default(),&BTreeMap::new(),None,None);
-        let mut declared = BTreeMap::from([(at(1),parse("fn @allocator() -> () { entry: ret }")?)]);
-        let mut allocators = BTreeMap::from([(at(1),Allocation::Allocate { bytes:1, count:None, result:0, nullable, zeroed:false, exclusive })]);
-        if let Some(exclusive) = second {
-            declared.insert(at(3),parse("fn @other() -> () { entry: ret }")?);
-            allocators.insert(at(3),Allocation::Allocate { bytes:1, count:None, result:0, nullable:false, zeroed:false, exclusive });
-        }
-        let options = crate::whole::BuildOptions { declared:Some(&declared), declared_allocators:Some(&allocators),
-            immutable_vtables:&[0x4000], frame_contract:FrameContract::AbiPrivateLocals, ..Default::default() };
-        let mut transport = Transport::default();
-        let body = parse(&format!("fn @local() -> () {{ entry: {text} }}"))?;
-        transport.certify(options,abi,&joined,&items,&catalog,&[vec![1],vec![2],vec![0]],&indices,
-            |entry| (entry == owner).then(|| body.clone()));
-        transport.facts.record_checks(&mut catalog,&indices);
-        immutable::apply(&catalog,&indices,&[0x4000],&mut joined,&items,abi,&Default::default(),&BTreeMap::new());
-        let row = &joined.records[&owner][0];
-        assert_eq!(row.targets, if expected { vec![method.into()] } else { vec![] }, "{exclusive} {nullable} {publish} {second:?}");
-        if expected { assert!(row.evidence.conditions.declared_body); }
     }
     Ok(())
 }

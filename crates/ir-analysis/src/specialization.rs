@@ -37,6 +37,12 @@ pub struct RegisterContext<'a, 'image> {
 }
 
 impl RegisterContext<'_, '_> {
+    /// Reachability conditional on one complete tuple, not the union of
+    /// independent single-argument specializations.
+    pub fn invocation(self, f: &Function, arguments: &[Key]) -> Result<ValueAnalysis, String> {
+        let entry: Vec<_> = arguments.iter().copied().map(Key::entry).collect();
+        value::analyze_invocation(f, self.image, &entry, value::CallFacts::default())
+    }
     pub fn analyze(self, f: &Function, key: Option<Key>, frame: Option<&Frame>) -> Result<ValueAnalysis, String> {
         self.analyze_proven(f, key, frame, None, None)
     }

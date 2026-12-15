@@ -102,6 +102,150 @@ fn receiver_word_uses_abi_geometry_and_immutable_boundaries() -> Result<(), Stri
 }
 
 #[test]
+fn installed_immutable_prefix_cannot_cross_adjacent_data() -> Result<(), String> {
+    let table = 0x3000;
+    let bytes = [0x1000u64,0x2000,0x2100].map(u64::to_le_bytes).concat();
+    let spans = [(table,bytes.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    let access = Access {width:Width::B64,endian:Endian::Little,align:8};
+    for (ranges,bases) in [(vec![(table,table+16),(table+16,table+24)],None),
+        (vec![],Some(BTreeSet::from([table+16])))] {
+        let words = immutable_prefix(table,access,&arch_x86::WIN64,&image,&ranges,bases.as_ref(),|_,_| true);
+        assert_eq!(words,[at(0x1000),at(0x2000)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn overflowing_elf_inventory_never_crosses_an_object_boundary() -> Result<(),String> {
+    let owner = at(0x100);
+    let target = at(0x200);
+    let bytes = [owner.pc,target.pc].map(u64::to_le_bytes).concat();
+    let spans = [(0x2000,bytes.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    let catalog = [local(owner,"call 0:bv32, 0x300:bv64, born
+      born:
+        %p: bv64 = read_reg[0, bv64]
+        write_mem[bv64, le, align=1] %p, 0x2000:bv64
+        %table: bv64 = read_mem[bv64, le, align=1] %p
+        %slot: bv64 = add %table, 8:bv64
+        %ptr: bv64 = read_mem[bv64, le, align=1] %slot
+        call 0:bv32, %ptr, end
+      end: ret",&image)?];
+    let mut reader = collected();
+    let block = BlockId(1);
+    reader.sources.insert(block,owner.into());
+    reader.facts.sites.push(IndirectSite {block,transfer:Some(Transfer::Context(owner.context)),
+        conditions:Default::default(),extension:None,origin:None});
+    reader.facts.table_stores.extend((0..=crate::dispatch::MAX_TABLES).map(|i|
+        (Site::Inst(block,1),0x2000+16*i as u64)));
+    let items = BTreeMap::from([(owner,reader),(target,collected())]);
+    let boundary = BTreeSet::from([0x2008]);
+    for cut in [None,Some(&boundary)] {
+        let mut joined = super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
+            &|a| items.contains_key(&a),&|_| false,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
+        resolve(&catalog,&items,&mut joined,&arch_x86::WIN64,&image,None,None,&|_| Default::default(),
+            Transport {object_bases:cut,..Default::default()});
+        let row = &joined.records[&owner][0];
+        if cut.is_some() { assert_eq!(row.completeness,Completeness::Open); }
+        else { assert_eq!(row.targets,[target.into()]); }
+    }
+    Ok(())
+}
+
+#[test]
+fn over_budget_elf_table_must_not_narrow_a_dispatch_family() -> Result<(),String> {
+    let (owner,left,right) = (at(0x100),at(0x200),at(0x300));
+    let high = 0x2000+16*crate::dispatch::MAX_TABLES as u64;
+    let a = [owner.pc,left.pc].map(u64::to_le_bytes).concat();
+    let b = [owner.pc,right.pc].map(u64::to_le_bytes).concat();
+    let spans = [(0x2000,a.as_slice()),(high,b.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    let catalog = [local(owner,&format!("%p: bv64 = read_reg[1, bv64]
+        %cond: bv1 = read_reg[8, bv1]
+        br_if %cond, left, right
+      left:
+        write_mem[bv64, le, align=1] %p, 0x2000:bv64
+        jump use
+      right:
+        write_mem[bv64, le, align=1] %p, {high}:bv64
+        jump use
+      use:
+        %table: bv64 = read_mem[bv64, le, align=1] %p
+        %slot: bv64 = add %table, 8:bv64
+        %ptr: bv64 = read_mem[bv64, le, align=1] %slot
+        call 0:bv32, %ptr, end
+      end: ret"),&image)?];
+    for overflow in [false,true] {
+        let mut reader = collected();
+        let block = BlockId(3);
+        reader.sources.insert(block,owner.into());
+        reader.facts.sites.push(IndirectSite {block,transfer:Some(Transfer::Context(owner.context)),
+            conditions:Default::default(),extension:None,origin:None});
+        reader.facts.table_stores.extend([(Site::Inst(BlockId(1),0),0x2000),(Site::Inst(BlockId(2),0),high)]);
+        if overflow {
+            reader.facts.table_stores.extend((1..crate::dispatch::MAX_TABLES).map(|i|
+                (Site::Inst(BlockId(1),0),0x2000+16*i as u64)));
+        }
+        let items = BTreeMap::from([(owner,reader),(left,collected()),(right,collected())]);
+        let mut joined = super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
+            &|a| items.contains_key(&a),&|_| false,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
+        resolve(&catalog,&items,&mut joined,&arch_x86::WIN64,&image,None,None,&|_| Default::default(),Transport::default());
+        let row = &joined.records[&owner][0];
+        if overflow {
+            assert_eq!(row.completeness,Completeness::Open);
+            assert!(row.targets.is_empty());
+        } else { assert_eq!(row.targets,[left.into(),right.into()]); }
+    }
+    Ok(())
+}
+
+#[test]
+fn over_budget_elf_members_cannot_narrow_shared_method_dispatch() -> Result<(),String> {
+    let (owner,left,right) = (at(0x100),at(0x200),at(0x300));
+    let high = 0x2000+16*crate::dispatch::MAX_TABLES as u64;
+    let a = [owner.pc,left.pc].map(u64::to_le_bytes).concat();
+    let b = [owner.pc,right.pc].map(u64::to_le_bytes).concat();
+    let spans = [(0x2000,a.as_slice()),(high,b.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    let ctor = |pc,table| local(at(pc),&format!("%p: bv64 = read_reg[1, bv64]
+        write_mem[bv64, le, align=1] %p, {table}:bv64
+        ret"),&image);
+    let catalog = [ctor(1,0x2000)?,ctor(2,high)?,local(owner,"%p: bv64 = read_reg[1, bv64]
+        %table: bv64 = read_mem[bv64, le, align=1] %p
+        %slot: bv64 = add %table, 8:bv64
+        %ptr: bv64 = read_mem[bv64, le, align=1] %slot
+        call 0:bv32, %ptr, end
+      end: ret",&image)?];
+    for overflow in [false,true] {
+        let mut reader = collected();
+        let block = BlockId(0);
+        reader.sources.insert(block,owner.into());
+        reader.facts.sites.push(IndirectSite {block,transfer:Some(Transfer::Context(owner.context)),
+            conditions:Default::default(),extension:None,origin:None});
+        let mut items = BTreeMap::from([(owner,reader),(left,collected()),(right,collected())]);
+        for (pc,table) in [(1,0x2000),(2,high)] {
+            let mut item = collected();
+            item.facts.table_stores.push((Site::Inst(block,1),table));
+            items.insert(at(pc),item);
+        }
+        if overflow {
+            items.get_mut(&at(1)).expect("constructor").facts.table_stores.extend(
+                (1..crate::dispatch::MAX_TABLES).map(|i| (Site::Inst(block,1),0x2000+16*i as u64)));
+        }
+        let mut joined = super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
+            &|a| items.contains_key(&a),&|_| false,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
+        resolve(&catalog,&items,&mut joined,&arch_x86::WIN64,&image,None,None,&|_| Default::default(),Transport::default());
+        let row = &joined.records[&owner][0];
+        if overflow {
+            assert_eq!(row.completeness,Completeness::Open);
+            assert!(row.targets.is_empty());
+        } else { assert_eq!(row.targets,[left.into(),right.into()]); }
+    }
+    Ok(())
+}
+
+#[test]
 fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<(), String> {
     let (owner, constructor, wrapper, method) = (at(0x100), at(0x200), at(0x300), at(0x400));
     let bytes = [owner.pc, method.pc].map(u64::to_le_bytes).concat();
@@ -171,7 +315,7 @@ fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<
             assert_eq!(capped.profile.uncorroborated, 0);
             assert_eq!(capped.records[&owner][0].completeness, Completeness::Open);
             assert!(capped.records[&owner][0].targets.is_empty());
-            assert_eq!(FlowLoss::for_site(&capped.records[&owner][0], &capped.leaf_relays[&owner]).expect("target cap").budget.as_deref(), Some("target_edge_cap"));
+            assert_eq!(FlowLoss::for_site(&capped.records[&owner][0], &capped.losses[&owner]).expect("target cap").budget.as_deref(), Some("target_edge_cap"));
             items.get_mut(&owner).expect("reader").facts.sites[0].origin = None;
         }
         resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, Some(loader), &|_| Default::default(), Transport::default());
@@ -256,7 +400,7 @@ fn registration_cell_is_bound_to_the_actual_not_another_global() -> Result<(), S
     ];
     let bodies = catalog.iter().map(|item| (Address::from(item.wire.entry), (item.flow.as_ref().expect("L1 slice"), &item.wire))).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
-        links: Default::default(),
+        links: Default::default(), args:arch_x86::WIN64.args,
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
         writes: BTreeMap::new(),
         prefixes: &BTreeMap::new(), tables: BTreeSet::new(), image: &image, initial: None, loader: None,
@@ -301,7 +445,7 @@ fn sibling_fields_remain_separate_and_an_unknown_child_does_not_inherit_the_pare
     ];
     let bodies = catalog.iter().map(|item| (Address::from(item.wire.entry), (item.flow.as_ref().expect("L1 slice"), &item.wire))).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
-        links: Default::default(),
+        links: Default::default(), args:arch_x86::WIN64.args,
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
         writes: BTreeMap::new(),
         prefixes: &BTreeMap::new(), tables: BTreeSet::new(), image: &image, initial: None, loader: None,
@@ -334,7 +478,7 @@ fn test_world_width<'a, 'i>(catalog: &'a [CatalogEntry], image: &'a ReadOnlyImag
     prefixes: &'a BTreeMap<u64, leaf::Run>, width: Width) -> World<'a, 'i, 'i> {
     let bodies = catalog.iter().filter_map(|item| Some((Address::from(item.wire.entry), (item.flow.as_ref()?, &item.wire)))).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
-        links: Default::default(),
+        links: Default::default(), args:arch_x86::WIN64.args,
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(), writes: BTreeMap::new(),
         prefixes, tables: BTreeSet::new(), image, initial: None, loader: None,
         premises: &|_| Default::default(), this: RegId(1), width };
@@ -1331,7 +1475,7 @@ fn wrapping_static_actual_is_unknown_on_32_bit_direct_and_forwarded_edges() -> R
     let span = Span::scalar(0x10000000, 32);
     for width in [Width::B32, Width::B64] {
         world.width = width;
-        let (_, bound) = span.bind(actual, width).expect("static binding");
+        let (_, bound) = bind_span(span, actual, width).expect("static binding");
         assert_eq!(bound.is_none(), width == Width::B32);
         let probe = world.coordinate(call, Base::Static(0x02000000), 0, &mut Work::new(MAX_SITE_WORK));
         assert!(matches!((width, probe), (Width::B32, Some(Probe::Conflict)) | (Width::B64, Some(Probe::Clear))));
@@ -1602,7 +1746,7 @@ fn registered_descriptor_lookup_requires_the_same_cell() -> Result<(), String> {
             assert_eq!(row.completeness, Completeness::Open, "{branch} {before} {after}");
             assert!(row.targets.is_empty());
             if !before.is_empty() {
-                let loss = FlowLoss::for_site(row, &joined.leaf_relays[&at(1)]).expect("overwrite diagnostic");
+                let loss = FlowLoss::for_site(row, &joined.losses[&at(1)]).expect("overwrite diagnostic");
                 assert_eq!(loss.blocker, Blocker::CallbackSlotOverwrite);
                 assert_eq!(loss.field, Some(8));
                 assert!(loss.publications > 0 && loss.store.is_some());
@@ -1836,7 +1980,7 @@ fn partial_stack_overwrite_reports_the_private_store_interval() -> Result<(), St
     let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
     resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
-    let loss = FlowLoss::for_site(&joined.records[&at(1)][0], &joined.leaf_relays[&at(1)]).expect("frontier");
+    let loss = FlowLoss::for_site(&joined.records[&at(1)][0], &joined.losses[&at(1)]).expect("frontier");
     assert_eq!(loss.blocker, Blocker::PartialStackOverwrite);
     assert_eq!(loss.stack_interval, Some((-9, -8)));
     assert_eq!(loss.store, Some(at(5).into()));
@@ -1939,6 +2083,46 @@ fn entry_relative_write_wraps_on_native_direct_and_forwarded_edges() -> Result<(
             let prefixes = BTreeMap::new();
             let world = test_world_width(&catalog, &image, &prefixes, Width::B32);
             assert_eq!(returned(&world, at(1)).into_keys().collect::<Vec<_>>(), expected, "{target} {extra}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_overwrite_of_second_indexed_element_blocks_every_receiver_root() -> Result<(),String> {
+    use ir_analysis::effects::{Effects,ExportSummary,OutWrite};
+    let abi = &arch_x86::WIN64;
+    let (_,scheme) = ExportSummary::opaque_declared(abi).import(&[])?;
+    let image = ReadOnlyImage::new(&[])?;
+    let reader = |owner,birth| local(at(owner),&format!("{birth}
+        %second: bv64 = add %p, 8:bv64
+        write_mem[bv64, le, align=1] %p, 0x4000:bv64
+        write_mem[bv64, le, align=1] %second, 0x5000:bv64
+        write_reg[1, bv64] %p
+        call 0:bv32, 3:bv64, read
+      read:
+        %i: bv64 = read_reg[2, bv64]
+        %bit: bv64 = and %i, 1:bv64
+        %stride: bv64 = mul %bit, 8:bv64
+        %slot: bv64 = add %p, %stride
+        %v: bv64 = read_mem[bv64, le, align=1] %slot
+        write_reg[0, bv64] %v
+        ret"),&image);
+    let catalog = [
+        reader(1,"call 0:bv32, 2:bv64, born\nborn: %p: bv64 = read_reg[0, bv64]")?,
+        reader(4,"%p: bv64 = read_reg[1, bv64]")?,
+        reader(5,"%a: bv64 = read_reg[1, bv64]\n%p: bv64 = read_mem[bv64, le, align=1] %a")?,
+    ];
+    let prefixes = BTreeMap::new();
+    for (offset,expected) in [(16,vec![0x4000,0x5000]),(8,vec![]),(15,vec![])] {
+        let mut effects = Effects::default();
+        effects.out_writes.push(OutWrite {register:abi.args[0],offset,return_min_bytes:None,
+            access:Access {width:Width::B8,endian:Endian::Little,align:1},value:None,origins:Vec::new(),dispatch_table:None});
+        let imports = BTreeMap::from([(at(3),(ExportSummary::new(&effects,&scheme),Vec::new()))]);
+        let mut world = test_world(&catalog,&image,&prefixes);
+        world.links.effects = Some(&imports);
+        for owner in [1,4,5] {
+            assert_eq!(returned(&world,at(owner)).into_keys().collect::<Vec<_>>(),expected,"owner {owner}, offset {offset}");
         }
     }
     Ok(())
@@ -2213,7 +2397,7 @@ fn independent_publisher_must_preserve_the_initialized_callback() -> Result<(), 
             assert!(row.evidence.conditions.stack_frame);
         } else {
             assert!(row.targets.is_empty());
-            let loss = FlowLoss::for_site(row, &joined.leaf_relays[&at(1)]).expect("publisher store");
+            let loss = FlowLoss::for_site(row, &joined.losses[&at(1)]).expect("publisher store");
             assert_eq!((loss.owner, loss.blocker), (at(2).into(), Blocker::CallbackSlotOverwrite));
         }
     }
@@ -2491,7 +2675,7 @@ fn linked_result_across_method_needs_every_write_bound_and_disjoint() -> Result<
                 write_mem[bv8, le, align=1] %field, 7:bv8\nret"), &image)?,
         ];
         let mut world = test_world(&catalog, &image, &prefixes);
-        world.links.stamps.insert(at(2), vec![crate::LinkedStamp { binding: at(2).into(), entry: at(8).into(), vptr_immutable_post_ctor: false,
+        world.links.stamps.insert(at(2), vec![crate::LinkedStamp { binding: at(2).into(), entry: at(8).into(),
             stamp: flow::Stamp { register: 0, returned: true, offset: 0, table: 0x2000, writer: at(8).into(),
                 store: at(9).into(), stack_frame: false, open_call_preservation: false } }]);
         assert_eq!(returned(&world, at(1)).contains_key(&0x2000), expected, "{reg} {delta}");
@@ -2516,7 +2700,7 @@ fn linked_return_may_alias_argument_overwritten_before_dereference() -> Result<(
                 write_reg[0, bv64] %table
                 ret"), &image)?];
             let mut world = test_world(&catalog, &image, &prefixes);
-            world.links.stamps.insert(at(2), vec![crate::LinkedStamp { binding: at(2).into(), entry: at(3).into(), vptr_immutable_post_ctor: false,
+            world.links.stamps.insert(at(2), vec![crate::LinkedStamp { binding: at(2).into(), entry: at(3).into(),
                 stamp: flow::Stamp { register: 0, returned: true, offset: 0, table: 0x2000, writer: at(3).into(),
                     store: at(4).into(), stack_frame: false, open_call_preservation: false } }]);
             assert_eq!(returned(&world, at(1)).contains_key(&0x2000), !overwritten, "{arg} {kill}");

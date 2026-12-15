@@ -851,8 +851,7 @@ fn tags(record: &ir_index::IndirectRecord, strict: bool) -> impl Iterator<Item =
         (c.linked_library, "linked-library", C { linked_library: true, ..C::default() }),
         (c.initial_data_section, "initial-data", C { initial_data_section: true, ..C::default() }),
         (c.fresh_unaliased, "fresh", C { fresh_unaliased: true, ..C::default() }),
-        (record.evidence.vptr_immutable_post_ctor.is_some()
-            || !strict && record.evidence.linked_exports.iter().any(|link| link.vptr_immutable_post_ctor), "vptr", C::default()),
+        (c.observed_vptr_stability, "observed-vptr-stability", C { observed_vptr_stability: true, ..C::default() }),
         (record.evidence.boot_memory.is_some() || reason == "immutable_boot_rodata_contract", "boot", C::default()),
         (!strict && reason == "static_only_elf_reads", "static-elf", C::default()),
         (assumption == Some("no_external_runtime_registration_override"), "registration", C::default()),
@@ -907,8 +906,6 @@ impl Listing<'_, '_, '_> {
                 for (tag, condition) in tags(record, self.opts.strict) {
                     if !seen.insert(tag) { continue; }
                     let text = match tag {
-                        "vptr" if self.opts.strict => "vptr_immutable_post_ctor: validated RTTI slots on live objects across non-destructor calls (L3)",
-                        "vptr" => "vptr_immutable_post_ctor: opaque helpers and unrelated aliases preserve installed RTTI slots and visible constructor-initialized lifetime counter balances on live objects (L3)",
                         "boot" => "immutable_boot_rodata_contract: assumes the specified boot memory remains immutable",
                         "static-elf" => "static ELF candidates only; runtime symbol aliases or relocations can change the target",
                         "registration" => "no_external_runtime_registration_override: assumes no external runtime registration override",

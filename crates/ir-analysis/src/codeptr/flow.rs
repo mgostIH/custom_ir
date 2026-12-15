@@ -3,9 +3,11 @@
 //! captured vptr cannot change that value by overwriting the object.
 use super::*;
 use ir_core::provenance::Provenance;
-use crate::memory::{Exposures, Interval, Object, Root};
+use crate::memory::{Exposures, Interval, Object, Root, checked_coordinate, displaced, may_derive, signed};
 
 mod alternatives;
+mod arms;
+pub use arms::{InstalledReturn, ReturnArm, Generation, ReturnPath};
 mod extent;
 pub mod fresh;
 mod parameters;
@@ -17,20 +19,18 @@ mod stack;
 #[serde(deny_unknown_fields)]
 pub struct ExportFlow {
     pub entry: crate::Pc,
-    /// Conditional, non-fresh factory observations require the same L3
-    /// contract in both images. Never an allocator declaration.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub vptr_immutable_post_ctor: bool,
     pub extents: Vec<crate::memory::AccessExtent>,
     pub stamps: Vec<Stamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh: Option<crate::memory::Freshness>,
+    /// An observed non-null return path, never a declaration of exclusivity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<InstalledReturn>,
 }
 
 impl ExportFlow {
     /// Leaf admission can remove a provisional table after the ownership pass.
     pub fn sync_preserved_slots(&mut self) {
-        if self.stamps.is_empty() { self.vptr_immutable_post_ctor = false; }
         if let Some(e) = self.fresh.as_mut().and_then(|o| o.fresh_except_escaped_to.as_mut()) {
             e.slots_preserved.retain(|off| self.stamps.iter().any(|s| s.offset == *off));
         }
@@ -103,6 +103,19 @@ impl Path {
         Self { base, offset: 0, index: Subscript::default(), conditions: Conditions::default() }
     }
 
+    /// Rebase a returned coordinate in the caller. A load through a static
+    /// cursor consumes the one allowed indirection, never a second field.
+    /// Both the writer search and independent proof replay use this algebra.
+    pub fn returned(self, input: Option<Self>, offset: i64, field: Option<i64>, width: Width) -> Option<(Self, Option<i64>)> {
+        match (self.base, input) {
+            (Base::Static(_), None) => Some((self.shift(offset, width)?, field)),
+            (Base::Entry(_), Some(arg)) => Some((arg.shift(self.offset.checked_add(offset)?, width)?, field)),
+            (Base::Load(_), Some(source)) if field.is_none() && matches!(source.base, Base::Static(_)) =>
+                Some((source, Some(self.offset.checked_add(offset)?))),
+            _ => None,
+        }
+    }
+
     pub fn shift(mut self, by: i64, width: Width) -> Option<Self> {
         if let Base::Static(base) = self.base {
             // Static coordinates name native addresses, not host integers.
@@ -168,19 +181,6 @@ pub struct Block {
     pub machine_exit: Option<Address>,
     pub callee: Option<Address>,
     pub call_source: Option<Address>,
-    /// Actuals for the conditional lifetime walk, separate from ordinary
-    /// (must-alias) arguments. Includes non-this lanes of virtual transfers.
-    pub projected: Vec<(RegId, Projection)>,
-    /// The principal result on this exit is proved to be exactly zero,
-    /// not merely missing from the non-null path slice.
-    pub returns_null: bool,
-    /// The principal return equation dropped a null arm at this exit.
-    pub nullable_return: bool,
-    /// Unescaped, non-null ownership at the transfer, independently for
-    /// the first argument on entry and the principal result on return.
-    /// Populated only by the post-SCC freshness walk.
-    pub exclusive_receiver: Option<Conditions>,
-    pub exclusive_result: Option<Conditions>,
     pub arguments: Vec<(RegId, Path)>,
     pub target: Option<Path>,
     pub target_loss: Option<(SliceFailure, At)>,
@@ -190,29 +190,14 @@ pub struct Block {
     first_escape: usize,
 }
 
-/// Only a must binding can establish an update. A nullable binding may
-/// still destroy the object; an unresolved lane carries every possible root.
-pub enum Projection {
-    Exact(Path),
-    Nullable(Path),
-    Unresolved(Option<Vec<Base>>),
-}
-
 impl Block {
+    /// Store order is instruction order. The observation itself is excluded.
+    pub fn stores_before(&self, index: usize) -> &[Store] {
+        &self.stores[..self.stores.partition_point(|s| s.index < index)]
+    }
+
     pub fn argument(&self, reg: RegId) -> Option<Path> {
         self.arguments.iter().find(|(r, _)| *r == reg).map(|&(_, path)| path)
-    }
-
-    pub fn actuals(&self) -> impl Iterator<Item = (RegId, Path, bool)> + '_ {
-        self.arguments.iter().map(|&(r,p)| (r,p,true)).chain(self.projected.iter().filter_map(|(r,p)| match p {
-            Projection::Exact(p) => Some((*r,*p,true)),
-            Projection::Nullable(p) => Some((*r,*p,false)),
-            Projection::Unresolved(_) => None,
-        }))
-    }
-
-    pub fn exact(&self, reg: RegId) -> Option<Path> {
-        self.actuals().find_map(|(r,p,exact)| (r == reg && exact).then_some(p))
     }
 
     fn call_setup(&self, trace: &Local<'_>, id: BlockId, start: usize, stack: &Stack, sp: i64) -> bool {
@@ -242,6 +227,8 @@ impl Block {
 pub enum CopySource {
     Memory(u64),
     Literal(u128),
+    /// An actual must place this entire read in aligned immutable memory.
+    Parameter { path: Path, read: At, align: u16 },
 }
 
 /// Absent when the payload is unsupported; overflow is absorbing for the
@@ -261,14 +248,8 @@ pub struct Body {
     pub blocks: Vec<Block>,
     /// Raw load pair per transfer, independent of receiver reconstruction.
     pub dispatches: BTreeMap<BlockId, DispatchRead>,
-    /// Opt-in receiver checks only. Addresses of nullable receiver loads
-    /// and stores, plus the guarded principal return at an exit terminator.
+    /// Diagnostic projections for nullable receiver loads and guarded returns.
     pub conditional: BTreeMap<At, Path>,
-    /// Complete base dependencies for stores with an unbounded displacement.
-    /// Absence is unknown, not an empty set. These are never exact addresses.
-    pub store_bases: BTreeMap<At, Vec<Base>>,
-    /// Entry-relative scalar stores, for the L3 lifetime check only.
-    pub counters: BTreeMap<At, Counter>,
     pub direct_tails: Vec<BlockId>,
     /// ABI argument area, keyed by byte displacement from *callee* entry SP.
     /// These are observations only; never feed them to a private reload.
@@ -284,55 +265,13 @@ pub struct Body {
     pub indexed_addresses: BTreeMap<At, [ValueId; 2]>,
     pub exits: Vec<BlockId>,
     pub results: Vec<(BlockId, RegId, Path)>,
+    /// Exact, disjoint incoming paths for potential installed-table returns.
+    pub return_paths: Vec<ReturnPath>,
+    /// Exact pointer equality on the zero edge, not a fact at the join.
+    pub null_edges: BTreeMap<(BlockId,BlockId),Base>,
     pub partial_writes: BTreeMap<At, (Option<Address>, Interval)>,
     pub stack_rejections: BTreeMap<At, StackRejection>,
     pub stack_recovery_failure: Option<&'static str>,
-}
-
-#[derive(Clone, Copy)]
-pub enum Counter {
-    Constant(u64),
-    Adjust { delta: i8, zero: Option<BlockId> },
-}
-
-impl Local<'_> {
-    /// Recognize a single exact read/modify/write. The zero successor is
-    /// recorded only when the branch tests the actual stored SSA value.
-    fn counter(&self, at: At, width: Width, args: &[Operand]) -> Option<Counter> {
-        if !matches!(width.bits(), 8 | 16 | 32 | 64) { return None; }
-        let [address, value] = args else { return None };
-        if let Operand::Imm(k) = value { return Some(Counter::Constant(k.low_u64())); }
-        let update = self.defining(value)?;
-        let [load @ Operand::Value(id), Operand::Imm(k), carry @ ..] = update.args.as_slice() else { return None };
-        if !(matches!(update.op, Op::Binary(Binary::Add | Binary::Sub)) && carry.is_empty()
-            || matches!(update.op, Op::Adc | Op::Sbb) && matches!(carry, [Operand::Imm(c)] if c.low_u64() == 0)) {
-            return None;
-        }
-        let sub = matches!(update.op, Op::Binary(Binary::Sub) | Op::Sbb);
-        let unit = match k.low_u64() {
-            1 => 1,
-            v if v == u64::MAX >> (64 - width.bits()) => -1,
-            _ => return None,
-        };
-        let delta = if sub { -unit } else { unit };
-        let read = self.defining(load)?;
-        if !matches!(read.op, Op::ReadMem(a) if a.width == width && a.endian == Endian::Little)
-            || read.args.as_slice() != std::slice::from_ref(address) { return None; }
-        let &(block, index) = self.defs.get(id)?;
-        let b = &self.f.blocks[at.block.0 as usize];
-        if block != at.block || index >= at.index || b.insts[index+1..at.index].iter().any(|i| !i.op.is_total_pure()) { return None; }
-        let zero = (|| {
-            let Term::BranchIf { cond, yes, no } = &b.term else { return None };
-            if yes.block == no.block { return None; }
-            let mut test = self.defining(cond)?;
-            let inverted = matches!(test.op, Op::Unary(ir_core::ast::Unary::Not));
-            if inverted { test = self.defining(&test.args[0])?; }
-            if !matches!(test.args.as_slice(), [result, Operand::Imm(z)] if result == value && z.low_u64() == 0)
-                || !matches!(test.op, Op::Binary(Binary::Eq | Binary::Ne)) { return None; }
-            Some(if matches!(test.op, Op::Binary(Binary::Eq)) != inverted { yes.block } else { no.block })
-        })();
-        Some(Counter::Adjust { delta, zero })
-    }
 }
 
 pub fn stack_argument(abi: &Abi<'_>, offset: i64) -> bool {
@@ -538,8 +477,7 @@ impl Stack {
         while let Some(i) = pending.pop() {
             for &(dest, delta) in &users[i] {
                 let output = match (stack.entry[i], delta) {
-                    (Sp::Exact(n, prior), Some((delta, saved))) => n.checked_add(delta)
-                        .filter(|&v| abi.pointer_width != Width::B32 || i32::try_from(v).is_ok())
+                    (Sp::Exact(n, prior), Some((delta, saved))) => checked_coordinate(n, delta, abi.pointer_width)
                         .map_or(Sp::Unknown, |v| Sp::Exact(v, prior || saved)),
                     _ => Sp::Unknown,
                 };
@@ -584,7 +522,7 @@ impl Stack {
     fn coordinate(&self, trace: &Local<'_>, address: &Operand, width: Width) -> Option<(Interval, bool)> {
         let (id, displacement) = trace.stack_address(address, &self.reads)?;
         let Sp::Exact(base, saved) = self.entry[id] else { return None };
-        let cell = Interval::new(base.checked_add(displacement)?, width.bits().div_ceil(8), trace.abi.pointer_width)?;
+        let cell = Interval::slot(base, displacement, width, trace.abi.pointer_width)?;
         Some((cell, saved))
     }
 
@@ -631,8 +569,7 @@ impl Stack {
     }
 
     fn frame_region(abi: &Abi<'_>, region: Interval) -> bool {
-        let home = i64::from(abi.call_return_stack_adjust);
-        region.end() <= 0 || (home > 0 && region.start() >= home && region.end() <= home + i64::from(abi.call_stack_home))
+        region.end() <= 0 || region.incoming_home(abi)
     }
 
     // The control word of a machine call is not a data publication.
@@ -689,14 +626,32 @@ impl Local<'_> {
                 _ => return None,
             };
             if imm.width() != self.abi.pointer_width { return None; }
-            let shift = 64 - imm.width().bits();
-            let delta = ((imm.low_u64() << shift) as i64) >> shift;
-            offset = if matches!(inst.op, Op::Binary(Binary::Sub) | Op::Sbb) {
-                offset.checked_sub(delta)?
-            } else { offset.checked_add(delta)? };
+            offset = displaced(offset, &inst.op, imm.width(), imm.low_u64())?;
             arg = base;
         }
         None
+    }
+
+    // A word rotation by the address's low byte offset is the identity
+    // only after the actual proves natural alignment. Never strip it in
+    // ordinary paths, which can still denote unaligned writable memory.
+    fn copied_load(&self, value: &Operand) -> Option<(At, Access, &Operand)> {
+        let inst = self.defining(value)?;
+        let value = if let (Op::Binary(Binary::Ror), [word, shift]) = (&inst.op, inst.args.as_slice()) {
+            let shift = self.defining(shift)?;
+            let (Op::Binary(Binary::Shl), [low, Operand::Imm(bits)]) = (&shift.op, shift.args.as_slice()) else { return None };
+            let low = self.defining(low)?;
+            let (Op::Binary(Binary::And), [addr, Operand::Imm(mask)]) = (&low.op, low.args.as_slice()) else { return None };
+            let load = self.defining(word)?;
+            if bits.low_u64() != 3 || mask.low_u64() != 3 || load.results[0].width != Width::B32
+                || load.args.first() != Some(addr) { return None; }
+            word
+        } else { value };
+        let Operand::Value(id) = value else { return None };
+        let &(block, index) = self.defs.get(id)?;
+        let load = &self.f.blocks[block.0 as usize].insts[index];
+        let Op::ReadMem(access) = load.op else { return None };
+        Some((At { block, index }, access, &load.args[0]))
     }
 
     fn subscript(&self, scaled: &Operand) -> Option<Subscript> {
@@ -755,6 +710,7 @@ struct Slice<'s, 'f> {
     work: usize,
     loads: LoadMode,
     guarded_edges: bool,
+    route: &'s [BlockId],
     loss: Option<(SliceFailure, At)>,
 }
 
@@ -866,7 +822,7 @@ impl Slice<'_, '_> {
                 if !t.pred[0].is_empty() { return None; }
                 combine(&mut found, Path::new(Base::Entry(reg)), nullable)?;
             } else {
-                for &prev in &t.pred[block.0 as usize] {
+                for &prev in arms::parents(t, block, self.route) {
                     self.spend(1)?;
                     let term = &t.f.blocks[prev.0 as usize].term;
                     if matches!(term, Term::Call { .. }) {
@@ -935,9 +891,7 @@ impl Slice<'_, '_> {
             (Op::Binary(Binary::Add | Binary::Sub) | Op::Adc | Op::Sbb, [base, Operand::Imm(k), carry @ ..])
             | (Op::Binary(Binary::Add) | Op::Adc, [Operand::Imm(k), base, carry @ ..])
                 if k.width() == width && (carry.is_empty() || matches!(carry, [Operand::Imm(c)] if c.low_u64() == 0)) => {
-                let shift = 64 - width.bits();
-                let delta = ((k.low_u64() << shift) as i64) >> shift;
-                let delta = if matches!(inst.op, Op::Binary(Binary::Sub) | Op::Sbb) { delta.checked_neg()? } else { delta };
+                let delta = displaced(0, &inst.op, width, k.low_u64())?;
                 self.operand(base, block, depth - 1, false)?.shift(delta, width)
             }
             _ => None,
@@ -953,149 +907,8 @@ impl Slice<'_, '_> {
         let (Op::Binary(Binary::Add), [base, Operand::Imm(k)]) = (&inst.op, inst.args.as_slice()) else { return None };
         let width = self.trace.abi.pointer_width;
         if k.width() != width { return None; }
-        let shift = 64 - width.bits();
-        let delta = ((k.low_u64() << shift) as i64) >> shift;
+        let delta = signed(width, k.low_u64());
         self.operand(base, block, depth-1, true)?.shift(delta,width)
-    }
-
-    // A scaled index can defeat `address` while the object it indexes is
-    // still unambiguous. Follow every input, including a possible second
-    // pointer. A reload is a new identity unless it forwards a private spill.
-    fn dependencies(&mut self, value: &Operand, block: BlockId, depth: u8, bases: &mut Vec<Base>,
-        seen: &mut BTreeSet<u32>) -> Option<()> {
-        if depth == 0 { return None; }
-        self.spend(1)?;
-        let id = match value {
-            Operand::Imm(bits) => {
-                let base = Base::Static(bits.low_u64());
-                if !bases.contains(&base) { bases.push(base); }
-                return Some(());
-            }
-            Operand::Value(id) => id,
-        };
-        // A loop-carried arithmetic value contributes its external inputs
-        // once. Revisiting the backedge cannot introduce another origin.
-        if !seen.insert(id.0) { return Some(()); }
-        if let Some(p) = self.operand(value, block, depth, false) {
-            // A bare dependency set has nowhere to carry a guarded spill.
-            if p.conditions.stack_frame && p.conditions.open_call_preservation { return None; }
-            if !bases.contains(&p.base) { bases.push(p.base); }
-            return Some(());
-        }
-        let t = self.trace;
-        let Some(&(def, index)) = t.defs.get(id) else {
-            let &(def, lane) = t.parameters().get(id)?;
-            if def == BlockId(0) { return None; }
-            for &prev in &t.pred[def.0 as usize] {
-                let term = &t.f.blocks[prev.0 as usize].term;
-                for edge in term.edges().filter(|e| e.block == def && taken(term, e)) {
-                    self.dependencies(&edge.args[lane], prev, depth - 1, bases, seen)?;
-                }
-            }
-            return Some(());
-        };
-        let inst = &t.f.blocks[def.0 as usize].insts[index];
-        if let Op::ReadReg(r, _) = inst.op {
-            self.register_dependencies(At { block: def, index }, r, depth, bases, seen)?;
-        } else if let Op::ReadMem(access) = inst.op {
-            if let Some(stack) = self.stack && let Some((region, _)) = stack.coordinate(t, &inst.args[0], access.width) {
-                // An untouched incoming ABI stack word is a distinct input,
-                // not an unresolved spill that may contain a protected root.
-                if def != BlockId(0) || !t.pred[0].is_empty() || access.width != t.abi.pointer_width
-                    || !stack_argument(t.abi,region.start()) { return None; }
-                for prior in &t.f.blocks[0].insts[..index] {
-                    self.spend(1)?;
-                    if MemoryContract::Normal.register_effect(&prior.op) == RegisterEffect::Clobber { return None; }
-                    if let Op::WriteMem(write) = prior.op && stack.interval(t,&prior.args[0],write.width)?.overlaps(region) {
-                        return None;
-                    }
-                }
-            }
-            bases.push(Base::Load(At { block:def, index }));
-        } else {
-            if inst.args.is_empty() { return None; }
-            for arg in &inst.args { self.dependencies(arg, def, depth-1, bases, seen)?; }
-        }
-        Some(())
-    }
-
-    // The boolean distinguishes untouched incoming values (possibly on
-    // only some arms) from opaque expressions over the very same roots.
-    fn register_dependencies(&mut self, start: At, r: RegId, depth: u8, bases: &mut Vec<Base>,
-        values: &mut BTreeSet<u32>) -> Option<bool> {
-        let t = self.trace;
-        if r == t.abi.stack_pointer {
-            bases.push(Base::Entry(r));
-            return Some(false);
-        }
-        let mut untouched = true;
-        let mut pending = vec![start];
-        let mut seen = BTreeSet::new();
-        'next: while let Some(at) = pending.pop() {
-            if !seen.insert(at) { continue; }
-            let body = &t.f.blocks[at.block.0 as usize];
-            for op in body.insts[..at.index.min(body.insts.len())].iter().rev() {
-                self.spend(1)?;
-                if let Op::WriteReg(reg, width) = op.op && reg == r {
-                    if width != t.abi.pointer_width { return None; }
-                    self.dependencies(&op.args[0], at.block, depth - 1, bases, values)?;
-                    untouched = false;
-                    continue 'next;
-                }
-                if MemoryContract::Normal.register_effect(&op.op) == RegisterEffect::Clobber { return None; }
-            }
-            if at.block == BlockId(0) && !bases.contains(&Base::Entry(r)) { bases.push(Base::Entry(r)); }
-            for &prev in &t.pred[at.block.0 as usize] {
-                self.spend(1)?;
-                if matches!(t.f.blocks[prev.0 as usize].term, Term::Call { .. }) {
-                    if t.abi.results.contains(&r) {
-                        let base = Base::Result(prev, r);
-                        if !bases.contains(&base) { bases.push(base); }
-                        untouched = false;
-                        continue;
-                    }
-                    // An intervening call kills prior volatile inputs. A
-                    // non-result scratch lane (including upper padding of a
-                    // narrow argument) does not carry an ABI pointer root.
-                    if !t.abi.callee_saved.contains(&r) { continue; }
-                }
-                pending.push(At::end(prev));
-            }
-        }
-        Some(untouched)
-    }
-
-    // The branch must test the actual SSA operand. Equal projections are
-    // insufficient: two phis of (p, null) can select opposite arms.
-    fn nonnull_actual(&mut self, mut id: BlockId, reg: RegId) -> bool {
-        let t = self.trace;
-        let mut operand = None;
-        let mut wanted = Some(reg);
-        for _ in 0..MAX_TRACE_STEPS {
-            let b = &t.f.blocks[id.0 as usize];
-            if self.spend(1 + b.insts.len()).is_none() { break; }
-            for i in b.insts.iter().rev() {
-                if let Op::WriteReg(r, _) = i.op && wanted == Some(r) {
-                    operand = Some(&i.args[0]);
-                    wanted = None;
-                } else if let Op::ReadReg(r, _) = i.op && matches!(operand,Some(Operand::Value(v)) if *v == i.results[0].id) {
-                    wanted = Some(r);
-                }
-            }
-            let &[prev] = t.pred[id.0 as usize].as_slice() else { break };
-            let term = &t.f.blocks[prev.0 as usize].term;
-            if matches!(term,Term::Call { .. }) && wanted.is_some_and(|r| !t.abi.callee_saved.contains(&r)) { break; }
-            if let Term::BranchIf { cond, yes, no } = term && yes.block != no.block
-                && let Some(test) = t.defining(cond)
-                && matches!(test.args.as_slice(), [value, Operand::Imm(z)] if Some(value) == operand
-                    && z.width() == t.abi.pointer_width && z.low_u64() == 0)
-                && matches!(test.op, Op::Binary(Binary::Eq | Binary::Ne))
-                && id == if matches!(test.op, Op::Binary(Binary::Eq)) { no.block } else { yes.block } {
-                return true;
-            }
-            id = prev;
-        }
-        false
     }
 
     fn address(&mut self, value: &Operand, at: At, depth: u8) -> Option<Path> {
@@ -1160,7 +973,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
         }
     } else { (None, None) };
     let mut slice = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-        indexed_addresses: BTreeMap::new(), work: 0, loss: None, loads: LoadMode::Addressed, guarded_edges: false };
+        indexed_addresses: BTreeMap::new(), work: 0, loss: None, loads: LoadMode::Addressed, guarded_edges: false, route: &[] };
     let mut addresses = 1 << 20;
     let mut payloads = 1 << 20;
     let mut transfers = 1 << 20;
@@ -1168,12 +981,11 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
     let mut results = 1 << 20;
     let mut out = Body { stack_recovery_failure, extents: extent::extents(&trace), ..Default::default() };
     let mut alternatives_fuel = 1 << 14;
+    let mut copy_fuel = 1 << 16;
     let mut address_inputs = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-        indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None, loads: LoadMode::Identity, guarded_edges: true };
-    let mut store_inputs = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-        indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None, loads: LoadMode::Identity, guarded_edges: true };
+        indexed_addresses: BTreeMap::new(), work: 1 << 19, loss: None, loads: LoadMode::Identity, guarded_edges: true, route: &[] };
     let mut factory = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-        indexed_addresses: BTreeMap::new(), work: 1 << 14, loss: None, loads: LoadMode::Addressed, guarded_edges: true };
+        indexed_addresses: BTreeMap::new(), work: 1 << 14, loss: None, loads: LoadMode::Addressed, guarded_edges: true, route: &[] };
     out.blocks.resize_with(f.blocks.len(), Block::default);
     for (n, b) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
@@ -1221,24 +1033,8 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             // An exhausted address proof is an unconditional may-clobber.
             // Do not repopulate its alias facts through an optional slice.
             let exhausted = matches!(slice.loss, Some((SliceFailure::Budget(_), _)));
-            if !exhausted && address.is_none() && interval.is_none()
-                && let Some(projected) = factory.projected_address(&inst.args[0], id, 24)
-                && matches!(projected.base, Base::Result(..) | Base::Entry(_)) {
-                out.conditional.insert(at, projected);
-            }
-            if !exhausted && address.is_none() && !out.conditional.contains_key(&at) {
-                if interval.is_some() {
-                    // Only disjoint_local can exclude an escaped interval.
-                    out.frame_conditions.open_call_preservation |= saved;
-                    out.store_bases.insert(at, vec![Base::Entry(abi.stack_pointer)]);
-                } else if let Some(p) = store_inputs.operand(&inst.args[0], id, 24, false) {
-                    out.conditional.insert(at, p);
-                } else {
-                    let mut bases = Vec::new();
-                    if store_inputs.dependencies(&inst.args[0], id, 24, &mut bases, &mut BTreeSet::new()).is_some() {
-                        out.store_bases.insert(at, bases);
-                    }
-                }
+            if !exhausted && address.is_none() && interval.is_some() {
+                out.frame_conditions.open_call_preservation |= saved;
             }
             let address_loss = if exhausted { slice.loss } else {
                 region.and_then(Result::err).map(|cause| (cause.into(), at)).or(slice.loss)
@@ -1253,10 +1049,6 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 slice.query(&mut payloads, at, |s| s.operand(&inst.args[1], id, 24, false))
             } else { None };
             let field = address.is_some_and(|p| p.index.stride == 0) && interval.is_none();
-            if field && access.endian == Endian::Little && address.is_some_and(|a| matches!(a.base, Base::Entry(_) | Base::Result(..)))
-                && let Some(counter) = trace.counter(at, access.width, &inst.args) {
-                out.counters.insert(at, counter);
-            }
             if field && access.width.bits().is_multiple_of(abi.pointer_width.bits()) && access.endian == Endian::Little {
                 if alternatives_fuel == 0 {
                     out.alternatives.insert(at, Alternatives::Overflow);
@@ -1274,16 +1066,22 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                             _ => None,
                         }),
                     };
-                    let shift = 64 - word.bits();
-                    raw.map(|v| (((v << shift) as i64) >> shift) as u64)
+                    raw.map(|v| signed(word, v) as u64)
                 }
                 arch_common::PointerDisplacement::Native | arch_common::PointerDisplacement::SignExtended(_) => None,
             };
-            if field && let Some(read) = trace.defining(&inst.args[1])
-                && let Op::ReadMem(src) = read.op && src.width == access.width && src.endian == access.endian
-                && let [Operand::Imm(base)] = read.args.as_slice() && base.width() == abi.pointer_width
+            if field && let Some((read, src, input)) = trace.copied_load(&inst.args[1])
+                && src.width == access.width && src.endian == access.endian
             {
-                out.copies.insert(at, CopySource::Memory(base.low_u64()));
+                if let Operand::Imm(base) = input && base.width() == abi.pointer_width
+                    && trace.defining(&inst.args[1]).is_some_and(|i| matches!(i.op, Op::ReadMem(_))) {
+                    out.copies.insert(at, CopySource::Memory(base.low_u64()));
+                } else if matches!(address.map(|p| p.base), Some(Base::Static(_)))
+                    && access.endian == Endian::Little && access.width.bits().is_multiple_of(abi.pointer_width.bits())
+                    && let Some(path) = slice.query(&mut copy_fuel, read, |s| s.copy_address(input, read))
+                    && matches!(path.base, Base::Entry(reg) if abi.args.contains(&reg)) && path.index.stride == 0 {
+                    out.copies.insert(at, CopySource::Parameter { path, read, align: src.align });
+                }
             } else if field && access.width.bits() > abi.pointer_width.bits() && access.width.bits() <= 128
                 && let Operand::Imm(bits) = &inst.args[1] && bits.width() == access.width
             {
@@ -1324,11 +1122,9 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 if Some(&reg) == abi.results.first() {
                     let end = At::end(id);
                     let exact = factory.register(end, reg, 32, false);
-                    block.returns_null = exact.is_some_and(|p| p.base == Base::Static(0) && p.offset == 0 && p.index.stride == 0);
-                    if !block.returns_null && let Some(value) = exact.or_else(|| factory.register(end, reg, 32, true))
+                    if let Some(value) = exact.or_else(|| factory.register(end, reg, 32, true))
                         .or_else(|| address_inputs.register(end,reg,32,true).filter(|p| matches!(p.base,Base::Load(_))))
                         && matches!(value.base, Base::Entry(_) | Base::Result(..) | Base::Load(_)) {
-                        block.nullable_return = exact.is_none();
                         out.conditional.insert(end, value);
                     }
                 }
@@ -1361,7 +1157,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             // Independent fuel: an unsupported receiver must not change
             // the ordinary slice or consume its remaining budget.
             let mut raw = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-                indexed_addresses: BTreeMap::new(), work: 4096, loss: None, loads: LoadMode::Raw, guarded_edges: false };
+                indexed_addresses: BTreeMap::new(), work: 4096, loss: None, loads: LoadMode::Raw, guarded_edges: false, route: &[] };
             if let Some(path) = raw.operand(target, id, 24, false) {
                 if let Some(read) = raw.dispatch(path, id) {
                     let load = &f.blocks[read.table.block.0 as usize].insts[read.table.index];
@@ -1388,43 +1184,45 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
                 // Capture the data lane separately. Never let a failed optional
                 // slice exhaust the budget for an ordinary transfer.
                 let mut lane = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
-                    indexed_addresses: BTreeMap::new(), work: 2048, loss: None, loads: LoadMode::Addressed, guarded_edges: false };
+                    indexed_addresses: BTreeMap::new(), work: 2048, loss: None, loads: LoadMode::Addressed, guarded_edges: false, route: &[] };
                 if let Some(data) = lane.register(At::end(id), first, 24, false) {
                     let coherent = match data.base {
                         Base::Load(d) => block.target.is_some_and(|target| matches!(target.base, Base::Load(at)
                             if slice.reads.get(&at).is_some_and(|(path, _)| matches!(path.base, Base::Load(t) if trace.coherent_lanes(d, t))))),
-                        Base::Entry(_) => true,
-                        Base::Static(_) | Base::Result(..) => false,
+                        Base::Entry(_) | Base::Result(..) => true,
+                        Base::Static(_) => false,
                     };
                     if coherent { block.arguments.push((first, data)); }
                     slice.reads.append(&mut lane.reads);
                     slice.indexed_addresses.append(&mut lane.indexed_addresses);
                 }
             }
-            if block.callee.is_some() {
+            // A virtual target may write through any formal, not just
+            // the dispatch receiver. Keep the separately sliced first lane.
+            if block.callee.is_some() || block.indirect_call && out.dispatches.contains_key(&id) {
                 for &reg in abi.args {
+                    if block.argument(reg).is_some() { continue; }
                     if let Some(arg) = slice.query(&mut arguments, At::end(id), |s| s.register(At::end(id), reg, 24, false)) {
                         block.arguments.push((reg, arg));
                     }
                 }
             }
-            if matches!(b.term, Term::Call { .. }) || block.callee.is_some() || out.dispatches.contains_key(&id) {
-                for &reg in abi.args {
-                    if block.argument(reg).is_some() { continue; }
-                    let at = At::end(id);
-                    let projection = if let Some(p) = address_inputs.register(at, reg, 24, false) {
-                        Projection::Exact(p)
-                    } else if let Some(p) = factory.register(at, reg, 24, true) {
-                        if p.offset == 0 && factory.nonnull_actual(id, reg) { Projection::Exact(p) } else { Projection::Nullable(p) }
-                    } else {
-                        let mut bases = Vec::new();
-                        let complete = address_inputs.register_dependencies(at, reg, 24, &mut bases, &mut BTreeSet::new());
-                        if complete.is_some() && bases.is_empty() { continue; }
-                        if complete == Some(true) {
-                            Projection::Nullable(Path::new(Base::Entry(reg)))
-                        } else { Projection::Unresolved(complete.map(|_| bases)) }
-                    };
-                    block.projected.push((reg, projection));
+        }
+    }
+    if let Some(result) = abi.results.first() {
+        out.return_paths = arms::collect(&out, &trace, stack.as_ref(), *result).unwrap_or_default();
+    }
+    if !out.dispatches.is_empty() || !out.return_paths.is_empty() {
+        for (i,b) in f.blocks.iter().enumerate() {
+            if let Term::BranchIf {cond,yes,no} = &b.term && yes.block != no.block
+                && let Some(test) = trace.defining(cond)
+                && let Op::Binary(op @ (Binary::Eq | Binary::Ne)) = test.op
+                && let [v,Operand::Imm(z)] | [Operand::Imm(z),v] = test.args.as_slice()
+                && z.width() == abi.pointer_width && z.low_u64() == 0 {
+                let from = BlockId(i as u32);
+                if let Some(p) = address_inputs.operand(v,from,32,false)
+                    && p.index.stride == 0 && p.offset == 0 && matches!(p.base,Base::Result(..)) {
+                    out.null_edges.insert((from,if op == Binary::Eq {yes.block} else {no.block}),p.base);
                 }
             }
         }
@@ -1448,19 +1246,6 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
     };
     for p in out.conditional.values() { stable(p); }
     for (_, _, p) in &out.results { stable(p); }
-    for b in &out.blocks {
-        for (_, p) in &b.projected {
-            if let Projection::Exact(p) | Projection::Nullable(p) = p { stable(p); }
-        }
-    }
-    for b in &mut out.blocks {
-        for (_, p) in &mut b.projected {
-            if let Projection::Exact(path) | Projection::Nullable(path) = p
-                && let Base::Result(def, _) = path.base && !verified[&def] {
-                *p = Projection::Unresolved(Some(vec![path.base]));
-            }
-        }
-    }
     out.conditional.retain(|_, p| !matches!(p.base, Base::Result(def, _) if !verified[&def]));
     out.results.retain(|(_, _, p)| !matches!(p.base, Base::Result(def, _) if !verified[&def]));
     Ok(out)

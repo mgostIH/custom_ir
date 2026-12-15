@@ -240,21 +240,6 @@ cells and intervening calls. A `buffer_offset` identifies a slot relative to
 the pointer loaded from the cell. An unknown alias, drain, or unresolved use ends
 that derivation. None of these observations excludes other targets.
 
-`--vptr-immutable-post-ctor` is off by default. It opts an ELF/PE index into
-an L3 promise about validated RTTI slots on live objects across non-destructor
-calls. This assumes unrelated writes and opaque helpers do not change the
-installed pointer. A visible overlapping write, re-construction, or destructor
-call on that receiver invalidates the observation. Use the same setting for
-linked indexes. A returned object may carry its constructor's table through
-a virtual initializer and pool publication under this promise. A zero-count
-retirement branch can be ruled out only from a constructor-initialized field
-and matching visible updates. This assumes opaque helpers and other aliases
-do not perturb that balance. These are conditional observations only;
-`why` labels these linked observations separately. They do not establish
-freshness or exclusive ownership. `trace-audit` reports a
-contradiction for a different table sampled at the identified load and offset
-in a witnessed owner.
-
 Runtime packs are opt-in declarations,
 not proofs of runtime bytes: `noreturn` ends the normal continuation and
 `FreshRegion` describes bounded allocation results. `make_project.py
@@ -367,7 +352,7 @@ effects; a possible clobber is not a definite result.
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.
-- `mcp` serves a retained Schema V24 archive or QIDX v9 session over stdio.
+- `mcp` serves a retained Schema V25 archive or QIDX v10 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
   analysis accepts zero request-supplied filesystem paths. Tools include
@@ -833,11 +818,11 @@ allocation. This excludes independent numeric access, for example through a
 fixed-address arena. `why --indirect-site` records both premises and the
 allocator origin. Do not rely on this corroboration for such arenas.
 
-Indexes use Schema V24. Each function includes direct and transitive global
+Indexes use Schema V25. Each function includes direct and transitive global
 read/write footprints: exact or bounded strided spans within one memory region,
 whole-region uncertainty, or unknown global access. Rebuild older indexes.
 `custom-ir query INDEX --write-query-cache PATH` builds a
-QIDX v9 sidecar bound to the archive's exact bytes, schema, and typed
+QIDX v10 sidecar bound to the archive's exact bytes, schema, and typed
 `SemanticContract`. It does not rewrite the archive. Use
 `custom-ir query INDEX --cache PATH --function NAME` for a
 targeted lookup or `custom-ir query INDEX --cache PATH --batch` for a
@@ -954,7 +939,7 @@ their regeneration commands.
 ## Further reading
 
 - [Round 38 report](REPORT.md#round-38-freeze-and-live-certification) and [measurements](PROFILE.md#40--round-38): Concrete L1 Oracles 1A/1B (`0.37s`, `12/12` mutant kills), first-rejection observability (`--open-breakdown --by-loss` CLI == MCP, exact budget tags, V24/QIDX v9 frozen), sound root-cause fixes across return-slot preservation, generic affine FP recovery & per-query slice fuel (`-790` open, `+482` partial, `+321` `MachineReturn` across x86-64/ARM/MIPS, `255/255` x86-64 verified `0xC3`), and Pillar 4 independent simplification memos
-- [Round 37 report](REPORT.md#round-37-freeze-and-live-certification) and [measurements](PROFILE.md#39--round-37): V24/QIDX v9, param/struct callback writers (`sqlite3` `-12`, `libcocos2d` `-7`, `fmod` `-6`, `GD + win64` `-256` open) & opt-in L3 `--vptr-immutable-post-ctor`, sound dynamic-ELF numeric admission (`readonly` vs. `eval_readonly` + `static_only_reads` taint), warm-build recovery (`-34%` to `-63%` wall time, `-28%` to `-48%` archive size) + `tools/fast_gate.sh`, and region-structured `--format pseudo` (6/6 `--pseudo-strict` SHA-256 byte-identical, CLI == MCP parity)
+- [Round 37 report](REPORT.md#round-37-freeze-and-live-certification) and [measurements](PROFILE.md#39--round-37): V24/QIDX v9, param/struct callback writers (`sqlite3` `-12`, `libcocos2d` `-7`, `fmod` `-6`, `GD + win64` `-256` open), sound dynamic-ELF numeric admission (`readonly` vs. `eval_readonly` + `static_only_reads` taint), warm-build recovery (`-34%` to `-63%` wall time, `-28%` to `-48%` archive size) + `tools/fast_gate.sh`, and region-structured `--format pseudo` (6/6 `--pseudo-strict` SHA-256 byte-identical, CLI == MCP parity)
 - [Round 36 report](REPORT.md#round-36-freeze-and-live-certification) and [measurements](PROFILE.md#38--round-36): V23/QIDX v8, x86-64 `.rodata` jump tables & opt-in N64 boot-rodata, region-clipped `GlobalFootprint`, confined escape / mutable callback writers (`sqlite3` `-841` open) / secondary vtables / fat pointers, interprocedural `ReturnRange` & `CallerRanges` + whole-image `--field-deps`, dynamic `trace-diff` / `why --verify` / `--layout --trace` + inline corroborated `pseudo` PCs, and 6 fast (`1.03s`) reusable invariant harnesses
 - [Round 35 report](REPORT.md#round-35-freeze-and-live-certification) and [measurements](PROFILE.md#37--round-35): V22/QIDX v7, sound allocator freshness & `win64.jsonl` PE leaf-vtable fix, whole-image `--field-accesses`/`--touches`/`--layout`, `RomTable` CRC-32 `compare` & `custom-ir audit`, and `ir-trace` v2 + `--emit-seed`/`eval --seed`
 - [Round 34 report](REPORT.md#round-34-freeze-and-live-certification) and [measurements](PROFILE.md#36--round-34): V21/QIDX v6, `sat-smt` modular affine & prepared families, symbolic stack specialization + Probe-then-Prove, rolled-vs-unrolled `compare`, cross-DLL flow, bounded extents, and singleton global write accounting

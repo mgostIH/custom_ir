@@ -115,7 +115,9 @@ impl<'a> ReadOnlyImage<'a> {
         &self.ranges
     }
 
-    pub fn read(&self, addr: u64, access: Access) -> Option<Bits> {
+    /// The complete validated load, in memory order. Wide copies can
+    /// consume individual words without rematerializing the whole value.
+    pub fn read_bytes(&self, addr: u64, access: Access) -> Option<&'a [u8]> {
         let count = u64::from(access.width.bits() / 8);
         if count == 0 || !addr.is_multiple_of(count) || !addr.is_multiple_of(u64::from(access.align)) {
             return None;
@@ -127,6 +129,11 @@ impl<'a> ReadOnlyImage<'a> {
         let offset = usize::try_from(addr - base).ok()?;
         let bytes = image.get(offset..)?.get(..count as usize)?;
         if self.admits.is_some_and(|admits| !admits(addr, count)) { return None; }
+        Some(bytes)
+    }
+
+    pub fn read(&self, addr: u64, access: Access) -> Option<Bits> {
+        let bytes = self.read_bytes(addr,access)?;
         Some(match access.endian {
             Endian::Little => Bits::from_le_bytes(access.width, bytes),
             Endian::Big => Bits::from_be_bytes(access.width, bytes),

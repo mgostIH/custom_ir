@@ -561,7 +561,12 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                         writeln!(out, ": {} ({})", site["completeness"], site["reason"])?;
                         writeln!(out, "    Evidence: {}; targets: {}", site["evidence"], site["targets"])?;
                         if !row["freshness"].is_null() { writeln!(out, "    Freshness: {}", row["freshness"])?; }
-                        for key in ["writer_accounting", "vptr_immutable_post_ctor", "fat_pointer"] {
+                        if !row["installed_return"].is_null() {
+                            let producer = &row["installed_return"];
+                            writeln!(out,"    Installed return: {}; final stores: {}",producer["origin"],producer["stamps"])?;
+                        }
+                        if let Some(premise) = row["stability_premise"].as_str() { writeln!(out,"    Required: {premise}")?; }
+                        for key in ["writer_accounting", "fat_pointer"] {
                             if !row[key].is_null() { writeln!(out, "    {key}: {}", row[key])?; }
                         }
                         if !row["linked_table"].is_null() { writeln!(out, "    Linked table: {}", row["linked_table"])?; }

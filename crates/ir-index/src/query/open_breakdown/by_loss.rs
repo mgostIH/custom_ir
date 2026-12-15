@@ -1,4 +1,4 @@
-//! Index-only frontier view. Missing derivations in older archives stay missing.
+//! Index-only frontier view. An absent derivation is not evidence of a particular blocker.
 use super::*;
 use crate::FlowLoss;
 use ir_analysis::codeptr::flow::Blocker;
@@ -12,12 +12,12 @@ fn address(Pc(ctx, pc): Pc) -> Address { (ctx, pc) }
 enum NoteKey { Return(Address), Block(u32) }
 
 fn note(line: &str) -> Option<(NoteKey, &str)> {
-    if let Some(rest) = line.strip_prefix("return-site-encoding ") {
-        let (pc, reason) = rest.split_once(' ').unwrap_or((rest, ""));
-        return Some((NoteKey::Return(address(parse_pc(pc)?)), reason));
+    use crate::compact::diagnostics::{rejection, Rejection};
+    match rejection(line)? {
+        Rejection::Return(pc, rest) => Some((NoteKey::Return(address(pc)), rest.strip_prefix(' ').unwrap_or(rest))),
+        Rejection::Stack(block, _) | Rejection::Factory(block, _) => Some((NoteKey::Block(block), line)),
+        Rejection::Export(_) => None,
     }
-    let rest = line.strip_prefix("stack-reject bb").or_else(|| line.strip_prefix("factory-reject bb"))?;
-    Some((NoteKey::Block(rest.split_once(' ')?.0.parse().ok()?), line))
 }
 
 fn note_keys(site: &IndirectRecord) -> impl Iterator<Item = NoteKey> {
@@ -38,7 +38,7 @@ impl FunctionSummary {
 // Only point lookups: hash iteration order never affects grouping or witnesses.
 #[derive(Default)]
 struct Diagnostics<'a> {
-    losses: HashMap<(Option<Address>, Option<u32>, SiteKind), FlowLoss>,
+    losses: HashMap<(Option<Address>, Option<u32>, SiteKind), &'a FlowLoss>,
     notes: HashMap<NoteKey, Vec<(usize, &'a str)>>,
     proved: HashSet<Address>,
 }
@@ -47,10 +47,11 @@ impl<'a> Diagnostics<'a> {
     fn index(f: &'a FunctionSummary, examples: bool) -> Self {
         let mut out = Self::default();
         out.proved.extend(f.machine_return_sites.iter().copied().map(address));
+        for loss in &f.flow_losses {
+            out.losses.entry((loss.source.map(address), loss.block, loss.kind)).or_insert(loss);
+        }
         for (i, line) in f.diagnostics.iter().enumerate() {
-            if let Some(loss) = FlowLoss::parse(line) {
-                out.losses.entry((loss.source.map(address), loss.block, loss.kind)).or_insert(loss);
-            } else if let Some((key, reason)) = note(line) && (examples || matches!(key, NoteKey::Return(_))) {
+            if let Some((key, reason)) = note(line) && (examples || matches!(key, NoteKey::Return(_))) {
                 let notes = out.notes.entry(key).or_default();
                 if examples && !reason.is_empty() { notes.push((i, reason)); }
             }
@@ -113,7 +114,7 @@ struct Witness<'a> {
     function_name: &'a str,
     site_pc: Option<Pc>,
     block: Option<u32>,
-    frontier: Option<FlowLoss>,
+    frontier: Option<&'a FlowLoss>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     first_rejections: Vec<&'a str>,
 }
@@ -161,7 +162,7 @@ fn report(index: &Index, limit: usize) -> Breakdown<'_> {
                 block: s.block, frontier: None, first_rejections: Vec::new() };
             let at = if limit == usize::MAX { examples.len() } else { examples.partition_point(|w| w.order() < witness.order()) };
             if at >= limit { continue; }
-            witness.frontier = frontier.cloned();
+            witness.frontier = frontier.copied();
             witness.first_rejections = diagnostics.rejections(s);
             if examples.len() == limit { examples.pop(); }
             examples.insert(at, witness);
@@ -192,7 +193,7 @@ pub(in crate::query) fn write(index: &Index, limit: usize, json: bool, out: &mut
                 write!(out, " frontier={}", l.owner)?;
                 if let Some(id) = l.at_block { write!(out, " bb{id}")?; }
                 if let Some(i) = l.instruction { write!(out, ":{i}")?; }
-                if let Some(r) = l.receiver { write!(out, " receiver={r}")?; }
+                if let Some(r) = &l.receiver { write!(out, " receiver={r}")?; }
                 if let Some(field) = l.field { write!(out, " field={field:+}")?; }
                 if let Some(coordinate) = l.coordinate { write!(out, " coordinate={coordinate:#x}")?; }
                 if l.publications != 0 { write!(out, " publications={}", l.publications)?; }

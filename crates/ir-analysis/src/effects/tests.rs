@@ -450,7 +450,7 @@ fn analyze_fixture(
     let mut exports = BTreeMap::new();
     let code = crate::extract::CodeFacts {
         value: &|_| false, dead: &|_, _| false, declared_body: &|a| declared == Some(a),
-        depends_on_declarations: &|_| declared.is_some(), return_bounds: None,
+        depends_on_declarations: &|_| declared.is_some(), return_bounds: None, bounded_returns: None,
     };
     let analysis = crate::module::analyze_region(functions, abi, 10_000, &BTreeMap::new(), None, crate::module::Region {
         imports, wanted: &functions.keys().copied().collect(), exports: &mut exports, code: Some(&code),

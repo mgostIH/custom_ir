@@ -1,4 +1,4 @@
-//! QIDX v9: little-endian prefix, contiguous JSON bodies, and a checked
+//! QIDX v10: little-endian prefix, contiguous JSON bodies, and a checked
 //! directory at EOF. The directory is JSON metadata followed by fixed-size
 //! (end offset, SHA-256) entries, one per function in PC order.
 //!
@@ -18,7 +18,7 @@ use super::sha256::{DigestReader, digest, digest_parts};
 use crate::query::{QueryOptions, dependencies::Graph};
 use crate::{CURRENT_SCHEMA_VERSION, FunctionSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
-const MAGIC: [u8; 8] = *b"IRQIDX\x09\0";
+const MAGIC: [u8; 8] = *b"IRQIDX\x0a\0";
 pub(super) const PREFIX_LEN: u64 = 8 + 4 + 8 + 32 + 32;
 const ROW_ENTRY_LEN: usize = 8 + 32;
 const MAX_DIRECTORY_BYTES: usize = 256 << 20;
@@ -50,6 +50,7 @@ pub(super) struct Snapshot {
     rows: Vec<Row>,
     slots: Vec<(u64, u16, crate::Pc)>,
     windows: crate::LinkedWindows,
+    imports: std::collections::BTreeSet<crate::Pc>,
     cache: File,
     archive: File,
     archive_digest: [u8; 32],
@@ -145,7 +146,8 @@ impl Snapshot {
         if !windows.0.is_empty() {
             for i in 0..rows.len() { windows.validate_entry(selectors.body(i).1).map_err(invalid)?; }
         }
-        let mut snapshot = Self { index, stats, selectors, dependencies, static_only, rows, slots, windows, cache, archive, archive_digest, certified,
+        let imports = index.objects.iter().filter_map(ObjectName::import_entry).collect();
+        let mut snapshot = Self { index, stats, selectors, dependencies, static_only, rows, slots, windows, imports, cache, archive, archive_digest, certified,
             decoded: BTreeMap::new(), proved: Default::default(), buffer: Vec::new(), full: None };
         snapshot.validate_exports().map_err(invalid)?;
         Ok(snapshot)
@@ -228,6 +230,7 @@ impl Snapshot {
                 }
             };
             row.proof_dependencies(&mut add);
+            for loss in &row.flow_losses { add(loss.owner); }
             for site in row.indirect_sites.iter().flatten() {
                 if let Some((writer,_)) = site.fresh_writer() { add(writer); }
                 site.ownership_dependencies(&mut add);
@@ -244,7 +247,7 @@ impl Snapshot {
             let row = &self.decoded[i];
             row.validate_global_closure(&self.index.header.semantic_contract.memory_regions,
                 row.global_callees().map(|pc| Some(&lookup(pc)?.transitive_globals))).map_err(invalid)?;
-            row.validate_fresh_writers(&self.index.header, lookup).map_err(invalid)?;
+            row.validate_witnesses(&self.index.header, &self.imports, lookup).map_err(invalid)?;
             row.validate_delegations(lookup).map_err(invalid)?;
         }
         self.proved.append(&mut closure);
@@ -747,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn query_cache_v1_is_rejected_even_for_a_v17_archive() -> Result<(), Box<dyn std::error::Error>> {
+    fn rejects_every_older_cache_for_a_current_archive() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("archive");
         let cache = dir.path().join("cache");
@@ -760,9 +763,13 @@ mod tests {
         WorkspaceSession::open_with_cache(&source, &cache)?;
 
         // Only the format byte changes; the archive schema and digests still match.
-        File::options().write(true).open(&cache)?.write_all(b"IRQIDX\x01\0")?;
-        let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("old cache format");
-        assert!(error.contains("not a supported query cache"), "{error}");
+        for version in 0..MAGIC[6] {
+            let mut older = MAGIC;
+            older[6] = version;
+            File::options().write(true).open(&cache)?.write_all(&older)?;
+            let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("old cache format");
+            assert!(error.contains("not a supported query cache"), "v{version}: {error}");
+        }
         Ok(())
     }
 
@@ -807,7 +814,7 @@ mod tests {
                 header.linked_exports.push(crate::whole::LinkedLibrary { name: "dependency".into(), declared: true,
                     sha1: "b".repeat(40), exports_sha256: "c".repeat(64), bound: 1,
                     placement: ir_analysis::effects::Placement { start: 0, end: 0x1000, window: 0x2000 } });
-                let link = LinkedStamp { vptr_immutable_post_ctor: false, binding: Pc(0, 0x1100), entry: Pc(0, 0x2050), stamp: ir_analysis::codeptr::flow::Stamp {
+                let link = LinkedStamp { binding: Pc(0, 0x1100), entry: Pc(0, 0x2050), stamp: ir_analysis::codeptr::flow::Stamp {
                     returned: true, register: 0, offset: 0, table: store.table, writer, store: store.source,
                     stack_frame: true, open_call_preservation: false } };
                 index.objects.push(ObjectName { base: link.binding.1, size: 0, name: "dependency!factory".into(),
@@ -916,7 +923,8 @@ mod tests {
                 let mut summary = ir_analysis::effects::ExportSummary::opaque_declared(&arch_x86::WIN64);
                 let stamp = ir_analysis::codeptr::flow::Stamp { returned: true, register: 0, offset: 0, table: store.table,
                     writer, store: store.source, stack_frame: true, open_call_preservation: false };
-                let mut flow = ir_analysis::codeptr::flow::ExportFlow { entry: writer, vptr_immutable_post_ctor: false, extents: vec![], fresh: original,
+                let mut flow = ir_analysis::codeptr::flow::ExportFlow { entry: writer, extents: vec![], fresh: original,
+                    installed: None,
                     stamps: vec![stamp, ir_analysis::codeptr::flow::Stamp { offset: 24, table: 0x2500, ..stamp }] };
                 filtered.functions[1].confined_return = Some(Box::new(crate::ownership::ConfinedReturn {
                     origin: flow.fresh.clone().expect("origin"), stamps: flow.stamps.clone(),
@@ -1139,7 +1147,7 @@ mod tests {
                 if exports {
                     let stamp = ir_analysis::codeptr::flow::Stamp { returned: true, register: 0, offset: 0, table: 0x2000,
                         writer: linked, store: linked, stack_frame: false, open_call_preservation: false };
-                    evidence.linked_exports.push(crate::LinkedStamp { binding: entry, entry: linked, stamp, vptr_immutable_post_ctor: false });
+                    evidence.linked_exports.push(crate::LinkedStamp { binding: entry, entry: linked, stamp });
                 } else { evidence.linked_table = Some(0x2000); }
                 forged.functions[0].indirect_sites = Some(vec![crate::IndirectRecord {
                     block: Some(0), source: Some(entry), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
@@ -1323,7 +1331,7 @@ mod tests {
                 block: Some(0), source: Some(entry), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
                 completeness, location: None, targets: vec![entry], reason: None,
                 evidence: crate::IndirectEvidence {
-                    linked_exports: vec![crate::LinkedStamp { binding: entry, entry, stamp, vptr_immutable_post_ctor: false }],
+                    linked_exports: vec![crate::LinkedStamp { binding: entry, entry, stamp }],
                     conditions: crate::CodePtrConditions { linked_library: true, ..Default::default() },
                     slot: Some(crate::DispatchSlot { offset: 0, vptr: Some(0) }), ..Default::default()
                 },

@@ -56,10 +56,21 @@ class LocalElfSymbols(unittest.TestCase):
                         "inspect", "--elf", elf, "--index-all", "--index-out", index],
                        cwd=Path(__file__).resolve().parents[2], check=True)
         self.assertIn(placed, bind(index, pack, True, elf=elf)[1])
-        with gzip.open(index, "wt", encoding="utf-8") as out:
-            out.write(json.dumps({"kind": "header", "version": INDEX_VERSION - 1}) + "\n")
-        with self.assertRaisesRegex(ValueError, rf"unsupported index version {INDEX_VERSION - 1} \(expected {INDEX_VERSION}\)"):
-            bind(index, pack)
+        for version in (INDEX_VERSION - 1, 1, INDEX_VERSION + 1):
+            with self.subTest(version=version):
+                with gzip.open(index, "wt", encoding="utf-8") as out:
+                    out.write(json.dumps({"kind": "header", "version": version}) + "\n")
+                with self.assertRaisesRegex(ValueError, rf"unsupported index version {version} \(expected {INDEX_VERSION}\)"):
+                    bind(index, pack)
+
+    def test_rejects_duplicate_index_keys(self):
+        index, pack, _, _ = self.fixture()
+        for body in ('"version":24,"version":25', '"header":{"version":24,"version":25}'):
+            with self.subTest(body=body):
+                with gzip.open(index, "wt", encoding="utf-8") as out:
+                    out.write('{"kind":"header",' + body + '}\n')
+                with self.assertRaisesRegex(ValueError, "duplicate JSON key: version"):
+                    bind(index, pack)
 
     def test_rejects_float_schema_even_when_numerically_equal(self):
         index, pack, _, _ = self.fixture()

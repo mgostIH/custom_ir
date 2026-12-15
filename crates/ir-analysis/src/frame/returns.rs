@@ -245,6 +245,7 @@ fn fixed_token<'a>(
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn classify(
     f: &Function,
     abi: &Abi<'_>,
@@ -253,6 +254,7 @@ pub(super) fn classify(
     frame: &mut Frame,
     preserves: Option<&crate::value::Preserves<'_>>,
     reachable: impl Fn(usize) -> bool,
+    captured: &[Site],
 ) {
     let link = match abi.return_address {
         ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => Some(reg),
@@ -300,6 +302,13 @@ pub(super) fn classify(
     };
     let mut flow = Flow::new(f);
     let mut memory = BTreeMap::new();
+    if let ReturnAddress::Stack { endian, .. } = abi.return_address {
+        for &read in captured {
+            if read_endian(at(f, read)) == endian {
+                memory.insert(read, flow.push(Rule::Entry(Entry::ReturnSlot)));
+            }
+        }
+    }
     let mut stores = BTreeMap::new();
     for web in &frame.scoped {
         let stores_of_web = web.writes.iter().map(|&site| at(f, site));

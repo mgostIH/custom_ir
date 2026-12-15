@@ -1599,18 +1599,18 @@ fn optional_flow_diagnostics_never_evict_parameter_fields() {
     let site = IndirectRecord { block: Some(0), source: Some(f.entry), kind: SiteKind::ComputedCall,
         origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
         reason: None, targets: vec![], evidence: Default::default() };
-    let loss = FlowLoss::limited(&site, f.entry, "work").encode();
-    f.diagnostics.push(loss.clone());
+    let loss = FlowLoss::limited(&site, f.entry, "work");
+    f.flow_losses.push(loss.clone());
     f.name = "x".repeat(MAX_RECORD_BYTES - 1 - record_bytes(&f).expect("row"));
     f.diagnostics.push("factory-reject bb0 fresh escape".into());
     let required = RequiredSlots::default();
     let (fitted, _) = fit_record(&f, &required);
-    assert_eq!(fitted.diagnostics, [loss]);
+    assert_eq!(fitted.flow_losses, [loss]);
     assert_eq!(fitted.param_fields, f.param_fields);
     drop(fitted);
     f.name.push('x');
     let (fitted, _) = fit_record(&f, &required);
-    assert!(fitted.diagnostics.is_empty());
+    assert!(fitted.diagnostics.is_empty() && fitted.flow_losses.is_empty());
     assert!(!fitted.param_fields_truncated);
     assert_eq!(fitted.param_fields, f.param_fields);
 }

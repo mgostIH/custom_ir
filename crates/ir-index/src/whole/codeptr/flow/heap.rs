@@ -171,7 +171,7 @@ impl World<'_, '_, '_> {
         join_conditions(&mut work.conditions, body.frame_conditions.into());
         d.fields[0] = offset;
         d.count = 1;
-        let Some((_, Some(slot))) = Span::scalar(offset, self.width.bits()).bind(Path::new(Base::Static(table)), self.width) else {
+        let Some(slot) = Span::scalar(offset, self.width.bits()).at(table, self.width) else {
             work.stop(d, d.at, Blocker::UnknownAddressStore)?;
             return Some(false);
         };
@@ -179,13 +179,12 @@ impl World<'_, '_, '_> {
         let mut seen = BTreeSet::new();
         while let Some(at) = pending.pop() {
             if !seen.insert(at) { continue; }
-            let block = &body.blocks[at.block.0 as usize];
-            work.charge(1 + block.stores.len() + block.predecessors.len(), &d, at)?;
+            let block = work.slice(body, &d, at, Walk::Branches)?;
             if let Some(index) = block.clobber.filter(|&index| index < at.index) {
                 work.stop(d, At { index, ..at }, Blocker::InterveningCallClobber)?;
                 return Some(false);
             }
-            for store in block.stores.iter().rev().filter(|store| store.index < at.index) {
+            for store in block.stores_before(at.index).iter().rev() {
                 work.examine(store);
                 if body.disjoint_local(store, Base::Static(table)) { continue; }
                 let point = At { index: store.index, ..at };
@@ -194,7 +193,7 @@ impl World<'_, '_, '_> {
                     return Some(false);
                 };
                 if matches!(addr.base, Base::Static(_)) {
-                    let Some((_, Some(span))) = Span::scalar(0, store.access.width.bits()).bind(addr, self.width) else {
+                    let Some((_, Some(span))) = bind_span(Span::scalar(0, store.access.width.bits()), addr, self.width) else {
                         work.stop(d, point, Blocker::UnknownAddressStore)?;
                         return Some(false);
                     };
@@ -285,12 +284,17 @@ impl World<'_, '_, '_> {
         mode: ProbeMode, work: &mut Work) -> Option<Probe> {
         if call.indirect_call { return Some(mode.opaque(work)); }
         let Some(callee) = call.callee else { return Some(Probe::Clear) };
+        // Probe each demanded element, not just the first offset in an
+        // indexed family. A link can overwrite a later element alone.
+        if !matches!(base,Base::Static(_)) && self.linked_replacement(callee,base,offset,|reg| call.argument(reg)) {
+            return Some(Probe::Conflict);
+        }
         let Some(summary) = self.writes.get(&callee) else { return Some(mode.opaque(work)); };
         join_conditions(&mut work.conditions, summary.conditions);
         let mut demand = Span::scalar(offset, self.width.bits());
         if let Base::Static(address) = base {
-            if !demand.fits(address, self.width) { return Some(Probe::Conflict); }
-            demand.start += i128::from(address);
+            let Some(slot) = demand.at(address, self.width) else { return Some(Probe::Conflict) };
+            demand = slot;
         }
         let mut probe = Probe::Clear;
         for (&root, writes) in &summary.roots {
@@ -310,7 +314,7 @@ impl World<'_, '_, '_> {
                 WriteRoot::Static => {
                     if work.exporting && !matches!(base, Base::Static(_)) { return Some(Probe::Conflict); }
                     if !matches!(base, Base::Static(_)) { continue; }
-                    (Base::Static(demand.start as u64), 0, Default::default(), None)
+                    (Base::Static(demand.start() as u64), 0, Default::default(), None)
                 }
                 WriteRoot::Entry(reg) => {
                     let Some(arg) = call.argument(reg) else {
@@ -326,7 +330,7 @@ impl World<'_, '_, '_> {
                         _ => continue,
                     };
                     if arg.index.stride != 0 { return Some(Probe::Conflict); }
-                    (Base::Entry(reg), native(demand.start - origin, self.width), arg.conditions.into(), bound)
+                    (Base::Entry(reg), native(demand.start() - origin, self.width), arg.conditions.into(), bound)
                 }
             };
             let Some(writes) = writes else { return Some(Probe::Conflict) };
@@ -334,12 +338,20 @@ impl World<'_, '_, '_> {
             let relative = if root == WriteRoot::Static { demand } else { Span::scalar(field, self.width.bits()) };
             let mut matched = false;
             for span in writes {
-                if bound.is_some_and(|address| !span.fits(address, self.width)) { return Some(Probe::Conflict); }
+                if bound.is_some_and(|address| span.at(address, self.width).is_none()) { return Some(Probe::Conflict); }
                 if !span.overlaps(relative, self.width) { continue; }
-                if span.indexed || !matches!(probe, Probe::Clear) { return Some(Probe::Conflict); }
+                if span.indexed() || !matches!(probe, Probe::Clear) { return Some(Probe::Conflict); }
                 matched = true;
             }
             if matched { probe = Probe::One(coordinate, field, conditions); }
+        }
+        // Never skip an opaque constructor and recover an older field.
+        // A returned alias replays the excluded root in the body instead;
+        // entry() stops that walk if no new installation answered it.
+        if own.is_none() && matches!(probe,Probe::Clear) && matches!(base,Base::Result(..))
+            && summary.opaque_constructor()
+            && call.argument(self.this).is_some_and(|arg| arg.base == base) {
+            return Some(Probe::Conflict);
         }
         Some(probe)
     }

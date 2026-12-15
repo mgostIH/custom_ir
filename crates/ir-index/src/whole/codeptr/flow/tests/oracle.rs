@@ -5,6 +5,8 @@ use ir_analysis::project::Allocation;
 use ir_core::ast::{Bits, Function, Operand, Term};
 use ir_eval::{Executable, Exit, Step, memory::Ram};
 
+mod returns;
+
 const OWNER: u64 = 0x100;
 const ALLOC: u64 = 1;
 const CTOR: u64 = 2;
@@ -56,22 +58,6 @@ fn worlds() -> Vec<[u64; 7]> {
     worlds
 }
 
-// Precision is a separate obligation. For instance, a literal write is
-// conservative even when its address never equals SP in any of our worlds.
-fn precision(writer: Handle, receiver: Handle, exact: bool, ctor: bool) -> Option<bool> {
-    if !exact {
-        return (receiver == Birth && matches!(writer, This | Other | Stack | Literal)).then_some(false);
-    }
-    if writer == receiver { return Some(true); }
-    match (writer, receiver) {
-        (This, Other) | (Other, This) if ctor => None,
-        (Opaque, _) | (_, Opaque) | (Birth, Load) | (Load, Birth) => None,
-        (Literal, Birth) | (Stack | Birth, Literal) => Some(false),
-        (Literal, _) | (_, Literal) => None,
-        _ => Some(false),
-    }
-}
-
 #[test]
 fn cartesian_aliases_and_writer_identities() -> Result<(), String> {
     let abi = &arch_x86::WIN64;
@@ -100,13 +86,7 @@ fn cartesian_aliases_and_writer_identities() -> Result<(), String> {
         write_reg[0, bv64] %late
         ret")?;
     let owner = at(OWNER);
-    let mut item = local_function(owner, &f, abi);
-    let body = item.flow.as_mut().expect("collected flow body");
-    let facts = flow::fresh::analyze(owner, &f, body, abi, FrameContract::AbiPrivateLocals,
-        &flow::fresh::Environment { regions: &[], method: &|_, _| None, buffer: &|_| false, preservation: &|_, _| None },
-        |a| (a == at(ALLOC)).then(|| flow::fresh::Source::Declared(allocator(abi))), |_, _| false, |_| Err("no_body"));
-    for (id, proof) in facts.exclusive_results { body.blocks[id.0 as usize].exclusive_result = Some(proof); }
-    let caller = local_abi(at(4), "call 0:bv32, 256:bv64, exit\nexit: ret", abi)?.flow.expect("caller flow body");
+    let item = local_function(owner, &f, abi);
     let catalog = [item];
     let image = ReadOnlyImage::new(&[])?;
     let prefixes = BTreeMap::new();
@@ -134,31 +114,18 @@ fn cartesian_aliases_and_writer_identities() -> Result<(), String> {
                 let q = Path::new(b).shift(offset, abi.pointer_width).expect("receiver field");
                 let same = writers::oracle_same_cell(&world, (owner, p), (owner, q));
                 assert_eq!(same, writer == receiver, "{writer:?} -> {receiver:?} +{offset}");
-                for exact in [true, false] {
-                    for ctor in [true, false] {
-                        let actual = immutable::oracle_relation(body, ctor.then_some((&caller, &caller.blocks[0])), abi, p, exact, q);
-                        if let Some(equal) = actual {
-                            for w in &worlds {
-                                if !ctor && w[This as usize] == w[Other as usize] { continue; }
-                                let dest = w[receiver as usize].wrapping_add_signed(offset);
-                                let src = w[writer as usize].wrapping_add_signed(offset);
-                                assert_eq!(src == dest, equal, "{writer:?} -> {receiver:?} +{offset} {w:?}");
-                                if !exact {
-                                    assert_eq!(offset as u64 == dest, equal, "null +{offset} -> {receiver:?} {w:?}");
-                                }
-                            }
-                        }
-                        assert_eq!(actual, precision(writer, receiver, exact, ctor),
-                            "{writer:?} -> {receiver:?} +{offset} exact={exact} ctor={ctor}");
-                    }
+                // Compare exact writer identity against every concrete alias
+                // world. An accidental equality in one world is not a binding.
+                for delta in [0, 1, 8] {
+                    let shifted = q.shift(delta, abi.pointer_width).expect("receiver displacement");
+                    let all = worlds.iter().all(|w| w[writer as usize].wrapping_add_signed(offset)
+                        == w[receiver as usize].wrapping_add_signed(offset + delta));
+                    assert_eq!(writers::oracle_same_cell(&world, (owner, p), (owner, shifted)), all,
+                        "{writer:?} -> {receiver:?} +{offset} delta={delta}");
                 }
             }
         }
     }
-    // A real displaced null arm can reach the literal exactly.
-    let shifted = Path::new(Base::Entry(abi.args[0])).shift(TABLE as i64, abi.pointer_width).expect("literal displacement");
-    assert_eq!(immutable::oracle_relation(body, None, abi, shifted, false, Path::new(Base::Static(TABLE))), None);
-
     // Publish the exact interval through the third actual. The helper is
     // free to put its address into the cell observed by the second load.
     let mut ram = Ram { bytes: vec![0; STACK as usize + 8], ..Default::default() };
@@ -282,6 +249,14 @@ impl Program {
                 callback = true;
             }
             Constructor | Alias | Retire => {
+                // Exercise the same alias and lifetime barriers through a
+                // declaration-backed birth, without an immutable-vptr promise.
+                text = format!("%q: bv64 = read_reg[{b}, bv64]
+                    write_reg[{a}, bv64] 512:bv64
+                    call 0:bv32, {ALLOC}:bv64, born
+                  born:
+                    %p: bv64 = read_reg[0, bv64]
+                    write_reg[{a}, bv64] %p");
                 bodies.insert(at(CTOR), function(&format!("%p: bv64 = read_reg[{a}, bv64]
                     {field}
                     {stamp}
@@ -314,7 +289,9 @@ impl Program {
                     call 0:bv32, {HELPER}:bv64, project
                   project:
                     %flag: bv1 = read_reg[19, bv1]
-                    br_if %flag, merge(%p), merge(0:bv64)
+                    br_if %flag, success, failure
+                  success: jump merge(%p)
+                  failure: jump merge(0:bv64)
                   merge(%chosen: bv64):
                     %null: bv1 = eq %chosen, 0:bv64
                     br_if %null, done, read
@@ -508,7 +485,7 @@ impl Program {
         let owner = at(OWNER);
         let mut catalog = Vec::new();
         let mut items = BTreeMap::new();
-        let allocating = matches!(self.case, Allocate | FreshPartial | External);
+        let allocating = matches!(self.case, Allocate | FreshPartial | External | Constructor | Alias | Retire);
         for (&entry, f) in &self.bodies {
             // The one-word extent still owns the incoming +8 spill, but
             // incorrectly excludes it from the outgoing home at entry SP.
@@ -573,22 +550,26 @@ impl Program {
         let image = ReadOnlyImage::new(&spans)?;
         let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
             &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
-        let tables = [TABLE, OTHER_TABLE];
         let mut transport = Transport { all_image_roots: true, ..Default::default() };
         if allocating {
             let declared = BTreeMap::from([(at(ALLOC), function("ret")?)]);
             let allocators = BTreeMap::from([(at(ALLOC), allocator(abi))]);
             let options = crate::whole::BuildOptions { declared: Some(&declared), declared_allocators: Some(&allocators),
-                immutable_vtables: &tables, frame_contract: FrameContract::AbiPrivateLocals, ..Default::default() };
+                frame_contract: FrameContract::AbiPrivateLocals, ..Default::default() };
             let groups = TARGETS.into_iter().chain([OWNER]).map(|pc| vec![indices[&at(pc)]]).collect::<Vec<_>>();
             transport.certify(options, abi, &joined, &items, &catalog, &groups, &indices, |a| self.bodies.get(&a).cloned());
             transport.facts.record_checks(&mut catalog, &indices);
+            if self.case == Constructor {
+                let item = &catalog[indices[&owner]];
+                let id = joined.records[&owner][0].block.expect("dispatch");
+                let load = item.flow.as_ref().expect("flow").dispatches[&BlockId(id)].table;
+                assert!(transport.facts.certified(owner, load), "{:?}: {:?}", self.case, item.wire.diagnostics);
+            }
         }
         if indices.contains_key(&at(CTOR)) {
             record_layouts(&mut catalog, &mut joined, abi, &image, &Default::default(), &indices);
         }
         resolve(&catalog, &items, &mut joined, abi, &image, None, None, &|_| Default::default(), transport);
-        immutable::apply(&catalog, &indices, &tables, &mut joined, &items, abi, &Default::default(), &BTreeMap::new());
         Ok(joined.records.remove(&owner).expect("owner record").remove(0))
     }
 }
@@ -673,8 +654,8 @@ fn check(case: Case, abi: &Abi<'_>, seed: u64) -> Result<(), String> {
             assert_eq!(row.evidence.slot.expect("dispatch slot").vptr, Some(program.offset as i64));
         }
         Constructor => {
-            let proof = row.evidence.vptr_immutable_post_ctor.as_ref().unwrap_or_else(|| panic!("{row:?}"));
-            assert_eq!(proof.installation.offset, program.offset as i64);
+            assert!(row.evidence.fresh.is_some() && row.evidence.conditions.fresh_unaliased, "{row:?}");
+            assert_eq!(row.evidence.slot.expect("constructor slot").vptr, Some(program.offset as i64));
             assert_eq!(row.evidence.slot.expect("constructor slot").offset, program.slot as i64);
         }
         Setter | Swapped => assert!(row.evidence.writer_accounting.is_some(), "{case:?} {row:?}"),
@@ -820,7 +801,7 @@ fn exhausted_store_is_a_clobber_not_a_body_failure() -> Result<(), String> {
         let site = At { block: BlockId(0), index: unknown.index };
         assert!(matches!(unknown.address_loss, Some((SliceFailure::Budget("slice_fuel"), pos)) if pos == site));
         assert!(unknown.address.is_none() && unknown.local.is_none());
-        assert!(!body.conditional.contains_key(&site) && !body.store_bases.contains_key(&site));
+        assert!(!body.conditional.contains_key(&site));
         assert!(block.target.is_some() && block.stores[usize::from(!clobber)].address.is_some());
         let program = Program { case: Secondary, offset: 0, slot: 8, bodies: BTreeMap::from([(at(OWNER), f)]) };
         let row = program.analyze(abi, false)?;
@@ -836,8 +817,10 @@ fn exhausted_store_is_a_clobber_not_a_body_failure() -> Result<(), String> {
 #[test]
 fn counterexamples_kill_object_flow_mutants() -> Result<(), String> {
     let abi = &arch_x86::WIN64;
-    for (case, mutant) in [(Alias, Mutant::Argument), (Secondary, Mutant::Field), (Swapped, Mutant::Invocation),
-        (Rebind, Mutant::StrongUpdate), (Retire, Mutant::Retirement), (External, Mutant::Freshness),
+    // Argument and retirement are mutated at the helper boundary in
+    // ir-analysis's fresh-call oracle, where the prover is built with cfg(test).
+    for (case, mutant) in [(Secondary, Mutant::Field), (Swapped, Mutant::Invocation),
+        (Rebind, Mutant::StrongUpdate), (External, Mutant::Freshness),
         (Partial, Mutant::PartialStore), (SharedHome, Mutant::HomeExtent)] {
         let original = Program::generate(case, abi, 1)?;
         let paths = [original.execute(abi, false)?, original.execute(abi, true)?];

@@ -5,7 +5,7 @@ use ir_core::{ast::{Access, Endian, Width}, provenance::Address};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_TABLES: usize = 4096;
-pub(crate) const MAX_WORDS: usize = 128;
+pub(crate) const MAX_WORDS: usize = 512;
 
 /// Table words follow the ABI's stored pointer format, not the register
 /// width. The supported O32 target stores big-endian 32-bit pointers.
@@ -51,6 +51,14 @@ impl DispatchTable {
 
     pub(crate) fn matches(&self, bits: u16, big_endian: bool) -> bool {
         (self.bits, self.big_endian) == (bits, big_endian)
+    }
+
+    /// Local words come from the validated loader run. Imported words have
+    /// already passed archive and placement checks, but still need the same
+    /// geometry and native pointer format before use by either flow lane.
+    pub(crate) fn flow_prefix(&self, bits: u16, words: Option<&[Address]>) -> bool {
+        self.matches(bits, false) && self.geometry().is_some() && words.is_none_or(|run|
+            self.targets.iter().copied().eq(run.iter().take(self.targets.len()).copied().map(Pc::from)))
     }
 
     pub(crate) fn target(&self, offset: i64, access: Access, site: &IndirectSite) -> Option<Address> {

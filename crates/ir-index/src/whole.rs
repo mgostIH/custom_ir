@@ -4,7 +4,7 @@
 mod cache;
 mod codeptr;
 pub use codeptr::IndirectProfile;
-pub(crate) use codeptr::MAX_DISPATCH_WORDS;
+pub(crate) use codeptr::{MAX_DISPATCH_WORDS, MAX_FUNCTION_EDGES};
 mod record;
 mod reuse;
 pub(crate) use reuse::archive;
@@ -471,6 +471,7 @@ struct CatalogEntry {
     /// Normal-return proofs for saved size lanes, not just explicit restorations.
     returning_saved: u64,
     code_discovery: codeptr::Discovered,
+    bounded_returns: Box<[BlockId]>,
     /// Residual transfers proved to have no feasible target ([`Discovery::dead_transfers`]).
     dead: BTreeSet<BlockId>,
     /// Discovery reported a gap not accounted for by a retained opaque terminator.
@@ -502,6 +503,7 @@ impl CatalogEntry {
             trampoline: None,
             code: None,
             code_discovery: codeptr::Discovered::default(),
+            bounded_returns: Box::default(),
             flow: None,
             flow_rejection: "no_body",
             returning_saved: 0,
@@ -839,6 +841,7 @@ fn collect_catalog(
     limits: Limits,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
     parallel: Option<(&Discover<'_>, usize)>,
+    replacement: &dyn Fn(&Address) -> bool,
     replay: Option<&crate::driver::ReplayInput>,
     peaks: &mut memory::Tracker,
     cache: &mut cache::Cache,
@@ -850,7 +853,7 @@ fn collect_catalog(
 ) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
     let cancelled = AtomicBool::new(false);
     let Some((discover, jobs)) = parallel.filter(|_| !entries.is_empty()) else {
-        return catalog_loop(entries, limits, load, None, &cancelled, peaks, cache, guarded, contract, planning, seed_code, digests);
+        return catalog_loop(entries, limits, load, None, replacement, &cancelled, peaks, cache, guarded, contract, planning, seed_code, digests);
     };
     let encode = cache.enabled().then(|| cache.ahead_limit());
     let run = |a: Address| catalog_entry(a, entry_name(entries, a), &mut |a| discover(a), limits, guarded, contract, digests, encode);
@@ -887,7 +890,7 @@ fn collect_catalog(
             }
         }
         let pool = (spawn(available) != 0).then_some(closing.0);
-        catalog_loop(entries, limits, load, pool, &cancelled, peaks, cache, guarded, contract, planning, seed_code, digests)
+        catalog_loop(entries, limits, load, pool, replacement, &cancelled, peaks, cache, guarded, contract, planning, seed_code, digests)
     })
 }
 
@@ -902,6 +905,7 @@ fn catalog_loop(
     limits: Limits,
     load: &mut impl FnMut(Address) -> Result<Discovery, String>,
     pool: Option<&Prefetcher<'_>>,
+    replacement: &dyn Fn(&Address) -> bool,
     cancelled: &AtomicBool,
     peaks: &mut memory::Tracker,
     cache: &mut cache::Cache,
@@ -916,6 +920,9 @@ fn catalog_loop(
             pool.submit(queued);
         }
     };
+    let mut loans = (contract == FrameContract::AbiPrivateLocals
+        && matches!(guarded.abi.return_address,arch_common::ReturnAddress::Link { .. }))
+        .then(ir_analysis::frame::LinkLoans::default);
     let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
     let mut pending: VecDeque<_> = admitted.iter().copied().collect();
     submit(&mut pending.iter().copied());
@@ -990,6 +997,11 @@ fn catalog_loop(
             }
             Ok(found) => {
                 if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+                    if let Some(loans) = &mut loans && item.direct.is_empty() && !replacement(&entry) && !found.is_declared(entry)
+                        && !found.is_proved_receipt(entry) && !item.static_only_reads
+                        && item.diagnostics.iter().all(|d| d.kind == DiagnosticKind::MachineReturn) {
+                        loans.record(entry,f,guarded.abi);
+                    }
                     item.canonical = match encoded {
                         Some(encoded) => cache.store_encoded(encoded),
                         None => cache.store(f, found.provenance.get(&entry)),
@@ -1039,6 +1051,32 @@ fn catalog_loop(
         let mut item = CatalogEntry::new(entry, name.clone());
         item.failed("whole-image function limit".into());
         catalog.insert(entry, item);
+    }
+    if let Some(loans) = loans {
+        // This depends on the admitted callees, so do it after discovery
+        // and before both the diagnostic inventory and SCC replay checks.
+        for (&entry,item) in &mut catalog {
+            if item.wire.failure.is_some() || item.direct.is_empty() || item.static_only_reads
+                || !item.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect) { continue; }
+            let start = Instant::now();
+            let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
+                .or_else(|| load(entry).ok()?.functions.remove(&entry));
+            item.times.lift += start.elapsed();
+            let Some(f) = body else { continue };
+            let start = Instant::now();
+            if let Ok(returns) = loans.returns(&f,guarded.abi,entry.context) {
+                item.bounded_returns = returns.into_iter().filter(|&block| {
+                    item.code_discovery.take_return(block, |pc| {
+                        if item.edges.iter().any(|e| e.wire.source == pc) { return false; }
+                        let Some(d) = item.diagnostics.iter_mut().find(|d|
+                            d.kind == DiagnosticKind::ResidualIndirect && d.source == pc.into()) else { return false };
+                        d.kind = DiagnosticKind::MachineReturn;
+                        true
+                    }).is_some()
+                }).collect();
+            }
+            item.times.abstract_analysis += start.elapsed();
+        }
     }
     for item in catalog.values_mut() {
         for d in std::mem::take(&mut item.diagnostics) {
@@ -1391,6 +1429,9 @@ pub struct BuildOptions<'a> {
     /// and reloads of proved callee out-writes from caller-owned frame slots.
     /// Affected memory effects are marked `guarded`.
     pub private_stack_values: bool,
+    /// Presence enables conditional preservation over loader-bound imports
+    /// and nonzero virtual calls on witnessed, live receivers.
+    pub observed_vptr_stability: Option<&'a BTreeSet<Address>>,
     pub sample_memory: bool,
     pub cache: CacheLimits,
     /// Dedicated budgets for optional `via_call` evidence; exhaustion only truncates it.
@@ -1441,10 +1482,6 @@ pub struct BuildOptions<'a> {
     pub data_ranges: &'a [(u64, u64)],
     /// Sorted disjoint address regions; adjacent boundaries remain distinct.
     pub memory_regions: &'a [crate::GlobalRegion],
-    /// Sorted validated RTTI address points, empty without the L3 opt-in.
-    pub immutable_vtables: &'a [u64],
-    /// The consumer can opt in without having any local RTTI.
-    pub vptr_immutable_post_ctor: bool,
     /// Conditional backing of the read-only input, if any.
     pub boot_memory: Option<crate::BootMemory>,
     /// Exact object labels, including import and vtable address points.
@@ -1664,7 +1701,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, numeric_readonly, initial_data, all_image_roots, unrestricted_catalog, data_ranges, memory_regions, immutable_vtables, vptr_immutable_post_ctor, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, replay_input, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
+    let BuildOptions { frame_contract, private_stack_values, observed_vptr_stability, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, numeric_readonly, initial_data, all_image_roots, unrestricted_catalog, data_ranges, memory_regions, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, replay_input, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
     if replay_input.is_some() && (reuse.is_some() || reusable.is_none()) {
         return Err("archive replay needs a build fingerprint and no other reuse source".into());
     }
@@ -1741,10 +1778,14 @@ fn build_once(
     if parallel.is_none() && let Some(input) = replay_input {
         input.load(jobs)?;
     }
-    let (catalog, rejected_seeds, seeded) = collect_catalog(entries, limits, &mut load, parallel, replay_input,
+    let replacement = |a: &Address| declared_body(a).is_some() || proved_body(a).is_some();
+    let (catalog, rejected_seeds, seeded) = collect_catalog(entries, limits, &mut load, parallel, &replacement, replay_input,
         &mut peaks, &mut cache, guarded, frame_contract, &mut planning, seed_code, fingerprint.is_some());
     let reuse = replay_input.map(|input| input.load(jobs)).transpose()?.or(reuse);
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
+    let bounded_returns: BTreeMap<_,_> = addresses.iter().zip(&mut catalog)
+        .filter(|(_,item)| !item.bounded_returns.is_empty())
+        .map(|(&a,item)| (a,std::mem::take(&mut item.bounded_returns))).collect();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
     // Narrow only callers with a concrete request and a verified leaf.
@@ -2022,6 +2063,7 @@ fn build_once(
                     for edge in &item.edges {
                         let _ = writeln!(evidence, "{:?} {:?}", edge.site, edge.wire);
                     }
+                    if let Some(exits) = bounded_returns.get(&a) { let _ = writeln!(evidence, "link-loans {exits:?}"); }
                     // Incoming requests affect the variants it publishes.
                     let _ = write!(specialization, "{a:?} {}", demands[i].candidate());
                     for key in demands[i].requests() {
@@ -2342,7 +2384,7 @@ fn build_once(
                 } = st;
                 let code_facts = ir_analysis::extract::CodeFacts {
                     value: &code_value, dead: &dead, declared_body: &is_declared, depends_on_declarations: &depends_on_declarations,
-                    return_bounds: proved_return_bounds,
+                    return_bounds: proved_return_bounds, bounded_returns: Some(&bounded_returns),
                 };
                 let reloaded;
                 let resident = match resident {
@@ -2794,7 +2836,7 @@ fn build_once(
                     let item = &catalog[i];
                     let edges: Vec<_> = item.edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect();
                     reuse::MemberRecord {
-                        row: item.wire.clone(),
+                        row: item.wire.pre_join(item.wire.name.clone(), item.wire.diagnostics.clone()),
                         returning_saved: item.returning_saved,
                         edges,
                         code: item.code.clone(),
@@ -2989,19 +3031,28 @@ fn build_once(
     }
     if let Some(image) = image {
         let mut transport = codeptr::flow::Transport { all_image_roots:catalog_coverage, imports: linked, sources: linked_sources, tables: Some(linked_tables),
+            data_ranges: options.data_ranges, object_bases: options.object_bases,
+            observed_vptr_stability, evaluations: Some(&evaluations),
             products: products.as_deref_mut().filter(|_| exports.is_some()), ..Default::default() };
-        transport.certify(options, abi, &joined, &collected, &catalog, &components, &indices, |entry| {
+        let mut reload = |entry| {
             let f = load(entry).ok()?.functions.remove(&entry)?;
             let item = &catalog[indices[&entry]];
             (Footprint::of(&f) == item.size && direct_calls(&f).eq(item.direct.iter().copied())).then_some(f)
-        });
+        };
+        transport.filter_copies(abi, image, &catalog, &indices, &mut reload);
+        transport.certify(options, abi, &joined, &collected, &catalog, &components, &indices, reload);
         transport.facts.record_checks(&mut catalog, &indices);
         let marked = |a| premises(&catalog, a);
         // Prefix validation still needs leaf boundaries in a limited catalog;
         // flow may use its validated words but must not publish new roots.
         let loader = leaf_vtables.or_else(|| layout_loader.map(|l| LeafVtables { word: l.word, leaf_end: &|_| None }));
-        let conditional = codeptr::flow::immutable::Links::new(&transport, linked_tables, abi, vptr_immutable_post_ctor);
         codeptr::flow::resolve(&catalog, &collected, &mut joined, abi, image, initial_data, loader, &marked, transport);
+        for (entry, producer) in std::mem::take(&mut joined.producers) {
+            for installation in producer.installations() {
+                catalog[indices[&installation.stamp.writer.into()]].wire.installations.push(installation);
+            }
+            catalog[indices[&entry]].wire.installed_return = Some(Box::new(producer));
+        }
         for (&owner, records) in &joined.records {
             for site in records {
                 if let Some((writer, store)) = site.fresh_writer() {
@@ -3022,26 +3073,6 @@ fn build_once(
             }
         }
         codeptr::flow::record_layouts(&mut catalog, &mut joined, abi, image, &options, &indices);
-        let mut bindings = BTreeMap::new();
-        if vptr_immutable_post_ctor {
-            for (&owner, sites) in &joined.records {
-                for site in sites {
-                    if let Some(block) = site.block && let Some(bound) = crate::ownership::BoundMethod::from_site(site) {
-                        bindings.insert((owner,block), bound);
-                    }
-                }
-            }
-        }
-        if let Some(out) = products.as_deref_mut().filter(|_| exports.is_some()) {
-            let mut checks = BTreeMap::new();
-            codeptr::flow::immutable::publish(&catalog, &indices, immutable_vtables, out, abi, &mut checks, &bindings, &mut joined.leaf_relays);
-            for (entry, proof) in checks {
-                for (owner, store) in proof.trace.counters() {
-                    catalog[indices[&owner.into()]].wire.counter_stores.push(store);
-                }
-                catalog[indices[&entry]].wire.factory_check = Some(Box::new(proof));
-            }
-        }
         // Only now are all contributing stores sorted and deduplicated.
         if !joined.registry_checks.is_empty() {
             let digest = crate::ownership::catalog_digest(indices.values().map(|&i| &catalog[i].wire))
@@ -3052,17 +3083,21 @@ fn build_once(
                 row.registry_catalog = Some(Box::new(digest));
             }
         }
-        codeptr::flow::immutable::apply(&catalog, &indices, immutable_vtables, &mut joined, &collected, abi, &conditional, &bindings);
         codeptr::record_scopes(&mut catalog,&indices,&collected,&mut joined,abi,image);
-        for (entry, checks) in joined.vptr_checks {
-            for (owner, store) in checks.iter().flat_map(|c| c.trace.counters()) {
-                catalog[indices[&owner.into()]].wire.counter_stores.push(store);
-            }
-            catalog[indices[&entry]].wire.vptr_checks = checks;
-        }
         for (entry, checks) in joined.callback_checks {
             for (check,site) in checks.iter().zip(joined.records[&entry].iter().filter(|s| s.observed_callback())) {
                 check.bindings(entry.into(),site,|b| catalog[indices[&b.owner().into()]].wire.callback_bindings.push(b.clone()));
+                use crate::ownership::{Binding,CallbackBasis};
+                if let CallbackBasis::Grounded { reader,writers } = &check.basis
+                    && let [Binding::Veneer { call,.. }] = reader.steps.as_slice() {
+                    let owner = call.callee;
+                    let row = &mut catalog[indices[&owner.into()]].wire;
+                    for p in writers {
+                        let [Binding::TableCopy(copy)] = p.steps.as_slice() else { unreachable!() };
+                        let target = evaluations.target(owner.into(),copy.word).expect("admitted veneer evaluation");
+                        row.callback_bindings.push(Binding::Decode { owner,word:copy.word,target:target.into() });
+                    }
+                }
             }
             for arg in checks.iter().flat_map(|c| &c.actuals) {
                 catalog[indices[&arg.caller.into()]].wire.callback_actuals.push(*arg);
@@ -3072,10 +3107,9 @@ fn build_once(
         for item in &mut catalog {
             let row = &mut item.wire;
             if row.failure.is_some() { continue; }
-            row.counter_stores.sort_unstable();
-            row.counter_stores.dedup();
             row.callback_actuals.sort_unstable();
             row.callback_actuals.dedup();
+            if let Some(body) = &item.flow { row.record_copy_geometry(body); }
             row.callback_bindings.sort_unstable();
             row.callback_bindings.dedup();
             let Some(body) = &item.flow else { continue };
@@ -3096,12 +3130,15 @@ fn build_once(
             row.receiver_stores.sort_unstable();
             row.receiver_stores.dedup();
         }
+    } else {
+        codeptr::flow::diagnose_unmapped(&mut joined, &collected, abi);
     }
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
     // a refusal in a build without the records, the order changes nothing.
     // (The build that wrote them did not refuse.)
-    let refused = evaluations.counts().1 > 0;
+    (joined.profile.evaluations, joined.profile.evaluations_refused) = evaluations.counts();
+    let refused = joined.profile.evaluations_refused > 0;
     if replaying && (refused || !same_build && evaluations.spent().saturating_add(replayed_lookups) > codeptr::MAX_TRAMPOLINE_EVALUATIONS) {
         return Err(REUSE_FALLBACK.into());
     }
@@ -3128,15 +3165,25 @@ fn build_once(
         catalog[indices[&a]].wire.calls.extend(edges);
     }
     for (a, mut sites) in joined.records {
-        let row = &mut catalog[indices[&a]].wire;
+        let item = &mut catalog[indices[&a]];
+        let row = &mut item.wire;
+        if sites.iter().any(|s| s.evidence.installed.is_some())
+            && let Some(body) = &item.flow {
+            row.installed_predecessors.extend(body.blocks.iter().enumerate().filter_map(|(id,b)| {
+                let &[prev] = b.predecessors.as_slice() else { return None };
+                Some((id as u32,prev.0))
+            }));
+        }
         let word = abi.pointer_displacement.word_width(abi.pointer_width).bits();
         for site in &mut sites {
             if site.evidence.load_source.is_some() && crate::audit::load_witness(row, site, word, abi.pointer_width.bits()).is_none() {
                 site.evidence.load_source = None;
             }
+            if let Some(load) = site.installed_load(row.entry) { row.installed_loads.push(load); }
         }
         row.indirect_sites = Some(sites);
     }
+    for (a, losses) in joined.losses { catalog[indices[&a]].wire.flow_losses = losses; }
     for (a, witnesses) in joined.leaf_relays { catalog[indices[&a]].wire.diagnostics.extend(witnesses); }
     profile.indirect = joined.profile;
     profile.indirect.parameter_seeded = seeded;

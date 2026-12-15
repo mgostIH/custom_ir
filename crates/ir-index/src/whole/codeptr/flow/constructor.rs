@@ -20,10 +20,9 @@ impl World<'_, '_, '_> {
         if !self.ordered(demand, At::end(def), put.at, work)? { return Some(false); }
         let mut at = put.at;
         loop {
-            let block = &body.blocks[at.block.0 as usize];
-            work.charge(1 + block.stores.len(), demand, at)?;
+            let block = work.slice(body, demand, at, Walk::Chain)?;
             if block.clobber.is_some() { return Some(false); }
-            for write in block.stores.iter().rev().filter(|w| w.index < at.index) {
+            for write in block.stores_before(at.index).iter().rev() {
                 work.examine(write);
                 if body.disjoint_local(write, parent) { continue; }
                 let Some(addr) = write.address else { return Some(false) };
@@ -51,8 +50,7 @@ impl World<'_, '_, '_> {
         let [(parent, _), _, (payload, _)] = cells;
         'path: while let Some(id) = pending.pop() {
             if !seen.insert(id) { continue; }
-            let block = &body.blocks[id.0 as usize];
-            work.charge(1 + block.stores.len() + block.predecessors.len(), demand, At::end(id))?;
+            let block = work.slice(body, demand, At::end(id), Walk::Branches)?;
             if block.clobber.is_some() { continue; }
             for (root, offset) in cells {
                 if !matches!(self.coordinate(block, root, offset, work)

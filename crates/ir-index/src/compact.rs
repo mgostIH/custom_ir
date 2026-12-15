@@ -356,20 +356,77 @@ pub(super) mod diagnostics {
         "type summary withheld: callers analyze calls to it without its type constraints",
     ];
 
+    // The suffix is the exact witness (including optional seed and observer
+    // details). Keep its order, including for several notes at one site.
+    #[derive(Serialize, Deserialize)]
+    pub(crate) enum Rejection<T> {
+        #[serde(rename = "r")] Return(Pc, T),
+        #[serde(rename = "s")] Stack(u32, T),
+        #[serde(rename = "f")] Factory(u32, T),
+        #[serde(rename = "x")] Export(T),
+    }
+
     #[derive(Serialize, Deserialize)]
     #[serde(untagged)]
-    enum Note<T> { Known(u8), Text(T) }
+    enum Note<T> { Known(u8), Text(T), Rejected(Rejection<T>) }
+
+    pub(crate) fn parse_pc(label: &str) -> Option<Pc> {
+        let (address, context) = label.strip_prefix("0x")?.split_once("/ctx")?;
+        Some(Pc(context.parse().ok()?, u64::from_str_radix(address, 16).ok()?))
+    }
+
+    pub(crate) fn reserved(line: &str) -> bool {
+        matches!(line.split_ascii_whitespace().next(), Some("return-site-encoding" | "value-flow-open" | "stack-reject" | "factory-reject"))
+    }
+
+    pub(crate) fn post_join(line: &str) -> bool {
+        matches!(line.split_ascii_whitespace().next(), Some("stack-reject" | "factory-reject" | "value-flow-open"
+            | "value-flow" | "bounded-stack-access" | "pe-vtable-receiver-forward:"))
+    }
+
+    pub(crate) fn rejection(line: &str) -> Option<Rejection<&str>> {
+        let (kind, detail) = line.split_once(' ')?;
+        let (site, rest) = detail.split_at(detail.find(' ').unwrap_or(detail.len()));
+        let block = || site.strip_prefix("bb")?.parse().ok();
+        Some(match kind {
+            "return-site-encoding" => Rejection::Return(parse_pc(site)?, rest),
+            "stack-reject" => Rejection::Stack(block()?, rest),
+            "factory-reject" => block().map_or(Rejection::Export(detail), |b| Rejection::Factory(b, rest)),
+            _ => return None,
+        })
+    }
 
     pub(crate) fn serialize<S: Serializer>(notes: &[String], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(notes.iter().map(|n| NOTES.iter().position(|&text| text == n)
-            .map_or_else(|| Note::Text(n), |i| Note::Known(i as u8))))
+        serializer.collect_seq(notes.iter().map(|n| {
+            if let Some(i) = NOTES.iter().position(|&text| text == n) { Note::Known(i as u8) }
+            else { rejection(n).map_or(Note::Text(n.as_str()), Note::Rejected) }
+        }))
+    }
+
+    #[test]
+    fn compact_notes_cannot_inject_or_rebind_site_keys() {
+        for wire in [r#"[{"s":[0,"1 exposed"]}]"#, r#"[{"f":[0,"1 escape"]}]"#, r#"[{"r":[[0,16],"1 spoof"]}]"#,
+            r#"[{"x":"bb3 linked no_export_summary"}]"#, r#"["stack-reject bb1 exposed"]"#, r#"["factory-reject bb1 escape"]"#,
+            r#"["return-site-encoding 0x10/ctx0"]"#, r#"["value-flow-open {}"]"#] {
+            assert!(deserialize(&mut serde_json::Deserializer::from_str(wire)).is_err(), "{wire}");
+        }
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
         Vec::<Note<String>>::deserialize(deserializer)?.into_iter().map(|note| match note {
             Note::Known(i) => NOTES.get(usize::from(i)).map(|&text| text.to_owned())
                 .ok_or_else(|| D::Error::custom("unknown compact type diagnostic")),
+            Note::Text(text) if reserved(&text) => Err(D::Error::custom("reserved diagnostic in free text")),
             Note::Text(text) => Ok(text),
+            Note::Rejected(reason) => Ok(match reason {
+                Rejection::Return(_, ref rest) | Rejection::Stack(_, ref rest) | Rejection::Factory(_, ref rest)
+                    if !rest.is_empty() && !rest.starts_with(' ') => return Err(D::Error::custom("invalid diagnostic boundary")),
+                Rejection::Export(ref rest) if rest.starts_with("bb") => return Err(D::Error::custom("export diagnostic names a site")),
+                Rejection::Return(pc, rest) => format!("return-site-encoding {pc}{rest}"),
+                Rejection::Stack(b, rest) => format!("stack-reject bb{b}{rest}"),
+                Rejection::Factory(b, rest) => format!("factory-reject bb{b}{rest}"),
+                Rejection::Export(rest) => format!("factory-reject {rest}"),
+            }),
         }).collect()
     }
 }

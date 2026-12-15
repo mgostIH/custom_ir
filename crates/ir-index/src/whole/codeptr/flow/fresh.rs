@@ -9,8 +9,6 @@ use ir_core::ast::Function;
 pub(in crate::whole) struct Facts {
     sources: BTreeSet<Address>,
     reads: BTreeMap<(Address, At), ObjectState>,
-    exclusive_receivers: Vec<(Address, BlockId, ir_analysis::codeptr::Conditions)>,
-    exclusive_results: Vec<(Address, BlockId, ir_analysis::codeptr::Conditions)>,
     pub(super) exports: BTreeMap<Address, ObjectState>,
     // The failed instruction can be in a helper. Keep the allocation's
     // defining call in its caller separately from that diagnostic location.
@@ -24,17 +22,17 @@ impl Transport<'_> {
     pub(in crate::whole) fn certify(&mut self, options: BuildOptions<'_>, abi: &Abi<'_>, joined: &Joined,
         collected: &BTreeMap<Address, Collected>, catalog: &[CatalogEntry], components: &[Vec<usize>], indices: &BTreeMap<Address, usize>,
         mut load: impl FnMut(Address) -> Option<Function>) {
+        use ir_analysis::project::contracts::Allocation;
         let mut sources = BTreeMap::new();
+        self.links = self.bind(abi);
         for (&entry, &op) in options.declared_allocators.into_iter().flatten() {
-            if op.exclusive() && options.declared.is_some_and(|b| b.contains_key(&entry)) {
-                sources.insert(entry, Source::Declared(op));
-            }
+            if !options.declared.is_some_and(|b| b.contains_key(&entry)) { continue; }
+            if op.exclusive() { sources.insert(entry, Source::Declared(op)); }
+            if matches!(op, Allocation::Release { .. } | Allocation::Resize { .. }) { self.links.retiring.insert(entry); }
         }
-        if self.imports.into_iter().flatten().any(|(_, (s, _))| s.flow.as_ref().is_some_and(|f| f.fresh.is_some())) {
-            for (entry, link) in self.bind(abi).factories {
-                if indices.contains_key(&entry) { continue; }
-                sources.insert(entry, Source::Factory(link));
-            }
+        for (entry, link) in std::mem::take(&mut self.links.factories) {
+            if indices.contains_key(&entry) { continue; }
+            sources.insert(entry, Source::Factory(link));
         }
         if sources.is_empty() && options.exports.is_none() { return; }
         self.facts.sources.extend(sources.keys().copied());
@@ -127,10 +125,6 @@ impl Transport<'_> {
                 Ok((body, load(callee).ok_or("load_failed")?))
             });
             if let Some(summary) = verified.forwarded { sources.insert(owner, Source::Forwarded(summary)); }
-            if !options.immutable_vtables.is_empty() {
-                self.facts.exclusive_receivers.extend(verified.exclusive_receivers.into_iter().map(|(id,c)| (owner,id,c)));
-                self.facts.exclusive_results.extend(verified.exclusive_results.into_iter().map(|(id,c)| (owner,id,c)));
-            }
             self.facts.reads.extend(verified.reads.into_iter().map(|(at, obj)| ((owner, at), obj)));
             if verified.forwarded.is_none() && verified.rejected_births.is_empty() && let Some(failure) = verified.rejection {
                 self.facts.rejections.insert((owner, failure.at.block), rejection::describe("fresh", failure, catalog, indices));
@@ -160,16 +154,6 @@ impl Facts {
     pub(in crate::whole) fn record_checks(&self, catalog: &mut [CatalogEntry], indices: &BTreeMap<Address, usize>) {
         for ((owner, _), detail) in &self.rejections {
             catalog[indices[owner]].wire.diagnostics.push(format!("factory-reject {detail}"));
-        }
-        for &(owner,id,conditions) in &self.exclusive_receivers {
-            if let Some(body) = &mut catalog[indices[&owner]].flow {
-                body.blocks[id.0 as usize].exclusive_receiver = Some(conditions);
-            }
-        }
-        for &(owner,id,conditions) in &self.exclusive_results {
-            if let Some(body) = &mut catalog[indices[&owner]].flow {
-                body.blocks[id.0 as usize].exclusive_result = Some(conditions);
-            }
         }
         for (entry, object) in &self.exports {
             if object.origin.fresh_except_escaped_to.is_some() {

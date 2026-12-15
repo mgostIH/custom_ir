@@ -719,6 +719,7 @@ fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
     let mut archive = Index::read(BufReader::new(File::open(index).expect("index"))).expect("read index");
     let function = archive.functions.iter_mut().find(|f| f.entry == Pc(0, 0x401180)).expect("indexed body");
     function.indirect_sites.as_mut().expect("sites")[0].block = None;
+    function.flow_losses[0].block = None;
     archive.write(File::create(index).expect("index")).expect("write folded site");
     let folded = cli_output(&["why","--indirect-site","--index",index,"--site","0x401180","--format","text"]);
     assert!(folded.contains("folded @ 0x401180:"));
@@ -891,7 +892,7 @@ fn trace_feedback_is_presentation_only_and_identical_in_mcp() {
         functions: vec![FunctionSummary { entry:pc(0),name:"owner".into(),blocks:1,ops:3,indirect_sites:Some(sites),
             calls:vec![ir_index::CallEdge { source:pc(16),target:pc(256),kind:ir_index::EdgeKind::IndirectField,
                 args:vec![],location:None,reads:None }],
-            diagnostics:vec![format!("value-flow-open {}",serde_json::to_string(&loss).expect("frontier"))],
+            flow_losses:vec![loss],
             transitive_globals:ir_index::GlobalFootprint::unknown(),..Default::default() },
             FunctionSummary { entry:pc(128),name:"supplement_only".into(),blocks:1,ops:1,..Default::default() },
             FunctionSummary { entry:pc(256),name:"method".into(),blocks:1,ops:2,inputs:vec![7],method_slots:vec![(0x6000,0)],
@@ -1201,7 +1202,9 @@ fn ir_json_locates_indexed_sites_by_machine_address_in_cli_and_mcp() {
     };
     let mut unmatched = site.clone();
     unmatched.source = Some(Pc(1, root.1));
-    archive.functions.iter_mut().find(|f| f.entry == root).expect("indexed body").indirect_sites = Some(vec![site, unmatched]);
+    let function = archive.functions.iter_mut().find(|f| f.entry == root).expect("indexed body");
+    function.indirect_sites = Some(vec![site, unmatched]);
+    function.flow_losses.clear();
     archive.write(File::create(index).expect("index")).expect("write corroboration");
 
     let cli = eval_elf::invoke(&["inspect","--elf",elf,"--entry","0x401180","--root-only","--index",index,"--format","ir-json"]);

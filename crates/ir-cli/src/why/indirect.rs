@@ -45,8 +45,8 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         });
     let (function, row) = matching.next().ok_or_else(|| format!("no indexed indirect site at {site}"))?;
     if matching.next().is_some() { return Err(format!("ambiguous indirect site {site}; select a unique function and site")); }
-    let loss = if row.completeness == Completeness::Open { FlowLoss::for_site(row, &function.diagnostics) } else { None };
-    let missing = loss.as_ref().map(|l| premise(l.blocker));
+    let loss = if row.completeness == Completeness::Open { FlowLoss::for_site(row, &function.flow_losses) } else { None };
+    let missing = loss.map(|l| premise(l.blocker));
     let contract = &snapshot.header.semantic_contract;
     let library_for = |pc| contract.library_for(pc);
     let linked_table = row.evidence.linked_table.and_then(|table| {
@@ -60,7 +60,6 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         let native = |pc: u64| pc.checked_sub(p.window).filter(|off| *off < p.end - p.start).map(|off| format!("{:#x}", p.start + off));
         Some(json!({"library":library.name,"image_sha1":library.sha1,"binding":e.binding,
             "export":native(e.entry.1),"writer":native(e.stamp.writer.1),"store":native(e.stamp.store.1),
-            "vptr_immutable_post_ctor":e.vptr_immutable_post_ctor,
             "vtable":native(e.stamp.table),"returned":e.stamp.returned,"register":e.stamp.register,"offset":e.stamp.offset}))
     }).collect();
     let mut layouts = Vec::new();
@@ -106,17 +105,15 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         "observations":[{"block":row.block, "pc":row.source.map(|p| format!("{:#x}",p.1)),
             "linked_exports":linked,"linked_table":linked_table,"object_layouts":layouts,
             "freshness":freshness,"registration_assumption":registration,"function_stack_extents":bounded,
+            "installed_load":row.evidence.installed,
+            "installed_return":row.evidence.installed.as_ref().and_then(|load| load.producer(snapshot)),
+            "stability_premise":row.evidence.conditions.observed_vptr_stability.then_some(ir_index::InstalledLoad::PREMISE),
             "writer_accounting":row.evidence.writer_accounting.map(|accounting|json!({
                 "accounting":accounting, "writers":row.evidence.writers,
                 "scope":"observed code-pointer stores only; opaque or external writers may add targets"
             })),
-            "vptr_immutable_post_ctor":contract.assumptions.vptr_immutable_post_ctor.then(||json!({
-                "level":"L3","applied":row.evidence.vptr_immutable_post_ctor,
-                "linked_factory":row.evidence.linked_exports.iter().any(|e| e.vptr_immutable_post_ctor),
-                "scope":"validated RTTI slots on live objects across non-destructor calls"
-            })),
             "fat_pointer":row.evidence.fat_pointer,
-            "site":row,"blocker":loss.as_ref().map(|l| l.blocker),"missing_premise":missing,"frontier":loss}],
+            "site":row,"blocker":loss.map(|l| l.blocker),"missing_premise":missing,"frontier":loss}],
         "note": if row.completeness == Completeness::Open && loss.is_none() {
             "This snapshot has no recorded value-flow derivation for the open site."
         } else { "Open and corroborated sites do not exclude other targets. The frontier is one conditional derivation, not a proof of reachability." }
@@ -127,7 +124,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     }
     if let Some(trace) = trace {
         let observation = &mut report["observations"][0];
-        crate::trace_audit::explain(snapshot, trace, function.entry, row, observation, verify, loss.as_ref())?;
+        crate::trace_audit::explain(snapshot, trace, function.entry, row, observation, verify, loss)?;
         if row.completeness == Completeness::Open && missing.is_none() && observation["trace_consistency"] == "open" {
             observation["missing_premise"] = "Establish a static reaching definition for the observed transfer; no narrower derivation was recorded.".into();
         }

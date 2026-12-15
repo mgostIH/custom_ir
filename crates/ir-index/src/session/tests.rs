@@ -98,7 +98,6 @@ fn cache_binds_typed_semantics_not_header_prose() -> Result<(), Box<dyn std::err
         ("assumptions/assume_aligned_loads", json!(true)),
         ("assumptions/assume_default_mxcsr", json!("default_controls_at_op_sites")),
         ("assumptions/private_stack_values", json!(true)),
-        ("assumptions/vptr_immutable_post_ctor", json!(true)),
         ("declared", json!([{"entry":[0,4096],"sha1":"a".repeat(40)}])),
         ("proved", json!([{"entry":[0,4096],"sha1":"a".repeat(40)}])),
     ] {
@@ -231,12 +230,12 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     reject("source SHA-256 mismatch");
     fs::write(&source, &bytes).expect("restore source");
     let mut previous_format = valid.clone();
-    assert_eq!(&previous_format[..8], b"IRQIDX\x09\0");
-    previous_format[6] = 8;
+    assert_eq!(&previous_format[..8], b"IRQIDX\x0a\0");
+    previous_format[6] = 9;
     fs::write(&cache, previous_format).expect("write previous cache format");
     reject("not a supported query cache");
     let mut wrong_schema = valid.clone();
-    wrong_schema[8..12].copy_from_slice(&23u32.to_le_bytes());
+    wrong_schema[8..12].copy_from_slice(&24u32.to_le_bytes());
     fs::write(&cache, wrong_schema).expect("write wrong schema");
     reject("unsupported index version");
     fs::write(&cache, &valid[..valid.len() - 1]).expect("truncate cache");

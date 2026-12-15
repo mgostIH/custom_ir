@@ -80,6 +80,12 @@ impl Walk<'_, '_> {
             if hidden { child.recover_stack()?; }
             if body.frame_conditions.open_call_preservation { return child.reject("conditional_frame", None); }
             state.object.include(Conditions { stack_frame: hidden || body.frame_conditions.stack_frame, ..Default::default() });
+            #[cfg(test)]
+            if oracle::ignoring(oracle::Mutant::Argument) && let [first, second, ..] = abi.args
+                && state.registers.get(first).is_some_and(|v| v.alias() && state.registers.get(second) == Some(v)) {
+                // Unsound: check only the first formal that names this generation.
+                state.registers.remove(second);
+            }
             let mut pending = vec![(BlockId(0), State { object: state.object.clone(), method: None,
                 registers: std::mem::take(&mut state.registers), values: BTreeMap::new(), slot: None,
                 spill: None, success: state.success })];
@@ -103,6 +109,12 @@ impl Walk<'_, '_> {
                 }
                 match &b.term {
                     Term::Call { continuation, .. } => {
+                        #[cfg(test)]
+                        if oracle::ignoring(oracle::Mutant::Retirement) && body.blocks[at.0 as usize].indirect_call {
+                            // Unsound: an indirect helper can retire the object.
+                            pending.push((continuation.block, borrowed));
+                            continue;
+                        }
                         child.call(at, &mut borrowed, depth + 1, load)?;
                         pending.push((continuation.block, borrowed));
                     }
@@ -122,4 +134,104 @@ impl Walk<'_, '_> {
         state.object.include(Conditions { open_call_preservation: true, ..Default::default() });
         Some(())
     }
+}
+
+#[cfg(test)]
+mod oracle {
+    use super::*;
+    use ir_core::{ast::{Bits, ContextId}, provenance::SourceInst, text::parse};
+    use ir_eval::{Executable, Exit, Step, memory::Ram};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum Mutant { Argument, Retirement }
+    thread_local! { static MUTANT: std::cell::Cell<Option<Mutant>> = const { std::cell::Cell::new(None) }; }
+    pub(super) fn ignoring(which: Mutant) -> bool { MUTANT.get() == Some(which) }
+
+    fn address(pc: u64) -> Address { Address { context: ContextId(0), pc } }
+
+    // Run the same verified caller and helpers in both machines. Only the
+    // abstract call boundary changes, never the IR, catalog or load callback.
+    fn check(mutant: Mutant) -> Result<(), String> {
+        let abi = &arch_x86::WIN64;
+        let (a, b, result) = (abi.args[0].0, abi.args[1].0, abi.results[0].0);
+        let caller = parse(&format!("fn @caller() -> () {{
+          entry:
+            write_reg[{a}, bv64] 8:bv64
+            call 0:bv32, 1:bv64, born
+          born:
+            %p: bv64 = read_reg[{result}, bv64]
+            write_mem[bv64, le, align=1] %p, 64:bv64
+            write_reg[{a}, bv64] %p
+            write_reg[{b}, bv64] %p
+            call 0:bv32, 2:bv64, observe
+          observe:
+            %v: bv64 = read_mem[bv64, le, align=1] %p
+            write_reg[{result}, bv64] %v
+            ret
+        }}"))?;
+        let replace = |r| parse(&format!("fn @replace() -> () {{ entry:
+            %p: bv64 = read_reg[{r}, bv64]
+            write_mem[bv64, le, align=1] %p, 96:bv64
+            ret }}"));
+        let helper = match mutant {
+            Mutant::Argument => replace(b)?,
+            Mutant::Retirement => parse(&format!("fn @helper() -> () {{ entry:
+                %p: bv64 = read_reg[{a}, bv64]
+                %v: bv64 = read_mem[bv64, le, align=1] %p
+                %retire: bv64 = read_mem[bv64, le, align=1] %v
+                call 0:bv32, %retire, done
+              done: ret }}"))?,
+        };
+        let retire = replace(a)?;
+        let mut ram = Ram { bytes: vec![0; 128], ..Ram::default() };
+        ram.bytes[64..72].copy_from_slice(&3u64.to_le_bytes());
+        let mut machines = vec![Executable::new(&caller)?.start(&[])?];
+        while let Some(machine) = machines.last_mut() {
+            match machine.step(&mut ram)? {
+                Step::Advanced(_) => {}
+                Step::Exit(Exit::Return(_)) => { machines.pop(); }
+                Step::Exit(Exit::Call(pc)) => match pc.pc {
+                    1 => { ram.regs.insert(abi.results[0], Bits::from_u64(Width::B64, 32)); }
+                    2 => machines.push(Executable::new(&helper)?.start(&[])?),
+                    3 => machines.push(Executable::new(&retire)?.start(&[])?),
+                    _ => panic!("unexpected call {pc:?}"),
+                },
+                other => panic!("unexpected step {other:?}"),
+            }
+        }
+        let observed = ram.regs[&abi.results[0]].low_u64();
+        assert_eq!(observed, 96);
+        let frame = FrameContract::AbiPrivateLocals;
+        let source = Provenance::from([(Site::Inst(BlockId(1), 1), [SourceInst {
+            address: address(17), bytes: Box::new([]),
+        }].into())]);
+        let body = collect(&caller, abi, frame, &source, &|_, _| None)?;
+        let helper_body = collect(&helper, abi, frame, &Provenance::new(), &|_, _| None)?;
+        let retire_body = collect(&retire, abi, frame, &Provenance::new(), &|_, _| None)?;
+        let env = Environment { regions: &[], method: &|table, slot| ((table, slot) == (64, 0)).then_some(address(3)),
+            buffer: &|_| false, preservation: &|_, _| None };
+        let prove = || analyze(address(16), &caller, &body, abi, frame, &env,
+            |pc| (pc == address(1)).then_some(Source::Declared(Allocation::Allocate {
+                bytes: a, count: None, result, nullable: false, zeroed: false, exclusive: true,
+            })), |_, _| false, |pc| match pc.pc {
+                2 => Ok((&helper_body, helper.clone())),
+                3 => Ok((&retire_body, retire.clone())),
+                _ => Err("unmodeled"),
+            });
+        let load = At { block: BlockId(2), index: 0 };
+        assert!(!prove().reads.contains_key(&load));
+        MUTANT.set(Some(mutant));
+        let weak = prove();
+        MUTANT.set(None);
+        let stale = weak.reads.get(&load).unwrap_or_else(|| panic!("inactive {mutant:?}: {:?}", weak.rejection));
+        assert_eq!(stale.stamps[0].0.table, 64);
+        assert_ne!(stale.stamps[0].0.table, observed, "surviving {mutant:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn alias_argument_kills_first_formal_only() -> Result<(), String> { check(Mutant::Argument) }
+
+    #[test]
+    fn retirement_kills_unchecked_helper_call() -> Result<(), String> { check(Mutant::Retirement) }
 }

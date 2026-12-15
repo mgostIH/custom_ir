@@ -345,6 +345,10 @@ impl Index {
                     }
                 }
                 if let Some(slot) = &site.evidence.slot { write!(out, " {slot}")?; }
+                if let Some(load) = &site.evidence.installed {
+                    write!(out, " installed-return {} bb{} vptr-load=bb{}:{} crossings={:?}",
+                        load.binding,load.call,load.load.0,load.load.1,load.crossings)?;
+                }
                 if let (Some(table), [target]) = (site.evidence.linked_table, site.targets.as_slice()) {
                     write!(out, " linked table {} target {}", names.object_labels().address(table),
                         names.object_labels().address(target.1))?;
@@ -835,6 +839,7 @@ impl Index {
                     let edge_abi = edge_abi(function, edge);
                     abi.stack_frame |= edge_abi.stack_frame;
                     abi.open_call_preservation |= edge_abi.open_call_preservation;
+                    abi.observed_vptr_stability |= edge_abi.observed_vptr_stability;
                     group.1.insert(edge.target);
                 }
             }
@@ -1015,6 +1020,7 @@ impl fmt::Display for UnsourcedCall<'_> {
         if site.evidence.conditions.initial_data_section {
             out.write_str(" initial_data_section_not_exhaustive (candidate from writable initial data section)")?;
         }
+        if site.evidence.conditions.observed_vptr_stability { write!(out," {}",crate::InstalledLoad::PREMISE)?; }
         Ok(())
     }
 }
@@ -1072,10 +1078,11 @@ fn write_conditional_edge_abi(owner: &FunctionSummary, edge: &CallEdge, out: &mu
 
 fn edge_abi(owner: &FunctionSummary, edge: &CallEdge) -> crate::CodePtrConditions {
     let mut abi = crate::CodePtrConditions::default();
-    if !matches!(edge.kind, EdgeKind::IndirectLinked | EdgeKind::IndirectInitialData) { return abi; }
+    if !matches!(edge.kind, EdgeKind::IndirectAbi | EdgeKind::IndirectLinked | EdgeKind::IndirectInitialData) { return abi; }
     for site in edge_sites(owner, edge) {
         abi.stack_frame |= site.evidence.conditions.stack_frame;
         abi.open_call_preservation |= site.evidence.conditions.open_call_preservation;
+        abi.observed_vptr_stability |= site.evidence.conditions.observed_vptr_stability;
     }
     abi
 }

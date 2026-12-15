@@ -109,7 +109,7 @@ impl BoundedDomain for CodePtrConditions {
     fn sample(bits: u64) -> Self {
         Self { open_call_preservation: bits & 1 != 0, stack_frame: bits & 2 != 0, declared_body: bits & 4 != 0,
             fresh_unaliased: bits & 8 != 0, proved_receipt: bits & 16 != 0, linked_library: bits & 32 != 0,
-            initial_data_section: bits & 64 != 0 }
+            initial_data_section: bits & 64 != 0, observed_vptr_stability: bits & 128 != 0 }
     }
     fn join(&self, other: &Self) -> Self {
         let mut out = *self;

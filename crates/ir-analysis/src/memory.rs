@@ -1,9 +1,87 @@
 //! Byte regions and structural names for conditional memory observations.
 //! A definition identifies a value, not necessarily a fresh allocation.
-use ir_core::{ast::{BlockId, RegId, Width}, provenance::Address};
+use ir_core::{ast::{Binary, BlockId, Inst, Op, Operand, RegId, ValueId, Width}, provenance::Address};
 
 mod global;
 pub use global::{GlobalFootprint, GlobalRegion, GlobalSpan};
+
+// Only coordinate arithmetic is shared. The frame, reload and freshness
+// solvers decide independently which definitions and effects are admissible.
+pub(crate) fn signed(width: Width, bits: u64) -> i64 {
+    let shift = 64 - width.bits();
+    ((bits << shift) as i64) >> shift
+}
+
+pub(crate) fn checked_coordinate(base: i64, by: i64, width: Width) -> Option<i64> {
+    let value = base.checked_add(by)?;
+    (signed(width, value as u64) == value).then_some(value)
+}
+
+/// Checked displacement of an immediate add/sub with any carry already ruled out.
+/// Subtract directly: negating MIN would reject representable differences.
+pub(crate) fn displaced(base: i64, op: &Op, width: Width, bits: u64) -> Option<i64> {
+    let delta = signed(width, bits);
+    if matches!(op, Op::Binary(Binary::Add) | Op::Adc) { base.checked_add(delta) }
+    else if matches!(op, Op::Binary(Binary::Sub) | Op::Sbb) { base.checked_sub(delta) }
+    else { None }
+}
+
+/// Propagate may-taint through SSA inputs only. In particular this does not
+/// decide whether a load's result inherits its address or a call escapes it.
+pub(crate) fn may_derive(inst: &Inst, tainted: impl Fn(&ValueId) -> bool) -> bool {
+    inst.args.iter().any(|arg| matches!(arg, Operand::Value(id) if tainted(id)))
+}
+
+/// Signed representative after subtracting native coordinates in a wide type.
+pub fn native(n: i128, width: Width) -> i64 {
+    signed(width, n as u64)
+}
+
+/// A potentially wrapping write, not proof of an owned, non-wrapping interval.
+/// Indexed ranges cover all possible bytes and can kill but never define a word.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Span {
+    start: i128,
+    bytes: u64,
+    indexed: bool,
+}
+
+impl Span {
+    pub fn scalar(offset: i64, bits: u16) -> Self {
+        Self { start: i128::from(offset), bytes: u64::from(bits.div_ceil(8)), indexed: false }
+    }
+
+    pub fn start(self) -> i128 { self.start }
+    pub fn indexed(self) -> bool { self.indexed }
+
+    pub fn extend(mut self, offset: i64, stride: u16, last: u16) -> Self {
+        self.start += i128::from(offset);
+        self.bytes += u64::from(stride) * u64::from(last);
+        self.indexed |= stride != 0;
+        self
+    }
+
+    pub fn relative(self, width: Width) -> Self { Self { start: i128::from(native(self.start, width)), ..self } }
+
+    pub fn at(self, base: u64, width: Width) -> Option<Self> {
+        let start = i128::from(base) + self.start;
+        (start >= 0 && start + i128::from(self.bytes) <= 1i128 << width.bits()).then_some(Self { start, ..self })
+    }
+
+    pub fn overlaps(self, other: Self, width: Width) -> bool {
+        let delta = i128::from(native(other.start - self.start, width));
+        delta < i128::from(self.bytes) && -delta < i128::from(other.bytes)
+    }
+
+    // Split circular byte intervals into linear spans for the frame sweep.
+    pub(crate) fn segments(self, width: Width) -> impl Iterator<Item = (u128, u128)> {
+        let modulus = 1u128 << width.bits();
+        let bytes = u128::from(self.bytes).min(modulus);
+        let start = if bytes == modulus { 0 } else { self.start as u128 % modulus };
+        let end = start + bytes;
+        std::iter::once((start, end.min(modulus))).chain((end > modulus).then(|| (0, end - modulus)))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Interval {
@@ -19,6 +97,15 @@ impl Interval {
         if bytes == 0 || !(1..=64).contains(&bits) { return None; }
         let bound = 1i128 << (bits - 1);
         (i128::from(start) >= -bound && i128::from(end) <= bound).then_some(Self { start, end })
+    }
+
+    pub(crate) fn slot(base: i64, delta: i64, width: Width, native: Width) -> Option<Self> {
+        Self::new(base.checked_add(delta)?, width.bits().div_ceil(8), native)
+    }
+
+    pub(crate) fn incoming_home(self, abi: &arch_common::Abi<'_>) -> bool {
+        let start = i64::from(abi.call_return_stack_adjust);
+        start > 0 && self.start >= start && self.end <= start + i64::from(abi.call_stack_home)
     }
 
     pub fn start(self) -> i64 { self.start }

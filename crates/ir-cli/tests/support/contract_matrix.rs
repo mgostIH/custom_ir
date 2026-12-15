@@ -12,7 +12,7 @@ struct Case {
     selector: &'static str,
 }
 
-const ELF: Case = Case { command: "inspect", loader: "--elf", opt_in: &["--vptr-immutable-post-ctor"], selector: "decrypt" };
+const ELF: Case = Case { command: "inspect", loader: "--elf", opt_in: &["--assume-default-mxcsr"], selector: "decrypt" };
 const BOOT: Case = Case { command: "n64", loader: "--n64", opt_in: &["--immutable-boot-rodata", "8000423c..80004244"],
     selector: "0xffffffff80004200" };
 
@@ -36,8 +36,8 @@ fn query_premises(client: &mut Client, elf: &str, index: &str, selector: &str) -
         let properties = &tool["inputSchema"]["properties"];
         let supports = matches!(tool["name"].as_str(), Some("check_bounds" | "check_reach"));
         assert_eq!(properties["use_caller_ranges"]["type"] == "boolean", supports, "{}", tool["name"]);
-        // Neither build switch may be introduced by an individual MCP request.
-        assert!(properties.get("immutable_boot_rodata").is_none() && properties.get("vptr_immutable_post_ctor").is_none());
+        // Boot ranges are an index-build premise, not a query switch.
+        assert!(properties.get("immutable_boot_rodata").is_none());
     }
     let mut baseline = None;
     for enabled in [false, true, true, false] {
@@ -67,8 +67,8 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     let archive = fs::read(source)?;
     let index = Index::read(archive.as_slice())?;
     let contract = &index.header.semantic_contract;
-    assert_eq!(index.version, 24);
-    assert_eq!(contract.assumptions.vptr_immutable_post_ctor, enabled && case.loader == ELF.loader);
+    assert_eq!(index.version, 25);
+    assert_eq!(contract.assumptions.assume_default_mxcsr == ir_index::MxcsrAssumption::DefaultControlsAtOpSites, enabled && case.loader == ELF.loader);
     assert_eq!(!contract.boot_rodata.is_empty(), enabled && case.loader == BOOT.loader);
     let row = index.functions.iter().find(|f| f.name == case.selector || format!("{:#x}",f.entry.1) == case.selector).expect("witness");
     if case.loader == BOOT.loader {
@@ -81,7 +81,7 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     }
     WorkspaceSession::write_query_cache(source, cache)?;
     let mut qidx = fs::read(cache)?;
-    assert_eq!(&qidx[..8], b"IRQIDX\x09\0");
+    assert_eq!(&qidx[..8], b"IRQIDX\x0a\0");
     assert_eq!(u32::from_le_bytes(qidx[8..12].try_into()?), index.version);
     assert!(WorkspaceSession::open_with_cache(other, cache).is_err());
     let mut seekable = WorkspaceSession::open_with_cache(source, cache)?;
@@ -119,7 +119,7 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     let (header, rest) = std::str::from_utf8(&archive)?.split_once('\n').expect("header");
     let mut header: Value = serde_json::from_str(header)?;
     let semantic = &mut header["header"]["semantic_contract"];
-    if case.loader == ELF.loader { semantic["immutable_vtables"] = json!([0x402000]); }
+    if case.loader == ELF.loader { semantic["boot_rodata"] = json!([[0x402000, 0x402004]]); }
     else { semantic["boot_rodata"] = json!([[0xffff_ffff_8000_423cu64, 0xffff_ffff_8000_4240u64]]); }
     let forged = format!("{header}\n{rest}");
     assert!(Index::read(forged.as_bytes()).is_err());
@@ -332,57 +332,6 @@ fn linked_elf_returns_do_not_freeze_synthetic_got_inequality() -> Result<()> {
         assert_eq!(effects.unknown_call, !verified);
         assert_eq!(scheme.return_values().get(ir_core::ast::RegId(0)).is_some(), verified);
     }
-    Ok(())
-}
-
-#[test]
-fn compact_pseudo_labels_imported_conditional_factory() -> Result<()> {
-    use ir_index::{Completeness, IndirectRecord, SiteKind, SiteOrigin};
-    let dir = TempDir::new();
-    let (elf, source) = (dir.join("elf"), dir.join("source"));
-    let (elf, source) = (path_text(&elf), path_text(&source));
-    let mut bytes = eval_elf::image();
-    // Call the factory, then call a target resolved from its returned object.
-    bytes[0x1000..0x100d].copy_from_slice(&[0xe8,0xfb,4,0,0, 0x48,0x8b,0x00, 0xff,0x10,0xc3,0x90,0x90]);
-    fs::write(elf, bytes)?;
-    eval_elf::build_index(elf, source);
-    let mut header = Index::read(fs::read(source)?.as_slice())?.header;
-    let contract = &mut header.semantic_contract;
-    contract.assumptions.vptr_immutable_post_ctor = true;
-    contract.linked_exports.push(ir_index::whole::LinkedLibrary { name:"library".into(), declared:false,
-        sha1:"b".repeat(40), exports_sha256:"c".repeat(64), bound:1,
-        placement:ir_analysis::effects::Placement { start:0,end:0x1000,window:0x8000 } });
-    let (owner,binding,target) = (Pc(0,0x401000),Pc(0,0x401500),Pc(0,0x8400));
-    let stamp = ir_analysis::codeptr::flow::Stamp { returned:true, register:0, offset:0, table:0x8800,
-        writer:Pc(0,0x8200), store:Pc(0,0x8204), stack_frame:false, open_call_preservation:true };
-    let link = ir_index::LinkedStamp { binding, vptr_immutable_post_ctor:true, entry:Pc(0,0x8100), stamp };
-    contract.conditional_imports.push(link);
-    let site = IndirectRecord { source:Some(Pc(0,0x401008)), block:Some(1), kind:SiteKind::ComputedCall, origin:SiteOrigin::Field,
-        completeness:Completeness::Corroborated, location:None, reason:Some("linked_factory_vptr_immutable_post_ctor".into()),
-        targets:vec![target], evidence:ir_index::IndirectEvidence {
-            linked_exports:vec![link], slot:Some(ir_index::DispatchSlot { offset:0,vptr:Some(0) }),
-            derivation:Some(ir_index::TargetDerivation::All),
-            conditions:ir_index::CodePtrConditions { linked_library:true, open_call_preservation:true, ..Default::default() },
-            ..Default::default() } };
-    Index { header, objects:vec![ir_index::ObjectName { base:binding.1, size:0, name:"library!factory".into(),
-            provenance:Some(ir_index::ObjectProvenance::ElfImport) }],
-        functions:vec![FunctionSummary { entry:owner, name:"first_caller".into(), blocks:3, ops:3, linked_library:true,
-            calls:vec![ir_index::CallEdge { target:binding, source:owner, kind:ir_index::EdgeKind::Direct, args:vec![], reads:None, location:None }],
-            call_facts:ir_index::trace::CallFacts { direct:vec![(0,binding,Some(owner))], ..Default::default() },
-            vptr_checks:vec![ir_index::VptrCheck::new(owner,&site,(0,owner),Default::default())],
-            transitive_globals:ir_index::GlobalFootprint::unknown(), indirect_sites:Some(vec![site]), ..Default::default() }],
-        linked_dispatch:vec![ir_index::DispatchTable { base:stamp.table,bits:64,big_endian:false,targets:vec![target] }],
-        linked_dispatch_entries:vec![target], ..Default::default() }.write(File::create(source)?)?;
-    let mut args = vec!["inspect","--elf",elf,"--index",source,"--symbol","first_caller","--root-only","--format","pseudo"];
-    let listing = cli_output(&args);
-    assert!(listing.lines().any(|line| line.contains("corroborated") && line.contains("vptr")), "{listing}");
-    assert!(listing.contains("lifetime counter"), "{listing}");
-    let mut client = Client::start(&["--elf",elf,"--index",source]);
-    client.initialize("2025-11-25");
-    assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":"first_caller"}),false), &listing);
-    client.finish();
-    args.push("--pseudo-strict");
-    assert!(!cli_output(&args).contains("lifetime counter"));
     Ok(())
 }
 

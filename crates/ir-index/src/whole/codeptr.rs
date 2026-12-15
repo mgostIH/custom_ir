@@ -185,6 +185,19 @@ pub(super) struct Discovered {
 }
 
 impl Discovered {
+    /// Never replace a recorded transfer witness, a proved table arm, or
+    /// an observed successor by a supplemental return proof.
+    pub(super) fn take_return(&mut self, block: BlockId, accept: impl FnOnce(Pc) -> bool) -> Option<Pc> {
+        let i = self.jumps.iter().position(|j| j.residual == Some(block))?;
+        let jump = &self.jumps[i];
+        let source = jump.source?;
+        if jump.closed || jump.table.is_some() || !jump.targets.is_empty() || jump.constant
+            || self.jumps.iter().filter(|j| j.source == Some(source)).count() != 1
+            || !accept(source) { return None; }
+        self.jumps.remove(i);
+        Some(source)
+    }
+
     pub(super) fn matches_catalog(&self, fresh: &Self) -> bool {
         self == fresh
     }
@@ -426,6 +439,7 @@ fn join_conditions(into: &mut CodePtrConditions, from: CodePtrConditions) {
     into.stack_frame |= from.stack_frame;
     into.declared_body |= from.declared_body;
     into.fresh_unaliased |= from.fresh_unaliased;
+    into.observed_vptr_stability |= from.observed_vptr_stability;
     into.proved_receipt |= from.proved_receipt;
     into.linked_library |= from.linked_library;
     into.initial_data_section |= from.initial_data_section;
@@ -1363,7 +1377,10 @@ pub(super) fn join(
                 continue;
             }
             if jump.closed { reserved = reserved.saturating_sub(jump.targets.len()); }
-            let pending = if jump.closed { 0 } else { reserved };
+            // A folded terminator already has a canonical direct fact. Its
+            // companion computed row must retain the matching proof even
+            // when a closed jump alone could consume the entire allowance.
+            let pending = if jump.closed { item.discovery.folded_calls.len() } else { reserved };
             if reserve_with_pending(&mut written, pending, jump.targets.len(), &mut profile, &mut row) {
                 row.targets.extend(jump.targets.iter().copied().map(Pc::from));
                 certify(&mut row, |p| jump.static_targets.contains(&p));
@@ -1679,8 +1696,8 @@ pub(super) fn join(
     }).collect();
     profile.uncorroborated = uncorroborated.len();
     Joined { edges, targets: targets_seen, profile, records, uncorroborated, registry_checks: BTreeMap::new(), leaf_vtables: leaf_runs.entries,
-        vptr_checks: BTreeMap::new(), callback_checks: BTreeMap::new(),
-        prefixes: leaf_runs.tables, leaf_relays }
+        callback_checks: BTreeMap::new(),
+        prefixes: leaf_runs.tables, leaf_relays, losses: BTreeMap::new(), producers: BTreeMap::new() }
 }
 
 fn certify(row: &mut IndirectRecord, derived: impl Fn(Address) -> bool) {
@@ -1755,13 +1772,14 @@ pub(super) struct Joined {
     pub targets: BTreeSet<Address>,
     pub records: BTreeMap<Address, Vec<IndirectRecord>>,
     pub registry_checks: BTreeMap<Address, Vec<crate::ownership::RegistryCheck>>,
-    pub vptr_checks: BTreeMap<Address, Vec<crate::VptrCheck>>,
     pub callback_checks: BTreeMap<Address, Vec<crate::ownership::CallbackCheck>>,
     uncorroborated: BTreeSet<(Address, BlockId)>,
     pub profile: IndirectProfile,
     pub leaf_vtables: BTreeMap<Address, leaf::LeafVtableEntry>,
     prefixes: BTreeMap<u64, leaf::Run>,
     pub leaf_relays: BTreeMap<Address, Vec<String>>,
+    pub losses: BTreeMap<Address, Vec<crate::FlowLoss>>,
+    pub producers: BTreeMap<Address, crate::InstalledProducer>,
 }
 
 impl Joined {
@@ -1837,6 +1855,62 @@ mod tests {
         assert_eq!(sites[1].completeness, Completeness::Corroborated);
         assert_eq!(sites[1].evidence.boot_memory, boot);
         assert!(supports(1, 0x400));
+    }
+
+    #[test]
+    fn closed_jump_cannot_crowd_out_direct_fold_proof() -> Result<(),String> {
+        let at = |pc| Address {context:ContextId(0),pc};
+        let owner = at(0x100);
+        let target = Pc::from(at(0x400));
+        let source = Pc::from(at(0x104));
+        for size in [MAX_FUNCTION_EDGES-1,MAX_FUNCTION_EDGES] {
+            let discovery = Discovered {
+                jumps:vec![DiscoveredJump {block:Some(BlockId(0)),proof:Default::default(),table:None,
+                    residual:None,source:Some(owner.into()),constant:false,closed:true,
+                    targets:(0..size as u64).map(|i| at(0x10000+4*i)).collect(),static_targets:BTreeSet::new()}],
+                folded_calls:vec![(BlockId(1),target.into())],..Default::default()
+            };
+            let items = BTreeMap::from([(owner,Collected {discovery,facts:Default::default(),
+                sources:BTreeMap::from([(BlockId(1),source)]),writer_sources:BTreeMap::new(),callbacks:Default::default()})]);
+            let mut joined = join(&items,&Evaluations::new(&BTreeMap::new(),0),&|_| true,None,&|_| Default::default(),None);
+            let sites = joined.records.remove(&owner).expect("caller");
+            assert_eq!(sites[0].targets.len(),if size == MAX_FUNCTION_EDGES {0} else {size});
+            assert_eq!(sites[1].targets,[target]);
+            assert_eq!(sites[1].evidence.derivation,Some(crate::TargetDerivation::FoldedCall));
+            let mut row = crate::FunctionSummary {entry:owner.into(),blocks:2,indirect_sites:Some(sites),..Default::default()};
+            row.calls.push(CallEdge {target,source,kind:EdgeKind::Direct,location:None,reads:None,args:vec![]});
+            row.call_facts.direct.push((1,target,Some(source)));
+            row.call_facts.validate(&row,None,&row.calls,true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn folds_alone_can_exhaust_the_function_target_budget() -> Result<(),String> {
+        let owner = Address {context:ContextId(0),pc:0x100};
+        let target = Address {pc:0x200,..owner};
+        let blocks = MAX_FUNCTION_EDGES as u32+1;
+        let discovery = Discovered {folded_calls:(0..blocks).map(|b| (BlockId(b),target)).collect(),..Default::default()};
+        let items = BTreeMap::from([(owner,Collected {discovery,facts:Default::default(),sources:BTreeMap::new(),
+            writer_sources:BTreeMap::new(),callbacks:Default::default()})]);
+        let mut joined = join(&items,&Evaluations::new(&BTreeMap::new(),0),&|_| true,None,&|_| Default::default(),None);
+        let mut row = crate::FunctionSummary {entry:owner.into(),blocks,indirect_sites:joined.records.remove(&owner),..Default::default()};
+        row.call_facts.direct = (0..blocks).map(|b| (b,target.into(),None)).collect();
+        let capped = &row.indirect_sites.as_ref().expect("sites")[MAX_FUNCTION_EDGES];
+        assert_eq!(capped.reason.as_deref(),Some("target_budget_capped"));
+        assert!(capped.targets.is_empty());
+        row.call_facts.validate(&row,None,&row.calls,true)?;
+        row.blocks += 1;
+        let sites = row.indirect_sites.as_mut().expect("sites");
+        let mut extra = sites[0].clone();
+        extra.block = Some(blocks);
+        extra.evidence.derivation = Some(crate::TargetDerivation::All);
+        sites.push(extra);
+        assert!(row.call_facts.validate(&row,None,&row.calls,true).is_err());
+        row.indirect_sites.as_mut().expect("sites").pop();
+        row.indirect_sites.as_mut().expect("sites").remove(0);
+        assert!(row.call_facts.validate(&row,None,&row.calls,true).is_err());
+        Ok(())
     }
 
     #[test]

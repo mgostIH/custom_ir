@@ -1,23 +1,33 @@
 //! The imported table and witness must move together. Only a separate
 //! declaration-backed certificate can justify non-escape across a call.
 use super::*;
-use crate::{DispatchTable, LinkedStamp, Pc, whole::Products};
+use crate::{DispatchTable, ExportLane, LinkedStamp, Pc, whole::Products};
 use ir_analysis::codeptr::flow::{Block, ExportFlow, Stamp};
 use ir_analysis::effects::{ExportSummary, Placement};
 
 #[derive(Default)]
 pub(in crate::whole) struct Transport<'a> {
     pub all_image_roots: bool,
+    pub data_ranges: &'a [(u64,u64)],
+    pub object_bases: Option<&'a BTreeSet<u64>>,
+    pub observed_vptr_stability: Option<&'a BTreeSet<Address>>,
+    pub evaluations: Option<&'a ir_analysis::codeptr::Evaluations<'a>>,
+    pub excluded_copies: writers::Exclusions,
     pub imports: Option<&'a BTreeMap<Address, (ExportSummary, Vec<Placement>)>>,
     pub sources: Option<&'a BTreeMap<Address, String>>,
     pub tables: Option<&'a BTreeMap<u64, DispatchTable>>,
     pub products: Option<&'a mut Products>,
     pub facts: fresh::Facts,
+    pub links: Bindings<'a>,
 }
 
 #[derive(Default)]
-pub(super) struct Bindings<'a> {
+pub(in crate::whole) struct Bindings<'a> {
     pub stamps: BTreeMap<Address, Vec<LinkedStamp>>,
+    pub local: BTreeMap<Address, crate::InstalledProducer>,
+    pub retiring: BTreeSet<Address>,
+    pub installed: BTreeMap<Address, crate::InstalledProducer>,
+    pub effects: Option<&'a BTreeMap<Address,(ExportSummary,Vec<Placement>)>>,
     pub tables: Option<&'a BTreeMap<u64, DispatchTable>>,
     pub factories: BTreeMap<Address, ir_analysis::codeptr::flow::fresh::ObjectState>,
     pub fresh_stamps: BTreeMap<(Address, i64), LinkedStamp>,
@@ -25,39 +35,43 @@ pub(super) struct Bindings<'a> {
 
 impl<'a> Transport<'a> {
     pub(super) fn bind(&self, abi: &Abi<'_>) -> Bindings<'a> {
-        let mut bindings = Bindings { tables: self.tables, ..Default::default() };
+        let mut bindings = Bindings { tables:self.tables, effects:self.imports, ..Default::default() };
         let Some(tables) = self.tables else { return bindings };
         for (&binding, (summary, places)) in self.imports.into_iter().flatten() {
+            if summary.may_retire() { bindings.retiring.insert(binding); }
             let (Some(flow), Some(p)) = (&summary.flow, places.first()) else { continue };
-            // Conditional observations must never enter the ordinary
-            // solver (including fresh certification or re-export).
-            if flow.vptr_immutable_post_ctor { continue; }
+            // Only imports bound to an identified source image may supply
+            // stamps. Fresh certificates never enter the ordinary lane.
             if !self.sources.is_some_and(|sources| sources.contains_key(&binding)) { continue; }
+            if flow.fresh.is_some() && summary.validate().is_err() { continue; }
             let binding_pc = Pc::from(binding);
+            if flow.installed.is_some() {
+                if !summary.uses_declared_contract() && summary.validate().is_ok()
+                    && let Some(p) = crate::InstalledProducer::place(binding_pc,flow,*p,tables,abi) {
+                    bindings.installed.insert(binding,p);
+                }
+                continue;
+            }
             for &stamp in &flow.stamps {
-                let Some((linked, fresh)) = LinkedStamp::place(binding_pc, flow, stamp, *p) else { continue };
-                if !tables.get(&linked.stamp.table).is_some_and(|t| t.matches(abi.pointer_width.bits(), false)) { continue; }
-                if let Some(origin) = fresh {
-                    if !origin.valid_for(abi) || summary.validate().is_err() { continue; }
-                    let factory = bindings.factories.entry(binding).or_insert_with(|| ir_analysis::codeptr::flow::fresh::ObjectState {
-                        origin, stamps: Vec::new(), binding: Some(binding), conditions: Default::default(),
-                    });
-                    factory.conditions.stack_frame |= stamp.stack_frame;
-                    factory.conditions.open_call_preservation |= stamp.open_call_preservation;
-                    factory.stamps.push((linked.stamp, None));
-                    bindings.fresh_stamps.insert((binding, stamp.offset), linked);
-                } else if !summary.uses_declared_contract() {
-                    bindings.stamps.entry(binding).or_default().push(linked);
+                let Some((linked, lane)) = LinkedStamp::place(binding_pc, flow, stamp, *p, tables, abi) else { continue };
+                match lane {
+                    ExportLane::Ordinary => {
+                        if !summary.uses_declared_contract() { bindings.stamps.entry(binding).or_default().push(linked); }
+                    }
+                    ExportLane::Fresh(origin) => {
+                        let factory = bindings.factories.entry(binding).or_insert_with(|| ir_analysis::codeptr::flow::fresh::ObjectState {
+                            origin, stamps: Vec::new(), binding: Some(binding), conditions: Default::default(),
+                        });
+                        factory.conditions.stack_frame |= stamp.stack_frame;
+                        factory.conditions.open_call_preservation |= stamp.open_call_preservation;
+                        factory.stamps.push((linked.stamp, None));
+                        bindings.fresh_stamps.insert((binding, stamp.offset), linked);
+                    }
                 }
             }
         }
         bindings
     }
-}
-
-fn validated_prefix(table: &DispatchTable, words: &[Address]) -> bool {
-    !table.targets.is_empty() && table.targets.iter().copied()
-        .eq(words.iter().take(table.targets.len()).copied().map(Pc::from))
 }
 
 impl World<'_, '_, '_> {
@@ -173,10 +187,11 @@ impl World<'_, '_, '_> {
             if row.unmodeled_here { reject("unmodeled"); continue; }
             if row.proved_receipt { reject("proved_receipt"); continue; }
             if row.effects_mode.is_some() || row.returns_mode.is_some() { reject("mode_dependent"); continue; }
-            if body.exits.is_empty() { reject("no_exit"); continue; }
-            let mut stamps = if let Some(object) = fresh {
+            let installed = self.links.local.get(&entry);
+            if body.exits.is_empty() && installed.is_none() { reject("no_exit"); continue; }
+            let (lane, mut stamps) = if let Some(object) = fresh {
                 if !row.declared || !summary.uses_declared_contract() { reject("no_declared_contract"); continue; }
-                object.stamps.iter().map(|&(s, _)| s).collect()
+                (ExportLane::Fresh(&object.origin), object.stamps.iter().map(|&(s, _)| s).collect())
             } else {
                 if row.declared || summary.uses_declared_contract() {
                     if !rejection::candidate(body).is_some_and(|at| facts.rejections.contains_key(&(entry, at.block))) {
@@ -184,22 +199,30 @@ impl World<'_, '_, '_> {
                     }
                     continue;
                 }
-                if self.prefixes.is_empty() { Vec::new() } else {
+                (ExportLane::Ordinary, if let Some(p) = installed { p.stamps.clone() }
+                else if self.prefixes.is_empty() { Vec::new() } else {
                     self.stamps(entry, body, &mut budget).unwrap_or_else(|reason| { reject(reason); Vec::new() })
-                }
+                })
             };
             let prior = stamps.len();
             stamps.retain(|stamp| {
                 let base = stamp.table;
-                if !self.prefixes.contains_key(&base) { return false; }
+                let Some(run) = self.prefixes.get(&base) else { return false };
                 // Ordinary out-writes need not have proved relocations for
                 // every word. A stamp must never inherit an unchecked tail.
                 if let Some(layout) = crate::dispatch::layout(&products.dispatch_tables, base) {
-                    return layout.matches(self.width.bits(), false) && validated_prefix(layout, &self.prefixes[&base].words);
+                    if !layout.flow_prefix(self.width.bits(), Some(&run.words)) { return false; }
+                    let n = products.dispatch_tables.partition_point(|t| t.base <= base);
+                    let limit = products.dispatch_tables.get(n).map_or(usize::MAX,|next|
+                        ((next.base-base)/u64::from(self.width.bits()/8)) as usize);
+                    let targets = &mut products.dispatch_tables[n-1].targets;
+                    targets.extend(run.words.iter().take(crate::dispatch::MAX_WORDS.min(limit)).skip(targets.len())
+                        .take_while(|target| collected.contains_key(target) || leaves.contains_key(target)).copied().map(Pc::from));
+                    return true;
                 }
                 if tables.contains_key(&base) { return true; }
                 if products.dispatch_tables.len() + tables.len() >= crate::dispatch::MAX_TABLES { return false; }
-                let targets: Vec<_> = self.prefixes[&base].words.iter().take(crate::dispatch::MAX_WORDS)
+                let targets: Vec<_> = run.words.iter().take(crate::dispatch::MAX_WORDS)
                     .take_while(|target| collected.contains_key(target) || leaves.contains_key(target))
                     .copied().map(Pc::from).collect();
                 if targets.is_empty() { return false; }
@@ -213,10 +236,13 @@ impl World<'_, '_, '_> {
             if stamps.is_empty() {
                 reject(if prior != 0 || self.prefixes.is_empty() { "prefix_unvalidated" } else { "no_stamp" });
             }
-            let extents = if row.unmodeled || fresh.is_some() { Vec::new() } else { body.extents.clone() };
+            let (extents, fresh) = match lane {
+                ExportLane::Ordinary => (if row.unmodeled { Vec::new() } else { body.extents.clone() }, None),
+                ExportLane::Fresh(origin) => (Vec::new(), Some(origin.clone())),
+            };
             if !stamps.is_empty() || !extents.is_empty() {
-                let mut flow = ExportFlow { entry: entry.into(), vptr_immutable_post_ctor: false, extents, stamps,
-                    fresh: fresh.map(|obj| obj.origin.clone()) };
+                let installed = installed.filter(|_| !stamps.is_empty()).map(|p| p.origin.clone());
+                let mut flow = ExportFlow { entry: entry.into(), extents, stamps, fresh, installed };
                 flow.sync_preserved_slots();
                 summary.flow = Some(Box::new(flow));
             }
@@ -230,8 +256,8 @@ impl World<'_, '_, '_> {
 fn ordinary_layout_cannot_extend_a_stamps_relocated_prefix() {
     let mut table = DispatchTable { base: 0x1000, bits: 64, big_endian: false, targets: vec![Pc(0, 1), Pc(0, 2)] };
     let checked = [Address::from(Pc(0, 1))];
-    assert!(!validated_prefix(&table, &checked));
+    assert!(!table.flow_prefix(64, Some(&checked)));
     table.targets.pop();
-    assert!(validated_prefix(&table, &checked));
-    assert!(!validated_prefix(&table, &[Address::from(Pc(0, 2))]));
+    assert!(table.flow_prefix(64, Some(&checked)));
+    assert!(!table.flow_prefix(64, Some(&[Address::from(Pc(0, 2))])));
 }

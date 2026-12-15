@@ -356,13 +356,327 @@ fn tail_transfer_needs_the_entry_word() -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Mutant { InexactWrite, ExitSp, PartialWrite, Publication }
+pub(super) enum Mutant {
+    InexactWrite, ExitSp, PartialWrite, Publication, Reachability, SideExit, SavedSpUse,
+    BorrowOverlap, BorrowExit, TailPublication,
+}
 
 thread_local! {
     static MUTANT: std::cell::Cell<Option<Mutant>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn ignoring(check: Mutant) -> bool { MUTANT.get() == Some(check) }
+
+fn weakened(f: &Function, abi: &Abi<'_>, mutant: Mutant) -> Result<Frame, String> {
+    MUTANT.set(Some(mutant));
+    let frame = recover(f, abi);
+    MUTANT.set(None);
+    frame
+}
+
+#[test]
+fn pointer_publication_cannot_reach_a_sibling_return() -> Result<(), String> {
+    for abi in [&arch_x86::SYSV, &arch_x86::WIN64] {
+        for offset in [-64, 8] {
+            if offset > 0 && abi.call_stack_home == 0 { continue; }
+            let f = parse(&format!("fn @paths() -> () {{
+                entry:
+                    %sp: bv64 = read_reg[4, bv64]
+                    %slot: bv64 = add %sp, {}:bv64
+                    %loan: bv64 = sub %sp, 32:bv64
+                    %floor: bv64 = sub %sp, 128:bv64
+                    write_reg[4, bv64] %floor
+                    %take: bv1 = read_reg[19, bv1]
+                    br_if %take, spill, early
+                spill:
+                    write_mem[bv64, le, align=1] %slot, %loan
+                    %reload: bv64 = read_mem[bv64, le, align=1] %slot
+                    write_reg[{}, bv64] %reload
+                    call 0:bv32, 6:bv64, late
+                late:
+                    %bad: bv64 = read_mem[bv64, le, align=1] %sp
+                    %out: bv64 = add %sp, 8:bv64
+                    write_reg[4, bv64] %out
+                    indirect_jump 0:bv32, %bad
+                early:
+                    %ok: bv64 = read_mem[bv64, le, align=1] %sp
+                    %after: bv64 = add %sp, 8:bv64
+                    write_reg[4, bv64] %after
+                    indirect_jump 0:bv32, %ok
+            }}", offset as i64 as u64, abi.args[0].0))?;
+            let code = Executable::new(&f)?;
+            let good = execute(&code, abi, 0, false)?;
+            let bad = execute(&code, abi, 0, true)?;
+            assert!(good.machine_return() && !bad.machine_return());
+            let frame = recover(&f, abi)?;
+            assert!(frame.machine_returns.contains_key(&good.exit));
+            assert!(!frame.machine_returns.contains_key(&bad.exit));
+            assert!(!frame.return_slot_intact);
+            assert!(recover_with_contract(&f, abi, FrameContract::StrictFlatMemory)?.machine_returns.is_empty());
+            assert!(weakened(&f, abi, Mutant::Reachability)?.machine_returns.contains_key(&bad.exit));
+        }
+    }
+    Ok(())
+}
+
+fn execute_link(f: &Function, abi: &Abi<'_>, token: u64, overwrite: bool) -> Result<(BlockId, u64, ContextId), String> {
+    let mut ram = Ram { bytes: vec![0; SP + 8], ..Ram::default() };
+    let (ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. }) = abi.return_address else { unreachable!() };
+    ram.regs.insert(abi.stack_pointer, Bits::from_u64(abi.pointer_width, SP as u64));
+    ram.regs.insert(reg, Bits::from_u64(abi.pointer_width, token));
+    ram.regs.insert(RegId(3), Bits::from_u64(Width::B1, 0));
+    let mut machine = Executable::new(f)?.start(&[])?;
+    for _ in 0..64 {
+        let site = machine.site();
+        match machine.step(&mut ram)? {
+            Step::Advanced(_) => {}
+            Step::Exit(Exit::Call(_)) => {
+                ram.regs.insert(reg, Bits::from_u64(abi.pointer_width, 0));
+                if overwrite {
+                    let p = ram.regs[&abi.args[0]].low_u64() as usize;
+                    ram.bytes[p + 12..p + 16].fill(0);
+                }
+            }
+            Step::Exit(Exit::IndirectJump(target)) => {
+                let Some(Site::Term(id)) = site else { unreachable!() };
+                assert_eq!(ram.regs[&abi.stack_pointer].low_u64(), SP as u64);
+                return Ok((id, target.pc, target.context));
+            }
+            other => panic!("unexpected link exit {other:?}"),
+        }
+    }
+    Err("link oracle exceeded step bound".into())
+}
+
+#[test]
+fn saved_word_across_alignment_traps() -> Result<(), String> {
+    let abi = &arch_mips::O32;
+    let token = 0xffff_ffff_8123_4000;
+    for (side, before, valid) in [
+        ("trap_exit[5]", "jump save", true),
+        ("ret", "jump save", false),
+        ("jump save", "jump save", false),
+        ("trap_exit[5]", "call 0:bv32, 4:bv64, save", false),
+        ("trap_exit[5]", "write_reg[31, bv64] 0:bv64\njump save", false),
+    ] {
+        let f = parse(&format!("fn @save() -> () {{
+            entry:
+                %sp: bv64 = read_reg[29, bv64]
+                %base: bv64 = sub %sp, 32:bv64
+                write_reg[29, bv64] %base
+                %fault: bv1 = read_reg[3, bv1]
+                br_if %fault, side, next
+            side: {side}
+            next: {before}
+            save:
+                %addr: bv64 = add %base, 28:bv64
+                %ra: bv64 = read_reg[31, bv64]
+                %low: bv32 = trunc[bv32] %ra
+                write_mem[bv32, be, align=4] %addr, %low
+                %loan: bv64 = add %base, 16:bv64
+                write_reg[4, bv64] %loan
+                call 0:bv32, 8:bv64, out
+            out:
+                %word: bv32 = read_mem[bv32, be, align=4] %addr
+                %link: bv64 = sext[bv64] %word
+                write_reg[29, bv64] %sp
+                indirect_jump 0:bv32, %link
+        }}"))?;
+        let (exit, pc, mode) = execute_link(&f, abi, token, side == "ret")?;
+        assert_eq!(recover(&f, abi)?.machine_returns.contains_key(&exit), valid, "{side} {before}");
+        assert!(recover_with_contract(&f, abi, FrameContract::StrictFlatMemory)?.machine_returns.is_empty());
+        if valid { assert_eq!((pc, mode), (token, ContextId(0))); }
+        if side == "ret" {
+            assert_ne!(pc, token);
+            assert!(weakened(&f, abi, Mutant::SideExit)?.machine_returns.contains_key(&exit));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tail_callee_can_follow_an_owned_home_pointer_to_the_return_word() -> Result<(),String> {
+    let abi = &arch_x86::WIN64;
+    let f = parse("fn @home() -> () {
+      entry:
+        %sp: bv64 = read_reg[4, bv64]
+        %local: bv64 = sub %sp, 32:bv64
+        %home: bv64 = add %sp, 8:bv64
+        write_mem[bv64, le, align=8] %home, %local
+        indirect_jump 0:bv32, 256:bv64
+    }")?;
+    let tail = parse("fn @tail() -> () {
+      entry:
+        %sp: bv64 = read_reg[4, bv64]
+        %home: bv64 = add %sp, 8:bv64
+        %local: bv64 = read_mem[bv64, le, align=8] %home
+        %word: bv64 = add %local, 32:bv64
+        write_mem[bv64, le, align=8] %word, 0:bv64
+        ret
+    }")?;
+    let mut ram = Ram { bytes:vec![0; SP+40], ..Default::default() };
+    ram.regs.insert(abi.stack_pointer,Bits::from_u64(Width::B64,SP as u64));
+    ram.bytes[SP..SP+8].copy_from_slice(&TOKEN.to_le_bytes());
+    let mut run = Executable::new(&f)?.start(&[])?;
+    loop {
+        if let Step::Exit(exit) = run.step(&mut ram)? {
+            assert!(matches!(exit,Exit::IndirectJump(target) if target.pc == 256));
+            break;
+        }
+    }
+    assert_eq!(word(&ram,SP),TOKEN);
+    let mut run = Executable::new(&tail)?.start(&[])?;
+    while matches!(run.step(&mut ram)?,Step::Advanced(_)) {}
+    assert_eq!(word(&ram,SP),0);
+    assert_eq!(recover(&f,abi)?.return_slot_rejection,Some("escaping_return_slot"));
+    assert_eq!(weakened(&f,abi,Mutant::TailPublication)?.return_slot_rejection,None);
+    Ok(())
+}
+
+#[test]
+fn upper_loan_requires_a_non_capturing_leaf_and_disjoint_link() -> Result<(),String> {
+    let abi = &arch_mips::O32;
+    let token = 0xffff_ffff_8123_4000;
+    let callee = ir_core::provenance::Address { context:ContextId(0), pc:8 };
+    for (offset, access, suffix, accepted) in [
+        (24,"write_mem[bv32, be, align=4] %arg, 0:bv32","write_reg[4, bv64] 0:bv64",true),
+        (24,"write_mem[bv32, be, align=4] %arg, 0:bv32","br_if %bad, observer, kill
+            observer: trap[4]
+            trap_exit[4]
+            kill: write_reg[4, bv64] 0:bv64",true),
+        (24,"write_mem[bv32, be, align=4] %arg, 0:bv32","%unknown: bv1 = eq %sp, 0:bv64
+            br_if %unknown, observer, kill
+            observer: trap[4]
+            trap_exit[4]
+            kill: write_reg[4, bv64] 0:bv64",false),
+        (24,"write_mem[bv32, be, align=4] %arg, 0:bv32","",false),
+        (20,"write_mem[bv32, be, align=4] %arg, 0:bv32","write_reg[4, bv64] 0:bv64",false),
+        (24,"%a: bv64 = sub %arg, 4:bv64\nwrite_mem[bv32, be, align=4] %a, 0:bv32","",false),
+        (24,"write_mem[bv64, be, align=4] 8:bv64, %arg","",false),
+        (24,"write_mem[bv32, be, align=4] %arg, 0:bv32","%a: bv64 = read_reg[4, bv64]
+            %alias: bv64 = sub %a, 4:bv64\nwrite_mem[bv32, be, align=4] %alias, 0:bv32",false),
+    ] {
+        let borrower = parse(&format!("fn @borrow() -> () {{
+            entry: %arg: bv64 = read_reg[4, bv64]
+            {access}
+            ret }}"))?;
+        let f = parse(&format!("fn @owner() -> () {{
+            entry: %sp: bv64 = read_reg[29, bv64]
+            %base: bv64 = sub %sp, 32:bv64
+            %slot: bv64 = add %base, 20:bv64
+            %low: bv64 = and %slot, 3:bv64
+            %bad: bv1 = ne %low, 0:bv64
+            br_if %bad, fault, save
+          fault: trap_exit[5]
+          save: %ra: bv64 = read_reg[31, bv64]
+            %word: bv32 = trunc[bv32] %ra
+            write_mem[bv32, be, align=4] %slot, %word
+            %arg: bv64 = add %base, {offset}:bv64
+            write_reg[4, bv64] %arg
+            write_reg[29, bv64] %base
+            call 0:bv32, 8:bv64, out
+          out: {suffix}
+            %reload: bv32 = read_mem[bv32, be, align=4] %slot
+            %dest: bv64 = sext[bv64] %reload
+            write_reg[29, bv64] %sp
+            indirect_jump 0:bv32, %dest }}"))?;
+        let mut loans = LinkLoans::default();
+        loans.record(callee,&borrower,abi);
+        let mut ram = Ram { bytes:vec![0;SP+8], ..Default::default() };
+        for (reg,value) in [(29,SP as u64),(31,token)] { ram.regs.insert(RegId(reg),Bits::from_u64(Width::B64,value)); }
+        let mut machine = Executable::new(&f)?.start(&[])?;
+        let mut result = None;
+        for _ in 0..40 {
+            let at = machine.site();
+            match machine.step(&mut ram)? {
+                Step::Advanced(_) => {}
+                Step::Exit(Exit::Call(target)) => {
+                    assert_eq!(target,callee);
+                    ram.regs.insert(RegId(31),Bits::from_u64(Width::B64,0));
+                    let mut leaf = Executable::new(&borrower)?.start(&[])?;
+                    while matches!(leaf.step(&mut ram)?,Step::Advanced(_)) {}
+                }
+                Step::Exit(Exit::IndirectJump(target)) => {
+                    let Some(Site::Term(block)) = at else { unreachable!() };
+                    result = Some((block,target.pc));
+                    break;
+                }
+                other => panic!("unexpected exit {other:?}"),
+            }
+        }
+        let (block,pc) = result.expect("concrete return");
+        assert!(recover(&f,abi)?.machine_returns.is_empty());
+        assert_eq!(loans.returns(&f,abi,ContextId(0))?.contains(&block),accepted);
+        if accepted { assert_eq!(pc,token); }
+        if suffix.is_empty() && access.starts_with("write_mem[bv32") {
+            // The indirect destination can still observe and dereference a0.
+            let observer = parse("fn @observer() -> () {
+                entry: %a: bv64 = read_reg[4, bv64]
+                %link: bv64 = sub %a, 4:bv64
+                write_mem[bv32, be, align=4] %link, 0:bv32
+                ret }")?;
+            assert_eq!(pc,token);
+            assert_eq!(&ram.bytes[SP-12..SP-8],&(token as u32).to_be_bytes());
+            let mut run = Executable::new(&observer)?.start(&[])?;
+            while matches!(run.step(&mut ram)?,Step::Advanced(_)) {}
+            assert_eq!(&ram.bytes[SP-12..SP-8],&[0;4]);
+            MUTANT.set(Some(Mutant::BorrowExit));
+            let bad = loans.returns(&f,abi,ContextId(0));
+            MUTANT.set(None);
+            assert!(bad?.contains(&block));
+        }
+        if offset == 20 {
+            assert_ne!(pc,token);
+            MUTANT.set(Some(Mutant::BorrowOverlap));
+            let bad = loans.returns(&f,abi,ContextId(0));
+            MUTANT.set(None);
+            assert!(bad?.contains(&block));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn frame_record_sp_restore_is_not_a_general_alias() -> Result<(), String> {
+    let abi = &arch_gba::AAPCS;
+    for (damage, valid) in [
+        ("", true),
+        ("write_mem[bv32, le, align=1] 8:bv32, 0:bv32", true),
+        ("%other: bv32 = sub %copy, 4:bv32\nwrite_mem[bv32, le, align=1] %other, 0:bv32", false),
+        ("write_mem[bv8, le, align=1] %saved, 0:bv8", false),
+    ] {
+        let f = parse(&format!("fn @restore() -> () {{
+            entry:
+                %sp: bv32 = read_reg[13, bv32]
+                %lr: bv32 = read_reg[14, bv32]
+                %saved: bv32 = sub %sp, 8:bv32
+                %link: bv32 = sub %sp, 4:bv32
+                write_mem[bv32, le, align=1] %saved, %sp
+                write_mem[bv32, le, align=1] %link, %lr
+                %copy: bv32 = read_mem[bv32, le, align=1] %saved
+                {damage}
+                %raw: bv32 = read_mem[bv32, le, align=1] %link
+                %bit: bv1 = extract[0, bv1] %raw
+                %mask: bv32 = select %bit, 0xfffffffe:bv32, 0xfffffffc:bv32
+                %pc: bv32 = and %raw, %mask
+                %mode: bv32 = zext[bv32] %bit
+                write_reg[13, bv32] %copy
+                indirect_jump %mode, %pc
+        }}"))?;
+        for token in [0x1000, 0x1003] {
+            let (exit, pc, mode) = execute_link(&f, abi, token, false)?;
+            assert_eq!(recover(&f, abi)?.machine_returns.contains_key(&exit), valid);
+            assert!(recover_with_contract(&f, abi, FrameContract::StrictFlatMemory)?.machine_returns.is_empty());
+            let actual = (abi.code_pointer)(token).expect("valid link");
+            if valid { assert_eq!((pc, mode), (actual.pc, actual.context)); }
+            if damage.starts_with('%') {
+                assert_ne!(pc, actual.pc);
+                assert!(weakened(&f, abi, Mutant::SavedSpUse)?.machine_returns.contains_key(&exit));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn counterexamples_kill_return_proof_mutants() -> Result<(), String> {
@@ -372,10 +686,7 @@ fn counterexamples_kill_return_proof_mutants() -> Result<(), String> {
         let f = program(shape, abi, 3 << 16)?;
         let observed = execute(&Executable::new(&f)?, abi, 3 << 16, true)?;
         assert!(recover(&f, abi)?.machine_returns.is_empty());
-        MUTANT.set(Some(mutant));
-        let weakened = recover(&f, abi);
-        MUTANT.set(None);
-        let frame = weakened?;
+        let frame = weakened(&f, abi, mutant)?;
         assert!(frame.machine_returns.contains_key(&observed.exit), "inactive mutant: {shape:?}");
         assert!(!observed.machine_return(), "surviving mutant: {shape:?} {observed:?}");
         if mutant != Mutant::ExitSp {

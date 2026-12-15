@@ -946,6 +946,37 @@ mod tests {
     }
 
     #[test]
+    fn shape_alone_cannot_certify_a_veneer() -> Result<(),String> {
+        let image = ReadOnlyImage::new(&[])?;
+        let owner = at(0x100);
+        let target = at(0x200);
+        let field = |offset| Field { offset,width:Width::B64,big:false };
+        let shape = Key::Shape { field:field(24),features:vec![(field(8),1),(field(16),1)] };
+        let block = BlockId(0);
+        let write = Site::Inst(block,1);
+        let mut items = BTreeMap::from([(owner,Collected {
+            callbacks:Facts { stores:vec![(write,shape.clone(),target.pc,false)],loads:vec![(block,shape)],..Default::default() },
+            facts:ir_analysis::codeptr::Facts { sites:vec![IndirectSite { block,transfer:Some(Transfer::Context(owner.context)),
+                origin:None, extension:None, conditions:Default::default() }],..Default::default() },
+            sources:BTreeMap::from([(block,owner.into())]),writer_sources:BTreeMap::new(),discovery:Default::default(),
+        })]);
+        for veneer in [false,true] {
+            let mut joined = super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
+                &|a| a == target,&|pc| pc == target.pc,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
+            let row = &mut joined.records.get_mut(&owner).expect("reader")[0];
+            assert_eq!(row.targets,[target.into()]);
+            if veneer {
+                row.kind = crate::SiteKind::TrampolineCall;
+                items.get_mut(&owner).expect("reader").facts.sites[0].transfer = Some(Transfer::Trampoline(at(0x300)));
+            }
+            super::super::flow::resolve(&[],&items,&mut joined,&arch_x86::WIN64,&image,None,None,&|_| Default::default(),Default::default());
+            assert_eq!(joined.records[&owner][0].evidence.writer_accounting.is_some(),!veneer);
+            assert_eq!(joined.callback_checks.contains_key(&owner),!veneer);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn callback_join_preserves_parameter_and_shape_evidence_on_calls_and_partial_tail_jumps() -> Result<(), String> {
         use super::super::{AddressArithmetic, Discovered, DiscoveredJump};
         use ir_analysis::codeptr::ParameterTable;

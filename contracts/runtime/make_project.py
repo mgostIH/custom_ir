@@ -13,12 +13,21 @@ from itertools import chain
 from os import environ
 from pathlib import Path
 
-INDEX_VERSION = 24
+INDEX_VERSION = 25
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
 
 
 def records(stream):
     for line in stream:
-        record = json.loads(line)
+        record = json.loads(line, object_pairs_hook=unique_object)
         if not isinstance(record, dict):
             raise ValueError("a record is not a JSON object")
         yield record

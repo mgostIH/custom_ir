@@ -13,6 +13,8 @@ pub mod driver;
 mod flow_loss;
 pub use flow_loss::FlowLoss;
 mod globals;
+mod installed;
+pub use installed::{InstalledProducer, InstalledLoad, Installation, LiveCall};
 mod numeric;
 pub use numeric::{CallerRanges, EntryCoverage, EntryWitness, ReturnRange};
 mod field_deps;
@@ -23,7 +25,7 @@ pub mod scorecard;
 mod semantic;
 mod ownership;
 use ownership::validate_escape;
-pub use ownership::{FieldBase, FieldKey, WriterAccounting, WriterCoverage, FatPointer, PairSource, VptrPreservation, VptrCheck, VptrTrace};
+pub use ownership::{FieldBase, FieldKey, WriterAccounting, WriterCoverage, FatPointer, PairSource};
 pub use semantic::{AnalysisAssumptions, BootMemory, ElfPlacement, EntryIdentity, ExecutionMode, ImageAdmission, ImagePlacement, MemoryBusPolicy, MxcsrAssumption, PeLoaderModel, PltGotModel, RelroModel, SemanticContract, SnapshotView};
 mod session;
 pub use session::{QueryPresentation, WorkspaceSession};
@@ -175,12 +177,6 @@ pub struct FunctionSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returning_tails: Vec<(u32, Pc, Pc)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vptr_checks: Vec<VptrCheck>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub counter_stores: Vec<ownership::CounterStore>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub factory_check: Option<Box<ownership::FactoryCheck>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callback_checks: Vec<ownership::CallbackCheck>,
     /// Actual operands from the supplying calls, independent of consumers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -197,6 +193,18 @@ pub struct FunctionSummary {
     /// Independent, ordered binding of each confined load to its installation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub confined_loads: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_loads: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_return: Option<Box<InstalledProducer>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installations: Vec<Installation>,
+    /// Loader/immutable prefixes at this writer, independent of consumers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_tables: Vec<DispatchTable>,
+    /// Unique L1 predecessors, in block-key order, for live crossing checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_predecessors: Vec<(u32,u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confined_return: Option<Box<ownership::ConfinedReturn>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -241,6 +249,9 @@ pub struct FunctionSummary {
     pub local_unresolved: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::diagnostics")]
     pub diagnostics: Vec<String>,
+    /// First failed value-flow derivation, in site inventory order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "flow_loss")]
+    pub flow_losses: Vec<FlowLoss>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -811,22 +822,31 @@ impl IndirectRecord {
 #[serde(deny_unknown_fields)]
 pub struct LinkedStamp {
     pub binding: Pc,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub vptr_immutable_post_ctor: bool,
     pub entry: Pc,
     pub stamp: ir_analysis::codeptr::flow::Stamp,
 }
 
+/// Classification is explicit at the boundary: an exclusive certificate
+/// never silently becomes an ordinary conditional installation.
+pub enum ExportLane<T> { Ordinary, Fresh(T) }
+
 impl LinkedStamp {
-    /// Relocate every coordinate through the same validated exporter placement.
+    /// Relocate every coordinate through one exporter placement, and require
+    /// the corresponding relocated prefix before admitting either lane.
     pub fn place(binding: Pc, flow: &ir_analysis::codeptr::flow::ExportFlow, stamp: ir_analysis::codeptr::flow::Stamp,
-        p: ir_analysis::effects::Placement) -> Option<(Self, Option<ir_analysis::memory::Freshness>)> {
+        p: ir_analysis::effects::Placement, tables: &BTreeMap<u64, DispatchTable>, abi: &arch_common::Abi<'_>)
+        -> Option<(Self, ExportLane<ir_analysis::memory::Freshness>)> {
         let place = |pc: Pc| {
             if !(p.start..p.end).contains(&pc.1) { return None; }
             Some(Pc(pc.0, p.window.checked_add(pc.1 - p.start)?))
         };
-        let mut fresh = flow.fresh.clone();
-        if let Some(origin) = &mut fresh {
+        let stamp = ir_analysis::codeptr::flow::Stamp {
+            writer: place(stamp.writer)?, store: place(stamp.store)?, table: place(Pc(0, stamp.table))?.1, ..stamp
+        };
+        let table = tables.get(&stamp.table)?;
+        if table.base != stamp.table || !table.flow_prefix(abi.pointer_width.bits(), None) { return None; }
+        let linked = Self { binding, entry: place(flow.entry)?, stamp };
+        let lane = if let Some(mut origin) = flow.fresh.clone() {
             if !origin.valid_escape() || !origin.escape_in_window(p.start, p.end) || !origin.contains_slot(stamp.offset) { return None; }
             origin.allocator = place(origin.allocator)?;
             if let Some(e) = &mut origin.fresh_except_escaped_to {
@@ -842,11 +862,10 @@ impl LinkedStamp {
                 }
                 if !origin.valid_escape() { return None; }
             }
-        }
-        let stamp = ir_analysis::codeptr::flow::Stamp {
-            writer: place(stamp.writer)?, store: place(stamp.store)?, table: place(Pc(0, stamp.table))?.1, ..stamp
-        };
-        Some((Self { binding, vptr_immutable_post_ctor: flow.vptr_immutable_post_ctor, entry: place(flow.entry)?, stamp }, fresh))
+            if !origin.valid_for(abi) { return None; }
+            ExportLane::Fresh(origin)
+        } else { ExportLane::Ordinary };
+        Some((linked, lane))
     }
 }
 
@@ -919,8 +938,6 @@ pub struct IndirectEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_accounting: Option<WriterAccounting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vptr_immutable_post_ctor: Option<VptrPreservation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fat_pointer: Option<FatPointer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_memory: Option<BootMemory>,
@@ -945,15 +962,18 @@ pub struct IndirectEvidence {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_exports: Vec<LinkedStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<Box<InstalledLoad>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh: Option<ir_analysis::memory::Freshness>,
 }
 
 impl IndirectEvidence {
     fn is_empty(&self) -> bool {
         self.derivation.is_none() && self.receiver_scan.is_none() && self.writer_accounting.is_none()
-            && self.vptr_immutable_post_ctor.is_none() && self.fat_pointer.is_none()
+            && self.fat_pointer.is_none()
             && self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
             && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty() && self.fresh.is_none()
+            && self.installed.is_none()
     }
 }
 
@@ -999,6 +1019,8 @@ pub struct CodePtrConditions {
     /// Until escape, an allocation can only be accessed via a derived reference.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fresh_unaliased: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub observed_vptr_stability: bool,
     /// A contribution was found using a receipt proved against the lifted code (schema V12).
     #[serde(default, skip_serializing_if = "is_false")]
     pub proved_receipt: bool,
@@ -1012,7 +1034,8 @@ pub struct CodePtrConditions {
 
 impl CodePtrConditions {
     pub fn is_empty(&self) -> bool {
-        !self.abi() && !self.declared_body && !self.fresh_unaliased && !self.proved_receipt && !self.linked_library && !self.initial_data_section
+        !self.abi() && !self.declared_body && !self.fresh_unaliased && !self.proved_receipt && !self.linked_library
+            && !self.initial_data_section && !self.observed_vptr_stability
     }
 
     /// Conditional on the ABI: these make an edge `indirect:abi`.
@@ -1046,6 +1069,10 @@ impl std::fmt::Display for CodePtrConditions {
         if self.fresh_unaliased {
             if self.abi() || self.declared_body || self.proved_receipt || self.linked_library || self.initial_data_section { out.write_str("; ")?; }
             out.write_str("fresh_unaliased (unrelated addresses and calls cannot access the unescaped allocation)")?;
+        }
+        if self.observed_vptr_stability {
+            if !(Self { observed_vptr_stability:false, ..*self }).is_empty() { out.write_str("; ")?; }
+            out.write_str(installed::PREMISE)?;
         }
         Ok(())
     }
@@ -1140,7 +1167,7 @@ mod ports {
     }
 }
 
-// V24 carries analysis limitations in the row diagnostics. This one applies
+// V25 carries analysis limitations in the row diagnostics. This one applies
 // to the entire SCC and its callers, not just the instruction doing the load.
 const STATIC_ONLY_READS: &str = "static-only ELF reads: register transfers and semantic exports withheld";
 
@@ -1156,7 +1183,6 @@ impl FunctionSummary {
             || self.returns_mode.is_some() || !self.return_origins.is_empty() || !self.return_remainders.is_empty()
             || !self.remainder_uses.is_empty() || !self.preserved.is_empty() || !self.must_write_regs.is_empty()
             || self.call_observations.iter().any(|o| o.3.is_some()) || !self.call_facts.computed.is_empty()
-            || self.factory_check.is_some() || !self.vptr_checks.is_empty()
             || self.indirect_sites.iter().flatten().any(|s| s.completeness == Completeness::Exhaustive
                 || s.evidence.receiver_scan.is_some())
             || calls.into_iter().any(|e| !e.args.is_empty() || e.reads.is_some() || e.kind.exhaustive())) {
@@ -1549,9 +1575,6 @@ pub struct Access {
 const MAX_PARAM_FIELDS: usize = 1024;
 const MAX_FIELD_GUARDS: usize = 8;
 const MAX_METHOD_SLOTS: usize = 64;
-// Shared implementations can occupy many admitted RTTI tables. Retain the
-// exact positive coordinates needed to cross-check conditional exports.
-const MAX_RTTI_METHOD_SLOTS: usize = 1024;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1695,7 +1718,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 24;
+pub const CURRENT_SCHEMA_VERSION: u32 = 25;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -1872,26 +1895,20 @@ impl ExportTable {
                         .is_some_and(|i| self.tables[i].matches(bits, big_endian))
                 })?;
                 if let Some(flow) = &summary.flow && (Some(flow.entry) != export.entry
-                    || flow.vptr_immutable_post_ctor != entries.get(&flow.entry).is_some_and(|row| row.factory_check.is_some() && !flow.stamps.is_empty())
-                    || flow.vptr_immutable_post_ctor && (!header.semantic_contract.assumptions.vptr_immutable_post_ctor || flow.fresh.is_some()
-                        || flow.stamps.iter().any(|s| header.semantic_contract.immutable_vtables.binary_search(&s.table).is_err()
-                            || query::register_model(header).is_none_or(|(_,abi)| entries.get(&flow.entry).and_then(|r| r.factory_check.as_ref())
-                                .is_none_or(|c| !c.valid(flow.entry, *s, abi, |pc| entries.get(&pc).copied())))
-                            || dispatch::layout(&self.tables, s.table).is_none_or(|t| t.targets.iter().enumerate().any(|(i,target)|
-                                entries.get(target).is_none_or(|r| !r.method_slots.contains(&(s.table, i as u16)))))))
-                    || !(start..end).contains(&flow.entry.1) || entries.get(&flow.entry).is_none_or(|row| row.failure.is_some())
+                    || entries.get(&flow.entry).is_none_or(|row| !row.matches_export(flow, &self.tables))
+                    || !(start..end).contains(&flow.entry.1) || entries.get(&flow.entry).is_none_or(|row|
+                        row.failure.is_some() || row.declared != flow.fresh.is_some())
                     || flow.fresh.as_ref().is_some_and(|origin| {
-                        !entries[&flow.entry].declared || !header.semantic_contract.exclusive_allocator(origin.allocator)
+                        !header.semantic_contract.exclusive_allocator(origin.allocator)
                             || !(start..end).contains(&origin.allocator.1)
                             || !origin.escape_in_window(start, end)
                             || !entries[&flow.entry].validate_return_escape(origin, &flow.stamps, header, |pc| entries.get(&pc).copied())
                             || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi))
-                            || flow.stamps.iter().any(|s| dispatch::layout(&self.tables, s.table)
-                                .is_none_or(|layout| !layout.matches(origin.bits, false)))
                     })
                     || flow.stamps.iter().any(|s| !(start..end).contains(&s.store.1) || !(start..end).contains(&s.writer.1)
                         || s.writer.0 != s.store.0 || entries.get(&s.writer).is_none_or(|row| row.failure.is_some())
-                        || !(start..end).contains(&s.table) || dispatch::layout(&self.tables, s.table).is_none())) {
+                        || !(start..end).contains(&s.table) || dispatch::layout(&self.tables, s.table).is_none_or(|layout|
+                            !layout.flow_prefix(flow.fresh.as_ref().map_or(layout.bits, |o| o.bits), None)))) {
                     return Err("invalid linked flow entry, witness or table".into());
                 }
             }
@@ -1997,8 +2014,6 @@ fn fits_record(summary: &FunctionSummary) -> bool {
 
 #[derive(Default)]
 struct RequiredSlots {
-    words: BTreeSet<(Pc, u64, u16)>,
-    complete: BTreeSet<Pc>,
     layouts: BTreeSet<Pc>,
 }
 
@@ -2018,9 +2033,10 @@ fn fit_record<'a>(summary: &'a FunctionSummary, required: &RequiredSlots) -> (Co
     fitted.diagnostics.retain(|d| !matches!(d.split_once(' '),
         Some(("return-site-encoding" | "return-reject" | "stack-reject" | "factory-reject", _))));
     if before != fitted.diagnostics.len() && fits_record(&fitted) { return (Cow::Owned(fitted), false); }
-    let before = fitted.diagnostics.len();
-    fitted.diagnostics.retain(|d| !d.starts_with(flow_loss::PREFIX));
-    if before != fitted.diagnostics.len() && fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+    if !fitted.flow_losses.is_empty() {
+        fitted.flow_losses.clear();
+        if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+    }
     if !fitted.field_deps.is_empty() {
         fitted.field_deps.clear();
         fitted.field_deps_truncated = true;
@@ -2031,22 +2047,19 @@ fn fit_record<'a>(summary: &'a FunctionSummary, required: &RequiredSlots) -> (Co
         fitted.param_fields_truncated = true;
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
-    if !fitted.method_slots.is_empty() && (summary.method_slots_truncated || !required.complete.contains(&summary.entry)) {
-        let count = fitted.method_slots.len();
-        fitted.method_slots.retain(|&(base, index)| required.words.contains(&(summary.entry, base, index)));
-        if count != fitted.method_slots.len() {
-            fitted.method_slots_truncated = true;
-            // An incoming receiver needs a complete membership inventory.
-            // Keep positive targets but retire the exclusion and its binding
-            // together. Locally installed receivers do not use membership.
-            let mut scans = fitted.indirect_sites.iter_mut().flatten().filter(|s| s.evidence.receiver_scan.is_some());
-            fitted.receiver_scopes.retain(|scope| {
-                let site = scans.next();
-                if scope.installation.is_some() { return true; }
-                if let Some(site) = site { site.evidence.receiver_scan = None; }
-                false
-            });
-        }
+    if !fitted.method_slots.is_empty() {
+        fitted.method_slots.clear();
+        fitted.method_slots_truncated = true;
+        // An incoming receiver needs a complete membership inventory.
+        // Keep positive targets but retire the exclusion and its binding
+        // together. Locally installed receivers do not use membership.
+        let mut scans = fitted.indirect_sites.iter_mut().flatten().filter(|s| s.evidence.receiver_scan.is_some());
+        fitted.receiver_scopes.retain(|scope| {
+            let site = scans.next();
+            if scope.installation.is_some() { return true; }
+            if let Some(site) = site { site.evidence.receiver_scan = None; }
+            false
+        });
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
     if !fitted.data_refs.is_empty() {
@@ -2224,27 +2237,7 @@ impl Index {
     fn required_slots(&self) -> RequiredSlots {
         let mut required = RequiredSlots::default();
         for row in &self.functions {
-            for check in &row.vptr_checks { check.trace.required_slots(&mut required); }
             for check in &row.callback_checks { check.required_layouts(row.entry,&mut required.layouts); }
-            if let Some(check) = &row.factory_check {
-                check.trace.required_slots(&mut required);
-                required.complete.insert(check.stamp.writer);
-                let base = check.stamp.table;
-                if let Some(table) = self.exports.as_ref().and_then(|e| dispatch::layout(&e.tables,base)) {
-                    required.words.extend(table.targets.iter().enumerate().map(|(i,&target)| (target,base,i as u16)));
-                }
-            }
-        }
-        if self.header.semantic_contract.assumptions.vptr_immutable_post_ctor
-            && let Some((_, abi)) = query::register_model(&self.header) {
-            for site in self.functions.iter().flat_map(|f| f.indirect_sites.iter().flatten()) {
-                if let Some(p) = site.evidence.vptr_immutable_post_ctor
-                    && let Some(&target) = site.targets.first()
-                    && let Some(index) = site.evidence.slot.and_then(|s| dispatch::slot_index(s.offset, abi.pointer_width.bits())) {
-                    required.complete.insert(p.installation.writer);
-                    required.words.insert((target, p.installation.table, index as u16));
-                }
-            }
         }
         required
     }
@@ -2437,7 +2430,7 @@ impl Index {
         }
     }
 
-    /// QIDX v9 has slot claims but no independent code witnesses or ELF
+    /// QIDX v10 has slot claims but no independent code witnesses or ELF
     /// markers. Project just the latter from split-image function records.
     fn read_metadata(mut input: impl BufRead) -> Result<(Self, String, BTreeSet<Pc>), String> {
         use serde::de::IgnoredAny;
@@ -2666,12 +2659,11 @@ impl FunctionSummary {
 
     /// Combine independently admitted catalog and leaf-pass memberships.
     pub fn merge_method_slots(&mut self, slots: &mut Vec<(u64, u16)>, truncated: bool) {
-        let limit = if self.method_slots.len().max(slots.len()) > MAX_METHOD_SLOTS { MAX_RTTI_METHOD_SLOTS } else { MAX_METHOD_SLOTS };
         self.method_slots.append(slots);
         self.method_slots.sort_unstable();
         self.method_slots.dedup();
-        self.method_slots_truncated |= truncated || self.method_slots.len() > limit;
-        self.method_slots.truncate(limit);
+        self.method_slots_truncated |= truncated || self.method_slots.len() > MAX_METHOD_SLOTS;
+        self.method_slots.truncate(MAX_METHOD_SLOTS);
     }
 
     // A conditional writer is not evidence that the underlying word was
@@ -2683,7 +2675,9 @@ impl FunctionSummary {
             scope.words.iter().filter_map(move |&(address,pc)|
                 Some((address.checked_sub(u64::try_from(scope.slot.offset).ok()?)?,index? as u16,pc)))
         });
-        self.method_slots.iter().map(|&(table, slot)| (table, slot, self.entry)).chain(words)
+        let layouts = self.installed_tables.iter().flat_map(|table| table.targets.iter().enumerate()
+            .map(|(i,&pc)| (table.base,i as u16,pc)));
+        self.method_slots.iter().map(|&(table, slot)| (table, slot, self.entry)).chain(words).chain(layouts)
     }
 
     fn validate_linked_row(&self, tables: &[DispatchTable], windows: &LinkedWindows) -> Result<(), String> {
@@ -2709,11 +2703,16 @@ impl FunctionSummary {
         for site in self.indirect_sites.iter().flatten() {
             if site.evidence.linked_exports.iter().any(|e| {
                 dispatch::layout(tables, e.stamp.table)
-                    .filter(|t| site.evidence.fresh.as_ref().is_none_or(|o| t.matches(o.bits, false)))
+                    .filter(|t| t.flow_prefix(site.evidence.fresh.as_ref().map_or(t.bits, |o| o.bits), None))
                     .and_then(|t| t.slot(site.evidence.slot?.offset))
                     .is_none_or(|target| !site.targets.contains(&target))
             }) {
                 return Err(format!("invalid linked export witness in {}", self.entry));
+            }
+            if !site.evidence.linked_exports.is_empty() && let Some(load) = &site.evidence.installed
+                && load.crossings.iter().any(|call| matches!(*call,LiveCall::Virtual {table,slot,target,..}
+                    if dispatch::layout(tables,table).and_then(|t| t.slot(slot)) != Some(target))) {
+                return Err(format!("unvalidated linked live slot in {}",self.entry));
             }
             if let Some(table) = site.evidence.linked_table
                 && !dispatch::layout(tables, table).and_then(|t| t.slot(site.evidence.slot?.offset))
@@ -2804,7 +2803,7 @@ impl FunctionSummary {
                     g.block >= self.blocks || g.block == p.site.0 || g.register == p.register
                     || !(1..=64).contains(&g.width) || u128::from(g.value) >> g.width != 0
                     || !valid_reg(g.register, g.width) || p.guards[..i].iter().any(|h| h.block == g.block)))
-            || self.method_slots.len() > MAX_RTTI_METHOD_SLOTS || !self.method_slots.is_sorted_by(|a, b| a < b)
+            || self.method_slots.len() > MAX_METHOD_SLOTS || !self.method_slots.is_sorted_by(|a, b| a < b)
             || self.method_slots.iter().any(|&(base, slot)| base == 0 || !u128::from(base).is_multiple_of(step)
                 || usize::from(slot) >= dispatch::MAX_WORDS
                 || u128::from(base) + (u128::from(slot) + 1) * step > 1u128 << abi.pointer_width.bits())
@@ -2819,14 +2818,19 @@ impl FunctionSummary {
             && !self.proved_receipt && !self.proved_receipt_here && self.effects_mode.is_none() && self.returns_mode.is_none()
     }
 
-    fn validate_fresh_writers<'a>(&self, header: &Header, lookup: impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Result<(), String> {
+    fn validate_witnesses<'a>(&self, header:&Header, imports:&BTreeSet<Pc>,
+        lookup:impl Fn(Pc)->Option<&'a FunctionSummary>) -> Result<(),String> {
         self.validate_proofs(header, &lookup)?;
+        self.validate_installations(header, imports, &lookup)?;
+        if self.flow_losses.iter().any(|loss| loss.owner != self.entry && lookup(loss.owner).is_none_or(|row| !loss.within(row))) {
+            return Err(format!("invalid foreign flow frontier in {}", self.entry));
+        }
         for site in self.indirect_sites.iter().flatten() {
             if let Some(origin) = &site.evidence.fresh
                 && !validate_escape(origin, site.evidence.linked_exports.first(), header, &lookup) {
                 return Err(format!("invalid confined escape in {}", self.entry));
             }
-            site.validate_ownership_refs(header, self, &lookup)?;
+            site.validate_ownership_refs(self, &lookup)?;
         }
         for (entry, store) in self.indirect_sites.iter().flatten().filter_map(IndirectRecord::fresh_writer) {
             if lookup(entry).is_none_or(|writer| !writer.fresh_stores.binary_search_by_key(&store.key(), FreshStore::key)
@@ -2933,6 +2937,9 @@ impl FunctionSummary {
     fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
         function.validate_refs()?;
+        if !flow_loss::valid_inventory(self) {
+            return Err(format!("invalid value-flow frontier in {}", self.entry));
+        }
         function.validate_proof_inventory(header)?;
         for footprint in [&self.direct_globals, &self.transitive_globals] {
             if !footprint.valid(&header.semantic_contract.memory_regions) {
@@ -2981,9 +2988,6 @@ impl FunctionSummary {
         }
         if scopes.next().is_some() { return Err(format!("unbound receiver scope in {}",self.entry)); }
         function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
-        if self.method_slots.len() > MAX_METHOD_SLOTS && !header.semantic_contract.assumptions.vptr_immutable_post_ctor {
-            return Err("oversized method inventory without immutable vptr contract".into());
-        }
         function.validate_fields(query::register_model(header))?;
         function.validate_accesses(query::register_model(header))?;
         if header.semantic_contract.admission.elf_views_sha256.is_some() {
@@ -3069,9 +3073,11 @@ impl FunctionSummary {
                 || !evidence.conditions.linked_library || evidence.linked_exports.len() > 16
                 || evidence.linked_exports.iter().any(|e| {
                     let stamp = e.stamp;
-                    !placed(stamp.table, &[e.entry.1, stamp.writer.1, stamp.store.1])
-                        || e.vptr_immutable_post_ctor && (!header.semantic_contract.assumptions.vptr_immutable_post_ctor
-                            || !stamp.returned || !stamp.open_call_preservation || stamp.offset != 0 || evidence.fresh.is_some())
+                    // Exclusivity belongs to the binding, not just the slot
+                    // retained by this witness. Never accept a stripped lane.
+                    evidence.fresh.is_none() && header.semantic_contract.linked_factories.iter()
+                        .any(|(link, _)| link.binding == e.binding || link.entry == e.entry)
+                        || !placed(stamp.table, &[e.entry.1, stamp.writer.1, stamp.store.1])
                         || !(0..=65535).contains(&stamp.offset)
                         || stamp.stack_frame && !evidence.conditions.stack_frame
                         || stamp.open_call_preservation && !evidence.conditions.open_call_preservation
@@ -3217,6 +3223,9 @@ impl Index {
         {
             return Err("invalid linked dispatch layout".into());
         }
+        if self.header.semantic_contract.linked_installations.iter().any(|(_,p)| !p.matches_prefix(&self.linked_dispatch)) {
+            return Err("unbound installed return prefix".into());
+        }
         if !linked_dispatch_fits(&self.linked_dispatch, witnesses) {
             return Err("linked dispatch record exceeds byte budget".into());
         }
@@ -3248,13 +3257,14 @@ impl Index {
         if entries.values().any(|row| !row.registry_checks.is_empty()) {
             ownership::validate_catalog(entries.values().copied())?;
         }
+        let imports = self.objects.iter().filter_map(ObjectName::import_entry).collect();
         for &function in entries.values() {
             if header.semantic_contract.admission.elf_views_sha256.is_some() {
                 function.validate_static_closure(|pc| entries.get(&pc).is_some_and(|f| f.static_only_reads()))?;
             }
             function.validate_global_closure(&header.semantic_contract.memory_regions,
                 function.global_callees().map(|pc| entries.get(&pc).map(|row| &row.transitive_globals)))?;
-            function.validate_fresh_writers(header, |pc| entries.get(&pc).copied())?;
+            function.validate_witnesses(header, &imports, |pc| entries.get(&pc).copied())?;
             function.validate_linked_row(&self.linked_dispatch, &window)?;
             for scope in function.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
                 .chain(function.remainder_uses.iter().map(|site| &site.claim.scoped)) {

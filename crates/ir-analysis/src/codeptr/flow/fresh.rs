@@ -67,8 +67,6 @@ pub struct Certificates {
     /// Local allocation calls supplying the certified non-null exits.
     pub returned_births: Vec<BlockId>,
     pub reads: BTreeMap<At, ObjectState>,
-    pub exclusive_receivers: Vec<(BlockId, Conditions)>,
-    pub exclusive_results: Vec<(BlockId, Conditions)>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -99,12 +97,6 @@ struct State {
 }
 
 impl State {
-    fn exclusive(&self, reg: Option<&RegId>) -> bool {
-        self.success && self.slot.is_none() && self.object.origin.fresh_unaliased
-            && self.object.origin.fresh_except_escaped_to.is_none() && self.object.binding.is_none()
-            && reg.is_some_and(|r| self.registers.get(r) == Some(&Value::Pointer(0)))
-    }
-
     fn value(&self, arg: &Operand) -> Option<Value> {
         match arg { Operand::Value(id) => self.values.get(id).copied(), Operand::Imm(_) => None }
     }
@@ -120,7 +112,8 @@ impl State {
         let write = self.access(offset, access.width.bits().div_ceil(8))?;
         // A partial or second write kills that word, not its siblings.
         let prior = self.object.stamps.len();
-        self.object.stamps.retain(|(s, _)| s.offset >= write.end() || s.offset + i64::from(width / 8) <= write.start());
+        self.object.stamps.retain(|(s, _)| Interval::new(s.offset, width / 8, Width::B64)
+            .is_some_and(|slot| !slot.overlaps(write)));
         if prior != self.object.stamps.len() {
             if self.object.stamps.is_empty() { return None; }
             if let Some(e) = &mut self.object.origin.fresh_except_escaped_to {
@@ -378,7 +371,7 @@ impl Walk<'_, '_> {
                 self.private_cell(at, cell)?;
             }
             let arg = |i| inst.args.get(i).and_then(|a| state.value(a));
-            let derived = || inst.args.iter().any(|a| state.value(a).is_some_and(Value::alias));
+            let derived = || may_derive(inst, |id| state.values.get(id).is_some_and(|v| v.alias()));
             let result = match inst.op {
                 Op::ReadReg(r, w) => match state.registers.get(&r).copied() {
                     Some(value) if w != width && value.alias() => Some(Value::Derived),
@@ -470,9 +463,7 @@ impl Walk<'_, '_> {
                         && arg(0) == arg(1) && matches!(arg(0), Some(Value::Pointer(_))) { arg(0) }
                     else if let (Op::Binary(Binary::Add | Binary::Sub), [base, Operand::Imm(k)]) = (&inst.op, inst.args.as_slice())
                         && k.width() == width && let Some(Value::Pointer(offset)) = state.value(base) {
-                        let shift = 64 - width.bits();
-                        let delta = ((k.low_u64() << shift) as i64) >> shift;
-                        Some(Value::Pointer(if matches!(inst.op, Op::Binary(Binary::Sub)) { offset.checked_sub(delta)? } else { offset.checked_add(delta)? }))
+                        Some(Value::Pointer(displaced(offset, &inst.op, width, k.low_u64())?))
                     } else if matches!(inst.op, Op::Select) { return None; }
                     else { Some(Value::Derived) }
                 }
@@ -542,9 +533,6 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             continue;
         }
         let Some(state) = walk.start(id, callee, birth) else { walk.reject::<()>("forward_failed", Some(callee)); continue };
-        if state.exclusive(abi.results.first()) {
-            out.exclusive_results.push((id,state.object.conditions));
-        }
         let birth_id = id;
         let mut paths = vec![(id, continuation, state)];
         while let Some((prev, edge, mut state)) = paths.pop() {
@@ -579,11 +567,6 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             }
             match &b.term {
                 Term::Call { continuation, .. } => {
-                    // A callee may publish or otherwise consume the object.
-                    // Capture its entry premise before walking those effects.
-                    if state.exclusive(abi.args.first()) {
-                        out.exclusive_receivers.push((id,state.object.conditions));
-                    }
                     if walk.call(id, &mut state, 0, &mut load).is_some() { paths.push((id, continuation, state)); }
                     else { walk.reject::<()>("call_unverified", body.blocks[id.0 as usize].callee); }
                 }

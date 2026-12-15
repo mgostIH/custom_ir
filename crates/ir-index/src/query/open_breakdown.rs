@@ -7,6 +7,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use ir_analysis::Pc;
+use crate::compact::diagnostics::parse_pc;
 use serde::Serialize;
 
 pub(super) mod by_loss;
@@ -115,11 +116,6 @@ impl TransferSite {
             parse_pc(owner) == Some(self.owner) && guest.strip_suffix(')').and_then(parse_pc) == Some(self.source)
         })
     }
-}
-
-fn parse_pc(label: &str) -> Option<Pc> {
-    let (address, context) = label.strip_prefix("0x")?.split_once("/ctx")?;
-    Some(Pc(context.parse().ok()?, u64::from_str_radix(address, 16).ok()?))
 }
 
 /// Retypd's V20 shape projection retains the tagged transfer use at some
@@ -325,8 +321,7 @@ impl Facts {
         }
         if let Some(d) = f.diagnostics.iter().map(String::as_str).chain(f.failure.as_deref())
             .filter(|d| !d.starts_with(crate::VIA_CALL_TRUNCATED)
-                && !d.starts_with(crate::flow_loss::PREFIX)
-                && !d.starts_with("return-site-encoding ") && !d.starts_with("stack-reject ") && !d.starts_with("factory-reject ")
+                && !crate::compact::diagnostics::reserved(d)
                 && !d.starts_with("type analysis is partial: callee type constraints") && blocked(d))
             .min()
         {
@@ -462,9 +457,9 @@ mod tests {
                 loss.coordinate = Some(0x4300);
                 loss.publications = 3;
             }
-            f.diagnostics.push(loss.encode());
+            f.flow_losses.push(loss);
             // Duplicate diagnostic keys must keep the original first frontier.
-            f.diagnostics.push(crate::FlowLoss::limited(&s, owner, "providers").encode());
+            f.flow_losses.push(crate::FlowLoss::limited(&s, owner, "providers"));
             rows.push(s);
         }
         rows.push(site(SiteOrigin::Unclassified));
@@ -502,7 +497,7 @@ mod tests {
         second.source = Some(Pc(0, 0x1030));
         let loss = crate::FlowLoss::limited(&first, Pc(0, 0x1000), "work");
         let f = FunctionSummary { entry: Pc(0, 0x1000), indirect_sites: Some(vec![first, second.clone()]),
-            diagnostics: vec![loss.encode()], ..Default::default() };
+            flow_losses: vec![loss], ..Default::default() };
         let index = Index { functions: vec![f], ..Default::default() };
         let facts = Facts::new(&index);
         assert!(matches!(facts.classify(&index.functions[0], &second).0, Bucket::Opaque));

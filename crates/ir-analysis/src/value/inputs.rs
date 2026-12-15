@@ -51,14 +51,14 @@ pub(super) struct Assumptions<'a, 'image> {
     pub(super) stack_reads: Option<&'a Env>,
     pub(super) stack_loads: Option<&'a Env>,
     pub(super) call_registers: Option<CallFacts<'a>>,
-    pub(super) entry_arg: Option<(RegId, AbsVal)>,
+    pub(super) entry_args: &'a [(RegId, AbsVal)],
     pub(super) cell: Option<&'a PlainRamCell<'a>>,
 }
 
 impl<'a> Assumptions<'a, '_> {
     pub(super) fn entry(self) -> State {
         let mut state = State { preserves_entry_sp: self.entry_sp.is_some(), ..State::default() };
-        if let Some((reg, value)) = self.entry_arg {
+        for &(reg, value) in self.entry_args {
             state.registers.insert(reg, RegisterValue { value, alias: None, below: None });
         }
         state
@@ -173,7 +173,13 @@ pub(crate) fn analyze_registers(
     entry_arg: Option<(RegId, AbsVal)>,
     calls: CallFacts<'_>,
 ) -> Result<ValueAnalysis, String> {
-    analyze_verified_with(f, Assumptions { image, call_registers: Some(calls), entry_arg, ..Assumptions::default() })
+    analyze_invocation(f, image, entry_arg.as_slice(), calls)
+}
+
+pub(crate) fn analyze_invocation(
+    f: &Function, image: Option<&ReadOnlyImage<'_>>, entry_args: &[(RegId, AbsVal)], calls: CallFacts<'_>,
+) -> Result<ValueAnalysis, String> {
+    analyze_verified_with(f, Assumptions { image, call_registers: Some(calls), entry_args, ..Assumptions::default() })
 }
 
 /// Values at terminators of a verified pure prefix on paths that have not
@@ -235,7 +241,7 @@ pub(crate) fn analyze_frame_registers(
     spills: SpillFacts,
 ) -> Result<ValueAnalysis, String> {
     use ir_core::provenance::Site;
-    let assumptions = Assumptions { image, call_registers: Some(calls), entry_arg, ..Assumptions::default() };
+    let assumptions = Assumptions { image, call_registers: Some(calls), entry_args:entry_arg.as_slice(), ..Assumptions::default() };
     if !super::has_private_spills(f, abi, frame, calls.preserves) {
         return analyze_verified_with(f, assumptions);
     }

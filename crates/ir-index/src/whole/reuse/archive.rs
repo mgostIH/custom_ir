@@ -1,4 +1,4 @@
-//! V24 stores common evidence once. A reference is only an encoding: its
+//! V25 stores common evidence once. A reference is only an encoding: its
 //! expansion must pass the same pre-join validation and result digest as a
 //! standalone component. Never infer SCC facts from the joined row.
 use super::*;
@@ -54,48 +54,32 @@ struct Member<R, E, C, X> {
 #[serde(rename_all = "snake_case")]
 enum Evidence<R, S> { Inline(R), Shared(S) }
 
+#[derive(Debug, Serialize)]
+struct Notes<'a>(#[serde(with = "crate::compact::diagnostics")] &'a [String]);
+#[derive(Debug, Deserialize)]
+struct OwnedNotes(#[serde(with = "crate::compact::diagnostics")] Vec<String>);
+
 type Edges = Vec<(Option<BlockId>, CallEdge)>;
 #[derive(Debug, Serialize)]
 struct Uses<'a>(#[serde(with = "pairs")] &'a BTreeMap<Address, CallerUse>);
 #[derive(Debug, Deserialize)]
 struct OwnedUses(#[serde(with = "pairs")] BTreeMap<Address, CallerUse>);
 
-type BorrowedMember<'a> = Member<Evidence<&'a FunctionSummary, (Pc, &'a str, &'a [String])>, &'a Edges,
+type BorrowedMember<'a> = Member<Evidence<&'a FunctionSummary, (Pc, &'a str, Notes<'a>)>, &'a Edges,
     &'a Option<Collected>, Evidence<&'a Option<ExportSummary>, usize>>;
-type OwnedMember = Member<Evidence<Box<FunctionSummary>, (Pc, String, Vec<String>)>, Edges,
+type OwnedMember = Member<Evidence<Box<FunctionSummary>, (Pc, String, OwnedNotes)>, Edges,
     Option<Collected>, Evidence<Option<ExportSummary>, usize>>;
 #[derive(Debug, Serialize)]
 pub(crate) struct Borrowed<'a>(Component<&'a str, &'a InputDigests, BorrowedMember<'a>, Uses<'a>, &'a [Passed]>);
 #[derive(Debug, Deserialize)]
 pub(crate) struct Owned(Component<String, InputDigests, OwnedMember, OwnedUses, Vec<Passed>>);
 
-// Only the fields analysis can produce, never the image-wide joins. The
-// equality test on write also covers future fields: a non-default field not
-// listed here automatically forces the lossless inline representation.
-fn project(f: &FunctionSummary, name: String, diagnostics: Vec<String>) -> FunctionSummary {
-    macro_rules! copy_fields {
-        ($($field:ident),*) => {
-            FunctionSummary { name, diagnostics, unknown_callers: true, $($field: f.$field.clone(),)* ..Default::default() }
-        };
-    }
-    copy_fields!(entry, blocks, ops, arithmetic_candidate, return_range, call_observations, field_deps,
-        field_deps_truncated, field_payload_incomplete, inputs, direct_inputs, direct_inputs_incomplete, outputs,
-        preserved, must_write_regs, input_types, output_types, machine_returns, machine_return_sites, call_facts,
-        local_unresolved, failure, accesses, param_fields, param_fields_truncated, delegated_accesses, unlisted,
-        effects_mode, delegation_truncated, shapes, effects, unknown_causes, unknown_sites, returns, returns_mode,
-        unmodeled, unmodeled_here, mxcsr_guard_sites, return_origins, regular_accesses, return_remainders,
-        remainder_uses, out_writes, linked_initializers, declared, proved_receipt, linked_library, partial_types,
-        data_refs, data_refs_truncated, call_args_truncated)
-}
-
 impl SccRecord {
     pub(crate) fn archive<'a>(&'a self, rows: &[&FunctionSummary], exports: &BTreeMap<Pc, (usize, &ExportSummary)>) -> Borrowed<'a> {
         let members = self.members.iter().map(|m| {
             let f = &m.row;
-            let row = if rows.binary_search_by_key(&f.entry, |r| r.entry).is_ok_and(|i| {
-                project(rows[i], f.name.clone(), f.diagnostics.clone()) == *f
-            }) {
-                Evidence::Shared((f.entry, f.name.as_str(), f.diagnostics.as_slice()))
+            let row = if rows.binary_search_by_key(&f.entry, |r| r.entry).is_ok_and(|i| f.same_component(rows[i])) {
+                Evidence::Shared((f.entry, f.name.as_str(), Notes(&f.diagnostics)))
             } else { Evidence::Inline(f) };
             let export = match (m.export.as_ref(), exports.get(&f.entry)) {
                 (Some(summary), Some(&(i, published))) if published == summary => Evidence::Shared(i),
@@ -119,9 +103,9 @@ impl Owned {
             if !seen.insert(entry) { return Err(format!("two component records list member {entry}")); }
             let row = match m.row {
                 Evidence::Inline(row) => *row,
-                Evidence::Shared((_, name, diagnostics)) => {
+                Evidence::Shared((_, name, OwnedNotes(diagnostics))) => {
                     let i = rows.binary_search_by_key(&entry, |r| r.entry).map_err(|_| "missing shared replay row")?;
-                    project(&rows[i], name, diagnostics)
+                    rows[i].pre_join(name, diagnostics)
                 }
             };
             let export = match m.export {

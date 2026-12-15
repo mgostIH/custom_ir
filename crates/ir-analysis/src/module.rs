@@ -625,7 +625,19 @@ fn analyze_impl(
         let _timer = Timer::new(times.as_mut().map(|t| {
             &mut t.functions.entry(addr).or_default().abstract_analysis
         }));
-        Ok((addr, frame::recover_verified(f, abi, frame_contract, Some(addr.context))?))
+        let mut frame = frame::recover_verified(f, abi, frame_contract, Some(addr.context))?;
+        // Supplement control flow before deriving interfaces and returns.
+        // Never import a borrower's isolation or slot facts into this frame.
+        if let Some(exits) = code.and_then(|c| c.bounded_returns?.get(&addr)) {
+            for (i,b) in f.blocks.iter().enumerate() {
+                let id = BlockId(i as u32);
+                if matches!(b.term,Term::IndirectJump { .. }) && exits.contains(&guard.map_or(id, |g| g.canonical_blocks[i])) {
+                    frame.return_rejections.remove(&id);
+                    frame.machine_returns.entry(id).or_insert(frame::MachineReturn { scratch:None });
+                }
+            }
+        }
+        Ok((addr, frame))
     }).collect::<Result<BTreeMap<_, _>, String>>()?;
     if guard.is_some() {
         // A missing dispatch arm remains missing even if the transfer's target
@@ -1363,7 +1375,7 @@ mod tests {
         let sources = BTreeMap::new();
         let code = crate::extract::CodeFacts {
             value: &|_| false, dead: &|_, _| false, declared_body: &|_| false,
-            depends_on_declarations: &|_| false, return_bounds: Some(&receipt_bounds),
+            depends_on_declarations: &|_| false, return_bounds: Some(&receipt_bounds), bounded_returns: None,
         };
         let interface = Interface::default();
         let mut scheme = Scheme::linked(interface.clone(), Default::default());

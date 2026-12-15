@@ -164,24 +164,47 @@ pub struct SccRecord {
     pub(super) trampoline_lookups: usize,
 }
 
-impl FunctionSummary {
-    // The SCC snapshot precedes every image-wide join. Replaying a joined
-    // inventory would append new facts to evidence from a different image.
-    fn has_post_join_fields(&self) -> bool {
-        self.transitive_globals != crate::GlobalFootprint::default() || self.direct_globals != crate::GlobalFootprint::default()
-            || !self.fresh_stores.is_empty() || !self.publication_stores.is_empty() || !self.checked_uses.is_empty()
-            || !self.registry_checks.is_empty() || self.registry_catalog.is_some() || !self.callback_stores.is_empty()
-            || !self.confined_loads.is_empty() || self.confined_return.is_some()
-            || !self.vptr_checks.is_empty() || self.factory_check.is_some() || !self.counter_stores.is_empty()
-            || !self.callback_checks.is_empty() || !self.callback_actuals.is_empty() || !self.callback_bindings.is_empty()
-            || !self.returning_tails.is_empty() || self.declared_here || self.proved_receipt_here
-            || self.indirect_sites.is_some() || !self.calls.is_empty()
-            || !self.receiver_scopes.is_empty() || !self.receiver_stores.is_empty()
-            || !self.receiver_stamps.is_empty() || !self.method_slots.is_empty() || self.method_slots_truncated
-            || self.entry_coverage.is_some() || self.entry_witness.is_some() || self.caller_ranges.is_some()
-            || !self.caller_arguments.is_empty() || self.caller_arguments_incomplete
-            || !self.unknown_callers || !self.caller_dead.is_empty() || self.declared_callers || self.proved_receipt_callers
-    }
+// Partition FunctionSummary exhaustively: adding a field requires choosing
+// its phase here. Names and notes travel with the component even when the
+// published row supplies all other pre-join evidence.
+macro_rules! component_fields {
+    (shared: $($field:ident),*; joined: $($joined:ident),*) => {
+        impl FunctionSummary {
+            fn component_row(&self) -> bool {
+                let Self { name: _, diagnostics, unknown_callers, $($field: _,)* $($joined,)* } = self;
+                let empty = Self::default();
+                *unknown_callers $(&& *$joined == empty.$joined)*
+                    && !diagnostics.iter().any(|line| crate::compact::diagnostics::post_join(line))
+            }
+
+            fn same_component(&self, published: &Self) -> bool {
+                $(self.$field == published.$field)&&*
+            }
+
+            pub(super) fn pre_join(&self, name: String, diagnostics: Vec<String>) -> Self {
+                Self { name, diagnostics, unknown_callers: true, $($field: self.$field.clone(),)* ..Self::default() }
+            }
+        }
+    };
+}
+
+component_fields! {
+    shared: entry, blocks, ops, arithmetic_candidate, return_range, call_observations, field_deps,
+        field_deps_truncated, field_payload_incomplete, inputs, direct_inputs, direct_inputs_incomplete, outputs,
+        preserved, must_write_regs, input_types, output_types, machine_returns, machine_return_sites, call_facts,
+        local_unresolved, failure, accesses, param_fields, param_fields_truncated, delegated_accesses, unlisted,
+        effects_mode, delegation_truncated, shapes, effects, unknown_causes, unknown_sites, returns, returns_mode,
+        unmodeled, unmodeled_here, mxcsr_guard_sites, return_origins, regular_accesses, return_remainders,
+        remainder_uses, out_writes, linked_initializers, declared, proved_receipt, linked_library, partial_types,
+        data_refs, data_refs_truncated, call_args_truncated;
+    joined: direct_globals, transitive_globals, caller_ranges, entry_coverage, entry_witness, fresh_stores,
+        receiver_stores, returning_tails, callback_checks, callback_actuals, callback_bindings,
+        receiver_scopes, publication_stores, checked_uses, confined_loads, confined_return,
+        installed_loads, installed_return, installations, installed_tables, installed_predecessors,
+        callback_stores, registry_checks, registry_catalog, calls, indirect_sites, flow_losses,
+        method_slots, method_slots_truncated, receiver_stamps, caller_dead, caller_arguments,
+        caller_arguments_incomplete, declared_here, declared_callers, proved_receipt_here,
+        proved_receipt_callers
 }
 
 impl SccRecord {
@@ -239,7 +262,7 @@ impl SccRecord {
                 member.returning_saved & !saved_mask(abi, |_| true) != 0)) {
                 return Err(format!("invalid saved register proof in component {}", self.digest));
             }
-            if member.row.has_post_join_fields() {
+            if !member.row.component_row() {
                 return Err(format!("post-join fields in component {}", self.digest));
             }
             member.row.validate_accesses(model)?;

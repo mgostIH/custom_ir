@@ -21,8 +21,6 @@ pub struct SemanticContract {
     pub abi: String,
     pub view: SnapshotView,
     pub assumptions: AnalysisAssumptions,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub immutable_vtables: Vec<u64>,
     pub declared: Vec<EntryIdentity>,
     /// Typed allocation declarations, a sorted subset of `declared`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -32,9 +30,8 @@ pub struct SemanticContract {
     /// Placed identity of each bound, declaration-backed factory, sorted by import PC.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_factories: Vec<(crate::LinkedStamp, ir_analysis::memory::Freshness)>,
-    /// Separate from allocator contracts; each binding has exactly one returned table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conditional_imports: Vec<crate::LinkedStamp>,
+    pub linked_installations: Vec<(Pc, crate::InstalledProducer)>,
 }
 
 impl SemanticContract {
@@ -61,17 +58,22 @@ impl SemanticContract {
         self.allocators.binary_search_by_key(&entry, |pair| pair.0).is_ok_and(|i| self.allocators[i].1.exclusive())
     }
 
-    pub(crate) fn matches_factory(&self, witness: &crate::LinkedStamp, origin: &ir_analysis::memory::Freshness) -> bool {
+    pub(crate) fn factory_origin(&self, witness: &crate::LinkedStamp) -> Option<&ir_analysis::memory::Freshness> {
         let key = |link: &crate::LinkedStamp| (link.binding, link.stamp.offset);
-        let Ok(i) = self.linked_factories.binary_search_by_key(&key(witness), |(link, _)| key(link)) else { return false };
+        let i = self.linked_factories.binary_search_by_key(&key(witness), |(link, _)| key(link)).ok()?;
         let (link, exported) = &self.linked_factories[i];
+        (link == witness).then_some(exported)
+    }
+
+    pub(crate) fn matches_factory(&self, witness: &crate::LinkedStamp, origin: &ir_analysis::memory::Freshness) -> bool {
+        let Some(exported) = self.factory_origin(witness) else { return false };
         // A forwarding wrapper can change the return aliases and add a null
         // exit, but cannot change the allocation or increase its extent.
-        link == witness && match (&origin.fresh_except_escaped_to, &exported.fresh_except_escaped_to) {
+        (match (&origin.fresh_except_escaped_to, &exported.fresh_except_escaped_to) {
             (Some(current), Some(old)) => current.publications == old.publications && current.extends(old),
             (None, None) => true,
             _ => false,
-        } && (origin.depth == exported.depth && origin.aliases == exported.aliases && origin.nullable == exported.nullable
+        }) && (origin.depth == exported.depth && origin.aliases == exported.aliases && origin.nullable == exported.nullable
             || origin.depth > exported.depth)
             && origin.allocator == exported.allocator && origin.bits == exported.bits && origin.register == exported.register
             && origin.min_bytes == exported.min_bytes && (!exported.nullable || origin.nullable)
@@ -130,36 +132,13 @@ impl SemanticContract {
             || self.allocators.iter().any(|(entry, _)| self.declared.binary_search_by_key(entry, |id| id.entry).is_err()) {
             return Err("unbound or duplicate allocator declaration in index header".into());
         }
-        if self.assumptions.vptr_immutable_post_ctor {
-            let mut rtti: Vec<_> = objects.iter().filter(|o| o.provenance == Some(crate::ObjectProvenance::Rtti)).map(|o| o.base).collect();
-            rtti.sort_unstable();
-            rtti.dedup();
-            if self.isa != "x86" || self.immutable_vtables != rtti {
-                return Err("immutable vptr contract disagrees with RTTI directory".into());
-            }
-        } else if !self.immutable_vtables.is_empty() {
-            return Err("immutable vtables without opt-in contract".into());
-        }
         for library in &self.linked_exports { library.validate()?; }
-        if !self.conditional_imports.is_empty() {
-            let (_, abi) = crate::query::contract_model(self).ok_or("conditional factory without ABI")?;
-            let imports: std::collections::BTreeSet<_> = objects.iter().filter(|o| o.size == 0 && !o.name.trim().is_empty())
-                .filter_map(|o| o.import_entry()).collect();
-            if !self.assumptions.vptr_immutable_post_ctor || !self.conditional_imports.is_sorted_by(|a,b| a.binding < b.binding)
-                || self.conditional_imports.iter().any(|link| {
-                    let s = link.stamp;
-                    !link.vptr_immutable_post_ctor || !imports.contains(&link.binding) || !s.returned || !s.open_call_preservation
-                        || s.offset != 0 || abi.results.first().is_none_or(|r| r.0 != s.register)
-                        || self.linked_factories.iter().any(|(l,_)| l.binding == link.binding)
-                        || self.library_for(s.table).is_none_or(|lib| lib.bound == 0 || [link.entry, s.writer, s.store].iter()
-                            .any(|p| p.0 != link.entry.0 || self.library_for(p.1) != Some(lib)))
-                }) { return Err("invalid conditional factory import".into()); }
-        }
+        self.validate_installed_bindings(objects)?;
         if !self.linked_factories.is_sorted_by(|a, b| a.0.binding < b.0.binding || a.0.binding == b.0.binding
             && a.0.entry == b.0.entry && a.1 == b.1 && a.0.stamp.offset < b.0.stamp.offset)
             || self.linked_factories.iter().any(|(link, origin)| {
             let s = link.stamp;
-            link.vptr_immutable_post_ctor || !s.returned || !origin.valid_escape() || !origin.contains_slot(s.offset) || s.register != origin.register
+            !s.returned || !origin.valid_escape() || !origin.contains_slot(s.offset) || s.register != origin.register
                 || !(1..=8).contains(&origin.depth) || !origin.fresh_unaliased || !matches!(origin.bits, 32 | 64)
                 || !self.linked_exports.iter().any(|lib| {
                     let p = lib.placement;
@@ -386,8 +365,8 @@ pub struct AnalysisAssumptions {
     pub private_stack_values: bool,
     pub sat_indirect: bool,
     pub leaf_vtables: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub vptr_immutable_post_ctor: bool,
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub observed_vptr_stability: bool,
     pub seed_parameter_tables: bool,
     pub rtti_catalog_truncated: bool,
 }

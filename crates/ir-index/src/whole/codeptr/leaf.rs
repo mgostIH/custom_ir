@@ -53,6 +53,10 @@ pub(super) struct Run {
 
 impl Run {
     pub(super) fn admitted(&self) -> bool { self.writer.is_some() }
+
+    pub(super) fn immutable(words: Vec<Address>) -> Self {
+        Self { words, first_leaf:usize::MAX, writer:None }
+    }
 }
 
 #[derive(Default)]
@@ -136,6 +140,7 @@ impl Runs {
         let mut runs = Self::default();
         let mut ends = BTreeMap::new();
         let mut budget = MAX_WORDS;
+        let mut complete_membership = true;
         for (table, anchor) in anchors {
             let mut words = Vec::new();
             let mut first_leaf = usize::MAX;
@@ -146,8 +151,13 @@ impl Runs {
                 let Some(slot) = table.checked_add(index * 8) else { break };
                 if index != 0 && stops.contains(&slot) { break; }
                 let Some(target) = (loader.word)(slot) else { break };
-                // We cannot identify all competing memberships beyond the cap.
-                if index == super::MAX_DISPATCH_WORDS { return Self::default(); }
+                // An unseen tail prevents a unique-member inference, but
+                // doesn't invalidate any positively checked prefix or store.
+                if index == super::MAX_DISPATCH_WORDS {
+                    complete_membership = false;
+                    words.truncate(crate::dispatch::MAX_WORDS);
+                    break;
+                }
                 if known(target) {
                     // Still record competing members beyond an unsupported body.
                     let bases = runs.members.entry(target).or_default();
@@ -185,6 +195,10 @@ impl Runs {
                 }
             }
             runs.tables.insert(table, Run { words, first_leaf, writer });
+        }
+        if !complete_membership {
+            runs.members.clear();
+            return runs;
         }
         if !runs.entries.is_empty() {
             for (&member, item) in collected {
@@ -403,6 +417,21 @@ mod tests {
                 assert!(!joined.leaf_vtables[&thunk].method_slots_truncated);
             }
         }
+    }
+
+    #[test]
+    fn long_run_retains_positive_prefixes_but_not_unique_membership() {
+        let (short,long) = (0x1000,0x2000);
+        let method = at(0x8000);
+        let items = BTreeMap::from([(at(0x100),installer(&[short,long]))]);
+        let loader = LeafVtables {
+            word: &|slot| (slot == short || slot == short+8 || slot >= long).then_some(method),
+            leaf_end: &|_| None,
+        };
+        let runs = Runs::recover(loader,&items,&|a| a == method,&|_| Default::default(),None);
+        assert_eq!(runs.tables[&short].words,[method,method]);
+        assert_eq!(runs.tables[&long].words,[method;crate::dispatch::MAX_WORDS]);
+        assert!(runs.members.is_empty());
     }
 
     #[test]

@@ -69,7 +69,7 @@ impl Stack {
                         self.exposed[i] = self.exposed[i].min(index);
                         regs.clear();
                     } else if matches!(inst.op, Op::ReadReg(r, _) if r == trace.abi.stack_pointer || regs.contains(&r))
-                        || (inst.op.is_pure() && inst.args.iter().any(tainted)) {
+                        || (inst.op.is_pure() && may_derive(inst, |id| derived.contains(id))) {
                         // The caller can supply numeric rather than dominance
                         // order; a cross-block SSA use may precede its def.
                         for value in &inst.results { changed |= derived.insert(value.id); }
@@ -78,7 +78,7 @@ impl Stack {
                         if tainted(&inst.args[0]) { regs.insert(r); } else { regs.remove(&r); }
                     } else if matches!(inst.op, Op::WriteReg(r, _) if r != trace.abi.stack_pointer) && tainted(&inst.args[0])
                         || matches!(inst.op, Op::WriteMem(_)) && tainted(&inst.args[1])
-                        || matches!(inst.op, Op::DeviceWrite(..)) && inst.args.iter().any(tainted) {
+                        || matches!(inst.op, Op::DeviceWrite(..)) && may_derive(inst, |id| derived.contains(id)) {
                         if let Op::WriteReg(reg, width) = inst.op && width == trace.abi.pointer_width
                             && trace.abi.args.contains(&reg) && let Some(callee) = destination(&body.term)
                             && trace.stack_address(&inst.args[0], &self.reads).is_some()
@@ -174,7 +174,87 @@ impl Local<'_> {
     }
 }
 
+#[test]
+fn copy_home_requires_one_entry_write_on_every_path() -> Result<(),String> {
+        for (init,other,backedge,accepted) in [
+            ("write_mem[bv64, le, align=8] %home, %arg","","jump merge",true),
+            ("","write_mem[bv64, le, align=8] %home, %arg","jump merge",false),
+            ("write_mem[bv64, le, align=8] %home, %arg","write_mem[bv64, le, align=8] %home, %alt","jump merge",false),
+            ("write_mem[bv64, le, align=8] %home, %arg","","jump entry",false),
+        ] {
+            let f = ir_core::text::parse(&format!("fn @copy() -> () {{
+              entry:
+                %arg: bv64 = read_reg[2, bv64]
+                %alt: bv64 = read_reg[1, bv64]
+                %sp: bv64 = read_reg[4, bv64]
+                %home: bv64 = add %sp, 16:bv64
+                {init}
+                %flag: bv1 = read_reg[19, bv1]
+                br_if %flag, left, merge
+              left: {other}
+                {backedge}
+              merge:
+                %p: bv64 = read_mem[bv64, le, align=8] %home
+                %v: bv64 = read_mem[bv64, le, align=8] %p
+                write_mem[bv64, le, align=8] 0x4000:bv64, %v
+                ret }}"))?;
+            let result = collect(&f,&arch_x86::WIN64,FrameContract::AbiPrivateLocals,&Provenance::new(),&|_,_| None);
+            assert_eq!(result.is_ok_and(|b| b.copies.values().any(|s| matches!(s,
+                CopySource::Parameter { path:Path { base:Base::Entry(RegId(2)),.. },.. }))),accepted);
+        }
+    Ok(())
+}
+
 impl Slice<'_, '_> {
+    // A variadic setter can home its register arguments in the entry
+    // block and reload them after a switch or a merge. Require the exact
+    // same entry definition along every predecessor, including backedges.
+    pub(super) fn copy_address(&mut self, input: &Operand, at: At) -> Option<Path> {
+        if !self.trace.pred[0].is_empty() { return None; }
+        if let Some(path) = self.operand(input, at.block, 24, false) { return Some(path); }
+        let trace = self.trace;
+        let width = trace.abi.pointer_width;
+        let (mut value, mut delta) = (input, 0);
+        if let Some(inst) = trace.defining(input)
+            && let (Op::Binary(Binary::Add | Binary::Sub), [base, Operand::Imm(k)]) = (&inst.op, inst.args.as_slice()) {
+            delta = displaced(0, &inst.op, width, k.low_u64())?;
+            value = base;
+        }
+        let (load, access, addr) = trace.copied_load(value)?;
+        let stack = self.stack?;
+        let region = stack.interval(trace, addr, width)?;
+        if access.width != width || access.endian != Endian::Little || !region.incoming_home(trace.abi)
+            || stack.private(trace.abi, load, region).is_err() || region.start() % i64::from(width.bits()/8) != 0 {
+            return None;
+        }
+        let mut pending = vec![load];
+        let mut seen = BTreeSet::new();
+        let mut source = None;
+        'paths: while let Some(point) = pending.pop() {
+            if !seen.insert(point) { continue; }
+            let i = point.block.0 as usize;
+            let block = &trace.f.blocks[i];
+            self.spend(1 + point.index.min(block.insts.len()))?;
+            for inst in block.insts[..point.index.min(block.insts.len())].iter().rev() {
+                let Op::WriteMem(write) = inst.op else { continue };
+                let touched = stack.interval(trace, &inst.args[0], write.width)?;
+                if !region.overlaps(touched) { continue; }
+                if i != 0 || touched != region || write.width != width || write.endian != access.endian { return None; }
+                if source.is_some_and(|old| old != &inst.args[1]) { return None; }
+                source = Some(&inst.args[1]);
+                continue 'paths;
+            }
+            if trace.pred[i].is_empty() { return None; }
+            for &prev in &trace.pred[i] {
+                if matches!(trace.f.blocks[prev.0 as usize].term, Term::Call { .. }) { return None; }
+                pending.push(At::end(prev));
+            }
+        }
+        let mut path = self.operand(source?, BlockId(0), 24, false)?.shift(delta, width)?;
+        path.conditions.stack_frame = true;
+        Some(path)
+    }
+
     // Require one reaching definition. A call may reuse bytes below the
     // continuation's frame floor, even if no address was passed explicitly.
     pub(super) fn reload(&mut self, mut at: At, region: Interval, mut saved: bool, depth: u8, nullable: bool) -> Option<Path> {

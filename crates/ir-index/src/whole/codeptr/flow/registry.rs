@@ -124,6 +124,8 @@ impl Registry {
                         join_conditions(&mut conditions, addr.conditions.into());
                         join_conditions(&mut conditions, body.frame_conditions.into());
                         let pc = match body.copies.get(&writer.at) {
+                            // Known callers are not a closed set of table sources.
+                            Some(CopySource::Parameter { .. }) => return None,
                             Some(CopySource::Memory(source)) => {
                                 let lane = source.checked_add(cell_addr - base)?;
                                 if !lane.is_multiple_of(bytes) { return None; }

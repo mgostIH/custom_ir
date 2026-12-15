@@ -290,6 +290,8 @@ struct SiteReport<'a> {
     initial_data_section: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     fresh_unaliased: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    observed_vptr_stability: bool,
     targets: Vec<Target<'a>>,
 }
 
@@ -314,10 +316,10 @@ impl<'a> Site<'a> {
 
     fn cmp(&self, other: &Self) -> Ordering {
         let key = |site: &Self| {
-            let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased } = site.conditions;
+            let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased, observed_vptr_stability } = site.conditions;
             (site.position, site.record.kind as u8, site.record.origin as u8, site.record.completeness as u8,
                 site.location, site.slot, site.record.reason.as_deref(),
-                (stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased))
+                (stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased, observed_vptr_stability))
         };
         key(self).cmp(&key(other)).then_with(|| self.targets.keys().cmp(other.targets.keys()))
     }
@@ -326,10 +328,10 @@ impl<'a> Site<'a> {
         let r = self.record;
         let mut targets: Vec<_> = self.targets.values().copied().collect();
         targets.sort_unstable_by_key(|t| t.entry);
-        let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased } = self.conditions;
+        let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased, observed_vptr_stability } = self.conditions;
         SiteReport { source: r.source, block: r.block, kind: r.kind, origin: r.origin, completeness: r.completeness,
             location: self.location, slot: self.slot, reason: r.reason.as_deref(), stack_frame, open_call_preservation,
-            declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased, targets }
+            declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased, observed_vptr_stability, targets }
     }
 }
 
@@ -348,6 +350,7 @@ impl fmt::Display for SiteReport<'_> {
         if self.linked_library { write!(out, " linked-library")?; }
         if self.initial_data_section { write!(out, " initial-data-section (not exhaustive)")?; }
         if self.fresh_unaliased { write!(out, " fresh_unaliased")?; }
+        if self.observed_vptr_stability { write!(out, " observed-vptr-stability")?; }
         write!(out, " targets={}", self.targets.len())?;
         for target in &self.targets { write!(out, " {target}")?; }
         Ok(())

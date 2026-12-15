@@ -99,6 +99,66 @@ fn root(entry: Address) -> Result<Discovery, String> {
 }
 
 #[test]
+fn only_machine_borrowers_supply_link_returns_before_interface_extraction() -> Result<(),String> {
+    let abi = &arch_mips::O32;
+    let owner = Address { context:ARM,pc:0x100 };
+    let callee = Address { context:ARM,pc:0x200 };
+    let caller = parse("fn @owner() -> () {
+      entry:
+        %sp: bv64 = read_reg[29, bv64]
+        %base: bv64 = sub %sp, 32:bv64
+        %slot: bv64 = add %base, 20:bv64
+        %ra: bv64 = read_reg[31, bv64]
+        %word: bv32 = trunc[bv32] %ra
+        write_mem[bv32, be, align=4] %slot, %word
+        %arg: bv64 = add %base, 24:bv64
+        write_reg[4, bv64] %arg
+        write_reg[29, bv64] %base
+        call 0:bv32, 0x200:bv64, out
+      out:
+        write_reg[4, bv64] 0:bv64
+        write_reg[2, bv64] 41:bv64
+        %reload: bv32 = read_mem[bv32, be, align=4] %slot
+        %dest: bv64 = sext[bv64] %reload
+        write_reg[29, bv64] %sp
+        indirect_jump 0:bv32, %dest }")?;
+    let replacements = BTreeMap::from([(callee,parse("fn @borrow() -> () {
+      entry: %arg: bv64 = read_reg[4, bv64]
+        write_mem[bv32, be, align=4] %arg, 0:bv32
+        ret }")?)]);
+    let limits = Limits { max_functions:1,..Default::default() };
+    let load = |entry| discover(&[entry],abi,&[],limits,|a| {
+        if a != entry { return Ok(None); }
+        let f = if entry == owner { &caller } else { &replacements[&entry] };
+        let mut sources = Provenance::new();
+        for (i,b) in f.blocks.iter().enumerate() {
+            let block = BlockId(i as u32);
+            let source = |j| Arc::from([SourceInst { address:Address { pc:a.pc+4*(i as u64*16+j as u64),..a }, bytes:Box::new([0;4]) }]);
+            sources.insert(Site::Term(block),source(b.insts.len()));
+            for j in 0..b.insts.len() { sources.insert(Site::Inst(block,j),source(j)); }
+        }
+        Ok(Some(Lifted::new(f.clone(),sources,4)))
+    },None);
+    let entries = BTreeMap::from([(owner,"owner".into()),(callee,"borrow".into())]);
+    for jobs in [1,2] {
+        for (declared,proved) in [(None,None),(Some(&replacements),None),(None,Some(&replacements))] {
+            let options = BuildOptions { declared,proved,jobs,discover:Some(Discoverer(&load)),..Default::default() };
+            let (rows,_) = build_with_options(&entries,abi,&[],Limits::default(),options,load)?;
+            let row = &rows[0];
+            assert!(row.failure.is_none(),"{:?}",row.failure);
+            if declared.is_none() && proved.is_none() {
+                assert_eq!(row.machine_returns,1,"{:?}",row.diagnostics);
+                assert!(row.returns.iter().any(|r| r.register == 2 && r.unsigned == (41,41)),"{:?}",row.returns);
+            } else {
+                assert_eq!(row.machine_returns,0);
+                assert!(row.local_unresolved);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn certified_lookups_still_enforce_the_combined_replay_budget() -> Result<(), String> {
     let entries = BTreeMap::from([(CALLER,"caller".into()),(BIG,"other".into())]);
     let build = |value,reuse| build_exporting(&entries,&AAPCS,&[],Limits::default(),
@@ -351,14 +411,6 @@ fn component_records_reject_post_join_dispatch_slots_and_round_trip_partitions()
         record.summary_digest = record.summary_digest();
         assert!(record.validate(&AAPCS).expect_err("post-join indirect site").contains("post-join"));
         record.members[0].row.indirect_sites = None;
-        let mut injected = record.clone();
-        let row = &mut injected.members[0].row;
-        row.blocks = 1;
-        row.ops = 1;
-        row.counter_stores.push(crate::ownership::CounterStore { block:0, instruction:0, source:row.entry,
-            bits:32, value:crate::ownership::CounterValue::Constant(1) });
-        injected.summary_digest = injected.summary_digest();
-        assert!(injected.validate(&AAPCS).expect_err("post-join counter").contains("post-join"));
         record.summary_digest = record.summary_digest();
         let index = crate::Index {
             header: crate::Header {
@@ -759,7 +811,21 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
         rebuilt.components[0].validate(&AAPCS)
     };
     check(&table, 1)?;
+    for note in ["stack-reject bb0 exposed", "factory-reject bb0 fresh escape", "value-flow-open {}",
+        "value-flow forged", "bounded-stack-access bb0 forged", "pe-vtable-receiver-forward: block=0"] {
+        let record = &mut table.components[0];
+        record.members[0].row.diagnostics.push(note.into());
+        record.summary_digest = record.summary_digest();
+        assert!(record.validate(&AAPCS).expect_err("post-join diagnostic").contains("post-join"));
+        check(&table, 0)?;
+        table.components[0].members[0].row.diagnostics.pop();
+    }
     let record = &mut table.components[0];
+    record.members[0].row.diagnostics.push("return-site-encoding 0x1000/ctx0".into());
+    record.summary_digest = record.summary_digest();
+    record.validate(&AAPCS)?;
+    record.members[0].row.diagnostics.pop();
+    record.summary_digest = record.summary_digest();
     record.members[0].row.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
         returned: false, register: 0, offset: 0, table: 0x4000, writer: GETTER.into(),
         store: GETTER.into(), stack_frame: false, open_call_preservation: false,
@@ -770,7 +836,7 @@ fn component_exports_cannot_cache_post_join_witnesses() -> Result<(), String> {
     record.members[0].row.receiver_stamps.clear();
     let summary = record.members[0].export.as_mut().expect("exported getter");
     summary.flow = Some(Box::new(ir_analysis::codeptr::flow::ExportFlow {
-        entry: GETTER.into(), vptr_immutable_post_ctor: false, stamps: Vec::new(), extents: Vec::new(), fresh: None,
+        entry: GETTER.into(), stamps: Vec::new(), extents: Vec::new(), fresh: None, installed: None,
     }));
     assert!(record.validate(&AAPCS)
         .expect_err("post-join cache entry").contains("post-join export flow"));
