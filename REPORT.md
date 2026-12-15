@@ -9,6 +9,60 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 38 freeze and live certification
+
+Frozen Rust commit on `master`: `04c427030be5af8e1c54847dfb241738c2f51fb4`.
+Release `custom-ir` SHA-256:
+`03439cccce4f2397aa2e49422d9f8c1720aace143caa04868062bb827a8e6fbe`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+**Schema V24** (`CURRENT_SCHEMA_VERSION = 24`) and **QIDX v9** remain
+strictly frozen (zero schema or wire-format churn).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round38-04c4270-evidence.tar.gz`
+(8,773,369 bytes; SHA-256
+`e6ed6190237c70a6fe04e38d9cf596a0a233f0448d3e29735f37f9cc95a939cd`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+17 regular files (all 11 approved non-PE `j1` indexes, quiet-host certification
+logs, and `cert_b_summary.json`), 0 commercial PE indexes, and 0 guest
+binaries. See [PROFILE §40](PROFILE.md#40--round-38) for full measurement
+tables.
+
+### Implementation summary (4 pillars: Oracles, Observability, Root-Cause Fixes & Simplification Audit)
+
+- **Pillar 1 — Concrete L1 Differential Oracles 1A & 1B (`0.37s` debug runtime, `12/12` mutant kills):**
+  - Built **Oracle 1A** (`crates/ir-index/src/whole/codeptr/flow/tests/oracle.rs`, `7` tests, `0.24s`) driving real `ir_eval::Executable` L1 execution across the `7×7×2×2` Cartesian aliasing matrix (`immutable.rs`, `writers.rs`, `disjoint_local`) plus `160+` seeded concrete-heap/FP/frame/overflow/escape programs with `8` non-tautological proof-boundary mutant kills.
+  - Built **Oracle 1B** (`crates/ir-analysis/src/frame/oracle_tests.rs`, `4` tests, `0.13s`) executing concrete return-slot / stack-frame programs across `WIN64` & `SYSV` × `AbiPrivateLocals` / `StrictFlatMemory` covering late canaries, indexed loads vs. writes, private pointer spills, outgoing stack arguments, and indirect tail pointers, with `4` proof-boundary mutant kills.
+- **Pillar 2 — First-Rejection Observability (V24 Frozen) & Live Epistemic Check:**
+  - Added `--open-breakdown --by-loss` across CLI and MCP (`query/open_breakdown/by_loss.rs`, byte-identical JSON & text parity), exact `budget_exhausted` sub-tags (`0` null tags across all 5,435+ sites), compact first-rejection diagnostics (`return-site-encoding`, `stack-reject`, `factory-reject`) surfaced in `why` and evicted before archive evidence on row-size limits, and distinct site vs. image work attribution.
+  - **Live `(A)` epistemic findings (5 binaries + `cocos-w64-l3`):**
+    1. Proved `effects.host_observer = true` on `CCNode`/`CCSprite`/`CCLabelBMFont` constructors is **100% real** (`CCNode::CCNode` at `0x180002680` has 3 virtual calls at `0x1800027a0`, `0x1800027bb`, `0x1800027dc`) and `CCNode::create` / `CCSprite::createWithSpriteFrame` already stop earlier at `positive_home_spill` (`bb1:3`). Triggered managerial circuit breaker: left `host_observer` and factory exports untouched.
+    2. Proved GD's `budget_exhausted` (`5,100` sites, `0` null tags) was split into `register_queue = 2,840` (`251` fns), **`slice_fuel = 1,370` across just `29` large functions** (whole-body drop from one shared `1 << 19` counter), `operand_depth = 426`, and `work = 312`.
+    3. Measured `return-site-encoding` (`3,467`: `pointer_store 1,294`, `non_entry_canary 787`, `argument_conflict 636` [verified genuine loop-carried stack pointer on `0x140005660`], `stack_unknown 459`) and `stack-reject` (`4,560`: **`no_sp_base 2,765`**, `exposed 1,758`).
+- **Pillar 3 — Sound Root-Cause Fixes Guarded by Oracles 1A/1B:**
+  - **3A (`frame.rs`):** Separated read-only `Fact::StackUnknown` loads from writes (clearing `scoped`/`save_reads`/`restore_writes` and keeping slots `Escaping` so dead-store elimination is never enabled), generalized prologue canary dominance & reachability beyond `BlockId(0)`, and admitted exact negative-local pointer spills under `AbiPrivateLocals` strictly when no unknown writes, loans, reachable calls, or tail transfers exist.
+  - **3B (`codeptr/flow.rs`, `flow/stack.rs`):** Generic affine register coordinate tracking (`SP` + callee-saved FP bases with zero hardcoded arch register IDs), point-sensitive may-escape taint (exposing on `RegisterEffect::Clobber`), and full `open_call_preservation` premise propagation across calls into reloads, static returns, cursor checks, and `fresh.rs`.
+  - **3C (`codeptr/flow.rs`, earned by 2C):** Per-query isolated fuel pools (`Slice::query`) keeping exhausted store addresses conservatively unknown (`address = None`) without abandoning entire function bodies, plus consistent `SliceFailure::Budget(_)` veto across `flow.rs` and `writers.rs`.
+  - **Live cross-architecture A/B vs. R37 (`--jobs 12`):** `-790` net `open_indirect`, `+482` net `partial_indirect`, `+1` `closed_indirect` (`rust_hard` RIP-rel jump verified in `objdump`), and **`+321` newly recovered `MachineReturn` sites across all 3 architectures** (`GeometryDash.linked` `-650` open / `+488` partial / `+173` MR; `libcocos2d` `-61` open / `+61` MR; `emerald` ARM/Thumb `-61` open / `+61` MR; `libExtensions.linked` `-6` open / `+6` MR; `rust_hard` `-5` open / `+1` closed / `+6` MR; `sm64-default` MIPS O32 `-5` open / `+5` MR; `c_sys_medium` `-2` open / `+2` MR; `fmod` `-1` open / `+2` MR; `sqlite3` `+5` MR and `-6` partial from sound budget-exhausted store veto). All **255/255** newly recovered x86-64 `MachineReturn` PCs independently verified as byte `0xC3`; `0` lost `Exhaustive`, `0` `Open → Exhaustive`, `0` lost `MachineReturn`. Sub-bucket kills: `non_entry_canary` `787 → 75` (`-90.5%`), `no_sp_base` `2,765 → 73` (`-97.4%`), `slice_fuel` `1,378 → 2` (`-99.9%`).
+- **Pillar 4 — Independent Architectural Health & Simplification Audit (Astra + Sol Memos):**
+  - Measured `10,760 LOC` across the core frame/flow/ownership cluster (`3,774 LOC` in factory/freshness/immutable/link/ownership alone). Both independent memos converged on Round 39's top consolidations: (1) unify the 3 parallel stack-coordinate/may-taint solvers (`~180–250 LOC`), (2) unify local slice traversal & typed budget accounting (`~100–230 LOC`) with per-block memoization targeting `register_queue`, (3) share `Span`/rebasing coordinate algebra without merging alias policy (`~100–160 LOC`), (4) freeze or retire the opt-in L3 vptr lifetime interpreter (`1,134–1,484 LOC`), and (5) replace parallel `reuse.rs` allowlist/blacklist with a typed pre-join payload (`~50–80 LOC`).
+
+### Certification gates (quiet host, `MemoryMax=32G`, `MemorySwapMax=0`, exit 0)
+
+- `../sat_solver`: untouched at `654294b6df8c20b06e9b47a5ca0f4b84568e3b1e`; `tools/check_solver_pin.sh` exit `0`.
+- `custom_ir`: Locked Clippy (`--all-targets -- -D warnings`): `0` workspace diagnostics; `tools/fast_gate.sh`: `952 Rust + 9 Python` passed; Concrete Oracles: `4 + 7` passed in `0.37s` total, `12/12` mutant kills passing; full unfiltered `cargo test --locked --workspace --no-fail-fast`: **2,729 passed, 0 failed, 34 ignored** (`+37` vs. R37).
+- Lean 4 proofs (`ir-lean -- --ignored`): **17/17 passed**, `lean_escapes = 0`.
+- Native x86 differential (`native_differential -- --ignored`): **1/1 passed** (`9.33s`).
+- Release fuzz & mutants (`IR_FUZZ_CASES=256 IR_FUZZ_SEED=0xdee95eed`): **46/46 passed, 0 failed**.
+- Extended `codeptr` & `slot_join` `--include-ignored` ×3 seeds (`0x1`, `0x5eed2121`, `0xdee95eed`): **185/185 passed ×3 (`555/555`), 0 failed**.
+- Live & Python suites: `emerald_receipt` (`3/3`), `x86_benchmarks` (`3/3`), `tools/trace` (`17/17`), `contracts/runtime` (`9/9`): all passed.
+- Determinism & reuse: **15/15** `j1 == j12` byte-identical (`11` non-PE + `4` PE); **7/7** cold/warm SCC reuse byte-identical with **`0` warm misses** (`45,289` reused SCCs total).
+- Pillar 2 CLI == MCP `--open-breakdown --by-loss` parity: **3/3** byte-identical JSON & text (`rust_hard`, `libcocos2d.alone`, `c_sys_medium`).
+- Dynamic-ELF numeric admission: **5/5** `numeric_admitted: true`; live Linux `trace-audit` v2 (`--call-samples`): `0` discrepancies, `0` ambiguous across all 4 ELFs.
+- Hygiene: `0` Lean escapes, `0` new `unsafe` outside `crates/ir-cranelift/`, `0` new external crate dependencies (`Cargo.toml` / `Cargo.lock` untouched), `0` production target/game/benchmark/symbol literals.
+
 ## Round 37 freeze and live certification
 
 Frozen Rust commit on `master`: `6a18f3e3d6691c20d37649097def0d62115caa33`.
