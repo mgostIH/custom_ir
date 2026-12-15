@@ -9,6 +9,46 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 39 freeze and live certification
+
+Frozen Rust commit on `master`: `aea0e313346cdcfb5ff0b6fa36270ca77a1ad239`.
+Release `custom-ir` SHA-256:
+`2d817e3e878858425d92adc1bdab18be0ec5e0635dff0d178436f04d7d2635ce`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+Clean single-version cutover to **Schema V25** (`CURRENT_SCHEMA_VERSION = 25`)
+and **QIDX v10** (zero legacy V24 / v9 shims).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round39-aea0e31-evidence.tar.gz`
+(8,750,423 bytes; SHA-256
+`6fa4663bd9b162d3301cab012d4cc3e40f38535606d5e0675967048e2fc857b9`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+16 regular files (all 11 approved non-PE `j1` indexes, quiet-host certification
+logs, and `cert_b_summary.json`), 0 commercial PE indexes, and 0 guest
+binaries. See [PROFILE §41](PROFILE.md#41--round-39) for full measurement
+tables.
+
+### Implementation summary (3 pillars: V25 Consolidation, Witnessed Installed-Table Returns & Cross-Binary Unlocks)
+
+- **Pillar 1 — Clean Schema V25 + QIDX v10 Consolidation (`-2,796` net LOC at P1 before P2/P3 additions, `0` recall regressions):**
+  - Retired the zero-witness R37 opt-in L3 `vptr` lifetime interpreter (`immutable.rs` + `lifetime.rs` + `VptrCheck` / `FactoryCheck` / `counter_stores`) after empirical verification confirmed `0` unique live witnesses across all 8 corpora.
+  - Extracted shared stack/span coordinate helpers (`ir-analysis/src/memory.rs`) without conflating alias policies, replaced the manual `reuse.rs` allowlist/blacklist with compile-time exhaustive `component_fields!` typed pre-join partitioning, unified export placement/prefix & compact V25 diagnostics, and tightened Oracle 1A (`12/12` true prover-boundary mutant kills across `ir-analysis` + `ir-index`).
+- **Pillar 2 — Witnessed Installed-Table Return Summaries & Expanded Concrete Oracle 1A (`crates/ir-index/src/installed.rs`, `whole/codeptr/flow/installed.rs`, `ir-analysis/src/codeptr/flow/arms.rs`, `oracle/returns.rs`):**
+  - **2A (Producers & Prefix Audit):** Models non-null return arms across multi-level wrappers, constructors, lazy singletons, and secondary subobjects (`214` `libcocos2d` exported producers, `21` `libExtensions` exported producers, `142` local `GeometryDash` producers), plus prefix-export fixes (`MAX_WORDS` raised `128 -> 512`, non-`.pdata` leaf admission for `0x1800c3780`, exact `bind_prefix` sealing).
+  - **2B (Strictly Separated Consumer Tiers):**
+    - *Default Ordinary Tier (zero new premises):* Consumes witnessed installed-table returns across straight zero-crossing paths (`GeometryDash.linked` **`+1,069` `Open -> Corroborated`**, `1,264` installed sites, **`+61` `Exhaustive`**; while honestly reopening `867` pre-existing ordinary local sites that crossed unresolved calls for strict soundness; net `-221` open).
+    - *Opt-in `--observed-vptr-stability` Tier (separately labeled & disclosed across CLI, MCP, `query`, `why`, `pseudo`, `diff`, `trace-audit`):* Permits witnessed import/virtual call crossings with ordered predecessor-chain verification (`GeometryDash.linked+optin` **`+2,234` `Open -> Corroborated`**, `2,445` installed sites, `1,181` opt-in conditional sites, **`-1,402` net open**; `libExtensions.linked+optin` **`+8` `Open -> Corroborated`**).
+  - Expanded Concrete Oracle 1A (`oracle/returns.rs`, real `ir_eval::Executable` L1 execution) with compositional multi-formal aliasing, 3-way constructor/forwarding/ordinary-fallback matrix, and `5/5` non-vacuous mutant kills plus repaired-seal V25 + QIDX v10 archive tamper tests.
+- **Pillar 3 — Cross-Binary Unlocks Across x86-64, MIPS O32 & ARM/Thumb (`frame/loans.rs`, `whole/codeptr/flow/writers.rs`, `whole/codeptr/flow.rs`):**
+  - **3A (Return-Word & Link Recovery, guarded by Oracle 1B):** Admitted non-overlapping Win64/SysV `pointer_store` home writes, MIPS O32 trap-guarded multi-block prologue spills, and ARM/Thumb link-register loans (**`+81`** unique verified `MachineReturn` recoveries across all 3 ISAs: `GD +50`, `fmod +9`, `sqlite3 +5`, `rust_hard +5`, `emerald +5`, `sm64 +3`, `libcocos2d +2`, `libExtensions +2`; **81/81 exact machine instruction bytes verified**: `73/73` `0xC3` on x86-64, `3/3` `03e00008` on MIPS O32, `5/5` `1eff2fe1`/`7047` on ARM/Thumb).
+  - **3B (SM64 Diagnostics & C/Embedded Callback/Trampoline Unlocks):** Eliminated SM64 `no_diagnostic` completely (`323 -> 0`, 100% open-site visibility across `320` remaining sites via `diagnose_unmapped`), added parameter-backed wide `bv128` static-table copy witnesses (`sqlite3.alone` **`open 1,584 -> 908` (`-676`, `-42.7%`)**, `corroborated 896 -> 1,569` (`+673`), `exhaustive 91 -> 93`), and ROM-backed embedded trampoline provenance (`emerald` `+1` corroborated `_call_via_rN` site at `1:0x8122024` with 6 targets; `fmod` `-6` open; `rust_hard` `-4` open).
+- **Quiet-Host Certification (`systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0`):**
+  - Solver pin exit `0`; `cargo clippy --locked --workspace --all-targets -- -D warnings` `0` warnings; `tools/fast_gate.sh` green; full workspace `2,670 passed, 0 failed, 34 ignored`; Lean 4 `17/17` (`0` escapes); native x86 diff `1/1`; release `ir-fuzz` `46/46`; extended `codeptr`/`slot_join` ×3 seeds `600/600`; live `emerald_receipt` `3/3` & `x86_benchmarks` `3/3`; Python `tools/trace` `17/17` & `contracts/runtime` `10/10`.
+  - Determinism: `20/20` `j1 == j12` byte-identical across all 11 non-PE, 7 PE, and 2 Opt-in targets; `8/8` warm SCC reuse byte-identical with `0` misses (`45,592` reused SCCs); CLI == MCP `--open-breakdown --by-loss` `5/5` exact parity; live `trace-audit` v2 `0` discrepancies / `0` ambiguous across all 4 ELFs (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open).
+  - Hygiene: `0` new external crate deps (`Cargo.toml`/`Cargo.lock` untouched), `0` new `unsafe` outside `crates/ir-cranelift/`, `git diff --check` clean, `0` lost `Exhaustive` or `MachineReturn` sites across all 13 corpora.
+
 ## Round 38 freeze and live certification
 
 Frozen Rust commit on `master`: `04c427030be5af8e1c54847dfb241738c2f51fb4`.

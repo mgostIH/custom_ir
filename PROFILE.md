@@ -4051,3 +4051,64 @@ Frozen Rust commit: `04c427030be5af8e1c54847dfb241738c2f51fb4` (`target/release/
 - **Native `0xC3` verification:** **255/255** newly recovered x86-64 `MachineReturn` PCs map to byte `0xC3` (`173` GD, `61` Cocos, `6` Extensions, `6` rust_hard, `5` SQLite, `2` FMOD, `2` c_sys_medium), plus `+61` ARM/Thumb (`emerald`) and `+5` MIPS O32 (`sm64-default`) = **`+321`** total newly recovered returns.
 - **CLI == MCP `--open-breakdown --by-loss` parity:** `3/3` byte-identical JSON & text (`rust_hard` `23,066 B` / `11,263 B`, `libcocos2d.alone` `36,743 B` / `14,788 B`, `c_sys_medium` `1,499 B` / `623 B`).
 - **Dynamic-ELF numeric admission & `trace-audit` v2:** `5/5` ELFs `numeric_admitted: true` (`rust_hard` `7` ranges / `2` return ranges); `trace-audit` v2 `0` discrepancies, `0` ambiguous (`c_sys_easy` `10` closed, `c_sys_medium` `18` corroborated, `cpp_hard` `8` newly witnessed open, `rust_hard` `239` corroborated + `2` newly witnessed open).
+
+## 41 — Round 39
+
+Frozen Rust commit: `aea0e313346cdcfb5ff0b6fa36270ca77a1ad239` (`target/release/custom-ir` SHA-256 `2d817e3e878858425d92adc1bdab18be0ec5e0635dff0d178436f04d7d2635ce`), Schema V25 + QIDX v10 (clean single-version cutover), pinned `../sat_solver` `654294b6df8c20b06e9b47a5ca0f4b84568e3b1e`, quiet host under `systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0`.
+
+### Determinism (`j1 == j12`, 20/20 byte-identical)
+
+| Target | `j1` s | `j12` s | Plain Bytes | SHA-256 (12) | Match |
+| --- | ---: | ---: | ---: | --- | :---: |
+| `c_sys_easy` | 0.02 | 0.01 | 6,635 | `4dc6246872cc` | `==` |
+| `c_sys_medium` | 0.03 | 0.01 | 7,894 | `fc56d76bf9be` | `==` |
+| `c_sys_hard` | 0.02 | 0.01 | 7,083 | `39fefd06dd53` | `==` |
+| `cpp_hard` | 0.17 | 0.06 | 25,605 | `485e845c74da` | `==` |
+| `abi_hard` | 0.02 | 0.01 | 7,128 | `c83dd85c954b` | `==` |
+| `obf_easy` | 0.02 | 0.02 | 6,618 | `2e9575250d6b` | `==` |
+| `obf_medium` | 0.04 | 0.02 | 6,435 | `bce42ae2a3c5` | `==` |
+| `obf_hard` | 0.02 | 0.01 | 6,767 | `e7bc89251f3a` | `==` |
+| `rust_hard` | 25.33 | 7.56 | 333,943 | `0136e0f9f118` | `==` |
+| `emerald` | 73.09 | 8.65 | 7,236,616 | `f6fb4157caba` | `==` |
+| `sm64-default` | 24.98 | 3.91 | 1,092,443 | `23625d11b617` | `==` |
+| `zlib1.alone` | 5.22 | 1.44 | 240,781 | `6ca216c96b9c` | `==` |
+| `sqlite3.alone` | 58.41 | 14.75 | 2,463,590 | `a83be52f68d1` | `==` |
+| `fmod.alone` | 196.40 | 23.50 | 5,414,589 | `b064b14d7a34` | `==` |
+| `libcocos2d.alone` | 21.90 | 3.43 | 14,435,294 | `3cb379b60d7b` | `==` |
+| `libcocos2d.linked` | 21.95 | 3.51 | 14,487,478 | `61c50b8a432f` | `==` |
+| `libExtensions.linked` | 4.20 | 1.76 | 2,416,351 | `a0fd8e5df957` | `==` |
+| `GeometryDash.linked` | 362.02 | 49.09 | 10,975,701 | `e199a3251e57` | `==` |
+| `libExtensions.linked+optin` | 4.20 | 1.75 | 2,418,379 | `d34f0bf38a38` | `==` |
+| `GeometryDash.linked+optin` | 363.06 | 49.28 | 11,173,510 | `7098d2a40b20` | `==` |
+
+### Quiet-Host Paired R38 (`04c4270`) → R39 (`aea0e31`) A/B & Cold/Warm Reuse (`--jobs 12`, Default Tier)
+
+| Target | R38 → R39 Cold s | R38 → R39 Warm s | Warm Reused / Misses | R38 → R39 Plain Bytes | `open_indirect` Δ | `corroborated` / `exhaustive` / `MachineReturn` Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `zlib1.alone` | 1.38 → 1.43 | — | — | 241,605 → 240,781 (-0.3%) | 63 → 63 (0) | `corr` 1→1, `exh` 94→94, `MR` 240→240 |
+| `sqlite3.alone` | 14.42 → 14.93 | 1.24 → 1.25 | 1,470 / 0 | 2,384,589 → 2,463,590 (+3.3%) | 1,584 → 908 (**-676, -42.7%**) | `corr` 896→1,569 (**+673**), `exh` 91→93 (**+2**), `MR` 2,135→2,140 (**+5**) |
+| `fmod.alone` | 23.54 → 23.63 | 3.05 → 3.11 | 3,841 / 0 | 5,435,959 → 5,414,589 (-0.4%) | 1,533 → 1,527 (**-6**) | `corr` 441→441, `exh` 442→442, `MR` 3,735→3,744 (**+9**) |
+| `libcocos2d.alone` | 3.50 → 3.50 | 2.75 → 2.84 | 5,361 / 0 | 14,331,172 → 14,435,294 (+0.7%) | 671 → 670 (**-1**) | `corr` 2,147→2,147, `exh` 2,230→2,230, `MR` 5,534→5,536 (**+2**), `214` producers |
+| `libcocos2d.linked` | 3.48 → 3.55 | — | — | 14,383,019 → 14,487,478 (+0.7%) | 671 → 670 (**-1**) | `corr` 2,147→2,147, `exh` 2,230→2,230, `MR` 5,534→5,536 (**+2**), `214` producers |
+| `libExtensions.linked` | 1.76 → 1.77 | — | — | 2,392,427 → 2,416,351 (+1.0%) | 351 → 351 (0) | `corr` 527→525 (-2 sound tighten), `exh` 1,608→1,646 (**+38**), `MR` 768→770 (**+2**), `21` producers |
+| `GeometryDash.linked` | 49.59 → 50.74 | 14.00 → 14.00 | 16,120 / 0 | 10,500,359 → 10,975,701 (+4.5%) | 25,079 → 24,858 (**-221**) | `corr` 9,420→9,622 (`+1,069` O→C installed, `-867` C→O sound tighten), `exh` 61,173→61,234 (**+61**), `MR` 15,964→16,014 (**+50**) |
+| `rust_hard` | 7.34 → 7.70 | 0.80 → 0.78 | 577 / 0 | 337,603 → 333,943 (-1.1%) | 158 → 154 (**-4**) | `corr` 1,633→1,633, `exh` 164→164, `MR` 519→524 (**+5**) |
+| `c_sys_easy` | 0.01 → 0.01 | — | — | 6,724 → 6,635 (-1.3%) | 2 → 2 (0) | `corr` 1→1, `exh` 2→2, `MR` 27→27 |
+| `c_sys_medium` | 0.01 → 0.01 | — | — | 7,985 → 7,894 (-1.1%) | 3 → 3 (0) | `corr` 9→9, `exh` 0→0, `MR` 23→23 |
+| `cpp_hard` | 0.07 → 0.07 | — | — | 25,944 → 25,605 (-1.3%) | 9 → 9 (0) | `corr` 39→39, `exh` 0→0, `MR` 60→60 |
+| `emerald` | 9.11 → 9.21 | 3.75 → 3.69 | 15,903 / 0 | 7,263,103 → 7,236,616 (-0.4%) | 784 → 778 (**-6**) | `corr` 317→318 (**+1** `_call_via_rN`), `exh` 708→708, `MR` 15,263→15,268 (**+5**) |
+| `sm64-default` | 4.03 → 4.14 | 0.92 → 1.11 | 2,300 / 0 | 1,084,626 → 1,092,443 (+0.7%) | 323 → 320 (**-3**) | `corr` 0→0, `exh` 0→0, `MR` 2,170→2,173 (**+3**), `no_diagnostic` **323 → 0** |
+
+### Opt-In `--observed-vptr-stability` Tier (Separately Labeled, `--jobs 12`)
+
+| Target | Cold s | Warm s (Reused / Misses) | Plain Bytes | `open_indirect` (vs R38) | `corroborated` (vs R38) | Installed / Opt-in Cond Sites |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `libExtensions.linked+optin` | 1.79 | — | 2,418,379 | 343 (**-8**) | 533 (`+8` O→C, `-2` C→O) | `8` / `8` |
+| `GeometryDash.linked+optin` | 51.93 | 14.33 (`16,120` / 0) | 11,173,510 | 23,677 (**-1,402**) | 10,803 (`+2,234` O→C, `-851` C→O) | `2,445` / `1,181` |
+
+### Soundness, MachineReturn Byte Verification, SM64 Diagnostics, CLI==MCP & `trace-audit` v2
+
+- **Exact MachineReturn instruction verification (`81/81`):** `73/73` unique x86-64 PCs verified `0xC3` (`50` GD, `9` FMOD, `5` SQLite, `5` rust_hard, `2` Cocos, `2` Extensions), `5/5` Emerald ARM `1eff2fe1` / Thumb `7047`, and `3/3` SM64 MIPS O32 `03e00008` (`+81` unique newly recovered returns across all 3 ISAs; `0` lost `Exhaustive`, `0` lost `MachineReturn`).
+- **SM64 `no_diagnostic -> 0`:** `323 -> 0`; all `320` open sites now attributed (`234` `unresolved_receiver`, `82` `unvalidated_table_prefix`, `3` `mutable_registration_lookup`, `1` `missing_caller_binding`).
+- **CLI == MCP `--open-breakdown --by-loss` parity (`5/5`):** `sm64-default`, `sqlite3.alone` (64 KiB MCP cap verified), `rust_hard`, `c_sys_medium`, `emerald` all exact.
+- **Live `trace-audit` v2 (`4/4`):** `0` discrepancies, `0` ambiguous (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open).
