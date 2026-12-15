@@ -9,6 +9,57 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 37 freeze and live certification
+
+Frozen Rust commit on `master`: `6a18f3e3d6691c20d37649097def0d62115caa33`.
+Release `custom-ir` SHA-256:
+`b0d173411ec55f34672e9ed86ae3c0f77264eb60990ab358669bab06b2b6a79e`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+Clean single-version cutover to **Schema V24** (`CURRENT_SCHEMA_VERSION = 24`)
+and **QIDX v9** (zero legacy V23 / v8 shims).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round37-6a18f3e-evidence.tar.gz`
+(8,739,070 bytes; SHA-256
+`3f3f7bf1a28ef91a42b2e7f2c7cf6f04ebdcefbd037ca82ddaf3e7c9f8df3587`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+20 regular files (all 11 approved non-PE `j1` indexes, quiet-host certification
+logs, non-PE before/after `pseudo` + Kuna reference, and `stress_qidx.json`),
+0 commercial PE indexes, and 0 guest binaries. See
+[PROFILE §39](PROFILE.md#39--round-37) for full measurement tables.
+
+### Implementation summary (4 architectural pillars + unified V24 / QIDX v9)
+
+- **Pillar 1 — Real-binary indirect-call & object-flow recall, opt-in L3 `vptr_immutable_post_ctor` & Schema V24 / QIDX v9:**
+  - Added coordinate-keyed parameter/struct callback writer accounting (`whole/codeptr/flow/writers.rs`, no raw-offset merging), initializer/container escape & exclusive-freshness proofs (`flow/fresh.rs`), opt-in L3 `--vptr-immutable-post-ctor` with multi-block constructor preservation and bounded lifetime-counter/guard verification (`flow/immutable.rs`, `flow/immutable/lifetime.rs`, `ownership/proof.rs`), live per-kind query caps (`query/objects/live.rs`), and full archive + QIDX validation parity (`contracts/runtime/make_project.py` updated to V24).
+  - **Live results & 20-site manual disassembly audit:** Default sound tier reduces `open_indirect` with `0` lost `Exhaustive` and `0` unsound `Open → Exhaustive` promotions: `sqlite3.alone` `1,595 → 1,583` (`-12`, `flow_sites 841 → 853`, cumulative `-853` / `-35.0%` vs. R35), `libcocos2d.alone` `739 → 732` (`-7`, `flow_sites 0 → 7`), `fmod.alone` `1,540 → 1,534` (`-6`, `flow_sites 3 → 9`), and under `win64.jsonl` `libExtensions.linked` `365 → 357` (`-8`, `flow_sites 157 → 165`) and `GeometryDash.linked` `25,981 → 25,725` (`-256`, `flow_sites 4,955 → 5,211`). On `--vptr-immutable-post-ctor` (L3), rejecting unproved opaque external allocators during soundness review preserved 100% soundness (`0` false positives; Cocos2d's statically linked `operator new` wrapper around `malloc` + `_callnewh` needs loop-carried allocator freshness in Round 38 to unlock linked Cocos factories). All 20 manually disassembled sites across `GeometryDash`, `libExtensions`, `libcocos2d`, `fmod`, and `sqlite3` matched `objdump` 100%.
+- **Pillar 2 — Sound dynamic-ELF numeric admission (`readonly` vs. `eval_readonly`) & cross-pillar taint isolation:**
+  - Separated static dispatch bytes (`readonly`) from concrete loader-immutable bytes (`eval_readonly`, excluding synthetic `.got.plt` / lazy-binding slots and `[DT_PLTGOT, DT_PLTGOT + 24)` on stripped sectionless ELFs) via `eval_readonly_sha256` + `elf_views_sha256` in `ImageAdmission` (V24) and transitive `static_only_reads` taint propagation.
+  - Closed cross-pillar soundness boundaries: synthetic-GOT-dependent calls cannot promote to `Exhaustive` (`rust_hard` `closed 1,634 → 163, partial 162 → 1,633, open 163 → 163`; `cpp_hard` `closed 25 → 0, partial 14 → 39, open 9 → 9`), cannot leak into `CallEdge.args` / `trace-audit` / `pseudo` transfer proofs, linked exported scalar returns, failed-caller `Direct` edges, conditional L3 proofs, or `callers_closed=true` archive proofs. Also fixed N64 `audit --arithmetic-anomalies` / `--dead-branches` to validate actual ROM slices via `VerifiedBoot` and aligned CLI/MCP `pseudo` admission gates.
+  - **Live results:** All 5 dynamic Linux ELFs (`c_sys_easy`, `c_sys_medium`, `c_sys_hard`, `cpp_hard`, `rust_hard`) flip from `numeric_admitted: false` → **`true`** (`rust_hard` unlocks `7` range inspections + `2` return ranges; `c_sys_easy` and `c_sys_medium` unlock return ranges and live `check --private-stack --use-caller-ranges --bounds return:rax`: `g_st_idle` `[0, 10]`, `g_st_hdr` `[20, 99]`).
+- **Pillar 3 — Warm-build speed & archive-size recovery, `tools/fast_gate.sh` & partition roundtrip tests:**
+  - Coalesced adjacent exact `GlobalFootprint` ranges, deduplicated component/function reuse serialization, parallelized gzip/index read-write and warm SCC replay (`whole/reuse/archive.rs`), and added `tools/fast_gate.sh` (`~11s` warm, including all 163 pseudo tests + 9 Python contract tests) plus primary + structural-leaf partition composition roundtrip tests.
+  - **Live results (quiet-host paired A/B vs. R36 `2ac436e`, `--jobs 12`):** Warm builds dropped **34–63%** across every major target (`libcocos2d.alone` `6.40s → 2.35s` `-63.3%`, `emerald` `7.67s → 3.61s` `-52.9%`, `sqlite3.alone` `2.41s → 1.29s` `-46.5%`, `fmod.alone` `5.41s → 3.04s` `-43.8%`, `sm64-default` `1.46s → 0.93s` `-36.3%`, `GeometryDash.linked` `19.29s → 12.72s` `-34.1%`); reusable archives shrank **28–48%** (`libcocos2d` `25.9M → 16.0M`, `fmod` `14.1M → 7.4M`, `sqlite3` `6.5M → 3.6M`, `emerald` `21.5M → 13.6M`, `GD.linked` `27.4M → 19.6M`); plain archives shrank across every corpus (`emerald` `9.67M → 7.26M`, `GD.linked` `11.65M → 10.25M`); `41,667` reused SCCs with **`0` warm misses** and `reuse_fallback: false`.
+- **Pillar 4 — Region-structured `--format pseudo` & compact presentation (with strict 1:1 parity):**
+  - Added pure presentation-layer CFG structuring (`switch` on proved jump tables, diamond merge-to-return folding, clean `if`/`else`), single-use vtable dispatch folding (`entry_rcx->vtable->slot_460`), width-redundant cast elision, compact unindexed contract legends (`[open-call]`, `[ABI]`), and L3 `vptr` badges — leaving L0/L1 IR untouched.
+  - **Live results:** **6/6** `--pseudo-strict` outputs are **100% SHA-256 byte-identical** to R36 (`sqlite3_bind_double`, `sqlite3_sleep`, `CCNode::update`, `GD::0x140046310`, `c_sys_easy::step_global_fsm`, `rust_hard::Vm::run`), CLI == MCP `decompile_pseudo` is **byte-identical** (`3,184 B`, SHA-256 `523bc6081302`), and compact `pseudo` shrinks every benchmark cleanly (`sqlite3_bind_double` `37 → 34` lines with direct `return`, `GD::0x140046310` `22 → 19` lines, `step_global_fsm` renders a 5-arm `switch`, `rust_hard::Vm::run` `9,563 → 8,341 B`).
+
+### Certification gates (quiet host, `MemoryMax=32G`, `MemorySwapMax=0`, exit 0)
+
+- `../sat_solver`: untouched at `654294b6df8c20b06e9b47a5ca0f4b84568e3b1e`; `tools/check_solver_pin.sh` exit `0`.
+- `custom_ir`: Locked Clippy (`--all-targets -- -D warnings`): `0` diagnostics; `tools/fast_gate.sh`: green; full unfiltered `cargo test --locked --workspace --no-fail-fast`: **2,692 passed, 0 failed, 34 ignored** (`+54` vs. R36).
+- Lean 4 proofs (`ir-lean -- --ignored`): **17/17 passed**, `lean_escapes = 0`.
+- Native x86 differential: **1/1 passed** (`0` mismatches).
+- Release fuzz & mutants (`IR_FUZZ_CASES=256 IR_FUZZ_SEED=0xdee95eed`): **46/46 passed, 0 failed**.
+- Extended `codeptr` & `slot_join` `--include-ignored` ×3 seeds (`0x1`, `0x5eed2121`, `0xdee95eed`): **427/427 passed ×3, 0 failed**.
+- Live & Python suites: `emerald_receipt` (`3/3`), `x86_benchmarks` (`3/3`), `tools/trace` (`17/17`), `contracts/runtime` (`9/9`): all passed.
+- Live Linux `trace-audit` v2 (`--call-samples`): `0` discrepancies and `0` ambiguous across all 4 ELFs (`c_sys_easy` `10` closed, `c_sys_medium` `18` corroborated, `cpp_hard` `8` newly witnessed open, `rust_hard` `239` corroborated + `2` newly witnessed open).
+- Hygiene: `0` Lean escapes, `0` new `unsafe` outside `crates/ir-cranelift/`, `0` new external crate dependencies (`Cargo.toml` / `Cargo.lock` untouched), `0` production target/game/benchmark/symbol literals.
+- Scaling determinism: **39/39** `j1 == j4 == j12` byte-identical; synthetics: **7/7** `j1 == j12` byte-identical (`14/14` zero failures); cold/warm SCC reuse: **8/8** byte-identical, **0 warm misses**, `reuse_fallback: false` (`41,667` reused SCCs total).
+- Targeted QIDX v9 query latency (`GeometryDash.linked`, `0x140046310`): `507.3 ms` uncached → **`198.8 / 200.9 ms`** cached (`2.55×` speedup; `1038.5 ms` sidecar build, `112.5 MiB`).
+
 ## Round 36 freeze and live certification
 
 Frozen Rust commit on `master`: `eb9bd4cac0c1bbeb989bfd087e889b09bc87769f`.
