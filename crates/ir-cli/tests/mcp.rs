@@ -1436,6 +1436,76 @@ fn list_functions_matches_cli_and_uses_overlay_names_in_archive_and_qidx() {
 }
 
 #[test]
+fn open_breakdown_by_loss_and_why_separate_native_returns_without_image_bytes() {
+    let dir = TempDir::new();
+    let (elf, source, cache) = (dir.join("transfer.elf"), dir.join("transfer.index"), dir.join("transfer.qidx"));
+    let mut bytes = eval_elf::image();
+    // Publish SP before a native return. A different indirect jump has
+    // the same L1 terminator, but never uses a native return encoding.
+    bytes[0x1180..0x1184].copy_from_slice(&[0x48, 0x89, 0x27, 0xc3]);
+    bytes[0x1150..0x1152].copy_from_slice(&[0xff, 0xe0]);
+    fs::write(&elf, bytes).expect("ELF");
+    eval_elf::build_index(path_text(&elf), path_text(&source));
+    fs::remove_file(elf).expect("discard image");
+    ir_index::WorkspaceSession::write_query_cache(&source, &cache).expect("cache");
+    let (source, cache) = (path_text(&source), path_text(&cache));
+    let mut archive = Client::start(&["--index", source]);
+    let mut cached = Client::start(&["--index", source, "--cache", cache]);
+    for format in ["text", "json"] {
+        for (flags, mut args) in [(&["--limit", "0"][..], json!({"witness_limit":0})),
+            (&["--limit", "1"][..], json!({"witness_limit":1})), (&["--all-witnesses"][..], json!({"all_witnesses":true}))] {
+            let mut query = vec!["query", source, "--open-breakdown", "--by-loss", "--format", format];
+            query.extend(flags);
+            let cli = cli_output(&query);
+            query.extend(["--cache", cache]);
+            assert_eq!(cli, cli_output(&query));
+            args["by_loss"] = json!(true);
+            args["format"] = json!(format);
+            for mcp in [&mut archive, &mut cached] {
+                assert_tool_bytes(&mcp.tool("open_breakdown", args.clone(), false), &cli);
+                let mut generic = args.clone();
+                generic["option"] = json!("--open-breakdown");
+                assert_tool_bytes(&mcp.tool("query_index", generic, false), &cli);
+            }
+            assert!(cli.contains("native_return_encoding") && cli.contains("indirect_jump"), "{cli}");
+            if format == "json" {
+                let report: Value = serde_json::from_str(&cli).expect("loss groups");
+                let groups = report["groups"].as_array().expect("groups");
+                assert_eq!(groups.iter().map(|g| g["count"].as_u64().expect("count")).sum::<u64>(), report["open_sites"]);
+                for g in groups {
+                    let examples = g["examples"].as_array().expect("examples");
+                    if let Some(cap) = args["witness_limit"].as_u64() { assert!(examples.len() <= cap as usize); }
+                    if g["blocker"] == "budget_exhausted" { assert!(g["budget"].is_string()); }
+                    else { assert!(g.get("budget").is_none()); }
+                }
+                if args["all_witnesses"] == true {
+                    for (shape, pc) in [("native_return_encoding", 0x401183), ("indirect_jump", 0x401150)] {
+                        assert!(groups.iter().any(|g| g["transfer_shape"] == shape && g["examples"].as_array().expect("examples").iter()
+                            .any(|w| w["site_pc"] == json!([0, pc]))), "{cli}");
+                    }
+                }
+            }
+        }
+        let full = cli_output(&["query", source, "--open-breakdown", "--by-loss", "--all-witnesses", "--format", format]);
+        let mut limited = Client::start(&["--index", source, "--max-output-bytes", "32"]);
+        for tool in ["open_breakdown", "query_index"] {
+            let mut args = json!({"format":format, "by_loss":true, "all_witnesses":true});
+            if tool == "query_index" { args["option"] = json!("--open-breakdown"); }
+            let response = limited.tool(tool, args, false);
+            assert_eq!(response["truncated"], true);
+            assert_eq!(response["original_bytes"], full.len());
+            assert_eq!(output(&response), &full[..32]);
+        }
+        limited.finish();
+        let cli = cli_output(&["why", source, "--site", "0x401183", "--format", format]);
+        assert!(cli.contains("return-reject escaping_return_slot") && cli.contains("seed=pointer_store") && cli.contains("pc=0x401180"), "{cli}");
+        assert_tool_bytes(&cached.tool("explain_why", json!({"kind":"indirect_site","site":"0x401183","format":format}), false), &cli);
+    }
+    archive.finish();
+    cached.finish();
+}
+
+#[test]
 fn open_breakdown_matches_cli_scorecard_and_mcp_in_archive_and_qidx() {
     use ir_index::{Completeness, IndirectRecord, SiteKind, SiteOrigin};
 

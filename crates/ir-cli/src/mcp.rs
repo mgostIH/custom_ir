@@ -39,6 +39,7 @@ Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
 newlines inside strings as JSON escapes. Blank lines are ignored; lines over
 1 MiB are rejected and drained before the next request.
 --max-output-bytes caps unescaped tool output (default 65536, max 4194304).
+CLI parity applies to untruncated output. all_witnesses does not bypass this cap.
 Metadata and the JSON-RPC envelope are not included in this cap. Tool text is
 JSON with metadata, output, truncated, and original_bytes fields. Per-call
 index metadata is compact; initialize (_meta[\"custom-ir/index\"]) and
@@ -436,7 +437,7 @@ fn tools(writable: bool) -> Value {
             "selector", json!({"format": format}), &[]),
         tool("query_index", "Run a read-only index query; --call-paths takes FROM and TO separated by a newline.",
             json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string, "format": format,
-                "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &["option"]),
+                "by_loss": boolean, "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &["option"]),
         tool("query_field_deps", "Follow observed read-to-write payload dependencies in the startup index.",
             json!({"selector":subject,"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
                 "direction":{"enum":["backward","forward"]},"effect":{"enum":["decrease","increase","zero","any"]},
@@ -449,8 +450,8 @@ fn tools(writable: bool) -> Value {
         tool("query_touches", "Intersect direct-call neighborhoods of globals, ranges, entries and fields. Filters by the startup trace when bound.",
             json!({"landmarks":{"type":"array","minItems":1,"maxItems":MAX_LANDMARKS,"items":subject},
                 "hops":{"type":"integer","minimum":0,"maximum":MAX_HOPS},"format":format}), &["landmarks"]),
-        tool("open_breakdown", "Partition the active index's open indirect sites by recorded evidence.",
-            json!({"format": format, "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &[]),
+        tool("open_breakdown", "Partition open indirect sites by evidence or loss. CLI parity applies to untruncated output; all_witnesses still observes the server output cap (default 64 KiB).",
+            json!({"format": format, "by_loss": boolean, "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &[]),
         tool("index_scorecard", "Report deterministic index evaluation metrics as JSON.", json!({}), &[]),
         function_tool("query_call_sites", "Report paired arguments at known direct call sites of an indexed target.",
             "target", json!({}), &[]),
@@ -1010,6 +1011,8 @@ enum ImageAddress { Number(u64), Hex(String) }
 #[serde(deny_unknown_fields)]
 struct OpenBreakdown {
     #[serde(default)]
+    by_loss: bool,
+    #[serde(default)]
     format: Format,
     #[serde(default, deserialize_with = "present_number")]
     witness_limit: Option<usize>,
@@ -1021,6 +1024,8 @@ struct OpenBreakdown {
 #[serde(deny_unknown_fields)]
 struct Query {
     option: String,
+    #[serde(default)]
+    by_loss: bool,
     #[serde(default, deserialize_with = "present_string")]
     arg: Option<String>,
     #[serde(default)]
@@ -1200,9 +1205,9 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         .map(|value| value.as_bool().ok_or_else(|| invalid("include_contracts must be a boolean")))
         .transpose()?.unwrap_or(false);
     let mut out = Bounded::new(cap);
-    let mut query = |option: &str, arg: Option<&str>, format: Format, witness_limit| {
+    let mut query = |option: &str, arg: Option<&str>, format: Format, witness_limit, by_loss| {
         with_active(active, |active| active.session.query_with_presentation(option, arg, &mut out, QueryPresentation {
-            json: format == Format::Json, overlay: overlay.value.as_ref(), trace: trace.map(|t| t.trace), witness_limit,
+            json: format == Format::Json, overlay: overlay.value.as_ref(), trace: trace.map(|t| t.trace), witness_limit, by_loss,
             project: project.map(|(loaded, _)| *loaded),
         }))
     };
@@ -1210,7 +1215,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
     let result = match name.as_str() {
         "index_stats" | "index_scorecard" if arguments.as_object().is_none_or(|a| !a.is_empty()) =>
             return Err(invalid("tool takes no arguments")),
-        "index_stats" => query("--stats", None, Format::Text, None),
+        "index_stats" => query("--stats", None, Format::Text, None, false),
         "trace_diff" => {
             let request: crate::trace_diff::Inline = parse(arguments)?;
             request.validate().map_err(invalid)?;
@@ -1236,15 +1241,15 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         }
         "find_symbols" => {
             let Find { pattern, json } = parse(arguments)?;
-            query("--find", Some(&pattern), if json { Format::Json } else { Format::Text }, None)
+            query("--find", Some(&pattern), if json { Format::Json } else { Format::Text }, None, false)
         }
         "query_function" => {
             let Function { selector, format } = parse(arguments)?;
-            query("--function", Some(&function_target(selector)?), format, None)
+            query("--function", Some(&function_target(selector)?), format, None, false)
         }
         "query_call_sites" => {
             let CallSites { target } = parse(arguments)?;
-            query("--call-sites", Some(&function_target(target)?), Format::Json, None)
+            query("--call-sites", Some(&function_target(target)?), Format::Json, None, false)
         }
         "query_field_accesses" | "query_field_deps" | "query_layout" | "query_touches" => {
             let options = object_query(&name, arguments)?;
@@ -1255,8 +1260,8 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             })
         }
         "open_breakdown" => {
-            let OpenBreakdown { format, witness_limit, all_witnesses } = parse(arguments)?;
-            query("--open-breakdown", None, format, query_witness_limit(witness_limit, all_witnesses)?)
+            let OpenBreakdown { format, witness_limit, all_witnesses, by_loss } = parse(arguments)?;
+            query("--open-breakdown", None, format, query_witness_limit(witness_limit, all_witnesses)?, by_loss)
         }
         "read_image_bytes" => {
             let ReadImageBytes { address, length } = parse(arguments)?;
@@ -1451,7 +1456,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             writeln!(out, "overlay updated").map_err(|e| e.to_string())
         }
         "query_index" => {
-            let Query { option, arg, format, witness_limit, all_witnesses } = parse(arguments)?;
+            let Query { option, arg, format, witness_limit, all_witnesses, by_loss } = parse(arguments)?;
             if !QUERY_OPTIONS.contains(&option.as_str()) {
                 return Err(invalid("query option is not allowlisted"));
             }
@@ -1459,7 +1464,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--list-functions" | "--open-breakdown") {
                 return Err(invalid("query option does not support JSON"));
             }
-            query(&option, arg.as_deref(), format, query_witness_limit(witness_limit, all_witnesses)?)
+            query(&option, arg.as_deref(), format, query_witness_limit(witness_limit, all_witnesses)?, by_loss)
         }
         "index_scorecard" => with_active(active, |active| active.write_scorecard(&mut out)),
         _ => return Err(invalid("unknown tool")),

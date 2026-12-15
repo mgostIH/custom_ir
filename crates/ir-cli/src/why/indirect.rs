@@ -21,6 +21,9 @@ pub(crate) fn premise(reason: Blocker) -> &'static str {
         Blocker::UnvalidatedTablePrefix => "Validate every table word through the requested slot.",
         Blocker::ExternalBoundary => "Supply an admitted in-image definition or target at the boundary.",
         Blocker::BudgetExhausted => "Complete the bounded derivation without dropping alternatives.",
+        Blocker::Reentered => "The entry block has incoming control flow; entry values are not single definitions.",
+        Blocker::UnsupportedWidth => "The value-flow analysis requires a 32-bit or 64-bit pointer width.",
+        Blocker::NoBody => "No function body was available for value-flow analysis.",
     }
 }
 
@@ -118,6 +121,10 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             "This snapshot has no recorded value-flow derivation for the open site."
         } else { "Open and corroborated sites do not exclude other targets. The frontier is one conditional derivation, not a proof of reachability." }
     });
+    if row.completeness == Completeness::Open {
+        let reasons = function.site_rejections(row);
+        if !reasons.is_empty() { report["observations"][0]["first_rejections"] = json!(reasons); }
+    }
     if let Some(trace) = trace {
         let observation = &mut report["observations"][0];
         crate::trace_audit::explain(snapshot, trace, function.entry, row, observation, verify, loss.as_ref())?;

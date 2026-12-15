@@ -467,6 +467,7 @@ struct CatalogEntry {
     code: Option<codeptr::Collected>,
     /// Local L1 slices, rebuilt during discovery even when the SCC replays.
     flow: Option<ir_analysis::codeptr::flow::Body>,
+    flow_rejection: &'static str,
     /// Normal-return proofs for saved size lanes, not just explicit restorations.
     returning_saved: u64,
     code_discovery: codeptr::Discovered,
@@ -502,6 +503,7 @@ impl CatalogEntry {
             code: None,
             code_discovery: codeptr::Discovered::default(),
             flow: None,
+            flow_rejection: "no_body",
             returning_saved: 0,
             dead: BTreeSet::new(),
             missing_register_paths: false,
@@ -510,6 +512,13 @@ impl CatalogEntry {
             admitted_windows: Vec::new(),
             content: None,
         }
+    }
+
+    fn set_flow(&mut self, result: Result<ir_analysis::codeptr::flow::Body, &'static str>) {
+        self.flow = match result {
+            Ok(body) => Some(body),
+            Err(reason) => { self.flow_rejection = reason; None }
+        };
     }
 
     fn verify_flow_exits(&mut self) {
@@ -683,7 +692,7 @@ fn catalog_entry(
             }
             if guarded.image.is_some() && let Some(source) = found.provenance.get(&entry) {
                 let start = Instant::now();
-                item.flow = ir_analysis::codeptr::flow::collect(f, guarded.abi, contract, source, &|_, _| None);
+                item.set_flow(ir_analysis::codeptr::flow::collect(f, guarded.abi, contract, source, &|_, _| None));
                 if let Some(body) = &mut item.flow && !body.extents.is_empty()
                     && (body.exits.is_empty() || body.blocks[0].machine_exit.is_some_and(|pc|
                         !item.diagnostics.iter().any(|d| d.source == pc && d.kind == DiagnosticKind::MachineReturn))) {
@@ -1766,8 +1775,8 @@ fn build_once(
             }
         };
         if let Some(sources) = sources {
-            item.flow = ir_analysis::codeptr::flow::collect(&body, abi, frame_contract, &sources,
-                &|callee, reg| extents.get(&(callee, reg)).copied());
+            item.set_flow(ir_analysis::codeptr::flow::collect(&body, abi, frame_contract, &sources,
+                &|callee, reg| extents.get(&(callee, reg)).copied()));
         }
     }
     let trampolines: BTreeMap<Address, ir_analysis::codeptr::Trampoline> = addresses.iter().zip(&catalog)
@@ -1960,7 +1969,7 @@ fn build_once(
         Some(fingerprint) => {
             use std::fmt::Write as _;
             let contract = reuse::hex_sha1(format!(
-                "arch-host-observer-v3/projected-call-footprint-v1/flow-v2/param-fields-v3/canonical-calls-v2/numeric-fields-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
+                "arch-host-observer-v3/projected-call-footprint-v1/flow-v4/param-fields-v3/canonical-calls-v2/numeric-fields-v1\n{fingerprint}\n{frame_contract:?} {private_stack_values} {track_sizes} {delegation:?} {max_region_nodes} {limits:?} {coverage:?}\n\
                  {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
                 abi.name, abi.stack_pointer, abi.program_counter, abi.stack_alignment,
                 abi.call_return_stack_adjust, abi.call_stack_home, abi.pointer_width, abi.pointer_displacement,
@@ -3025,7 +3034,7 @@ fn build_once(
         }
         if let Some(out) = products.as_deref_mut().filter(|_| exports.is_some()) {
             let mut checks = BTreeMap::new();
-            codeptr::flow::immutable::publish(&catalog, &indices, immutable_vtables, out, abi, &mut checks, &bindings);
+            codeptr::flow::immutable::publish(&catalog, &indices, immutable_vtables, out, abi, &mut checks, &bindings, &mut joined.leaf_relays);
             for (entry, proof) in checks {
                 for (owner, store) in proof.trace.counters() {
                     catalog[indices[&owner.into()]].wire.counter_stores.push(store);

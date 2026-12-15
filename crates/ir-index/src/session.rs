@@ -23,6 +23,7 @@ pub struct QueryPresentation<'a> {
     /// `None` uses the query default, `Some(0)` omits examples, and
     /// `Some(usize::MAX)` requests every witness.
     pub witness_limit: Option<usize>,
+    pub by_loss: bool,
 }
 
 /// One validated source index. Targeted requests use its compact function
@@ -99,12 +100,13 @@ impl WorkspaceSession {
     pub fn query_with_presentation(&mut self, option: &str, arg: Option<&str>, out: impl Write,
         presentation: QueryPresentation<'_>,
     ) -> Result<(), String> {
-        let QueryPresentation { json, project, overlay, trace, witness_limit } = presentation;
+        let QueryPresentation { json, project, overlay, trace, witness_limit, by_loss } = presentation;
+        if by_loss && option != "--open-breakdown" { return Err("by_loss requires --open-breakdown".into()); }
         if witness_limit.is_some() && !supports_witness_limit(option) {
             return Err(format!("{option} does not accept a witness limit"));
         }
         if let Some(trace) = trace { trace.check_image(&self.header().semantic_contract.sha1)?; }
-        let witnesses = WitnessOptions { limit: witness_limit, ..Default::default() };
+        let witnesses = WitnessOptions { limit: witness_limit, by_loss, ..Default::default() };
         self.query_with_options(option, arg, out, project, None, QueryOptions { json, overlay, trace, witnesses, ..Default::default() })
     }
 

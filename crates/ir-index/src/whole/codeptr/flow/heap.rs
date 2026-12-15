@@ -100,7 +100,7 @@ impl World<'_, '_, '_> {
                     let (Some(addr), Some(payload), Some(writer)) = (store.address, store.value, Writer::new(owner, id, store)) else { continue };
                     if store.access.width != self.width || store.access.endian != Endian::Little { continue; }
                     let mut conditions = (self.premises)(owner);
-                    conditions.stack_frame |= body.assumes_private_frame;
+                    join_conditions(&mut conditions, body.frame_conditions.into());
                     join_conditions(&mut conditions, addr.conditions.into());
                     let (cell, element) = if let Base::Load(at) = addr.base {
                         let Some(&(parent, _)) = body.reads.get(&at) else { continue };
@@ -140,17 +140,17 @@ impl World<'_, '_, '_> {
         }
     }
 
-    pub(super) fn initial_children(&self, d: Demand, stamp: Anchor, field: i64, work: &mut Work) -> Option<()> {
+    pub(super) fn initial_children(&self, d: Demand, stamp: Anchor, parent: &Demand, work: &mut Work) -> Option<()> {
         let Base::Result(block, reg) = stamp.object.base else { return Some(()) };
         // A deeper chain would require a distinct observation for every
         // intermediate object. Only defer a single scalar child read.
         if d.count != 2 || d.element.is_some_and(Element::requires_match) { return Some(()); }
         let owner = stamp.writer.owner;
-        let key = Object::Field(Root::Result(owner, block, reg), field);
+        let key = Object::Field(Root::Result(owner, block, reg), parent.fields[0]);
         let Some(puts) = self.heap.0.get(&key) else { return Some(()) };
-        work.charge(puts.len())?;
+        work.charge(puts.len(), parent, stamp.writer.at)?;
         for put in puts {
-            if !self.publishes(stamp, put.writer, field, put.payload.base, d.fields[1], work)? { continue; }
+            if !self.publishes(parent, stamp.writer.at, put.writer, put.payload.base, d.fields[1], work)? { continue; }
             let mut next = d.loaded(put.payload, Some(put.writer));
             next.owner = owner;
             next.at = put.writer.at;
@@ -168,7 +168,7 @@ impl World<'_, '_, '_> {
     // prefix. The consumer may have a second, SSA name for the descriptor.
     pub(super) fn initial_callback(&self, mut d: Demand, table: u64, offset: i64, work: &mut Work) -> Option<bool> {
         let body = self.bodies[&d.owner].0;
-        work.conditions.stack_frame |= body.assumes_private_frame;
+        join_conditions(&mut work.conditions, body.frame_conditions.into());
         d.fields[0] = offset;
         d.count = 1;
         let Some((_, Some(slot))) = Span::scalar(offset, self.width.bits()).bind(Path::new(Base::Static(table)), self.width) else {
@@ -180,7 +180,7 @@ impl World<'_, '_, '_> {
         while let Some(at) = pending.pop() {
             if !seen.insert(at) { continue; }
             let block = &body.blocks[at.block.0 as usize];
-            work.charge(1 + block.stores.len() + block.predecessors.len())?;
+            work.charge(1 + block.stores.len() + block.predecessors.len(), &d, at)?;
             if let Some(index) = block.clobber.filter(|&index| index < at.index) {
                 work.stop(d, At { index, ..at }, Blocker::InterveningCallClobber)?;
                 return Some(false);
@@ -190,7 +190,7 @@ impl World<'_, '_, '_> {
                 if body.disjoint_local(store, Base::Static(table)) { continue; }
                 let point = At { index: store.index, ..at };
                 let Some(addr) = store.address else {
-                    work.stop(d, point, store.address_loss.unwrap_or(Blocker::UnknownAddressStore))?;
+                    work.stop_store(d, point.block, store)?;
                     return Some(false);
                 };
                 if matches!(addr.base, Base::Static(_)) {
@@ -210,9 +210,9 @@ impl World<'_, '_, '_> {
             }
             for &prev in &block.predecessors {
                 let call = &body.blocks[prev.0 as usize];
-                if !matches!(self.coordinate(call, Base::Static(table), offset, work)?, Probe::Clear)
-                    || (d.value.base != Base::Static(table)
-                        && !matches!(self.coordinate(call, d.value.base, offset, work)?, Probe::Clear)) {
+                let mut clear = |base| self.coordinate(call, base, offset, work)
+                    .or_else(|| work.out_of_fuel(&d, At::end(prev))).map(|probe| matches!(probe, Probe::Clear));
+                if !clear(Base::Static(table))? || (d.value.base != Base::Static(table) && !clear(d.value.base)?) {
                     work.stop(d, At::end(prev), Blocker::InterveningCallClobber)?;
                     return Some(false);
                 }
@@ -246,7 +246,7 @@ impl World<'_, '_, '_> {
         let scalar = self.heap.0.get(&Object::Field(root, offset));
         let elements = self.heap.0.get(&Object::Elements(root, offset));
         if elements.is_none() && d.requires_element() { work.stop(d, d.at, Blocker::UnmatchedContainerPublication)?; }
-        work.charge(scalar.map_or(0, Vec::len) + elements.map_or(0, Vec::len))?;
+        work.charge(scalar.map_or(0, Vec::len) + elements.map_or(0, Vec::len), &d, d.at)?;
         for put in scalar.into_iter().chain(elements).flatten() {
             if put.writer.owner == d.owner { continue; } // point-sensitive local walk owns this case
             let mut next = d;
@@ -330,7 +330,7 @@ impl World<'_, '_, '_> {
                 }
             };
             let Some(writes) = writes else { return Some(Probe::Conflict) };
-            work.charge(writes.len())?;
+            work.spend(writes.len())?;
             let relative = if root == WriteRoot::Static { demand } else { Span::scalar(field, self.width.bits()) };
             let mut matched = false;
             for span in writes {
@@ -367,20 +367,22 @@ impl World<'_, '_, '_> {
         // even one cannot be replayed as a scalar update to the family.
         let index = d.value.index;
         if mode == ProbeMode::Conditional && call.callee.is_some_and(|a| self.links.stamps.contains_key(&a))
-            && block != d.at.block && self.ordered(d.owner, At::end(block), d.at, work)?
+            && block != d.at.block && self.ordered(&d, At::end(block), d.at, work)?
             && self.linked_stamp(call, None, d, work)? { return Some(true); }
         if index.stride != 0 {
             for i in 0..=index.last {
-                work.charge(1)?;
+                work.charge(1, &d, At::end(block))?;
                 let field = native(i128::from(offset) + i128::from(i) * i128::from(index.stride), self.width);
-                if !matches!(self.probe(call, d.value.base, field, None, mode, work)?, Probe::Clear) {
+                if !matches!(self.probe(call, d.value.base, field, None, mode, work)
+                    .or_else(|| work.out_of_fuel(&d, At::end(block)))?, Probe::Clear) {
                     work.stop(d, At::end(block), Blocker::InterveningCallClobber)?;
                     return Some(true);
                 }
             }
             return Some(false);
         }
-        let (base, field, conditions) = match self.probe(call, d.value.base, offset, None, mode, work)? {
+        let (base, field, conditions) = match self.probe(call, d.value.base, offset, None, mode, work)
+            .or_else(|| work.out_of_fuel(&d, At::end(block)))? {
             Probe::Clear => return Some(false),
             Probe::Conflict => {
                 work.stop(d, At::end(block), Blocker::InterveningCallClobber)?;
@@ -393,7 +395,7 @@ impl World<'_, '_, '_> {
         let row = self.bodies[&callee].1;
         // A setter before a backedge may have received another dynamic
         // instance of the captured argument. Check before rebinding it.
-        if block == d.at.block || !self.ordered(d.owner, At::end(block), d.at, work)? { return Some(true); }
+        if block == d.at.block || !self.ordered(&d, At::end(block), d.at, work)? { return Some(true); }
         if let Base::Entry(reg) = base && self.postcondition(row, reg, field, false, d, work)? { return Some(true); }
         self.probe_write(d, block, base, field, work)?;
         Some(true)
@@ -404,7 +406,7 @@ impl World<'_, '_, '_> {
         let callee = self.bodies[&d.owner].0.blocks[block.0 as usize].callee?;
         let (body, row) = self.bodies[&callee];
         if row.unmodeled_here || row.effects_mode.is_some() { return Some(()); }
-        if d.depth >= MAX_CALLS { work.limit("call depth")?; }
+        if d.depth >= MAX_CALLS { return work.limit("call_depth", &d, At::end(block)); }
         d.bindings[d.depth] = Some((d.owner, block));
         d.depth += 1;
         d.owner = callee;

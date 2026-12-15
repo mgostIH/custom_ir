@@ -78,7 +78,7 @@ missing images are an error.";
 pub const QUERY_USAGE: &str = "\
 Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
        custom-ir query INDEX --list-functions [--format text|json] [--overlay PATH]
-       custom-ir query INDEX --open-breakdown [--format text|json] [--cache FILE]
+       custom-ir query INDEX --open-breakdown [--by-loss] [--limit N|--all-witnesses] [--format text|json] [--cache FILE]
        custom-ir query INDEX [--cache FILE] --batch [--keep-going] [--batch-format text|jsonl]
        custom-ir query INDEX --write-query-cache OUTPUT
        custom-ir query INDEX --global-struct SELECTOR (--pe|--elf|--real|--n64) PATH

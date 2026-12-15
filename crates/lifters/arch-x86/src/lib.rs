@@ -17,6 +17,12 @@ mod strings;
 
 pub use leaf::{LeafExit, win64_leaf};
 
+/// Check a single provenance instruction, independently of any ABI return proof.
+pub fn is_return_encoding(bytes: &[u8]) -> bool {
+    let inst = Decoder::new(64, bytes, DecoderOptions::NONE).decode();
+    inst.len() == bytes.len() && matches!(inst.code(), Code::Retnq | Code::Retnq_imm16)
+}
+
 /// Consecutive long-mode instruction starts from a trusted function entry.
 /// Stop on invalid encodings; do not resynchronize at a guessed destination.
 pub fn instruction_starts(bytes: &[u8], entry: u64) -> impl Iterator<Item = u64> + '_ {

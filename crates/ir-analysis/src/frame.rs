@@ -11,6 +11,8 @@ use ir_core::{
 
 mod returns;
 mod webs;
+#[cfg(test)]
+mod oracle_tests;
 pub use returns::MachineReturn;
 pub use webs::ScopedSlot;
 
@@ -117,6 +119,14 @@ pub enum FrameContract {
     /// Where the call pushes the return address, its slot `[entry SP, entry
     /// SP + pointer)` is private in the same way: unrelated stores leave it,
     /// and so do exact arguments strictly below entry SP.
+    /// A native pointer to a lower local stored wholly below entry SP
+    /// need not escape the frame. This does *not* bound subsequent uses
+    /// of the pointer: require no unclassified stores, no loans, and
+    /// no path from a spill to a call. Even a word above the outgoing
+    /// home area might be a stack argument. Never apply this to stores
+    /// through foreign pointers. This proves an ordinary return load,
+    /// not preservation across a tail transfer: a reloaded pointer can
+    /// escape in the transfer's arguments.
     /// The same spill-only exception applies in incoming home space when
     /// every published argument is an exact address strictly below entry SP.
     /// A pointer into home space carries no object bound that isolates other
@@ -139,6 +149,11 @@ pub struct Frame {
     pub scoped: Vec<ScopedSlot>,
     /// Proofs for indirect terminators, without rewriting the executable IR.
     pub machine_returns: BTreeMap<BlockId, MachineReturn>,
+    /// First failed stack-return predicate, not evidence of a return encoding.
+    pub return_rejections: BTreeMap<BlockId, &'static str>,
+    pub return_escape: Option<(&'static str, Site)>,
+    return_slot_rejection: Option<&'static str>,
+    pub realigned_fallback: bool,
     /// Alternate normal exits, conditional on the incoming interworking link bit.
     pub(crate) fixed_returns: BTreeMap<BlockId, bool>,
     pub(crate) fixed_preserved: BTreeSet<RegId>,
@@ -800,9 +815,8 @@ fn result(
     } else if let Op::ReadMem(access) = inst.op
         && let Some(canary) = canary
         && access.width == canary.slot.1
-        // The entry block has no predecessors, so the store dominates every
-        // reachable load except earlier loads in that block.
-        && !matches!(site, Site::Inst(BlockId(0), _) if site <= canary.store)
+        // Detection checked dominance across blocks, not block-number order.
+        && !matches!((site, canary.store), (Site::Inst(a, i), Site::Inst(b, j)) if a == b && i <= j)
         && let Fact::Stack(address) = operand(values, &inst.args[0])
         && address.displacement(abi, contract) == Some(canary.slot.0)
     {
@@ -904,6 +918,14 @@ fn call_stack_floor(regs: &Registers, abi: &Abi<'_>, contract: FrameContract) ->
 #[derive(Default)]
 struct Exposure {
     all: bool,
+    // Unknown readers observe even a callee-save spill, but cannot kill it.
+    observed: bool,
+    // First spill for diagnostics; one reachability seed per spill block.
+    pointer_site: Option<Site>,
+    pointer_blocks: Vec<BlockId>,
+    seed: Option<(&'static str, Site)>,
+    argument_site: Option<Site>,
+    floor_site: Option<Site>,
     // Unknown ordinary stores may hit storage outside private local slots.
     unknown_store: bool,
     // A tail call can pass our own home space on to its callee.
@@ -1082,14 +1104,34 @@ fn saves_entry_registers<'a>(
 }
 
 impl Exposure {
-    fn publish_arguments(&mut self, regs: &Registers, abi: &Abi<'_>, contract: FrameContract) {
+    fn pointer_reaches_call(&mut self, f: &Function) -> bool {
+        let pending = &mut self.pointer_blocks;
+        let mut seen = vec![false; f.blocks.len()];
+        while let Some(block) = pending.pop() {
+            if std::mem::replace(&mut seen[block.0 as usize], true) { continue; }
+            let term = &f.blocks[block.0 as usize].term;
+            if matches!(term, Term::Call { .. }) { return true; }
+            pending.extend(term.edges().map(|edge| edge.block));
+        }
+        false
+    }
+
+    fn expose(&mut self, reason: &'static str, site: Site) {
+        self.all = true;
+        self.seed.get_or_insert((reason, site));
+    }
+
+    fn publish_arguments(&mut self, regs: &Registers, abi: &Abi<'_>, contract: FrameContract, site: Site) {
         for reg in abi.all_arg_registers() {
             match regs.get(&reg).copied() {
                 Some(Fact::Stack(address)) => match address.displacement(abi, contract) {
-                    Some(offset) => self.arguments.push(offset),
-                    None => self.all = true,
+                    Some(offset) => {
+                        if (0..i64::from(abi.pointer_width.bits() / 8)).contains(&offset) { self.argument_site.get_or_insert(site); }
+                        self.arguments.push(offset);
+                    }
+                    None => self.expose("call_argument", site),
                 },
-                Some(Fact::StackUnknown | Fact::CanaryXor(_)) => self.all = true,
+                Some(Fact::StackUnknown | Fact::CanaryXor(_)) => self.expose("call_argument", site),
                 _ => (),
             }
         }
@@ -1100,13 +1142,14 @@ impl Exposure {
         self.tail_floor = Some(self.tail_floor.map_or(floor, |old| old.max(floor)));
     }
 
-    fn alias_unowned(&mut self, contract: FrameContract, floor: Option<i64>) {
+    fn alias_unowned(&mut self, contract: FrameContract, floor: Option<i64>, site: Site) {
         if contract == FrameContract::AbiPrivateLocals
             && let Some(floor) = floor
         {
+            if floor > 0 { self.floor_site.get_or_insert(site); }
             self.floor = Some(self.floor.map_or(floor, |old| old.max(floor)));
         } else {
-            self.all = true;
+            self.expose(if floor.is_none() { "sp_lost" } else { "call_frame" }, site);
         }
     }
 
@@ -1356,25 +1399,53 @@ fn detect_prologue_canary(
         return None;
     }
     let mut found = None;
-    for (index, inst) in f.blocks[0].insts.iter().enumerate() {
-        let Op::WriteMem(access) = inst.op else { continue };
-        let Fact::CanaryXor(key) = operand(values, &inst.args[1]) else { continue };
-        if access.width != abi.pointer_width {
-            return None;
-        }
-        let Fact::Stack(slot_addr) = operand(values, &inst.args[0]) else { return None };
-        let offset = slot_addr.displacement(abi, contract).filter(|&off| off < 0)?;
-        let candidate = PrologueCanary {
-            store: Site::Inst(BlockId(0), index),
-            slot: (offset, access.width),
-            endian: access.endian,
-            key,
-        };
-        if found.replace(candidate).is_some() {
-            return None;
+    let bytes = i64::from(abi.pointer_width.bits().div_ceil(8));
+    for (block, body) in f.blocks.iter().enumerate() {
+        for (index, inst) in body.insts.iter().enumerate() {
+            let Op::WriteMem(access) = inst.op else { continue };
+            let Fact::CanaryXor(key) = operand(values, &inst.args[1]) else { continue };
+            if access.width != abi.pointer_width || found.is_some() { return None; }
+            let Fact::Stack(slot_addr) = operand(values, &inst.args[0]) else { return None };
+            let offset = slot_addr.displacement(abi, contract).filter(|&off| off <= -bytes)?;
+            found = Some(PrologueCanary {
+                store: Site::Inst(BlockId(block as u32), index),
+                slot: (offset, access.width),
+                endian: access.endian,
+                key,
+            });
         }
     }
-    found
+    let canary = found?;
+    let Site::Inst(owner, _) = canary.store else { unreachable!() };
+    if owner != BlockId(0) {
+        // A guarded prologue need not dominate exits that bypass it. It must
+        // dominate every reload, and the store must execute at most once.
+        let mut seen = vec![false; f.blocks.len()];
+        let mut pending = vec![BlockId(0)];
+        let mut reached = false;
+        while let Some(id) = pending.pop() {
+            if id == owner { reached = true; continue; }
+            if std::mem::replace(&mut seen[id.0 as usize], true) { continue; }
+            let body = &f.blocks[id.0 as usize];
+            if body.insts.iter().any(|inst| matches!(inst.op, Op::ReadMem(_))
+                && matches!(operand(values, &inst.args[0]), Fact::Stack(a)
+                    if a.displacement(abi, contract) == Some(canary.slot.0))) {
+                return None;
+            }
+            pending.extend(body.term.edges().map(|edge| edge.block));
+        }
+        if !reached { return None; }
+        seen.fill(false);
+        pending.push(owner);
+        while let Some(id) = pending.pop() {
+            if std::mem::replace(&mut seen[id.0 as usize], true) { continue; }
+            for edge in f.blocks[id.0 as usize].term.edges() {
+                if edge.block == owner { return None; }
+                pending.push(edge.block);
+            }
+        }
+    }
+    Some(canary)
 }
 
 fn recover_inner(
@@ -1386,8 +1457,10 @@ fn recover_inner(
     if realign && let Some(frame) = recover_pass(f, abi, contract, context, preserves, true, None)? {
         return Ok(frame);
     }
-    recover_pass(f, abi, contract, context, preserves, false, None)?
-        .ok_or_else(|| "stack frame recovery failed without realignment".into())
+    let mut frame = recover_pass(f, abi, contract, context, preserves, false, None)?
+        .ok_or_else(|| "stack frame recovery failed without realignment".to_owned())?;
+    frame.realigned_fallback = realign;
+    Ok(frame)
 }
 
 fn recover_pass(
@@ -1470,7 +1543,7 @@ fn recover_pass(
                     let terminal_trap = matches!(inst.op, Op::Trap(_))
                         && index + 1 == body.insts.len()
                         && matches!(body.term, Term::TrapExit(_));
-                    exposure.all |= !terminal_trap;
+                    if !terminal_trap { exposure.expose("trap_or_barrier", site); }
                     regs.clear();
                     continue;
                 }
@@ -1501,8 +1574,34 @@ fn recover_pass(
             // There are no recovered object bounds, so a published or unbounded stack
             // address may alias anything. Non-stack reads do not kill reaching stores.
             let canary_store = active_canary.is_some_and(|canary| canary.store == site);
-            exposure.all |= matches!(address, Fact::StackUnknown | Fact::CanaryXor(_))
-                || (write && !canary_store && publishes(&inst.args[1]));
+            #[cfg(test)]
+            let address = if write && address == Fact::StackUnknown && oracle_tests::ignoring(oracle_tests::Mutant::InexactWrite) {
+                Fact::Unknown
+            } else { address };
+            #[cfg(test)]
+            let publishes = |arg: &Operand| !oracle_tests::ignoring(oracle_tests::Mutant::Publication) && publishes(arg);
+            if !write && address == Fact::StackUnknown {
+                exposure.observed = true;
+            } else if matches!(address, Fact::StackUnknown | Fact::CanaryXor(_)) {
+                exposure.expose("stack_unknown", site);
+            } else if write && !canary_store && publishes(&inst.args[1]) {
+                let payload = operand(&values, &inst.args[1]);
+                if contract == FrameContract::AbiPrivateLocals && has_stack_return(abi)
+                    && abi.pointer_displacement == PointerDisplacement::Native && realigned.is_none()
+                    && access.width == abi.pointer_width
+                    && let (Fact::Stack(dst), Fact::Stack(src)) = (address, payload)
+                    && let Some(offset) = dst.displacement(abi, contract)
+                    && offset <= -i64::from(access.width.bits().div_ceil(8))
+                    && src.displacement(abi, contract).is_some_and(|p| p < 0
+                        && active_canary.is_none_or(|c| p < c.slot.0))
+                {
+                    exposure.pointer_site.get_or_insert(site);
+                    let id = BlockId(block as u32);
+                    if exposure.pointer_blocks.last() != Some(&id) { exposure.pointer_blocks.push(id); }
+                } else {
+                    exposure.expose(if matches!(payload, Fact::CanaryXor(_)) { "non_entry_canary" } else { "pointer_store" }, site);
+                }
+            }
             if let Fact::Stack(address) = address && let Some(realigned) = address.realigned() {
                 let end = address.offset.checked_add(i64::from(access.width.bits().div_ceil(8)));
                 if end.is_none_or(|end| end > 0) || realigned.entry_offsets(address.offset, abi.stack_alignment).is_none()
@@ -1514,7 +1613,7 @@ fn recover_pass(
             }
             let offset = if let Fact::Stack(address) = address {
                 let offset = address.displacement(abi, contract);
-                exposure.all |= offset.is_none();
+                if offset.is_none() { exposure.expose("stack_unknown", site); }
                 offset
             } else {
                 None
@@ -1527,7 +1626,7 @@ fn recover_pass(
                         exposure.unknown_store = true;
                         frame.disjoint_writes.push(site);
                     } else {
-                        exposure.all = true;
+                        exposure.expose("unknown_store", site);
                     }
                 }
                 continue;
@@ -1543,20 +1642,25 @@ fn recover_pass(
             } else {
                 SlotKind::Incoming
             };
+            #[cfg(test)]
+            if write && access.width < abi.pointer_width && oracle_tests::ignoring(oracle_tests::Mutant::PartialWrite) {
+                continue;
+            }
             record_slot(&mut frame.slots, offset, access.width, kind, site, write);
         }
         if lost_frame_pointer(&regs) { return Ok(None); }
         if let Some(Fact::Stack(address)) = regs.get(&abi.stack_pointer) {
             stack_at_exit[block] = address.displacement(abi, contract);
         }
+        let term = Site::Term(BlockId(block as u32));
         match &body.term {
             Term::Call {
                 context, target, ..
             } => {
-                exposure.all |= publishes(context) || publishes(target);
+                if publishes(context) || publishes(target) { exposure.expose("call_target", term); }
                 if contract == FrameContract::AbiPrivateLocals {
                     let before = exposure.arguments.len();
-                    exposure.publish_arguments(&regs, abi, contract);
+                    exposure.publish_arguments(&regs, abi, contract, term);
                     if exposure.arguments.len() != before {
                         loan_calls.push((block, call_stack_floor(&regs, abi, contract)));
                         if let Some(sp) = stack_at_exit[block] {
@@ -1570,7 +1674,9 @@ fn recover_pass(
                         }
                     }
                 } else {
-                    exposure.all |= abi.all_arg_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()));
+                    if abi.all_arg_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
+                        exposure.expose("call_argument", term);
+                    }
                 }
                 // A tail call replaces this activation, so its home area can
                 // expose our home bytes even without a continuing path.
@@ -1585,33 +1691,35 @@ fn recover_pass(
                             && let Some((_, entry_floor)) = realigned.entry_offsets(aligned_floor, abi.stack_alignment)
                         {
                             exposure.realigned_floor = Some(exposure.realigned_floor.map_or(aligned_floor, |old| old.max(aligned_floor)));
-                            exposure.alias_unowned(contract, Some(entry_floor));
+                            exposure.alias_unowned(contract, Some(entry_floor), term);
                             continue;
                         } else {
                             return Ok(None);
                         }
                     }
-                    exposure.alias_unowned(contract, floor);
+                    exposure.alias_unowned(contract, floor, term);
                 } else if has_owned_home(abi, contract) {
                     exposure.expose_tail_home(&regs, abi, contract);
                 }
             }
             Term::Return(args) => {
-                exposure.all |= args.iter().any(publishes)
-                    || abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()));
+                if args.iter().any(publishes) || abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
+                    exposure.expose("return_value", term);
+                }
             }
             // Machine returns are represented by indirect jumps and expose ABI result registers.
             Term::IndirectJump { context, target } => {
-                exposure.all |= publishes(context)
-                    || publishes(target)
-                    || abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()));
+                if publishes(context) || publishes(target) { exposure.expose("jump_target", term); }
+                else if abi.all_result_registers().any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived())) {
+                    exposure.expose("return_value", term);
+                }
                 if has_owned_home(abi, contract) {
                     let block = BlockId(block as u32);
                     if provisional_returns.is_none_or(|returns| returns.contains(&block)) {
                         skipped_indirect.push((block, abi.all_arg_registers()
                             .any(|reg| regs.get(&reg).is_some_and(|fact| fact.stack_derived()))));
                     } else {
-                        exposure.publish_arguments(&regs, abi, contract);
+                        exposure.publish_arguments(&regs, abi, contract, term);
                         exposure.expose_tail_home(&regs, abi, contract);
                     }
                 }
@@ -1626,7 +1734,7 @@ fn recover_pass(
                 };
                 // A terminal fault can flush registers for the trap callback,
                 // but cannot publish an address along the continuing path.
-                exposure.all |= publishes(cond) && !terminal_trap(yes) && !terminal_trap(no);
+                if publishes(cond) && !terminal_trap(yes) && !terminal_trap(no) { exposure.expose("branch_condition", term); }
             }
             Term::Jump(_) | Term::TrapExit(_) => (),
         }
@@ -1664,11 +1772,23 @@ fn recover_pass(
                 && !protected.as_ref().is_some_and(|p| p.local_candidates.contains(&key)))
                 .then_some(slot)
         });
-        exposure.all = !(single_write && disjoint && above_floor && above_args
+        // An unplaced reader could extract the raw stack-derived cookie
+        // without the checked reload and cancellation above.
+        if !(!exposure.observed && single_write && disjoint && above_floor && above_args
             && (!exposure.arguments.iter().any(|&arg| arg < canary_off)
-                || saves_entry_registers(f, abi, higher_locals)));
+                || saves_entry_registers(f, abi, higher_locals))) {
+            exposure.expose("non_entry_canary", canary.store);
+        }
     }
-    if !exposure.all && !loan_calls.is_empty() && abi.pointer_displacement == PointerDisplacement::Native {
+    if let Some(site) = exposure.pointer_site {
+        // Loads do not track pointer payloads. An unplaced write may be
+        // through a reloaded (and adjusted) pointer, not an unrelated store.
+        // Likewise never let a callee see a copy, directly or via a reload.
+        let safe = !exposure.all && !exposure.unknown_store && exposure.arguments.is_empty()
+            && !exposure.pointer_reaches_call(f);
+        if !safe { exposure.expose("pointer_store", site); }
+    }
+    if !exposure.all && !exposure.observed && !loan_calls.is_empty() && abi.pointer_displacement == PointerDisplacement::Native {
         // A call might see an alias the preceding borrower exposed. Ignore
         // any loan reachable from a prior loan, even via its own backedge.
         let mut pending = Vec::new();
@@ -1694,7 +1814,19 @@ fn recover_pass(
     });
     let return_slot = (contract == FrameContract::AbiPrivateLocals && stack_return
         && exposure.arguments.iter().all(|&offset| offset < 0 || offset >= pointer)).then_some((0, abi.pointer_width));
-    exposure.all |= !exposure.arguments.is_empty() && local_spills.is_none() && home_spills.is_none() && return_slot.is_none();
+    if !exposure.arguments.is_empty() && local_spills.is_none() && home_spills.is_none() && return_slot.is_none() {
+        exposure.all = true;
+        if let Some(site) = exposure.argument_site { exposure.seed.get_or_insert(("call_argument", site)); }
+    }
+    if stack_return {
+        frame.return_escape = exposure.seed.or_else(|| exposure.argument_site.map(|s| ("call_argument", s)))
+            .or_else(|| exposure.floor_site.map(|s| ("call_frame", s)));
+        frame.return_slot_rejection = if exposure.seed.is_some_and(|(reason, _)| reason == "call_argument") || !exposure.all && exposure.argument_site.is_some() {
+            Some("argument_conflict")
+        } else if exposure.all { Some("escaping_return_slot") }
+        else if exposure.floor_site.is_some() { Some("floor_above_slot") }
+        else { None };
+    }
     for (key, slot) in &mut frame.slots {
         // Keep a verified canary slot itself escaping so `mem2reg` never folds away
         // a runtime stack-protector load.
@@ -1711,7 +1843,7 @@ fn recover_pass(
         } else {
             exposure.aliases(slot)
         };
-        if argument || clobbered {
+        if argument || clobbered || !returned && exposure.pointer_site.is_some() {
             slot.lifetime = SlotLifetime::Escaping;
         }
     }
@@ -1734,16 +1866,35 @@ fn recover_pass(
         };
         mark_overlaps(&mut frame.slots, width);
     }
+    if stack_return && frame.return_slot_rejection.is_none()
+        && frame.slots.get(&(0, abi.pointer_width)).is_some_and(|s| s.lifetime == SlotLifetime::Escaping) {
+        frame.return_slot_rejection = Some(if return_slot.is_some() { "overlap" } else { "escaping_return_slot" });
+    }
     frame.scoped = webs::split(f, &frame)?;
     // The callee of a tail call returns through the entry return slot: nothing
     // this frame wrote, published or let a callee's frame cover may be there,
     // whether or not this frame ever touched it itself.
-    frame.return_slot_intact = stack_return && !exposure.all && exposure.floor.is_none_or(|floor| floor <= 0) && frame.slots.iter().all(|(&(offset, width), slot)| {
-        offset >= pointer || offset.saturating_add(i64::from(width.bits().div_ceil(8))) <= 0
-            || slot.writes.is_empty() && slot.lifetime == SlotLifetime::NonEscaping
-    });
+    // A reloaded pointer spill can reach an indirect tail callee as an
+    // untracked argument even if no ordinary call follows the spill.
+    frame.return_slot_intact = stack_return && !exposure.all && exposure.pointer_site.is_none()
+        && exposure.floor.is_none_or(|floor| floor <= 0)
+        && frame.slots.iter().all(|(&(offset, width), slot)| {
+            offset >= pointer || offset.saturating_add(i64::from(width.bits().div_ceil(8))) <= 0
+                || slot.writes.is_empty() && slot.lifetime == SlotLifetime::NonEscaping
+        });
     let reachable = |n: usize| realigned.is_none() || inputs[n].is_some();
     returns::classify(f, abi, context, &stack_at_exit, &mut frame, preserves, reachable);
+    if exposure.observed {
+        // The webs above prove reaching *writes* for returns and restores
+        // only. An indexed reader can see any store, including a save, so
+        // no client may eliminate one or hide its register dependencies.
+        frame.scoped.clear();
+        frame.save_reads.clear();
+        frame.restore_writes.clear();
+        for slot in frame.slots.values_mut().chain(frame.realigned_slots.values_mut()) {
+            slot.lifetime = SlotLifetime::Escaping;
+        }
+    }
     // Prove returns before treating other indirect exits as tail transfers.
     // The added exposures can invalidate the shared entry return slot, so
     // a return skipped on the next pass must still have a proof on that pass.

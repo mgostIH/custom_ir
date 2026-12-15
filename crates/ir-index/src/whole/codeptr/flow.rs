@@ -9,7 +9,7 @@ use crate::{CallEdge, CodePtrConditions, Completeness, EdgeKind, FieldWriter, Fu
     IndirectRecord, PlaceRoot, SiteKind};
 use arch_common::Abi;
 use ir_analysis::codeptr::{IndirectSite, InitialRead, Origin, Transfer, flow::{At, Base, Body, Path, Store}};
-use ir_analysis::codeptr::flow::Blocker;
+use ir_analysis::codeptr::flow::{Blocker, SliceFailure};
 use crate::FlowLoss;
 use ir_analysis::memory::{Object, Root};
 use ir_core::{ast::{Access, BlockId, Endian, RegId, Width}, provenance::Address};
@@ -21,6 +21,7 @@ mod fresh;
 mod heap;
 mod linked;
 mod registry;
+mod rejection;
 mod writers;
 mod pairs;
 pub(in crate::whole) mod immutable;
@@ -30,6 +31,18 @@ const MAX_ALTERNATIVES: usize = 16;
 const MAX_CALLS: usize = 5;
 const MAX_SITE_WORK: usize = 4096;
 const MAX_IMAGE_WORK: usize = 1 << 26;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum Mutant { Argument, Field, Invocation, StrongUpdate, PartialStore, Retirement, Freshness, HomeExtent }
+
+#[cfg(test)]
+thread_local! {
+    static MUTANT: std::cell::Cell<Option<Mutant>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn ignoring(check: Mutant) -> bool { MUTANT.get() == Some(check) }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Writer {
@@ -290,7 +303,7 @@ impl World<'_, '_, '_> {
             if !self.bodies.contains_key(&owner) { effects.push((owner, WriteRoot::Unknown, None)); }
         }
         for (&owner, &(body, row)) in &self.bodies {
-            let mut conditions = CodePtrConditions { stack_frame: body.assumes_private_frame, ..Default::default() };
+            let mut conditions = CodePtrConditions::from(body.frame_conditions);
             if row.unmodeled_here || row.effects_mode.is_some() { effects.push((owner, WriteRoot::Unknown, None)); }
             for out in &row.out_writes {
                 if out.return_min_bytes.is_none() {
@@ -336,7 +349,7 @@ impl World<'_, '_, '_> {
                         let Some(set) = bucket else { continue };
                         if set.len() == MAX_SITE_WORK { *bucket = None; continue; }
                         let mut conditions = (self.premises)(owner);
-                        conditions.stack_frame |= body.assumes_private_frame;
+                        join_conditions(&mut conditions, body.frame_conditions.into());
                         join_conditions(&mut conditions, object.conditions.into());
                         join_conditions(&mut conditions, value.conditions.into());
                         set.push(Anchor { object, table, writer, conditions });
@@ -450,11 +463,11 @@ impl World<'_, '_, '_> {
     // later observation to the selected store (or setter call). This
     // also prevents switching branches at a join. An entered loop has
     // either a join at its header or a reversed same-block ordering.
-    fn ordered(&self, owner: Address, before: At, mut after: At, work: &mut Work) -> Option<bool> {
-        let body = self.bodies[&owner].0;
+    fn ordered(&self, d: &Demand, before: At, mut after: At, work: &mut Work) -> Option<bool> {
+        let body = self.bodies[&d.owner].0;
         if before.block == after.block { return Some(before.index <= after.index); }
         loop {
-            work.charge(1)?;
+            work.charge(1, d, after)?;
             let [prev] = body.blocks[after.block.0 as usize].predecessors.as_slice() else { return Some(false) };
             if *prev == before.block { return Some(true); }
             after = At::end(*prev);
@@ -483,7 +496,7 @@ impl World<'_, '_, '_> {
             }
             Base::Load(_) | Base::Result(..) => return Some(()),
         }
-        if !self.ordered(caller, At::end(block), d.at, work)? { return Some(()); }
+        if !self.ordered(&d, At::end(block), d.at, work)? { return Some(()); }
         work.push(d)
     }
 
@@ -498,7 +511,7 @@ impl World<'_, '_, '_> {
         if row.effects_mode.is_some() || row.returns_mode.is_some() || row.unmodeled_here {
             return work.stop(d, At::end(block), Blocker::ExternalBoundary);
         }
-        if d.depth >= MAX_CALLS { return work.limit("call depth"); }
+        if d.depth >= MAX_CALLS { return work.limit("call_depth", &d, At::end(block)); }
         let mut next = d;
         next.bindings[d.depth] = Some((d.owner, block));
         next.depth += 1;
@@ -518,17 +531,22 @@ impl World<'_, '_, '_> {
             // Restart at the dereference, not the call. Only paths with
             // no later overwrite reach the ordinary call-write probe.
             let Some(value) = place.offset.checked_add(d.value.offset).and_then(|n| actual.shift(n, self.width)) else { return Some(()) };
-            if d.count != 0 && !self.ordered(d.owner, At::end(block), d.at, work)? { return Some(()); }
+            if d.count != 0 && !self.ordered(&d, At::end(block), d.at, work)? { return Some(()); }
             work.push(Demand { value: Path { index: d.value.index, ..value }, proof: next.proof, ..d })?;
         } else {
             if d.count != 0 {
                 // Only handle direct (depth == 0) static returns; nested
                 // forwarding wrappers would lose the outer dereference point.
                 if let Some(&(_, _, path)) = body.results.iter().find(|(_, r, p)| *r == reg && matches!(p.base, Base::Static(_))) {
-                    if d.depth != 0
-                        || body.results.iter().filter(|(_, r, _)| *r == reg).count() != body.exits.len()
-                        || body.results.iter().any(|&(_, r, other)| r == reg && other.base != path.base)
-                        || !self.ordered(d.owner, At::end(block), d.at, work)? { return Some(()); }
+                    if d.depth != 0 { return Some(()); }
+                    let mut exits = 0;
+                    for &(_, result, other) in &body.results {
+                        if result != reg { continue; }
+                        if other.base != path.base { return Some(()); }
+                        next.proof.include(other.conditions.into());
+                        exits += 1;
+                    }
+                    if exits != body.exits.len() || !self.ordered(&d, At::end(block), d.at, work)? { return Some(()); }
                     let Some(value) = path.shift(d.value.offset, self.width) else { return Some(()) };
                     return work.push(Demand { value: Path { index: d.value.index, ..value }, proof: next.proof, ..d });
                 }
@@ -537,7 +555,8 @@ impl World<'_, '_, '_> {
                     if result != reg { continue; }
                     if matches!(path.base, Base::Entry(_)) {
                         let field = native(i128::from(path.offset) + i128::from(field), self.width);
-                        if self.alias_conflict(call, path.base, field, work)? { return Some(()); }
+                        if self.alias_conflict(call, path.base, field, work)
+                            .or_else(|| work.out_of_fuel(&d, At::end(block)))? { return Some(()); }
                     }
                 }
                 // Return out-writes describe the exit, not the union of
@@ -615,10 +634,10 @@ impl World<'_, '_, '_> {
         }
         if work.exporting { return Some(()); }
         if reg == self.this && d.count != 0 && d.value.index.stride == 0 && let Some(anchors) = self.members.get(&d.owner) {
-            let Some(anchors) = anchors else { return work.limit("member tables") };
+            let Some(anchors) = anchors else { return work.limit("member_tables", &d, d.at) };
             let offset = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
             for &anchor in anchors {
-                work.charge(1)?;
+                work.charge(1, &d, d.at)?;
                 let mut next = d;
                 next.proof.include(anchor.conditions);
                 next.proof.member = Some(d.owner);
@@ -629,14 +648,14 @@ impl World<'_, '_, '_> {
                     if next.requires_element() { continue; }
                     next.proof.parent = Some((anchor.table, offset));
                     if let Some(Some(stamps)) = self.anchors.get(&anchor.table) {
-                        work.charge(stamps.len())?;
+                        work.charge(stamps.len(), &d, d.at)?;
                         for &stamp in stamps.iter().filter(|a| a.object.offset == 0) { self.child(next, stamp, offset, work)?; }
                     }
                 }
             }
         }
         if let Some(callers) = self.callers.get(&d.owner) {
-            work.charge(callers.len())?;
+            work.charge(callers.len(), &d, d.at)?;
             for &(caller, block) in callers {
                 if let Some(mut next) = self.apply_call(d, caller, block, reg) {
                     next.proof.caller = Some((caller, block));
@@ -656,10 +675,10 @@ impl World<'_, '_, '_> {
     fn child(&self, d: Demand, anchor: Anchor, offset: i64, work: &mut Work) -> Option<()> {
         let owner = anchor.writer.owner;
         let body = self.bodies[&owner].0;
-        work.conditions.stack_frame |= body.assumes_private_frame;
-        self.initial_children(d, anchor, offset, work)?;
+        join_conditions(&mut work.conditions, body.frame_conditions.into());
         let mut parent = Demand { owner, value: anchor.object, ..d };
         parent.fields[0] = offset;
+        self.initial_children(d, anchor, &parent, work)?;
         #[derive(Clone, Copy)]
         enum Write {
             Store(Writer, Path),
@@ -670,14 +689,13 @@ impl World<'_, '_, '_> {
             let mut child = None;
             loop {
                 let b = &body.blocks[id.0 as usize];
-                work.charge(1 + b.stores.len())?;
+                work.charge(1 + b.stores.len(), &parent, At::end(id))?;
                 if b.clobber.is_some() { continue 'exit; }
                 for store in b.stores.iter().rev() {
                     work.examine(store);
                     let Some(address) = store.address else {
                         if body.disjoint_local(store, anchor.object.base) { continue; }
-                        work.stop(parent, At { block: id, index: store.index },
-                            store.address_loss.unwrap_or(Blocker::UnknownAddressStore))?;
+                        work.stop_store(parent, id, store)?;
                         continue 'exit;
                     };
                     if address.base != anchor.object.base { continue; }
@@ -719,12 +737,14 @@ impl World<'_, '_, '_> {
                 };
                 id = *prev;
                 let call = &body.blocks[id.0 as usize];
-                if !matches!(self.coordinate(call, anchor.object.base, 0, work)?, Probe::Clear) {
+                if !matches!(self.coordinate(call, anchor.object.base, 0, work)
+                    .or_else(|| work.out_of_fuel(&parent, At::end(id)))?, Probe::Clear) {
                     work.stop(parent, At::end(id), Blocker::InterveningCallClobber)?;
                     continue 'exit;
                 }
                 if child.is_none() && call.callee.is_some() {
-                    match self.coordinate(call, anchor.object.base, offset, work)? {
+                    match self.coordinate(call, anchor.object.base, offset, work)
+                        .or_else(|| work.out_of_fuel(&parent, At::end(id)))? {
                         Probe::Clear => {}
                         Probe::One(Base::Entry(reg), field, conditions) => child = Some(Write::Call(id, reg, field, conditions)),
                         Probe::Conflict | Probe::One(..) => continue 'exit,
@@ -758,6 +778,8 @@ impl World<'_, '_, '_> {
             return self.enter_result(d, block, reg, work);
         }
         let offset = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
+        #[cfg(test)]
+        let offset = if ignoring(Mutant::Field) { d.fields[0] } else { offset };
         if let Base::Static(base) = d.value.base && !Span::scalar(offset, self.width.bits()).fits(base, self.width) {
             return work.stop(d, d.at, Blocker::UnknownAddressStore);
         }
@@ -770,7 +792,7 @@ impl World<'_, '_, '_> {
         let mut fallback = None;
         'path: while let Some((at, mut killed, mut local_defs)) = pending.pop() {
             let b = &body.blocks[at.block.0 as usize];
-            work.charge(1 + b.stores.len() + b.predecessors.len())?;
+            work.charge(1 + b.stores.len() + b.predecessors.len(), &d, at)?;
             if !visited.insert((at, killed, local_defs.clone())) {
                 if b.predecessors.contains(&at.block) { work.stop(d, at, Blocker::LoopCarriedSummary)?; }
                 continue;
@@ -795,7 +817,7 @@ impl World<'_, '_, '_> {
                     d.possible_alias_write = true;
                 }
                 let Some(address) = store.address else {
-                    work.stop(d, At { index: store.index, ..at }, store.address_loss.unwrap_or(Blocker::UnknownAddressStore))?;
+                    work.stop_store(d, at.block, store)?;
                     continue 'path;
                 };
                 if let Base::Static(base) = address.base
@@ -832,7 +854,8 @@ impl World<'_, '_, '_> {
                     let exact = offset == delta && d.value.index == address.index
                         && identity == body.indexed_addresses.get(&d.at);
                     let Some(hit) = (if exact && killed == Kills::default() { Some(true) }
-                        else { killed.match_store((d.value, offset), (address, delta), store.access, self.width, work)? }) else {
+                        else { killed.match_store((d.value, offset), (address, delta), store.access, self.width, work)
+                            .or_else(|| work.out_of_fuel(&d, point))? }) else {
                         work.stop(d, At { index: store.index, ..at }, Blocker::UnresolvedReceiver)?;
                         continue 'path;
                     };
@@ -841,9 +864,9 @@ impl World<'_, '_, '_> {
                     if work.exporting && hit && !exact { continue 'path; }
                     if hit && !d.requires_element()
                         && let Some(value) = store.value && let Some(writer) = Writer::new(d.owner, at.block, store) {
-                        if d.count > 1 && !self.ordered(d.owner, writer.at, d.at, work)? { continue; }
+                        if d.count > 1 && !self.ordered(&d, writer.at, d.at, work)? { continue; }
                         let mut next = d.loaded(value, Some(writer));
-                        if next.count > 0 && !self.ordered(d.owner, d.at, next.at, work)? { continue 'path; }
+                        if next.count > 0 && !self.ordered(&d, d.at, next.at, work)? { continue 'path; }
                         next.proof.container = Some((delta, offset));
                         work.push(next)?;
                     }
@@ -851,17 +874,21 @@ impl World<'_, '_, '_> {
                     continue;
                 }
                 if !self.overlap(offset, delta, store.access.width.bits()) { continue; }
+                #[cfg(test)]
+                if store.access.width < self.width && ignoring(Mutant::PartialStore) { continue; }
                 if !d.requires_element() && delta == offset && store.access.width == self.width && store.access.endian == Endian::Little
                     && let Some(value) = store.value && let Some(writer) = Writer::new(d.owner, at.block, store)
                 {
-                    if d.count > 1 && !self.ordered(d.owner, writer.at, d.at, work)? { continue 'path; }
+                    if d.count > 1 && !self.ordered(&d, writer.at, d.at, work)? { continue 'path; }
                     let mut next = d.loaded(value, Some(writer));
                     if let Some(cell) = cell {
                         next.proof.registration = Some(cell);
                         work.publications += 1;
                     }
-                    if next.count > 0 && !self.ordered(d.owner, d.at, next.at, work)? { continue 'path; }
+                    if next.count > 0 && !self.ordered(&d, d.at, next.at, work)? { continue 'path; }
                     work.push(next)?;
+                    #[cfg(test)]
+                    if ignoring(Mutant::StrongUpdate) { continue; }
                 } else { work.stop(d, At { index: store.index, ..at }, Blocker::UnresolvedReceiver)?; }
                 continue 'path;
             }
@@ -879,7 +906,8 @@ impl World<'_, '_, '_> {
                         let linked = body.blocks[origin.0 as usize].callee.is_some_and(|c| self.links.stamps.contains_key(&c));
                         d.possible_alias_write = !(work.exporting || linked)
                             || d.value.index.stride != 0
-                            || !self.preserves_result(call, d.value.base, offset, work)?;
+                            || !self.preserves_result(call, d.value.base, offset, work)
+                                .or_else(|| work.out_of_fuel(&d, At::end(prev)))?;
                     }
                 }
                 if self.call_write(d, prev, offset, mode, work)? { continue; }
@@ -913,7 +941,7 @@ impl World<'_, '_, '_> {
                 if d.value.index.stride != 0 && !d.requires_element() { return Some(()); }
                 d.fields[0] = offset;
                 if let Some(next) = d.prepend(0) { work.push(Demand { at, value: path, ..next })?; }
-                else { work.stop(d, at, Blocker::BudgetExhausted)?; }
+                else { work.stop(d, at, SliceFailure::Budget("field_depth"))?; }
                 Some(())
             }
             Base::Static(base) => {
@@ -931,7 +959,7 @@ impl World<'_, '_, '_> {
                 self.mutations(d, None, cell as i64, work)?;
                 if d.requires_element() { return Some(()); }
                 if let Some(stores) = self.publications.get(&Object::Root(Root::Static(cell))) {
-                    work.charge(stores.len())?;
+                    work.charge(stores.len(), &d, d.at)?;
                     for &(writer, value, conditions) in stores {
                         if writer.owner == d.owner { continue; }
                         work.publications += 1;
@@ -965,10 +993,10 @@ impl World<'_, '_, '_> {
         work.push(start)?;
         let mut seen = BTreeSet::new();
         while let Some(mut d) = work.pending.pop() {
-            if d.hops > 20 { return work.limit("forwarding depth"); }
+            if d.hops > 20 { return work.limit("forwarding_depth", &d, d.at); }
             d.hops += 1;
             d.proof.include((self.premises)(d.owner));
-            d.proof.conditions.stack_frame |= self.bodies[&d.owner].0.assumes_private_frame;
+            d.proof.include(self.bodies[&d.owner].0.frame_conditions.into());
             d.proof.include(d.value.conditions.into());
             if !seen.insert((d.owner, d.at, d.value.base, d.value.offset, d.value.index, d.fields, d.element,
                 d.count, d.bindings, d.observations, (d.proof.conditions, d.proof.container, d.proof.writer,
@@ -995,7 +1023,7 @@ impl World<'_, '_, '_> {
                     }
                     d.proof.installation = d.proof.writer.is_some_and(|writer| self.installation(writer, table));
                     work.tables.entry(table).and_modify(|proof| { proof.merge(d.proof); }).or_insert(d.proof);
-                    if work.tables.len() > MAX_ALTERNATIVES { return work.limit("providers"); }
+                    if work.tables.len() > MAX_ALTERNATIVES { return work.limit("providers", &d, d.at); }
                 }
                 Base::Load(at) => {
                     let &(value, access) = self.bodies[&d.owner].0.reads.get(&at)?;
@@ -1051,7 +1079,7 @@ impl Kills {
         for i in 0..=read.index.last {
             if self.contains(i) { continue; }
             let field = i128::from(offset) + i128::from(i) * i128::from(read.index.stride);
-            work.charge(1 + usize::from(write.index.last))?;
+            work.spend(1 + usize::from(write.index.last))?;
             for j in 0..=write.index.last {
                 let slot = i128::from(delta) + i128::from(j) * i128::from(write.index.stride);
                 let distance = native(slot - field, width);
@@ -1068,6 +1096,7 @@ impl Kills {
 #[derive(Clone, Copy)]
 struct Stop {
     blocker: Blocker,
+    budget: Option<&'static str>,
     owner: Address,
     at: At,
     base: Base,
@@ -1075,11 +1104,20 @@ struct Stop {
     hops: usize,
 }
 
+impl Stop {
+    fn new(d: &Demand, at: At, cause: SliceFailure) -> Self {
+        let (blocker, budget) = cause.parts();
+        Self { blocker, budget, owner: d.owner, at, base: d.value.base, hops: d.hops,
+            field: (d.count != 0).then(|| d.value.offset.checked_add(d.fields[0])).flatten() }
+    }
+}
+
 struct Work {
     remaining: usize,
+    fuel_tag: &'static str,
     pending: Vec<Demand>,
     tables: BTreeMap<u64, Evidence>,
-    limited_by: &'static str,
+    exhausted: Option<Stop>,
     stop: Option<Stop>,
     publications: usize,
     lookup: Option<i64>,
@@ -1089,8 +1127,14 @@ struct Work {
 
 impl Work {
     fn new(remaining: usize) -> Self {
-        Self { remaining, pending: Vec::new(), tables: BTreeMap::new(), limited_by: "work", stop: None,
+        Self { remaining, fuel_tag: "work", pending: Vec::new(), tables: BTreeMap::new(), exhausted: None, stop: None,
             publications: 0, lookup: None, exporting: false, conditions: Default::default() }
+    }
+
+    fn for_site(image_remaining: usize) -> Self {
+        let mut work = Self::new(MAX_SITE_WORK.min(image_remaining));
+        if image_remaining < MAX_SITE_WORK { work.fuel_tag = "image_work"; }
+        work
     }
 
     // Even skipping a disjoint write uses its address derivation.
@@ -1101,40 +1145,66 @@ impl Work {
 
     // Keep a concrete frontier of the deepest derivation, never a union
     // of premises from incompatible alternatives. First in traversal wins ties.
-    fn stop(&mut self, d: Demand, at: At, blocker: Blocker) -> Option<()> {
+    fn stop(&mut self, d: Demand, at: At, cause: impl Into<SliceFailure>) -> Option<()> {
         if self.stop.is_none_or(|old| old.hops < d.hops) {
-            self.stop = Some(Stop { blocker, owner: d.owner, at, base: d.value.base, hops: d.hops,
-                field: (d.count != 0).then(|| d.value.offset.checked_add(d.fields[0])).flatten() });
+            self.stop = Some(Stop::new(&d, at, cause.into()));
         }
         Some(())
     }
 
-    fn failure(&self, row: &IndirectRecord, query: &Query) -> FlowLoss {
+    fn stop_store(&mut self, demand: Demand, block: BlockId, store: &Store) -> Option<()> {
+        let (reason, at) = store.address_loss.unwrap_or((Blocker::UnknownAddressStore.into(), At { block, index: store.index }));
+        self.stop(demand, at, reason)
+    }
+
+    fn failure(&self, row: &IndirectRecord, query: &Query, limited: bool) -> FlowLoss {
         let mut loss = FlowLoss::new(row, query.start.owner.into(), Blocker::UnresolvedReceiver);
         loss.publications = self.publications;
-        if let Some(stop) = self.stop {
+        // The exhausting demand can differ from both the consumer and the
+        // deepest rejected alternative. Never mix those frontiers.
+        let frontier = if limited { self.exhausted } else { self.stop };
+        if let Some(stop) = frontier {
             loss.blocker = stop.blocker;
+            loss.budget = stop.budget.map(str::to_owned);
             loss.owner = stop.owner.into();
             loss.point(stop.at, Some(stop.base));
             loss.field = stop.field;
+            if limited && stop.hops == 0 && stop.owner == query.start.owner && stop.at == query.start.at {
+                loss.field.get_or_insert(query.offset);
+            }
         } else {
             loss.point(query.start.at, Some(query.start.value.base));
+            if limited {
+                loss.blocker = Blocker::BudgetExhausted;
+                loss.budget = Some(self.fuel_tag.into());
+                loss.field = Some(query.offset);
+            }
         }
         loss
     }
 
-    fn limit(&mut self, reason: &'static str) -> Option<()> {
-        self.limited_by = reason;
+    fn limit<T>(&mut self, reason: &'static str, d: &Demand, at: At) -> Option<T> {
+        self.exhausted = Some(Stop::new(d, at, SliceFailure::Budget(reason)));
         None
     }
 
-    fn charge(&mut self, n: usize) -> Option<()> {
+    fn spend(&mut self, n: usize) -> Option<()> {
         self.remaining = self.remaining.saturating_sub(n);
         (self.remaining != 0).then_some(())
     }
 
+    // Inner span probes only know the coordinate. The enclosing demand
+    // supplies the caller and observation point if the probe runs out.
+    fn out_of_fuel<T>(&mut self, d: &Demand, at: At) -> Option<T> {
+        self.limit(self.fuel_tag, d, at)
+    }
+
+    fn charge(&mut self, n: usize, d: &Demand, at: At) -> Option<()> {
+        self.spend(n).or_else(|| self.out_of_fuel(d, at))
+    }
+
     fn push(&mut self, demand: Demand) -> Option<()> {
-        self.charge(1)?;
+        self.charge(1, &demand, demand.at)?;
         self.pending.push(demand);
         Some(())
     }
@@ -1148,9 +1218,24 @@ struct Query {
     lookup: bool,
 }
 
+fn capacity_limit(edges: usize, writers: usize, leaves: usize, site_writers: usize) -> Option<&'static str> {
+    if edges > MAX_FUNCTION_EDGES { Some("edge_cap") }
+    else if writers > MAX_WRITERS_PER_FUNCTION { Some("writer_cap") }
+    else if leaves > leaf::MAX_LEAVES { Some("leaf_cap") }
+    else if site_writers > MAX_WRITERS_PER_SITE { Some("site_writers_cap") }
+    else { None }
+}
+
+fn admission_limit(row: &IndirectRecord) -> Option<&'static str> {
+    match row.reason.as_deref() {
+        Some("join_budget_capped") => Some("join_work"),
+        Some("target_budget_capped") => Some("target_edge_cap"),
+        _ => row.evidence.writers_truncated.then_some("writer_cap"),
+    }
+}
+
 fn admitted(row: &IndirectRecord) -> bool {
-    row.completeness != Completeness::Exhaustive && !row.evidence.writers_truncated
-        && !matches!(row.reason.as_deref(), Some("join_budget_capped" | "target_budget_capped"))
+    row.completeness != Completeness::Exhaustive && admission_limit(row).is_none()
 }
 
 fn site_for<'a>(item: &'a Collected, row: &IndirectRecord) -> Option<&'a IndirectSite> {
@@ -1369,8 +1454,9 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
             if row.receiver_stamps.len() == MAX_ALTERNATIVES { row.method_slots_truncated = true; break; }
             row.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
                 register: this.0, returned: false, writer: row.entry, store: source.into(), table, offset: addr.offset,
-                stack_frame: body.assumes_private_frame || addr.conditions.stack_frame || value.conditions.stack_frame,
-                open_call_preservation: addr.conditions.open_call_preservation || value.conditions.open_call_preservation,
+                stack_frame: body.frame_conditions.stack_frame || addr.conditions.stack_frame || value.conditions.stack_frame,
+                open_call_preservation: body.frame_conditions.open_call_preservation
+                    || addr.conditions.open_call_preservation || value.conditions.open_call_preservation,
             });
         }
         row.receiver_stamps.sort_unstable();
@@ -1429,6 +1515,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     // an earlier call. Never export stores or returns from such a body.
     let bodies = catalog.iter().filter(|item| item.wire.failure.is_none())
         .filter_map(|item| Some((Address::from(item.wire.entry), (item.flow.as_ref()?, &item.wire)))).collect();
+    let rejected: BTreeMap<_, _> = catalog.iter().filter(|item| item.flow.is_none() && item.flow_rejection != "no_body")
+        .map(|item| (Address::from(item.wire.entry), item.flow_rejection)).collect();
     let tables = collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
@@ -1458,10 +1546,13 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
         let mut edges = rows.iter().map(|r| r.targets.len()).sum::<usize>();
         let mut writers = rows.iter().map(|r| r.evidence.writers.len()).sum::<usize>();
         let mut proofs = BTreeMap::new();
+        let mut losses = crate::flow_loss::MAX_PER_FUNCTION;
         for (i,row) in rows.iter_mut().enumerate() {
-            if !admitted(row) {
-                if row.completeness == Completeness::Open {
-                    joined.leaf_relays.entry(owner).or_default().push(FlowLoss::new(row, owner.into(), Blocker::BudgetExhausted).encode());
+            if row.completeness == Completeness::Exhaustive { continue; }
+            if let Some(tag) = admission_limit(row) {
+                if row.completeness == Completeness::Open && losses != 0 {
+                    losses -= 1;
+                    joined.leaf_relays.entry(owner).or_default().push(FlowLoss::limited(row, owner.into(), tag).encode());
                 }
                 continue;
             }
@@ -1552,11 +1643,15 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 }
                 continue;
             }
+            let site = site_for(item, row);
             let mut record = |mut loss: FlowLoss| {
+                if losses == 0 { return; }
+                losses -= 1;
                 if let Some(id) = loss.at_block && let Some((body, _)) = world.bodies.get(&loss.owner.into())
                     && let Some(block) = body.blocks.get(id as usize) {
                     if let Some(i) = loss.instruction {
-                        if let Some(&(source, region)) = body.partial_writes.get(&At { block: BlockId(id), index: i }) {
+                        let point = At { block: BlockId(id), index: i };
+                        if let Some(&(source, region)) = body.partial_writes.get(&point) {
                             loss.store = source.map(Into::into);
                             loss.stack_interval = Some((region.start(), region.end()));
                         } else if let Ok(n) = block.stores.binary_search_by_key(&i, |store| store.index) {
@@ -1564,11 +1659,41 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                             loss.store = store.source.map(Into::into);
                             loss.stack_interval = store.local.map(|r| (r.start(), r.end()));
                         }
+                        if matches!(loss.blocker, Blocker::UnknownStackExtent | Blocker::StackEscapeVeto | Blocker::UnknownAddressStore)
+                            && let Some(detail) = body.stack_rejections.get(&point) && let Some(block) = loss.block {
+                            loss.stack_interval = detail.interval.map(|r| (r.start(), r.end())).or(loss.stack_interval);
+                            let mut line = format!("stack-reject bb{block} {} at=bb{id}:{i}", detail.reason);
+                            if let Some(pc) = detail.seed { line.push_str(&format!(" seed={:#x}", pc.pc)); }
+                            joined.leaf_relays.entry(owner).or_default().push(line);
+                        }
                     } else { loss.callee = block.callee.map(Into::into); }
+                    if let Some(reason) = body.stack_recovery_failure && let Some(site) = loss.block {
+                        joined.leaf_relays.entry(owner).or_default().push(format!("stack-reject bb{site} {reason} owner={}", loss.owner));
+                    }
+                }
+                if let (Some(id), Some(site)) = (loss.block, site) && let Some(&(body, _)) = world.bodies.get(&owner)
+                    && let Some(read) = body.dispatches.get(&site.block) {
+                    let receiver = body.reads.get(&read.table).map(|p| &p.0).or_else(|| body.conditional.get(&read.table));
+                    if let Some(Base::Result(birth, reg)) = receiver.map(|p| p.base) && abi.results.first() == Some(&reg)
+                        && let Some(callee) = body.blocks[birth.0 as usize].callee && !transport.facts.certified(owner, read.table) {
+                        // A callee's failed generation explains this demand only
+                        // when its returned value actually came from that call.
+                        let rejected = &transport.facts.rejections;
+                        let detail = rejected.get(&(owner, birth)).or_else(|| {
+                            let producer = world.bodies.get(&callee)?.0;
+                            let def = rejection::candidate(producer)?;
+                            rejected.get(&(callee, def.block))
+                        });
+                        if let Some(detail) = detail {
+                            joined.leaf_relays.entry(owner).or_default().push(format!("factory-reject bb{id} {detail}"));
+                        } else if transport.sources.is_some_and(|s| s.contains_key(&callee))
+                            && transport.imports.and_then(|i| i.get(&callee)).is_none_or(|(s, _)| s.flow.is_none()) {
+                            joined.leaf_relays.entry(owner).or_default().push(format!("factory-reject bb{id} linked no_export_summary callee={:#x}", callee.pc));
+                        }
+                    }
                 }
                 joined.leaf_relays.entry(owner).or_default().push(loss.encode());
             };
-            let site = site_for(item, row);
             if transport.all_image_roots && let Some(site) = site && let Some(source) = row.source && row.targets.is_empty()
                 && let Some(Origin::Parameter(reg)) = site.origin
                 && let Some((targets, conditions, actuals)) = world.forwarded_callback(owner, site, abi, &known, &mut remaining)
@@ -1657,11 +1782,20 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                                     Some(Origin::Parameter(_)) => Blocker::MissingCallerBinding,
                                     _ => Blocker::UnresolvedReceiver,
                                 };
-                                (reason, At::end(site.block))
+                                (reason.into(), At::end(site.block))
                             });
-                            loss.blocker = reason;
+                            let (blocker, budget) = reason.parts();
+                            loss.blocker = blocker;
+                            loss.budget = budget.map(str::to_owned);
                             loss.point(at, block.target.map(|t| t.base));
-                        } else { loss.blocker = Blocker::BudgetExhausted; }
+                        } else {
+                            match rejected.get(&owner).copied() {
+                                Some("reentered") => loss.blocker = Blocker::Reentered,
+                                Some("unsupported_width") => loss.blocker = Blocker::UnsupportedWidth,
+                                Some("no_body") | None => loss.blocker = Blocker::NoBody,
+                                Some(tag) => loss = FlowLoss::limited(row, owner.into(), tag),
+                            }
+                        }
                     }
                     record(loss);
                     continue;
@@ -1685,17 +1819,14 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             let pair = pair.filter(|p| p.slot == query.offset
                 && !matches!(query.start.value.base, Base::Load(at) if transport.facts.certified(owner, at)));
             if let Some(pair) = pair { query.start.proof.include(pair.conditions.into()); }
-            let budget = MAX_SITE_WORK.min(remaining);
-            let mut work = Work::new(budget);
+            let mut work = Work::for_site(remaining);
+            let budget = work.remaining;
             work.lookup = query.lookup.then_some(query.offset);
             let complete = transport.facts.resolve(&world, &query, &mut work) || world.providers(query.start, &mut work).is_some();
             remaining -= budget - work.remaining;
             if !complete {
                 profile.flow_limited += 1;
-                let mut loss = work.failure(row, &query);
-                loss.blocker = Blocker::BudgetExhausted;
-                loss.budget = Some(work.limited_by.to_owned());
-                record(loss);
+                record(work.failure(row, &query, true));
                 continue;
             }
             let mut candidates = BTreeMap::<Address, (u64, Evidence, Option<u64>)>::new();
@@ -1731,15 +1862,17 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 continue;
             }
             let Some((_, first, _)) = candidates.values().next() else {
-                record(work.failure(row, &query));
+                record(work.failure(row, &query, false));
                 continue;
             };
             let added = candidates.iter().filter(|(target, (_, _, end))| end.is_some() && !leaves.contains_key(*target)).count();
-            if edges + candidates.len() > MAX_FUNCTION_EDGES || writers + candidates.len() > MAX_WRITERS_PER_FUNCTION
-                || joined.leaf_vtables.len() + leaves.len() + added > leaf::MAX_LEAVES
-                || candidates.len() > MAX_WRITERS_PER_SITE {
+            if let Some(limit) = capacity_limit(edges + candidates.len(), writers + candidates.len(),
+                joined.leaf_vtables.len() + leaves.len() + added, candidates.len()) {
                 profile.flow_limited += 1;
-                record(FlowLoss::new(row, owner.into(), Blocker::BudgetExhausted));
+                let mut loss = FlowLoss::limited(row, owner.into(), limit);
+                loss.point(query.start.at, Some(query.start.value.base));
+                loss.field = Some(query.offset);
+                record(loss);
                 continue;
             }
             let original = row.evidence.conditions;
@@ -1809,8 +1942,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     profile.leaf_vtable_roots += leaves.len();
     joined.leaf_vtables.append(&mut leaves);
     if let Some(products) = transport.products {
-        transport.facts.publish(products, abi, |table| world.prefixes.contains_key(&table));
-        world.publish(products, collected, &joined.leaf_vtables, &transport.facts);
+        transport.facts.publish(products, abi, |table| world.prefixes.contains_key(&table), &mut joined.leaf_relays);
+        world.publish(products, collected, &joined.leaf_vtables, &transport.facts, &mut joined.leaf_relays);
     }
 }
 

@@ -1,0 +1,68 @@
+//! Diagnostic-only projection of an attempted factory or constructor proof.
+use super::*;
+use ir_analysis::codeptr::flow::fresh::Rejection;
+use std::fmt::Write;
+
+pub(super) fn candidate(body: &Body) -> Option<At> {
+    body.exits.iter().find_map(|&exit| {
+        let path = body.conditional.get(&At::end(exit))?;
+        let Base::Result(block, _) = path.base else { return None };
+        Some(At::end(block))
+    }).or_else(|| body.direct_tails.first().copied().map(At::end))
+}
+
+pub(super) fn helper_body(item: &CatalogEntry) -> Result<&Body, &'static str> {
+    let row = &item.wire;
+    let body = item.flow.as_ref().ok_or(item.flow_rejection)?;
+    if row.failure.is_some() { Err("load_failure") }
+    else if row.unmodeled_here { Err("load_unmodeled") }
+    else if row.effects.host_observer { Err("load_host_observer") }
+    else if row.direct_inputs_incomplete { Err("inputs_incomplete") }
+    else if row.effects_mode.is_some() || row.returns_mode.is_some() { Err("mode_dependent") }
+    else if row.proved_receipt { Err("proved_receipt") }
+    else if row.declared_here { Err("declared_body") }
+    else if body.exits.is_empty() { Err("no_exit") }
+    else if body.blocks.len() > 512 { Err("blocks_limit") }
+    else { Ok(body) }
+}
+
+fn observer(line: &mut String, item: &CatalogEntry, catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>) {
+    let row = &item.wire;
+    if let Some(site) = row.unknown_sites.read.iter().chain(&row.unknown_sites.write)
+        .filter(|s| matches!(s.cause, crate::UnknownCause::UnknownCall | crate::UnknownCause::UnresolvedTransfer | crate::UnknownCause::UnmodeledInstruction))
+        .min_by_key(|s| (s.block, s.op, s.cause)) {
+        let _ = write!(line, " observer={} bb{}", site.cause.as_str(), site.block);
+        if let Some(pc) = site.source { let _ = write!(line, " pc={pc}"); }
+        if let Some((_, target)) = item.direct.iter().find(|(b, _)| b.0 == site.block) {
+            let _ = write!(line, " target={:#x}", target.pc);
+        }
+        return;
+    }
+    if let Some(&(block, target)) = item.direct.iter().find(|(_, a)| indices.get(a).is_some_and(|&i| catalog[i].wire.effects.host_observer)) {
+        let _ = write!(line, " observer=callee bb{} target={:#x}", block.0, target.pc);
+        return;
+    }
+    let flags = &row.effects;
+    let cause = if row.unmodeled { "unmodeled" } else if flags.unresolved_indirect { "unresolved_transfer" }
+        else if flags.unknown_call { "unknown_call" } else if flags.barrier { "barrier" }
+        else if flags.device_read || flags.device_write { "device_access" } else if flags.trap { "trap" }
+        else if flags.arch_host_observer { "architectural" } else { "opaque_effect" };
+    let _ = write!(line, " observer={cause}");
+}
+
+pub(super) fn describe(lane: &str, reject: Rejection, catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>) -> String {
+    let Rejection { owner, at, reason, callee } = reject;
+    let mut line = format!("{lane} {reason} owner={:#x} bb{}", owner.pc, at.block.0);
+    if at.index != usize::MAX { let _ = write!(line, ":{}", at.index); }
+    if let Some(block) = indices.get(&owner).and_then(|&i| catalog[i].flow.as_ref()).and_then(|b| b.blocks.get(at.block.0 as usize)) {
+        let pc = if at.index == usize::MAX { block.call_source }
+            else { block.stores.iter().find(|s| s.index == at.index).and_then(|s| s.source) };
+        if let Some(pc) = pc { let _ = write!(line, " pc={:#x}", pc.pc); }
+    }
+    if let Some(callee) = callee { let _ = write!(line, " callee={:#x}", callee.pc); }
+    if matches!(reason, "load_host_observer" | "constructor_host_observer")
+        && let Some(&i) = indices.get(&callee.unwrap_or(owner)) {
+        observer(&mut line, &catalog[i], catalog, indices);
+    }
+    line
+}

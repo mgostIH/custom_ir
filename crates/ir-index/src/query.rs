@@ -52,6 +52,7 @@ pub(super) struct WitnessOptions {
     pub(super) direction: Direction,
     pub(super) offset: Option<i128>,
     pub(super) selector_breakdown: bool,
+    pub(super) by_loss: bool,
     pub(super) open_only: bool,
 }
 
@@ -212,7 +213,9 @@ impl Index {
                 if arg.is_some() {
                     return Err("--open-breakdown takes no argument".into());
                 }
-                open_breakdown::write(self, options.witnesses.cap(5), options.json, &mut out)
+                if options.witnesses.by_loss {
+                    open_breakdown::by_loss::write(self, options.witnesses.cap(5), options.json, &mut out)
+                } else { open_breakdown::write(self, options.witnesses.cap(5), options.json, &mut out) }
             }
             "--explain-unknown" => {
                 let functions = names.indexed_functions();

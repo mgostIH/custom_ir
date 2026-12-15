@@ -27,9 +27,11 @@ impl MethodEffects {
 
 impl Walk<'_, '_> {
     pub(super) fn call<'a>(&mut self, id: BlockId, state: &mut State, depth: u8,
-        load: &mut impl FnMut(Address) -> Option<(&'a Body, Function)>) -> Option<()> {
-        if state.slot.is_some() || depth >= 5 { return None; }
+        load: &mut impl FnMut(Address) -> Result<(&'a Body, Function), &'static str>) -> Option<()> {
+        self.point = At::end(id);
+        if state.slot.is_some() { return None; }
         let block = &self.body.blocks[id.0 as usize];
+        if depth >= 5 { return self.reject("call_depth", block.callee.or(state.method)); }
         let callee = match block.callee {
             Some(target) => target,
             // A virtual call needs the same full effect proof as a direct
@@ -41,13 +43,13 @@ impl Walk<'_, '_> {
         let hidden = self.hidden || state.spill.is_some();
         if self.hidden {
             let Term::Call { continuation, .. } = &self.trace.f.blocks[id.0 as usize].term else { return None };
-            if !matches!(self.stack.as_ref()?.entry[continuation.block.0 as usize], Sp::Exact(sp) if sp <= 0) { return None; }
+            if !matches!(self.stack.as_ref()?.entry[continuation.block.0 as usize], Sp::Exact(sp, false) if sp <= 0) { return None; }
         }
         if let Some((cell, _)) = state.spill {
             let Term::Call { continuation, .. } = &self.trace.f.blocks[id.0 as usize].term else { return None };
             let stack = self.stack.as_ref()?;
             let next = continuation.block.0 as usize;
-            let Sp::Exact(sp) = stack.entry[next] else { return None };
+            let Sp::Exact(sp, false) = stack.entry[next] else { return None };
             if cell.start() < sp || stack.outgoing[next].intersects(cell) { return None; }
         }
         let live = state.registers.values().any(|v| v.alias());
@@ -66,29 +68,35 @@ impl Walk<'_, '_> {
             // generation. Discard tests, since machine flags may change.
             state.registers.clear();
         } else {
-            let (body, f) = load(callee)?;
+            let (body, f) = match load(callee) {
+                Ok(helper) => helper,
+                Err(reason) => return self.reject(reason, Some(callee)),
+            };
             if body.blocks.is_empty() || f.blocks.len() != body.blocks.len() || body.blocks.len() > 512
                 || !body.blocks[0].predecessors.is_empty() { return None; }
             let trace = Local { f: &f, abi, defs: definitions(&f), pred: Vec::new(), params: OnceCell::new() };
-            let mut child = Walk { owner: callee, env: self.env, trace, body, stack: None, frame: self.frame, hidden, work: self.work };
+            let mut child = Walk { owner: callee, env: self.env, trace, body, stack: None, frame: self.frame, hidden,
+                work: self.work, rejection: self.rejection, point: At::end(BlockId(0)) };
             if hidden { child.recover_stack()?; }
-            state.object.include(Conditions { stack_frame: hidden || body.assumes_private_frame, ..Default::default() });
+            if body.frame_conditions.open_call_preservation { return child.reject("conditional_frame", None); }
+            state.object.include(Conditions { stack_frame: hidden || body.frame_conditions.stack_frame, ..Default::default() });
             let mut pending = vec![(BlockId(0), State { object: state.object.clone(), method: None,
                 registers: std::mem::take(&mut state.registers), values: BTreeMap::new(), slot: None,
                 spill: None, success: state.success })];
             let mut result: Option<MethodEffects> = None;
             let mut visits = 0usize;
             while let Some((at, mut borrowed)) = pending.pop() {
+                child.point = At::end(at);
                 visits += 1;
-                if visits > 1024 { return None; }
+                if visits > 1024 { return child.reject("visit_limit", None); }
                 let b = &f.blocks[at.0 as usize];
                 if !b.params.is_empty() || body.blocks[at.0 as usize].unresolved_tail { return None; }
-                child.block(at, &mut borrowed, None)?;
+                child.block(at, &mut borrowed, None).or_else(|| child.reject("unsupported_use", None))?;
                 if body.exits.contains(&at) {
                     if hidden && child.stack.as_ref()?.exit_sp(&child.trace, at)? != i64::from(abi.call_return_stack_adjust) {
                         return None;
                     }
-                    if borrowed.spill.is_some() { return None; }
+                    if borrowed.spill.is_some() { return child.reject("spill_live_at_exit", None); }
                     if let Some(summary) = &mut result { summary.join(borrowed)?; }
                     else { result = Some(MethodEffects { object: borrowed.object, registers: borrowed.registers }); }
                     continue;

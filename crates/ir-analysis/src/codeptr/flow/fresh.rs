@@ -47,10 +47,25 @@ pub enum Source {
     Factory(ObjectState),
 }
 
+/// One failed proof path. This is diagnostic only; successful paths still
+/// participate in exactly the same must checks as before.
+#[derive(Clone, Copy, Debug)]
+pub struct Rejection {
+    pub owner: Address,
+    pub at: At,
+    pub reason: &'static str,
+    pub callee: Option<Address>,
+}
+
 #[derive(Default)]
 pub struct Certificates {
+    pub rejection: Option<Rejection>,
+    /// First failed operation for each distinct allocation call in the caller.
+    pub rejected_births: Vec<(BlockId, Rejection)>,
     pub forwarded: Option<Forwarded>,
     pub returned: Option<ObjectState>,
+    /// Local allocation calls supplying the certified non-null exits.
+    pub returned_births: Vec<BlockId>,
     pub reads: BTreeMap<At, ObjectState>,
     pub exclusive_receivers: Vec<(BlockId, Conditions)>,
     pub exclusive_results: Vec<(BlockId, Conditions)>,
@@ -166,17 +181,36 @@ struct Walk<'a, 'e> {
     /// it, including a stack argument read, must stop the proof.
     hidden: bool,
     work: usize,
+    rejection: &'a std::cell::Cell<Option<Rejection>>,
+    point: At,
 }
 
 impl Walk<'_, '_> {
+    fn reject<T>(&self, reason: &'static str, callee: Option<Address>) -> Option<T> {
+        if self.rejection.get().is_none() {
+            self.rejection.set(Some(Rejection { owner: self.owner, at: self.point, reason, callee }));
+        }
+        None
+    }
+
     fn recover_stack(&mut self) -> Option<&Stack> {
         if self.frame != FrameContract::AbiPrivateLocals { return None; }
         if self.stack.is_none() {
             let order: Vec<_> = (0..self.body.blocks.len()).map(|i| BlockId(i as u32)).collect();
             self.trace.pred = self.body.blocks.iter().map(|b| b.predecessors.clone()).collect();
-            self.stack = Stack::recover(&self.trace, &order, &|_, _| None);
+            match Stack::recover(&self.trace, &order, &|_, _| None) {
+                Ok(stack) => self.stack = Some(stack),
+                Err(reason) => return self.reject(reason, None),
+            }
         }
         self.stack.as_ref()
+    }
+
+    fn private_cell(&self, at: At, cell: Interval) -> Option<()> {
+        if let Some((_, reason)) = self.stack.as_ref()?.private_failure(self.trace.abi, at, cell) {
+            return self.reject(reason, None);
+        }
+        Some(())
     }
 
     fn cell(&self, address: &Operand, width: Width) -> Option<Interval> {
@@ -186,8 +220,8 @@ impl Walk<'_, '_> {
     fn disjoint(&self, address: &Operand, width: Width, state: &State) -> Option<()> {
         if !self.hidden && state.spill.is_none() { return Some(()); }
         let region = self.cell(address, width)?;
-        if self.hidden && region.end() > i64::from(self.trace.abi.call_return_stack_adjust) { return None; }
-        if state.spill.is_some_and(|(slot, _)| slot.overlaps(region)) { return None; }
+        if self.hidden && region.end() > i64::from(self.trace.abi.call_return_stack_adjust) { return self.reject("hidden_home", None); }
+        if state.spill.is_some_and(|(slot, _)| slot.overlaps(region)) { return self.reject("spill_overlap", None); }
         Some(())
     }
 
@@ -243,7 +277,7 @@ impl Walk<'_, '_> {
             let cell = self.cell(addr, access.width)?;
             if cell.end() > i64::from(self.trace.abi.call_return_stack_adjust) { return None; }
             if e.publications.iter().any(|p| p.buffer_offset.is_some()) && cell.start() < 0 {
-                self.stack.as_ref()?.private(self.trace.abi, at, cell).ok()?;
+                self.private_cell(at, cell)?;
             }
             state.object.include(Conditions { stack_frame: true, ..Default::default() });
             return Some(None);
@@ -308,7 +342,7 @@ impl Walk<'_, '_> {
                         let cell = stack.interval(&self.trace, &write.args[0], width)?;
                         let Term::Call { continuation, .. } = &self.trace.f.blocks[id.0 as usize].term else { return None };
                         let next = continuation.block.0 as usize;
-                        let Sp::Exact(sp) = stack.entry[next] else { return None };
+                        let Sp::Exact(sp, false) = stack.entry[next] else { return None };
                         if cell.end() > 0 || cell.start() < sp || stack.outgoing[next].intersects(cell)
                             || stack.exposed[id.0 as usize] != i
                             || !block.call_setup(&self.trace, id, i + 1, stack, sp) { return None; }
@@ -326,7 +360,7 @@ impl Walk<'_, '_> {
             }
         };
         if !object.origin.valid_for(self.trace.abi) { return None; }
-        object.include(Conditions { stack_frame: self.body.assumes_private_frame, ..Default::default() });
+        object.include(self.body.frame_conditions);
         if slot.is_none() { registers.insert(RegId(object.origin.register), Value::Pointer(0)); }
         let success = !object.origin.nullable && slot.is_none();
         Some(State { object, method: None, registers, values: BTreeMap::new(), slot, spill: None, success })
@@ -336,11 +370,12 @@ impl Walk<'_, '_> {
         let width = self.trace.abi.pointer_width;
         let b = &self.trace.f.blocks[id.0 as usize];
         state.method = None;
-        self.work = self.work.checked_sub(1 + b.insts.len())?;
+        self.work = self.work.checked_sub(1 + b.insts.len()).or_else(|| self.reject("walk_work", None))?;
         for (index, inst) in b.insts.iter().enumerate() {
             let at = At { block: id, index };
+            self.point = at;
             if let Some((cell, _)) = state.spill {
-                self.stack.as_ref()?.private(self.trace.abi, at, cell).ok()?;
+                self.private_cell(at, cell)?;
             }
             let arg = |i| inst.args.get(i).and_then(|a| state.value(a));
             let derived = || inst.args.iter().any(|a| state.value(a).is_some_and(Value::alias));
@@ -367,12 +402,13 @@ impl Walk<'_, '_> {
                             self.cell(&inst.args[0], width)
                         };
                         let Some(cell) = cell else {
-                            if alias != Value::Pointer(0) || self.hidden || state.spill.is_some() { return None; }
-                            self.publish(state, at)?;
+                            if alias != Value::Pointer(0) || self.hidden || state.spill.is_some() { return self.reject("escape", None); }
+                            self.publish(state, at).or_else(|| self.reject("escape", None))?;
                             continue;
                         };
-                        self.stack.as_ref()?.private(self.trace.abi, at, cell).ok()?;
-                        if cell.end() > 0 || state.spill.is_some_and(|(prev, _)| prev != cell) { return None; }
+                        self.private_cell(at, cell)?;
+                        if cell.end() > 0 { return self.reject("positive_home_spill", None); }
+                        if state.spill.is_some_and(|(prev, _)| prev != cell) { return self.reject("multiple_spills", None); }
                         state.object.include(Conditions { stack_frame: true, ..Default::default() });
                         state.spill = Some((cell, alias));
                     } else if let Some(slot) = state.slot {
@@ -449,7 +485,8 @@ impl Walk<'_, '_> {
             }
         }
         if let Some((cell, _)) = state.spill {
-            self.stack.as_ref()?.private(self.trace.abi, At { block: id, index: b.insts.len() }, cell).ok()?;
+            self.point = At::end(id);
+            self.private_cell(At { block: id, index: b.insts.len() }, cell)?;
         }
         Some(())
     }
@@ -460,12 +497,23 @@ impl Walk<'_, '_> {
 #[allow(clippy::too_many_arguments)]
 pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, frame: FrameContract,
     env: &Environment<'_>, source: impl Fn(Address) -> Option<Source>, preserves: impl Fn(Address, RegId) -> bool,
-    mut load: impl FnMut(Address) -> Option<(&'a Body, Function)>) -> Certificates {
+    mut load: impl FnMut(Address) -> Result<(&'a Body, Function), &'static str>) -> Certificates {
     let mut out = Certificates::default();
     if f.blocks.len() != body.blocks.len() || f.blocks.len() > 512 { return out; }
     let trace = Local { f, abi, defs: definitions(f), pred: Vec::new(), params: OnceCell::new() };
-    let mut walk = Walk { owner, env, trace, body, stack: None, frame, hidden: false, work: 32768 };
+    let rejection = std::cell::Cell::new(None);
+    let mut walk = Walk { owner, env, trace, body, stack: None, frame, hidden: false, work: 32768,
+        rejection: &rejection, point: At::end(BlockId(0)) };
+    let mut seed = None;
+    let mut forwarded_birth = None;
     let mut exits = BTreeMap::new();
+    let null_exit = |exit: BlockId, register: u16| {
+        f.blocks[exit.0 as usize].insts.iter().rev().find(|inst|
+            matches!(inst.op, Op::WriteReg(r, _) if r.0 == register)
+                || MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber)
+            .is_some_and(|inst| matches!(inst.op, Op::WriteReg(_, w) if w == abi.pointer_width)
+                && matches!(&inst.args[0], Operand::Imm(k) if k.low_u64() == 0))
+    };
     let edges: Vec<Vec<_>> = body.blocks.iter().map(|b| b.predecessors.iter().map(|p| p.0 as usize).collect()).collect();
     let repeated: BTreeSet<_> = crate::module::components::callee_first(&edges).into_iter()
         .filter(|scc| scc.len() > 1 || edges[scc[0]].contains(&scc[0])).flatten().collect();
@@ -474,25 +522,40 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
         let Term::Call { continuation, .. } = &f.blocks[n].term else { continue };
         let Some(callee) = block.callee else { continue };
         let Some(birth) = source(callee) else { continue };
+        walk.point = At::end(id);
+        if let Some((previous, _)) = seed.replace((id, callee)) && let Some(failure) = rejection.take() {
+            out.rejected_births.push((previous, failure));
+        }
+        if body.frame_conditions.open_call_preservation {
+            walk.reject::<()>("conditional_frame", Some(callee));
+            continue;
+        }
         if !matches!(birth, Source::Factory(_)) && let Some(mut summary) = forward::prove(&walk.trace, body, id, callee, birth.clone(), &preserves) {
             // A normal-return restore may depend on the callee's private frame.
             summary.conditions.stack_frame |= summary.conditions.open_call_preservation && frame == FrameContract::AbiPrivateLocals;
             out.forwarded = Some(summary);
+            forwarded_birth = Some(id);
         }
-        if repeated.contains(&n) { continue; }
-        if matches!(birth, Source::Declared(Allocation::AlignedOut { .. })) && walk.recover_stack().is_none() { continue; }
-        let Some(state) = walk.start(id, callee, birth) else { continue };
+        if repeated.contains(&n) { walk.reject::<()>("repeated_birth", Some(callee)); continue; }
+        if matches!(birth, Source::Declared(Allocation::AlignedOut { .. })) && walk.recover_stack().is_none() {
+            walk.reject::<()>("no_sp_base", Some(callee));
+            continue;
+        }
+        let Some(state) = walk.start(id, callee, birth) else { walk.reject::<()>("forward_failed", Some(callee)); continue };
         if state.exclusive(abi.results.first()) {
             out.exclusive_results.push((id,state.object.conditions));
         }
+        let birth_id = id;
         let mut paths = vec![(id, continuation, state)];
         while let Some((prev, edge, mut state)) = paths.pop() {
             let id = edge.block;
             let b = &f.blocks[id.0 as usize];
-            if repeated.contains(&(id.0 as usize)) { continue; }
-            let Some(join) = join::enter(f, body, abi, prev, edge, &mut state) else { continue };
+            walk.point = At::end(id);
+            if repeated.contains(&(id.0 as usize)) { walk.reject::<()>("loop_carried", None); continue; }
+            let Some(join) = join::enter(f, body, abi, prev, edge, &mut state) else { walk.reject::<()>("join_failed", None); continue };
             if !matches!(join, join::Join::Continue) { state.success = false; }
-            if walk.block(id, &mut state, Some(&mut out)).is_none() { continue; }
+            if walk.block(id, &mut state, Some(&mut out)).is_none() { walk.reject::<()>("unsupported_use", None); continue; }
+            walk.point = At::end(id);
             if let join::Join::NonNull(next) = join {
                 state.success = true;
                 paths.push((id, next, state));
@@ -500,7 +563,10 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             }
             if body.exits.contains(&id) {
                 let Some(&reg) = abi.results.first() else { continue };
-                if state.slot.is_some() || state.spill.is_some() || state.registers.get(&reg) != Some(&Value::Pointer(0)) { continue; }
+                if state.slot.is_some() || state.spill.is_some() || state.registers.get(&reg) != Some(&Value::Pointer(0)) {
+                    if !null_exit(id, reg.0) { walk.reject::<()>("return_alias", None); }
+                    continue;
+                }
                 let mut object = state.object;
                 let Some(aliases) = state.registers.iter().filter(|(r, v)| **r != reg && v.alias())
                     .try_fold(0u64, |mask, (r, _)| Some(mask | 1u64.checked_shl(r.0.into())?)) else { continue };
@@ -508,7 +574,7 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
                 object.origin.register = reg.0;
                 object.origin.depth += 1;
                 for (stamp, _) in &mut object.stamps { stamp.register = reg.0; }
-                exits.insert(id, object);
+                exits.insert(id, (birth_id, object));
                 continue;
             }
             match &b.term {
@@ -519,6 +585,7 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
                         out.exclusive_receivers.push((id,state.object.conditions));
                     }
                     if walk.call(id, &mut state, 0, &mut load).is_some() { paths.push((id, continuation, state)); }
+                    else { walk.reject::<()>("call_unverified", body.blocks[id.0 as usize].callee); }
                 }
                 Term::Jump(edge) => paths.push((id, edge, state)),
                 Term::BranchIf { cond, yes, no } if yes.block != no.block => {
@@ -537,19 +604,38 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             }
         }
     }
-    let Some(mut object) = exits.values().next().cloned() else { return out };
-    if !object.origin.valid_for(abi) || exits.values().any(|value| *value != object)
+    if let Some((last, _)) = seed && let Some(failure) = rejection.take() {
+        out.rejected_births.push((last, failure));
+    }
+    // A symbolic extent or retry loop can preclude the concrete walk even
+    // though this exact call already supplied a valid forwarding certificate.
+    if let Some(birth) = forwarded_birth {
+        out.rejected_births.retain(|&(id, _)| id != birth);
+    }
+    out.rejection = out.rejected_births.first().map(|&(_, failure)| failure).or_else(|| {
+        if forwarded_birth.is_some() { return None; }
+        let (block, callee, reason) = match seed {
+            Some((b, c)) => (b, Some(c), "forward_failed"),
+            None => (BlockId(0), None, "no_seed"),
+        };
+        Some(Rejection { owner, at: At::end(block), reason, callee })
+    });
+    let Some((_, object)) = exits.values().next() else { return out };
+    if !object.origin.valid_for(abi) || exits.values().any(|(_, value)| value != object)
         || body.blocks.iter().enumerate().any(|(i, b)| b.unresolved_tail
             || matches!(f.blocks[i].term, Term::IndirectJump { .. }) && !body.exits.contains(&BlockId(i as u32))) { return out; }
+    let mut nullable = object.origin.nullable;
     for &exit in &body.exits {
         if exits.contains_key(&exit) { continue; }
-        let zero = f.blocks[exit.0 as usize].insts.iter().rev().find(|inst|
-            matches!(inst.op, Op::WriteReg(r, _) if r.0 == object.origin.register)
-                || MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber);
-        if !zero.is_some_and(|inst| matches!(inst.op, Op::WriteReg(_, w) if w == abi.pointer_width)
-            && matches!(&inst.args[0], Operand::Imm(k) if k.low_u64() == 0)) { return out; }
-        object.origin.nullable = true;
+        if !null_exit(exit, object.origin.register) { return out; }
+        nullable = true;
     }
+    out.returned_births.extend(exits.values().map(|(birth, _)| *birth));
+    out.returned_births.sort_unstable();
+    out.returned_births.dedup();
+    let (_, mut object) = exits.into_values().next().expect("non-null exit");
+    object.origin.nullable = nullable;
+    out.rejection = None;
     out.returned = Some(object);
     out
 }

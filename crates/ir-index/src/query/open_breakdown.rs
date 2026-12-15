@@ -9,6 +9,8 @@ use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 use ir_analysis::Pc;
 use serde::Serialize;
 
+pub(super) mod by_loss;
+
 use crate::{Completeness, FunctionSummary, Index, IndirectRecord, OriginKind, SiteKind, SiteOrigin, UnknownCause};
 
 #[derive(Clone, Copy)]
@@ -324,6 +326,7 @@ impl Facts {
         if let Some(d) = f.diagnostics.iter().map(String::as_str).chain(f.failure.as_deref())
             .filter(|d| !d.starts_with(crate::VIA_CALL_TRUNCATED)
                 && !d.starts_with(crate::flow_loss::PREFIX)
+                && !d.starts_with("return-site-encoding ") && !d.starts_with("stack-reject ") && !d.starts_with("factory-reject ")
                 && !d.starts_with("type analysis is partial: callee type constraints") && blocked(d))
             .min()
         {
@@ -445,12 +448,59 @@ mod tests {
     const LOCAL_TRANSFER: &str = "[observed call abi prepared=() read-after=() @ 0x1000/ctx0/b0.term (guest 0x1030/ctx0)]";
 
     #[test]
+    fn loss_keys_do_not_coalesce_owners_receivers_or_exact_budget_tags() -> io::Result<()> {
+        let entry = Pc(0, 0x1000);
+        let mut f = FunctionSummary { entry, ..Default::default() };
+        let mut rows = Vec::new();
+        for (i, (owner, receiver, tag)) in [(entry, "entry:r1", "work"), (entry, "entry:r2", "work"),
+            (entry, "result:bb1:r0", "work"), (entry, "entry:r1", "stack_search"), (Pc(0, 0x2000), "entry:r1", "work")].into_iter().enumerate() {
+            let mut s = dispatch(0);
+            s.source = Some(Pc(0, 0x1050-i as u64));
+            let mut loss = crate::FlowLoss::limited(&s, owner, tag);
+            loss.receiver = Some(receiver.into());
+            if i == 1 {
+                loss.coordinate = Some(0x4300);
+                loss.publications = 3;
+            }
+            f.diagnostics.push(loss.encode());
+            // Duplicate diagnostic keys must keep the original first frontier.
+            f.diagnostics.push(crate::FlowLoss::limited(&s, owner, "providers").encode());
+            rows.push(s);
+        }
+        rows.push(site(SiteOrigin::Unclassified));
+        f.indirect_sites = Some(rows);
+        let index = Index { functions: vec![f], ..Default::default() };
+        let mut bytes = Vec::new();
+        by_loss::write(&index, 1, true, &mut bytes)?;
+        let result: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let groups = result["groups"].as_array().expect("groups");
+        assert_eq!(groups.len(), 5);
+        let two = groups.iter().find(|g| g["count"] == 2).expect("entry register family");
+        assert_eq!(two["examples"][0]["site_pc"], serde_json::json!([0, 0x104f]));
+        assert_eq!(two["transfer_shape"], "vptr_slot");
+        assert_eq!(two["owner_relation"], "consumer");
+        assert!(groups.iter().any(|g| g["owner_relation"] == "frontier"));
+        assert!(groups.iter().any(|g| g["receiver_kind"] == "result"));
+        assert!(groups.iter().any(|g| g["budget"] == "stack_search"));
+        assert!(groups.iter().any(|g| g["blocker"] == "no_diagnostic" && g.get("budget").is_none()));
+        let frontier = &two["examples"][0]["frontier"];
+        assert_eq!(frontier["coordinate"], 0x4300);
+        assert_eq!(frontier["publications"], 3);
+        bytes.clear();
+        by_loss::write(&index, 1, false, &mut bytes)?;
+        let text = std::str::from_utf8(&bytes).expect("text");
+        assert!(text.contains("receiver=entry:r2 coordinate=0x4300 publications=3"), "{text}");
+        assert!(!text.contains("publications=0"));
+        Ok(())
+    }
+
+    #[test]
     fn site_budget_does_not_make_another_transfer_locally_incomplete() {
         let first = site(SiteOrigin::Unclassified);
         let mut second = first.clone();
         second.block = Some(1);
         second.source = Some(Pc(0, 0x1030));
-        let loss = crate::FlowLoss::new(&first, Pc(0, 0x1000), ir_analysis::codeptr::flow::Blocker::BudgetExhausted);
+        let loss = crate::FlowLoss::limited(&first, Pc(0, 0x1000), "work");
         let f = FunctionSummary { entry: Pc(0, 0x1000), indirect_sites: Some(vec![first, second.clone()]),
             diagnostics: vec![loss.encode()], ..Default::default() };
         let index = Index { functions: vec![f], ..Default::default() };

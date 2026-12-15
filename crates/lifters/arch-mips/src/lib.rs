@@ -282,6 +282,13 @@ impl Lifter for Vr4300 {
 }
 
 impl Vr4300 {
+    /// A non-linking jump via the ABI return register, not a proof of its value.
+    pub fn is_return_encoding(source: &SourceInst, link: RegId) -> bool {
+        matches!(source.address.context, MIPS | MIPS_FR1) && source.bytes.len() == 4
+            && matches!(word(&source.bytes).ok().and_then(|w| Control::decode(source.address.pc, w)),
+                Some(Control { target: Target::Register(r), link: None | Some(0), .. }) if r == u32::from(link.0))
+    }
+
     /// Whether this control instruction's delay slot may be annulled.
     /// Non-control instructions have no slot.
     pub fn delay_slot(address: Address, bytes: &[u8]) -> Option<bool> {

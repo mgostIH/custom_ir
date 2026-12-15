@@ -5,6 +5,7 @@ use super::*;
 use crate::{DispatchSlot, DispatchTable, LinkedStamp, Pc, VptrPreservation};
 use crate::ownership::{BoundMethod, FactoryCheck, VptrCall, VptrCheck, VptrTrace};
 use ir_analysis::codeptr::flow::{Block, Projection, Stamp, dispatch_word};
+use ir_analysis::codeptr::flow::fresh::Rejection;
 
 mod lifetime;
 use lifetime::Frame;
@@ -92,6 +93,7 @@ struct Constructor<'a> {
 }
 
 struct Check<'a> {
+    rejection: Option<Rejection>,
     catalog: &'a [CatalogEntry],
     indices: &'a BTreeMap<Address, usize>,
     tables: &'a [u64],
@@ -109,7 +111,31 @@ struct Check<'a> {
     trace: VptrTrace,
 }
 
+#[cfg(test)]
+pub(super) fn oracle_relation(body: &Body, constructor: Option<(&Body, &Block)>, abi: &Abi<'_>,
+    value: Path, exact: bool, receiver: Path) -> Option<bool> {
+    let mut check = Check { rejection: None, catalog: &[], indices: &BTreeMap::new(), tables: &[], methods: &Methods::new(),
+        bindings: &Bindings::new(), this: abi.args[0], args: abi.args, stack: abi.stack_pointer, result: abi.results[0],
+        constructor: constructor.map(|(caller, call)| Constructor { body, caller, call }),
+        width: abi.pointer_width, remaining: MAX_SITE_WORK, conditions: Default::default(),
+        frames: Vec::new(), trace: VptrTrace::default() };
+    match check.projected(body, value, exact, receiver) {
+        Aliasing::Relative(delta) => { assert_eq!(delta, 0); Some(true) }
+        Aliasing::ProvenDisjoint => Some(false),
+        Aliasing::MayAlias => None,
+    }
+}
+
 impl<'a> Check<'a> {
+    fn reject<T>(&mut self, owner: Address, at: At, reason: &'static str, callee: Option<Address>) -> Option<T> {
+        self.rejection.get_or_insert(Rejection { owner, at, reason, callee });
+        None
+    }
+
+    fn describe(&self) -> Option<String> {
+        Some(rejection::describe("immutable", self.rejection?, self.catalog, self.indices))
+    }
+
     fn item(&self, owner: Address) -> Option<&'a CatalogEntry> {
         self.catalog.get(*self.indices.get(&owner)?)
     }
@@ -376,6 +402,16 @@ impl<'a> Check<'a> {
         row.method_eligible(membership).then_some(())
     }
 
+    fn eligible_at(&mut self, owner: Address, id: BlockId, target: Address, table: Option<u64>) -> Option<()> {
+        if self.eligible(target, table).is_some() { return Some(()); }
+        let reason = match self.item(target) {
+            None => "no_export_summary",
+            Some(item) if item.wire.effects.arch_host_observer => "constructor_host_observer",
+            Some(_) => "method_ineligible",
+        };
+        self.reject(owner, At::end(id), reason, Some(target))
+    }
+
     // Input liveness cannot rule out an untouched lane forwarded to a
     // nested transfer, nor can it establish that a destructor is harmless.
     fn unused(callee: Option<&CatalogEntry>, r: RegId) -> bool {
@@ -433,7 +469,7 @@ impl<'a> Check<'a> {
                 return Some(Targets::Initialize(target));
             }
             let member = table.filter(|_| this == Some(0)).map(|t| t.base);
-            self.eligible(target, member)?;
+            self.eligible_at(owner, id, target, member)?;
             self.trace.push(VptrCall::Direct { owner: owner.into(), block: id.0, source: b.call_source?.into(),
                 target: target.into(), tail: body.direct_tails.contains(&id), receiver: this, table: member })?;
             return Some(Targets::Method(target));
@@ -455,7 +491,7 @@ impl<'a> Check<'a> {
         if slot < 2 { return Some(Targets::Retire); }
         let &target = self.methods.get(&(table.base, slot))?;
         if !read.accepts(table.base, target, self.width) { return None; }
-        self.eligible(target, Some(table.base))?;
+        self.eligible_at(owner, id, target, Some(table.base))?;
         join_conditions(&mut self.conditions, read.conditions.into());
         self.trace.push(VptrCall::Virtual { owner: owner.into(), block: id.0, source: b.call_source?.into(),
             target: target.into(), table: table.base, slot })?;
@@ -464,6 +500,8 @@ impl<'a> Check<'a> {
 
     fn barrier(&mut self, owner: Address, body: &'a Body, id: BlockId, receiver: Path, table: Option<Table>, depth: usize) -> Option<()> {
         let targets = self.targets(owner, body, id, receiver, table, false)?;
+        #[cfg(test)]
+        if matches!(targets, Targets::Retire) && ignoring(Mutant::Retirement) { return Some(()); }
         match targets {
             Targets::Unrelated => return Some(()),
             Targets::Retire => return self.survives(owner, body, id, receiver),
@@ -472,6 +510,8 @@ impl<'a> Check<'a> {
         }
         self.frames.push(Frame { owner, body, id, receiver, table });
         for (reg, arg, exact) in body.blocks[id.0 as usize].actuals() {
+            #[cfg(test)]
+            if reg != self.this && ignoring(Mutant::Argument) { continue; }
             let delta = match self.projected(body,arg,exact,receiver) {
                 Aliasing::Relative(delta) => delta, Aliasing::ProvenDisjoint => continue,
                 Aliasing::MayAlias if matches!(targets,Targets::Method(target) if self.ignores(target,reg)) => continue,
@@ -509,7 +549,7 @@ impl<'a> Check<'a> {
         // of this signed offset used only for byte-range comparisons.
         let body = self.item(callee)?.flow.as_ref()?;
         if depth == MAX_CALLS { return None; }
-        self.conditions.stack_frame |= body.assumes_private_frame;
+        join_conditions(&mut self.conditions, body.frame_conditions.into());
         let mut receiver = Path::new(Base::Entry(reg));
         receiver.offset = offset;
         for (i, b) in body.blocks.iter().enumerate() {
@@ -534,24 +574,27 @@ impl<'a> Check<'a> {
         let mut seen = BTreeSet::new();
         let mut result = None;
         let mut calls = Vec::new();
-        self.conditions.stack_frame |= body.assumes_private_frame;
+        join_conditions(&mut self.conditions, body.frame_conditions.into());
         'paths: while let Some(id) = pending.pop() {
             if !seen.insert(id) { continue; }
             let b = &body.blocks[id.0 as usize];
             self.charge(b)?;
-            if b.clobber.is_some() || b.unresolved_tail { return None; }
+            if let Some(index) = b.clobber { return self.reject(ctor, At { block: id, index }, "constructor_host_observer", None); }
+            if b.unresolved_tail { return self.reject(ctor, At::end(id), "unresolved_tail", b.callee); }
             if b.callee.is_some() || b.indirect_call {
                 if body.exits.contains(&id) { return None; }
                 calls.push(id);
             }
             for store in b.stores.iter().rev() {
                 if !self.overlap(body, id, store, receiver) { continue; }
-                let addr = store.address?;
-                if addr.base != receiver.base { return None; }
-                let value = store.value?;
-                let Base::Static(table) = value.base else { return None };
+                let at = At { block: id, index: store.index };
+                let Some(addr) = store.address else { return self.reject(ctor, at, "unknown_store", None) };
+                if addr.base != receiver.base { return self.reject(ctor, at, "receiver_alias", None); }
+                let Some(value) = store.value else { return self.reject(ctor, at, "no_stamp", None) };
+                let Base::Static(table) = value.base else { return self.reject(ctor, at, "non_static_table", None) };
                 if addr.index.stride != 0 || addr.offset != offset || store.access.width != self.width || store.access.endian != Endian::Little
-                    || value.offset != 0 || value.index.stride != 0 || self.tables.binary_search(&table).is_err() { return None; }
+                    || value.offset != 0 || value.index.stride != 0 { return self.reject(ctor, at, "stamp_geometry", None); }
+                if self.tables.binary_search(&table).is_err() { return self.reject(ctor, at, "prefix_unvalidated", None); }
                 let writer = Writer::new(ctor, id, store)?;
                 let stamp = *row.receiver_stamps.iter().find(|s| s.offset == offset && s.register == self.this.0
                     && s.writer == ctor.into() && s.store == writer.source.into() && s.table == table)?;
@@ -601,10 +644,17 @@ impl<'a> Check<'a> {
         let body = item.flow.as_ref()?;
         // Constructor selection must hold on every returning path. The
         // lifetime premise cannot justify pruning paths on GOT equality.
-        if row.failure.is_some() || row.static_only_reads() || row.unmodeled_here || row.declared_here || row.proved_receipt_here
-            || row.effects_mode.is_some() || row.returns_mode.is_some() { return None; }
+        let reason = if row.failure.is_some() { Some("analysis_failed") } else if row.static_only_reads() { Some("static_only_reads") }
+            else if row.unmodeled_here { Some("unmodeled") } else if row.declared_here { Some("declared_body") }
+            else if row.proved_receipt_here { Some("proved_receipt") }
+            else if row.effects_mode.is_some() || row.returns_mode.is_some() { Some("mode_dependent") } else { None };
+        if let Some(reason) = reason { return self.reject(owner, At::end(BlockId(0)), reason, None); }
+        if let Some(n) = body.blocks.iter().position(|b| b.unresolved_tail) {
+            let reason = if row.effects.host_observer { "constructor_host_observer" } else { "unresolved_tail" };
+            return self.reject(owner, At::end(BlockId(n as u32)), reason, None);
+        }
         let mut result = None;
-        self.conditions.stack_frame |= body.assumes_private_frame;
+        join_conditions(&mut self.conditions, body.frame_conditions.into());
         for exit in body.returning_paths()? {
             let b = &body.blocks[exit.0 as usize];
             if b.returns_null { continue; }
@@ -618,11 +668,12 @@ impl<'a> Check<'a> {
             let ctor = call.callee?;
             self.trace.push(VptrCall::Return { owner: owner.into(), exit: exit.0, block: def.0,
                 source: call.call_source?.into(), target: ctor.into(), tail })?;
-            let found = if self.item(ctor)?.wire.immutable_constructor() {
-                self.in_constructor(ctor,body,call,|check| check.returned_constructor(ctor, 0))?
+            let Some(target) = self.item(ctor) else { return self.reject(owner, At::end(def), "no_export_summary", Some(ctor)) };
+            let found = if target.wire.immutable_constructor() {
+                self.in_constructor(ctor,body,call,|check| check.returned_constructor(ctor, 0))
             } else {
-                self.factory(ctor, depth + 1)?
-            };
+                self.factory(ctor, depth + 1)
+            }.or_else(|| self.reject(owner, At::end(def), "forward_failed", Some(ctor)))?;
             if result.is_some_and(|s| s != found) { return None; }
             join_conditions(&mut self.conditions, value.conditions.into());
             // Intersect reachability from the definition with reachability
@@ -635,7 +686,10 @@ impl<'a> Check<'a> {
                 if !std::mem::take(&mut live[id.0 as usize]) || id == def { continue; }
                 let b = &body.blocks[id.0 as usize];
                 self.charge(b)?;
-                if b.clobber.is_some() || b.unresolved_tail || b.stores.iter().any(|s| self.overlap(body, id, s, value)) { return None; }
+                if let Some(index) = b.clobber { return self.reject(owner, At { block: id, index }, "constructor_host_observer", None); }
+                if let Some(store) = b.stores.iter().find(|s| self.overlap(body, id, s, value)) {
+                    return self.reject(owner, At { block: id, index: store.index }, "overlap", None);
+                }
                 if b.callee.is_some() || b.indirect_call { calls.push(id); }
                 pending.extend_from_slice(&b.predecessors);
             }
@@ -647,7 +701,7 @@ impl<'a> Check<'a> {
         result
     }
 
-    fn evidence(mut self, owner: Address, site: &IndirectSite, links: &Links<'_>) -> Option<Installation> {
+    fn evidence(&mut self, owner: Address, site: &IndirectSite, links: &Links<'_>) -> Option<Installation> {
         let body = self.item(owner)?.flow.as_ref()?;
         let query = Query::from_site(owner, body, site, self.width, |at| body.conditional.contains_key(&at))?;
         let Base::Load(at) = query.start.value.base else { return None };
@@ -664,7 +718,7 @@ impl<'a> Check<'a> {
         self.conditions = query.start.proof.conditions;
         join_conditions(&mut self.conditions, query.start.value.conditions.into());
         join_conditions(&mut self.conditions, receiver.conditions.into());
-        self.conditions.stack_frame |= body.assumes_private_frame;
+        join_conditions(&mut self.conditions, body.frame_conditions.into());
         let mut pending = vec![at];
         let mut seen = BTreeSet::new();
         let mut installation = None;
@@ -686,13 +740,14 @@ impl<'a> Check<'a> {
                         self.conditions.open_call_preservation = true;
                         Some(OriginProof::Imported((point.block.0, b.call_source?.into()), link))
                     } else {
-                        let item = self.item(callee)?;
+                        let Some(item) = self.item(callee) else { return self.reject(owner, point, "no_export_summary", Some(callee)) };
                         let call = (point.block.0, b.call_source?.into());
                         let (factory, (stamp, writer)) = if item.wire.immutable_constructor() {
-                            (None, self.in_constructor(callee,body,b,|check| check.returned_constructor(callee,receiver.offset))?)
+                            (None, self.in_constructor(callee,body,b,|check| check.returned_constructor(callee,receiver.offset))
+                                .or_else(|| self.reject(owner, point, "constructor_failed", Some(callee)))?)
                         } else {
                             if receiver.offset != 0 { return None; }
-                            let found = self.factory(callee, 0)?;
+                            let found = self.factory(callee, 0).or_else(|| self.reject(owner, point, "no_seed", Some(callee)))?;
                             self.conditions.open_call_preservation = true;
                             (Some(callee.into()), found)
                         };
@@ -701,7 +756,8 @@ impl<'a> Check<'a> {
                 } else if let Some(callee) = b.callee && let Some(arg) = b.argument(self.this)
                     && arg.base == receiver.base && arg.offset == 0 && arg.index.stride == 0
                     && self.item(callee).is_some_and(|f| !f.wire.receiver_stamps.is_empty()) {
-                    let (stamp, writer) = self.in_constructor(callee,body,b,|check| check.final_stamp(callee,receiver.offset))?;
+                    let (stamp, writer) = self.in_constructor(callee,body,b,|check| check.final_stamp(callee,receiver.offset))
+                        .or_else(|| self.reject(owner, point, "constructor_failed", Some(callee)))?;
                     join_conditions(&mut self.conditions, arg.conditions.into());
                     Some(OriginProof::Local { call: (point.block.0, b.call_source?.into()), factory: None, stamp, writer })
                 } else { None };
@@ -732,13 +788,14 @@ impl<'a> Check<'a> {
             }
         }
         let slot = DispatchSlot { offset: query.offset, vptr: Some(receiver.offset) };
-        Some(Installation { origin, barrier, slot, access: query.access, conditions: self.conditions, trace: self.trace })
+        Some(Installation { origin, barrier, slot, access: query.access, conditions: self.conditions, trace: std::mem::take(&mut self.trace) })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::whole) fn publish(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, tables: &[u64],
     products: &mut crate::whole::Products, abi: &Abi<'_>, checks: &mut BTreeMap<Address, FactoryCheck>,
-    bindings: &Bindings) {
+    bindings: &Bindings, notes: &mut BTreeMap<Address, Vec<String>>) {
     if tables.is_empty() { return; }
     let (Some(&this), Some(&result)) = (abi.args.first(), abi.results.first()) else { return };
     let methods = methods(catalog);
@@ -748,14 +805,24 @@ pub(in crate::whole) fn publish(catalog: &[CatalogEntry], indices: &BTreeMap<Add
             || summary.flow.as_ref().is_some_and(|f| f.fresh.is_some() || !f.stamps.is_empty()) { continue; }
         let fuel = MAX_SITE_WORK.min(budget);
         if fuel == 0 { break; }
-        let mut check = Check { catalog, indices, tables, methods: &methods, bindings, this, stack: abi.stack_pointer, result, width: abi.pointer_width,
+        let mut check = Check { rejection: None, catalog, indices, tables, methods: &methods, bindings, this, stack: abi.stack_pointer, result, width: abi.pointer_width,
             args:abi.args, constructor:None, remaining: fuel, conditions: Default::default(), frames: Vec::new(), trace: VptrTrace::default() };
         let observed = check.factory(entry, 0);
         budget -= fuel - check.remaining;
-        let Some((mut stamp, writer)) = observed else { continue };
+        let Some((mut stamp, writer)) = observed else {
+            if let Some(at) = check.item(entry).and_then(|i| i.flow.as_ref()).and_then(rejection::candidate) {
+                check.reject::<()>(entry, at, "forward_failed", None);
+                if let Some(detail) = check.describe() { notes.entry(entry).or_default().push(format!("factory-reject {detail}")); }
+            }
+            continue;
+        };
         // The ordinary solver need not have exported any table for this
         // class. Use only its validated contiguous catalog membership;
         // never lengthen or overlap an already admitted prefix.
+        let mut reject_prefix = |reason: &str| {
+            notes.entry(entry).or_default().push(format!("factory-reject immutable {reason} owner={:#x} bb{}:{} pc={:#x}",
+                writer.owner.pc, writer.at.block.0, writer.at.index, writer.source.pc));
+        };
         let base = stamp.table;
         let existing = products.dispatch_tables.binary_search_by_key(&base, |t| t.base);
         if let Ok(i) = existing {
@@ -764,17 +831,18 @@ pub(in crate::whole) fn publish(catalog: &[CatalogEntry], indices: &BTreeMap<Add
             let table = &products.dispatch_tables[i];
             if !table.matches(abi.pointer_width.bits(), false) || table.targets.iter().enumerate()
                 .any(|(slot, target)| methods.get(&(base, slot as u16)).copied().map(Pc::from) != Some(*target)) {
+                reject_prefix("prefix_unvalidated");
                 continue;
             }
         } else if let Err(i) = existing {
-            if products.dispatch_tables.len() >= crate::dispatch::MAX_TABLES { continue; }
+            if products.dispatch_tables.len() >= crate::dispatch::MAX_TABLES { reject_prefix("table_cap"); continue; }
             let targets = (0..crate::dispatch::MAX_WORDS).map_while(|slot|
                 methods.get(&(base, slot as u16)).copied().map(Pc::from)).collect::<Vec<_>>();
-            if targets.len() < 2 { continue; }
+            if targets.len() < 2 { reject_prefix("prefix_unvalidated"); continue; }
             let layout = DispatchTable { base, bits: abi.pointer_width.bits(), big_endian: false, targets };
-            let Some((_, end)) = layout.geometry() else { continue };
+            let Some((_, end)) = layout.geometry() else { reject_prefix("table_geometry"); continue };
             if i != 0 && products.dispatch_tables[i-1].geometry().is_none_or(|(_, hi)| hi > base)
-                || products.dispatch_tables.get(i).is_some_and(|t| t.base < end) { continue; }
+                || products.dispatch_tables.get(i).is_some_and(|t| t.base < end) { reject_prefix("table_overlap"); continue; }
             products.dispatch_tables.insert(i, layout);
         }
         stamp.returned = true;
@@ -810,9 +878,14 @@ pub(in crate::whole) fn apply(catalog: &[CatalogEntry], indices: &BTreeMap<Addre
                 || row.evidence.linked_table.is_some() || row.evidence.fat_pointer.is_some() || writers >= MAX_WRITERS_PER_FUNCTION
                 || edges >= MAX_FUNCTION_EDGES { continue; }
             let (Some(site), Some(source)) = (site_for(item, row), row.source) else { continue };
-            let check = Check { catalog, indices, tables, methods: &methods, bindings, this, stack: abi.stack_pointer, result, width: abi.pointer_width,
+            let mut check = Check { rejection: None, catalog, indices, tables, methods: &methods, bindings, this, stack: abi.stack_pointer, result, width: abi.pointer_width,
                 args:abi.args, constructor:None, remaining: MAX_SITE_WORK, conditions: CodePtrConditions::default(), frames: Vec::new(), trace: VptrTrace::default() };
-            let Some(Installation { origin, barrier, slot, access, mut conditions, trace }) = check.evidence(owner, site, links) else { continue };
+            let Some(Installation { origin, barrier, slot, access, mut conditions, trace }) = check.evidence(owner, site, links) else {
+                if let Some(block) = row.block && let Some(detail) = check.describe() {
+                    joined.leaf_relays.entry(owner).or_default().push(format!("factory-reject bb{block} {detail}"));
+                }
+                continue;
+            };
             let Some(index) = crate::dispatch::slot_index(slot.offset, abi.pointer_width.bits()) else { continue };
             let (target, table) = match origin {
                 OriginProof::Local { stamp, .. } => {

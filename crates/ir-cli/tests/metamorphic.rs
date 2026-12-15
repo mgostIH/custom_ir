@@ -23,7 +23,7 @@ fn private_reload_is_not_a_stable_definition_after_escape_or_alias() -> Result<(
             for (effect, intact) in [
                 ("write_mem[bv8, le, align=1] %below, 1:bv8".to_owned(), true),
                 ("write_mem[bv8, le, align=1] %slot, 1:bv8".into(), false),
-                (format!("write_reg[0, bv{bits}] %slot"), false),
+                (format!("write_reg[{}, bv{bits}] %slot", abi.args[0].0), false),
                 (format!("write_mem[bv{bits}, le, align=1] %value, 1:bv{bits}"), false),
             ] {
                 let f = parse(&format!("fn @save() -> () {{
@@ -39,7 +39,7 @@ fn private_reload_is_not_a_stable_definition_after_escape_or_alias() -> Result<(
                     done: ret
                 }}"))?;
                 ir_core::verify::verify(&f)?;
-                let body = flow::collect(&f, abi, FrameContract::AbiPrivateLocals, &Provenance::new(), &|_, _| None).ok_or("slice")?;
+                let body = flow::collect(&f, abi, FrameContract::AbiPrivateLocals, &Provenance::new(), &|_, _| None)?;
                 let target = body.blocks[0].target.map(|p| (p.base, p.conditions.stack_frame));
                 assert_eq!(target, intact.then_some((Base::Entry(RegId(reg)), true)), "{f}");
             }

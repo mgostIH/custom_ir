@@ -706,6 +706,35 @@ pub(super) fn summarize(
                 (a word sum without a single field displacement)", selected - delegated_accesses.len()));
         }
         let delegation_truncated = !diagnostics.is_empty();
+        if let Some(sites) = sources.get(&entry) {
+            for (n, body) in f.blocks.iter().enumerate() {
+                let block = BlockId(n as u32);
+                if !matches!(body.term, Term::IndirectJump { .. }) || frame.machine_returns.contains_key(&block) { continue; }
+                let Some([inst]) = sites.get(&Site::Term(block)).map(AsRef::as_ref) else { continue };
+                let encoding = match abi.return_address {
+                    arch_common::ReturnAddress::Stack { context, .. } => inst.address.context == context
+                        && ir_analysis::frame::has_stack_return(abi) && arch_x86::is_return_encoding(&inst.bytes),
+                    arch_common::ReturnAddress::Link { reg, .. } => arch_mips::Vr4300::is_return_encoding(inst, reg),
+                    arch_common::ReturnAddress::Interwork { reg } => reg == arch_gba::LR && arch_gba::is_return_encoding(inst),
+                    arch_common::ReturnAddress::None => false,
+                };
+                if !encoding { continue; }
+                let mut line = format!("return-site-encoding {}", Pc::from(inst.address));
+                let reason = frame.return_rejections.get(&block).copied();
+                if let Some(reason) = reason { let _ = write!(line, " return-reject {reason}"); }
+                else if let Some(bit) = frame.fixed_return_link_bit(block) { let _ = write!(line, " conditional_link_bit={}", u8::from(bit)); }
+                if matches!(reason, Some("escaping_return_slot" | "argument_conflict" | "floor_above_slot"))
+                    && let Some((seed, point)) = frame.return_escape {
+                    let id = match point { Site::Inst(id, _) | Site::Term(id) => id };
+                    let _ = write!(line, " seed={seed} bb{}", id.0);
+                    if let Some(pc) = source(sources, entry, point) { let _ = write!(line, " pc={pc}"); }
+                }
+                if frame.realigned_fallback && matches!(reason, Some("no_web" | "overlap" | "escaping_return_slot" | "argument_conflict" | "floor_above_slot")) {
+                    line.push_str(" realigned_fallback");
+                }
+                diagnostics.push(line);
+            }
+        }
         if let Some(error) = &layout_budget {
             diagnostics.push(format!("partial types: {error}; layouts omitted"));
         }

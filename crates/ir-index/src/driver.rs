@@ -131,6 +131,7 @@ macro_rules! query_usage {
         --indirect-tables [SELECTOR] Code-pointer tables and fields, with owning callers and targets\n    \
         --indirect-sites [TARGET]   Indirect transfers by function; --open-only selects sites without candidates\n    \
         --open-breakdown            Partition open indirect sites by recorded evidence (default 5 examples per bucket)\n    \
+        --by-loss                   Group --open-breakdown by transfer, frontier and budget (--limit N caps examples per group)\n    \
         --witness-limit N          Cap witnesses (default 3; --xrefs caps only possible unbounded overlaps, default 5)\n      \
         --all-witnesses            Show every witness (also with --xrefs and --indirect-tables)\n    \
         Further witness filters (only for --who-touches / --global-struct):\n      \
@@ -407,6 +408,7 @@ impl IndexOptions {
         let mut rest = Vec::new();
         let mut build = false;
         let mut symbols = Vec::new();
+        let mut short_limit = false;
         let mut args = args.into_iter().peekable();
         while let Some(arg) = args.next() {
             let flag = arg.to_str().unwrap_or("");
@@ -533,10 +535,11 @@ impl IndexOptions {
                         return Err("repeated --include-local".into());
                     }
                 }
-                "--all-witnesses" | "--include-possible" | "--selector-breakdown" => {
+                "--all-witnesses" | "--include-possible" | "--selector-breakdown" | "--by-loss" => {
                     let slot = match flag {
                         "--all-witnesses" => &mut result.witnesses.all,
                         "--include-possible" => &mut result.witnesses.include_possible,
+                        "--by-loss" => &mut result.witnesses.by_loss,
                         _ => &mut result.witnesses.selector_breakdown,
                     };
                     if std::mem::replace(slot, true) {
@@ -553,7 +556,8 @@ impl IndexOptions {
                     }
                     result.witnesses.direction = direction;
                 }
-                "--witness-limit" => {
+                "--witness-limit" | "--limit" => {
+                    short_limit |= flag == "--limit";
                     let limit = value()?.to_str().and_then(|s| s.parse().ok())
                         .ok_or("--witness-limit expects a nonnegative decimal limit")?;
                     if result.witnesses.limit.replace(limit).is_some() {
@@ -668,6 +672,10 @@ impl IndexOptions {
         if deps && result.hops.is_some_and(|h| h > 16) { return Err("--field-deps supports at most 16 hops".into()); }
         if !deps && result.hops.is_some() && !result.queries.iter().any(|(q, _)| q == "--touches") {
             return Err("--hops requires --touches or --field-deps".into());
+        }
+        if (result.witnesses.by_loss || short_limit) && !result.queries.iter().any(|(q, _)| q == "--open-breakdown") {
+            let flag = if result.witnesses.by_loss { "--by-loss" } else { "--limit" };
+            return Err(format!("{flag} requires --open-breakdown"));
         }
         let fields = result.queries.iter().any(|(q, _)| q == "--field-accesses");
         if !globals && (result.witnesses.include_possible || result.witnesses.selector_breakdown

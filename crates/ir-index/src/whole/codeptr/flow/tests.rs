@@ -4,8 +4,10 @@ use ir_core::{ast::{ContextId, Op}, provenance::{Provenance, Site, SourceInst}, 
 
 mod fresh;
 mod bounded_domain;
+mod diagnostics;
 mod metamorphic;
 mod ownership;
+mod oracle;
 
 fn at(pc: u64) -> Address { Address { context: ContextId(0), pc } }
 
@@ -15,6 +17,10 @@ fn local(owner: Address, text: &str, _image: &ReadOnlyImage<'_>) -> Result<Catal
 
 fn local_abi(owner: Address, text: &str, abi: &Abi<'_>) -> Result<CatalogEntry, String> {
     let body = parse(&format!("fn @local() -> () {{ entry: {text} }}"))?;
+    Ok(local_function(owner, &body, abi))
+}
+
+fn local_function(owner: Address, body: &ir_core::ast::Function, abi: &Abi<'_>) -> CatalogEntry {
     let mut sources = Provenance::new();
     for (i, b) in body.blocks.iter().enumerate() {
         sources.insert(Site::Term(BlockId(i as u32)), vec![SourceInst {
@@ -29,8 +35,8 @@ fn local_abi(owner: Address, text: &str, abi: &Abi<'_>) -> Result<CatalogEntry, 
         }
     }
     let mut item = CatalogEntry::new(owner, String::new());
-    item.flow = flow::collect(&body, abi, FrameContract::AbiPrivateLocals, &sources, &|_, _| None);
-    Ok(item)
+    item.set_flow(flow::collect(body, abi, FrameContract::AbiPrivateLocals, &sources, &|_, _| None));
+    item
 }
 
 fn collected() -> Collected {
@@ -165,6 +171,7 @@ fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<
             assert_eq!(capped.profile.uncorroborated, 0);
             assert_eq!(capped.records[&owner][0].completeness, Completeness::Open);
             assert!(capped.records[&owner][0].targets.is_empty());
+            assert_eq!(FlowLoss::for_site(&capped.records[&owner][0], &capped.leaf_relays[&owner]).expect("target cap").budget.as_deref(), Some("target_edge_cap"));
             items.get_mut(&owner).expect("reader").facts.sites[0].origin = None;
         }
         resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, Some(loader), &|_| Default::default(), Transport::default());
@@ -1251,6 +1258,36 @@ fn returns_first_argument(item: &mut CatalogEntry) {
 }
 
 #[test]
+fn static_return_normalization_includes_every_exit_premise() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let direct = "write_reg[0, bv64] 0x2000:bv64";
+    let saved = "%saved: bv64 = read_reg[3, bv64]\nwrite_reg[0, bv64] %saved";
+    for (first, second, conditional) in [(direct, direct, false), (direct, saved, true), (saved, direct, true)] {
+        let catalog = [
+            local(at(1), "call 0:bv32, 2:bv64, after
+              after:
+                %q: bv64 = read_reg[0, bv64]
+                write_mem[bv64, le, align=1] 0x2000:bv64, 0x4000:bv64
+                %v: bv64 = read_mem[bv64, le, align=1] %q
+                write_reg[0, bv64] %v
+                ret", &image)?,
+            local(at(2), &format!("write_reg[3, bv64] 0x2000:bv64
+                call 0:bv32, 3:bv64, choose
+              choose:
+                %cond: bv1 = read_reg[19, bv1]
+                br_if %cond, first, second
+              first: {first}
+                ret
+              second: {second}
+                ret"), &image)?,
+        ];
+        let proof = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1))[&0x4000];
+        assert_eq!(proof.conditions.open_call_preservation, conditional, "{first}; {second}");
+    }
+    Ok(())
+}
+
+#[test]
 fn returned_static_address_cannot_hide_a_write_through_an_argument() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     for (arg, overwrite, expected) in [(0x2000, "", vec![]), (0x2008, "", vec![0x4000]),
@@ -1354,6 +1391,56 @@ fn wide_constructor_does_not_self_conflict_past_write_cap() -> Result<(), String
     ];
     let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
     assert_eq!(got.into_keys().collect::<Vec<_>>(), vec![0x4000]);
+    Ok(())
+}
+
+#[test]
+fn affine_frame_after_call_corroborates_dispatch_only_with_preservation() -> Result<(), String> {
+    let owner = at(0x100);
+    let target = at(0x200);
+    let bytes = target.pc.to_le_bytes().repeat(2);
+    let spans = [(0x4000, bytes.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    for (receiver, extra, guarded) in [
+        ("%p", "", false),
+        ("%restored", "", true),
+        ("%p", "write_mem[bv64, le, align=1] %fp, 0:bv64", true),
+    ] {
+        let catalog = [local(owner, &format!("
+            %p: bv64 = read_reg[1, bv64]
+            %sp: bv64 = read_reg[4, bv64]
+            %slot: bv64 = sub %sp, 16:bv64
+            %push: bv64 = sub %sp, 80:bv64
+            write_reg[4, bv64] %push
+            write_reg[5, bv64] %slot
+            write_mem[bv64, le, align=1] %slot, %p
+            call 0:bv32, 0x300:bv64, after
+          after:
+            %fp: bv64 = read_reg[5, bv64]
+            %restored: bv64 = read_mem[bv64, le, align=1] %fp
+            write_mem[bv64, le, align=1] %p, 0x4000:bv64
+            {extra}
+            %table: bv64 = read_mem[bv64, le, align=1] {receiver}
+            %method: bv64 = read_mem[bv64, le, align=1] %table
+            call 0:bv32, %method, done
+          done: ret"), &image)?];
+        let mut reader = collected();
+        let id = BlockId(1);
+        reader.sources.insert(id, owner.into());
+        reader.facts.sites.push(IndirectSite { block: id, transfer: Some(Transfer::Context(owner.context)),
+            conditions: Default::default(), extension: None, origin: None });
+        reader.facts.table_stores.push((Site::Inst(id, 2), 0x4000));
+        let items = BTreeMap::from([(owner, reader), (target, collected())]);
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None,
+            &|_| Default::default(), Transport::default());
+        let row = &joined.records[&owner][0];
+        assert_eq!(row.completeness, Completeness::Corroborated);
+        assert_eq!(row.targets, [target.into()]);
+        assert!(row.evidence.conditions.stack_frame);
+        assert_eq!(row.evidence.conditions.open_call_preservation, guarded);
+    }
     Ok(())
 }
 
@@ -1622,7 +1709,7 @@ fn return_cell_needs_both_call_provenance_and_exact_frame_floor() -> Result<(), 
             sources.insert(site, vec![SourceInst { address: at(pc), bytes: Box::new([0; 5]) }].into());
         }
         let mut item = CatalogEntry::new(at(1), String::new());
-        item.flow = flow::collect(&body, &arch_x86::WIN64, FrameContract::AbiPrivateLocals, &sources, &|_, _| None);
+        item.set_flow(flow::collect(&body, &arch_x86::WIN64, FrameContract::AbiPrivateLocals, &sources, &|_, _| None));
         let catalog = [item, local(at(98), "ret", &image)?];
         let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
         assert_eq!(got.contains_key(&0x4000), admitted, "{distance} {value} {same}");
@@ -2209,7 +2296,7 @@ fn rejected_sourced_tail_is_not_a_write_free_return() -> Result<(), String> {
     sources.insert(Site::Term(BlockId(0)), vec![SourceInst { address: target, bytes: Box::default() }].into());
     for verified in [false, true] {
         let mut helper = CatalogEntry::new(target, String::new());
-        helper.flow = flow::collect(&body, &arch_x86::WIN64, FrameContract::AbiPrivateLocals, &sources, &|_, _| None);
+        helper.set_flow(flow::collect(&body, &arch_x86::WIN64, FrameContract::AbiPrivateLocals, &sources, &|_, _| None));
         if verified { helper.wire.machine_return_sites.push(target.into()); }
         helper.verify_flow_exits();
         let catalog = [local(at(1), "call 0:bv32, 2:bv64, out\nout: ret", &image)?, helper];
@@ -2553,7 +2640,7 @@ fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() ->
             local(at(0x500), "write_mem[bv8, le, align=1] 0x5000:bv64, 1:bv8\nret", &image)?,
         ];
         let disjoint = catalog[5].flow.as_mut().expect("disjoint write");
-        disjoint.assumes_private_frame = true;
+        disjoint.frame_conditions.stack_frame = true;
         disjoint.blocks[0].stores[0].address.as_mut().expect("address").conditions.open_call_preservation = true;
         let location = Location::cell(0x4000, 8, false);
         let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.wire.entry), collected())).collect();

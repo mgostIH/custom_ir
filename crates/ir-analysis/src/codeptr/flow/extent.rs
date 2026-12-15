@@ -79,9 +79,9 @@ impl Stack {
         let extent = lookup(callee, reg)?;
         if abi.callee_saved.contains(&reg) || abi.is_result_register(reg) { return None; }
         let (origin, displacement) = trace.stack_address(arg, &self.reads)?;
-        let Sp::Exact(base) = self.entry[origin] else { return None };
+        let Sp::Exact(base, false) = self.entry[origin] else { return None };
         let region = Interval::new(base.checked_add(displacement)?, extent.bytes, abi.pointer_width)?;
-        let Sp::Exact(floor) = self.entry[continuation.block.0 as usize] else { return None };
+        let Sp::Exact(floor, false) = self.entry[continuation.block.0 as usize] else { return None };
         if !Self::frame_region(abi, region) || region.start() < floor.checked_add(i64::from(abi.call_stack_home))? { return None; }
         let uses = |op: &Op, register| matches!(op, Op::ReadReg(r, _) | Op::WriteReg(r, _) if *r == register)
             || MemoryContract::Normal.register_effect(op) != RegisterEffect::Preserve;

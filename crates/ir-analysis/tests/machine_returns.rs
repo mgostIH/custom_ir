@@ -137,14 +137,17 @@ fn stack_return_requires_entry_slot_and_stack_pop() -> Result<(), String> {
               write_reg[4, bv64] %next
               indirect_jump {context}:bv32, %target
         }}"));
-    for (delta, written, advance, context) in [
-        (8, "", 8, 0),
-        (0, "write_mem[bv64, le, align=8] %slot, 1:bv64", 8, 0),
-        (0, "", 0, 0),
-        (0, "", 8, 1),
+    for (delta, written, advance, context, reason) in [
+        (8, "", 8, 0, "no_web"),
+        (0, "write_mem[bv64, le, align=8] %slot, 1:bv64", 8, 0, "no_web"),
+        (0, "write_mem[bv8, le, align=1] %slot, 1:bv8", 8, 0, "overlap"),
+        (0, "", 0, 0, "wrong_exit_sp"),
+        (0, "", 8, 1, "wrong_context"),
     ] {
         let f = body(delta, written, advance, context)?;
-        assert!(recover(&f, &SYSV)?.machine_returns.is_empty(), "{f}");
+        let frame = recover(&f, &SYSV)?;
+        assert!(frame.machine_returns.is_empty(), "{f}");
+        assert_eq!(frame.return_rejections[&BlockId(0)], reason, "{f}");
     }
     // The slot the call pushed is private under the frame contract: a store
     // through an unrelated pointer leaves it. Without that contract it may not.
@@ -172,6 +175,11 @@ fn stack_return_requires_entry_slot_and_stack_pop() -> Result<(), String> {
     assert_eq!(recover(&below, &SYSV)?.machine_returns.len(), 1, "{below}");
     let above = around_call("add %sp, 16:bv64", "sub %sp2, 24:bv64")?;
     assert!(recover(&above, &SYSV)?.machine_returns.is_empty(), "{above}");
+    assert_eq!(recover(&above, &SYSV)?.return_rejections[&BlockId(1)], "floor_above_slot");
+    let conflict = around_call("sub %sp, 40:bv64\nwrite_reg[7, bv64] %sp", "add %sp2, 32:bv64")?;
+    let frame = recover(&conflict, &SYSV)?;
+    assert_eq!(frame.return_rejections[&BlockId(1)], "argument_conflict");
+    assert_eq!(frame.return_escape, Some(("call_argument", ir_core::provenance::Site::Term(BlockId(0)))));
     Ok(())
 }
 

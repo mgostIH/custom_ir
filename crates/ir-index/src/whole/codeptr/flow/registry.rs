@@ -57,7 +57,7 @@ impl Registry {
             if row.entry.0 != context || row.unmodeled_here || row.effects_mode.is_some()
                 || row.declared || row.proved_receipt || row.effects.arch_host_observer { return None; }
             join_conditions(&mut closure, (world.premises)(owner));
-            closure.stack_frame |= body.assumes_private_frame;
+            join_conditions(&mut closure, body.frame_conditions.into());
             let mut transfers = BTreeMap::new();
             for site in &collected.get(&owner)?.facts.sites {
                 fuel = fuel.checked_sub(1)?;
@@ -122,7 +122,7 @@ impl Registry {
                         let writer = Writer::new(owner, BlockId(i as u32), store)?;
                         let mut conditions = (world.premises)(owner);
                         join_conditions(&mut conditions, addr.conditions.into());
-                        conditions.stack_frame |= body.assumes_private_frame;
+                        join_conditions(&mut conditions, body.frame_conditions.into());
                         let pc = match body.copies.get(&writer.at) {
                             Some(CopySource::Memory(source)) => {
                                 let lane = source.checked_add(cell_addr - base)?;

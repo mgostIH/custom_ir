@@ -71,8 +71,9 @@ fn confined_publications_preserve_only_disjoint_words() -> Result<(), String> {
                 row.preservation(cells, &regions, FrameContract::AbiPrivateLocals)
             }},
             |a| (a == at(1)).then_some(Source::Declared(source)), |_, _| false, |a| {
-                if a == at(2) { Some((&registrar, function(&register).ok()?)) }
-                else if a == at(3) && cell != 0x5100 { Some((&helper, function(&use_cell).ok()?)) } else { None }
+                if a == at(2) { Ok((&registrar, function(&register).map_err(|_| "parse")?)) }
+                else if a == at(3) && cell != 0x5100 { Ok((&helper, function(&use_cell).map_err(|_| "parse")?)) }
+                else { Err("load_failed") }
             });
         let read = result.reads.values().next();
         assert_eq!(read.is_some(), expected.is_some(), "{count} {action} {row:?}");
@@ -540,11 +541,12 @@ fn immutable_requires_opt_in_rtti_and_no_receiver_rebinding() -> Result<(), Stri
         let items = BTreeMap::from([(owner, call)]);
         let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
             &|_| true, &|_| false, None, &|_| Default::default(), &BTreeMap::new(), None, None);
-        for reason in ["target_budget_capped", "join_budget_capped"] {
+        for (reason, tag) in [("target_budget_capped", "target_edge_cap"), ("join_budget_capped", "join_work")] {
             joined.records.get_mut(&owner).expect("row")[0].reason = Some(reason.into());
             immutable::apply(&catalog, &indices, &[0x4000], &mut joined, &items, abi, &Default::default(), &BTreeMap::new());
             let refused = &joined.records[&owner][0];
             assert_eq!(refused.reason.as_deref(), Some(reason));
+            assert_eq!(admission_limit(refused), Some(tag));
             assert!(refused.targets.is_empty() && refused.completeness == Completeness::Open);
             assert_eq!((joined.profile.open, joined.profile.uncorroborated), (1, 0));
         }
@@ -635,6 +637,7 @@ fn local_factory_result_survives_only_non_retiring_virtual_calls() -> Result<(),
     for (enabled, slot, destination, accepted) in [
         (true, 16, "%field", true), (true, 8, "%field", false), (true, 0, "%field", false),
         (true, 16, "%saved", false), (false, 16, "%field", false), (true, 16, "0x9000:bv64", false),
+        (true, 24, "%field", false), (true, 32, "%field", false),
     ] {
         let caller = local_abi(owner, &format!("call 0:bv32, 0x300:bv64, init
           init:
@@ -663,8 +666,18 @@ fn local_factory_result_survives_only_non_retiring_virtual_calls() -> Result<(),
         let mut make = local_abi(factory, "call 0:bv32, 0x200:bv64, made
           made: ret", abi)?;
         make.direct.push((BlockId(0), ctor));
+        if slot == 32 {
+            make.flow.as_mut().expect("body").blocks[1].clobber = Some(0);
+            make.wire.effects.host_observer = true;
+            make.wire.effects.barrier = true;
+        }
         let mut method = local_abi(target, "ret", abi)?;
         method.wire.method_slots.extend([(0x4000, 2), (0x4000, 3)]);
+        if slot == 24 {
+            method.wire.effects.arch_host_observer = true;
+            method.wire.effects.host_observer = true;
+            method.wire.effects.barrier = true;
+        }
         let catalog = [caller, constructor, make, method];
         let indices = catalog.iter().enumerate().map(|(i,f)| (Address::from(f.wire.entry),i)).collect();
         let mut call = collected();
@@ -676,6 +689,13 @@ fn local_factory_result_survives_only_non_retiring_virtual_calls() -> Result<(),
             &|_| true, &|_| false, None, &|_| Default::default(), &BTreeMap::new(), None, None);
         immutable::apply(&catalog, &indices, if enabled { &[0x4000] } else { &[] }, &mut joined, &items, abi, &Default::default(), &BTreeMap::new());
         let row = &joined.records[&owner][0];
+        if slot == 24 {
+            assert!(joined.leaf_relays[&owner].iter().any(|d| d.contains("constructor_host_observer")
+                && d.contains("callee=0x400 observer=barrier")), "{:?}", joined.leaf_relays);
+        } else if slot == 32 {
+            assert!(joined.leaf_relays[&owner].iter().any(|d| d.contains("constructor_host_observer")
+                && d.contains("observer=barrier") && !d.contains("callee=")), "{:?}", joined.leaf_relays);
+        }
         if accepted {
             assert_eq!(row.targets, [target.into()]);
             assert_eq!(row.completeness, Completeness::Corroborated);
@@ -1056,6 +1076,41 @@ fn linked_only_rtti_requires_opt_in_not_a_local_table() -> Result<(), String> {
     let forwarding = &mut catalog[1];
     forwarding.wire.record_returning_tails(forwarding.flow.as_ref().expect("body"));
     assert_eq!(forwarding.wire.returning_tails,[(0,helper.into(),method.into())]);
+    Ok(())
+}
+
+#[test]
+fn callback_cursor_discloses_the_premise_of_a_disjoint_store() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let runs = BTreeMap::new();
+    let owner = at(1);
+    let site = IndirectSite { block: BlockId(1), transfer: Some(Transfer::Context(owner.context)),
+        conditions: Default::default(), extension: None, origin: None };
+    for (slot, conditional) in [("%spill", false), ("%fp", true)] {
+        let catalog = [local(owner, &format!("
+            %sp: bv64 = read_reg[4, bv64]
+            %spill: bv64 = sub %sp, 16:bv64
+            %push: bv64 = sub %sp, 80:bv64
+            write_reg[4, bv64] %push
+            write_reg[5, bv64] %spill
+            write_mem[bv64, le, align=1] %spill, 0x5000:bv64
+            call 0:bv32, 2:bv64, next
+          next:
+            %fp: bv64 = read_reg[5, bv64]
+            %other: bv64 = read_mem[bv64, le, align=1] {slot}
+            %before: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64
+            write_mem[bv64, le, align=1] %before, 0x400:bv64
+            write_mem[bv64, le, align=1] %other, 0:bv64
+            %after: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64
+            %f: bv64 = read_mem[bv64, le, align=1] %after
+            call 0:bv32, %f, done
+          done: ret"), &image)?];
+        let world = test_world(&catalog, &image, &runs);
+        let observed = writers::Observed::build(&world, &arch_x86::WIN64, &|t| t == at(0x400));
+        let (cell, _, conditions, _) = observed.lookup(&world, owner, &site).expect("intact cursor");
+        assert!(cell.targets.contains_key(&at(0x400)));
+        assert_eq!(conditions.open_call_preservation, conditional);
+    }
     Ok(())
 }
 

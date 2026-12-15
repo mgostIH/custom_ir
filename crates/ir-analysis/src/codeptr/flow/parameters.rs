@@ -70,14 +70,18 @@ impl Slice<'_, '_> {
                     };
                     if let Some(id) = copy {
                         if !pending[..count].contains(&id) {
-                            *pending.get_mut(count)? = id;
+                            let Some(next) = pending.get_mut(count) else {
+                                self.loss = Some((SliceFailure::Budget("parameter_queue"), At::end(prev)));
+                                return None;
+                            };
+                            *next = id;
                             count += 1;
                         }
                         continue;
                     }
                     if let Some(delta) = t.advance(root, input) {
                         if !read || step.is_some_and(|s| s != delta) {
-                            self.loss = Some((Blocker::LoopCarriedSummary, At::end(at)));
+                            self.loss = Some((Blocker::LoopCarriedSummary.into(), At::end(at)));
                             return None;
                         }
                         step = Some(delta);
@@ -85,7 +89,7 @@ impl Slice<'_, '_> {
                     }
                     let input = self.operand(input, prev, depth, nullable)?;
                     if combine(&mut found, input, nullable).is_none() {
-                        self.loss = Some((Blocker::IncompatibleBranchAlternatives, At::end(at)));
+                        self.loss = Some((Blocker::IncompatibleBranchAlternatives.into(), At::end(at)));
                         return None;
                     }
                 }

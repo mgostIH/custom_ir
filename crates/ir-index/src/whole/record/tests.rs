@@ -418,6 +418,60 @@ fn address_operand_at_another_pc_survives_direct_access_deduplication() -> Resul
 }
 
 #[test]
+fn fixed_mode_encodings_outlive_a_conditional_or_discarded_link_proof() -> Result<(), String> {
+    for (context, raw, native) in [
+        (ARM, 0xe1a0_f00eu32, true), (ARM, 0xe49d_f004, true), (ARM, 0xe490_f004, false),
+        (arch_gba::THUMB, 0x46f7, true), (arch_gba::THUMB, 0xbd10, true), (arch_gba::THUMB, 0x4708, false),
+    ] {
+        let entry = Address { context, pc: 0x1000 };
+        let mask = if context == ARM { 0xffff_fffcu32 } else { 0xffff_fffe };
+        let bytes = raw.to_le_bytes();
+        let inst = SourceInst { address: entry, bytes: bytes[..if context == ARM { 4 } else { 2 }].into() };
+        for mixed in [true, false] {
+            let alt = if mixed { "%other: bv32 = read_reg[1, bv32]\nindirect_jump 0:bv32, %other" } else { "ret" };
+            let f = parse(&format!("fn @fixed(%cond: bv1) -> () {{ entry: br_if %cond, saved, other
+                saved: %lr: bv32 = read_reg[14, bv32]
+                %target: bv32 = and %lr, {mask}:bv32
+                indirect_jump {}:bv32, %target
+                other: {alt} }}", context.0))?;
+            let fs = BTreeMap::from([(entry, f)]);
+            let provenance = BTreeMap::from([(entry, Provenance::from([(Site::Term(BlockId(1)), [inst.clone()].into())]))]);
+            let analysis = analyze_with_provenance(&fs, &AAPCS, &provenance)?;
+            let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
+            let rows = summarize(&fs, &provenance, &analysis, &region, &AAPCS)?;
+            let notes = &rows[&entry].diagnostics;
+            let encoding = notes.iter().find(|line| line.starts_with("return-site-encoding "));
+            assert_eq!(encoding.is_some(), native, "{notes:?}");
+            if let Some(line) = encoding {
+                assert!(line.contains(if mixed { "return-reject incomplete_fixed_mode" } else { "conditional_link_bit=" }), "{line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn altered_link_register_is_a_return_encoding_only_with_matching_source_bytes() -> Result<(), String> {
+    let entry = Address { context: MIPS, pc: 4096 };
+    let f = parse("fn @exit(%other: bv64) -> () { entry:
+        write_reg[31, bv64] %other
+        %target: bv64 = read_reg[31, bv64]
+        indirect_jump 0:bv32, %target }")?;
+    let fs = BTreeMap::from([(entry, f)]);
+    for (word, native) in [(0x03e00008u32, true), (0x03200008, false)] {
+        let inst = SourceInst { address: entry, bytes: word.to_be_bytes().into() };
+        let provenance = BTreeMap::from([(entry, Provenance::from([(Site::Term(BlockId(0)), [inst].into())]))]);
+        let analysis = analyze_with_provenance(&fs, &O32, &provenance)?;
+        let region = effects::summarize_region(&fs, &analysis, &O32, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
+        let rows = summarize(&fs, &provenance, &analysis, &region, &O32)?;
+        let row = &rows[&entry];
+        assert!(row.machine_return_sites.is_empty());
+        assert_eq!(row.diagnostics.iter().any(|d| d.contains("return-reject link_not_restored")), native);
+    }
+    Ok(())
+}
+
+#[test]
 fn sign_extension_and_logical_field_are_independent_wire_facts() -> Result<(), String> {
     let entry = Address { context: MIPS, pc: 4096 };
     let f = parse("fn @word_table(%index: bv32) -> () {

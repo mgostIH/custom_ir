@@ -282,6 +282,11 @@ pub(super) fn classify(
     let register_demand = widths.len().saturating_add(abi.args.len())
         .saturating_add(abi.results.len()).saturating_add(abi.callee_saved.len());
     if register_demand.saturating_mul(f.blocks.len()) > MAX_REGISTER_FLOW {
+        for (i, b) in f.blocks.iter().enumerate() {
+            if matches!(b.term, Term::IndirectJump { .. }) {
+                frame.return_rejections.insert(BlockId(i as u32), "register_flow_limit");
+            }
+        }
         return;
     }
     // The link register also has its entry value where the function never touches it.
@@ -454,11 +459,20 @@ pub(super) fn classify(
         if let Term::IndirectJump { context: mode, target } = &b.term {
             let matched = match abi.return_address {
                 ReturnAddress::None => None,
-                ReturnAddress::Stack { context: fixed, .. } => (context.is_none_or(|c| c == fixed)
-                    && flow.imm(mode, Width::B32) == Some(u64::from(fixed.0))
-                    && flow.width(target) == abi.pointer_width
-                    && stack_at_exit[n] == Some(i64::from(abi.pointer_width.bits() / 8))
-                    && facts[flow.operand(target)].is(Entry::ReturnSlot)).then_some(None),
+                ReturnAddress::Stack { context: fixed, .. } => {
+                    let wrong_exit_sp = stack_at_exit[n] != Some(i64::from(abi.pointer_width.bits() / 8));
+                    #[cfg(test)]
+                    let wrong_exit_sp = wrong_exit_sp && !super::oracle_tests::ignoring(super::oracle_tests::Mutant::ExitSp);
+                    let failure = if context.is_some_and(|c| c != fixed) || flow.imm(mode, Width::B32) != Some(u64::from(fixed.0)) {
+                        Some("wrong_context")
+                    } else if flow.width(target) != abi.pointer_width { Some("unsupported_width") }
+                    else if stack_at_exit[n].is_none() { Some("sp_lost") }
+                    else if wrong_exit_sp { Some("wrong_exit_sp") }
+                    else if !facts[flow.operand(target)].is(Entry::ReturnSlot) { Some(frame.return_slot_rejection.unwrap_or("no_web")) }
+                    else { None };
+                    if let Some(reason) = failure { frame.return_rejections.insert(block, reason); }
+                    failure.is_none().then_some(None)
+                }
                 ReturnAddress::Link { reg, contexts } => (contexts.iter().any(|&c| context.is_none_or(|source| source == c)
                     && flow.imm(mode, Width::B32) == Some(u64::from(c.0)))
                     && flow.width(target) == abi.pointer_width
@@ -488,6 +502,7 @@ pub(super) fn classify(
                     frame.fixed_returns.insert(block, bit);
                 } else {
                     fixed_complete = false;
+                    if link.is_some() { frame.return_rejections.insert(block, "link_not_restored"); }
                 }
                 all_exits_known = false;
             }
@@ -501,6 +516,9 @@ pub(super) fn classify(
         }
     }
     if !fixed_complete {
+        for &block in frame.fixed_returns.keys() {
+            frame.return_rejections.insert(block, "incomplete_fixed_mode");
+        }
         frame.fixed_returns.clear();
     }
     for n in tails {

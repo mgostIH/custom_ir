@@ -12,6 +12,9 @@ pub(in crate::whole) struct Facts {
     exclusive_receivers: Vec<(Address, BlockId, ir_analysis::codeptr::Conditions)>,
     exclusive_results: Vec<(Address, BlockId, ir_analysis::codeptr::Conditions)>,
     pub(super) exports: BTreeMap<Address, ObjectState>,
+    // The failed instruction can be in a helper. Keep the allocation's
+    // defining call in its caller separately from that diagnostic location.
+    pub(super) rejections: BTreeMap<(Address, BlockId), String>,
 }
 
 impl Transport<'_> {
@@ -33,7 +36,7 @@ impl Transport<'_> {
                 sources.insert(entry, Source::Factory(link));
             }
         }
-        if sources.is_empty() { return; }
+        if sources.is_empty() && options.exports.is_none() { return; }
         self.facts.sources.extend(sources.keys().copied());
         // Demand flows from open transfers and exported results to possible
         // result producers, in caller-first order. Neither seed requires a
@@ -72,19 +75,38 @@ impl Transport<'_> {
             let row = &item.wire;
             let owner = Address::from(row.entry);
             let Some(body) = item.flow.as_ref() else { continue };
+            let exported = options.exports.is_some_and(|set| set.contains(&owner));
+            let reject = |facts: &mut Facts, reason, at: At| {
+                let callee = body.blocks[at.block.0 as usize].callee;
+                let failure = fresh::Rejection { owner, at, reason, callee };
+                facts.rejections.insert((owner, at.block), rejection::describe("fresh", failure, catalog, indices));
+            };
             if row.failure.is_some() || row.unmodeled_here || row.proved_receipt || row.effects_mode.is_some()
                 || row.returns_mode.is_some() || !row.declared || body.blocks.len() > 512
-                || item.direct.iter().any(|&(_, callee)| callee == owner) { continue; }
+                || item.direct.iter().any(|&(_, callee)| callee == owner) {
+                if demanded[*i] && (exported || row.declared) && let Some(at) = rejection::candidate(body) {
+                    let reason = if row.failure.is_some() { "analysis_failed" } else if row.unmodeled_here { "unmodeled" }
+                        else if row.proved_receipt { "proved_receipt" } else if row.effects_mode.is_some() || row.returns_mode.is_some() { "mode_dependent" }
+                        else if !row.declared { "no_seed" } else if body.blocks.len() > 512 { "blocks_limit" } else { "recursive" };
+                    reject(&mut self.facts, reason, at);
+                }
+                continue;
+            }
             // A failed factory cannot re-enter through the conditional
             // result walk, including through a forwarding wrapper.
             if body.results.iter().any(|&(_, _, path)| matches!(path.base, Base::Result(b, _) if
                 body.blocks[b.0 as usize].callee.is_some_and(|c| self.facts.sources.contains(&c)))) {
                 self.facts.sources.insert(owner);
             }
-            if !demanded[*i] || !body.blocks.iter().any(|b| b.callee.is_some_and(|callee| sources.contains_key(&callee))) { continue; }
-            let Some(left) = budget.checked_sub(item.size.items) else { continue };
+            if !demanded[*i] { continue; }
+            let Some(seed) = body.blocks.iter().position(|b| b.callee.is_some_and(|callee| sources.contains_key(&callee))) else {
+                if let Some(at) = rejection::candidate(body) { reject(&mut self.facts, "no_seed", at); }
+                continue;
+            };
+            let seed = At::end(BlockId(seed as u32));
+            let Some(left) = budget.checked_sub(item.size.items) else { reject(&mut self.facts, "work", seed); continue };
             budget = left;
-            let Some(f) = load(owner) else { continue };
+            let Some(f) = load(owner) else { reject(&mut self.facts, "no_body", seed); continue };
             let env = fresh::Environment {
                 regions: options.memory_regions,
                 method: &|table, offset| {
@@ -99,14 +121,10 @@ impl Transport<'_> {
                 },
             };
             let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, &env, |a| sources.get(&a).cloned(), preserves, |callee| {
-                let item = &catalog[*indices.get(&callee)?];
-                let row = &item.wire;
-                let body = item.flow.as_ref()?;
-                if row.failure.is_some() || row.unmodeled_here || row.effects.host_observer || row.direct_inputs_incomplete
-                    || row.effects_mode.is_some() || row.returns_mode.is_some() || row.proved_receipt || row.declared_here
-                    || body.exits.is_empty() || body.blocks.len() > 512 { return None; }
-                budget = budget.checked_sub(item.size.items)?;
-                Some((body, load(callee)?))
+                let item = &catalog[*indices.get(&callee).ok_or("no_export_summary")?];
+                let body = rejection::helper_body(item)?;
+                budget = budget.checked_sub(item.size.items).ok_or("helper_load_work")?;
+                Ok((body, load(callee).ok_or("load_failed")?))
             });
             if let Some(summary) = verified.forwarded { sources.insert(owner, Source::Forwarded(summary)); }
             if !options.immutable_vtables.is_empty() {
@@ -114,11 +132,22 @@ impl Transport<'_> {
                 self.facts.exclusive_results.extend(verified.exclusive_results.into_iter().map(|(id,c)| (owner,id,c)));
             }
             self.facts.reads.extend(verified.reads.into_iter().map(|(at, obj)| ((owner, at), obj)));
+            if verified.forwarded.is_none() && verified.rejected_births.is_empty() && let Some(failure) = verified.rejection {
+                self.facts.rejections.insert((owner, failure.at.block), rejection::describe("fresh", failure, catalog, indices));
+            }
+            for (birth, failure) in verified.rejected_births {
+                self.facts.rejections.insert((owner, birth), rejection::describe("fresh", failure, catalog, indices));
+            }
             let Some(result) = verified.returned else { continue };
             self.facts.sources.insert(owner);
-            if result.binding.is_none() && !result.stamps.is_empty() && options.exports.is_some_and(|set| set.contains(&owner))
-                && !catalog[*i].wire.static_only_reads() {
-                self.facts.exports.insert(owner, result.clone());
+            if exported {
+                let reason = if result.binding.is_some() { Some("imported_binding") }
+                    else if result.stamps.is_empty() { Some("no_stamp") }
+                    else if row.static_only_reads() { Some("static_only_reads") }
+                    else { None };
+                if let Some(reason) = reason {
+                    for birth in verified.returned_births { reject(&mut self.facts, reason, At::end(birth)); }
+                } else { self.facts.exports.insert(owner, result.clone()); }
             }
             sources.insert(owner, Source::Factory(result));
         }
@@ -129,6 +158,9 @@ impl Facts {
     /// Capture completed L1 walks before the resolver selects dispatch
     /// candidates. Replays regenerate these directories, never import them.
     pub(in crate::whole) fn record_checks(&self, catalog: &mut [CatalogEntry], indices: &BTreeMap<Address, usize>) {
+        for ((owner, _), detail) in &self.rejections {
+            catalog[indices[owner]].wire.diagnostics.push(format!("factory-reject {detail}"));
+        }
         for &(owner,id,conditions) in &self.exclusive_receivers {
             if let Some(body) = &mut catalog[indices[&owner]].flow {
                 body.blocks[id.0 as usize].exclusive_receiver = Some(conditions);
@@ -177,10 +209,17 @@ impl Facts {
         self.reads.contains_key(&(owner, at))
     }
 
-    pub(super) fn publish(&self, products: &mut Products, abi: &Abi<'_>, checked: impl Fn(u64) -> bool) {
+    pub(super) fn publish(&self, products: &mut Products, abi: &Abi<'_>, checked: impl Fn(u64) -> bool,
+        notes: &mut BTreeMap<Address, Vec<String>>) {
         for (&entry, object) in &self.exports {
+            // Existing summaries pass through linked prefix validation below.
+            if products.exports.contains_key(&entry) { continue; }
             if object.stamps.iter().any(|(s, _)| checked(s.table)) {
-                products.exports.entry(entry).or_insert_with(|| ExportSummary::opaque_declared(abi));
+                products.exports.insert(entry, ExportSummary::opaque_declared(abi));
+            } else if let Some((stamp, _)) = object.stamps.first() {
+                notes.entry(entry).or_default().push(format!("factory-reject fresh prefix_unvalidated owner={} pc={}", stamp.writer, stamp.store));
+            } else {
+                notes.entry(entry).or_default().push(format!("factory-reject fresh no_stamp owner={:#x}", entry.pc));
             }
         }
     }
@@ -192,6 +231,8 @@ impl Facts {
         let body = world.bodies[&start.owner].0;
         let receiver = body.reads.get(&at).map(|p| p.0);
         let Some(object) = self.reads.get(&(start.owner, at)) else {
+            #[cfg(test)]
+            if ignoring(Mutant::Freshness) { return false; }
             return matches!(receiver.map(|p| p.base), Some(Base::Result(block, _)) if body.blocks[block.0 as usize].callee
                 .is_some_and(|callee| self.sources.contains(&callee)));
         };

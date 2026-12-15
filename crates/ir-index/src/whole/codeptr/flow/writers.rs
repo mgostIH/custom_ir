@@ -72,7 +72,7 @@ fn uniform_return(world: &World<'_, '_, '_>, owner: Address, reg: RegId, depth: 
     let &(body, row) = world.bodies.get(&owner)?;
     if row.returns_mode.is_some() || row.effects_mode.is_some() || row.unmodeled_here { return None; }
     join_conditions(conditions, (world.premises)(owner));
-    conditions.stack_frame |= body.assumes_private_frame;
+    join_conditions(conditions, body.frame_conditions.into());
     let mut out = None;
     for id in body.returning_paths()? {
         *left = left.checked_sub(1)?;
@@ -94,7 +94,8 @@ fn uniform_return(world: &World<'_, '_, '_>, owner: Address, reg: RegId, depth: 
 
 /// Do not collapse two loads through a pointer field after a known rebind.
 /// Keep the SSA load identity available even if the structural key is lost.
-fn intact_cursor(body: &Body, at: At, cursor: Path, width: Width, left: &mut usize) -> Option<()> {
+fn intact_cursor(body: &Body, at: At, cursor: Path, width: Width, left: &mut usize,
+    conditions: &mut CodePtrConditions) -> Option<()> {
     let mut pending = vec![at];
     let mut seen = BTreeSet::new();
     while let Some(at) = pending.pop() {
@@ -102,7 +103,11 @@ fn intact_cursor(body: &Body, at: At, cursor: Path, width: Width, left: &mut usi
         let block = &body.blocks[at.block.0 as usize];
         *left = left.checked_sub(1 + block.predecessors.len() + block.stores.len())?;
         for s in block.stores.iter().take_while(|s| s.index < at.index) {
+            // An unfinished address walk provides no evidence that the
+            // writer missed this cursor. Do not retain its structural key.
+            if matches!(s.address_loss, Some((SliceFailure::Budget(_), _))) { return None; }
             let Some(addr) = s.address else { continue };
+            join_conditions(conditions, addr.conditions.into());
             let delta = match (addr.base, cursor.base) {
                 (Base::Static(a), Base::Static(b)) => a.wrapping_sub(b) as i64,
                 (a,b) if a == b => addr.offset.checked_sub(cursor.offset)?,
@@ -155,7 +160,7 @@ fn coordinates(world: &World<'_, '_, '_>, owner: Address, path: Path,
         if row.unmodeled_here || row.effects_mode.is_some() || path.index.stride != 0 { continue; }
         join_conditions(&mut conditions, (world.premises)(owner));
         join_conditions(&mut conditions, path.conditions.into());
-        conditions.stack_frame |= body.assumes_private_frame;
+        join_conditions(&mut conditions, body.frame_conditions.into());
         if let Some(off) = field {
             match path.base {
                 Base::Static(cell) => {
@@ -184,7 +189,7 @@ fn coordinates(world: &World<'_, '_, '_>, owner: Address, path: Path,
             }
             if let Base::Load(at) = path.base && let Some(&(parent, access)) = body.reads.get(&at)
                 && access.width == world.width && access.endian == Endian::Little
-                && intact_cursor(body, at, parent, world.width, &mut cursor_work).is_some() {
+                && intact_cursor(body, at, parent, world.width, &mut cursor_work, &mut conditions).is_some() {
                 steps.push(Binding::Load { owner:owner.into(), at, parent:parent.into() });
                 pending.push((owner, parent, Some(path.offset), depth, conditions, steps));
                 continue;
@@ -214,7 +219,7 @@ fn coordinates(world: &World<'_, '_, '_>, owner: Address, path: Path,
                     if let Some(&(source, access)) = callee.reads.get(&at)
                         && access.width == world.width && access.endian == Endian::Little
                         && matches!(source.base, Base::Static(_)) && let Some(off) = returned.offset.checked_add(path.offset)
-                        && intact_cursor(callee, at, source, world.width, &mut cursor_work).is_some() {
+                        && intact_cursor(callee, at, source, world.width, &mut cursor_work, &mut conditions).is_some() {
                         steps.push(result(Some(source.into())));
                         pending.push((owner, source, Some(off), depth + 1, conditions,steps));
                     }
@@ -229,15 +234,25 @@ fn coordinates(world: &World<'_, '_, '_>, owner: Address, path: Path,
         left -= callers.len();
         for &(caller, block) in callers.iter().rev() {
             let body = world.bodies[&caller].0;
+            let mut conditions = conditions;
             if let Some(arg) = body.blocks[block.0 as usize].argument(reg)
                 && let Some(actual) = arg.shift(path.offset, world.width) && let Some(call) = supply(caller,body,block)
-                && (field.is_none() || intact_cursor(body, At::end(block), actual, world.width, &mut cursor_work).is_some()) {
+                && (field.is_none() || intact_cursor(body, At::end(block), actual, world.width, &mut cursor_work, &mut conditions).is_some()) {
                 let binding = Binding::Argument { call,formal:reg.0,value:arg.into() };
                 let route = steps.iter().cloned().chain([binding]).collect();
                 pending.push((caller, actual, field, depth + 1, conditions, route));
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn oracle_same_cell(world: &World<'_, '_, '_>, a: (Address, Path), b: (Address, Path)) -> bool {
+    let mut keys = BTreeSet::new();
+    coordinates(world, a.0, a.1, |key, _, _| { keys.insert(key); });
+    let mut found = false;
+    coordinates(world, b.0, b.1, |key, _, _| found |= keys.contains(&key));
+    found
 }
 
 impl FieldKey {
@@ -317,7 +332,7 @@ impl Observed {
                     };
                     let Some(writer) = Writer::new(owner, BlockId(i as u32), store) else { continue };
                     let mut conditions = (world.premises)(owner);
-                    conditions.stack_frame |= body.assumes_private_frame;
+                    join_conditions(&mut conditions, body.frame_conditions.into());
                     if let Some(value) = store.value { join_conditions(&mut conditions, value.conditions.into()); }
                     for lane in lanes {
                         let mut add = |raw: u64, origin, destination: Path, supplied: Option<(Actual,Binding)>, conditions| {
@@ -357,6 +372,11 @@ impl Observed {
                                     let Base::Static(raw) = payload.base else { continue };
                                     if payload.offset != 0 || payload.index.stride != 0 { continue; }
                                     let Some(arg) = call.argument(object) else { continue };
+                                    #[cfg(test)]
+                                    let arg = if ignoring(Mutant::Invocation) {
+                                        let (caller, block) = callers[0];
+                                        world.bodies[&caller].0.blocks[block.0 as usize].argument(object).expect("first binding")
+                                    } else { arg };
                                     let Some(dst) = arg.shift(addr.offset, world.width) else { continue };
                                     let mut proof = conditions;
                                     join_conditions(&mut proof, addr.conditions.into());
@@ -452,7 +472,7 @@ impl Observed {
         });
         let (cell, key, anchor, mut conditions,basis) = found?;
         join_conditions(&mut conditions, cell.conditions);
-        conditions.stack_frame |= body.assumes_private_frame;
+        join_conditions(&mut conditions, body.frame_conditions.into());
         join_conditions(&mut conditions, site.conditions.into());
         join_conditions(&mut conditions, target.conditions.into());
         join_conditions(&mut conditions, addr.conditions.into());
@@ -494,7 +514,7 @@ impl World<'_, '_, '_> {
                 if actual.index.stride != 0 || actual.offset != 0 { continue; }
                 join_conditions(&mut proof, (self.premises)(caller));
                 join_conditions(&mut proof, actual.conditions.into());
-                proof.stack_frame |= body.assumes_private_frame;
+                join_conditions(&mut proof, body.frame_conditions.into());
                 let payload = match actual.base {
                     Base::Entry(r) if abi.args.contains(&r) => { pending.push((caller, r)); Payload::Formal(r.0) }
                     Base::Static(value) => {

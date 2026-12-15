@@ -167,8 +167,17 @@ assumption is about mapped RDRAM, not about the ROM file. The broader
 `--open-only`, `--witness-limit`, and `--all-witnesses` restrict or expand the listing;
 `--list-functions` enumerates indexed functions by entry address, and
 `--open-breakdown` partitions open indirect sites into seven mutually exclusive
-evidence buckets (text or `--format json`). Snapshot
-evidence in a brief annotates live machine sites; it is not a proof premise.
+evidence buckets (text or `--format json`). Add `--by-loss` to group by transfer
+shape, blocker, receiver kind, frontier ownership and exhausted budget. Use
+`--limit N` per group or `--all-witnesses`; MCP `open_breakdown` accepts
+`by_loss`, `witness_limit` and `all_witnesses`. CLI and MCP output match byte
+for byte when untruncated. Even `all_witnesses` respects the MCP output cap
+(default 64 KiB); check `truncated` before parsing JSON, or raise the server's
+`--max-output-bytes` or use the CLI. A native return encoding is
+not a proved return. Older indexes without encoding diagnostics keep those
+sites under indirect jumps. `why INDEX --site 0xPC` shows the recorded first
+rejection alongside the loss frontier. Snapshot evidence in a brief annotates
+live machine sites; it is not a proof premise.
 `--verbose` includes index assumptions. See [PROFILE §10](PROFILE.md#10-round-8-bounded-comparisons)
 for a measured example of choosing a narrower contract.
 

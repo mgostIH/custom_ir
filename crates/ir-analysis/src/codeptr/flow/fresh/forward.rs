@@ -133,7 +133,7 @@ pub(super) fn prove(trace: &Local<'_>, body: &Body, id: BlockId, callee: Address
     returning.term.visit_operands(|arg| internal &= local(arg));
     if !internal || body.blocks.iter().enumerate().any(|(i, b)| b.unresolved_tail
         || matches!(trace.f.blocks[i].term, Term::IndirectJump { .. }) && i != exit.0 as usize) { return None; }
-    forwarded.conditions.stack_frame |= body.assumes_private_frame;
+    forwarded.conditions.include(body.frame_conditions);
     forwarded.size = entry_size(trace, body, id, forwarded.size, preserves, &mut forwarded.conditions)?;
     forwarded.depth += 1;
     Some(forwarded)

@@ -111,6 +111,19 @@ fn interwork_code_pointer(value: u64) -> Option<ir_core::provenance::Address> {
     }
 }
 
+/// Conventional BX LR, MOV PC, LR and stack-pop PC encodings. Classification
+/// says nothing about whether LR or the saved return word survived.
+pub fn is_return_encoding(source: &SourceInst) -> bool {
+    match (source.address.context, &*source.bytes) {
+        (THUMB, [lo, hi]) => matches!(u16::from_le_bytes([*lo, *hi]), 0x4770 | 0x46f7 | 0xbd00..=0xbdff),
+        (ARM, [a, b, c, d]) => {
+            let raw = u32::from_le_bytes([*a, *b, *c, *d]);
+            raw >> 28 != 15 && (matches!(raw & 0x0fff_ffff, 0x012f_ff1e | 0x01a0_f00e | 0x049d_f004) || raw & 0x0fff_8000 == 0x08bd_8000)
+        }
+        _ => false,
+    }
+}
+
 /// Identify the actual PC-relative word load, not a nearby ROM address that
 /// happens to look like a literal pool. PC-relative Thumb loads align PC+4.
 fn literal_pool_address(source: &ir_core::provenance::SourceInst, access: Access) -> Option<u64> {

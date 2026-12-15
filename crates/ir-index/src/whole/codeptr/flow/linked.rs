@@ -99,7 +99,7 @@ impl World<'_, '_, '_> {
 
     // Only roots supplied by the exporting body are eligible. No caller
     // enumeration, foreign table, mutable registry or inferred membership.
-    pub(super) fn stamps(&self, owner: Address, body: &Body, budget: &mut usize) -> Option<Vec<Stamp>> {
+    pub(super) fn stamps(&self, owner: Address, body: &Body, budget: &mut usize) -> Result<Vec<Stamp>, &'static str> {
         let mut stamps = BTreeSet::new();
         let mut fields = BTreeSet::new();
         for store in body.blocks.iter().flat_map(|b| &b.stores) {
@@ -107,30 +107,30 @@ impl World<'_, '_, '_> {
                 && (addr.base == Base::Entry(self.this) || matches!(addr.base, Base::Result(..))) && addr.index.stride == 0
                 && (0..=65535).contains(&addr.offset) && matches!(value.base, Base::Static(t) if self.prefixes.contains_key(&t)) {
                 fields.insert(addr.offset);
-                if fields.len() > MAX_ALTERNATIVES { return None; }
+                if fields.len() > MAX_ALTERNATIVES { return Err("field_cap"); }
             }
         }
         let mut query = |exit, value: Path, reg: RegId, offset, returned| {
-            if !matches!(value.base, Base::Entry(_) | Base::Result(..)) || value.index.stride != 0 { return Some(()); }
-            let start = Demand::new(owner, At::end(exit), value).prepend(offset)?;
+            if !matches!(value.base, Base::Entry(_) | Base::Result(..)) || value.index.stride != 0 { return Ok(()); }
+            let start = Demand::new(owner, At::end(exit), value).prepend(offset).ok_or("field_depth")?;
             let fuel = MAX_SITE_WORK.min(*budget);
             let mut work = Work::new(fuel);
             work.exporting = true;
             let solved = self.providers(start, &mut work);
             *budget -= fuel - work.remaining;
-            solved?;
+            solved.ok_or_else(|| work.exhausted.and_then(|stop| stop.budget).unwrap_or("work"))?;
             for (table, proof) in work.tables {
                 let Some(writer) = proof.writer else { continue };
                 if !self.prefixes.contains_key(&table) || proof.registration.is_some() || proof.initialized
                     || proof.conditions.declared_body || proof.conditions.proved_receipt { continue; }
                 let block = &self.bodies[&writer.owner].0.blocks[writer.at.block.0 as usize];
-                let store = &block.stores[block.stores.binary_search_by_key(&writer.at.index, |s| s.index).ok()?];
+                let store = &block.stores[block.stores.binary_search_by_key(&writer.at.index, |s| s.index).map_err(|_| "no_store")?];
                 if !store.value.is_some_and(|p| p.base == Base::Static(table)) { continue; }
                 stamps.insert(Stamp { returned, register: reg.0, offset, table, writer: writer.owner.into(), store: writer.source.into(),
                     stack_frame: proof.conditions.stack_frame, open_call_preservation: proof.conditions.open_call_preservation });
-                if stamps.len() > MAX_ALTERNATIVES { return None; }
+                if stamps.len() > MAX_ALTERNATIVES { return Err("stamp_cap"); }
             }
-            Some(())
+            Ok(())
         };
         for &exit in &body.exits {
             for &field in &fields { query(exit, Path::new(Base::Entry(self.this)), self.this, field, false)?; }
@@ -139,26 +139,56 @@ impl World<'_, '_, '_> {
         for &(exit, reg, value) in &body.results {
             for &field in &fields { query(exit, value, reg, field, true)?; }
         }
-        Some(stamps.into_iter().collect())
+        Ok(stamps.into_iter().collect())
     }
 
     pub(super) fn publish(&self, products: &mut Products, collected: &BTreeMap<Address, Collected>,
-        leaves: &BTreeMap<Address, leaf::LeafVtableEntry>, facts: &fresh::Facts) {
+        leaves: &BTreeMap<Address, leaf::LeafVtableEntry>, facts: &fresh::Facts, notes: &mut BTreeMap<Address, Vec<String>>) {
         let mut budget = MAX_IMAGE_WORK / 4;
         let mut tables = BTreeMap::new();
         for (&entry, summary) in &mut products.exports {
             summary.flow = None;
             let Some(&(body, row)) = self.bodies.get(&entry) else { continue };
-            if row.static_only_reads() || row.unmodeled_here || row.proved_receipt || row.effects_mode.is_some()
-                || row.returns_mode.is_some() || body.exits.is_empty() { continue; }
             let fresh = facts.exports.get(&entry);
+            let mut reported = false;
+            let mut reject = |reason: &str| {
+                if std::mem::replace(&mut reported, true) { return; }
+                let point = rejection::candidate(body).or_else(|| body.blocks.iter().enumerate().find_map(|(n, b)| {
+                    let store = b.stores.iter().find(|s| s.address.is_some_and(|a| a.base == Base::Entry(self.this))
+                        && s.value.is_some_and(|p| matches!(p.base, Base::Static(t) if self.tables.contains(&t))))?;
+                    Some(At { block: BlockId(n as u32), index: store.index })
+                }));
+                let Some(at) = point else { return };
+                let block = &body.blocks[at.block.0 as usize];
+                let mut line = format!("factory-reject linked {reason} bb{}", at.block.0);
+                if at.index != usize::MAX {
+                    line.push_str(&format!(":{}", at.index));
+                    if let Some(pc) = block.stores.iter().find(|s| s.index == at.index).and_then(|s| s.source) {
+                        line.push_str(&format!(" pc={:#x}", pc.pc));
+                    }
+                } else if let Some(callee) = block.callee { line.push_str(&format!(" callee={:#x}", callee.pc)); }
+                notes.entry(entry).or_default().push(line);
+            };
+            if row.static_only_reads() { reject("static_only_reads"); continue; }
+            if row.unmodeled_here { reject("unmodeled"); continue; }
+            if row.proved_receipt { reject("proved_receipt"); continue; }
+            if row.effects_mode.is_some() || row.returns_mode.is_some() { reject("mode_dependent"); continue; }
+            if body.exits.is_empty() { reject("no_exit"); continue; }
             let mut stamps = if let Some(object) = fresh {
-                if !row.declared || !summary.uses_declared_contract() { continue; }
+                if !row.declared || !summary.uses_declared_contract() { reject("no_declared_contract"); continue; }
                 object.stamps.iter().map(|&(s, _)| s).collect()
             } else {
-                if row.declared || summary.uses_declared_contract() { continue; }
-                if self.prefixes.is_empty() { Vec::new() } else { self.stamps(entry, body, &mut budget).unwrap_or_default() }
+                if row.declared || summary.uses_declared_contract() {
+                    if !rejection::candidate(body).is_some_and(|at| facts.rejections.contains_key(&(entry, at.block))) {
+                        reject("no_export_summary");
+                    }
+                    continue;
+                }
+                if self.prefixes.is_empty() { Vec::new() } else {
+                    self.stamps(entry, body, &mut budget).unwrap_or_else(|reason| { reject(reason); Vec::new() })
+                }
             };
+            let prior = stamps.len();
             stamps.retain(|stamp| {
                 let base = stamp.table;
                 if !self.prefixes.contains_key(&base) { return false; }
@@ -180,6 +210,9 @@ impl World<'_, '_, '_> {
                 tables.insert(base, table);
                 true
             });
+            if stamps.is_empty() {
+                reject(if prior != 0 || self.prefixes.is_empty() { "prefix_unvalidated" } else { "no_stamp" });
+            }
             let extents = if row.unmodeled || fresh.is_some() { Vec::new() } else { body.extents.clone() };
             if !stamps.is_empty() || !extents.is_empty() {
                 let mut flow = ExportFlow { entry: entry.into(), vptr_immutable_post_ctor: false, extents, stamps,

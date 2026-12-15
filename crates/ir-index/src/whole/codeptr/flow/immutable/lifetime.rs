@@ -125,6 +125,7 @@ impl<'a> Check<'a> {
     }
 
     fn before(&mut self, owner: Address, body: &'a Body, start: At, field: Field, depth: usize) -> Option<Effect> {
+        join_conditions(&mut self.conditions, body.frame_conditions.into());
         let live = if let Base::Result(def,_) = field.path.base { Some(self.live_blocks(body,def)?) } else { None };
         let mut pending = vec![(start, 0i64)];
         let mut seen = BTreeMap::new();

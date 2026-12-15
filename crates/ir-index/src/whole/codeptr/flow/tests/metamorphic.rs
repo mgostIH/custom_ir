@@ -44,7 +44,7 @@ fn spill_and_object_layouts_preserve_only_intact_dispatch_evidence() -> Result<(
                 };
                 for mutation in ["intact", "escape", "partial", "overwrite", "alias"] {
                     let before = match mutation {
-                        "escape" => format!("write_reg[3, {w}] %spill"),
+                        "escape" => format!("write_reg[{}, {w}] %spill", abi.args[3].0),
                         "partial" => "write_mem[bv8, le, align=1] %spill, 1:bv8".into(),
                         "overwrite" => format!("write_mem[{w}, le, align=1] %spill, 0:{w}"),
                         _ => String::new(),

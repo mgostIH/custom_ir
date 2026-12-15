@@ -15,6 +15,7 @@ pub(crate) mod indirect;
 pub(crate) const USAGE: &str = "Usage: custom-ir why --kind guarded-return|l3-projection|smt-proof (--real [DIR] | --n64 PATH | --elf FILE | --pe FILE) \
 (--symbol NAME | --entry ADDR) [--project DIR] [--index FILE] [--site bbN|0xPC|return] [--value %N|REG] [--format text|json]\n\
 Or: custom-ir why --indirect-site --index FILE [--symbol NAME | --entry ADDR] --site bbN|0xPC [--trace FILE [--verify]] [--format text|json]\n\
+Or: custom-ir why INDEX [--symbol NAME | --entry ADDR] --site bbN|0xPC [--format text|json]\n\
 Aliases: --guarded-return, --l3-projection, --smt-prune, --bounds SITE:VALUE [--synthesize]. Without a value, smt-proof explains pruning.\n\
 For L3, bbN refers to the ABI-private view and selects the corresponding machine call in both projections.";
 
@@ -115,6 +116,10 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut trace = None;
     let mut trace_base = None;
     let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|arg| !arg.starts_with('-')) {
+        index = args.next();
+        kind = Some(Kind::IndirectSite);
+    }
     while let Some(flag) = args.next() {
         let next = match flag.as_str() {
             "--help" | "-h" => return writeln!(out, "{USAGE}").map_err(|e| e.to_string()),
@@ -570,6 +575,9 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                         if let Some(missing) = row["missing_premise"].as_str() {
                             writeln!(out, "    Frontier: {}", row["frontier"])?;
                             writeln!(out, "    Required: {missing}")?;
+                        }
+                        for reason in row["first_rejections"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                            writeln!(out, "    First rejection: {reason}")?;
                         }
                         if let Some(status) = row["trace_consistency"].as_str() {
                             writeln!(out, "    {}: {status}; trace_truncated: {}; targets: {}; calls: {}; vptrs: {}",

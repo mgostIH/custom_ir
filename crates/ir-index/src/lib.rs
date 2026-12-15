@@ -729,7 +729,7 @@ pub struct ArgumentOrigin {
     pub sites: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteKind { ComputedCall, TrampolineCall, IndirectJump }
 
@@ -2013,6 +2013,14 @@ fn fit_record<'a>(summary: &'a FunctionSummary, required: &RequiredSlots) -> (Co
         return (Cow::Borrowed(summary), false);
     }
     let mut fitted = summary.clone();
+    // Optional abstention notes must never displace analysis evidence.
+    let before = fitted.diagnostics.len();
+    fitted.diagnostics.retain(|d| !matches!(d.split_once(' '),
+        Some(("return-site-encoding" | "return-reject" | "stack-reject" | "factory-reject", _))));
+    if before != fitted.diagnostics.len() && fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+    let before = fitted.diagnostics.len();
+    fitted.diagnostics.retain(|d| !d.starts_with(flow_loss::PREFIX));
+    if before != fitted.diagnostics.len() && fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     if !fitted.field_deps.is_empty() {
         fitted.field_deps.clear();
         fitted.field_deps_truncated = true;

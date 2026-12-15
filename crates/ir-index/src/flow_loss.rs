@@ -4,6 +4,8 @@ use ir_analysis::codeptr::flow::{At, Base, Blocker};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const PREFIX: &str = "value-flow-open ";
+/// Retain the first frontiers in deterministic inventory order.
+pub(crate) const MAX_PER_FUNCTION: usize = 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +38,12 @@ impl FlowLoss {
             at_block: row.block, instruction: None, receiver: None, field: None, publications: 0, coordinate: row.location }
     }
 
+    pub(crate) fn limited(row: &IndirectRecord, owner: Pc, tag: &str) -> Self {
+        let mut loss = Self::new(row, owner, Blocker::BudgetExhausted);
+        loss.budget = Some(tag.to_owned());
+        loss
+    }
+
     pub(crate) fn point(&mut self, at: At, base: Option<Base>) {
         self.at_block = Some(at.block.0);
         self.instruction = (at.index != usize::MAX).then_some(at.index);
@@ -48,11 +56,16 @@ impl FlowLoss {
     }
 
     pub(crate) fn encode(&self) -> String {
+        debug_assert_eq!(self.blocker == Blocker::BudgetExhausted, self.budget.is_some());
         format!("{PREFIX}{}", serde_json::to_string(self).expect("bounded scalar fields"))
     }
 
+    pub(crate) fn parse(line: &str) -> Option<Self> {
+        serde_json::from_str(line.strip_prefix(PREFIX)?).ok()
+    }
+
     pub fn for_site(row: &IndirectRecord, diagnostics: &[String]) -> Option<Self> {
-        diagnostics.iter().filter_map(|line| serde_json::from_str::<Self>(line.strip_prefix(PREFIX)?).ok())
+        diagnostics.iter().filter_map(|line| Self::parse(line))
             .find(|loss| (loss.source, loss.block, loss.kind) == (row.source, row.block, row.kind))
     }
 }

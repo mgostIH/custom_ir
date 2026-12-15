@@ -1592,6 +1592,30 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
 }
 
 #[test]
+fn optional_flow_diagnostics_never_evict_parameter_fields() {
+    let mut f = function(Pc(0, 0x100), "", vec![]);
+    f.param_fields.push(ParamField { site:(0,0), register:0, offset:2, width:16, write:false,
+        arithmetic:Default::default(), source:None, type_hint:None, guarded:false, guards:Vec::new() });
+    let site = IndirectRecord { block: Some(0), source: Some(f.entry), kind: SiteKind::ComputedCall,
+        origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
+        reason: None, targets: vec![], evidence: Default::default() };
+    let loss = FlowLoss::limited(&site, f.entry, "work").encode();
+    f.diagnostics.push(loss.clone());
+    f.name = "x".repeat(MAX_RECORD_BYTES - 1 - record_bytes(&f).expect("row"));
+    f.diagnostics.push("factory-reject bb0 fresh escape".into());
+    let required = RequiredSlots::default();
+    let (fitted, _) = fit_record(&f, &required);
+    assert_eq!(fitted.diagnostics, [loss]);
+    assert_eq!(fitted.param_fields, f.param_fields);
+    drop(fitted);
+    f.name.push('x');
+    let (fitted, _) = fit_record(&f, &required);
+    assert!(fitted.diagnostics.is_empty());
+    assert!(!fitted.param_fields_truncated);
+    assert_eq!(fitted.param_fields, f.param_fields);
+}
+
+#[test]
 fn capped_call_arguments_remain_marked_after_index_round_trip() -> Result<(), String> {
     let mut index = make_index();
     let target = Pc(0, 0x200);
@@ -1605,6 +1629,15 @@ fn capped_call_arguments_remain_marked_after_index_round_trip() -> Result<(), St
     caller.call_args_truncated = false;
     edge.args = (0..4).map(|register| CallSiteArg { register, value: CallArgValue::Const { v: 0xffff_ffff } }).collect();
     caller.calls[0] = edge;
+    let mut with_notes = caller.clone();
+    with_notes.diagnostics[0].truncate(MAX_RECORD_BYTES - 1 - bare - 1024);
+    for prefix in ["return-site-encoding", "return-reject", "stack-reject", "factory-reject"] {
+        with_notes.diagnostics.push(format!("{prefix} {}", "x".repeat(1024)));
+    }
+    let (fitted, trailer) = fit_record(&with_notes, &RequiredSlots::default());
+    assert!(!trailer && !fitted.call_args_truncated);
+    assert_eq!(fitted.calls, caller.calls);
+    assert_eq!(fitted.diagnostics, with_notes.diagnostics[..1]);
     index.functions = vec![caller, function(target, "destination", vec![])];
     let decoded = Index::read(wire(&index).as_slice())?;
     assert!(decoded.functions[0].call_args_truncated && decoded.functions[0].calls[0].args.is_empty());
