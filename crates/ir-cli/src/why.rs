@@ -4,7 +4,7 @@ use std::{borrow::Cow, io::Write};
 use arch_common::{Abi, Lifter};
 use ir_analysis::{Pc, extract::destination, frame::FrameContract, l3::Projection, project::{BoundSummaries, VerifiedSummary}, value::AbsVal};
 use ir_core::{ast::{BlockId, ContextId, Function, RegId, Term}, provenance::{Provenance, Site}};
-use ir_index::{WorkspaceSession, trace::Code};
+use ir_index::{WorkspaceSession, overlay::PcSelector, trace::Code};
 use ir_sat::{check::{self as sat_check, Scope, SiteReachability, Verdict}, prune, symabs::{self, ProjectionOrigin, Status, Unreachability}};
 use serde_json::{Value, json};
 
@@ -83,18 +83,9 @@ fn block_selector(text: &str) -> Option<BlockId> {
     digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok()).flatten().map(BlockId)
 }
 
-fn coordinate(text: &str) -> Option<Code> {
-    let (address, context) = match text.split_once("/ctx") {
-        Some((address, ctx)) if ctx.bytes().all(|b| b.is_ascii_digit()) => (address, Some(ctx.parse().ok()?)),
-        Some(_) => return None,
-        None => (text, None),
-    };
-    Some(Code(ir_index::overlay::parse_address(address)?, context))
-}
-
-pub(super) fn pc_selector(text: &str) -> Option<Code> {
+pub(super) fn pc_selector(text: &str) -> Option<PcSelector> {
     text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
-    coordinate(text)
+    PcSelector::parse(text)
 }
 
 pub(super) fn validate_target(target: &str) -> Result<(), String> {
@@ -112,11 +103,7 @@ pub(super) fn validate_target(target: &str) -> Result<(), String> {
 }
 
 fn site_pc(isa: &str, text: &str) -> Result<Option<Code>, String> {
-    pc_selector(text).map(|code| match code {
-        // Explicit contexts describe instructions, not tagged pointers.
-        Code(_, Some(_)) if isa != "mips" => Ok(code),
-        Code(raw, ctx) => Code::selector(isa, raw).map(|Code(pc, inferred)| Code(pc, ctx.or(inferred))),
-    }).transpose()
+    pc_selector(text).map(|s| s.normalize(isa).map(|s| Code(s.pc, s.context))).transpose()
 }
 
 #[derive(Clone, Copy)]
@@ -165,8 +152,8 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             }
             "--entry" => {
                 let addr = value(&flag, &mut args)?;
-                let parsed = if addr.contains("/ctx") { pc_selector(&addr) } else { coordinate(&addr) };
-                let Code(pc, ctx) = parsed.ok_or_else(|| format!("invalid entry address {addr:?}"))?;
+                let parsed = if addr.contains("/ctx") { pc_selector(&addr) } else { PcSelector::parse(&addr) };
+                let PcSelector { pc, context: ctx } = parsed.ok_or_else(|| format!("invalid entry address {addr:?}"))?;
                 input.set_target(match ctx {
                     Some(ctx) => Pc(ctx, pc).to_string(),
                     None => format!("{pc:#x}"),
@@ -243,7 +230,7 @@ pub(crate) fn bound(
         return indirect::report(session.ok_or("indirect-site requires --index")?, target, request.site.expect("validated site"), trace, request.verify);
     }
     let target = target.ok_or("why requires a function selector")?;
-    let explicit = pc_selector(target).and_then(|Code(pc, context)| context.map(|ctx| Pc(ctx, pc)));
+    let explicit = pc_selector(target).and_then(|s| s.context.map(|ctx| Pc(ctx, s.pc)));
     if let Some(Pc(ctx, pc)) = explicit {
         let valid = match image.image {
             Image::Real { .. } => pc & 1 == 0 && matches!(ContextId(ctx), arch_gba::ARM | arch_gba::THUMB),

@@ -66,7 +66,7 @@ Commands:
   compare  Compare a shared property or relational behavior of two functions
   challenge  Check a witnessed claim at its machine instruction phase
   why       Explain guarded returns, retained calls and SMT proofs
-  n64      Inspect the big-endian N64 boot payload (VR4300, O32)
+  n64      Inspect the big-endian N64 boot payload (VR4300, O32): custom-ir n64 PATH [options]
   learn    Recover a helper-aware finite state machine under a declared input contract
   help     Print this help, or the options of one command: custom-ir help COMMAND
 

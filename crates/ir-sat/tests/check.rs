@@ -424,6 +424,7 @@ fn byte_stack_abi(displacement: arch_common::PointerDisplacement, alignment: u16
     arch_common::Abi {
         name: "test",
         stack_pointer: ir_core::ast::RegId(7), program_counter: None, stack_alignment: alignment,
+        entry_stack: None, open_call_flags: &[],
         call_return_stack_adjust: 0, call_stack_home: 0, pointer_width: Width::B8, pointer_displacement: displacement,
         return_address: arch_common::ReturnAddress::None, literal_pool_address: None, code_pointer: |_| None,
         args: &[], results: &[], fp_args: &[], fp_results: &[],

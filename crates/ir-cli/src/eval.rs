@@ -244,10 +244,8 @@ fn coordinate(value: &Literal) -> Result<(u64, Option<u32>), String> {
         Literal::Number(value) => Ok((*value, None)),
         Literal::Text(value) => {
             name(value)?;
-            let (pc, context) = value.split_once("/ctx").map_or((value.as_str(), None), |(pc, ctx)| (pc, Some(ctx)));
-            let pc = image_bytes::parse_address(pc).ok_or("expected a hexadecimal PC")?;
-            let context = context.map(str::parse).transpose().map_err(|_| "invalid PC context")?;
-            Ok((pc, context))
+            let s = ir_index::overlay::PcSelector::parse(value).ok_or("expected a hexadecimal PC[/ctxN]")?;
+            Ok((s.pc, s.context))
         }
     }
 }
@@ -285,7 +283,10 @@ impl<'a, 'e> Guest<'a, 'e> {
     }
 
     fn code_pc(&self, raw: u64, context: Option<u32>) -> Result<Address, String> {
-        let pointer = if matches!(self.image, Image::Real { .. }) && context == Some(arch_gba::THUMB.0) { raw | 1 } else { raw };
+        let pointer = if matches!(self.image, Image::Real { .. }) {
+            let at = ir_index::overlay::PcSelector { pc: raw, context }.instruction("gba")?;
+            at.pc | u64::from(at.context == Some(arch_gba::THUMB.0))
+        } else { raw };
         let mut at = (self.abi.code_pointer)(pointer).ok_or_else(|| format!("invalid guest code pointer {raw:#x}"))?;
         if let Some(context) = context { at.context.0 = context; }
         Ok(at)
@@ -310,9 +311,9 @@ impl<'a, 'e> Guest<'a, 'e> {
             Literal::Number(raw) => return self.code_pc(*raw, None),
             Literal::Text(text) => text,
         };
-        let coordinate = coordinate(value);
-        if coordinate.is_ok() && (text.starts_with(|c: char| c.is_ascii_digit()) || text.contains("/ctx")) {
-            return self.select_pc(coordinate?, index);
+        name(text)?;
+        if let Some(pc) = ir_index::overlay::PcSelector::function(text)? && !text.contains('@') {
+            return self.select_pc((pc.pc, pc.context), index);
         }
         if let Some(index) = index {
             match indexed_function(index, text) {
@@ -321,9 +322,9 @@ impl<'a, 'e> Guest<'a, 'e> {
                 Err(_) => (),
             }
         }
-        self.symbol(text).or_else(|error| match coordinate {
-            Ok((pc, context)) => self.code_pc(pc, context),
-            Err(_) => Err(error),
+        self.symbol(text).or_else(|error| match ir_index::overlay::PcSelector::parse(text) {
+            Some(pc) => self.code_pc(pc.pc, pc.context),
+            None => Err(error),
         })
     }
 
@@ -694,7 +695,7 @@ fn memory(run: &SandboxResult<'_>, reg: RegId, name: &str, len: usize, addr_bits
 
 fn contracts(guest: &Guest<'_, '_>, config: &SandboxConfig, initial_data: bool) -> Value {
     json!({"abi":guest.abi.name, "immutable_image_bytes":IMMUTABLE,
-        "relro":matches!(guest.image, Image::Elf(image) if image.eval_relro)
+        "relro":matches!(guest.image, Image::Elf(image) if image.eval_relro.is_some())
             .then_some("assumes dynamic linker enforces eager PT_GNU_RELRO"),
         "initial_code_bytes":(initial_data && config.has_delay_slots).then_some(INITIAL_CODE),
         "initial_data_bytes":(initial_data && guest.x86()).then_some(INITIAL),

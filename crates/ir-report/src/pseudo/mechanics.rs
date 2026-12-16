@@ -1,4 +1,4 @@
-use super::{cfg::{Cfg, index}, facts::{Def, Values, abi_elisions, entry_read_through, register_unchanged, value}};
+use super::{cfg::{Cfg, index}, facts::{Def, Demand, RegisterReturns, Values, abi_elisions, entry_read_through, register_unchanged, value}};
 use super::calls::CallArgs;
 use crate::dossier::Input;
 use arch_common::ReturnAddress;
@@ -149,7 +149,7 @@ impl<'a> Mechanics<'a> {
     #[allow(clippy::too_many_arguments, reason = "borrowed frame and rendering facts")]
     pub fn plan(input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg,
         values: &Values<'a>, dead: &mut [Vec<bool>], host_observed: bool, tails: Vec<bool>, calls: &[CallArgs],
-        observed: Option<&BTreeSet<RegId>>,
+        observed: Option<&RegisterReturns>,
     ) -> Self {
         let mut plan = Self {
             returns: vec![None; body.blocks.len()],
@@ -220,7 +220,7 @@ impl<'a> Mechanics<'a> {
                         let primary = if abi.results.contains(&reg) { abi.results.first() } else { abi.fp_results.first() };
                         if primary.is_some_and(|&primary| primary != reg)
                             && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
-                            && !observed.is_some_and(|regs| regs.contains(&reg))
+                            && !observed.is_some_and(|regs| regs.get(&reg) == Some(&Demand::Witnessed))
                         { continue; }
                         results.push(ReturnValue::Expr(&block.insts[i].args[0]));
                         if elide && block.insts[i + 1..].iter().all(|other| {
@@ -242,12 +242,10 @@ impl<'a> Mechanics<'a> {
                         && access.width == abi.pointer_width
                         // Target identity alone does not establish access alignment for a copied return word.
                         && (access.align == 1
-                            || u64::from(abi.stack_alignment).is_multiple_of(u64::from(access.align))
-                                && frame.is_some_and(|f| f.slots.values().any(|slot| {
-                                    slot.width == access.width
-                                        && slot.offset.rem_euclid(i64::from(access.align)) == 0
-                                        && slot.reads.contains(&site)
-                                })))
+                            || frame.is_some_and(|f| f.slots.values().any(|slot| {
+                                slot.width == access.width && slot.reads.contains(&site)
+                                    && abi.entry_stack_congruence().aligned_at(slot.offset, u64::from(access.align))
+                            })))
                     {
                         plan.reads.insert(site);
                     }
@@ -293,7 +291,7 @@ impl<'a> Mechanics<'a> {
                 }
                 // The compact call itself pushes the return word and presents
                 // the post-push SP to the callee, even if SP is a data input.
-                if stack_pushes && !local_unmodeled && !calls[n].observes_host
+                if stack_pushes && !local_unmodeled && !calls[n].observation.retains_state()
                     && matches!(block.term, Term::Call { .. })
                     && input.analysis.calls.get(&(entry, id)).and_then(ir_analysis::CallInfo::return_stack_delta)
                         .is_none_or(|delta| delta == i64::from(abi.call_return_stack_adjust))
@@ -335,7 +333,7 @@ impl<'a> Mechanics<'a> {
 
     #[allow(clippy::too_many_arguments, reason = "use the existing frame and CFG proofs")]
     fn spills(&mut self, input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg, values: &Values<'a>,
-        dead: &mut [Vec<bool>], frame: &ir_analysis::frame::Frame, calls: &[CallArgs], observed: Option<&BTreeSet<RegId>>) {
+        dead: &mut [Vec<bool>], frame: &ir_analysis::frame::Frame, calls: &[CallArgs], observed: Option<&RegisterReturns>) {
         let inst = |site| match site {
             Site::Inst(b, i) => &body.blocks[index(b)].insts[i],
             Site::Term(_) => unreachable!("frame access site"),
@@ -368,9 +366,7 @@ impl<'a> Mechanics<'a> {
             let store = inst(*save);
             let Op::WriteMem(store_access) = store.op else { continue; };
             // The ABI describes alignment at entry, after any call push.
-            if !input.abi.stack_alignment.is_multiple_of(store_access.align)
-                || web.offset.rem_euclid(i64::from(store_access.align)) != 0
-            { continue; }
+            if !input.abi.entry_stack_congruence().aligned_at(web.offset, u64::from(store_access.align)) { continue; }
             let Some(def) = values.def(&store.args[1]) else { continue; };
             let Op::ReadReg(reg, width) = def.inst.op else { continue; };
             let link = match input.abi.return_address {
@@ -453,7 +449,7 @@ impl<'a> Mechanics<'a> {
                 && consumed.iter().all(|(id, count)| uses.get(id) == Some(count))
                 && spill_reaches_exits(input, entry, body, cfg, frame, &self.tails, &restores, reg)
                 && (prologue || !observable_spill_writes(input, entry, body, cfg, values, dead, calls, &restores, reg,
-                    observed.is_some_and(|regs| regs.contains(&reg))))
+                    observed.is_some_and(|regs| regs.contains_key(&reg))))
             {
                 dead[index(*block)][*i] = true;
                 self.spilled.insert(reg);
@@ -697,7 +693,6 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
     let mut reach = CallReachability::default();
     reach.call(input, entry, block, target);
     let replacements = live_replacements(input);
-    let mut compatible_index = None;
     let mut unproved_replacement = false;
     while let Some(callee) = reach.pending.pop() {
         if !seen.insert(callee) || input.analysis.preserves_at_call(callee, reg) { continue; }
@@ -709,9 +704,8 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
         if let Some(body) = input.functions.get(&callee) {
             if returning_clobber(input, callee, body, reg, &mut reach) { return Preservation::Clobbered; }
         } else if !replaced && let Some(index) = input.supplements.index && let Some(row) = index.summary(callee) {
-            let compatible = !row.static_only_reads()
-                && (!replacements || *compatible_index.get_or_insert_with(|| index.matches_canonical_register_contract(input)));
-            if compatible && row.failure.is_none() {
+            let compatible = super::facts::ObservationDecision::indexed(input, row, None).indexed_register_facts;
+            if compatible {
                 if snapshot_preserves(input, row, reg) { continue; }
                 if (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0))
                     && super::calls::indexed_inputs(input, callee).is_some()

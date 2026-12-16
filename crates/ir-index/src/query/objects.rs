@@ -138,7 +138,7 @@ impl Atlas {
             for &stamp in &flow.stamps { a.stamp(flow.entry, "export-flow", stamp); }
         }
         for layout in globals::synthesize(index)? {
-            if layout.fields.is_empty() { continue; }
+            if layout.fields.is_empty() || layout.cell_coverage != globals::Coverage::Mapped { continue; }
             let id = a.globals.len();
             let mut group = Global { base: layout.base, cell: layout.cell.is_some(), fields: BTreeMap::new() };
             let storage = layout.cell.map(|cell| CellStorage { address: cell.0, width: cell.1 });
@@ -160,7 +160,7 @@ impl Atlas {
                         cell: storage,
                         width: field.width, write: access.write, function: site.function.entry, source: access.source,
                         provenance: "direct", register: None, site: access.site, type_hint: access.type_hint, guarded: access.guarded,
-                        stride: field.stride, arithmetic: Default::default(), input: None, address: access.direct_addr(),
+                        stride: field.stride, arithmetic: site.field_coordinate().arithmetic(), input: None, address: access.direct_addr(),
                         dispatcher: None, binding: None, field: None, route: None, tail: None };
                     if let Some(via) = site.via_call {
                         // A placement alone never makes the caller a reader or
@@ -546,6 +546,9 @@ impl AccessRow<'_> {
         if let Some(reg) = &self.register_name { write!(out, " {reg}")?; }
         if let Some(ty) = h.type_hint { write!(out, " Retypd:{}", ty.label())?; }
         if h.stride != 0 { write!(out, " stride={}", h.stride)?; }
+        if let crate::AddressArithmetic::SignExtended { word, outer_offset } = h.arithmetic {
+            write!(out, " arithmetic=sext_word:{}:{outer_offset}", word.bits())?;
+        }
         if h.guarded { write!(out, " guarded")?; }
         if let Some((caller, site)) = h.binding {
             write!(out, " bound-by={caller}")?;

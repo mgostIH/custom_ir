@@ -33,12 +33,24 @@ pub struct ImageMapping {
     pub len: u64,
 }
 
+/// Admission used for this report, independently of the loader placement
+/// recorded for index identity. Entry data is not an immutable mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadonlyContract {
+    /// The image's origin describes the supplied ranges.
+    #[default]
+    Supplied,
+    LoadBound,
+    Eval { relro: bool, initial_data: bool },
+}
+
 /// Facts supplied by the image owner, not inferred from memory observations.
 #[derive(Clone, Copy, Debug)]
 pub struct Image<'a> {
     pub origin: &'a str,
     pub digest: Option<&'a str>,
     pub placement: ir_index::ImagePlacement,
+    pub readonly_contract: ReadonlyContract,
     pub mappings: &'a [ImageMapping],
     pub readonly: &'a [(u64, &'a [u8])],
 }

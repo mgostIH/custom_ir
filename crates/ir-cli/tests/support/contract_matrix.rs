@@ -184,6 +184,58 @@ fn boot_arithmetic_binds_the_actual_payload_and_immutable_slices() -> Result<()>
 }
 
 #[test]
+fn elf_process_entry_has_no_call_push_in_clean_view() -> Result<()> {
+    let dir = TempDir::new();
+    let path = dir.join("entry.elf");
+    let mut image = eval_elf::image();
+    // mov rax,rsp; and rax,8; ret. Only the second symbol is entered by CALL.
+    let probe = [0x48, 0x89, 0xe0, 0x48, 0x83, 0xe0, 8, 0xc3];
+    for start in [0x1000, 0x1040] { image[start..start + probe.len()].copy_from_slice(&probe); }
+    fs::write(&path, image)?;
+    for (symbol, entry) in [(None, true), (Some("first_caller"), true), (Some("second_caller"), false)] {
+        let mut args = vec!["inspect", "--elf", path_text(&path), "--view", "clean", "--format", "pseudo"];
+        if let Some(name) = symbol { args.extend(["--symbol", name]); }
+        let text = cli_output(&args);
+        assert_eq!(text.contains("return 0x8:bv64;"), !entry, "{text}");
+        if entry { assert!(text.contains(" & 0x8:bv64"), "{text}"); }
+    }
+    Ok(())
+}
+
+#[test]
+fn elf_pseudo_discloses_only_project_admitted_relro() -> Result<()> {
+    let dir = TempDir::new();
+    let (path, project, index) = (dir.join("eager.elf"), dir.join("project"), dir.join("eager.index"));
+    let image = eval_elf::eager_relro(24, 0, false);
+    let sha: String = arch_common::image_sha1(&image).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&path, image)?;
+    fs::create_dir(&project)?;
+    fs::write(project.join("manifest.json"), json!({
+        "version":1,"isa":"x86","abi":"sysv","sha1":sha,"load_base":0,
+        "memory":[{"kind":"mutable","start":eval_elf::RODATA,"end":eval_elf::RODATA+0x1000}]
+    }).to_string())?;
+    let (elf, project, index) = (path_text(&path), path_text(&project), path_text(&index));
+    cli_output(&["inspect","--elf",elf,"--base","0","--index-all","--index-out",index]);
+    for indexed in [false, true] {
+        for filtered in [false, true] {
+            let mut opts = vec!["--elf",elf,"--base","0"];
+            if indexed { opts.extend(["--index",index]); }
+            if filtered { opts.extend(["--project", project]); }
+            let mut args = vec!["inspect"];
+            args.extend_from_slice(&opts);
+            args.extend(["--symbol","decrypt","--root-only","--format","pseudo"]);
+            let text = cli_output(&args);
+            assert_eq!(text.contains("includes verified RELRO bytes"), !filtered, "{text}");
+            let mut client = Client::start(&opts);
+            client.initialize("2025-11-25");
+            assert_tool_bytes(&client.tool("decompile_pseudo", json!({"target":"decrypt"}), false), &text);
+            client.finish();
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn split_elf_pseudo_requires_concrete_data_and_verified_code() -> Result<()> {
     let dir = TempDir::new();
     let (elf, index) = (dir.join("split.elf"), dir.join("split.jsonl"));

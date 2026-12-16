@@ -70,6 +70,8 @@ pub const AAPCS: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: SP,
     program_counter: Some(PC),
     stack_alignment: 8,
+    entry_stack: None,
+    open_call_flags: &[C, Z, N, V],
     call_return_stack_adjust: 0,
     call_stack_home: 0,
     pointer_width: Width::B32,

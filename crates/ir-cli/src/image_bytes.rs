@@ -170,7 +170,7 @@ impl Image {
 
     pub(crate) fn check_identity(header:&Header,digest:&str,target:(&str,&str),placement:ir_index::ImagePlacement) -> Result<(),String> {
         let contract = &header.semantic_contract;
-        if !digest.eq_ignore_ascii_case(&contract.sha1) || target != (contract.isa.as_str(), contract.abi.as_str())
+        if ir_index::AdmissionCapabilities(contract).identity(digest, target.0, target.1).is_err()
             || !placement.same_mapping(contract.placement)
         {
             return Err("guest image digest, target or load placement does not match the index".into());

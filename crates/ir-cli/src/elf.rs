@@ -65,7 +65,8 @@ pub struct Executable {
     /// Bytes that do not change once the executable is loaded.
     readonly: Vec<(u64, u64)>,
     eval_readonly: Vec<(u64, u64)>,
-    pub(crate) eval_relro: bool,
+    /// Eager RELRO bounds, only when verified bytes exist in eval_readonly.
+    pub(crate) eval_relro: Option<(u64, u64)>,
     static_relro: bool,
     /// Writable non-code spans with known initial bytes.
     initial_data: Vec<(u64, u64)>,
@@ -305,7 +306,7 @@ impl Executable {
             relocation_spans: Vec::new(),
             unverified_ranges: Vec::new(),
             eval_readonly: Vec::new(),
-            eval_relro: false,
+            eval_relro: None,
             static_relro: false,
             import_words: BTreeMap::new(),
             rtti_import_vptrs: BTreeMap::new(),
@@ -327,7 +328,7 @@ impl Executable {
         image.unverified_ranges = immutable(bindings, &[]);
         writable_sections.extend(image.unverified_ranges.iter().copied());
         let concrete_relro = immutable(eval_relro.into_iter().collect(), &image.unverified_ranges);
-        image.eval_relro = !concrete_relro.is_empty();
+        image.eval_relro = eval_relro.filter(|_| !concrete_relro.is_empty());
         // The Linux loader mprotects full pages covering [start & !0xfff, end & !0xfff)
         // regardless of lazy binding or unverified relocation bytes.
         let protected_relro: Vec<_> = if interpreter || (pie && header.e_entry(endian) == 0 && !executable_at_zero) {
@@ -774,6 +775,15 @@ impl Executable {
         self.memory_spans(&self.eval_readonly)
     }
 
+    /// Numeric spans are a subset of eval_readonly, which already excludes
+    /// every unverified hole. A project may have excluded the rest, too.
+    pub(crate) fn includes_eval_relro(&self, admitted: &[(u64, &[u8])]) -> bool {
+        self.eval_relro.is_some_and(|(lo, hi)| {
+            let next = admitted.partition_point(|&(base, bytes)| base + bytes.len() as u64 <= lo);
+            admitted.get(next).is_some_and(|&(base, _)| base < hi)
+        })
+    }
+
     /// Both views borrow the same loaded memory; their boundaries completely
     /// determine whether a second mapping and digest are needed.
     pub(crate) fn split_readonly(&self) -> bool { self.readonly != self.eval_readonly }
@@ -1128,7 +1138,7 @@ mod tests {
             initial_data: Vec::new(),
             writable_segments: Vec::new(),
             eval_readonly: Vec::new(),
-            eval_relro: false,
+            eval_relro: None,
             static_relro: false,
             relocation_spans: Vec::new(),
             unverified_ranges: Vec::new(),

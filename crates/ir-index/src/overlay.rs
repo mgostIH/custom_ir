@@ -144,13 +144,77 @@ pub struct HypothesisEntry {
     pub notes: Option<String>,
 }
 
-/// Accept hex, optionally with a context; canonical keys omit `/ctx0`.
+/// Parsing does not choose an ISA, strip pointer tags, or assume context zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PcSelector {
+    pub pc: u64,
+    pub context: Option<u32>,
+}
+
+impl PcSelector {
+    pub fn parse(value: &str) -> Option<Self> {
+        let (address, context) = match value.split_once("/ctx") {
+            Some((address, context)) if context.bytes().all(|b| b.is_ascii_digit()) => (address, Some(context.parse().ok()?)),
+            Some(_) => return None,
+            None => (value, None),
+        };
+        Some(Self { pc: parse_address(address)?, context })
+    }
+
+    /// Recognize the coordinate part of a name@PC or literal before any
+    /// symbol lookup. Malformed coordinates must not become substring queries.
+    pub fn function(value: &str) -> Result<Option<Self>, String> {
+        let coord = value.rsplit_once('@').map_or(value, |(_, pc)| pc);
+        let unsigned = coord.strip_prefix(['+', '-']).unwrap_or(coord);
+        let shaped = coord.contains("/ctx") || unsigned.starts_with("0x") || unsigned.starts_with("0X")
+            || (unsigned != coord || coord.starts_with(|c: char| c.is_ascii_digit()))
+                && !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_hexdigit());
+        if !shaped { return Ok(None); }
+        Self::parse(coord).map(Some).ok_or_else(|| format!("invalid function coordinate {value:?}; expected hex PC[/ctxN]"))
+    }
+
+    /// An explicit ARM instruction context never consumes a pointer tag.
+    pub fn instruction(self, isa: &str) -> Result<Self, String> {
+        if matches!(isa, "gba" | "arm") && let Some(ctx) = self.context
+            && (self.pc & 1 != 0 || ctx != arch_gba::ARM.0 && ctx != arch_gba::THUMB.0) {
+            return Err(format!("invalid or conflicting instruction context at {self}"));
+        }
+        self.normalize(isa)
+    }
+
+    pub fn resolve(self, default: u32) -> Pc { Pc(self.context.unwrap_or(default), self.pc) }
+
+    /// Explicit contexts name instructions, not tagged pointers.
+    pub fn arm(self) -> Self {
+        if self.context.is_none() && self.pc & 1 != 0 {
+            Self { pc: self.pc & !1, context: Some(arch_gba::THUMB.0) }
+        } else { self }
+    }
+
+    pub fn mips(self) -> Result<Self, String> {
+        let pc = self.pc as i32 as i64 as u64;
+        if u32::try_from(self.pc).is_err() && pc != self.pc {
+            return Err(format!("non-canonical MIPS PC {:#x}", self.pc));
+        }
+        Ok(Self { pc, ..self })
+    }
+
+    pub fn normalize(self, isa: &str) -> Result<Self, String> {
+        match isa { "gba" | "arm" => Ok(self.arm()), "mips" => self.mips(), _ => Ok(self) }
+    }
+}
+
+impl fmt::Display for PcSelector {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{:#x}", self.pc)?;
+        if let Some(ctx) = self.context { write!(out, "/ctx{ctx}")?; }
+        Ok(())
+    }
+}
+
+/// Overlay keys alone default to context zero and omit `/ctx0`.
 pub fn parse_pc(value: &str) -> Option<Pc> {
-    let (address, context) = match value.split_once("/ctx") {
-        Some((address, context)) => (address, context.parse().ok()?),
-        None => (value, 0),
-    };
-    Some(Pc(context, parse_address(address)?))
+    Some(PcSelector::parse(value)?.resolve(0))
 }
 
 pub fn parse_address(value: &str) -> Option<u64> {

@@ -1,7 +1,7 @@
 use super::{
     PresentationOverlay,
     cfg::{Cfg, index},
-    facts::{CallFlagReads, abi_elisions},
+    facts::{CallFlagReads, Demand, Observation, ObservationDecision, abi_elisions},
     mechanics::{call_preservation, call_preserves, Preservation},
     render::Listing,
     facts::{FlagObservations, flag, mxcsr, tail_target},
@@ -59,7 +59,8 @@ pub(super) struct CallArgs {
     pub target: Option<Address>,
     pub known: bool,
     pub regs: Vec<CallArg>,
-    pub observes_host: bool,
+    pub observation: Observation,
+    pub direct_host: bool,
     pub extra_reads: BTreeSet<RegId>,
     direct_reads: BTreeSet<RegId>,
     has_direct_witnesses: bool,
@@ -111,18 +112,20 @@ pub(super) fn indexed_callee<'a>(input: &'a Input<'_>, callee: Address) -> Optio
 pub(super) fn indexed_inputs<'a>(input: &'a Input<'_>, callee: Address) -> Option<&'a FunctionSummary> {
     indexed_callee(input, callee).filter(|row| index_registers_known(row))
 }
-/// Do not use a replacement or a different decode as an unconditional
-/// register transfer fact about an out-of-scope image body.
-fn indexed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
-    input.supplements.index.is_some_and(|index| index.matches_canonical_register_contract(input))
-        && !row.static_only_reads() && !locally_replaced(input, row.entry.into())
-        && !row.declared && !row.declared_here && !row.proved_receipt && !row.proved_receipt_here && !row.linked_library
-}
 
 /// Only matched ABI-private reports may distinguish V20 register witnesses
 /// from the wider input inventory of an open call graph.
-pub(super) fn indexed_register_facts(input: &Input<'_>, row: &FunctionSummary) -> bool {
-    abi_elisions(input) && indexed_transfer(input, row)
+fn indexed_register_facts(input: &Input<'_>, row: &FunctionSummary) -> bool {
+    abi_elisions(input) && ObservationDecision::indexed(input, row, None).indexed_register_facts
+}
+
+/// Positive direct reads can witness outputs even under a matched strict
+/// frame. An incomplete collection may contain the widened input inventory.
+pub(super) fn indexed_witnesses<'a>(input: &'a Input<'_>, target: Address) -> &'a [u16] {
+    if input.functions.contains_key(&target) { return &[]; }
+    indexed_callee(input, target).filter(|row| !row.direct_inputs_incomplete
+        && ObservationDecision::indexed(input, row, None).indexed_register_facts)
+        .map_or(&[], |row| row.direct_inputs.as_slice())
 }
 
 pub(super) fn indexed_direct_inputs<'a>(input: &Input<'_>, row: &'a FunctionSummary) -> Option<&'a [u16]> {
@@ -160,24 +163,15 @@ pub(super) fn indexed_link_mode(input: &Input<'_>, block: &ir_core::ast::Block, 
     (input.abi.code_pointer)(value.low_u64()).map(|_| value.low_u64() & 1 != 0)
 }
 
-pub(super) fn indexed_host_observer(row: &FunctionSummary, link_mode: Option<bool>, compact: bool) -> bool {
-    let e = &row.effects;
-    let mode = row.effects_mode.filter(|mode| Some(mode.bit) == link_mode);
-    row.failure.is_some()
-        || e.barrier || e.device_read || e.device_write || e.trap_resumes
-        || if compact {
-            mode.map_or(e.arch_host_observer, |mode| mode.arch_host_observer)
-        } else {
-            row.unmodeled || row.unmodeled_here || e.unknown_call || mode.map_or(e.host_observer || e.unresolved_indirect,
-                |mode| mode.host_observer || mode.unresolved_indirect)
-        }
+fn indexed_host_observer(row: &FunctionSummary, link_mode: Option<bool>, matching_policy: bool) -> bool {
+    ir_index::AdmissionCapabilities::observer(row, link_mode, false, matching_policy).is_ok()
 }
 
 pub(super) fn indexed_closed_transfer(input: &Input<'_>, row: &FunctionSummary) -> bool {
     indexed_register_facts(input, row) && index_registers_known(row) && !row.local_unresolved
         && row.effects_mode.is_none() && row.returns_mode.is_none()
         && !row.effects.guarded && !row.effects.range_specialized
-        && !row.effects.trap && !indexed_host_observer(row, None, false)
+        && !row.effects.trap && !row.effects.host_observer && !indexed_host_observer(row, None, true)
         // A caller's row need not identify the premises of a transitive
         // must-write inherited from a replacement. Certify live bodies or
         // image leaves with a complete transfer inventory.
@@ -284,7 +278,7 @@ impl CallArgs {
     }
     pub fn reads(&self, input: &Input<'_>, reg: RegId) -> bool {
         let abi = input.abi;
-        self.observes_host || self.extra_reads.contains(&reg) || self.regs.iter().any(|arg| arg.reg == reg)
+        self.observation.retains_state() || self.extra_reads.contains(&reg) || self.regs.iter().any(|arg| arg.reg == reg)
             || !self.known && (abi.is_arg_register(reg)
                 // SysV AMD64 passes the variadic vector-register count in AL.
                 || input.isa == "x86" && abi.name == "sysv" && abi.pointer_width == Width::B64
@@ -401,9 +395,10 @@ pub(super) fn call_evidence(
         let live = callee.and_then(|c| effects.get(&c));
         let resident = callee.and_then(|c| input.functions.get(&c));
         let indexed = callee.filter(|_| resident.is_none()).and_then(|c| indexed_callee(input, c));
-        let compatible = indexed.is_some_and(|row| indexed_transfer(input, row));
-        let observes_host = observers.observes_call(entry, block, callee);
-        let known = !observes_host && callee.is_none_or(|c| !input.analysis.unmodeled.contains(&c))
+        let compatible = indexed.is_some_and(|row| ObservationDecision::indexed(input, row, None).indexed_register_facts);
+        let observation = observers.observation(entry, block, callee);
+        let direct_host = observers.direct_host(entry, block, callee);
+        let known = !observation.retains_state() && callee.is_none_or(|c| !input.analysis.unmodeled.contains(&c))
             && (live.is_some_and(|e| e.register_transfer_safe()
                 || abi_elisions(input) && e.trap && !e.unknown_call
                     && !e.unresolved_indirect && e.fixed_return.is_none()
@@ -426,6 +421,9 @@ pub(super) fn call_evidence(
         let mut candidate_reads = BTreeSet::new();
         let mut snapshot_args = None::<SnapshotArgs>;
         let mut add = |addr, summary: Option<&FunctionSummary>, direct, corroborated| {
+            // Mixed wrapper paths can expose an argument even when the
+            // immediate summary has no direct witness for it.
+            extra_reads.extend(observers.forwarded_inputs(addr));
             if let Some(e) = effects.get(&addr) {
                 extra_reads.extend(e.raw_register_inputs.iter().copied().filter(|&reg| {
                     reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
@@ -447,7 +445,7 @@ pub(super) fn call_evidence(
                                 })
                         })
                 }) {
-                    if direct && (!abi_elisions(input) || e.direct_inputs_incomplete || e.direct_inputs.contains(&reg)) {
+                    if direct && !e.direct_inputs_incomplete && e.direct_inputs.contains(&reg) {
                         direct_reads.insert(reg);
                     } else {
                         candidate_reads.insert(reg);
@@ -466,8 +464,10 @@ pub(super) fn call_evidence(
                             && !(corroborated && indexed_candidate_save(input, row, reg))
                     }));
                 } else {
-                    let reads = if direct { &mut direct_reads } else { &mut candidate_reads };
-                    reads.extend(row.inputs.iter().copied().map(RegId));
+                    if direct && !row.direct_inputs_incomplete {
+                        direct_reads.extend(row.direct_inputs.iter().copied().map(RegId));
+                    }
+                    candidate_reads.extend(row.inputs.iter().copied().map(RegId));
                     if index_registers_known(row) {
                         displayed.extend(row.inputs.iter().copied().map(RegId).filter(|&reg| displayed_input(input.abi, reg)));
                     }
@@ -489,7 +489,7 @@ pub(super) fn call_evidence(
         }
         extra_reads.extend(direct_reads.iter().chain(&candidate_reads).copied());
         CallArgs {
-            target: callee, known, observes_host, extra_reads, direct_reads, candidate_reads, snapshot_args,
+            target: callee, known, observation, direct_host, extra_reads, direct_reads, candidate_reads, snapshot_args,
             has_direct_witnesses: live.is_some_and(|e| !e.direct_inputs_incomplete)
                 || indexed.is_some_and(|row| indexed_direct_inputs(input, row).is_some()),
             regs: displayed.into_iter().map(|reg| CallArg { reg, assignment: None, entry: None, live_after: false }).collect(),
@@ -685,15 +685,9 @@ impl<'a> Listing<'a, '_, '_> {
         // Candidate ports and suspected ABI lanes keep preparations live,
         // but do not claim that a preceding call produced those values.
         const DIRECT_WITNESSED: u8 = 1;
-        const CANDIDATE_WITNESSED: u8 = 2;
+        const POSSIBLE: u8 = 2;
         const IMPLICIT: u8 = 4;
-        let observed = |reg| {
-            let mask = flag(self.input, reg, Width::B1);
-            if mask != 0 { observations.callers.witnessed & mask != 0 }
-            else { observations.registers.is_some_and(|regs| regs.contains(&reg))
-                || mxcsr(self.input, reg) && observations.reads.observes_mxcsr_return(self.entry) }
-        };
-        let snapshots = self.call_args.iter().any(|call| call.observes_host) || self.body.blocks.iter().enumerate().any(|(n, b)| {
+        let snapshots = self.call_args.iter().any(|call| call.observation.retains_state()) || self.body.blocks.iter().enumerate().any(|(n, b)| {
             !hidden[n] && matches!(b.term, Term::TrapExit(_))
                 || b.insts.iter().any(|inst| super::facts::observes_snapshot(self.input, self.values, inst))
         });
@@ -710,7 +704,7 @@ impl<'a> Listing<'a, '_, '_> {
                     super::mechanics::ReturnValue::Reg(r, _) => Some(*r),
                     _ => None,
                 }))
-        }).chain(observations.registers.into_iter().flatten().copied())
+        }).chain(observations.registers.into_iter().flat_map(|regs| regs.keys().copied()))
             .chain(self.call_args.iter().enumerate().filter(|_| snapshots).flat_map(|(n, call)| {
                 call.target.into_iter().chain(observations.reads.candidates_at(self.entry, BlockId(n as u32)))
             }).flat_map(|target| {
@@ -724,6 +718,7 @@ impl<'a> Listing<'a, '_, '_> {
         let ranges = self.input.analysis.ranges.get(&self.entry);
         let feasible = |n, edge| ranges.is_none_or(|r| r.reachable_edge(self.body, BlockId(n as u32), edge));
         for reg in regs {
+            let observed = observations.registers.and_then(|regs| regs.get(&reg)).copied().unwrap_or_default();
             live.fill(0);
             queued.fill(true);
             work.extend((0..len).rev());
@@ -734,18 +729,16 @@ impl<'a> Listing<'a, '_, '_> {
                 let kill = matches!(b.term, Term::Call { .. }) && call.kills(self.input, self.effects, reg);
                 let returns = matches!(b.term, Term::Return(_)) || self.mechanics.returns[n].is_some();
                 let tail_passes = self.mechanics.tails[n] && !call.kills(self.input, self.effects, reg);
-                let read = callbacks[n] || !hidden[n] && ((returns || tail_passes) && observed(reg)
+                let read = callbacks[n] || !hidden[n] && ((returns || tail_passes) && observed == Demand::Witnessed
                     || self.mechanics.returns[n].iter().flatten().any(|r| matches!(r, super::mechanics::ReturnValue::Reg(r, _) if *r == reg))
-                    || transfer && (call.direct_reads.contains(&reg) || call.observes_host
-                        || mxcsr(self.input, reg) && target.is_some()
-                            && observations.reads.observes_mxcsr_status(self.entry, BlockId(n as u32), target))
+                    || transfer && (call.direct_reads.contains(&reg) || call.direct_host
+                        || mxcsr(self.input, reg) && target.is_some_and(|addr| observations.reads.witnesses_mxcsr_status(addr)))
                     || matches!(b.term, Term::TrapExit(_))
                     || matches!(b.term, Term::IndirectJump { .. }) && !returns && !self.mechanics.tails[n]);
                 let read = if read { DIRECT_WITNESSED }
-                    else if transfer && call.candidate_reads.contains(&reg)
-                        || !hidden[n] && (returns || tail_passes)
-                            && observations.callers.possible & flag(self.input, reg, Width::B1) != 0
-                    { CANDIDATE_WITNESSED }
+                    else if transfer && (call.candidate_reads.contains(&reg) || call.observation.retains_state())
+                        || !hidden[n] && (returns || tail_passes) && observed == Demand::Possible
+                    { POSSIBLE }
                     else if transfer && call.reads(self.input, reg) { IMPLICIT }
                     else { 0 };
                 let mut state = (read, kill);
@@ -784,7 +777,7 @@ impl<'a> Listing<'a, '_, '_> {
                 // A folded assignment still writes the register at the call.
                 // A definite overwrite makes the prior assignment irrelevant to
                 // later users; otherwise protect explicit continuation demand.
-                if (demand & (DIRECT_WITNESSED | CANDIDATE_WITNESSED) != 0
+                if (demand & (DIRECT_WITNESSED | POSSIBLE) != 0
                        || proved || preservation == Preservation::Assumed)
                     && !self.call_args[n].kills(self.input, self.effects, reg)
                     && let Some(arg) = self.call_args[n].regs.iter_mut().find(|arg| arg.reg == reg)
@@ -809,7 +802,7 @@ impl<'a> Listing<'a, '_, '_> {
     pub(super) fn fold_call_assignments(&mut self) {
         if !abi_elisions(self.input) { return; }
         for n in 0..self.call_args.len() {
-            if self.call_args[n].observes_host { continue; }
+            if self.call_args[n].observation.retains_state() { continue; }
             let b = &self.body.blocks[n];
             if !matches!(b.term, Term::Call { .. }) && !self.mechanics.tails[n] { continue; }
             for lane in 0..self.call_args[n].regs.len() {
@@ -1060,7 +1053,8 @@ impl Listing<'_, '_, '_> {
         let arguments_known = !resident_unmodeled && (live.is_some_and(|e| e.register_transfer_safe())
             || direct.is_some()
                 && (signature.is_some() && resident.is_some()
-                    || indexed.is_some_and(|row| indexed_transfer(self.input, row) && index_registers_known(row))));
+                    || indexed.is_some_and(|row| ObservationDecision::indexed(self.input, row, None).indexed_register_facts
+                        && index_registers_known(row))));
         if self.opts.strict {
             let mut regs = self.input.abi.all_arg_registers().filter(|&r| live_arg(r)).peekable();
             if !arguments_known {
@@ -1118,7 +1112,7 @@ impl Listing<'_, '_, '_> {
                 if self.short_call_notes { write!(out, "[open-call]")?; }
                 else { write!(out, "open call: arity unproved; suspected {}", self.input.abi_name)?; }
             }
-            if args.observes_host {
+            if args.observation == Observation::Host {
                 notes.field(out)?;
                 write!(out, "host observes state")?;
             }
@@ -1374,6 +1368,7 @@ mod tests {
             stack_pointer: RegId(40),
             program_counter: None,
             stack_alignment: 8,
+            entry_stack: None, open_call_flags: &[],
             call_return_stack_adjust: 0,
             call_stack_home: 0,
             pointer_width: ir_core::ast::Width::B64,
@@ -1403,7 +1398,6 @@ mod tests {
         assert!(!indexed_host_observer(&row, None, true));
         row.effects.host_observer = true;
         row.effects.unknown_call = true;
-        assert!(indexed_host_observer(&row, None, false));
         assert!(!indexed_host_observer(&row, None, true));
         row.effects.unknown_call = false;
         row.effects.arch_host_observer = true;
@@ -1413,6 +1407,7 @@ mod tests {
         assert!(!indexed_host_observer(&row, Some(true), true));
         row.effects_mode = Some(ir_index::LinkModeEffects { bit: true, host_observer: true, arch_host_observer: true, ..Default::default() });
         assert!(indexed_host_observer(&row, Some(true), true));
+        assert!(!indexed_host_observer(&row, Some(true), false));
     }
 
     #[test]

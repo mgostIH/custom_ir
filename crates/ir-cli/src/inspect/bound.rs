@@ -108,7 +108,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
         Image::Elf(image) => {
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
             let scoped = executable::compact_pseudo(&options) && resources.index.is_some();
-            let readonly = executable::elf_readonly(image, &options, scoped);
+            let (readonly, readonly_contract) = executable::elf_readonly(image, &options, scoped);
             let mappings = image.mappings();
             let code = image.decode_ranges();
             let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
@@ -121,8 +121,8 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
             } else { Vec::new() };
             super::inspect_static_with_audit(out, &options, Inspection {
                 label: &executable::label(Kind::Elf, mxcsr), target: Target::X86, abi: guest.abi,
-                names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
-                decode_admission: scoped.then_some(super::DecodeAdmission { ranges: &code, scopes: &scopes,
+                names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly, readonly_contract },
+                decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes,
                     numeric_readonly: numeric.as_deref(), elf: Some(image), ..Default::default() }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| executable::elf_start(image, at),
@@ -139,7 +139,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
         }
         Image::Pe(image) => {
             executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
-            let readonly = if options.specialize.enabled() { image.eval_readonly() } else { image.readonly() };
+            let (readonly, readonly_contract) = executable::pe_readonly(image, &options);
             let mappings = image.mappings();
             let code = image.decode_ranges();
             let scopes = image.decode_scopes();
@@ -153,7 +153,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
             } else { Vec::new() };
             super::inspect_static_with_audit(out, &options, Inspection {
                 label: &executable::label(Kind::Pe, mxcsr), target: Target::Win64, abi: guest.abi,
-                names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
+                names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly, readonly_contract },
                 decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes, ..Default::default() }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.roots.contains(&at), local_tables: None, resources: resources_opt,
@@ -179,7 +179,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 let map = real::cartridge_map(cartridge, &catalog, scoped)?;
                 return super::inspect_static_with_audit(out, &options, Inspection {
                     label: real::QUERY_LABEL, target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
-                    image: ReportImage { origin: real::QUERY_ORIGIN, digest, placement, mappings: &mappings, readonly: cartridge.readonly() },
+                    image: ReportImage { origin: real::QUERY_ORIGIN, digest, placement, mappings: &mappings, readonly: cartridge.readonly(), readonly_contract: Default::default() },
                     decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: map.scopes(), ..Default::default() }),
                     initial_data: &[], frame, index: resources.index,
                     starts: &|at| catalog.contains_key(&at), local_tables: None, resources: resources_opt,
@@ -207,7 +207,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
             let code = decoder.decode_ranges();
             super::inspect_static_with_audit(out, &options, Inspection {
                 label: &rom::label(path), target: Target::Gba, abi: guest.abi, names: &names, roots: &roots,
-                image: ReportImage { origin: rom::ORIGIN, digest, placement, mappings: &mappings, readonly: readonly.as_slice() },
+                image: ReportImage { origin: rom::ORIGIN, digest, placement, mappings: &mappings, readonly: readonly.as_slice(), readonly_contract: Default::default() },
                 decode_admission: resources.project.filter(|project| !project.manifest.code.is_empty()).is_none()
                     .then(|| super::DecodeAdmission::ranges(&code)),
                 initial_data: &[], frame, index: resources.index,

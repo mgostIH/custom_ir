@@ -114,6 +114,7 @@ macro_rules! query_usage {
         --field-writers SELECTOR [--offset +0xN]  Shorthand for --field-accesses with --writes-only\n      \
         --field-deps TARGET [--offset +0xN] [--direction backward|forward]\n        \
             [--effect decrease|increase|zero|any] [--hops N]  Payload dependencies (1 hop by default, max 16)\n      \
+            Offset matches by unbounded modular arithmetic are listed separately from exact and bounded starts.\n      \
         --layout SELECTOR          Observed fields of a global, table, or function (optional :rN input)\n      \
         --touches LANDMARK [--touches LANDMARK ...] [--hops N]  Intersect direct callers (default 2)\n      \
         LANDMARK: global, range, function, or SELECTOR+0xN; --trace filters observed entry PCs\n      \

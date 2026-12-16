@@ -103,8 +103,13 @@ impl<'a> Inspection<'a> {
     // substitute its synthetic bindings into the compact listing itself.
     fn report_image(self, options: &Options) -> Image<'a> {
         let mut image = self.image;
-        if executable::compact_pseudo(options) && let Some(concrete) = self.decode_admission.and_then(|a| a.numeric_readonly) {
-            image.readonly = concrete;
+        if executable::compact_pseudo(options)
+            && let Some(DecodeAdmission { numeric_readonly, elf: Some(elf), .. }) = self.decode_admission
+        {
+            // With identical numeric and dispatch mappings there is no
+            // separate subset. Both paths use the final project restriction.
+            if let Some(concrete) = numeric_readonly { image.readonly = concrete; }
+            image.readonly_contract = executable::eval_contract(options, elf.includes_eval_relro(image.readonly));
         }
         image
     }
@@ -186,6 +191,15 @@ fn inspect_static_with_audit(
     mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>, resolve_indirect: bool, aligned: bool,
     audit: Option<l3_audit::Audit<'_>>,
 ) -> Result<(), String> {
+    // ELF process entry is 16-byte aligned, whereas a normal call pushes
+    // eight bytes first. A shared analysis of both can assume only mod 8.
+    let entry_abi;
+    let module = if module.decode_admission.and_then(|admission| admission.elf)
+        .is_some_and(|elf| module.roots.contains(&elf.entry))
+    {
+        entry_abi = Abi { entry_stack: None, ..*module.abi };
+        Inspection { abi: &entry_abi, ..module }
+    } else { module };
     let Inspection { target, abi, roots, image, frame, starts, local_tables, .. } = module;
     if options.directional_or_specialized() && roots.len() != 1 {
         return Err("directional slicing and specialization require exactly one root (--function or --entry)".into());

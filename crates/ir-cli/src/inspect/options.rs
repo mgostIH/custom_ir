@@ -38,7 +38,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --symbol NAME                 ELF function or code label (--real; repeatable); with --elf or --pe, an
                                 exact function symbol/export name or the one containing NAME
   --function NAME               Alias for --symbol NAME with --slice-to, --slice-from or --specialize
-  --entry HEX                   Absolute guest entry, not a file offset (repeatable); --elf and --pe
+  --entry HEX[/ctxN]            Absolute guest entry, not a file offset (repeatable); --elf and --pe
                                 entries are loaded addresses, base included
   --arm | --thumb               Require an ISA mode; ELF entries otherwise infer it from mappings
                                 An odd Thumb pointer is normalized to its even instruction address
@@ -101,7 +101,7 @@ pub(crate) struct Options {
     pub verbose: bool,
     pub view: View,
     pub symbols: Vec<String>,
-    pub entries: Vec<u64>,
+    pub entries: Vec<ir_index::overlay::PcSelector>,
     pub mode: Option<ContextId>,
     pub limits: Limits,
     pub assume_aligned_loads: bool,
@@ -158,15 +158,34 @@ pub(super) enum Source {
     Help,
 }
 
+/// Singletons are checked before consuming their values. Only inspection
+/// accepts multiple named or addressed roots; N64 selects one boot entry.
+#[derive(Default)]
+pub(crate) struct UniqueOptions(std::collections::BTreeSet<String>);
+
+impl UniqueOptions {
+    pub(crate) fn check(&mut self, flag: &str, multiple_roots: bool) -> Result<(), String> {
+        if !flag.starts_with("--") || matches!(flag, "--slice" | "--specialize" | "--link" | "--immutable-boot-rodata")
+            || multiple_roots && matches!(flag, "--entry" | "--symbol") { return Ok(()); }
+        let key = if flag == "--dossier" { "--format" } else { flag };
+        if !self.0.insert(key.to_owned()) {
+            if key == "--format" { return Err("conflicting --format/--dossier options; specify only once".into()); }
+            return Err(format!("specify {flag} only once"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) -> Result<(Source, Options), String> {
     let mut source = None;
     let mut positional = Vec::new();
-    let mut format = None;
+    let mut unique = UniqueOptions::default();
     let mut view = None;
     let mut mem2reg = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         let arg = if arg == "-h" { "--help".to_owned() } else { arg };
+        unique.check(&arg, true)?;
         let mut value = || {
             if args.peek().is_none_or(|next| next.starts_with("--")) {
                 return Err(format!("{arg} requires a value"));
@@ -183,18 +202,13 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 let raw = value()?;
                 let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(&raw);
                 let base = u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hexadecimal load base {raw:?}"))?;
-                if options.base.replace(base).is_some() {
-                    return Err("specify --base only once".into());
-                }
+                options.base = Some(base);
             }
             "--format" | "--dossier" => {
                 let selected = if arg == "--dossier" { Format::Dossier } else {
                     let name = value()?;
                     Format::parse(&name).ok_or_else(|| format!("unknown output format {name:?}; expected text, brief, pseudo, dossier, ir-json, json or ir"))?
                 };
-                if format.replace(selected).is_some_and(|old| old != selected) {
-                    return Err("conflicting --format/--dossier options".into());
-                }
                 options.format = selected;
             }
             "--verbose" => options.verbose = true,
@@ -211,16 +225,13 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                     "clean" => View::Clean { private_stack: false },
                     other => return Err(format!("unknown L1 view {other:?}; expected canonical, guided or clean")),
                 };
-                if view.replace(selected).is_some() {
-                    return Err("specify --view only once".into());
-                }
+                view = Some(selected);
             }
             "--mem2reg" => mem2reg = true,
             "--symbol" => options.symbols.push(value()?),
             "--entry" => {
                 let raw = value()?;
-                let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(&raw);
-                options.entries.push(u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hexadecimal entry {raw:?}"))?);
+                options.entries.push(ir_index::overlay::PcSelector::parse(&raw).ok_or_else(|| format!("invalid hexadecimal entry {raw:?}"))?);
             }
             "--arm" | "--thumb" => {
                 let mode = if arg == "--arm" { ARM } else { THUMB };
@@ -245,18 +256,10 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                     .ok_or_else(|| format!("--link {raw:?}: expected NAME=INDEX"))?;
                 options.links.push((name.to_owned(), path.into()));
             }
-            "--index" => {
-                if options.index_file.replace(value()?.into()).is_some() {
-                    return Err("specify --index only once".into());
-                }
-            }
-            "--checkout" => {
-                if options.checkout.replace(value()?.into()).is_some() {
-                    return Err("specify --checkout only once".into());
-                }
-            }
+            "--index" => options.index_file = Some(value()?.into()),
+            "--checkout" => options.checkout = Some(value()?.into()),
             "--emit-ir" => options.emit_ir = true,
-            "--export-ir" if options.export_ir.is_none() => options.export_ir = Some(value()?.into()),
+            "--export-ir" => options.export_ir = Some(value()?.into()),
             "--slice" => options.slices.push(value()?),
             "--slice-to" | "--slice-from" => {
                 if options.direction_slice.is_some() { return Err("specify only one --slice-to or --slice-from".into()); }
@@ -269,7 +272,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                     options.specialize.add(&args.next().expect("peeked binding"))?;
                 }
             }
-            "--include-initial-data" if !options.specialize.include_initial_data => options.specialize.include_initial_data = true,
+            "--include-initial-data" => options.specialize.include_initial_data = true,
             "--slice-only" => options.slice_only = true,
             "--summary-only" => options.summary_only = true,
             "--root-only" => options.root_only = true,
@@ -374,8 +377,16 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.index_exports && options.index.index_out.is_none() {
         return Err("--index-exports requires --index-all/--index-out".into());
     }
-    if !executable && options.entries.iter().any(|&entry| u32::try_from(entry).is_err()) {
-        return Err("a GBA --entry is a 32-bit address".into());
+    for entry in &options.entries {
+        if !executable && u32::try_from(entry.pc).is_err() { return Err("a GBA --entry is a 32-bit address".into()); }
+        if !executable && entry.pc & 1 != 0 && options.mode == Some(ARM) {
+            return Err(format!("Thumb tag conflicts with --arm for --entry {entry}"));
+        }
+        let context = if executable { entry.context } else { entry.instruction("gba")?.context };
+        if let Some(ctx) = context
+            && (executable && ctx != 0 || !executable && options.mode.is_some_and(|m| m.0 != ctx)) {
+            return Err(format!("invalid or conflicting instruction context for --entry {entry}"));
+        }
     }
     let mut values = positional.into_iter();
     let source = match source.as_deref() {
@@ -420,7 +431,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             if !options.symbols.is_empty() && !(options.project.is_some() && options.directional_or_specialized()) {
                 return Err("--rom has no symbol table; use --entry or select a project --function for directional slicing or specialization".into());
             }
-            if (options.entries.is_empty() || options.mode.is_none()) && options.project.is_none() {
+            if (options.entries.is_empty() || options.mode.is_none() && options.entries.iter().any(|s| s.context.is_none())) && options.project.is_none() {
                 return Err("--rom requires at least one absolute --entry HEX and an explicit --arm or --thumb mode".into());
             }
             Source::Rom(values.next().map(PathBuf::from).ok_or_else(|| "--rom requires a path".to_owned())?)

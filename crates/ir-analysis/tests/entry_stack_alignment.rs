@@ -42,6 +42,26 @@ fn stack_slot_arithmetic_only_inherits_alignment_from_entry_sp() -> Result<(), S
 }
 
 #[test]
+fn amd64_call_push_sets_bit_three_at_entry_only() -> Result<(), String> {
+    let f = parse("fn @stack(%new: bv64) -> (bv64, bv64, bv64) {
+        entry:
+            %initial: bv64 = read_reg[4, bv64]
+            %slot: bv64 = sub %initial, 8:bv64
+            write_reg[4, bv64] %new
+            %replacement: bv64 = read_reg[4, bv64]
+            ret %initial, %slot, %replacement
+    }")?;
+    let [initial, slot, replacement] = [0, 1, 3].map(|i| f.blocks[0].insts[i].results[0].id);
+    for abi in [&arch_x86::SYSV, &arch_x86::WIN64] {
+        let known = analyze_with_entry_stack_alignment(&f, abi)?.definition_known_bits();
+        assert_eq!(known[&initial], KnownBits { zero: 7, one: 8 });
+        assert_eq!(known[&slot], KnownBits { zero: 15, one: 0 });
+        assert!(!known.contains_key(&replacement));
+    }
+    Ok(())
+}
+
+#[test]
 fn calls_and_opaque_events_discard_entry_sp() -> Result<(), String> {
     for (transfer, preserves_sp) in [
         ("jump next", true),

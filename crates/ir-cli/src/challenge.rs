@@ -87,8 +87,8 @@ struct Pc {
 impl Pc {
     fn parse(text: &str) -> Result<Self, String> {
         bounded(text, "PC", MAX_PC_BYTES)?;
-        let ir_analysis::Pc(context, pc) = overlay::parse_pc(text).ok_or_else(|| format!("invalid PC {text:?}; expected hexadecimal PC[/ctxN]"))?;
-        Ok(Self { pc, context: text.contains("/ctx").then_some(ContextId(context)) })
+        let selector = overlay::PcSelector::parse(text).ok_or_else(|| format!("invalid PC {text:?}; expected hexadecimal PC[/ctxN]"))?;
+        Ok(Self { pc: selector.pc, context: selector.context.map(ContextId) })
     }
 
     fn address(pc: u64) -> Self { Self { pc, context: None } }
@@ -386,6 +386,7 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, 
     }
     let (limits, replay_steps, aligned) = (settings.limits, settings.replay_steps, settings.aligned);
     let required = request.require_reachable || settings.require_reachable;
+    let flat = !settings.private_stack;
     image.with_subject(target.into(), settings, true, |subject, arch, budget| {
         let mips = matches!(image.image, Image::N64 { .. });
         let gba = matches!(image.image, Image::Real { .. });
@@ -428,7 +429,14 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, 
                 Ok(Some(open)) => {
                     data["open_cfg_at"] = json!(open.source.map(ir_analysis::Pc::from));
                     data["open_cfg_target"] = json!(open.call.map(|call| ir_analysis::Pc::from(call.original_target)));
-                    Some(open.to_string())
+                    let mut reason = open.to_string();
+                    if flat && open.source == Some(address) && let Some(block) = open.block
+                        && matches!(f.blocks[block.0 as usize].term, ir_core::ast::Term::IndirectJump { .. })
+                        && let Some([inst]) = subject.provenance.get(&Site::Term(block)).map(AsRef::as_ref)
+                        && ir_index::display::ReturnEncoding::is_native(image.abi(), inst) {
+                        reason.push_str("; a machine return may need --private-stack");
+                    }
+                    Some(reason)
                 }
                 Err(reason) => Some(format!("could not establish machine CFG closure: {reason}")),
             }

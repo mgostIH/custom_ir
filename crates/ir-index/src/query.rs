@@ -143,8 +143,11 @@ impl Index {
         let result = match option {
             "--field-deps" => {
                 let (selectors,ordinals) = workspace::Selectors::build(self);
-                return dependencies::Graph::build(self,&ordinals).plan(self,&selectors,required()?,options)?
-                    .render(|i| &self.functions[ordinals[i]],required()?,options,&mut out);
+                let graph = dependencies::Graph::build(self, &ordinals);
+                let row = |i: usize| &self.functions[ordinals[i]];
+                let selector = required()?;
+                let roots = graph.roots(self, &selectors, selector, options)?;
+                return graph.expand(self, roots, options, row)?.render(row, selector, options, &mut out);
             }
             "--field-accesses" | "--layout" | "--touches" =>
                 return objects::render(self, &names, option, required()?, options, &mut out),
@@ -201,7 +204,7 @@ impl Index {
                 if arg.is_some() {
                     return Err("--stats takes no argument".into());
                 }
-                self.stats(&globals::synthesize(self)?, &mut out)
+                self.stats(&globals::census_layouts(self)?, &mut out)
             }
             "--unknown-causes" => {
                 if arg.is_some() {
@@ -931,13 +934,14 @@ fn select_entry(
         if exact.is_empty() { by_name(name, NameTier::Scoped) } else { exact }
     };
     let (qualifier, coordinate) = value.rsplit_once('@').map_or((None, value), |(name, coord)| (Some(name), coord));
-    let (raw, context) = coordinate.split_once("/ctx").map_or((coordinate, None), |(raw, ctx)| (raw, Some(ctx)));
-    let literal = value.starts_with("0x") || value.starts_with("0X") || value.starts_with(|c: char| c.is_ascii_digit());
+    let shaped = crate::overlay::PcSelector::function(value)?;
+    let literal = shaped.is_some() || value.starts_with(|c: char| c.is_ascii_digit());
     let exact = if literal { BTreeSet::new() } else { named(value) };
     let matches = if !exact.is_empty() {
         exact
-    } else if let Some(addr) = hex_address(raw) {
-        let context = context.map(str::parse::<u32>).transpose().map_err(|_| format!("invalid context in {value:?}"))?;
+    } else if let Some(selector) = shaped.or_else(|| crate::overlay::PcSelector::parse(coordinate)) {
+        let normalized = selector.instruction(&header.semantic_contract.isa)?;
+        let context = normalized.context;
         let qualified = qualifier.map(named);
         let matches_at = |addr| {
             let mut available = by_address(addr);
@@ -945,9 +949,11 @@ fn select_entry(
                 && qualified.as_ref().is_none_or(|names| names.contains(pc)));
             available
         };
-        let exact = matches_at(addr);
-        let canonical = canonical_address(header, addr);
-        if exact.is_empty() && canonical != addr { matches_at(canonical) } else { exact }
+        // A short MIPS address can also be a literal indexed identity.
+        if header.semantic_contract.isa == "mips" && normalized.pc != selector.pc {
+            let exact = matches_at(selector.pc);
+            if exact.is_empty() { matches_at(normalized.pc) } else { exact }
+        } else { matches_at(normalized.pc) }
     } else {
         by_name(value, NameTier::Substring)
     };
@@ -1418,6 +1424,11 @@ fn layout_title(
     out: &mut impl Write,
 ) -> io::Result<()> {
     if let Some(cell) = layout.cell {
+        match layout.cell_coverage {
+            globals::Coverage::Mapped => (),
+            globals::Coverage::Partial => write!(out, "partially mapped ")?,
+            globals::Coverage::Unmapped => write!(out, "unmapped ")?,
+        }
         write!(out, "pointer-cell {:#x} bv{}; storage {:#} (pointee address unknown", cell.0, cell.1, bytes(cell.storage()))?;
         if cell.1 != cell.2 { write!(out, "; address arithmetic bv{}", cell.2)?; }
         write!(out, ")")?;
@@ -1681,6 +1692,8 @@ impl WitnessQuery {
                     else { evidence.as_ref().is_some_and(|evidence| !evidence.is_empty()) };
                 show.then_some(selector_evidence::FieldBreakdown {
                     layout_base: layout.base, pointer_cell: layout.cell.is_some(),
+                    unmapped_cell: layout.cell_coverage == globals::Coverage::Unmapped,
+                    partially_mapped_cell: layout.cell_coverage == globals::Coverage::Partial,
                     offset: self.options.offset.unwrap_or(field.offset), width: field.width,
                     stride: field.stride, table: field.table, hints, evidence,
                 })
@@ -1991,12 +2004,16 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
     if count == 0 {
         return Ok(());
     }
-    let cells: BTreeMap<_, _> = layouts.iter().filter_map(|l| l.cell.map(|c| ((c.2, c.0, c.1), l))).collect();
+    let unmapped = layouts.iter().filter(|l| l.cell_coverage != globals::Coverage::Mapped).count();
+    if unmapped != 0 { writeln!(out, "  Excluded {unmapped} partially mapped or unmapped pointer-cell layouts")?; }
+    let cells: BTreeMap<_, _> = layouts.iter().filter(|l| l.cell_coverage == globals::Coverage::Mapped)
+        .filter_map(|l| l.cell.map(|c| ((c.2, c.0, c.1), l))).collect();
     let max_bytes = cells.keys().map(|(_,_,bits)| u64::from(bits.div_ceil(8))).max().unwrap_or(0);
     // One object per pointer-cell address; any other layout stands alone, except
     // that a cell's direct storage observations join the cell's object.
     let mut objects = BTreeMap::<(u64, usize), Tally<'_, '_>>::new();
     for (n, layout) in layouts.iter().enumerate() {
+        if layout.cell_coverage != globals::Coverage::Mapped { continue; }
         for site in layout.observations() {
             let span = site.bytes();
             let storage = span.as_ref().and_then(|bytes| {

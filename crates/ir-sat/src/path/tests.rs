@@ -309,6 +309,7 @@ fn private_spills_require_an_abi_valid_entry_stack() -> Result<(), String> {
             stack_pointer: reg,
             program_counter: None,
             stack_alignment: alignment,
+            entry_stack: None, open_call_flags: &[],
             call_return_stack_adjust: 0,
             call_stack_home: 0,
             pointer_width: width,

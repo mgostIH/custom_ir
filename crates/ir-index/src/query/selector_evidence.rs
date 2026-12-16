@@ -131,6 +131,10 @@ impl<'a> Breakdown<'a> {
 pub(super) struct FieldBreakdown<'a> {
     pub(super) layout_base: u64,
     pub(super) pointer_cell: bool,
+    #[serde(skip_serializing_if = "crate::is_false")]
+    pub(super) unmapped_cell: bool,
+    #[serde(skip_serializing_if = "crate::is_false")]
+    pub(super) partially_mapped_cell: bool,
     pub(super) offset: i128,
     pub(super) width: u16,
     pub(super) stride: i64,

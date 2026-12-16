@@ -394,10 +394,8 @@ pub struct Code(pub u64, pub Option<u32>);
 
 impl Code {
     pub fn selector(isa: &str, pc: u64) -> Result<Self,String> {
-        if isa == "mips" && u32::try_from(pc).is_err() && pc as i32 as i64 as u64 != pc {
-            return Err(format!("non-canonical MIPS PC {pc:#x}"));
-        }
-        Ok(Self::new(isa,pc,None))
+        let selector = crate::overlay::PcSelector { pc, context: None }.normalize(isa)?;
+        Ok(Self(selector.pc, selector.context))
     }
 
     fn new(isa: &str, pc: u64, context: Option<u32>) -> Self {

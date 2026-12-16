@@ -125,6 +125,7 @@ use ir_report::{dossier::FORMAT, dossier::Image, dossier::ImageMapping};
             abi,
             image: Image {
                 origin: target.fixture_origin(),
+                readonly_contract: Default::default(),
                 digest: None,
                 placement: ir_index::ImagePlacement::Unmapped,
                 mappings: &[ImageMapping { guest: entry, file_offset: 0, len: code.len() as u64 }],

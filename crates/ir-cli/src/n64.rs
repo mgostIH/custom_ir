@@ -27,7 +27,7 @@ mod report;
 
 pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-json | --dossier] [--emit-ir] \
                      [--view canonical|guided|clean] [--mem2reg] [--use-summaries --project DIR] \
-                     [--n64 PATH | --fixture] [--entry HEX] [--max-functions N]\n\
+                     [PATH | --n64 PATH | --fixture] [--entry HEX[/ctx0]] [--max-functions N]\n\
                      --help, -h: print usage.\n\
                      --mem2reg implies clean; the default L1 view is canonical.\n\
                      --export-ir FILE: write the selected root as parseable ir-core text before type inference.\n\
@@ -125,6 +125,7 @@ pub(crate) fn inspect_bound(
         direction_slice: options.direction_slice, specialize: options.specialize,
     }, Scan {
         image: Image { origin: BOOT_DECODE_ONLY, digest: Some(digest), mappings: &[mapping], readonly: &[],
+            readonly_contract: Default::default(),
             placement: ImagePlacement::MappedBoot { entry: rom.entry.pc, memory: BootMemory::Mutable } },
         admission: ImageAdmission::from_ranges(code, &[]),
         project: resources.project, rom: Some(rom),
@@ -183,14 +184,9 @@ struct Output {
 }
 
 pub(super) fn address(s: &str) -> Result<Address, String> {
-    let digits = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .unwrap_or(s);
-    let mut pc = u64::from_str_radix(digits, 16).map_err(|e| format!("invalid entry {s}: {e}"))?;
-    if pc <= u64::from(u32::MAX) {
-        pc = (pc as u32 as i32 as i64) as u64;
-    }
+    let selector = ir_index::overlay::PcSelector::parse(s).ok_or_else(|| format!("invalid entry {s}"))?.mips()?;
+    if selector.context.is_some_and(|ctx| ctx != MIPS.0) { return Err("N64 entry requires ctx0".into()); }
+    let pc = selector.pc;
     if pc & 3 != 0 {
         return Err("entry must be word-aligned".into());
     }
@@ -488,7 +484,12 @@ pub fn run(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    let (index, args) = IndexOptions::peel_os(args)?;
+    // Index option peeling must see a live image even with a positional
+    // path, so --root-only --query-index becomes a presentation index.
+    let mut args = args.into_iter().peekable();
+    let positional = args.peek().is_some_and(|path| !path.is_empty() && !path.as_encoded_bytes().starts_with(b"-"));
+    let image = positional.then(|| OsString::from("--n64"));
+    let (index, args) = IndexOptions::peel_os(image.into_iter().chain(args))?;
     if index.run_query(out)? {
         return Ok(());
     }
@@ -496,6 +497,7 @@ pub fn run(
     let mut args = args.into_iter().peekable();
     let mut rom = None;
     let mut fixture = false;
+    let mut unique = crate::inspect::options::UniqueOptions::default();
     let mut format = None;
     let mut emit_ir = false;
     let (mut symbol, mut index_file, mut export_ir) = (None, None, None);
@@ -518,32 +520,34 @@ pub fn run(
     let mut entry = None;
     let mut max_functions = None;
     while let Some(a) = args.next() {
+        if let Some(flag) = a.to_str() { unique.check(flag, false)?; }
+        let mut value = || args.next_if(|v| !v.is_empty() && v != "-h" && !v.as_encoded_bytes().starts_with(b"--"));
         match a.to_str() {
-            Some("--n64") if !fixture && rom.is_none() => {
-                let path = args.next().filter(|path| !path.is_empty() && !path.as_encoded_bytes().starts_with(b"--"))
-                    .ok_or(crate::image_bytes::N64_PATH)?;
+            Some("--n64" | "--fixture") if fixture || rom.is_some() => return Err("specify only one PATH, --n64 or --fixture".into()),
+            Some("--n64") => {
+                let path = value().ok_or(crate::image_bytes::N64_PATH)?;
                 rom = Some(PathBuf::from(path));
             }
             Some("--rom") => return Err(crate::image_bytes::N64_PATH.into()),
-            Some("--fixture") if rom.is_none() && !fixture => fixture = true,
-            Some("--dossier") if format.is_none() => format = Some(Format::Dossier),
-            Some("--format") if format.is_none() => {
-                format = Some(args.next().as_deref().and_then(|value| value.to_str()).and_then(Format::parse)
+            Some("--fixture") => fixture = true,
+            Some("--dossier") => format = Some(Format::Dossier),
+            Some("--format") => {
+                format = Some(value().as_deref().and_then(|value| value.to_str()).and_then(Format::parse)
                     .ok_or("--format needs text, brief, pseudo, dossier, ir-json, json or ir")?);
             }
-            Some("--emit-ir") if !emit_ir => emit_ir = true,
-            Some("--export-ir") if export_ir.is_none() => export_ir = Some(PathBuf::from(args.next().ok_or("--export-ir requires a path")?)),
-            Some("--index") if index_file.is_none() => index_file = Some(PathBuf::from(args.next().ok_or("--index requires a path")?)),
-            Some("--verbose") if !verbose => verbose = true,
-            Some("--pseudo-strict") if !strict => strict = true,
-            Some("--smt-prune") if !smt_prune => smt_prune = true,
-            Some("--root-only") if !root_only => root_only = true,
-            Some("--overlay") if overlay.path.is_none() => overlay.path = Some(args.next().ok_or("--overlay requires a path")?.into()),
-            Some("--trace") if trace_path.is_none() => trace_path = Some(PathBuf::from(args.next().ok_or("--trace requires a path")?)),
-            Some("--allow-sha1-mismatch") if !overlay.allow_mismatch => overlay.allow_mismatch = true,
-            Some("--immutable-boot-payload") if !immutable => immutable = true,
+            Some("--emit-ir") => emit_ir = true,
+            Some("--export-ir") => export_ir = Some(PathBuf::from(value().ok_or("--export-ir requires a path")?)),
+            Some("--index") => index_file = Some(PathBuf::from(value().ok_or("--index requires a path")?)),
+            Some("--verbose") => verbose = true,
+            Some("--pseudo-strict") => strict = true,
+            Some("--smt-prune") => smt_prune = true,
+            Some("--root-only") => root_only = true,
+            Some("--overlay") => overlay.path = Some(value().ok_or("--overlay requires a path")?.into()),
+            Some("--trace") => trace_path = Some(PathBuf::from(value().ok_or("--trace requires a path")?)),
+            Some("--allow-sha1-mismatch") => overlay.allow_mismatch = true,
+            Some("--immutable-boot-payload") => immutable = true,
             Some("--immutable-boot-rodata") => {
-                let range = args.next().and_then(|s| s.into_string().ok()).ok_or("--immutable-boot-rodata needs START..END")?;
+                let range = value().and_then(|s| s.into_string().ok()).ok_or("--immutable-boot-rodata needs START..END")?;
                 let (lo, hi) = range.split_once("..").ok_or("--immutable-boot-rodata needs START..END")?;
                 let parse = |s: &str| -> Result<u64, String> {
                     let pc = u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16)
@@ -552,15 +556,14 @@ pub fn run(
                 };
                 rodata.push((parse(lo)?, parse(hi)?));
             }
-            Some("--index-seed-parameter-tables") if !seed_parameter_tables => seed_parameter_tables = true,
-            Some("--assume-aligned-loads") if !aligned => aligned = true,
-            Some("--symbol") if symbol.is_none() => symbol = Some(args.next().and_then(|s| s.into_string().ok()).ok_or("--symbol needs a name")?),
-            Some("--slice") => slices.push(args.next().and_then(|seed| seed.into_string().ok())
-                .filter(|seed| !seed.starts_with("--")).ok_or("--slice requires a selector")?),
+            Some("--index-seed-parameter-tables") => seed_parameter_tables = true,
+            Some("--assume-aligned-loads") => aligned = true,
+            Some("--symbol") => symbol = Some(value().and_then(|s| s.into_string().ok()).ok_or("--symbol needs a name")?),
+            Some("--slice") => slices.push(value().and_then(|seed| seed.into_string().ok()).ok_or("--slice requires a selector")?),
             Some(flag @ ("--slice-to" | "--slice-from")) => {
                 if direction_slice.is_some() { return Err("specify only one --slice-to or --slice-from".into()); }
                 let direction = if flag == "--slice-to" { slice_view::Direction::Backward } else { slice_view::Direction::Forward };
-                let spec = args.next().and_then(|v| v.into_string().ok()).filter(|v| !v.starts_with("--")).ok_or("slice requires a selector")?;
+                let spec = value().and_then(|v| v.into_string().ok()).ok_or("slice requires a selector")?;
                 direction_slice = Some(slice_view::Query::new(direction, spec)?);
             }
             Some("--specialize") => {
@@ -571,32 +574,25 @@ pub fn run(
             }
             Some("--closed-image") => specialize.closed_image = true,
             Some("--probe") => specialize.probe = true,
-            Some("--saturate") if !specialize.saturate => specialize.saturate = true,
+            Some("--saturate") => specialize.saturate = true,
             Some("--include-initial-data") => return Err("--include-initial-data requires ELF or PE specialization".into()),
             Some("--slice-only") => slice_only = true,
             Some("--summary-only") => summary_only = true,
-            Some("--view") if view.is_none() => {
-                view = Some(match args.next().as_deref().and_then(|value| value.to_str()) {
+            Some("--view") => {
+                view = Some(match value().as_deref().and_then(|value| value.to_str()) {
                     Some("canonical") => IrView::Canonical,
                     Some("guided") => IrView::FactGuided,
                     Some("clean") => IrView::Clean { private_stack: false, packs: RulePacks::for_mips() },
                     _ => return Err("--view needs canonical, guided or clean".into()),
                 });
             }
-            Some("--view") => return Err("specify --view only once".into()),
             Some("--mem2reg") => mem2reg = true,
-            Some("--use-summaries") if !use_summaries => use_summaries=true,
-            Some("--entry") if entry.is_none() => {
-                entry = Some(address(
-                    args.next()
-                        .and_then(|a| a.into_string().ok())
-                        .as_deref()
-                        .ok_or("--entry needs a hex PC")?,
-                )?)
+            Some("--use-summaries") => use_summaries=true,
+            Some("--entry") => {
+                entry = Some(address(value().as_deref().and_then(|v| v.to_str()).ok_or("--entry needs a hex PC")?)?)
             }
-            Some("--max-functions") if max_functions.is_none() => {
-                let n = args
-                    .next()
+            Some("--max-functions") => {
+                let n = value()
                     .and_then(|a| a.into_string().ok())
                     .ok_or("--max-functions needs a positive integer")?
                     .parse::<usize>()
@@ -835,6 +831,7 @@ pub fn run(
         origin,
         digest: digest.as_deref(),
         mappings: std::slice::from_ref(&mapping),
+        readonly_contract: Default::default(),
         placement,
         readonly: effective_readonly,
     };
@@ -1170,12 +1167,16 @@ mod tests {
             Ok(Index::read(fs::read(&out)?.as_slice())?)
         };
         let mutable = build(&[])?;
+        let live = [args[1], "--root-only", "--query-index", args[5], "--format", "brief"];
+        assert_eq!(cli(&live)?.0, cli(&[&["--n64"][..], &live].concat())?.0);
         let assumed = build(&["--immutable-boot-rodata", "8000103c..80001044"])?;
         assert_ne!(mutable.reuse.ok_or("mutable reuse")?.fingerprint, assumed.reuse.ok_or("immutable reuse")?.fingerprint);
         let placement = mutable.header.semantic_contract.placement;
-        assert!(crate::check::numeric_assumptions(&mutable.header.semantic_contract,placement,false,false));
-        assert!(!crate::check::numeric_assumptions(&mutable.header.semantic_contract,ir_index::ImagePlacement::Unmapped,false,false));
-        assert!(!crate::check::numeric_assumptions(&assumed.header.semantic_contract,placement,false,false));
+        let numeric = |contract: &ir_index::SemanticContract, placement| ir_index::AdmissionCapabilities(contract)
+            .numeric(placement, false, ir_index::MxcsrAssumption::Checked, Some(contract.admission)).is_ok();
+        assert!(numeric(&mutable.header.semantic_contract,placement));
+        assert!(!numeric(&mutable.header.semantic_contract,ir_index::ImagePlacement::Unmapped));
+        assert!(!numeric(&assumed.header.semantic_contract,placement));
         assert!(mutable.header.semantic_contract.boot_rodata.is_empty());
         assert_eq!(assumed.header.semantic_contract.boot_rodata, [(root + 60, root + 68)]);
         let raw = &mutable.functions[0].indirect_sites.as_ref().ok_or("mutable jump")?[0];

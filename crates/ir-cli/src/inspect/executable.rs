@@ -8,7 +8,7 @@ use ir_analysis::project::Project;
 use ir_core::provenance::Address;
 use ir_index::ObjectName;
 use ir_passes::ReadOnlyImage;
-use ir_report::dossier::{Image, ImageMapping};
+use ir_report::dossier::{Image, ImageMapping, ReadonlyContract};
 
 use super::{Inspection, index::ImportRef, options::Options, target::Target};
 use crate::{elf, pe};
@@ -81,8 +81,8 @@ fn select(options: &Options, symbol: impl Fn(&str) -> Result<Address, String>, c
     for wanted in &options.symbols {
         roots.push(symbol(wanted)?);
     }
-    for &pc in &options.entries {
-        roots.push(code_entry(pc, &code_end)?);
+    for entry in &options.entries {
+        roots.push(code_entry(entry.pc, &code_end)?);
     }
     roots.dedup();
     Ok(roots)
@@ -306,10 +306,20 @@ pub(super) fn compact_pseudo(options: &Options) -> bool {
 // Indexed compact listings need the dispatch bytes to reproduce the
 // archive digest, then analyze with the concrete subset (report_image).
 // Other pseudo listings, including strict L1, can use it from the outset.
-pub(super) fn elf_readonly<'a>(image: &'a elf::Executable, options: &Options, scoped: bool) -> Vec<(u64, &'a [u8])> {
+pub(super) fn elf_readonly<'a>(image: &'a elf::Executable, options: &Options, scoped: bool) -> (Vec<(u64, &'a [u8])>, ReadonlyContract) {
     if options.specialize.enabled() || !scoped && options.format == crate::format::Format::Pseudo {
-        image.eval_readonly()
-    } else { image.readonly() }
+        (image.eval_readonly(), eval_contract(options, image.eval_relro.is_some()))
+    } else { (image.readonly(), ReadonlyContract::LoadBound) }
+}
+
+pub(super) fn pe_readonly<'a>(image: &'a pe::Executable, options: &Options) -> (Vec<(u64, &'a [u8])>, ReadonlyContract) {
+    if options.specialize.enabled() {
+        (image.eval_readonly(), eval_contract(options, false))
+    } else { (image.readonly(), ReadonlyContract::LoadBound) }
+}
+
+pub(super) fn eval_contract(options: &Options, relro: bool) -> ReadonlyContract {
+    ReadonlyContract::Eval { relro, initial_data: options.specialize.include_initial_data }
 }
 
 pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
@@ -324,7 +334,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let lifter = elf::analysis_lifter(assume_mxcsr);
             let specializing = options.specialize.enabled();
             let scoped = indexing || compact_pseudo(options) && options.index_file.is_some();
-            let readonly = elf_readonly(&image, options, scoped);
+            let (readonly, readonly_contract) = elf_readonly(&image, options, scoped);
             let numeric = if scoped { image.numeric_subset(options.project.as_ref()) } else { None };
             let mappings = image.mappings();
             let dispatch_data = readonly.iter().filter_map(|&(base, bytes)| {
@@ -360,7 +370,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let ranges = image.decode_ranges();
             let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
             run_loaded(out, options, Loaded {
-                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
+                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
                 decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, numeric_readonly: numeric.as_deref(), elf: Some(&image), ..Default::default() },
                 entry_coverage:image.entry_coverage,
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
@@ -393,7 +403,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             if check_layouts { image.track_leaf_boundaries(); }
             let leaf_enabled = check_layouts && !options.index.max_functions_explicit;
             let specializing = options.specialize.enabled();
-            let readonly = if specializing { image.eval_readonly() } else { image.readonly() };
+            let (readonly, readonly_contract) = pe_readonly(&image, options);
             let mappings = image.mappings();
             bind_receipts(options, kind.target(), &bytes, |entry, len| pe_body_bytes(&image, &bytes, &mappings, entry, len))?;
             let origin = if specializing { specialization_origin(kind, image.base, assume_mxcsr) } else { image.origin(assume_mxcsr) };
@@ -429,7 +439,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let ranges = image.decode_ranges();
             let scopes = image.decode_scopes();
             run_loaded(out, options, Loaded {
-                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
+                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
                 decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, guard_dispatch: image.guard_dispatch,
                     initial_thunk: Some(ir_index::whole::InitialThunk(&|stub| decoder.bound_thunk(None, stub))), ..Default::default() },
                 entry_coverage:false, // PE TLS and exception callbacks are not an exhaustive entry inventory.
@@ -531,7 +541,7 @@ pub(crate) fn mxcsr(assumed: bool) -> ir_index::MxcsrAssumption {
 }
 
 pub(super) fn check_index_contract(contract: &ir_index::SemanticContract, placement: ir_index::ImagePlacement, assumed_mxcsr: bool) -> Result<(), String> {
-    if contract.placement != placement || contract.assumptions.assume_default_mxcsr != mxcsr(assumed_mxcsr) {
+    if ir_index::AdmissionCapabilities(contract).executable(placement, mxcsr(assumed_mxcsr)).is_err() {
         return Err("the --index snapshot was built under another loader model, load base, or analysis contract of this executable".into());
     }
     Ok(())

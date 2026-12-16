@@ -98,10 +98,10 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let mut names = BTreeMap::new();
     let mut roots = Vec::new();
     let selected = options.directional_or_specialized() && (!options.entries.is_empty() || !options.symbols.is_empty());
-    let mut entries = options.entries.iter().map(|&tagged| {
-        let mode = mode.or((tagged & 1 != 0).then_some(THUMB))
+    let mut entries = options.entries.iter().map(|entry| {
+        let mode = mode.or(entry.arm().context.map(ir_core::ast::ContextId))
             .ok_or("an untagged raw --entry needs --thumb or --arm")?;
-        entry_address(tagged, mode)
+        entry_address(entry.pc, mode)
     }).collect::<Result<Vec<_>, String>>()?;
     for symbol in &options.symbols {
         let project = options.project.as_ref().filter(|_| selected).ok_or("raw ROM --function requires an inspection project")?;
@@ -143,6 +143,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let lifter: &dyn Lifter = if options.assume_aligned_loads { &aligned } else { &Gba };
     let image=Image {
         origin: ORIGIN,
+        readonly_contract: Default::default(),
         digest:Some(&digest),mappings:&mappings,readonly:&readonly,
         placement: ir_index::ImagePlacement::Cartridge { load_base: ROM },
     };

@@ -711,14 +711,7 @@ pub(super) fn summarize(
                 let block = BlockId(n as u32);
                 if !matches!(body.term, Term::IndirectJump { .. }) || frame.machine_returns.contains_key(&block) { continue; }
                 let Some([inst]) = sites.get(&Site::Term(block)).map(AsRef::as_ref) else { continue };
-                let encoding = match abi.return_address {
-                    arch_common::ReturnAddress::Stack { context, .. } => inst.address.context == context
-                        && ir_analysis::frame::has_stack_return(abi) && arch_x86::is_return_encoding(&inst.bytes),
-                    arch_common::ReturnAddress::Link { reg, .. } => arch_mips::Vr4300::is_return_encoding(inst, reg),
-                    arch_common::ReturnAddress::Interwork { reg } => reg == arch_gba::LR && arch_gba::is_return_encoding(inst),
-                    arch_common::ReturnAddress::None => false,
-                };
-                if !encoding { continue; }
+                if !crate::display::ReturnEncoding::is_native(abi, inst) { continue; }
                 let mut line = format!("return-site-encoding {}", Pc::from(inst.address));
                 let reason = frame.return_rejections.get(&block).copied();
                 if let Some(reason) = reason { let _ = write!(line, " return-reject {reason}"); }

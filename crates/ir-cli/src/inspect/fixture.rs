@@ -61,6 +61,7 @@ impl Fixture<'_> {
     pub fn image(&self) -> Image<'_> {
         Image {
             origin: self.target.fixture_origin(),
+            readonly_contract: Default::default(),
             digest: Some(&self.digest),
             placement: ir_index::ImagePlacement::Unmapped,
             mappings: &self.mappings,

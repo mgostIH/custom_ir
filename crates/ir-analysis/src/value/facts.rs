@@ -130,6 +130,26 @@ mod tests {
     }
 
     #[test]
+    fn amd64_stack_residues_include_the_entry_push_and_return_adjustment() -> Result<(), String> {
+        let f = parse("fn @stack_reads() -> bv64 {
+            entry:
+                %sp: bv64 = read_reg[4, bv64]
+                %frame: bv64 = sub %sp, 16:bv64
+                write_reg[4, bv64] %frame
+                call 0:bv32, 0x1000:bv64, resume
+            resume:
+                %restored: bv64 = read_reg[4, bv64]
+                ret %restored
+        }")?;
+        for abi in [&arch_x86::SYSV, &arch_x86::WIN64] {
+            let bits = analyze_verified_with_abi_stack(&f, abi)?.definition_known_bits();
+            assert_eq!(bits[&f.blocks[0].insts[0].results[0].id], KnownBits { zero: 7, one: 8 });
+            assert_eq!(bits[&f.blocks[1].insts[0].results[0].id], KnownBits { zero: 15, one: 0 });
+        }
+        Ok(())
+    }
+
+    #[test]
     fn call_adjustment_and_alignment_use_the_pointer_width() -> Result<(), String> {
         let f = parse("fn @narrow() -> (bv8) {
             entry:

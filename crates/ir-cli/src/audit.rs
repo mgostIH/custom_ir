@@ -7,7 +7,7 @@ use ir_core::{
     ast::{Binary, Binding, Block, BlockId, Edge, Inst, Op, Operand, Term, ValueId, Width},
     provenance::{Address, Site},
 };
-use ir_index::{WorkspaceSession, audit::{blast_radius, outlier_callers, rom_table_candidates}};
+use ir_index::{WorkspaceSession, audit::{LayoutKind, OverlapProvenance, blast_radius, outlier_callers, rom_table_candidates}, overlay::PcSelector};
 
 const AUDIT_DIV0_UDIV: u32 = 0x4155_4430;
 const AUDIT_DIV0_SDIV: u32 = 0x4155_4431;
@@ -23,7 +23,7 @@ Usage: custom-ir audit INDEX --outlier-callers [--min-majority P] [--min-callers
        custom-ir audit INDEX --rom-table-targets (--elf|--pe|--real|--n64) PATH
                        [--function SELECTOR ...] [--max-oob-indices N]
        custom-ir audit INDEX --blast-radius --function SELECTOR
-                       [--site PC] [--index-range LO..=HI]
+                       [--site 0xPC[/ctxN]] [--index-range LO..=HI]
 All: [--cache QIDX] [--max-results N] [--format text|json]
 
 Outliers: narrowest inclusive unsigned interval covering P (default 0.85,
@@ -112,21 +112,17 @@ fn parse_index_range(text: &str) -> Result<(u64, u64), String> {
     Ok((lo, hi))
 }
 
-fn parse_site_pc(text: &str, default_ctx: u32) -> Result<Pc, String> {
-    if text.is_empty() || text.len() > MAX_OPTION_STR_LEN || text != text.trim() {
-        return Err(format!("invalid --site {text:?}: expected compact hex PC or CTX:PC (max {MAX_OPTION_STR_LEN} bytes)"));
+fn parse_site_pc(text: &str) -> Result<PcSelector, String> {
+    if text.len() > MAX_OPTION_STR_LEN {
+        return Err(format!("invalid --site: expected compact PC (max {MAX_OPTION_STR_LEN} bytes)"));
     }
     if let Some((ctx, pc)) = text.split_once(':') {
-        let c: u32 = parse_u64_num(ctx).and_then(|v| u32::try_from(v).ok())
+        let context = parse_u64_num(ctx).and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| format!("invalid context in --site {text:?}"))?;
-        let p = image_bytes::parse_address(pc)
-            .ok_or_else(|| format!("invalid address in --site {text:?}"))?;
-        Ok(Pc(c, p))
-    } else {
-        let p = image_bytes::parse_address(text)
-            .ok_or_else(|| format!("invalid --site {text:?}: expected hex PC or CTX:PC"))?;
-        Ok(Pc(default_ctx, p))
+        let pc = ir_index::overlay::parse_address(pc).ok_or_else(|| format!("invalid address in --site {text:?}"))?;
+        return Ok(PcSelector { pc, context: Some(context) });
     }
+    PcSelector::parse(text).ok_or_else(|| format!("invalid --site {text:?}: expected hex PC[/ctxN] or CTX:PC"))
 }
 
 impl Request {
@@ -187,7 +183,7 @@ impl Request {
                 if self.functions.len() != 1 {
                     return Err("--blast-radius requires exactly one --function selector".into());
                 }
-                if let Some(site) = &self.site { parse_site_pc(site, 0)?; }
+                if let Some(site) = &self.site { parse_site_pc(site)?; }
                 if let Some(range) = &self.index_range { parse_index_range(range)?; }
             }
         }
@@ -287,23 +283,36 @@ impl Request {
             }
             Mode::BlastRadius => {
                 let entry = session.select_entry(&self.functions[0], None)?;
-                let site = self.site.as_deref().map(|s| parse_site_pc(s, entry.0)).transpose()?;
                 let range = self.index_range.as_deref().map(parse_index_range).transpose()?;
                 let index = session.report_snapshot()?;
+                let site = self.site.as_deref().map(|s| parse_site_pc(s)?.normalize(&index.header.semantic_contract.isa))
+                    .transpose()?.map(|s| s.resolve(entry.0));
                 let report = blast_radius(index, entry, site, range, limit)?;
                 if self.format == TextFormat::Json { return json(out, self.mode, &report); }
-                writeln!(out, "Function {} ({}): writes {} (bounded {}, unbounded {}, unlisted {}, delegation_truncated={}); overlapped globals: {} (showing {}){}",
-                    report.function, report.function_name, report.writes_considered, report.bounded_writes,
-                    report.unbounded_writes, report.unlisted_writes, report.delegation_truncated,
-                    report.overlap_count, report.overlaps.len(),
-                    if report.work_truncated { " [work cap reached]" } else { "" }).map_err(|e| e.to_string())?;
-                if report.incomplete_observations != 0 {
-                    writeln!(out, "Incomplete layout coverage: {} observations; absence of overlap does not prove disjointness",
-                        report.incomplete_observations).map_err(|e| e.to_string())?;
+                writeln!(out, "Function {} ({}): writes {} (complete={}, unbounded={}, unsupported={}, unmapped={}, budget_interrupted={}, not_attempted={}); unlisted={}, delegation_truncated={}, work_truncated={}; overlapped layouts: {} (showing {})",
+                    report.function, report.function_name, report.writes_considered, report.complete, report.unbounded,
+                    report.unsupported, report.unmapped, report.budget_interrupted, report.not_attempted,
+                    report.unlisted_writes, report.delegation_truncated, report.work_truncated,
+                    report.overlap_count, report.overlaps.len()).map_err(|e| e.to_string())?;
+                if !report.coverage_complete {
+                    writeln!(out, "Incomplete coverage (writer_effects_complete={}, unattributed_writes={}, {} incomplete layout observations); absence of overlap does not prove disjointness",
+                        report.writer_effects_complete, report.unattributed_writes, report.incomplete_observations).map_err(|e| e.to_string())?;
                 }
                 for ov in report.overlaps {
-                    write!(out, "  global {:#x}", ov.global_base).map_err(|e| e.to_string())?;
+                    let kind = match ov.layout_kind { LayoutKind::Global => "global", LayoutKind::PointerCell => "pointer-cell" };
+                    write!(out, "  {kind} {:#x}", ov.global_base).map_err(|e| e.to_string())?;
+                    if let (Some(width), Some(bits)) = (ov.cell_width, ov.cell_address_bits) {
+                        write!(out, " storage=bv{width} address=bv{bits}").map_err(|e| e.to_string())?;
+                    }
                     if let Some(name) = &ov.global_name { write!(out, " ({name})").map_err(|e| e.to_string())?; }
+                    write!(out, " layout={}", ov.layout_id).map_err(|e| e.to_string())?;
+                    for fact in ov.provenance {
+                        write!(out, " {}", match fact {
+                            OverlapProvenance::WithinDeclaredExtent => "within_declared_extent",
+                            OverlapProvenance::ObservedOutsideExtent => "observed_outside_extent",
+                        }).map_err(|e| e.to_string())?;
+                    }
+                    if !ov.global_envelope_complete { write!(out, " partial").map_err(|e| e.to_string())?; }
                     write!(out, " env[{:#x}..={:#x}] overlap[{:#x}..={:#x}] readers({})",
                         ov.global_envelope_inclusive.0, ov.global_envelope_inclusive.1,
                         ov.overlap_inclusive.0, ov.overlap_inclusive.1,
@@ -438,9 +447,10 @@ struct RomTableReport {
 fn admits_numeric(index: &ir_index::Index, image: &BoundImage<'_, '_>, boot: Option<&image_bytes::VerifiedBoot<'_>>) -> Result<bool, String> {
     let contract = &index.header.semantic_contract;
     let placement = boot.map_or_else(|| image.image.placement(), |b| b.placement);
-    Ok(check::numeric_assumptions(contract,placement,false,false)
-        && (!matches!(image.image,Image::Real { .. }) || image.cartridge.is_some())
-        && image.audit_admission(boot)? == Some(contract.admission))
+    if matches!(image.image, Image::Real { .. }) && image.cartridge.is_none() { return Ok(false); }
+    let Ok(expected) = ir_index::AdmissionCapabilities(contract)
+        .numeric_requirements(placement, false, ir_index::MxcsrAssumption::Checked) else { return Ok(false) };
+    Ok(image.audit_admission(boot)? == Some(expected))
 }
 
 fn rom_tables(
@@ -1050,6 +1060,45 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         Some(image) => guest::with_image(&image, None, None, |bound| request.execute(&mut session, Some(bound), out)),
         None => request.execute(&mut session, None, out),
     }
+}
+
+#[test]
+fn query_pc_selectors_round_trip_without_guessing_a_mode() -> Result<(), String> {
+    let mut seed = 0xab05_e017_11cd_63b7u64;
+    for i in 0..256 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let context = [0, 1, u32::MAX, seed as u32][i % 4];
+        let pc = Pc(context, seed);
+        let printed = pc.to_string();
+        let selector = PcSelector::parse(&printed).expect("query PC");
+        assert_eq!(selector.to_string(), printed);
+        assert_eq!(selector.context, Some(context));
+        assert_eq!(selector.resolve(7), pc);
+        assert_eq!(crate::why::pc_selector(&printed), Some(selector));
+        assert_eq!(parse_site_pc(&printed)?, selector);
+        assert_eq!(parse_site_pc(&format!("{context}:{seed:#x}"))?, selector);
+        let plain = parse_site_pc(&format!("{seed:#x}"))?;
+        assert_eq!(plain.context, None);
+        assert_eq!(plain.resolve(7), Pc(7, seed));
+        assert_eq!(selector.arm(), selector);
+        assert_eq!(plain.arm().resolve(7), Pc(if seed & 1 == 0 { 7 } else { arch_gba::THUMB.0 }, seed & !1));
+        let short = PcSelector { pc: seed & 0xffff_ffff, context: Some(context) };
+        let extended = short.mips()?;
+        assert_eq!(extended.resolve(7), Pc(context, seed as i32 as i64 as u64));
+        assert_eq!(extended.mips()?, extended);
+    }
+    assert!(parse_site_pc("0x180000000/ctx0")?.mips().is_err());
+    for bad in ["0x1000/ctx+1", "0x1000/ctx", "0x1000/ctx-1", "0x1000/ctx4294967296", "0x1000/ctx1/ctx0"] {
+        assert!(parse_site_pc(bad).is_err());
+        assert!(crate::why::pc_selector(bad).is_none());
+        assert!(PcSelector::function(bad).is_err());
+        assert!(PcSelector::function(&format!("callee@{bad}")).is_err());
+    }
+    assert!(parse_site_pc("0x08000101/ctx0")?.instruction("gba").is_err());
+    assert_eq!(parse_site_pc("0x08000101")?.instruction("gba")?, parse_site_pc("0x08000100/ctx1")?);
+    Ok(())
 }
 
 #[cfg(test)]

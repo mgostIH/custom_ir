@@ -622,6 +622,7 @@ pub(super) fn run(
         origin: "GBA cartridge ROM matched by ROM SHA-1 and checked opcodes; decode restricted to sampled ELF function extents and executable mappings; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes",
         digest: Some(&digest),
         placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM },
+        readonly_contract: Default::default(),
         mappings: &mappings,
         readonly,
     };
@@ -798,7 +799,7 @@ use ir_report::{dossier::Input, dossier::Supplements};
             let mut out = Vec::new();
             dossier::write(&mut out, Input {
                 module: "replayed Thumb", isa: Target::Gba.identity().0, abi_name: Target::Gba.identity().1, abi: &AAPCS,
-                image: Image { origin: "embedded Thumb replay", digest: Some(&digest), mappings: &[], readonly: &[], placement: ir_index::ImagePlacement::Unmapped },
+                image: Image { origin: "embedded Thumb replay", digest: Some(&digest), mappings: &[], readonly: &[], placement: ir_index::ImagePlacement::Unmapped, readonly_contract: Default::default() },
                 discovery: &discovery, view: IrView::Canonical, functions, provenance,
                 analysis: &analysis, memory: ir_passes::MemoryContract::Normal, frame, limits,
                 supplements: Supplements { names: Some(&names), hardware: dossier::hardware_map(Target::Gba), ..Default::default() },

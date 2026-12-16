@@ -139,6 +139,9 @@ pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
     stack_pointer: RSP,
     program_counter: Some(RIP),
     stack_alignment: 8,
+    // SysV and Win64 align the stack before CALL pushes the return word.
+    entry_stack: Some(arch_common::StackCongruence { modulus: 16, residue: 8 }),
+    open_call_flags: &[CF, ZF, SF, OF, PF, AF],
     call_return_stack_adjust: 8,
     call_stack_home: 0,
     pointer_width: Width::B64,

@@ -208,8 +208,9 @@ fn import_observations(overlay: &mut Overlay, trace: ir_index::trace::Trace) -> 
         .into_iter().map(|h| (h.id.clone(), h)).collect();
     let before = existing.len();
     for row in trace.observations.into_values() {
-        let entry = format!("{:#x}", row.entry);
-        let site = row.site.map(|pc| format!("{pc:#x}"));
+        let unknown_mode = |pc| ir_index::overlay::PcSelector { pc, context: None }.to_string();
+        let entry = unknown_mode(row.entry);
+        let site = row.site.map(unknown_mode);
         let at = site.as_deref().unwrap_or("entry");
         let mut insert = |id: String, kind: &str, claim| -> Result<(), String> {
             let id = format!("trace-{entry}-{at}-{id}");

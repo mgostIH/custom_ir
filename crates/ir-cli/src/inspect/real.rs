@@ -134,7 +134,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
         let project_entries = options.project.as_ref().filter(|_| options.export_ir.is_none()
             && !(options.directional_or_specialized() && (!options.entries.is_empty() || !options.symbols.is_empty())))
             .map(|p| &p.entries);
-        let mut queried = options.entries.clone();
+        let mut queried: Vec<_> = options.entries.iter().map(|s| s.pc | u64::from(s.context == Some(THUMB.0))).collect();
         if let Some(extra) = project_entries {
             for at in extra.keys() {
                 if !matches!(at.context, ARM | THUMB) || at.pc & 1 != 0 { return Err(format!("invalid project GBA entry {at:?}")); }
@@ -150,6 +150,10 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
         let selection = if !queried.is_empty() || !options.symbols.is_empty() {
             Some(cartridge.select(&options.symbols, &queried, options.mode)?)
         } else { None };
+        if let Some(s) = &selection && let Some(entry) = options.entries.iter()
+            .find(|e| e.context.is_some() && !s.roots.contains(&Address::from(e.resolve(0)))) {
+            return Err(format!("entry mode disagrees with ELF at {entry}"));
+        }
         if let (Some(extra),Some(s))=(project_entries,&selection)
             && let Some(at)=extra.keys().find(|pc| !s.roots.contains(pc)) {
             return Err(format!("project entry mode disagrees with ELF at {at:?}"));
@@ -165,7 +169,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
                 s.roots.iter().map(|&at|(at, s.names.get(&at).cloned().unwrap_or_default())).collect()
             } else {catalog_names.clone()};
             let image = Image {origin:"GBA cartridge ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(&digest),mappings:&mappings,readonly:cartridge.readonly(),
-                placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM }};
+                readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM }};
             let mut data_ranges: Vec<_> = elf.sections().filter_map(|s| {
                 let start = s.address();
                 let file_backed = s.file_range().is_some_and(|(_, len)| len != 0);
@@ -194,6 +198,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
             label: QUERY_LABEL, target: Target::Gba, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {
                 origin: QUERY_ORIGIN,
+                readonly_contract: Default::default(),
                 digest: Some(&digest), mappings: &mappings, readonly: cartridge.readonly(),
                 placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM },
             },

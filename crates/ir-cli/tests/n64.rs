@@ -502,6 +502,7 @@ fn fixture_dossier_is_deterministic_and_preserves_exact_witnesses() -> Result<()
             &analysis,
             Limits::default(),
             ir_report::dossier::Image { origin:"offline O32 fixture; linked fixture bytes immutable",
+                readonly_contract: Default::default(),
                 mappings:&mappings,readonly:&ro,digest:Some(&hash), placement: ir_index::ImagePlacement::Unmapped },
         );
         dossier::write(&mut output, input, ENTRY, None)?;

@@ -2797,6 +2797,11 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     let blast: Value = serde_json::from_str(&cli_blast).expect("blast json");
     assert_eq!(blast["overlap_count"], 1, "{blast}");
     assert_eq!(blast["overlaps"][0]["global_base"], 0x403000);
+    assert_eq!(blast["complete"], blast["writes_considered"]);
+    assert_eq!(blast["overlaps"][0]["layout_kind"], "global");
+    let site_blast = cli_output(&["audit", index, "--blast-radius", "--function", "mutate_initial", "--site", "0x401240/ctx0"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"blast_radius","functions":["mutate_initial"],
+        "site":"0x401240/ctx0","format":"text"}), false), &site_blast);
     assert_eq!(blast["overlaps"][0]["overlap_inclusive"], json!([0x403000, 0x403000]));
     assert!(blast["overlaps"][0]["downstream_readers"].as_array().expect("readers")
         .iter().any(|r| r["name"] == "mutate_initial"), "{blast}");
@@ -4093,6 +4098,13 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
             FunctionSummary { entry: pc(0x5000), name: "Root".into(), blocks: 2, ops: 2,
                 transitive_globals: ir_index::GlobalFootprint::unknown(),
                 calls: vec![edge(0x5010, 0x3000, vec![]), edge(0x5020, 0x2000, vec![])], ..Default::default() },
+            FunctionSummary { entry: pc(0x6000), name: "Array".into(), blocks: 1, ops: 4,
+                direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
+                accesses: [(0, None), (40, None), (8, Some((1, 4))), (128, None)].into_iter().enumerate().map(|(i,(offset,bounds))|
+                    Access { offset, stride: if i == 2 { 8 } else { 88 }, bounds, write: true, field_offset: (i == 3).then_some(40),
+                        site: Some((0, i as u32)), ..global(0xb000) }).collect(),
+                field_deps: (0..4).map(|i| ir_index::FieldDep { read: None, write: ir_index::FieldRef::Global(i),
+                    effect: ir_index::Mutation::Zero, amount: 0 }).collect(), ..Default::default() },
         ],
         objects: vec![ObjectName { base: 0x9000, size: 2, name: "State".into(), ..Default::default() }],
         ..Default::default()
@@ -4143,6 +4155,15 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
                     "--direction","backward","--effect","any"]);
             let bound = compare(&mut client,"query_field_deps",json!({"selector":"0xa000","offset":"+0x4"}),
                 &["--field-deps","0xa000","--offset","+0x4"]);
+            let array = compare(&mut client, "query_field_deps", json!({"selector":"0xb000","offset":"+0x28"}),
+                &["--field-deps", "0xb000", "--offset", "+0x28"]);
+            let zero = compare(&mut client, "query_field_deps", json!({"selector":"0xb000","offset":"+0x28","hops":0}),
+                &["--field-deps", "0xb000", "--offset", "+0x28", "--hops", "0"]);
+            if format == "json" {
+                assert_eq!(zero["hops"], json!([]));
+                assert_eq!(zero["possible_unbounded"], json!([]));
+                assert_eq!(zero["depth_truncated"], true);
+            }
             let accesses = compare(&mut client, "query_field_accesses",
                 json!({"selector":"Construct","offset":"+0x4","writes_only":true}),
                 &["--field-accesses","Construct","--offset","+0x4","--writes-only"]);
@@ -4155,6 +4176,13 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
                 assert_eq!(accesses["accesses"].as_array().expect("accesses").len(), 2);
                 assert_eq!(accesses["accesses"][0]["provenance"], "direct");
                 assert_eq!(deps["hops"][0]["effect"],"ConstWrite");
+                assert_eq!(array["hops"][0]["match_kind"], "bounded_start");
+                assert_eq!(array["hops"][1]["match_kind"], "structural");
+                assert_eq!(array["hops"][2]["match_kind"], "structural");
+                assert_eq!(array["hops"][2]["write"]["offset"], 128);
+                assert_eq!(array["hops"].as_array().expect("starts").len(), 3);
+                assert_eq!(array["possible_unbounded"][0]["match_kind"], "possible_unbounded");
+                assert_eq!(array["possible_unbounded"][0]["write"]["offset"], 0);
                 assert_eq!(bound["hops"][0]["provenance"],"via-dispatcher");
                 assert_eq!(bound["hops"][0]["call"],json!([pc(0x3000),pc(0x3010)]));
                 assert_eq!(accesses["accesses"][0]["effect"],"ConstWrite");

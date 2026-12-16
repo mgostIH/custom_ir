@@ -102,26 +102,25 @@ impl CalleeIndex {
 
     pub fn contract(&self) -> &ir_index::SemanticContract { &self.header.semantic_contract }
 
+    /// Architectural observations include faults and terminal traps under
+    /// some policies. View equality is not required for positive evidence.
+    pub(crate) fn matches_observer_contract(&self, input: &Input<'_>) -> bool {
+        let s = &input.supplements;
+        ir_index::AdmissionCapabilities(self.contract())
+            .observer_contract(input.memory, s.memory_bus, input.frame, s.assume_aligned_loads, s.assume_default_mxcsr)
+            .is_ok()
+    }
+
     /// Proofs used to change compact register dataflow require the same
     /// decoding, frame and fault contracts, not only an image/ABI match.
     pub(crate) fn matches_canonical_register_contract(&self, input: &Input<'_>) -> bool {
-        let semantic = self.contract();
-        let assumptions = semantic.assumptions;
-        input.view == ir_analysis::view::IrView::Canonical && semantic.view == ir_index::SnapshotView::Canonical
-            && input.supplements.summary.is_none() && !input.supplements.assume_aligned_loads
-            && semantic.placement == input.image.placement
-            && input.supplements.register_admission == Some(semantic.admission)
-            && semantic.declared == input.supplements.register_declarations
-            && input.supplements.project.is_none_or(|project| project.contracts.len() == semantic.declared.len())
-            && semantic.proved.len() == input.supplements.proved_receipts.map_or(0, BTreeMap::len)
-            && semantic.proved.iter().all(|id| input.supplements.proved_receipts
-                .and_then(|receipts| receipts.get(&id.entry.into())) == Some(&id.sha1))
-            && input.supplements.memory_bus == ir_index::MemoryBusPolicy::PlainRam
-            && assumptions.memory_bus == input.supplements.memory_bus
-            && assumptions.assume_aligned_loads == input.supplements.assume_aligned_loads
-            && assumptions.assume_default_mxcsr == input.supplements.assume_default_mxcsr
-            && input.memory == ir_core::memory::MemoryContract::Normal
-            && assumptions.memory == input.memory && assumptions.frame == input.frame
+        let s = &input.supplements;
+        ir_index::AdmissionCapabilities(self.contract()).register_transfer(ir_index::RegisterContext {
+            view: input.view, placement: input.image.placement, admission: s.register_admission,
+            summary: s.summary.is_some(), aligned: s.assume_aligned_loads, mxcsr: s.assume_default_mxcsr,
+            memory: input.memory, bus: s.memory_bus, frame: input.frame, declared: s.register_declarations,
+            declaration_count: s.project.map(|project| project.contracts.len()), receipts: s.proved_receipts,
+        }).is_ok()
     }
 
     pub(crate) fn continuation_reads(&self, target: Address) -> impl Iterator<Item = u16> + '_ {
@@ -163,15 +162,11 @@ pub(super) fn address<'a>(input: &Input<'a>, address: u64) -> impl std::fmt::Dis
 
 fn check_identity(header: &Header, sha1: &str, isa: &str, abi: &str) -> Result<(), String> {
     let header = &header.semantic_contract;
-    if !header.sha1.eq_ignore_ascii_case(sha1) {
-        return Err(format!("index image SHA-1 mismatch: snapshot {}, live {sha1}", header.sha1));
-    }
-    for (kind, indexed, live) in [("ISA", header.isa.as_str(), isa), ("ABI", header.abi.as_str(), abi)] {
-        if indexed != live {
-            return Err(format!("index {kind} mismatch: snapshot {indexed:?}, live {live:?}"));
-        }
-    }
-    Ok(())
+    ir_index::AdmissionCapabilities(header).identity(sha1, isa, abi).map_err(|why| match why {
+        ir_index::IdentityMismatch::Digest => format!("index image SHA-1 mismatch: snapshot {}, live {sha1}", header.sha1),
+        ir_index::IdentityMismatch::Isa => format!("index ISA mismatch: snapshot {:?}, live {isa:?}", header.isa),
+        ir_index::IdentityMismatch::Abi => format!("index ABI mismatch: snapshot {:?}, live {abi:?}", header.abi),
+    })
 }
 
 pub(crate) fn validate(input: &Input<'_>) -> io::Result<()> {
@@ -192,7 +187,7 @@ pub(crate) fn write_linked_premise(out: &mut impl Write, index: &CalleeIndex) ->
 
 pub(crate) fn validate_pseudo_placement(input: &Input<'_>) -> io::Result<()> {
     let Some(index) = input.supplements.index else { return Ok(()); };
-    if index.contract().placement != input.image.placement {
+    if ir_index::AdmissionCapabilities(index.contract()).placement(input.image.placement).is_err() {
         return Err(io::Error::other("index load placement does not match the live image"));
     }
     Ok(())

@@ -9,6 +9,15 @@ pub(super) enum Form {
 }
 
 impl Form {
+    pub(super) fn arithmetic(self) -> crate::AddressArithmetic {
+        match self {
+            Self::Native => crate::AddressArithmetic::Native,
+            Self::SignExtended { word, outer } => crate::AddressArithmetic::SignExtended {
+                word: ir_core::ast::Width::new(word).expect("validated word"), outer_offset: outer,
+            },
+        }
+    }
+
     pub(super) fn validate(access: &Access) -> Result<Self, &'static str> {
         if !(1..=64).contains(&access.address_bits) || access.width == 0 {
             return Err("invalid address or access width");
@@ -112,19 +121,33 @@ impl Form {
         false
     }
 
-    fn mapped(self, access: &Access, regions: &[GlobalRegion], mut emit: impl FnMut(GlobalRegion, Progression)) -> bool {
+    fn mapped(self, access: &Access, regions: &[GlobalRegion], policy: Projection,
+        mut emit: impl FnMut(GlobalRegion, Progression)) -> bool {
+        let mut project = |run: Progression, anchor| {
+            if policy == Projection::Query && run.covered(regions) {
+                run.emit_parts(run.regions(regions), &mut emit);
+                true
+            } else {
+                // Incomplete accesses retain only their home-bank witnesses.
+                run.split(anchor, regions, &mut emit)
+            }
+        };
         if let Some(full) = self.progression(access) {
-            return full.split(self.coordinate(access, access.offset), regions, emit);
+            return project(full, self.coordinate(access, access.offset));
         }
         let mut covered = true;
-        self.runs(access, |run| covered &= run.split(run.first as u64, regions, &mut emit)) && covered
+        self.runs(access, |run| covered &= project(run, run.first as u64)) && covered
     }
 
     /// Test a strided access even when its coordinate wraps inside the bound.
     pub(super) fn strided_hits(self, access: &Access, point: u64) -> bool {
-        if let Some(p) = self.progression(access) {
+        self.hits(access, point, byte_width(access.width))
+    }
+
+    fn hits(self, access: &Access, point: u64, bytes: u128) -> bool {
+        if !access.cell && let Some(p) = self.progression(access) {
             let point = u128::from(point);
-            return p.intersects(&(point..point + 1));
+            return Progression { width: bytes, ..p }.intersects(&(point..point + 1));
         }
         let (lo, hi) = access.bounds.unwrap_or((0, u64::MAX));
         let word = match self { Self::Native => access.address_bits, Self::SignExtended { word, .. } => word };
@@ -137,11 +160,13 @@ impl Form {
         let odd = stride.checked_shr(zero_bits).unwrap_or(0);
         let mut inverse = 1u64;
         for _ in 0..6 { inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse))); }
-        let origin = access.base.wrapping_add_signed(access.offset);
+        let origin = (if access.cell { 0 } else { access.base }).wrapping_add_signed(access.offset);
         let max_start = (1u128 << access.address_bits) - 1;
         let word_mask = u64::MAX >> (64 - word);
-        for back in 0..u64::from(access.width).div_ceil(8) {
-            let Some(start) = point.checked_sub(back) else { break };
+        for back in 0..bytes as u64 {
+            let start = if access.cell {
+                point.wrapping_sub(back) & word_mask
+            } else if let Some(start) = point.checked_sub(back) { start } else { break };
             if u128::from(start) > max_start { continue; }
             let target = match self {
                 Self::Native => start,
@@ -165,6 +190,77 @@ impl Form {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchKind { Structural, BoundedStart, PossibleUnbounded, ByteOverlap }
+
+impl MatchKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Structural => "structural", Self::BoundedStart => "bounded_start",
+            Self::PossibleUnbounded => "possible_unbounded", Self::ByteOverlap => "byte_overlap",
+        }
+    }
+}
+
+/// A logical field name is not necessarily the bias of its physical address
+/// expression. Borrow that expression intact, including cell storage identity.
+#[derive(Clone, Copy)]
+pub struct FieldCoordinate<'a> {
+    access: &'a Access,
+    form: Form,
+}
+
+impl<'a> FieldCoordinate<'a> {
+    pub fn new(access: &'a Access) -> Result<Self, &'static str> {
+        Ok(Self { access, form: Form::validate(access)? })
+    }
+
+    pub(super) fn from_parts(access: &'a Access, form: Form) -> Self { Self { access, form } }
+
+    pub fn physical(self) -> &'a Access { self.access }
+    pub fn arithmetic(self) -> crate::AddressArithmetic { self.form.arithmetic() }
+    fn outer(self) -> i64 {
+        match self.form { Form::Native => 0, Form::SignExtended { outer, .. } => outer }
+    }
+
+    pub fn logical_offset(self) -> i64 {
+        self.access.field_offset.unwrap_or_else(|| self.access.offset.wrapping_add(self.outer()))
+    }
+
+    fn logical_start(self) -> u64 {
+        // Recorded field offsets already include the outer adjustment. Undo
+        // it before evaluating the inner word, just as for directory keys.
+        self.form.coordinate(self.access, self.logical_offset().wrapping_sub(self.outer()))
+    }
+
+    /// Relative to the array anchor, or to the unknown loaded pointer (never
+    /// the address of the cell). A byte-only hit is not a dependency start.
+    pub fn classify(self, offset: i64) -> Result<Option<MatchKind>, &'static str> {
+        let a = self.access;
+        if a.cell && self.form != Form::Native { return Err("unknown word-truncated pointee anchor"); }
+        let mask = u64::MAX >> (64 - a.address_bits);
+        let point = (if a.cell { 0 } else { a.base }).wrapping_add_signed(offset) & mask;
+        let zero = if a.cell { a.offset as u64 & mask } else { self.form.coordinate(a, a.offset) };
+        let start = if a.stride == 0 { point == zero } else { self.form.hits(a, point, 1) };
+        if start {
+            let logical = if a.cell { self.logical_offset() as u64 & mask } else { self.logical_start() };
+            return Ok(Some(if logical == point && (a.bounds.is_none() || a.bounds.is_some_and(|(lo, _)| lo == 0)) {
+                MatchKind::Structural
+            } else if a.bounds.is_some() {
+                MatchKind::BoundedStart
+            } else {
+                MatchKind::PossibleUnbounded
+            }));
+        }
+        let overlaps = if a.cell && a.stride == 0 {
+            u128::from(point.wrapping_sub(zero) & mask) < byte_width(a.width)
+        } else if a.stride == 0 { byte_range(zero, a.width).contains(&u128::from(point)) }
+            else { a.width > 8 && self.form.strided_hits(a, point) };
+        Ok(overlaps.then_some(MatchKind::ByteOverlap))
+    }
+}
+
 fn signed(value: i128, bits: u16) -> i128 {
     let modulus = 1i128 << bits;
     let low = value.rem_euclid(modulus);
@@ -175,13 +271,13 @@ fn byte_width(bits: u16) -> u128 {
     u128::from(bits.div_ceil(8))
 }
 
-fn byte_range(base: u64, width: u16) -> Range<u128> {
+pub(super) fn byte_range(base: u64, width: u16) -> Range<u128> {
     let start = u128::from(base);
     // Modular address arithmetic determines the start, before byte addressing.
     start..(start + byte_width(width)).min(1u128 << 64)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Progression {
     first: u128,
     last: u128,
@@ -211,10 +307,29 @@ impl Progression {
             base: self.first as u64, stride: self.step as u64, count_bound, width: self.width as u16 })
     }
 
+    fn regions(self, regions: &[GlobalRegion]) -> &[GlobalRegion] {
+        let range = self.envelope();
+        &regions[regions.partition_point(|r| u128::from(r.end) <= range.start)
+            ..regions.partition_point(|r| u128::from(r.start) < range.end)]
+    }
+
+    /// A sparse progression may jump across holes. Neither unused bytes in
+    /// its hull nor the synthetic k=0 address are required to be mapped.
+    pub(super) fn covered(self, regions: &[GlobalRegion]) -> bool {
+        if regions.is_empty() { return true; }
+        let range = self.envelope();
+        let mut cursor = range.start;
+        for region in self.regions(regions) {
+            if self.intersects(&(cursor..u128::from(region.start))) { return false; }
+            cursor = region.end.into();
+        }
+        !self.intersects(&(cursor..range.end))
+    }
+
     /// Partition into whole elements and at most two partial elements per
     /// segment. Never step through a hole to assign a different bank's layout.
     /// A false return always requires top, even if a local piece was emitted.
-    pub(super) fn split(self, anchor: u64, regions: &[GlobalRegion], mut emit: impl FnMut(GlobalRegion, Self)) -> bool {
+    fn split(self, anchor: u64, regions: &[GlobalRegion], emit: impl FnMut(GlobalRegion, Self)) -> bool {
         if regions.is_empty() { return self.span().is_some(); }
         let Some(home) = GlobalRegion::containing(regions, anchor) else { return false };
         let lo = self.first.min(u128::from(anchor));
@@ -224,7 +339,12 @@ impl Progression {
         let range = &regions[first..last];
         let complete = range.len() <= crate::GlobalFootprint::LIMIT && u128::from(range[0].start) <= lo
             && u128::from(range[range.len() - 1].end) >= hi && range.windows(2).all(|p| p[0].end == p[1].start);
-        for &r in if complete { range } else { std::slice::from_ref(&home) } {
+        self.emit_parts(if complete { range } else { std::slice::from_ref(&home) }, emit);
+        complete
+    }
+
+    fn emit_parts(self, regions: &[GlobalRegion], mut emit: impl FnMut(GlobalRegion, Self)) {
+        for &r in regions {
             let start = u128::from(r.start);
             let end = u128::from(r.end);
             let Some((a, b)) = self.overlap_inclusive(&(start..end)) else { continue };
@@ -242,7 +362,6 @@ impl Progression {
                 emit(r, Self { first: part, last: part, width: (at + self.width).min(end) - part, ..self });
             }
         }
-        complete
     }
 
     pub(super) fn intersects(self, range: &Range<u128>) -> bool {
@@ -320,8 +439,8 @@ pub(super) fn split_bytes(start: u64, width: u16, regions: &[GlobalRegion], mut 
     covered == end - start
 }
 
-/// Geometry shared by may summaries and blast-radius evidence. True only
-/// when the emitted pieces cover every possible byte of this operation.
+/// Published may summaries retain the V25 bank-partition contract. Query
+/// evidence can additionally resolve sparse jumps over unmapped holes.
 pub(super) fn clipped(access: &Access, regions: &[GlobalRegion], mut emit: impl FnMut(GlobalSpan)) -> bool {
     let Ok(form) = Form::validate(access) else { return false };
     if access.cell { return false; }
@@ -339,7 +458,7 @@ pub(super) fn clipped(access: &Access, regions: &[GlobalRegion], mut emit: impl 
             if let Some(span) = run.span() { emit(span); } else { covered = false; }
         }) && covered;
     }
-    form.mapped(access, regions, |_, part| emit(part.span().expect("bounded mapped progression")))
+    form.mapped(access, regions, Projection::Published, |_, part| emit(part.span().expect("bounded mapped progression")))
 }
 
 pub(super) fn intersects(left: &Range<u128>, right: &Range<u128>) -> bool {
@@ -399,9 +518,30 @@ impl Symbols {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Cell(pub u64, pub u16, pub u16);
 
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub(super) enum Coverage { Mapped, Partial, Unmapped }
+
 impl Cell {
+    pub(super) fn of(a: &Access) -> Self {
+        Self(a.base, a.cell_width.unwrap_or(a.address_bits), a.address_bits)
+    }
+
     pub(super) fn storage(self) -> Range<u128> {
         byte_range(self.0, self.1)
+    }
+
+    pub(super) fn coverage(self, regions: &[GlobalRegion]) -> Coverage {
+        if regions.is_empty() { return Coverage::Mapped; }
+        let start = u128::from(self.0);
+        let end = start + byte_width(self.1);
+        let mut mapped = 0;
+        for r in &regions[regions.partition_point(|r| r.end <= self.0)..] {
+            if u128::from(r.start) >= end { break; }
+            mapped += end.min(u128::from(r.end)) - start.max(u128::from(r.start));
+        }
+        if mapped == 0 { Coverage::Unmapped }
+        else if mapped == end - start { Coverage::Mapped }
+        else { Coverage::Partial }
     }
 }
 
@@ -423,6 +563,10 @@ pub(super) struct Observation<'a> {
 }
 
 impl Observation<'_> {
+    pub(super) fn field_coordinate(&self) -> FieldCoordinate<'_> {
+        FieldCoordinate { access: self.access, form: self.form }
+    }
+
     pub(super) fn bytes(&self) -> Option<Range<u128>> {
         match self.coordinate {
             Coordinate::Direct { start } => {
@@ -456,6 +600,7 @@ pub(super) struct Layout<'a> {
     pub(super) identity: Option<Extent>,
     pub(super) extent: Option<Extent>,
     pub(super) cell: Option<Cell>,
+    pub(super) cell_coverage: Coverage,
     pub(super) anchors: Vec<u64>,
     pub(super) direct_bytes: Vec<Range<u128>>,
     pub(super) fields: BTreeMap<Field, Vec<Observation<'a>>>,
@@ -466,12 +611,16 @@ pub(super) struct Counts {
     pub observed_globals: usize,
     pub pointer_cells: usize,
     pub delegated_pointer_cells: usize,
+    pub unmapped_pointer_cells: usize,
     pub strided_tables: usize,
 }
 
 pub(super) fn counts(layouts:&[Layout<'_>]) -> Counts {
-    let mut counts = Counts { observed_globals: 0, pointer_cells: 0, delegated_pointer_cells: 0, strided_tables: 0 };
+    let mut counts = Counts { observed_globals: 0, pointer_cells: 0, delegated_pointer_cells: 0, unmapped_pointer_cells: 0, strided_tables: 0 };
     for layout in layouts {
+        // The V25 certificate includes the exact --stats census of *all*
+        // recorded observations. Count unmapped cells separately, not instead.
+        counts.unmapped_pointer_cells += usize::from(layout.cell_coverage != Coverage::Mapped);
         if layout.cell.is_some() {
             counts.pointer_cells += usize::from(layout.observations().any(|site| site.via_call.is_none()));
             counts.delegated_pointer_cells += usize::from(layout.observations().any(|site| site.via_call.is_some()));
@@ -487,7 +636,7 @@ pub(super) fn counts(layouts:&[Layout<'_>]) -> Counts {
 
 impl<'a> Layout<'a> {
     fn new(base: u64, extent: Option<Extent>, cell: Option<Cell>) -> Self {
-        Self { base, identity: extent, extent, cell, anchors: vec![base], direct_bytes: Vec::new(), fields: BTreeMap::new() }
+        Self { base, identity: extent, extent, cell, cell_coverage: Coverage::Mapped, anchors: vec![base], direct_bytes: Vec::new(), fields: BTreeMap::new() }
     }
 
     fn add(&mut self, site: Observation<'a>) {
@@ -521,7 +670,24 @@ impl<'a> Layout<'a> {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Projection { Published, Query }
+
+/// The exact --stats census is signed by V25 and cached in QIDX v10.
+pub(super) fn census_layouts(index: &Index) -> Result<Vec<Layout<'_>>, String> {
+    build(index, Projection::Published).map(|p| p.0)
+}
+
 pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
+    audit_layouts(index).map(|p| p.0)
+}
+
+pub(super) fn audit_layouts(index: &Index) -> Result<(Vec<Layout<'_>>, usize), String> {
+    build(index, Projection::Query)
+}
+
+fn build(index: &Index, policy: Projection) -> Result<(Vec<Layout<'_>>, usize), String> {
+    let mut incomplete = 0;
     let regions = &index.header.semantic_contract.memory_regions;
     let region_at = |address| GlobalRegion::containing(regions, address);
     let symbols = Symbols::new(&index.objects, regions);
@@ -542,7 +708,7 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
             let what = if via_call.is_some() { "delegated access" } else { "access" };
             let form = Form::validate(access).map_err(|e| format!("{what} in {}: {e}", function.entry))?;
             let coordinate = if access.cell {
-                Coordinate::Cell(Cell(access.base, access.cell_width.unwrap_or(access.address_bits), access.address_bits))
+                Coordinate::Cell(Cell::of(access))
             } else if access.stride == 0 {
                 Coordinate::Direct { start: form.coordinate(access, access.offset) }
             } else {
@@ -550,9 +716,16 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
                 // A bias (e.g. a signed index cast to unsigned) can put the
                 // synthetic zero outside every mapping. It is not a layout
                 // spanning the gap. The may-summary retains UnknownGlobal.
-                let field = access.field_offset.map_or(zero, |offset| form.coordinate(access, offset));
+                let field = match (policy, access.field_offset) {
+                    (_, None) => zero,
+                    (Projection::Published, Some(offset)) => form.coordinate(access, offset),
+                    (Projection::Query, Some(_)) => FieldCoordinate::from_parts(access, form).logical_start(),
+                };
                 let field = if region_at(field) == region_at(zero) { field } else { zero };
-                if !regions.is_empty() && region_at(zero).is_none() && access.bounds.is_none() { continue; }
+                if access.bounds.is_none() {
+                    incomplete += 1;
+                    if !regions.is_empty() && region_at(zero).is_none() { continue; }
+                }
                 Coordinate::Table { zero, field, table: field }
             };
             let region = region_at(match coordinate {
@@ -560,7 +733,15 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
             });
             let site = Observation { function, access, via_call, coordinate, form, region, projection: None };
             match coordinate {
-                Coordinate::Cell(cell) => cells.entry(cell).or_insert_with(|| Layout::new(cell.0, symbols.unique(cell.0), Some(cell))).add(site),
+                Coordinate::Cell(cell) => {
+                    let layout = cells.entry(cell).or_insert_with(|| {
+                        let mut layout = Layout::new(cell.0, symbols.unique(cell.0), Some(cell));
+                        layout.cell_coverage = cell.coverage(regions);
+                        layout
+                    });
+                    incomplete += usize::from(layout.cell_coverage != Coverage::Mapped);
+                    layout.add(site);
+                }
                 Coordinate::Direct { start } => {
                     let mut add = |part, _| {
                         let piece = Observation { coordinate: Coordinate::Direct { start: part }, region: region_at(part), ..site };
@@ -571,16 +752,17 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
                         }
                     };
                     if regions.is_empty() { add(start, 0); }
-                    else { split_bytes(start, access.width, regions, &mut add); }
+                    else { incomplete += usize::from(!split_bytes(start, access.width, regions, &mut add)); }
                 }
                 Coordinate::Table { zero, field, .. } => {
                     if access.bounds.is_some() && !regions.is_empty() {
-                        form.mapped(access, regions, |r, part| {
+                        let covered = form.mapped(access, regions, policy, |r, part| {
                             let (zero, field) = if Some(r) == region { (zero, field) } else { (part.first as u64, part.first as u64) };
                             let coordinate = Coordinate::Table { zero, field, table: field };
                             absolute.push((symbols.unique(field), Observation {
                                 coordinate, projection: Some(part), region: Some(r), ..site }));
                         });
+                        incomplete += usize::from(!covered);
                     } else { absolute.push((symbols.unique(field), Observation { projection: form.progression(access), ..site })); }
                 }
             }
@@ -688,5 +870,108 @@ pub(super) fn synthesize(index: &Index) -> Result<Vec<Layout<'_>>, String> {
         }
     }
     layouts.sort_by_key(|layout| (layout.base, layout.cell, layout.extent));
-    Ok(layouts)
+    Ok((layouts, incomplete))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_storage_never_moves_relative_pointee_bytes() {
+        for base in [0, 0x1000, 0x2000, u64::MAX - 7] {
+            for stride in [0, 16, -16] {
+                for offset in [-0x1001, -1, 0, 1] {
+                    let a = Access { base, cell: true, offset, stride, width: 16, address_bits: 64,
+                        bounds: (stride != 0).then_some((0, 2)), arithmetic: "native".into(), ..Default::default() };
+                    let c = FieldCoordinate::new(&a).expect("native displacement");
+                    for delta in -33..=33 {
+                        let expected = if delta == 0 { Some(MatchKind::Structural) }
+                            else if [stride, 2 * stride].contains(&delta) { Some(MatchKind::BoundedStart) }
+                            else if [1, stride + 1, 2 * stride + 1].contains(&delta) { Some(MatchKind::ByteOverlap) }
+                            else { None };
+                        assert_eq!(c.classify(offset + delta), Ok(expected), "{a:?} delta={delta}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recorded_word_field_already_contains_outer_adjustment() -> Result<(), String> {
+        let a = Access { base: 0x7fff_fffc, stride: 8, offset: 4, field_offset: Some(12), width: 16,
+            address_bits: 64, arithmetic: "sext_word:32:8".into(), ..Default::default() };
+        let expected = 0xffff_ffff_8000_0008u64;
+        let c = FieldCoordinate::new(&a)?;
+        assert_eq!(c.classify(expected.wrapping_sub(a.base) as i64)?, Some(MatchKind::Structural));
+        let index = Index { functions: vec![FunctionSummary { accesses: vec![a], ..Default::default() }], ..Default::default() };
+        assert_eq!(synthesize(&index)?[0].base, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn seeded_field_geometry_matches_enumeration_and_gcd() {
+        let mut seed = 0x37a9_10d4_b651_008bu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for bits in [4u16, 5, 6, 32, 64] {
+            let mask = u64::MAX >> (64 - bits);
+            for case in 0..96 {
+                let word = if case & 1 == 0 { bits } else { bits / 2 };
+                let sign = 1u64 << (word - 1);
+                let base = [0, sign - 1, sign, mask, next() & mask][case % 5];
+                let outer = if word == bits { 0 } else { next() as i64 };
+                let bias = (next() % 17) as i64 - 8;
+                let stride = [1, -3, 4, -8, 88, i64::MIN, next() as i64 | 1][case % 7];
+                let arithmetic = if word == bits { "native".into() } else { format!("sext_word:{word}:{outer}") };
+                let start = |k: u64| {
+                    let raw = base.wrapping_add_signed(bias).wrapping_add(k.wrapping_mul(stride as u64));
+                    let signed = ((raw << (64 - word)) as i64 >> (64 - word)) as u64;
+                    signed.wrapping_add_signed(outer) & mask
+                };
+                let lo = if case % 3 == 0 { 0 } else { next() % 9 };
+                let hi = lo + 7;
+                for bounds in [Some((lo, hi)), None] {
+                    let access = Access { base, offset: bias, stride, bounds, width: 24, address_bits: bits,
+                        field_offset: (case % 3 != 0).then_some(bias.wrapping_add(outer)),
+                        arithmetic: arithmetic.clone(), ..Default::default() };
+                    let coordinate = FieldCoordinate::new(&access).expect("valid coordinate");
+                    // Exhaust all starts and all query points for small words.
+                    // On wide words use an independent gcd/residue test.
+                    let contains = |p: u64| {
+                        if p > mask { return false; }
+                        if let Some((lo, hi)) = bounds { return (lo..=hi).any(|k| start(k) == p); }
+                        let raw = p.wrapping_sub_signed(outer);
+                        let signed = ((raw << (64 - word)) as i64 >> (64 - word)) as u64;
+                        let gcd = 1u128 << stride.trailing_zeros().min(u32::from(word));
+                        let residue = signed.wrapping_add_signed(outer) & mask == p
+                            && u128::from(raw.wrapping_sub(base.wrapping_add_signed(bias))).is_multiple_of(gcd);
+                        if bits <= 6 { assert_eq!(residue, (0..=mask).any(|k| start(k) == p)); }
+                        residue
+                    };
+                    let check = |point: u64| {
+                        let expected = if contains(point) {
+                            Some(if point == start(0) && bounds.is_none_or(|(lo,_)| lo == 0) { MatchKind::Structural }
+                                else if bounds.is_some() { MatchKind::BoundedStart } else { MatchKind::PossibleUnbounded })
+                        } else if (1..=2).any(|n| point.checked_sub(n).is_some_and(contains)) {
+                            Some(MatchKind::ByteOverlap)
+                        } else { None };
+                        assert_eq!(coordinate.classify(point.wrapping_sub(base) as i64), Ok(expected),
+                            "point={point:#x} {access:?}");
+                    };
+                    if bits <= 6 { (0..=mask).for_each(check); }
+                    else {
+                        for k in [0, lo, hi, hi + 1, u64::MAX] {
+                            for n in 0..=3 { check(start(k).wrapping_add(n) & mask); }
+                        }
+                        check(next() & mask);
+                    }
+                }
+            }
+        }
+    }
 }

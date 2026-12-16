@@ -302,13 +302,36 @@ pub struct DownstreamReader {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayoutKind { Global, PointerCell }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlapProvenance { WithinDeclaredExtent, ObservedOutsideExtent }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteOutcome { Complete, Unbounded, Unsupported, Unmapped, BudgetInterrupted, NotAttempted }
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BlastOverlap {
     pub global_base: u64,
+    pub layout_kind: LayoutKind,
+    /// Ordinal in the deterministic whole-image layout inventory. Distinguishes
+    /// aliases with different declared sizes, even after region clipping.
+    pub layout_id: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_width: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_address_bits: Option<u16>,
+    /// All applicable facts, in declared-then-observed order.
+    pub provenance: &'static [OverlapProvenance],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub global_name: Option<String>,
     /// Inclusive `[first_byte, last_byte]` display envelope of the global layout.
     pub global_envelope_inclusive: (u64, u64),
+    /// False when only the witnessed part of a modular layout can be shown.
+    pub global_envelope_complete: bool,
     /// Exact inclusive `[first_byte, last_byte]` overlap of intersecting written bytes.
     pub overlap_inclusive: (u64, u64),
     pub write_sites: Vec<Option<Pc>>,
@@ -324,16 +347,42 @@ pub struct BlastRadiusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_range: Option<(u64, u64)>,
     pub writes_considered: usize,
-    pub bounded_writes: usize,
-    pub unbounded_writes: usize,
+    pub complete: usize,
+    pub unbounded: usize,
+    pub unsupported: usize,
+    pub unmapped: usize,
+    pub budget_interrupted: usize,
+    pub not_attempted: usize,
+    pub coverage_complete: bool,
+    pub writer_effects_complete: bool,
     /// Layout evidence omitted bytes, e.g. a wrapping or cross-bank reader.
     /// A negative result is not a disjointness proof when this is nonzero.
     pub incomplete_observations: usize,
     pub unlisted_writes: usize,
+    /// Listed writes excluded from a site query because their PC is unknown.
+    pub unattributed_writes: usize,
     pub delegation_truncated: bool,
     pub work_truncated: bool,
     pub overlap_count: usize,
     pub overlaps: Vec<BlastOverlap>,
+}
+
+impl BlastRadiusReport {
+    fn record(&mut self, outcome: WriteOutcome) {
+        self.writes_considered += 1;
+        match outcome {
+            WriteOutcome::Complete => self.complete += 1,
+            WriteOutcome::Unbounded => self.unbounded += 1,
+            WriteOutcome::Unsupported => self.unsupported += 1,
+            WriteOutcome::Unmapped => self.unmapped += 1,
+            WriteOutcome::BudgetInterrupted => {
+                self.budget_interrupted += 1;
+                self.work_truncated = true;
+            }
+            WriteOutcome::NotAttempted => self.not_attempted += 1,
+        }
+        self.coverage_complete &= outcome == WriteOutcome::Complete;
+    }
 }
 
 enum WriteFootprint {
@@ -342,7 +391,7 @@ enum WriteFootprint {
     Wrapped(Vec<globals::Progression>),
 }
 
-fn classify_write(access: &Access, index_range: Option<(u64, u64)>, regions: &[crate::GlobalRegion]) -> Option<WriteFootprint> {
+fn classify_write(access: &Access, index_range: Option<(u64, u64)>, regions: &[crate::GlobalRegion]) -> Result<WriteFootprint, WriteOutcome> {
     let mut bounded;
     let access = if access.stride != 0 && index_range.is_some() {
         bounded = access.clone();
@@ -350,25 +399,35 @@ fn classify_write(access: &Access, index_range: Option<(u64, u64)>, regions: &[c
         bounded.local_guard_upper = None;
         &bounded
     } else { access };
-    let form = globals::Form::validate(access).ok()?;
-    if access.cell { return None; }
+    let form = globals::Form::validate(access).map_err(|_| WriteOutcome::Unsupported)?;
+    if access.cell {
+        if globals::Cell::of(access).coverage(regions) != globals::Coverage::Mapped {
+            return Err(WriteOutcome::Unmapped);
+        }
+        return Err(WriteOutcome::Unbounded);
+    }
     if access.stride == 0 {
         let start = form.coordinate(access, access.offset);
-        if !globals::split_bytes(start, access.width, regions, |_, _| {}) { return None; }
+        if !regions.is_empty() && !globals::split_bytes(start, access.width, regions, |_, _| {}) {
+            return Err(WriteOutcome::Unmapped);
+        }
         // Each layout is intersected independently; keep the entire write,
         // not just the portion attributed to its first byte's region.
-        return Some(WriteFootprint::Direct(u128::from(start)..u128::from(start) + u128::from(access.width.div_ceil(8))));
+        return Ok(WriteFootprint::Direct(globals::byte_range(start, access.width)));
     }
+    if access.bounds.is_none() { return Err(WriteOutcome::Unbounded); }
     if let Some(full) = form.progression(access) {
-        return full.split(form.coordinate(access, access.offset), regions, |_, _| {}).then_some(WriteFootprint::Strided(full));
+        return full.covered(regions)
+            .then_some(WriteFootprint::Strided(full)).ok_or(WriteOutcome::Unmapped);
     }
     let mut runs = Vec::new();
     let mut covered = true;
     let complete = form.runs(access, |run| {
-        covered &= run.split(run.envelope().start as u64, regions, |_, _| {});
+        covered &= run.covered(regions);
         runs.push(run);
     });
-    (complete && covered).then_some(WriteFootprint::Wrapped(runs))
+    if !complete { return Err(WriteOutcome::Unsupported); }
+    covered.then_some(WriteFootprint::Wrapped(runs)).ok_or(WriteOutcome::Unmapped)
 }
 
 enum OverlapErr {
@@ -413,9 +472,17 @@ fn footprint_range_overlap(
     }
 }
 
+// Only the start wraps at the address width. Trailing bytes can extend
+// beyond the last representable start, up to the end of the u64 space.
+fn modular_byte_span(access: &Access) -> std::ops::Range<u128> {
+    let last = ((1u128 << access.address_bits) - 1) as u64;
+    0..globals::byte_range(last, access.width).end
+}
+
 fn footprint_obs_overlap(
-    fp: &WriteFootprint, obs: &globals::Observation<'_>, work: &mut usize,
+    fp: &WriteFootprint, group: &Group<'_>, work: &mut usize,
 ) -> Result<Option<(u64, u64)>, OverlapErr> {
+    let obs = group.witness;
     charge_work(work, 1)?;
     if let Some(bytes) = obs.bytes() {
         return footprint_range_overlap(fp, &bytes, work);
@@ -436,250 +503,315 @@ fn footprint_obs_overlap(
     if let globals::Coordinate::Cell(cell) = obs.coordinate {
         return footprint_range_overlap(fp, &cell.storage(), work);
     }
-    // Bounded modular/wrapping strided observation: test exact hit per written byte for direct writes;
-    // fail closed (Unsupported) for bounded geometries we cannot intersect exactly.
-    if obs.access.stride != 0 {
-        if obs.access.bounds.is_none() {
-            return Ok(None);
-        }
-        let Ok(form) = globals::Form::validate(obs.access) else { return Err(OverlapErr::Unsupported); };
-        if let WriteFootprint::Direct(r) = fp {
-            let span = r.end.saturating_sub(r.start);
-            let inner = span.saturating_mul(u128::from(obs.access.width.div_ceil(8)).max(1));
-            if inner > 4096 { return Err(OverlapErr::Unsupported); }
-            charge_work(work, inner as usize)?;
-            let mut first = None;
-            let mut last = 0u64;
-            for addr in r.start..r.end {
-                let a = addr as u64;
-                if form.strided_hits(obs.access, a) {
-                    first.get_or_insert(a);
-                    last = a;
-                }
+    // No-map modular observation. A mixed layout may also contain wide
+    // addresses; reject per geometry before any fallible intersection.
+    let space = modular_byte_span(obs.access);
+    if footprint_range_overlap(fp, &space, work)?.is_none() { return Ok(None); }
+    if !group.runs.is_empty() {
+        return intersect_runs(&group.runs, work, intersect_progression);
+    }
+    // Run cap exceeded. Direct writes can still use the modular point solver.
+    let WriteFootprint::Direct(r) = fp else { return Err(OverlapErr::Unsupported) };
+    let end = r.end.min(space.end);
+    let inner = (end - r.start) * u128::from(obs.access.width.div_ceil(8));
+    if inner > 4096 { return Err(OverlapErr::Unsupported); }
+    charge_work(work, inner as usize)?;
+    let form = globals::Form::validate(obs.access).map_err(|_| OverlapErr::Unsupported)?;
+    let mut hits = (r.start..end).map(|p| p as u64).filter(|&p| form.strided_hits(obs.access, p));
+    Ok(hits.next().map(|lo| (lo, hits.next_back().unwrap_or(lo))))
+}
+
+// Equal clipped bytes/runs have the same intersection even if their source
+// formulas differ. Unprojected modular forms retain the entire physical key.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Geometry {
+    Bytes(u128, u128),
+    Run(globals::Progression),
+    Modular(globals::Form, u64, i64, i64, u16, u16, (u64, u64)),
+}
+
+struct Group<'a> {
+    witness: &'a globals::Observation<'a>,
+    readers: Vec<Pc>,
+    runs: Vec<globals::Progression>,
+}
+
+struct Inventory<'a> {
+    declared: Option<std::ops::Range<u128>>,
+    envelope: std::ops::Range<u128>,
+    search: std::ops::Range<u128>,
+    envelope_complete: bool,
+    groups: BTreeMap<Geometry, Group<'a>>,
+}
+
+fn include_range(total: &mut std::ops::Range<u128>, part: std::ops::Range<u128>) {
+    if total.is_empty() { *total = part; }
+    else {
+        total.start = total.start.min(part.start);
+        total.end = total.end.max(part.end);
+    }
+}
+
+impl<'a> Inventory<'a> {
+    fn new(layout: &'a globals::Layout<'a>) -> Self {
+        // A cell's storage footprint and the symbol declaring (part of)
+        // that storage are distinct. Never credit the whole symbol as cell.
+        let declared = layout.extent.map(|e| {
+            let mut r = e.bytes();
+            if let Some(cell) = layout.cell {
+                let storage = cell.storage();
+                r.start = r.start.max(storage.start);
+                r.end = r.end.min(storage.end);
             }
-            return Ok(first.map(|lo| (lo, last)));
+            r
+        });
+        let mut envelope = declared.clone().unwrap_or_default();
+        let mut search = envelope.clone();
+        let mut envelope_complete = true;
+        let mut groups = BTreeMap::new();
+        for obs in layout.observations() {
+            let a = obs.access;
+            let (key, span) = if let Some(r) = obs.bytes().or_else(|| layout.cell.map(|c| c.storage())) {
+                (Geometry::Bytes(r.start, r.end), r)
+            } else if let Some(p) = obs.progression() {
+                (Geometry::Run(p), p.envelope())
+            } else if let Some(bounds) = a.bounds {
+                // A wrapping observation without a map can straddle address
+                // zero. Never prune it using just the zero-index coordinate.
+                (Geometry::Modular(globals::Form::validate(a).expect("validated observation"), a.base,
+                    a.offset, a.stride, a.width, a.address_bits, bounds), modular_byte_span(a))
+            } else {
+                continue;
+            };
+            let group = groups.entry(key).or_insert_with(|| {
+                let mut runs = Vec::new();
+                if let Geometry::Modular(form, ..) = key {
+                    if form.runs(a, |p| runs.push(p)) {
+                        for run in &runs {
+                            let bytes = run.envelope();
+                            include_range(&mut envelope, bytes.clone());
+                            include_range(&mut search, bytes);
+                        }
+                    } else {
+                        runs.clear();
+                        envelope_complete = false;
+                        include_range(&mut search, span);
+                    }
+                } else {
+                    include_range(&mut envelope, span.clone());
+                    include_range(&mut search, span);
+                }
+                Group { witness: obs, readers: Vec::new(), runs }
+            });
+            if !a.write {
+                let reader = obs.via_call.map_or(obs.function.entry, |d| d.leaf);
+                if group.readers.last() != Some(&reader) { group.readers.push(reader); }
+            }
         }
-        // Without a region map the layout keeps one source witness even
-        // across wrap. Split only for intersection, not for witness counts.
-        let mut runs = Vec::new();
-        if !form.runs(obs.access, |run| runs.push(run)) { return Err(OverlapErr::Unsupported); }
-        return intersect_runs(&runs, work, intersect_progression);
+        Self { declared, envelope, search, envelope_complete, groups }
     }
-    Err(OverlapErr::Unsupported)
+
+    fn intersect(&self, fp: &WriteFootprint, work: &mut usize) -> Result<Option<Hit>, OverlapErr> {
+        let mut hit = Hit::default();
+        if let Some(r) = &self.declared && let Some(bytes) = footprint_range_overlap(fp, r, work)? {
+            hit.within = true;
+            hit.include(bytes);
+        }
+        for group in self.groups.values() {
+            if let Some(bytes) = footprint_obs_overlap(fp, group, work)? {
+                charge_work(work, group.readers.len())?;
+                hit.include(bytes);
+                hit.readers.extend(&group.readers);
+            }
+        }
+        Ok(hit.bytes.map(|_| hit))
+    }
 }
 
-fn layout_envelope(layout: &globals::Layout<'_>) -> Option<(u64, u64)> {
-    let mut lo = u128::MAX;
-    let mut hi = 0u128;
-    let mut include = |r: std::ops::Range<u128>| {
-        if r.start < r.end {
-            lo = lo.min(r.start);
-            hi = hi.max(r.end);
-        }
-    };
-    if let Some(extent) = layout.extent {
-        include(extent.bytes());
-    }
-    if let (Some(first), Some(last)) = (layout.direct_bytes.first(), layout.direct_bytes.last()) {
-        include(first.start..last.end);
-    }
-    if let Some(cell) = layout.cell {
-        include(cell.storage());
-    }
-    for obs in layout.observations() {
-        if let Some(prog) = obs.progression() {
-            include(prog.envelope());
-        }
-    }
-    if lo < hi { Some((lo as u64, (hi - 1) as u64)) } else { Some((layout.base, layout.base)) }
+#[derive(Default)]
+struct Hit {
+    bytes: Option<(u64, u64)>,
+    within: bool,
+    readers: BTreeSet<Pc>,
+    sites: BTreeSet<Option<Pc>>,
 }
 
-/// Intersect bounded write accesses of `function` (optionally filtered to `site`
-/// and/or swept over `index_range`) against the whole-image global map, preserving
-/// sparse strided gaps on both writers and readers, staging per-write hits atomically
-/// (fail-closed), and disclosing unlisted writes and delegation truncation.
+impl Hit {
+    fn include(&mut self, (lo, hi): (u64, u64)) {
+        self.bytes = Some(self.bytes.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+    }
+}
+
+struct Interval {
+    start: u128,
+    end: u128,
+    layout: usize,
+    max_end: u128,
+}
+
+// Balanced interval tree in a sorted slice. The middle item of each subslice
+// carries its subtree maximum, so a long outer symbol cannot force a scan.
+impl Interval {
+    fn build(items: &mut [Self]) -> u128 {
+        if items.is_empty() { return 0; }
+        let (left, rest) = items.split_at_mut(items.len() / 2);
+        let (root, right) = rest.split_first_mut().expect("nonempty interval tree");
+        root.max_end = root.end.max(Self::build(left)).max(Self::build(right));
+        root.max_end
+    }
+
+    fn query(items: &[Self], span: &std::ops::Range<u128>, ids: &mut BTreeSet<usize>, work: &mut usize) -> Result<(), OverlapErr> {
+        if items.is_empty() { return Ok(()); }
+        let (left, rest) = items.split_at(items.len() / 2);
+        let (root, right) = rest.split_first().expect("nonempty interval tree");
+        if root.max_end <= span.start || items[0].start >= span.end { return Ok(()); }
+        charge_work(work, 1)?;
+        Self::query(left, span, ids, work)?;
+        if root.start < span.end && root.end > span.start { ids.insert(root.layout); }
+        Self::query(right, span, ids, work)
+    }
+}
+
+struct LayoutIndex<'a> {
+    regions: &'a [crate::GlobalRegion],
+    trees: BTreeMap<Option<crate::GlobalRegion>, Vec<Interval>>,
+    inventory: Vec<Inventory<'a>>,
+}
+
+fn partitions(regions: &[crate::GlobalRegion], span: &std::ops::Range<u128>, mut visit: impl FnMut(Option<crate::GlobalRegion>)) {
+    if regions.is_empty() { return visit(None); }
+    for &region in &regions[regions.partition_point(|r| u128::from(r.end) <= span.start)..] {
+        if u128::from(region.start) >= span.end { break; }
+        visit(Some(region));
+    }
+}
+
+impl<'a> LayoutIndex<'a> {
+    fn new(layouts: &'a [globals::Layout<'a>], regions: &'a [crate::GlobalRegion]) -> Self {
+        let mut trees = BTreeMap::<_, Vec<Interval>>::new();
+        let inventory = layouts.iter().enumerate().map(|(layout, source)| {
+            let item = Inventory::new(source);
+            let r = &item.search;
+            if source.cell_coverage == globals::Coverage::Mapped && !r.is_empty() {
+                partitions(regions, r, |region| trees.entry(region).or_default().push(Interval {
+                    start: r.start, end: r.end, layout, max_end: 0,
+                }));
+            }
+            item
+        }).collect();
+        for tree in trees.values_mut() {
+            tree.sort_unstable_by_key(|i| (i.start, i.end, i.layout));
+            Interval::build(tree);
+        }
+        Self { regions, trees, inventory }
+    }
+
+    fn stage(&self, fp: &WriteFootprint, work: &mut usize, staged: &mut Vec<(usize, Hit)>) -> Result<(), OverlapErr> {
+        let mut ids = BTreeSet::new();
+        let mut query = |span: &std::ops::Range<u128>| {
+            let mut result = Ok(());
+            partitions(self.regions, span, |region| {
+                if result.is_ok() && let Some(tree) = self.trees.get(&region) {
+                    result = Interval::query(tree, span, &mut ids, work);
+                }
+            });
+            result
+        };
+        match fp {
+            WriteFootprint::Direct(r) => query(r)?,
+            WriteFootprint::Strided(p) => query(&p.envelope())?,
+            WriteFootprint::Wrapped(runs) => for p in runs { query(&p.envelope())?; },
+        }
+        for id in ids {
+            if let Some(hit) = self.inventory[id].intersect(fp, work)? { staged.push((id, hit)); }
+        }
+        Ok(())
+    }
+}
+
+/// Intersect bounded writes against mapped layouts. A failed or interrupted
+/// write never contributes even the hits discovered before the failure.
 pub fn blast_radius(
     index: &Index, function: Pc, site: Option<Pc>, index_range: Option<(u64, u64)>, limit: usize,
 ) -> Result<BlastRadiusReport, String> {
-    if index_range.is_some_and(|(lo, hi)| lo > hi) {
-        return Err("index_range requires lo <= hi".into());
-    }
+    blast_with_budget(index, function, site, index_range, limit, MAX_BLAST_WORK)
+}
+
+fn blast_with_budget(
+    index: &Index, function: Pc, site: Option<Pc>, index_range: Option<(u64, u64)>, limit: usize, budget: usize,
+) -> Result<BlastRadiusReport, String> {
+    if index_range.is_some_and(|(lo, hi)| lo > hi) { return Err("index_range requires lo <= hi".into()); }
     let Some(f) = index.functions.iter().find(|f| f.entry == function) else {
         return Err(format!("function {function} not found in index"));
     };
-    let layouts = globals::synthesize(index)?;
-    let object_names: BTreeMap<u64, &str> = index.objects.iter()
-        .map(|obj| (obj.base, obj.name.as_str())).collect();
-    let writes: Vec<&Access> = f.accesses.iter()
-        .chain(f.delegated_accesses.iter().map(|d| &d.access))
-        .filter(|a| a.write && site.is_none_or(|s| a.source == Some(s)))
-        .collect();
-    let unlisted_writes = f.unlisted.entry[1] as usize
-        + f.unlisted.frame[1] as usize
-        + f.unlisted.other[1] as usize;
     let regions = &index.header.semantic_contract.memory_regions;
-    let incomplete_observations = index.functions.iter().flat_map(|row| row.accesses.iter()
-        .chain(row.delegated_accesses.iter().map(|d| &d.access))).filter(|a| {
-            !a.cell && !globals::clipped(a, regions, |_| {})
-        }).count();
+    let (layouts, incomplete_observations) = globals::audit_layouts(index)?;
+    let directory = LayoutIndex::new(&layouts, regions);
+    let unlisted_writes = f.unlisted.entry[1] as usize + f.unlisted.frame[1] as usize + f.unlisted.other[1] as usize;
+    let writer_effects_complete = f.failure.is_none() && !f.unmodeled && !f.unmodeled_here
+        && !f.effects.unknown_write && !f.effects.unknown_call && !f.effects.unresolved_indirect && !f.local_unresolved;
     let mut report = BlastRadiusReport {
-        function: f.entry, function_name: f.name.clone(), site, index_range,
-        writes_considered: writes.len(), bounded_writes: 0, unbounded_writes: 0, incomplete_observations,
-        unlisted_writes, delegation_truncated: f.delegation_truncated,
+        function, function_name: f.name.clone(), site, index_range,
+        writes_considered: 0, complete: 0, unbounded: 0, unsupported: 0, unmapped: 0, budget_interrupted: 0, not_attempted: 0,
+        writer_effects_complete,
+        coverage_complete: writer_effects_complete && unlisted_writes == 0 && !f.delegation_truncated && incomplete_observations == 0,
+        incomplete_observations, unlisted_writes, unattributed_writes: 0, delegation_truncated: f.delegation_truncated,
         work_truncated: false, overlap_count: 0, overlaps: Vec::new(),
     };
-    struct HitAccum {
-        global_base: u64,
-        name: Option<String>,
-        env_lo: u64,
-        env_hi: u64,
-        ov_lo: u64,
-        ov_hi: u64,
-        write_sites: BTreeSet<Option<Pc>>,
-        readers: BTreeSet<DownstreamReader>,
-    }
-    struct StagedHit {
-        layout_idx: usize,
-        global_base: u64,
-        env_lo: u64,
-        env_hi: u64,
-        ov_lo: u64,
-        ov_hi: u64,
-        readers: BTreeSet<DownstreamReader>,
-    }
-    let envelopes: Vec<_> = layouts.iter().map(|layout| {
-        let (lo, hi) = layout_envelope(layout)?;
-        if regions.is_empty() { return Some((lo, hi)); }
-        let region = crate::GlobalRegion::containing(regions, layout.base)?;
-        Some((lo.max(region.start), hi.min(region.end - 1)))
-    }).collect();
-    let mut hits: BTreeMap<usize, HitAccum> = BTreeMap::new();
-    let mut work = 0usize;
-    'writes: for write in writes {
-        let Some(fp) = classify_write(write, index_range, regions) else {
-            report.unbounded_writes += 1;
-            continue;
-        };
-        // Only a mapped, clipped footprint admits envelope rejection. The
-        // no-map path still has to test modular observations across wrap.
-        let write_bytes = match &fp {
-            WriteFootprint::Direct(range) => Some(range.clone()),
-            WriteFootprint::Strided(prog) => Some(prog.envelope()),
-            WriteFootprint::Wrapped(..) => None,
-        };
-        let mut staged: Vec<StagedHit> = Vec::new();
-        let mut failed = false;
-        for (layout_idx, layout) in layouts.iter().enumerate() {
-            if charge_work(&mut work, 1).is_err() {
-                report.work_truncated = true;
-                break 'writes;
+    let mut work = MAX_BLAST_WORK.saturating_sub(budget);
+    let mut hits = BTreeMap::<usize, Hit>::new();
+    let mut staged = Vec::new();
+    for write in f.accesses.iter().chain(f.delegated_accesses.iter().map(|d| &d.access)).filter(|a| a.write) {
+        if site.is_some() && site != write.source {
+            if write.source.is_none() {
+                report.unattributed_writes += 1;
+                report.coverage_complete = false;
             }
-            let Some((env_lo, env_hi)) = envelopes[layout_idx] else { continue; };
-            if !regions.is_empty() && write_bytes.as_ref().is_some_and(|r|
-                r.end <= u128::from(env_lo) || r.start > u128::from(env_hi)) { continue; }
-            let mut hit_lo = u64::MAX;
-            let mut hit_hi = 0u64;
-            let mut touched = false;
-            // Intersect the union of ALL footprints belonging to this layout (extent, direct spans,
-            // pointer cell, AND strided/modular observations).
-            if let Some(extent) = layout.extent {
-                match footprint_range_overlap(&fp, &extent.bytes(), &mut work) {
-                    Ok(Some((lo, hi))) => { touched = true; hit_lo = hit_lo.min(lo); hit_hi = hit_hi.max(hi); }
-                    Ok(None) => {}
-                    Err(OverlapErr::BudgetExceeded) => { report.work_truncated = true; break 'writes; }
-                    Err(OverlapErr::Unsupported) => { failed = true; break; }
-                }
-            }
-            for span in &layout.direct_bytes {
-                match footprint_range_overlap(&fp, span, &mut work) {
-                    Ok(Some((lo, hi))) => { touched = true; hit_lo = hit_lo.min(lo); hit_hi = hit_hi.max(hi); }
-                    Ok(None) => {}
-                    Err(OverlapErr::BudgetExceeded) => { report.work_truncated = true; break 'writes; }
-                    Err(OverlapErr::Unsupported) => { failed = true; break; }
-                }
-            }
-            if failed { break; }
-            if let Some(cell) = layout.cell {
-                match footprint_range_overlap(&fp, &cell.storage(), &mut work) {
-                    Ok(Some((lo, hi))) => { touched = true; hit_lo = hit_lo.min(lo); hit_hi = hit_hi.max(hi); }
-                    Ok(None) => {}
-                    Err(OverlapErr::BudgetExceeded) => { report.work_truncated = true; break 'writes; }
-                    Err(OverlapErr::Unsupported) => { failed = true; break; }
-                }
-            }
-            for obs in layout.observations() {
-                if charge_work(&mut work, 1).is_err() {
-                    report.work_truncated = true;
-                    break 'writes;
-                }
-                // Direct observations are already represented in `layout.direct_bytes`.
-                if obs.bytes().is_some() && !layout.direct_bytes.is_empty() { continue; }
-                if layout.cell.is_some() && matches!(obs.coordinate, globals::Coordinate::Cell(_)) { continue; }
-                match footprint_obs_overlap(&fp, obs, &mut work) {
-                    Ok(Some((lo, hi))) => { touched = true; hit_lo = hit_lo.min(lo); hit_hi = hit_hi.max(hi); }
-                    Ok(None) => {}
-                    Err(OverlapErr::BudgetExceeded) => { report.work_truncated = true; break 'writes; }
-                    Err(OverlapErr::Unsupported) => { failed = true; break; }
-                }
-            }
-            if failed { break; }
-            if !touched { continue; }
-            // Attribute ONLY readers whose actual read observation intersects this write.
-            let mut readers = BTreeSet::new();
-            for obs in layout.observations() {
-                if charge_work(&mut work, 1).is_err() {
-                    report.work_truncated = true;
-                    break 'writes;
-                }
-                if obs.access.write { continue; }
-                match footprint_obs_overlap(&fp, obs, &mut work) {
-                    Ok(Some(_)) => {
-                        readers.insert(DownstreamReader {
-                            function: obs.function.entry, name: obs.function.name.clone(),
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(OverlapErr::BudgetExceeded) => { report.work_truncated = true; break 'writes; }
-                    Err(OverlapErr::Unsupported) => { failed = true; break; }
-                }
-            }
-            if failed { break; }
-            staged.push(StagedHit {
-                layout_idx, global_base: layout.base,
-                env_lo: env_lo.min(hit_lo), env_hi: env_hi.max(hit_hi),
-                ov_lo: hit_lo, ov_hi: hit_hi, readers,
-            });
-        }
-        if failed {
-            // Atomic fail-closed: discard ALL staged hits for this write.
-            report.unbounded_writes += 1;
             continue;
         }
-        report.bounded_writes += 1;
-        for StagedHit { layout_idx, global_base, env_lo, env_hi, ov_lo, ov_hi, readers } in staged {
-            let entry = hits.entry(layout_idx).or_insert_with(|| HitAccum {
-                global_base,
-                name: object_names.get(&global_base).map(|s| (*s).to_owned()),
-                env_lo, env_hi, ov_lo, ov_hi, write_sites: BTreeSet::new(), readers: BTreeSet::new(),
-            });
-            entry.env_lo = entry.env_lo.min(env_lo);
-            entry.env_hi = entry.env_hi.max(env_hi);
-            entry.ov_lo = entry.ov_lo.min(ov_lo);
-            entry.ov_hi = entry.ov_hi.max(ov_hi);
-            entry.write_sites.insert(write.source);
-            entry.readers.extend(readers);
+        if report.work_truncated { report.record(WriteOutcome::NotAttempted); continue; }
+        let fp = match classify_write(write, index_range, regions) {
+            Ok(fp) => fp,
+            Err(outcome) => { report.record(outcome); continue; }
+        };
+        staged.clear();
+        match directory.stage(&fp, &mut work, &mut staged) {
+            Err(OverlapErr::Unsupported) => { report.record(WriteOutcome::Unsupported); continue; }
+            Err(OverlapErr::BudgetExceeded) => { report.record(WriteOutcome::BudgetInterrupted); continue; }
+            Ok(()) => report.record(WriteOutcome::Complete),
+        }
+        for (id, mut hit) in staged.drain(..) {
+            let total = hits.entry(id).or_default();
+            total.include(hit.bytes.expect("staged intersection"));
+            total.within |= hit.within;
+            total.sites.insert(write.source);
+            total.readers.append(&mut hit.readers);
         }
     }
     report.overlap_count = hits.len();
-    let mut rows: Vec<HitAccum> = hits.into_values().collect();
-    rows.sort_by_key(|h| (h.global_base, h.env_lo, h.env_hi));
-    for hit in rows.into_iter().take(limit) {
+    let names: BTreeMap<_, _> = index.functions.iter().map(|f| (f.entry, &f.name)).collect();
+    let objects: BTreeMap<_, _> = index.objects.iter().map(|o| (globals::Extent(o.base, o.size), &o.name)).collect();
+    for (layout_id, hit) in hits.into_iter().take(limit) {
+        let layout = &layouts[layout_id];
+        let item = &directory.inventory[layout_id];
+        let (lo, hi) = hit.bytes.expect("completed intersection");
+        let inside_only = item.declared.as_ref().is_some_and(|r| r.start <= u128::from(lo) && u128::from(hi) < r.end);
+        use OverlapProvenance::{WithinDeclaredExtent, ObservedOutsideExtent};
+        let provenance: &[_] = if inside_only { &[WithinDeclaredExtent] }
+            else if hit.within { &[WithinDeclaredExtent, ObservedOutsideExtent] }
+            else { &[ObservedOutsideExtent] };
+        let mut envelope = item.envelope.clone();
+        include_range(&mut envelope, u128::from(lo)..u128::from(hi) + 1);
         report.overlaps.push(BlastOverlap {
-            global_base: hit.global_base, global_name: hit.name,
-            global_envelope_inclusive: (hit.env_lo, hit.env_hi),
-            overlap_inclusive: (hit.ov_lo, hit.ov_hi),
-            write_sites: hit.write_sites.into_iter().collect(),
-            downstream_readers: hit.readers.into_iter().collect(),
+            global_base: layout.base, global_name: layout.identity.and_then(|id| objects.get(&id).copied()).cloned(),
+            layout_kind: if layout.cell.is_some() { LayoutKind::PointerCell } else { LayoutKind::Global },
+            layout_id, cell_width: layout.cell.map(|c| c.1), cell_address_bits: layout.cell.map(|c| c.2), provenance,
+            global_envelope_inclusive: (envelope.start as u64, (envelope.end - 1) as u64),
+            global_envelope_complete: item.envelope_complete,
+            overlap_inclusive: (lo, hi), write_sites: hit.sites.into_iter().collect(),
+            downstream_readers: hit.readers.into_iter().map(|function| DownstreamReader {
+                function, name: names.get(&function).copied().cloned().unwrap_or_default(),
+            }).collect(),
         });
     }
     Ok(report)
@@ -691,6 +823,277 @@ mod tests {
     use crate::{CallSiteArg, EdgeKind, FunctionSummary};
 
     mod concrete_oracle;
+
+    fn layout_fixture(writes: Vec<Access>, reads: Vec<Access>) -> Index {
+        Index { functions: vec![
+            FunctionSummary { entry: Pc(0, 1), accesses: writes, ..Default::default() },
+            FunctionSummary { entry: Pc(0, 2), accesses: reads, ..Default::default() },
+        ], ..Default::default() }
+    }
+
+    fn scalar(base: u64, write: bool) -> Access {
+        Access { base, write, width: 8, address_bits: 64, arithmetic: "native".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn sparse_bank_admission_matches_every_element_byte_not_the_anchor_or_hull() -> Result<(), String> {
+        use crate::GlobalRegion;
+        for stride in [8, 11, 64] {
+            for lo in [0, 1, 3] {
+                for width in [1, 2, 4] {
+                    let points = [0x100, 0x100 + stride, 0x100 + 2 * stride];
+                    let a = Access { stride: stride as i64, bounds: Some((lo, lo + 2)), width: width * 8,
+                        ..scalar(points[0] - lo * stride, true) };
+                    let mut index = layout_fixture(vec![a.clone()], vec![Access { write: false, ..a }]);
+                    let regions = points.map(|start| GlobalRegion { start, end: start + u64::from(width) });
+                    index.header.semantic_contract.memory_regions = regions.into();
+                    let report = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+                    assert_eq!((report.complete, report.overlap_count, report.incomplete_observations), (1, 3, 0));
+                    for (o, r) in report.overlaps.iter().zip(regions) {
+                        assert_eq!(o.overlap_inclusive, (r.start, r.end - 1));
+                        assert_eq!(o.global_envelope_inclusive, o.overlap_inclusive);
+                        assert_eq!(o.downstream_readers[0].function, Pc(0, 2));
+                    }
+                    if width == 1 { index.header.semantic_contract.memory_regions.remove(1); }
+                    else { index.header.semantic_contract.memory_regions[1].end -= 1; }
+                    let report = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+                    assert_eq!((report.unmapped, report.overlap_count, report.incomplete_observations), (1, 0, 2));
+                    assert!(!report.coverage_complete);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn last_byte_and_wrapping_layouts_are_bounded_by_their_own_word() -> Result<(), String> {
+        for stride in [0, 1, 4] {
+            let access = Access { stride, bounds: (stride != 0).then_some((0, 1)), ..scalar(u64::MAX, true) };
+            let index = layout_fixture(vec![access.clone()], vec![Access { write: false, ..access }]);
+            let report = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+            assert_eq!((report.complete, report.incomplete_observations), (1, 0));
+            let hit = &report.overlaps[0];
+            assert_eq!(hit.overlap_inclusive, (u64::MAX.wrapping_add_signed(stride), u64::MAX));
+            assert_eq!(hit.global_envelope_inclusive, hit.overlap_inclusive);
+            assert_eq!(hit.downstream_readers[0].function, Pc(0, 2));
+        }
+        let wide = Access { stride: 8, bounds: Some((0, 4)), ..scalar(0x1_0000_0010, true) };
+        let narrow = Access { address_bits: 32, stride: 1 << 31, bounds: Some((0, 65535)), ..scalar(16, false) };
+        let mut index = layout_fixture(vec![wide], vec![narrow]);
+        // Even a common enclosing symbol cannot turn a disjoint modular
+        // reader that exceeds the run cap into a failed write.
+        for enclosing in [false, true] {
+            if enclosing { index.objects.push(crate::ObjectName { base: 16, size: 1 << 33, ..Default::default() }); }
+            let r = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+            assert_eq!((r.complete, r.unsupported, r.overlap_count), (1, 0, 1));
+            assert!(r.overlaps[0].downstream_readers.is_empty());
+            assert_eq!(r.overlaps[0].global_envelope_complete, !enclosing);
+        }
+        let index = layout_fixture(vec![scalar(3, true)], vec![Access { address_bits: 32, stride: 8,
+            bounds: Some((0, 1)), ..scalar(0xffff_fffb, false) }]);
+        let r = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        let hit = r.overlaps.iter().find(|o| o.global_base == 0xffff_fffb).expect("wrapped reader");
+        assert_eq!(hit.global_envelope_inclusive, (3, 0xffff_fffb));
+        Ok(())
+    }
+
+    #[test]
+    fn cell_storage_and_declared_extent_are_independent() -> Result<(), String> {
+        use OverlapProvenance::{ObservedOutsideExtent, WithinDeclaredExtent};
+        let cell = Access { cell: true, cell_width: Some(32), ..scalar(0x3ffe, false) };
+        let mut index = layout_fixture(vec![scalar(0x4001, true)], vec![cell.clone()]);
+        index.objects.push(crate::ObjectName { base: 0x3ffe, size: 1, ..Default::default() });
+        let outside = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        let hit = outside.overlaps.iter().find(|o| o.layout_kind == LayoutKind::PointerCell).expect("cell");
+        assert_eq!(hit.provenance, &[ObservedOutsideExtent]);
+        index.functions[0].accesses.push(scalar(0x3ffe, true));
+        let mixed = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        let hit = mixed.overlaps.iter().find(|o| o.layout_kind == LayoutKind::PointerCell).expect("mixed cell");
+        assert_eq!(hit.provenance, &[WithinDeclaredExtent, ObservedOutsideExtent]);
+        assert_eq!(hit.overlap_inclusive, (0x3ffe, 0x4001));
+        index.functions[0].accesses = vec![scalar(0x3ffe, true), Access { write: true, ..cell }];
+        for regions in [crate::GlobalRegion::gba().to_vec(), vec![crate::GlobalRegion { start: 0x4004, end: 0x4010 }]] {
+            index.header.semantic_contract.memory_regions = regions;
+            let r = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+            assert!(!r.coverage_complete && r.unmapped >= 1 && r.incomplete_observations >= 2);
+            assert!(r.overlaps.iter().all(|o| o.layout_kind != LayoutKind::PointerCell));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn modular_starts_do_not_clip_trailing_reader_bytes() -> Result<(), String> {
+        let trailing = 1u64 << 32;
+        // Test a cached pair of wrapping runs and the modular point solver
+        // used when the progression would require too many runs.
+        for (stride, hi) in [(1, 1), (1 << 31, 65535)] {
+            let read = Access { address_bits: 32, stride, bounds: Some((0, hi)), width: 16, ..scalar(trailing - 1, false) };
+            let index = layout_fixture(vec![scalar(trailing, true), scalar(trailing + 1, true)], vec![read]);
+            let r = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+            let hit = r.overlaps.iter().find(|o| o.global_base == trailing - 1).expect("reader spans word boundary");
+            assert_eq!(hit.overlap_inclusive, (trailing, trailing));
+            assert_eq!(hit.global_envelope_inclusive.1, trailing);
+            assert_eq!(hit.downstream_readers[0].function, Pc(0, 2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_write_pc_prevents_site_disjointness_only() -> Result<(), String> {
+        let mut index = layout_fixture(vec![scalar(16, true)], vec![]);
+        let site = Some(Pc(0, 8));
+        let filtered = blast_radius(&index, Pc(0, 1), site, None, 10)?;
+        assert_eq!((filtered.writes_considered, filtered.unattributed_writes), (0, 1));
+        assert!(!filtered.coverage_complete);
+        let all = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        assert!(all.coverage_complete && all.complete == 1 && all.unattributed_writes == 0);
+        index.functions[0].accesses[0].source = Some(Pc(1, 8));
+        let distinct = blast_radius(&index, Pc(0, 1), site, None, 10)?;
+        assert!(distinct.coverage_complete && distinct.writes_considered == 0 && distinct.unattributed_writes == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_or_unknown_writer_cannot_prove_disjointness() -> Result<(), String> {
+        for row in [
+            FunctionSummary { failure: Some("unavailable".into()), ..Default::default() },
+            FunctionSummary { effects: crate::EffectFlags { unknown_write: true, ..Default::default() }, ..Default::default() },
+            FunctionSummary { unmodeled: true, ..Default::default() },
+        ] {
+            let index = Index { functions: vec![row], ..Default::default() };
+            let r = blast_radius(&index, index.functions[0].entry, None, None, 10)?;
+            assert!(!r.coverage_complete && !r.writer_effects_complete && r.overlaps.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_bounded_pair_discards_staged_hits_without_claiming_unbounded() -> Result<(), String> {
+        let write = Access { base: 100, stride: 8, bounds: Some((0, 4096)), write: true, width: 8,
+            arithmetic: "native".into(), address_bits: 32, ..Default::default() };
+        let index = Index { objects: vec![crate::ObjectName { base: 99, size: 2, ..Default::default() },
+            crate::ObjectName { base: 100, size: 4, ..Default::default() }],
+            functions: vec![FunctionSummary { entry: Pc(0, 1), accesses: vec![write], ..Default::default() }], ..Default::default() };
+        let r = blast_radius(&index, Pc(0, 1), None, None, 10)?;
+        assert_eq!((r.writes_considered, r.unsupported, r.unbounded, r.overlap_count), (1, 1, 0, 0));
+        assert!(!r.coverage_complete && !r.work_truncated);
+        Ok(())
+    }
+
+    #[test]
+    fn generated_layouts_match_concrete_bytes_at_every_completed_prefix() -> Result<(), String> {
+        let mut seed = 0x8e66_1fc2_28d7_e823u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let bytes = |a: &Access| -> BTreeSet<u64> {
+            if let Some(bits) = a.cell_width { return (a.base..a.base + u64::from(bits / 8)).collect(); }
+            let (lo, hi) = a.bounds.unwrap_or((0,0));
+            (lo..=hi).flat_map(|k| {
+                let start = a.base.wrapping_add_signed(a.offset + a.stride * k as i64);
+                start..start + u64::from(a.width / 8)
+            }).collect()
+        };
+        let delegated = |access, leaf| crate::DelegatedAccess {
+            access, leaf, callee: leaf, block: 0, leaf_site: (0,0), leaf_source: Some(leaf), leaf_field: None, tail: Vec::new(),
+        };
+        let owner = Pc(0, 1);
+        for case in 0..32 {
+            let mut index = Index::default();
+            index.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: 0x100, end: 0x180 }];
+            // First bytes belong to unique symbols, but some observed elements
+            // land inside the overlap, or beyond either declared extent.
+            let sizes = [(0x100, 16), (0x10c, 28)];
+            index.objects = sizes.map(|(base, size)| crate::ObjectName { base, size, ..Default::default() }).into();
+            let make = |base, stride, n, width| Access { base, stride, bounds: (stride != 0).then_some((0,n)), width,
+                arithmetic: "native".into(), address_bits: 32, ..Default::default() };
+            let mut writer = FunctionSummary { entry: owner, ..Default::default() };
+            let mut writes = Vec::new();
+            for i in 0..5 {
+                let base = if i == 0 { 0x100 } else { 0x100 + next() % 10 };
+                let a = Access { write: true, source: Some(Pc(0, 100+i)),
+                    ..make(base, [0, 4, 9][next() as usize % 3], 1+next()%6, 8 << (next()%3)) };
+                writes.push(bytes(&a));
+                if i < 4 { writer.accesses.push(a); } else { writer.delegated_accesses.push(delegated(a, Pc(0, 20))); }
+            }
+            index.functions.push(writer);
+            let mut readers = Vec::new();
+            for i in 0..10 {
+                let leaf = Pc(0, 10+i);
+                let mut row = FunctionSummary { entry: leaf, name: format!("reader{i}"), ..Default::default() };
+                let a = if i < 2 { Access { cell: true, cell_width: Some(if i == 0 { 8 } else { 32 }), ..make(0x100,0,0,32) } }
+                    else { make(if i%2 == 0 { 0x100 } else { 0x114 }, [0, 5, 13][next() as usize%3], next()%5, 8 << (next()%3)) };
+                let anchor = if a.base == 0x114 { 0x10c } else { 0x100 };
+                readers.push((anchor, a.cell_width, leaf, bytes(&a)));
+                if i % 3 == 0 {
+                    index.functions[0].delegated_accesses.push(delegated(a, leaf));
+                } else {
+                    row.accesses = vec![a; 4];
+                }
+                index.functions.push(row);
+            }
+            let mut previous = BTreeSet::new();
+            let mut completed = 0;
+            for budget in [0, 5, 15, 30, 60, 120, 240, 512, MAX_BLAST_WORK] {
+                let r = blast_with_budget(&index, owner, None, None, 32, budget)?;
+                assert_eq!(r.complete + r.unbounded + r.unsupported + r.unmapped + r.budget_interrupted + r.not_attempted,
+                    r.writes_considered);
+                assert_eq!(r.writes_considered, writes.len());
+                assert!(r.complete >= completed);
+                completed = r.complete;
+                assert_eq!(r.work_truncated, completed < writes.len());
+                assert_eq!(r.coverage_complete, !r.work_truncated);
+                assert_eq!(r.budget_interrupted, usize::from(r.work_truncated));
+                let mut keys = BTreeSet::new();
+                let mut witnesses = BTreeSet::new();
+                for hit in &r.overlaps {
+                    let key = (hit.global_base, hit.layout_kind, hit.cell_width);
+                    assert!(keys.insert(key), "duplicate {key:?}");
+                    for &site in &hit.write_sites { witnesses.insert((key, site)); }
+                    let actual: BTreeSet<_> = hit.downstream_readers.iter().map(|r| r.function).collect();
+                    let expected: BTreeSet<_> = readers.iter().filter(|(base, cell, _, read)|
+                        (*base,*cell) == (hit.global_base,hit.cell_width) && writes[..completed].iter().any(|w| !read.is_disjoint(w)))
+                        .map(|r| r.2).collect();
+                    assert_eq!(actual, expected, "case={case} budget={budget} {key:?}");
+                    let (base, size) = sizes.into_iter().find(|p| p.0 == hit.global_base).expect("declared layout");
+                    let declared = base..base + size;
+                    let mut touched = BTreeSet::new();
+                    for &p in writes[..completed].iter().flatten() {
+                        let belongs = if let Some(bits) = hit.cell_width { (base..base + u64::from(bits / 8)).contains(&p) }
+                            else { base == 0x100 || declared.contains(&p)
+                                || readers.iter().any(|(b, cell, _, read)| *b == base && cell.is_none() && read.contains(&p)) };
+                        if belongs { touched.insert(p); }
+                    }
+                    assert_eq!(hit.overlap_inclusive, (*touched.first().expect("lo"), *touched.last().expect("hi")));
+                    assert_eq!(hit.provenance.contains(&OverlapProvenance::WithinDeclaredExtent), touched.iter().any(|p| declared.contains(p)));
+                    assert_eq!(hit.provenance.contains(&OverlapProvenance::ObservedOutsideExtent), touched.iter().any(|p| !declared.contains(p)));
+                }
+                let mut expected = BTreeSet::new();
+                for (i, w) in writes[..completed].iter().enumerate() {
+                    let site = Some(Pc(0, 100+i as u64));
+                    for (base, size) in sizes {
+                        if base == 0x100 || w.range(base..base+size).next().is_some()
+                            || readers.iter().any(|(b,c,_,read)| *b == base && c.is_none() && !read.is_disjoint(w)) {
+                            expected.insert(((base, LayoutKind::Global, None), site));
+                        }
+                    }
+                    for width in [8,32] {
+                        if w.range(0x100..0x100+u64::from(width / 8)).next().is_some() {
+                            expected.insert(((0x100, LayoutKind::PointerCell, Some(width)), site));
+                        }
+                    }
+                }
+                assert_eq!(witnesses, expected, "case={case} budget={budget}");
+                assert!(previous.is_subset(&witnesses));
+                previous = witnesses;
+            }
+            assert_eq!(completed, writes.len());
+        }
+        Ok(())
+    }
 
     #[test]
     fn audit_majority_includes_whole_hulls_and_ties() {
@@ -818,11 +1221,11 @@ mod tests {
         index.functions[0].accesses = vec![access(14, 0, None, true)];
         index.functions[1].accesses = vec![access(16, 0, None, false)];
         let split = blast_radius(&index, Pc(0, 1), None, None, 10)?;
-        assert_eq!((split.bounded_writes, split.incomplete_observations), (1, 0));
+        assert_eq!((split.complete, split.incomplete_observations), (1, 0));
         assert!(split.overlaps.iter().any(|o| o.overlap_inclusive == (16, 17) && o.downstream_readers.len() == 1));
         index.functions[0].accesses = vec![access(6, 8, Some((0, 1)), true)];
         let parts = blast_radius(&index, Pc(0, 1), None, None, 10)?;
-        assert_eq!((parts.bounded_writes, parts.incomplete_observations), (1, 0));
+        assert_eq!((parts.complete, parts.incomplete_observations), (1, 0));
         assert!(parts.overlaps.iter().any(|o| o.overlap_inclusive == (16, 17) && o.downstream_readers.len() == 1));
         index.functions[0].accesses = vec![access(16, 0, None, true)];
         index.functions[1].accesses = vec![access(6, 8, Some((0, 2)), false)];
@@ -833,7 +1236,7 @@ mod tests {
         assert!(gap.overlaps.iter().all(|o| o.downstream_readers.is_empty()));
         index.functions[0].accesses = vec![access(14, 0, None, true)];
         index.header.semantic_contract.memory_regions[1].start = 17;
-        assert_eq!(blast_radius(&index, Pc(0, 1), None, None, 10)?.unbounded_writes, 1);
+        assert_eq!(blast_radius(&index, Pc(0, 1), None, None, 10)?.unmapped, 1);
         index.functions[0].accesses = vec![access(0, 0, None, true)];
         index.functions[1].accesses = vec![access(0xffff_fffc, 4, Some((0, 1)), false)];
         let wrap = blast_radius(&index, Pc(0, 1), None, None, 10)?;
@@ -843,7 +1246,7 @@ mod tests {
             index.functions[0].accesses = vec![access(start, stride, Some((0, 1)), true)];
             index.functions[1].accesses = vec![access(0, 0, None, false), access(0xffff_fff4, 8, Some((0, 1)), false)];
             let report = blast_radius(&index, Pc(0, 1), None, None, 10)?;
-            assert_eq!((report.bounded_writes, report.unbounded_writes, report.incomplete_observations), (1, 0, 0));
+            assert_eq!((report.complete, report.unbounded, report.incomplete_observations), (1, 0, 0));
             for span in [(0, 3), (0xffff_fffc, 0xffff_ffff)] {
                 assert!(report.overlaps.iter().any(|o| o.overlap_inclusive == span && o.downstream_readers.iter().any(|r| r.function == Pc(0, 2))), "{report:?}");
             }
@@ -904,7 +1307,7 @@ mod tests {
         };
         // Sweep site 0x1010 with OOB index range 0..=2 -> hits gTable & gAdjacent, NOT gGapUntouched!
         let report = blast_radius(&index, writer_fn, Some(Pc(1, 0x1010)), Some((0, 2)), 16)?;
-        assert_eq!((report.writes_considered, report.bounded_writes, report.unbounded_writes), (1, 1, 0));
+        assert_eq!((report.writes_considered, report.complete, report.unbounded), (1, 1, 0));
         assert_eq!(report.overlap_count, 2);
         assert_eq!(report.overlaps[0].global_name.as_deref(), Some("gTable"));
         assert_eq!(report.overlaps[0].overlap_inclusive, (0x0200_0000, 0x0200_0003));
@@ -914,7 +1317,7 @@ mod tests {
         assert_eq!(report.overlaps[1].downstream_readers[0].name, "reader");
         // Without --index-range, the unbounded write at 0x1020 must fail closed.
         let unbounded = blast_radius(&index, writer_fn, Some(Pc(1, 0x1020)), None, 16)?;
-        assert_eq!((unbounded.bounded_writes, unbounded.unbounded_writes, unbounded.overlap_count), (0, 1, 0));
+        assert_eq!((unbounded.complete, unbounded.unbounded, unbounded.overlap_count), (0, 1, 0));
         // Sparse unnamed table at 0x0200_0200 + 16*k (width 4): a 1-byte write at +4 MUST NOT hit the strided reader!
         let gap_writer = Pc(1, 0x3000);
         let strided_reader = Pc(1, 0x4000);
@@ -989,7 +1392,7 @@ mod tests {
         reverse.functions[0].accesses[0].write = false;
         reverse.functions[1].accesses[0].write = true;
         let reversed = blast_radius(&reverse, Pc(1, 0x8000), None, None, 16)?;
-        assert_eq!(reversed.bounded_writes, 1);
+        assert_eq!(reversed.complete, 1);
         assert!(reversed.overlaps.iter().any(|o| o.overlap_inclusive == (0, 3) && o.downstream_readers.iter().any(|r| r.function == Pc(1, 0x7000))));
 
         // Single-element 8-byte write at 0x100 stride 4 vs 1-byte strided reads at 0x104..=0x10b must clamp at 0x107!

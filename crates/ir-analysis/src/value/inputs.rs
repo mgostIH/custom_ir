@@ -135,22 +135,17 @@ pub fn analyze_with_plain_ram_cell(f: &Function, cell: &PlainRamCell<'_>) -> Res
 }
 
 /// Analyze with the explicit assumption that the ABI's architectural stack
-/// pointer is aligned at external function entry. This assumption does not
+/// pointer satisfies its entry congruence. This assumption does not
 /// constrain function parameters, replacement register values, or calls.
 /// Results, including definition known bits, are conditional on this contract.
 pub fn analyze_with_entry_stack_alignment(f: &Function, abi: &Abi<'_>) -> Result<ValueAnalysis, String> {
     verify(f)?;
-    if abi.pointer_width.bits() > 64 {
-        return Err("stack pointer width exceeds 64 bits".into());
-    }
-    if !abi.stack_alignment.is_power_of_two() {
-        return Err("entry stack alignment must be a power of two".into());
-    }
-    let entry_sp = (abi.stack_alignment > 1).then(|| EntryStackPointer {
+    let (mask, one) = crate::frame::entry_stack_bits(abi)?;
+    let entry_sp = (mask != 0).then(|| EntryStackPointer {
         reg: abi.stack_pointer,
         value: AbsVal::top(abi.pointer_width)
-            .restrict_known_bits(u64::from(abi.stack_alignment - 1), 0)
-            .expect("an aligned pointer always has a witness"),
+            .restrict_known_bits(mask ^ one, one)
+            .expect("a validated stack residue has a witness"),
     });
     analyze_verified_with(f, Assumptions { entry_sp: entry_sp.as_ref(), ..Assumptions::default() })
 }

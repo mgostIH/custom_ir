@@ -3,7 +3,7 @@ use super::{
     facts::{Def, Values, entry_read, reaching},
 };
 use crate::dossier::Input;
-use arch_common::{PointerDisplacement, ReturnAddress};
+use arch_common::PointerDisplacement;
 use ir_analysis::frame::FrameContract;
 use ir_core::{ast::*, provenance::Address};
 
@@ -406,30 +406,15 @@ impl<'a> Match<'a, '_> {
         {
             return false;
         }
-        // Abi::stack_alignment records the alignment of SP itself, not the
-        // alignment of the pre-call stack. AMD64 pushes one eight-byte word.
-        let (modulus, residue) = if self.input.isa == "x86"
-            && matches!(abi.name, "sysv" | "win64")
-            && abi.pointer_width == Width::B64
-            && abi.stack_alignment == 8
-            && abi.call_return_stack_adjust == 8
-            && matches!(abi.return_address, ReturnAddress::Stack { .. })
-        {
-            (16, 8)
-        } else {
-            (u64::from(abi.stack_alignment), 0)
-        };
-        modulus != 0
-            && modulus.is_multiple_of(bytes)
-            && self.sp_offset(ptr, 24).or_else(|| {
-                frame.slots.values().find(|slot| {
-                    slot.reads.iter().chain(&slot.writes).any(|site| match *site {
-                        ir_core::provenance::Site::Inst(block, i) if block == success =>
-                            self.body.blocks[index(block)].insts[i].args.first() == Some(ptr),
-                        ir_core::provenance::Site::Inst(..) | ir_core::provenance::Site::Term(_) => false,
-                    })
-                }).map(|slot| slot.offset)
-            }).is_some_and(|off| (off as u64).wrapping_add(residue) & (bytes - 1) == 0)
+        self.sp_offset(ptr, 24).or_else(|| {
+            frame.slots.values().find(|slot| {
+                slot.reads.iter().chain(&slot.writes).any(|site| match *site {
+                    ir_core::provenance::Site::Inst(block, i) if block == success =>
+                        self.body.blocks[index(block)].insts[i].args.first() == Some(ptr),
+                    ir_core::provenance::Site::Inst(..) | ir_core::provenance::Site::Term(_) => false,
+                })
+            }).map(|slot| slot.offset)
+        }).is_some_and(|off| abi.entry_stack_congruence().aligned_at(off, bytes))
     }
 
     fn sp_offset(&self, arg: &'a Operand, depth: u8) -> Option<i64> {

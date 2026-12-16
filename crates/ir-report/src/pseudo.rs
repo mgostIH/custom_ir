@@ -6,7 +6,7 @@ mod mechanics;
 mod predicate;
 mod render;
 
-use crate::{brief::indexed, dossier::Input};
+use crate::{brief::indexed, dossier::{Input, ReadonlyContract}};
 use ir_core::{ast::{Bits, BlockId, Term, ValueId}, provenance::Address};
 use ir_passes::ReadOnlyImage;
 use std::{collections::BTreeMap, io::{self, Write}};
@@ -120,6 +120,45 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
     }
 }
 
+fn image_contract(out: &mut impl Write, input: &Input<'_>, opts: &PseudoOptions) -> io::Result<()> {
+    use ir_index::{ElfPlacement, ImagePlacement, MxcsrAssumption, RelroModel};
+    let contract = input.image.readonly_contract;
+    if opts.strict || contract == ReadonlyContract::Supplied || opts.verbose && contract == ReadonlyContract::LoadBound {
+        return writeln!(out, "// Image contract: {}", render::note_text(input.image.origin));
+    }
+    let prefix = if opts.verbose { "// Image contract: " } else { "// " };
+    let load_bound = match input.image.placement {
+        ImagePlacement::Elf64 { mode, load_base, relro, .. } => {
+            write!(out, "{prefix}Linux x86-64 ELF64 executable, ")?;
+            match mode {
+                ElfPlacement::Fixed => write!(out, "fixed addresses")?,
+                ElfPlacement::PositionIndependent => write!(out, "position-independent, loaded at base {load_base:#x}")?,
+            }
+            match relro {
+                RelroModel::ProtectedFullPages => "read-only relocated PT_LOAD/RELRO and bound imports immutable; unresolved relocations mutable",
+                RelroModel::NotAssumed => "read-only relocated PT_LOAD and bound imports immutable; unresolved relocations mutable",
+            }
+        }
+        ImagePlacement::Pe32Plus { load_base, .. } => {
+            write!(out, "{prefix}Windows x86-64 PE32+ at base {load_base:#x}")?;
+            "read-only relocated image and load-bound IAT; delay IAT and loader slots mutable"
+        }
+        ImagePlacement::Unmapped | ImagePlacement::Cartridge { .. } | ImagePlacement::MappedBoot { .. } =>
+            return writeln!(out, "// Image contract: {}", render::note_text(input.image.origin)),
+    };
+    if let ReadonlyContract::Eval { relro, initial_data } = contract {
+        write!(out, "; eval immutable mappings only; no synthetic import bytes")?;
+        if relro { write!(out, "; includes verified RELRO bytes")?; }
+        if initial_data { write!(out, "; initial data assumed at entry only")?; }
+    } else {
+        write!(out, "; {load_bound}")?;
+    }
+    let mxcsr = if input.supplements.assume_default_mxcsr == MxcsrAssumption::DefaultControlsAtOpSites {
+        "; --assume-default-mxcsr: exceptions masked, DAZ/FTZ off, reserved bits clear (rounding/sticky flags dynamic)"
+    } else { "" };
+    writeln!(out, "; assumes 48-bit canonical dynamic data spans and near control targets{mxcsr}")
+}
+
 /// Render the selected functions (all supplied functions unless report roots were set).
 pub fn render_pseudo(
     out: &mut impl Write,
@@ -132,41 +171,18 @@ pub fn render_pseudo(
     writeln!(out, "// {} / {}; view={:?}; frame={:?}; memory={:?}", input.isa, input.abi_name,
         input.view, input.frame, input.memory)?;
     let detailed = opts.strict || opts.verbose;
-    if detailed {
-        writeln!(out, "// Image contract: {}", render::note_text(input.image.origin))?;
-    } else {
-        use ir_index::{ElfPlacement, ImagePlacement, MxcsrAssumption};
-        let executable = match input.image.placement {
-            ImagePlacement::Elf64 { mode, load_base, .. } => Some((
-                match mode {
-                    ElfPlacement::Fixed => "Linux x86-64 ELF64 executable, fixed addresses".to_owned(),
-                    ElfPlacement::PositionIndependent => format!("Linux x86-64 ELF64 executable, position-independent, loaded at base {load_base:#x}"),
-                },
-                "read-only relocated PT_LOAD/RELRO and bound imports immutable; unresolved relocations mutable",
-            )),
-            ImagePlacement::Pe32Plus { load_base, .. } => Some((
-                format!("Windows x86-64 PE32+ at base {load_base:#x}"),
-                "read-only relocated image and load-bound IAT; delay IAT and loader slots mutable",
-            )),
-            ImagePlacement::Unmapped | ImagePlacement::Cartridge { .. } | ImagePlacement::MappedBoot { .. } => None,
-        };
-        if let Some((placement, loader)) = executable {
-            let mxcsr = if input.supplements.assume_default_mxcsr == MxcsrAssumption::DefaultControlsAtOpSites {
-                "; --assume-default-mxcsr: exceptions masked, DAZ/FTZ off, reserved bits clear (rounding/sticky flags dynamic)"
-            } else { "" };
-            writeln!(out, "// {placement}; {loader}; assumes 48-bit canonical dynamic data spans and near control targets{mxcsr}")?;
-        } else {
-            writeln!(out, "// Image contract: {}", render::note_text(input.image.origin))?;
-        }
-    }
+    image_contract(out, input, opts)?;
     if !opts.strict {
-        let frame = if facts::abi_elisions(input) {
-            " Open, external, and partially unmodeled callees are assumed ABI-conforming: they do not inspect dead arithmetic flags, synthetic PC, or private callee-saved spills. Assumes aligned mapped private stack and return slots, callee-owned home space, no hidden stack arguments or aliases; a call may implicitly push its return address before entry."
-        } else { "" };
+        let returns = if input.abi.open_call_flags.is_empty() { "Proved returns" } else { "ABI-dead flags, proved returns" };
+        write!(out, "// {returns} and terminating trap register snapshots may be elided.")?;
+        if facts::abi_elisions(input) {
+            let state = if facts::open_call_flag_elisions(input) { "dead arithmetic flags, synthetic PC," } else { "synthetic PC" };
+            write!(out, " Open, external, and partially unmodeled callees are assumed ABI-conforming: they do not inspect {state} or private callee-saved spills. Assumes aligned mapped private stack and return slots, callee-owned home space, no hidden stack arguments or aliases; a call may implicitly push its return address before entry.")?;
+        }
         let flags = if facts::x86_flag_input_elisions(input) {
             " Dead x86 undefined-flag inputs (read_input[0, bv16]) may be elided under the x86 lifter convention."
         } else { "" };
-        writeln!(out, "// ABI-dead flags, proved returns and terminating trap register snapshots may be elided.{frame}{flags} Call argument assignments set registers before transfer; outputs are continuation-live may-writes. --pseudo-strict keeps all L1 effects verbatim; --verbose for contracts and callees.")?;
+        writeln!(out, "{flags} Call argument assignments set registers before transfer; outputs are continuation-live may-writes. --pseudo-strict keeps all L1 effects verbatim; --verbose for contracts and callees.")?;
         if facts::abi_elisions(input) && input.supplements.index.is_some_and(|index| index.matches_canonical_register_contract(input)) {
             writeln!(out, "// Indexed register preservation and definite overwrites, when used, rest on the matched canonical snapshot and normal-memory ABI frame contract.")?;
         }

@@ -33,6 +33,17 @@ pub enum ReturnEncoding {
 }
 
 impl ReturnEncoding {
+    /// Recognizing a conventional encoding is not a machine-return proof.
+    pub fn is_native(abi: &arch_common::Abi<'_>, inst: &ir_core::provenance::SourceInst) -> bool {
+        match abi.return_address {
+            arch_common::ReturnAddress::Stack { context, .. } => inst.address.context == context
+                && ir_analysis::frame::has_stack_return(abi) && arch_x86::is_return_encoding(&inst.bytes),
+            arch_common::ReturnAddress::Link { reg, .. } => arch_mips::Vr4300::is_return_encoding(inst, reg),
+            arch_common::ReturnAddress::Interwork { reg } => reg == arch_gba::LR && arch_gba::is_return_encoding(inst),
+            arch_common::ReturnAddress::None => false,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self { Self::Machine => "machine_return", Self::Native { .. } => "native_return_encoding" }
     }

@@ -87,6 +87,26 @@ fn dossier_cli_rejects_missing_hardware_inputs() {
 }
 
 #[test]
+fn inspection_and_boot_reject_repeated_singletons_before_opening_images() {
+    let missing = custom_ir(&["n64", "--fixture", "--index", "-h"]).expect_err("help is not a path");
+    assert!(missing.contains("--index requires a path"), "{missing}");
+    for flag in ["--index", "--overlay", "--trace", "--export-ir", "--entry", "--max-functions", "--view",
+        "--symbol", "--slice", "--immutable-boot-rodata", "--format"] {
+        let message = custom_ir(&["n64", "unopened", flag, flag]).expect_err("missing option value");
+        assert!(message.contains(flag) && (message.contains("requires") || message.contains("needs")), "{message}");
+    }
+    for flags in [&["--max-functions", "1"][..], &["--format", "brief"], &["--mem2reg"], &["--verbose"],
+        &["--view", "clean"], &["--summary-only"], &["--root-only"], &["--assume-aligned-loads"]] {
+        let diagnostic = |prefix: &[&str]| custom_ir(&[prefix, flags, flags].concat()).expect_err("duplicate option");
+        let inspect = diagnostic(&["inspect", "--real", "unopened"]);
+        let boot = diagnostic(&["n64", "unopened"]);
+        for message in [&inspect, &boot] {
+            assert!(message.contains(flags[0]) && message.contains("only once"), "{message}");
+        }
+    }
+}
+
+#[test]
 fn option_diagnostics_are_specific() {
     for (args, reason) in [
         (&["--format", "yaml"][..], "unknown output format"),
@@ -97,6 +117,7 @@ fn option_diagnostics_are_specific() {
         (&["--mem2reg", "--view", "guided"], "requires --view clean"),
         (&["--index-private-stack-values", "--real"], "requires --index-all"),
         (&["--real", "--entry", "0x100000000"], "a GBA --entry is a 32-bit address"),
+        (&["--real", "--entry", "0x08000101/ctx0"], "conflicting instruction context"),
         (&["--real", "--entry", "--thumb"], "requires a value"),
         (&["--real", "--entry", "8000100", "--thumb", "--arm"], "mutually exclusive"),
         (&["--fixture", "x86", "--assume-aligned-loads"], "GBA-only contract"),
@@ -1274,13 +1295,15 @@ fn compact_cartridge_reports_admit_scoped_v20_register_evidence() -> Result<(), 
     let text = render()?;
     assert!(text.contains("r1:bv32 = 0x9:bv32;"), "{text}");
 
-    // The unmodified row cannot prove absence under a different decode.
+    // A different decode cannot prove a kill. Unlike positive host evidence
+    // it does not demand a materialized register write: the open ABI call
+    // must still observe the value as an argument.
     let mut incompatible = snapshot;
     incompatible.header.semantic_contract.admission.code_sha256 = Some([0; 32]);
     incompatible.write(fs::File::create(&file)?)?;
     let text = render()?;
     assert!(!text.contains("rest on the matched canonical snapshot"), "{text}");
-    assert!(text.contains("r1:bv32 = 0x9:bv32;"), "{text}");
+    assert!(pseudo_call_line(&text, "odd_load")?.contains("r1 = 0x9:bv32"), "{text}");
     Ok(())
 }
 

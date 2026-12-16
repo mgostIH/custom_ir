@@ -34,5 +34,9 @@ wait "$analysis" || status=$?
 analysis=
 trap - INT TERM EXIT
 [ "$status" = 0 ] || exit "$status"
-cargo test --locked -p ir-cli --test mcp -- contract_matrix::
+cargo test --locked -p ir-cli --lib -- query_pc_selectors_round_trip immutable_boot_table_is_conditional
+cargo test --locked -p ir-cli --test audit --test challenge --test inspect --test eval -- \
+    blast_sites_respect_context flat_memory_return_hint inspection_and_boot_reject_repeated \
+    option_diagnostics_are_specific thumb_eval_preserves_opaque
+cargo test --locked -p ir-cli --test mcp --test link
 python3 -B -m unittest discover -s contracts/runtime

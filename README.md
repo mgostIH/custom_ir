@@ -280,7 +280,15 @@ effects; a possible clobber is not a definite result.
   conditional edges and replay-verified reachable `div0`), `--rom-table-targets`
   (bounded OOB dispatch-table scans for writable RAM landings), and
   `--blast-radius --function SELECTOR` (stride-preserving global write overlap
-  and downstream readers, failing closed on unbounded writes).
+  and downstream readers). Use `--site 0xPC/ctxN` to restrict the writes.
+  Only completed writes contribute overlaps. Check the separate unbounded,
+  unmapped, unsupported, interrupted and not-attempted counts before
+  interpreting an empty result. Pointer cells identify storage, not pointees.
+- `custom-ir query INDEX --field-deps TARGET --offset +0xN` lists exact field
+  and bounded element starts first. Possible unbounded modular matches have
+  their own section (`possible_unbounded` in JSON).
+- `custom-ir n64 PATH` and `custom-ir n64 --n64 PATH` inspect the same boot
+  payload. A 32-bit entry PC is sign-extended; `/ctx0` is optional.
 - `custom-ir why` explains analysis decisions, including guarded return
   facts, SMT proofs, L3 refusals, and `--indirect-site --trace FILE` dynamic
   witness integration. It reports the projection, bounds

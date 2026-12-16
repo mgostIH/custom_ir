@@ -179,6 +179,27 @@ fn strided_storage_never_displays_unwitnessed_element_zero() -> Result<(),String
 }
 
 #[test]
+fn global_fields_preserve_word_arithmetic_and_respect_cell_regions() -> Result<(), String> {
+    let mut f = function(0x100, "Writer");
+    f.accesses.push(Access { address_bits: 64, arithmetic: "sext_word:32:4".into(), ..global(0x4000, 0) });
+    f.accesses.push(Access { cell: true, ..global(0x450, 8) });
+    let mut idx = index(vec![f]);
+    let arithmetic = crate::AddressArithmetic::SignExtended { word: ir_core::ast::Width::B32, outer_offset: 4 };
+    for (option, key) in [("--field-accesses", "accesses"), ("--layout", "fields")] {
+        assert_eq!(query(&idx, option, "0x4004", 0)?[key][0]["arithmetic"], json!(arithmetic));
+    }
+    idx.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: 0x1000, end: 0x5000 }];
+    assert_eq!(query(&idx, "--field-accesses", "0x450", 0)?["accesses"], json!([]));
+    assert_eq!(query(&idx, "--global-struct", "0x450", 0)?["fields"][0]["unmapped_cell"], true);
+    idx.header.semantic_contract.memory_regions = crate::GlobalRegion::gba().to_vec();
+    assert_eq!(query(&idx, "--field-accesses", "0x450", 0)?["accesses"][0]["root"], "pointee");
+    idx.functions[0].accesses[1].base = 0x3ffe;
+    assert_eq!(query(&idx, "--field-accesses", "0x3ffe", 0)?["accesses"], json!([]));
+    assert_eq!(query(&idx, "--global-struct", "0x3ffe", 0)?["fields"][0]["partially_mapped_cell"], true);
+    Ok(())
+}
+
+#[test]
 fn mips_field_uses_sign_extended_inner_sum_before_outer_displacement() -> Result<(),String> {
     let mut f = function(0x100,"Receiver");
     f.inputs = vec![4];

@@ -1166,16 +1166,28 @@ impl Exposure {
     }
 }
 
-/// Exact offsets modulo the ABI alignment at each native-width SP read.
+/// Mask and value of the architectural stack pointer's known low bits.
+pub(crate) fn entry_stack_bits(abi: &Abi<'_>) -> Result<(u64, u64), String> {
+    let word = stack_word_width(abi)?;
+    let arch_common::StackCongruence { modulus, residue } = abi.entry_stack_congruence();
+    let pointer_mask = u64::MAX >> (64 - word.bits());
+    if !modulus.is_power_of_two() || residue >= modulus || !modulus.is_multiple_of(abi.stack_alignment)
+        || !residue.is_multiple_of(abi.stack_alignment) || u64::from(residue) > pointer_mask
+    {
+        return Err("invalid entry stack congruence".into());
+    }
+    Ok((u64::from(modulus - 1) & pointer_mask, u64::from(residue)))
+}
+
+/// Exact residues modulo the ABI entry congruence at each native-width SP read.
 /// The caller must assume ABI-preserved calls, including the return adjustment.
 /// Use fixed-point definitions so an exact offset on just one path is not a fact.
 pub(crate) fn stack_read_residues<'a>(
     f: &'a Function,
     abi: &Abi<'_>,
 ) -> Result<(u64, impl Iterator<Item = (ValueId, u64)> + use<'a>), String> {
-    stack_word_width(abi)?;
+    let (mask, residue) = entry_stack_bits(abi)?;
     let read = Op::ReadReg(abi.stack_pointer, abi.pointer_width);
-    let mask = u64::from(abi.stack_alignment - 1) & (u64::MAX >> (64 - abi.pointer_width.bits()));
     let values = if mask == 0 {
         Values::new()
     } else {
@@ -1183,7 +1195,7 @@ pub(crate) fn stack_read_residues<'a>(
     };
     let reads = f.blocks.iter().flat_map(|b| &b.insts).filter_map(move |inst| {
         if mask != 0 && inst.op == read && let Fact::Stack(address) = values[&inst.results[0].id].fact {
-            Some((inst.results[0].id, address.low_offset() & mask))
+            Some((inst.results[0].id, residue.wrapping_add(address.low_offset()) & mask))
         } else {
             None
         }

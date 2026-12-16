@@ -291,7 +291,9 @@ impl Snapshot {
 
     pub(super) fn query_dependencies(&mut self, value: &str, options: QueryOptions<'_>, out: &mut impl Write) -> Result<(), String> {
         self.require_certificate()?;
-        let plan = self.dependencies.plan(&self.index,&self.selectors,value,options)?;
+        let roots = self.dependencies.roots(&self.index,&self.selectors,value,options)?;
+        for slot in roots.root_slots() { self.decode(slot).map_err(|e| e.to_string())?; }
+        let plan = self.dependencies.expand(&self.index, roots, options, |i| &self.decoded[&i])?;
         for slot in plan.slots() { self.decode(slot).map_err(|e| e.to_string())?; }
         plan.render(|i| &self.decoded[&i],value,options,out)
     }

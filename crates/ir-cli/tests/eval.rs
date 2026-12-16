@@ -808,6 +808,12 @@ fn thumb_eval_preserves_opaque_callee_saved_spills_but_rejects_data_use() {
         serde_json::from_slice::<Value>(&run.stdout).expect("eval verdict")
     };
     let restored = eval("0x080000c1");
+    assert_eq!(restored, eval("0x080000c0/ctx1"));
+    for (entry, message) in [("0x08000101/ctx0", "conflicting instruction context"),
+        ("0x080000c0/ctx+1", "invalid function coordinate"), ("10000000000000000", "invalid function coordinate")] {
+        let run = fixture::invoke(&["eval", "--real", text(&rom), "--entry", entry]);
+        assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains(message), "{run:?}");
+    }
     assert_eq!(restored["verdict"]["kind"], "Returned", "{restored}");
     assert_eq!(restored["final_regs"]["r0"], "0x1a", "{restored}");
     assert!(restored["final_regs"]["r4"].is_null(), "{restored}");

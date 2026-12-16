@@ -186,9 +186,9 @@ fn modular_write_footprint_matches_concrete_readers_or_abstains() -> Result<(), 
         index.functions.push(FunctionSummary { entry: Pc(0,2), accesses: vec![access(probe)], ..Default::default() });
         let report = crate::audit::blast_radius(&index, owner, None, None, 512)?;
         let fp = footprint(std::mem::take(&mut index.functions[0].accesses));
-        assert_eq!(report.unbounded_writes, usize::from(count > GlobalFootprint::LIMIT));
-        assert_eq!(fp.is_incomplete_or_open(), report.unbounded_writes != 0);
-        if report.unbounded_writes != 0 { continue; }
+        assert_eq!(report.unsupported, usize::from(count > GlobalFootprint::LIMIT));
+        assert_eq!(fp.is_incomplete_or_open(), report.unsupported != 0);
+        if report.unsupported != 0 { continue; }
         let hits = |addr| (0..count).any(|i| address(i) == addr);
         let reader = report.overlaps.iter().flat_map(|o| &o.downstream_readers).any(|r| r.function == Pc(0,2));
         assert_eq!(reader, hits(probe), "{base} {stride} {count} {probe}");

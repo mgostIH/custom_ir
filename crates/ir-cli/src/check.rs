@@ -1391,13 +1391,6 @@ struct CallerPremise<'a> {
     proved_receipt_callers: bool,
 }
 
-pub(super) fn numeric_assumptions(contract:&ir_index::SemanticContract,placement:ir_index::ImagePlacement,aligned:bool,mxcsr:bool) -> bool {
-    let a = contract.assumptions;
-    contract.placement == placement && a.assume_aligned_loads == aligned && a.assume_default_mxcsr == executable::mxcsr(mxcsr)
-        && !a.private_stack_values && a.memory == ir_core::MemoryContract::Normal
-        && a.memory_bus == ir_index::MemoryBusPolicy::PlainRam && a.frame == FrameContract::AbiPrivateLocals
-}
-
 fn caller_premise<'a>(index: &'a ir_index::Index, subject: &Subject<'_, '_>, source: &Source<'_>) -> Result<CallerPremise<'a>,String> {
     let contract = &index.header.semantic_contract;
     let identity = match source {
@@ -1413,8 +1406,8 @@ fn caller_premise<'a>(index: &'a ir_index::Index, subject: &Subject<'_, '_>, sou
     let mxcsr = matches!(source,Source::Bound { mxcsr:true,.. } | Source::Executable { assume_default_mxcsr:true,.. });
     if subject.boot_mapping.is_some_and(|region|
         contract.memory_regions != [region] || !contract.boot_rodata.is_empty() || contract.admission.readonly_sha256.is_some())
-        || subject.admission != Some(contract.admission)
-        || !numeric_assumptions(contract,subject.placement,source.aligned(),mxcsr) {
+        || ir_index::AdmissionCapabilities(contract).numeric(subject.placement, source.aligned(),
+            executable::mxcsr(mxcsr), subject.admission).is_err() {
         return Err("caller-range index mapping or analysis assumptions do not match check".into());
     }
     let entry = subject.entry.ok_or("caller ranges require a guest entry")?.into();

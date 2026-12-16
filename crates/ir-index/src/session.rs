@@ -172,7 +172,9 @@ impl WorkspaceSession {
             return match &mut self.backing {
                 Backing::Archive { index, selectors, ordinals, .. } => {
                     let graph = self.dependencies.get_or_insert_with(|| Box::new(crate::query::dependencies::Graph::build(index,ordinals)));
-                    graph.plan(index,selectors,value,options)?.render(|i| &index.functions[ordinals[i]],value,options,&mut out)
+                    let row = |i: usize| &index.functions[ordinals[i]];
+                    let roots = graph.roots(index, selectors, value, options)?;
+                    graph.expand(index, roots, options, row)?.render(row, value, options, &mut out)
                 }
                 Backing::Seekable(snapshot) => snapshot.query_dependencies(value, options, &mut out),
             };

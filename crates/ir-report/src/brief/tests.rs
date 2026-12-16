@@ -22,7 +22,7 @@ fn source(offset: u64) -> SourceInst {
 fn input<'a>(discovery: &'a Discovery, analysis: &'a Analysis) -> Input<'a> {
     Input {
         module: "fixture", isa: "gba", abi_name: "aapcs", abi: &AAPCS,
-        image: Image { placement: ir_index::ImagePlacement::Unmapped, origin: "offline", digest: None, mappings: &[], readonly: &[] },
+        image: Image { readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Unmapped, origin: "offline", digest: None, mappings: &[], readonly: &[] },
         discovery, view: IrView::Canonical, functions: &discovery.functions,
         provenance: &discovery.provenance, analysis, memory: MemoryContract::Normal,
         frame: FrameContract::AbiPrivateLocals, limits: Limits::default(), supplements: Supplements::default(),
@@ -117,7 +117,7 @@ fn annotations_preserve_widths_phi_and_exact_view_sites() -> TestResult {
     let reg = |RegId(reg)| match reg { 4 => Some("r4"), 13 => Some("sp"), _ => None };
     let input = Input {
         view: IrView::FactGuided, provenance: &exact,
-        image: Image { placement: ir_index::ImagePlacement::Unmapped, origin: "offline", digest: None, mappings: &[], readonly },
+        image: Image { readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Unmapped, origin: "offline", digest: None, mappings: &[], readonly },
         supplements: Supplements { reg_names: Some(&reg), assume_aligned_loads: true, focus: &focus, sat: &sat, ..Supplements::default() },
         ..input(&discovery, &analysis)
     };

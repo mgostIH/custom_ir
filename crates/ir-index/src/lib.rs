@@ -13,6 +13,8 @@ pub mod driver;
 mod flow_loss;
 pub use flow_loss::FlowLoss;
 mod globals;
+pub use globals::{FieldCoordinate, MatchKind};
+pub use semantic::{AdmissionCapabilities, AdmissionRejection, Capability, IdentityMismatch, RegisterContext};
 mod installed;
 pub use installed::{InstalledProducer, InstalledLoad, Installation, LiveCall};
 mod numeric;

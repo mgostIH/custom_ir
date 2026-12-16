@@ -34,6 +34,123 @@ pub struct SemanticContract {
     pub linked_installations: Vec<(Pc, crate::InstalledProducer)>,
 }
 
+/// Query-time authority. None of these decisions is part of the archive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdentityMismatch { Digest, Isa, Abi }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdmissionRejection {
+    Placement, ImageAdmission, Mxcsr, Alignment, PrivateValues,
+    Memory, Frame, View, Summary, Declarations, Receipts, Replaced, NoObserver,
+}
+
+pub type Capability = Result<(), AdmissionRejection>;
+
+/// Each consumer asks for the premises it needs. In particular a positive
+/// observation is not permission to change register dataflow.
+#[derive(Clone, Copy)]
+pub struct AdmissionCapabilities<'a>(pub &'a SemanticContract);
+
+pub struct RegisterContext<'a> {
+    pub placement: ImagePlacement,
+    pub admission: Option<ImageAdmission>,
+    pub view: ir_analysis::view::IrView,
+    pub summary: bool,
+    pub aligned: bool,
+    pub mxcsr: MxcsrAssumption,
+    pub memory: MemoryContract,
+    pub bus: MemoryBusPolicy,
+    pub frame: FrameContract,
+    pub declared: &'a [EntryIdentity],
+    pub declaration_count: Option<usize>,
+    pub receipts: Option<&'a std::collections::BTreeMap<ir_core::provenance::Address, String>>,
+}
+
+impl AdmissionCapabilities<'_> {
+    pub fn identity(self, sha1: &str, isa: &str, abi: &str) -> Result<(), IdentityMismatch> {
+        if !self.0.sha1.eq_ignore_ascii_case(sha1) { return Err(IdentityMismatch::Digest); }
+        if self.0.isa != isa { return Err(IdentityMismatch::Isa); }
+        if self.0.abi != abi { return Err(IdentityMismatch::Abi); }
+        Ok(())
+    }
+
+    pub fn placement(self, placement: ImagePlacement) -> Capability {
+        (self.0.placement == placement).then_some(()).ok_or(AdmissionRejection::Placement)
+    }
+
+    pub fn executable(self, placement: ImagePlacement, mxcsr: MxcsrAssumption) -> Capability {
+        self.placement(placement)?;
+        (self.0.assumptions.assume_default_mxcsr == mxcsr).then_some(()).ok_or(AdmissionRejection::Mxcsr)
+    }
+
+    /// Check cheap premises before requesting hashes of the live image.
+    pub fn numeric_requirements(self, placement: ImagePlacement, aligned: bool,
+        mxcsr: MxcsrAssumption) -> Result<ImageAdmission, AdmissionRejection> {
+        self.executable(placement, mxcsr)?;
+        let a = self.0.assumptions;
+        if a.assume_aligned_loads != aligned { return Err(AdmissionRejection::Alignment); }
+        if a.private_stack_values { return Err(AdmissionRejection::PrivateValues); }
+        if a.memory != MemoryContract::Normal || a.memory_bus != MemoryBusPolicy::PlainRam { return Err(AdmissionRejection::Memory); }
+        if a.frame != FrameContract::AbiPrivateLocals { return Err(AdmissionRejection::Frame); }
+        Ok(self.0.admission)
+    }
+
+    pub fn numeric(self, placement: ImagePlacement, aligned: bool, mxcsr: MxcsrAssumption,
+        admission: Option<ImageAdmission>) -> Capability {
+        let expected = self.numeric_requirements(placement, aligned, mxcsr)?;
+        if admission != Some(expected) { return Err(AdmissionRejection::ImageAdmission); }
+        Ok(())
+    }
+
+    /// Fault and frame policy required before policy-dependent architectural
+    /// host-observer bits (`arch_host_observer`) apply to a live module.
+    pub fn observer_contract(self, memory: MemoryContract, bus: MemoryBusPolicy, frame: FrameContract,
+        aligned: bool, mxcsr: MxcsrAssumption) -> Capability {
+        let a = self.0.assumptions;
+        if a.memory != memory || a.memory_bus != bus { return Err(AdmissionRejection::Memory); }
+        if a.frame != frame { return Err(AdmissionRejection::Frame); }
+        if a.assume_aligned_loads != aligned { return Err(AdmissionRejection::Alignment); }
+        if a.assume_default_mxcsr != mxcsr { return Err(AdmissionRejection::Mxcsr); }
+        Ok(())
+    }
+
+    /// Positive host evidence survives an incompatible analysis contract for
+    /// unconditional callbacks; policy-dependent `arch_host_observer` requires
+    /// matching fault/frame assumptions. A locally substituted body supersedes it.
+    pub fn observer(row: &crate::FunctionSummary, link_mode: Option<bool>, replaced: bool, matching_policy: bool) -> Capability {
+        if replaced { return Err(AdmissionRejection::Replaced); }
+        let e = &row.effects;
+        let mode = row.effects_mode.filter(|mode| Some(mode.bit) == link_mode);
+        (e.barrier || e.device_read || e.device_write || e.trap_resumes
+            || matching_policy && mode.map_or(e.arch_host_observer, |mode| mode.arch_host_observer))
+            .then_some(()).ok_or(AdmissionRejection::NoObserver)
+    }
+
+    pub fn register_transfer(self, live: RegisterContext<'_>) -> Capability {
+        let c = self.0;
+        if live.view != ir_analysis::view::IrView::Canonical || c.view != SnapshotView::Canonical {
+            return Err(AdmissionRejection::View);
+        }
+        if live.summary { return Err(AdmissionRejection::Summary); }
+        self.executable(live.placement, live.mxcsr)?;
+        if live.admission != Some(c.admission) { return Err(AdmissionRejection::ImageAdmission); }
+        if live.aligned || c.assumptions.assume_aligned_loads { return Err(AdmissionRejection::Alignment); }
+        if live.bus != MemoryBusPolicy::PlainRam || c.assumptions.memory_bus != live.bus
+            || live.memory != MemoryContract::Normal || c.assumptions.memory != live.memory {
+            return Err(AdmissionRejection::Memory);
+        }
+        if c.assumptions.frame != live.frame { return Err(AdmissionRejection::Frame); }
+        if c.declared != live.declared || live.declaration_count.is_some_and(|n| n != c.declared.len()) {
+            return Err(AdmissionRejection::Declarations);
+        }
+        if c.proved.len() != live.receipts.map_or(0, std::collections::BTreeMap::len)
+            || c.proved.iter().any(|id| live.receipts.and_then(|r| r.get(&id.entry.into())) != Some(&id.sha1)) {
+            return Err(AdmissionRejection::Receipts);
+        }
+        Ok(())
+    }
+}
+
 impl SemanticContract {
     pub fn new(sha1: &str, isa: &str, abi: &str, placement: ImagePlacement) -> Self {
         Self {
@@ -390,4 +507,38 @@ enum Memory { Normal, PreciseFaults }
 pub struct EntryIdentity {
     pub entry: Pc,
     pub sha1: String,
+}
+
+#[test]
+fn admission_separates_numeric_and_register_authority_from_observation() {
+    let mut contract = SemanticContract::new(&"a".repeat(40), "gba", "aapcs", ImagePlacement::Cartridge { load_base: 0 });
+    contract.assumptions.frame = FrameContract::AbiPrivateLocals;
+    let live = || RegisterContext {
+        placement: contract.placement, admission: Some(contract.admission), view: ir_analysis::view::IrView::Canonical,
+        aligned: false, summary: false, mxcsr: MxcsrAssumption::Checked, memory: MemoryContract::Normal,
+        frame: FrameContract::AbiPrivateLocals, bus: MemoryBusPolicy::PlainRam,
+        declared: &[], declaration_count: None, receipts: None,
+    };
+    let caps = AdmissionCapabilities(&contract);
+    assert_eq!(caps.identity(&"A".repeat(40), "gba", "aapcs"), Ok(()));
+    assert_eq!(caps.identity(&contract.sha1, "gba", "o32"), Err(IdentityMismatch::Abi));
+    assert_eq!(caps.placement(ImagePlacement::Unmapped), Err(AdmissionRejection::Placement));
+    assert_eq!(caps.register_transfer(live()), Ok(()));
+    assert_eq!(caps.register_transfer(RegisterContext { declaration_count: Some(1), ..live() }), Err(AdmissionRejection::Declarations));
+    let numeric = |caps: AdmissionCapabilities<'_>| caps.numeric(contract.placement, false, MxcsrAssumption::Checked, Some(contract.admission));
+    assert_eq!(numeric(caps), Ok(()));
+    let mut changed = contract.clone();
+    changed.view = SnapshotView::FactGuided;
+    assert_eq!(numeric(AdmissionCapabilities(&changed)), Ok(()));
+    assert_eq!(AdmissionCapabilities(&changed).register_transfer(live()), Err(AdmissionRejection::View));
+    changed.assumptions.private_stack_values = true;
+    assert_eq!(numeric(AdmissionCapabilities(&changed)), Err(AdmissionRejection::PrivateValues));
+    let mut row = crate::FunctionSummary::default();
+    row.effects.device_read = true;
+    assert_eq!(AdmissionCapabilities::observer(&row, None, false, false), Ok(()));
+    assert_eq!(AdmissionCapabilities::observer(&row, None, true, true), Err(AdmissionRejection::Replaced));
+    let mut policy_row = crate::FunctionSummary::default();
+    policy_row.effects.arch_host_observer = true;
+    assert_eq!(AdmissionCapabilities::observer(&policy_row, None, false, false), Err(AdmissionRejection::NoObserver));
+    assert_eq!(AdmissionCapabilities::observer(&policy_row, None, false, true), Ok(()));
 }

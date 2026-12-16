@@ -28,7 +28,7 @@ fn make_input<'a>(discovery: &'a Discovery, analysis: &'a Analysis, abi: &'a Abi
         isa: "fixture",
         abi_name: "fixture ABI",
         abi,
-        image: Image { placement: ir_index::ImagePlacement::Unmapped, origin: "offline", digest: None, mappings: &[], readonly: &[] },
+        image: Image { readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Unmapped, origin: "offline", digest: None, mappings: &[], readonly: &[] },
         discovery,
         view: IrView::Canonical,
         functions: &discovery.functions,
@@ -284,7 +284,7 @@ fn o32_effects_keep_the_word_modulus_and_outer_displacement() -> TestResult {
     let input = Input {
         isa: "mips",
         abi_name: "O32",
-        image: Image { placement: ir_index::ImagePlacement::Unmapped, origin: "offline O32", digest: Some("fixture"), mappings: &[ImageMapping { guest: entry, file_offset: 0x1000, len: 4 }], readonly: &readonly },
+        image: Image { readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Unmapped, origin: "offline O32", digest: Some("fixture"), mappings: &[ImageMapping { guest: entry, file_offset: 0x1000, len: 4 }], readonly: &readonly },
         memory: MemoryContract::PreciseFaults,
         ..make_input(&discovery, &analysis, &O32)
     };

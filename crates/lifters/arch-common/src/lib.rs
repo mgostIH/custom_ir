@@ -145,6 +145,21 @@ pub enum ArgBankLayout {
     LeadingFpPrefix,
 }
 
+/// Low bits of SP on entry to an ABI-conforming function, after any call push.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StackCongruence {
+    pub modulus: u16,
+    pub residue: u16,
+}
+
+impl StackCongruence {
+    pub fn aligned_at(self, offset: i64, bytes: u64) -> bool {
+        self.modulus.is_power_of_two() && self.residue < self.modulus
+            && bytes.is_power_of_two() && u64::from(self.modulus).is_multiple_of(bytes)
+            && (offset as u64).wrapping_add(u64::from(self.residue)).is_multiple_of(bytes)
+    }
+}
+
 /// Register-based ABI evidence for analyses. `stack_alignment` describes SP itself at entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Abi<'a> {
@@ -154,6 +169,12 @@ pub struct Abi<'a> {
     /// State of instruction fetch, not a data argument or return port.
     pub program_counter: Option<RegId>,
     pub stack_alignment: u16,
+    /// Stronger entry congruence, if simple alignment does not capture it.
+    pub entry_stack: Option<StackCongruence>,
+    /// Volatile one-bit arithmetic flags (at most eight). Standard calls do
+    /// not take these as arguments. This is not a definite overwrite proof:
+    /// modeled reads and live continuation reads still observe the flags.
+    pub open_call_flags: &'a [RegId],
     /// Bytes added to SP by an ABI-conforming return on a `Term::Call` continuation.
     /// The call instruction's explicit effects, such as pushing a return address, precede it.
     pub call_return_stack_adjust: u16,
@@ -179,6 +200,10 @@ pub struct Abi<'a> {
 }
 
 impl Abi<'_> {
+    pub fn entry_stack_congruence(&self) -> StackCongruence {
+        self.entry_stack.unwrap_or(StackCongruence { modulus: self.stack_alignment, residue: 0 })
+    }
+
     /// Candidate parameter registers, not the arguments of any particular call.
     pub fn all_arg_registers(&self) -> impl Iterator<Item = RegId> + '_ {
         self.args.iter().chain(self.fp_args).copied()

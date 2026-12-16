@@ -202,7 +202,7 @@ pub(super) fn function<'i>(
     let mechanics = if opts.strict {
         Mechanics::default()
     } else {
-        Mechanics::plan(input, entry, body, &cfg, &values, &mut dead, observations.reads.observes_host(entry),
+        Mechanics::plan(input, entry, body, &cfg, &values, &mut dead, observations.reads.retains_state(entry),
             tails, &call_args, observations.registers)
     };
     let rendered = if opts.strict { Vec::new() } else {
@@ -267,7 +267,7 @@ pub(super) fn function<'i>(
         statement_sites: RefCell::default(),
     };
     if !opts.strict {
-        let host_observed = observations.reads.observes_host(entry);
+        let host_observed = observations.reads.retains_state(entry);
         listing.plan_memory_addresses(host_observed, observations.reads);
         for (n, b) in body.blocks.iter().enumerate() {
             if let Some(base) = listing.call_dispatch(n, &b.term).map(|dispatch| dispatch.base) {
@@ -286,7 +286,7 @@ pub(super) fn function<'i>(
             (listing.aliases, listing.elided_mxcsr_status) = mxcsr_status(input, entry, body, &cfg, &values, &mut listing.dead,
                 &listing.rendered, &controls, |n, reg| {
                     let call = &calls[n];
-                    callbacks[n] || call.observes_host || observations.reads.observes_mxcsr_status(entry, BlockId(n as u32), call.target)
+                    callbacks[n] || call.observation.retains_state() || observations.reads.observes_mxcsr_status(entry, BlockId(n as u32), call.target)
                         || call.target.is_none_or(|target| !input.functions.contains_key(&target))
                             && call.extra_reads.contains(&reg)
                 },
@@ -300,7 +300,7 @@ pub(super) fn function<'i>(
             listing.plan_call_outputs(observations, &hidden, &callbacks);
             listing.fold_call_assignments();
             listing.clean_producers(&hidden);
-            listing.elide_stack_setup(observations.reads.observes_host(entry));
+            listing.elide_stack_setup(observations.reads.retains_state(entry));
             listing.clean_producers(&hidden);
         } else {
             listing.plan_call_outputs(observations, &hidden, &callbacks);
@@ -610,12 +610,12 @@ impl<'a> Listing<'a, '_, '_> {
 
 impl<'a> Listing<'a, '_, '_> {
 
-    fn elide_register_writes(&mut self, hidden: &[bool], callbacks: &[bool], observed: Option<&BTreeSet<RegId>>) {
+    fn elide_register_writes(&mut self, hidden: &[bool], callbacks: &[bool], observed: Option<&super::facts::RegisterReturns>) {
         let abi = self.input.abi;
         let mut regs: BTreeSet<_> = abi.all_arg_registers().chain(abi.all_result_registers())
             .filter(|r| !abi.callee_saved.contains(r)).collect();
         regs.extend(&self.mechanics.spilled);
-        let exposed = |reg| observed.is_some_and(|outputs| outputs.contains(&reg));
+        let exposed = |reg| observed.is_some_and(|outputs| outputs.contains_key(&reg));
         let len = self.body.blocks.len();
         let mut writes = Vec::new();
         let mut live_in = vec![false; len];
@@ -837,7 +837,7 @@ impl<'a> Listing<'a, '_, '_> {
             let (Term::Call { context, target, .. } | Term::IndirectJump { context, target }) = &block.term else { continue; };
             let site = Site::Term(BlockId(n as u32));
             if !matches!(block.term, Term::Call { .. }) && !self.mechanics.tails[n]
-                || self.call_args[n].observes_host || self.proofs().is_some()
+                || self.call_args[n].observation.retains_state() || self.proofs().is_some()
                 || !matches!(context, Operand::Imm(bits) if bits.low_u64() == u64::from(self.entry.context.0))
             { continue; }
             let Some(slot_id) = self.foldable_load(n, target, site) else { continue; };
@@ -1071,8 +1071,8 @@ impl<'a> Listing<'a, '_, '_> {
     }
 
     fn compact_notes(&self, out: &mut impl Write, elided: bool) -> io::Result<()> {
-        let open_abi_call = abi_elisions(self.input) && self.call_args.iter().enumerate().any(|(n, call)| {
-            !call.known && !call.observes_host
+        let open_abi_call = super::facts::open_call_flag_elisions(self.input) && self.call_args.iter().enumerate().any(|(n, call)| {
+            !call.known && !call.observation.retains_state()
                 && (matches!(self.body.blocks[n].term, Term::Call { .. }) || self.mechanics.tails[n])
         });
         let rounding = self.rewrites.iter().any(|(&site, rewrite)| {

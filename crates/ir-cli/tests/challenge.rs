@@ -78,6 +78,20 @@ fn proves_the_value_before_the_overwriting_instruction() {
 }
 
 #[test]
+fn flat_memory_return_hint_does_not_close_the_cfg() {
+    let scratch = Scratch::new();
+    let image = scratch.0.join("return.elf");
+    let args = ["--elf", path(&image), "--entry", "0x401150", "--pc", "0x401157/ctx0", "--claim", "rax == 7"];
+    for (exit, hint) in [(&[0xc3][..], true), (&[0xff, 0xe7], false)] {
+        // mov [rdi],esi may alias the return slot in flat memory.
+        fs::write(&image, elf(&[&[0x89, 0x37, 0xb8, 7, 0, 0, 0][..], exit].concat())).expect("ELF");
+        let report = challenge(&args, 2);
+        assert_eq!(report["verdict"], "unknown");
+        assert_eq!(report["reason"].as_str().expect("reason").contains("--private-stack"), hint, "{report}");
+    }
+}
+
+#[test]
 fn open_transfer_blocks_universal_claims_but_retains_replayed_refutations() {
     let scratch = Scratch::new();
     let image = scratch.0.join("open.elf");

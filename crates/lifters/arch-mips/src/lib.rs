@@ -34,6 +34,8 @@ pub const O32: Abi<'static> = Abi {
     stack_pointer: RegId(29),
     program_counter: Some(PC),
     stack_alignment: 8,
+    entry_stack: None,
+    open_call_flags: &[],
     call_return_stack_adjust: 0,
     pointer_width: Width::B64,
     pointer_displacement: arch_common::PointerDisplacement::SignExtended(Width::B32),
