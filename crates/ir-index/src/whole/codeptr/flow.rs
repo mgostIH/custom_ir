@@ -34,7 +34,8 @@ const MAX_IMAGE_WORK: usize = 1 << 26;
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
-enum Mutant { Field, Invocation, StrongUpdate, PartialStore, Freshness, HomeExtent, Retirement, Replacement, SecondaryBase, NullReturn, Prefix }
+enum Mutant { Field, Invocation, StrongUpdate, PartialStore, Freshness, HomeExtent, Retirement, Replacement, SecondaryBase,
+    NullReturn, Prefix, VirtualConflict, ConstructorFormal, LinkedProjection }
 
 #[cfg(test)]
 thread_local! {
@@ -213,15 +214,15 @@ enum WriteRoot { Unknown, OpaqueCall, Static, Entry(RegId) }
 struct WriteSummary {
     conditions: CodePtrConditions,
     roots: BTreeMap<WriteRoot, Option<BTreeSet<Span>>>,
-    installs_receiver: bool,
+    installs: BTreeSet<RegId>,
 }
 
 impl WriteSummary {
     fn unaccounted(&self) -> bool {
         self.roots.contains_key(&WriteRoot::Unknown) || self.roots.contains_key(&WriteRoot::OpaqueCall)
     }
-    fn opaque_constructor(&self) -> bool {
-        self.installs_receiver && self.unaccounted()
+    fn opaque_constructor(&self, mut bound: impl FnMut(RegId) -> bool) -> bool {
+        self.unaccounted() && self.installs.iter().copied().any(&mut bound)
     }
 }
 
@@ -303,6 +304,23 @@ impl World<'_, '_, '_> {
                     || block.callee.is_some_and(|target| !self.writes.contains_key(&target)) {
                     effects.push((owner, WriteRoot::OpaqueCall, None));
                 }
+                // Linked may-writes need not be out-writes. Seed their
+                // formal-relative footprints before closing local wrappers;
+                // do not turn an opaque import into a preservation proof.
+                #[cfg(test)]
+                let project = !ignoring(Mutant::LinkedProjection);
+                #[cfg(not(test))]
+                let project = true;
+                if project && let Some((summary,_)) = block.callee.and_then(|t| self.links.effects?.get(&t)) {
+                    summary.writes_through_actuals(self.args, |r,offset,bits,indexed| {
+                        if let Some(arg) = block.argument(r)
+                            && let Some((root, span)) = bind_span(Span::scalar(offset,bits),arg,self.width) {
+                            effects.push((owner,root,if indexed { None } else { span }));
+                            join_conditions(&mut conditions,arg.conditions.into());
+                        }
+                        false
+                    });
+                }
                 for store in &block.stores {
                     if let Some(address) = store.address { join_conditions(&mut conditions, address.conditions.into()); }
                     if store.local.is_none() {
@@ -326,11 +344,12 @@ impl World<'_, '_, '_> {
                             }
                         }
                     } else if let Base::Static(table) = value.base && self.prefixes.contains_key(&table)
-                        && self.vptr_field(object.offset) && (object.base == Base::Entry(self.this) || matches!(object.base, Base::Result(..)))
+                        && self.vptr_field(object.offset)
                     {
-                        if object.base == Base::Entry(self.this) {
-                            self.writes.get_mut(&owner).expect("catalogued body").installs_receiver = true;
-                        }
+                        if let Base::Entry(formal) = object.base {
+                            self.writes.get_mut(&owner).expect("catalogued body").installs.insert(formal);
+                            if formal != self.this { continue; }
+                        } else if !matches!(object.base, Base::Result(..)) { continue; }
                         let bucket = self.anchors.entry(table).or_insert_with(|| Some(Vec::new()));
                         let Some(set) = bucket else { continue };
                         if set.len() == MAX_SITE_WORK { *bucket = None; continue; }
@@ -399,18 +418,25 @@ impl World<'_, '_, '_> {
         // Close premises and receiver installations separately: a wrapper
         // may add no new spans or have saturated its write inventory.
         let mut pending: Vec<_> = self.writes.iter().filter_map(|(&owner, summary)|
-            (summary.conditions.abi() || summary.installs_receiver).then_some(owner)).collect();
+            (summary.conditions.abi() || !summary.installs.is_empty()).then_some(owner)).collect();
         while let Some(owner) = pending.pop() {
             let Some(callers) = self.callers.get(&owner) else { continue };
             let callee = &self.writes[&owner];
-            let (conditions,installs) = (callee.conditions,callee.installs_receiver);
+            let conditions = callee.conditions;
             for &(caller, id) in callers {
+                let call = &self.bodies[&caller].0.blocks[id.0 as usize];
+                let mut changed = false;
+                for &(reg, arg) in &call.arguments {
+                    if let Base::Entry(formal) = arg.base && self.writes[&owner].installs.contains(&reg) {
+                        #[cfg(test)]
+                        if ignoring(Mutant::ConstructorFormal) && formal != self.this { continue; }
+                        changed |= self.writes.get_mut(&caller).expect("catalogued caller").installs.insert(formal);
+                    }
+                }
                 let summary = self.writes.get_mut(&caller).expect("catalogued caller");
-                let before = (summary.conditions,summary.installs_receiver);
+                let before = summary.conditions;
                 join_conditions(&mut summary.conditions, conditions);
-                summary.installs_receiver |= installs && self.bodies[&caller].0.blocks[id.0 as usize]
-                    .argument(self.this).is_some_and(|p| p.base == Base::Entry(self.this));
-                if (summary.conditions,summary.installs_receiver) != before { pending.push(caller); }
+                if changed || summary.conditions != before { pending.push(caller); }
             }
         }
         // Any function whose modeled effects (including through direct callees)
@@ -654,8 +680,8 @@ impl World<'_, '_, '_> {
             if let Some(next) = self.apply_call(d, caller, block, reg) {
                 // A returning constructor can supply its own final store,
                 // but an unaccounted call precludes inheriting older bytes.
-                if d.count != 0 && reg == self.this && matches!(next.value.base, Base::Result(..))
-                    && self.writes[&d.owner].opaque_constructor() {
+                if d.count != 0 && matches!(next.value.base, Base::Result(..))
+                    && self.writes[&d.owner].opaque_constructor(|r| r == reg) {
                     return work.stop(next, At::end(block), Blocker::InterveningCallClobber);
                 }
                 work.push(next)?;
@@ -1578,9 +1604,48 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
             } else { *truncated = true; }
         }
     }
+    // A positive published word is mandatory even if the ordinary
+    // receiver inventory was full or lacked the constructor witness.
+    // Never use a supplemented inventory for a negative receiver proof.
+    for (method,required) in std::mem::take(&mut joined.reserved_slots) {
+        let row = &mut catalog[indices[&method]].wire;
+        if required.iter().all(|word| row.method_slots.binary_search(word).is_ok()) { continue; }
+        row.method_slots_truncated = true;
+        row.method_slots.retain(|word| !required.contains(word));
+        row.method_slots.truncate(crate::MAX_METHOD_SLOTS - required.len());
+        row.method_slots.extend(required);
+        row.method_slots.sort_unstable();
+    }
     for item in catalog {
         item.wire.receiver_stamps.retain(|stamp| admitted.contains(&stamp.table));
     }
+}
+
+// Each live epoch walks only unique predecessors. Visit these chains
+// producer-first without changing the block-sorted archive or retrying any
+// demand. A cycle cannot supply a binding beyond a repeated predecessor.
+fn epoch_order(body: &Body, rows: &[IndirectRecord]) -> Option<Vec<usize>> {
+    if rows.len() < 2 || !body.blocks.iter().enumerate().any(|(i,b)|
+        matches!(b.predecessors.as_slice(), [p] if p.0 as usize > i)) { return None; }
+    let mut rank = vec![0;body.blocks.len()];
+    let mut chain = Vec::new();
+    let mut next = 1;
+    for start in 0..body.blocks.len() {
+        let mut i = start;
+        while rank[i] == 0 {
+            rank[i] = usize::MAX;
+            chain.push(i);
+            let [prev] = body.blocks[i].predecessors.as_slice() else { break };
+            i = prev.0 as usize;
+        }
+        while let Some(i) = chain.pop() {
+            rank[i] = next;
+            next += 1;
+        }
+    }
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_unstable_by_key(|&i| (rows[i].block.and_then(|b| rank.get(b as usize)).copied(),i));
+    Some(order)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1641,8 +1706,19 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
         let mut edges = rows.iter().map(|r| r.targets.len()).sum::<usize>();
         let mut writers = rows.iter().map(|r| r.evidence.writers.len()).sum::<usize>();
         let mut proofs = BTreeMap::new();
+        let mut registries = BTreeMap::new();
         let mut losses = crate::flow_loss::MAX_PER_FUNCTION;
-        for (i,row) in rows.iter_mut().enumerate() {
+        // A different base is not a disjointness proof. Only a pinned
+        // observation on the crossed call itself can supply its word.
+        let mut indices = BTreeMap::new();
+        if transport.observed_vptr_stability.is_some() {
+            indices.extend(rows.iter().enumerate().filter(|(_,r)| r.kind == SiteKind::ComputedCall)
+                .filter_map(|(i,row)| Some((BlockId(row.block?),i))));
+        }
+        let order = transport.observed_vptr_stability.and_then(|_| epoch_order(world.bodies.get(&owner)?.0,rows));
+        for n in 0..rows.len() {
+            let i = order.as_ref().map_or(n,|o| o[n]);
+            let row = &mut rows[i];
             if row.completeness == Completeness::Exhaustive { continue; }
             if let Some(tag) = admission_limit(row) {
                 if row.completeness == Completeness::Open && losses != 0 {
@@ -1839,7 +1915,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 join_conditions(&mut row.evidence.conditions, conditions);
                 row.reason = Some(match accounting.coverage {
                     crate::WriterCoverage::ClosedImageObserved { initializer } => {
-                        joined.registry_checks.entry(owner).or_default().push(crate::ownership::RegistryCheck {
+                        registries.insert(i,crate::ownership::RegistryCheck {
                             block: site.block.0, source, cell: row.location.expect("registry cell"), initializer,
                             writers: cell.writers.clone(),
                         });
@@ -1874,6 +1950,35 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
                 joined.uncorroborated.remove(&(owner, site.block));
                 profile.uncorroborated = joined.uncorroborated.len();
+                profile.partial += 1;
+                profile.open -= 1;
+                continue;
+            }
+            // An initial import thunk is an observation, not an assertion
+            // that a registration survives. Keep the closed registry and
+            // every catalog-based admission predicate independent of it.
+            if let (Some(resolve), Some(data), Some(site), Some(source)) = (transport.initial_thunk, initial, site, row.source)
+                && row.targets.is_empty() && edges < MAX_FUNCTION_EDGES
+                && site.transfer == Some(Transfer::Context(owner.context)) && site.extension.is_none()
+                && let Some(Origin::Field(loc)) = site.origin
+                && loc.stride == 0 && loc.bytes == 8 && !loc.big_endian
+                && let Some(align) = item.callbacks.initial_alignment(site.block)
+                && let Some(value) = data.read(loc.base, Access { width: Width::B64, endian: Endian::Little, align })
+                && value.low_u64() != 0
+                && let Some(target) = resolve(Address { context: owner.context, pc: value.low_u64() }) {
+                row.evidence.conditions.initial_data_section = true;
+                row.evidence.derivation = Some(crate::TargetDerivation::All);
+                row.reason = Some("initial_data_import_thunk_mutable_callback".into());
+                row.completeness = Completeness::Corroborated;
+                row.targets.push(target.into());
+                joined.edges.entry(owner).or_default().push(CallEdge { target: target.into(), kind: EdgeKind::IndirectInitialData,
+                    source, reads: None, location: row.location, args: Vec::new() });
+                joined.targets.insert(target);
+                joined.uncorroborated.remove(&(owner, site.block));
+                profile.uncorroborated = joined.uncorroborated.len();
+                edges += 1;
+                profile.edges += 1;
+                profile.flow_sites += 1;
                 profile.partial += 1;
                 profile.open -= 1;
                 continue;
@@ -1931,8 +2036,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             let mut work = Work::for_site(remaining);
             let budget = work.remaining;
             work.lookup = query.lookup.then_some(query.offset);
+            let pins = installed::Pins { rows, indices:&indices };
+            let row = &rows[i];
             let complete = transport.facts.resolve(&world, &query, &mut work)
-                || pair.is_none() && world.installed_query(site,&query,abi,transport.observed_vptr_stability,&mut work)
+                || pair.is_none() && world.installed_query(site,&query,abi,transport.observed_vptr_stability.map(|imports| (imports,pins)),&mut work)
                 || world.providers(query.start, &mut work).is_some();
             remaining -= budget - work.remaining;
             if !complete {
@@ -1986,6 +2093,12 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 record(loss);
                 continue;
             }
+            if let Some(load) = &work.installed
+                && !installed::reserve_slots(load,pins,&world,&mut joined.reserved_slots) {
+                record(FlowLoss::new(row,owner.into(),Blocker::UnvalidatedTablePrefix));
+                continue;
+            }
+            let row = &mut rows[i];
             let original = row.evidence.conditions;
             let before = original.abi();
             joined.uncorroborated.remove(&(owner, site.block));
@@ -2048,7 +2161,11 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             profile.partial += 1;
             profile.open -= 1;
         }
+        if order.is_some() && let Some(losses) = joined.losses.get_mut(&owner) {
+            losses.sort_by_key(|loss| loss.block);
+        }
         // Seal only finalized records, in exactly the order used on reload.
+        if !registries.is_empty() { joined.registry_checks.insert(owner,registries.into_values().collect()); }
         for (i,row) in rows.iter().enumerate().filter(|(_,r)| r.observed_callback()) {
             let (basis,actuals) = proofs.remove(&i).expect("admitted callback has an origin");
             joined.callback_checks.entry(owner).or_default().push(crate::ownership::CallbackCheck::new(owner.into(),row,basis,actuals));

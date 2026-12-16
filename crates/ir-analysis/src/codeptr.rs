@@ -216,6 +216,10 @@ pub enum Transfer {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IndirectSite {
     pub block: BlockId,
+    /// Exact guard dispatch, not generic ABI register preservation. Rebuilt
+    /// from canonical code when replaying a serialized pre-join catalog.
+    #[serde(skip)]
+    pub forwarded: bool,
     /// `None`: a computed call whose execution context is not a proved constant.
     pub transfer: Option<Transfer>,
     /// `None`: the target's source is not one of the recognized forms.
@@ -543,7 +547,7 @@ impl Trampoline {
 
 /// Collects the code-pointer facts of `f` (see the module docs).
 pub fn collect(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>) -> Facts {
-    collect_impl::<false>(f, ranges, cx, None, None)
+    collect_impl::<false>(f, ranges, cx, None, None, Default::default())
 }
 
 /// Evidence for the receiver walk, not for resolving any transfer semantically.
@@ -557,16 +561,50 @@ pub struct DispatchContext<'a> {
 
 /// Like [`collect`], also trace the first ABI argument at computed dispatches.
 pub fn collect_dispatch(f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: DispatchContext<'_>) -> Facts {
-    collect_impl::<false>(f, ranges, cx, Some(dispatch), None)
+    collect_impl::<false>(f, ranges, cx, Some(dispatch), None, Default::default())
+}
+
+/// Loader evidence for the indirect-site pass, never a discovery or numeric
+/// proof. In particular these imports are not catalog entries for table scans.
+#[derive(Clone, Copy, Default)]
+pub struct ImageBindings<'a> {
+    pub elf_imports: Option<&'a BTreeMap<u64, Address>>,
+    pub folded_writes: Option<&'a BTreeMap<Site, ValueId>>,
+    pub guard_dispatch: Option<u64>,
+}
+
+/// Recover the analysis-only flag for tail facts on reusable SCC replay.
+pub fn forwarded_tails(f: &Function, abi: &Abi<'_>, slot: u64) -> Vec<BlockId> {
+    let defs = OnceCell::new();
+    f.blocks.iter().enumerate().filter_map(|(n,block)| {
+        let Term::IndirectJump { target, .. } = &block.term else { return None };
+        let id = BlockId(n as u32);
+        guard_register(f, defs.get_or_init(|| definitions(f)), abi, id, target, Some(slot)).map(|_| id)
+    }).collect()
+}
+
+// Demand the exact qword SSA load in this block. This includes a load
+// immediately staged through a scratch register, not a reaching-register
+// guess across calls or branches. The payload is RAX at the transfer.
+fn guard_register(f: &Function, defs: &Definitions, abi: &Abi<'_>, block: BlockId, target: &Operand,
+    slot: Option<u64>) -> Option<RegId> {
+    let slot = slot?;
+    let Operand::Value(id) = target else { return None };
+    let &(at, i) = defs.get(id)?;
+    if at != block { return None; }
+    let inst = &f.blocks[at.0 as usize].insts[i];
+    let (Op::ReadMem(access), [Operand::Imm(address)]) = (&inst.op, inst.args.as_slice()) else { return None };
+    if access.width != Width::B64 || access.endian != Endian::Little || address.low_u64() != slot { return None; }
+    abi.results.first().copied()
 }
 
 /// Collect callback candidates from writable initializer addresses as well.
 /// These bytes are not inputs to value, frame or exhaustive table proofs.
 pub fn collect_initialized(
     f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: Option<DispatchContext<'_>>,
-    initial_data: &ReadOnlyImage<'_>,
+    initial_data: &ReadOnlyImage<'_>, bindings: ImageBindings<'_>,
 ) -> Facts {
-    collect_impl::<false>(f, ranges, cx, dispatch, Some(initial_data))
+    collect_impl::<false>(f, ranges, cx, dispatch, Some(initial_data), bindings)
 }
 
 /// Local pre-catalog analysis for opt-in parameter-table entry seeding. It sees
@@ -589,7 +627,7 @@ pub fn catalog_parameter_facts(
         entry: &|_| false, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
         dispatch_loads: None,
     };
-    let mut facts = collect_impl::<true>(f, &ranges, &cx, None, None);
+    let mut facts = collect_impl::<true>(f, &ranges, &cx, None, None, Default::default());
     facts.sites.retain(|site| matches!(site.origin, Some(Origin::ParameterTable(_))));
     Ok(facts)
 }
@@ -615,7 +653,7 @@ pub fn catalog_trampoline_targets(
         entry: known, entry_pc: &|_| false, indexed: &|_| None, constant: &|_| None,
         dispatch_loads: None,
     };
-    Ok(collect_impl::<true>(f, &ranges, &cx, None, None).sites.into_iter().filter_map(|site| {
+    Ok(collect_impl::<true>(f, &ranges, &cx, None, None, Default::default()).sites.into_iter().filter_map(|site| {
         let targets = match site.origin? {
             Origin::Constant(target) => vec![target],
             Origin::Table { targets, exhaustive: true, .. } => targets,
@@ -630,7 +668,7 @@ pub fn catalog_trampoline_targets(
 /// With `SITES_ONLY`, no stores or passed code pointers: sites and table arguments.
 fn collect_impl<const SITES_ONLY: bool>(
     f: &Function, ranges: &ValueAnalysis, cx: &Context<'_, '_>, dispatch: Option<DispatchContext<'_>>,
-    initial_data: Option<&ReadOnlyImage<'_>>,
+    initial_data: Option<&ReadOnlyImage<'_>>, bindings: ImageBindings<'_>,
 ) -> Facts {
     let source = dispatch.map(|d| d.source);
     let defs = definitions(f);
@@ -650,20 +688,37 @@ fn collect_impl<const SITES_ONLY: bool>(
     let classify = |site: &mut IndirectSite, start, trampoline: Option<(RegId, Width)>,
         decode: &dyn Fn(u64) -> Option<Address>, dispatch, facts: &mut Facts| {
         let mut load = None;
-        let mut receiver = trace.classify(site, start, decode, dispatch, &mut load);
+        let forwarded = match (start, trampoline) {
+            (Root::Value(target, block), None) => guard_register(f, &defs, cx.abi, block, target, bindings.guard_dispatch),
+            _ => None,
+        };
+        let start = forwarded.map_or(start, |r| trace.reaching(site.block, f.blocks[site.block.0 as usize].insts.len(), r, Some(Width::B64)));
+        let trampoline = trampoline.or(forwarded.map(|r| (r, Width::B64)));
+        let external = match site.transfer {
+            Some(Transfer::Context(context)) => bindings.elf_imports.map(|_| (context, bindings)),
+            Some(Transfer::Trampoline(_)) | None => None,
+        };
+        let mut receiver = trace.classify(site, start, decode, dispatch, &mut load, external);
         if site.origin.is_none() && let Some(fallback) = fallback() {
             let start = trampoline.map_or(start, |(reg, width)| {
                 fallback.reaching(site.block, f.blocks[site.block.0 as usize].insts.len(), reg, Some(width))
             });
             let mut fallback_load = None;
             let prior_conditions = site.conditions;
-            receiver = fallback.classify(site, start, decode, dispatch, &mut fallback_load);
+            receiver = fallback.classify(site, start, decode, dispatch, &mut fallback_load, external);
             if site.origin.is_none() && load.is_some() && load == fallback_load {
                 site.conditions = prior_conditions;
             }
             if fallback_load.is_some() || site.origin.is_some() {
                 load = fallback_load;
             }
+        }
+        if forwarded.is_some() {
+            site.forwarded = true;
+            // The loader may replace the stub. Preserving the register
+            // through this open boundary is a premise even for a constant.
+            site.conditions.open_call_preservation = true;
+            if let Some(Origin::Table { exhaustive, .. }) = &mut site.origin { *exhaustive = false; }
         }
         if let Some((receiver, mut conditions, crossed)) = receiver {
             conditions.include(site.conditions);
@@ -734,11 +789,13 @@ fn collect_impl<const SITES_ONLY: bool>(
         }
         if !SITES_ONLY
             && let Term::IndirectJump { context, target } = &block.term
-            && cx.frame.is_some_and(|frame| frame.tail_ready.contains(&id))
+            && (cx.frame.is_some_and(|frame| frame.tail_ready.contains(&id))
+                || guard_register(f, &defs, cx.abi, id, target, bindings.guard_dispatch).is_some())
             && let Some(context) = trace.constant(id, context).and_then(|c| u32::try_from(c).ok()).map(ContextId)
         {
             let mut site = IndirectSite {
                 block: id,
+                forwarded: false,
                 transfer: Some(Transfer::Context(context)),
                 origin: None,
                 extension: None,
@@ -746,7 +803,7 @@ fn collect_impl<const SITES_ONLY: bool>(
             };
             let decode = |pc: u64| Some(Address { context, pc }).filter(|&a| (cx.entry)(a));
             let load = classify(&mut site, Root::Value(target, id), None, &decode, dispatch.is_some(), &mut facts);
-            if load || matches!(site.origin, Some(Origin::Slot { .. } | Origin::Field(_))) {
+            if load || matches!(site.origin, Some(Origin::Slot { .. } | Origin::Field(_))) || site.forwarded {
                 facts.tail_sites.push(site);
             }
             continue;
@@ -756,7 +813,7 @@ fn collect_impl<const SITES_ONLY: bool>(
             Some(callee) => match cx.trampolines.get(&callee) {
                 Some(trampoline) => {
                     let decode = |value: u64| cx.trampolines.target(callee, value).filter(|&a| (cx.entry)(a));
-                    let mut site = IndirectSite { block: id, transfer: Some(Transfer::Trampoline(callee)),
+                    let mut site = IndirectSite { block: id, forwarded: false, transfer: Some(Transfer::Trampoline(callee)),
                         origin: None, extension: None, conditions: Conditions::default() };
                     let (reg, width) = (trampoline.register, trampoline.width);
                     classify(&mut site, trace.reaching(id, block.insts.len(), reg, Some(width)), Some((reg, width)), &decode, false, &mut facts);
@@ -784,7 +841,7 @@ fn collect_impl<const SITES_ONLY: bool>(
             None => {
                 // The IR names the execution context separately from the target PC.
                 let context = trace.constant(id, context).and_then(|c| u32::try_from(c).ok()).map(ContextId);
-                let mut site = IndirectSite { block: id, transfer: context.map(Transfer::Context),
+                let mut site = IndirectSite { block: id, forwarded: false, transfer: context.map(Transfer::Context),
                     origin: None, extension: None, conditions: Conditions::default() };
                 if let Some(context) = context {
                     let decode = |pc: u64| Some(Address { context, pc }).filter(|&a| (cx.entry)(a));
@@ -1099,14 +1156,25 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     }
 
     fn reaching(&self, block: BlockId, end: usize, reg: RegId, width: Option<Width>) -> Root<'f> {
-        self.reaching_register(block, end, reg, width, self.baseline.is_some())
+        self.reaching_register(block, end, reg, width, self.baseline.is_some(), None)
             .map_or(Root::Unknown, |(root, _)| root)
+    }
+
+    fn committed(&self, block: BlockId, index: usize, payload: &'f Operand, bindings: Option<ImageBindings<'_>>) -> Root<'f> {
+        if let Some(id) = bindings.and_then(|b| b.folded_writes?.get(&Site::Inst(block,index)))
+            && let Some(&(from,read)) = self.defs.get(id) {
+            let inst = &self.f.blocks[from.0 as usize].insts[read];
+            if let Op::ReadMem(access) = inst.op {
+                return Root::Load(Read {block:from,index:read,access,address:&inst.args[0]});
+            }
+        }
+        Root::Value(payload,block)
     }
 
     /// Find a single reaching register definition. A write ends its path;
     /// all feasible predecessors must agree, including paths around loops.
     fn reaching_register(
-        &self, mut block: BlockId, mut end: usize, reg: RegId, width: Option<Width>, allow_open: bool,
+        &self, mut block: BlockId, mut end: usize, reg: RegId, width: Option<Width>, allow_open: bool, bindings: Option<ImageBindings<'_>>,
     ) -> Option<(Root<'f>, bool)> {
         let mut pending = [BlockId(0); MAX_TRACE_STEPS];
         let (mut cursor, mut queued) = (0, 0);
@@ -1117,11 +1185,11 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             budget = budget.checked_sub(1)?;
             let body = &self.f.blocks[block.0 as usize];
             let mut reaching = None;
-            for inst in body.insts[..end].iter().rev() {
+            for (index,inst) in body.insts[..end].iter().enumerate().rev() {
                 scan = scan.checked_sub(1)?;
                 if let Op::WriteReg(written, w) = inst.op && written == reg {
                     if width.is_some_and(|read| read != w) { return None; }
-                    reaching = Some(Root::Value(&inst.args[0], block));
+                    reaching = Some(self.committed(block,index,&inst.args[0],bindings));
                     break;
                 }
                 if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber { return None; }
@@ -1141,11 +1209,21 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                         }
                     }
                     (Some(Root::Register(a)), Root::Register(b)) if a == b => {}
+                    (Some(Root::Load(a)), Root::Load(b)) if (a.block,a.index) == (b.block,b.index) => {}
                     _ => return None,
                 }
             } else {
                 for &previous in &self.pred[block.0 as usize] {
-                    if !self.reaches_successor(previous, block, &mut budget)? { continue; }
+                    // For exact import provenance a conservative superset
+                    // suffices: every live predecessor must carry the same
+                    // read. Avoid spending the trace on refining unrelated
+                    // branch facts and phi arguments around a saved register.
+                    let live = if bindings.is_some() {
+                        self.ranges.reachable(previous)
+                    } else {
+                        self.reaches_successor(previous, block, &mut budget)?
+                    };
+                    if !live { continue; }
                     let term = &self.f.blocks[previous.0 as usize].term;
                     if matches!(term, Term::Call { .. }) {
                         open_call |= self.call_preservation(term, reg, allow_open)?;
@@ -1221,12 +1299,18 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     }
 
     fn root<'s>(&'s self, block: BlockId, value: &'s Operand) -> (Root<'s>, Option<Extension>, Conditions) {
+        self.trace_root(block, value, None)
+    }
+
+    // External addresses are synthetic. Walk through constant register
+    // values and exact frame reloads to the binding read, never arithmetic.
+    fn trace_root<'s>(&'s self, block: BlockId, value: &'s Operand, bindings: Option<ImageBindings<'_>>) -> (Root<'s>, Option<Extension>, Conditions) {
         let mut root = Root::Value(value, block);
         let mut extension = None;
         let mut conditions = Conditions { open_call_preservation: self.baseline.is_some(), stack_frame: false };
         for _ in 0..MAX_TRACE_STEPS {
             let Root::Value(operand, block) = root else { return (root, extension, conditions) };
-            if self.constant(block, operand).is_some() {
+            if bindings.is_none() && self.constant(block, operand).is_some() {
                 return (root, extension, conditions);
             }
             let Operand::Value(id) = operand else { break };
@@ -1234,7 +1318,8 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             let inst = &self.f.blocks[at.0 as usize].insts[index];
             let site = Site::Inst(at, index);
             match (&inst.op, inst.args.as_slice()) {
-                (Op::ReadReg(reg, width), []) => root = self.reaching(at, index, *reg, Some(*width)),
+                (Op::ReadReg(reg, width), []) => root = self.reaching_register(at,index,*reg,Some(*width),self.baseline.is_some(),bindings)
+                    .map_or(Root::Unknown,|(root,_)| root),
                 (Op::ReadMem(access), [address]) => {
                     root = Root::Load(Read { block: at, index, access: *access, address });
                     if let Some((Site::Inst(from, write), offset)) = self.reload(site, *access)
@@ -1252,11 +1337,12 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
                             && stored.width.bits().is_multiple_of(8) && bytes.is_power_of_two()
                             && aligned(stored.align) && aligned(access.align)
                         {
-                            root = Root::Value(&store.args[1], from);
+                            root = self.committed(from,write,&store.args[1],bindings);
                             conditions.stack_frame = true;
                         }
                     }
                 }
+                _ if bindings.is_some() => break,
                 (Op::SExt(to) | Op::ZExt(to) | Op::Trunc(to), [inner]) => {
                     let from = if matches!(inst.op, Op::Trunc(_)) {
                         *to
@@ -1282,7 +1368,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
     }
 
     fn receiver_register(&self, block: BlockId, end: usize, reg: RegId, conditions: &mut Conditions) -> Root<'f> {
-        let Some((root, open_call)) = self.reaching_register(block, end, reg, Some(self.cx.abi.pointer_width), true)
+        let Some((root, open_call)) = self.reaching_register(block, end, reg, Some(self.cx.abi.pointer_width), true, None)
             else { return Root::Unknown };
         conditions.open_call_preservation |= open_call;
         root
@@ -1555,6 +1641,7 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
 
     fn classify(&self, site: &mut IndirectSite, start: Root<'f>, decode: &dyn Fn(u64) -> Option<Address>,
         dispatch: bool, load: &mut Option<(Site, Option<Site>)>,
+        external: Option<(ContextId, ImageBindings<'_>)>,
     ) -> Option<(DispatchReceiver, Conditions, bool)> {
         let mut receiver = None;
         let (root, extension, mut conditions) = match start {
@@ -1567,7 +1654,21 @@ impl<'f, 'a, 'i> Trace<'f, 'a, 'i> {
             None => decode(raw),
         };
         let mut origin = match root {
-            Root::Value(value, at) => self.constant(at, value).and_then(decode).map(Origin::Constant),
+            Root::Value(value, at) => self.constant(at, value).and_then(|pc| decode(pc).or_else(|| {
+                let (context, bindings) = external?;
+                let imports = bindings.elf_imports?;
+                let target = Address { context, pc };
+                let Root::Value(start,block) = start else { return None };
+                if extension.is_some() { return None; }
+                let (Root::Load(read), _, provenance) = self.trace_root(block,start,Some(bindings)) else { return None };
+                let slot = self.constant(read.block, read.address)?;
+                if read.access.width != Width::B64 || read.access.endian != Endian::Little
+                    || imports.get(&slot) != Some(&target) || self.cx.image?.read(slot, read.access)?.low_u64() != pc {
+                    return None;
+                }
+                conditions.include(provenance);
+                Some(target)
+            })).map(Origin::Constant),
             Root::Register(reg) => Some(Origin::Parameter(reg)),
             Root::Load(read) => {
                 let block = read.block;

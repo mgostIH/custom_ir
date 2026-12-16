@@ -44,6 +44,120 @@ fn custom_ir(args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
+fn transfer_index(dir: &Scratch, mut bytes: Vec<u8>, setup: &[u8], cell: u32, tail: bool) -> Result<Index,Box<dyn Error>> {
+    let (image,index) = (dir.0.join("transfer.exe"),dir.0.join("transfer.index"));
+    let at = pe_fixture::file_offset(&bytes,ENTRY_RVA);
+    let mut code = setup.to_vec();
+    code.extend([0xff,if tail {0x25} else {0x15}]);
+    code.extend((cell-ENTRY_RVA-code.len() as u32-4).to_le_bytes());
+    code.push(0xc3);
+    bytes[at..at+code.len()].copy_from_slice(&code);
+    fs::write(&image,bytes)?;
+    custom_ir(&["pe",path_arg(&image),"--index-all","--index-out",path_arg(&index)]);
+    Ok(Index::read(fs::read(index)?.as_slice())?)
+}
+
+#[test]
+fn guard_dispatch_is_a_loader_premise_not_a_direct_transfer() -> Result<(), Box<dyn Error>> {
+    use ir_index::{Completeness,SiteKind};
+    use pe_fixture::{CFG_SLOT_RVA,THUNK_RVA,file_offset};
+    let dir = Scratch::new()?;
+    for (flag,stub,target) in [(0x100u32,0xe0,THUNK_RVA),(0,0xe0,THUNK_RVA),(0x100,0xe1,THUNK_RVA),(0x100,0xe0,0x9000)] {
+        let mut bytes = fixture(false);
+        let flags = file_offset(&bytes,0x2200+144);
+        bytes[flags..flags+4].copy_from_slice(&flag.to_le_bytes());
+        let cell = file_offset(&bytes,CFG_SLOT_RVA);
+        bytes[cell..cell+8].copy_from_slice(&(IMAGE_BASE+u64::from(target)).to_le_bytes());
+        let at = file_offset(&bytes,THUNK_RVA);
+        bytes[at..at+2].copy_from_slice(&[0xff,stub]);
+        let valid = flag != 0 && stub == 0xe0 && target == THUNK_RVA;
+        // Staging the same SSA word in R9 must not leave the loader cell
+        // as the frontier. RAX still carries the payload (the incoming RCX).
+        if valid {
+            let mut setup = [0x48,0x89,0xc8,0x4c,0x8b,0x0d,0,0,0,0,0x41,0xff,0xd1];
+            setup[6..10].copy_from_slice(&(CFG_SLOT_RVA-ENTRY_RVA-10).to_le_bytes());
+            let index = transfer_index(&dir,bytes.clone(),&setup,CFG_SLOT_RVA,true)?;
+            let row = index.functions.iter().find(|f| f.name == "entry_probe").expect("entry");
+            let loss = row.flow_losses.iter().find(|l| l.source.is_some_and(|p| p.1 == row.entry.1+10)).expect("R9 call");
+            assert_eq!(loss.receiver.as_deref(),Some("entry:r1"),"{loss:?}");
+            assert_ne!(loss.coordinate,Some(IMAGE_BASE+u64::from(CFG_SLOT_RVA)));
+        }
+        for tail in [false,true] {
+            for dynamic in [false,true] {
+                let setup = if dynamic { vec![0x48,0x89,0xc8] } else {
+                    let mut code = vec![0x48,0x8d,0x05];
+                    code.extend((PRIMARY_RVA-ENTRY_RVA-7).to_le_bytes());
+                    code
+                };
+                let index = transfer_index(&dir,bytes.clone(),&setup,CFG_SLOT_RVA,tail)?;
+                let row = index.functions.iter().find(|f| f.name == "entry_probe").expect("entry");
+                let site = row.indirect_sites.iter().flatten().find(|s| s.source.is_some_and(|p|
+                    p.1 == IMAGE_BASE+u64::from(ENTRY_RVA)+setup.len() as u64)).expect("guard transfer");
+                assert_eq!(site.kind,if tail { SiteKind::IndirectJump } else { SiteKind::ComputedCall });
+                assert_eq!(index.header.contracts.iter().any(|c| c.contains("CFG dispatch slot 0x140002000")),valid);
+                if valid && !dynamic {
+                    assert_eq!(site.completeness,Completeness::Corroborated,"{site:?}");
+                    assert_eq!(site.targets,[ir_analysis::Pc(0,IMAGE_BASE+u64::from(PRIMARY_RVA))]);
+                    assert!(site.evidence.conditions.open_call_preservation);
+                    if tail {
+                        assert_eq!(site.reason.as_deref(),Some("guard_dispatch_register_forwarding"));
+                        let (image,cold,warm) = (dir.0.join("transfer.exe"),dir.0.join("cold.index"),dir.0.join("warm.index"));
+                        custom_ir(&["pe",path_arg(&image),"--index-all","--index-reusable","--index-out",path_arg(&cold)]);
+                        custom_ir(&["pe",path_arg(&image),"--index-all","--index-reusable","--reuse-index",path_arg(&cold),
+                            "--index-out",path_arg(&warm)]);
+                        assert!(fs::read(cold)? == fs::read(warm)?, "replay lost guard provenance");
+                    }
+                } else {
+                    assert_eq!(site.completeness,Completeness::Open,"{site:?}");
+                    if valid {
+                        let loss = row.flow_losses.iter().find(|l| l.source == site.source).expect("register frontier");
+                        assert_eq!(loss.receiver.as_deref(),Some("entry:r1"),"{loss:?}");
+                        assert_ne!(loss.coordinate,Some(IMAGE_BASE+u64::from(CFG_SLOT_RVA)));
+                    } else { assert_eq!(site.location,Some(IMAGE_BASE+u64::from(CFG_SLOT_RVA))); }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mutable_callback_initializer_requires_an_exact_eager_import_thunk() -> Result<(), Box<dyn Error>> {
+    use pe_fixture::{THUNK_RVA,ORDINAL_IAT_RVA,DELAY_IAT_RVA,RELOCATED_POINTER_RVA,file_offset};
+    use ir_index::Completeness;
+    let dir = Scratch::new()?;
+    for (word,opcode,slot) in [(THUNK_RVA,0x25,ORDINAL_IAT_RVA),(0,0x25,ORDINAL_IAT_RVA),
+        (THUNK_RVA,0x15,ORDINAL_IAT_RVA),(THUNK_RVA,0x25,DELAY_IAT_RVA),(THUNK_RVA,0x25,0x2080)] {
+        let mut bytes = fixture(true);
+        let at = file_offset(&bytes,RELOCATED_POINTER_RVA);
+        let initial = if word == 0 {0} else {IMAGE_BASE+u64::from(word)};
+        bytes[at..at+8].copy_from_slice(&initial.to_le_bytes());
+        let stub = file_offset(&bytes,THUNK_RVA);
+        bytes[stub+1] = opcode;
+        bytes[stub+2..stub+6].copy_from_slice(&(slot-THUNK_RVA-6).to_le_bytes());
+        // The last variant writes R8 to [RCX+RDX*8]. An unresolved
+        // registration can override the word, not erase its initial value.
+        for (tail,setup) in [(false,&[][..]),(true,&[]),(false,&[0x4c,0x89,0x04,0xd1])] {
+            let index = transfer_index(&dir,bytes.clone(),setup,RELOCATED_POINTER_RVA,tail)?;
+            let row = index.functions.iter().find(|f| f.name == "entry_probe").expect("entry");
+            let site = row.indirect_sites.iter().flatten().find(|s|
+                s.source == Some(ir_analysis::Pc(0,row.entry.1+setup.len() as u64))).expect("callback");
+            if word != 0 && opcode == 0x25 && slot == ORDINAL_IAT_RVA {
+                let binding = index.objects.iter().find(|o| o.name == "fixture-b.dll!#17").expect("binding");
+                assert_eq!(site.targets,[ir_analysis::Pc(0,binding.base)],"{site:?}");
+                assert_eq!(site.completeness,Completeness::Corroborated);
+                assert!(site.evidence.conditions.initial_data_section);
+                assert!(site.evidence.writer_accounting.is_none());
+                assert!(row.calls.iter().any(|c| c.target.1 == binding.base && c.kind == EdgeKind::IndirectInitialData));
+            } else {
+                assert_eq!(site.completeness,Completeness::Open,"{site:?}");
+                assert!(site.targets.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn branch_proof_does_not_assume_synthetic_import_alignment() -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new()?;

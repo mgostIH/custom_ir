@@ -3,19 +3,20 @@ use std::{borrow::Cow, io::Write};
 
 use arch_common::{Abi, Lifter};
 use ir_analysis::{Pc, extract::destination, frame::FrameContract, l3::Projection, project::{BoundSummaries, VerifiedSummary}, value::AbsVal};
-use ir_core::{ast::{BlockId, ContextId, Function, RegId, Term}, provenance::{Address, Provenance, Site}};
-use ir_index::WorkspaceSession;
+use ir_core::{ast::{BlockId, ContextId, Function, RegId, Term}, provenance::{Provenance, Site}};
+use ir_index::{WorkspaceSession, trace::Code};
 use ir_sat::{check::{self as sat_check, Scope, SiteReachability, Verdict}, prune, symabs::{self, ProjectionOrigin, Status, Unreachability}};
 use serde_json::{Value, json};
 
 use crate::{check::{self, BoundImage, BoundOptions, OpenCfg, Subject}, format::TextFormat, guest, image_bytes::{Image, value}};
 
 pub(crate) mod indirect;
+mod text;
 
 pub(crate) const USAGE: &str = "Usage: custom-ir why --kind guarded-return|l3-projection|smt-proof (--real [DIR] | --n64 PATH | --elf FILE | --pe FILE) \
-(--symbol NAME | --entry ADDR) [--project DIR] [--index FILE] [--site bbN|0xPC|return] [--value %N|REG] [--format text|json]\n\
-Or: custom-ir why --indirect-site --index FILE [--symbol NAME | --entry ADDR] --site bbN|0xPC [--trace FILE [--verify]] [--format text|json]\n\
-Or: custom-ir why INDEX [--symbol NAME | --entry ADDR] --site bbN|0xPC [--format text|json]\n\
+(--function TARGET | --symbol NAME | --entry 0xPC[/ctxN]) [--project DIR] [--index FILE] [--site bbN|0xPC[/ctxN]|return] [--value %N|REG] [--format text|json]\n\
+Or: custom-ir why --indirect-site --index FILE [--function TARGET | --symbol NAME | --entry 0xPC[/ctxN]] --site bbN|0xPC[/ctxN] [--trace FILE [--verify]] [--format text|json]\n\
+Or: custom-ir why INDEX [--function TARGET | --symbol NAME | --entry 0xPC[/ctxN]] --site bbN|0xPC[/ctxN] [--format text|json]\n\
 Aliases: --guarded-return, --l3-projection, --smt-prune, --bounds SITE:VALUE [--synthesize]. Without a value, smt-proof explains pruning.\n\
 For L3, bbN refers to the ABI-private view and selects the corresponding machine call in both projections.";
 
@@ -50,7 +51,7 @@ impl Request<'_> {
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.verify && !matches!(self.kind, Kind::IndirectSite) { return Err("--verify requires --indirect-site".into()); }
         if matches!(self.kind, Kind::IndirectSite) && self.site.is_none() {
-            return Err("indirect-site requires --site bbN or 0xPC".into());
+            return Err("indirect-site requires --site bbN or 0xPC[/ctxN]".into());
         }
         if self.value.is_some() && (!matches!(self.kind, Kind::Smt) || self.site.is_none()) {
             return Err("--value requires the smt-proof kind and a site".into());
@@ -61,7 +62,7 @@ impl Request<'_> {
             } else {
                 block_selector(site).is_some() || pc_selector(site).is_some()
             };
-            if !valid { return Err(format!("invalid why site {site:?}; use bbN or 0xPC (return is only for bounds)")); }
+            if !valid { return Err(format!("invalid why site {site:?}; use bbN or 0xPC[/ctxN] (return is only for bounds)")); }
         }
         if let Some(value) = self.value {
             let value = value.trim();
@@ -82,29 +83,60 @@ fn block_selector(text: &str) -> Option<BlockId> {
     digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok()).flatten().map(BlockId)
 }
 
-fn pc_selector(text: &str) -> Option<u64> {
-    let digits = text.strip_prefix("0x")?;
-    digits.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+fn coordinate(text: &str) -> Option<Code> {
+    let (address, context) = match text.split_once("/ctx") {
+        Some((address, ctx)) if ctx.bytes().all(|b| b.is_ascii_digit()) => (address, Some(ctx.parse().ok()?)),
+        Some(_) => return None,
+        None => (text, None),
+    };
+    Some(Code(ir_index::overlay::parse_address(address)?, context))
+}
+
+pub(super) fn pc_selector(text: &str) -> Option<Code> {
+    text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+    coordinate(text)
+}
+
+pub(super) fn validate_target(target: &str) -> Result<(), String> {
+    let coordinate = target.rsplit_once('@').map_or(target, |(_, pc)| pc);
+    let address = coordinate.split_once("/ctx").map_or(coordinate, |(pc, _)| pc);
+    // Downstream integer parsers accept a leading `+`; identify the coordinate
+    // before applying the stricter, unsigned PC grammar used by all why aliases.
+    let unsigned = address.strip_prefix(['+', '-']).unwrap_or(address);
+    let prefixed = unsigned.starts_with("0x") || unsigned.starts_with("0X");
+    let qualified_hex = unsigned != coordinate && !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_hexdigit());
+    if (prefixed || qualified_hex) && pc_selector(coordinate).is_none() {
+        return Err(format!("invalid why function coordinate {target:?}; use 0xPC[/ctxN]"));
+    }
+    Ok(())
+}
+
+fn site_pc(isa: &str, text: &str) -> Result<Option<Code>, String> {
+    pc_selector(text).map(|code| match code {
+        // Explicit contexts describe instructions, not tagged pointers.
+        Code(_, Some(_)) if isa != "mips" => Ok(code),
+        Code(raw, ctx) => Code::selector(isa, raw).map(|Code(pc, inferred)| Code(pc, ctx.or(inferred))),
+    }).transpose()
 }
 
 #[derive(Clone, Copy)]
 enum Operation { Call, Branch }
 
-fn operation_site(f: &Function, source: &Provenance, text: &str, operation: Operation) -> Result<BlockId, String> {
+fn operation_site(isa: &str, f: &Function, source: &Provenance, text: &str, operation: Operation) -> Result<BlockId, String> {
     if let Some(at) = block_selector(text) {
         return f.blocks.get(at.0 as usize).map(|_| at).ok_or_else(|| format!("block {} does not exist", at.0));
     }
-    let pc = pc_selector(text).ok_or("expected bbN or 0xPC")?;
+    let pc = site_pc(isa, text)?.ok_or("expected bbN or 0xPC[/ctxN]")?;
     let name = match operation { Operation::Call => "call", Operation::Branch => "conditional branch" };
     let mut matching = source.iter().filter_map(|(&site, bundle)| {
         let Site::Term(at) = site else { return None };
         let term = &f.blocks.get(at.0 as usize)?.term;
         (matches!((operation, term), (Operation::Call, Term::Call { .. }) | (Operation::Branch, Term::BranchIf { .. }))
-            && bundle.iter().any(|inst| inst.address.pc == pc)).then_some(at)
+            && bundle.iter().any(|inst| pc.matches(inst.address.into()))).then_some(at)
     });
-    let at = matching.next().ok_or_else(|| format!("no retained {name} terminator has PC {pc:#x}"))?;
+    let at = matching.next().ok_or_else(|| format!("no retained {name} terminator has PC {text}"))?;
     if matching.next().is_some() {
-        return Err(format!("ambiguous {name} terminator at PC {pc:#x}; select a bbN"));
+        return Err(format!("ambiguous {name} terminator at PC {text}; select a bbN"));
     }
     Ok(at)
 }
@@ -125,6 +157,22 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--help" | "-h" => return writeln!(out, "{USAGE}").map_err(|e| e.to_string()),
             "--synthesize" => { synthesize = true; continue; }
             "--verify" if !verify => { verify = true; continue; }
+            "--symbol" | "--function" => {
+                let target = value(&flag, &mut args)?;
+                validate_target(&target)?;
+                input.set_target(target)?;
+                continue;
+            }
+            "--entry" => {
+                let addr = value(&flag, &mut args)?;
+                let parsed = if addr.contains("/ctx") { pc_selector(&addr) } else { coordinate(&addr) };
+                let Code(pc, ctx) = parsed.ok_or_else(|| format!("invalid entry address {addr:?}"))?;
+                input.set_target(match ctx {
+                    Some(ctx) => Pc(ctx, pc).to_string(),
+                    None => format!("{pc:#x}"),
+                })?;
+                continue;
+            }
             "--kind" => Kind::parse(&value(&flag, &mut args)?)?,
             "--guarded-return" | "--l3-projection" | "--smt-prune" | "--indirect-site" => Kind::parse(&flag[2..])?,
             "--site" | "--at" | "--value" | "--index" | "--trace" | "--trace-base" => {
@@ -160,18 +208,33 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     }).transpose()?;
     if matches!(request.kind, Kind::IndirectSite) && let Some((target, format)) = input.index_only() {
         let session = session.as_mut().ok_or("indirect-site requires --index")?;
-        return write(out, &indirect::report(session, target, request.site.expect("validated site"), trace.as_ref(), verify)?, format);
+        let report = indirect::report(session, target, request.site.expect("validated site"), trace.as_ref(), verify)?;
+        return write(out, report, format, Some(session));
     }
     input.run(|image, target, mut settings, format| {
         settings.synthesize = synthesize;
-        write(out, &bound(image, session.as_mut(), target, request, settings, trace.as_ref())?, format)
+        let report = bound(image, session.as_mut(), target, request, settings, trace.as_ref())?;
+        write(out, report, format, session.as_ref())
     })
+}
+
+/// Rendering facts are not part of the v1 JSON document.
+#[derive(Default)]
+pub(crate) struct Report {
+    body: Value,
+    encoding: Option<ir_index::display::ReturnEncoding>,
+    linked_targets: std::collections::BTreeSet<Pc>,
+    shape_offsets: bool,
+}
+
+impl Report {
+    fn live(body: Value) -> Self { Self { body, ..Self::default() } }
 }
 
 pub(crate) fn bound(
     image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>, target: Option<&str>,
     request: Request<'_>, settings: BoundOptions, trace: Option<&ir_index::trace::Trace>,
-) -> Result<Value, String> {
+) -> Result<Report, String> {
     request.validate()?;
     if let Some(session) = session.as_ref() {
         image.image.check_index(session.header())?;
@@ -180,10 +243,23 @@ pub(crate) fn bound(
         return indirect::report(session.ok_or("indirect-site requires --index")?, target, request.site.expect("validated site"), trace, request.verify);
     }
     let target = target.ok_or("why requires a function selector")?;
-    if matches!(request.kind, Kind::L3) {
-        return l3_report(image, session, target, request.site, &settings);
+    let explicit = pc_selector(target).and_then(|Code(pc, context)| context.map(|ctx| Pc(ctx, pc)));
+    if let Some(Pc(ctx, pc)) = explicit {
+        let valid = match image.image {
+            Image::Real { .. } => pc & 1 == 0 && matches!(ContextId(ctx), arch_gba::ARM | arch_gba::THUMB),
+            Image::N64 { .. } => ContextId(ctx) == arch_mips::MIPS,
+            Image::Pe(_) | Image::Elf(_) => ctx == 0,
+        };
+        if !valid { return Err(format!("invalid guest entry {target:?}")); }
     }
-    let selected_target = session.map_or_else(|| Cow::Borrowed(target), |session| indexed_target(image.image, session, target));
+    if matches!(request.kind, Kind::L3) {
+        return l3_report(image, session, target, request.site, &settings).map(Report::live);
+    }
+    let selected_target = if let Some(entry) = explicit {
+        guest_pointer(image.image, entry)
+    } else {
+        session.map_or_else(|| Cow::Borrowed(target), |session| indexed_target(image.image, session, target))
+    };
     let baseline = BoundImage { receipts: None, ..*image };
     let pruning_only = matches!(request.kind, Kind::Smt) && request.value.is_none();
     let selected_image = if pruning_only { &baseline } else { image };
@@ -192,10 +268,16 @@ pub(crate) fn bound(
     let (limits, replay, ordinary_ram, aligned, mxcsr) = (settings.limits, settings.replay_steps, settings.ordinary_ram, settings.aligned, settings.mxcsr);
     let synthesize = settings.synthesize;
     selected_image.with_subject(selected_target.as_ref().into(), settings, false, |subject, arch, budget| {
+        if let Some(entry) = explicit && subject.entry.is_none_or(|at| at.context.0 != entry.0) {
+            return Err(format!("entry {target:?} disagrees with the executable mapping"));
+        }
         let at = request.site.map(|site| match request.kind {
-            Kind::GuardedReturn => operation_site(subject.prepared.function(), &subject.provenance, site, Operation::Call),
-            Kind::Smt if pruning_only => operation_site(subject.prepared.function(), &subject.provenance, site, Operation::Branch),
-            Kind::Smt => subject.resolve_query_block(site, abi),
+            Kind::GuardedReturn => operation_site(isa, subject.prepared.function(), &subject.provenance, site, Operation::Call),
+            Kind::Smt if pruning_only => operation_site(isa, subject.prepared.function(), &subject.provenance, site, Operation::Branch),
+            Kind::Smt => match site_pc(isa, site)? {
+                Some(pc) => check::pc_site(&subject.provenance, subject.prepared.facts(), pc).map(|(block, _)| block),
+                None => subject.resolve_query_block(site, abi),
+            },
             Kind::L3 | Kind::IndirectSite => unreachable!("not a check subject"),
         }).transpose()?;
         let open = check::open_transfer(subject, abi)?;
@@ -214,6 +296,12 @@ pub(crate) fn bound(
                     if aligned { check::check_alignment_at(&scope, [Site::Term(at)])?; }
                     let trace = sat_check::Synthesis::default();
                     let scope = if synthesize { scope.with_synthesis(&trace) } else { scope };
+                    // Accept the shell-friendly ABI spelling as well as `$name` in why.
+                    let value = value.trim();
+                    let value = if isa == "mips" && !value.starts_with(['$', '%']) {
+                        (0..=u16::MAX).map_while(|id| arch.register(RegId(id)))
+                            .find(|r| r.name.strip_prefix('$') == Some(value)).map_or(value, |r| r.name)
+                    } else { value };
                     let mut row = bounds(subject, arch, &scope, at, value, open)?;
                     if synthesize { row["tactics"] = Value::Array(check::tactic_steps(&trace, open.is_some())); }
                     (vec![row], "Bounds and site execution are distinct verdicts. An open CFG permits replayed witnesses, not universal bounds or unreachability.")
@@ -238,7 +326,7 @@ pub(crate) fn bound(
                     .map(|call| Pc::from(call.linked_target))},
             "pruning_policy": pruning_only.then(|| pruning_policy(limits, replay, at)),
             "observations":observations, "note":note}))
-    })
+    }).map(Report::live)
 }
 
 fn abi_name(image: &Image) -> (&'static str, &'static str) {
@@ -253,13 +341,16 @@ fn abi_name(image: &Image) -> (&'static str, &'static str) {
 fn indexed_target<'a>(image: &Image, session: &mut WorkspaceSession, target: &'a str) -> Cow<'a, str> {
     if target.starts_with("0x") { return Cow::Borrowed(target); }
     let Ok(entry) = session.select_entry(target, None) else { return Cow::Borrowed(target); };
-    let at: Address = entry.into();
-    let thumb = u64::from(matches!(image, Image::Real { .. }) && at.context == arch_gba::THUMB);
-    Cow::Owned(format!("{:#x}", at.pc | thumb))
+    guest_pointer(image, entry)
 }
 
-fn pc(source: &Provenance, at: BlockId) -> Option<String> {
-    source.get(&Site::Term(at)).and_then(|bundle| bundle.last()).map(|inst| format!("{:#x}", inst.address.pc))
+fn guest_pointer(image: &Image, entry: Pc) -> Cow<'static, str> {
+    let thumb = u64::from(matches!(image, Image::Real { .. }) && entry.0 == arch_gba::THUMB.0);
+    Cow::Owned(format!("{:#x}", entry.1 | thumb))
+}
+
+fn pc(source: &Provenance, at: BlockId) -> Option<Pc> {
+    source.get(&Site::Term(at)).and_then(|bundle| bundle.last()).map(|inst| inst.address.into())
 }
 
 fn site_block(site: Site) -> BlockId {
@@ -352,7 +443,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
     render_with_audit(&mut std::io::sink(), image.image, session, target, options, resources,
         Some(Audit { bound: receipts, solver: &solver, output: &mut output }))?;
     let [strict, private] = output.ok_or("presentation did not produce both L3 projections")?;
-    let selected = selector.map(|text| l3_selector(&private, text)).transpose()?;
+    let selected = selector.map(|text| l3_selector(isa, &private, text)).transpose()?;
     let function = private.function.name.clone();
     let entry = Pc::from(private.entry);
     for (name, projection, frame, explanation) in [
@@ -396,7 +487,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
             let observation = continuation.map(|continuation| json!({"block":continuation.block.0,
                 "register_ids":continuation.registers.iter().map(|reg| reg.0).collect::<Vec<_>>(),
                 "host_observations":continuation.host_observations}));
-            rows.push(json!({"block":block.0,"pc":source.map(|at|format!("{:#x}",at.pc)), "callee":symbol,"callee_entry":callee.map(Pc::from),
+            rows.push(json!({"block":block.0,"pc":source.map(Pc::from), "callee":symbol,"callee_entry":callee.map(Pc::from),
                 "projection":name,"projection_contract":projection.contract(), "decision":decision,"reason":reason,
                 "receipt":record.map(identity), "register_stack_bus_contract":record.map(|record| &record.contract),
                 "continuation_observation":observation,
@@ -418,9 +509,9 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
         "note":"Eligibility uses the canonical presentation and its projection-specific support inputs, before CFG cleanup. A guarded application retains the original call unless cleanup removes the guard-failure path."}))
 }
 
-fn l3_selector(private: &crate::inspect::l3_audit::Explanation, text: &str) -> Result<(u64, Option<ContextId>), String> {
-    if let Some(pc) = pc_selector(text) { return Ok((pc, None)); }
-    let block = block_selector(text).ok_or("expected bbN or 0xPC")?;
+fn l3_selector(isa: &str, private: &crate::inspect::l3_audit::Explanation, text: &str) -> Result<(u64, Option<ContextId>), String> {
+    if let Some(Code(pc, ctx)) = site_pc(isa, text)? { return Ok((pc, ctx.map(ContextId))); }
+    let block = block_selector(text).ok_or("expected bbN or 0xPC[/ctxN]")?;
     let term = &private.function.blocks.get(block.0 as usize).ok_or_else(|| format!("block {} does not exist in the ABI-private view", block.0))?.term;
     if !matches!(term, Term::Call { .. }) { return Err(format!("bb{} is not a call in the ABI-private view", block.0)); }
     let at = private.source.get(&Site::Term(block)).and_then(|bundle| bundle.last()).ok_or("call has no machine source identity")?.address;
@@ -541,60 +632,82 @@ fn first_pc(source: &Provenance, at: BlockId) -> Option<String> {
         .map(|inst| format!("{:#x}", inst.address.pc))
 }
 
-pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) -> Result<(), String> {
-    fn text(out: &mut impl Write, report: &Value) -> std::io::Result<()> {
+pub(crate) fn write(out: &mut impl Write, mut report: Report, format: TextFormat, session: Option<&WorkspaceSession>) -> Result<(), String> {
+    fn text(out: &mut impl Write, explanation: &Report, contract: Option<&ir_index::SemanticContract>) -> std::io::Result<()> {
+        let report = &explanation.body;
+        let context = text::Context {
+            contract: contract.filter(|_| !explanation.linked_targets.is_empty()),
+            linked_targets: Some(&explanation.linked_targets), shape_offsets: explanation.shape_offsets,
+        };
+        let detail = |value| text::Detail(context, "", value);
         let str_at = |key| report[key].as_str().unwrap_or("unknown");
         writeln!(out, "Why {}: {}", str_at("kind"), str_at("function"))?;
-        writeln!(out, "Contract: {}", report["contract"])?;
+        writeln!(out, "Contract: {}", detail(&report["contract"]))?;
         if !report["pruning_policy"].is_null() { writeln!(out, "Pruning policy: {}", report["pruning_policy"])?; }
         if !report["discovery_solver"].is_null() { writeln!(out, "Discovery solver: {}", report["discovery_solver"])?; }
-        if !report["projections"].is_null() { writeln!(out, "Projections: {}", report["projections"])?; }
+        if !report["projections"].is_null() { writeln!(out, "Projections: {}", detail(&report["projections"]))?; }
         if let Some(rows) = report["observations"].as_array() {
             if rows.is_empty() { writeln!(out, "  No matching evidence.")?; }
             for row in rows {
                 if row["block"].is_null() { write!(out, "  folded")?; }
                 else { write!(out, "  bb{}", row["block"])?; }
-                if let Some(pc) = row["pc"].as_str() { write!(out, " @ {pc}")?; }
+                if !row["site"]["source"].is_null() {
+                    write!(out, " @ {}", text::Detail(text::Context::default(), "source", &row["site"]["source"]))?;
+                } else if !row["pc"].is_null() { write!(out, " @ {}", text::Detail(context, "pc", &row["pc"]))?; }
                 match str_at("kind") {
                     "indirect-site" => {
                         let site = &row["site"];
-                        writeln!(out, ": {} ({})", site["completeness"], site["reason"])?;
-                        writeln!(out, "    Evidence: {}; targets: {}", site["evidence"], site["targets"])?;
-                        if !row["freshness"].is_null() { writeln!(out, "    Freshness: {}", row["freshness"])?; }
+                        let rejections = || row["first_rejections"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                        write!(out, ": {}", detail(&site["completeness"]))?;
+                        if let Some(encoding) = explanation.encoding { write!(out, " {}", encoding.label())?; }
+                        if let Some(reason) = site["reason"].as_str() { write!(out, " ({reason})")?; }
+                        writeln!(out)?;
+                        write!(out, "    Evidence: ")?;
+                        if site["evidence"].is_null() { write!(out, "none")?; }
+                        else { write!(out, "{}", detail(&site["evidence"]))?; }
+                        write!(out, "; targets: ")?;
+                        if site["targets"].is_null() { writeln!(out, "[]")?; }
+                        else { writeln!(out, "{}", text::Detail(context, "targets", &site["targets"]))?; }
+                        if !row["freshness"].is_null() { writeln!(out, "    Freshness: {}", detail(&row["freshness"]))?; }
                         if !row["installed_return"].is_null() {
                             let producer = &row["installed_return"];
-                            writeln!(out,"    Installed return: {}; final stores: {}",producer["origin"],producer["stamps"])?;
+                            writeln!(out,"    Installed return: {}; final stores: {}",detail(&producer["origin"]),detail(&producer["stamps"]))?;
                         }
                         if let Some(premise) = row["stability_premise"].as_str() { writeln!(out,"    Required: {premise}")?; }
                         for key in ["writer_accounting", "fat_pointer"] {
-                            if !row[key].is_null() { writeln!(out, "    {key}: {}", row[key])?; }
+                            if !row[key].is_null() { writeln!(out, "    {key}: {}", detail(&row[key]))?; }
                         }
-                        if !row["linked_table"].is_null() { writeln!(out, "    Linked table: {}", row["linked_table"])?; }
+                        if !row["linked_table"].is_null() { writeln!(out, "    Linked table: {}", detail(&row["linked_table"]))?; }
                         for (key, label) in [("linked_exports", "Linked export"), ("object_layouts", "Observed layout"),
                             ("function_stack_extents", "Function stack extent")] {
                             for evidence in row[key].as_array().into_iter().flatten() {
-                                writeln!(out, "    {label}: {evidence}")?;
+                                writeln!(out, "    {label}: {}", detail(evidence))?;
                             }
                         }
                         if let Some(scope) = row["registration_assumption"].as_str() { writeln!(out, "    {scope}")?; }
+                        if !row["frontier"].is_null() {
+                            let key = explanation.encoding.map_or("frontier", |encoding| encoding.label());
+                            let frontier = text::Context { contract, ..Default::default() };
+                            writeln!(out, "    Frontier: {}", text::Detail(frontier, key, &row["frontier"]))?;
+                        }
                         if let Some(missing) = row["missing_premise"].as_str() {
-                            writeln!(out, "    Frontier: {}", row["frontier"])?;
                             writeln!(out, "    Required: {missing}")?;
                         }
-                        for reason in row["first_rejections"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        for reason in rejections() {
                             writeln!(out, "    First rejection: {reason}")?;
                         }
                         if let Some(status) = row["trace_consistency"].as_str() {
                             writeln!(out, "    {}: {status}; trace_truncated: {}; targets: {}; calls: {}; vptrs: {}",
-                                ir_index::trace::PROVENANCE, row["trace_truncated"], row["observed_targets"], row["call_samples"], row["vptr_samples"])?;
+                                ir_index::trace::PROVENANCE, row["trace_truncated"], text::Detail(context, "observed_targets", &row["observed_targets"]),
+                                detail(&row["call_samples"]), detail(&row["vptr_samples"]))?;
                             if let Some(verification) = row["verification"].as_object() {
-                                writeln!(out, "    Static verification: {}", row["verification"]["chain"])?;
+                                writeln!(out, "    Static verification: {}", detail(&row["verification"]["chain"]))?;
                                 for verdict in verification["verdicts"].as_array().into_iter().flatten() {
-                                    writeln!(out, "    observed-runtime: {verdict}")?;
+                                    writeln!(out, "    observed-runtime: {}", detail(verdict))?;
                                 }
                             }
                             for issue in row["discrepancies"].as_array().into_iter().flatten() {
-                                writeln!(out, "    DISCREPANCY: {issue}")?;
+                                writeln!(out, "    DISCREPANCY: {}", detail(issue))?;
                             }
                         }
                     }
@@ -629,7 +742,7 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                         writeln!(out, "    projection: {}", row["projection_contract"].as_str().unwrap_or("unknown"))?;
                         if !row["register_stack_bus_contract"].is_null() { writeln!(out, "    register/stack/bus: {}", row["register_stack_bus_contract"])?; }
                         if !row["continuation_observation"].is_null() { writeln!(out, "    continuation observation: {}", row["continuation_observation"])?; }
-                        if !row["footprint"].is_null() { writeln!(out, "    footprint: {}", row["footprint"])?; }
+                        if !row["footprint"].is_null() { writeln!(out, "    footprint: {}", detail(&row["footprint"]))?; }
                     }
                     _ => {
                         writeln!(out, ": {} ({})", row["decision"], row["proof_class"])?;
@@ -648,14 +761,20 @@ pub(crate) fn write(out: &mut impl Write, report: &Value, format: TextFormat) ->
                         if !row["stopped"].is_null() { writeln!(out, "    stopped: {}", row["stopped"])?; }
                     }
                 }
-                if !row["receipt"].is_null() { writeln!(out, "    receipt: {}", row["receipt"])?; }
+                if !row["receipt"].is_null() { writeln!(out, "    receipt: {}", detail(&row["receipt"]))?; }
             }
         }
         writeln!(out, "{}", str_at("note"))
     }
     let result = match format {
-        TextFormat::Text => text(out, report),
-        TextFormat::Json => ir_index::display::write_address_json(out, report).map_err(std::io::Error::other).and_then(|_| writeln!(out)),
+        TextFormat::Text => text(out, &report, session.map(|s| &s.header().semantic_contract)),
+        TextFormat::Json => {
+            // v1's observation PC is an address-only hex string, even on interworking ISAs.
+            for row in report.body["observations"].as_array_mut().expect("observation array") {
+                if let Some(address) = row["pc"][1].as_u64() { row["pc"] = format!("{address:#x}").into(); }
+            }
+            ir_index::display::write_address_json(out, &report.body).map_err(std::io::Error::other).and_then(|_| writeln!(out))
+        }
     };
     result.map_err(|e| e.to_string())
 }

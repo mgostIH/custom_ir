@@ -1,6 +1,6 @@
 //! Index-only frontier view. An absent derivation is not evidence of a particular blocker.
 use super::*;
-use crate::FlowLoss;
+use crate::{FlowLoss, display::ReturnEncoding};
 use ir_analysis::codeptr::flow::Blocker;
 
 use std::collections::{HashMap, HashSet};
@@ -25,7 +25,25 @@ fn note_keys(site: &IndirectRecord) -> impl Iterator<Item = NoteKey> {
         .map(|pc| NoteKey::Return(address(pc))))
 }
 
+fn return_encoding<'a>(site: &IndirectRecord, proved: impl FnOnce(Address) -> bool,
+    marker: impl FnOnce(NoteKey) -> Option<&'a str>) -> Option<ReturnEncoding> {
+    let pc = address(site.source.filter(|_| site.kind == SiteKind::IndirectJump)?);
+    if proved(pc) { return Some(ReturnEncoding::Machine); }
+    let link_bit = match marker(NoteKey::Return(pc))?.split_ascii_whitespace().next() {
+        Some("conditional_link_bit=0") => Some(false),
+        Some("conditional_link_bit=1") => Some(true),
+        _ => None,
+    };
+    Some(ReturnEncoding::Native { link_bit })
+}
+
 impl FunctionSummary {
+    /// A proved return takes precedence even if its native encoding was recorded too.
+    pub fn site_return_encoding(&self, site: &IndirectRecord) -> Option<ReturnEncoding> {
+        return_encoding(site, |pc| self.machine_return_sites.contains(&Pc(pc.0, pc.1)),
+            |key| self.diagnostics.iter().filter_map(|line| note(line)).find_map(|(k, rest)| (k == key).then_some(rest)))
+    }
+
     /// A marker belongs to its original site, not every transfer in this body.
     pub fn site_rejections(&self, site: &IndirectRecord) -> Vec<&str> {
         self.diagnostics.iter().filter_map(|line| {
@@ -67,9 +85,9 @@ impl<'a> Diagnostics<'a> {
 }
 
 fn shape(diagnostics: &Diagnostics<'_>, s: &IndirectRecord, imports: &BTreeSet<u64>) -> &'static str {
-    if s.kind == SiteKind::IndirectJump && let Some(pc) = s.source.map(address) {
-        if diagnostics.proved.contains(&pc) { return "machine_return"; }
-        if diagnostics.notes.contains_key(&NoteKey::Return(pc)) { return "native_return_encoding"; }
+    if let Some(encoding) = return_encoding(s, |pc| diagnostics.proved.contains(&pc),
+        |key| diagnostics.notes.get(&key).map(|notes| notes.first().map_or("", |&(_, reason)| reason))) {
+        return encoding.label();
     }
     if s.evidence.slot.is_some() { return "vptr_slot"; }
     if s.location.is_some_and(|a| imports.contains(&a)) { return "import_coordinate"; }
@@ -175,6 +193,22 @@ fn report(index: &Index, limit: usize) -> Breakdown<'_> {
     Breakdown { open_sites, groups }
 }
 
+pub(in crate::query) fn write_frontier(out: &mut impl Write, l: &FlowLoss,
+    contract: Option<&crate::SemanticContract>) -> io::Result<()> {
+    write!(out, "{}", crate::display::pc(contract, l.owner))?;
+    if let Some(id) = l.at_block { write!(out, " bb{id}")?; }
+    if let Some(i) = l.instruction { write!(out, ":{i}")?; }
+    if let Some(r) = &l.receiver { write!(out, " receiver={}", crate::display::text_token(r))?; }
+    if let Some(field) = l.field { write!(out, " field={field:+}")?; }
+    // A numeric cell has no placement provenance, even inside a library window.
+    if let Some(coordinate) = l.coordinate { write!(out, " coordinate={coordinate:#x}")?; }
+    if l.publications != 0 { write!(out, " publications={}", l.publications)?; }
+    if let Some((lo, hi)) = l.stack_interval { write!(out, " stack=[{lo},{hi})")?; }
+    if let Some(pc) = l.store { write!(out, " store={}", crate::display::pc(contract, pc))?; }
+    if let Some(pc) = l.callee { write!(out, " callee={}", crate::display::pc(contract, pc))?; }
+    Ok(())
+}
+
 pub(in crate::query) fn write(index: &Index, limit: usize, json: bool, out: &mut impl Write) -> io::Result<()> {
     let report = report(index, limit);
     if json { serde_json::to_writer(&mut *out, &report)?; return writeln!(out); }
@@ -190,16 +224,8 @@ pub(in crate::query) fn write(index: &Index, limit: usize, json: bool, out: &mut
             if let Some(pc) = w.site_pc { write!(out, " site={pc}")?; }
             if let Some(block) = w.block { write!(out, " block={block}")?; }
             if let Some(l) = w.frontier {
-                write!(out, " frontier={}", l.owner)?;
-                if let Some(id) = l.at_block { write!(out, " bb{id}")?; }
-                if let Some(i) = l.instruction { write!(out, ":{i}")?; }
-                if let Some(r) = &l.receiver { write!(out, " receiver={r}")?; }
-                if let Some(field) = l.field { write!(out, " field={field:+}")?; }
-                if let Some(coordinate) = l.coordinate { write!(out, " coordinate={coordinate:#x}")?; }
-                if l.publications != 0 { write!(out, " publications={}", l.publications)?; }
-                if let Some((lo, hi)) = l.stack_interval { write!(out, " stack=[{lo},{hi})")?; }
-                if let Some(pc) = l.store { write!(out, " store={pc}")?; }
-                if let Some(pc) = l.callee { write!(out, " callee={pc}")?; }
+                write!(out, " frontier=")?;
+                write_frontier(out, l, Some(&index.header.semantic_contract))?;
             }
             for reason in w.first_rejections { write!(out, " {reason}")?; }
             writeln!(out)?;

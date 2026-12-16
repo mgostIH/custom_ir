@@ -596,6 +596,32 @@ fn fresh_binding_cannot_be_downgraded_to_an_ordinary_stamp() -> Result {
 }
 
 #[test]
+fn conditional_register_and_initializer_targets_cannot_be_promoted() -> Result {
+    for (reason,conditions) in [
+        ("guard_dispatch_register_forwarding",CodePtrConditions {open_call_preservation:true,..Default::default()}),
+        ("initial_data_import_thunk_mutable_callback",CodePtrConditions {initial_data_section:true,..Default::default()}),
+    ] {
+        let mut index = fixture(&["reader","target"]);
+        let target = index.functions[1].entry;
+        let row = &mut index.functions[0];
+        row.transitive_globals = GlobalFootprint::unknown();
+        row.indirect_sites = Some(vec![site(row.entry,target,reason,IndirectEvidence {
+            conditions,derivation:Some(crate::TargetDerivation::All),..Default::default()
+        })]);
+        fn promote(i:&mut Index) -> &mut IndirectRecord {
+            let r = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            r.completeness = Completeness::Exhaustive;
+            r
+        }
+        matrix(&index,&[
+            ("promoted with premise",|i| promote(i).reason = None),
+            ("promoted with reason but stripped premise",|i| promote(i).evidence.conditions = Default::default()),
+        ],&[("--function","reader")])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     use ir_analysis::codeptr::flow::{Generation,InstalledReturn,ReturnArm,ExportFlow};
     use crate::{InstalledProducer,InstalledLoad,LiveCall};
@@ -727,6 +753,84 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     fn crossings(s:&mut IndirectRecord) -> &mut Vec<LiveCall> {
         &mut s.evidence.installed.as_mut().expect("load").crossings
     }
+    // A real second installation has the same slot number but another
+    // word. Resealing the load must not make those words interchangeable.
+    revise_producer(&mut index,|p| {
+        p.stamps.push(Stamp {offset:320,table:0x4100,..s});
+        p.positions.push((1,1));
+    });
+    index.functions[1].installed_tables.push(crate::DispatchTable {
+        base:0x4100,bits:64,big_endian:false,targets:vec![allocator,allocator],
+    });
+    let mut scoped = index.clone();
+    let row = &mut scoped.functions[0];
+    row.installed_loads.remove(0);
+    let prior = &mut row.indirect_sites.as_mut().expect("sites")[0];
+    prior.origin = SiteOrigin::TableRun;
+    prior.reason = Some("slot_of_readonly_tables_stored_at_the_vptr_offset".into());
+    prior.evidence = IndirectEvidence {slot:Some(DispatchSlot {offset:8,vptr:Some(0)}),
+        derivation:Some(crate::TargetDerivation::All),..Default::default()};
+    matrix(&scoped,&[
+        ("slotless unrelated call",|i| evidence(i).slot = None),
+        ("exhaustive prior excludes installed target",|i| {
+            let other = i.functions[3].entry;
+            let prior = &mut i.functions[0].indirect_sites.as_mut().expect("sites")[0];
+            prior.completeness = Completeness::Exhaustive;
+            prior.targets[0] = other;
+        }),
+        ("unrelated constant",|i| i.functions[0].indirect_sites.as_mut().expect("sites")[0].origin = SiteOrigin::Constant),
+        ("absent subobject and no exact word",|i| evidence(i).slot.as_mut().expect("slot").vptr = None),
+        ("contradictory truncated writer",|i| {
+            let (producer,target) = (i.functions[1].entry,i.functions[2].entry);
+            evidence(i).writers.push(writer(producer,target,0x4208));
+            evidence(i).writers_truncated = true;
+        }),
+    ],&[("--function","consumer")])?;
+
+    // The producer's immutable prefix is an independent witness. With
+    // only one optional membership left, retaining it would prevent writing.
+    {
+        let mut tight = scoped.clone();
+        let method = &mut tight.functions[2];
+        method.method_slots.push((s.table,1));
+        method.method_slots_truncated = true;
+        method.diagnostics.push(String::new());
+        method.diagnostics[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(method).expect("row"));
+        let mut bytes = Vec::new();
+        tight.write(&mut bytes)?;
+        let fitted = Index::read(bytes.as_slice())?;
+        assert!(fitted.functions[2].method_slots.is_empty());
+    }
+
+    // A prior call on a different receiver can pin an unrelated local
+    // table only if the independent method inventory also owns the word.
+    scoped.functions[2].method_slots.push((0x4200,1));
+    evidence(&mut scoped).writers.push(writer(producer,target,0x4208));
+    revise_load(&mut scoped,|s| crossings(s)[0] = LiveCall::Virtual {block:2,table:0x4200,slot:8,target});
+    fn substitute(i:&mut Index, table:u64, target:Pc) {
+        let site = &mut i.functions[0].indirect_sites.as_mut().expect("sites")[0];
+        site.targets[0] = target;
+        site.evidence.writers[0].base = table+8;
+        site.evidence.writers[0].target = target;
+        revise_load(i,|s| crossings(s)[0] = LiveCall::Virtual {block:2,table,slot:8,target});
+    }
+    matrix(&scoped,&[
+        ("resealed other target",|i| substitute(i,0x4200,i.functions[3].entry)),
+        ("resealed other table",|i| substitute(i,0x4300,i.functions[2].entry)),
+        ("invented other method",|i| substitute(i,0x4200,Pc(0,0x9000))),
+        ("conflicting immutable installed word",|i| substitute(i,0x4100,i.functions[2].entry)),
+        ("no method membership",|i| i.functions[2].method_slots.clear()),
+    ],&[("--function","consumer")])?;
+    // Fitting an unrelated row must not break the consumer's witness.
+    let method = &mut scoped.functions[2];
+    method.method_slots.extend((0..32).map(|i| (0x4300,i)));
+    method.diagnostics.push(String::new());
+    method.diagnostics[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(method).expect("row"));
+    let mut bytes = Vec::new();
+    scoped.write(&mut bytes)?;
+    let fitted = Index::read(bytes.as_slice())?;
+    assert_eq!(fitted.functions[2].method_slots,[(0x4200,1)]);
+    assert!(fitted.functions[2].method_slots_truncated);
     matrix(&index,&[
         ("self crossing",|i| revise_load(i,|s| {
             let LiveCall::Virtual {block,..} = &mut crossings(s)[0] else { unreachable!() };
@@ -748,6 +852,14 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
         ("load outside binding path",|i| {
             i.functions[0].blocks = 5;
             revise_load(i,|s| s.evidence.installed.as_mut().expect("load").load.0 = 4);
+        }),
+        ("cross-substituted installed table and word",|i| {
+            let wrong = i.functions[3].entry;
+            revise_load(i,|s| {
+                let LiveCall::Virtual {table,target,..} = &mut crossings(s)[0] else { unreachable!() };
+                *table = 0x4100;
+                *target = wrong;
+            });
         }),
         ("invented crossed word",|i| {
             let wrong = i.functions[3].entry;
@@ -831,6 +943,29 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
     load.crossings.push(crate::LiveCall::Virtual {block:1,table:s.table,slot:8,target});
     row.installed_loads.push(second.installed_load(caller).expect("load seal"));
     sites.push(second);
+
+    // Both placed tables really contain this target. The explicit table
+    // remains binding even if truncation makes the pin non-singleton.
+    let mut truncated = index.clone();
+    truncated.linked_dispatch.push(crate::DispatchTable {base:0x2500,bits:64,big_endian:false,targets:vec![target,target]});
+    let row = &mut truncated.functions[0];
+    row.installed_loads.remove(0);
+    let prior = &mut row.indirect_sites.as_mut().expect("sites")[0];
+    prior.origin = SiteOrigin::TableRun;
+    prior.reason = Some("linked_readonly_dispatch_table".into());
+    prior.evidence.installed = None;
+    prior.evidence.linked_exports.clear();
+    prior.evidence.linked_table = Some(s.table);
+    prior.evidence.writers_truncated = true;
+    matrix(&truncated,&[
+        ("contradictory truncated linked table",|i| evidence(i).linked_table = Some(0x2500)),
+    ],&[("--function","reader")])?;
+    let e = evidence(&mut truncated);
+    e.linked_table = None;
+    e.linked_exports.push(crate::LinkedStamp {binding:Pc(0,0x1710),entry:Pc(0,0x2180),stamp:s});
+    matrix(&truncated,&[
+        ("contradictory truncated export stamp",|i| evidence(i).linked_exports[0].stamp.table = 0x2500),
+    ],&[("--function","reader")])?;
 
     fn revise(i:&mut Index, change:impl FnOnce(&mut u32,&mut u64,&mut i64,&mut Pc)) {
         let row = &mut i.functions[0];

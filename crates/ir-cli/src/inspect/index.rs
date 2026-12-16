@@ -72,6 +72,8 @@ const MAX_WINDOWS: u64 = (0x8000_0000_0000 - WINDOWS) / WINDOW;
 struct Linking {
     imports: BTreeMap<Address, (ExportSummary, Vec<Placement>)>,
     sources: BTreeMap<Address, String>,
+    entries: BTreeMap<Address, Address>,
+    methods: Vec<(Address, ExportSummary)>,
     libraries: Vec<LinkedLibrary>,
     tables: BTreeMap<u64, DispatchTable>,
     code_entries: BTreeSet<ir_analysis::Pc>,
@@ -274,13 +276,30 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
                 return Err(format!("import {:?} is defined by more than one linked library", import.name));
             }
         }
-        if let Some((n, Export { summary: Some(summary), .. })) = found {
+        if let Some((n, Export { summary: Some(summary), entry, .. })) = found {
             linking.imports.insert(import.at, (summary.clone(), placements[n].clone()));
+            if let Some(entry) = entry { linking.entries.insert(import.at, (*entry).into()); }
             let uses_declared = summary.uses_declared_contract();
             let (library, _) = &mut libraries[n];
             linking.sources.insert(import.at, library.sha1.clone());
             library.declared |= uses_declared;
             library.bound += 1;
+        }
+    }
+    // A table word may name a method the consumer never imports. Resolve
+    // against all verified exports in the placed windows, including aliases
+    // and targets of tables re-exported by a different linked image.
+    let methods: BTreeSet<_> = linking.tables.values().flat_map(|t| t.targets.iter().copied()).collect();
+    if !methods.is_empty() {
+        for (library, index) in &mut libraries {
+            let p = library.placement;
+            let exports = index.exports.take().expect("checked export table");
+            for export in exports.symbols {
+                let (Some(entry), Some(summary)) = (export.entry, export.summary) else { continue };
+                if !(p.start..p.end).contains(&entry.1) { continue; }
+                let placed = ir_analysis::Pc(entry.0, p.window + (entry.1 - p.start));
+                if methods.contains(&placed) { linking.methods.push((placed.into(), summary)); }
+            }
         }
     }
     linking.libraries = libraries.into_iter().map(|(library, _)| library).chain(extra).collect();
@@ -435,9 +454,14 @@ pub(super) fn build(
     build.proved_return_bounds = (!options.proved.return_bounds.is_empty()).then_some(&options.proved.return_bounds);
     build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);
     build.linked_sources = Some(&linking.sources);
+    build.linked_entries = Some(&linking.entries);
+    build.linked_methods = &linking.methods;
     build.linked_tables = Some(&linking.tables);
     let import_bindings = options.observed_vptr_stability.then(|| imports.iter().map(|i| i.at).collect());
     build.observed_vptr_stability = import_bindings.as_ref();
+    build.elf_imports = decode_admission.elf.map(|elf| &elf.import_words);
+    build.guard_dispatch = decode_admission.guard_dispatch;
+    build.initial_thunk = decode_admission.initial_thunk;
     build.dispatch_data = dispatch_data;
     build.numeric_readonly = decode_admission.numeric_readonly;
     let object_bases: BTreeSet<_> = objects.iter().map(|o| o.base).filter(|&addr| {
@@ -515,6 +539,9 @@ pub(super) fn build(
         let options = whole::BuildOptions {
             frame_contract: frame,
             all_image_roots: Some(false),
+            guard_dispatch: build.guard_dispatch,
+            initial_thunk: build.initial_thunk,
+            initial_data,
             jobs: build.jobs,
             data_ranges,
             memory_regions: build.memory_regions,

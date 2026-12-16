@@ -108,16 +108,20 @@ impl Selectors {
     }
 
     pub(crate) fn render_function(
-        &self, index: &Index, entry: Pc, body: Option<&FunctionSummary>,
+        &self, index: &Index, entry: Pc, body: Result<&FunctionSummary, bool>,
         hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,
     ) -> Result<(), String> {
         let names: Names<'_> = index.query_names(None, hardware);
         let result = if json {
-            index.render_function_json(entry, body, out)
-        } else if let Some(body) = body {
-            index.render_function(&names, body, |pc| self.name_at(pc), out)
+            index.render_function_json(entry, body.ok(), out)
         } else {
-            Index::render_missing_function(&names, entry, self.called.binary_search(&entry).is_ok(), out)
+            match body {
+                Ok(body) => index.render_function(&names, body, |pc| self.name_at(pc), out),
+                Err(linked_missing) => {
+                    let linked = linked_missing || names.linked_entry(entry);
+                    Index::render_missing_function(&names, entry, self.called.binary_search(&entry).is_ok(), linked, out)
+                }
+            }
         };
         result.map_err(|e| e.to_string())
     }

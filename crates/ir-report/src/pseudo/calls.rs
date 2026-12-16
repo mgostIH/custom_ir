@@ -932,9 +932,22 @@ impl Listing<'_, '_, '_> {
         Ok(())
     }
 
-    fn singleton(&self, out: &mut impl Write, target: Address) -> io::Result<()> {
-        let label = name(self.input, self.overlay, target);
+    fn linked_target(&self, target: Address) -> Option<impl std::fmt::Display + '_> {
+        let index = self.input.supplements.index?;
+        let link = ir_index::display::linked_address(index.contract(), target.pc)?;
+        let name = super::render::note_text(link.name);
+        Some(std::fmt::from_fn(move |out| {
+            let link = ir_index::display::LinkedAddress { name: &name, ..link };
+            write!(out, "{}", link.pc(target.context.0))
+        }))
+    }
+
+    fn singleton(&self, out: &mut impl Write, target: Address, linked: bool) -> io::Result<()> {
         let display = self.input.supplements.display_entry(target);
+        if linked && let Some(link) = self.linked_target(display) {
+            return write!(out, "{link}");
+        }
+        let label = name(self.input, self.overlay, target);
         let pc = display.pc;
         let numeric = label.trim_matches('"');
         let generated = numeric.strip_prefix("sub_").and_then(|s| match s.split_once('_') {
@@ -1192,6 +1205,8 @@ impl Listing<'_, '_, '_> {
             let supported = |p| index.is_some_and(|idx| idx.static_target(self.entry, record, p));
             let count = if self.opts.strict { record.targets.len() } else { record.targets.iter().filter(|&&p| supported(p)).count() };
             let observed = record.targets.len() - count;
+            let linked = |pc| !self.opts.strict && index.is_some_and(|idx| idx.linked_target(self.entry, record, pc));
+            let candidate = |pc| (Address::from(pc), linked(pc));
             let singleton = !self.opts.strict && count == 1 && observed == 0 && match record.completeness {
                 Completeness::Corroborated => true,
                 Completeness::Exhaustive => !self.opts.verbose,
@@ -1199,7 +1214,7 @@ impl Listing<'_, '_, '_> {
             };
             if singleton {
                 write!(out, "{confidence} -> ")?;
-                self.singleton(out, record.targets[0].into())?;
+                self.singleton(out, record.targets[0].into(), linked(record.targets[0]))?;
                 write!(out, "{scope}")?;
             } else if count != 0 || observed == 0 {
                 let confidence = if observed == 0 { confidence } else { "corroborated" };
@@ -1210,11 +1225,11 @@ impl Listing<'_, '_, '_> {
             }
             if observed != 0 {
                 if count != 0 {
-                    self.targets(out, count, record.targets.iter().copied().filter(|&p| supported(p)).map(Address::from))?;
+                    self.targets(out, count, record.targets.iter().copied().filter(|&p| supported(p)).map(candidate))?;
                     write!(out, "; ")?;
                 }
                 write!(out, "observed: {observed}{scope} targets; no independent static derivation")?;
-                self.targets(out, observed, record.targets.iter().copied().filter(|&p| !supported(p)).map(Address::from))?;
+                self.targets(out, observed, record.targets.iter().copied().filter(|&p| !supported(p)).map(|p| (p.into(), false)))?;
             }
             if !detailed {
                 if let Some(slot) = record.evidence.slot {
@@ -1229,7 +1244,7 @@ impl Listing<'_, '_, '_> {
                 write!(out, " from ")?;
                 write!(out, "{location:#x}")?;
             }
-            if !singleton && observed == 0 { self.targets(out, count, record.targets.iter().copied().map(Address::from))?; }
+            if !singleton && observed == 0 { self.targets(out, count, record.targets.iter().copied().map(candidate))?; }
             if self.opts.strict && !record.evidence.conditions.is_empty() {
                 write!(out, " {}", record.evidence.conditions)?;
             }
@@ -1257,7 +1272,7 @@ impl Listing<'_, '_, '_> {
                         if let Some(location) = edge.location {
                             write!(out, " from {location:#x}")?;
                         }
-                        self.targets(out, 1, [edge.target.into()].into_iter())?;
+                        self.targets(out, 1, std::iter::once((edge.target.into(), edge.kind == ir_index::EdgeKind::IndirectLinked)))?;
                     }
                     notes.end_field(out)?;
                 }
@@ -1308,18 +1323,22 @@ impl Listing<'_, '_, '_> {
         &self,
         out: &mut impl Write,
         n: usize,
-        targets: impl Iterator<Item = Address>,
+        targets: impl Iterator<Item = (Address, bool)>,
     ) -> io::Result<()> {
         let limit = if self.opts.verbose {
             n
         } else {
             self.opts.max_inline_callees
         };
-        for (i, target) in targets.take(limit).enumerate() {
+        for (i, (target, linked)) in targets.take(limit).enumerate() {
+            write!(out, "{}", if i == 0 { ": " } else { ", " })?;
+            if !self.opts.strict && linked && let Some(link) = self.linked_target(target) {
+                write!(out, "{link}")?;
+                continue;
+            }
             write!(
                 out,
-                "{}{} ({:#x}:c{})",
-                if i == 0 { ": " } else { ", " },
+                "{} ({:#x}:c{})",
                 name(self.input, self.overlay, target),
                 target.pc,
                 target.context.0

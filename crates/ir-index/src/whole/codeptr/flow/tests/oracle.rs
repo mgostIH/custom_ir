@@ -513,7 +513,7 @@ impl Program {
                         if self.case == FpEscape {
                             assert!(matches!(body.blocks[n].target_loss, Some((SliceFailure::Blocked(Blocker::UnknownStackExtent), _))));
                         }
-                        observations.facts.sites.push(IndirectSite { block: id, transfer: Some(Transfer::Context(entry.context)),
+                        observations.facts.sites.push(IndirectSite { forwarded: false, block: id, transfer: Some(Transfer::Context(entry.context)),
                             conditions: Default::default(), extension, origin: None });
                     }
                 }

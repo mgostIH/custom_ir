@@ -153,6 +153,7 @@ impl WorldCase {
         let mut ram = Ram {bytes:vec![0;0x4200],..Default::default()};
         ram.regs.insert(RegId(19),Bits::from_u64(Width::B1,success.into()));
         ram.regs.insert(RegId(10),Bits::from_u64(Width::B64,REUSE));
+        ram.regs.insert(RegId(3),Bits::from_u64(Width::B64,SIBLING));
         ram.regs.insert(abi.stack_pointer,Bits::from_u64(Width::B64,STACK));
         // Model a mapped page zero to make the failing edge observable.
         let method = if self.shape == CleanupMethod {REUSE} else {FIRST_2};
@@ -187,6 +188,7 @@ impl WorldCase {
                 for store in &b.stores {
                     if let (Some(a),Some(v)) = (store.address,store.value) && let Base::Static(t @ (TABLE|OTHER_TABLE)) = v.base {
                         let site = Site::Inst(id,store.index);
+                        if let Some(source) = store.source { evidence.writer_sources.insert(site,source.into()); }
                         evidence.facts.table_stores.push((site,t));
                         evidence.facts.table_store_offsets.push((site,a.offset));
                     }
@@ -194,8 +196,16 @@ impl WorldCase {
                 if b.indirect_call {
                     if owner == at(OWNER) { final_call = Some(id.0); }
                     evidence.sources.insert(id,crate::Pc(0,owner.pc+i as u64));
-                    evidence.facts.sites.push(IndirectSite {block:id,transfer:Some(Transfer::Context(owner.context)),
-                        conditions:Default::default(),extension:None,origin:None});
+                    // Expose an independent entry-receiver slot to the ordinary
+                    // table join. Result receivers must still prove their epoch.
+                    let origin = body.dispatches.get(&id).and_then(|d| {
+                        let (p,_) = body.reads.get(&d.table)?;
+                        matches!(p.base,Base::Entry(_)).then_some(Origin::Slot {
+                            offset:d.offset,access:d.access,vptr:Some(p.offset),linked_table:None,
+                        })
+                    });
+                    evidence.facts.sites.push(IndirectSite { forwarded: false, block:id,transfer:Some(Transfer::Context(owner.context)),
+                        conditions:Default::default(),extension:None,origin });
                 }
             }
             items.insert(owner,evidence);
@@ -743,6 +753,141 @@ fn mixed_installations_and_singleton_initializers() -> Result<(),String> {
     assert_eq!(case.prove_initial(abi,true,Some(&image))?.completeness,Completeness::Open);
     case.code.insert(at(HELPER),function(&format!("write_mem[bv8, le, align=1] {}:bv64, 24:bv8\nret",CELL+1))?);
     assert_eq!(case.prove(abi,true)?.completeness,Completeness::Open);
+    Ok(())
+}
+
+#[test]
+fn primary_secondary_and_other_receiver_live_epochs() -> Result<(),String> {
+    let abi = &arch_x86::WIN64;
+    let (this,alias) = (abi.args[0].0,abi.args[1].0);
+    for (shape,offset,slot,open) in [
+        (CleanupMethod,0,0,false), (CleanupMethod,320,0,false), (Forward,320,0,false),
+        (Virtual,0,16,false), (Virtual,0,16,true),
+    ] {
+        let other = shape == Virtual;
+        let mut case = WorldCase::new(shape,abi)?;
+        case.forwarded()?;
+        let (prepare,receiver) = if open {
+            ("",format!("{SIBLING}:bv64"))
+        } else if other {
+            ("%sibling: bv64 = read_reg[3, bv64]","%sibling".into())
+        } else { ("","%sub".into()) };
+        case.code.insert(at(OWNER),function(&format!("{prepare}
+            call 0:bv32, {OUTER}:bv64, live
+          live:
+            %obj: bv64 = read_reg[0, bv64]
+            %sub: bv64 = add %obj, {offset}:bv64
+            %vt: bv64 = read_mem[bv64, le, align=1] {receiver}
+            %where: bv64 = add %vt, {slot}:bv64
+            %method: bv64 = read_mem[bv64, le, align=1] %where
+            write_reg[{this}, bv64] {receiver}
+            write_reg[{alias}, bv64] %obj
+            call 0:bv32, %method, later
+          later:
+            %v: bv64 = read_mem[bv64, le, align=1] %obj
+            %slot: bv64 = add %v, 8:bv64
+            %target: bv64 = read_mem[bv64, le, align=1] %slot
+            write_reg[{this}, bv64] %obj
+            call 0:bv32, %target, end
+          end: ret"))?);
+        for conflict in [false,true] {
+            let target = if other {FIRST_2} else {REUSE};
+            let method = if conflict {format!("%p: bv64 = read_reg[{alias}, bv64]
+                write_mem[bv64, le, align=1] %p, {OTHER_TABLE}:bv64
+                ret")} else {String::from("ret")};
+            case.code.insert(at(target),function(&method)?);
+            let actual = case.execute(abi,true,false)?.expect("final dispatch");
+            assert_eq!(actual,at(if conflict {SECOND_1} else {FIRST_1}));
+            assert_eq!(case.prove(abi,false)?.completeness,Completeness::Open);
+            let row = case.prove(abi,true)?;
+            let crosses = !open && (other || offset > 0 && shape == CleanupMethod);
+            if crosses && !conflict {
+                assert_eq!(row.completeness,Completeness::Corroborated,"{shape:?} {row:?}");
+                assert_eq!(row.targets,[actual.into()]);
+                assert!(row.evidence.conditions.observed_vptr_stability);
+                let table = if other {TABLE} else {OTHER_TABLE};
+                assert_eq!(row.evidence.installed.expect("epoch").crossings,
+                    [crate::LiveCall::Virtual {block:1,slot,table,target:at(target).into()}]);
+            } else {
+                assert_eq!(row.completeness,Completeness::Open,"{shape:?} {row:?}");
+                if crosses {
+                    MUTANT.set(Some(Mutant::VirtualConflict));
+                    let changed = case.prove(abi,true);
+                    MUTANT.set(None);
+                    assert_eq!(changed?.targets,[at(FIRST_1).into()]);
+                }
+            }
+        }
+        // Retirement through a local method wrapper, even with no
+        // formal-relative writes in the linked summary.
+        if !open && (other || offset > 0 && shape == CleanupMethod) {
+            use ir_analysis::effects::{ExportSummary,Effects};
+            let method = if other {FIRST_2} else {REUSE};
+            case.code.insert(at(method),function(&format!("call 0:bv32, {IMPORT}:bv64, end\nend: ret"))?);
+            case.code.insert(at(IMPORT),function(&format!(
+                "write_mem[bv64, le, align=1] {OBJECT}:bv64, {OTHER_TABLE}:bv64\nret"))?);
+            assert_eq!(case.execute(abi,true,false)?,Some(at(SECOND_1)));
+            case.code.remove(&at(IMPORT));
+            let (_,scheme) = ExportSummary::opaque_declared(abi).import(&[])?;
+            let summary = ExportSummary::new(&Effects {may_retire:true,..Default::default()},&scheme);
+            assert_eq!(case.prove_linked(abi,true,None,Some(summary.clone()))?.completeness,Completeness::Open);
+            MUTANT.set(Some(Mutant::VirtualConflict));
+            let changed = case.prove_linked(abi,true,None,Some(summary));
+            MUTANT.set(None);
+            assert_eq!(changed?.targets,[at(FIRST_1).into()]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn remapped_constructor_and_linked_writes_invalidate_the_primary_stamp() -> Result<(),String> {
+    use ir_analysis::effects::{Effects,ExportSummary,MemoryRegion,RegionBase};
+    let abi = &arch_x86::WIN64;
+    let (this,other) = (abi.args[0].0,abi.args[1].0);
+    let mut case = WorldCase::new(Forward,abi)?;
+    case.forwarded()?;
+    case.code.insert(at(FACTORY),function(&format!("call 0:bv32, {ALLOC}:bv64, born
+      born:
+        %p: bv64 = read_reg[0, bv64]
+        write_mem[bv64, le, align=1] %p, {TABLE}:bv64
+        write_reg[{this}, bv64] 0:bv64
+        write_reg[{other}, bv64] %p
+        call 0:bv32, {CTOR}:bv64, done
+      done:
+        write_reg[0, bv64] %p
+        ret"))?);
+    case.code.insert(at(CTOR),function(&format!("%p: bv64 = read_reg[{other}, bv64]
+        write_reg[{this}, bv64] %p
+        call 0:bv32, {HELPER}:bv64, end
+      end: ret"))?);
+    for linked in [false,true] {
+        let installation = if linked {String::new()} else {format!("%sub: bv64 = add %p, 320:bv64
+            write_mem[bv64, le, align=1] %sub, {OTHER_TABLE}:bv64")};
+        case.code.insert(at(HELPER),function(&format!("%p: bv64 = read_reg[{this}, bv64]
+            {installation}
+            write_reg[{this}, bv64] %p
+            call 0:bv32, {IMPORT}:bv64, done
+          done: ret"))?);
+        case.code.insert(at(IMPORT),function(&format!("%p: bv64 = read_reg[{this}, bv64]
+            write_mem[bv64, le, align=1] %p, {OTHER_TABLE}:bv64
+            ret"))?);
+        assert_eq!(case.execute(abi,true,false)?,Some(at(SECOND_1)));
+        case.code.remove(&at(IMPORT));
+        let (_,scheme) = ExportSummary::opaque_declared(abi).import(&[])?;
+        let mut effects = Effects::default();
+        effects.memory_writes.insert(MemoryRegion {base:RegionBase::Register(abi.args[0]),offset:0,
+            arithmetic:ir_analysis::stride::AddressArithmetic::Native,address_width:Width::B64,width:Width::B64,stride:None});
+        let summary = linked.then(|| ExportSummary::new(&effects,&scheme));
+        for opt in [false,true] {
+            let row = case.prove_linked(abi,opt,None,summary.clone())?;
+            assert_eq!(row.completeness,Completeness::Open,"linked={linked}: {row:?}");
+        }
+        MUTANT.set(Some(if linked {Mutant::LinkedProjection} else {Mutant::ConstructorFormal}));
+        let changed = case.prove_linked(abi,true,None,summary);
+        MUTANT.set(None);
+        assert_eq!(changed?.targets,[at(FIRST_1).into()],"linked={linked}");
+    }
     Ok(())
 }
 

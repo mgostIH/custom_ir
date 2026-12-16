@@ -260,6 +260,8 @@ impl Index {
     fn query_names<'a>(&'a self, project: Option<&'a Project>, hardware: Option<HardwareNames<'a>>) -> Names<'a> {
         let model = register_model(&self.header);
         Names {
+            contract: &self.header.semantic_contract,
+            linked_tables: &self.linked_dispatch,
             stored: &self.annotations,
             overlay: project.map(|p| &p.annotations),
             sidecar: None,
@@ -336,7 +338,8 @@ impl Index {
                 if let Some(block) = site.block { write!(out, "bb{block} ")?; }
                 write!(out, "{} {:?} {:?} {:?} targets={}",
                     site.source.map_or_else(|| "no_pc".to_owned(), |pc|pc.to_string()), site.kind, site.origin, site.completeness, site.targets.len())?;
-                if let Some(base) = site.location { write!(out, " from {}", names.object_labels().address(base))?; }
+                let linked: BTreeSet<_> = crate::display::linked_targets(site, &f.calls, names.linked_tables).collect();
+                if let Some(base) = site.location { write!(out, " from {}", names.address(base, linked_location(site, base)))?; }
                 if !site.evidence.conditions.is_empty() { write!(out, " {}", site.evidence.conditions)?; }
                 if let Some(table) = &site.evidence.parameter_table {
                     write!(out, " parameter-table {} offset={:+} stride={:+}B", names.register(table.register), table.offset, table.stride)?;
@@ -346,15 +349,29 @@ impl Index {
                 }
                 if let Some(slot) = &site.evidence.slot { write!(out, " {slot}")?; }
                 if let Some(load) = &site.evidence.installed {
-                    write!(out, " installed-return {} bb{} vptr-load=bb{}:{} crossings={:?}",
-                        load.binding,load.call,load.load.0,load.load.1,load.crossings)?;
+                    write!(out, " installed-return {} bb{} vptr-load=bb{}:{} crossings=[",
+                        load.binding, load.call, load.load.0, load.load.1)?;
+                    for (i, step) in load.crossings.iter().enumerate() {
+                        if i != 0 { write!(out, ", ")?; }
+                        match *step {
+                            crate::LiveCall::Import { block, target } =>
+                                write!(out, "import bb{block} -> {target}")?,
+                            crate::LiveCall::Virtual { block, table, slot, target } => {
+                                let placed = !site.evidence.linked_exports.is_empty();
+                                write!(out, "virtual bb{block} table={} slot={} -> {}",
+                                    names.address(table, placed), Offset(slot.into()), names.pc(target, placed))?;
+                            }
+                        }
+                    }
+                    write!(out, "]")?;
                 }
                 if let (Some(table), [target]) = (site.evidence.linked_table, site.targets.as_slice()) {
-                    write!(out, " linked table {} target {}", names.object_labels().address(table),
-                        names.object_labels().address(target.1))?;
+                    write!(out, " linked table {} target {}", names.address(table, true), names.pc(*target, true))?;
                 }
                 if let Some(reason) = &site.reason { write!(out, " reason={reason}")?; }
-                for target in site.targets.iter().take(opts.limit()) { write!(out, " {target}")?; }
+                for &target in site.targets.iter().take(opts.limit()) {
+                    write!(out, " {}", names.pc(target, linked.contains(&target)))?;
+                }
                 writeln!(out)?;
                 if let (Some(trace), Some(at)) = (trace, site.source) {
                     let mut observed = trace.edges_at(at, f.entry).filter(|(edge, _)| edge.kind.matches(site.kind));
@@ -375,15 +392,16 @@ impl Index {
                     // A slot witness's store put the table's address in an object; the
                     // candidate was read from the slot, not written there.
                     if let Some(slot) = &site.evidence.slot {
+                        let placed = linked_location(site, writer.base);
                         write!(out, "  slot candidate {} from table {} stored by {writer_name} bb{}.{} at {at}; read at slot {}",
-                            writer.target, names.object_labels().address(slot.table(writer.base)), writer.block, writer.instruction,
-                            names.object_labels().address(writer.base))?;
+                            names.pc(writer.target, linked.contains(&writer.target)), names.address(slot.table(writer.base), placed),
+                            writer.block, writer.instruction, names.address(writer.base, placed))?;
                     } else if site.writer_uses_shape_offset() {
                         write!(out, "  store candidate {} by {writer_name} bb{}.{} at {at} writing shape field {:+#x}",
                             writer.target, writer.block, writer.instruction, writer.base as i64)?;
                     } else {
                         write!(out, "  store candidate {} by {writer_name} bb{}.{} at {at} writing {}",
-                            writer.target, writer.block, writer.instruction, names.object_labels().address(writer.base))?;
+                            writer.target, writer.block, writer.instruction, names.address(writer.base, false))?;
                         if writer.stride != 0 { write!(out, " stride={}B", writer.stride)?; }
                         if let Some(reg) = writer.parameter { write!(out, " from caller-supplied {}", names.register(reg))?; }
                     }
@@ -404,7 +422,10 @@ impl Index {
     fn query_calls(&self, names: &Names<'_>, option: &str, value: &str, include_local: bool, out: &mut impl Write) -> io::Result<()> {
         let functions = names.indexed_functions();
         let target = self.select_function(names, value, functions).map_err(io::Error::other)?;
-        let label = |pc| FnName(names, functions.get(&pc).copied(), pc);
+        let label = |pc| {
+            let name = functions.get(&pc).map(|f| f.name.as_str());
+            names.target(name, pc, name.is_none() && names.linked_entry(pc))
+        };
         let focus = functions.get(&target).copied();
         if option == "--callers" {
             writeln!(out, "Callers of {}", label(target))?;
@@ -429,7 +450,7 @@ impl Index {
                 write!(out, "  {} via {}", label(caller.entry), edge_label(edge))?;
                 write_conditional_edge_abi(caller, edge, out)?;
                 if let Some(base) = edge.location {
-                    write!(out, " from {}", names.object_labels().address(base))?;
+                    write!(out, " from {}", names.address(base, edge.kind == EdgeKind::IndirectLinked))?;
                 }
                 writeln!(out, " at {}{}{}{}", edge.source, if edge_declared(caller, edge) { DECLARED_MARK } else { "" },
                     if edge_proved_receipt(caller, edge) { PROVED_RECEIPT_MARK } else { "" },
@@ -484,7 +505,8 @@ impl Index {
                 let category = if call { "" } else { " (not a call)" };
                 write!(out, "{}", edge_label(edge))?;
                 write_conditional_edge_abi(focus, edge, out)?;
-                write!(out, "{category} -> {} at {}", label(edge.target), edge.source)?;
+                let name = functions.get(&edge.target).map(|f| f.name.as_str());
+                write!(out, "{category} -> {} at {}", names.target(name, edge.target, edge.kind == EdgeKind::IndirectLinked), edge.source)?;
                 if call {
                     write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
                     if edge_declared(focus, edge) { write!(out, "{DECLARED_MARK}")?; }
@@ -493,8 +515,10 @@ impl Index {
                 writeln!(out, "{}", names.site_label(focus.entry, Some(edge.source)))?;
             }
             for site in unsourced {
+                let linked: BTreeSet<_> = crate::display::linked_targets(site, &[], names.linked_tables).collect();
                 for &target in &site.targets {
-                    write!(out, "  {} -> {}", UnsourcedCall(site), label(target))?;
+                    let name = functions.get(&target).map(|f| f.name.as_str());
+                    write!(out, "  {} -> {}", UnsourcedCall(site), names.target(name, target, linked.contains(&target)))?;
                     write_unsourced_call_location(out, names, site)?;
                 }
             }
@@ -513,7 +537,8 @@ impl Index {
                 writeln!(out)?;
             }
             for diagnostic in &focus.diagnostics {
-                writeln!(out, "  {diagnostic}")?;
+                write!(out, "  ")?;
+                lookup::write_diagnostic(out, names, focus, diagnostic)?;
             }
             if let Some(failure) = &focus.failure {
                 writeln!(out, "  unavailable body: {failure}")?;
@@ -1025,9 +1050,16 @@ impl fmt::Display for UnsourcedCall<'_> {
     }
 }
 
+/// A site may combine a linked dispatch with ordinary host candidates.
+fn linked_location(site: &IndirectRecord, location: u64) -> bool {
+    let evidence = &site.evidence;
+    evidence.linked_table.into_iter().chain(evidence.linked_exports.iter().map(|e| e.stamp.table))
+        .any(|table| location == table || evidence.slot.is_some_and(|s| s.table(location) == table))
+}
+
 fn write_unsourced_call_location(out: &mut impl Write, names: &Names<'_>, site: &IndirectRecord) -> io::Result<()> {
     if let Some(base) = site.location {
-        write!(out, " from {}", names.object_labels().address(base))?;
+        write!(out, " from {}", names.address(base, linked_location(site, base)))?;
     }
     write!(out, " at no_pc")?;
     if let Some(block) = site.block {
@@ -1097,6 +1129,8 @@ fn edge_sites<'a>(owner: &'a FunctionSummary, edge: &'a CallEdge) -> impl Iterat
 }
 
 struct Names<'a> {
+    contract: &'a crate::SemanticContract,
+    linked_tables: &'a [crate::DispatchTable],
     // Project annotations are distinct from the versioned presentation sidecar.
     stored: &'a Annotations,
     overlay: Option<&'a Annotations>,
@@ -1114,6 +1148,34 @@ struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
+    // Accept validated dispatch slots and surviving linked edges alike.
+    fn linked_entry(&self, pc: Pc) -> bool {
+        self.contract.library_for(pc.1).is_some()
+            && (self.linked_tables.iter().any(|table| table.targets.contains(&pc))
+                || self.functions.iter().any(|f| f.calls.iter().any(|e| e.kind == EdgeKind::IndirectLinked && e.target == pc)))
+    }
+
+    fn pc(&self, pc: Pc, linked: bool) -> impl fmt::Display + '_ {
+        crate::display::pc(linked.then_some(self.contract), pc)
+    }
+
+    /// Keep synthetic selectors in JSON identifiers, but not in transfer prose.
+    fn target<'b>(&'b self, indexed: Option<&'b str>, pc: Pc, linked: bool) -> impl fmt::Display + 'b {
+        fmt::from_fn(move |out| {
+            if linked && let Some(link) = crate::display::linked_address(self.contract, pc.1) {
+                write!(out, "{}", link.pc(pc.0))
+            } else { write!(out, "{}", FunctionLabel(self, indexed, pc)) }
+        })
+    }
+
+    fn address(&self, address: u64, linked: bool) -> impl fmt::Display + '_ {
+        fmt::from_fn(move |out| {
+            if linked && let Some(link) = crate::display::linked_address(self.contract, address) {
+                write!(out, "{link}")
+            } else { write!(out, "{}", self.object_labels().address(address)) }
+        })
+    }
+
     fn object_labels(&self) -> &ObjectLabels<&'a [ObjectName]> {
         self.labels.get_or_init(|| ObjectLabels::new(self.objects))
     }

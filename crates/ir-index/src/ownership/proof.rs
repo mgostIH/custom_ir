@@ -33,9 +33,11 @@ impl FunctionSummary {
             for w in &p.stamps { add(w.writer); }
         }
         for site in self.indirect_sites.iter().flatten() {
-            if let Some(load) = &site.evidence.installed && site.evidence.linked_exports.is_empty() {
-                add(load.binding);
-                for target in &site.targets { add(*target); }
+            if let Some(load) = &site.evidence.installed {
+                if site.evidence.linked_exports.is_empty() {
+                    add(load.binding);
+                    for target in &site.targets { add(*target); }
+                }
                 for call in &load.crossings {
                     if let crate::LiveCall::Virtual {target,..} = *call { add(target); }
                 }

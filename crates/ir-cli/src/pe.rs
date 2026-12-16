@@ -120,6 +120,7 @@ pub struct Executable {
     /// File-backed, aligned DIR64 words in immutable non-executable sections.
     table_fixups: Vec<u32>,
     config_slots: usize,
+    pub(crate) guard_dispatch: Option<u64>,
 }
 
 fn u16_at(data: &[u8], at: usize) -> u16 {
@@ -243,6 +244,7 @@ impl Executable {
             functions: BTreeMap::new(), roots: BTreeSet::new(), imports: BTreeMap::new(), import_table: Vec::new(),
             import_counts: BTreeMap::new(), exports: Vec::new(), delay_imports: 0, sections,
             readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, table_fixups: Vec::new(), config_slots: 0,
+            guard_dispatch: None,
             decoded_code: None,
             initial_data: Vec::new(),
         };
@@ -292,7 +294,7 @@ impl Executable {
             image.base = base.unwrap_or(preferred);
         }
         image.apply_fixups(preferred, &fixups);
-        image.finish(&dirs, u32_at(opt, 16), fixups, image_size)?;
+        image.finish(&dirs, u32_at(opt, 16), fixups, image_size, image.base != preferred)?;
         if image.digest.is_empty() { image.digest = hash(); }
         Ok(image)
     }
@@ -488,6 +490,12 @@ impl Executable {
         self.decoded_code = Some(Mutex::default());
     }
 
+    pub(crate) fn initial_thunk_pair(&self, stub: u64, slot: u64) -> bool {
+        self.rva(stub).is_some_and(|rva| self.backed_code(rva).is_some() && self.backed(rva,6).is_some())
+            && self.rva(slot).is_some_and(|rva| self.section(rva).is_some_and(|s| s.flags & WRITE == 0)
+                && self.backed(rva,8).is_some())
+    }
+
     pub(crate) fn eager_binding(&self, slot: u64) -> Option<u64> {
         let index = self.import_table.binary_search_by_key(&slot, |import| import.slot).ok()?;
         Some(self.import_table[index].address)
@@ -564,10 +572,12 @@ impl Executable {
         let named = self.exports.iter().filter(|export| export.name.is_some()).count();
         let forwarded = self.exports.iter().filter(|export| matches!(export.target, ExportTarget::Forwarder(_))).count();
         let modules = self.import_counts.iter().map(|(dll, count)| format!("{dll}={count}")).collect::<Vec<_>>().join(", ");
+        let guard = self.guard_dispatch.map_or_else(String::new, |slot|
+            format!(" CFG dispatch slot {slot:#x} initially jumps through RAX; forwarding assumes loader preservation (corroboration only);"));
         let mxcsr = if assume_default_mxcsr { "; assumes default MXCSR controls at modeled scalar SSE instructions (exceptions masked, DAZ, FTZ and reserved bits clear; MXCSR.RC and sticky flags remain dynamic)" } else { "" };
         format!("Windows x86-64 PE32+ at base {:#x}: read-only headers and non-writable sections immutable after {} DIR64 relocations; \
             {} imports in {} IAT slots ({modules}), bound at load to distinct synthetic addresses and not rebound; calls through immutable RIP-relative IAT jump thunks target those bindings; {} delay-load IAT slots and module handles mutable, \
-            {} load-config slots (CFG/XFG and other loader pointer slots, security cookie) and the TLS index mutable; \
+            {} load-config slots (CFG/XFG and other loader pointer slots, security cookie) and the TLS index mutable;{guard} \
             {} pdata entries, {} chained fragments admitted only in their primary's range set; exports: {named} named, {} ordinal-only, {forwarded} forwarded; \
             roots from pdata primaries, executable exports, entry, unwind handlers and TLS callbacks; assumes 48-bit canonical dynamic data spans and near control targets{mxcsr}",
             self.base, self.relocations, self.imports.len(), self.import_table.len(), self.delay_imports, self.config_slots,
@@ -644,7 +654,7 @@ struct Imports {
 }
 
 impl Executable {
-    fn finish(&mut self, dirs: &[Option<Span>; 16], entry: u32, fixups: BTreeMap<u32, u32>, size: u32) -> Result<(), String> {
+    fn finish(&mut self, dirs: &[Option<Span>; 16], entry: u32, fixups: BTreeMap<u32, u32>, size: u32, rebased: bool) -> Result<(), String> {
         self.relocations = fixups.len();
         let mut metadata = Metadata {
             image: self, fixups: &fixups,
@@ -656,7 +666,7 @@ impl Executable {
         let ranges = if let Some(dir) = dirs[EXCEPTION] { metadata.unwind(dir, &mut additional)? } else { BTreeMap::new() };
         let exports = if let Some(dir) = dirs[EXPORT] { metadata.exports(dir)? } else { Vec::new() };
         let Imports { slots, eager, mut holes, delayed } = metadata.imports(dirs)?;
-        let config_slots = if let Some(dir) = dirs[CONFIG] { metadata.config(dir, &mut holes)? } else { 0 };
+        let (config_slots, guard_dispatch) = if let Some(dir) = dirs[CONFIG] { metadata.config(dir, &mut holes)? } else { (0, None) };
         if let Some(dir) = dirs[TLS] { metadata.tls(dir, &mut additional, &mut holes)?; }
         let protected = merge(metadata.spans);
         for (&start, &end) in &slots {
@@ -682,6 +692,22 @@ impl Executable {
         self.bind(eager, size)?;
         self.delay_imports = delayed;
         self.config_slots = config_slots;
+        // Check the final image: an eager IAT can itself be in executable
+        // bytes. The pointer cell is a loader hole, not immutable evidence.
+        let iat = |span: Span| dirs[IAT].is_some_and(|dir| overlap(dir,span))
+            || slots.range(..span.1).next_back().is_some_and(|(_, &end)| end > span.0);
+        self.guard_dispatch = guard_dispatch.filter(|&va| {
+            let Some(slot) = self.rva(va) else { return false };
+            let Some(pointer) = self.backed(slot,8) else { return false };
+            let Some(stub) = self.rva(u64_at(pointer,0)) else { return false };
+            let cell = (slot,slot+8);
+            slot.is_multiple_of(8) && self.section(slot).is_some_and(|s| s.flags & WRITE == 0)
+                && !iat(cell) && !touches(&protected,cell)
+                && (!rebased || fixups.contains_key(&slot))
+                && fixups.range(slot.saturating_sub(7)..cell.1).all(|(&start,&end)| (start,end) == cell)
+                && self.backed_code(stub).is_some() && self.backed(stub,2) == Some(&[0xff,0xe0])
+                && !iat((stub,stub+2)) && !touches(&holes,(stub,stub+2))
+        });
         self.ranges = ranges;
         self.table_fixups = fixups.into_keys().filter(|&rva| {
             rva.is_multiple_of(8) && !touches(&protected, (rva, rva + 8))
@@ -1054,7 +1080,7 @@ impl Metadata<'_> {
         Ok(())
     }
 
-    fn config(&self, dir: Span, holes: &mut Vec<Span>) -> Result<usize, String> {
+    fn config(&self, dir: Span, holes: &mut Vec<Span>) -> Result<(usize, Option<u64>), String> {
         self.va_fixups(dir, &[40, 80, 88, 96, 112, 120, 128, 160, 176, 192, 200, 208, 216, 232,
             248, 256, 264, 280, 288, 296, 304, 312], "PE load-config")?;
         let all = self.image.backed(dir.0, dir.1 - dir.0).expect("validated load-config directory");
@@ -1080,7 +1106,11 @@ impl Metadata<'_> {
                 }
             }
         }
-        Ok(count)
+        // Both pointer words are VAs in the relocated image. Neither the
+        // initial stub nor the instrumentation flag makes the slot immutable.
+        let dispatch = (data.len() >= 148 && u32_at(data, 144) & 0x100 != 0).then(|| u64_at(data, 120))
+            .filter(|&slot| slot != 0);
+        Ok((count, dispatch))
     }
 
     fn tls(&mut self, dir: Span, roots: &mut BTreeSet<u32>, holes: &mut Vec<Span>) -> Result<(), String> {
@@ -1165,6 +1195,65 @@ mod tests {
         let error = Executable::load_bound(&bytes, None, false, Some(&mut |_| panic!("binding before header validation")))
             .err().expect("unsupported machine");
         assert!(error.contains("Machine"), "{error}");
+    }
+
+    #[test]
+    fn guard_dispatch_needs_complete_config_and_executable_forwarder() -> Result<(),String> {
+        let mut bytes = fixture(false);
+        let config = file_offset(&bytes,0x2200);
+        let cell = file_offset(&bytes,CFG_SLOT_RVA);
+        bytes[config+144..config+148].copy_from_slice(&0x100u32.to_le_bytes());
+        for (size,target,expected) in [(144u32,THUNK_RVA,None),(148,0x2080,None),
+            (148,THUNK_RVA,Some(IMAGE_BASE+u64::from(CFG_SLOT_RVA)))] {
+            let at = file_offset(&bytes,target);
+            bytes[at..at+2].copy_from_slice(&[0xff,0xe0]);
+            bytes[config..config+4].copy_from_slice(&size.to_le_bytes());
+            bytes[cell..cell+8].copy_from_slice(&(IMAGE_BASE+u64::from(target)).to_le_bytes());
+            let image = Executable::load(&bytes,None)?;
+            assert_eq!(image.guard_dispatch,expected);
+            assert!(!image.immutable_bytes(IMAGE_BASE+u64::from(CFG_SLOT_RVA),8));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guard_dispatch_rejects_writable_slots_and_rebound_stub_bytes() -> Result<(),String> {
+        let mut bytes = fixture(false);
+        let config = file_offset(&bytes,0x2200);
+        let stub = file_offset(&bytes,THUNK_RVA);
+        bytes[config+144..config+148].copy_from_slice(&0x100u32.to_le_bytes());
+        bytes[stub..stub+2].copy_from_slice(&[0xff,0xe0]);
+        for slot in [RELOCATED_POINTER_RVA, CFG_SLOT_RVA] {
+            let cell = file_offset(&bytes,slot);
+            bytes[config+120..config+128].copy_from_slice(&(IMAGE_BASE+u64::from(slot)).to_le_bytes());
+            bytes[cell..cell+8].copy_from_slice(&(IMAGE_BASE+u64::from(THUNK_RVA)).to_le_bytes());
+            assert_eq!(Executable::load(&bytes,None)?.guard_dispatch.is_some(),slot == CFG_SLOT_RVA);
+        }
+        // Move the first IAT onto the apparently valid forwarding bytes.
+        // Leave the lookup table independent so binding overwrites the stub.
+        let dirs = 0x98+112;
+        let descriptors = file_offset(&bytes,u32_at(&bytes,dirs+IMPORT*8));
+        bytes[descriptors+16..descriptors+20].copy_from_slice(&THUNK_RVA.to_le_bytes());
+        bytes[dirs+IAT*8..dirs+IAT*8+8].fill(0);
+        bytes[stub+8..stub+16].fill(0);
+        let image = Executable::load(&bytes,None)?;
+        assert_ne!(image.backed(THUNK_RVA,2),Some([0xff,0xe0].as_slice()));
+        assert_eq!(image.guard_dispatch,None);
+        Ok(())
+    }
+
+    #[test]
+    fn initializer_thunk_requires_nonwritable_code_and_iat() -> Result<(),String> {
+        let mut image = Executable::load(&fixture(false),None)?;
+        let (stub,slot) = (IMAGE_BASE+u64::from(THUNK_RVA),IMAGE_BASE+u64::from(ORDINAL_IAT_RVA));
+        assert!(image.initial_thunk_pair(stub,slot));
+        for rva in [THUNK_RVA,ORDINAL_IAT_RVA] {
+            let i = image.sections.partition_point(|s| s.start <= rva)-1;
+            image.sections[i].flags |= WRITE;
+            assert!(!image.initial_thunk_pair(stub,slot));
+            image.sections[i].flags &= !WRITE;
+        }
+        Ok(())
     }
 
     #[test]

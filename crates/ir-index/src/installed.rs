@@ -4,7 +4,7 @@ use super::*;
 use ir_analysis::codeptr::flow::{ExportFlow, InstalledReturn, Stamp};
 use crate::session::sha256::serialized;
 
-pub(crate) const PREMISE: &str = "observed-vptr-stability: bound imports and nonzero virtual calls preserve this live, non-null object's generation and installed vptr; no retirement or replacement (corroboration only)";
+pub(crate) const PREMISE: &str = "observed-vptr-stability: bound imports and pinned non-cleanup virtual calls (including secondary slot zero and positive slots on other receivers) preserve this live, non-null object's generation and installed vptr; no retirement or replacement (corroboration only)";
 pub(crate) const REASON: &str = "installed_return_assuming_fields_unchanged";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -135,22 +135,58 @@ impl SemanticContract {
 }
 
 impl IndirectRecord {
+    /// The crossed site's own witness, independent of any later epoch
+    /// claiming to cross it. A singleton target alone does not pin a table.
+    pub(crate) fn virtual_word(&self) -> Option<(u64,i64,Pc)> {
+        let e = &self.evidence;
+        let slot = e.slot?.offset;
+        let &[target] = self.targets.as_slice() else { return None };
+        if self.kind != SiteKind::ComputedCall || self.origin == SiteOrigin::Constant || self.completeness != Completeness::Corroborated
+            || e.writers_truncated || e.derivation != Some(TargetDerivation::All) { return None; }
+        let table = match (e.linked_table, e.linked_exports.as_slice(), e.writers.as_slice()) {
+            (Some(table), [], []) => table,
+            (None, [link], []) => link.stamp.table,
+            (None, [], [writer]) if writer.target == target && writer.source.is_some() =>
+                writer.base.checked_sub(u64::try_from(slot).ok()?)?,
+            _ => return None,
+        };
+        Some((table,slot,target))
+    }
+
+    /// The generic family search can miss an installed word (in particular
+    /// a foreign secondary vptr). It cannot override a specific table, a
+    /// scoped receiver, or a contradictory word at that exact address.
+    pub(crate) fn compatible_subobject(&self, table:u64, slot:i64, target:Pc) -> bool {
+        let e = &self.evidence;
+        if self.origin != SiteOrigin::TableRun || e.installed.is_some()
+            || self.completeness == Completeness::Exhaustive && !self.targets.contains(&target) { return false; }
+        if e.linked_table.is_some_and(|t| t != table || self.targets != [target])
+            || !e.linked_exports.is_empty() && (!e.linked_exports.iter().any(|l| l.stamp.table == table)
+                || !self.targets.contains(&target)) { return false; }
+        let Some(address) = table.checked_add_signed(slot) else { return false };
+        if e.writers.iter().any(|w| w.base == address && w.target != target) { return false; }
+        if e.receiver_scan.is_some() || e.writers.first().is_some_and(|first| e.writers.iter().all(|w| w.base == first.base)) {
+            return self.targets.contains(&target) && e.writers.iter().any(|w| w.base == address && w.target == target);
+        }
+        true
+    }
+
     pub(crate) fn installed_load(&self,owner: Pc) -> Option<[u8;32]> {
         self.evidence.installed.as_ref()?;
         Some(serialized((owner,self)))
     }
 }
 
-enum Crossing {
+enum Crossing<'a> {
     Import(Pc),
-    Virtual(Option<i64>),
+    Virtual(&'a IndirectRecord),
 }
 
 impl FunctionSummary {
     // Block numbers need not be topological. Replay the unique predecessor
     // chain from the transfer back to the binding, consuming each crossing
     // exactly once in the reverse order used by the epoch walk.
-    fn ordered_crossings(&self, mut block: u32, load: &InstalledLoad, required:&BTreeMap<u32,Crossing>) -> bool {
+    fn ordered_crossings(&self, mut block: u32, load: &InstalledLoad, required:&BTreeMap<u32,Crossing<'_>>) -> bool {
         let mut calls = load.crossings.iter();
         let mut captured = false;
         for _ in 0..self.installed_predecessors.len() {
@@ -161,8 +197,9 @@ impl FunctionSummary {
             if let Some(kind) = required.get(&block) {
                 match (kind,calls.next()) {
                     (Crossing::Import(t),Some(LiveCall::Import {block:b,target})) if *b == block && t == target => {}
-                    (Crossing::Virtual(offset),Some(LiveCall::Virtual {block:b,slot,..}))
-                        if *b == block && offset.is_none_or(|off| off == *slot) => {}
+                    (Crossing::Virtual(site),Some(LiveCall::Virtual {block:b,slot,..}))
+                        if *b == block && site.origin != SiteOrigin::Constant
+                            && site.evidence.slot.is_some_and(|s| s.offset == *slot) => {}
                     _ => return false,
                 }
             }
@@ -240,7 +277,7 @@ impl FunctionSummary {
                 imports.contains(&t).then_some((b,Crossing::Import(t)))));
             for site in self.indirect_sites.iter().flatten() {
                 if site.kind == SiteKind::ComputedCall && site.evidence.derivation != Some(TargetDerivation::FoldedCall)
-                    && let Some(b) = site.block && required.insert(b,Crossing::Virtual(site.evidence.slot.map(|s| s.offset))).is_some() {
+                    && let Some(b) = site.block && required.insert(b,Crossing::Virtual(site)).is_some() {
                     return Err("conflicting crossing classifications".into());
                 }
             }
@@ -297,10 +334,34 @@ impl FunctionSummary {
                 || c.observed_vptr_stability == load.crossings.is_empty() || c.observed_vptr_stability && !contract.assumptions.observed_vptr_stability
                 || load.crossings.iter().any(|call| match *call {
                     LiveCall::Import { .. } => false, // Exact direct binding checked by ordered_crossings.
-                    LiveCall::Virtual { table,slot,target,.. } => slot == 0 || dispatch::slot_index(slot,bits).is_none()
-                        || !producer.stamps.iter().any(|s| s.table == table)
-                        || producer.origin.chain.iter().any(|a| a.cleanup_slots.contains(&slot))
-                        || target.0 != self.entry.0 || linked.is_none() && (lookup(target).is_none() || local_word(table,slot) != Some(target)),
+                    LiveCall::Virtual { block,table,slot,target } => {
+                        let Some(Crossing::Virtual(prior)) = required.get(&block) else { return true };
+                        let Some(index) = dispatch::slot_index(slot,bits) else { return true };
+                        if target.0 != self.entry.0
+                            || producer.origin.chain.iter().any(|a| a.cleanup_slots.contains(&slot)) { return true; }
+                        let word = prior.virtual_word();
+                        let pin = word == Some((table,slot,target));
+                        if word.is_some() && !pin { return true; }
+                        if let Some(other) = prior.evidence.installed.as_deref()
+                            && (other.call != load.call || other.binding != load.binding) {
+                            let other = contract.installed(other.binding).or_else(|| lookup(other.binding)?.installed_return.as_deref());
+                            // Its own load and prefix are checked independently.
+                            return !pin || slot == 0 || other.is_none_or(|p| p.origin.chain.iter().any(|a| a.cleanup_slots.contains(&slot)));
+                        }
+                        // A writer address supplies a candidate table, never
+                        // the independent immutable word. Foreign words are
+                        // checked against the placed dispatch directory.
+                        if contract.library_for(table).is_none() {
+                            let Some(method) = lookup(target) else { return true };
+                            if producer.stamps.iter().any(|s| s.table == table) {
+                                if local_word(table,slot) != Some(target) { return true; }
+                            } else if method.method_slots.binary_search(&(table,index as u16)).is_err() { return true; }
+                        }
+                        let same = producer.stamps.iter().any(|s| s.table == table && (slot != 0 || s.offset > 0)
+                            && prior.evidence.slot == Some(DispatchSlot {offset:slot,vptr:Some(s.offset)}));
+                        if !same { return !pin || slot == 0 || prior.evidence.installed.is_some(); }
+                        !pin && !prior.compatible_subobject(table,slot,target)
+                    }
                 }) {
                 return Err(format!("invalid installed load conditions in {} at {:?}",self.entry,site.source));
             }

@@ -793,6 +793,28 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     assert_eq!(evidence["library"], dependency.name);
     assert_eq!(evidence["table"], format!("{:#x}", tables[0].base));
     assert!(evidence.get("store").is_none() && evidence.get("export").is_none());
+    assert_eq!(why["observations"][0]["site"]["targets"], serde_json::json!(site.targets));
+    let native = format!("dispatch.dll+0x1060 ({:#x})", method.1);
+    let placed = format!("{:#x}", site.targets[0].1);
+    let text = |args: &[&str]| {
+        let run = invoke(args);
+        assert!(run.status.success(), "{args:?} {}", String::from_utf8_lossy(&run.stderr));
+        String::from_utf8(run.stdout).expect("CLI text")
+    };
+    let pseudo = ["pe", &host, "--symbol", "virtual_call", "--root-only", "--index", &serial, "--format", "pseudo"];
+    for output in [
+        text(&["why", &serial, "--site", &pc]),
+        text(&["query", &serial, "--indirect-sites", "virtual_call"]),
+        text(&["query", &serial, "--function", "virtual_call"]),
+        text(&["query", &serial, "--function", &placed]),
+        text(&pseudo),
+    ] {
+        assert!(output.contains(&native) && !output.contains(&placed), "{output}");
+    }
+    let strict = [&pseudo[..], &["--pseudo-strict"]].concat();
+    let listing = text(&strict);
+    assert!(!listing.contains("corroborated ->") && !listing.contains(&native), "{listing}");
+    assert_eq!(listing, text(&strict));
     assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
     assert!(site.evidence.conditions.linked_library && !site.evidence.conditions.proved_receipt);
     assert!(caller.effects.unknown_call, "a structural candidate must not discharge an unknown call");
@@ -800,7 +822,9 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     for (flag, selector) in [("--callees", "virtual_call"), ("--callers", incoming.as_str())] {
         let mut output = Vec::new();
         linked.query(flag, Some(selector), &mut output)?;
-        assert!(String::from_utf8(output)?.contains("linked-library corroboration"));
+        let output = String::from_utf8(output)?;
+        assert!(output.contains("linked-library corroboration") && output.contains(&native)
+            && !output.contains(&placed), "{output}");
     }
     for (name, kind, stack) in [
         ("stack_call", ir_index::SiteKind::ComputedCall, true),
@@ -814,6 +838,7 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
             let mut output = Vec::new();
             linked.query(flag, Some(selector), &mut output)?;
             let output = String::from_utf8(output)?;
+            assert!(output.contains(&native) && !output.contains(&placed), "{output}");
             let edge = output.lines().find(|line| line.contains("linked-library corroboration")
                 && (flag == "--callees" || line.contains(name))).expect(&output);
             assert_eq!(edge.contains("ABI-conditional (stack frame)"), stack, "{edge}");
@@ -856,6 +881,62 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
         assert!(site.targets.is_empty() && site.evidence.linked_table.is_none(), "{name}: {site:?}");
     }
     assert!(!row(&linked, "reload").linked_initializers[0].placed);
+
+    // A discovery candidate may fall inside the placement window without
+    // being the dependency's validated slot target.
+    let mut mixed = linked;
+    let slot = linked_site(&mut mixed);
+    let caller = mixed.functions.iter_mut().find(|row| row.name == "virtual_call").expect("virtual caller");
+    let site = &mut caller.indirect_sites.as_mut().expect("sites")[slot];
+    let local = ir_analysis::Pc(0, site.targets[0].1 + 1);
+    site.targets.push(local);
+    site.evidence.linked_table = None;
+    caller.calls.push(ir_index::CallEdge { target: local, source: site.source.expect("source"),
+        kind: ir_index::EdgeKind::StaticCall, location: None, reads: None, args: vec![] });
+    let path = scratch.path("mixed.index");
+    mixed.write(fs::File::create(&path)?)?;
+    let cache = scratch.path("mixed.qidx");
+    ir_index::WorkspaceSession::write_query_cache(&path, &cache)?;
+    let raw = format!("{:#x}", local.1);
+    for output in [
+        text(&["why", &path, "--site", &pc]),
+        text(&["query", &path, "--indirect-sites", "virtual_call", "--all-witnesses"]),
+        text(&["query", &path, "--callees", "virtual_call"]),
+        text(&["pe", &host, "--symbol", "virtual_call", "--root-only", "--index", &path, "--format", "pseudo", "--verbose"]),
+    ] {
+        assert!(output.contains(&native) && output.contains(&raw) && !output.contains("dispatch.dll+0x1061"), "{output}");
+    }
+    for option in ["--callers", "--function"] {
+        let local = text(&["query", &path, option, &raw]);
+        assert!(local.contains(&raw) && !local.contains("dispatch.dll+0x1061"), "{local}");
+        let placed_text = text(&["query", &path, option, &placed]);
+        assert!(placed_text.contains(&native), "{placed_text}");
+        assert_eq!(local, text(&["query", &path, option, &raw, "--cache", &cache]));
+        assert_eq!(placed_text, text(&["query", &path, option, &placed, "--cache", &cache]));
+    }
+
+    // Even when a mixed row drops linked_table and no retained dispatch table
+    // survives, the IndirectLinked edge still identifies the linked target.
+    mixed.linked_dispatch.clear();
+    mixed.linked_dispatch_entries.clear();
+    for f in &mut mixed.functions {
+        for site in f.indirect_sites.iter_mut().flatten() {
+            site.evidence.linked_table = None;
+            site.evidence.linked_exports.clear();
+        }
+    }
+    let edge_path = scratch.path("mixed-edge-only.index");
+    mixed.write(fs::File::create(&edge_path)?)?;
+    let edge_cache = scratch.path("mixed-edge-only.qidx");
+    ir_index::WorkspaceSession::write_query_cache(&edge_path, &edge_cache)?;
+    for option in ["--callers", "--function"] {
+        let local_text = text(&["query", &edge_path, option, &raw]);
+        assert!(local_text.contains(&raw) && !local_text.contains("dispatch.dll+0x1061"), "{local_text}");
+        let placed_text = text(&["query", &edge_path, option, &placed]);
+        assert!(placed_text.contains(&native), "{placed_text}");
+        assert_eq!(local_text, text(&["query", &edge_path, option, &raw, "--cache", &edge_cache]));
+        assert_eq!(placed_text, text(&["query", &edge_path, option, &placed, "--cache", &edge_cache]));
+    }
     Ok(())
 }
 
@@ -966,6 +1047,10 @@ fn why_fresh(index: &str, pc: u64) -> Result<()> {
         let cli = String::from_utf8(cli.stdout)?;
         assert!(cli.contains("declared-contract") && cli.contains("factory_depth") && cli.contains("non_escape")
             && cli.contains("fresh_unaliased") && cli.contains("unrelated addresses"), "{cli}");
+        if format == "text" {
+            assert!(cli.contains("targets: [factory.dll+0x") && cli.contains("writer=factory.dll+0x")
+                && cli.contains("table=factory.dll+0x6000") && !cli.contains("0x7e0000"), "{cli}");
+        }
         let mut server = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["mcp", "--index", index])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
@@ -1078,6 +1163,12 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
             assert_eq!(site.evidence.fresh.as_ref().expect("fresh witness").depth, 1);
             assert_eq!(site.targets[0].1 - site.evidence.linked_exports[0].entry.1, 0x70);
             why_fresh(&path, site.source.expect("source").1)?;
+            let output = invoke(&["query", &path, "--function", "use_object"]);
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let text = String::from_utf8(output.stdout)?;
+            let witness = text.lines().find(|line| line.trim_start().starts_with("value-flow ")).expect(&text);
+            assert!(witness.contains(" -> factory.dll+") && witness.contains("table=factory.dll+0x6000")
+                && witness.contains("slot=factory.dll+") && !witness.contains("0x7e0000"), "{witness}");
             assert!(site.evidence.conditions.fresh_unaliased && site.evidence.conditions.stack_frame);
             let mut wrong_width = read(&path)?;
             let table = site.evidence.linked_exports[0].stamp.table;

@@ -269,6 +269,7 @@ pub(super) struct Shared<'a, 'i> {
     pub abi: &'a arch_common::Abi<'a>,
     pub image: Option<&'a ir_passes::ReadOnlyImage<'i>>,
     pub initial_data: Option<&'a ir_passes::ReadOnlyImage<'i>>,
+    pub bindings: codeptr::ImageBindings<'a>,
     pub entry: &'a dyn Fn(Address) -> bool,
     /// Whether a known entry starts at a PC in any execution context.
     pub entry_pc: &'a dyn Fn(u64) -> bool,
@@ -333,7 +334,7 @@ pub(super) fn collect(
     let dispatch = shared.dispatch.then(|| sources.get(&entry)).flatten()
         .map(|source| codeptr::DispatchContext { source, preserves_entry_vptr: shared.preserves_entry_vptr });
     let mut facts = if let Some(data) = shared.initial_data {
-        codeptr::collect_initialized(f, ranges, &cx, dispatch, data)
+        codeptr::collect_initialized(f, ranges, &cx, dispatch, data, shared.bindings)
     } else if let Some(dispatch) = dispatch {
         codeptr::collect_dispatch(f, ranges, &cx, dispatch)
     } else {
@@ -1258,7 +1259,9 @@ pub(super) fn join(
                 evidence: IndirectEvidence::default(),
             };
             if !jump.closed && let Some(&site) = jump.residual.and_then(|b| tail_sites.get(&b))
-                && (jump.targets.is_empty() || matches!(site.origin, None | Some(Origin::Slot { .. } | Origin::ParameterTable(_))))
+                && (jump.targets.is_empty() || site.forwarded && matches!(site.origin, Some(Origin::Constant(_) | Origin::Table { .. }))
+                    || matches!(site.origin, None | Some(Origin::Slot { .. } | Origin::ParameterTable(_)))
+                    || site.conditions.open_call_preservation && matches!(site.origin, Some(Origin::Table { .. })))
             {
                 row.source = row.source.or_else(|| item.sources.get(&site.block).copied());
                 row.evidence.conditions = site.conditions.into();
@@ -1270,6 +1273,21 @@ pub(super) fn join(
                 profile.tail_jumps += usize::from(matches!(site.origin,
                     Some(Origin::Field(_) | Origin::Slot { .. } | Origin::ParameterTable(_))));
                 let (kind, targets, location) = match &site.origin {
+                    Some(Origin::Constant(target)) if site.forwarded => {
+                        row.origin = SiteOrigin::Constant;
+                        row.reason = Some("guard_dispatch_register_forwarding".into());
+                        targets_seen.insert(*target);
+                        (Some(EdgeKind::IndirectAbi), Some(Rc::new(BTreeSet::from([*target]))), None)
+                    }
+                    Some(Origin::Table { location, targets, .. }) if site.conditions.open_call_preservation => {
+                        row.origin = SiteOrigin::TableRun;
+                        row.location = Some(location.base);
+                        row.reason = Some(if site.forwarded { "guard_dispatch_register_forwarding" }
+                            else { "candidates_not_exhaustive" }.into());
+                        tables.insert(*location);
+                        targets_seen.extend(targets.iter().copied());
+                        (Some(EdgeKind::IndirectAbi), Some(Rc::new(targets.iter().copied().collect())), Some(location.base))
+                    }
                     Some(Origin::Field(location)) => {
                         row.origin = SiteOrigin::Field;
                         row.location = Some(location.base);
@@ -1696,7 +1714,7 @@ pub(super) fn join(
     }).collect();
     profile.uncorroborated = uncorroborated.len();
     Joined { edges, targets: targets_seen, profile, records, uncorroborated, registry_checks: BTreeMap::new(), leaf_vtables: leaf_runs.entries,
-        callback_checks: BTreeMap::new(),
+        callback_checks: BTreeMap::new(), reserved_slots: BTreeMap::new(),
         prefixes: leaf_runs.tables, leaf_relays, losses: BTreeMap::new(), producers: BTreeMap::new() }
 }
 
@@ -1772,6 +1790,7 @@ pub(super) struct Joined {
     pub targets: BTreeSet<Address>,
     pub records: BTreeMap<Address, Vec<IndirectRecord>>,
     pub registry_checks: BTreeMap<Address, Vec<crate::ownership::RegistryCheck>>,
+    reserved_slots: BTreeMap<Address, BTreeSet<(u64,u16)>>,
     pub callback_checks: BTreeMap<Address, Vec<crate::ownership::CallbackCheck>>,
     uncorroborated: BTreeSet<(Address, BlockId)>,
     pub profile: IndirectProfile,
@@ -1791,6 +1810,9 @@ impl Joined {
             if !tainted(owner) { continue; }
             for site in sites {
                 site.evidence.receiver_scan = None;
+                if site.completeness == Completeness::Corroborated && site.origin == SiteOrigin::Constant {
+                    site.reason = Some("static_only_elf_reads".into());
+                }
                 if site.completeness == Completeness::Exhaustive {
                     site.completeness = Completeness::Corroborated;
                     site.reason = Some("static_only_elf_reads".into());
@@ -1828,6 +1850,57 @@ mod tests {
     ) -> Joined {
         super::join(None, collected, trampolines, entry, &|pc| entry(Address { context: ContextId(0), pc }),
             image, premises, &BTreeMap::new(), leaf_vtables, None)
+    }
+
+    #[test]
+    fn forwarded_tail_table_and_spilled_import_remain_conditional() {
+        let at = |pc| Address {context: ContextId(0),pc};
+        let owner = at(0x100);
+        let block = BlockId(0);
+        let location = Location {base:0x4000,stride:8,count:Some(2),bytes:8,big_endian:false};
+        let discovery = Discovered {
+            jumps:vec![DiscoveredJump {block:Some(block),proof:Default::default(),table:None,residual:Some(block),
+                source:Some(owner.into()),constant:false,closed:false,targets:BTreeSet::from([at(0x200)]),static_targets:BTreeSet::new()}],
+            ..Default::default()
+        };
+        let tail = IndirectSite {block,forwarded:true,transfer:Some(Transfer::Context(owner.context)),extension:None,
+            conditions:codeptr::Conditions {open_call_preservation:true,..Default::default()},
+            origin:Some(Origin::Table {location,targets:vec![at(0x200),at(0x300)],exhaustive:false})};
+        let spill = IndirectSite {block:BlockId(1),forwarded:false,transfer:tail.transfer,extension:None,
+            conditions:codeptr::Conditions {stack_frame:true,..Default::default()},origin:Some(Origin::Constant(at(0x8000)))};
+        let facts = Facts {tail_sites:vec![tail],sites:vec![spill],..Default::default()};
+        let mut items = BTreeMap::from([(owner,Collected {discovery,facts,sources:BTreeMap::new(),
+            writer_sources:BTreeMap::new(),callbacks:Default::default()})]);
+        let resolve = |items: &BTreeMap<_,_>| join(items,&Evaluations::new(&BTreeMap::new(),0),&|_| true,None,&|_| Default::default(),None);
+        let mut joined = resolve(&items);
+        assert_eq!(joined.records[&owner][0].reason.as_deref(),Some("guard_dispatch_register_forwarding"));
+        joined.restrict_static_only(|_| true);
+        let rows = &joined.records[&owner];
+        assert_eq!(rows[0].targets,[at(0x200).into(),at(0x300).into()]);
+        assert_eq!(rows[0].completeness,Completeness::Corroborated);
+        assert!(rows[0].evidence.conditions.open_call_preservation);
+        assert_eq!(joined.edges[&owner].iter().filter(|e| e.kind == EdgeKind::IndirectAbi).map(|e| e.target).collect::<Vec<_>>(),rows[0].targets);
+        assert_eq!(rows[1].reason.as_deref(),Some("static_only_elf_reads"));
+        assert_eq!(rows[1].completeness,Completeness::Corroborated);
+        assert!(!rows[1].evidence.conditions.open_call_preservation);
+
+        items.get_mut(&owner).expect("caller").facts.tail_sites[0].forwarded = false;
+        let ordinary = resolve(&items);
+        let row = &ordinary.records[&owner][0];
+        assert_eq!(row.reason.as_deref(),Some("candidates_not_exhaustive"));
+        assert_eq!(row.completeness,Completeness::Corroborated);
+        assert_eq!(row.targets,rows[0].targets);
+
+        let site = &mut items.get_mut(&owner).expect("caller").facts.tail_sites[0];
+        site.forwarded = true;
+        site.origin = Some(Origin::Constant(at(0x300)));
+        let forwarded = resolve(&items);
+        let row = &forwarded.records[&owner][0];
+        assert_eq!(row.reason.as_deref(),Some("guard_dispatch_register_forwarding"));
+        assert_eq!(row.completeness,Completeness::Corroborated);
+        assert_eq!(row.targets,[at(0x200).into(),at(0x300).into()]);
+        assert_eq!(row.evidence.derivation,Some(crate::TargetDerivation::Subset(vec![at(0x300).into()])));
+        assert!(forwarded.edges[&owner].iter().any(|e| e.kind == EdgeKind::IndirectAbi && e.target == at(0x300).into()));
     }
 
     #[test]
@@ -1917,7 +1990,7 @@ mod tests {
     fn trampoline_is_not_a_computed_argument_site() {
         let thunk = Address { context: ContextId(0), pc: 0x100 };
         let mut facts = Facts::default();
-        facts.sites.push(IndirectSite { block: BlockId(1), transfer: Some(Transfer::Trampoline(thunk)),
+        facts.sites.push(IndirectSite { forwarded: false, block: BlockId(1), transfer: Some(Transfer::Trampoline(thunk)),
             origin: None, extension: None, conditions: Default::default() });
         let mut code = Collected { facts, sources: BTreeMap::new(), writer_sources: BTreeMap::new(),
             discovery: Discovered::default(), callbacks: Default::default() };
@@ -1945,6 +2018,7 @@ mod tests {
         let block = BlockId(0);
         let facts = Facts {
             tail_sites: vec![IndirectSite {
+                forwarded: false,
                 block, transfer: Some(Transfer::Context(owner.context)), extension: None,
                 conditions: codeptr::Conditions { stack_frame: true, ..Default::default() },
                 origin: Some(Origin::Slot {
@@ -2048,6 +2122,7 @@ mod tests {
         let targets: Vec<Address> = (0..1024).map(|k| at(0x1_0000 + 4 * k)).collect();
         let location = Location { base: 0x0800_0000, stride: 4, count: Some(1024), bytes: 4, big_endian: false };
         let mut sites: Vec<IndirectSite> = (0..5).map(|n| IndirectSite {
+            forwarded: false,
             block: BlockId(n),
             transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Table { location, targets: targets.clone(), exhaustive: true }),
@@ -2056,6 +2131,7 @@ mod tests {
         }).collect();
         let late = at(0x9000);
         sites.push(IndirectSite { block: BlockId(5), transfer: Some(Transfer::Context(ContextId(0))), origin: Some(Origin::Constant(late)),
+            forwarded: false,
             extension: None, conditions: Default::default() });
         let sources = (0..6).map(|n| (BlockId(n), Pc::from(at(0x100 + 4 * u64::from(n))))).collect();
         let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, ..Facts::default() }, sources,
@@ -2073,6 +2149,7 @@ mod tests {
     fn site_inventory_keeps_bounded_constant_targets_without_source() {
         let at = |pc| Address { context: ContextId(0), pc };
         let site = |n: u32| IndirectSite {
+            forwarded: false,
             block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Constant(at(0x10_000 + 4 * u64::from(n)))), extension: None,
             conditions: Default::default(),
@@ -2099,6 +2176,7 @@ mod tests {
         let pattern = |n: u64| Location { base: 0x0200_0000 + 0x1_0000 * n, stride: 8, count: Some(4), bytes: 4, big_endian: false };
         let stores = (0..2048).map(|n| (Site::Inst(BlockId(0), n as usize), pattern(n), 0x100)).collect();
         let sites = (0..3000).map(|n| IndirectSite {
+            forwarded: false,
             block: BlockId(n),
             transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Field(Location::cell(0x0300_0000 + 4 * u64::from(n), 4, false))),
@@ -2130,6 +2208,7 @@ mod tests {
         let entry = |a: Address| code.contains(&a.pc);
         let access = ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
         let slot = |n: u32, offset, vptr| IndirectSite {
+            forwarded: false,
             block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Slot { offset, access, vptr, linked_table: None }), extension: None, conditions: Default::default(),
         };
@@ -2186,6 +2265,7 @@ mod tests {
         let entry = |a: Address| code.contains(&a.pc);
         let access = ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
         let slot = |n: u32, offset, vptr| IndirectSite {
+            forwarded: false,
             block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Slot { offset, access, vptr, linked_table: None }), extension: None, conditions: Default::default(),
         };
@@ -2334,6 +2414,7 @@ mod tests {
             }).collect();
             let facts = Facts {
                 sites: sites.iter().enumerate().map(|(n, &(offset, vptr, trampoline))| IndirectSite {
+                    forwarded: false,
                     block: BlockId(n as u32),
                     transfer: Some(if trampoline { Transfer::Trampoline(at(0x500)) } else { Transfer::Context(ContextId(0)) }),
                     origin: Some(Origin::Slot { offset, access, vptr, linked_table: None }), extension: None, conditions: Default::default(),
@@ -2449,6 +2530,7 @@ mod tests {
         let entry = mips(0xffff_ffff_8000_1000);
         let cell = Location::cell(0xffff_ffff_8030_0010, 4, true);
         let site = |signed| IndirectSite {
+            forwarded: false,
             block: BlockId(0),
             transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Field(cell)),
@@ -2492,10 +2574,10 @@ mod tests {
         let collected = BTreeMap::from([
             (use_fn, collect(Facts {
                 sites: vec![
-                    IndirectSite { block: BlockId(0), transfer, origin: Some(Origin::Field(cell)), extension: None, conditions: Default::default() },
-                    IndirectSite { block: BlockId(1), transfer, origin: Some(Origin::Constant(callback)), extension: None,
+                    IndirectSite { forwarded: false, block: BlockId(0), transfer, origin: Some(Origin::Field(cell)), extension: None, conditions: Default::default() },
+                    IndirectSite { forwarded: false, block: BlockId(1), transfer, origin: Some(Origin::Constant(callback)), extension: None,
                         conditions: codeptr::Conditions { open_call_preservation: true, stack_frame: false } },
-                    IndirectSite { block: BlockId(2), transfer, extension: None, conditions: Default::default(),
+                    IndirectSite { forwarded: false, block: BlockId(2), transfer, extension: None, conditions: Default::default(),
                         origin: Some(Origin::ParameterTable(codeptr::ParameterTable {
                             register: RegId(4), base_extension: None, offset: 0, stride: 4, arithmetic: AddressArithmetic::Native,
                             access: ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Big, align: 4 },
@@ -2548,6 +2630,7 @@ mod tests {
         let location = Location::cell(0x3000, 4, false);
         let stores = (0..=MAX_WRITERS_PER_SITE).map(|i| (Site::Inst(BlockId(0), i), location, 0x200 + 4 * i as u64)).collect();
         let sites = vec![IndirectSite { block: BlockId(1), origin: Some(Origin::Field(location)),
+            forwarded: false,
             transfer: Some(Transfer::Context(ContextId(0))), extension: None, conditions: Default::default() }];
         let collected = BTreeMap::from([(owner, Collected {
             facts: Facts { sites, stores, ..Facts::default() }, sources: BTreeMap::new(),
@@ -2581,6 +2664,7 @@ mod tests {
         let entry = |a: Address| code.contains(&a.pc);
         let access = ir_core::ast::Access { width: ir_core::ast::Width::B32, endian: ir_core::ast::Endian::Little, align: 4 };
         let slot = |n: u32, offset, vptr| IndirectSite {
+            forwarded: false,
             block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Slot { offset, access, vptr, linked_table: None }), extension: None, conditions: Default::default(),
         };

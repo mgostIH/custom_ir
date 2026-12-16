@@ -50,8 +50,9 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
   --index FILE                  Enrich brief/pseudo with matched index evidence (report only)
   --root-only                   Print only root bodies; with --index, do not lift nonroot bodies
-  --observed-vptr-stability     ELF/PE index: assume live installed vptrs survive imports and nonzero
-                                virtual calls; corroboration only, never exhaustive or fresh
+  --observed-vptr-stability     ELF/PE index: assume live installed vptrs survive imports and pinned
+                                non-cleanup virtual calls (slot zero only on secondary subobjects);
+                                corroboration only, never exhaustive or fresh
   --index-sat-indirect           Opt in to bounded SAT closure where static index discovery gets stuck.
                                 Requires a complete projection; targets may overapproximate execution
   --emit-ir                     Text: list the selected L1 before type inference. Report formats: include annotated IR

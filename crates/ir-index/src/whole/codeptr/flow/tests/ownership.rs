@@ -148,7 +148,7 @@ fn spilled_table_gets_the_actual_callers_metadata_word_only() -> Result<(), Stri
     let owner = at(0x100);
     let mut reader = collected();
     reader.sources.insert(BlockId(0), owner.into());
-    reader.facts.sites.push(IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+    reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
         conditions: Default::default(), extension: None, origin: None });
     let items = BTreeMap::from([(owner, reader), (at(0x200), collected()), (at(0x400), collected()), (at(0x500), collected())]);
     for overwrite in ["", "write_mem[bv8, le, align=1] %cell, 0:bv8"] {
@@ -217,7 +217,7 @@ fn recursive_register_callbacks_follow_only_the_forwarded_formal() -> Result<(),
         local(at(3), "%p: bv64 = read_reg[2, bv64]\ncall 0:bv32, %p, next\nnext: ret", &image)?,
     ];
     let world = test_world(&catalog, &image, &runs);
-    let site = IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(at(3).context)),
+    let site = IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(at(3).context)),
         conditions: Default::default(), extension: None, origin: Some(Origin::Parameter(RegId(2))) };
     let mut budget = MAX_SITE_WORK;
     let (targets, _, actuals) = world.forwarded_callback(at(3), &site, abi, &|_| true, &mut budget).expect("argument");
@@ -255,7 +255,7 @@ fn stack_argument_callbacks_are_callee_relative_and_not_shadow_space() -> Result
         ];
         let world = test_world(&catalog, &image, &runs);
         let observed = writers::Observed::build(&world, abi, &|a| a == at(0x400), &Default::default());
-        let site = IndirectSite { block: BlockId(u32::from(overwrite.starts_with("call"))), transfer: Some(Transfer::Context(at(2).context)),
+        let site = IndirectSite { forwarded: false, block: BlockId(u32::from(overwrite.starts_with("call"))), transfer: Some(Transfer::Context(at(2).context)),
             conditions: Default::default(), extension: None, origin: None };
         let result = observed.lookup(&world, at(2), &site);
         assert_eq!(result.is_some(), expected);
@@ -291,7 +291,7 @@ fn parameter_callback_requires_shared_object_not_same_offset() -> Result<(), Str
         ];
         let world = test_world(&catalog, &image, &runs);
         let observed = writers::Observed::build(&world, abi, &|a| a == at(0x400), &Default::default());
-        let site = IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+        let site = IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
             conditions: Default::default(), extension: None, origin: None };
         let result = observed.lookup(&world, owner, &site);
         assert_eq!(result.is_some(), reg == 1);
@@ -331,7 +331,7 @@ fn physical_join_rebases_both_field_and_writer_on_the_reader() -> Result<(),Stri
     let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.wire.entry),collected())).collect();
     let call = items.get_mut(&owner).expect("reader");
     call.sources.insert(BlockId(0),owner.into());
-    call.facts.sites.push(IndirectSite { block:BlockId(0),transfer:Some(Transfer::Context(owner.context)),
+    call.facts.sites.push(IndirectSite { forwarded: false, block:BlockId(0),transfer:Some(Transfer::Context(owner.context)),
         extension:None,conditions:Default::default(),origin:None });
     let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
         &|a| items.contains_key(&a),&|_| false,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
@@ -351,7 +351,7 @@ fn callback_cursor_discloses_the_premise_of_a_disjoint_store() -> Result<(), Str
     let image = ReadOnlyImage::new(&[])?;
     let runs = BTreeMap::new();
     let owner = at(1);
-    let site = IndirectSite { block: BlockId(1), transfer: Some(Transfer::Context(owner.context)),
+    let site = IndirectSite { forwarded: false, block: BlockId(1), transfer: Some(Transfer::Context(owner.context)),
         conditions: Default::default(), extension: None, origin: None };
     for (slot, conditional) in [("%spill", false), ("%fp", true)] {
         let catalog = [local(owner, &format!("
@@ -385,7 +385,7 @@ fn callback_cursor_discloses_the_premise_of_a_disjoint_store() -> Result<(), Str
 fn known_replacement_separates_callback_pointer_fields() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let runs = BTreeMap::new();
-    let site = IndirectSite { block:BlockId(0), transfer:Some(Transfer::Context(at(1).context)),
+    let site = IndirectSite { forwarded: false, block:BlockId(0), transfer:Some(Transfer::Context(at(1).context)),
         conditions:Default::default(), extension:None, origin:None };
     for cell in ["%receiver", "0x4000:bv64"] {
         for replaced in [false,true] {
@@ -410,7 +410,7 @@ fn known_replacement_separates_callback_pointer_fields() -> Result<(), String> {
 fn grounded_coordinates_beat_shape_and_distant_conflicts_veto_it() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let runs = BTreeMap::new();
-    let site = IndirectSite { block:BlockId(0), transfer:Some(Transfer::Context(at(3).context)),
+    let site = IndirectSite { forwarded: false, block:BlockId(0), transfer:Some(Transfer::Context(at(3).context)),
         conditions:Default::default(), extension:None, origin:None };
     let field = |offset,width| crate::ParamField { site:(0,0), register:1, offset, width, write:false,
         source:None, type_hint:Some(crate::FieldType::Ptr), guarded:false, guards:vec![], arithmetic:crate::AddressArithmetic::Native };
@@ -481,7 +481,7 @@ fn class_callback_requires_complete_membership_and_discloses_installation_condit
     let owner = at(3);
     let mut call = collected();
     call.sources.insert(BlockId(0), owner.into());
-    call.facts.sites.push(IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+    call.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
         conditions: Default::default(), extension: None, origin: None });
     let items = BTreeMap::from([(owner, call), (at(0x100), collected())]);
     for (competitor, saved, frame) in [(0, false, false), (0, true, false), (0, false, true),
@@ -581,7 +581,7 @@ fn wide_callbacks_keep_distinct_lanes_and_require_bound_store_facts() -> Result<
             let observed = writers::Observed::build(&world, abi, &known, &Default::default());
             for (offset, expected) in [(0, at(0x100)), (8, at(0x200))] {
                 let owner = at(3 + offset);
-                let site = IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+                let site = IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
                     conditions: Default::default(), extension: None, origin: global.then(||
                         Origin::Field(ir_analysis::codeptr::Location::cell(0x5000 + offset, 8, false))) };
                 let result = observed.lookup(&world, owner, &site);
@@ -638,7 +638,7 @@ fn literal_corroboration_keeps_select_alternatives_and_their_store_sites() -> Re
     let location = ir_analysis::codeptr::Location::cell(0x4000,8,false);
     let call = items.get_mut(&owner).expect("reader");
     call.sources.insert(BlockId(0),owner.into());
-    call.facts.sites.push(IndirectSite { block:BlockId(0), transfer:Some(Transfer::Context(owner.context)),
+    call.facts.sites.push(IndirectSite { forwarded: false, block:BlockId(0), transfer:Some(Transfer::Context(owner.context)),
         extension:None, conditions:Default::default(), origin:Some(Origin::Field(location)) });
     let writer = items.get_mut(&installer).expect("writer");
     let point = Site::Inst(BlockId(0),0);
@@ -699,7 +699,7 @@ fn parameter_table_copy_requires_one_intact_home_and_a_complete_immutable_read()
         let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.wire.entry),collected())).collect();
         let reader = items.get_mut(&at(0x100)).expect("reader");
         reader.sources.insert(BlockId(0),at(0x100).into());
-        reader.facts.sites.push(IndirectSite { block:BlockId(0),transfer:Some(Transfer::Context(ContextId(0))),
+        reader.facts.sites.push(IndirectSite { forwarded: false, block:BlockId(0),transfer:Some(Transfer::Context(ContextId(0))),
             extension:None, conditions:Default::default(),origin:Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000,8,false))) });
         let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
             &|a| items.contains_key(&a),&|_| false,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);
@@ -742,7 +742,7 @@ fn parameter_table_copy_requires_one_intact_home_and_a_complete_immutable_read()
 fn object_callback_checks_the_grounded_load_alignment() -> Result<(),String> {
     let image = ReadOnlyImage::new(&[])?;
     let runs = BTreeMap::new();
-    let site = IndirectSite { block:BlockId(0),transfer:Some(Transfer::Context(ContextId(0))),
+    let site = IndirectSite { forwarded: false, block:BlockId(0),transfer:Some(Transfer::Context(ContextId(0))),
         extension:None, conditions:Default::default(),origin:None };
     for (base,align,accepted) in [(0x4000,8,true),(0x4000,16,false),(0x4008,16,true)] {
         let catalog = [
@@ -799,7 +799,7 @@ fn conditional_copy_needs_a_completed_joint_invocation() -> Result<(),String> {
         let runs = BTreeMap::new();
         let world = test_world(&catalog,&image,&runs);
         let observed = writers::Observed::build(&world,abi,&|a| a == at(0x200),&transport.excluded_copies);
-        let site = IndirectSite { block:BlockId(0),transfer:Some(Transfer::Context(ContextId(0))),extension:None,
+        let site = IndirectSite { forwarded: false, block:BlockId(0),transfer:Some(Transfer::Context(ContextId(0))),extension:None,
             conditions:Default::default(),origin:Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000,8,false))) };
         assert_eq!(observed.lookup(&world,at(0x100),&site).is_some(),accepted,"{mode} {available} {oversized}");
         if mode == 7 {
@@ -830,7 +830,7 @@ fn rotated_record_copy_is_bound_to_the_actual_trampoline() -> Result<(),String> 
     let bytes = 0x201u32.to_le_bytes();
     let spans = [(0x6004,&bytes[..])];
     let image = ReadOnlyImage::new(&spans)?;
-    let site = IndirectSite { block:BlockId(0), transfer:Some(Transfer::Trampoline(thumb(0x800))),
+    let site = IndirectSite { forwarded: false, block:BlockId(0), transfer:Some(Transfer::Trampoline(thumb(0x800))),
         extension:None, conditions:Default::default(), origin:Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4004,4,false))) };
     for (rotated, mask, accepted) in [("%src","0xfffffffe",true),("%p","0xfffffffe",false),("%src","0xfffffc00",false)] {
         let mut reader = local_abi(thumb(0x100),"call 1:bv32, 0x800:bv32, out\nout: ret",abi)?;
@@ -878,7 +878,7 @@ fn third_pointer_in_256_bit_copy_survives_archive_and_query_cache() -> Result<()
     let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.wire.entry),collected())).collect();
     let call = items.get_mut(&owner).expect("reader");
     call.sources.insert(BlockId(0),owner.into());
-    call.facts.sites.push(IndirectSite { block:BlockId(0),transfer:Some(Transfer::Context(owner.context)),
+    call.facts.sites.push(IndirectSite { forwarded: false, block:BlockId(0),transfer:Some(Transfer::Context(owner.context)),
         extension:None, conditions:Default::default(),origin:Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000,8,false))) });
     let mut joined = super::super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
         &|a| items.contains_key(&a),&|_| false,Some(&image),&|_| Default::default(),&BTreeMap::new(),None,None);

@@ -1,7 +1,7 @@
 //! Index-only explanation. Never re-lift a second CFG to interpret a block ID.
 use super::*;
 use ir_analysis::codeptr::flow::Blocker;
-use ir_index::{Completeness, FlowLoss};
+use ir_index::{Completeness, FlowLoss, display::ReturnEncoding};
 
 pub(crate) fn premise(reason: Blocker) -> &'static str {
     match reason {
@@ -28,14 +28,15 @@ pub(crate) fn premise(reason: Blocker) -> &'static str {
 }
 
 pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site: &str,
-    trace: Option<&ir_index::trace::Trace>, verify: bool) -> Result<Value, String> {
+    trace: Option<&ir_index::trace::Trace>, verify: bool) -> Result<Report, String> {
     if verify && trace.is_none_or(|t| t.trace_version != ir_index::trace::VERSION) {
         return Err("--verify requires an ir-trace v2 capture".into());
     }
     let entry = target.map(|t| session.select_entry(t, None)).transpose()?;
     let snapshot = session.report_snapshot()?;
     let block = block_selector(site);
-    let pc = pc_selector(site).map(|p| ir_index::trace::Code::selector(&snapshot.header.semantic_contract.isa, p)).transpose()?;
+    let isa = &snapshot.header.semantic_contract.isa;
+    let pc = site_pc(isa, site)?;
     if entry.is_none() && block.is_some() { return Err("bbN needs a function selector".into()); }
     let mut matching = snapshot.functions.iter().filter(|f| entry.is_none_or(|e| f.entry == e))
         .flat_map(|f| f.indirect_sites.iter().flatten().map(move |row| (f, row)))
@@ -46,7 +47,18 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     let (function, row) = matching.next().ok_or_else(|| format!("no indexed indirect site at {site}"))?;
     if matching.next().is_some() { return Err(format!("ambiguous indirect site {site}; select a unique function and site")); }
     let loss = if row.completeness == Completeness::Open { FlowLoss::for_site(row, &function.flow_losses) } else { None };
-    let missing = loss.map(|l| premise(l.blocker));
+    let reasons = if row.completeness == Completeness::Open { function.site_rejections(row) } else { Vec::new() };
+    let encoding = if row.completeness == Completeness::Open { function.site_return_encoding(row) } else { None };
+    let missing = match encoding {
+        Some(ReturnEncoding::Native { link_bit: Some(true) }) =>
+            Some("Establish that the caller returns to Thumb mode (incoming link bit 1)."),
+        Some(ReturnEncoding::Native { link_bit: Some(false) }) =>
+            Some("Establish that the caller returns to ARM mode (incoming link bit 0)."),
+        Some(ReturnEncoding::Native { link_bit: None }) =>
+            Some("Prove the return frame is intact and the saved return address or link register is restored."),
+        Some(ReturnEncoding::Machine) => None,
+        None => loss.map(|l| premise(l.blocker)),
+    };
     let contract = &snapshot.header.semantic_contract;
     let library_for = |pc| contract.library_for(pc);
     let linked_table = row.evidence.linked_table.and_then(|table| {
@@ -118,18 +130,16 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             "This snapshot has no recorded value-flow derivation for the open site."
         } else { "Open and corroborated sites do not exclude other targets. The frontier is one conditional derivation, not a proof of reachability." }
     });
-    if row.completeness == Completeness::Open {
-        let reasons = function.site_rejections(row);
-        if !reasons.is_empty() { report["observations"][0]["first_rejections"] = json!(reasons); }
-    }
+    if !reasons.is_empty() { report["observations"][0]["first_rejections"] = json!(reasons); }
     if let Some(trace) = trace {
         let observation = &mut report["observations"][0];
         crate::trace_audit::explain(snapshot, trace, function.entry, row, observation, verify, loss)?;
-        if row.completeness == Completeness::Open && missing.is_none() && observation["trace_consistency"] == "open" {
+        if row.completeness == Completeness::Open && encoding.is_none() && missing.is_none() && observation["trace_consistency"] == "open" {
             observation["missing_premise"] = "Establish a static reaching definition for the observed transfer; no narrower derivation was recorded.".into();
         }
     }
-    Ok(report)
+    let linked_targets = ir_index::display::linked_targets(row, &function.calls, &snapshot.linked_dispatch).collect();
+    Ok(Report { body: report, encoding, linked_targets, shape_offsets: row.writer_uses_shape_offset() })
 }
 
 fn shape_view(ty: &str) -> Option<(usize, i64)> {

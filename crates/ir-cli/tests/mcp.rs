@@ -641,6 +641,137 @@ fn check_tools_export_ir_and_smt_prune_in_one_session() {
 }
 
 #[test]
+fn why_qualified_pcs_disambiguate_interworking_and_round_trip_through_mcp() {
+    use ir_index::{Completeness, FlowLoss, IndirectRecord, SiteKind, SiteOrigin};
+    let dir = TempDir::new();
+    let source = dir.join("interworking.index");
+    let index = Index { header: Header {
+        semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "gba", arch_gba::AAPCS.name,
+            ir_index::ImagePlacement::Cartridge { load_base: 0x1000 }),
+        ..Default::default()
+    }, functions: ["arm_body", "thumb_body"].into_iter().enumerate().map(|(ctx, name)| {
+        let entry = Pc(ctx as u32, 0x1000);
+        let source = Some(Pc(entry.0, 0x1010));
+        let kind = if ctx == 0 { SiteKind::IndirectJump } else { SiteKind::TrampolineCall };
+        let coordinate = Some(0x30004a0);
+        FunctionSummary { entry, name: name.into(), blocks: 1, ops: 2,
+            diagnostics: if ctx == 0 { vec!["return-site-encoding 0x1010/ctx0 conditional_link_bit=1".into()] } else { vec![] },
+            transitive_globals: ir_index::GlobalFootprint::unknown(),
+            indirect_sites: Some(vec![IndirectRecord { block: Some(0), source, kind, origin: SiteOrigin::Field,
+                completeness: Completeness::Open, location: coordinate, reason: None, targets: vec![], evidence: Default::default() }]),
+            flow_losses: vec![FlowLoss { source, block: Some(0), kind, owner: entry, at_block: Some(0), instruction: None,
+                blocker: ir_analysis::codeptr::flow::Blocker::MutableRegistrationLookup, coordinate,
+                receiver: None, field: None, publications: 0, callee: None, store: Some(Pc(entry.0, 0x1004)),
+                stack_interval: Some((0, 4)), budget: None }],
+            ..Default::default() }
+    }).collect(), ..Default::default() };
+    index.write(File::create(&source).expect("fixture index")).expect("write fixture");
+    let source = path_text(&source);
+    let mut mcp = Client::start(&["--index", source]);
+    for format in ["text", "json"] {
+        let cli = cli_output(&["why", source, "--entry", "0x1000/ctx1", "--site", "0x1010/ctx1", "--format", format]);
+        for (flag, target, site) in [("--function", "thumb_body", "bb0"), ("--symbol", "thumb_body", "0x1010"),
+            ("--function", "0x1000/ctx1", "0x1011"), ("--function", "thumb_body@0x1000/ctx1", "bb0")] {
+            assert_eq!(cli, cli_output(&["why", source, flag, target, "--site", site, "--format", format]));
+        }
+        let upper = cli_output(&["why", source, "--site", "0X1010/ctx1", "--format", format]);
+        assert_eq!(cli, upper);
+        let targetless = json!({"kind":"indirect_site","site":"0X1010/ctx1","format":format});
+        assert_tool_bytes(&mcp.tool("explain_why", targetless, false), &upper);
+        let args = json!({"kind":"indirect_site","target":"0x1000/ctx1","site":"0x1010/ctx1","format":format});
+        assert_tool_bytes(&mcp.tool("explain_why", args, false), &cli);
+        let query = cli_output(&["query", source, "--function", "thumb_body", "--format", format]);
+        assert_tool_bytes(&mcp.tool("query_function", json!({"selector":"thumb_body","format":format}), false), &query);
+        if format == "json" {
+            let why: Value = serde_json::from_str(&cli).expect("why JSON");
+            let mut query: Value = serde_json::from_str(&query).expect("query JSON");
+            let function: FunctionSummary = serde_json::from_value(query["function"].take()).expect("structured query row");
+            let loss = &why["observations"][0]["frontier"];
+            assert_eq!(loss, &json!(function.flow_losses[0]));
+            assert_eq!(loss["owner"], json!([1,0x1000]));
+            assert_eq!(loss["coordinate"], 0x30004a0);
+        } else {
+            for text in [cli, query] {
+                for field in ["owner=0x1000/ctx1", "source=0x1010/ctx1", "store=0x1004/ctx1", "coordinate=0x30004a0"] {
+                    assert!(text.contains(field), "{text}");
+                }
+                assert!(!text.contains("0x4/ctx0"), "stack interval was printed as a PC: {text}");
+            }
+        }
+    }
+    let arm = cli_output(&["why", source, "--site", "0x1010/ctx0"]);
+    assert!(arm.contains("arm_body") && arm.contains("native_return_encoding")
+        && arm.contains("Thumb mode (incoming link bit 1)") && !arm.contains("restored"), "{arm}");
+    let arm: Value = serde_json::from_str(&cli_output(&["why", source, "--site", "0x1010/ctx0", "--format", "json"])).expect("ARM explanation");
+    assert_eq!(arm["observations"][0]["site"]["kind"], "indirect_jump");
+    assert!(arm["observations"][0]["missing_premise"].as_str().expect("conditional mode premise").contains("link bit 1"));
+    for target in ["0x1000/ctx+1", "thumb_body@0x1000/ctx+1", "08000001/ctx0", "0x1000/ctx1/ctx0",
+        "+1000/ctx+1", "+08000001/ctx0", "+1000", "thumb_body@+1000/ctx1", "-0x1000/ctx0"] {
+        for flag in ["--function", "--symbol", "--entry"] {
+            let run = eval_elf::invoke(&["why", source, flag, target, "--site", "bb0"]);
+            let message = if flag == "--entry" { "invalid entry address" } else { "invalid why function coordinate" };
+            assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains(message), "{flag} {target}: {run:?}");
+        }
+        let args = json!({"kind":"indirect_site","target":target,"site":"bb0"});
+        assert_eq!(mcp.request("tools/call",json!({"name":"explain_why","arguments":args}))["error"]["code"], -32602);
+    }
+    for (entry, site, message) in [("0x1000", "bb0", "ambiguous function"),
+        ("0x1000/ctx1", "0x1010/ctx0", "no indexed indirect site"),
+        ("0x1000/ctx1", "0x1011/ctx1", "no indexed indirect site"),
+        ("0x1000/ctx1", "0x1011/ctx0", "no indexed indirect site")] {
+        let run = eval_elf::invoke(&["why", source, "--entry", entry, "--site", site]);
+        assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains(message), "{run:?}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn why_machine_return_keeps_frontier_without_fallback_and_escapes_receiver() {
+    use ir_index::{Completeness, FlowLoss, IndirectRecord, SiteKind, SiteOrigin};
+    let dir = TempDir::new();
+    let (path, trace) = (dir.join("return.index"), dir.join("return.trace"));
+    let sha = "a".repeat(40);
+    let entry = Pc(0, 0x1000);
+    let pc = Pc(0, 0x1010);
+    let kind = SiteKind::IndirectJump;
+    let receiver = "entry:r1\n    value-flow-open kind=fake";
+    let index = Index { header: Header {
+        semantic_contract: ir_index::SemanticContract::new(&sha, "x86", "sysv", Default::default()),
+        ..Default::default()
+    }, functions: vec![FunctionSummary {
+        entry, name: "returning".into(), blocks: 1, ops: 2, machine_returns: 1, machine_return_sites: vec![pc],
+        diagnostics: vec![format!("return-site-encoding {pc} return-reject escaping_return_slot")],
+        transitive_globals: ir_index::GlobalFootprint::unknown(),
+        indirect_sites: Some(vec![IndirectRecord { block: Some(0), source: Some(pc), kind, origin: SiteOrigin::Unclassified,
+            completeness: Completeness::Open, location: None, reason: None, targets: vec![], evidence: Default::default() }]),
+        flow_losses: vec![FlowLoss { source: Some(pc), block: Some(0), kind, owner: entry, at_block: Some(0), instruction: None,
+            blocker: ir_analysis::codeptr::flow::Blocker::UnresolvedReceiver, coordinate: None,
+            receiver: Some(receiver.into()), field: None, publications: 0, callee: None, store: None,
+            stack_interval: None, budget: None }],
+        ..Default::default()
+    }], ..Default::default() };
+    index.write(File::create(&path).expect("fixture index")).expect("write fixture");
+    fs::write(&trace, json!({"trace_version":2,"image_sha1":sha,"module_base":0,"records":[
+        {"kind":"edge","src_rva":pc.1,"dst_rva":0x1050,"edge_kind":"indirect_jump","count":1}
+    ]}).to_string()).expect("return trace");
+    let (path, trace) = (path_text(&path), path_text(&trace));
+    for args in [&["--function", "returning"][..], &["--open-breakdown", "--by-loss"]] {
+        let text = cli_output(&[&["query", path][..], args].concat());
+        assert!(text.contains(r#"receiver="entry:r1\n    value-flow-open kind=fake""#) && !text.contains(receiver), "{text}");
+    }
+    for flags in [&[][..], &["--trace", trace, "--trace-base", "0x0"]] {
+        let args = [&["why", path, "--site", "0x1010"][..], flags].concat();
+        let text = cli_output(&args);
+        assert!(text.contains("machine_return") && text.contains("Frontier:") && !text.contains("Required:"), "{text}");
+        let report: Value = serde_json::from_str(&cli_output(&[args.as_slice(), &["--format", "json"]].concat())).expect("why JSON");
+        let row = &report["observations"][0];
+        assert!(row["missing_premise"].is_null(), "{row}");
+        assert_eq!(row["frontier"]["receiver"], receiver);
+        if !flags.is_empty() { assert_eq!(row["trace_consistency"], "open"); }
+    }
+}
+
+#[test]
 fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
     let dir = TempDir::new();
     let (elf, index, cache) = (dir.join("call.elf"), dir.join("call.index"), dir.join("call.qidx"));
@@ -722,7 +853,7 @@ fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
     function.flow_losses[0].block = None;
     archive.write(File::create(index).expect("index")).expect("write folded site");
     let folded = cli_output(&["why","--indirect-site","--index",index,"--site","0x401180","--format","text"]);
-    assert!(folded.contains("folded @ 0x401180:"));
+    assert!(folded.contains("folded @ 0x401180/ctx0:"));
     let mut client = Client::start(&["--index",index]);
     let args = json!({"kind":"indirect_site","site":"0x401180","format":"text"});
     assert_tool_bytes(&client.tool("explain_why", args, false), &folded);
@@ -814,14 +945,15 @@ fn folded_machine_calls_do_not_change_trace_keys_or_pass_a_false_threshold() {
     let target = Pc(0,0x200);
     let site = ir_index::IndirectRecord { source:Some(pc),block:Some(0),kind:ir_index::SiteKind::ComputedCall,
         origin:ir_index::SiteOrigin::Constant,completeness:ir_index::Completeness::Exhaustive,
-        location:None,reason:None,targets:vec![target],evidence:Default::default() };
+        location:None,reason:None,targets:vec![target],
+        evidence:ir_index::IndirectEvidence { derivation:Some(ir_index::TargetDerivation::FoldedCall),..Default::default() } };
     let archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha,"x86","sysv",
         ir_index::ImagePlacement::Elf64 { mode:ir_index::ElfPlacement::PositionIndependent,load_base:0,
             relro:ir_index::RelroModel::NotAssumed,pltgot:ir_index::PltGotModel::BoundPltMutableResolverSlots }), ..Default::default() },
         functions: vec![FunctionSummary { entry:owner,name:"owner".into(),blocks:2,ops:3,
             calls:vec![ir_index::CallEdge { source:pc,target,kind:ir_index::EdgeKind::Direct,reads:None,location:None,args:vec![] }],
             call_facts:ir_index::trace::CallFacts { direct:vec![(0,target,Some(pc))],..Default::default() },
-            indirect_sites:Some(vec![site.clone(),ir_index::IndirectRecord { source:None,block:Some(1),..site }]),
+            indirect_sites:Some(vec![site.clone(),ir_index::IndirectRecord { source:None,block:Some(1),evidence:Default::default(),..site }]),
             transitive_globals:ir_index::GlobalFootprint::unknown(),..Default::default() },
             FunctionSummary { entry:target,name:"callee".into(),blocks:1,ops:1,..Default::default() }], ..Default::default() };
     archive.write(File::create(&index).expect("index")).expect("folded index");
@@ -1346,6 +1478,7 @@ fn lifecycle_and_queries_match_between_archive_and_qidx() {
     let index = Index::read(BufReader::new(File::open(&archive).expect("archive"))).expect("archive index");
     let semantic = &index.header.semantic_contract;
     let metadata = json!({"sha1":semantic.sha1,"isa":semantic.isa,"abi":semantic.abi,"view":semantic.view.as_str(),
+        "observed_vptr_stability":false,
         "contracts_sha256":ir_index::display::contracts_sha256(&index.header).expect("contract digest"),
         "contracts_count":index.header.contracts.len()});
     let mut full = metadata.clone();
@@ -1503,6 +1636,17 @@ fn open_breakdown_by_loss_and_why_separate_native_returns_without_image_bytes() 
         let cli = cli_output(&["why", source, "--site", "0x401183", "--format", format]);
         assert!(cli.contains("return-reject escaping_return_slot") && cli.contains("seed=pointer_store") && cli.contains("pc=0x401180"), "{cli}");
         assert_tool_bytes(&cached.tool("explain_why", json!({"kind":"indirect_site","site":"0x401183","format":format}), false), &cli);
+        let jump = cli_output(&["why", source, "--site", "0x401150", "--format", format]);
+        assert_tool_bytes(&archive.tool("explain_why", json!({"kind":"indirect_site","site":"0x401150","format":format}), false), &jump);
+        assert!(jump.contains("Establish the receiver") && !jump.contains("native_return_encoding"), "{jump}");
+        assert!(!cli.contains("Establish the receiver") && cli.contains("link register"), "{cli}");
+        if format == "text" {
+            assert!(cli.contains("kind=native_return_encoding") && cli.contains("Required: Prove the return frame"), "{cli}");
+        } else {
+            let why: Value = serde_json::from_str(&cli).expect("why JSON");
+            assert_eq!(why["observations"][0]["site"]["kind"], "indirect_jump");
+            assert_eq!(why["observations"][0]["frontier"]["source"], json!([0, 0x401183]));
+        }
     }
     archive.finish();
     cached.finish();
@@ -1704,7 +1848,8 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
         assert_eq!(client.request("tools/call", params)["error"]["code"], -32602);
     }
     let metadata = json!({"sha1":header.semantic_contract.sha1,"isa":"x86","abi":"sysv",
-        "view":"canonical","contracts_sha256":ir_index::display::contracts_sha256(&header).expect("contract digest"),"contracts_count":1});
+        "view":"canonical","observed_vptr_stability":false,
+        "contracts_sha256":ir_index::display::contracts_sha256(&header).expect("contract digest"),"contracts_count":1});
     assert_eq!(client.tool("index_stats", json!({}), false)["metadata"]["contracts"], json!(["test index contract"]));
     for (selector, message) in [("missing", "missing"), ("ambiguous", "ambiguous")] {
         let failed = client.tool("query_function", json!({"selector":selector}), true);
@@ -4047,6 +4192,16 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
             let response = client.request("tools/call", json!({"name":name,"arguments":arguments}));
             assert_eq!(response["error"]["code"], -32602, "{response}");
         }
+        client.finish();
+    }
+    {
+        let mut client = Client::start(&["--index", path]);
+        let list = client.request("tools/list", json!({}));
+        let why = list["result"]["tools"].as_array().expect("tools").iter()
+            .find(|t| t["name"] == "explain_why").expect("explain_why tool");
+        let targetless = why["inputSchema"]["oneOf"].as_array().expect("oneOf").iter()
+            .find(|alt| alt["properties"]["site"]["pattern"].is_string()).expect("targetless site pattern");
+        assert_eq!(targetless["properties"]["site"]["pattern"], "^0[xX][0-9a-fA-F]+(?:/ctx[0-9]+)?$");
         client.finish();
     }
     let mut capped = Client::start(&["--index", path, "--max-output-bytes", "20"]);

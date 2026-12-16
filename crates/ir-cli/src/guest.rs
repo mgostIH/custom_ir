@@ -20,6 +20,10 @@ pub(super) struct Input {
 }
 
 impl Input {
+    pub(super) fn set_target(&mut self, target: String) -> Result<(), String> {
+        assign(&mut self.target, target, "--symbol/--entry")
+    }
+
     pub(super) fn take(&mut self, flag: &str, args: &mut Peekable<impl Iterator<Item = String>>) -> Result<bool, String> {
         let optional_path = |args: &mut Peekable<_>| {
             if args.peek().is_some_and(|s: &String| !s.starts_with("--")) { args.next() } else { None }
@@ -31,11 +35,11 @@ impl Input {
             }
             "--checkout" => assign(&mut self.checkout, value(flag, args)?, flag)?,
             "--project" => assign(&mut self.project, value(flag, args)?, flag)?,
-            "--symbol" => assign(&mut self.target, value(flag, args)?, "--symbol/--entry")?,
+            "--symbol" => self.set_target(value(flag, args)?)?,
             "--entry" => {
                 let addr = value(flag, args)?;
                 let pc = image_bytes::parse_address(&addr).ok_or_else(|| format!("invalid entry address {addr:?}"))?;
-                assign(&mut self.target, format!("{pc:#x}"), "--symbol/--entry")?;
+                self.set_target(format!("{pc:#x}"))?;
             }
             "--ram" => self.settings.ordinary_ram = true,
             "--private-stack" => self.settings.private_stack = true,

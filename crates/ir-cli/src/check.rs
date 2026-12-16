@@ -309,7 +309,7 @@ impl Subject<'_, '_> {
     pub(super) fn resolve_query_block(&self, text: &str, abi: &arch_common::Abi<'_>) -> Result<BlockId, String> {
         let function = self.prepared.function();
         if text.starts_with("0x") {
-            return pc_site(&self.provenance, self.prepared.facts(), number(text, "PC")?).map(|(block, _)| block);
+            return pc_site(&self.provenance, self.prepared.facts(), ir_index::trace::Code(number(text, "PC")?, None)).map(|(block, _)| block);
         }
         let frame = if text == "return" && self.prepared.frame().is_none() {
             Some(ir_analysis::frame::recover_with_contract(function, abi, FrameContract::StrictFlatMemory)?)
@@ -1677,7 +1677,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
             Query::Reach(at_text) => {
                 let (at, site) = if at_text.starts_with("0x") {
                     let pc = number(at_text, "PC")?;
-                    let (at, site) = pc_site(&subject.provenance, facts, pc)?;
+                    let (at, site) = pc_site(&subject.provenance, facts, ir_index::trace::Code(pc, None))?;
                     if aligned { check_alignment_at(&scope, [site])?; }
                     if let Some(d) = &mut data { d["pc"] = json!(format!("{pc:#x}")); }
                     (at, site)
@@ -2127,10 +2127,12 @@ fn append_reachability(
     }
 }
 
-fn pc_site(provenance: &Provenance, facts: &ir_analysis::value::ValueAnalysis, pc: u64) -> Result<(BlockId, Site), String> {
+pub(super) fn pc_site(provenance: &Provenance, facts: &ir_analysis::value::ValueAnalysis,
+    selector: ir_index::trace::Code) -> Result<(BlockId, Site), String> {
+    let pc = selector.0;
     let mut matching = BTreeMap::new();
     for (&site, bundle) in provenance {
-        if !bundle.iter().any(|source| source.address.pc == pc) { continue; }
+        if !bundle.iter().any(|source| selector.matches(source.address.into())) { continue; }
         let at = match site { Site::Inst(at, _) | Site::Term(at) => at };
         // Site orders instructions before terminators; keep the earliest within a block.
         matching.entry(at).or_insert(site);
@@ -2337,7 +2339,7 @@ fn reach_seed(options: &Options<'_>, subject: &Subject<'_, '_>, target: &str, w:
 pub(super) fn replay_seed(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>, target: &str,
     witness: &Witness, max_steps: usize) -> Result<(), String> {
     let site = if target.starts_with("0x") {
-        pc_site(&subject.provenance, subject.prepared.facts(), number(target, "PC")?)?.1
+        pc_site(&subject.provenance, subject.prepared.facts(), ir_index::trace::Code(number(target, "PC")?, None))?.1
     } else {
         Site::Term(subject.resolve_query_block(target, abi)?)
     };

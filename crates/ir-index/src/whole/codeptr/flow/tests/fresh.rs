@@ -737,7 +737,7 @@ fn raw_nullable_phi_dispatch_reaches_resolution_without_a_receiver_slice() -> Re
         }
         let mut reader = collected();
         reader.sources.insert(block, owner.into());
-        reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(owner.context)),
+        reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(owner.context)),
             conditions: Default::default(), extension: None, origin: None });
         reader.facts.table_stores.push((Site::Inst(BlockId(1), 1), 0x4000));
         let items = BTreeMap::from([(owner, reader), (method, collected())]);

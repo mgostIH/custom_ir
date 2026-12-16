@@ -123,7 +123,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 label: &executable::label(Kind::Elf, mxcsr), target: Target::X86, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly },
                 decode_admission: scoped.then_some(super::DecodeAdmission { ranges: &code, scopes: &scopes,
-                    numeric_readonly: numeric.as_deref(), elf: Some(image) }),
+                    numeric_readonly: numeric.as_deref(), elf: Some(image), ..Default::default() }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| executable::elf_start(image, at),
                 local_tables: Some(LocalTables {

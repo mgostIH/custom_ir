@@ -45,6 +45,8 @@ struct DecodeAdmission<'a> {
     scopes: &'a [(ir_analysis::Pc, u64, u64)],
     numeric_readonly: Option<&'a [(u64, &'a [u8])]>,
     elf: Option<&'a crate::elf::Executable>,
+    guard_dispatch: Option<u64>,
+    initial_thunk: Option<ir_index::whole::InitialThunk<'a>>,
 }
 
 impl<'a> DecodeAdmission<'a> {

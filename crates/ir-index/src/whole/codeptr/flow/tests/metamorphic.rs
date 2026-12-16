@@ -77,7 +77,7 @@ fn spill_and_object_layouts_preserve_only_intact_dispatch_evidence() -> Result<(
                     let mut reader = collected();
                     let block = BlockId(0);
                     reader.sources.insert(block, owner.into());
-                    reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(owner.context)),
+                    reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(owner.context)),
                         conditions: Default::default(), extension: None, origin: None });
                     let stamp = Site::Inst(block, 10 + usize::from(!before.is_empty()));
                     reader.facts.table_stores.push((stamp, 0x4000));

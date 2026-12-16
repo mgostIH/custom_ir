@@ -1,6 +1,87 @@
 use std::fmt;
 
-use crate::{Header, ObjectName};
+use crate::{Header, ObjectName, SemanticContract};
+use ir_analysis::Pc;
+
+/// Keep the boundaries between fields visible even for user-supplied labels.
+pub fn text_token(text: &str) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |out| {
+        if text.is_empty() || text.chars().any(|c| c.is_control() || matches!(c, '=' | ',' | '{' | '}' | '[' | ']' | '"' | '\\')) {
+            write!(out, "{text:?}")
+        } else { out.write_str(text) }
+    })
+}
+
+/// A discovery union can combine ordinary host candidates with a linked
+/// dispatch. Only attribute the exact edge or validated table word to the DLL.
+pub fn linked_targets<'a>(site: &'a crate::IndirectRecord, calls: &'a [crate::CallEdge],
+    tables: &'a [crate::DispatchTable]) -> impl Iterator<Item = Pc> + 'a {
+    let evidence = &site.evidence;
+    let edges = site.source.filter(|_| evidence.conditions.linked_library).into_iter().flat_map(move |source| {
+        calls.iter().filter(move |edge| edge.source == source && edge.kind == crate::EdgeKind::IndirectLinked)
+            .map(|edge| edge.target)
+    });
+    let slots = evidence.linked_table.into_iter().chain(evidence.linked_exports.iter().map(|e| e.stamp.table))
+        .filter_map(move |base| crate::dispatch::layout(tables, base)?.slot(evidence.slot?.offset));
+    edges.chain(slots).filter(|pc| site.targets.binary_search(pc).is_ok())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReturnEncoding {
+    Machine,
+    Native { link_bit: Option<bool> },
+}
+
+impl ReturnEncoding {
+    pub fn label(self) -> &'static str {
+        match self { Self::Machine => "machine_return", Self::Native { .. } => "native_return_encoding" }
+    }
+}
+
+/// A display coordinate, never a new address in the indexed program.
+#[derive(Clone, Copy)]
+pub struct LinkedAddress<'a> {
+    pub name: &'a str,
+    pub rva: u64,
+    pub va: u64,
+}
+
+impl fmt::Display for LinkedAddress<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}+{:#x} ({:#x})", text_token(self.name), self.rva, self.va)
+    }
+}
+
+impl LinkedAddress<'_> {
+    pub fn pc(self, context: u32) -> impl fmt::Display {
+        fmt::from_fn(move |out| {
+            write!(out, "{self}")?;
+            if context != 0 { write!(out, "/ctx{context}")?; }
+            Ok(())
+        })
+    }
+}
+
+/// Only the placed image extent, not the unused part of its window, has a native VA.
+pub fn linked_address(contract: &SemanticContract, address: u64) -> Option<LinkedAddress<'_>> {
+    let library = contract.library_for(address)?;
+    let rva = address - library.placement.window;
+    Some(LinkedAddress { name: &library.name, rva, va: library.placement.start + rva })
+}
+
+pub fn pc(contract: Option<&SemanticContract>, pc: Pc) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |out| {
+        if let Some(link) = contract.and_then(|c| linked_address(c, pc.1)) {
+            write!(out, "{}", link.pc(pc.0))
+        } else { write!(out, "{pc}") }
+    })
+}
+
+#[test]
+fn linked_pc_keeps_context_and_escapes_control_characters() {
+    let link = LinkedAddress { name: "shared\nlib\t\u{1b}", rva: 0x40, va: 0x2040 };
+    assert_eq!(link.pc(1).to_string(), r#""shared\nlib\t\u{1b}"+0x40 (0x2040)/ctx1"#);
+}
 
 /// Human-facing JSON retains numeric small values but never rounds a wide
 /// address through a consumer's IEEE-754 number representation.

@@ -348,10 +348,9 @@ mod tests {
 
     fn answer(runs: Runs, owner: Address, item: &Collected, index: u64) -> Option<Address> {
         let access = Access { width: Width::B64, endian: Endian::Little, align: 8 };
-        let site = IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+        let site = IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
             extension: None, conditions: Default::default(),
-            origin: Some(Origin::Slot { offset: (index * 8) as i64, vptr: Some(0), access, linked_table: None }),
-        };
+            origin: Some(Origin::Slot { offset: (index * 8) as i64, vptr: Some(0), access, linked_table: None }), };
         runs.answer(owner, item, &site, index, Default::default(), None).map(|answer| answer.target)
     }
 
@@ -367,10 +366,8 @@ mod tests {
         for (i, offset) in [8, 16, 32].into_iter().enumerate() {
             let block = BlockId(i as u32);
             reader.dispatch_receivers.push((block, DispatchReceiver::Entry, Default::default()));
-            reader.sites.push(IndirectSite {
-                block, transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
-                extension: None, origin: Some(Origin::Slot { offset, vptr: Some(0), access, linked_table: None }),
-            });
+            reader.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
+            extension: None, origin: Some(Origin::Slot { offset, vptr: Some(0), access, linked_table: None }), });
         }
         let reader = collected(owner, reader);
         let words = [owner, thunk, later, invalid, later];
@@ -443,11 +440,9 @@ mod tests {
         let (a, b) = (0x1000, 0x2000);
         let thunk_code = [0x48, 0x8b, 0x01, 0xff, 0x60, 0x08];
         let mut reader = dispatcher(owner);
-        reader.facts.sites.push(IndirectSite {
-            block: BlockId(0), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
-            extension: None, origin: Some(Origin::Slot { offset: 8, vptr: Some(0), linked_table: None,
-                access: Access { width: Width::B64, endian: Endian::Little, align: 8 } }),
-        });
+        reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
+        extension: None, origin: Some(Origin::Slot { offset: 8, vptr: Some(0), linked_table: None,
+            access: Access { width: Width::B64, endian: Endian::Little, align: 8 } }), });
         let known = |entry| entry == owner || entry == catalog;
         let known_pc = |pc| known(at(pc));
         let base_table = [owner.pc, thunk.pc].map(u64::to_le_bytes).concat();
@@ -525,10 +520,8 @@ mod tests {
         let table = 0x1000;
         let mut reader = installer(&[table]);
         let access = Access { width: Width::B64, endian: Endian::Little, align: 8 };
-        reader.facts.sites.push(IndirectSite {
-            block: BlockId(0), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
-            extension: None, origin: Some(Origin::Slot { offset: 8, access, vptr: Some(0), linked_table: None }),
-        });
+        reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
+        extension: None, origin: Some(Origin::Slot { offset: 8, access, vptr: Some(0), linked_table: None }), });
         // Supply distinct answers to the catalog scan and structural leaf scan.
         let bytes = [owner.pc, catalog.pc].map(u64::to_le_bytes).concat();
         let spans = [(table, bytes.as_slice())];
@@ -547,13 +540,11 @@ mod tests {
             &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
         assert_eq!(joined(reader.clone()).records[&owner][0].targets, [leaf.into(), catalog.into()]);
 
-        reader.facts.sites.push(IndirectSite {
-            block: BlockId(1), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
-            extension: None, origin: Some(Origin::Table {
-                location: Location::cell(0x8000, 8, false), exhaustive: true,
-                targets: (0..MAX_FUNCTION_EDGES as u64 - 1).map(|i| at(0x10000 + i)).collect(),
-            }),
-        });
+        reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(1), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
+        extension: None, origin: Some(Origin::Table {
+            location: Location::cell(0x8000, 8, false), exhaustive: true,
+            targets: (0..MAX_FUNCTION_EDGES as u64 - 1).map(|i| at(0x10000 + i)).collect(),
+        }), });
         let capped = joined(reader);
         let row = &capped.records[&owner][0];
         assert_eq!(row.targets, [catalog.into()]);
@@ -699,13 +690,11 @@ mod tests {
                     assert!(edges.iter().any(|e| e.target == other.into() && e.kind == EdgeKind::IndirectTableRun));
                     assert!(edges.iter().any(|e| e.target == leaf.into() && e.kind == EdgeKind::IndirectAbi));
                     let mut crowded = items.clone();
-                    crowded.get_mut(&owner).ok_or("missing reader")?.facts.sites.push(IndirectSite {
-                        block: BlockId(3), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
-                        extension: None, origin: Some(Origin::Table {
-                            location: Location::cell(0x8000, 8, false), exhaustive: true,
-                            targets: (0..MAX_FUNCTION_EDGES as u64 - 3).map(|i| at(0x10000 + i)).collect(),
-                        }),
-                    });
+                    crowded.get_mut(&owner).ok_or("missing reader")?.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(3), transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(),
+                    extension: None, origin: Some(Origin::Table {
+                        location: Location::cell(0x8000, 8, false), exhaustive: true,
+                        targets: (0..MAX_FUNCTION_EDGES as u64 - 3).map(|i| at(0x10000 + i)).collect(),
+                    }), });
                     let capped = super::super::join(None, &crowded, &evaluations, &|a| a == owner || a == other,
                         &|pc| pc == owner.pc || pc == other.pc, Some(&image),
                         &|_| Default::default(), &BTreeMap::new(), Some(loader), None);

@@ -258,6 +258,8 @@ pub struct Discovery {
     /// At least one successful substitution in this discovery (including
     /// earlier recovery rounds) used a word outside the numeric image.
     pub static_only_reads: bool,
+    /// Direct read-to-write provenance for the final canonical view.
+    pub folded_writes: BTreeMap<Address, BTreeMap<Site, ValueId>>,
     /// Time spent linking and canonicalizing all recovery rounds. Not serialized
     /// in reproducible artifacts and not a property of the guest program.
     pub canonical_time: std::time::Duration,
@@ -596,6 +598,7 @@ fn discover_inner(
     observation: Observation,
 ) -> Result<Discovery, String> {
     let mut image = ReadOnlyImage::new(readonly)?;
+    if tails.numeric_readonly.is_some() { image = image.track_folded_writes(); }
     let static_only = std::sync::atomic::AtomicBool::new(false);
     let admits;
     if tails.local_tables.is_some() || tails.numeric_readonly.is_some() {
@@ -853,6 +856,7 @@ fn discover_inner(
             &Site::Term(block) => Some((entry, block)),
             Site::Inst(..) => None,
         }));
+        if !linked.folded_writes.is_empty() { result.folded_writes.insert(entry,linked.folded_writes); }
         result.functions.insert(entry, linked.function);
         result.provenance.insert(entry, provenance);
         if observed.is_some() {

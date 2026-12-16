@@ -594,7 +594,7 @@ mod tests {
         let owner = at(0x300);
         let writer = at(0x400);
         let target = at(0x500);
-        let site = IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(ContextId(0))),
+        let site = IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(ContextId(0))),
             origin: Some(Origin::Slot { offset: 0x70, access: word, vptr: None, linked_table: None }),
             conditions: ir_analysis::codeptr::Conditions { stack_frame: true, ..Default::default() }, extension: None };
         let write = Site::Inst(BlockId(0), 0);
@@ -727,12 +727,10 @@ mod tests {
         let reader = crowded.get_mut(&owner).ok_or("missing reader")?;
         let targets: Vec<_> = (0x1000..0x1400).map(at).collect();
         for n in 1..=4 {
-            reader.facts.sites.push(IndirectSite {
-                block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))), extension: None,
-                conditions: Default::default(), origin: Some(Origin::Table {
-                    location: Location::cell(0x900, 8, true), targets: targets.clone(), exhaustive: true,
-                }),
-            });
+            reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))), extension: None,
+            conditions: Default::default(), origin: Some(Origin::Table {
+                location: Location::cell(0x900, 8, true), targets: targets.clone(), exhaustive: true,
+            }), });
         }
         let full = super::super::join(None, &crowded, &Evaluations::new(&BTreeMap::new(), 0),
             &|entry| entry == target || (0x1000..0x1400).contains(&entry.pc), &|pc| pc == target.pc,
@@ -882,9 +880,9 @@ mod tests {
             field: field(offset, Width::B64), features: vec![(field(16, Width::B32), tag)],
         };
         let cell = |pc| Key::Cell(Location::cell(pc, 8, false));
-        let direct = |n| IndirectSite { block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
+        let direct = |n| IndirectSite { forwarded: false, block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
             origin: None, extension: None, conditions: Default::default() };
-        let slot = |n| IndirectSite { origin: Some(Origin::Slot {
+        let slot = |n| IndirectSite { forwarded: false, origin: Some(Origin::Slot {
             offset: 8, access: ir_core::ast::Access { width: Width::B64, endian: Endian::Little, align: 8 },
             vptr: Some(24), linked_table: None,
         }), ..direct(n) };
@@ -956,7 +954,7 @@ mod tests {
         let write = Site::Inst(block,1);
         let mut items = BTreeMap::from([(owner,Collected {
             callbacks:Facts { stores:vec![(write,shape.clone(),target.pc,false)],loads:vec![(block,shape)],..Default::default() },
-            facts:ir_analysis::codeptr::Facts { sites:vec![IndirectSite { block,transfer:Some(Transfer::Context(owner.context)),
+            facts:ir_analysis::codeptr::Facts { sites:vec![IndirectSite { block,forwarded:false,transfer:Some(Transfer::Context(owner.context)),
                 origin:None, extension:None, conditions:Default::default() }],..Default::default() },
             sources:BTreeMap::from([(block,owner.into())]),writer_sources:BTreeMap::new(),discovery:Default::default(),
         })]);
@@ -991,7 +989,7 @@ mod tests {
         let cell = Key::Cell(Location::cell(0x500, 8, false));
         let write = Site::Inst(BlockId(7), 3);
         let table_write = Site::Inst(BlockId(7), 4);
-        let site = |n, origin| IndirectSite { block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
+        let site = |n, origin| IndirectSite { forwarded: false, block: BlockId(n), transfer: Some(Transfer::Context(ContextId(0))),
             origin, extension: None, conditions: Default::default() };
         let parameter = || Origin::ParameterTable(ParameterTable {
             register: RegId(0), offset: 0, stride: 0, base_extension: None, arithmetic: AddressArithmetic::Native,

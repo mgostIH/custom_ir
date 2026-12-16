@@ -7,7 +7,7 @@ fn frontier(item: CatalogEntry, block: BlockId, capped: bool) -> Result<(FlowLos
     let owner = Address::from(item.wire.entry);
     let mut reader = collected();
     reader.sources.insert(block, owner.into());
-    reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(owner.context)),
+    reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(owner.context)),
         conditions: Default::default(), extension: None, origin: None });
     let items = BTreeMap::from([(owner, reader)]);
     let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
@@ -26,7 +26,7 @@ fn unmapped_big_endian_words_report_origins_without_admitting_targets() {
     for (i,bytes) in [4,8].into_iter().enumerate() {
         let block = BlockId(i as u32);
         reader.sources.insert(block, at(owner.pc + i as u64 * 4).into());
-        reader.facts.sites.push(IndirectSite { block, transfer:Some(Transfer::Context(owner.context)),
+        reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer:Some(Transfer::Context(owner.context)),
             conditions:Default::default(), extension:None, origin:Some(Origin::Field(ir_analysis::codeptr::Location::cell(cell,bytes,true))) });
     }
     let items = BTreeMap::from([(owner,reader)]);
@@ -48,7 +48,7 @@ fn writable_only_and_unmapped_dispatch_share_slot_diagnostics() -> Result<(),Str
     for (i,width) in [Width::B64,Width::B32].into_iter().enumerate() {
         let block = BlockId(i as u32);
         reader.sources.insert(block,at(owner.pc+i as u64).into());
-        reader.facts.sites.push(IndirectSite { block, transfer:Some(Transfer::Context(owner.context)),
+        reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer:Some(Transfer::Context(owner.context)),
             conditions:Default::default(),extension:None,origin:Some(Origin::Slot { offset:24,
                 access:Access { width,endian:Endian::Little,align:1 },vptr:None,linked_table:None }) });
     }
@@ -238,7 +238,7 @@ fn guarded_jump_factory_notes_use_the_published_block() -> Result<(), String> {
       rest: indirect_jump 0:bv32, %target", &image)?];
     let mut reader = collected();
     let residual = BlockId(3);
-    reader.facts.tail_sites.push(IndirectSite { block: residual, transfer: Some(Transfer::Context(owner.context)),
+    reader.facts.tail_sites.push(IndirectSite { forwarded: false, block: residual, transfer: Some(Transfer::Context(owner.context)),
         conditions: Default::default(), extension: None, origin: None });
     reader.discovery.jumps.push(crate::whole::codeptr::DiscoveredJump {
         block: Some(BlockId(1)), residual: Some(residual), source: Some(owner.into()), proof: Default::default(),

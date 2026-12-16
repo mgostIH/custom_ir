@@ -1249,6 +1249,8 @@ fn merge_jumps(f: &mut Function, cfg: &Cfg, mut origins: Option<&mut Vec<BlockOr
             if let Some(origins) = origins.as_deref_mut() {
                 let tail = std::mem::take(&mut origins[to].events);
                 origins[from].events.extend(tail);
+                let writes = std::mem::take(&mut origins[to].writes);
+                origins[from].writes.extend(writes);
                 origins[from].term = origins[to].term;
             }
             keep[to] = false;

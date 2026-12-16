@@ -211,6 +211,42 @@ fn split_elf_pseudo_requires_concrete_data_and_verified_code() -> Result<()> {
 }
 
 #[test]
+fn hoisted_strong_import_requires_the_static_elf_premise() -> Result<()> {
+    use ir_index::Completeness;
+    let dir = TempDir::new();
+    let (elf, archive) = (dir.join("hoisted.elf"), dir.join("hoisted.jsonl"));
+    for (binding,slot) in [(0x12,0x500u32),(0x22,0x500),(0x12,0x510),(0x12,0x70)] {
+        let mut image = eval_elf::split_relro(true);
+        image[0x241c] = binding;
+        // mov rbx,[rip+slot]; call rbx; call rbx; ret. Only the second
+        // call requires preservation across an unavailable body.
+        image[0x1000..0x100c].copy_from_slice(&[0x48,0x8b,0x1d,0,0,0,0,0xff,0xd3,0xff,0xd3,0xc3]);
+        image[0x1003..0x1007].copy_from_slice(&(0x1000+slot-7).to_le_bytes());
+        fs::write(&elf,image)?;
+        eval_elf::build_index(path_text(&elf),path_text(&archive));
+        let index = Index::read(fs::read(&archive)?.as_slice())?;
+        let row = index.functions.iter().find(|f| f.name == "first_caller").expect("caller");
+        let site = row.indirect_sites.iter().flatten().find(|s| s.source == Some(Pc(0,0x401009))).expect("second call");
+        if binding == 0x12 && slot == 0x500 {
+            let import = index.objects.iter().find(|o| o.name == "f").expect("bound strong import");
+            assert_eq!(site.targets,[Pc(0,import.base)]);
+            assert_eq!(site.completeness,Completeness::Corroborated);
+            assert_eq!(site.reason.as_deref(),Some("static_only_elf_reads"));
+            assert!(site.evidence.conditions.open_call_preservation);
+            assert!(row.indirect_sites.iter().flatten().all(|s| s.completeness != Completeness::Exhaustive));
+            let pseudo = cli_output(&["inspect","--elf",path_text(&elf),"--index",path_text(&archive),
+                "--symbol","first_caller","--root-only","--format","pseudo"]);
+            assert!(pseudo.lines().any(|line| line.contains("corroborated ->") && line.contains("[preserve]")
+                && line.contains("[static-elf]") && line.contains("@0x401009")), "{pseudo}");
+        } else {
+            assert_eq!(site.completeness,Completeness::Open,"binding={binding:#x} slot={slot:#x} {site:?}");
+            assert!(site.targets.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn split_elf_numeric_contract() -> Result<()> {
     let dir = TempDir::new();
     let (elf, source, cache, out, profile) = (dir.join("elf"), dir.join("source.jsonl"), dir.join("qidx"),

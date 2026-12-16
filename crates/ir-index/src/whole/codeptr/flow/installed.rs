@@ -5,6 +5,51 @@ use super::*;
 use crate::{InstalledLoad, InstalledProducer, Installation, LiveCall, LinkedStamp, Pc};
 use ir_analysis::codeptr::flow::{Generation, InstalledReturn, ReturnArm, ReturnPath, Stamp};
 
+#[derive(Clone, Copy)]
+pub(super) struct Pins<'a> {
+    pub rows: &'a [IndirectRecord],
+    pub indices: &'a BTreeMap<BlockId,usize>,
+}
+
+impl Pins<'_> {
+    fn prior(&self, block: BlockId) -> Option<&IndirectRecord> {
+        self.rows.get(*self.indices.get(&block)?)
+    }
+}
+
+type Stability<'a> = Option<(&'a BTreeSet<Address>, Pins<'a>)>;
+
+/// Reserve only independent local words that need a method membership;
+/// installed receivers and placed tables have their own prefix evidence.
+/// Commit the whole epoch or none of it when the per-method cap is hit.
+pub(super) fn reserve_slots(load:&InstalledLoad, pins:Pins<'_>, world:&World<'_, '_, '_>,
+    slots:&mut BTreeMap<Address,BTreeSet<(u64,u16)>>) -> bool {
+    let mut pending = Vec::new();
+    for call in &load.crossings {
+        let LiveCall::Virtual {block,table,slot,target} = *call else { continue };
+        let Some(prior) = pins.prior(BlockId(block)) else { return false };
+        if prior.evidence.installed.is_some() || world.links.tables.is_some_and(|m| m.contains_key(&table))
+            || world.links.local.get(&load.binding.into()).is_some_and(|p| p.stamps.iter().any(|s| s.table == table)) { continue; }
+        let Some(i) = crate::dispatch::slot_index(slot,world.width.bits()) else { return false };
+        let method = Address::from(target);
+        // Only a loader-verified or immutable prefix can supply a new
+        // membership. No unsourced inferred receiver or synthetic leaf.
+        if table == 0 || !table.is_multiple_of(u64::from(world.width.bits()/8))
+            || !world.bodies.contains_key(&method)
+            || world.prefixes.get(&table).and_then(|run| run.words.get(i)) != Some(&method) { return false; }
+        let word = (table,i as u16);
+        let held = slots.get(&method);
+        if held.is_some_and(|s| s.contains(&word)) || pending.contains(&(method,word)) { continue; }
+        if held.map_or(0,BTreeSet::len) + pending.iter().filter(|(m,_)| *m == method).count() >= crate::MAX_METHOD_SLOTS {
+            return false;
+        }
+        pending.push((method,word));
+    }
+    for (method,word) in pending { slots.entry(method).or_default().insert(word); }
+    true
+}
+
+
 fn eligible(row: &FunctionSummary) -> bool {
     !row.unmodeled_here && !row.declared && !row.proved_receipt && !row.static_only_reads()
         && row.effects_mode.is_none() && row.returns_mode.is_none()
@@ -47,6 +92,7 @@ impl World<'_, '_, '_> {
                     && Span::scalar(p.offset,s.access.width.bits()).extend(0,p.index.stride,p.index.last)
                         .overlaps(demand,self.width))) { return true; }
                 let Some(callee) = b.callee else { continue };
+                if self.linked_replacement(callee,Base::Entry(reg),field,|r| b.argument(r)) { return true; }
                 let Some(summary) = self.writes.get(&callee) else { continue };
                 for &(r,arg) in &b.arguments {
                     if arg.base != Base::Entry(reg) { continue; }
@@ -97,7 +143,7 @@ impl World<'_, '_, '_> {
         // Failure to prove a final constructor store is not evidence that
         // the receiver survived its opaque effects. Check every direct edge,
         // including branches with incompatible final secondary stamps.
-        if summary.opaque_constructor() && bind(self.this).is_some_and(|p| p.base == base) { return true; }
+        if summary.opaque_constructor(|r| bind(r).is_some_and(|p| p.base == base)) { return true; }
         summary.roots.iter().any(|(&root,writes)| {
             let field = match root {
                 WriteRoot::Entry(reg) => {
@@ -119,8 +165,19 @@ impl World<'_, '_, '_> {
 
     // A summary is relative to the target, not the receiver. In particular
     // another formal may name the primary or any secondary subobject.
-    fn virtual_conflict(&self, target: Address, call: &Block, receiver: Path, stamps: &[Stamp], abi:&Abi<'_>) -> bool {
+    fn virtual_conflict(&self, target: Address, call: &Block, receiver: Path, tracked: Base, stamps: &[Stamp], abi:&Abi<'_>) -> bool {
+        #[cfg(test)]
+        if ignoring(Mutant::VirtualConflict) { return false; }
         if self.links.retiring.contains(&target) { return true; }
+        let aliases = |arg: Path| arg.base == receiver.base || arg.base == tracked;
+        let actual = |r| if r == self.this { Some(receiver) } else { call.argument(r) };
+        let conflicts = |summary: &ir_analysis::effects::ExportSummary| {
+            summary.conflicts_with_receiver(abi.args,|r,off,bits,indexed| actual(r).is_none_or(|arg|
+                aliases(arg) && (indexed || arg.index.stride != 0
+                    || stamps.iter().any(|s| self.overlap(s.offset,arg.offset.wrapping_add(off),bits)))))
+        };
+        if self.links.methods.get(&target).is_some_and(|methods| methods.iter().any(|s| conflicts(s)))
+            || self.links.effects.and_then(|m| m.get(&target)).is_some_and(|(s,_)| conflicts(s)) { return true; }
         let Some(summary) = self.writes.get(&target) else { return false };
         if summary.roots.contains_key(&WriteRoot::Unknown) { return true; }
         if summary.roots.contains_key(&WriteRoot::OpaqueCall) {
@@ -131,8 +188,8 @@ impl World<'_, '_, '_> {
             return summary.conflicts_with_receiver(abi.args,|r,off,bits,indexed| {
                 let Some(forward) = thunk.argument(r) else { return true };
                 let Base::Entry(reg) = forward.base else { return true };
-                let Some(arg) = (if reg == self.this { Some(receiver) } else { call.argument(reg) }) else { return true };
-                arg.base == receiver.base && (indexed || forward.index.stride != 0 || arg.index.stride != 0
+                let Some(arg) = actual(reg) else { return true };
+                aliases(arg) && (indexed || forward.index.stride != 0 || arg.index.stride != 0
                     || stamps.iter().any(|s| self.overlap(s.offset,arg.offset.wrapping_add(forward.offset).wrapping_add(off),bits)))
             });
         }
@@ -142,8 +199,8 @@ impl World<'_, '_, '_> {
                 WriteRoot::Static => return false,
                 WriteRoot::Entry(reg) => reg,
             };
-            let Some(arg) = (if reg == self.this { Some(receiver) } else { call.argument(reg) }) else { return true };
-            if arg.base != receiver.base { return false; }
+            let Some(arg) = actual(reg) else { return true };
+            if !aliases(arg) { return false; }
             writes.as_ref().is_none_or(|spans| spans.iter().any(|span| {
                 let bound = span.extend(arg.offset,arg.index.stride,arg.index.last);
                 stamps.iter().any(|s| bound.overlaps(Span::scalar(s.offset,self.width.bits()),self.width))
@@ -414,7 +471,7 @@ impl World<'_, '_, '_> {
                 if capture < position(id)? || store < capture || store == capture && installed.index >= read.table.index {
                     return None;
                 }
-                (self.live_slot(stamp,read)?,Some(receiver))
+                (self.live_slot(stamp.table,read)?,Some(receiver))
             } else { (call.callee?,None) };
             for (stamp,&(block,_)) in result.stamps.iter_mut().zip(&result.positions) {
                 // Calls terminate blocks; a call in the store's block still
@@ -514,7 +571,7 @@ impl World<'_, '_, '_> {
                     let Some((cell,_,Some(put))) = success.global else { return None };
                     let receiver = actual(body,success,*id,self.this)?;
                     let stamp = p.stamps.iter().find(|s| s.offset == receiver.offset)?;
-                    let target = self.live_slot(stamp,read)?;
+                    let target = self.live_slot(stamp.table,read)?;
                     if !body.return_paths.iter().any(|alt| alt.value.base == success.value.base
                         && alt.global.is_some_and(|(c,_,store)| c == cell && store == Some(put))
                         && !alt.route.contains(id) && alt.route.iter().take_while(|&&b| b != put.block).any(|&b|
@@ -537,26 +594,42 @@ impl World<'_, '_, '_> {
         Some(InstalledProducer::new(value.origin,value.stamps,value.positions))
     }
 
-    fn live_slot(&self, stamp:&Stamp, read:&ir_analysis::codeptr::flow::DispatchRead) -> Option<Address> {
+    fn live_slot(&self, table:u64, read:&ir_analysis::codeptr::flow::DispatchRead) -> Option<Address> {
         let i = crate::dispatch::slot_index(read.offset,self.width.bits())?;
-        let target = self.prefixes.get(&stamp.table).and_then(|run| run.words.get(i)).copied()
-            .or_else(|| self.links.tables?.get(&stamp.table)?.slot(read.offset).map(Address::from))?;
-        read.accepts(stamp.table,target,self.width).then_some(target)
+        let target = self.prefixes.get(&table).and_then(|run| run.words.get(i)).copied()
+            .or_else(|| self.links.tables?.get(&table)?.slot(read.offset).map(Address::from))?;
+        read.accepts(table,target,self.width).then_some(target)
     }
 
-    fn virtual_binding<'p>(&self, body:&Body, id:BlockId, start:&Demand, p:&'p InstalledProducer)
-        -> Option<(&'p Stamp,Path,i64,Address)> {
+    fn virtual_binding(&self, body:&Body, id:BlockId, start:&Demand, p:&InstalledProducer, pins:Option<Pins<'_>>)
+        -> Option<(u64,Path,i64,Address)> {
         let read = body.dispatches.get(&id)?;
-        let valid = read.offset > 0 && !p.origin.chain.iter().any(|a| a.cleanup_slots.contains(&read.offset));
+        let &(receiver,access) = body.reads.get(&read.table)?;
+        let same = receiver.base == start.value.base;
+        let valid = (read.offset > 0 || pins.is_some() && same && read.offset == 0 && receiver.offset > 0)
+            && !p.origin.chain.iter().any(|a| a.cleanup_slots.contains(&read.offset));
         #[cfg(test)]
         let valid = valid || ignoring(Mutant::Retirement);
-        let &(receiver,access) = body.reads.get(&read.table)?;
         if !valid || read.context != Some(start.owner.context) || access.width != self.width || access.endian != Endian::Little
-            || receiver.base != start.value.base || receiver.index.stride != 0
-            || !read.same_receiver && !body.blocks[id.0 as usize].argument(self.this)
+            || receiver.index.stride != 0 || !read.same_receiver && !body.blocks[id.0 as usize].argument(self.this)
                 .is_some_and(|a| a.base == receiver.base && a.offset == receiver.offset && a.index.stride == 0) { return None; }
-        let stamp = p.stamps.iter().find(|s| s.offset == receiver.offset)?;
-        Some((stamp,receiver,read.offset,self.live_slot(stamp,read)?))
+        let prior = pins.as_ref().and_then(|m| m.prior(id));
+        let pin = prior.and_then(IndirectRecord::virtual_word);
+        let table = if same {
+            p.stamps.iter().find(|s| s.offset == receiver.offset)?.table
+        } else {
+            let (table,_,_) = pin?;
+            if let Base::Result(def,reg) = receiver.base && let Some(binding) = body.blocks[def.0 as usize].callee
+                && let Some(other) = self.links.installed.get(&binding).or_else(|| self.links.local.get(&binding))
+                && (!other.stamps.iter().any(|s| s.offset == receiver.offset && s.register == reg.0 && s.table == table)
+                    || other.origin.chain.iter().any(|a| a.cleanup_slots.contains(&read.offset))) { return None; }
+            table
+        };
+        let target = self.live_slot(table,read)?;
+        if pin.is_some_and(|word| word != (table,read.offset,target.into())) { return None; }
+        if pins.is_some() && pin.is_none() && (!prior?.compatible_subobject(table,read.offset,target.into())
+            || prior?.evidence.slot != Some(crate::DispatchSlot {offset:read.offset,vptr:Some(receiver.offset)})) { return None; }
+        Some((table,receiver,read.offset,target))
     }
 
     // Ordinary field evidence must be obtainable without a nullable arm,
@@ -598,9 +671,9 @@ impl World<'_, '_, '_> {
                 }
                 let call = &body.blocks[prev.0 as usize];
                 if call.indirect_call {
-                    let (_,receiver,_,target) = self.virtual_binding(body,prev,&start,p)?;
+                    let (_,receiver,_,target) = self.virtual_binding(body,prev,&start,p,None)?;
                     self.writes.get(&target)?;
-                    if self.virtual_conflict(target,call,receiver,&p.stamps,abi) { return None; }
+                    if self.virtual_conflict(target,call,receiver,start.value.base,&p.stamps,abi) { return None; }
                     nontrivial = true;
                 } else if let Some(target) = call.callee {
                     if let Some((summary,_)) = self.links.effects.and_then(|m| m.get(&target)) {
@@ -622,7 +695,7 @@ impl World<'_, '_, '_> {
 
     // Capturing the vptr before a call does not prove that the receiver
     // survives to dispatch. Walk the whole epoch, from transfer to binding.
-    fn epoch(&self, site:&IndirectSite, start:Demand, p:&InstalledProducer, abi:&Abi<'_>, imports:Option<&BTreeSet<Address>>,
+    fn epoch(&self, site:&IndirectSite, start:Demand, p:&InstalledProducer, abi:&Abi<'_>, stability:Stability<'_>,
         work:&mut Work) -> Option<Vec<LiveCall>> {
         let body = self.bodies[&start.owner].0;
         let Base::Result(def,_) = start.value.base else { return None };
@@ -678,23 +751,23 @@ impl World<'_, '_, '_> {
             if call.callee.is_none() && !call.indirect_call { continue; }
             if crossed.len() == 32 { return work.limit("call_depth",&start,At::end(at)); }
             if call.indirect_call {
-                let Some((s,receiver,slot,target)) = self.virtual_binding(body,at,&start,p) else {
+                let Some((table,receiver,slot,target)) = self.virtual_binding(body,at,&start,p,stability.map(|s| s.1)) else {
                     work.stop(start,At::end(at),Blocker::InterveningCallClobber)?;
                     return None;
                 };
-                if !self.writes.contains_key(&target) && !self.links.tables.is_some_and(|tables| tables.contains_key(&s.table))
-                    || self.virtual_conflict(target,call,receiver,&p.stamps,abi) {
+                if !self.writes.contains_key(&target) && !self.links.tables.is_some_and(|tables| tables.contains_key(&table))
+                    || self.virtual_conflict(target,call,receiver,start.value.base,&p.stamps,abi) {
                     work.stop(start,At::end(at),Blocker::InterveningCallClobber)?;
                     return None;
                 }
-                crossed.push(LiveCall::Virtual {block:at.0,table:s.table,slot,target:target.into()});
+                crossed.push(LiveCall::Virtual {block:at.0,table,slot,target:target.into()});
             } else if let Some(target) = call.callee {
                 let mut preserved = true;
                 for stamp in &p.stamps {
                     if !self.preserves_result(call,start.value.base,stamp.offset,work)? { preserved = false; break; }
                 }
                 if preserved { continue; }
-                if self.writes.contains_key(&target) || imports.is_some_and(|set| !set.contains(&target))
+                if self.writes.contains_key(&target) || stability.is_some_and(|(set,_)| !set.contains(&target))
                     || self.links.stamps.get(&target).is_some_and(|stamps| stamps.iter().any(|s| !s.stamp.returned)) {
                     work.stop(start,At::end(at),Blocker::InterveningCallClobber)?;
                     return None;
@@ -713,7 +786,7 @@ impl World<'_, '_, '_> {
         }
     }
 
-    pub(super) fn installed_query(&self, site:&IndirectSite, query:&Query, abi:&Abi<'_>, imports:Option<&BTreeSet<Address>>,
+    pub(super) fn installed_query(&self, site:&IndirectSite, query:&Query, abi:&Abi<'_>, stability:Stability<'_>,
         work:&mut Work) -> bool {
         if !query.dispatch { return false; }
         let d = query.start;
@@ -746,8 +819,8 @@ impl World<'_, '_, '_> {
                 return true;
             }
         }
-        let Some(crossings) = self.epoch(site,start,p,abi,imports,work) else { return true };
-        if !crossings.is_empty() && imports.is_none() {
+        let Some(crossings) = self.epoch(site,start,p,abi,stability,work) else { return true };
+        if !crossings.is_empty() && stability.is_none() {
             work.stop(start,At::end(match crossings[0] {
                 LiveCall::Import {block,..} | LiveCall::Virtual {block,..} => BlockId(block),
             }),Blocker::InterveningCallClobber);

@@ -50,7 +50,7 @@ fn callback_site(mut catalog: Vec<CatalogEntry>, image: &ReadOnlyImage<'_>) -> R
     let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.wire.entry), collected())).collect();
     let call = items.get_mut(&owner).expect("caller");
     call.sources.insert(BlockId(0), owner.into());
-    call.facts.sites.push(IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+    call.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
         conditions: Default::default(), extension: None, origin: Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000, 8, false))) });
     let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
         &|a| items.contains_key(&a), &|_| false, Some(image), &|_| Default::default(), &BTreeMap::new(), None, None);
@@ -95,6 +95,31 @@ fn receiver_word_uses_abi_geometry_and_immutable_boundaries() -> Result<(), Stri
                 assert!(catalog[1].wire.method_slots.iter().copied().eq(
                     (0..count.min(crate::MAX_METHOD_SLOTS)).map(|n| (table, n as u16))));
                 catalog[1].wire.validate_fields(crate::query::abi_lifter(abi).map(|l| (l, abi)))?;
+                if count > crate::MAX_METHOD_SLOTS {
+                    let last = (table,(count-1) as u16);
+                    let method = at(target);
+                    catalog[1] = local(method,"ret",&image)?;
+                    let prefixes = BTreeMap::from([(table,leaf::Run::immutable(vec![method;count]))]);
+                    let world = test_world(&catalog,&image,&prefixes);
+                    let rows = [IndirectRecord {block:Some(1),source:Some(at(0x101).into()),kind:SiteKind::ComputedCall,
+                        origin:crate::SiteOrigin::TableRun,location:None,completeness:Completeness::Corroborated,
+                        reason:None,targets:vec![method.into()],evidence:Default::default()}];
+                    let pins = installed::Pins {rows:&rows,indices:&BTreeMap::from([(BlockId(1),0)])};
+                    let load = crate::InstalledLoad {binding:at(0x800).into(),call:0,load:(2,0),displacement:0,
+                        crossings:vec![crate::LiveCall::Virtual {block:1,table,slot:i64::from(last.1)*8,target:method.into()}]};
+                    // All 64 other memberships are mandatory: reject before
+                    // publishing a crossing rather than evict another pin.
+                    joined.reserved_slots.insert(method,(0..last.1).map(|i| (table,i)).collect());
+                    assert!(!installed::reserve_slots(&load,pins,&world,&mut joined.reserved_slots));
+                    joined.reserved_slots.clear();
+                    assert!(installed::reserve_slots(&load,pins,&world,&mut joined.reserved_slots));
+                    record_layouts(&mut catalog,&mut joined,abi,&image,&options,&BTreeMap::from([(method,1)]));
+                    let method = &catalog[1].wire;
+                    assert_eq!(method.method_slots.last(),Some(&last));
+                    assert_eq!(method.method_slots.len(),crate::MAX_METHOD_SLOTS);
+                    assert!(method.method_slots_truncated);
+                    method.validate_fields(crate::query::abi_lifter(abi).map(|l| (l, abi)))?;
+                }
             }
         }
     }
@@ -135,8 +160,8 @@ fn overflowing_elf_inventory_never_crosses_an_object_boundary() -> Result<(),Str
     let mut reader = collected();
     let block = BlockId(1);
     reader.sources.insert(block,owner.into());
-    reader.facts.sites.push(IndirectSite {block,transfer:Some(Transfer::Context(owner.context)),
-        conditions:Default::default(),extension:None,origin:None});
+    reader.facts.sites.push(IndirectSite { forwarded: false, block,transfer:Some(Transfer::Context(owner.context)),
+        conditions:Default::default(),extension:None,origin:None });
     reader.facts.table_stores.extend((0..=crate::dispatch::MAX_TABLES).map(|i|
         (Site::Inst(block,1),0x2000+16*i as u64)));
     let items = BTreeMap::from([(owner,reader),(target,collected())]);
@@ -180,8 +205,8 @@ fn over_budget_elf_table_must_not_narrow_a_dispatch_family() -> Result<(),String
         let mut reader = collected();
         let block = BlockId(3);
         reader.sources.insert(block,owner.into());
-        reader.facts.sites.push(IndirectSite {block,transfer:Some(Transfer::Context(owner.context)),
-            conditions:Default::default(),extension:None,origin:None});
+        reader.facts.sites.push(IndirectSite { forwarded: false, block,transfer:Some(Transfer::Context(owner.context)),
+            conditions:Default::default(),extension:None,origin:None });
         reader.facts.table_stores.extend([(Site::Inst(BlockId(1),0),0x2000),(Site::Inst(BlockId(2),0),high)]);
         if overflow {
             reader.facts.table_stores.extend((1..crate::dispatch::MAX_TABLES).map(|i|
@@ -221,8 +246,8 @@ fn over_budget_elf_members_cannot_narrow_shared_method_dispatch() -> Result<(),S
         let mut reader = collected();
         let block = BlockId(0);
         reader.sources.insert(block,owner.into());
-        reader.facts.sites.push(IndirectSite {block,transfer:Some(Transfer::Context(owner.context)),
-            conditions:Default::default(),extension:None,origin:None});
+        reader.facts.sites.push(IndirectSite { forwarded: false, block,transfer:Some(Transfer::Context(owner.context)),
+            conditions:Default::default(),extension:None,origin:None });
         let mut items = BTreeMap::from([(owner,reader),(left,collected()),(right,collected())]);
         for (pc,table) in [(1,0x2000),(2,high)] {
             let mut item = collected();
@@ -287,7 +312,7 @@ fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<
         let block = BlockId(1);
         let mut reader = collected();
         reader.sources.insert(block, owner.into());
-        reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(owner.context)),
+        reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(owner.context)),
             conditions: Default::default(), extension: None, origin: None });
         let mut stores = collected();
         let site = Site::Inst(BlockId(0), 2);
@@ -372,7 +397,7 @@ fn collapsing_installations_by_table_or_by_target_never_certifies_one_writer() -
         }
         let block = BlockId(3);
         reader.sources.insert(block, owner.into());
-        reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(owner.context)),
+        reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(owner.context)),
             conditions: Default::default(), extension: None, origin: None });
         let items = BTreeMap::from([(owner, reader), (method, collected())]);
         let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
@@ -1571,7 +1596,7 @@ fn affine_frame_after_call_corroborates_dispatch_only_with_preservation() -> Res
         let mut reader = collected();
         let id = BlockId(1);
         reader.sources.insert(id, owner.into());
-        reader.facts.sites.push(IndirectSite { block: id, transfer: Some(Transfer::Context(owner.context)),
+        reader.facts.sites.push(IndirectSite { forwarded: false, block: id, transfer: Some(Transfer::Context(owner.context)),
             conditions: Default::default(), extension: None, origin: None });
         reader.facts.table_stores.push((Site::Inst(id, 2), 0x4000));
         let items = BTreeMap::from([(owner, reader), (target, collected())]);
@@ -1732,7 +1757,7 @@ fn registered_descriptor_lookup_requires_the_same_cell() -> Result<(), String> {
         let mut reader = collected();
         let block = BlockId(2);
         reader.sources.insert(block, at(1).into());
-        reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(ContextId(0))),
+        reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(ContextId(0))),
             conditions: Default::default(), extension: None, origin: None });
         let items = BTreeMap::from([(at(1), reader), (at(0x100), collected())]);
         let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
@@ -1974,7 +1999,7 @@ fn partial_stack_overwrite_reports_the_private_store_interval() -> Result<(), St
     let mut reader = collected();
     let block = BlockId(0);
     reader.sources.insert(block, at(1).into());
-    reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(ContextId(0))),
+    reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(ContextId(0))),
         conditions: Default::default(), extension: None, origin: None });
     let items = BTreeMap::from([(at(1), reader)]);
     let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
@@ -2046,7 +2071,7 @@ fn getter_and_wrapped_effects_must_preserve_the_callback() -> Result<(), String>
         ];
         let prefixes = BTreeMap::new();
         let world = test_world(&catalog, &image, &prefixes);
-        let site = IndirectSite { block: BlockId(1), transfer: Some(Transfer::Context(ContextId(0))),
+        let site = IndirectSite { forwarded: false, block: BlockId(1), transfer: Some(Transfer::Context(ContextId(0))),
             conditions: Default::default(), extension: None, origin: None };
         let query = world.query(at(1), &site, &super::fresh::Facts::default()).expect("callback");
         let mut work = Work::new(MAX_SITE_WORK);
@@ -2243,7 +2268,7 @@ fn check_leaf_after_call(overwrite: &str, expected: Completeness) -> Result<(), 
     let mut reader = collected();
     let block = BlockId(2);
     reader.sources.insert(block, owner.into());
-    reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(owner.context)),
+    reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(owner.context)),
         conditions: Default::default(), extension: None, origin: None });
     let stamp = Site::Inst(BlockId(1), 1);
     reader.facts.table_stores.push((stamp, 0x4000));
@@ -2384,7 +2409,7 @@ fn independent_publisher_must_preserve_the_initialized_callback() -> Result<(), 
         let mut reader = collected();
         let block = BlockId(0);
         reader.sources.insert(block, at(1).into());
-        reader.facts.sites.push(IndirectSite { block, transfer: Some(Transfer::Context(ContextId(0))),
+        reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(ContextId(0))),
             conditions: Default::default(), extension: None, origin: None });
         let items = BTreeMap::from([(at(1), reader), (at(0x100), collected())]);
         let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
@@ -2656,6 +2681,94 @@ fn exporting_a_stamp_requires_preservation_inside_the_exporter() -> Result<(), S
 }
 
 #[test]
+fn later_numbered_virtual_call_pins_a_word_but_never_overrides_bound_effects() -> Result<(),String> {
+    use ir_analysis::codeptr::flow::{Generation,InstalledReturn,ReturnArm,Stamp};
+    use ir_analysis::effects::{Effects,ExportSummary,MemoryRegion,Placement,RegionBase};
+    let abi = &arch_x86::WIN64;
+    let owner = at(0x100);
+    let factory = at(0x600);
+    let method = at(0x620);
+    let target = at(0x2300);
+    let image = ReadOnlyImage::new(&[])?;
+    let catalog = [local(owner,"call 0:bv32, 0x600:bv64, again
+      again:
+        %obj: bv64 = read_reg[0, bv64]
+        call 0:bv32, 0x600:bv64, prior
+      consumer:
+        %vt: bv64 = read_mem[bv64, le, align=1] %obj
+        %word: bv64 = add %vt, 8:bv64
+        %next: bv64 = read_mem[bv64, le, align=1] %word
+        write_reg[1, bv64] %obj
+        call 0:bv32, %next, done
+      prior:
+        %other: bv64 = read_reg[0, bv64]
+        %table: bv64 = read_mem[bv64, le, align=1] %other
+        %where: bv64 = add %table, 8:bv64
+        %callee: bv64 = read_mem[bv64, le, align=1] %where
+        write_reg[1, bv64] %other
+        call 0:bv32, %callee, consumer
+      done: ret",&image)?];
+    let mut item = collected();
+    for block in [BlockId(2),BlockId(3)] {
+        item.sources.insert(block,at(owner.pc+u64::from(block.0)).into());
+        item.facts.sites.push(IndirectSite { forwarded: false, block,transfer:Some(Transfer::Context(owner.context)),
+            conditions:Default::default(),extension:None,origin:None });
+    }
+    let items = BTreeMap::from([(owner,item)]);
+    let entry = crate::Pc(0,0x2100);
+    let stamp = Stamp {writer:entry,store:entry,table:0x2400,offset:0,register:0,returned:true,
+        stack_frame:false,open_call_preservation:false};
+    let producer = crate::InstalledProducer::new(InstalledReturn {
+        chain:vec![ReturnArm {owner:entry,route:vec![1,0],source:entry,tail:false,null:vec![],
+            alternatives:vec![],reloads:vec![],cleanup_slots:vec![]}],
+        generation:Generation {block:0,source:entry,publication:None},constructor:None,
+    },vec![stamp],vec![]);
+    let tables = BTreeMap::from([(stamp.table,crate::DispatchTable {base:stamp.table,bits:64,big_endian:false,
+        targets:vec![target.into(),target.into()]})]);
+    let sources = BTreeMap::from([(method,"b".repeat(40))]);
+    let entries = BTreeMap::from([(method,at(0x1300))]);
+    let (_,scheme) = ExportSummary::opaque_declared(abi).import(&[])?;
+    for (direct,retire,write) in [true,false].into_iter().flat_map(|direct|
+        [(direct,false,false),(direct,true,false),(direct,false,true)]) {
+        let mut imports = BTreeSet::from([factory]);
+        if direct { imports.insert(method); }
+        let mut effects = Effects {may_retire:retire,..Default::default()};
+        if write {
+            effects.memory_writes.insert(MemoryRegion {base:RegionBase::Register(abi.args[0]),offset:0,
+                arithmetic:ir_analysis::stride::AddressArithmetic::Native,address_width:Width::B64,width:Width::B64,stride:None});
+        }
+        let summary = ExportSummary::new(&effects,&scheme);
+        assert!(summary.flow.is_none());
+        let mut effects = BTreeMap::new();
+        let mut methods = Vec::new();
+        if direct {
+            effects.insert(method,(summary,vec![Placement {start:0x1000,end:0x2000,window:0x2000}]));
+        } else {
+            methods.push((target,summary));
+        }
+        let mut transport = Transport {imports:Some(&effects),sources:direct.then_some(&sources),entries:direct.then_some(&entries),
+            methods:&methods,
+            tables:Some(&tables),observed_vptr_stability:Some(&imports),..Default::default()};
+        transport.links = transport.bind(abi);
+        transport.links.installed.insert(factory,producer.clone());
+        let mut joined = super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),&|_| false,&|_| false,
+            Some(&image),&|_| Default::default(),&tables,None,None);
+        resolve(&catalog,&items,&mut joined,abi,&image,None,None,&|_| Default::default(),transport);
+        let rows = &joined.records[&owner];
+        assert_eq!(rows[1].targets,[target.into()]);
+        if retire || write {
+            assert_eq!(rows[0].completeness,Completeness::Open);
+        } else {
+            assert_eq!(rows[0].targets,[target.into()]);
+            let load = rows[0].evidence.installed.as_ref().expect("installed");
+            assert_eq!(load.crossings,[crate::LiveCall::Virtual {block:3,table:stamp.table,slot:8,target:target.into()},
+                crate::LiveCall::Import {block:1,target:factory.into()}]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn linked_result_across_method_needs_every_write_bound_and_disjoint() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;
     let prefixes = BTreeMap::new();
@@ -2780,7 +2893,7 @@ fn singleton_copy_requires_all_writes_and_all_targets() -> Result<(), String> {
         ];
         let mut reader = collected();
         reader.sources.insert(BlockId(0), at(0x100).into());
-        reader.facts.sites.push(IndirectSite { block: BlockId(0), transfer: Some(Transfer::Context(ContextId(0))),
+        reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(ContextId(0))),
             conditions: Default::default(), extension: None,
             origin: Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000, 8, false))) });
         let items = BTreeMap::from([(at(0x100), reader), (at(0x200), collected()), (at(0x300), collected())]);
@@ -2796,6 +2909,42 @@ fn singleton_copy_requires_all_writes_and_all_targets() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn registry_checks_follow_final_sites_not_predecessor_order() -> Result<(),String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let bytes = [0x200u64, 0x300].map(u64::to_le_bytes).concat();
+    let cells = [(0x4000,bytes.as_slice())];
+    let initial = ReadOnlyImage::new(&cells)?;
+    let owner = at(0x100);
+    let catalog = [local(owner,"jump first
+      second:
+        %a: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64
+        call 0:bv32, %a, done
+      first:
+        %b: bv64 = read_mem[bv64, le, align=1] 0x4008:bv64
+        call 0:bv32, %b, second
+      done: ret",&image)?,local(at(0x200),"ret",&image)?,local(at(0x300),"ret",&image)?];
+    let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.wire.entry),collected())).collect();
+    let reader = items.get_mut(&owner).expect("caller");
+    for (block,cell) in [(BlockId(1),0x4000),(BlockId(2),0x4008)] {
+        reader.sources.insert(block,at(owner.pc+u64::from(block.0)).into());
+        reader.facts.sites.push(IndirectSite {block,forwarded:false,transfer:Some(Transfer::Context(owner.context)),
+            conditions:Default::default(),extension:None,origin:Some(Origin::Field(ir_analysis::codeptr::Location::cell(cell,8,false)))});
+    }
+    let mut joined = super::super::join(None,&items,&Evaluations::new(&BTreeMap::new(),0),
+        &|a| items.contains_key(&a),&|pc| items.contains_key(&at(pc)),Some(&image),&|_| Default::default(),
+        &BTreeMap::new(),None,Some(&initial));
+    assert_eq!(epoch_order(catalog[0].flow.as_ref().expect("flow"),&joined.records[&owner]),Some(vec![1,0]));
+    resolve(&catalog,&items,&mut joined,&arch_x86::WIN64,&image,Some(&initial),None,&|_| Default::default(),
+        Transport {all_image_roots:true,observed_vptr_stability:Some(&BTreeSet::new()),..Default::default()});
+    let sites = joined.records.remove(&owner).expect("caller");
+    assert_eq!(sites[0].targets,[at(0x200).into()]);
+    assert_eq!(sites[1].targets,[at(0x300).into()]);
+    FunctionSummary {indirect_sites:Some(sites),registry_checks:joined.registry_checks.remove(&owner).expect("closed"),
+        registry_catalog:crate::ownership::catalog_digest(catalog.iter().map(|f| &f.wire)).map(Box::new),
+        ..Default::default()}.validate_registries()
 }
 
 #[test]
@@ -2831,7 +2980,7 @@ fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() ->
         for (addr, transfer) in [(at(0x100), normal), (at(0x110), transfer)] {
             let reader = items.get_mut(&addr).expect("reader");
             reader.sources.insert(BlockId(0), addr.into());
-            reader.facts.sites.push(IndirectSite { block: BlockId(0), transfer, conditions: Default::default(),
+            reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer, conditions: Default::default(),
                 extension: None, origin: Some(Origin::Field(location)) });
         }
         let writer = items.get_mut(&at(0x400)).expect("writer");

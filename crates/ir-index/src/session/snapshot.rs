@@ -323,11 +323,26 @@ impl Snapshot {
     ) -> Result<(), String> {
         self.require_certificate()?;
         let entry = self.selectors.select(&self.index, value)?;
-        let body = if let Some(slot) = self.selectors.body_slot(entry) {
+        let slot = self.selectors.body_slot(entry);
+        let linked_missing = if slot.is_none() && !json
+            && self.index.header.semantic_contract.library_for(entry.1).is_some()
+            && !self.index.linked_dispatch.iter().any(|t| t.targets.contains(&entry))
+        {
+            let mut found = false;
+            for i in 0..self.selectors.body_count() {
+                self.decode(i).map_err(|e| format!("{entry}: {e}"))?;
+                if self.decoded[&i].calls.iter().any(|e| e.kind == crate::EdgeKind::IndirectLinked && e.target == entry) {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        } else { false };
+        let body = if let Some(slot) = slot {
             self.decode(slot).map_err(|e| format!("{entry}: {e}"))?;
             self.validate_ranges(slot)?;
-            Some(&self.decoded[&slot])
-        } else { None };
+            Ok(&self.decoded[&slot])
+        } else { Err(linked_missing) };
         self.selectors.render_function(&self.index, entry, body, hardware, json, out)
     }
 }

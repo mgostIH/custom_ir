@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::{HashMap, HashSet}};
+use std::{borrow::Cow, collections::{BTreeMap, HashMap, HashSet}};
 
 use ir_core::{
     MemoryContract,
@@ -68,6 +68,7 @@ fn fold(
 pub struct ReadOnlyImage<'a> {
     ranges: Cow<'a, [(u64, &'a [u8])]>,
     admits: Option<&'a (dyn Fn(u64, u64) -> bool + Sync)>,
+    track_writes: bool,
 }
 
 impl<'a> ReadOnlyImage<'a> {
@@ -95,7 +96,14 @@ impl<'a> ReadOnlyImage<'a> {
                     .ok_or("read-only range crosses the address space")?,
             );
         }
-        Ok(Self { ranges: ordered, admits: None })
+        Ok(Self { ranges: ordered, admits: None, track_writes: false })
+    }
+
+    /// Retain the read identity behind folded pointer commits in split
+    /// image views without changing canonical code or constant propagation.
+    pub fn track_folded_writes(mut self) -> Self {
+        self.track_writes = true;
+        self
     }
 
     /// Apply loader constraints to the entire word before substituting a
@@ -149,11 +157,15 @@ pub struct ViewSources {
     /// Canonical transfers depending on immutable substitutions, including
     /// control flow that may have selected a particular reaching definition.
     pub readonly_transfers: HashSet<BlockId>,
+    /// Commits of a read result which became an immediate. The read event
+    /// survives specialization; its SSA ID, not its value, identifies it.
+    pub folded_writes: BTreeMap<Site, ValueId>,
 }
 
 pub(super) struct BlockOrigin {
     pub term: BlockId,
     pub events: Vec<Option<Bundle>>,
+    pub writes: Vec<Option<ValueId>>,
 }
 
 pub(super) fn tracked_event(op: &Op) -> bool {
@@ -304,6 +316,45 @@ impl TransferUses {
     }
 }
 
+/// Register promotion carries values across machine windows on edges. Follow
+/// only identity parameters: an immediate on even one input, or two distinct
+/// inputs which merely fold to the same bits, cannot prove a binding read.
+fn read_commits(f: &Function, reads: &HashSet<ValueId>, origins: &mut [BlockOrigin]) {
+    let mut inputs = HashMap::new();
+    for edge in f.blocks.iter().flat_map(|b| b.term.edges()) {
+        for (arg,param) in edge.args.iter().zip(&f.blocks[edge.block.0 as usize].params) {
+            if param.width != Width::B64 { continue; }
+            let source = match arg {
+                Operand::Value(id) => Some(*id),
+                Operand::Imm(_) => None,
+            };
+            let first = inputs.entry(param.id).or_insert(source);
+            if *first != source { *first = None; }
+        }
+    }
+    let mut path = Vec::new();
+    let mut read = |inst: &Inst| {
+        let Operand::Value(mut id) = *inst.args.last()? else { return None };
+        // Mark visited before following an edge to reject cycles. Compress
+        // both hits and failures so the total walk is linear.
+        let result = loop {
+            if reads.contains(&id) { break Some(id); }
+            let Some(next) = inputs.get_mut(&id).and_then(Option::take) else { break None };
+            path.push(id);
+            id = next;
+        };
+        for param in path.drain(..) { inputs.insert(param,result); }
+        result
+    };
+    for (origin,block) in origins.iter_mut().zip(&f.blocks) {
+        origin.writes.extend(block.insts.iter().filter(|inst| pointer_commit(&inst.op)).map(&mut read));
+    }
+}
+
+fn pointer_commit(op: &Op) -> bool {
+    matches!(op, Op::WriteReg(_, Width::B64) | Op::WriteMem(Access {width:Width::B64,..}))
+}
+
 /// Promotion reorders register commits and deletes redundant reads. Track
 /// surviving reads by their stable SSA result, not by event order: an
 /// unbound register or invalid status bit faults at the original read PC.
@@ -333,10 +384,15 @@ fn transform_with_sources(
             })
             .map(|(index, _)| source.get(&Site::Inst(term, index)).cloned())
             .collect();
-        BlockOrigin { term, events }
+        BlockOrigin { term, events, writes: Vec::new() }
     }).collect();
     transform(f)?;
     let mut uses = image.map_or_else(TransferUses::default, |_| TransferUses::capture(f));
+    // Capture only direct payload uses, after register promotion but
+    // before arithmetic and equal-valued immediates become inseparable.
+    // Writes survive simplification in order, even across block fusion.
+    let track = image.is_some_and(|im| im.track_writes) && !uses.reads.is_empty();
+    if track { read_commits(f, &uses.reads, &mut origins); }
     let mut substituted = Vec::new();
     super::simplify::simplify_tracked(
         f,
@@ -356,10 +412,17 @@ fn transform_with_sources(
 
     let mut provenance = Provenance::new();
     let mut terminators = Vec::with_capacity(origins.len());
+    let mut folded_writes = BTreeMap::new();
     for (index, (block, origin)) in f.blocks.iter().zip(origins).enumerate() {
         let id = BlockId(index as u32);
+        let mut writes = origin.writes.into_iter();
         let mut events = origin.events.into_iter();
         for (index, inst) in block.insts.iter().enumerate() {
+            if track && pointer_commit(&inst.op)
+                && let Some(read) = writes.next().ok_or("analysis view lost a write origin")?
+                && matches!(inst.args.last(), Some(Operand::Imm(_))) {
+                folded_writes.insert(Site::Inst(id,index),read);
+            }
             if keep(&inst.op)
                 && let Some(bundle) = events.next().ok_or("analysis view lost an event origin")?
             {
@@ -377,5 +440,5 @@ fn transform_with_sources(
         if affected.contains(&origin.term) { readonly_transfers.insert(id); }
         terminators.push(origin.term);
     }
-    Ok(ViewSources { provenance, terminators, readonly_transfers })
+    Ok(ViewSources { provenance, terminators, readonly_transfers, folded_writes })
 }

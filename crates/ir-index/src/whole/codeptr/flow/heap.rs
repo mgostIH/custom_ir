@@ -349,8 +349,7 @@ impl World<'_, '_, '_> {
         // A returned alias replays the excluded root in the body instead;
         // entry() stops that walk if no new installation answered it.
         if own.is_none() && matches!(probe,Probe::Clear) && matches!(base,Base::Result(..))
-            && summary.opaque_constructor()
-            && call.argument(self.this).is_some_and(|arg| arg.base == base) {
+            && summary.opaque_constructor(|r| call.argument(r).is_some_and(|arg| arg.base == base)) {
             return Some(Probe::Conflict);
         }
         Some(probe)

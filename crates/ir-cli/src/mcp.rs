@@ -377,7 +377,7 @@ fn function_tool(name: &str, description: &str, primary: &str, properties: Value
     schema["oneOf"] = json!([{"required": [primary]}, {"required": [alias]}]);
     if name == "explain_why" {
         schema["oneOf"].as_array_mut().expect("selector alternatives").push(json!({"required":["site"],
-            "properties":{"kind":{"enum":["indirect_site","indirect-site"]},"site":{"pattern":"^0x[0-9a-fA-F]+$"}},
+            "properties":{"kind":{"enum":["indirect_site","indirect-site"]},"site":{"pattern":"^0[xX][0-9a-fA-F]+(?:/ctx[0-9]+)?$"}},
             "not":{"anyOf":[{"required":["target"]},{"required":["selector"]}]}}));
     }
     definition
@@ -1379,7 +1379,10 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         "explain_why" => {
             let Why { target, kind, site, value, format, ram, private_stack, synthesize, verify,
                 assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr } = parse(arguments)?;
-            if let Some(target) = &target { selector(target)?; }
+            if let Some(target) = &target {
+                selector(target)?;
+                why::validate_target(target).map_err(invalid)?;
+            }
             if let Some(site) = &site { selector(site)?; }
             if let Some(value) = &value { selector(value)?; }
             let request = why::Request { kind: why::Kind::parse(&kind).map_err(invalid)?,
@@ -1388,7 +1391,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             if synthesize && request.value.is_none() { return Err(invalid("synthesis requires SMT bounds")); }
             request.validate().map_err(invalid)?;
             if target.is_none() && !(matches!(request.kind, why::Kind::IndirectSite)
-                && request.site.is_some_and(|s| s.starts_with("0x"))) {
+                && request.site.and_then(why::pc_selector).is_some()) {
                 return Err(invalid("a function selector is required except for an indirect site PC"));
             }
             let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, synthesize, ..BoundOptions::default() };
@@ -1401,7 +1404,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                     .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), target.as_deref(), request, settings,
                         trace.map(|t| t.trace)))
             };
-            report.and_then(|report| why::write(&mut out, &report, format))
+            report.and_then(|report| why::write(&mut out, report, format, active.as_ref().map(|a| &a.session)))
         }
         "decompile_pseudo" | "export_ir" | "slice_function" | "specialize_function" => {
             let (target, options) = inspect_options(&name, arguments)?;

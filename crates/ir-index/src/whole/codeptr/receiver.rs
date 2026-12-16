@@ -471,7 +471,7 @@ mod tests {
         let spans = [(0x1000, bytes.as_slice())];
         let image = ReadOnlyImage::new(&spans)?;
         let access = Access { width: Width::B64, endian: Endian::Little, align: 8 };
-        let site = IndirectSite { block, transfer: Some(Transfer::Context(owner.context)), extension: None,
+        let site = IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(owner.context)), extension: None,
             conditions: Default::default(), origin: Some(Origin::Slot {
                 offset: 8, access, vptr: None, linked_table: None,
             }) };

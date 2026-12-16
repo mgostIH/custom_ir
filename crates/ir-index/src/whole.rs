@@ -480,6 +480,9 @@ struct CatalogEntry {
     data_literals: Vec<u64>,
     /// Canonical discovery read a static-only word, possibly now folded away.
     static_only_reads: bool,
+    folded_writes: BTreeMap<Site,ir_core::ast::ValueId>,
+    /// Recomputed from the canonical view, never serialized into SCC records.
+    forwarded_tails: Vec<BlockId>,
     /// Inclusive ranges from local discovery, before any CFG simplification.
     admitted_windows: Vec<(Address, u64)>,
     /// SHA-1 of the canonical body and its provenance, where reuse needs it.
@@ -511,6 +514,8 @@ impl CatalogEntry {
             missing_register_paths: false,
             data_literals: Vec::new(),
             static_only_reads: false,
+            folded_writes: BTreeMap::new(),
+            forwarded_tails: Vec::new(),
             admitted_windows: Vec::new(),
             content: None,
         }
@@ -671,7 +676,8 @@ struct Prefetched {
 #[allow(clippy::too_many_arguments)]
 fn catalog_entry(
     entry: Address, name: String, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
-    limits: Limits, guarded: specialization::RegisterContext<'_, '_>, contract: FrameContract, digests: bool, encode: Option<usize>,
+    limits: Limits, guarded: specialization::RegisterContext<'_, '_>, contract: FrameContract, guard_dispatch: Option<u64>,
+    digests: bool, encode: Option<usize>,
 ) -> Prefetched {
     let mut item = CatalogEntry::new(entry, name);
     let start = Instant::now();
@@ -680,6 +686,7 @@ fn catalog_entry(
     if let Ok(found) = &mut found {
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
         item.static_only_reads = found.static_only_reads;
+        if let Some(writes) = found.folded_writes.remove(&entry) { item.folded_writes = writes; }
         if item.wire.failure.is_none() {
             item.admitted_windows = found.take_admitted_windows(entry);
             let redirects = &mut item.wire.call_facts.redirects;
@@ -694,7 +701,7 @@ fn catalog_entry(
             }
             if guarded.image.is_some() && let Some(source) = found.provenance.get(&entry) {
                 let start = Instant::now();
-                item.set_flow(ir_analysis::codeptr::flow::collect(f, guarded.abi, contract, source, &|_, _| None));
+                item.set_flow(ir_analysis::codeptr::flow::collect_with_dispatch(f, guarded.abi, contract, source, &|_, _| None, guard_dispatch));
                 if let Some(body) = &mut item.flow && !body.extents.is_empty()
                     && (body.exits.is_empty() || body.blocks[0].machine_exit.is_some_and(|pc|
                         !item.diagnostics.iter().any(|d| d.source == pc && d.kind == DiagnosticKind::MachineReturn))) {
@@ -703,12 +710,15 @@ fn catalog_entry(
                 item.times.abstract_analysis += start.elapsed();
             }
             if digests {
+                if let Some(slot) = guard_dispatch {
+                    item.forwarded_tails = ir_analysis::codeptr::forwarded_tails(f, guarded.abi, slot);
+                }
                 item.computed = f.blocks.iter().enumerate().filter_map(|(i,b)| {
                     let block = BlockId(i as u32);
                     (matches!(b.term,Term::Call { .. }) &&
                         (destination(&b.term).is_none() || item.code_discovery.folded_call(block))).then_some(block.0)
                 }).collect();
-                item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}", found.provenance.get(&entry)).as_bytes()));
+                item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}\n{:?}", found.provenance.get(&entry),item.folded_writes).as_bytes()));
             }
             if let Some(limit) = encode {
                 encoded = Some(cache::Encoded::new(f, found.provenance.get(&entry), limit));
@@ -847,16 +857,17 @@ fn collect_catalog(
     cache: &mut cache::Cache,
     guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
     contract: FrameContract,
+    guard_dispatch: Option<u64>,
     planning: &mut Planning,
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
     digests: bool,
 ) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
     let cancelled = AtomicBool::new(false);
     let Some((discover, jobs)) = parallel.filter(|_| !entries.is_empty()) else {
-        return catalog_loop(entries, limits, load, None, replacement, &cancelled, peaks, cache, guarded, contract, planning, seed_code, digests);
+        return catalog_loop(entries, limits, load, None, replacement, &cancelled, peaks, cache, guarded, contract, guard_dispatch, planning, seed_code, digests);
     };
     let encode = cache.enabled().then(|| cache.ahead_limit());
-    let run = |a: Address| catalog_entry(a, entry_name(entries, a), &mut |a| discover(a), limits, guarded, contract, digests, encode);
+    let run = |a: Address| catalog_entry(a, entry_name(entries, a), &mut |a| discover(a), limits, guarded, contract, guard_dispatch, digests, encode);
     let pool = Prefetcher::new(&run, encode.unwrap_or(0));
     std::thread::scope(|scope| {
         struct Closing<'p, 'a>(&'p Prefetcher<'a>);
@@ -890,7 +901,7 @@ fn collect_catalog(
             }
         }
         let pool = (spawn(available) != 0).then_some(closing.0);
-        catalog_loop(entries, limits, load, pool, replacement, &cancelled, peaks, cache, guarded, contract, planning, seed_code, digests)
+        catalog_loop(entries, limits, load, pool, replacement, &cancelled, peaks, cache, guarded, contract, guard_dispatch, planning, seed_code, digests)
     })
 }
 
@@ -911,6 +922,7 @@ fn catalog_loop(
     cache: &mut cache::Cache,
     guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
     contract: FrameContract,
+    guard_dispatch: Option<u64>,
     planning: &mut Planning,
     seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
     digests: bool,
@@ -975,7 +987,7 @@ fn catalog_loop(
                 Some(found) => found,
                 None => return Default::default(),
             },
-            None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded, contract, digests, None),
+            None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded, contract, guard_dispatch, digests, None),
         };
         let Prefetched { found, mut item, encoded, elapsed } = prefetched;
         let start = Instant::now();
@@ -1180,6 +1192,7 @@ fn reload_uncached(
         return Err(format!("missing reloaded body at {}", address(entry)));
     };
     if found.static_only_reads != item.static_only_reads
+        || found.folded_writes.remove(&entry).unwrap_or_default() != item.folded_writes
         || Footprint::of(&f) != item.size || !direct_calls(&f).eq(item.direct.iter().copied()) {
         return Err(format!("canonical discovery changed at {} between passes", address(entry)));
     }
@@ -1419,6 +1432,15 @@ impl LinkedLibrary {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct InitialThunk<'a>(pub &'a (dyn Fn(Address) -> Option<Address> + Sync));
+
+impl std::fmt::Debug for InitialThunk<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InitialThunk")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildOptions<'a> {
     /// Analysis contract. The discovery loader must use this same contract in
@@ -1430,7 +1452,7 @@ pub struct BuildOptions<'a> {
     /// Affected memory effects are marked `guarded`.
     pub private_stack_values: bool,
     /// Presence enables conditional preservation over loader-bound imports
-    /// and nonzero virtual calls on witnessed, live receivers.
+    /// and pinned non-cleanup virtual calls on witnessed, live receivers.
     pub observed_vptr_stability: Option<&'a BTreeSet<Address>>,
     pub sample_memory: bool,
     pub cache: CacheLimits,
@@ -1459,6 +1481,10 @@ pub struct BuildOptions<'a> {
     /// Exporting image identity at each bound address, after ABI/contract checks.
     /// An anonymous binding may use other summaries but not scoped claims.
     pub linked_sources: Option<&'a BTreeMap<Address, String>>,
+    /// Verified export entries before placement, including effects-only exports.
+    pub linked_entries: Option<&'a BTreeMap<Address, Address>>,
+    /// Verified table method effects in placed coordinates, independent of imports.
+    pub linked_methods: &'a [(Address, effects::ExportSummary)],
     /// Validated immutable dispatch layouts placed in the same windows.
     pub linked_tables: Option<&'a BTreeMap<u64, crate::DispatchTable>>,
     /// Immutable data section extents eligible to publish local dispatch tables.
@@ -1470,6 +1496,12 @@ pub struct BuildOptions<'a> {
     /// data. These ranges must be disjoint from `readonly`; they are only used
     /// to corroborate observed callback loads, never as semantic memory.
     pub initial_data: &'a [(u64, &'a [u8])],
+    /// Immutable ELF import words keyed by relocation slot, only for tainted rows.
+    pub elf_imports: Option<&'a BTreeMap<u64, Address>>,
+    /// Loader-owned PE slot whose initial stub jumps through the result register.
+    pub guard_dispatch: Option<u64>,
+    /// Post-SCC observation only, never a catalog or registry entry.
+    pub initial_thunk: Option<InitialThunk<'a>>,
     /// Root coverage for an executable with a writable initializer model.
     /// Some(true) certifies all loader roots, Some(false) a restricted set.
     /// None supplies no coverage certificate (e.g. cartridge RAM).
@@ -1701,7 +1733,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, observed_vptr_stability, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_tables, dispatch_data, numeric_readonly, initial_data, all_image_roots, unrestricted_catalog, data_ranges, memory_regions, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, replay_input, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
+    let BuildOptions { frame_contract, private_stack_values, observed_vptr_stability, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_entries, linked_methods, linked_tables, dispatch_data, numeric_readonly, initial_data, elf_imports, guard_dispatch, initial_thunk, all_image_roots, unrestricted_catalog, data_ranges, memory_regions, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, replay_input, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
     if replay_input.is_some() && (reuse.is_some() || reusable.is_none()) {
         return Err("archive replay needs a build fingerprint and no other reuse source".into());
     }
@@ -1780,7 +1812,7 @@ fn build_once(
     }
     let replacement = |a: &Address| declared_body(a).is_some() || proved_body(a).is_some();
     let (catalog, rejected_seeds, seeded) = collect_catalog(entries, limits, &mut load, parallel, &replacement, replay_input,
-        &mut peaks, &mut cache, guarded, frame_contract, &mut planning, seed_code, fingerprint.is_some());
+        &mut peaks, &mut cache, guarded, frame_contract, guard_dispatch, &mut planning, seed_code, fingerprint.is_some());
     let reuse = replay_input.map(|input| input.load(jobs)).transpose()?.or(reuse);
     let (addresses, mut catalog): (Vec<_>, Vec<_>) = catalog.into_iter().unzip();
     let bounded_returns: BTreeMap<_,_> = addresses.iter().zip(&mut catalog)
@@ -1816,8 +1848,8 @@ fn build_once(
             }
         };
         if let Some(sources) = sources {
-            item.set_flow(ir_analysis::codeptr::flow::collect(&body, abi, frame_contract, &sources,
-                &|callee, reg| extents.get(&(callee, reg)).copied()));
+            item.set_flow(ir_analysis::codeptr::flow::collect_with_dispatch(&body, abi, frame_contract, &sources,
+                &|callee, reg| extents.get(&(callee, reg)).copied(), guard_dispatch));
         }
     }
     let trampolines: BTreeMap<Address, ir_analysis::codeptr::Trampoline> = addresses.iter().zip(&catalog)
@@ -2020,6 +2052,7 @@ fn build_once(
             // byte ranges that analysis actually sees, not the caller's ordering.
             let mut evidence = format!("{addresses:?}\n{rejected_seeds:?}\n{trampolines:?}\n{}", leaf_vtables.is_some()).into_bytes();
             evidence.push(u8::from(layout_loader.is_some()));
+            evidence.extend(format!("\nimage-bindings-v2 {elf_imports:?} {guard_dispatch:?}\n").bytes());
             serde_json::to_writer(&mut evidence, &(data_ranges, object_bases.filter(|bases| !bases.is_empty()), linked_tables))
                 .map_err(|e| e.to_string())?;
             for ranges in [image, initial_data, numeric.as_ref()] {
@@ -2349,6 +2382,11 @@ fn build_once(
                     edge.wire.args.clone_from(&saved.args);
                 }
                 item.code = member.code.clone();
+                if let Some(code) = &mut item.code {
+                    for site in &mut code.facts.tail_sites {
+                        site.forwarded = item.forwarded_tails.binary_search(&site.block).is_ok();
+                    }
+                }
                 if export_set.is_some_and(|set| set.contains(&addresses[i])) {
                     cached_exports.push((addresses[i], member.export.clone()));
                 }
@@ -2604,6 +2642,8 @@ fn build_once(
                                 codeptr::call_preserves_entry_vptr(callee, modeled, args, &analysis.frames[&a], abi)
                             };
                             let shared = codeptr::Shared { abi, image, initial_data, entry: &known_entry, entry_pc: &known_entry_pc,
+                                bindings: ir_analysis::codeptr::ImageBindings { elf_imports: elf_imports.filter(|_| !numeric_safe),
+                                    folded_writes: Some(&item.folded_writes), guard_dispatch },
                                 trampolines: &*evaluations, dispatch: leaf_vtables.is_some() || layout_loader.is_some(),
                                 preserves_entry_vptr: &preserves_entry_vptr };
                             evaluations.watch();
@@ -3030,9 +3070,10 @@ fn build_once(
         joined.recover_layouts(loader, &collected, &known_entry, &|a| premises(&catalog, a));
     }
     if let Some(image) = image {
-        let mut transport = codeptr::flow::Transport { all_image_roots:catalog_coverage, imports: linked, sources: linked_sources, tables: Some(linked_tables),
+        let mut transport = codeptr::flow::Transport { all_image_roots:catalog_coverage, imports: linked, sources: linked_sources,
+            entries: linked_entries, methods: linked_methods, tables: Some(linked_tables),
             data_ranges: options.data_ranges, object_bases: options.object_bases,
-            observed_vptr_stability, evaluations: Some(&evaluations),
+            observed_vptr_stability, initial_thunk: initial_thunk.map(|t| t.0), evaluations: Some(&evaluations),
             products: products.as_deref_mut().filter(|_| exports.is_some()), ..Default::default() };
         let mut reload = |entry| {
             let f = load(entry).ok()?.functions.remove(&entry)?;

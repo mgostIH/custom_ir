@@ -113,6 +113,53 @@ fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> i
     Ok(())
 }
 
+/// V25 retains successful value-flow witnesses as prose. Only their leading
+/// transfer, table and slot coordinates are addresses; leave the proof and
+/// unrelated diagnostics (including numeric constants) verbatim.
+pub(super) fn write_diagnostic(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary, line: &str) -> io::Result<()> {
+    fn witness(line: &str) -> Option<(u64, u64, u64, u64, &str)> {
+        let (source, rest) = line.strip_prefix("value-flow ")?.split_once(" -> ")?;
+        let (target, rest) = rest.split_once(": table=")?;
+        let (table, rest) = rest.split_once(" slot=")?;
+        let (slot, proof) = rest.split_once(" call=")?;
+        let hex = |s: &str| s.starts_with("0x").then(|| crate::overlay::parse_address(s)).flatten();
+        Some((hex(source)?, hex(target)?, hex(table)?, hex(slot)?, proof))
+    }
+    if !names.contract.linked_exports.is_empty()
+        && let Some((source, target, table, slot, proof)) = witness(line)
+        && let Some(edge) = f.calls.iter().find(|e| e.kind == crate::EdgeKind::IndirectLinked
+            && e.source.1 == source && e.target.1 == target && e.location == Some(slot)) {
+        writeln!(out, "value-flow {source:#x} -> {}: table={} slot={} call={proof}",
+            names.pc(edge.target, true), names.address(table, true), names.address(slot, true))
+    } else { writeln!(out, "{line}") }
+}
+
+#[test]
+fn malformed_witness_and_unplaced_host_cells_stay_verbatim() {
+    let mut index = Index::default();
+    index.header.semantic_contract.linked_exports.push(crate::whole::LinkedLibrary {
+        name: "shared.dll".into(), sha1: "a".repeat(40), exports_sha256: "b".repeat(64), declared: false, bound: 1,
+        placement: ir_analysis::effects::Placement { start: 0x2000, end: 0x7000, window: 0x7e0000000000 },
+    });
+    let names = index.query_names(None, None);
+    let f = FunctionSummary::default();
+    for line in ["value-flow 0x7e0000001060x7e0000001060",
+        "value-flow 0x10 -> 0x7e0000001060: table=0x7e0000004000 slot=0x7e0000004000 call=None"] {
+        let mut out = Vec::new();
+        write_diagnostic(&mut out, &names, &f, line).expect("render diagnostic");
+        assert_eq!(String::from_utf8(out).expect("diagnostic text"), format!("{line}\n"));
+    }
+    let mut site = crate::IndirectRecord { source: Some(Pc(0, 0x1010)), block: Some(0), location: Some(0x7e0000004000),
+        kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::Field, completeness: crate::Completeness::Open,
+        reason: None, targets: vec![], evidence: Default::default() };
+    site.evidence.conditions.linked_library = true; // inherited premise, not a placed cell
+    index.functions.push(FunctionSummary { entry: Pc(0, 0x1000), name: "host".into(), indirect_sites: Some(vec![site]), ..f });
+    let mut out = Vec::new();
+    index.query("--indirect-sites", Some("host"), &mut out).expect("query indirect sites");
+    let text = String::from_utf8(out).expect("site text");
+    assert!(text.contains("from 0x7e0000004000") && !text.contains("shared.dll"), "{text}");
+}
+
 /// Local causes of unknown memory effects and places without coordinates.
 fn write_causes(out: &mut impl Write, f: &FunctionSummary) -> io::Result<()> {
     if let Some(mode) = f.effects_mode {
@@ -347,7 +394,7 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
             if field.return_min_bytes.is_some() { write!(out, " (non-null result only)")?; }
             if let Some(value) = &field.value { write_bound(out, value)?; }
             if let Some(table) = field.dispatch_table {
-                write!(out, " = linked-library table {}", names.object_labels().address(table))?;
+                write!(out, " = linked-library table {}", names.address(table, true))?;
             }
             if !field.places.is_empty() {
                 write!(out, " points at{} ", if field.places.len() == 1 { "" } else { " one of" })?;
@@ -363,7 +410,7 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
         writeln!(out, "  linked-library object initializers (callee out-writes at call sites):")?;
         for field in &f.linked_initializers {
             writeln!(out, "    bb{} [argument {} {}] = table {} ({})", field.block, names.register(field.register),
-                Offset(i128::from(field.offset)), names.object_labels().address(field.table),
+                Offset(i128::from(field.offset)), names.address(field.table, true),
                 if field.placed { "placed" } else { "receiver unplaced" })?;
         }
     }
@@ -585,14 +632,16 @@ impl Index {
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
         let Some(f) = functions.get(&entry).copied() else {
             let called = self.functions.iter().any(|g| g.calls.iter().any(|edge| edge.target == entry && is_call(edge)));
-            return Self::render_missing_function(names, entry, called, out);
+            return Self::render_missing_function(names, entry, called, names.linked_entry(entry), out);
         };
         self.render_function(names, f, |pc| functions.get(&pc).map(|f| f.name.as_str()), out)
     }
 
-    pub(super) fn render_missing_function(names: &Names<'_>, entry: Pc, called: bool, out: &mut impl Write) -> io::Result<()> {
+    pub(super) fn render_missing_function(
+        names: &Names<'_>, entry: Pc, called: bool, linked: bool, out: &mut impl Write,
+    ) -> io::Result<()> {
         let what = if called { ": referenced as a call target," } else { ":" };
-        writeln!(out, "Function {}{what} no indexed body", FnName(names, None, entry))
+        writeln!(out, "Function {}{what} no indexed body", names.target(None, entry, linked))
     }
 
     pub(super) fn render_function<'a>(
@@ -670,8 +719,8 @@ impl Index {
             writeln!(out, "    range-specialized-effects: {}", crate::RANGE_SPECIALIZED_SCOPE)?;
         }
         for s in &f.receiver_stamps {
-            writeln!(out, "  observed object layout: r{} ({}) {:+} code-pointer-table={:#x} store={} (conditional)",
-                s.register, f.input_types[&s.register], s.offset, s.table, s.store)?;
+            writeln!(out, "  observed object layout: r{} ({}) {:+} code-pointer-table={} store={} (conditional)",
+                s.register, f.input_types[&s.register], s.offset, names.address(s.table, false), s.store)?;
         }
         if !f.shapes.is_empty() {
             writeln!(out, "  shapes ({}):", f.shapes.len())?;
@@ -719,7 +768,8 @@ impl Index {
         calls.sort_unstable();
         writeln!(out, "  transfers ({}):", calls.len())?;
         for edge in calls {
-            write!(out, "    {} -> {} at {}", edge_label(edge), super::FunctionLabel(names, name_at(edge.target), edge.target), edge.source)?;
+            write!(out, "    {} -> {} at {}", edge_label(edge),
+                names.target(name_at(edge.target), edge.target, edge.kind == crate::EdgeKind::IndirectLinked), edge.source)?;
             super::write_conditional_edge_abi(f, edge, out)?;
             if is_call(edge) {
                 write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
@@ -745,11 +795,18 @@ impl Index {
         }
         writeln!(out, "  diagnostics ({}):", f.diagnostics.len() + f.flow_losses.len())?;
         for diagnostic in &f.diagnostics {
-            writeln!(out, "    {diagnostic}")?;
+            write!(out, "    ")?;
+            write_diagnostic(out, names, f, diagnostic)?;
         }
         for loss in &f.flow_losses {
-            write!(out, "    value-flow-open ")?;
-            serde_json::to_writer(&mut *out, loss)?;
+            let kind = serde_json::to_value(loss.kind)?;
+            let blocker = serde_json::to_value(loss.blocker)?;
+            write!(out, "    value-flow-open kind={} blocker={}", kind.as_str().expect("site kind"), blocker.as_str().expect("blocker"))?;
+            if let Some(source) = loss.source { write!(out, " source={source}")?; }
+            if let Some(block) = loss.block { write!(out, " block={block}")?; }
+            if let Some(tag) = &loss.budget { write!(out, " budget={tag}")?; }
+            write!(out, " owner=")?;
+            super::open_breakdown::by_loss::write_frontier(out, loss, Some(names.contract))?;
             writeln!(out)?;
         }
         Ok(())

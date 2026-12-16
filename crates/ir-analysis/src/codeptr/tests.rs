@@ -529,7 +529,7 @@ fn callback_initializer_marks_only_the_spilled_head() -> Result<(), String> {
         trampolines: &trampolines, frame: Some(&frame), closed_writes: &BTreeMap::new(), returns: &|_| None,
         indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
     };
-    let found = collect_initialized(&body, &ranges, &cx, None, &ReadOnlyImage::new(&[])?);
+    let found = collect_initialized(&body, &ranges, &cx, None, &ReadOnlyImage::new(&[])?, Default::default());
     let [(_, path)] = found.initial_dispatches.as_slice() else { return Err("missing initializer paths".into()) };
     assert_eq!(path.heads.iter().map(|head| head.cell.base).collect::<Vec<_>>(), [0x2000, 0x2008]);
     assert_eq!(path.stack_frame_paths, Some([2, 0]));
@@ -666,7 +666,7 @@ fn callback_initializer_follows_distinct_register_definitions_at_a_join() -> Res
             frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None,
             indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
         };
-        let found = collect_initialized(&body, &ranges, &cx, None, &ReadOnlyImage::new(&[])?);
+        let found = collect_initialized(&body, &ranges, &cx, None, &ReadOnlyImage::new(&[])?, Default::default());
         let Some(expected) = expected else {
             assert!(found.initial_dispatches.is_empty(), "instruction cap must bound all scans");
             continue;
@@ -712,14 +712,14 @@ fn callback_initializer_fallback_augments_a_partial_phi() -> Result<(), String> 
         frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None,
         indexed: &|_| None, constant: &|_| None, dispatch_loads: None,
     };
-    let found = collect_initialized(&body, &ranges, &cx, None, &ReadOnlyImage::new(&[])?);
+    let found = collect_initialized(&body, &ranges, &cx, None, &ReadOnlyImage::new(&[])?, Default::default());
     let [(BlockId(4), path)] = found.initial_dispatches.as_slice() else { return Err("missing phi path".into()) };
     assert_eq!(path.heads.iter().map(|head| head.cell.base).collect::<Vec<_>>(), [0x2000, 0x2008]);
     assert!(path.conditions.open_call_preservation);
     assert!(path.links.iter().all(|link| link.read.is_none()));
     assert_eq!(path.open_call_paths, Some([2, 0]));
     let exact = Context { constant: &|site| (site == Site::Inst(BlockId(3), 1)).then_some(0x2008), ..cx };
-    let found = collect_initialized(&body, &ranges, &exact, None, &ReadOnlyImage::new(&[])?);
+    let found = collect_initialized(&body, &ranges, &exact, None, &ReadOnlyImage::new(&[])?, Default::default());
     assert_eq!(found.initial_dispatches[0].1.heads, path.heads);
     assert!(!found.initial_dispatches[0].1.conditions.open_call_preservation);
     Ok(())
@@ -839,7 +839,7 @@ fn a_computed_call_needs_a_proved_context() -> Result<(), String> {
     ret
 }";
     let found = facts(caller, &[])?;
-    assert_eq!(found.sites, [IndirectSite { block: BlockId(0), transfer: None, origin: None, extension: None, conditions: Conditions::default() }]);
+    assert_eq!(found.sites, [IndirectSite { block: BlockId(0), forwarded: false, transfer: None, origin: None, extension: None, conditions: Conditions::default() }]);
     let fixed = caller.replace("call %mode,", "call 1:bv32,").replace("0x08000204", "0x08000300");
     let found = facts(&fixed, &[])?;
     assert_eq!(found.sites.len(), 0, "a constant context and target is a direct call");
@@ -923,6 +923,7 @@ fn a_bounded_read_only_table_is_exhaustive_only_if_every_word_is_an_entry() -> R
     let targets: Vec<Address> = [0x200, 0x300, 0x400, 0x500].map(|o| thumb(0x0800_0000 + o)).to_vec();
     assert_eq!(found.sites, [IndirectSite {
         block: BlockId(0),
+        forwarded: false,
         transfer: Some(Transfer::Trampoline(veneer())),
         origin: Some(Origin::Table { location: Location { base: TABLE, stride: 4, count: Some(4), bytes: 4, big_endian: false }, targets, exhaustive: true }),
         extension: None,
@@ -1290,6 +1291,89 @@ entry:
     let cx = Context { abi: &arch_mips::O32, image: None, entry: &|a| known_pc(a.pc), entry_pc: &known_pc,
         trampolines: &eval, frame: None, closed_writes: &BTreeMap::new(), returns: &|_| None, indexed: &|_| None, constant: &|_| None, dispatch_loads: None };
     assert_eq!(collect(&f, &ranges, &cx).stores, [(Site::Inst(BlockId(0), 0), Location::cell(4096, 2, true), 0x8000)]);
+    Ok(())
+}
+
+#[test]
+fn hoisted_got_candidate_needs_the_exact_external_binding_and_register_premise() -> Result<(),String> {
+    let mut body = parse("fn @caller() -> () {
+      entry:
+        %word: bv64 = read_mem[bv64, le, align=8] 0x3000:bv64
+        write_reg[3, bv64] %word
+        jump invoke
+      invoke:
+        call 0:bv32, 0x1000:bv64, dispatch
+      dispatch:
+        %saved: bv64 = read_reg[3, bv64]
+        call 0:bv32, %saved, done
+      done: ret
+    }")?;
+    let target = Address { context:ContextId(0), pc:0x8000 };
+    let bytes = target.pc.to_le_bytes();
+    let spans = [(0x3000,bytes.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?.track_folded_writes();
+    let view = ir_passes::canonicalize_with_sources(&mut body, &Default::default(), &image)?;
+    let abi = &arch_x86::SYSV;
+    let ranges = analyze_verified_with_image(&body,Some(&image))?;
+    let frame = frame::recover(&body,abi)?;
+    let empty = BTreeMap::new();
+    let cx = Context {
+        abi, image:Some(&image), entry:&|_| false, entry_pc:&|_| false, trampolines:&Evaluations::new(&empty,0),
+        frame:Some(&frame), closed_writes:&BTreeMap::new(), returns:&|_| None, indexed:&|_| None,
+        constant:&|_| None, dispatch_loads:None,
+    };
+    for imported in [None,Some(target),Some(Address {pc:target.pc+8,..target}),Some(Address {context:ContextId(1),..target})] {
+        let imports = imported.map(|a| BTreeMap::from([(0x3000,a)]));
+        let bindings = ImageBindings {elf_imports:imports.as_ref(),folded_writes:Some(&view.folded_writes),..Default::default()};
+        let found = collect_initialized(&body,&ranges,&cx,None,&ReadOnlyImage::new(&[])?,bindings);
+        let [site] = found.sites.as_slice() else { return Err("missing computed call".into()) };
+        if imported == Some(target) {
+            assert_eq!(site.origin,Some(Origin::Constant(target)));
+            assert!(site.conditions.open_call_preservation);
+        } else {
+            assert!(!matches!(site.origin,Some(Origin::Constant(_))),"{site:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn elf_import_requires_an_unadjusted_bound_word_even_after_a_spill() -> Result<(), String> {
+    let target = Address { context: ContextId(0), pc: 0x8000 };
+    let adjacent = Address { pc: target.pc + 16, ..target };
+    let imports = BTreeMap::from([(0x3000,target),(0x3008,adjacent)]);
+    let bytes = [target.pc,adjacent.pc,target.pc].map(u64::to_le_bytes).concat();
+    let spans = [(0x3000,bytes.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?.track_folded_writes();
+    let abi = &arch_x86::SYSV;
+    for (payload,expected) in [("%word",Some(Origin::Constant(target))),("0x8000:bv64",None),("%adjusted",None),("%copy",None)] {
+        let mut body = parse(&format!("fn @caller() -> () {{
+          entry:
+            %word: bv64 = read_mem[bv64, le, align=8] 0x3000:bv64
+            %copy: bv64 = read_mem[bv64, le, align=8] 0x3010:bv64
+            %adjusted: bv64 = add %word, 16:bv64
+            %sp: bv64 = read_reg[4, bv64]
+            %spill: bv64 = add %sp, 16:bv64
+            write_mem[bv64, le, align=8] %spill, {payload}
+            %saved: bv64 = read_mem[bv64, le, align=8] %spill
+            call 0:bv32, %saved, done
+          done: ret
+        }}"))?;
+        let view = ir_passes::canonicalize_with_sources(&mut body, &Default::default(), &image)?;
+        let ranges = analyze_verified_with_image(&body,Some(&image))?;
+        let frame = frame::recover(&body,abi)?;
+        let empty = BTreeMap::new();
+        let cx = Context {
+            abi, image:Some(&image), entry:&|_| false, entry_pc:&|_| false, trampolines:&Evaluations::new(&empty,0),
+            frame:Some(&frame), closed_writes:&BTreeMap::new(), returns:&|_| None, indexed:&|_| None,
+            constant:&|_| None, dispatch_loads:None,
+        };
+        let bindings = ImageBindings {elf_imports:Some(&imports),folded_writes:Some(&view.folded_writes),..Default::default()};
+        let found = collect_initialized(&body,&ranges,&cx,None,&ReadOnlyImage::new(&[])?,bindings);
+        let [site] = found.sites.as_slice() else { return Err("missing computed call".into()) };
+        assert_eq!(site.origin,expected,"{payload}");
+        if expected.is_some() { assert_eq!(site.conditions,Conditions {stack_frame:true,open_call_preservation:false}); }
+    }
     Ok(())
 }
 

@@ -2015,6 +2015,7 @@ fn fits_record(summary: &FunctionSummary) -> bool {
 #[derive(Default)]
 struct RequiredSlots {
     layouts: BTreeSet<Pc>,
+    methods: BTreeSet<(Pc,u64,u16)>,
 }
 
 /// Optional evidence never stops a row from publishing. Drop exact address
@@ -2048,8 +2049,8 @@ fn fit_record<'a>(summary: &'a FunctionSummary, required: &RequiredSlots) -> (Co
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
     if !fitted.method_slots.is_empty() {
-        fitted.method_slots.clear();
-        fitted.method_slots_truncated = true;
+        fitted.method_slots.retain(|&(table,slot)| required.methods.contains(&(summary.entry,table,slot)));
+        fitted.method_slots_truncated |= fitted.method_slots.len() != summary.method_slots.len();
         // An incoming receiver needs a complete membership inventory.
         // Keep positive targets but retire the exclusion and its binding
         // together. Locally installed receivers do not use membership.
@@ -2236,8 +2237,22 @@ impl<R: BufRead, T: serde::de::DeserializeOwned + Send> Records<R,T> {
 impl Index {
     fn required_slots(&self) -> RequiredSlots {
         let mut required = RequiredSlots::default();
+        let producers: BTreeMap<_,_> = self.functions.iter().filter_map(|row|
+            Some((row.entry,row.installed_return.as_deref()?))).collect();
         for row in &self.functions {
             for check in &row.callback_checks { check.required_layouts(row.entry,&mut required.layouts); }
+            let mut crossings = row.local_crossings(&self.header).peekable();
+            if crossings.peek().is_none() { continue; }
+            // All crossings claim immutable words, but only a non-installed
+            // pin outside the producer's prefixes needs a method membership.
+            let installed: BTreeSet<_> = row.indirect_sites.iter().flatten()
+                .filter(|s| s.kind == SiteKind::ComputedCall && s.evidence.installed.is_some())
+                .filter_map(|s| s.block).collect();
+            for (binding,block,table,slot,target) in crossings {
+                if installed.contains(&block)
+                    || producers.get(&binding).is_some_and(|p| p.stamps.iter().any(|s| s.table == table)) { continue; }
+                required.methods.insert((target,table,slot));
+            }
         }
         required
     }
@@ -2678,6 +2693,17 @@ impl FunctionSummary {
         let layouts = self.installed_tables.iter().flat_map(|table| table.targets.iter().enumerate()
             .map(|(i,&pc)| (table.base,i as u16,pc)));
         self.method_slots.iter().map(|&(table, slot)| (table, slot, self.entry)).chain(words).chain(layouts)
+            .chain(self.local_crossings(header).map(|(_,_,table,slot,target)| (table,slot,target)))
+    }
+
+    fn local_crossings<'a>(&'a self, header: &'a Header) -> impl Iterator<Item = (Pc, u32, u64, u16, Pc)> + 'a {
+        self.indirect_sites.iter().flatten().filter_map(|s| s.evidence.installed.as_deref())
+            .flat_map(move |load| load.crossings.iter().filter_map(move |call| {
+                let LiveCall::Virtual { block,table,slot,target } = *call else { return None };
+                if header.semantic_contract.library_for(table).is_some() { return None; }
+                let (_,abi) = query::register_model(header)?;
+                Some((load.binding,block,table,dispatch::slot_index(slot,abi.pointer_width.bits())? as u16,target))
+            }))
     }
 
     fn validate_linked_row(&self, tables: &[DispatchTable], windows: &LinkedWindows) -> Result<(), String> {
@@ -2696,10 +2722,10 @@ impl FunctionSummary {
         {
             return Err(format!("invalid linked object initializer in {}", self.entry));
         }
-        self.validate_linked_slots(tables)
+        self.validate_linked_slots(tables, windows)
     }
 
-    fn validate_linked_slots(&self, tables: &[DispatchTable]) -> Result<(), String> {
+    fn validate_linked_slots(&self, tables: &[DispatchTable], windows: &LinkedWindows) -> Result<(), String> {
         for site in self.indirect_sites.iter().flatten() {
             if site.evidence.linked_exports.iter().any(|e| {
                 dispatch::layout(tables, e.stamp.table)
@@ -2709,9 +2735,10 @@ impl FunctionSummary {
             }) {
                 return Err(format!("invalid linked export witness in {}", self.entry));
             }
-            if !site.evidence.linked_exports.is_empty() && let Some(load) = &site.evidence.installed
+            if let Some(load) = &site.evidence.installed
                 && load.crossings.iter().any(|call| matches!(*call,LiveCall::Virtual {table,slot,target,..}
-                    if dispatch::layout(tables,table).and_then(|t| t.slot(slot)) != Some(target))) {
+                    if windows.at(table).is_some()
+                        && dispatch::layout(tables,table).and_then(|t| t.slot(slot)) != Some(target))) {
                 return Err(format!("unvalidated linked live slot in {}",self.entry));
             }
             if let Some(table) = site.evidence.linked_table
@@ -2966,6 +2993,11 @@ impl FunctionSummary {
                 if !scopes.next().is_some_and(|scope| scope.matches(self,site,dispatch::word_format(abi).0)) {
                     return Err(format!("invalid receiver scan in {}", self.entry));
                 }
+            }
+            if site.completeness == Completeness::Exhaustive
+                && (site.evidence.conditions.open_call_preservation || site.evidence.conditions.initial_data_section
+                    || matches!(site.reason.as_deref(),Some("guard_dispatch_register_forwarding" | "initial_data_import_thunk_mutable_callback"))) {
+                return Err(format!("conditional transfer marked exhaustive in {}",self.entry));
             }
             if let Some(proof) = &site.evidence.derivation
                 && (site.completeness == Completeness::Open || site.targets.is_empty()

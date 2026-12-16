@@ -947,6 +947,13 @@ fn combine(found: &mut Option<Path>, value: Path, nullable: bool) -> Option<()> 
 /// terms; machine exits must subsequently match the SCC's verified sites.
 pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &Provenance,
     lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>) -> Result<Body, &'static str> {
+    collect_with_dispatch(f, abi, contract, sources, lookup, None)
+}
+
+/// The loader's forwarding premise changes only the target demand, never
+/// the call edge, the register clobber model or the lifted instruction.
+pub fn collect_with_dispatch(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &Provenance,
+    lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>, guard_dispatch: Option<u64>) -> Result<Body, &'static str> {
     if !matches!(abi.pointer_width.bits(), 32 | 64) { return Err("unsupported_width"); }
     if f.blocks.len() > 4096 { return Err("blocks_limit"); }
     if reentered(f) { return Err("reentered"); }
@@ -1135,10 +1142,15 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             block.call_source = sources.get(&Site::Term(id)).and_then(|bundle| match bundle.as_ref() {
                 [single] => Some(single.address), _ => None,
             });
+            let forwarded = guard_register(f, &trace.defs, abi, id, target, guard_dispatch);
+            let transfer = |slice: &mut Slice<'_, '_>| match forwarded {
+                Some(r) => slice.register(At::end(id), r, 24, false),
+                None => slice.operand(target, id, 24, false),
+            };
             if block.callee.is_none() {
                 block.indirect_call = matches!(b.term, Term::Call { .. });
                 block.unresolved_tail = matches!(b.term, Term::IndirectJump { .. }) && block.machine_exit.is_none();
-                block.target = slice.query(&mut transfers, At::end(id), |s| s.operand(target, id, 24, false));
+                block.target = slice.query(&mut transfers, At::end(id), transfer);
                 if block.target.is_none() { block.target_loss = slice.loss; }
                 if let Some((SliceFailure::Blocked(Blocker::UnknownStackExtent | Blocker::StackEscapeVeto | Blocker::UnknownAddressStore), at)) = block.target_loss {
                     out.stack_rejections.entry(at).or_insert_with(|| trace.stack_rejection(stack.as_ref(), sources, at));
@@ -1158,7 +1170,7 @@ pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &P
             // the ordinary slice or consume its remaining budget.
             let mut raw = Slice { trace: &trace, stack: stack.as_ref(), reads: BTreeMap::new(),
                 indexed_addresses: BTreeMap::new(), work: 4096, loss: None, loads: LoadMode::Raw, guarded_edges: false, route: &[] };
-            if let Some(path) = raw.operand(target, id, 24, false) {
+            if let Some(path) = transfer(&mut raw) {
                 if let Some(read) = raw.dispatch(path, id) {
                     let load = &f.blocks[read.table.block.0 as usize].insts[read.table.index];
                     if !slice.reads.contains_key(&read.table)

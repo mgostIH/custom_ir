@@ -40,6 +40,17 @@ fn invalid_selector_shape_precedes_loading_the_image() {
         (["--kind", "guarded-return", "--value", "rax"], "requires the smt-proof kind and a site"),
         (["--kind", "l3-projection", "--site", "return"], "return is only for bounds"),
         (["--kind", "smt-proof", "--site", "0xG"], "invalid why site"),
+        (["--kind", "smt-proof", "--site", "0x1000/ctx"], "invalid why site"),
+        (["--kind", "smt-proof", "--site", "0x1000/ctx-1"], "invalid why site"),
+        (["--kind", "smt-proof", "--site", "0x1000/ctx+1"], "invalid why site"),
+        (["--kind", "smt-proof", "--site", "0x1000/ctx1/ctx0"], "invalid why site"),
+        (["--kind", "smt-proof", "--entry", "0x1000/ctx4294967296"], "invalid entry address"),
+        (["--kind", "smt-proof", "--entry", "0x1000/ctxABC"], "invalid entry address"),
+        (["--kind", "l3-projection", "--function", "08000001/ctx0"], "invalid why function coordinate"),
+        (["--kind", "l3-projection", "--function", "name@0x1000/ctx+1"], "invalid why function coordinate"),
+        (["--kind", "l3-projection", "--function", "+08000001/ctx0"], "invalid why function coordinate"),
+        (["--kind", "l3-projection", "--symbol", "+1000/ctx+1"], "invalid why function coordinate"),
+        (["--kind", "l3-projection", "--symbol", "0x1000/ctx+1"], "invalid why function coordinate"),
     ] {
         let result = fixture::invoke(&[&["why", "--elf", "unopened-fixture.elf", "--symbol", "root"][..], &selector].concat());
         assert!(!result.status.success());
@@ -66,6 +77,10 @@ fn call_pc_selects_the_call_not_the_x86_stack_guard() {
     assert_eq!(report["pruning_policy"]["composes_project_receipts"], false);
     assert!(report["pruning_policy"]["limits"]["max_ticks"].is_number());
     assert_eq!(report["observations"][0]["pc"], "0x401328");
+    let scoped = why(&[common.as_slice(), &["--kind", "smt-proof", "--site", "0x401328/ctx0"]].concat());
+    assert_eq!(scoped["observations"], report["observations"]);
+    let wrong = fixture::invoke(&["why", "--elf", path(&image), "--function", "opaque_call", "--smt-prune", "--site", "0x401328/ctx1"]);
+    assert!(!wrong.status.success() && String::from_utf8_lossy(&wrong.stderr).contains("no retained conditional branch"));
 }
 
 #[test]
@@ -91,6 +106,8 @@ fn open_graph_does_not_prove_machine_bounds() {
     assert_eq!(row["decision"], "open_cfg", "{report}");
     assert!(row["outer"].is_null(), "{report}");
     assert_eq!(row["site_reachability"]["status"], "witnessed", "{report}");
+    let scoped = why(&["--elf", path(&image_path), "--entry", "0x401150/ctx0", "--bounds", "0x40115e/ctx0:rax", "--private-stack"]);
+    assert_eq!(scoped["observations"], report["observations"]);
 }
 
 #[test]
@@ -137,6 +154,14 @@ fn l3_why_uses_the_real_presentation_support_inputs() {
     let header: Value = serde_json::from_slice(live.split(|&byte| byte == b'\n').next().expect("header")).expect("dossier header");
     let live = &header["l3_auxiliary_inputs"];
     let report = why(&[args.as_slice(), &["--kind", "l3-projection"]].concat());
+    let source = report["observations"][0]["pc"].as_str().expect("live observation PC");
+    let at = u64::from_str_radix(source.strip_prefix("0x").expect("hex prefix"), 16).expect("source PC");
+    let qualified = format!("{source}/ctx1");
+    let text = cli(&[&["why"][..], &args, &["--l3-projection", "--site", &qualified]].concat());
+    assert!(String::from_utf8_lossy(&text).contains(&format!("@ {qualified}")));
+    let tagged = why(&[args.as_slice(), &["--l3-projection", "--site", &format!("{:#x}", at | 1)]].concat());
+    assert_eq!(tagged["selected_source"], json!({"pc":source,"context":1}));
+    assert_eq!(tagged["observations"][0]["pc"], source);
     let projections = report["projections"].as_array().expect("projections");
     let strict = projections.iter().find(|row| row["projection"] == "no_private_stack").expect("strict projection");
     assert_eq!(strict["support"]["scanned"], 0, "{report}");
@@ -191,6 +216,15 @@ fn l3_pc_and_block_select_the_same_private_only_tail_call() {
     fs::write(&rom, bytes).expect("boot ROM");
     let args = ["--n64", path(&rom), "--entry", "0xffffffff80000400", "--l3-projection", "--site"];
     let by_pc = why(&[args.as_slice(), &["0xffffffff80000414"]].concat());
+    let short = why(&[args.as_slice(), &["0x80000414/ctx0"]].concat());
+    assert_eq!(by_pc["observations"], short["observations"]);
+    assert_eq!(short["observations"][0]["pc"], "0xffffffff80000414");
+    let text = cli(&[&["why"][..], &args, &["0x80000414/ctx0"]].concat());
+    assert!(String::from_utf8_lossy(&text).contains("@ 0xffffffff80000414/ctx0"));
+    let bounds = |site| why(&[&args[..4], &["--bounds", site]].concat());
+    let stack = bounds("0x80000414/ctx0:sp");
+    assert_eq!(stack["observations"][0]["pc"], "0xffffffff80000414");
+    assert_eq!(stack["observations"], bounds("0xffffffff80000414/ctx0:$sp")["observations"]);
     assert_eq!(by_pc["projections"][0]["site_status"], "absent", "{by_pc}");
     assert_eq!(by_pc["projections"][1]["site_status"], "matched", "{by_pc}");
     let observations = by_pc["observations"].as_array().expect("observations");

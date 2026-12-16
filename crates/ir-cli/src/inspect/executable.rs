@@ -201,7 +201,7 @@ impl<'a> PeDecoder<'a> {
         if !self.image.imports.is_empty()
             && let Some(unit) = &mut unit
             && let Some(call) = &mut unit.direct_call
-            && let Some(target) = self.bound_thunk(at, call.target).filter(|target| *target != call.target)
+            && let Some(target) = self.bound_thunk(Some(at), call.target).filter(|target| *target != call.target)
         {
             // Discovery links the call through this metadata. Its machine
             // push of the caller's return address and its original PC stay intact.
@@ -214,10 +214,15 @@ impl<'a> PeDecoder<'a> {
     /// A called IAT thunk is transparent only for an exact immutable
     /// `jmp qword ptr [rip+disp32]` (optionally preceded by ENDBR64) to a
     /// known bound import. No other instructions or mutable reads are elided.
-    fn bound_thunk(&self, source: Address, stub: Address) -> Option<Address> {
+    /// Without a call source this is an initializer observation: require
+    /// the unprefixed form and a file-backed, non-writable code and IAT pair.
+    fn bound_thunk(&self, source: Option<Address>, stub: Address) -> Option<Address> {
+        if stub.context != LONG { return None; }
         let end = self.image.code_end(stub.pc)?;
         let bytes = self.immutable_bytes(stub.pc)?;
-        let jump = bytes.strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa]).unwrap_or(bytes);
+        let jump = if source.is_some() {
+            bytes.strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa]).unwrap_or(bytes)
+        } else { bytes };
         let [0xff, 0x25, displacement @ ..] = jump.get(..6)? else { return None };
         let len = (bytes.len() - jump.len()) as u64 + 6;
         let next = stub.pc.checked_add(len)?;
@@ -225,12 +230,13 @@ impl<'a> PeDecoder<'a> {
             let jump = Address { pc: next - 6, ..stub };
             p.contracts.contains_key(&stub)
                 || (!p.manifest.code.is_empty() && !p.admits_code(stub, len))
-                || p.targets.iter().any(|hint| [source, stub, jump].contains(&hint.source))
+                || p.targets.iter().any(|hint| source == Some(hint.source) || [stub, jump].contains(&hint.source))
         }) {
             return None;
         }
         let slot = next.wrapping_add_signed(i64::from(i32::from_le_bytes(displacement.try_into().ok()?)));
         self.immutable_bytes(slot)?.get(..8)?;
+        if source.is_none() && !self.image.initial_thunk_pair(stub.pc, slot) { return None; }
         Some(Address { context: LONG, pc: self.image.eager_binding(slot)? })
     }
 
@@ -355,7 +361,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
-                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, numeric_readonly: numeric.as_deref(), elf: Some(&image) },
+                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, numeric_readonly: numeric.as_deref(), elf: Some(&image), ..Default::default() },
                 entry_coverage:image.entry_coverage,
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
@@ -424,7 +430,8 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let scopes = image.decode_scopes();
             run_loaded(out, options, Loaded {
                 kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly },
-                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, ..Default::default() },
+                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, guard_dispatch: image.guard_dispatch,
+                    initial_thunk: Some(ir_index::whole::InitialThunk(&|stub| decoder.bound_thunk(None, stub))), ..Default::default() },
                 entry_coverage:false, // PE TLS and exception callbacks are not an exhaustive entry inventory.
                 entry: image.entry, starts: &image.roots, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data: image.dispatch_data(), data_ranges: &data_ranges,

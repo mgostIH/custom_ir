@@ -86,6 +86,8 @@ pub struct Executable {
     pub entry_coverage: bool,
     /// Imports by the address each is bound to.
     pub imports: BTreeMap<u64, String>,
+    /// Exact strong import relocations in the static read-only view.
+    pub(crate) import_words: BTreeMap<u64, Address>,
     /// Relocation slot and value for synthetic ABI RTTI vtable address points.
     rtti_import_vptrs: BTreeMap<u64, u64>,
     /// Defined dynamic function symbols another object may bind to, by name
@@ -305,6 +307,7 @@ impl Executable {
             eval_readonly: Vec::new(),
             eval_relro: false,
             static_relro: false,
+            import_words: BTreeMap::new(),
             rtti_import_vptrs: BTreeMap::new(),
         };
         let (mut holes, slots, bind_now, mut bindings) = image.relocate(dynamic, end)?;
@@ -352,6 +355,8 @@ impl Executable {
             Some((slot, end))
         }));
         image.readonly = immutable(readonly, &holes);
+        image.import_words.retain(|&slot,_| image.readonly.partition_point(|&(lo,_)| lo <= slot)
+            .checked_sub(1).is_some_and(|i| slot + 8 <= image.readonly[i].1));
         let unavailable = image.unverified_ranges.iter().copied().chain(eval_relro)
             .chain(image.code.iter().map(|&(start, end, _)| (start, end))).collect::<Vec<_>>();
         image.initial_data = immutable(writable, &unavailable);
@@ -560,8 +565,9 @@ impl Executable {
                 || r.symbol.as_ref().is_some_and(|s| s.undefined) {
                 external.push((r.slot, r.slot.saturating_add(extent)));
             }
-            if let (Some(_), Some(symbol), elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT) = (value, &r.symbol, r.kind) {
+            if let (Some(pc), Some(symbol), elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT) = (value, &r.symbol, r.kind) {
                 slots.insert(r.slot, (symbol.name.clone(), r.kind == elf::R_X86_64_JUMP_SLOT));
+                if symbol.undefined { self.import_words.insert(r.slot, Address { context: LONG, pc }); }
             }
             // The address point is two words past the ABI vtable symbol.
             // Its adjusted synthetic value may equal an adjacent import.
@@ -604,6 +610,18 @@ impl Executable {
                     }
                     next = Some(start.wrapping_add(63 * 8));
                 }
+            }
+        }
+        // Do not attribute a word to a binding if another relocation
+        // (including RELR) touches any of its bytes, even with equal bits.
+        if !self.import_words.is_empty() {
+            self.relocation_spans.sort_unstable();
+            let mut past = 0;
+            for (i,&(start,end)) in self.relocation_spans.iter().enumerate() {
+                if start < past || self.relocation_spans.get(i+1).is_some_and(|&(next,_)| next < end) {
+                    self.import_words.remove(&start);
+                }
+                past = past.max(end);
             }
         }
         self.imports = bound.into_iter().map(|(name, at)| (at, name)).collect();
@@ -1117,6 +1135,7 @@ mod tests {
             unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),
             entry_coverage: false,
             relocated: 0, unresolved: 0,
+            import_words: BTreeMap::new(),
             rtti_import_vptrs: BTreeMap::new(),
         }
     }

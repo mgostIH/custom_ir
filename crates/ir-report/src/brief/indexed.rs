@@ -10,13 +10,16 @@ use crate::dossier::Input;
 use ir_index::{Access, CallEdge, FunctionSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED, display::{ObjectLabels, Offset, object_address}};
 use ir_analysis::{Pc, project::ObjectKind};
 
+type SiteTarget = (Pc, Pc, ir_index::SiteKind, Option<u32>, Pc);
+
 /// The report-only portion of a snapshot, matched to a live image and target identity.
 pub struct CalleeIndex {
     header: Header,
     functions: Vec<FunctionSummary>,
     objects: ObjectLabels<Vec<ObjectName>>,
     continuation_reads: BTreeMap<Pc, BTreeSet<u16>>,
-    static_edges: BTreeSet<(Pc, Pc, ir_index::SiteKind, Option<u32>, Pc)>,
+    static_edges: BTreeSet<SiteTarget>,
+    linked_edges: BTreeSet<SiteTarget>,
 }
 
 impl CalleeIndex {
@@ -28,16 +31,16 @@ impl CalleeIndex {
     /// Bind display summaries to the exact snapshot already open in a session.
     pub fn from_snapshot(index: &Index, sha1: &str, isa: &str, abi: &str) -> Result<Self, String> {
         check_identity(&index.header, sha1, isa, abi)?;
-        Ok(Self::retain(index.header.clone(), index.functions.clone(), index.objects.clone()))
+        Ok(Self::retain(index.header.clone(), index.functions.clone(), index.objects.clone(), &index.linked_dispatch))
     }
 
     fn from_owned(index: Index, sha1: &str, isa: &str, abi: &str) -> Result<Self, String> {
         let Index { header, functions, objects, .. } = index;
         check_identity(&header, sha1, isa, abi)?;
-        Ok(Self::retain(header, functions, objects))
+        Ok(Self::retain(header, functions, objects, &index.linked_dispatch))
     }
 
-    fn retain(header: Header, mut functions: Vec<FunctionSummary>, objects: Vec<ObjectName>) -> Self {
+    fn retain(header: Header, mut functions: Vec<FunctionSummary>, objects: Vec<ObjectName>, tables: &[ir_index::DispatchTable]) -> Self {
         functions.sort_unstable_by_key(|function| function.entry);
         let mut continuation_reads = BTreeMap::<_, BTreeSet<_>>::new();
         for edge in functions.iter().flat_map(|function| &function.calls) {
@@ -46,6 +49,7 @@ impl CalleeIndex {
             }
         }
         let mut static_edges = BTreeSet::new();
+        let mut linked_edges = BTreeSet::new();
         for function in &mut functions {
             // Check before filtering local jump evidence out of the call index.
             function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
@@ -57,6 +61,13 @@ impl CalleeIndex {
             }
             for (source, sites) in by_source {
                 for &site in &sites {
+                    if site.evidence.conditions.linked_library {
+                        let start = function.calls.partition_point(|edge| edge.source < source);
+                        let calls = &function.calls[start..];
+                        let end = calls.partition_point(|edge| edge.source == source);
+                        linked_edges.extend(ir_index::display::linked_targets(site, &calls[..end], tables)
+                            .map(|target| (function.entry, source, site.kind, site.block, target)));
+                    }
                     if site.evidence.derivation.is_some() { continue; }
                     for &target in &site.targets {
                         let start = function.calls.partition_point(|e| (e.source, e.target) < (source, target));
@@ -74,7 +85,11 @@ impl CalleeIndex {
                     | HumanEntry | TraceEntry | TraceProjectEntry)
             });
         }
-        Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads, static_edges }
+        Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads, static_edges, linked_edges }
+    }
+
+    pub(crate) fn linked_target(&self, owner: Address, site: &ir_index::IndirectRecord, target: Pc) -> bool {
+        site.source.is_some_and(|source| self.linked_edges.contains(&(owner.into(), source, site.kind, site.block, target)))
     }
 
     pub(crate) fn static_target(&self, owner: Address, site: &ir_index::IndirectRecord, target: Pc) -> bool {

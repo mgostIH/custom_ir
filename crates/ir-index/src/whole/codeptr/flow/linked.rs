@@ -11,10 +11,13 @@ pub(in crate::whole) struct Transport<'a> {
     pub data_ranges: &'a [(u64,u64)],
     pub object_bases: Option<&'a BTreeSet<u64>>,
     pub observed_vptr_stability: Option<&'a BTreeSet<Address>>,
+    pub initial_thunk: Option<&'a (dyn Fn(Address) -> Option<Address> + Sync)>,
     pub evaluations: Option<&'a ir_analysis::codeptr::Evaluations<'a>>,
     pub excluded_copies: writers::Exclusions,
     pub imports: Option<&'a BTreeMap<Address, (ExportSummary, Vec<Placement>)>>,
     pub sources: Option<&'a BTreeMap<Address, String>>,
+    pub entries: Option<&'a BTreeMap<Address, Address>>,
+    pub methods: &'a [(Address, ExportSummary)],
     pub tables: Option<&'a BTreeMap<u64, DispatchTable>>,
     pub products: Option<&'a mut Products>,
     pub facts: fresh::Facts,
@@ -26,6 +29,8 @@ pub(in crate::whole) struct Bindings<'a> {
     pub stamps: BTreeMap<Address, Vec<LinkedStamp>>,
     pub local: BTreeMap<Address, crate::InstalledProducer>,
     pub retiring: BTreeSet<Address>,
+    /// Direct calls name the local binding, virtual words the placed entry.
+    pub methods: BTreeMap<Address, Vec<&'a ExportSummary>>,
     pub installed: BTreeMap<Address, crate::InstalledProducer>,
     pub effects: Option<&'a BTreeMap<Address,(ExportSummary,Vec<Placement>)>>,
     pub tables: Option<&'a BTreeMap<u64, DispatchTable>>,
@@ -36,13 +41,24 @@ pub(in crate::whole) struct Bindings<'a> {
 impl<'a> Transport<'a> {
     pub(super) fn bind(&self, abi: &Abi<'_>) -> Bindings<'a> {
         let mut bindings = Bindings { tables:self.tables, effects:self.imports, ..Default::default() };
-        let Some(tables) = self.tables else { return bindings };
+        for (placed, summary) in self.methods {
+            if summary.may_retire() { bindings.retiring.insert(*placed); }
+            bindings.methods.entry(*placed).or_default().push(summary);
+        }
         for (&binding, (summary, places)) in self.imports.into_iter().flatten() {
             if summary.may_retire() { bindings.retiring.insert(binding); }
-            let (Some(flow), Some(p)) = (&summary.flow, places.first()) else { continue };
-            // Only imports bound to an identified source image may supply
-            // stamps. Fresh certificates never enter the ordinary lane.
+            let Some(p) = places.first() else { continue };
             if !self.sources.is_some_and(|sources| sources.contains_key(&binding)) { continue; }
+            // Effects belong to the export, even when it publishes no flow
+            // certificate. Different bound names can alias the same method.
+            if let Some(entry) = self.entries.and_then(|m| m.get(&binding)).copied()
+                .or_else(|| summary.flow.as_ref().map(|f| f.entry.into()))
+                && (p.start..p.end).contains(&entry.pc) && let Some(pc) = p.window.checked_add(entry.pc - p.start) {
+                let placed = Address { pc, ..entry };
+                if summary.may_retire() { bindings.retiring.insert(placed); }
+                bindings.methods.entry(placed).or_default().push(summary);
+            }
+            let (Some(tables), Some(flow)) = (self.tables, &summary.flow) else { continue };
             if flow.fresh.is_some() && summary.validate().is_err() { continue; }
             let binding_pc = Pc::from(binding);
             if flow.installed.is_some() {

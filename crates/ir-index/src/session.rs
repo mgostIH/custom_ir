@@ -161,7 +161,7 @@ impl WorkspaceSession {
             return match &mut self.backing {
                 Backing::Archive { index, selectors, ordinals, .. } => {
                     let entry = selectors.select(index, value)?;
-                    let row = selectors.body_slot(entry).map(|slot| &index.functions[ordinals[slot]]);
+                    let row = selectors.body_slot(entry).map(|slot| &index.functions[ordinals[slot]]).ok_or(false);
                     selectors.render_function(index, entry, row, hardware, options.json, &mut out)
                 }
                 Backing::Seekable(snapshot) => snapshot.query_function(value, hardware, options.json, &mut out),
