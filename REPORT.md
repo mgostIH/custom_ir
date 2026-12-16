@@ -9,6 +9,49 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 40 freeze and live certification
+
+Frozen Rust commit on `master`: `bcf36a0ac302f49596d9b95c433c08d0bfbf8f4d`.
+Release `custom-ir` SHA-256:
+`5132ff1602a2fa71def8c199940187e9cca6b6a7b13ca480de94c94c04eb137d`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+**Schema V25** (`CURRENT_SCHEMA_VERSION = 25`) and **QIDX v10** (`IRQIDX\x0a\0`)
+strictly frozen (zero wire-format churn, zero new external crates, zero new `unsafe`).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round40-bcf36a0-evidence.tar.gz`
+(8,820,483 bytes; SHA-256
+`447e8af631d34b6661e693e453bae4cc9a20382dc89dafb11b55f9db68a0e491`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+16 regular files (all 11 approved non-PE `j1` indexes, quiet-host certification
+logs, and `cert_b_summary.json`), 0 commercial PE indexes, and 0 guest
+binaries. See [PROFILE §42](PROFILE.md#42--round-40) for full measurement
+tables.
+
+### Implementation summary (Track 1: Four Surgical Static-Analysis Unlocks & Track 2: Five CLI/Presentation Fixes)
+
+- **Track 1A — Hoisted ELF External GOT Constant Propagation (`ir-passes/src/readonly.rs`, `ir-analysis/src/codeptr.rs`, `ir-index/src/whole/codeptr.rs`):**
+  - Extends static-only ELF external GOT admission through callee-saved register hoists and spills while keeping `static_only_reads` taint intact and strictly capping results at `Corroborated` (never `Exhaustive`).
+  - Live result: `rust_hard` **`open 154 -> 126` (`-28`, `-18.2%`)**, `corroborated 1,633 -> 1,661` (`+28`), `0` `trace-audit` discrepancies (`objdump` spot-checked `0x55555556dd41` `call r14` in `BTreeMap::insert`).
+- **Track 1B — Transparent PE Load Config CFG Dispatch Forwarding (`ir-cli/src/pe.rs`, `ir-analysis/src/codeptr.rs`, `ir-index/src/whole.rs`):**
+  - Verifies PE32+ Load Config `GuardFlags & 0x100` (`GuardCFDispatchFunctionPointer`) and initial `ff e0` (`jmp *%rax`) stub, treating `call [guard_dispatch]` / `jmp [guard_dispatch]` transparently as indirect transfers through `rax` under disclosed loader-preservation premise (corroboration only; L0 stays 100% machine-faithful).
+  - Live results: `fmod.alone` moves **`62/62`** CFG sites off `W0` (`0x180144488` `62 -> 0`, `2` corroborated + `60` re-attributed to their real `rax` frontier, `objdump` verified `0x1801205a4`), `sqlite3.alone` moves **`3/3`** CFG sites off `0x1800d0380` (`3 -> 0`), plus bonus CFG corroborations on `zlib1.alone` (`-1`), `libcocos2d.alone`/`.linked` (`-3`), and `libExtensions.alone`/`.linked` (`-3`).
+- **Track 1C — `.text` IAT Jump-Thunk Initializers in Mutable Callback Tables (`ir-cli/src/inspect/executable.rs`, `ir-index/src/whole/codeptr/flow/writers.rs`):**
+  - Recognizes verified RIP-relative `.text` IAT jump thunks (`ff 25 <disp32>`) stored in mutable callback global tables and resolves them cleanly to their bound import targets (corroborated, never `Exhaustive`).
+  - Live result: `sqlite3.alone` **`open 908 -> 772` (`-136`, `-15.0%`)**, `corroborated 1,569 -> 1,705` (`+136`, `135` `.text` IAT thunks + `1` CFG site; `objdump` verified `0x18000355d` / `0x180003573`).
+- **Track 1D — Opt-In Positive-Slot / Cross-Receiver Installed Virtual Crossings, R39 P2 R5 Closures & Oracle 1A (`installed.rs`, `whole/codeptr/flow/installed.rs`, `heap.rs`, `oracle/returns.rs`):**
+  - Admits non-cleanup positive-slot and cross-receiver live virtual calls strictly under `--observed-vptr-stability` while closing all 3 R39 P2 R5 soundness items (formal-register constructor barrier tracking, `(table, slot)` exact virtual crossing validation, linked may-write projection through local wrappers) and adding 2 concrete `ir_eval::Executable` Oracle 1A tests + 3 mutant kills.
+  - Live results: `GeometryDash.linked+optin` **`open 23,677 -> 23,470` (`-207`)**, `corroborated 10,803 -> 11,010` (`+207`), `installed 2,445 -> 2,653` (`+208` newly corroborated cross-receiver/positive-slot sites minus `1` sound R39 P2 R5 tightening at `0x1403e9ab0 @ 0x1403e9ad7`; `objdump` verified `0x14004d32c`). On `libExtensions.linked+optin`, `+3` CFG wins offset `8` sound R39 P2 R5 tightenings (`inst 8 -> 0`, intervening call clobbers).
+- **Track 2 — Five Confirmed CLI & Presentation Bug Fixes (`why/*`, `query/*`, `display.rs`, `brief/*`, `pseudo/calls.rs`, `mcp.rs`):**
+  - `B1/B2`: Unified `--entry` / `--function` / `--symbol` and `--site` coordinate resolution (`0x`/`0X`, optional `/ctxN`, strict validation rejecting malformed coordinates like `0x1000/ctx+1`) across CLI and MCP (`explain_why` regex parity).
+  - `B3`: Rendered all `Pc` values as hex (`0x...[/ctxN]`) in `why --format text` (zero raw decimal PCs).
+  - `B4`: Reported accurate `native_return_encoding` guidance on unmodeled native returns (zero misleading `trace-diff` guidance).
+  - `B5`: Formatted linked-DLL targets cleanly as `dll+0xRVA (0xNativeVA)` across `query --callers`, `--function`, `--open-breakdown`, `--format brief`, and `--format pseudo` (including edge-only fallback in archive and QIDX sessions; `--pseudo-strict` body parity preserved).
+- **Quiet-Host Certification (`systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0`):**
+  - Solver pin exit `0`; `cargo clippy --locked --workspace --all-targets -- -D warnings` `0` warnings; `tools/fast_gate.sh` green; full workspace `2,775 passed, 0 failed, 34 ignored` (strict zero-failure including all `87/87` `mcp.rs` and `13/13` `link.rs` tests); Lean 4 `17/17` (`0` escapes); native x86 diff `1/1`; release `ir-fuzz` `46/46`; extended `codeptr`/`slot_join` ×3 seeds; live `emerald_receipt` `3/3` & `x86_benchmarks` `3/3`; Python `tools/trace` `17/17` & `contracts/runtime` `10/10`; `21/21` `j1 == j12` determinism; `8/8` warm reuse (`0` misses); `4/4` live `trace-audit` v2 (`0` discrepancies, `0` ambiguous); `5/5` CLI == MCP parity.
+
 ## Round 39 freeze and live certification
 
 Frozen Rust commit on `master`: `aea0e313346cdcfb5ff0b6fa36270ca77a1ad239`.

@@ -4112,3 +4112,66 @@ Frozen Rust commit: `aea0e313346cdcfb5ff0b6fa36270ca77a1ad239` (`target/release/
 - **SM64 `no_diagnostic -> 0`:** `323 -> 0`; all `320` open sites now attributed (`234` `unresolved_receiver`, `82` `unvalidated_table_prefix`, `3` `mutable_registration_lookup`, `1` `missing_caller_binding`).
 - **CLI == MCP `--open-breakdown --by-loss` parity (`5/5`):** `sm64-default`, `sqlite3.alone` (64 KiB MCP cap verified), `rust_hard`, `c_sys_medium`, `emerald` all exact.
 - **Live `trace-audit` v2 (`4/4`):** `0` discrepancies, `0` ambiguous (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open).
+
+## 42 - Round 40
+
+Frozen Rust commit: `bcf36a0ac302f49596d9b95c433c08d0bfbf8f4d` (`target/release/custom-ir` SHA-256 `5132ff1602a2fa71def8c199940187e9cca6b6a7b13ca480de94c94c04eb137d`), Schema V25 + QIDX v10 strictly frozen, pinned `../sat_solver` `654294b6df8c20b06e9b47a5ca0f4b84568e3b1e`, quiet host under `systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0`.
+
+### Determinism (`j1 == j12`, 21/21 byte-identical)
+
+| Target | `j1` s | `j12` s | Plain Bytes | SHA-256 (12) | Match |
+| --- | ---: | ---: | ---: | --- | --- |
+| `c_sys_easy` | 0.02 | 0.01 | 6,635 | `4dc6246872cc` | `==` |
+| `c_sys_medium` | 0.02 | 0.01 | 7,894 | `fc56d76bf9be` | `==` |
+| `c_sys_hard` | 0.02 | 0.01 | 7,083 | `39fefd06dd53` | `==` |
+| `cpp_hard` | 0.16 | 0.06 | 25,605 | `485e845c74da` | `==` |
+| `abi_hard` | 0.02 | 0.01 | 7,128 | `c83dd85c954b` | `==` |
+| `obf_easy` | 0.02 | 0.02 | 6,618 | `2e9575250d6b` | `==` |
+| `obf_medium` | 0.04 | 0.02 | 6,435 | `bce42ae2a3c5` | `==` |
+| `obf_hard` | 0.02 | 0.01 | 6,767 | `e7bc89251f3a` | `==` |
+| `rust_hard` | 25.27 | 7.30 | 333,600 | `0b846e8f1458` | `==` |
+| `emerald` | 70.92 | 9.04 | 7,236,616 | `f6fb4157caba` | `==` |
+| `sm64-default` | 25.42 | 3.95 | 1,092,443 | `23625d11b617` | `==` |
+| `zlib1.alone` | 5.31 | 1.43 | 240,807 | `48ca917df28e` | `==` |
+| `sqlite3.alone` | 59.39 | 14.58 | 2,462,216 | `080a9d3205c6` | `==` |
+| `fmod.alone` | 196.16 | 23.22 | 5,415,501 | `d4c985b5ae78` | `==` |
+| `libcocos2d.alone` | 22.06 | 3.49 | 14,438,698 | `ba7e2625072b` | `==` |
+| `libcocos2d.linked` | 22.04 | 3.53 | 14,491,232 | `32c7c539a05e` | `==` |
+| `libExtensions.alone` | 1.81 | 0.35 | 956,360 | `16930b4cd42f` | `==` |
+| `libExtensions.linked` | 4.22 | 1.80 | 2,416,331 | `c748266e5c76` | `==` |
+| `GeometryDash.linked` | 365.95 | 50.16 | 10,975,840 | `71a4cac8f670` | `==` |
+| `libExtensions.linked+optin` | 4.26 | 1.76 | 2,416,505 | `a4bc91ac0e0d` | `==` |
+| `GeometryDash.linked+optin` | 366.93 | 49.42 | 11,194,107 | `6d072f6dc88c` | `==` |
+
+### Quiet-Host Paired R39 (`aea0e31`) → R40 (`bcf36a0`) A/B & Cold/Warm Reuse (`--jobs 12`, Default Tier)
+
+| Target | R39 → R40 Cold s | R39 → R40 Warm s | Warm Reused / Misses | R39 → R40 Plain Bytes | `open_indirect` Δ | `corroborated` / `exhaustive` / `MachineReturn` Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `zlib1.alone` | 1.47 → 1.39 | — | — | 240,781 → 240,807 (+0.0%) | 63 → 62 (**-1**) | `corr` 1→2 (**+1**), `exh` 94→94, `MR` 240→240 |
+| `sqlite3.alone` | 14.94 → 14.81 | 1.29 → 1.27 | 1,470 / 0 | 2,463,590 → 2,462,216 (-0.1%) | 908 → 772 (**-136, -15.0%**) | `corr` 1,569→1,705 (**+136**), `exh` 93→93, `MR` 2,140→2,140, CFG `W0` `3 -> 0` |
+| `fmod.alone` | 23.89 → 24.39 | 3.14 → 3.28 | 3,841 / 0 | 5,414,589 → 5,415,501 (+0.0%) | 1,527 → 1,525 (**-2**) | `corr` 441→443 (**+2**), `exh` 442→442, `MR` 3,744→3,744, CFG `W0` **`62 -> 0`** |
+| `libcocos2d.alone` | 4.19 → 4.50 | 2.95 → 3.02 | 5,361 / 0 | 14,435,294 → 14,438,698 (+0.0%) | 670 → 667 (**-3**) | `corr` 2,147→2,150 (**+3**), `exh` 2,230→2,230, `MR` 5,536→5,536 |
+| `libcocos2d.linked` | 3.63 → 3.58 | — | — | 14,487,478 → 14,491,232 (+0.0%) | 670 → 667 (**-3**) | `corr` 2,147→2,150 (**+3**), `exh` 2,230→2,230, `MR` 5,536→5,536 |
+| `libExtensions.alone` | 0.36 → 0.35 | — | — | — → 956,360 | 351 → 348 (**-3**) | `corr` 525→528 (**+3**), `exh` 1,646→1,646, `MR` 770→770 |
+| `libExtensions.linked` | 1.80 → 1.79 | — | — | 2,416,351 → 2,416,331 (-0.0%) | 351 → 348 (**-3**) | `corr` 525→528 (**+3**), `exh` 1,646→1,646, `MR` 770→770 |
+| `GeometryDash.linked` | 51.50 → 50.47 | 14.34 → 14.17 | 16,120 / 0 | 10,975,701 → 10,975,840 (+0.0%) | 24,858 → 24,859 (+1) | `corr` 9,622→9,621 (-1 sound R39 P2 R5 tighten), `exh` 61,234→61,234, `MR` 16,014→16,014 |
+| `rust_hard` | 7.72 → 7.66 | 0.87 → 0.83 | 577 / 0 | 333,943 → 333,600 (-0.1%) | 154 → 126 (**-28, -18.2%**) | `corr` 1,633→1,661 (**+28**), `exh` 164→164, `MR` 524→524 |
+| `c_sys_easy` | 0.01 → 0.01 | — | — | 6,635 → 6,635 (0.0%) | 2 → 2 (0) | `corr` 1→1, `exh` 2→2, `MR` 27→27 |
+| `c_sys_medium` | 0.01 → 0.01 | — | — | 7,894 → 7,894 (0.0%) | 3 → 3 (0) | `corr` 9→9, `exh` 0→0, `MR` 23→23 |
+| `cpp_hard` | 0.06 → 0.07 | — | — | 25,605 → 25,605 (0.0%) | 9 → 9 (0) | `corr` 39→39, `exh` 0→0, `MR` 60→60 |
+| `emerald` | 12.45 → 12.12 | 3.65 → 3.69 | 15,903 / 0 | 7,236,616 → 7,236,616 (0.0%) | 778 → 778 (0) | `corr` 318→318, `exh` 708→708, `MR` 15,268→15,268 |
+| `sm64-default` | 4.17 → 4.16 | 1.11 → 1.08 | 2,300 / 0 | 1,092,443 → 1,092,443 (0.0%) | 320 → 320 (0) | `corr` 0→0, `exh` 0→0, `MR` 2,173→2,173 |
+
+### Opt-In `--observed-vptr-stability` Tier (Separately Labeled, `--jobs 12`)
+
+| Target | R39 → R40 Cold s | R39 → R40 Warm s (Reused / Misses) | Plain Bytes | `open_indirect` (vs R39) | `corroborated` (vs R39) | Installed / Opt-in Cond Sites |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `libExtensions.linked+optin` | 1.77 → 1.80 | — | 2,416,505 | 343 → 348 (+5) | 533 → 528 (`+3` CFG, `-8` sound tighten) | `8 -> 0` / `8 -> 0` |
+| `GeometryDash.linked+optin` | 51.14 → 51.32 | 14.55 → 14.44 (`16,120` / 0) | 11,194,107 | 23,677 → 23,470 (**-207**) | 10,803 → 11,010 (`+208` O→C, `-1` C→O) | `2,445 -> 2,653` / `1,181 -> 1,389` |
+
+### Soundness, Disassembly Spot-Checks, B1–B5, CLI == MCP & `trace-audit` v2
+
+- **Per-site soundness (`21/21`):** `0` lost `Exhaustive`, `0` unexpected `Open -> Exhaustive`, `0` lost `MachineReturn`.
+- **Track 1B CFG dispatch (`W0 -> 0`):** `fmod` `0x180144488` `62 -> 0`, `sqlite3` `0x1800d0380` `3 -> 0`.
+- **CLI == MCP parity (`5/5` + `explain_why`):** `--open-breakdown --by-loss` exact on `sm64-default`, `rust_hard`, `c_sys_medium`, `emerald`, `sqlite3.alone` (64 KiB cap); `explain_why` exact on `sm64-default` (`0xffffffff80246514`), `emerald` (`0X08122024/ctx1`), `fmod` (`0x1801205a4`); B5 `libcocos2d.dll+0xc1e90 (0x1800c1e90)` verified across `--callers`, `--function`, and `--format pseudo` (`--pseudo-strict` body parity untouched).
+- **Live `trace-audit` v2 (`4/4`):** `0` discrepancies, `0` ambiguous (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open).
