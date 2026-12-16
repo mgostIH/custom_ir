@@ -9,6 +9,52 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 41 freeze and live certification
+
+Frozen Rust commit on `master`: `67534d469d6e1ac54af93780dd06ace2b825f28e`.
+Release `custom-ir` SHA-256:
+`f74a6d9ce6a56cbbe8387a2da1285969affad745f7ed64eaadc31877f78e0a20`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+**Schema V25** (`CURRENT_SCHEMA_VERSION = 25`) and **QIDX v10** (`IRQIDX\x0a\0`)
+strictly frozen (zero wire-format churn, zero new external crates, zero new `unsafe`,
+zero changes to `pe.rs`, `codeptr/flow.rs`, or `installed.rs`).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round41-67534d4-evidence.tar.gz`
+(8,844,627 bytes; SHA-256
+`2bfcdd4e21673b0b14b78cc9a571ed52baa3de7683ac8395343e03c9e2d2f905`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+16 regular files (all 11 approved non-PE `j1` indexes, quiet-host certification
+logs, and `cert_b_summary.json`), 0 commercial PE indexes, and 0 guest
+binaries. See [PROFILE §43](PROFILE.md#43--round-41) for full measurement
+tables.
+
+### Implementation summary (Option A Consolidation — Typed Consumer Contracts, Scale Fixes & Invariant Gates)
+
+- **Track 1A — Typed `ObservationDecision` & Candidate-Only Host Witness Separation (`ir-report/src/pseudo/facts.rs`, `calls.rs`, `ir-report/src/brief/indexed.rs`):**
+  - Replaced scattered host-observer booleans with an explicit `ObservationDecision` (`None` / `Abi` / `Conservative` / `Host`) gated on `AdmissionCapabilities::observer` (matching contract, view, and frame policy). Separated `witnessed_host_functions` + `direct_callers` from speculative indirect-call candidates so candidate-only barrier evidence preserves host visibility and write retention without promoting unwitnessed direct outputs to `Witnessed`.
+  - Live result: `sqlite3_value_dup` (`--view clean --index`) spurious `host observes state` drops **`204 -> 0`** (`10 -> 0` on `--max-functions 1`); 4-way `(canonical|clean) × (unindexed|indexed)` matrix verified clean on `sqlite3_value_dup`, `Emerald::Task_ContinueTaskAfterMessagePrints`, and `SM64::jal_8024a85c`.
+- **Track 1B — Shared `arch_common::Abi` Flag & SP-Congruence Policy (`lifters/arch-common`, `lifters/arch-{x86,gba,mips}`, `ir-analysis/src/frame.rs`, `ir-analysis/src/value/inputs.rs`, `ir-report/src/pseudo/*`):**
+  - Centralized `Abi::open_call_flags` (x86 RFLAGS, ARM/Thumb CPSR `nf/zf/cf/vf`, MIPS `[]`) and `Abi::entry_stack` (`StackCongruence { modulus, residue }`, distinguishing ELF `_start` `0 mod 16` from called-function `8 mod 16`) across `frame.rs`, `value/inputs.rs`, and `pseudo`.
+  - Live result: `Emerald::Task_ContinueTaskAfterMessagePrints` dead CPSR flag writes before ABI-open calls drop **`7 -> 0`** across all 4 `(canonical|clean) × (unindexed|indexed)` cells.
+- **Track 1C — Truthful Compact ELF Readonly Header (`ir-cli/src/inspect/executable.rs`, `ir-report/src/dossier.rs`, `ir-report/src/pseudo/render.rs`):**
+  - Added typed readonly admission disclosure so compact `pseudo` and `--specialize` report `eval immutable mappings only; no synthetic import bytes` whenever `eval_readonly` diverges from static `readonly` (`obf_hard::op_add_mba`), while `--pseudo-strict` stays 100% byte-identical (`4/4` SHA-256 matches vs. R40).
+- **Track 2A — Typed `AdmissionCapabilities` (`ir-index/src/semantic.rs`, `ir-cli/src/check.rs`, `ir-report/src/brief/indexed.rs`):**
+  - Consolidated numeric, register-transfer, and host-observer admission checks behind `AdmissionCapabilities` with explicit `AdmissionRejection` reasons (zero wire-format changes).
+- **Track 2B — Typed `FieldCoordinate` & `MatchKind` with `SignExtended` Preservation (`ir-index/src/query/dependencies.rs`, `objects.rs`, `globals.rs`):**
+  - Replaced untyped stride/offset arithmetic with `FieldCoordinate` + `MatchKind` (`Exact`, `Bounded`, `PossibleUnbounded`), preserving `SignExtended` O32 addressing and guarding `--hops 0` and `outer_offset`.
+  - Live result: `Emerald::gBattleMons --offset +0x28 --field-deps` cleanly separates **`8`** exact/bounded hops from **`7`** `possible_unbounded` modular matches (CLI == MCP byte-identical).
+- **Track 2C — Region-Partitioned `audit --blast-radius` Scale Fix & `WriteOutcome` Partition (`ir-index/src/audit.rs`, `ir-cli/src/audit.rs`, `ir-cli/src/mcp.rs`):**
+  - Replaced quadratic per-write layout scanning with a region-partitioned interval index + cached overlap geometry, explicit `WriteOutcome` accounting (`complete + unbounded + unsupported + unmapped + budget_interrupted + not_attempted == writes_considered`), and `(layout_kind, layout_id, provenance)` row disambiguation (eliminating duplicate `gBattlescriptCurrInstr` rows and refusing false `coverage_complete=true` when incomplete/unlisted writes exist).
+  - Live result: `Emerald::Cmd_subattackerhpbydmg` moves from **`[work cap reached]` (`0` bounded, `0` overlaps)** to **`2/2` complete writes, `0` budget-interrupted, `71` exact overlaps (`2,113` readers), `0` duplicate rows** (CLI == MCP exact: text `21,996 B`, JSON 64 KiB cap prefix of `151,141 B`); `--site 0x8056e94/ctx1` returns `1/1` complete write / `22` overlaps (CLI == MCP exact).
+- **Track 2D & 2E — Shared `PcSelector`, CLI Ergonomics & Hardened Gates (`ir-index/src/query/selector_evidence.rs`, `ir-cli/src/{audit,check,challenge,eval,inspect,n64,why}.rs`, `tools/fast_gate.sh`):**
+  - Unified 5 divergent PC/context parsers into `PcSelector` (supporting `0x.../ctxN` across `audit --site`, `why --site`, `query`, `eval`, `mcp`), added positional `custom-ir n64 PATH`, unified duplicate-flag rejection (`custom-ir n64: specify --n64 only once`), and added flat-memory leaf-`ret` `--private-stack` guidance in `challenge` (`c_sys_easy::g_st_idle@0x4011e8`).
+  - Hardened `tools/fast_gate.sh` to include full `ir-cli` `mcp` + `link` + `n64` + `audit` tests alongside `ir-analysis`, `ir-report`, `ir-index`, and Python contract tests.
+- **Quiet-Host Certification (`systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0`):**
+  - Solver pin exit `0`; `cargo clippy --locked --workspace --all-targets -- -D warnings` `0` warnings; hardened `tools/fast_gate.sh` green; full workspace **`2,807 passed, 0 failed, 34 ignored`** (`+32` vs. R40); Lean 4 `17/17` (`0` escapes); native x86 diff `1/1`; release `ir-fuzz` `46/46`; extended `codeptr` (`18/18 × 3`) & `slot_join` ×3 seeds; live `emerald_receipt` `3/3` & `x86_benchmarks` `3/3`; Python `tools/trace` `17/17` & `contracts/runtime` `10/10`; **`21/21` `j1 == j12` determinism** (all 21 indexes bit-for-bit identical to R40); **`8/8` warm SCC reuse (`0` misses)**; `4/4` live `trace-audit` v2 (`0` discrepancies, `0` ambiguous); `4/4` `--pseudo-strict` SHA-256 parity; all Track 2E CLI == MCP parity checks green.
+
 ## Round 40 freeze and live certification
 
 Frozen Rust commit on `master`: `bcf36a0ac302f49596d9b95c433c08d0bfbf8f4d`.
