@@ -9,6 +9,46 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 42 freeze and live certification
+
+Frozen Rust commit on `master`: `169926e7eff7dbc5b67b8d9243bc372903263904`.
+Release `custom-ir` SHA-256:
+`a8b7dfe8dbaaa485208c61803dcea8f702a163534145320e8cac6c2cd1675fc4`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+Clean single-version cutover to **Schema V26** (`CURRENT_SCHEMA_VERSION = 26`;
+zero legacy V25 shims) with **QIDX v10** (`IRQIDX\x0a\0`) unchanged (zero new
+external crates, zero new `unsafe`, zero changes to `frame.rs`).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round42-169926e-evidence.tar.gz`
+(8,839,614 bytes; SHA-256
+`21118b9ca3b833ebf4ae6e93a4178cb2b95d653e73ca41c67d29c84a7a3c0dea`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+18 regular files (all 11 approved non-PE `j1` indexes, quiet-host certification
+logs, and `cert_b_summary.json`), 0 commercial PE indexes, and 0 guest
+binaries. See [PROFILE §44](PROFILE.md#44--round-42) for full measurement
+tables.
+
+### Implementation summary (Permanent Architectural Fixes — PE Dual-View Admission V26, Relational `compare` Lazy-ROM Interning, Vtable/Alias Completeness & Site-Sensitive `pseudo` / CLI Parity)
+
+- **Track 1 — Typed `ReadonlyPurpose` & Sound Dual-View PE Numeric Admission (`Schema V26`, `ir-index/src/{semantic,lib,whole,audit,numeric}.rs`, `ir-cli/src/{check,elf,pe,image_bytes,inspect/*}.rs`, `ir-analysis/src/discover.rs`):**
+  - Generalized split-view admission (`static_readonly_sha256` / `eval_readonly_sha256` + `ReadonlyPurpose::{StaticDispatch, EvalNumeric}`) uniformly across ELF and PE without duplicating `static_only_reads` taint onto linked PE exports, and added `OpaqueExternal` PE numeric barriers so IAT-backed call/tail-jump wrappers never leak synthetic import addresses into `CallerRanges` / `return_range` while preserving exact PE dispatch and `--index-exports` link flow.
+  - Added `rom-table-targets` explicit admission disclosure (`numeric_admitted` / `numeric_rejection`), expanded `contract_matrix.rs` to `{ELF, N64, PE}` with live PE `CallerRanges` + tamper tests, and added synthetic PE import non-leak tests.
+  - Live result: `sqlite3.dll`, `libExtensions.dll`, and `libcocos2d.dll` all report `numeric_admitted: true` across `audit --arithmetic-anomalies`, `audit --rom-table-targets`, and `check --use-caller-ranges` (`verdict: holds`); `libcocos2d::0x180089e40` false synthetic `glew32.dll` `CallerRanges` cleaned (`None`), `libcocos2d.alone` drops `31` false synthetic-IAT caller ranges (`617 -> 586`), `libExtensions.linked` shrinks **`-74.8%`** (`2,416,331 -> 609,084` B; `-90.4%` uncompressed export bytes), and `GeometryDash.linked` speeds up **`-17.1%`** (`49.41s -> 40.94s`, `j1` `-25.1%` `388.42s -> 290.86s`) with **`+103`** real `caller_ranges` and **`-2` open / `+2` corroborated** (`0` lost `Exhaustive`, `0` lost `MachineReturn`).
+- **Track 2 — `compare` Immutable-Image Interning & Lazy-ROM Accounting (`crates/ir-sat/src/{compare,equiv/ram,equiv/relational}.rs`, `tests/compare.rs`):**
+  - Replaced upfront immutable-image byte expansion with lifetime-scoped content-hashed interning (`ImmutableOverlay`) and per-span lazy ROM byte budgeting (separate 64 MiB retained-ROM cap, per-byte overlap/write-precedence guards, and symbolic-slice accounting).
+  - Live result: previously `table work budget exhausted` real-binary comparisons now complete in `< 0.1s` — `libcocos2d.dll` `CCNode::getPositionX` vs `getPositionY` returns **`Divergent`** (`0.082s`), `sqlite3_libversion` vs `sqlite3_libversion` returns **`Equivalent`** (`0.031s`), and `rust_hard::frame_dummy` vs `frame_dummy` returns **`Equivalent`** (`0.094s`); `ir-sat` test suite passes `311/311` (`22/22` `compare.rs`).
+- **Track 3 — Honest `--indirect-tables` + Lightweight Export Names, Linker Eligibility & Unified Alias Lookup (`ir-index/src/{query/tables,query/lookup,lib,session/snapshot}.rs`, `ir-cli/src/{inspect/link,eval,mcp}.rs`):**
+  - Split `--indirect-tables` cleanly into static table locations vs. `corroborated_dispatch` slot/witness groups (exact slot/call/jump/unattributed accounting, CLI == MCP exact including 64 KiB cap), and persisted lightweight symbol/alias export names in default V26 indexes without requiring `--index-exports` (`--link` explicitly rejects names-only indexes with actionable `--index-exports` guidance).
+  - Unified ELF/PE symbol/alias resolution across `query`, `eval`, `inspect`, and `mcp` with exact decorated-name priority before coordinate parsing.
+  - Live result: default PE index size overhead is minimal (`libcocos2d` `+46,265 B` / `+1.6%` for `5,917` exports, `sqlite3` `+5,839 B`, `libExtensions` `-6,802 B`); `cpp_hard --indirect-tables` reports `10` groups / `10` distinct slots / `14` calls / `0` unattributed (CLI == MCP exact); `libcocos2d --indirect-tables` reports `3,862` groups / `3,855` slots / `1,926` calls / `215` jumps / `56,570` unattributed (CLI == MCP 64 KiB cap exact); `cpp_hard` ELF alias lookup CLI == MCP exact (`1,606 B`).
+- **Track 4 — `eval --mem`, CLI/MCP Parity & Strictly Sound `pseudo` C1/C2 Precision + `fast_gate` Hardening (`ir-cli/src/{eval,check,rom,mcp}.rs`, `ir-report/src/pseudo/{facts,calls,mechanics,predicate,render}.rs`, `tools/fast_gate.sh`):**
+  - Added `eval --mem ADDR=HEX` (strict bounds, hex validation, and overlap rejection), `check --real DIR` directory parity, clean raw-ROM diagnostic guidance, and MCP `decompile_pseudo` `{view, root_only}` parity (`6/6` exact across `canonical`/`guided`/`clean` × `root_only`).
+  - Added site-sensitive backward dataflow precision for `pseudo` C1 (flag-only dead inputs elided on `obf_medium::read_input` `[0, bv16]`) and C2 (return-side `sp`/`pc` dead elision across direct, tail-jump, and resident wrapper boundaries on `SM64::jal_80254f44` and `abi_hard::caller_mixed_abis` `rip` writes `10 -> 3`), preserving **`6/6`** `--pseudo-strict` SHA-256 byte-identity vs. R41 and all trap-edge/terminating-fault invariants.
+  - Hardened `tools/fast_gate.sh` to include `ir-sat`, `eval`, `link`, and `compare` suites (`1,133` Rust + `10` Python tests in ~15s).
+
 ## Round 41 freeze and live certification
 
 Frozen Rust commit on `master`: `67534d469d6e1ac54af93780dd06ace2b825f28e`.
