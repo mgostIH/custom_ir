@@ -350,6 +350,37 @@ fn writer(function: Pc, target: Pc, base: u64) -> FieldWriter {
         stride: 0, count: Some(1), parameter: None, conditions: Default::default() }
 }
 
+#[test]
+fn indirect_completeness_rejects_impossible_budget_and_installation_claims() -> Result {
+    let mut index = fixture(&["reader", "target"]);
+    let owner = index.functions[0].entry;
+    let target = index.functions[1].entry;
+    index.functions[0].transitive_globals = GlobalFootprint::unknown();
+    index.functions[0].indirect_sites = Some(vec![site(owner, target, "candidates_not_exhaustive", Default::default())]);
+    matrix(&index, &[
+        ("coalesced without any installation", |i| evidence(i).installation_witnesses_coalesced = true),
+        ("omitted below site allowance", |i| evidence(i).placement_witnesses_omitted = 1),
+        ("unflagged scan cap", |i| i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some("join_budget_capped".into())),
+        ("unflagged target cap", |i| i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some("target_budget_capped".into())),
+        ("target refusal retains corroborated status", |i| {
+            let s = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            s.reason = Some("target_budget_capped".into());
+            s.targets.clear();
+            s.evidence.target_set_incomplete = true;
+        }),
+        ("incomplete field scan with exhaustive status", |i| {
+            let s = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            s.completeness = Completeness::Exhaustive;
+            s.evidence.scan_incomplete = true;
+        }),
+        ("capped exhaustive set", |i| {
+            let s = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            s.completeness = Completeness::Exhaustive;
+            s.evidence.target_set_incomplete = true;
+        }),
+    ], &[("--function", "reader")])
+}
+
 fn stamp(function: Pc) -> Stamp {
     Stamp { writer: function, store: function, table: 0x4000, register: 1, offset: 0, returned: false,
         stack_frame: false, open_call_preservation: false }
@@ -613,6 +644,29 @@ fn receiver_scan_requires_static_witnesses_without_open_preservation() -> Result
     let index = receiver_index();
     matrix(&index,&[
         ("ordinary table run promoted to scoped",|i| i.functions[0].receiver_scopes.clear()),
+        ("complete scan without a certificate", |i| {
+            i.functions[0].receiver_scopes.clear();
+            let site = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            site.evidence.receiver_scan = None;
+            site.reason = Some("receiver_scoped_readonly_dispatch_slot_complete_scan".into());
+        }),
+        ("complete scan wording after a refusal", |i| {
+            i.functions[0].receiver_scopes.clear();
+            let site = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            site.evidence.receiver_scan = None;
+            site.evidence.scan_incomplete = true;
+            site.reason = Some("receiver_scoped_readonly_dispatch_slot_complete_scan".into());
+        }),
+        ("work cap precludes complete receiver scan",|i| evidence(i).scan_incomplete = true),
+        ("target cap precludes complete receiver scan",|i| evidence(i).target_set_incomplete = true),
+        ("inconsistent placement allowance",|i| evidence(i).placement_witnesses_omitted = 1),
+        ("duplicate placements cannot fill the allowance", |i| {
+            let words = &mut i.functions[0].receiver_scopes[0].words;
+            words.resize(32, words[0]);
+            let e = evidence(i);
+            e.writers.resize(32, e.writers[0]);
+            e.placement_witnesses_omitted = 1;
+        }),
         ("missing receiver",|i| i.functions[0].receiver_scopes[0].installation = None),
         ("unbound writer",|i| evidence(i).writers.clear()),
         ("misaligned slot",|i| {
@@ -930,7 +984,7 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
         ("contradictory truncated writer",|i| {
             let (producer,target) = (i.functions[1].entry,i.functions[2].entry);
             evidence(i).writers.push(writer(producer,target,0x4208));
-            evidence(i).writers_truncated = true;
+            evidence(i).installation_witnesses_coalesced = true;
         }),
     ],&[("--function","consumer")])?;
 
@@ -1103,7 +1157,7 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
     prior.evidence.installed = None;
     prior.evidence.linked_exports.clear();
     prior.evidence.linked_table = Some(s.table);
-    prior.evidence.writers_truncated = true;
+    prior.evidence.scan_incomplete = true;
     matrix(&truncated,&[
         ("contradictory truncated linked table",|i| evidence(i).linked_table = Some(0x2500)),
     ],&[("--function","reader")])?;

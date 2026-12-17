@@ -106,12 +106,27 @@ impl Selectors {
         }
     }
 
+    /// The compact directory's `called` set includes unproved candidates.
+    /// Only a literal with competing raw and extended targets needs edge kinds.
+    pub(crate) fn needs_call_evidence(&self, index: &Index, value: &str) -> bool {
+        if index.header.semantic_contract.isa != "mips" { return false; }
+        let Some(raw) = crate::overlay::PcSelector::parse(value) else { return false };
+        let Ok(at) = raw.mips() else { return false };
+        let has = |addr| match raw.context {
+            Some(ctx) => self.addresses.binary_search_by_key(&(addr, ctx), |pc| (pc.1, pc.0)).is_ok(),
+            None => self.addresses.binary_search_by_key(&addr, |pc| pc.1).is_ok(),
+        };
+        raw.pc != at.pc && has(raw.pc) && has(at.pc)
+            && !self.names.iter().any(|(_, pc)| pc.1 == raw.pc && raw.context.is_none_or(|ctx| pc.0 == ctx))
+    }
+
     pub(crate) fn select(&self, index: &Index, value: &str) -> Result<Pc, String> {
         let names = index.query_names(None, None);
-        select_entry(&index.header, value, |value, tier| self.by_name(value, tier), |addr| {
+        select_entry(index, value, |value, tier| self.by_name(value, tier), |addr| {
             let from = self.addresses.partition_point(|pc| pc.1 < addr);
             self.addresses[from..].iter().take_while(|pc| pc.1 == addr).copied().collect()
-        }, |pc| FunctionLabel(&names, self.name_at(pc), pc).to_string())
+        }, |pc| self.body_slot(pc).is_some() || self.names.iter().any(|(_, entry)| *entry == pc),
+            |pc| FunctionLabel(&names, self.name_at(pc), pc).to_string())
     }
 
     pub(crate) fn list_functions(&self, index: &Index, project: Option<&ir_analysis::project::Project>,

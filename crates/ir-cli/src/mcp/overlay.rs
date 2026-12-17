@@ -49,8 +49,7 @@ impl State {
     pub fn writable(&self) -> bool { self.output.is_some() }
 
     pub fn write(&mut self, tool: &str, arguments: Value, index: Option<&mut WorkspaceSession>, image: Option<&Image>) -> Result<(), InvalidParams> {
-        let mips = matches!(image, Some(Image::N64 { .. }))
-            || index.as_ref().is_some_and(|index| (index.header().semantic_contract.isa.as_str(), index.header().semantic_contract.abi.as_str()) == ("mips", "o32"));
+        let abi = image.map(Image::abi).or_else(|| index.as_ref()?.header().guest_abi());
         let path = self.output.as_deref().ok_or_else(|| invalid("unknown tool"))?;
         let overlay = self.value.as_mut().expect("writable overlay loaded at startup");
         if let Some(index) = &index { overlay.check_image(&index.header().semantic_contract.sha1, false).map_err(invalid)?; }
@@ -66,7 +65,7 @@ impl State {
                 }
                 match kind {
                     SymbolKind::Function => {
-                        let entry = function(overlay, index, image, &target, mips)?;
+                        let entry = function(overlay, index, image, &target)?;
                         let mut note = overlay.function(entry).cloned().unwrap_or_else(|| FunctionNote {
                             provenance: OverlayProvenance::Agent, ..Default::default()
                         });
@@ -80,6 +79,10 @@ impl State {
                     SymbolKind::Global => {
                         if param_names.is_some() || param_types.is_some() { return Err(invalid("parameter metadata is only valid for functions")); }
                         let addr = parse_address(&target).ok_or_else(|| invalid("expected a hexadecimal global address"))?;
+                        let addr = match abi {
+                            Some(abi) => ir_index::GuestDataAddr::resolve(abi, addr).map_err(invalid)?.get(),
+                            None => addr,
+                        };
                         let mut note = overlay.global(addr).cloned().unwrap_or_else(|| GlobalNote {
                             provenance: OverlayProvenance::Agent, ..Default::default()
                         });
@@ -99,10 +102,15 @@ impl State {
                 if comment.is_none() && decoded_string.is_none() && evaluated_bytes_hex.is_none() {
                     return Err(invalid("add_site_note needs a comment, decoded string, or evaluated bytes"));
                 }
-                let entry = function(overlay, index, image, &owner, mips)?;
-                let mut source = parse_pc(&pc).ok_or_else(|| invalid("expected a hexadecimal site PC with optional context"))?;
-                if !pc.contains("/ctx") { source.0 = entry.0; }
-                if mips { source = canonical_mips(source); }
+                let mut index = index;
+                let entry = function(overlay, index.as_deref_mut(), image, &owner)?;
+                let isa = index.map(|session| session.header().semantic_contract.isa.as_str());
+                let mut selector = ir_index::overlay::PcSelector::parse(&pc)
+                    .ok_or_else(|| invalid("expected a hexadecimal site PC with optional context"))?;
+                if selector.context.is_none() && !(abi.is_some_and(|a| a.name == arch_gba::AAPCS.name) && selector.pc & 1 != 0) {
+                    selector.context = Some(entry.0);
+                }
+                let source = coordinate(image, isa, selector)?;
                 let mut note = overlay.site(entry, source).cloned().unwrap_or_else(|| SiteNote {
                     provenance: OverlayProvenance::Agent, ..Default::default()
                 });
@@ -137,15 +145,18 @@ fn contains_null(value: &Value) -> bool {
     }
 }
 
-fn function(overlay: &Overlay, index: Option<&mut WorkspaceSession>, image: Option<&Image>, target: &str, mips: bool) -> Result<Pc, InvalidParams> {
+fn function(overlay: &Overlay, index: Option<&mut WorkspaceSession>, image: Option<&Image>, target: &str) -> Result<Pc, InvalidParams> {
+    let selected = |Pc(ctx, pc)| coordinate(image, None, ir_index::overlay::PcSelector { pc, context: Some(ctx) });
     if target.trim().is_empty() || target.len() > 1024 || !target.chars().all(crate::image_bytes::printable) {
         return Err(invalid("expected a printable nonempty function selector up to 1024 bytes"));
     }
+    let mut isa = None;
     if let Some(index) = index {
         match index.select_entry(target, Some(overlay)) {
-            Ok(entry) => return Ok(if mips { canonical_mips(entry) } else { entry }),
+            // Abstract contexts are valid only without a live image.
+            Ok(entry) => return selected(entry),
             Err(error) if !error.starts_with("no indexed function or target matching") => return Err(invalid(error)),
-            Err(_) => {}
+            Err(_) => isa = Some(index.header().semantic_contract.isa.as_str()),
         }
     }
     let mut found = overlay.functions.iter().filter_map(|(key, note)| {
@@ -153,23 +164,19 @@ fn function(overlay: &Overlay, index: Option<&mut WorkspaceSession>, image: Opti
     });
     if let Some(first) = found.next() {
         if found.next().is_some() { return Err(invalid("ambiguous overlay function; use PC/context")); }
-        return Ok(if mips { canonical_mips(first) } else { first });
+        return selected(first);
     }
-    let pc = parse_pc(target).ok_or_else(|| invalid("unknown function name or PC"))?;
-    if mips { return Ok(canonical_mips(pc)); }
-    if target.contains("/ctx") { return Ok(pc); }
-    let abi = match image {
-        Some(Image::Pe(_)) => &arch_x86::WIN64,
-        Some(Image::Elf(_)) => &arch_x86::SYSV,
-        Some(Image::Real { .. }) => &arch_gba::AAPCS,
-        Some(Image::N64 { .. }) => &arch_mips::O32,
-        None => return Ok(pc),
-    };
-    (abi.code_pointer)(pc.1).map(Pc::from).ok_or_else(|| invalid("invalid guest function pointer"))
+    let selector = ir_index::overlay::PcSelector::parse(target).ok_or_else(|| invalid("unknown function name or PC"))?;
+    coordinate(image, isa, selector)
 }
 
-fn canonical_mips(Pc(context, address): Pc) -> Pc {
-    Pc(context, u32::try_from(address).map_or(address, |raw| i64::from(raw as i32) as u64))
+fn coordinate(image: Option<&Image>, isa: Option<&str>, selector: ir_index::overlay::PcSelector) -> Result<Pc, InvalidParams> {
+    if let Some(image) = image {
+        return ir_index::GuestCodePc::resolve(image.abi(), selector).map(|pc| pc.address().into()).map_err(invalid);
+    }
+    // Normalize literal spellings, but retain the archive's abstract modes.
+    let selector = if let Some(isa) = isa { selector.normalize(isa).map_err(invalid)? } else { selector };
+    Ok(selector.resolve(0))
 }
 
 enum Change {

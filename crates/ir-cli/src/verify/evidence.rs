@@ -35,10 +35,10 @@ pub(super) fn header(options: &Options<'_>) -> Value {
             let (source, view) = match guest {
                 Guest::Ir(path) => (json!({"ir":path}), "supplied_ir"),
                 Guest::Fixture => (json!({"fixture":true,"entry":super::load::FIXTURE_ENTRY}), "l0"),
-                Guest::Raw { rom, entry, mode } => (json!({"rom":rom,"entry":entry,"context":mode.0}), "l0"),
+                Guest::Raw { rom, entry } => (json!({"rom":rom,"entry":entry.address().pc,"context":entry.address().context.0}), "l0"),
                 Guest::StackElf { elf, symbol } => (json!({"elf":elf,"entry":symbol}), "stack_return_receipt"),
                 Guest::Elf { elf, rom, entry, mode } => (json!({"elf":elf,"rom":rom,"entry":match entry {
-                    ElfEntry::Symbol(name) => json!(name), ElfEntry::Address(addr) => json!(addr),
+                    ElfEntry::Symbol(name) => json!(name), ElfEntry::Address(addr) => json!(addr.code().address().pc),
                 },"context":mode.map(|c| c.0)}), "l0"),
             };
             (json!({"guest":source,"spec":spec,"contract":contract}), view)

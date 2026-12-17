@@ -590,6 +590,25 @@ pub fn analyze_region(
     analyze_impl(fs, abi, limit, provenance, region.frame_contract, image, context)
 }
 
+fn supplement_return(frame: &mut frame::Frame, id: BlockId, ret: frame::MachineReturn) {
+    if let std::collections::btree_map::Entry::Vacant(entry) = frame.machine_returns.entry(id) {
+        entry.insert(ret);
+        frame.return_rejections.remove(&id);
+        frame.return_causes.remove(&id);
+        frame.tail_ready.remove(&id);
+        if frame.fixed_returns.remove(&id).is_none() {
+            // The common exit displacement did not include this exit.
+            frame.exit_sp = None;
+        }
+        // The original preservation intersection and bookkeeping were
+        // computed before this exit was known to be unconditional.
+        frame.fixed_preserved.clear();
+        frame.preserved_registers.clear();
+        frame.save_reads.clear();
+        frame.restore_writes.clear();
+    }
+}
+
 fn analyze_impl(
     fs: &BTreeMap<Address, Function>,
     abi: &Abi<'_>,
@@ -631,9 +650,18 @@ fn analyze_impl(
         if let Some(exits) = code.and_then(|c| c.bounded_returns?.get(&addr)) {
             for (i,b) in f.blocks.iter().enumerate() {
                 let id = BlockId(i as u32);
-                if matches!(b.term,Term::IndirectJump { .. }) && exits.contains(&guard.map_or(id, |g| g.canonical_blocks[i])) {
-                    frame.return_rejections.remove(&id);
-                    frame.machine_returns.entry(id).or_insert(frame::MachineReturn { scratch:None });
+                if matches!(b.term,Term::IndirectJump { .. })
+                    && let Some(&verdict) = exits.get(&guard.map_or(id, |g| g.canonical_blocks[i]))
+                {
+                    match verdict {
+                        Ok(ret) => supplement_return(&mut frame, id, ret),
+                        Err(reason) => {
+                            if let Some(failure) = frame.return_rejections.get_mut(&id)
+                                && matches!(*failure, "argument_conflict" | "call_argument_above_spill") {
+                                *failure = reason;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1313,6 +1341,25 @@ mod tests {
     use super::*;
     use crate::model::{AccessKind, Field};
     use ir_core::ast::RegId;
+
+    #[test]
+    fn a_new_loan_exit_invalidates_only_preexisting_preservation_proofs() {
+        let mut frame = frame::Frame::default();
+        let ret = frame::MachineReturn { scratch: None };
+        frame.machine_returns.insert(BlockId(1), ret);
+        frame.fixed_returns.extend([(BlockId(2), true), (BlockId(3), true)]);
+        frame.fixed_preserved.insert(RegId(4));
+        frame.preserved_registers.insert(RegId(13));
+        supplement_return(&mut frame, BlockId(1), ret);
+        assert!(frame.preserved_registers.contains(&RegId(13)));
+        assert!(frame.fixed_preserved.contains(&RegId(4)));
+
+        supplement_return(&mut frame, BlockId(2), ret);
+        assert!(frame.fixed_preserved.is_empty() && frame.preserved_registers.is_empty());
+        assert_eq!(frame.fixed_return_link_bit(BlockId(2)), None);
+        assert_eq!(frame.fixed_return_link_bit(BlockId(3)), Some(true));
+        assert_eq!(frame.machine_returns[&BlockId(2)], ret);
+    }
 
     #[test]
     fn inspection_retains_local_nodes_after_field_closure_budget() -> Result<(), String> {

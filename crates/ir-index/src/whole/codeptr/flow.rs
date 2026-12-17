@@ -69,6 +69,7 @@ struct Anchor {
     table: u64,
     writer: Writer,
     conditions: CodePtrConditions,
+    coalesced: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -357,7 +358,7 @@ impl World<'_, '_, '_> {
                         join_conditions(&mut conditions, body.frame_conditions.into());
                         join_conditions(&mut conditions, object.conditions.into());
                         join_conditions(&mut conditions, value.conditions.into());
-                        set.push(Anchor { object, table, writer, conditions });
+                        set.push(Anchor { object, table, writer, conditions, coalesced: false });
                     }
                 }
             }
@@ -467,7 +468,10 @@ impl World<'_, '_, '_> {
             // inference below is relative to the primary receiver only.
             let mut primary = anchors.iter().filter(|a| a.object.offset == 0);
             let Some(mut representative) = primary.next().copied() else { continue };
-            for other in primary { join_conditions(&mut representative.conditions, other.conditions); }
+            for other in primary {
+                representative.coalesced |= other.coalesced || representative.writer != other.writer;
+                join_conditions(&mut representative.conditions, other.conditions);
+            }
             for &member in &run.words {
                 if !self.bodies.contains_key(&member) { continue; }
                 let bucket = self.members.entry(member).or_insert_with(|| Some(Vec::new()));
@@ -698,6 +702,7 @@ impl World<'_, '_, '_> {
                 next.proof.include(anchor.conditions);
                 next.proof.member = Some(d.owner);
                 if offset == 0 && d.count == 1 {
+                    next.proof.ambiguous_writer |= anchor.coalesced;
                     work.push(next.loaded(Path::new(Base::Static(anchor.table)), Some(anchor.writer)))?;
                 } else if offset != 0 && d.count > 1 {
                     self.mutations(next, Some(anchor.table), offset, work)?;
@@ -810,13 +815,14 @@ impl World<'_, '_, '_> {
         Some(())
     }
 
-    fn preserves_result(&self, call: &Block, base: Base, offset: i64, work: &mut Work) -> Option<bool> {
+    fn preserves_result(&self, call: &Block, demand: &Demand, at: BlockId, offset: i64, work: &mut Work) -> Option<bool> {
         let Some((_, row)) = call.callee.and_then(|a| self.bodies.get(&a)) else { return Some(false) };
         if !row.immutable_barrier() || self.links.retiring.contains(&row.entry.into()) { return Some(false); }
         let exporting = std::mem::replace(&mut work.exporting, true);
-        let probe = self.coordinate(call, base, offset, work);
+        let probe = self.coordinate(call, demand.value.base, offset, work);
         work.exporting = exporting;
-        Some(matches!(probe?, Probe::Clear))
+        let probe = probe.or_else(|| work.out_of_fuel(demand, At::end(at)))?;
+        Some(matches!(probe, Probe::Clear))
     }
 
     fn read(&self, mut d: Demand, work: &mut Work) -> Option<()> {
@@ -903,7 +909,7 @@ impl World<'_, '_, '_> {
                             && store.access.endian == Endian::Little);
                     if let Some(&id) = identity {
                         if !local_defs.insert(id) { continue; }
-                        if local_defs.len() > MAX_ALTERNATIVES { continue 'path; }
+                        if local_defs.len() > MAX_ALTERNATIVES { return work.limit("indexed_stores", &d, point); }
                     }
                     let exact = offset == delta && d.value.index == address.index
                         && identity == body.indexed_addresses.get(&d.at);
@@ -960,8 +966,7 @@ impl World<'_, '_, '_> {
                         let linked = work.check_return || body.blocks[origin.0 as usize].callee.is_some_and(|c| self.links.stamps.contains_key(&c));
                         d.possible_alias_write = !(work.exporting || linked)
                             || d.value.index.stride != 0
-                            || !self.preserves_result(call, d.value.base, offset, work)
-                                .or_else(|| work.out_of_fuel(&d, At::end(prev)))?;
+                            || !self.preserves_result(call, &d, prev, offset, work)?;
                     }
                 }
                 if self.call_write(d, prev, offset, mode, work)? { continue; }
@@ -1054,7 +1059,9 @@ impl World<'_, '_, '_> {
             d.proof.include(d.value.conditions.into());
             if !seen.insert((d.owner, d.at, d.value.base, d.value.offset, d.value.index, d.fields, d.element,
                 d.count, d.bindings, d.observations, (d.proof.conditions, d.proof.container, d.proof.writer,
-                    d.proof.initialized, d.proof.attributed(), d.proof.registration, d.publisher, d.possible_alias_write))) { continue; }
+                    d.proof.linked.map(|l| (l.binding, l.entry, l.stamp)), d.proof.ambiguous_writer,
+                    d.proof.initialized, d.proof.attributed(),
+                    d.proof.registration, d.publisher, d.possible_alias_write))) { continue; }
             if d.observations[0].is_some() {
                 self.resume(d, work)?;
                 continue;
@@ -1166,12 +1173,43 @@ impl Stop {
     }
 }
 
+// A coordinate is another projection of the same callback demand. Keep
+// independent refusal axes; never add the same displaced stores again
+// just because the walk encountered a second spelling of the cell.
+#[derive(Default)]
+struct RefusalState {
+    scan_incomplete: bool,
+    target_set_incomplete: bool,
+    site_writer_cap: u32,
+}
+
+impl RefusalState {
+    fn observe_writers(&mut self, total: usize) {
+        self.site_writer_cap = self.site_writer_cap.max(total.saturating_sub(MAX_WRITERS_PER_SITE) as u32);
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.scan_incomplete && !self.target_set_incomplete && self.site_writer_cap == 0
+    }
+
+    fn record(&self, row: &mut IndirectRecord) {
+        let e = &mut row.evidence;
+        e.scan_incomplete |= self.scan_incomplete;
+        e.target_set_incomplete |= self.target_set_incomplete;
+        if self.site_writer_cap != 0 {
+            e.placement_witnesses_omitted = e.placement_witnesses_omitted.max(self.site_writer_cap);
+            row.reason = Some("site_writers_cap".into());
+        }
+    }
+}
+
 struct Work {
     remaining: usize,
     fuel_tag: &'static str,
     pending: Vec<Demand>,
     tables: BTreeMap<u64, Evidence>,
     exhausted: Option<Stop>,
+    refusals: RefusalState,
     stop: Option<Stop>,
     publications: usize,
     lookup: Option<i64>,
@@ -1185,6 +1223,7 @@ struct Work {
 impl Work {
     fn new(remaining: usize) -> Self {
         Self { remaining, fuel_tag: "work", pending: Vec::new(), tables: BTreeMap::new(), exhausted: None, stop: None,
+            refusals: RefusalState::default(),
             publications: 0, lookup: None, exporting: false, conditions: Default::default(),
             check_return:false, reached_return:false, installed:None }
     }
@@ -1204,8 +1243,12 @@ impl Work {
     // Keep a concrete frontier of the deepest derivation, never a union
     // of premises from incompatible alternatives. First in traversal wins ties.
     fn stop(&mut self, d: Demand, at: At, cause: impl Into<SliceFailure>) -> Option<()> {
+        let cause = cause.into();
+        // Unlike an unsupported path, a budget refusal cannot be hidden
+        // by a deeper frontier or by a successful sibling provider.
+        if let SliceFailure::Budget(reason) = cause { return self.limit(reason, &d, at); }
         if self.stop.is_none_or(|old| old.hops < d.hops) {
-            self.stop = Some(Stop::new(&d, at, cause.into()));
+            self.stop = Some(Stop::new(&d, at, cause));
         }
         Some(())
     }
@@ -1242,7 +1285,9 @@ impl Work {
     }
 
     fn limit<T>(&mut self, reason: &'static str, d: &Demand, at: At) -> Option<T> {
-        self.exhausted = Some(Stop::new(d, at, SliceFailure::Budget(reason)));
+        self.refusals.target_set_incomplete |= reason == "providers";
+        self.refusals.scan_incomplete |= reason != "providers";
+        self.exhausted.get_or_insert_with(|| Stop::new(d, at, SliceFailure::Budget(reason)));
         None
     }
 
@@ -1294,7 +1339,10 @@ fn admission_limit(row: &IndirectRecord) -> Option<&'static str> {
     match row.reason.as_deref() {
         Some("join_budget_capped") => Some("join_work"),
         Some("target_budget_capped") => Some("target_edge_cap"),
-        _ => row.evidence.writers_truncated.then_some("writer_cap"),
+        _ if row.evidence.target_set_incomplete => Some("target_edge_cap"),
+        _ if row.evidence.scan_incomplete => Some("join_work"),
+        _ if row.evidence.placement_witnesses_omitted != 0 => Some("site_writers_cap"),
+        _ => None,
     }
 }
 
@@ -1721,6 +1769,14 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             let row = &mut rows[i];
             if row.completeness == Completeness::Exhaustive { continue; }
             if let Some(tag) = admission_limit(row) {
+                // A join refusal precludes providers, not classification of
+                // an otherwise unclassified double load. Keep it visible
+                // even if the diagnostic inventory is already full.
+                if row.completeness == Completeness::Open && row.evidence.slot.is_none()
+                    && let Some(site) = site_for(item, row)
+                    && let Some(query) = world.query(owner, site, &transport.facts) && query.dispatch {
+                    row.evidence.slot = Some(crate::DispatchSlot { offset: query.offset, vptr: None });
+                }
                 if row.completeness == Completeness::Open && losses != 0 {
                     losses -= 1;
                     joined.losses.entry(owner).or_default().push(FlowLoss::limited(row, owner.into(), tag));
@@ -1730,6 +1786,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             // A shape says nothing about how a direct veneer consumes the
             // word. Only the trampoline path can certify that transfer.
             if row.kind != SiteKind::TrampolineCall && row.completeness == Completeness::Corroborated && row.writer_uses_shape_offset()
+                && row.evidence.full_writer_inventory()
                 && row.targets.iter().all(|t| row.evidence.writers.iter().any(|w| w.target == *t))
                 && row.evidence.writers.iter().all(|w| w.parameter.is_none())
                 && !row.evidence.writers.is_empty() && row.targets.len() <= MAX_ALTERNATIVES
@@ -1760,6 +1817,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 profile.abi_conditional += usize::from(!prior && row.evidence.conditions.abi());
                 row.evidence.fat_pointer = Some(pair);
             }
+            let mut refused = RefusalState::default();
             if row.completeness == Completeness::Corroborated {
                 // The syntactic field join sees literal stores but not copies
                 // or selects. Merge the exact same cell's positive witnesses;
@@ -1768,7 +1826,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     && let Some(source) = row.source
                     && let Some(site) = site_for(item, row)
                     && let Some((cell, accounting, conditions, crate::ownership::CallbackBasis::Grounded { reader,writers:paths }))
-                        = observed.lookup(&world, owner, site)
+                        = observed.lookup(&world, owner, site, &mut refused)
                     && let crate::FieldBase::GlobalBase(base) = accounting.field.base
                     && row.location == Some(base)
                     && row.evidence.writers.iter().all(|w| w.base == base && w.stride == 0 && w.count == Some(1))
@@ -1778,10 +1836,19 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     let same = |a: &FieldWriter, b: &FieldWriter| (a.function,a.block,a.instruction,a.target,a.parameter)
                         == (b.function,b.block,b.instruction,b.target,b.parameter);
                     let extra_writers = cell.writers.iter().filter(|w| !row.evidence.writers.iter().any(|old| same(old,w))).count();
-                    if row.targets.len() + extra_targets > MAX_ALTERNATIVES || edges + extra_targets > MAX_FUNCTION_EDGES
-                        || row.evidence.writers.len() + extra_writers > MAX_WRITERS_PER_SITE
-                        || writers + extra_writers > MAX_WRITERS_PER_FUNCTION
-                        || !observed.admit_leaves(cell,&mut leaves,leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len())) { continue; }
+                    // Accounting is all-or-nothing. Refusal here does not
+                    // publish a truncated accounting proof or drop a prefix
+                    // of the independent positive evidence already present.
+                    refused.target_set_incomplete |= row.targets.len() + extra_targets > MAX_ALTERNATIVES
+                        || edges + extra_targets > MAX_FUNCTION_EDGES;
+                    refused.scan_incomplete |= writers + extra_writers > MAX_WRITERS_PER_FUNCTION;
+                    refused.observe_writers(row.evidence.writers.len() + extra_writers);
+                    refused.record(row);
+                    if !row.evidence.full_writer_inventory() { continue; }
+                    if !observed.admit_leaves(cell,&mut leaves,leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len())) {
+                        row.evidence.scan_incomplete = true;
+                        continue;
+                    }
                     let before = row.evidence.conditions.abi();
                     join_conditions(&mut row.evidence.conditions, conditions);
                     for &w in &cell.writers {
@@ -1814,7 +1881,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     profile.writer_witnesses += extra_writers;
                     profile.flow_sites += 1;
                     profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
-                }
+                } else { refused.record(row); }
                 continue;
             }
             let site = site_for(item, row);
@@ -1874,8 +1941,11 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             };
             if transport.all_image_roots && let Some(site) = site && let Some(source) = row.source && row.targets.is_empty()
                 && let Some(Origin::Parameter(reg)) = site.origin
-                && let Some((targets, conditions, actuals)) = world.forwarded_callback(owner, site, abi, &known, &mut remaining)
-                && edges + targets.len() <= MAX_FUNCTION_EDGES {
+                && let Some((targets, conditions, actuals)) = world.forwarded_callback(owner, site, abi, &known, &mut remaining, &mut row.evidence) {
+                if edges + targets.len() > MAX_FUNCTION_EDGES {
+                    row.evidence.target_set_incomplete = true;
+                    continue;
+                }
                 let before = row.evidence.conditions.abi();
                 join_conditions(&mut row.evidence.conditions, conditions);
                 row.reason = Some("callback_forwarded_by_known_callers".into());
@@ -1904,13 +1974,18 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     coverage: crate::WriterCoverage::ClosedImageObserved { initializer: cell.initializer }, installation: None,
                 }, cell.conditions,None))).or_else(|| {
                     if matches!(site.transfer, Some(Transfer::Trampoline(_))) {
-                        observed.trampoline(&world, owner, site, source, item.callbacks.initial_alignment(site.block)?, trampolines?)
+                        observed.trampoline(&world, owner, site, (source, item.callbacks.initial_alignment(site.block)?), trampolines?, &mut refused)
                     } else if transport.all_image_roots {
-                        observed.lookup(&world, owner, site)
+                        observed.lookup(&world, owner, site, &mut refused)
                     } else { None }.map(|(c,a,p,b)| (c,a,p,Some(b)))
-                })
-                && writers + cell.writers.len() <= MAX_WRITERS_PER_FUNCTION && edges + cell.targets.len() <= MAX_FUNCTION_EDGES
-                && observed.admit_leaves(cell,&mut leaves,leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len())) {
+                }) {
+                row.evidence.scan_incomplete |= writers + cell.writers.len() > MAX_WRITERS_PER_FUNCTION;
+                row.evidence.target_set_incomplete |= edges + cell.targets.len() > MAX_FUNCTION_EDGES;
+                if row.evidence.scan_incomplete || row.evidence.target_set_incomplete { continue; }
+                if !observed.admit_leaves(cell,&mut leaves,leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len())) {
+                    row.evidence.scan_incomplete = true;
+                    continue;
+                }
                 let before = row.evidence.conditions.abi();
                 join_conditions(&mut row.evidence.conditions, conditions);
                 row.reason = Some(match accounting.coverage {
@@ -1924,6 +1999,9 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     crate::WriterCoverage::OpaqueOrExternal => "observed_mutable_callback_writers",
                 }.into());
                 row.evidence.writer_accounting = Some(accounting);
+                // The syntactic slot search failed. These stores write a
+                // callback field directly; they are not vptr installations.
+                row.evidence.slot = None;
                 row.completeness = Completeness::Corroborated;
                 // Matching uses the physical cell. Public evidence always
                 // uses the reader's field coordinates, including each lane.
@@ -1954,11 +2032,12 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 profile.open -= 1;
                 continue;
             }
+            refused.record(row);
             // An initial import thunk is an observation, not an assertion
             // that a registration survives. Keep the closed registry and
             // every catalog-based admission predicate independent of it.
             if let (Some(resolve), Some(data), Some(site), Some(source)) = (transport.initial_thunk, initial, site, row.source)
-                && row.targets.is_empty() && edges < MAX_FUNCTION_EDGES
+                && row.targets.is_empty()
                 && site.transfer == Some(Transfer::Context(owner.context)) && site.extension.is_none()
                 && let Some(Origin::Field(loc)) = site.origin
                 && loc.stride == 0 && loc.bytes == 8 && !loc.big_endian
@@ -1966,9 +2045,16 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 && let Some(value) = data.read(loc.base, Access { width: Width::B64, endian: Endian::Little, align })
                 && value.low_u64() != 0
                 && let Some(target) = resolve(Address { context: owner.context, pc: value.low_u64() }) {
+                if edges >= MAX_FUNCTION_EDGES {
+                    row.evidence.target_set_incomplete = true;
+                    record(FlowLoss::limited(row, owner.into(), "edge_cap"));
+                    continue;
+                }
                 row.evidence.conditions.initial_data_section = true;
                 row.evidence.derivation = Some(crate::TargetDerivation::All);
-                row.reason = Some("initial_data_import_thunk_mutable_callback".into());
+                if row.evidence.placement_witnesses_omitted == 0 {
+                    row.reason = Some("initial_data_import_thunk_mutable_callback".into());
+                }
                 row.completeness = Completeness::Corroborated;
                 row.targets.push(target.into());
                 joined.edges.entry(owner).or_default().push(CallEdge { target: target.into(), kind: EdgeKind::IndirectInitialData,
@@ -1987,6 +2073,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 .or_else(|| pairs::query(owner, world.bodies.get(&owner)?.0, site, pair?)));
             let (Some(source), Some(site), Some(mut query)) = (row.source, site, query)
                 else {
+                    if let Some(tag) = admission_limit(row) {
+                        record(FlowLoss::limited(row, owner.into(), tag));
+                        continue;
+                    }
                     let mut loss = FlowLoss::new(row, owner.into(), Blocker::UnresolvedReceiver);
                     if let Some(site) = site {
                         if let Some(block) = world.bodies.get(&owner).and_then(|b| b.0.blocks.get(site.block.0 as usize)) {
@@ -2011,6 +2101,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                             }
                         }
                     }
+                    row.evidence.scan_incomplete |= loss.budget.is_some();
                     record(loss);
                     continue;
                 };
@@ -2033,29 +2124,58 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             let pair = pair.filter(|p| p.slot == query.offset
                 && !matches!(query.start.value.base, Base::Load(at) if transport.facts.certified(owner, at)));
             if let Some(pair) = pair { query.start.proof.include(pair.conditions.into()); }
+            // Classification belongs to the demand, even if a provider or
+            // admission limit prevents publishing any positive evidence.
+            if query.dispatch || pair.is_some() {
+                row.evidence.slot.get_or_insert(crate::DispatchSlot { offset: query.offset, vptr: None });
+            }
             let mut work = Work::for_site(remaining);
             let budget = work.remaining;
             work.lookup = query.lookup.then_some(query.offset);
             let pins = installed::Pins { rows, indices:&indices };
             let row = &rows[i];
-            let complete = transport.facts.resolve(&world, &query, &mut work)
-                || pair.is_none() && world.installed_query(site,&query,abi,transport.observed_vptr_stability.map(|imports| (imports,pins)),&mut work)
-                || world.providers(query.start, &mut work).is_some();
+            let handled = transport.facts.resolve(&world, &query, &mut work)
+                || pair.is_none() && world.installed_query(site,&query,abi,transport.observed_vptr_stability.map(|imports| (imports,pins)),&mut work);
+            let complete = (handled || world.providers(query.start, &mut work).is_some()) && work.exhausted.is_none();
             remaining -= budget - work.remaining;
             if !complete {
                 profile.flow_limited += 1;
-                record(work.failure(row, &query, true));
+                let failure = work.failure(row, &query, true);
+                if work.refusals.is_empty() { work.refusals.scan_incomplete = true; }
+                work.refusals.record(&mut rows[i]);
+                record(failure);
                 continue;
             }
             let mut candidates = BTreeMap::<Address, (u64, Evidence, Option<u64>)>::new();
+            let mut placements = Vec::new();
+            let mut linked_exports = Vec::new();
+            let mut coalesced = false;
+            let mut writerless = false;
             let mut short = None;
             let mut unadmitted = None;
             for (&table, original) in &work.tables {
                 let mut proof = *original;
-                if !proof.attributed() { continue; }
+                if !proof.attributed() {
+                    // A plain static word cannot establish an edge on its
+                    // own, but a validated alternative defeats uniqueness.
+                    if query.dispatch && !writerless {
+                        writerless = world.target(owner, table, &query, &mut proof, &known).is_some();
+                    }
+                    continue;
+                }
                 if let Some((target, end)) = world.target(owner, table, &query, &mut proof, &known) {
+                    // A shared method need not mean a shared table. Preserve
+                    // each placement and its own path premises, while emitting
+                    // only one transfer per target.
+                    if let Some(link) = proof.linked { linked_exports.push(link); }
+                    writerless |= proof.linked.is_none() && proof.writer.is_none();
+                    coalesced |= proof.ambiguous_writer;
+                    if let Some(writer) = proof.writer {
+                        let mut path = proof.conditions;
+                        join_conditions(&mut path, row.evidence.conditions);
+                        placements.push(writer.record(table.checked_add_signed(query.offset).expect("validated slot"), target, path));
+                    }
                     candidates.entry(target).and_modify(|(base, old, prior_end)| {
-                        old.ambiguous_writer |= *base != table;
                         if old.merge(proof) { *base = table; *prior_end = end; }
                     }).or_insert((table, proof, end));
                 } else if query.dispatch && (world.tables.contains(&table) || proof.linked.is_some()) {
@@ -2084,13 +2204,22 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 continue;
             };
             let added = candidates.iter().filter(|(target, (_, _, end))| end.is_some() && !leaves.contains_key(*target)).count();
-            if let Some(limit) = capacity_limit(edges + candidates.len(), writers + candidates.len(),
-                joined.leaf_vtables.len() + leaves.len() + added, candidates.len()) {
+            if let Some(limit) = capacity_limit(edges + candidates.len(), writers + placements.len(),
+                joined.leaf_vtables.len() + leaves.len() + added, placements.len()) {
                 profile.flow_limited += 1;
                 let mut loss = FlowLoss::limited(row, owner.into(), limit);
+                rows[i].evidence.target_set_incomplete |= edges + candidates.len() > MAX_FUNCTION_EDGES;
+                rows[i].evidence.scan_incomplete |= writers + placements.len() > MAX_WRITERS_PER_FUNCTION
+                    || joined.leaf_vtables.len() + leaves.len() + added > leaf::MAX_LEAVES;
                 loss.point(query.start.at, Some(query.start.value.base));
                 loss.field = Some(query.offset);
                 record(loss);
+                continue;
+            }
+            // A complete-inventory certificate must not erase a refusal
+            // already observed while resolving the same transfer.
+            if (work.installed.is_some() || first.fresh.is_some()) && let Some(tag) = admission_limit(row) {
+                record(FlowLoss::limited(row, owner.into(), tag));
                 continue;
             }
             if let Some(load) = &work.installed
@@ -2105,18 +2234,22 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             profile.uncorroborated = joined.uncorroborated.len();
             row.completeness = Completeness::Corroborated;
             row.evidence.derivation = Some(crate::TargetDerivation::All);
-            row.evidence.writers_truncated = candidates.values().any(|(_, proof, _)| proof.ambiguous_writer);
-            profile.writer_limited += usize::from(row.evidence.writers_truncated);
+            // A writerless provider has no store row. It still competes
+            // with every retained installation, even for the same method.
+            row.evidence.installation_witnesses_coalesced |= (coalesced || writerless)
+                && (!placements.is_empty() || !linked_exports.is_empty());
+            row.evidence.linked_exports = linked_exports;
+            writers += placements.len();
+            profile.writer_witnesses += placements.len();
+            row.evidence.writers = placements;
             let reason = first.reason(query.dispatch);
-            if let Some(pair) = pair {
-                row.evidence.fat_pointer = Some(pair);
-                row.evidence.slot = Some(crate::DispatchSlot { offset: query.offset, vptr: None });
-            }
+            if let Some(pair) = pair { row.evidence.fat_pointer = Some(pair); }
             if let Some(load) = work.installed {
                 row.evidence.slot = Some(crate::DispatchSlot { offset:query.offset,vptr:Some(load.displacement) });
                 row.evidence.installed = Some(Box::new(load));
             }
-            row.reason = Some(if row.evidence.installed.is_some() { crate::installed::REASON }
+            row.reason = Some(if row.evidence.placement_witnesses_omitted != 0 { "site_writers_cap" }
+                else if row.evidence.installed.is_some() { crate::installed::REASON }
                 else if pair.is_some() { "separated_fat_pointer" }
                 else if candidates.values().all(|(_, p, _)| p.reason(query.dispatch) == reason) { reason }
                 else { "value_flow_assuming_fields_unchanged" }.into());
@@ -2131,19 +2264,12 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     row.evidence.fresh = Some(object.origin.clone());
                     row.evidence.slot = Some(crate::DispatchSlot { offset: query.offset, vptr: Some(object.stamps[0].0.offset) });
                 }
-                if let Some(linked) = proof.linked {
-                    row.evidence.linked_exports.push(linked);
-                    row.evidence.slot.get_or_insert(crate::DispatchSlot { offset: query.offset, vptr: None });
-                }
                 if let Some(writer) = proof.writer {
                     let writer = writer.record(slot, target, proof.conditions);
                     if let Some(end) = end {
                         leaves.entry(target).or_insert(leaf::LeafVtableEntry { end, table, writer,
                             method_slots: Vec::new(), method_slots_truncated: false });
                     }
-                    row.evidence.writers.push(writer);
-                    profile.writer_witnesses += 1;
-                    writers += 1;
                 }
                 let kind = if proof.conditions.abi() { EdgeKind::IndirectAbi }
                     else if query.dispatch { EdgeKind::IndirectTableRun } else { EdgeKind::IndirectParam };

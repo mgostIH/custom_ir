@@ -4,6 +4,8 @@
 //! module defines the gzipped NDJSON wire schema; [`driver`] is the CLI glue.
 pub mod audit;
 mod compact;
+mod coordinates;
+pub use coordinates::{GuestCodePc, GuestDataAddr, GuestSite};
 mod dispatch;
 pub use dispatch::DispatchTable;
 pub mod display;
@@ -14,7 +16,7 @@ mod flow_loss;
 pub use flow_loss::FlowLoss;
 mod globals;
 pub use globals::{FieldCoordinate, MatchKind};
-pub use semantic::{AdmissionCapabilities, AdmissionRejection, Capability, IdentityMismatch, RegisterContext};
+pub use semantic::{AdmissionCapabilities, AdmissionRejection, AdmittedNumeric, Capability, IdentityMismatch, NumericAdmission, NumericRejection, RegisterContext};
 mod installed;
 pub use installed::{InstalledProducer, InstalledLoad, Installation, LiveCall};
 mod numeric;
@@ -804,6 +806,7 @@ impl IndirectRecord {
             && matches!(e.derivation, Some(TargetDerivation::All))
             && e.slot.is_some_and(|s| s.offset >= 0 && s.vptr.is_some())
             && !e.conditions.open_call_preservation && !e.conditions.initial_data_section
+            && !e.scan_incomplete && !e.target_set_incomplete
             && e.boot_memory.is_none() && e.linked_table.is_none() && e.writer_accounting.is_none()
             && !self.targets.is_empty() && (scan != ReceiverScan::StructuralLeaf || self.targets.len() == 1)
             && self.targets.iter().all(|target| e.writers.iter().any(|w| w.target == *target))
@@ -954,8 +957,19 @@ pub struct IndirectEvidence {
     pub parameter_table: Option<ParameterTable>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writers: Vec<FieldWriter>,
+    /// A retained installation represents alternatives, including initial
+    /// table providers with no store PC. It does not prove a unique store.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub writers_truncated: bool,
+    pub installation_witnesses_coalesced: bool,
+    /// Distinct placements (or direct field writer keys) beyond the site cap.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub placement_witnesses_omitted: u32,
+    /// Work or function-wide witness allowance exhausted, not a site cap.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scan_incomplete: bool,
+    /// Candidate enumeration or publication exhausted a target allowance.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub target_set_incomplete: bool,
     /// The dispatch slot a table-run target was read from, when the site is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<DispatchSlot>,
@@ -972,10 +986,28 @@ pub struct IndirectEvidence {
 }
 
 impl IndirectEvidence {
+    /// Necessary (not sufficient) for a unique installation or a complete
+    /// observed-writer inventory. Never implies exhaustiveness.
+    pub fn full_writer_inventory(&self) -> bool {
+        !self.installation_witnesses_coalesced && self.placement_witnesses_omitted == 0
+            && !self.scan_incomplete && !self.target_set_incomplete
+    }
+
+    pub fn write_limits(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        if self.installation_witnesses_coalesced { write!(out, " (installations coalesced)")?; }
+        if self.placement_witnesses_omitted != 0 {
+            write!(out, " (placement witnesses omitted: {})", self.placement_witnesses_omitted)?;
+        }
+        if self.scan_incomplete { write!(out, " (scan incomplete)")?; }
+        if self.target_set_incomplete { write!(out, " (target set incomplete)")?; }
+        Ok(())
+    }
+
     fn is_empty(&self) -> bool {
         self.derivation.is_none() && self.receiver_scan.is_none() && self.writer_accounting.is_none()
             && self.fat_pointer.is_none()
-            && self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty() && self.parameter_table.is_none() && self.writers.is_empty() && !self.writers_truncated
+            && self.load_source.is_none() && self.boot_memory.is_none() && self.conditions.is_empty()
+            && self.parameter_table.is_none() && self.writers.is_empty() && self.full_writer_inventory()
             && self.slot.is_none() && self.linked_table.is_none() && self.linked_exports.is_empty() && self.fresh.is_none()
             && self.installed.is_none()
     }
@@ -1779,7 +1811,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 26;
+pub const CURRENT_SCHEMA_VERSION: u32 = 27;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -2128,7 +2160,7 @@ fn fit_record<'a>(summary: &'a FunctionSummary, required: &RequiredSlots) -> (Co
         fitted.receiver_scopes.retain(|scope| {
             let site = scans.next();
             if scope.installation.is_some() { return true; }
-            if let Some(site) = site { site.evidence.receiver_scan = None; }
+            if let Some(site) = site { site.clear_receiver_scan(); }
             false
         });
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
@@ -3087,6 +3119,32 @@ impl FunctionSummary {
         }
         let mut scopes = self.receiver_scopes.iter();
         for site in self.indirect_sites.iter().flatten() {
+            let e = &site.evidence;
+            let target_cap = site.reason.as_deref() == Some("target_budget_capped");
+            let writer_cap = site.reason.as_deref() == Some("site_writers_cap");
+            if e.writers.len() > whole::MAX_WRITERS_PER_SITE
+                || e.writers.iter().enumerate().any(|(i,w)| e.writers[..i].iter().any(|other| {
+                    w.base == other.base && w.target == other.target && (e.slot.is_some()
+                        || (w.function, w.block, w.instruction, w.stride, w.count, w.parameter)
+                            == (other.function, other.block, other.instruction, other.stride, other.count, other.parameter))
+                }))
+                || writer_cap && (e.placement_witnesses_omitted == 0 || e.receiver_scan.is_some())
+                || e.placement_witnesses_omitted != 0 && (e.writers.len() != whole::MAX_WRITERS_PER_SITE
+                    && !e.scan_incomplete && !target_cap && !writer_cap || e.placement_witnesses_omitted as usize > whole::MAX_FIELD_COMPARISONS)
+                || e.installation_witnesses_coalesced && e.writers.is_empty() && e.linked_exports.is_empty()
+                    && !e.scan_incomplete && !target_cap
+                || target_cap && (site.completeness != Completeness::Open || !e.target_set_incomplete
+                    || !site.targets.is_empty() || !e.writers.is_empty())
+                || !e.full_writer_inventory() && (site.completeness == Completeness::Exhaustive
+                    || (site.completeness == Completeness::Open) != site.targets.is_empty())
+                || site.reason.as_deref() == Some("join_budget_capped") && !e.scan_incomplete
+                || site.reason.as_deref() == Some("receiver_scoped_readonly_dispatch_slot_complete_scan")
+                    && (e.scan_incomplete || e.receiver_scan != Some(ReceiverScan::Scoped))
+                || !e.full_writer_inventory() && (e.fresh.is_some() || e.installed.is_some()
+                    || e.writer_accounting.is_some() || site.origin == SiteOrigin::Constant && !target_cap)
+            {
+                return Err(format!("invalid indirect evidence completeness in {}", self.entry));
+            }
             if site.evidence.receiver_scan.is_some() {
                 let (_,abi) = query::register_model(header).ok_or("missing receiver ABI")?;
                 if !scopes.next().is_some_and(|scope| scope.matches(self,site,dispatch::word_format(abi).0)) {
@@ -3159,7 +3217,7 @@ impl FunctionSummary {
             if let Some(origin) = &evidence.fresh {
                 let scoped = match evidence.linked_exports.as_slice() {
                     [] => header.semantic_contract.exclusive_allocator(origin.allocator)
-                        && site.fresh_writer().is_some() && !evidence.writers_truncated
+                        && site.fresh_writer().is_some() && evidence.full_writer_inventory()
                         && matches!(evidence.writers.as_slice(), [writer] if writer.conditions == evidence.conditions
                             && writer.stride == 0 && writer.count == Some(1) && writer.parameter.is_none()
                             && site.targets.as_slice() == [writer.target]),
@@ -3201,6 +3259,8 @@ impl FunctionSummary {
             };
             if !evidence.linked_exports.is_empty() && (site.completeness != Completeness::Corroborated
                 || !evidence.conditions.linked_library || evidence.linked_exports.len() > 16
+                || evidence.linked_exports.iter().enumerate().any(|(i, link)|
+                    evidence.linked_exports[..i].iter().any(|prior| prior.stamp.table == link.stamp.table))
                 || evidence.linked_exports.iter().any(|e| {
                     let stamp = e.stamp;
                     // Exclusivity belongs to the binding, not just the slot

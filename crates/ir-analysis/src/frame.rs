@@ -11,8 +11,9 @@ use ir_core::{
 };
 
 mod loans;
-pub use loans::LinkLoans;
+pub use loans::{LinkLoans, LoanReturns};
 mod returns;
+mod token;
 mod webs;
 #[cfg(test)]
 mod oracle_tests;
@@ -129,10 +130,12 @@ pub enum FrameContract {
     /// A native pointer to a lower local stored wholly below entry SP
     /// or in owned home space need not escape the frame. This does *not*
     /// bound subsequent uses: after publication, require no unclassified
-    /// stores or calls. Only return loads unreachable from a publication
-    /// may ignore those hazards. Even a word above the outgoing
+    /// stores or calls. Independently of slot privacy, a return load
+    /// can capture the entry token before any such hazard reaches it.
+    /// This also applies to foreign publications, but never makes the
+    /// destination private. Even a word above the outgoing
     /// home area might be a stack argument. Never apply this to stores
-    /// through foreign pointers. This proves an ordinary return load,
+    /// through foreign pointers for privatization. This proves an ordinary return load,
     /// not preservation across a tail transfer: a reloaded pointer can
     /// escape in the transfer's arguments.
     /// The same spill-only exception applies in incoming home space when
@@ -157,9 +160,11 @@ pub struct Frame {
     pub scoped: Vec<ScopedSlot>,
     /// Proofs for indirect terminators, without rewriting the executable IR.
     pub machine_returns: BTreeMap<BlockId, MachineReturn>,
-    /// First failed stack-return predicate, not evidence of a return encoding.
+    /// First failed token predicate, not evidence of a return encoding.
     pub return_rejections: BTreeMap<BlockId, &'static str>,
     pub return_escape: Option<(&'static str, Site)>,
+    /// A reaching obstruction for the load actually feeding this exit.
+    pub return_causes: BTreeMap<BlockId, (&'static str, Site)>,
     return_slot_rejection: Option<&'static str>,
     pub realigned_fallback: bool,
     /// Alternate normal exits, conditional on the incoming interworking link bit.
@@ -186,6 +191,9 @@ pub struct Frame {
     /// Sites that may be the first call exposed to the caller's local addresses.
     /// Separately from def-use webs; each needs the complete callee footprint.
     pub(crate) out_loans: BTreeMap<BlockId, i64>,
+    // An entry-block forwarding call must reserve its entire outgoing
+    // frame below entry SP, even if its continuation later restores SP.
+    entry_call_contained: bool,
     call_stack_arguments: BTreeMap<BlockId, (i64, Vec<(RegId, i64)>)>,
 }
 
@@ -891,6 +899,12 @@ fn mark_overlaps(slots: &mut BTreeMap<(i64, Width), Slot>, pointer_width: Width)
     }
 }
 
+fn terminal_trap(f: &Function, edge: &Edge) -> bool {
+    let target = &f.blocks[edge.block.0 as usize];
+    matches!(target.term, Term::TrapExit(_))
+        && target.insts.iter().all(|i| i.op.is_pure() || matches!(i.op, Op::WriteReg(..) | Op::Trap(_)))
+}
+
 fn call_stack_floor(regs: &Registers, abi: &Abi<'_>, contract: FrameContract) -> Option<i64> {
     let Fact::Stack(address) = *regs.get(&abi.stack_pointer)? else {
         return None;
@@ -919,7 +933,9 @@ struct Exposure {
     // Intersect the private ranges across calls with continuations.
     floor: Option<i64>,
     // Exact entry-SP offsets published only as ABI call arguments (ABI-private only).
-    arguments: Vec<i64>,
+    arguments: Vec<(BlockId, RegId, i64)>,
+    term_hazards: BTreeMap<BlockId, &'static str>,
+    checked_cookie: Option<Site>,
     // Calls made in entry coordinates are compared against every possible
     // realigned placement. Calls on the same aligned anchor have an exact floor.
     realigned_entry_floor: Option<i64>,
@@ -936,6 +952,7 @@ fn has_owned_home(abi: &Abi<'_>, contract: FrameContract) -> bool {
 }
 
 struct ProtectedSpills {
+    link_saves: BTreeSet<Site>,
     local_low: Option<i64>,
     local_candidates: BTreeSet<(i64, Width)>,
     home: BTreeSet<(i64, Width)>,
@@ -946,6 +963,7 @@ struct ProtectedSpills {
 /// `[call_return_stack_adjust, call_return_stack_adjust + call_stack_home)`.
 fn prologue_spills(f: &Function, abi: &Abi<'_>, slots: &BTreeMap<(i64, Width), Slot>) -> ProtectedSpills {
     let mut out = ProtectedSpills {
+        link_saves: BTreeSet::new(),
         local_low: None,
         local_candidates: BTreeSet::new(),
         home: BTreeSet::new(),
@@ -992,6 +1010,7 @@ fn prologue_spills(f: &Function, abi: &Abi<'_>, slots: &BTreeMap<(i64, Width), S
                 }
                 (Op::WriteMem(_), [_, Operand::Value(value)]) if entry_values.contains_key(value) => {
                     saves.insert(Site::Inst(id, i));
+                    if Some(entry_values[value]) == link { out.link_saves.insert(Site::Inst(id, i)); }
                 }
                 _ => {}
             }
@@ -1123,6 +1142,9 @@ impl Exposure {
     fn expose(&mut self, reason: &'static str, site: Site) {
         self.all = true;
         self.seed.get_or_insert((reason, site));
+        if let Site::Term(block) = site {
+            self.term_hazards.entry(block).or_insert(reason);
+        }
     }
 
     fn publish_arguments(&mut self, regs: &Registers, abi: &Abi<'_>, contract: FrameContract, site: Site) {
@@ -1131,7 +1153,8 @@ impl Exposure {
                 Some(Fact::Stack(address)) => match address.displacement(abi, contract) {
                     Some(offset) => {
                         if (0..i64::from(abi.pointer_width.bits() / 8)).contains(&offset) { self.argument_site.get_or_insert(site); }
-                        self.arguments.push(offset);
+                        let Site::Term(block) = site else { unreachable!() };
+                        self.arguments.push((block, reg, offset));
                     }
                     None => self.expose("call_argument", site),
                 },
@@ -1734,11 +1757,13 @@ fn recover_pass(
                 context, target, ..
             } => {
                 if publishes(context) || publishes(target) { exposure.expose("call_target", term); }
+                let floor = call_stack_floor(&regs, abi, contract);
+                if block == 0 { frame.entry_call_contained = floor.is_some_and(|end| end <= 0); }
                 if contract == FrameContract::AbiPrivateLocals {
                     let before = exposure.arguments.len();
                     exposure.publish_arguments(&regs, abi, contract, term);
                     if exposure.arguments.len() != before {
-                        loan_calls.push((block, call_stack_floor(&regs, abi, contract)));
+                        loan_calls.push((block, floor));
                         if let Some(sp) = stack_at_exit[block] {
                             let floor = sp.saturating_add(i64::from(abi.call_return_stack_adjust));
                             let args: Vec<_> = abi.args.iter().filter_map(|&reg| {
@@ -1757,7 +1782,6 @@ fn recover_pass(
                 // A tail call replaces this activation, so its home area can
                 // expose our home bytes even without a continuing path.
                 if !is_tail_call(f, &body.term) {
-                    let floor = call_stack_floor(&regs, abi, contract);
                     if let Some(realigned) = realigned {
                         if let Some(floor) = floor {
                             exposure.realigned_entry_floor = Some(exposure.realigned_entry_floor.map_or(floor, |old| old.max(floor)));
@@ -1801,16 +1825,9 @@ fn recover_pass(
                 }
             }
             Term::BranchIf { cond, yes, no } => {
-                let terminal_trap = |edge: &Edge| {
-                    let target = &f.blocks[edge.block.0 as usize];
-                    matches!(target.term, Term::TrapExit(_))
-                        && target.insts.iter().all(|i| {
-                            i.op.is_pure() || matches!(i.op, Op::WriteReg(..) | Op::Trap(_))
-                        })
-                };
                 // A terminal fault can flush registers for the trap callback,
                 // but cannot publish an address along the continuing path.
-                if publishes(cond) && !terminal_trap(yes) && !terminal_trap(no) { exposure.expose("branch_condition", term); }
+                if publishes(cond) && !terminal_trap(f, yes) && !terminal_trap(f, no) { exposure.expose("branch_condition", term); }
             }
             Term::Jump(_) | Term::TrapExit(_) => (),
         }
@@ -1828,8 +1845,8 @@ fn recover_pass(
     // and so do calls whose stack floor is not above it.
     let pointer = i64::from(abi.pointer_width.bits() / 8);
     let stack_return = matches!(abi.return_address, ReturnAddress::Stack { .. });
-    let protected = (!exposure.all && !exposure.arguments.is_empty()).then(|| prologue_spills(f, abi, &frame.slots));
-    if let Some(canary) = active_canary.filter(|_| !exposure.all) {
+    let protected = (!exposure.arguments.is_empty()).then(|| prologue_spills(f, abi, &frame.slots));
+    if let Some(canary) = active_canary {
         let canary_key @ (canary_off, canary_w) = canary.slot;
         let canary_bytes = i64::from(canary_w.bits() / 8);
         let single_write = frame.slots.get(&canary_key).is_some_and(|s| s.writes.len() == 1);
@@ -1839,7 +1856,7 @@ fn recover_pass(
                 || o_off.saturating_add(i64::from(o_w.bits().div_ceil(8))) <= canary_off
         });
         let above_floor = exposure.floor.is_none_or(|floor| canary_off >= floor);
-        let above_args = exposure.arguments.iter().all(|&arg| arg < canary_off || (stack_return && arg >= pointer));
+        let above_args = exposure.arguments.iter().all(|&(_, _, arg)| arg < canary_off || (stack_return && arg >= pointer));
         // A lower-local loan only protects a canary above ordinary locals.
         // MSVC can place callee-saved spills above it on conditional paths.
         let higher_locals = frame.slots.iter().filter_map(|(&key @ (offset, width), slot)| {
@@ -1851,15 +1868,19 @@ fn recover_pass(
         // An unplaced reader could extract the raw stack-derived cookie
         // without the checked reload and cancellation above.
         if !(!exposure.observed && single_write && disjoint && above_floor && above_args
-            && (!exposure.arguments.iter().any(|&arg| arg < canary_off)
+            && (!exposure.arguments.iter().any(|&(_, _, arg)| arg < canary_off)
                 || saves_entry_registers(f, abi, higher_locals))) {
             exposure.expose("non_entry_canary", canary.store);
+        } else {
+            // Validate the cookie independently of whole-frame escape.
+            // Any alias that could invalidate its cancellation before the
+            // return load is also a kill in the token-only walk.
+            exposure.checked_cookie = Some(canary.store);
         }
     }
     if let Some((off, site)) = saved_sp && !exposure.all && !private_saved_sp(f, abi, &frame, off, &exposure) {
         exposure.expose("pointer_store", site);
     }
-    let mut captured = Vec::new();
     if let Some(site) = exposure.pointer_site && !exposure.all {
         // A later unplaced store might use a reloaded and adjusted
         // pointer. Even a direct call might consume an outgoing stack
@@ -1877,17 +1898,6 @@ fn recover_pass(
         let hazard = tail || frame.disjoint_writes.iter().any(reached)
             || f.blocks.iter().zip(&after).any(|(b, &seen)| seen && matches!(b.term, Term::Call { .. }));
         if hazard || !exposure.arguments.is_empty() {
-            if exposure.floor_site.is_none() && exposure.argument_site.is_none()
-                && let Some(slot) = frame.slots.get(&(0, abi.pointer_width))
-                && frame.slots.values().all(|s| s.writes.is_empty()
-                    || !Span::scalar(0, abi.pointer_width.bits()).overlaps(Span::scalar(s.offset, s.width.bits()), word))
-            {
-                captured.extend(slot.reads.iter().copied().filter(|read| {
-                    #[cfg(test)]
-                    if oracle_tests::ignoring(oracle_tests::Mutant::Reachability) { return true; }
-                    !reached(read)
-                }));
-            }
             exposure.expose("pointer_store", site);
         }
     }
@@ -1909,17 +1919,14 @@ fn recover_pass(
         }));
     }
     let local_spills = protected.as_ref().and_then(|p| {
-        if loans.is_some_and(|proof| proof.disjoint(f,abi,&frame,&values,exposure.arguments.len(),p)) {
-            return Some(&p.local_candidates);
-        }
         let low = p.local_low?;
-        exposure.arguments.iter().all(|&offset| offset < low || (stack_return && offset >= pointer)).then_some(&p.local_candidates)
+        exposure.arguments.iter().all(|&(_, _, offset)| offset < low || (stack_return && offset >= pointer)).then_some(&p.local_candidates)
     });
     let home_spills = protected.as_ref().and_then(|p| {
-        (!p.home.is_empty() && exposure.arguments.iter().all(|&offset| offset < 0)).then_some(&p.home)
+        (!p.home.is_empty() && exposure.arguments.iter().all(|&(_, _, offset)| offset < 0)).then_some(&p.home)
     });
     let return_slot = (contract == FrameContract::AbiPrivateLocals && stack_return
-        && exposure.arguments.iter().all(|&offset| offset < 0 || offset >= pointer)).then_some((0, abi.pointer_width));
+        && exposure.arguments.iter().all(|&(_, _, offset)| offset < 0 || offset >= pointer)).then_some((0, abi.pointer_width));
     if !exposure.arguments.is_empty() && local_spills.is_none() && home_spills.is_none() && return_slot.is_none() {
         exposure.all = true;
         if let Some(site) = exposure.argument_site { exposure.seed.get_or_insert(("call_argument", site)); }
@@ -1989,7 +1996,16 @@ fn recover_pass(
                 || slot.writes.is_empty() && slot.lifetime == SlotLifetime::NonEscaping
         });
     let reachable = |n: usize| realigned.is_none() || inputs[n].is_some();
-    returns::classify(f, abi, context, &stack_at_exit, &mut frame, preserves, reachable, &captured);
+    let captures = if contract == FrameContract::AbiPrivateLocals && realigned.is_none()
+        && (active_canary.is_none() || exposure.checked_cookie.is_some()) && saved_sp.is_none()
+        && f.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { .. }))
+        && frame.slots.values().any(|s| s.lifetime == SlotLifetime::Escaping && !s.reads.is_empty()
+            && if stack_return { s.offset == 0 } else { s.offset < 0 && !s.writes.is_empty() })
+    {
+        let protected = protected.or_else(|| (!stack_return).then(|| prologue_spills(f, abi, &frame.slots)));
+        token::captures(f, abi, &values, &frame, &exposure, protected.as_ref(), &stack_at_exit, loans)
+    } else { BTreeMap::new() };
+    returns::classify(f, abi, context, &stack_at_exit, &mut frame, preserves, reachable, &captures);
     if exposure.observed {
         // The webs above prove reaching *writes* for returns and restores
         // only. An indexed reader can see any store, including a save, so

@@ -42,7 +42,7 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
     // A site may have many installations of the same target. In that case
     // leave the complete inventory on the site; never select one by order.
     let mut writers = std::collections::BTreeMap::new();
-    if !evidence.writers_truncated && !evidence.writers.is_empty()
+    if evidence.full_writer_inventory() && !evidence.writers.is_empty()
         && let Some(slot) = evidence.slot && let Some(offset) = slot.vptr {
         for writer in &evidence.writers {
             let Some(table) = writer.base.checked_sub_signed(slot.offset) else { continue };
@@ -243,7 +243,7 @@ mod tests {
         evidence.writers.push(ir_index::FieldWriter { function:stamp.writer,source:Some(stamp.store),block:0,instruction:1,
             target,base:0x1004,stride:0,count:Some(1),parameter:None,conditions:Default::default() });
         for (table,offset,truncated,expected) in [(0x1000,8,false,true),(0x2000,8,false,false),(0x1000,4,false,false),(0x1000,8,true,false)] {
-            index.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.writers_truncated = truncated;
+            index.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.installation_witnesses_coalesced = truncated;
             let v = verdict(&index,json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":512,"dst_context":1,
                 "edge_kind":"indirect_call","count":1,"vptr_rva":table,"vptr_offset":offset,"vptr_at_load":true}));
             assert_eq!(v["kind"],"CorroboratedWithPremise","{v}");

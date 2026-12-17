@@ -4,7 +4,7 @@
 mod cache;
 mod codeptr;
 pub use codeptr::IndirectProfile;
-pub(crate) use codeptr::{MAX_DISPATCH_WORDS, MAX_FUNCTION_EDGES};
+pub(crate) use codeptr::{MAX_DISPATCH_WORDS, MAX_FIELD_COMPARISONS, MAX_FUNCTION_EDGES, MAX_WRITERS_PER_SITE};
 mod record;
 mod reuse;
 pub(crate) use reuse::archive;
@@ -471,7 +471,7 @@ struct CatalogEntry {
     /// Normal-return proofs for saved size lanes, not just explicit restorations.
     returning_saved: u64,
     code_discovery: codeptr::Discovered,
-    bounded_returns: Box<[BlockId]>,
+    bounded_returns: ir_analysis::frame::LoanReturns,
     /// Residual transfers proved to have no feasible target ([`Discovery::dead_transfers`]).
     dead: BTreeSet<BlockId>,
     /// Discovery reported a gap not accounted for by a retained opaque terminator.
@@ -506,7 +506,7 @@ impl CatalogEntry {
             trampoline: None,
             code: None,
             code_discovery: codeptr::Discovered::default(),
-            bounded_returns: Box::default(),
+            bounded_returns: BTreeMap::new(),
             flow: None,
             flow_rejection: "no_body",
             returning_saved: 0,
@@ -933,7 +933,7 @@ fn catalog_loop(
         }
     };
     let mut loans = (contract == FrameContract::AbiPrivateLocals
-        && matches!(guarded.abi.return_address,arch_common::ReturnAddress::Link { .. }))
+        && guarded.abi.return_address != arch_common::ReturnAddress::None)
         .then(ir_analysis::frame::LinkLoans::default);
     let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
     let mut pending: VecDeque<_> = admitted.iter().copied().collect();
@@ -1009,9 +1009,10 @@ fn catalog_loop(
             }
             Ok(found) => {
                 if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
-                    if let Some(loans) = &mut loans && item.direct.is_empty() && !replacement(&entry) && !found.is_declared(entry)
+                    if let Some(loans) = &mut loans && item.direct.len() <= 1 && !replacement(&entry) && !found.is_declared(entry)
                         && !found.is_proved_receipt(entry) && !item.static_only_reads
-                        && item.diagnostics.iter().all(|d| d.kind == DiagnosticKind::MachineReturn) {
+                        && item.diagnostics.iter().all(|d| d.kind == DiagnosticKind::MachineReturn
+                            || d.kind == DiagnosticKind::FunctionLimit && d.target.is_some_and(|a| item.direct.iter().any(|&(_, t)| t == a))) {
                         loans.record(entry,f,guarded.abi);
                     }
                     item.canonical = match encoded {
@@ -1076,8 +1077,9 @@ fn catalog_loop(
             item.times.lift += start.elapsed();
             let Some(f) = body else { continue };
             let start = Instant::now();
-            if let Ok(returns) = loans.returns(&f,guarded.abi,entry.context) {
-                item.bounded_returns = returns.into_iter().filter(|&block| {
+            if let Ok(returns) = loans.classify(&f,guarded.abi,entry.context) {
+                item.bounded_returns = returns.into_iter().filter(|&(block, verdict)| {
+                    if verdict.is_err() { return true; }
                     item.code_discovery.take_return(block, |pc| {
                         if item.edges.iter().any(|e| e.wire.source == pc) { return false; }
                         let Some(d) = item.diagnostics.iter_mut().find(|d|
@@ -2096,7 +2098,7 @@ fn build_once(
                         let _ = writeln!(body, "{a:?} {:?}", item.content);
                     }
                     let wire = serde_json::to_string(&item.wire).map_err(|e| e.to_string())?;
-                    let _ = writeln!(evidence, "machine-calls-v1 member {a:?} {wire} {:?} {:?} {:?} {:?} {:?} {} {} {}",
+                    let _ = writeln!(evidence, "machine-calls-v2 member {a:?} {wire} {:?} {:?} {:?} {:?} {:?} {} {} {}",
                         item.direct, item.dead, through[i], item.trampoline, item.code_discovery,
                         item.missing_register_paths, needed[i] != 0, exports.is_some_and(|set| set.contains(&a)));
                     for edge in &item.edges {

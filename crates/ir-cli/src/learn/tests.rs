@@ -451,6 +451,17 @@ fn legacy_aapcs_return_keeps_exact_link_bits() -> Result<(), String> {
 }
 
 #[test]
+fn standalone_assumed_helpers_preserve_exact_keys() -> Result<(), String> {
+    let c = contract(json!({"abi":"o32","initial":0,"state":{"address":16,"width":8},"assume_disjoint":["0x80000401"]}))?;
+    let p = Program { handlers: vec![0], bodies: BTreeMap::from([
+        (0, function("call 0:bv32, 0x80000401:bv64, next\n next:\n ret")?),
+    ]), ..Default::default() };
+    let m = Machine::new(&c, &p)?;
+    assert_eq!(m.step(0, &[0])?.emits, ["call 0x80000401"]);
+    Ok(())
+}
+
+#[test]
 fn o32_call_uses_same_canonical_destination_in_both_engines() -> Result<(), String> {
     let c = contract(json!({"abi":"o32","initial":0,"state":{"address":16,"width":8}}))?;
     let p = Program { handlers: vec![0], bodies: BTreeMap::from([

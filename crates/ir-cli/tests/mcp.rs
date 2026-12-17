@@ -15,6 +15,12 @@ mod eval_elf;
 #[path = "support/contract_matrix.rs"]
 mod contract_matrix;
 
+#[path = "support/guest_coordinates.rs"]
+mod guest_coordinates;
+
+#[path = "support/schema_coverage.rs"]
+mod schema_coverage;
+
 #[path = "support/pe_fixture.rs"]
 #[allow(dead_code, reason = "this integration test only needs the baked PE fixture")]
 mod pe_fixture;
@@ -79,6 +85,26 @@ fn decompile_views_and_root_scope_match_cli_bytes() {
                 assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":target,"view":view}), false), &cli);
             }
         }
+    }
+    let args = ["inspect", "--elf", image, "--symbol", target, "--format", "pseudo", "--root-only", "--mem2reg"];
+    let promoted = cli_output(&args);
+    assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":target,"mem2reg":true}), false), &promoted);
+    let exported = cli_output(&["inspect","--elf",image,"--symbol",target,"--format","ir-json","--mem2reg","--max-functions","1"]);
+    assert_tool_bytes(&mcp.tool("export_ir", json!({"target":target,"root_only":false,
+        "options":{"view":"clean","mem2reg":true,"max_functions":1}}), false), &exported);
+    assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":target,"options":{"view":"clean","mem2reg":true}}), false), &promoted);
+    for (flags, extra) in [
+        (&["--view","canonical"][..], json!({"view":"canonical"})),
+        (&["--view","guided"], json!({"view":"guided"})),
+        (&["--pseudo-strict"], json!({"strict":true})),
+    ] {
+        let cli = eval_elf::invoke(&[&args[..], flags].concat());
+        assert!(!cli.status.success());
+        let reply = mcp.request("tools/call", json!({"name":"decompile_pseudo",
+            "arguments":{"target":target,"mem2reg":true,"options":extra}}));
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        let message = reply["error"]["message"].as_str().expect("diagnostic");
+        assert!(message.contains("mem2reg") && String::from_utf8_lossy(&cli.stderr).contains(message), "{cli:?} {reply}");
     }
     for arguments in [json!({"target":target,"view":"other"}), json!({"target":target,"view":null}),
         json!({"target":target,"root_only":null}), json!({"target":target,"root_only":"true"})] {
@@ -746,8 +772,8 @@ fn why_qualified_pcs_disambiguate_interworking_and_round_trip_through_mcp() {
     }
     for (entry, site, message) in [("0x1000", "bb0", "ambiguous function"),
         ("0x1000/ctx1", "0x1010/ctx0", "no indexed indirect site"),
-        ("0x1000/ctx1", "0x1011/ctx1", "no indexed indirect site"),
-        ("0x1000/ctx1", "0x1011/ctx0", "no indexed indirect site")] {
+        ("0x1000/ctx1", "0x1011/ctx1", "conflicting instruction context"),
+        ("0x1000/ctx1", "0x1011/ctx0", "conflicting instruction context")] {
         let run = eval_elf::invoke(&["why", source, "--entry", entry, "--site", site]);
         assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains(message), "{run:?}");
     }
@@ -1197,7 +1223,7 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
         let mut site = IndirectRecord { block: None, source: Some(pc(0x1010 + i as u64 * 4)), kind: SiteKind::ComputedCall,
             origin: SiteOrigin::TableRun, completeness, location: None, reason: None, targets: vec![pc(0x1100), pc(0x1104)], evidence: Default::default() };
         site.evidence.slot = Some(DispatchSlot { offset: 4, vptr: Some(8) });
-        site.evidence.writers_truncated = true;
+        site.evidence.installation_witnesses_coalesced = completeness == Completeness::Corroborated;
         site.evidence.writers.push(FieldWriter { function: pc(0x1000), source: Some(pc(0x1004)), block: 0, instruction: 0,
             target: pc(0x1100), base: 0x2004, stride: 0, count: Some(1), parameter: None, conditions: Default::default() });
         site
@@ -1533,6 +1559,28 @@ fn lifecycle_and_queries_match_between_archive_and_qidx() {
 
         let stats = client.tool("index_stats", json!({}), false);
         assert!(output(&stats).contains("delegation-truncated functions: 0"));
+        assert_tool_bytes(&stats, &cli_output(&["query",source,"--stats"]));
+        let combined = cli_output(&["query",source,"--stats","--list-functions","--top-globals","1","--format","json"]);
+        let separate = cli_output(&["query",source,"--stats","--top-globals","1","--format","json"]);
+        assert_eq!(combined, separate + &cli_output(&["query",source,"--list-functions","--format","json"]));
+        for format in ["text", "json"] {
+            for n in [None, Some(0), Some(1)] {
+                let mut args = vec!["query", source, "--stats", "--format", format];
+                let mut params = json!({"format":format});
+                if let Some(count) = n {
+                    args.extend(["--top-globals", if count == 0 { "0" } else { "1" }]);
+                    params["top_globals"] = json!(count);
+                }
+                let report = client.tool("index_stats", params, false);
+                assert_tool_bytes(&report, &cli_output(&args));
+                assert_eq!(report["metadata"], full);
+                if format == "json" {
+                    let parsed: Value = serde_json::from_str(output(&report)).expect("single statistics document");
+                    assert_eq!(parsed["functions"], index.functions.len());
+                    assert_eq!(parsed["top_globals"].as_array().map(Vec::len), n);
+                }
+            }
+        }
         assert_eq!(stats["metadata"], full);
         let found = client.tool("find_symbols", json!({"pattern":"inspect_fixture", "json":true}), false);
         let expanded = client.tool("find_symbols", json!({"pattern":"inspect_fixture", "json":true,"include_contracts":true}), false);
@@ -1608,10 +1656,10 @@ fn open_breakdown_by_loss_and_why_separate_native_returns_without_image_bytes() 
     let dir = TempDir::new();
     let (elf, source, cache) = (dir.join("transfer.elf"), dir.join("transfer.index"), dir.join("transfer.qidx"));
     let mut bytes = eval_elf::image();
-    // Publish SP before a native return. A different indirect jump has
-    // the same L1 terminator, but never uses a native return encoding.
-    bytes[0x1180..0x1184].copy_from_slice(&[0x48, 0x89, 0x27, 0xc3]);
-    bytes[0x1150..0x1152].copy_from_slice(&[0xff, 0xe0]);
+    // Publish SP and store through an unplaced pointer before a native return.
+    // The other indirect jump never uses a native return encoding.
+    bytes[0x1150..0x1156].copy_from_slice(&[0x48, 0x89, 0x27, 0x89, 0x06, 0xc3]);
+    bytes[0x1180..0x1182].copy_from_slice(&[0xff, 0xe0]);
     fs::write(&elf, bytes).expect("ELF");
     eval_elf::build_index(path_text(&elf), path_text(&source));
     fs::remove_file(elf).expect("discard image");
@@ -1636,6 +1684,7 @@ fn open_breakdown_by_loss_and_why_separate_native_returns_without_image_bytes() 
                 assert_tool_bytes(&mcp.tool("query_index", generic, false), &cli);
             }
             assert!(cli.contains("native_return_encoding") && cli.contains("indirect_jump"), "{cli}");
+            assert!(cli.contains("return_rejection") && cli.contains("pointer_store_before_load"), "{cli}");
             if format == "json" {
                 let report: Value = serde_json::from_str(&cli).expect("loss groups");
                 let groups = report["groups"].as_array().expect("groups");
@@ -1647,7 +1696,7 @@ fn open_breakdown_by_loss_and_why_separate_native_returns_without_image_bytes() 
                     else { assert!(g.get("budget").is_none()); }
                 }
                 if args["all_witnesses"] == true {
-                    for (shape, pc) in [("native_return_encoding", 0x401183), ("indirect_jump", 0x401150)] {
+                    for (shape, pc) in [("native_return_encoding", 0x401155), ("indirect_jump", 0x401180)] {
                         assert!(groups.iter().any(|g| g["transfer_shape"] == shape && g["examples"].as_array().expect("examples").iter()
                             .any(|w| w["site_pc"] == json!([0, pc]))), "{cli}");
                     }
@@ -1665,11 +1714,11 @@ fn open_breakdown_by_loss_and_why_separate_native_returns_without_image_bytes() 
             assert_eq!(output(&response), &full[..32]);
         }
         limited.finish();
-        let cli = cli_output(&["why", source, "--site", "0x401183", "--format", format]);
-        assert!(cli.contains("return-reject escaping_return_slot") && cli.contains("seed=pointer_store") && cli.contains("pc=0x401180"), "{cli}");
-        assert_tool_bytes(&cached.tool("explain_why", json!({"kind":"indirect_site","site":"0x401183","format":format}), false), &cli);
-        let jump = cli_output(&["why", source, "--site", "0x401150", "--format", format]);
-        assert_tool_bytes(&archive.tool("explain_why", json!({"kind":"indirect_site","site":"0x401150","format":format}), false), &jump);
+        let cli = cli_output(&["why", source, "--site", "0x401155", "--format", format]);
+        assert!(cli.contains("return-reject pointer_store_before_load") && cli.contains("seed=pointer_store") && cli.contains("pc=0x401150"), "{cli}");
+        assert_tool_bytes(&cached.tool("explain_why", json!({"kind":"indirect_site","site":"0x401155","format":format}), false), &cli);
+        let jump = cli_output(&["why", source, "--site", "0x401180", "--format", format]);
+        assert_tool_bytes(&archive.tool("explain_why", json!({"kind":"indirect_site","site":"0x401180","format":format}), false), &jump);
         assert!(jump.contains("Establish the receiver") && !jump.contains("native_return_encoding"), "{jump}");
         assert!(!cli.contains("Establish the receiver") && cli.contains("link register"), "{cli}");
         if format == "text" {
@@ -1677,7 +1726,7 @@ fn open_breakdown_by_loss_and_why_separate_native_returns_without_image_bytes() 
         } else {
             let why: Value = serde_json::from_str(&cli).expect("why JSON");
             assert_eq!(why["observations"][0]["site"]["kind"], "indirect_jump");
-            assert_eq!(why["observations"][0]["frontier"]["source"], json!([0, 0x401183]));
+            assert_eq!(why["observations"][0]["frontier"]["source"], json!([0, 0x401155]));
         }
     }
     archive.finish();
@@ -1858,6 +1907,8 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
     let mut client = Client::start(&["--index", path_text(&first), "--cache", path_text(&cache)]);
     client.initialize("2025-11-25");
     client.raw(b"");
+    client.raw(&vec![b' '; 1 << 20]);
+    assert_eq!(client.request("ping", json!({}))["result"], json!({}));
     client.raw(b"{");
     assert_eq!(client.receive()["error"]["code"], -32700);
     client.raw(&vec![b'x'; (1 << 20) + 32]);
@@ -1969,6 +2020,53 @@ fn truncates_tool_text_at_a_utf8_boundary_without_losing_metadata() {
     assert_eq!(output(&truncated), &output(&full)[..leading]);
     assert_eq!(limited.request("ping", json!({}))["result"], json!({}));
     limited.finish();
+}
+
+#[test]
+fn eval_function_accepts_only_bounded_inline_guest_bytes() {
+    let dir = TempDir::new();
+    let rom = dir.join("seed.gba");
+    let rom = path_text(&rom);
+    let mut gba = vec![0; 0x100];
+    gba.extend([0x08,0x68,0x01,0x30,0x08,0x60,0x70,0x47]); // ldr r0,[r1]; adds r0,#1; str r0,[r1]; bx lr
+    fs::write(rom, gba).expect("seeded cartridge");
+    let mut client = Client::start(&["--real", rom]);
+    let entry = "0x08000101";
+    let args = ["eval","--real",rom,"--entry",entry,"--format","json","--reg","r1=0x02000000","--inspect-mem","r1:4"];
+    let cli = cli_output(&[&args[..], &["--mem","02000000=29000000"]].concat());
+    let request = |memory: Value| json!({"entry":entry,"regs":{"r1":"0x02000000"},"inspect_mem":["r1:4"],"memory":memory});
+    let body = client.tool("eval_function", request(json!(["02000000=29000000"])), false);
+    assert_tool_bytes(&body, &cli);
+    let parsed: Value = serde_json::from_str(output(&body)).expect("seeded eval");
+    assert_eq!(parsed["final_regs"]["r0"], "0x2a");
+    assert_eq!(parsed["inspected_memory"][0]["preview"]["hex"], "2a000000");
+    for (regions, reason) in [
+        (json!(["file.bin"]), "ADDR=HEX"), (json!(["1000="]), "nonempty"),
+        (json!(["0x+10=ff"]), "hexadecimal guest address"), (json!(["1000=aa1"]), "byte pairs"),
+        (json!(["1000=zz"]), "byte pairs"), (json!(["08000100=aa"]), "executable code"),
+        (json!(["1000=aa","1000=aa"]), "overlapping"), (json!(["1000=aabb","0x1001=ff"]), "overlapping"),
+    ] {
+        let failure = client.tool("eval_function", request(regions), true);
+        assert!(output(&failure).contains(reason), "{failure}");
+    }
+    for regions in [json!(null), json!({"path":rom}), json!([{"path":rom}]), json!(vec!["1000=aa";257])] {
+        let response = client.request("tools/call", json!({"name":"eval_function","arguments":request(regions)}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    let oversized = format!("02000000={}", "zz".repeat(1 << 19));
+    client.send(&json!({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{
+        "name":"eval_function","arguments":request(json!([oversized]))}}));
+    let failure = client.receive();
+    assert_eq!(failure["error"]["code"], -32700, "{failure}");
+    assert!(failure["id"].is_null());
+    let full = format!("02000000={}", "00".repeat(1 << 20));
+    let failure = client.tool("eval_function", request(json!([full, "03000000=00"])), true);
+    assert!(output(&failure).contains("1 MiB"), "{failure}");
+    let body = client.tool("eval_function", request(json!([full])), false);
+    let parsed: Value = serde_json::from_str(output(&body)).expect("maximum mapping");
+    assert_eq!(parsed["inputs"]["memory"][0]["size"], 1 << 20);
+    assert_eq!(parsed["final_regs"]["r0"], "0x1");
+    client.finish();
 }
 
 #[test]
@@ -2370,14 +2468,17 @@ fn n64_mcp_writes_sign_extended_function_global_and_site_keys() {
     }
     fs::write(&rom, image).expect("N64 fixture");
     let mut client = Client::start(&["--n64", path_text(&rom), "--overlay", path_text(&path), "--writable-overlay"]);
-    client.tool("annotate_symbol", json!({"kind":"function","target":"0x80004200/ctx2","name":"bootstrap"}), false);
+    let bad = client.request("tools/call", json!({"name":"annotate_symbol","arguments":{
+        "kind":"function","target":"0x80004200/ctx2","name":"bootstrap"}}));
+    assert_eq!(bad["error"]["code"], -32602);
+    client.tool("annotate_symbol", json!({"kind":"function","target":"0x80004200/ctx0","name":"bootstrap"}), false);
     client.tool("annotate_symbol", json!({"kind":"global","target":"0x80004204","name":"constant"}), false);
-    client.tool("add_site_note", json!({"function":"bootstrap","pc":"0x80004204/ctx3","comment":"delay slot"}), false);
+    client.tool("add_site_note", json!({"function":"bootstrap","pc":"0x80004204/ctx0","comment":"delay slot"}), false);
     client.finish();
     let overlay = ir_index::overlay::Overlay::read(&path).expect("published overlay");
-    assert_eq!(overlay.functions["0xffffffff80004200/ctx2"].name.as_deref(), Some("bootstrap"));
-    assert_eq!(overlay.globals["0x80004204"].name.as_deref(), Some("constant"));
-    assert_eq!(overlay.site_notes["0xffffffff80004200/ctx2@0xffffffff80004204/ctx3"].comment.as_deref(), Some("delay slot"));
+    assert_eq!(overlay.functions["0xffffffff80004200"].name.as_deref(), Some("bootstrap"));
+    assert_eq!(overlay.globals["0xffffffff80004204"].name.as_deref(), Some("constant"));
+    assert_eq!(overlay.site_notes["0xffffffff80004200@0xffffffff80004204"].comment.as_deref(), Some("delay slot"));
 }
 
 #[test]
@@ -2397,12 +2498,16 @@ fn mips_numeric_annotations_use_indexed_contexts_and_reject_ambiguity() {
     snapshot.write(fs::File::create(&index).expect("index")).expect("write index");
     let mut client = Client::start(&["--index", path_text(&index), "--overlay", path_text(&path), "--writable-overlay"]);
     client.tool("annotate_symbol", json!({"kind":"function","target":"0x80004200","name":"unique_context"}), false);
+    client.tool("add_site_note", json!({"function":"unique_context","pc":"0x80004204","comment":"inherited"}), false);
+    client.tool("add_site_note", json!({"function":"unique_context","pc":"0x80004208/ctx2","comment":"explicit"}), false);
     let ambiguous = client.request("tools/call", json!({"name":"annotate_symbol","arguments":{
         "kind":"function","target":"0x80004210","name":"ambiguous_context"}}));
     assert!(ambiguous["error"]["message"].as_str().is_some_and(|text| text.contains("ambiguous")), "{ambiguous}");
     client.finish();
     let overlay = ir_index::overlay::Overlay::read(&path).expect("published overlay");
     assert_eq!(overlay.functions["0xffffffff80004200/ctx1"].name.as_deref(), Some("unique_context"));
+    assert_eq!(overlay.site_notes["0xffffffff80004200/ctx1@0xffffffff80004204/ctx1"].comment.as_deref(), Some("inherited"));
+    assert_eq!(overlay.site_notes["0xffffffff80004200/ctx1@0xffffffff80004208/ctx2"].comment.as_deref(), Some("explicit"));
 }
 
 #[test]
@@ -2431,6 +2536,12 @@ fn mcp_snapshot_and_trace_are_startup_bound() {
     let result = mcp.tool("eval_snapshot", json!({"snapshot_id":"entry","regs":{"rdi":"0x25"}}), false);
     let replay: Value = serde_json::from_str(output(&result)).expect("snapshot result");
     assert_eq!(replay["final_regs"]["rax"], "0x25");
+    let expected = cli_output(&["eval","--elf",path_text(&image),"--snapshot",path_text(&trace),"--snapshot-id","entry",
+        "--entry","input_dependent","--assume-default-mxcsr","--format","json"]);
+    assert_tool_bytes(&mcp.tool("eval_snapshot", json!({"snapshot_id":"entry","entry":"input_dependent",
+        "assume_default_mxcsr":true}), false), &expected);
+    let mismatch = mcp.tool("eval_snapshot", json!({"snapshot_id":"entry","entry":"decrypt"}), true);
+    assert!(output(&mismatch).contains("--entry does not match the captured snapshot entry"));
     for args in [json!({"snapshot_id":"entry","path":path_text(&trace)}), json!({"snapshot_id":null}),
         json!({"snapshot_id":"entry","stop_at":null})] {
         let response = mcp.request("tools/call", json!({"name":"eval_snapshot","arguments":args}));
@@ -3270,6 +3381,12 @@ fn startup_console_images_match_native_slice_and_specialize() {
         ("--n64", path_text(&n64), "0x80004200", "$a0", vec!["n64","--n64",path_text(&n64)]),
     ] {
         let mut mcp = Client::start(&[kind, path]);
+        let exported = cli_output(&[&cli[..], &["--entry",entry,"--root-only","--format","ir-json",
+            "--mem2reg","--assume-aligned-loads"]].concat());
+        assert_tool_bytes(&mcp.tool("export_ir",json!({"target":entry,"mem2reg":true,"assume_aligned_loads":true}), false), &exported);
+        let pseudo = cli_output(&[&cli[..], &["--entry",entry,"--root-only","--format","pseudo",
+            "--mem2reg","--assume-aligned-loads"]].concat());
+        assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":entry,"mem2reg":true,"assume_aligned_loads":true}), false), &pseudo);
         let seed = format!("reg:{reg}");
         let slice = cli_output(&[&cli[..], &["--entry",entry,"--slice-from",&seed,"--format","json","--assume-aligned-loads"]].concat());
         assert_tool_bytes(&mcp.tool("slice_function", json!({"target":entry,"direction":"forward","seed":seed,
@@ -3413,6 +3530,23 @@ fn boot_payload(words: &[u32]) -> Vec<u8> {
 }
 
 #[test]
+fn n64_decompile_limits_include_only_the_requested_discovery_scope() {
+    let dir = TempDir::new();
+    let rom = dir.join("callee.z64");
+    // jal 0x80004210; nop; jr ra; nop; callee: jr ra; addiu v0,zero,7
+    fs::write(&rom, boot_payload(&[0x0c00_1084, 0, 0x03e0_0008, 0, 0x03e0_0008, 0x2402_0007])).expect("ROM");
+    let rom = path_text(&rom);
+    let mut mcp = Client::start(&["--n64",rom]);
+    let args = ["n64","--n64",rom,"--entry","0x80004200","--format","pseudo"];
+    let default = cli_output(&args);
+    let one = cli_output(&[&args[..], &["--max-functions","1"]].concat());
+    assert!(default.matches("fn ").count() > one.matches("fn ").count(), "{default}\n{one}");
+    assert_tool_bytes(&mcp.tool("decompile_pseudo",json!({"target":"0x80004200","root_only":false}),false), &default);
+    assert_tool_bytes(&mcp.tool("decompile_pseudo",json!({"target":"0x80004200","root_only":false,"max_functions":1}),false), &one);
+    mcp.finish();
+}
+
+#[test]
 fn learning_rejects_resets_and_finite_or_symbolic_stores_into_cached_boot_code() {
     let dir = TempDir::new();
     let rom = dir.join("boot.z64");
@@ -3545,6 +3679,14 @@ fn bound_n64_checks_preserve_unaligned_hex_project_names() {
         assert_eq!(report["subject"]["entry_address"], json!([0,pc]), "{report}");
         assert_eq!(report["verdict"], "holds", "{report}");
     }
+    for target in ["missing@0x80004200", "0x1@0x80004200"] {
+        let reject = client.tool("check_assert", json!({"target":target,"query":"return:reg2==7"}), true);
+        assert!(output(&reject).contains("no matching project entry"), "{reject}");
+    }
+    let qualified = client.tool("check_assert",
+        json!({"target":"0x0001@0x80004200/ctx0","query":"return:reg2==7","format":"json"}), false);
+    let qualified: Value = serde_json::from_str(output(&qualified)).expect("check report");
+    assert_eq!(qualified["verdict"], "holds", "{qualified}");
     let invalid = client.request("tools/call",json!({"name":"check_reach","arguments":{"target":"0x0001","query":"bb0","emit_seed":true}}));
     assert_eq!(invalid["error"]["code"],-32602);
     let seed = dir.join("mips.seed");
@@ -3570,7 +3712,9 @@ fn bound_object_queries_resolve_project_aliases_like_cli() {
     fs::create_dir_all(project.join("facts")).expect("project");
     fs::write(project.join("manifest.json"), json!({"version":1,"sha1":sha,"isa":"mips","abi":"o32"}).to_string()).expect("manifest");
     let entry = Pc(0, 0xffff_ffff_8000_4200);
-    fs::write(project.join("facts/entries.jsonl"), json!({"address":entry,"name":"ProjectAlias"}).to_string()).expect("alias");
+    let project_only = Pc(0, entry.1 + 4);
+    fs::write(project.join("facts/entries.jsonl"), format!("{}\n{}\n",
+        json!({"address":entry,"name":"ProjectAlias"}), json!({"address":project_only,"name":"ProjectOnly"}))).expect("aliases");
     let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "mips", "o32", Default::default()),
         ..Default::default() }, functions: vec![FunctionSummary { entry, name: "original".into(), ..Default::default() }], ..Default::default() };
     index.write(File::create(&archive).expect("archive")).expect("index");
@@ -3578,6 +3722,14 @@ fn bound_object_queries_resolve_project_aliases_like_cli() {
     overlay.functions.insert(ir_index::overlay::pc_key(entry).to_string(), ir_index::overlay::FunctionNote {
         name: Some("FromOverlay".into()), ..Default::default()
     });
+    overlay.globals.insert(format!("{:#x}", project_only.1), ir_index::overlay::GlobalNote {
+        name: Some("OtherGlobal".into()), ..Default::default()
+    });
+    for addr in ["0x1000", "0x1004"] {
+        overlay.globals.insert(addr.into(), ir_index::overlay::GlobalNote {
+            name: Some("ProjectOnly".into()), ..Default::default()
+        });
+    }
     overlay.write_atomic(&project.join("overlay.json")).expect("default overlay");
     let (path, project) = (path_text(&archive), path_text(&project));
     let mut client = Client::start(&["--index", path, "--n64", path_text(&rom), "--project", project]);
@@ -3596,6 +3748,12 @@ fn bound_object_queries_resolve_project_aliases_like_cli() {
     client.finish();
     let mut client = Client::start(&["--index",path,"--project",project]);
     let cli = cli_output(&["query",path,"--project",project,"--list-functions","--format","json"]);
+    let address = format!("{:#x}", project_only.1);
+    let missing = cli_output(&["query",path,"--project",project,"--address",&address]);
+    assert!(missing.contains("ProjectOnly") && missing.contains("no indexed body"), "{missing}");
+    assert_eq!(cli_output(&["query",path,"--project",project,"--address","ProjectOnly"]), missing);
+    assert_tool_bytes(&client.tool("query_index", json!({"option":"--address","arg":"ProjectOnly"}), false), &missing);
+    assert_tool_bytes(&client.tool("query_index", json!({"option":"--address","arg":address}), false), &missing);
     assert!(cli.contains("FromOverlay"),"{cli}");
     assert_tool_bytes(&client.tool("query_index",json!({"option":"--list-functions","format":"json"}),false), &cli);
     for (flag,tool,args) in [
@@ -4246,6 +4404,17 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
                 assert_tool_bytes(&client.tool(tool, request, false), &cli);
                 if format == "json" { serde_json::from_str::<Value>(&cli).expect("query JSON") } else { Value::Null }
             };
+            let limited = compare(&mut client, "query_index",
+                json!({"option":"--xrefs","arg":"0xb000","witness_limit":0}),
+                &["--xrefs", "0xb000", "--witness-limit", "0"]);
+            let all = compare(&mut client, "query_index",
+                json!({"option":"--xrefs","arg":"0xb000","all_witnesses":true}),
+                &["--xrefs", "0xb000", "--all-witnesses"]);
+            if format == "json" {
+                assert!(limited["omitted_possible_strided"].as_u64().is_some_and(|n| n > 0), "{limited}");
+                assert!(limited["references"].as_array().expect("references").iter().all(|r| r["possible_strided"] == false));
+                assert!(all["references"].as_array().expect("references").iter().any(|r| r["possible_strided"] == true));
+            }
             let deps = compare(&mut client,"query_field_deps",json!({"selector":"0x7000","offset":"+0x4","hops":2,
                 "direction":"backward","effect":"any"}),&["--field-deps","0x7000","--offset","+0x4","--hops","2",
                     "--direction","backward","--effect","any"]);

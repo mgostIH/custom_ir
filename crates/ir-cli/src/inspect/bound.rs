@@ -34,7 +34,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
     if !x86 && (mxcsr || options.specialize.include_initial_data || options.specialize.inline_leaves) {
         return Err("assume_default_mxcsr, inline_leaves and specialization include_initial_data require ELF or PE".into());
     }
-    if x86 && aligned { return Err("assume_aligned_loads is not available for ELF or PE".into()); }
+    if x86 { options.validate_x86_mode(if matches!(image, Image::Elf(_)) { "--elf" } else { "--pe" })?; }
     let origin = match image {
         Image::Elf(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Elf, image.base, mxcsr)),
         Image::Pe(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Pe, image.base, mxcsr)),
@@ -53,14 +53,15 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
     }
     let elf = cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
-    let entry = guest.select_with_names(&Literal::Text(target.to_owned()), session, resources.project, resources.overlay)?;
+    let code = guest.select_with_names(&Literal::Text(target.to_owned()), session, resources.project, resources.overlay)?;
+    let entry = code.address();
     let roots = [entry];
     let digest = Some(image.digest());
     let frame = FrameContract::AbiPrivateLocals;
     let resources_opt = Some(resources);
     match image {
         Image::Elf(image) => {
-            executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
+            executable::code_entry(code, |pc| image.code_end(pc))?;
             let scoped = executable::compact_pseudo(&options) && resources.index.is_some();
             let loaded = LoadedExecutable::Elf(image);
             let (readonly, readonly_contract) = executable::readonly(loaded, &options, scoped);
@@ -88,7 +89,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
             }, executable::elf_listing_decoder(image, &lifter, &options, scoped), true, false, audit)
         }
         Image::Pe(image) => {
-            executable::code_entry(entry.pc, |pc| image.code_end(pc))?;
+            executable::code_entry(code, |pc| image.code_end(pc))?;
             let scoped = executable::compact_pseudo(&options) && resources.index.is_some();
             let loaded = LoadedExecutable::Pe(image);
             let (readonly, readonly_contract) = executable::readonly(loaded, &options, scoped);

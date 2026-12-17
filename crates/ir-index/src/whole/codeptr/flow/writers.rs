@@ -126,10 +126,25 @@ enum Coordinate {
     Shape(Layout, i64),
 }
 
+// An overflowing observed cell cannot provide even a partial accounting
+// proof. Keep only the identities needed to count distinct excess stores.
+type WriterKey = (crate::Pc, u32, usize, u64, crate::Pc, Option<u16>);
+fn key_of(w: &FieldWriter) -> WriterKey {
+    (w.function, w.block, w.instruction, w.base, w.target, w.parameter)
+}
+
+#[derive(Default)]
+struct Overflow {
+    keys: BTreeSet<WriterKey>,
+    // None once the independent target allowance has been exceeded.
+    targets: Option<BTreeSet<Address>>,
+}
+
 #[derive(Default)]
 pub(super) struct Observed {
-    cells: BTreeMap<Coordinate, Option<registry::Cell>>,
+    cells: BTreeMap<Coordinate, Result<registry::Cell, Overflow>>,
     leaves: BTreeMap<Address, Option<u64>>,
+    exhausted: bool,
 }
 
 impl Coordinate {
@@ -372,13 +387,44 @@ enum Destination {
 }
 
 impl Observed {
+    fn cell(&self, key: Coordinate, refused: &mut RefusalState) -> Option<&registry::Cell> {
+        if self.exhausted {
+            refused.scan_incomplete = true;
+            return None;
+        }
+        match self.cells.get(&key)? {
+            Ok(cell) => Some(cell),
+            Err(cap) => {
+                refused.observe_writers(cap.keys.len());
+                refused.target_set_incomplete |= cap.targets.is_none();
+                None
+            }
+        }
+    }
+
+    fn exhausted() -> Self {
+        Self { exhausted: true, ..Default::default() }
+    }
+
     fn insert(&mut self, key: Coordinate, target: Address, witness: FieldWriter, actual: Option<Actual>, destination: Destination) {
-        let slot = self.cells.entry(key).or_insert_with(|| Some(registry::Cell::default()));
-        let Some(cell) = slot else { return };
-        if cell.writers.contains(&witness) { return; }
+        let slot = self.cells.entry(key).or_insert_with(|| Ok(registry::Cell::default()));
+        let cell = match slot {
+            Ok(cell) => cell,
+            Err(cap) => {
+                if let Some(targets) = &mut cap.targets && targets.insert(target) && targets.len() > MAX_ALTERNATIVES {
+                    cap.targets = None;
+                }
+                cap.keys.insert(key_of(&witness));
+                return;
+            }
+        };
+        if cell.writers.iter().any(|w| key_of(w) == key_of(&witness)) { return; }
         cell.targets.insert(target, false);
         if cell.writers.len() == MAX_WRITERS_PER_SITE || cell.targets.len() > MAX_ALTERNATIVES {
-            *slot = None;
+            *slot = Err(Overflow {
+                keys: cell.writers.iter().chain([&witness]).map(key_of).collect(),
+                targets: (cell.targets.len() <= MAX_ALTERNATIVES).then(|| cell.targets.keys().copied().collect()),
+            });
             return;
         }
         if let Some(arg) = actual { cell.actuals.push(arg); }
@@ -423,7 +469,15 @@ impl Observed {
                         Some(Alternatives::Overflow) => {
                             coordinates(world, owner, addr, |start, _, _| {
                                 for lane in lanes.clone() {
-                                    if let Some((key, _)) = start.lane(u64::from(lane) * bytes) { out.cells.insert(key, None); }
+                                    if let Some((key, _)) = start.lane(u64::from(lane) * bytes) {
+                                        let cell = out.cells.entry(key).or_insert_with(|| Err(Overflow::default()));
+                                        match cell {
+                                            Err(cap) => cap.targets = None,
+                                            Ok(prior) => *cell = Err(Overflow {
+                                                keys: prior.writers.iter().map(key_of).collect(), targets: None,
+                                            }),
+                                        }
+                                    }
                                 }
                             });
                             continue;
@@ -483,7 +537,7 @@ impl Observed {
                                 // The argument and its destination are one tuple. Do
                                 // not feed one invocation's callback to all setters.
                                 for &(caller, id) in callers {
-                                    if fuel == 0 { return Self::default(); }
+                                    if fuel == 0 { return Self::exhausted(); }
                                     fuel -= 1;
                                     let call = &world.bodies[&caller].0.blocks[id.0 as usize];
                                     let Some(payload) = call.argument(reg) else { continue };
@@ -510,7 +564,7 @@ impl Observed {
                             }
                         }
                         for source in body.copies.get(&writer.at).into_iter().chain(alternatives) {
-                            if fuel == 0 { return Self::default(); }
+                            if fuel == 0 { return Self::exhausted(); }
                             fuel -= 1;
                             match source {
                                 CopySource::Parameter { path, read, align } => {
@@ -518,7 +572,7 @@ impl Observed {
                                     let Some(callers) = world.callers.get(&owner).filter(|c| c.len() <= 128) else { continue };
                                     if addr.offset != 0 || path.index.stride != 0 { continue; }
                                     for &(caller,id) in callers {
-                                        if fuel == 0 { return Self::default(); }
+                                        if fuel == 0 { return Self::exhausted(); }
                                         fuel -= 1;
                                         let (parent, summary) = world.bodies[&caller];
                                         if summary.unmodeled_here || summary.declared_here || summary.proved_receipt_here
@@ -538,7 +592,7 @@ impl Observed {
                                         let load = Access { align:*align, ..store.access };
                                         // Check the whole load, not just a readable suffix.
                                         let Some(data) = world.image.read_bytes(src,load) else { continue };
-                                        let Some(left) = fuel.checked_sub(lanes.len()) else { return Self::default() };
+                                        let Some(left) = fuel.checked_sub(lanes.len()) else { return Self::exhausted() };
                                         fuel = left;
                                         let mut proof = conditions;
                                         join_conditions(&mut proof, path.conditions.into());
@@ -564,7 +618,7 @@ impl Observed {
                                     }
                                 }
                                 CopySource::Memory(src) => {
-                                    let Some(left) = fuel.checked_sub(lanes.len()) else { return Self::default() };
+                                    let Some(left) = fuel.checked_sub(lanes.len()) else { return Self::exhausted() };
                                     fuel = left;
                                     for lane in lanes.clone() {
                                         let lane = u64::from(lane)*bytes;
@@ -605,14 +659,15 @@ impl Observed {
     /// The raw word is consumed by the actual veneer, not by an assumed
     /// context or by the mode of the function which installed it.
     pub(super) fn trampoline(&self, world: &World<'_, '_, '_>, owner: Address, site: &IndirectSite,
-        start: crate::Pc, alignment: u16, evaluations: &ir_analysis::codeptr::Evaluations<'_>) -> Option<(&registry::Cell, WriterAccounting, CodePtrConditions, CallbackBasis)> {
+        (start, alignment): (crate::Pc, u16), evaluations: &ir_analysis::codeptr::Evaluations<'_>, refused: &mut RefusalState)
+        -> Option<(&registry::Cell, WriterAccounting, CodePtrConditions, CallbackBasis)> {
         let Some(Origin::Field(loc)) = site.origin else { return None };
         let bytes = (world.width.bits()/8) as u8;
         if !matches!(site.transfer,Some(Transfer::Trampoline(_))) || site.extension.is_some()
             || loc != ir_analysis::codeptr::Location::cell(loc.base,bytes,false)
             || !loc.base.is_multiple_of(u64::from(bytes).max(u64::from(alignment))) { return None; }
         let field = FieldKey { base:FieldBase::GlobalBase(loc.base), byte_offset:0 };
-        let cell = self.cells.get(&Coordinate::Known(field))?.as_ref()?;
+        let cell = self.cell(Coordinate::Known(field), refused)?;
         for (path,w) in cell.destinations.iter().zip(&cell.writers) {
             let [Binding::TableCopy(copy)] = path.steps.as_slice() else { return None };
             if site.decode(copy.word, evaluations)? != w.target.into() { return None; }
@@ -631,12 +686,12 @@ impl Observed {
         Some((cell, WriterAccounting { field, coverage:WriterCoverage::OpaqueOrExternal, installation:None },proof,basis))
     }
 
-    pub(super) fn lookup(&self, world: &World<'_, '_, '_>, owner: Address, site: &IndirectSite)
+    pub(super) fn lookup(&self, world: &World<'_, '_, '_>, owner: Address, site: &IndirectSite, refused: &mut RefusalState)
         -> Option<(&registry::Cell, WriterAccounting, CodePtrConditions, CallbackBasis)> {
         if site.transfer != Some(Transfer::Context(owner.context)) || site.extension.is_some() { return None; }
         let body = world.bodies.get(&owner)?.0;
         if site.origin.is_none() && let Some(&(offset, path)) = body.stack_targets.get(&site.block)
-            && let Some(Some(cell)) = self.cells.get(&Coordinate::StackArgument(owner, offset)) {
+            && let Some(cell) = self.cell(Coordinate::StackArgument(owner, offset), refused) {
             let mut proof = cell.conditions;
             join_conditions(&mut proof, (world.premises)(owner));
             join_conditions(&mut proof, path.into());
@@ -655,7 +710,7 @@ impl Observed {
         let mut grounded = false;
         coordinates(world, owner, addr, |coordinate, proof, steps| {
             if grounded { return; }
-            let Some(Some(cell)) = self.cells.get(&coordinate) else { return };
+            let Some(cell) = self.cell(coordinate, refused) else { return };
             if cell.destinations.iter().zip(&cell.writers).any(|(p,w)| {
                 let [Binding::TableCopy(copy)] = p.steps.as_slice() else { return false };
                 Address::from(w.target) != (Address { context:owner.context,pc:copy.word })
@@ -695,6 +750,9 @@ impl Observed {
             };
             found = Some((cell, key, anchor, proof,basis));
         });
+        // A later matching coordinate cannot establish complete accounting
+        // if another projection of the same read overflowed.
+        if !refused.is_empty() { return None; }
         let (cell, key, anchor, mut conditions,basis) = found?;
         join_conditions(&mut conditions, cell.conditions);
         join_conditions(&mut conditions, body.frame_conditions.into());
@@ -717,7 +775,8 @@ impl World<'_, '_, '_> {
     // is an argument observation, not a memory store: never invent a
     // FieldWriter PC or a closed set of callers for it.
     pub(super) fn forwarded_callback(&self, owner: Address, site: &IndirectSite, abi: &Abi<'_>,
-        known: &dyn Fn(Address) -> bool, budget: &mut usize) -> Option<(BTreeSet<Address>, CodePtrConditions, Vec<Actual>)> {
+        known: &dyn Fn(Address) -> bool, budget: &mut usize, evidence: &mut crate::IndirectEvidence)
+        -> Option<(BTreeSet<Address>, CodePtrConditions, Vec<Actual>)> {
         let Some(Origin::Parameter(reg)) = site.origin else { return None };
         if site.transfer != Some(Transfer::Context(owner.context)) || site.extension.is_some() { return None; }
         let mut actuals = Vec::new();
@@ -729,8 +788,12 @@ impl World<'_, '_, '_> {
         while let Some((function, formal)) = pending.pop() {
             if !seen.insert((function, formal)) { continue; }
             let Some(callers) = self.callers.get(&function) else { continue };
-            left = left.checked_sub(callers.len())?;
-            *budget = budget.checked_sub(callers.len())?;
+            if left.min(*budget) < callers.len() {
+                evidence.scan_incomplete = true;
+                return None;
+            }
+            left -= callers.len();
+            *budget -= callers.len();
             for &(caller, id) in callers {
                 let (body, row) = self.bodies[&caller];
                 if row.unmodeled_here || row.effects_mode.is_some() || row.declared_here || row.proved_receipt_here { continue; }
@@ -746,7 +809,10 @@ impl World<'_, '_, '_> {
                         if let Some(target) = (abi.code_pointer)(value)
                             && target.context == owner.context && known(target) {
                             found.insert(target);
-                            if found.len() > MAX_ALTERNATIVES { return None; }
+                            if found.len() > MAX_ALTERNATIVES {
+                                evidence.target_set_incomplete = true;
+                                return None;
+                            }
                             Payload::Constant(value)
                         } else { continue; }
                     }

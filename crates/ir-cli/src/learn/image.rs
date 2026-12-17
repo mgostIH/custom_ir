@@ -39,6 +39,8 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
         if image.is_set() || mxcsr || initial_data || !c.handlers.is_empty() || !c.bodies.is_empty() || c.entry.is_some() {
             return Err("--n64 with --project is only for a legacy admitted ROM table".into());
         }
+        let mut setup = Setup::default();
+        bind_coordinates(c, &arch_mips::O32, &mut setup)?;
         let (Some(rom), Some(table)) = (rom, &c.table) else {
             return Err("--project requires --n64 and an admitted ROM table".into());
         };
@@ -46,7 +48,8 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
         if c.abi.is_some_and(|abi| abi != wire::Abi::O32) { return Err("ROM table requires o32 ABI".into()); }
         c.abi = Some(wire::Abi::O32);
         let program = crate::n64::learning::load(Path::new(&rom), Path::new(&dir), table, &c.assume_disjoint)?;
-        return Ok((program, Setup::default(), format));
+        setup.targets.extend(program.bodies.keys().map(|&pc| (Address { pc, context: arch_mips::MIPS }, pc)));
+        return Ok((program, setup, format));
     }
     if let Some(rom) = rom {
         image.take("--n64", &mut std::iter::once(rom))?;
@@ -77,6 +80,28 @@ pub(super) fn abi(image: &Image) -> wire::Abi {
 fn guarded_decode(image: &Image, at: Address, decode: impl FnOnce() -> Result<Option<arch_common::Lifted>, String>)
     -> Result<Option<arch_common::Lifted>, String> {
     eval::guard_loader_bytes(image, at, decode, |bundle, len| Ok(Some(eval::unverified_instruction(bundle, len))))
+}
+
+// Only explicit image coordinates are literals. Relative cells use the actual
+// architectural register contents, and IR-only contracts have no guest image.
+fn bind_coordinates(c: &mut Contract, abi: &arch_common::Abi<'_>, setup: &mut Setup) -> Result<(), String> {
+    for raw in std::mem::take(&mut c.assume_disjoint) {
+        let at = ir_index::GuestCodePc::resolve(abi, ir_index::overlay::PcSelector { pc: raw, context: None })?.address();
+        let dest = key(c.abi, at);
+        c.assume_disjoint.insert(dest);
+        setup.targets.insert(at, dest);
+    }
+    let bind = |addr: &mut u64, bits: u16| -> Result<(), String> {
+        *addr = ir_index::GuestDataAddr::span(abi, *addr, u64::from(bits).div_ceil(8))?.get();
+        Ok(())
+    };
+    if let Some(addr) = &mut c.state.address { bind(addr, c.state.width)?; }
+    for input in &mut c.inputs {
+        if let Some(addr) = &mut input.address { bind(addr, input.width)?; }
+    }
+    for reset in &mut c.memory { bind(&mut reset.address, reset.width)?; }
+    if let Some(table) = &mut c.table { table.address = ir_index::GuestDataAddr::resolve(abi, table.address)?.get(); }
+    Ok(())
 }
 
 pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: bool) -> Result<(Program, Setup), String> {
@@ -115,13 +140,11 @@ pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: b
         let spans = if region.writable { &mut setup.initial_data } else { &mut p.immutable };
         spans.push((region.start, region.bytes));
     }
+    bind_coordinates(c, guest.abi, &mut setup)?;
     if let (Image::N64 { image, .. }, Some(table)) = (image, &mut c.table) {
         if !(1..=64).contains(&table.count) { return Err("action table count outside 1..64".into()); }
         // The declared table admits only those bytes of the boot payload, not the
         // rest of its initially writable storage.
-        if let Ok(word) = u32::try_from(table.address) {
-            table.address = i64::from(word as i32) as u64;
-        }
         if !initial_data {
             let range = image.kernel_range();
             let start = table.address.checked_sub(range.start).and_then(|n| usize::try_from(n).ok());
@@ -143,7 +166,8 @@ pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: b
         (0..table.count).map(|i| {
             let at = table.address.checked_add(u64::from(word) * i as u64).ok_or("table wraps")?;
             let value = memory.read(at, access).ok_or_else(|| format!("table word at {at:#x} is not immutable or aligned"))?;
-            (guest.abi.code_pointer)(value.low_u64()).ok_or_else(|| format!("invalid code pointer in table at {at:#x}"))
+            ir_index::GuestCodePc::resolve(guest.abi, ir_index::overlay::PcSelector { pc: value.low_u64(), context: None })
+                .map(ir_index::GuestCodePc::address).map_err(|_| format!("invalid code pointer in table at {at:#x}"))
         }).collect::<Result<Vec<_>, String>>()?
     } else {
         c.handlers.iter().copied().map(select).collect::<Result<_, _>>()?
@@ -217,9 +241,7 @@ pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: b
                 }
                 if let Some(at) = direct_target(context, target).map(|a| call_address(c.abi, a)) {
                     let dest = key(c.abi, at);
-                    let assumed = c.assume_disjoint.contains(&dest)
-                        || abi == wire::Abi::O32 && c.assume_disjoint.contains(&u64::from(dest as u32));
-                    if !assumed { pending.push(at); }
+                    if !c.assume_disjoint.contains(&dest) { pending.push(at); }
                 }
             }
         }

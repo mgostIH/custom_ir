@@ -343,7 +343,10 @@ fn static_facts(header: &ir_index::Header, f: &FunctionSummary, sites: &[WriterS
     let mut accounting = Vec::new();
     for s in f.indirect_sites.iter().flatten() {
         if let Some(a) = s.evidence.writer_accounting {
-            accounting.push(json!({"site":s.source,"accounting":a,"writers":s.evidence.writers,"truncated":s.evidence.writers_truncated}));
+            accounting.push(json!({"site":s.source,"accounting":a,"writers":s.evidence.writers,
+                "installation_witnesses_coalesced":s.evidence.installation_witnesses_coalesced,
+                "placement_witnesses_omitted":s.evidence.placement_witnesses_omitted,
+                "scan_incomplete":s.evidence.scan_incomplete,"target_set_incomplete":s.evidence.target_set_incomplete}));
         }
     }
     let mut facts = json!({"name":f.name,"callback_stores":f.callback_stores,"field_writers":sites,

@@ -46,6 +46,66 @@ pub enum AdmissionRejection {
 
 pub type Capability = Result<(), AdmissionRejection>;
 
+/// Only a matched analysis contract and concrete loader evidence can grant
+/// authority to consume numeric premises. This is not a readonly-memory grant.
+#[derive(Clone, Copy)]
+pub struct AdmittedNumeric<'a>(&'a [crate::FunctionSummary]);
+
+#[derive(Clone, Copy)]
+pub enum NumericAdmission<'a> {
+    Admitted(AdmittedNumeric<'a>),
+    Withheld(NumericRejection),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NumericRejection {
+    MissingMatchedElf,
+    MissingConcreteEvidence,
+    Contract(AdmissionRejection),
+}
+
+impl std::fmt::Display for NumericRejection {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingMatchedElf => out.write_str("missing matched cartridge ELF"),
+            Self::MissingConcreteEvidence => out.write_str("missing concrete immutable bytes or verified code"),
+            Self::Contract(reason) => write!(out, "numeric contract mismatch: {reason:?}"),
+        }
+    }
+}
+
+impl Serialize for NumericRejection {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'a> NumericAdmission<'a> {
+    pub fn token(self) -> Option<AdmittedNumeric<'a>> {
+        match self { Self::Admitted(token) => Some(token), Self::Withheld(_) => None }
+    }
+
+    pub fn rejection(self) -> Option<NumericRejection> {
+        match self { Self::Admitted(_) => None, Self::Withheld(reason) => Some(reason) }
+    }
+}
+
+impl AdmittedNumeric<'_> {
+    // Row identity, not PC or structural equality: two indexes can have the
+    // same entries and different premises. Borrowing keeps the slice stable.
+    fn contains(self, row: &crate::FunctionSummary) -> bool {
+        self.0.as_ptr_range().contains(&std::ptr::from_ref(row))
+    }
+
+    pub fn callers(self, row: &crate::FunctionSummary) -> Option<&crate::CallerRanges> {
+        self.contains(row).then_some(row).and_then(|f| f.caller_ranges.as_ref())
+    }
+
+    pub fn returns(self, row: &crate::FunctionSummary) -> Option<&crate::ReturnRange> {
+        self.contains(row).then_some(row).and_then(|f| f.return_range.as_ref())
+    }
+}
+
 /// Each consumer asks for the premises it needs. In particular a positive
 /// observation is not permission to change register dataflow.
 #[derive(Clone, Copy)]
@@ -84,7 +144,7 @@ impl AdmissionCapabilities<'_> {
     }
 
     /// Check cheap premises before requesting hashes of the live image.
-    pub fn numeric_requirements(self, placement: ImagePlacement, aligned: bool,
+    fn numeric_requirements(self, placement: ImagePlacement, aligned: bool,
         mxcsr: MxcsrAssumption) -> Result<ImageAdmission, AdmissionRejection> {
         self.executable(placement, mxcsr)?;
         let a = self.0.assumptions;
@@ -95,11 +155,19 @@ impl AdmissionCapabilities<'_> {
         Ok(self.0.admission)
     }
 
-    pub fn numeric(self, placement: ImagePlacement, aligned: bool, mxcsr: MxcsrAssumption,
-        admission: Option<ImageAdmission>) -> Capability {
-        let expected = self.numeric_requirements(placement, aligned, mxcsr)?;
-        if admission != Some(expected) { return Err(AdmissionRejection::ImageAdmission); }
-        Ok(())
+    pub fn numeric(index: &crate::Index, placement: ImagePlacement, aligned: bool, mxcsr: MxcsrAssumption,
+        evidence: impl FnOnce() -> Result<ImageAdmission, NumericRejection>) -> NumericAdmission<'_> {
+        let caps = AdmissionCapabilities(&index.header.semantic_contract);
+        let expected = match caps.numeric_requirements(placement, aligned, mxcsr) {
+            Ok(expected) if expected.code_sha256.is_some() => expected,
+            Ok(_) => return NumericAdmission::Withheld(NumericRejection::MissingConcreteEvidence),
+            Err(reason) => return NumericAdmission::Withheld(NumericRejection::Contract(reason)),
+        };
+        match evidence() {
+            Ok(actual) if actual == expected => NumericAdmission::Admitted(AdmittedNumeric(&index.functions)),
+            Ok(_) => NumericAdmission::Withheld(NumericRejection::Contract(AdmissionRejection::ImageAdmission)),
+            Err(reason) => NumericAdmission::Withheld(reason),
+        }
     }
 
     /// Fault and frame policy required before policy-dependent architectural
@@ -526,14 +594,26 @@ fn admission_separates_numeric_and_register_authority_from_observation() {
     assert_eq!(caps.placement(ImagePlacement::Unmapped), Err(AdmissionRejection::Placement));
     assert_eq!(caps.register_transfer(live()), Ok(()));
     assert_eq!(caps.register_transfer(RegisterContext { declaration_count: Some(1), ..live() }), Err(AdmissionRejection::Declarations));
-    let numeric = |caps: AdmissionCapabilities<'_>| caps.numeric(contract.placement, false, MxcsrAssumption::Checked, Some(contract.admission));
-    assert_eq!(numeric(caps), Ok(()));
-    let mut changed = contract.clone();
-    changed.view = SnapshotView::FactGuided;
-    assert_eq!(numeric(AdmissionCapabilities(&changed)), Ok(()));
-    assert_eq!(AdmissionCapabilities(&changed).register_transfer(live()), Err(AdmissionRejection::View));
-    changed.assumptions.private_stack_values = true;
-    assert_eq!(numeric(AdmissionCapabilities(&changed)), Err(AdmissionRejection::PrivateValues));
+    fn numeric(index: &crate::Index) -> NumericAdmission<'_> {
+        let c = &index.header.semantic_contract;
+        AdmissionCapabilities::numeric(index, c.placement, false, MxcsrAssumption::Checked, || Ok(c.admission))
+    }
+    let mut index = crate::Index::default();
+    index.header.semantic_contract = contract.clone();
+    assert_eq!(numeric(&index).rejection(), Some(NumericRejection::MissingConcreteEvidence));
+    index.header.semantic_contract.admission.code_sha256 = Some([7; 32]);
+    index.functions.push(crate::FunctionSummary {
+        caller_ranges: Some(crate::CallerRanges { sites: 1, callers_closed: false, registers: vec![] }),
+        return_range: Some(crate::ReturnRange { registers: vec![], link_mode: None }), ..Default::default() });
+    let foreign = index.functions.clone();
+    let token = numeric(&index).token().expect("verified code");
+    assert!(token.callers(&index.functions[0]).is_some() && token.returns(&index.functions[0]).is_some());
+    assert!(token.callers(&foreign[0]).is_none() && token.returns(&foreign[0]).is_none());
+    index.header.semantic_contract.view = SnapshotView::FactGuided;
+    assert!(numeric(&index).token().is_some());
+    assert_eq!(AdmissionCapabilities(&index.header.semantic_contract).register_transfer(live()), Err(AdmissionRejection::View));
+    index.header.semantic_contract.assumptions.private_stack_values = true;
+    assert_eq!(numeric(&index).rejection(), Some(NumericRejection::Contract(AdmissionRejection::PrivateValues)));
     let mut row = crate::FunctionSummary::default();
     row.effects.device_read = true;
     assert_eq!(AdmissionCapabilities::observer(&row, None, false, false), Ok(()));

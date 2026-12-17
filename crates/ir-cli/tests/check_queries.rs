@@ -365,6 +365,19 @@ entry:
 }
 
 #[test]
+fn standalone_memory_addresses_are_not_guest_pointers() {
+    let fixture = Fixture::new("raw-address", "fn @byte() -> bv8 {
+entry:
+    %byte: bv8 = read_mem[bv8, le, align=1] 0x80004220:bv64
+    ret %byte
+}");
+    let raw = fixture.check(&["--ram", "--depends-on", "bb0:%byte:mem:0x80004220:1"], 1);
+    assert!(raw.contains("VALUE DEPENDENT") && raw.contains("entry memory 0x80004220="), "{raw}");
+    let extended = fixture.check(&["--ram", "--depends-on", "bb0:%byte:mem:0xffffffff80004220:1"], 0);
+    assert!(extended.contains("INDEPENDENT"), "{extended}");
+}
+
+#[test]
 fn memory_dependence_has_differing_entry_bytes() {
     let fixture = Fixture::new("memory", "fn @byte() -> bv8 {
 entry:

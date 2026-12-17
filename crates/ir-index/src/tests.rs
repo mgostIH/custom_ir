@@ -1347,7 +1347,8 @@ fn indirect_tables_never_cross_product_partial_dispatch_evidence() -> Result<(),
     };
     let mut partial = run(0, Some(Pc(1, 0x104)), 8, Some(0), vec![a, b, missing],
         vec![writer(0x1008, a), writer(0x2008, b), writer(0x1008, a)]);
-    partial.evidence.writers_truncated = true;
+    partial.evidence.installation_witnesses_coalesced = true;
+    partial.evidence.scan_incomplete = true;
     let mut jump = run(1, None, -8, Some(16), vec![c], vec![writer(0x2ff8, c)]);
     jump.kind = SiteKind::IndirectJump;
     let flow = run(2, Some(Pc(1, 0x108)), 8, Some(0), vec![b], vec![writer(0x2008, b)]);
@@ -1355,20 +1356,31 @@ fn indirect_tables_never_cross_product_partial_dispatch_evidence() -> Result<(),
     linked.evidence.linked_table = Some(0x4000);
     index.linked_dispatch.push(DispatchTable { base: 0x4000, bits: 64, big_endian: false, targets: vec![a, d] });
     let secondary = run(4, None, 8, Some(16), vec![a], vec![writer(0x1008, a)]);
-    f.indirect_sites = Some(vec![partial, jump, flow, linked, secondary]);
+    let mut rejected = run(5, None, 8, None, vec![], vec![]);
+    rejected.completeness = Completeness::Open;
+    rejected.reason = Some("target_budget_capped".into());
+    rejected.evidence.target_set_incomplete = true;
+    f.indirect_sites = Some(vec![partial, jump, flow, linked, secondary, rejected]);
     f.calls = vec![
         CallEdge { kind: EdgeKind::IndirectTableRun, source: Pc(1, 0x108), location: Some(0x2008), target: b, reads: None, args: vec![] },
         CallEdge { kind: EdgeKind::IndirectTable, source: Pc(1, 0x110), location: Some(0x5000), target: a, reads: None, args: vec![] },
     ];
     index.functions.push(f);
     let all = query_json(&index, "--indirect-tables", "0x1000..0x6000", WitnessOptions { all: true, ..Default::default() })?;
+    assert!(all.get("open_dispatch_limits").is_none());
+    let text = query(&index, "--indirect-tables", None)?;
+    assert!(text.contains("Open dispatch limits") && text.contains("capped target sets: 1 site"), "{text}");
     let locations = all["locations"].as_array().expect("locations");
     assert_eq!(locations.len(), 1);
     assert_eq!(locations[0]["address"], 0x5000);
     assert_eq!(locations[0]["sites"][0]["completeness"], "exhaustive");
     let dispatch = &all["corroborated_dispatch"];
     assert_eq!(dispatch["unattributed_site_targets"], 1);
-    assert_eq!(dispatch["truncated_writer_sites"], 1);
+    assert_eq!(dispatch["installation_coalesced_sites"], 1);
+    assert_eq!(dispatch["placement_omitted_sites"], 0);
+    assert_eq!(dispatch["placement_witnesses_omitted"], 0);
+    assert_eq!(dispatch["scan_incomplete_sites"], 1);
+    assert_eq!(dispatch["target_set_incomplete_sites"], 0);
     assert_eq!(dispatch["call_sites"], 4);
     assert_eq!(dispatch["jump_sites"], 1);
     assert_eq!(dispatch["distinct_slot_addresses"], 4);
@@ -2124,7 +2136,7 @@ fn field_writer_witnesses_round_trip_and_render_without_inventing_a_source() -> 
         completeness: Completeness::Corroborated, location: Some(0x3000), reason: None, targets: vec![writer.target],
         evidence: IndirectEvidence {
             conditions: CodePtrConditions { open_call_preservation: true, ..Default::default() },
-            writers: vec![writer], writers_truncated: true, ..Default::default()
+            writers: vec![writer], scan_incomplete: true, ..Default::default()
         },
     }]);
     index.functions.push(caller);
@@ -2133,7 +2145,7 @@ fn field_writer_witnesses_round_trip_and_render_without_inventing_a_source() -> 
     let sites = query(&cold, "--indirect-sites", Some("reader"))?;
     assert!(sites.contains("Field Corroborated") && sites.contains("ABI-conditional (open-call preservation)"), "{sites}");
     assert!(sites.contains("bb1.2 at no_pc writing 0x3000 stride=40B from caller-supplied"), "{sites}");
-    assert!(sites.contains("writer witnesses shown: 1 of 1 retained (budget capped)"), "{sites}");
+    assert!(sites.contains("writer witnesses shown: 1 of 1 retained (scan incomplete)"), "{sites}");
     Ok(())
 }
 

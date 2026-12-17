@@ -612,11 +612,13 @@ last:
     );
     assert!(
         !flat.contains("proved: 16B")
-            && flat.contains("require_aligned(") && flat.contains(", 16) else { // trap[2] (exits)"),
+            && flat.contains("require_aligned(") && flat.contains(", 16) else trap_exit[2];"),
         "{flat}"
     );
     assert!(flat.contains("@0x1010 @0x1011"), "{flat}");
-    assert!(flat.contains("cf:bv1 = 0x1:bv1;\n      trap[2]();\n      trap_exit[2];"), "{flat}");
+    let snapshot = flat.lines().find(|line| line.contains("snapshot: { cf:bv1 = 0x1:bv1;")).unwrap();
+    assert!(snapshot.contains("trap[2]();") && snapshot.contains("@0x1010 @0x1011"), "{flat}");
+    assert!(flat.contains("else { // trap[2] (resumes)") && flat.contains("trap[2](); // @0x1021"), "{flat}");
     let strict = fixture.show(true);
     assert!(!strict.contains("require_") && !strict.contains("proved: 16B"));
     assert!(
@@ -5645,7 +5647,8 @@ fault:
     trap_exit[fp_control_state]
 }").show(false);
     assert!(text.contains("require_default_mxcsr(") && text.contains("goto bb1;"), "{text}");
-    assert!(text.contains("require_default_mxcsr() else {") && text.contains("trap[fp_control_state]()"), "{text}");
+    assert!(text.contains("require_default_mxcsr() else trap_exit[fp_control_state];")
+        && text.contains("trap[fp_control_state](); snapshot: { cf:bv1 = 0x1:bv1;"), "{text}");
     assert!(!text.contains("while (") && !text.contains("goto bb3;"), "{text}");
 }
 
@@ -6225,6 +6228,96 @@ entry:
     ret %sum
 }").show(false);
     assert!(!text.contains(" * ") && text.contains(" << ") && text.contains(" + "), "{text}");
+}
+
+#[test]
+fn affine_stack_display_stays_in_one_pointer_width() {
+    for (delta, expected) in [(48, "(entry_rsp:bv64 + 0x8:bv64)"), (40, "entry_rsp:bv64")] {
+        let f = Fixture::new(&format!("fn @offset() -> bv64 {{
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %frame: bv64 = sub %sp, 40:bv64
+    %out: bv64 = add %frame, {delta}:bv64
+    ret %out
+}}"));
+        let text = f.show(false);
+        assert!(text.contains(&format!("return ({expected});")), "{text}");
+        let strict = f.show(true);
+        assert!(strict.contains("sub %0,") && strict.contains("add %1,") && !strict.contains("entry_rsp"), "{strict}");
+    }
+    for (middle, visible) in [
+        ("%lo: bv32 = trunc[bv32] %frame\n%base: bv64 = zext[bv64] %lo", "zext64"),
+        ("%lo: bv32 = trunc[bv32] %frame\n%base: bv64 = sext[bv64] %lo", "sext64"),
+        ("%base: bv64 = add %frame, %index", "0x28:bv64"),
+    ] {
+        let text = Fixture::new(&format!("fn @offset(%index: bv64) -> bv64 {{
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %frame: bv64 = sub %sp, 40:bv64
+    {middle}
+    %out: bv64 = add %base, 48:bv64
+    ret %out
+}}")).show(false);
+        assert!(text.contains(visible) && text.contains("0x30:bv64") && !text.contains("entry_rsp"), "{text}");
+    }
+}
+
+#[test]
+fn a_link_register_return_does_not_prove_a_restored_stack() {
+    let abi = &arch_mips::O32;
+    let fixture = Fixture::new("fn @unbalanced() -> () {
+entry:
+    %sp: bv64 = read_reg[29, bv64]
+    %frame: bv64 = sub %sp, 32:bv64
+    write_reg[29, bv64] %frame
+    %target: bv64 = read_reg[31, bv64]
+    indirect_jump 0:bv32, %target
+}");
+    let text = fixture.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
+        (FrameContract::AbiPrivateLocals, abi));
+    assert!(text.contains("return;") && text.contains("$sp:bv64 = ") && text.contains("0x20:bv64"), "{text}");
+}
+
+#[test]
+fn rendered_sp_demand_distinguishes_proved_returns_from_observations() {
+    for (observer, live) in [
+        ("", false),
+        ("barrier[1]", true),
+        ("trap[unimplemented]", true),
+        ("call 0:bv32, 0x2000:bv64, next\nnext:", true),
+        ("br_if %cond, fault, next\nfault: trap[5]\ntrap_exit[5]\nnext:", true),
+        ("br_if %cond, a, b\na: jump use\nb: jump use\nuse:\n%current: bv64 = read_reg[4, bv64]\nwrite_mem[bv64, le, align=1] %out, %current", true),
+    ] {
+        let f = Fixture::new(&format!("fn @stack(%cond: bv1, %out: bv64) -> () {{
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %frame: bv64 = sub %sp, 40:bv64
+    write_reg[4, bv64] %frame
+    {observer}
+    %pc: bv64 = read_mem[bv64, le, align=1] %sp
+    %pop: bv64 = add %sp, 8:bv64
+    write_reg[4, bv64] %pop
+    indirect_jump 0:bv32, %pc
+}}"));
+        let text = f.show(false);
+        if observer == "trap[unimplemented]" {
+            assert!(text.contains("write_reg[rsp, bv64] %3;\n    trap[unimplemented];"), "{text}");
+        } else {
+            assert_eq!(text.contains("rsp:bv64 = ") && text.contains("0x28:bv64"), live, "{text}");
+        }
+        if !live { assert!(text.contains("return;") && !text.contains("0x28:bv64"), "{text}"); }
+        assert_eq!(f.show(true).matches("write_reg[rsp, bv64]").count(), 2);
+    }
+    for exit in ["ret", "indirect_jump 0:bv32, %next"] {
+        let text = Fixture::new(&format!("fn @exposed(%next: bv64) -> () {{
+entry:
+    %sp: bv64 = read_reg[4, bv64]
+    %frame: bv64 = sub %sp, 40:bv64
+    write_reg[4, bv64] %frame
+    {exit}
+}}")).show(false);
+        assert!(text.contains("rsp:bv64 = ") && text.contains("0x28:bv64"), "{text}");
+    }
 }
 
 #[test]

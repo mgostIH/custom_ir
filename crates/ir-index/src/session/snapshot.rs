@@ -302,9 +302,22 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(super) fn query_dependencies(&mut self, value: &str, options: QueryOptions<'_>, out: &mut impl Write) -> Result<(), String> {
+    fn selection(&mut self, value: &str, data_evidence: bool) -> Result<(&Index, &Selectors, &Graph), String> {
         self.require_certificate()?;
-        let roots = self.dependencies.roots(&self.index,&self.selectors,value,options)?;
+        let index = if data_evidence || self.selectors.needs_call_evidence(&self.index, value) {
+            self.full_index()?;
+            self.full.as_ref().expect("loaded full index")
+        } else { &self.index };
+        Ok((index, &self.selectors, &self.dependencies))
+    }
+
+    pub(super) fn query_dependencies(&mut self, value: &str, options: QueryOptions<'_>, out: &mut impl Write) -> Result<(), String> {
+        let target = value.strip_prefix("fn:").unwrap_or(value);
+        let target = target.rsplit_once(":r").map_or(target, |(pc, _)| pc);
+        // QIDX's function directory cannot disambiguate a short pointer
+        // from a native data coordinate observed only in a function body.
+        let (index, selectors, dependencies) = self.selection(target, self.index.needs_data_evidence(value))?;
+        let roots = dependencies.roots(index, selectors, value, options)?;
         for slot in roots.root_slots() { self.decode(slot).map_err(|e| e.to_string())?; }
         let plan = self.dependencies.expand(&self.index, roots, options, |i| &self.decoded[&i])?;
         for slot in plan.slots() { self.decode(slot).map_err(|e| e.to_string())?; }
@@ -336,8 +349,8 @@ impl Snapshot {
     pub(super) fn query_function(
         &mut self, value: &str, hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,
     ) -> Result<(), String> {
-        self.require_certificate()?;
-        let entry = self.selectors.select(&self.index, value)?;
+        let (index, selectors, _) = self.selection(value, false)?;
+        let entry = selectors.select(index, value)?;
         let slot = self.selectors.body_slot(entry);
         let linked_missing = if slot.is_none() && !json
             && self.index.header.semantic_contract.library_for(entry.1).is_some()
@@ -1041,7 +1054,7 @@ mod tests {
                     (false, 6) => evidence.writers[0].stride = 8,
                     (false, 7) => evidence.writers[0].count = None,
                     (false, 8) => evidence.writers[0].parameter = Some(1),
-                    (false, 9) => evidence.writers_truncated = true,
+                    (false, 9) => evidence.scan_incomplete = true,
                     (false, 10) => altered.functions[1].ops = 1,
                     (false, 11) => {
                         altered.functions[1].unmodeled = true;

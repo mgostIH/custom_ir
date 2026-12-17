@@ -683,7 +683,7 @@ impl World<'_, '_, '_> {
                         nontrivial = true;
                     } else {
                         for stamp in &p.stamps {
-                            if !self.preserves_result(call,start.value.base,stamp.offset,work)? { return None; }
+                            if !self.preserves_result(call,&start,prev,stamp.offset,work)? { return None; }
                         }
                     }
                 }
@@ -764,7 +764,7 @@ impl World<'_, '_, '_> {
             } else if let Some(target) = call.callee {
                 let mut preserved = true;
                 for stamp in &p.stamps {
-                    if !self.preserves_result(call,start.value.base,stamp.offset,work)? { preserved = false; break; }
+                    if !self.preserves_result(call,&start,at,stamp.offset,work)? { preserved = false; break; }
                 }
                 if preserved { continue; }
                 if self.writes.contains_key(&target) || stability.is_some_and(|(set,_)| !set.contains(&target))
@@ -811,7 +811,9 @@ impl World<'_, '_, '_> {
         start.proof.include((self.premises)(d.owner));
         if linked.is_none() && self.ordinary_epoch(site,start,p,abi,work).is_some() {
             let mut ordinary = Work::new(work.remaining);
+            ordinary.fuel_tag = work.fuel_tag;
             let resolved = self.providers(d,&mut ordinary).is_some();
+            if ordinary.exhausted.is_some() { *work = ordinary; return true; }
             work.remaining = ordinary.remaining;
             if resolved && ordinary.tables.len() == 1 && ordinary.tables.get(&stamp.table).is_some_and(|proof|
                 proof.writer.is_some_and(|w| w.owner == stamp.writer.into() && w.source == stamp.store.into())) {
@@ -819,6 +821,7 @@ impl World<'_, '_, '_> {
                 return true;
             }
         }
+        if work.exhausted.is_some() { return true; }
         let Some(crossings) = self.epoch(site,start,p,abi,stability,work) else { return true };
         if !crossings.is_empty() && stability.is_none() {
             work.stop(start,At::end(match crossings[0] {

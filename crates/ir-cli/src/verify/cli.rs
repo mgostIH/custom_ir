@@ -85,7 +85,7 @@ pub(super) enum Guest<'a> {
     Ir(&'a Path),
     Elf { elf: &'a Path, rom: &'a Path, entry: ElfEntry<'a>, mode: Option<ContextId> },
     StackElf { elf: &'a Path, symbol: &'a str },
-    Raw { rom: &'a Path, entry: u64, mode: ContextId },
+    Raw { rom: &'a Path, entry: ir_index::GuestCodePc },
     Fixture,
 }
 
@@ -162,7 +162,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             "--contract" => contract = Some(Path::new(value()?)),
             "--elf" => elf = Some(Path::new(value()?)),
             "--rom" => rom = Some(Path::new(value()?)),
-            "--entry" => entry = Some(integer(value()?, flag)?),
+            "--entry" => entry = Some(guest_entry(value()?)?),
             "--mode" => mode = Some(gba_mode(value()?)?),
             "--symbol" => symbol = Some(value()?),
             "--demo" => demo = Some(value()?),
@@ -220,6 +220,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         if real.is_some() || mutant || inductive || entry_range.is_some() || seen.contains("--extra-results") {
             return Err("--real, --mutant, --inductive, --entry-range and --extra-results require --demo".into());
         }
+        let (entry, mode) = resolve_entry(entry, mode)?;
         let guest = match (guest_ir, elf, rom, entry, symbol, mode, fixture) {
             (Some(path), None, None, None, None, None, false) => {
                 if aligned || seen.contains("--lift-budget") {
@@ -232,7 +233,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             (None, Some(elf), Some(rom), Some(addr), None, mode, false) =>
                 Guest::Elf { elf, rom, entry: ElfEntry::Address(addr), mode },
             (None, Some(elf), None, None, Some(symbol), None, false) => Guest::StackElf { elf, symbol },
-            (None, None, Some(rom), Some(entry), None, Some(mode), false) => Guest::Raw { rom, entry, mode },
+            (None, None, Some(rom), Some(entry), None, Some(_), false) => Guest::Raw { rom, entry: entry.code() },
             (None, None, None, None, None, None, true) => Guest::Fixture,
             _ => return Err("choose --guest-ir, --elf with --rom and exactly one --symbol/--entry, raw --rom with --entry and --mode, or --fixture".into()),
         };
@@ -327,6 +328,25 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         guarded_return,
         json, exact_total: seen.contains("--require"),
     }))
+}
+
+pub(super) fn guest_entry(text: &str) -> Result<ir_index::overlay::PcSelector, String> {
+    if text.contains("/ctx") {
+        return ir_index::overlay::PcSelector::parse(text).ok_or_else(|| format!("invalid entry address {text:?}"));
+    }
+    Ok(ir_index::overlay::PcSelector { pc: integer(text, "--entry")?, context: None })
+}
+
+pub(super) fn resolve_entry(entry: Option<ir_index::overlay::PcSelector>, mode: Option<ContextId>)
+    -> Result<(Option<ir_index::GuestSite>, Option<ContextId>), String> {
+    let Some(mut selector) = entry else { return Ok((None, mode)) };
+    if let Some(mode) = mode && selector.context.is_some_and(|c| c != mode.0) {
+        return Err("--mode disagrees with --entry context".into());
+    }
+    if selector.pc & 1 == 0 { selector.context = selector.context.or(mode.map(|m| m.0)); }
+    let at = ir_index::GuestSite::resolve(&arch_gba::AAPCS, selector)?;
+    if mode.is_some_and(|mode| mode != at.code().address().context) { return Err("--mode disagrees with --entry tag".into()); }
+    Ok((Some(at), at.selector().context.map(ContextId).or(mode)))
 }
 
 fn parse_guarded_return(text: &str) -> Result<ir_analysis::project::GuardedReturnBound, String> {

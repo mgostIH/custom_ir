@@ -150,7 +150,13 @@ fn session_query(options: IndexOptions, session: &mut WorkspaceSession, image: O
     overlay: Option<&ir_index::overlay::Overlay>, trace: Option<&ir_index::trace::Trace>, mut out: &mut dyn Write,
 ) -> Result<(), String> {
     let hardware = indexed_hardware(&session.header().semantic_contract.isa);
-    let preview = |at, len| image.and_then(|image| image.preview_at(at, len));
+    // The query already chose an archive identity, not an analyst literal.
+    // Never illustrate a raw native address with bytes from another address.
+    let preview = |at, len| {
+        let image = image?;
+        let address = image.data_address(at).ok().filter(|address| address.get() == at)?;
+        image.preview_at(address, len)
+    };
     options.run_session_query_with_trace(session, &mut out, hardware,
         image.map(|_| &preview as &ir_index::display::ImageReader<'_>), overlay, trace)
 }

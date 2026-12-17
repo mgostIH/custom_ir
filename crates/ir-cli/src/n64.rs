@@ -17,7 +17,7 @@ use std::{
 };
 
 use crate::format::Format;
-use crate::inspect::{slice_view, specialize_view};
+use crate::inspect::{options::View, slice_view, specialize_view};
 
 pub mod dossier;
 pub mod fixture;
@@ -29,7 +29,7 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-js
                      [--view canonical|guided|clean] [--mem2reg] [--use-summaries --project DIR] \
                      [PATH | --n64 PATH | --fixture] [--entry HEX[/ctx0]] [--max-functions N]\n\
                      --help, -h: print usage.\n\
-                     --mem2reg implies clean; the default L1 view is canonical.\n\
+                     --mem2reg implies clean and excludes --pseudo-strict; the default L1 view is canonical.\n\
                      --export-ir FILE: write the selected root as parseable ir-core text before type inference.\n\
                      --symbol NAME: select a named project entry. --verbose: detailed brief or complete pseudo callee list.\n\
                      --index FILE: annotate brief or pseudo from a matched index (report only).\n\
@@ -95,12 +95,31 @@ pub(crate) fn check_index_contracts(indexed: ImagePlacement, live: ImagePlacemen
     Ok(())
 }
 
+fn mips_view(view: View) -> IrView {
+    match view {
+        View::Canonical => IrView::Canonical,
+        View::Guided => IrView::FactGuided,
+        View::Clean { private_stack } => IrView::Clean { private_stack, packs: RulePacks::for_mips() },
+    }
+}
+
+fn apply_view_contract(view: &mut IrView, project: Option<&Project>, frame: FrameContract) -> Result<(), String> {
+    if let IrView::Clean { packs, private_stack } = view {
+        if *private_stack && frame != FrameContract::AbiPrivateLocals {
+            return Err("--mem2reg requires the abi-private-locals project contract".into());
+        }
+        if let Some(selected) = project.and_then(|p| p.manifest.selected_rule_packs()) {
+            *packs = selected;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn inspect_bound(
     out: &mut impl Write, rom: &image::Image, digest: &str, entry: Address,
     options: crate::inspect::options::Options, resources: crate::inspect::bound::Resources<'_>,
     audit: Option<crate::inspect::l3_audit::Audit<'_>>,
 ) -> Result<(), String> {
-    use crate::inspect::options::View;
     let span = rom.kernel_range();
     if entry.context != MIPS || !entry.pc.is_multiple_of(4) || !span.contains(&entry.pc) {
         return Err("entry outside admitted boot code".into());
@@ -109,16 +128,15 @@ pub(crate) fn inspect_bound(
         return Err("bound N64 inspection does not support the immutable-boot-ranges contract".into());
     }
     let aligned = options.assume_aligned_loads;
-    let view = match options.view {
-        View::Canonical => IrView::Canonical,
-        View::Guided => IrView::FactGuided,
-        View::Clean { private_stack } => IrView::Clean { private_stack, packs: RulePacks::for_mips() },
-    };
+    let mut view = mips_view(options.view);
+    let frame = resources.project.and_then(|p| p.manifest.frame_contract()).unwrap_or_default();
+    apply_view_contract(&mut view, resources.project, frame)?;
     let mapping = ImageMapping { guest: rom.entry, file_offset: image::BOOT_START as u64, len: span.end - span.start };
     let code = [CodeRange { context: MIPS.0, start: span.start, end: span.end }];
     let restricted = resources.project.filter(|project| !project.manifest.code.is_empty()).map(|project| project.intersect_code(&code));
     let code = restricted.as_deref().unwrap_or(&code);
-    inspect(out, &[entry], discovery_limits(None, false), Output {
+    let max_functions = options.index.max_functions_explicit.then_some(options.limits.max_functions);
+    inspect(out, &[entry], discovery_limits(max_functions, false), Output {
         format: options.format, view, emit_ir: false, export_ir: None, verbose: options.verbose,
         strict: options.pseudo_strict, smt_prune: options.smt_prune, root_only: options.root_only, aligned,
         slices: Vec::new(), slice_only: false, summary_only: false,
@@ -129,7 +147,7 @@ pub(crate) fn inspect_bound(
             placement: ImagePlacement::MappedBoot { entry: rom.entry.pc, memory: BootMemory::Mutable } },
         admission: ImageAdmission::from_ranges(code, &[]),
         project: resources.project, rom: Some(rom),
-        frame: resources.project.and_then(|project| project.manifest.frame_contract()).unwrap_or_default(),
+        frame,
         bound: None,
         proved: &Default::default(), index: resources.index, overlay: resources.overlay, trace: resources.trace,
     }, |at| {
@@ -183,14 +201,9 @@ struct Output {
     specialize: specialize_view::Query,
 }
 
-pub(super) fn address(s: &str) -> Result<Address, String> {
-    let selector = ir_index::overlay::PcSelector::parse(s).ok_or_else(|| format!("invalid entry {s}"))?.mips()?;
-    if selector.context.is_some_and(|ctx| ctx != MIPS.0) { return Err("N64 entry requires ctx0".into()); }
-    let pc = selector.pc;
-    if pc & 3 != 0 {
-        return Err("entry must be word-aligned".into());
-    }
-    Ok(Address { context: MIPS, pc })
+pub(super) fn address(s: &str) -> Result<ir_index::GuestCodePc, String> {
+    let selector = ir_index::overlay::PcSelector::parse(s).ok_or_else(|| format!("invalid entry {s}"))?;
+    ir_index::GuestCodePc::resolve(&O32, selector)
 }
 
 // Manifest memory entries normally only *restrict* independently admitted bytes.
@@ -228,7 +241,37 @@ pub(crate) struct CheckRoot {
 
 /// Prepare the same canonical root as inspection, without admitting mutable
 /// boot payload as a constant table or following calls into other functions.
-pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std::path::Path>, aligned: bool, limits: Limits)
+/// Only an automatic (name-or-PC) selector may denote a project entry.
+/// A context qualifier always denotes an instruction, even on failure.
+pub(super) fn automatic<'a>(text: &'a str, project: Option<&Project>) -> Result<crate::check::ElfRoot<'a>, String> {
+    use crate::check::ElfRoot;
+    use ir_index::overlay::PcSelector;
+    let candidate = PcSelector::function(text)?.or_else(|| PcSelector::parse(text));
+    let Some(pc) = candidate else { return Ok(ElfRoot::Symbol(text)) };
+    let qualifier = text.rsplit_once('@').map(|(name, _)| name);
+    if qualifier.is_none() && pc.context.is_none() && !pc.pc.is_multiple_of(4)
+        && project.is_some_and(|p| p.entries.values().any(|name| name == text)) {
+        ir_index::GuestDataAddr::resolve(&O32, pc.pc)?;
+        return Ok(ElfRoot::Symbol(text));
+    }
+    let site = ir_index::GuestSite::resolve(&O32, pc)?;
+    if let Some(name) = qualifier
+        && project.and_then(|p| p.entries.get(&site.code().address())).map(String::as_str) != Some(name)
+    {
+        return Err(format!("no matching project entry at {text:?}"));
+    }
+    Ok(ElfRoot::Entry(site))
+}
+
+pub(super) fn project_entry(name: &str, project: Option<&Project>) -> Result<ir_index::GuestCodePc, String> {
+    let mut matching = project.into_iter().flat_map(|p| p.entries.iter())
+        .filter_map(|(&address, text)| (text == name).then_some(address));
+    let root = matching.next().ok_or_else(|| format!("invalid entry {name}"))?;
+    if matching.next().is_some() { return Err(format!("ambiguous project entry {name:?}")); }
+    ir_index::GuestCodePc::resolve(&O32, ir_index::overlay::PcSelector { pc: root.pc, context: Some(root.context.0) })
+}
+
+pub(crate) fn check_root(path: &std::path::Path, at: ir_index::GuestCodePc, project: Option<&std::path::Path>, aligned: bool, limits: Limits)
     -> Result<CheckRoot, String> {
     let image = image::Image::read(path)?;
     let project = project.map(Project::load).transpose()?;
@@ -236,19 +279,10 @@ pub(crate) fn check_root(path: &std::path::Path, at: &str, project: Option<&std:
 }
 
 pub(crate) fn check_loaded_root(
-    image: &image::Image, at: &str, project: Option<&Project>, aligned: bool, limits: Limits, phase: bool,
+    image: &image::Image, at: ir_index::GuestCodePc, project: Option<&Project>, aligned: bool, limits: Limits, phase: bool,
     audit: Option<&crate::image_bytes::VerifiedBoot<'_>>,
 ) -> Result<CheckRoot, String> {
-    let root = match address(at) {
-        Ok(root) => root,
-        Err(error) => {
-            let mut matching = project.into_iter().flat_map(|p| p.entries.iter())
-                .filter_map(|(&address, name)| (name == at).then_some(address));
-            let root = matching.next().ok_or(error)?;
-            if matching.next().is_some() { return Err(format!("ambiguous project entry {at:?}")); }
-            root
-        }
-    };
+    let root = at.address();
     let digest = dossier::sha1_hex(image.sha1);
     let span = image.kernel_range();
     let ranges = [CodeRange { context: MIPS.0, start: span.start, end: span.end }];
@@ -552,7 +586,7 @@ pub fn run(
                 let parse = |s: &str| -> Result<u64, String> {
                     let pc = u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16)
                         .map_err(|_| format!("invalid boot address {s:?}"))?;
-                    Ok(if pc <= u64::from(u32::MAX) { pc as i32 as i64 as u64 } else { pc })
+                    Ok(ir_index::GuestDataAddr::resolve(&O32, pc)?.get())
                 };
                 rodata.push((parse(lo)?, parse(hi)?));
             }
@@ -579,17 +613,13 @@ pub fn run(
             Some("--slice-only") => slice_only = true,
             Some("--summary-only") => summary_only = true,
             Some("--view") => {
-                view = Some(match value().as_deref().and_then(|value| value.to_str()) {
-                    Some("canonical") => IrView::Canonical,
-                    Some("guided") => IrView::FactGuided,
-                    Some("clean") => IrView::Clean { private_stack: false, packs: RulePacks::for_mips() },
-                    _ => return Err("--view needs canonical, guided or clean".into()),
-                });
+                view = Some(value().as_deref().and_then(|v| View::parse(v.to_str()?).ok())
+                    .ok_or("--view needs canonical, guided or clean")?);
             }
             Some("--mem2reg") => mem2reg = true,
             Some("--use-summaries") => use_summaries=true,
             Some("--entry") => {
-                entry = Some(address(value().as_deref().and_then(|v| v.to_str()).ok_or("--entry needs a hex PC")?)?)
+                entry = Some(address(value().as_deref().and_then(|v| v.to_str()).ok_or("--entry needs a hex PC")?)?.address())
             }
             Some("--max-functions") => {
                 let n = value()
@@ -618,13 +648,7 @@ pub fn run(
     let mut limits = discovery_limits(max_functions, index.index_out.is_some());
     let mut output = Output {
         format: format.unwrap_or(Format::Text),
-        view: match (view, mem2reg) {
-            (Some(IrView::Canonical | IrView::FactGuided), true) => {
-                return Err("--mem2reg requires --view clean (or omit --view)".into());
-            }
-            (_, true) => IrView::Clean { private_stack: true, packs: RulePacks::for_mips() },
-            (selected, false) => selected.unwrap_or(IrView::Canonical),
-        },
+        view: mips_view(View::resolve(view, mem2reg, strict)?),
         emit_ir,
         export_ir, verbose, aligned,
         strict, root_only, smt_prune,
@@ -765,14 +789,7 @@ pub fn run(
     }
     let project = project.as_ref();
     let frame = project.and_then(|p| p.manifest.frame_contract()).unwrap_or_default();
-    if let IrView::Clean { ref mut packs, private_stack } = output.view {
-        if private_stack && frame != FrameContract::AbiPrivateLocals {
-            return Err("--mem2reg requires the abi-private-locals project contract".into());
-        }
-        if let Some(selected) = project.and_then(|p| p.manifest.selected_rule_packs()) {
-            *packs = selected;
-        }
-    }
+    apply_view_contract(&mut output.view, project, frame)?;
     let readonly = project.filter(|p| !base_readonly.is_empty() && !p.manifest.memory.is_empty())
         .map(|p| p.readonly(base_readonly));
     let mut subranges = boot_subranges(project, rom)?;
@@ -1104,7 +1121,7 @@ mod tests {
         let err = cli(&["--n64", path.to_str().ok_or("non-UTF8 scratch path")?])
             .expect_err("oversized ROM must be rejected").to_string();
         assert!(err.contains("oversized.n64") && err.contains("byte limit"), "{err}");
-        let err = check_root(&path, "80000400", None, false, Limits::default()).expect_err("oversized check ROM must be rejected");
+        let err = check_root(&path, address("80000400")?, None, false, Limits::default()).expect_err("oversized check ROM must be rejected");
         assert!(err.contains("oversized.n64") && err.contains("byte limit"), "{err}");
         Ok(())
     }
@@ -1171,13 +1188,13 @@ mod tests {
         let live = [args[1], "--root-only", "--query-index", args[5], "--format", "brief"];
         assert_eq!(cli(&live)?.0, cli(&[&["--n64"][..], &live].concat())?.0);
         let assumed = build(&["--immutable-boot-rodata", "8000103c..80001044"])?;
-        assert_ne!(mutable.reuse.ok_or("mutable reuse")?.fingerprint, assumed.reuse.ok_or("immutable reuse")?.fingerprint);
+        assert_ne!(mutable.reuse.as_ref().ok_or("mutable reuse")?.fingerprint, assumed.reuse.as_ref().ok_or("immutable reuse")?.fingerprint);
         let placement = mutable.header.semantic_contract.placement;
-        let numeric = |contract: &ir_index::SemanticContract, placement| ir_index::AdmissionCapabilities(contract)
-            .numeric(placement, false, ir_index::MxcsrAssumption::Checked, Some(contract.admission)).is_ok();
-        assert!(numeric(&mutable.header.semantic_contract,placement));
-        assert!(!numeric(&mutable.header.semantic_contract,ir_index::ImagePlacement::Unmapped));
-        assert!(!numeric(&assumed.header.semantic_contract,placement));
+        let numeric = |index: &Index, placement| ir_index::AdmissionCapabilities::numeric(index,
+            placement, false, ir_index::MxcsrAssumption::Checked, || Ok(index.header.semantic_contract.admission)).token().is_some();
+        assert!(numeric(&mutable,placement));
+        assert!(!numeric(&mutable,ir_index::ImagePlacement::Unmapped));
+        assert!(!numeric(&assumed,placement));
         assert!(mutable.header.semantic_contract.boot_rodata.is_empty());
         assert_eq!(assumed.header.semantic_contract.boot_rodata, [(root + 60, root + 68)]);
         let raw = &mutable.functions[0].indirect_sites.as_ref().ok_or("mutable jump")?[0];

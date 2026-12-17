@@ -55,8 +55,9 @@ pub(crate) fn load(
                 },
             )
             .ok_or_else(|| format!("table word at {at:#x} not admitted"))?;
-        let pc = i64::from(raw.low_u64() as u32 as i32) as u64;
-        if code_end(&code, Address { pc, context: MIPS }).is_none() {
+        let at = ir_index::GuestCodePc::resolve(&O32, ir_index::overlay::PcSelector { pc: raw.low_u64(), context: None })?.address();
+        let pc = at.pc;
+        if code_end(&code, at).is_none() {
             return Err(format!("handler {pc:#x} outside admitted code"));
         }
         p.handlers.push(pc);

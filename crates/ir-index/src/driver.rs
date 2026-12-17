@@ -105,10 +105,10 @@ macro_rules! query_usage {
         "    --who-touches SELECTOR | --global-struct SELECTOR | --top-globals [N] | --stats\n      \
         SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n      \
         --top-globals [N]          N distinct objects (default 20); a pointer cell's storage and pointee share a row\n      \
-        --stats                    Totals, including the delegation-truncated function count\n    \
+        --stats                    Totals (text or JSON); add --top-globals [N] for ranked objects\n    \
         --unknown-causes           Local memory causes by distinct blocked functions; open indirect-site reasons\n    \
         --explain-unknown TARGET   Local memory causes, unknown direct callees, and shortest paths to roots\n    \
-        --callers TARGET | --callees TARGET | --function TARGET\n      \
+        --callers TARGET | --callees TARGET | --function TARGET | --address PC | --symbol NAME\n      \
         --xrefs TARGET | --refs-from FUNC | --call-sites TARGET\n      \
         --field-accesses SELECTOR [--offset +0xN] [--reads-only|--writes-only]\n      \
         --field-writers SELECTOR [--offset +0xN]  Shorthand for --field-accesses with --writes-only\n      \
@@ -132,9 +132,12 @@ macro_rules! query_usage {
         --indirect-tables [SELECTOR] Located tables/fields and corroborated dispatch slots (table base or slot address)\n    \
         --indirect-sites [TARGET]   Indirect transfers by function; --open-only selects sites without candidates\n    \
         --open-breakdown            Partition open indirect sites by recorded evidence (default 5 examples per bucket)\n    \
-        --by-loss                   Group --open-breakdown by transfer, frontier and budget (--limit N caps examples per group)\n    \
-        --witness-limit N          Cap witnesses (default 3; --xrefs caps only possible unbounded overlaps, default 5)\n      \
-        --all-witnesses            Show every witness (also with --xrefs and --indirect-tables)\n    \
+        --by-loss                   Group --open-breakdown by transfer, frontier and budget\n    \
+        --limit N                  Alias for --witness-limit N only with --open-breakdown\n    \
+        --witness-limit N          Cap examples (0 suppresses them); default 3 for --who-touches, --global-struct,\n                               \
+        --indirect-sites and --indirect-tables; 5 for --call-paths, --open-breakdown and --xrefs\n                               \
+        (possible unbounded overlaps only); 12 for --transitive-effects\n    \
+        --all-witnesses            Remove the example cap instead of specifying a limit\n    \
         Further witness filters (only for --who-touches / --global-struct):\n      \
         --include-possible         Show possible strided overlaps and anchored unknown addresses\n      \
         --selector-breakdown       Show observed constant-selector evidence at known direct callers (not exhaustive)\n      \
@@ -290,6 +293,7 @@ pub struct IndexOptions {
     landmarks: Vec<String>,
     /// `--format json` with a query that supports structured output.
     json: bool,
+    stats_top_globals: Option<usize>,
     /// `--index-reusable`: record what each component leaves behind.
     reusable: bool,
     /// `--reuse-index FILE`: an earlier build's records to replay.
@@ -399,17 +403,17 @@ impl IndexOptions {
     pub fn peel_os(
         args: impl IntoIterator<Item = OsString>,
     ) -> Result<(Self, Vec<OsString>), String> {
-        Self::peel_impl(args, true)
+        Self::default().peel_impl(args, true)
     }
 
     fn peel_impl(
-        args: impl IntoIterator<Item = OsString>, allow_live_report: bool,
+        self, args: impl IntoIterator<Item = OsString>, allow_live_report: bool,
     ) -> Result<(Self, Vec<OsString>), String> {
-        let mut result = Self::default();
+        let mut result = self;
         let mut rest = Vec::new();
         let mut build = false;
         let mut symbols = Vec::new();
-        let mut short_limit = false;
+        let mut limit_flag = None;
         let mut args = args.into_iter().peekable();
         while let Some(arg) = args.next() {
             let flag = arg.to_str().unwrap_or("");
@@ -558,12 +562,13 @@ impl IndexOptions {
                     result.witnesses.direction = direction;
                 }
                 "--witness-limit" | "--limit" => {
-                    short_limit |= flag == "--limit";
-                    let limit = value()?.to_str().and_then(|s| s.parse().ok())
-                        .ok_or("--witness-limit expects a nonnegative decimal limit")?;
-                    if result.witnesses.limit.replace(limit).is_some() {
-                        return Err(format!("repeated {flag}"));
+                    let spelling = if flag == "--limit" { "--limit" } else { "--witness-limit" };
+                    if let Some(first) = limit_flag.replace(spelling) {
+                        return Err(if first == flag { format!("repeated {flag}") }
+                            else { "--limit and --witness-limit specify the same cap; choose one".into() });
                     }
+                    result.witnesses.limit = Some(value()?.to_str().and_then(|s| s.parse().ok())
+                        .ok_or_else(|| format!("{flag} expects a nonnegative decimal limit"))?);
                 }
                 "--offset" => {
                     let offset = value()?.to_str().and_then(parse_offset)
@@ -604,8 +609,17 @@ impl IndexOptions {
                 };
                 rest.drain(at..at + 2);
                 if result.json && (result.queries.is_empty() || !result.queries.iter().all(|(flag, _)| supports_json(flag, result.witnesses))) {
-                    return Err("--format json requires --function, --list-functions, --find, --explain-unknown, --xrefs, \
-                        --refs-from, --call-sites, --global-struct, --field-accesses, --layout, --touches, --indirect-tables, --open-breakdown, or --who-touches with --selector-breakdown".into());
+                    return Err(crate::query::json_requirement());
+                }
+                // A stats report with a ranking is one JSON document. Text keeps
+                // the original query order and the certified standalone census.
+                if result.json && result.queries.iter().any(|(q, _)| q == "--stats")
+                    && let Some(i) = result.queries.iter().position(|(q, _)| q == "--top-globals")
+                {
+                    result.stats_top_globals = Some(crate::query::top_count(result.queries.remove(i).1.as_deref())?);
+                    if result.queries.iter().any(|(q, _)| q == "--top-globals") {
+                        return Err("JSON --stats accepts only one --top-globals ranking".into());
+                    }
                 }
             }
             let indexing = [
@@ -616,6 +630,9 @@ impl IndexOptions {
             if let Some(other) = indexing.into_iter().find_map(|(set, option)| set.then_some(option))
                 .or_else(|| rest.first().map(|arg| arg.to_str().unwrap_or("a non-UTF-8 argument")))
             {
+                if other == "--max-results" {
+                    return Err(format!("--max-results is an audit option; {}", result.limit_hint()));
+                }
                 if matches!(other, "--index-all" | "--index-out" | "--index-private-stack-values" | "--profile-out"
                     | "--index-reusable" | "--reuse-index" | "--jobs" | "--real" | "--rom" | "--fixture" | "--elf" | "--pe"
                     | "--n64" | "--hardware" | "--checkout" | "--base" | "--entry" | "--arm" | "--thumb"
@@ -674,25 +691,42 @@ impl IndexOptions {
         if !deps && result.hops.is_some() && !result.queries.iter().any(|(q, _)| q == "--touches") {
             return Err("--hops requires --touches or --field-deps".into());
         }
-        if (result.witnesses.by_loss || short_limit) && !result.queries.iter().any(|(q, _)| q == "--open-breakdown") {
-            let flag = if result.witnesses.by_loss { "--by-loss" } else { "--limit" };
-            return Err(format!("{flag} requires --open-breakdown"));
+        if !result.queries.iter().any(|(q, _)| q == "--open-breakdown") {
+            if result.witnesses.by_loss { return Err("--by-loss requires --open-breakdown".into()); }
+            if limit_flag == Some("--limit") {
+                return Err(format!("--limit requires --open-breakdown; {}", result.limit_hint()));
+            }
         }
         let fields = result.queries.iter().any(|(q, _)| q == "--field-accesses");
         if !globals && (result.witnesses.include_possible || result.witnesses.selector_breakdown
             || !fields && (result.witnesses.direction != Direction::Any || !deps && result.witnesses.offset.is_some())) {
             return Err("witness filters require --who-touches or --global-struct; direction and offset also support --field-accesses".into());
         }
-        if (result.witnesses.all || result.witnesses.limit.is_some())
-            && !result.queries.iter().any(|(flag, _)| crate::query::supports_witness_limit(flag))
-        {
-            return Err("--all-witnesses and --witness-limit require --who-touches, --global-struct, --indirect-sites, \
-                --indirect-tables, --transitive-effects, --call-paths, --open-breakdown or --xrefs".into());
+        if result.witnesses.all && let Some(flag) = limit_flag {
+            return Err(format!("--all-witnesses and {flag} are mutually exclusive"));
         }
-        if result.witnesses.all && result.witnesses.limit.is_some() {
-            return Err("--all-witnesses and --witness-limit are mutually exclusive".into());
+        if let Some(flag) = limit_flag.or(result.witnesses.all.then_some("--all-witnesses"))
+            && !result.queries.iter().any(|(q, _)| crate::query::supports_witness_limit(q))
+        {
+            return Err(format!("{flag} requires a witness query ({}); {}",
+                crate::query::WITNESS_QUERIES.join(", "), result.limit_hint()));
         }
         Ok((result, rest))
+    }
+
+    fn limit_hint(&self) -> &'static str {
+        if self.queries.iter().any(|(q, _)| crate::query::supports_witness_limit(q)) {
+            "use --witness-limit N or --all-witnesses"
+        } else if self.queries.iter().any(|(q, _)| matches!(q.as_str(), "--stats" | "--top-globals")) {
+            "use --top-globals N to limit ranked objects"
+        } else {
+            "this query has no result limit"
+        }
+    }
+
+    /// Check a bound tool's format before accepting the request.
+    pub fn supports_json(option: &str, selector_breakdown: bool) -> bool {
+        supports_json(option, WitnessOptions { selector_breakdown, ..Default::default() })
     }
 
     pub fn peel(args: impl IntoIterator<Item = String>) -> Result<(Self, Vec<String>), String> {
@@ -708,10 +742,18 @@ impl IndexOptions {
     /// Parse only offline queries. A live report must use an inspection command.
     pub fn peel_query(source: &str, flags: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let args = [OsString::from("--query-index"), source.into()].into_iter().chain(flags.into_iter().map(OsString::from));
-        let (options, rest) = Self::peel_impl(args, false)?;
+        let (options, rest) = Self::default().peel_impl(args, false)?;
         if let Some(first) = rest.first() {
             return Err(format!("unexpected argument {first:?} to index query"));
         }
+        Ok(options)
+    }
+
+    /// Attach CLI filters to an already selected, startup-bound query. Never
+    /// reinterpret the selector as options (even if it starts with `--`).
+    pub fn filtered_query(option: String, arg: Option<String>, filters: Vec<String>) -> Result<Self, String> {
+        let query = Self { queries: vec![(option, arg)], query_index: Some("bound".into()), ..Default::default() };
+        let (options, _) = query.peel_impl(filters.into_iter().map(OsString::from), false)?;
         Ok(options)
     }
 
@@ -800,7 +842,7 @@ impl IndexOptions {
     fn query_options(&self) -> QueryOptions<'_> {
         QueryOptions { witnesses: self.witnesses, include_local: self.include_local, max_depth: self.max_depth,
             hops: self.hops, dep_direction: self.dep_direction, dep_effect: self.dep_effect, landmarks: &self.landmarks,
-            json: self.json, ..Default::default() }
+            json: self.json, stats_top_globals: self.stats_top_globals, ..Default::default() }
     }
 
     pub fn publish(

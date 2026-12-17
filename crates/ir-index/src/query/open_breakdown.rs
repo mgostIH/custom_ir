@@ -227,9 +227,10 @@ impl Facts {
         if reason == "linked_dispatch_slot_unavailable" {
             return (Bucket::CrossDll, evidence(reason));
         }
-        if blocked(reason) || s.evidence.writers_truncated {
-            return (Bucket::Local, evidence(if blocked(reason) { reason } else { "site_writer_evidence_truncated" }));
-        }
+        if blocked(reason) { return (Bucket::Local, evidence(reason)); }
+        if s.evidence.target_set_incomplete { return (Bucket::Local, evidence("target_set_incomplete")); }
+        if s.evidence.scan_incomplete { return (Bucket::Local, evidence("scan_incomplete")); }
+        if s.evidence.placement_witnesses_omitted != 0 { return (Bucket::Local, evidence("placement_witnesses_omitted")); }
         if let Some(cause) = f.unknown_sites.read.iter().chain(&f.unknown_sites.write)
             .filter(|c| c.source.is_some() && c.source == s.source && matches!(c.cause,
                 UnknownCause::LoadDepthLimit | UnknownCause::OriginSetLimit | UnknownCause::RegionLimit | UnknownCause::ExportTruncation))

@@ -683,20 +683,14 @@ impl<'a> Machine<'a> {
             setup.entry = c.entry.as_ref().map(wire::Entry::address).transpose()?;
         }
         if setup.targets.is_empty() {
-            for &pc in p.bodies.keys() {
+            // Supplied IR uses exact body and helper keys; image-backed
+            // setups already bound their helpers before discovering bodies.
+            for &pc in p.bodies.keys().chain(&c.assume_disjoint) {
                 setup.targets.insert(Address { pc, context: ContextId(0) }, pc);
             }
             if setup.entry.is_some() {
                 setup.tails.extend(p.handlers.iter().map(|&pc| (Address { pc, context: ContextId(0) }, pc)));
             }
-        }
-        for &pc in &c.assume_disjoint {
-            let addr = if setup.lifted {
-                c.abi.and_then(|a| (a.frame().code_pointer)(pc)).unwrap_or(Address { pc, context: ContextId(0) })
-            } else {
-                Address { pc, context: ContextId(0) }
-            };
-            setup.targets.entry(addr).or_insert(pc);
         }
         let contexts: BTreeMap<_, _> = setup.targets.iter().map(|(a, &pc)| (pc, a.context)).collect();
         if p.handlers.len() > 64

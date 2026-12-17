@@ -9,6 +9,7 @@ use ir_analysis::{
 use ir_core::{MemoryContract, ast::{BlockId, Function, Op, Operand, RegId, Term, ValueId}, provenance::{Address, Provenance, Site}};
 use ir_report::dossier::RegNameFn;
 use serde::{Deserialize, Serialize};
+use ir_index::{GuestSite, overlay::PcSelector};
 
 pub(crate) const SELECTORS: &str = "return|indirect[@0xPC]|site:bbN:M|site:bbN:term|pc:0xPC|reg:NAME|store[@0xPC]|val:%N";
 
@@ -20,7 +21,7 @@ impl Direction {
     fn name(self) -> &'static str { match self { Self::Backward => "backward", Self::Forward => "forward" } }
 }
 
-enum Selector { Return, Indirect(Option<u64>), Site(Site), Pc(u64), Register(String), Store(Option<u64>), Value(ValueId) }
+enum Selector { Return, Indirect(Option<PcSelector>), Site(Site), Pc(PcSelector), Register(String), Store(Option<PcSelector>), Value(ValueId) }
 
 pub(crate) struct Query {
     direction: Direction,
@@ -34,9 +35,9 @@ fn decimal<T: std::str::FromStr>(s: &str) -> Option<T> {
     (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
 }
 
-fn hex(s: &str) -> Option<u64> {
-    let digits = s.strip_prefix("0x")?;
-    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+fn hex(s: &str) -> Option<PcSelector> {
+    s.strip_prefix("0x")?;
+    PcSelector::parse(s)
 }
 
 fn parse(s: &str) -> Option<Selector> {
@@ -207,7 +208,7 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
         let id = BlockId(n as u32);
         (matches!(b.term, Term::Return(_)) || machine_return(id)).then_some(id)
     });
-    let pc_matches = |site, at| source.get(&site).is_some_and(|bundle| bundle.iter().any(|inst| inst.address.pc == at));
+    let pc_matches = |site, at: GuestSite| source.get(&site).is_some_and(|bundle| bundle.iter().any(|inst| at.matches(inst.address)));
     let backward = query.direction == Direction::Backward;
     let mut seeds = Vec::new();
     let mut sites = BTreeSet::new();
@@ -233,6 +234,7 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
             }
         }
         Selector::Indirect(pc) => {
+            let pc = pc.map(|s| GuestSite::resolve(abi, s)).transpose()?;
             let canonical = view == IrView::Canonical;
             let original_source = discovery.provenance.get(&entry);
             let recovered: BTreeSet<_> = discovery.indirect_jumps(entry).iter()
@@ -266,6 +268,7 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
             }
         }
         Selector::Store(pc) => {
+            let pc = pc.map(|s| GuestSite::resolve(abi, s)).transpose()?;
             for (n, b) in function.blocks.iter().enumerate() {
                 for (i, inst) in b.insts.iter().enumerate() {
                     let site = Site::Inst(BlockId(n as u32), i);
@@ -276,9 +279,10 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
             }
         }
         Selector::Pc(at) => {
-            for &site in source.keys().filter(|&&site| pc_matches(site, *at)) { seed_site(site, Seed::Site(site)); }
+            let pc = GuestSite::resolve(abi, *at)?;
+            for &site in source.keys().filter(|&&site| pc_matches(site, pc)) { seed_site(site, Seed::Site(site)); }
             if seeds.is_empty() {
-                return Err(format!("no surviving L1 site has PC provenance for {at:#x} in {name}; pure and canonicalized operations may lack per-instruction PC provenance"));
+                return Err(format!("no surviving L1 site has PC provenance for {at} in {name}; pure and canonicalized operations may lack per-instruction PC provenance"));
             }
         }
         Selector::Site(site) => seed_site(*site, Seed::Site(*site)),

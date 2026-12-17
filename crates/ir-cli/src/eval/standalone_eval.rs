@@ -51,6 +51,7 @@ impl IrRequest {
             if abi.is_some() || !args.is_empty() { return Err("image-backed IR takes architectural inputs only".into()); }
             let image = image.ok_or("no guest image was bound at MCP startup")?;
             return image_eval(image, &ir, inputs, SingleOptions { entry, regs, buffers, inspect_mem, max_steps,
+                memory: Vec::new(), alloc: None, free: None,
                 assume_default_mxcsr, stop_at: None, smt_concretize: None, include_initial_data }).map(|v| (v, format));
         }
         if !inputs.is_empty() || include_initial_data || assume_default_mxcsr {
@@ -58,6 +59,7 @@ impl IrRequest {
         }
         let input = standalone::inline(&ir)?;
         evaluate(&input, abi, &args, SingleOptions { entry: Literal::Number(0), regs, buffers, inspect_mem,
+            memory: Vec::new(), alloc: None, free: None,
             max_steps, assume_default_mxcsr: false, stop_at: None, smt_concretize: None, include_initial_data: false })
             .map(|report| (report, format))
     }

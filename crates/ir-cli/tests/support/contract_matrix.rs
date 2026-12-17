@@ -115,7 +115,8 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     if case.loader == BOOT.loader {
         let report: Value = serde_json::from_str(&cli_output(&["audit",source,"--arithmetic-anomalies",
             "--n64",image,"--format","json"]))?;
-        assert_eq!(report["numeric_admitted"], enabled, "{report}");
+        assert_eq!(report["numeric_admitted"], true, "{report}");
+        assert_eq!(report.get("numeric_rejection"), Some(&Value::Null));
         let site = &row.indirect_sites.as_ref().expect("boot switch")[0];
         assert_eq!(site.evidence.boot_memory.is_some(), enabled);
         assert_eq!(site.targets.len(), if enabled { 2 } else { 0 });
@@ -139,23 +140,22 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     assert_eq!(metadata["contracts_sha256"], ir_index::display::contracts_sha256(&index.header)?);
     assert_tool_bytes(&client.tool("query_function", json!({"selector":case.selector,"format":"json"}), false), &cli);
     if !enabled && case.loader != BOOT.loader { query_premises(&mut client, case, image, source)?; }
+    for (flag, mode) in AUDITS {
+        let cli = cli_output(&["audit",source,case.loader,image,flag,"--format","json"]);
+        let report: Value = serde_json::from_str(&cli)?;
+        let admitted = !enabled || case.loader == BOOT.loader;
+        assert_eq!(report["numeric_admitted"], admitted, "{report}");
+        let text = cli_output(&["audit",source,case.loader,image,flag]);
+        if !admitted {
+            let reason = "numeric contract mismatch: Mxcsr";
+            assert_eq!(report["numeric_rejection"], reason);
+            assert!(text.contains(reason), "{text}");
+        } else { assert_eq!(report.get("numeric_rejection"), Some(&Value::Null)); }
+        assert!(text.contains(&format!("numeric_admitted: {admitted}")), "{text}");
+        assert_tool_bytes(&client.tool("audit",json!({"mode":mode,"format":"json"}),false), &cli);
+    }
     if case.loader == PE.loader {
         assert!(contract.admission.split_views_sha256.is_some());
-        for (flag, mode) in [("--arithmetic-anomalies", "arithmetic_anomalies"), ("--rom-table-targets", "rom_table_targets")] {
-            let cli = cli_output(&["audit",source,"--pe",image,flag,"--format","json"]);
-            let report: Value = serde_json::from_str(&cli)?;
-            assert_eq!(report["numeric_admitted"], !enabled, "{report}");
-            if flag == "--rom-table-targets" {
-                let text = cli_output(&["audit",source,"--pe",image,flag]);
-                if enabled {
-                    let reason = "numeric contract mismatch: Mxcsr";
-                    assert_eq!(report["numeric_rejection"], reason);
-                    assert!(text.contains(reason), "{text}");
-                } else { assert!(report["numeric_rejection"].is_null()); }
-                assert!(text.contains(&format!("numeric_admitted: {}", !enabled)), "{text}");
-            }
-            assert_tool_bytes(&client.tool("audit",json!({"mode":mode,"format":"json"}),false), &cli);
-        }
         if !enabled {
             for name in ["plain_call", "data_call"] {
                 let listing = cli_output(&["inspect","--pe",image,"--index",source,"--symbol",name,"--root-only","--format","pseudo"]);
@@ -223,7 +223,8 @@ fn boot_arithmetic_binds_the_actual_payload_and_immutable_slices() -> Result<()>
         build.extend_from_slice(flags);
         cli_output(&build);
         let report: Value = serde_json::from_str(&cli_output(&audit))?;
-        assert_eq!(report["numeric_admitted"], !flags.is_empty(), "{report}");
+        assert_eq!(report["numeric_admitted"], true, "{report}");
+        assert_eq!(report.get("numeric_rejection"), Some(&Value::Null));
         if flags.is_empty() {
             assert!(report.get("boot_rodata").is_none());
             continue;
@@ -556,6 +557,118 @@ fn pe_imports_are_only_open_call_targets_not_numeric_values() -> Result<()> {
     Ok(())
 }
 
+const AUDITS: [(&str, &str); 2] = [("--arithmetic-anomalies", "arithmetic_anomalies"), ("--rom-table-targets", "rom_table_targets")];
+
+#[derive(Clone, Copy, Debug)]
+enum NumericCase { DefaultN64, ProjectN64, Elf, Pe }
+
+#[test]
+fn shared_numeric_admission_matrix() -> Result<()> {
+    use NumericCase::*;
+    for case in [DefaultN64, ProjectN64, Elf, Pe] {
+        let dir = TempDir::new();
+        let (image, source, project) = (dir.join("image"), dir.join("snapshot"), dir.join("project"));
+        let (image, source) = (path_text(&image), path_text(&source));
+        // A non-leaf saves/restores its link, calls with a0=7 in the delay slot,
+        // then returns the callee's masked result. Both numeric consumers matter.
+        let (model, mut bytes, target, arg, offset) = match case {
+            DefaultN64 | ProjectN64 => (BOOT, boot_payload(&[0x27bd_ffe8, 0xafbf_0014, 0x0c00_108a, 0x2404_0007,
+                0x8fbf_0014, 0, 0x03e0_0008, 0x27bd_0018, 0, 0, 0x03e0_0008, 0x3082_00ff, 0, 0]),
+                "0x80004228", "return:$v0", 0x102f),
+            Elf => (ELF, fixture(&ELF), ELF.selector, "return:rax", 0x10c2),
+            Pe => (PE, fixture(&PE), PE.selector, "return:rax", 0x200),
+        };
+        fs::write(image, &bytes)?;
+        let boot = matches!(case, DefaultN64 | ProjectN64);
+        let mut build = vec![model.command, model.loader, image, "--index-all", "--index-out", source];
+        let mut check = vec!["check", model.loader, image, if boot { "--entry" } else { "--symbol" }, target,
+            "--bounds", arg, "--format", "json", "--index", source, "--use-caller-ranges"];
+        if matches!(case, ProjectN64) {
+            fs::create_dir(&project)?;
+            let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+            fs::write(project.join("manifest.json"), json!({"version":1,"sha1":sha,"isa":"mips","abi":"o32",
+                "code":[{"context":0,"start":0xffff_ffff_8000_4200u64,"end":0xffff_ffff_8000_4230u64}]}).to_string())?;
+            build.extend(["--project", path_text(&project)]);
+            check.extend(["--project", path_text(&project)]);
+        }
+        cli_output(&build);
+        let archive = fs::read(source)?;
+        let snapshot = Index::read(archive.as_slice())?;
+        assert!(snapshot.header.semantic_contract.boot_rodata.is_empty());
+        let mut resources = vec![model.loader, image, "--index", source];
+        if matches!(case, ProjectN64) { resources.extend(["--project", path_text(&project)]); }
+        let mut client = Client::start(&resources);
+        let proof = cli_output(&check);
+        let report: Value = serde_json::from_str(&proof)?;
+        assert!(report["contract"]["caller_ranges"]["sites"].as_u64().is_some_and(|n| n > 0));
+        if boot {
+            assert_eq!(report["observations"][0]["outer"]["unsigned"], json!([7,7]));
+            let mut aligned = check.clone();
+            aligned.push("--assume-aligned-loads");
+            let rejected = eval_elf::invoke(&aligned);
+            assert!(!rejected.status.success() && String::from_utf8_lossy(&rejected.stderr).contains("Alignment"), "{case:?}: {rejected:?}");
+        }
+        assert_tool_bytes(&client.tool("check_bounds", json!({"target":target,"query":arg,"format":"json","use_caller_ranges":true}),false), &proof);
+        for (flag, mode) in AUDITS {
+            let cli = cli_output(&["audit", source, model.loader, image, flag, "--format", "json"]);
+            assert_tool_bytes(&client.tool("audit", json!({"mode":mode,"format":"json"}), false), &cli);
+            let report: Value = serde_json::from_str(&cli)?;
+            if matches!(case, ProjectN64) {
+                // The matched project check above can use the clipped envelope;
+                // bare-image audit must not treat the whole payload as that code.
+                assert_eq!(report["numeric_admitted"], false, "{report}");
+                assert_eq!(report["numeric_rejection"], "numeric contract mismatch: ImageAdmission");
+                if flag == "--arithmetic-anomalies" {
+                    assert_eq!(report["range_inspections"], json!([]));
+                    assert_eq!(report["return_ranges"], json!([]));
+                } else { assert_eq!(report["caller_bound_tables"], 0); }
+                continue;
+            }
+            assert_eq!(report["numeric_admitted"], true, "{case:?}: {report}");
+            assert_eq!(report.get("numeric_rejection"), Some(&Value::Null));
+            if boot {
+                assert!(report.get("boot_rodata").is_none());
+                if flag == "--arithmetic-anomalies" {
+                    assert_eq!(report["range_inspections"][0][0][1], "0xffffffff80004228");
+                    assert_eq!(report["return_ranges"][0][2][1], "0xffffffff80004228");
+                } else { assert_eq!(report["entries_checked"], 0); }
+            }
+        }
+        client.finish();
+        // Simulate an index producer with stronger assumptions or different
+        // code bytes, without altering the identity the loader checks first.
+        for alignment in [true, false] {
+            let mut mismatched = Index::read(archive.as_slice())?;
+            let contract = &mut mismatched.header.semantic_contract;
+            if alignment { contract.assumptions.assume_aligned_loads = true; }
+            else { contract.admission.code_sha256 = Some([7; 32]); }
+            mismatched.write(File::create(source)?)?;
+            let rejected = eval_elf::invoke(&check);
+            assert!(!rejected.status.success(), "{case:?}: {rejected:?}");
+            for (flag, _) in AUDITS {
+                let cli = cli_output(&["audit", source, model.loader, image, flag, "--format", "json"]);
+                let report: Value = serde_json::from_str(&cli)?;
+                assert_eq!(report["numeric_admitted"], false, "{case:?}: {report}");
+                let reason = report["numeric_rejection"].as_str().expect("withheld reason");
+                assert!(String::from_utf8_lossy(&rejected.stderr).contains(reason), "{case:?} {reason}: {rejected:?}");
+                assert!(cli_output(&["audit",source,model.loader,image,flag]).contains(reason));
+                if alignment { assert!(reason.contains("Alignment"), "{reason}"); }
+                if flag == "--arithmetic-anomalies" {
+                    assert_eq!(report["range_inspections"], json!([]));
+                    assert_eq!(report["return_ranges"], json!([]));
+                } else { assert_eq!(report["caller_bound_tables"], 0); }
+            }
+        }
+        fs::write(source, archive)?;
+        bytes[offset] ^= 1;
+        fs::write(image, bytes)?;
+        assert!(!eval_elf::invoke(&check).status.success());
+        for (flag, _) in AUDITS {
+            assert!(!eval_elf::invoke(&["audit", source, model.loader, image, flag]).status.success());
+        }
+    }
+    Ok(())
+}
 #[test]
 fn contract_matrix() -> Result<()> {
     for case in [ELF, PE, BOOT] {

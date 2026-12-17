@@ -172,9 +172,9 @@ pub struct CallerBound {
     pub exact_producer: bool,
 }
 
-fn caller_bound(row: &crate::FunctionSummary, reads: &[(&Access,u64)], site: &crate::IndirectRecord,
+fn caller_bound(token: crate::AdmittedNumeric<'_>, row: &crate::FunctionSummary, reads: &[(&Access,u64)], site: &crate::IndirectRecord,
     word: u16, native: u16) -> Option<CallerBound> {
-    let c = row.caller_ranges.as_ref()?;
+    let c = token.callers(row)?;
     let (read, exact_producer) = if let Some((a,_)) = load_witness(row,site,word,native) {
         (a,true)
     } else {
@@ -240,7 +240,7 @@ fn find_matching_table_read<'a>(
 /// Missing index bounds are preserved as `None` (never synthesized from target counts).
 /// Caller bounds require matching numeric assumptions and image admission;
 /// the table geometry and raw probes remain available without them.
-pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>, numeric_admitted: bool) -> Vec<RomTableCandidate> {
+pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>, numeric: Option<crate::AdmittedNumeric<'_>>) -> Vec<RomTableCandidate> {
     let isa = index.header.semantic_contract.isa.as_str();
     let (default_bits, native_bits) = pointer_widths(isa);
     let default_be = isa == "mips";
@@ -275,7 +275,7 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>, numeric_admi
                 None => (table_base, default_stride, default_bits, None, None),
             };
             if stride == 0 { continue; }
-            let caller = transfer.filter(|_| numeric_admitted).and_then(|s| caller_bound(f,&bounded_ptr_reads,s,default_bits,native_bits));
+            let caller = numeric.zip(transfer).and_then(|(token,s)| caller_bound(token,f,&bounded_ptr_reads,s,default_bits,native_bits));
             record((base, f.entry, Some(edge.source), stride, ptr_bits, in_bounds_range), local_guard_upper,caller);
         }
         for site in f.indirect_sites.iter().flatten() {
@@ -291,7 +291,7 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>, numeric_admi
             } else { continue };
             if stride == 0 { continue; }
             record((table_base, f.entry, site.source, stride, ptr_bits, in_bounds_range), local_guard_upper,
-                if numeric_admitted { caller_bound(f,&bounded_ptr_reads,site,default_bits,native_bits) } else { None });
+                numeric.and_then(|token| caller_bound(token,f,&bounded_ptr_reads,site,default_bits,native_bits)));
         }
     }
     candidates.into_iter().map(|((table_base, function, site_pc, stride, ptr_bits, in_bounds_range), (local_guard_upper,caller_bound))| {
@@ -1152,11 +1152,28 @@ mod tests {
             reason: None, targets: vec![], evidence: Default::default() };
         idx.functions.push(FunctionSummary { blocks: 1, accesses: vec![read.clone()], indirect_sites: Some(vec![site]),
             direct_globals: crate::GlobalFootprint::unknown(), transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() });
-        let guard = |idx: &Index| rom_table_candidates(idx, &BTreeSet::new(), true)[0].local_guard_upper;
+        let guard = |idx: &Index| rom_table_candidates(idx, &BTreeSet::new(), None)[0].local_guard_upper;
         assert_eq!(guard(&idx), None, "no fallback to a coincident transfer PC");
         idx.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.load_source = read.source;
         assert_eq!(guard(&idx), Some(3));
         idx.validate(1).expect("unique load");
+        let mut numeric = idx.clone();
+        let c = &mut numeric.header.semantic_contract;
+        c.admission.code_sha256 = Some([5; 32]);
+        c.assumptions.frame = ir_analysis::frame::FrameContract::AbiPrivateLocals;
+        let (placement, admission) = (c.placement, c.admission);
+        numeric.functions[0].accesses[0].index_register = Some(2);
+        numeric.functions[0].caller_ranges = Some(crate::CallerRanges {
+            sites: 1, callers_closed: true, registers: vec![crate::RegisterFact {
+                register: 2, bits: 64, unsigned: (0, 3), signed: (0, 3), known_zero: !3, known_one: 0,
+            }],
+        });
+        let other = numeric.clone();
+        let token = crate::AdmissionCapabilities::numeric(&numeric, placement, false,
+            crate::MxcsrAssumption::Checked, || Ok(admission)).token().expect("matching code");
+        let bound = |idx| rom_table_candidates(idx, &BTreeSet::new(), Some(token))[0].caller_bound.map(|b| b.upper);
+        assert_eq!(bound(&numeric), Some(3));
+        assert_eq!(bound(&other), None, "identical rows in a different index are not authorized");
         for other in [None, Some(7)] {
             let mut pair = idx.clone();
             let row = &mut pair.functions[0];
@@ -1167,7 +1184,7 @@ mod tests {
             second.evidence.load_source = source;
             sites.push(second);
             for _ in 0..2 {
-                let result = rom_table_candidates(&pair, &BTreeSet::new(), true);
+                let result = rom_table_candidates(&pair, &BTreeSet::new(), None);
                 assert_eq!(result.len(), 1);
                 assert_eq!(result[0].local_guard_upper, other);
                 pair.functions[0].indirect_sites.as_mut().expect("sites").reverse();
@@ -1342,7 +1359,7 @@ mod tests {
         let sparse_report = blast_radius(&sparse_index, gap_writer, None, None, 16)?;
         assert!(sparse_report.overlaps.iter().all(|o| o.downstream_readers.is_empty()), "{sparse_report:?}");
         // ROM table candidate collection picks up 0x0800_1000 with honest None bounds (no fabricated count).
-        let tables = rom_table_candidates(&index, &BTreeSet::new(), true);
+        let tables = rom_table_candidates(&index, &BTreeSet::new(), None);
         assert_eq!(tables.len(), 1);
         assert_eq!((tables[0].table_base, tables[0].in_bounds_range), (0x0800_1000, None));
 
@@ -1457,7 +1474,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let rom_cands = rom_table_candidates(&rom_idx, &BTreeSet::new(), true);
+        let rom_cands = rom_table_candidates(&rom_idx, &BTreeSet::new(), None);
         assert_eq!(rom_cands.len(), 1, "{rom_cands:?}");
         assert_eq!((rom_cands[0].table_base, rom_cands[0].in_bounds_range), (0x402000, Some((1, 2))));
         Ok(())

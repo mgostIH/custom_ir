@@ -212,7 +212,7 @@ impl crate::IndirectRecord {
                 FieldBase::Vtable(table) => a.installation.filter(|(_, store)| store.table == table
                     && store.receiver_offset == 0).map(|_| a.field.byte_offset as u64),
             };
-            if self.targets.len() > 16 || e.writers.len() > 32 || e.writers_truncated || coordinate.is_none()
+            if self.targets.len() > 16 || e.writers.len() > crate::whole::MAX_WRITERS_PER_SITE || !e.full_writer_inventory() || coordinate.is_none()
                 || e.writers.iter().any(|w| Some(w.base) != coordinate || !self.targets.contains(&w.target) || w.stride != 0 || w.count != Some(1))
                 || self.targets.iter().any(|&t| Some(t) != initializer && !e.writers.iter().any(|w| w.target == t)) {
                 return Err("invalid mutable callback writer accounting".into());

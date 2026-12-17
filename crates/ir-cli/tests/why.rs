@@ -80,7 +80,7 @@ fn call_pc_selects_the_call_not_the_x86_stack_guard() {
     let scoped = why(&[common.as_slice(), &["--kind", "smt-proof", "--site", "0x401328/ctx0"]].concat());
     assert_eq!(scoped["observations"], report["observations"]);
     let wrong = fixture::invoke(&["why", "--elf", path(&image), "--function", "opaque_call", "--smt-prune", "--site", "0x401328/ctx1"]);
-    assert!(!wrong.status.success() && String::from_utf8_lossy(&wrong.stderr).contains("no retained conditional branch"));
+    assert!(!wrong.status.success() && String::from_utf8_lossy(&wrong.stderr).contains("invalid instruction context"));
 }
 
 #[test]

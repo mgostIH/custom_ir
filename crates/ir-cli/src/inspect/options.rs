@@ -44,9 +44,9 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 An odd Thumb pointer is normalized to its even instruction address
                                 Raw ROM requires --entry and an explicit mode, at base 0x08000000
   --max-functions N             Positive discovery function limit (default: 256)
-  --assume-aligned-loads         Separate GBA L1 view; dynamic load alignment is a precondition
+  --assume-aligned-loads         Separate GBA/N64 L1 view; dynamic load alignment is a precondition
   --view canonical|guided|clean L1 for analysis; canonical by default
-  --mem2reg                     Promote proved private stack locals in report views; implies clean
+  --mem2reg                     Promote proved private stack locals; implies clean, incompatible with --pseudo-strict
   --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
   --index FILE                  Enrich brief/pseudo with matched index evidence (report only)
   --root-only                   Print only root bodies; with --index, do not lift nonroot bodies
@@ -91,6 +91,15 @@ pub(crate) enum View {
 }
 
 impl View {
+    pub(crate) fn resolve(selected: Option<Self>, mem2reg: bool, strict: bool) -> Result<Self, String> {
+        if !mem2reg { return Ok(selected.unwrap_or_default()); }
+        if strict { return Err("--mem2reg cannot be combined with --pseudo-strict".into()); }
+        if matches!(selected, Some(Self::Canonical | Self::Guided)) {
+            return Err("--mem2reg requires --view clean (or omit --view)".into());
+        }
+        Ok(Self::Clean { private_stack: true })
+    }
+
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
         match text {
             "canonical" => Ok(Self::Canonical),
@@ -112,7 +121,7 @@ pub(crate) struct Options {
     pub verbose: bool,
     pub view: View,
     pub symbols: Vec<String>,
-    pub entries: Vec<ir_index::overlay::PcSelector>,
+    pub entries: Vec<ir_index::GuestSite>,
     pub mode: Option<ContextId>,
     pub limits: Limits,
     pub assume_aligned_loads: bool,
@@ -187,7 +196,17 @@ impl UniqueOptions {
     }
 }
 
+impl Options {
+    pub(super) fn validate_x86_mode(&self, flag: &str) -> Result<(), String> {
+        if self.mode.is_some() || self.assume_aligned_loads {
+            return Err(format!("--arm and --thumb require GBA; --assume-aligned-loads requires GBA or N64, not available for {flag}"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) -> Result<(Source, Options), String> {
+    let mut entries = Vec::new();
     let mut source = None;
     let mut positional = Vec::new();
     let mut unique = UniqueOptions::default();
@@ -234,7 +253,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--symbol" => options.symbols.push(value()?),
             "--entry" => {
                 let raw = value()?;
-                options.entries.push(ir_index::overlay::PcSelector::parse(&raw).ok_or_else(|| format!("invalid hexadecimal entry {raw:?}"))?);
+                entries.push(ir_index::overlay::PcSelector::parse(&raw).ok_or_else(|| format!("invalid hexadecimal entry {raw:?}"))?);
             }
             "--arm" | "--thumb" => {
                 let mode = if arg == "--arm" { ARM } else { THUMB };
@@ -347,17 +366,11 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.use_summaries && (options.project.is_none() || options.index.index_out.is_some()) {
         return Err("--use-summaries requires --project and a separate inspection, not canonical indexing".into());
     }
-    options.view = match (view, mem2reg) {
-        (Some(View::Canonical | View::Guided), true) => {
-            return Err("--mem2reg requires --view clean (or omit --view)".into());
-        }
-        (_, true) => View::Clean { private_stack: true },
-        (selected, false) => selected.unwrap_or_default(),
-    };
+    options.view = View::resolve(view, mem2reg, options.pseudo_strict)?;
     if special && !matches!(options.view, View::Canonical) {
         return Err("--specialize requires --view canonical".into());
     }
-    let has_queries = !options.symbols.is_empty() || !options.entries.is_empty();
+    let has_queries = !options.symbols.is_empty() || !entries.is_empty();
     let executable = matches!(source.as_deref(), Some("--elf" | "--pe"));
     if options.specialize.inline_leaves && !executable {
         return Err("--inline-leaves requires ELF or PE specialization".into());
@@ -380,16 +393,23 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.index_exports && options.index.index_out.is_none() {
         return Err("--index-exports requires --index-all/--index-out".into());
     }
-    for entry in &options.entries {
+    let abi = match source.as_deref() {
+        Some("--elf") => &arch_x86::SYSV,
+        Some("--pe") => &arch_x86::WIN64,
+        _ => &arch_gba::AAPCS,
+    };
+    for mut entry in entries {
         if !executable && u32::try_from(entry.pc).is_err() { return Err("a GBA --entry is a 32-bit address".into()); }
         if !executable && entry.pc & 1 != 0 && options.mode == Some(ARM) {
             return Err(format!("Thumb tag conflicts with --arm for --entry {entry}"));
         }
-        let context = if executable { entry.context } else { entry.instruction("gba")?.context };
-        if let Some(ctx) = context
-            && (executable && ctx != 0 || !executable && options.mode.is_some_and(|m| m.0 != ctx)) {
-            return Err(format!("invalid or conflicting instruction context for --entry {entry}"));
+        if !executable && let Some(mode) = options.mode {
+            if entry.context.is_some_and(|ctx| ctx != mode.0) {
+                return Err(format!("invalid or conflicting instruction context for --entry {entry}"));
+            }
+            if entry.pc & 1 == 0 { entry.context = Some(mode.0); }
         }
+        options.entries.push(ir_index::GuestSite::resolve(abi, entry)?);
     }
     let mut values = positional.into_iter();
     let source = match source.as_deref() {
@@ -410,7 +430,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 return Err("select one fixture architecture for directional slicing or specialization".into());
             }
             if options.assume_aligned_loads && fixture.as_deref() == Some("x86") {
-                return Err("--assume-aligned-loads is a GBA-only contract, not available for the x86 fixture".into());
+                return Err("--assume-aligned-loads is a GBA/N64 contract, not available for the x86 fixture".into());
             }
             if options.index_file.is_some() && !matches!(fixture.as_deref(), Some("arm" | "thumb")) {
                 return Err("--index requires one GBA fixture (--fixture arm|thumb)".into());
@@ -434,15 +454,13 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             if !options.symbols.is_empty() && !(options.project.is_some() && options.directional_or_specialized()) {
                 return Err(super::rom::RAW_ROM_SYMBOL.into());
             }
-            if (options.entries.is_empty() || options.mode.is_none() && options.entries.iter().any(|s| s.context.is_none())) && options.project.is_none() {
+            if (options.entries.is_empty() || options.mode.is_none() && options.entries.iter().any(|s| s.selector().context.is_none())) && options.project.is_none() {
                 return Err("--rom requires at least one absolute --entry HEX and an explicit --arm or --thumb mode".into());
             }
             Source::Rom(values.next().map(PathBuf::from).ok_or_else(|| "--rom requires a path".to_owned())?)
         }
         Some(flag @ ("--elf" | "--pe")) => {
-            if options.mode.is_some() || options.assume_aligned_loads {
-                return Err(format!("--arm, --thumb and --assume-aligned-loads are GBA contracts, not available for {flag}"));
-            }
+            options.validate_x86_mode(flag)?;
             let path = values.next().map(PathBuf::from).ok_or_else(|| format!("{flag} requires a path"))?;
             Source::Executable(if flag == "--elf" { Kind::Elf } else { Kind::Pe }, path)
         }

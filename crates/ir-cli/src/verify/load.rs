@@ -2,7 +2,7 @@ use std::{collections::{BTreeMap, BTreeSet, VecDeque}, path::Path};
 
 use arch_common::{Lifted, Lifter, Window};
 use arch_gba::{ARM, Gba, THUMB, checked_assume_aligned_loads};
-use gba_image::{ExecutableRom, HEADER_END, OVERLAY_START, ROM, ROM_END, entry_address, parse_elf};
+use gba_image::{ExecutableRom, HEADER_END, OVERLAY_START, ROM, ROM_END, parse_elf};
 use ir_analysis::view::ExecutableMap;
 use ir_core::{
     ast::{Binary, Binding, Bits, Block, BlockId, ContextId, Edge, Function, Inst, Op, Operand, Term, ValueId, Width},
@@ -27,7 +27,7 @@ const FIXTURE_ROM: [u8; (HEADER_END - ROM) as usize + 4] = {
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum ElfEntry<'a> { Symbol(&'a str), Address(u64) }
+pub(super) enum ElfEntry<'a> { Symbol(&'a str), Address(ir_index::GuestSite) }
 
 fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     ir_core::io::read_file(path, limit).map_err(|error| format!("{}: {error}", path.display()))
@@ -56,8 +56,9 @@ pub(super) fn guest(source: Guest<'_>, aligned: bool, budget: usize) -> Result<F
             let code = executable_map(&cartridge)?;
             elf_guest(&code, elf_entry(&cartridge, entry, mode)?, aligned, budget)
         }
-        Guest::Raw { rom, entry, mode } => raw_guest(&read_rom(rom)?, entry, mode, aligned, budget),
-        Guest::Fixture => raw_guest(&FIXTURE_ROM, FIXTURE_ENTRY, THUMB, aligned, budget),
+        Guest::Raw { rom, entry } => raw_guest(&read_rom(rom)?, entry, aligned, budget),
+        Guest::Fixture => raw_guest(&FIXTURE_ROM, ir_index::GuestCodePc::resolve(&arch_gba::AAPCS,
+            ir_index::overlay::PcSelector { pc: FIXTURE_ENTRY, context: Some(THUMB.0) })?, aligned, budget),
         Guest::StackElf { .. } => Err("x86-64 ELF leaf receipt requires the stack-return verifier".into()),
     }
 }
@@ -71,7 +72,7 @@ pub(super) fn elf_entry(
 ) -> Result<Address, String> {
     let selection = match entry {
         ElfEntry::Symbol(name) => cartridge.select(&[name.to_owned()], &[], mode)?,
-        ElfEntry::Address(raw) => cartridge.select(&[], &[raw], mode)?,
+        ElfEntry::Address(at) => cartridge.select(&[], &[at.code().address().pc], mode)?,
     };
     Ok(selection.roots[0])
 }
@@ -85,12 +86,13 @@ pub(super) fn elf_guest(
 }
 
 fn raw_guest(
-    bytes: &[u8], tagged: u64, mode: ContextId, aligned: bool, budget: usize,
+    bytes: &[u8], entry: ir_index::GuestCodePc, aligned: bool, budget: usize,
 ) -> Result<Function, String> {
     if bytes.len() as u64 > ROM_END - ROM {
         return Err("ROM exceeds the primary Game Pak window".into());
     }
-    let entry = entry_address(tagged, mode)?;
+    let entry = entry.address();
+    let mode = entry.context;
     let window = |address: Address| {
         let width = if mode == THUMB { 2 } else { 4 };
         if address.context != mode || !address.pc.is_multiple_of(width) { return None; }
@@ -105,7 +107,7 @@ fn raw_guest(
         (data.len() >= width as usize).then_some(Window { address, bytes: data })
     };
     if window(entry).is_none() {
-        return Err(format!("entry {tagged:#010x} is not file-backed raw ROM code for the selected mode"));
+        return Err(format!("entry {:#010x} is not file-backed raw ROM code for the selected mode", entry.pc));
     }
     // A raw ROM has no independent code map: only direct same-mode exits found
     // while lifting the explicitly declared entry can admit another window.

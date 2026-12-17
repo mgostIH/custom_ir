@@ -78,17 +78,47 @@ struct Dispatch {
     distinct_slot_addresses: usize,
     call_slot_addresses: usize,
     jump_slot_addresses: usize,
-    truncated_writer_sites: usize,
+    #[serde(flatten)]
+    limits: Limits,
     unattributed_site_targets: usize,
     unattributed_call_targets: usize,
     unattributed_jump_targets: usize,
     slots: Vec<Slot>,
 }
 
+#[derive(Default, Serialize)]
+struct Limits {
+    installation_coalesced_sites: usize,
+    placement_omitted_sites: usize,
+    placement_witnesses_omitted: usize,
+    scan_incomplete_sites: usize,
+    target_set_incomplete_sites: usize,
+}
+
+impl Limits {
+    fn record(&mut self, e: &crate::IndirectEvidence) {
+        self.installation_coalesced_sites += usize::from(e.installation_witnesses_coalesced);
+        self.placement_omitted_sites += usize::from(e.placement_witnesses_omitted != 0);
+        self.placement_witnesses_omitted += e.placement_witnesses_omitted as usize;
+        self.scan_incomplete_sites += usize::from(e.scan_incomplete);
+        self.target_set_incomplete_sites += usize::from(e.target_set_incomplete);
+    }
+
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        let sites = |n| if n == 1 { "site" } else { "sites" };
+        writeln!(out, "  Installations coalesced: {} {}; placement witnesses omitted: {} across {} {}; incomplete scans: {} {}; capped target sets: {} {}",
+            self.installation_coalesced_sites, sites(self.installation_coalesced_sites), self.placement_witnesses_omitted,
+            self.placement_omitted_sites, sites(self.placement_omitted_sites), self.scan_incomplete_sites, sites(self.scan_incomplete_sites),
+            self.target_set_incomplete_sites, sites(self.target_set_incomplete_sites))
+    }
+}
+
 #[derive(Serialize)]
 struct Report {
     locations: Vec<Location>,
     corroborated_dispatch: Dispatch,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_dispatch_limits: Option<Limits>,
 }
 
 // A linked stamp identifies a table, not a target. Read only the exact word
@@ -108,6 +138,7 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
     let range = selector.map(|s| s.bytes(&index.header.semantic_contract.memory_regions));
     let selected = |address: u64| range.as_ref().is_none_or(|r| r.contains(&u128::from(address)));
     let mut dispatch = Dispatch::default();
+    let mut open = None;
     let mut slots = BTreeMap::<(u64, DispatchSlot), Slot>::new();
     // A word can serve both calls and jumps and have several receiver offsets.
     let mut words = BTreeMap::<u64, (bool, bool)>::new();
@@ -188,6 +219,13 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
                     }
                 }
             }
+            // The edge cap rejects an entire site, including every
+            // placement. Such sites have no selectable address; never add
+            // them to either a selected range or the corroborated counts.
+            if selector.is_none() && site.completeness == Completeness::Open && site.evidence.slot.is_some()
+                && !site.evidence.full_writer_inventory() {
+                open.get_or_insert_with(Limits::default).record(&site.evidence);
+            }
             if let Some(slot) = site.evidence.slot && site.completeness == Completeness::Corroborated {
                 placed.clear();
                 for (base, target, linked) in placements(index, site, slot) {
@@ -224,7 +262,7 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
                     if row.witnesses.len() < limit { row.witnesses.push(Witness { site: id, target, linked, conditions }); }
                 }
                 if included {
-                    dispatch.truncated_writer_sites += usize::from(site.evidence.writers_truncated);
+                    dispatch.limits.record(&site.evidence);
                     // Count once per selected site, never once per table. A word
                     // outside the selected range still accounts for its target.
                     let missing = site.targets.len() - attributed;
@@ -259,7 +297,7 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
         jump_sites: sites.keys().filter(|s| s.kind == SiteKind::IndirectJump).count(),
         sites: sites.into_values().take(limit).collect(), targets: targets.into_iter().take(limit).collect(),
     }).collect();
-    Report { locations, corroborated_dispatch: dispatch }
+    Report { locations, corroborated_dispatch: dispatch, open_dispatch_limits: open }
 }
 
 pub(super) fn write(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: usize, json: bool, out: &mut impl Write) -> io::Result<()> {
@@ -294,10 +332,15 @@ pub(super) fn write(index: &Index, names: &Names<'_>, selector: Option<Selector>
             writeln!(out, " omitted (use --all-witnesses)")?;
         }
     }
+    if let Some(open) = report.open_dispatch_limits {
+        writeln!(out, "Open dispatch limits (no attributed slot address):")?;
+        open.write(out)?;
+    }
     let d = report.corroborated_dispatch;
     writeln!(out, "Corroborated dispatch slots: {} groups, {} distinct slot addresses (not exhaustive)", d.slots.len(), d.distinct_slot_addresses)?;
-    writeln!(out, "  Selected sites: {} calls, {} indirect jumps; {} with truncated writers; {} unattributed site-target pairs",
-        d.call_sites, d.jump_sites, d.truncated_writer_sites, d.unattributed_site_targets)?;
+    writeln!(out, "  Selected sites: {} calls, {} indirect jumps; {} unattributed site-target pairs",
+        d.call_sites, d.jump_sites, d.unattributed_site_targets)?;
+    d.limits.write(out)?;
     writeln!(out, "  Calls: {} slot addresses, {} unattributed pairs; jumps: {} slot addresses, {} unattributed pairs",
         d.call_slot_addresses, d.unattributed_call_targets, d.jump_slot_addresses, d.unattributed_jump_targets)?;
     for row in d.slots {

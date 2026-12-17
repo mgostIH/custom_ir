@@ -220,7 +220,11 @@ fn recursive_register_callbacks_follow_only_the_forwarded_formal() -> Result<(),
     let site = IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(at(3).context)),
         conditions: Default::default(), extension: None, origin: Some(Origin::Parameter(RegId(2))) };
     let mut budget = MAX_SITE_WORK;
-    let (targets, _, actuals) = world.forwarded_callback(at(3), &site, abi, &|_| true, &mut budget).expect("argument");
+    let mut evidence = crate::IndirectEvidence::default();
+    let (targets, _, actuals) = world.forwarded_callback(at(3), &site, abi, &|_| true, &mut budget, &mut evidence).expect("argument");
+    assert!(!evidence.scan_incomplete && !evidence.target_set_incomplete);
+    assert!(world.forwarded_callback(at(3), &site, abi, &|_| true, &mut 0, &mut evidence).is_none());
+    assert!(evidence.scan_incomplete && !evidence.target_set_incomplete);
     assert!(actuals.iter().any(|a| a.caller == at(1).into() && a.formal == 1));
     assert_eq!(targets, BTreeSet::from([at(0x400)]));
     Ok(())
@@ -257,7 +261,7 @@ fn stack_argument_callbacks_are_callee_relative_and_not_shadow_space() -> Result
         let observed = writers::Observed::build(&world, abi, &|a| a == at(0x400), &Default::default());
         let site = IndirectSite { forwarded: false, block: BlockId(u32::from(overwrite.starts_with("call"))), transfer: Some(Transfer::Context(at(2).context)),
             conditions: Default::default(), extension: None, origin: None };
-        let result = observed.lookup(&world, at(2), &site);
+        let result = observed.lookup(&world, at(2), &site, &mut RefusalState::default());
         assert_eq!(result.is_some(), expected);
         if let Some((cell, accounting, proof,_)) = result {
             assert_eq!(accounting.coverage, crate::WriterCoverage::OpaqueOrExternal);
@@ -267,6 +271,41 @@ fn stack_argument_callbacks_are_callee_relative_and_not_shadow_space() -> Result
             assert!(proof.stack_frame);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn stack_argument_site_overflow_is_not_an_incomplete_scan() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let owner = at(2);
+    let mut catalog = vec![local(owner, "%sp: bv64 = read_reg[4, bv64]
+        %q: bv64 = add %sp, 48:bv64
+        %p: bv64 = read_mem[bv64, le, align=1] %q
+        call 0:bv32, %p, next
+      next: ret", &image)?, local(at(0x400), "ret", &image)?];
+    for i in 0..=MAX_WRITERS_PER_SITE {
+        catalog.push(local(at(0x1000 + i as u64 * 32), "%sp: bv64 = read_reg[4, bv64]
+            %top: bv64 = sub %sp, 64:bv64
+            %q: bv64 = add %top, 48:bv64
+            write_mem[bv64, le, align=1] %q, 0x400:bv64
+            write_reg[4, bv64] %top
+            call 0:bv32, 2:bv64, next
+          next: ret", &image)?);
+    }
+    let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.wire.entry), collected())).collect();
+    let reader = items.get_mut(&owner).expect("caller");
+    reader.sources.insert(BlockId(0), owner.into());
+    reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+        conditions: Default::default(), extension: None, origin: None });
+    let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+        &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+    resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(),
+        Transport { all_image_roots: true, ..Default::default() });
+    let row = &joined.records[&owner][0];
+    assert_eq!(row.completeness, Completeness::Open);
+    assert!(row.targets.is_empty() && row.evidence.writer_accounting.is_none());
+    assert_eq!(row.evidence.placement_witnesses_omitted, 1);
+    assert!(!row.evidence.scan_incomplete && !row.evidence.target_set_incomplete);
     Ok(())
 }
 
@@ -293,7 +332,7 @@ fn parameter_callback_requires_shared_object_not_same_offset() -> Result<(), Str
         let observed = writers::Observed::build(&world, abi, &|a| a == at(0x400), &Default::default());
         let site = IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
             conditions: Default::default(), extension: None, origin: None };
-        let result = observed.lookup(&world, owner, &site);
+        let result = observed.lookup(&world, owner, &site, &mut RefusalState::default());
         assert_eq!(result.is_some(), reg == 1);
         if let Some((cell, accounting, _,_)) = result {
             assert_eq!(accounting.coverage, crate::WriterCoverage::OpaqueOrExternal);
@@ -374,7 +413,7 @@ fn callback_cursor_discloses_the_premise_of_a_disjoint_store() -> Result<(), Str
           done: ret"), &image)?];
         let world = test_world(&catalog, &image, &runs);
         let observed = writers::Observed::build(&world, &arch_x86::WIN64, &|t| t == at(0x400), &Default::default());
-        let (cell, _, conditions, _) = observed.lookup(&world, owner, &site).expect("intact cursor");
+        let (cell, _, conditions, _) = observed.lookup(&world, owner, &site, &mut RefusalState::default()).expect("intact cursor");
         assert!(cell.targets.contains_key(&at(0x400)));
         assert_eq!(conditions.open_call_preservation, conditional);
     }
@@ -400,7 +439,7 @@ fn known_replacement_separates_callback_pointer_fields() -> Result<(), String> {
               done: ret"), &image)?];
             let world = test_world(&catalog,&image,&runs);
             let observed = writers::Observed::build(&world,&arch_x86::WIN64,&|t| t == at(0x400), &Default::default());
-            assert_eq!(observed.lookup(&world,at(1),&site).is_some(),!replaced,"{cell}");
+            assert_eq!(observed.lookup(&world,at(1),&site,&mut RefusalState::default()).is_some(),!replaced,"{cell}");
         }
     }
     Ok(())
@@ -428,12 +467,53 @@ fn grounded_coordinates_beat_shape_and_distant_conflicts_veto_it() -> Result<(),
         }
         let world = test_world(&catalog,&image,&runs);
         let observed = writers::Observed::build(&world,&arch_x86::WIN64,&|t| t == at(0x400) || t == at(0x500), &Default::default());
-        let result = observed.lookup(&world,at(3),&site);
+        let result = observed.lookup(&world,at(3),&site,&mut RefusalState::default());
         if conflict { assert!(result.is_none()); } else {
             let (cell,_,_,_) = result.expect("callback");
             assert!(cell.targets.contains_key(&at(0x400)));
             assert_eq!(cell.targets.contains_key(&at(0x500)),!connected);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn overflowing_shape_and_grounded_alternatives_cannot_hide_one_another() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let owner = at(3);
+    let field = |offset| crate::ParamField { site:(0,0), register:1, offset, width:64, write:false,
+        source:None, type_hint:Some(crate::FieldType::Ptr), guarded:false, guards:vec![], arithmetic:crate::AddressArithmetic::Native };
+    for (shape_count, grounded_count) in [(1, 1), (MAX_ALTERNATIVES + 1, 1), (MAX_ALTERNATIVES + 1, MAX_WRITERS_PER_SITE + 1)] {
+        let mut catalog = vec![
+            local(at(1), "%p: bv64 = read_reg[1, bv64]\ncall 0:bv32, 2:bv64, next
+                next: write_reg[1, bv64] %p\ncall 0:bv32, 3:bv64, out\nout: ret", &image)?,
+            local(at(2), &format!("%p: bv64 = read_reg[1, bv64]\n%q: bv64 = add %p, 32:bv64\n{}ret",
+                "write_mem[bv64, le, align=1] %q, 0x400:bv64\n".repeat(grounded_count)), &image)?,
+            local(owner, "%p: bv64 = read_reg[1, bv64]\n%q: bv64 = add %p, 32:bv64\n%t: bv64 = read_mem[bv64, le, align=1] %q\ncall 0:bv32, %t, out\nout: ret", &image)?,
+        ];
+        let mut items = BTreeMap::from([(at(0x400), collected())]);
+        for i in 0..shape_count as u64 {
+            let target = 0x500 + i * 8;
+            items.insert(at(target), collected());
+            catalog.push(local(at(10 + i), &format!("%p: bv64 = read_reg[1, bv64]\n%q: bv64 = add %p, 32:bv64\nwrite_mem[bv64, le, align=1] %q, {target}:bv64\nret"), &image)?);
+        }
+        // Only the reader and unrelated setters participate in the shape
+        // coordinate. The real setter joins through their common caller.
+        for item in &mut catalog[2..] { item.wire.param_fields = [8, 16, 24].map(field).to_vec(); }
+        let mut reader = collected();
+        reader.sources.insert(BlockId(0), owner.into());
+        reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+            conditions: Default::default(), extension: None, origin: None });
+        items.insert(owner, reader);
+        let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(),
+            Transport { all_image_roots: true, ..Default::default() });
+        let row = &joined.records[&owner][0];
+        assert_eq!(row.evidence.target_set_incomplete, shape_count > MAX_ALTERNATIVES, "{row:?}");
+        assert_eq!(row.evidence.placement_witnesses_omitted as usize, grounded_count.saturating_sub(MAX_WRITERS_PER_SITE));
+        assert_eq!(row.evidence.writer_accounting.is_some(), shape_count == 1);
+        if shape_count == 1 { assert_eq!(row.targets, [at(0x400).into()]); }
     }
     Ok(())
 }
@@ -584,7 +664,7 @@ fn wide_callbacks_keep_distinct_lanes_and_require_bound_store_facts() -> Result<
                 let site = IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
                     conditions: Default::default(), extension: None, origin: global.then(||
                         Origin::Field(ir_analysis::codeptr::Location::cell(0x5000 + offset, 8, false))) };
-                let result = observed.lookup(&world, owner, &site);
+                let result = observed.lookup(&world, owner, &site, &mut RefusalState::default());
                 if overflow { assert!(result.is_none()); continue; }
                 let (cell, accounting, _,_) = result.expect("observed field");
                 let field = if global { FieldKey { base: FieldBase::GlobalBase(0x5000 + offset), byte_offset: 0 } }
@@ -725,7 +805,7 @@ fn parameter_table_copy_requires_one_intact_home_and_a_complete_immutable_read()
             let mut filtered = Transport::default();
             filtered.filter_copies(abi,&image,&catalog,&indices,|_| Some(f.clone()));
             let observed = writers::Observed::build(&world,abi,&|_| false,&filtered.excluded_copies);
-            let (cell,..) = observed.lookup(&world,at(0x100),&items[&at(0x100)].facts.sites[0]).expect("second lane");
+            let (cell,..) = observed.lookup(&world,at(0x100),&items[&at(0x100)].facts.sites[0],&mut RefusalState::default()).expect("second lane");
             let mut leaves = BTreeMap::new();
             assert!(observed.admit_leaves(cell,&mut leaves,1));
             assert_eq!(leaves.keys().copied().collect::<Vec<_>>(),[at(0x200)]);
@@ -753,7 +833,7 @@ fn object_callback_checks_the_grounded_load_alignment() -> Result<(),String> {
         ];
         let world = test_world(&catalog,&image,&runs);
         let observed = writers::Observed::build(&world,&arch_x86::WIN64,&|t| t == at(0x200),&Default::default());
-        let result = observed.lookup(&world,at(2),&site);
+        let result = observed.lookup(&world,at(2),&site,&mut RefusalState::default());
         assert_eq!(result.map(|(_,a,_,_)| a.field),accepted.then_some(crate::FieldKey {
             base:crate::FieldBase::Object(at(2).into()),byte_offset:8 }));
     }
@@ -801,7 +881,7 @@ fn conditional_copy_needs_a_completed_joint_invocation() -> Result<(),String> {
         let observed = writers::Observed::build(&world,abi,&|a| a == at(0x200),&transport.excluded_copies);
         let site = IndirectSite { forwarded: false, block:BlockId(0),transfer:Some(Transfer::Context(ContextId(0))),extension:None,
             conditions:Default::default(),origin:Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4000,8,false))) };
-        assert_eq!(observed.lookup(&world,at(0x100),&site).is_some(),accepted,"{mode} {available} {oversized}");
+        assert_eq!(observed.lookup(&world,at(0x100),&site,&mut RefusalState::default()).is_some(),accepted,"{mode} {available} {oversized}");
         if mode == 7 {
             // For a conjunction neither key suffices alone. For independent
             // guards the first caller hits both, but the second only lacks
@@ -817,7 +897,7 @@ fn conditional_copy_needs_a_completed_joint_invocation() -> Result<(),String> {
             transport.filter_copies(abi,&image,&calls,&BTreeMap::from([(at(0x500),2)]),|_| Some(f.clone()));
             let world = test_world(&calls,&image,&runs);
             let observed = writers::Observed::build(&world,abi,&|a| a == at(0x200),&transport.excluded_copies);
-            assert!(observed.lookup(&world,at(0x100),&site).is_none());
+            assert!(observed.lookup(&world,at(0x100),&site,&mut RefusalState::default()).is_none());
         }
     }
     Ok(())
@@ -857,8 +937,8 @@ fn rotated_record_copy_is_bound_to_the_actual_trampoline() -> Result<(),String> 
         let world = test_world_width(&catalog,&image,&runs,Width::B32);
         let observed = writers::Observed::build(&world,abi,&|a| a == thumb(0x200),&Default::default());
         let eval = Evaluations::new(&map,8);
-        assert!(observed.trampoline(&world,thumb(0x100),&site,thumb(0x100).into(),8,&eval).is_none());
-        assert_eq!(observed.trampoline(&world,thumb(0x100),&site,thumb(0x100).into(),4,&eval).is_some(),accepted);
+        assert!(observed.trampoline(&world,thumb(0x100),&site,(thumb(0x100).into(),8),&eval,&mut RefusalState::default()).is_none());
+        assert_eq!(observed.trampoline(&world,thumb(0x100),&site,(thumb(0x100).into(),4),&eval,&mut RefusalState::default()).is_some(),accepted);
     }
     Ok(())
 }
@@ -946,6 +1026,7 @@ fn observed_callback_cap_never_truncates_to_a_plausible_subset() -> Result<(), S
         stores.push_str("ret");
         catalog.push(local(at(0x500), &stores, &image)?);
         let site = callback_site(catalog, &image)?;
+        assert_eq!(site.evidence.target_set_incomplete, n > MAX_ALTERNATIVES, "{site:?}");
         if n <= MAX_ALTERNATIVES {
             assert_eq!(site.completeness, Completeness::Corroborated);
             assert_eq!(site.targets.len(), n);

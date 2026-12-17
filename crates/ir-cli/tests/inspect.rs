@@ -120,7 +120,7 @@ fn option_diagnostics_are_specific() {
         (&["--real", "--entry", "0x08000101/ctx0"], "conflicting instruction context"),
         (&["--real", "--entry", "--thumb"], "requires a value"),
         (&["--real", "--entry", "8000100", "--thumb", "--arm"], "mutually exclusive"),
-        (&["--fixture", "x86", "--assume-aligned-loads"], "GBA-only contract"),
+        (&["--fixture", "x86", "--assume-aligned-loads"], "GBA/N64 contract"),
         (&["--fixture", "x86", "--assume-default-mxcsr"], "requires --elf or --pe"),
         (&["--elf", "unused", "--entry", "0x401000", "--export-ir", "unused.ir", "--assume-default-mxcsr"], "cannot encode"),
         (&["--fixture", "thumb", "--max-functions", "0"], "positive integer"),
@@ -1742,11 +1742,16 @@ fn elf_arbitrary_symbols_entries_modes_and_callees() -> Result<(), String> {
     for (flag, value, reason) in [
         ("--symbol", "pool_name", "not mapped executable"),
         ("--entry", "08000108", "not in an executable ELF"),
-        ("--entry", "08000102", "alignment"),
+        ("--entry", "08000102/ctx0", "misaligned"),
+        ("--entry", "08000102/ctx2", "invalid"),
     ] {
-        let mut args = vec!["--real", "--checkout", dir.path(), flag, value];
-        if reason == "alignment" { args.push("--arm"); }
-        assert!(run(&args).expect_err("invalid ELF entry").contains(reason));
+        let args = ["--real", "--checkout", dir.path(), flag, value];
+        let error = run(&args).expect_err("invalid ELF entry");
+        assert!(error.contains(reason), "{args:?}: {error}");
+    }
+    for (pc, mode) in [("08000102", "--arm"), ("08000100/ctx1", "--arm"), ("08000100/ctx0", "--thumb")] {
+        let error = run(&["--real", "--checkout", dir.path(), "--entry", pc, mode]).expect_err("incompatible GBA mode");
+        assert!(error.contains("misaligned") || error.contains("conflicting instruction context"), "{error}");
     }
     let entry = rows(&run(&["--dossier", "--real", "--checkout", dir.path(), "--entry", "800010c", "--max-functions", "1"])?);
     assert!(entry.iter().any(|r| r["kind"] == "function" && r["name"] == "odd_load"));

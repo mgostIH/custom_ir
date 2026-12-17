@@ -106,7 +106,7 @@ impl FlowLoss {
     fn valid(&self, row: &FunctionSummary) -> bool {
         (self.blocker == Blocker::BudgetExhausted) == self.budget.is_some()
             && self.budget.as_deref().is_none_or(|tag| matches!(tag,
-                "work" | "image_work" | "join_work" | "blocks_limit" | "member_tables" | "providers"
+                "work" | "image_work" | "join_work" | "blocks_limit" | "member_tables" | "providers" | "indexed_stores"
                 | "call_depth" | "field_depth" | "forwarding_depth" | "operand_depth" | "slice_fuel"
                 | "parameter_queue" | "register_queue" | "stack_search" | "edge_cap" | "target_edge_cap"
                 | "writer_cap" | "site_writers_cap" | "leaf_cap"))

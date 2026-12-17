@@ -188,13 +188,17 @@ struct IrExit { address: Number, context: u32 }
 #[serde(rename_all = "snake_case")]
 enum JsonBus { Flat, Gba }
 
-pub(super) fn read(path: &Path, rom: Option<RomSpans<'_>>, max_bytes: usize) -> Result<Contract, String> {
-    decode(&load::read_data(path)?, rom, max_bytes).map_err(|error| format!("{}: {error}", path.display()))
+// Bus selection governs memory effects, not the machine's address width.
+// A supplied IR program has no architectural address or context domain.
+type GuestAbi = Option<&'static arch_common::Abi<'static>>;
+
+pub(super) fn read(path: &Path, rom: Option<RomSpans<'_>>, max_bytes: usize, abi: GuestAbi) -> Result<Contract, String> {
+    decode(&load::read_data(path)?, rom, max_bytes, abi).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Decodes a contract; its regions together may hold at most `max_bytes` bytes, checked
 /// before any region is allocated.
-fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize) -> Result<Contract, String> {
+fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize, abi: GuestAbi) -> Result<Contract, String> {
     let input: JsonContract = serde_json::from_slice(text).map_err(|error| error.to_string())?;
     let mut registers = BTreeMap::new();
     for Register { id, init } in input.registers {
@@ -210,31 +214,39 @@ fn decode(text: &[u8], rom: Option<RomSpans<'_>>, max_bytes: usize) -> Result<Co
     }
     let binary_exit = match input.binary_exit {
         JsonExit::Return => BinaryExit::Return,
-        JsonExit::Indirect(exit) => BinaryExit::Indirect(match exit {
-            Indirect::Gba(GbaExit { address, mode }) => entry_address(address.get("exit address")?, gba_mode(&mode)?)?,
-            Indirect::Ir(IrExit { address, context }) => Address { pc: address.get("exit address")?, context: ContextId(context) },
-        }),
+        JsonExit::Indirect(exit) => {
+            let target = match exit {
+                Indirect::Gba(GbaExit { address, mode }) => entry_address(address.get("exit address")?, gba_mode(&mode)?)?,
+                Indirect::Ir(IrExit { address, context }) => Address { pc: address.get("exit address")?, context: ContextId(context) },
+            };
+            BinaryExit::Indirect(match abi {
+                Some(abi) => ir_index::GuestCodePc::resolve(abi, ir_index::overlay::PcSelector {
+                    pc: target.pc, context: Some(target.context.0),
+                })?.address(),
+                None => target,
+            })
+        }
     };
     let mut budget = max_bytes;
-    let regions = input.regions.into_iter().map(|r| region(r, rom, &mut budget, max_bytes)).collect::<Result<_, _>>()?;
+    let regions = input.regions.into_iter().map(|r| region(r, rom, &mut budget, max_bytes, abi)).collect::<Result<_, _>>()?;
     Ok(Contract {
         registers,
         regions,
-        binary_args: input.binary_args.into_iter().map(source).collect::<Result<_, _>>()?,
-        spec_args: input.spec_args.into_iter().map(source).collect::<Result<_, _>>()?,
-        outputs: input.outputs.into_iter().map(|pair| Ok((output(pair.binary)?, output(pair.spec)?)))
+        binary_args: input.binary_args.into_iter().map(|s| source(s, abi)).collect::<Result<_, _>>()?,
+        spec_args: input.spec_args.into_iter().map(|s| source(s, abi)).collect::<Result<_, _>>()?,
+        outputs: input.outputs.into_iter().map(|pair| Ok((output(pair.binary, abi)?, output(pair.spec, abi)?)))
             .collect::<Result<_, String>>()?,
         preserved: input.preserved.into_iter().map(RegId).collect(),
         binary_exit,
         binary_bus: bus(input.binary_bus),
         spec_bus: bus(input.spec_bus),
-        loops: input.loops.into_iter().map(loop_annotation).collect::<Result<_, _>>()?,
+        loops: input.loops.into_iter().map(|l| loop_annotation(l, abi)).collect::<Result<_, _>>()?,
     })
 }
 
-fn loop_annotation(JsonLoop { header, invariant, variant, split }: JsonLoop) -> Result<LoopAnnotation, String> {
+fn loop_annotation(JsonLoop { header, invariant, variant, split }: JsonLoop, abi: GuestAbi) -> Result<LoopAnnotation, String> {
     let function = |text: &str, what: &str| ir_core::text::parse(text).map_err(|error| format!("bb{header} {what}: {error}"));
-    let args = |values: Vec<JsonCutValue>| values.into_iter().map(cut_value).collect::<Result<Vec<_>, String>>();
+    let args = |values: Vec<JsonCutValue>| values.into_iter().map(|v| cut_value(v, abi)).collect::<Result<Vec<_>, String>>();
     Ok(LoopAnnotation {
         header,
         invariant: Predicate { function: function(&invariant.ir, "invariant")?, args: args(invariant.args)? },
@@ -242,7 +254,7 @@ fn loop_annotation(JsonLoop { header, invariant, variant, split }: JsonLoop) -> 
         variant: variant.map(|m| Ok::<_, String>(Measure { function: function(&m.ir, "variant")?, args: args(m.args)?, signed: m.signed }))
             .transpose()?,
         split: split.map(|s| {
-            let value = cut_value(s.value)?;
+            let value = cut_value(s.value, abi)?;
             match (s.lo, s.hi, s.cases) {
                 (Some(lo), Some(hi), None) => Split::range(value, lo.get("split low")?, hi.get("split high")?),
                 (None, None, Some(cases)) => Ok(Split {
@@ -254,13 +266,13 @@ fn loop_annotation(JsonLoop { header, invariant, variant, split }: JsonLoop) -> 
     })
 }
 
-fn cut_value(value: JsonCutValue) -> Result<CutValue, String> {
+fn cut_value(value: JsonCutValue, abi: GuestAbi) -> Result<CutValue, String> {
     Ok(match value {
         JsonCutValue::Entry(id) => CutValue::Entry(RegId(id)),
         JsonCutValue::Register(id) => CutValue::Register(RegId(id)),
         JsonCutValue::Param(index) => CutValue::Param(index),
-        JsonCutValue::Memory(w) => CutValue::Memory(word(w)?),
-        JsonCutValue::EntryMemory(w) => CutValue::EntryMemory(word(w)?),
+        JsonCutValue::Memory(w) => CutValue::Memory(word(w, abi)?),
+        JsonCutValue::EntryMemory(w) => CutValue::EntryMemory(word(w, abi)?),
     })
 }
 
@@ -324,26 +336,31 @@ fn endian(endian: Endian) -> &'static str {
     match endian { Endian::Little => "le", Endian::Big => "be" }
 }
 
-fn word(JsonWord { address, width, endian }: JsonWord) -> Result<MemoryWord, String> {
+fn word(JsonWord { address, width, endian }: JsonWord, abi: GuestAbi) -> Result<MemoryWord, String> {
+    let width = word_width(width)?;
+    let mut address = address.get("memory address")?;
+    if let Some(abi) = abi {
+        address = ir_index::GuestDataAddr::span(abi, address, u64::from(width.bits()).div_ceil(8))?.get();
+    }
     Ok(MemoryWord {
-        address: address.get("memory address")?, width: word_width(width)?,
+        address, width,
         endian: match endian { JsonEndian::Le => Endian::Little, JsonEndian::Be => Endian::Big },
     })
 }
 
-fn source(source: JsonSource) -> Result<Source, String> {
+fn source(source: JsonSource, abi: GuestAbi) -> Result<Source, String> {
     Ok(match source {
         JsonSource::Constant(value) => Source::Constant(parse_bits(&value)?),
         JsonSource::Register(id) => Source::Register(RegId(id)),
-        JsonSource::Memory(memory) => Source::Memory(word(memory)?),
+        JsonSource::Memory(memory) => Source::Memory(word(memory, abi)?),
     })
 }
 
-fn output(output: JsonOutput) -> Result<Output, String> {
+fn output(output: JsonOutput, abi: GuestAbi) -> Result<Output, String> {
     Ok(match output {
         JsonOutput::Return(index) => Output::Return(index),
         JsonOutput::Register(id) => Output::Register(RegId(id)),
-        JsonOutput::Memory(memory) => Output::Memory(word(memory)?),
+        JsonOutput::Memory(memory) => Output::Memory(word(memory, abi)?),
     })
 }
 
@@ -374,7 +391,7 @@ fn format_bytes(bytes: &[u8]) -> String {
 }
 
 fn region(
-    JsonRegion { base, kind, bytes, from_rom }: JsonRegion, rom: Option<RomSpans<'_>>, budget: &mut usize, max_bytes: usize,
+    JsonRegion { base, kind, bytes, from_rom }: JsonRegion, rom: Option<RomSpans<'_>>, budget: &mut usize, max_bytes: usize, abi: GuestAbi,
 ) -> Result<Region, String> {
     let base = base.get("region base")?;
     let kind = match kind {
@@ -405,6 +422,10 @@ fn region(
     };
     len.checked_sub(1).and_then(|last| u64::try_from(last).ok())
         .and_then(|last| base.checked_add(last)).ok_or("empty or wrapping interface region")?;
+    let base = match abi {
+        Some(abi) => ir_index::GuestDataAddr::span(abi, base, len as u64)?.get(),
+        None => base,
+    };
     *budget = budget.checked_sub(len)
         .ok_or_else(|| format!("contract regions exceed the {max_bytes}-byte budget (--max-bytes) at the region at {base:#x}"))?;
     let mut data = Vec::new();
@@ -539,8 +560,32 @@ mod tests {
     }
 
     #[test]
+    fn machine_contracts_bind_exits_and_all_flat_memory_to_the_guest() {
+        let arm = Some(&arch_gba::AAPCS);
+        let exit = |pc: u64, ctx: u32| EMPTY.replace(r#""return""#, &json!({"indirect":{"address":pc,"context":ctx}}).to_string());
+        for (pc, ctx) in [(0x800_0100, 2), (0x1_0000_0000, 1), (0x800_0102, 0)] {
+            let raw = exit(pc, ctx);
+            assert!(decode(raw.as_bytes(), None, BUDGET, arm).is_err());
+            let ir = decode(raw.as_bytes(), None, BUDGET, None).expect("IR coordinate");
+            assert!(matches!(ir.binary_exit, BinaryExit::Indirect(at) if at.pc == pc && at.context.0 == ctx));
+        }
+        let thumb = decode(exit(0x800_0102,1).as_bytes(), None, BUDGET, arm).expect("Thumb exit");
+        assert!(matches!(thumb.binary_exit, BinaryExit::Indirect(at) if at.context == arch_gba::THUMB));
+        let memory = json!({"memory":{"address":"0xffffffff","width":16,"endian":"le"}});
+        for (field, value) in [("regions",json!([{"kind":"ram","base":"0xffffffff","bytes":[{"hex":"0000"}]}])),
+            ("spec_args",json!([memory])), ("binary_args",json!([memory])),
+            ("outputs",json!([{"binary":memory,"spec":memory}]))] {
+            let mut input: Value = serde_json::from_str(EMPTY).expect("contract");
+            input[field] = value;
+            let raw = serde_json::to_vec(&input).expect("contract");
+            assert!(decode(&raw, None, BUDGET, arm).is_err(), "{field}");
+            assert!(decode(&raw, None, BUDGET, None).is_ok(), "{field}");
+        }
+    }
+
+    #[test]
     fn contract_rejects_unknown_fields_duplicates_and_overflow() {
-        assert!(decode(EMPTY.as_bytes(), None, BUDGET).is_ok());
+        assert!(decode(EMPTY.as_bytes(), None, BUDGET, None).is_ok());
         for fields in [
             r#""unknown":true"#,
             r#""binary_bus":"gba""#,
@@ -550,7 +595,7 @@ mod tests {
             r#""regions":[{"base":32,"kind":"ram","bytes":[{"fill":{"count":1,"value":1,"free":1}}]}]"#,
         ] {
             let invalid = with(fields);
-            assert!(decode(invalid.as_bytes(), None, BUDGET).is_err(), "accepted {invalid}");
+            assert!(decode(invalid.as_bytes(), None, BUDGET, None).is_err(), "accepted {invalid}");
         }
     }
 
@@ -564,7 +609,7 @@ mod tests {
         let region = |kind: &str, base: &str, count: u64| {
             with(&format!(r#""regions":[{{"base":"{base}","kind":"{kind}","from_rom":{count}}}]"#))
         };
-        let contract = decode(region("read_only", "0x08000101", 4).as_bytes(), Some(spans), BUDGET).expect("inside the span");
+        let contract = decode(region("read_only", "0x08000101", 4).as_bytes(), Some(spans), BUDGET, None).expect("inside the span");
         assert_eq!(contract.regions[0].base, 0x0800_0101);
         assert_eq!(contract.regions[0].bytes, [0x11, 0x12, 0x13, 0x14].map(Byte::fixed));
         assert_eq!(contract.regions[0].kind, RegionKind::ReadOnly);
@@ -593,7 +638,7 @@ mod tests {
             ),
             (with(r#""regions":[{"base":"0x08000101","kind":"read_only"}]"#), Some(spans), "needs \"bytes\" or \"from_rom\""),
         ] {
-            let error = decode(json.as_bytes(), rom, BUDGET).map(|_| ()).expect_err(&json);
+            let error = decode(json.as_bytes(), rom, BUDGET, None).map(|_| ()).expect_err(&json);
             assert!(error.contains(expected), "{json}: {error}");
         }
     }
@@ -607,10 +652,10 @@ mod tests {
         let huge = with(&format!(r#""regions":[{}]"#, fill(1 << 40)));
         let two = with(&format!(r#""regions":[{},{}]"#, fill(40_000), fill(40_000).replace("0x02000000", "0x03000000")));
         for json in [huge, two] {
-            let error = decode(json.as_bytes(), None, BUDGET).map(|_| ()).expect_err("over budget");
+            let error = decode(json.as_bytes(), None, BUDGET, None).map(|_| ()).expect_err("over budget");
             assert!(error.contains("--max-bytes"), "{error}");
         }
         let one = with(&format!(r#""regions":[{}]"#, fill(40_000)));
-        assert!(decode(one.as_bytes(), None, BUDGET).is_ok());
+        assert!(decode(one.as_bytes(), None, BUDGET, None).is_ok());
     }
 }

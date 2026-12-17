@@ -127,7 +127,7 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                     let elf = gba_image::parse_elf(&elf_bytes)?;
                     let cartridge = gba_image::ExecutableRom::new(&elf, &image)?;
                     // `"from_rom"` regions copy the paired ELF/ROM's immutable matched bytes.
-                    let contract = contract::read(contract, Some(cartridge.readonly()), options.max_bytes)?;
+                    let contract = contract::read(contract, Some(cartridge.readonly()), options.max_bytes, Some(&arch_gba::AAPCS))?;
                     if options.callee_summary.is_some() {
                         // The composed L1 replaces the L0, so no lift or receipt source is made.
                         let load::ElfEntry::Symbol(symbol) = entry else { return Err("--callee-summary needs --symbol".into()); };
@@ -151,7 +151,13 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                     }
                 }
                 guest @ (Guest::Ir(_) | Guest::StackElf { .. } | Guest::Raw { .. } | Guest::Fixture) => {
-                    let contract = contract::read(contract, None, options.max_bytes)?;
+                    let abi = match guest {
+                        Guest::Ir(_) => None,
+                        Guest::Raw { .. } | Guest::Fixture => Some(&arch_gba::AAPCS),
+                        Guest::StackElf { .. } => Some(&arch_x86::SYSV),
+                        Guest::Elf { .. } => unreachable!("paired cartridge handled above"),
+                    };
+                    let contract = contract::read(contract, None, options.max_bytes, abi)?;
                     writeln!(out, "View: {layer}{view}")?;
                     (contract, Some(load::guest(guest, aligned, options.lift_budget)?), None)
                 }

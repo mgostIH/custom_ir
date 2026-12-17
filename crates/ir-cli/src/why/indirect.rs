@@ -35,14 +35,18 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     let entry = target.map(|t| session.select_entry(t, None)).transpose()?;
     let snapshot = session.report_snapshot()?;
     let block = block_selector(site);
-    let isa = &snapshot.header.semantic_contract.isa;
-    let pc = site_pc(isa, site)?;
+    let pc = pc_selector(site).map(|selector| match snapshot.header.guest_abi() {
+        Some(abi) if snapshot.header.semantic_contract.placement != ir_index::ImagePlacement::Unmapped =>
+            Ok(GuestSite::resolve(abi, selector)?.selector()),
+        _ => selector.instruction(&snapshot.header.semantic_contract.isa),
+    }).transpose()?;
     if entry.is_none() && block.is_some() { return Err("bbN needs a function selector".into()); }
     let mut matching = snapshot.functions.iter().filter(|f| entry.is_none_or(|e| f.entry == e))
         .flat_map(|f| f.indirect_sites.iter().flatten().map(move |row| (f, row)))
         .filter(|(_, row)| match block {
             Some(id) => row.block == Some(id.0),
-            None => row.source.is_some_and(|p| pc.is_some_and(|code| code.matches(p))),
+            None => row.source.is_some_and(|p| pc.is_some_and(|code|
+                code.pc == p.1 && code.context.is_none_or(|ctx| ctx == p.0))),
         });
     let (function, row) = matching.next().ok_or_else(|| format!("no indexed indirect site at {site}"))?;
     if matching.next().is_some() { return Err(format!("ambiguous indirect site {site}; select a unique function and site")); }
@@ -124,6 +128,12 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
                 "accounting":accounting, "writers":row.evidence.writers,
                 "scope":"observed code-pointer stores only; opaque or external writers may add targets"
             })),
+            "evidence_completeness":{
+                "installation_witnesses_coalesced":row.evidence.installation_witnesses_coalesced,
+                "placement_witnesses_omitted":row.evidence.placement_witnesses_omitted,
+                "scan_incomplete":row.evidence.scan_incomplete,
+                "target_set_incomplete":row.evidence.target_set_incomplete
+            },
             "fat_pointer":row.evidence.fat_pointer,
             "site":row,"blocker":loss.map(|l| l.blocker),"missing_premise":missing,"frontier":loss}],
         "note": if row.completeness == Completeness::Open && loss.is_none() {

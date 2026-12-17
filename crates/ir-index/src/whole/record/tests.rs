@@ -451,6 +451,41 @@ fn fixed_mode_encodings_outlive_a_conditional_or_discarded_link_proof() -> Resul
 }
 
 #[test]
+fn scratch_bx_requires_a_matching_pop_and_entry_link_save() -> Result<(),String> {
+    let entry = Address { context:arch_gba::THUMB, pc:0x1000 };
+    for (saved, pop, bx, expected) in [(true,1,0,true),(true,2,0,false),(true,1,8,false),(false,1,0,false)] {
+        let save = if saved { "write_mem[bv32, le, align=1] %slot, %lr" } else { "" };
+        let f = parse(&format!("fn @pop(%dest: bv32) -> () {{ entry:
+            %sp: bv32 = read_reg[13, bv32]
+            %slot: bv32 = sub %sp, 4:bv32
+            %lr: bv32 = read_reg[14, bv32]
+            {save}
+            write_mem[bv32, le, align=1] %dest, %slot
+            write_mem[bv32, le, align=1] %dest, 0:bv32
+            %raw: bv32 = read_mem[bv32, le, align=1] %slot
+            %bit: bv1 = extract[0, bv1] %raw
+            %mask: bv32 = select %bit, 0xfffffffe:bv32, 0xfffffffc:bv32
+            %pc: bv32 = and %raw, %mask
+            %mode: bv32 = zext[bv32] %bit
+            indirect_jump %mode, %pc }}"))?;
+        let source = |pc, bytes: [u8;2]| [SourceInst { address: Address { pc, ..entry }, bytes: bytes.into() }].into();
+        let provenance = BTreeMap::from([(entry, Provenance::from([
+            (inst(0, 3 + usize::from(saved)), source(0x1004, [0x01,0x60])),
+            (inst(0, 5 + usize::from(saved)), source(0x1008, [pop,0xbc])),
+            (Site::Term(BlockId(0)), source(0x100a, [bx,0x47])),
+        ]))]);
+        let fs = BTreeMap::from([(entry, f)]);
+        let analysis = analyze_with_provenance(&fs, &AAPCS, &provenance)?;
+        let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
+        let rows = summarize(&fs, &provenance, &analysis, &region, &AAPCS, true)?;
+        let row = &rows[&entry];
+        assert!(row.machine_return_sites.is_empty());
+        assert_eq!(row.diagnostics.iter().any(|d| d.contains("return-reject pointer_store_before_load seed=pointer_store bb0 pc=0x1004/ctx1")), expected, "{:?}", row.diagnostics);
+    }
+    Ok(())
+}
+
+#[test]
 fn altered_link_register_is_a_return_encoding_only_with_matching_source_bytes() -> Result<(), String> {
     let entry = Address { context: MIPS, pc: 4096 };
     let f = parse("fn @exit(%other: bv64) -> () { entry:
@@ -466,7 +501,7 @@ fn altered_link_register_is_a_return_encoding_only_with_matching_source_bytes() 
         let rows = summarize(&fs, &provenance, &analysis, &region, &O32, true)?;
         let row = &rows[&entry];
         assert!(row.machine_return_sites.is_empty());
-        assert_eq!(row.diagnostics.iter().any(|d| d.contains("return-reject link_not_restored")), native);
+        assert_eq!(row.diagnostics.iter().any(|d| d.contains("return-reject no_entry_link_provenance")), native);
     }
     Ok(())
 }

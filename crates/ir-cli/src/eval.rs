@@ -57,8 +57,8 @@ pub(super) const MAX_BUFFERS: usize = 8;
 pub(super) const MAX_INSPECTIONS: usize = 8;
 pub(super) const MAX_REGS: usize = 64;
 const MAX_MAPPED_BYTES: usize = 128 << 20;
-const MAX_MEMORY_REGIONS: usize = 256;
-const MAX_MEMORY_BYTES: usize = 1 << 20;
+pub(super) const MAX_MEMORY_REGIONS: usize = 256;
+pub(super) const MAX_MEMORY_BYTES: usize = 1 << 20;
 const ANALYST_MEM: &str = "analyst_mem";
 const MAX_INDEX_QUERY_BYTES: usize = 16 << 20;
 const MAX_NAME: usize = 1024;
@@ -147,6 +147,12 @@ pub(super) struct SingleOptions {
     regs: BTreeMap<String, Literal>,
     #[serde(default)]
     buffers: BTreeMap<String, Buffer>,
+    #[serde(default)]
+    memory: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    alloc: Option<Literal>,
+    #[serde(default, deserialize_with = "present")]
+    free: Option<Literal>,
     #[serde(default = "default_steps")]
     max_steps: usize,
     #[serde(default)]
@@ -161,6 +167,11 @@ pub(super) struct SingleOptions {
     include_initial_data: bool,
 }
 
+fn check_region_count(n: usize) -> Result<(), String> {
+    if n > MAX_MEMORY_REGIONS { return Err(format!("at most {MAX_MEMORY_REGIONS} --mem regions are allowed")); }
+    Ok(())
+}
+
 impl SingleOptions {
     pub(super) fn validate(&self) -> Result<(), String> {
         self.entry.validate()?;
@@ -168,6 +179,9 @@ impl SingleOptions {
         if self.regs.len() > MAX_REGS || self.buffers.len() > MAX_BUFFERS || self.inspect_mem.len() > MAX_INSPECTIONS {
             return Err(format!("at most {MAX_REGS} registers, {MAX_BUFFERS} buffers, and {MAX_INSPECTIONS} memory inspections are allowed"));
         }
+        check_region_count(self.memory.len())?;
+        if self.free.is_some() && self.alloc.is_none() { return Err("--free requires --alloc".into()); }
+        for value in self.alloc.iter().chain(&self.free) { value.validate()?; }
         for (reg, value) in &self.regs { name(reg)?; value.validate()?; }
         for (reg, buffer) in &self.buffers { name(reg)?; buffer.size()?; }
         for inspection in &self.inspect_mem { inspect_spec(inspection)?; }
@@ -182,6 +196,10 @@ impl SingleOptions {
 #[serde(deny_unknown_fields)]
 pub(super) struct SnapshotOptions {
     snapshot_id: String,
+    #[serde(default, deserialize_with = "present")]
+    entry: Option<Literal>,
+    #[serde(default)]
+    assume_default_mxcsr: bool,
     #[serde(default)]
     regs: BTreeMap<String, Literal>,
     #[serde(default = "default_steps")]
@@ -196,11 +214,13 @@ impl SnapshotOptions {
     pub(super) fn evaluate(self, image: &Image, index: Option<&mut WorkspaceSession>,
         trace: &ir_index::trace::Trace,
     ) -> Result<Value, String> {
-        let opts = SingleOptions { entry: Literal::Number(0), regs: self.regs, buffers: BTreeMap::new(),
-            max_steps: self.max_steps, assume_default_mxcsr: false, stop_at: self.stop_at,
+        let explicit = self.entry.is_some();
+        let opts = SingleOptions { entry: self.entry.unwrap_or(Literal::Number(0)), regs: self.regs, buffers: BTreeMap::new(),
+            memory: Vec::new(), alloc: None, free: None,
+            max_steps: self.max_steps, assume_default_mxcsr: self.assume_default_mxcsr, stop_at: self.stop_at,
             inspect_mem: self.inspect_mem, smt_concretize: None, include_initial_data: false };
         opts.validate()?;
-        snapshot(image, index, trace, &self.snapshot_id, &opts, false)
+        snapshot(image, index, trace, &self.snapshot_id, &opts, explicit)
     }
 }
 #[derive(Deserialize)]
@@ -299,12 +319,17 @@ impl<'a, 'e> Guest<'a, 'e> {
     }
 
     fn code_pc(&self, raw: u64, context: Option<u32>) -> Result<Address, String> {
-        let pointer = if matches!(self.image, Image::Real { .. }) {
-            let at = ir_index::overlay::PcSelector { pc: raw, context }.instruction("gba")?;
-            at.pc | u64::from(at.context == Some(arch_gba::THUMB.0))
-        } else { raw };
-        let mut at = (self.abi.code_pointer)(pointer).ok_or_else(|| format!("invalid guest code pointer {raw:#x}"))?;
-        if let Some(context) = context { at.context.0 = context; }
+        ir_index::GuestCodePc::resolve(self.abi, ir_index::overlay::PcSelector { pc: raw, context })
+            .map(ir_index::GuestCodePc::address)
+    }
+
+    // A placed capture contains machine bits, not an analyst's abbreviation.
+    // Only the ARM interworking tag is decoded separately from the PC.
+    fn captured_pc(&self, raw: u64) -> Result<Address, String> {
+        let at = self.code_pc(raw, None)?;
+        if !matches!(self.image, Image::Real { .. }) && at.pc != raw {
+            return Err(format!("non-canonical captured instruction address {raw:#x}"));
+        }
         Ok(at)
     }
 
@@ -323,14 +348,21 @@ impl<'a, 'e> Guest<'a, 'e> {
     }
 
     pub(crate) fn select(&self, value: &Literal, index: Option<&mut WorkspaceSession>) -> Result<Address, String> {
-        self.select_with_names(value, index, None, None)
+        self.select_with_names(value, index, None, None).map(ir_index::GuestCodePc::address)
     }
 
     pub(crate) fn select_with_names(&self, value: &Literal, index: Option<&mut WorkspaceSession>,
         project: Option<&ir_analysis::project::Project>, overlay: Option<&ir_index::overlay::Overlay>,
+    ) -> Result<ir_index::GuestCodePc, String> {
+        let at = self.lookup(value, index, project, overlay)?;
+        ir_index::GuestCodePc::resolve(self.abi, ir_index::overlay::PcSelector { pc: at.pc, context: Some(at.context.0) })
+    }
+
+    fn lookup(&self, value: &Literal, index: Option<&mut WorkspaceSession>,
+        project: Option<&ir_analysis::project::Project>, overlay: Option<&ir_index::overlay::Overlay>,
     ) -> Result<Address, String> {
         let text = match value {
-            Literal::Number(raw) => return self.code_pc(*raw, None),
+            Literal::Number(raw) => return self.select_pc((*raw, None), index),
             Literal::Text(text) => text,
         };
         name(text)?;
@@ -370,7 +402,7 @@ impl<'a, 'e> Guest<'a, 'e> {
             let Some((prefix, suffix)) = text.rsplit_once('@') else {
                 return self.select_pc((pc.pc, pc.context), index);
             };
-            let normalized = pc.instruction(self.image.target_identity().0)?;
+            let normalized = ir_index::GuestSite::resolve(self.abi, pc)?.selector();
             if ir_index::overlay::PcSelector::explicit_coordinate(suffix) {
                 wanted = prefix;
                 coordinate = Some(normalized);
@@ -406,6 +438,7 @@ impl<'a, 'e> Guest<'a, 'e> {
 
     fn select_pc(&self, (pc, context): (u64, Option<u32>), index: Option<&mut WorkspaceSession>) -> Result<Address, String> {
         if context.is_none() && matches!(self.image, Image::Real { .. }) {
+            ir_index::GuestSite::resolve(self.abi, ir_index::overlay::PcSelector { pc, context })?;
             if let Some(cartridge) = &self.cartridge {
                 let selected = cartridge.select(&[], &[pc], None)?;
                 return selected.roots.first().copied().ok_or_else(|| "no executable cartridge entry".into());
@@ -829,18 +862,25 @@ fn unknown_witness(reason: &str, solver_calls: usize) -> Value {
 
 #[derive(Default)]
 struct RunOptions<'a> {
-    alloc: Option<Literal>,
-    free: Option<Literal>,
-    memory: Vec<MemoryRegion>,
     captured: Option<(&'a ir_index::trace::Snapshot, bool)>,
     inline: Option<standalone_eval::ImageIr<'a>>,
 }
 
-fn analyst_memory(pair: &str, remaining: &mut usize) -> Result<MemoryRegion, String> {
+fn inline_memory(pair: &str) -> Result<(u64, &str, usize), String> {
     let (addr, hex) = pair.split_once('=').ok_or("--mem expects ADDR=HEX")?;
     let start = image_bytes::parse_address(addr).ok_or("--mem expects a hexadecimal guest address")?;
     let len = hex_size(hex, "--mem bytes")?;
     if len == 0 { return Err("--mem requires nonempty hex bytes".into()); }
+    Ok((start, hex, len))
+}
+
+pub(super) fn inline_memory_size(pair: &str) -> Result<usize, String> {
+    inline_memory(pair).map(|(_, _, len)| len)
+}
+
+fn analyst_memory(abi: &Abi<'_>, pair: &str, remaining: &mut usize) -> Result<MemoryRegion, String> {
+    let (start, hex, len) = inline_memory(pair)?;
+    let start = ir_index::GuestDataAddr::span(abi, start, len as u64)?.get();
     start.checked_add(len as u64).ok_or("--mem address range overflows")?;
     *remaining = remaining.checked_sub(len).ok_or("--mem exceeds the 1 MiB memory cap")?;
     Ok(MemoryRegion { start, bytes: decode_hex(hex), writable: true, name: ANALYST_MEM.into() })
@@ -853,7 +893,8 @@ pub(super) fn single(image: &Image, index: Option<&mut WorkspaceSession>, opts: 
 fn single_run(image: &Image, mut index: Option<&mut WorkspaceSession>, opts: &SingleOptions,
     options: RunOptions<'_>,
 ) -> Result<Value, String> {
-    let RunOptions { alloc, free, memory: mut regions, captured, inline } = options;
+    let RunOptions { captured, inline } = options;
+    let mappings = &opts.memory;
     if let Some(index) = &index { image.check_index(index.header())?; }
     let elf = cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
@@ -862,14 +903,17 @@ fn single_run(image: &Image, mut index: Option<&mut WorkspaceSession>, opts: &Si
         prepare_capture(&guest, &mut cfg, snapshot)?
     } else {
         let first = cfg.regions.len();
-        if !regions.is_empty() {
-            regions.sort_unstable_by_key(|r| r.start);
-            if regions.windows(2).any(|w| w[0].start + w[0].bytes.len() as u64 > w[1].start) {
+        if !mappings.is_empty() {
+            let mut remaining = MAX_MEMORY_BYTES;
+            cfg.regions.reserve(mappings.len());
+            for pair in mappings { cfg.regions.push(analyst_memory(guest.abi, pair, &mut remaining)?); }
+            let supplied = &mut cfg.regions[first..];
+            supplied.sort_unstable_by_key(|r| r.start);
+            if supplied.windows(2).any(|w| w[0].start + w[0].bytes.len() as u64 > w[1].start) {
                 return Err("overlapping --mem regions".into());
             }
             // The sandbox inserts all regions, synthetic stack, scratch and
             // heap into one checked address map; none may shadow another.
-            cfg.regions.extend(regions);
             if cfg.regions.iter().map(|r| r.bytes.len()).sum::<usize>() > MAX_MAPPED_BYTES {
                 return Err("--mem and image exceed the 128 MiB eval cap".into());
             }
@@ -892,7 +936,7 @@ fn single_run(image: &Image, mut index: Option<&mut WorkspaceSession>, opts: &Si
             cfg.initial_regs.get(&arch_gba::T).map_or(snapshot.entry,
                 |t| (snapshot.entry & !1) | t.low_u64())
         } else { snapshot.entry };
-        let entry = guest.code_pc(raw, None)?;
+        let entry = guest.captured_pc(raw)?;
         if explicit && guest.select(&opts.entry, index.as_deref_mut())? != entry {
             return Err("--entry does not match the captured snapshot entry".into());
         }
@@ -909,9 +953,9 @@ fn single_run(image: &Image, mut index: Option<&mut WorkspaceSession>, opts: &Si
             guest.code_pc(raw, None)?
         } else { guest.code_pc(pc, context)? });
     }
-    if let Some(alloc) = &alloc {
+    if let Some(alloc) = &opts.alloc {
         let alloc = guest.select(alloc, index.as_deref_mut())?;
-        let free = free.as_ref().map(|free| guest.select(free, index)).transpose()?;
+        let free = opts.free.as_ref().map(|free| guest.select(free, index)).transpose()?;
         cfg.allocator = Some(BumpAllocatorConfig { alloc_entries: vec![alloc], free_entries: free.into_iter().collect(),
             size_arg_reg: guest.abi.args[0], result_reg: guest.abi.results[0], heap_base: if cfg.addr_bits == 64 && !cfg.sign_extended_pointers {
                 0x7100_0000_0000
@@ -1099,7 +1143,7 @@ fn prepare_capture(guest: &Guest<'_, '_>, cfg: &mut SandboxConfig, capture: &ir_
             Endian::Big => u64::from_be_bytes(bytes) >> (64 - cfg.addr_bits),
         }
     };
-    cfg.captured_return = Some(guest.code_pc(raw, None)?);
+    cfg.captured_return = Some(guest.captured_pc(raw)?);
     let mut image_only = Vec::new();
     for mut image in std::mem::take(&mut cfg.regions) {
         let base = image.start;
@@ -1655,11 +1699,10 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut image = Options::default();
     let mut args = args.into_iter().peekable();
     let mut single = SingleOptions { entry: Literal::Text(String::new()), regs: BTreeMap::new(), buffers: BTreeMap::new(),
+        memory: Vec::new(), alloc: None, free: None,
         max_steps: default_steps(), assume_default_mxcsr: false, stop_at: None, inspect_mem: Vec::new(), smt_concretize: None, include_initial_data: false };
     let mut batch = BatchOptions { target: None, force: false, max_steps: default_steps(),
         max_total_steps: default_total_steps(), max_sites: default_sites(), assume_default_mxcsr: false, include_initial_data: false };
-    let mut options = RunOptions::default();
-    let mut memory_left = MAX_MEMORY_BYTES;
     let (mut index, mut write_overlay, mut json) = (None, None, false);
     let (mut snapshot_file, mut snapshot_id) = (None, None);
     let mut seed = None;
@@ -1717,16 +1760,14 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 if duplicate { return Err(format!("duplicate input register {name:?}")); }
             }
             "--mem" => {
-                if options.memory.len() == MAX_MEMORY_REGIONS {
-                    return Err(format!("at most {MAX_MEMORY_REGIONS} --mem regions are allowed"));
-                }
-                options.memory.push(analyst_memory(&value()?, &mut memory_left)?);
+                check_region_count(single.memory.len() + 1)?;
+                single.memory.push(value()?);
             }
             "--inspect-mem" => single.inspect_mem.push(value()?),
             "--stop-at" => single.stop_at = Some(Literal::Text(value()?)),
             "--smt-concretize" => single.smt_concretize = Some(value()?),
-            "--alloc" => options.alloc = Some(Literal::Text(value()?)),
-            "--free" => options.free = Some(Literal::Text(value()?)),
+            "--alloc" => single.alloc = Some(Literal::Text(value()?)),
+            "--free" => single.free = Some(Literal::Text(value()?)),
             "--assume-default-mxcsr" => { single.assume_default_mxcsr = true; batch.assume_default_mxcsr = true; }
             "--include-initial-data" => { single.include_initial_data = true; batch.include_initial_data = true; }
             "--max-steps" => { single.max_steps = parse_count(&flag, &value()?)?; batch.max_steps = single.max_steps; }
@@ -1737,7 +1778,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
-    if !options.memory.is_empty()
+    if !single.memory.is_empty()
         && let Some(flag) = ["--snapshot", "--snapshot-id", "--seed", "--eval-call-sites", "--ir"].into_iter().find(|f| seen.contains(*f))
     {
         return Err(format!("--mem cannot be combined with {flag}"));
@@ -1800,12 +1841,10 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         if ["--force", "--max-total-steps", "--max-sites"].iter().any(|&flag| seen.contains(flag)) {
             return Err("--force, --max-total-steps and --max-sites require --eval-call-sites".into());
         }
-        if options.free.is_some() && options.alloc.is_none() { return Err("--free requires --alloc".into()); }
-        for value in options.alloc.iter().chain(&options.free) { value.validate()?; }
         single.validate()?;
     } else if call_sites && !explicit_entry {
         if !single.regs.is_empty() || !single.buffers.is_empty() || !single.inspect_mem.is_empty()
-            || single.stop_at.is_some() || single.smt_concretize.is_some() || options.alloc.is_some() || options.free.is_some() {
+            || single.stop_at.is_some() || single.smt_concretize.is_some() || single.alloc.is_some() || single.free.is_some() {
             return Err("single-run input, observation and allocator options require --entry".into());
         }
         if index.is_none() { return Err("--eval-call-sites requires --index".into()); }
@@ -1852,7 +1891,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     } else if call_sites {
         self::batch(&image, index.as_mut().expect("validated index option"), &batch)?
     } else {
-        single_run(&image, index.as_mut(), &single, options)?
+        self::single(&image, index.as_mut(), &single)?
     };
     if let Some((path, mut overlay)) = overlay
         && record_overlay(&mut overlay, &result)?

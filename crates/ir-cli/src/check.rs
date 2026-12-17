@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use arch_common::Lifter;
+use ir_index::{GuestDataAddr, GuestSite, NumericAdmission, NumericRejection, overlay::PcSelector};
 use arch_gba::{AAPCS, Gba, THUMB};
 use arch_mips::{O32, Vr4300};
 use serde_json::{Value, json};
@@ -179,7 +180,7 @@ pub(super) enum Operand2<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ElfRoot<'a> { Symbol(&'a str), Entry(u64) }
+pub(crate) enum ElfRoot<'a> { Symbol(&'a str), Entry(GuestSite) }
 
 /// An automatic selector retains its spelling until the image-specific resolver
 /// decides whether the text denotes a valid PC or an exact project name.
@@ -191,10 +192,12 @@ impl<'a> From<&'a str> for BoundRoot<'a> {
 }
 
 impl<'a> BoundRoot<'a> {
-    fn executable(self) -> ElfRoot<'a> {
+    fn executable(self, abi: &arch_common::Abi<'_>) -> Result<ElfRoot<'a>, String> {
         match self {
-            Self::Auto(text) => explicit_pc(text).map_or(ElfRoot::Symbol(text), ElfRoot::Entry),
-            Self::Explicit(root) => root,
+            Self::Auto(text) if text.starts_with("0x") || text.starts_with("0X") =>
+                guest_site(abi, text).map(ElfRoot::Entry),
+            Self::Auto(text) => Ok(ElfRoot::Symbol(text)),
+            Self::Explicit(root) => Ok(root),
         }
     }
 }
@@ -202,7 +205,7 @@ impl<'a> BoundRoot<'a> {
 enum Source<'a> {
     Ir(Option<&'a Path>),
     Real { checkout: Option<PathBuf>, root: ElfRoot<'a>, project: Option<&'a Path> },
-    N64 { rom: &'a Path, entry: &'a str, project: Option<&'a Path>, aligned: bool },
+    N64 { rom: &'a Path, entry: ir_index::GuestCodePc, project: Option<&'a Path>, aligned: bool },
     Executable { kind: Kind, path: &'a Path, root: ElfRoot<'a>, base: Option<u64>, assume_default_mxcsr: bool },
     Bound { image: &'a Image, root: BoundRoot<'a>, aligned: bool, mxcsr: bool },
 }
@@ -214,7 +217,7 @@ impl Source<'_> {
             Self::Real { .. } => Some(&AAPCS),
             Self::N64 { .. } => Some(&O32),
             Self::Executable { kind, .. } => Some(kind.target().abi()),
-            Self::Bound { image, .. } => Some(image_abi(image)),
+            Self::Bound { image, .. } => Some(image.abi()),
         }
     }
 
@@ -232,18 +235,14 @@ impl Source<'_> {
     }
 }
 
-fn image_abi(image: &Image) -> &'static arch_common::Abi<'static> {
-    match image {
-        Image::Real { .. } => &AAPCS,
-        Image::N64 { .. } => &O32,
-        Image::Elf(_) => Kind::Elf.target().abi(),
-        Image::Pe(_) => Kind::Pe.target().abi(),
-    }
+fn guest_site(abi: &arch_common::Abi<'_>, text: &str) -> Result<GuestSite, String> {
+    GuestSite::resolve(abi, PcSelector::parse(text).ok_or_else(|| format!("invalid PC {text:?}"))?)
 }
 
-fn explicit_pc(text: &str) -> Option<u64> {
-    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
-    u64::from_str_radix(hex, 16).ok()
+fn entry_site(abi: &arch_common::Abi<'_>, text: &str) -> Result<GuestSite, String> {
+    if text.starts_with("0x") || text.starts_with("0X") { return guest_site(abi, text); }
+    let pc = text.parse().map_err(|_| format!("bad entry {text:?}"))?;
+    GuestSite::resolve(abi, PcSelector { pc, context: None })
 }
 
 #[derive(Clone, Copy)]
@@ -309,7 +308,7 @@ impl Subject<'_, '_> {
     pub(super) fn resolve_query_block(&self, text: &str, abi: &arch_common::Abi<'_>) -> Result<BlockId, String> {
         let function = self.prepared.function();
         if text.starts_with("0x") {
-            return pc_site(&self.provenance, self.prepared.facts(), ir_index::trace::Code(number(text, "PC")?, None)).map(|(block, _)| block);
+            return pc_site(&self.provenance, self.prepared.facts(), guest_site(abi, text)?).map(|(block, _)| block);
         }
         let frame = if text == "return" && self.prepared.frame().is_none() {
             Some(ir_analysis::frame::recover_with_contract(function, abi, FrameContract::StrictFlatMemory)?)
@@ -512,7 +511,7 @@ fn run_prepared(options: &Options<'_>, out: &mut impl Write) -> Result<ReportSta
         }
         Source::Ir(None) => unreachable!("inline IR is already parsed"),
         Source::N64 { rom, entry, project, aligned } => {
-            let root = crate::n64::check_root(rom, entry, *project, *aligned, discovery_limits(true))?;
+            let root = crate::n64::check_root(rom, *entry, *project, *aligned, discovery_limits(true))?;
             with_n64_subject(options, root, None, |subject| report(out, options, subject))
         }
         Source::Executable { kind, path, root, base, assume_default_mxcsr } => {
@@ -630,20 +629,22 @@ impl Default for BoundOptions {
 }
 
 impl BoundImage<'_, '_> {
-    pub(super) fn abi(&self) -> &'static arch_common::Abi<'static> { image_abi(self.image) }
+    pub(super) fn abi(&self) -> &'static arch_common::Abi<'static> { self.image.abi() }
 
     /// The arithmetic lifter uses concrete loader bytes, not the static
     /// import model. Compute this once, outside the per-function budget.
-    pub(super) fn audit_admission(&self, boot: Option<&VerifiedBoot<'_>>) -> Result<Option<ir_index::ImageAdmission>,String> {
-        Ok(match self.image {
+    pub(super) fn audit_admission<'a>(&self, index: &'a ir_index::Index, boot: Option<&VerifiedBoot<'_>>) -> NumericAdmission<'a> {
+        let placement = boot.map_or_else(|| self.image.placement(), |b| b.placement);
+        ir_index::AdmissionCapabilities::numeric(index, placement, false, ir_index::MxcsrAssumption::Checked, || match self.image {
             Image::Elf(image) => LoadedExecutable::Elf(image).admission(None,&crate::eval::concrete_readonly(self.image)),
             Image::Pe(image) => LoadedExecutable::Pe(image).admission(None,&crate::eval::concrete_readonly(self.image)),
             Image::Real { .. } => {
-                let cartridge = self.cartridge.ok_or("numeric facts require a matched cartridge ELF and ROM")?;
+                let cartridge = self.cartridge.ok_or(NumericRejection::MissingMatchedElf)?;
                 Some(cartridge_admission(cartridge,cartridge.readonly()))
             }
-            Image::N64 { .. } => boot.filter(|b| !b.spans.is_empty()).map(|b| b.admission),
-        })
+            // A verified mutable boot mapping has code evidence but no immutable spans.
+            Image::N64 { .. } => boot.map(|b| b.admission),
+        }.ok_or(NumericRejection::MissingConcreteEvidence))
     }
 
     pub(super) fn check(&self, out: &mut impl Write, root: BoundRoot<'_>, (flag, query): (&str, &str),
@@ -667,10 +668,12 @@ impl BoundImage<'_, '_> {
     }
 
     /// Keep discovery and all projections for an index prefix on one allowance.
-    pub(super) fn with_budget<T>(&self, entry: Address, settings: BoundOptions, budget: &SolverBudget,
+    pub(super) fn with_budget<T>(&self, entry: ir_index::GuestCodePc, settings: BoundOptions, budget: &SolverBudget,
         boot: Option<&VerifiedBoot<'_>>,
         use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
     ) -> Result<T, String> {
+        let code = entry;
+        let entry = code.address();
         let thumb = matches!(self.image, Image::Real { .. }) && entry.context == arch_gba::THUMB;
         let root = format!("{:#x}", entry.pc | u64::from(thumb));
         let options = self.options(root.as_str().into(), settings, budget)?;
@@ -696,7 +699,7 @@ impl BoundImage<'_, '_> {
         }
         if let Image::N64 { image, .. } = self.image {
             let root = crate::n64::check_loaded_root(
-                image, &root, self.project_data, options.source.aligned(), discovery_limits(true), false, boot,
+                image, code, self.project_data, options.source.aligned(), discovery_limits(true), false, boot,
             )?;
             return with_n64_subject(&options, root, boot, use_subject);
         }
@@ -717,6 +720,10 @@ impl BoundImage<'_, '_> {
         if inline_depth != 0 && (self.project_data.is_some() || !matches!(self.image, Image::Real { .. })) {
             return Err("inlining requires a cartridge image without a project".into());
         }
+        let root = match (self.image, root) {
+            (Image::N64 { .. }, BoundRoot::Auto(text)) => BoundRoot::Explicit(crate::n64::automatic(text, self.project_data)?),
+            _ => root,
+        };
         Ok(Options {
             caller_index: None, source: Source::Bound { image: self.image, root, aligned, mxcsr },
             queries: Vec::new(), limits, budget: Some(budget), replay_steps: Some(replay_steps), emit_ir: false, json: false,
@@ -730,8 +737,8 @@ impl BoundImage<'_, '_> {
     ) -> Result<T, String> {
         let Source::Bound { root, mxcsr, aligned, .. } = options.source else { unreachable!("bound source") };
         match self.image {
-            Image::Elf(image) => with_loaded_executable(options, root.executable(), mxcsr, LoadedExecutable::Elf(image), (phase, self.project_data), use_subject),
-            Image::Pe(image) => with_loaded_executable(options, root.executable(), mxcsr, LoadedExecutable::Pe(image), (phase, self.project_data), use_subject),
+            Image::Elf(image) => with_loaded_executable(options, root.executable(self.abi())?, mxcsr, LoadedExecutable::Elf(image), (phase, self.project_data), use_subject),
+            Image::Pe(image) => with_loaded_executable(options, root.executable(self.abi())?, mxcsr, LoadedExecutable::Pe(image), (phase, self.project_data), use_subject),
             Image::Real { digest, .. } => {
                 let cartridge = self.cartridge.ok_or("guest analysis requires a matched cartridge ELF and ROM")?;
                 let fallback_image;
@@ -742,7 +749,7 @@ impl BoundImage<'_, '_> {
                 let memory = Memory { readonly, private_stack: options.private_stack, ordinary_ram: options.ordinary_ram };
                 // A receipt's boundary relation does not certify intermediate machine phases.
                 let receipts = self.receipts.filter(|_| !phase);
-                let mut subject = lift_with_receipts(cartridge, root.executable(), memory, options.inline_depth, receipts, false,
+                let mut subject = lift_with_receipts(cartridge, root.executable(self.abi())?, memory, options.inline_depth, receipts, false,
                     LiftMode { receipts: if receipts.is_some() { ReceiptUse::Project } else { ReceiptUse::Check },
                         solver: options.budget.map(|budget| (options.limits, budget)), bounded: true, phase })?;
                 subject.image_sha1 = Some(digest.clone());
@@ -750,7 +757,10 @@ impl BoundImage<'_, '_> {
                 use_subject(&subject)
             }
             Image::N64 { image, .. } => {
-                let BoundRoot::Auto(target) = root else { return Err("N64 requires a raw entry selector".into()); };
+                let target = match root.executable(self.abi())? {
+                    ElfRoot::Entry(site) => site.code(),
+                    ElfRoot::Symbol(name) => crate::n64::project_entry(name, self.project_data)?,
+                };
                 let root = crate::n64::check_loaded_root(image, target, self.project_data, aligned, discovery_limits(true), phase, None)?;
                 with_n64_subject(options, root, None, use_subject)
             }
@@ -797,7 +807,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
         LoadedExecutable::Elf(image) => {
             let entry = match root {
                 ElfRoot::Symbol(name) => executable::elf_symbol(image, name)?,
-                ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
+                ElfRoot::Entry(pc) => executable::code_entry(pc.code(), |pc| image.code_end(pc))?,
             };
             let lifter = crate::elf::analysis_lifter(mxcsr);
             with_executable_subject(options, entry, Kind::Elf.target().abi(), &spans,
@@ -807,7 +817,7 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
         LoadedExecutable::Pe(image) => {
             let entry = match root {
                 ElfRoot::Symbol(name) => executable::pe_symbol(image, name)?,
-                ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
+                ElfRoot::Entry(pc) => executable::code_entry(pc.code(), |pc| image.code_end(pc))?,
             };
             let lifter = crate::pe::analysis_lifter(mxcsr);
             let decoder = PeDecoder::new(image, &spans, &lifter, project)?;
@@ -1001,7 +1011,10 @@ fn lift_with_receipts<'a, 'i>(
     let mut discover = |at, observe| discover_one(&code, at, readonly, (observe, mode.phase), budget.as_mut(), mode.bounded);
     let selection = match selector {
         ElfRoot::Symbol(name) => cartridge.select(&[name.to_owned()], &[], None)?,
-        ElfRoot::Entry(raw) => cartridge.select(&[], &[raw], None)?,
+        ElfRoot::Entry(site) => {
+            let selector = site.selector();
+            cartridge.select(&[], &[selector.pc], selector.context.map(ContextId))?
+        }
     };
     let &[root] = selection.roots.as_slice() else { return Err("select one executable entry".into()); };
     let symbol = selection.names.get(&root).map_or("entry", String::as_str);
@@ -1393,13 +1406,17 @@ fn caller_premise<'a>(index: &'a ir_index::Index, subject: &Subject<'_, '_>, sou
     let mxcsr = matches!(source,Source::Bound { mxcsr:true,.. } | Source::Executable { assume_default_mxcsr:true,.. });
     if subject.boot_mapping.is_some_and(|region|
         contract.memory_regions != [region] || !contract.boot_rodata.is_empty() || contract.admission.readonly_sha256.is_some())
-        || ir_index::AdmissionCapabilities(contract).numeric(subject.placement, source.aligned(),
-            executable::mxcsr(mxcsr), subject.admission).is_err() {
+    {
         return Err("caller-range index mapping or analysis assumptions do not match check".into());
     }
+    let token = match ir_index::AdmissionCapabilities::numeric(index, subject.placement, source.aligned(),
+        executable::mxcsr(mxcsr), || subject.admission.ok_or(NumericRejection::MissingConcreteEvidence)) {
+        NumericAdmission::Admitted(token) => token,
+        NumericAdmission::Withheld(reason) => return Err(format!("caller-range index mapping or analysis assumptions do not match check: {reason}")),
+    };
     let entry = subject.entry.ok_or("caller ranges require a guest entry")?.into();
     let f = index.functions.iter().find(|f| f.entry == entry).ok_or("function absent from caller-range index")?;
-    let ranges = f.caller_ranges.as_ref().ok_or("no observed caller ranges for this entry")?;
+    let ranges = token.callers(f).ok_or("no observed caller ranges for this entry")?;
     Ok(CallerPremise { ranges, scope: if ranges.callers_closed { "closed_callers" } else { "observed_callers_only" },
         entry, image_sha1: &contract.sha1, contracts_sha256: ir_index::display::contracts_sha256(&index.header).map_err(|e|e.to_string())?,
         declared_callers:f.declared_callers, proved_receipt_callers:f.proved_receipt_callers })
@@ -1441,10 +1458,9 @@ fn report(out: &mut impl Write, options: &Options<'_>, subject: &Subject<'_, '_>
             ElfRoot::Symbol(s) => json!(s), ElfRoot::Entry(_) => resolved_pc(),
         };
         let entry = match &options.source {
-            Source::Bound { image: Image::N64 { .. }, root: BoundRoot::Auto(entry), .. } | Source::N64 { entry, .. } =>
-                if crate::n64::address(entry).is_ok() { resolved_pc() } else { json!(entry) },
+            Source::N64 { .. } => resolved_pc(),
             Source::Real { root, .. } | Source::Executable { root, .. } => show(*root),
-            Source::Bound { root, .. } => show(root.executable()),
+            Source::Bound { image, root, .. } => show(root.executable(image.abi())?),
             Source::Ir(_) => unreachable!("guest source"),
         };
         (json!({"kind":kind,"sha1":subject.image_sha1}), entry, isa)
@@ -1656,8 +1672,10 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
         let (mut line, mut result) = match query {
             Query::Reach(at_text) => {
                 let (at, site) = if at_text.starts_with("0x") {
-                    let pc = number(at_text, "PC")?;
-                    let (at, site) = pc_site(&subject.provenance, facts, ir_index::trace::Code(pc, None))?;
+                    let abi = options.source.abi().ok_or("standalone IR has no machine PC provenance")?;
+                    let selector = guest_site(abi, at_text)?;
+                    let pc = selector.code().address().pc;
+                    let (at, site) = pc_site(&subject.provenance, facts, selector)?;
                     if aligned { check_alignment_at(&scope, [site])?; }
                     if let Some(d) = &mut data { d["pc"] = json!(format!("{pc:#x}")); }
                     (at, site)
@@ -1871,7 +1889,7 @@ fn report_queries(out: &mut impl Write, options: &Options<'_>, subject: &Subject
             Query::DependsOn(at_text, value_text, input_text) => {
                 let at = block(at_text)?;
                 let (output, shown) = resolve(at, value_text)?;
-                let input = dependence_input(names, arch, function, input_text)?;
+                let input = dependence_input(names, &options.source, function, input_text)?;
                 let input_reg = if let dep::Input::Register(reg, _) = input { Some(reg) } else { None };
                 let width = if let dep::Input::Register(reg, _) = input {
                     arch.and_then(|isa| isa.register(reg)).map(|r| r.width)
@@ -2108,11 +2126,11 @@ fn append_reachability(
 }
 
 pub(super) fn pc_site(provenance: &Provenance, facts: &ir_analysis::value::ValueAnalysis,
-    selector: ir_index::trace::Code) -> Result<(BlockId, Site), String> {
-    let pc = selector.0;
+    selector: GuestSite) -> Result<(BlockId, Site), String> {
+    let pc = selector.code().address().pc;
     let mut matching = BTreeMap::new();
     for (&site, bundle) in provenance {
-        if !bundle.iter().any(|source| selector.matches(source.address.into())) { continue; }
+        if !bundle.iter().any(|source| selector.matches(source.address)) { continue; }
         let at = match site { Site::Inst(at, _) | Site::Term(at) => at };
         // Site orders instructions before terminators; keep the earliest within a block.
         matching.entry(at).or_insert(site);
@@ -2319,7 +2337,7 @@ fn reach_seed(options: &Options<'_>, subject: &Subject<'_, '_>, target: &str, w:
 pub(super) fn replay_seed(subject: &Subject<'_, '_>, abi: &arch_common::Abi<'_>, target: &str,
     witness: &Witness, max_steps: usize) -> Result<(), String> {
     let site = if target.starts_with("0x") {
-        pc_site(&subject.provenance, subject.prepared.facts(), ir_index::trace::Code(number(target, "PC")?, None))?.1
+        pc_site(&subject.provenance, subject.prepared.facts(), guest_site(abi, target)?)?.1
     } else {
         Site::Term(subject.resolve_query_block(target, abi)?)
     };
@@ -2473,6 +2491,13 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
             _ => return Err(format!("unknown option {flag:?}; try custom-ir help check")),
         }
     }
+    if caller_index.is_some() && !use_ranges {
+        return Err("--index requires --use-caller-ranges (image-backed --reach or --bounds only)".into());
+    }
+    if use_ranges && (caller_index.is_none() || ir.is_some() || !(real || rom.is_some() || executable.is_some())
+        || queries.is_empty() || queries.iter().any(|(q, _)| !matches!(*q, "--reach" | "--bounds"))) {
+        return Err("--use-caller-ranges requires --index INDEX and image-backed --reach or --bounds".into());
+    }
     if let Some(path) = real_dir {
         if dir.as_ref().is_some_and(|checkout| *checkout != path) {
             return Err("conflicting image directories for --real DIR and --checkout DIR".into());
@@ -2489,15 +2514,14 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
         if ir.is_some() || real || symbol.is_some() || dir.is_some() || summaries.is_some() || inline_depth != 0 || executable.is_some() {
             return Err("--n64 cannot combine GBA, ELF, PE or IR options".into());
         }
-        Source::N64 { rom, entry: entry.ok_or("--n64 needs --entry")?, project, aligned }
+        Source::N64 { rom, entry: crate::n64::address(entry.ok_or("--n64 needs --entry")?)?, project, aligned }
     } else if let Some((kind, path)) = executable {
         if ir.is_some() || real || dir.is_some() || summaries.is_some() || inline_depth != 0 || project.is_some() || aligned {
             return Err(format!("{} cannot combine GBA, N64 or IR options, --callee-summary or --inline-depth", kind.option()));
         }
         let root = match (symbol, entry) {
             (Some(symbol), None) => ElfRoot::Symbol(symbol),
-            (None, Some(s)) => ElfRoot::Entry(s.strip_prefix("0x").map_or_else(|| s.parse(), |hex| u64::from_str_radix(hex, 16))
-                .map_err(|_| format!("bad entry {s:?}"))?),
+            (None, Some(s)) => ElfRoot::Entry(entry_site(kind.target().abi(), s)?),
             _ => return Err(format!("{} requires one --symbol NAME or --entry ADDR", kind.option())),
         };
         Source::Executable { kind, path, root, base, assume_default_mxcsr }
@@ -2518,8 +2542,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
         (None, true, Some(symbol)) => Source::Real { checkout: dir, root: ElfRoot::Symbol(symbol), project },
         (None, true, None) => {
             let s = entry.ok_or("--real requires --symbol NAME or --entry ADDR")?;
-            let raw = s.strip_prefix("0x").map_or_else(||s.parse(),|hex|u64::from_str_radix(hex,16)).map_err(|_|format!("bad entry {s:?}"))?;
-            Source::Real { checkout:dir,root:ElfRoot::Entry(raw), project }
+            Source::Real { checkout:dir,root:ElfRoot::Entry(entry_site(&AAPCS, s)?), project }
         }
         _ => return Err("choose one input: --ir FILE, or --real --symbol NAME".into()),
         }
@@ -2544,10 +2567,6 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     }
     if telemetry.is_some() && !synthesize { return Err("--tactic-telemetry requires --synthesize".into()); }
     let replay_steps = Some(replay_steps.unwrap_or(DEFAULT_REPLAY_STEPS));
-    if caller_index.is_some() != use_ranges || use_ranges && (matches!(source, Source::Ir(_)) || queries.is_empty()
-        || queries.iter().any(|(q,_)| !matches!(*q,"--reach" | "--bounds"))) {
-        return Err("--use-caller-ranges requires --index INDEX and image-backed --reach or --bounds".into());
-    }
     Ok(Some((Options { caller_index: caller_index.map(CallerSource::Archive), source, queries: Vec::new(), limits, budget: None, replay_steps, emit_ir, seed, require_reachable,
         json, private_stack, ordinary_ram, inline_depth, summaries, synthesize, telemetry }, queries)))
 }
@@ -2686,11 +2705,16 @@ fn site(text: &str) -> Result<(&str, &str), String> {
     text.split_once(':').ok_or_else(|| format!("expected BLOCK:%VALUE..., got {text:?}"))
 }
 
-fn dependence_input(names: Option<&Names>, arch: Option<&dyn Lifter>, f: &Function, text: &str) -> Result<dep::Input, String> {
+fn dependence_input(names: Option<&Names>, source: &Source<'_>, f: &Function, text: &str) -> Result<dep::Input, String> {
+    let arch = source.arch();
     if let Some(memory) = text.strip_prefix("mem:") {
         let (address, bytes) = memory.split_once(':').ok_or("expected mem:ADDR:BYTES")?;
         let address = number(address, "memory address")?;
         let bytes = u8::try_from(positive(bytes, "memory byte count")?).map_err(|_| "memory byte count is out of range")?;
+        let address = match source.abi() {
+            Some(abi) => GuestDataAddr::span(abi, address, bytes.into())?.get(),
+            None => address,
+        };
         return Ok(dep::Input::Memory { address, bytes });
     }
     let (name, bits) = if let Some((name, range)) = text.split_once('[') {

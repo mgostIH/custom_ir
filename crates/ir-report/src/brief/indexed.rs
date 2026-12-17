@@ -271,23 +271,34 @@ pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Addres
         if site.targets.len() > 4 { write!(out, " …")?; }
         writeln!(out)?;
         for writer in site.evidence.writers.iter().take(4) {
-            write!(out, "      store candidate {} by {} snapshot bb{}.{}",
-                Addr(writer.target.into()), Addr(writer.function.into()), writer.block, writer.instruction)?;
+            if let Some(slot) = site.evidence.slot {
+                let Some(table) = slot.table(writer.base) else {
+                    writeln!(out, "      invalid table placement for slot {:#x}", writer.base)?;
+                    continue;
+                };
+                write!(out, "      slot candidate {} from table {} stored by ", Addr(writer.target.into()), address(input, table))?;
+            } else {
+                write!(out, "      store candidate {} by ", Addr(writer.target.into()))?;
+            }
+            write!(out, "{} snapshot bb{}.{}", Addr(writer.function.into()), writer.block, writer.instruction)?;
             if let Some(source) = writer.source { write!(out, " @{}", Addr(source.into()))?; }
-            if site.writer_uses_shape_offset() {
+            if site.evidence.slot.is_some() {
+                write!(out, "; read at slot {}", address(input, writer.base))?;
+            } else if site.writer_uses_shape_offset() {
                 write!(out, " writing shape field {:+#x}", writer.base as i64)?;
             } else {
                 write!(out, " writing {}", address(input, writer.base))?;
+                if writer.stride != 0 { write!(out, " stride={}B", writer.stride)?; }
+                if let Some(reg) = writer.parameter { write!(out, " from caller-supplied register {reg}")?; }
             }
-            if writer.stride != 0 { write!(out, " stride={}B", writer.stride)?; }
-            if let Some(reg) = writer.parameter { write!(out, " from caller-supplied register {reg}")?; }
             if !writer.conditions.is_empty() { write!(out, " {}", writer.conditions)?; }
             writeln!(out)?;
         }
-        if site.evidence.writers.len() > 4 || site.evidence.writers_truncated {
-            writeln!(out, "      writer witnesses shown: {} of {} retained{}",
-                site.evidence.writers.len().min(4), site.evidence.writers.len(),
-                if site.evidence.writers_truncated { " (budget capped)" } else { "" })?;
+        if site.evidence.writers.len() > 4 || !site.evidence.full_writer_inventory() {
+            write!(out, "      writer witnesses shown: {} of {} retained",
+                site.evidence.writers.len().min(4), site.evidence.writers.len())?;
+            site.evidence.write_limits(out)?;
+            writeln!(out)?;
         }
     }
     Ok(())

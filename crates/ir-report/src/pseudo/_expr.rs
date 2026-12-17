@@ -4,11 +4,15 @@ use ir_core::ast::*;
 pub(super) enum Rewrite<'a> {
     Multiply(&'a Operand, Bits),
     MxcsrRounding(&'a Operand),
+    EntryStack(i64),
 }
 
 impl<'a> Rewrite<'a> {
-    pub(super) fn operand(&self) -> &'a Operand {
-        match self { Self::Multiply(base, _) | Self::MxcsrRounding(base) => base }
+    pub(super) fn operand(&self) -> Option<&'a Operand> {
+        match self {
+            Self::Multiply(base, _) | Self::MxcsrRounding(base) => Some(base),
+            Self::EntryStack(_) => None,
+        }
     }
 }
 
@@ -146,7 +150,7 @@ mod tests {
         let values = Values::new(body);
         match shift_add(&values, body.blocks[0].insts.last()?)? {
             Rewrite::Multiply(base, factor) => Some((base, factor)),
-            Rewrite::MxcsrRounding(_) => unreachable!(),
+            Rewrite::MxcsrRounding(_) | Rewrite::EntryStack(_) => unreachable!(),
         }
     }
 

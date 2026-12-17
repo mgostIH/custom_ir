@@ -775,6 +775,14 @@ mod tests {
         assert_eq!(trace.edges_at(Pc(0,at.1),at).count(),0);
         assert_eq!(trace.edges_at(at,at).next().expect("edge").0.vptr,Some(0xffff_ffff_8000_6000));
         assert_eq!(trace.vptr_samples[&8][0].vptr,Vptr::Module(0xffff_ffff_8000_6000));
+        let raw = text.replace("0xffffffff803ff000", "0x803ff000").replace("0xffffffffffffffff", "0x803ff004");
+        let parsed = load(&raw).expect("raw arguments");
+        let sample = &parsed.call_samples[&0x8000_4200][0];
+        assert_eq!(sample.regs["$sp"], 0x803f_f000);
+        assert_eq!(sample.return_reg, Some(0x803f_f004));
+        let rvas = Trace::parse_rvas(&raw.replace("\"module_base\"", "\"arch\":\"mips\",\"module_base\"")).expect("raw RVAs");
+        assert_eq!(rvas.code(0x8000_4200, None).0, 0x8000_4200);
+        assert_eq!(rvas.vptr_samples[&8][0].vptr, Vptr::Module(0x8000_6000));
         assert!(Code::selector("mips",0x1_8000_4200).is_err());
         assert!(load(&text.replace("0x80004200","0x180004200")).is_err());
     }

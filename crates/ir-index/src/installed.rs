@@ -142,7 +142,7 @@ impl IndirectRecord {
         let slot = e.slot?.offset;
         let &[target] = self.targets.as_slice() else { return None };
         if self.kind != SiteKind::ComputedCall || self.origin == SiteOrigin::Constant || self.completeness != Completeness::Corroborated
-            || e.writers_truncated || e.derivation != Some(TargetDerivation::All) { return None; }
+            || !e.full_writer_inventory() || e.derivation != Some(TargetDerivation::All) { return None; }
         let table = match (e.linked_table, e.linked_exports.as_slice(), e.writers.as_slice()) {
             (Some(table), [], []) => table,
             (None, [link], []) => link.stamp.table,
@@ -328,7 +328,7 @@ impl FunctionSummary {
             }
             if site.completeness != Completeness::Corroborated || e.derivation != Some(TargetDerivation::All)
                 || site.reason.as_deref() != Some(REASON) || e.fresh.is_some() || c.fresh_unaliased || e.linked_table.is_some()
-                || e.writers_truncated || dispatch::slot_index(slot.offset,bits).is_none() || stamp.stack_frame && !c.stack_frame
+                || !e.full_writer_inventory() || dispatch::slot_index(slot.offset,bits).is_none() || stamp.stack_frame && !c.stack_frame
                 || (stamp.open_call_preservation || !load.crossings.is_empty()) && !c.open_call_preservation
                 || load.crossings.len() > 32
                 || c.observed_vptr_stability == load.crossings.is_empty() || c.observed_vptr_stability && !contract.assumptions.observed_vptr_stability

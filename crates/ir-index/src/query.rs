@@ -81,24 +81,49 @@ pub(super) struct QueryOptions<'a> {
     pub(super) atlas: Option<&'a objects::Atlas>,
     /// Print structured query output instead of its text view.
     pub(super) json: bool,
+    pub(super) stats_top_globals: Option<usize>,
     pub(super) image: Option<&'a crate::display::ImageReader<'a>>,
     pub(super) overlay: Option<&'a Overlay>,
     pub(super) trace: Option<&'a crate::trace::Trace>,
 }
 
-pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
-    match option {
-        "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown" | "--list-functions"
-        | "--field-accesses" | "--field-deps" | "--layout" | "--touches"
-        | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--open-breakdown" | "--indirect-tables" => true,
-        "--who-touches" => witnesses.selector_breakdown,
-        _ => false,
-    }
+// Keep conditional modes with their prerequisites in both validation and diagnostics.
+fn json_queries(selector_breakdown: bool) -> impl Iterator<Item = (&'static str, bool)> {
+    ["--function", "--list-functions", "--address", "--symbol", "--find", "--explain-unknown",
+        "--field-accesses", "--field-writers", "--field-deps", "--layout", "--touches", "--xrefs",
+        "--refs-from", "--call-sites", "--global-struct", "--open-breakdown", "--indirect-tables",
+        "--stats", "--top-globals"].into_iter().map(|flag| (flag, true))
+        .chain([("--who-touches", selector_breakdown)])
 }
 
+pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
+    json_queries(witnesses.selector_breakdown).any(|(flag, allowed)| flag == option && allowed)
+}
+
+pub(super) fn json_requirement() -> String {
+    let mut message = String::from("--format json requires ");
+    for (flag, unconditional) in json_queries(false) {
+        if unconditional {
+            message.push_str(flag);
+            message.push_str(", ");
+        } else {
+            message.push_str("or ");
+            message.push_str(flag);
+            message.push_str(" with --selector-breakdown");
+        }
+    }
+    message
+}
+
+pub(super) const WITNESS_QUERIES: &[&str] = &["--who-touches", "--global-struct", "--indirect-sites",
+    "--indirect-tables", "--transitive-effects", "--call-paths", "--open-breakdown", "--xrefs"];
+
 pub(super) fn supports_witness_limit(option: &str) -> bool {
-    matches!(option, "--who-touches" | "--global-struct" | "--indirect-sites" | "--indirect-tables"
-        | "--transitive-effects" | "--call-paths" | "--open-breakdown" | "--xrefs")
+    WITNESS_QUERIES.contains(&option)
+}
+
+pub(super) fn top_count(arg: Option<&str>) -> Result<usize, &'static str> {
+    arg.map_or(Ok(20), str::parse).map_err(|_| "--top-globals expects a nonnegative decimal limit")
 }
 
 impl Index {
@@ -128,9 +153,18 @@ impl Index {
         let required = || arg.filter(|s| !s.is_empty()).ok_or_else(|| format!("{option} requires a query argument"));
         if option == "--address" && let Some(overlay) = names.sidecar {
             let value = required()?;
-            if let Some(selector) = self.resolve_global_point(&names, value)?
+            let literal = value.starts_with(|c: char| c.is_ascii_digit()).then(|| hex_address(value)).flatten();
+            let selector = match literal {
+                Some(raw) => Some(Selector::Address(self.reference_address(&names, raw)?)),
+                None if value.contains("/ctx") && overlay::parse_pc(value).is_some()
+                    || !self.matching_functions(&names, value, NameTier::Exact).is_empty() => None,
+                None => self.resolve_global_point(&names, value)?,
+            };
+            if let Some(selector) = selector
                 && let Some(note) = overlay.global(selector.start())
-                && self.select_function(&names, value, names.indexed_functions()).is_err_and(|e| e.starts_with("no indexed function"))
+                && !self.presentation_symbols().any(|(_, pc)| pc.1 == selector.start())
+                && !names.function_entries().any(|pc| pc.1 == selector.start())
+                && !overlay.functions.keys().any(|key| overlay::parse_pc(key).is_some_and(|pc| pc.1 == selector.start()))
             {
                 if options.json {
                     serde_json::to_writer(&mut out, &serde_json::json!({"address": selector.start(), "overlay_global": note}))
@@ -196,16 +230,24 @@ impl Index {
             "--xrefs" => self.xrefs(&names, required()?, options.json, options.witnesses, &mut out),
             "--refs-from" => self.refs_from(&names, required()?, options.json, &mut out),
             "--call-sites" => self.call_sites(&names, required()?, options.json, &mut out),
-            "--top-globals" => {
-                let count = arg.map_or(Ok(20), str::parse::<usize>).map_err(|_| "--top-globals expects a nonnegative decimal limit")?;
-                let layouts = globals::synthesize(self)?;
-                top_globals(&names, &self.symbol_names(), &layouts, count, &mut out)
-            }
-            "--stats" => {
-                if arg.is_some() {
-                    return Err("--stats takes no argument".into());
+            "--stats" | "--top-globals" => {
+                let mut report = serde_json::Value::Null;
+                if options.json { report = serde_json::json!({}); }
+                let count = if option == "--stats" {
+                    if arg.is_some() { return Err("--stats takes no argument".into()); }
+                    self.stats(&globals::census_layouts(self)?, options.json.then_some(&mut report), &mut out)
+                        .map_err(|e| e.to_string())?;
+                    options.stats_top_globals
+                } else { Some(top_count(arg)?) };
+                if let Some(count) = count {
+                    let layouts = globals::synthesize(self)?;
+                    top_globals(&names, &self.symbol_names(), &layouts, count, options.json.then_some(&mut report), &mut out)
+                        .map_err(|e| e.to_string())?;
                 }
-                self.stats(&globals::census_layouts(self)?, &mut out)
+                if options.json {
+                    crate::display::write_address_json(&mut out, &report).map_err(|e| e.to_string())?;
+                    writeln!(out)
+                } else { Ok(()) }
             }
             "--unknown-causes" => {
                 if arg.is_some() {
@@ -329,7 +371,9 @@ impl Index {
                 .chain(imports().map(|(pc, _)| pc))
                 .filter(|pc| pc.1 == addr).collect()
         };
-        select_entry(&self.header, value, |name, tier| self.matching_functions(names, name, tier), addresses, |pc| {
+        let material = |pc| functions.contains_key(&pc) || self.presentation_symbols().any(|(_, entry)| entry == pc)
+            || names.function_entries().any(|entry| entry == pc) || names.sidecar.is_some_and(|o| o.function(pc).is_some());
+        select_entry(self, value, |name, tier| self.matching_functions(names, name, tier), addresses, material, |pc| {
             FnName(names, functions.get(&pc).copied(), pc).to_string()
         })
     }
@@ -418,10 +462,11 @@ impl Index {
                     if !writer.conditions.is_empty() { write!(out, " {}", writer.conditions)?; }
                     writeln!(out)?;
                 }
-                if site.evidence.writers.len() > opts.limit() || site.evidence.writers_truncated {
-                    writeln!(out, "  writer witnesses shown: {} of {} retained{}",
-                        site.evidence.writers.len().min(opts.limit()), site.evidence.writers.len(),
-                        if site.evidence.writers_truncated { " (budget capped)" } else { "" })?;
+                if site.evidence.writers.len() > opts.limit() || !site.evidence.full_writer_inventory() {
+                    write!(out, "  writer witnesses shown: {} of {} retained",
+                        site.evidence.writers.len().min(opts.limit()), site.evidence.writers.len())?;
+                    site.evidence.write_limits(out)?;
+                    writeln!(out)?;
                 }
             }
         }
@@ -584,7 +629,29 @@ impl Index {
     }
 
     fn resolve_global_point(&self, names: &Names<'_>, value: &str) -> Result<Option<Selector>, String> {
-        Ok(self.resolve_named_global(names, value)?.or_else(|| address(&self.header, value).map(Selector::Address)))
+        if let Some(named) = self.resolve_named_global(names, value)? { return Ok(Some(named)); }
+        hex_address(value).map(|raw| self.reference_address(names, raw).map(Selector::Address)).transpose()
+    }
+
+    fn ambiguous_data_literal(&self, raw: u64) -> Option<&'static Abi<'static>> {
+        let abi = self.header.guest_abi()?;
+        let arch_common::PointerDisplacement::SignExtended(word) = abi.pointer_displacement else { return None };
+        let half = 1u64 << (word.bits() - 1);
+        (half..half.wrapping_neg()).contains(&raw).then_some(abi)
+    }
+
+    pub(crate) fn needs_data_evidence(&self, selector: &str) -> bool {
+        let value = selector.strip_prefix("global:").unwrap_or(selector);
+        hex_address(value).and_then(|raw| self.ambiguous_data_literal(raw)).is_some()
+    }
+
+    fn reference_address(&self, names: &Names<'_>, raw: u64) -> Result<u64, String> {
+        // An archived address can be a native arithmetic result, including
+        // bytes outside the ABI pointer domain. Only interpret a guest
+        // literal when no material evidence gives the raw spelling meaning.
+        let Some(abi) = self.ambiguous_data_literal(raw) else { return Ok(raw) };
+        if self.known_reference_address(names, raw) { return Ok(raw); }
+        crate::GuestDataAddr::resolve(abi, raw).map(crate::GuestDataAddr::get)
     }
 
     fn resolve_named_global(&self, names: &Names<'_>, value: &str) -> Result<Option<Selector>, String> {
@@ -633,7 +700,7 @@ impl Index {
         Ok(None)
     }
 
-    fn stats(&self, layouts: &[Layout<'_>], out: &mut impl Write) -> io::Result<()> {
+    fn stats(&self, layouts: &[Layout<'_>], json: Option<&mut serde_json::Value>, out: &mut impl Write) -> io::Result<()> {
         let mut blocks = 0u64;
         let mut ops = 0u64;
         let mut returns = 0u64;
@@ -663,9 +730,45 @@ impl Index {
         let mut without_pc = 0;
         let mut initial_data_sites = 0;
         let (mut initial_abi_sites, mut initial_abi_edges) = (0, 0);
+        let (mut returning, mut facts, mut fixed) = (0, 0, 0);
+        let (mut evidenced, mut registers, mut constant, mut incomplete) = (0, 0, 0, 0);
+        let (mut partial_types, mut unmodeled, mut guarded) = (0, 0, 0);
+        let (mut modes, mut closed_modes) = (0, 0);
+        let (mut origins, mut origin_registers, mut places) = (0, 0, 0);
+        let (mut scoped, mut legacy, mut uses) = (0, 0, 0);
+        let (mut declared, mut declared_here, mut declared_callers) = (0, 0, 0);
+        let (mut receipts, mut receipt_here, mut receipt_callers) = (0, 0, 0);
         let (mut mxcsr_functions, mut mxcsr_sites, mut unmodeled_functions) = (0, 0u64, 0);
         for function in &self.functions {
             mxcsr_functions += usize::from(function.mxcsr_guard_sites != 0);
+            partial_types += usize::from(function.partial_types);
+            unmodeled += usize::from(function.unmodeled);
+            guarded += usize::from(function.effects.guarded);
+            if let Some(mode) = function.effects_mode {
+                modes += 1;
+                closed_modes += usize::from(!mode.unknown_read && !mode.unknown_write && !mode.unresolved_indirect);
+            }
+            returning += usize::from(!function.returns.is_empty());
+            facts += function.returns.len();
+            fixed += usize::from(function.returns_mode.is_some());
+            evidenced += usize::from(!function.caller_arguments.is_empty());
+            registers += function.caller_arguments.len();
+            constant += function.caller_arguments.iter()
+                .filter(|a| a.nonconstant_sites == 0 && !a.constants_truncated && a.constants.len() == 1).count();
+            incomplete += usize::from(function.caller_arguments_incomplete);
+            origins += usize::from(!function.return_origins.is_empty());
+            origin_registers += function.return_origins.len();
+            places += function.return_origins.iter().map(|origin| origin.places.len()).sum::<usize>();
+            for claim in &function.return_remainders {
+                if claim.scoped.is_some() { scoped += 1; } else { legacy += 1; }
+            }
+            uses += function.remainder_uses.len();
+            declared += usize::from(function.declared);
+            declared_here += usize::from(function.declared_here);
+            declared_callers += usize::from(function.declared_callers);
+            receipts += usize::from(function.proved_receipt);
+            receipt_here += usize::from(function.proved_receipt_here);
+            receipt_callers += usize::from(function.proved_receipt_callers);
             mxcsr_sites += u64::from(function.mxcsr_guard_sites);
             unmodeled_functions += usize::from(function.unmodeled_here);
             truncated += usize::from(function.delegation_truncated);
@@ -725,9 +828,50 @@ impl Index {
                 delegated_kinds[kind] += 1;
             }
         }
+        let initial_data_edges = indirect.get(&EdgeKind::IndirectInitialData).copied().unwrap_or(0);
+        initial_data_sites += legacy_sites.iter().filter(|(.., kind)| *kind == EdgeKind::IndirectInitialData).count();
+        let census = globals::counts(layouts);
+        if let Some(report) = json {
+            let mut legacy_counts = BTreeMap::<_, usize>::new();
+            for (_, _, kind) in &legacy_sites { *legacy_counts.entry(kind).or_default() += 1; }
+            *report = serde_json::json!({
+                "query":"stats", "image":crate::display::HeaderMetadata::from(&self.header),
+                "functions":self.functions.len(), "failed":failed, "unresolved":unresolved,
+                "blocks":blocks, "ops":ops, "partial_types":partial_types,
+                "unmodeled_here":unmodeled_functions, "unmodeled":unmodeled,
+                "mxcsr_guard_sites":mxcsr_sites, "mxcsr_functions":mxcsr_functions,
+                "direct_calls":direct, "external_calls":external, "machine_returns":returns,
+                "indirect_edges":indirect, "legacy_sites_by_kind":legacy_counts,
+                "indirect_sites":{"total":closed+partial+open,"closed":closed,"partial":partial,"open":open,
+                    "computed_calls":computed,"trampoline_calls":trampolines,"jumps":jumps,"without_pc":without_pc,
+                    "functions_without_inventory":self.functions.len()-inventoried,
+                    "initial_data_sites":initial_data_sites,"initial_abi_sites":initial_abi_sites,"initial_abi_edges":initial_abi_edges},
+                "unknown_callers":unknown_callers, "unknown_calls":unknown_calls,
+                "caller_dead":dead, "caller_dead_known_only":dead_open,
+                "delegation_truncated":truncated,
+                "unknown_reads":unknown_reads,"unknown_writes":unknown_writes
+            });
+            report["globals"] = serde_json::json!({
+                "observed_globals":census.observed_globals,"pointer_cells":census.pointer_cells,
+                "strided_tables":census.strided_tables,"object_labels":self.objects.len(),
+                "observations":{"direct":direct_sites,"pointer":pointer_sites,"strided":strided_sites,
+                    "placed":placed_sites,"multiple_places":may_sites},
+                "delegated":{"reads":delegated.reads,"writes":delegated.writes,"pointer_cells":census.delegated_pointer_cells,
+                    "pointee":delegated_kinds[0],"direct":delegated_kinds[1],"strided":delegated_kinds[2]}
+            });
+            report["evidence"] = serde_json::json!({
+                "return_values":{"functions":returning,"facts":facts,"mode_specific":fixed},
+                "caller_arguments":{"functions":evidenced,"registers":registers,"constant":constant,"incomplete":incomplete},
+                "mode_specific_effects":modes,"closed_mode_effects":closed_modes,"guarded_effects":guarded,
+                "return_origins":{"functions":origins,"registers":origin_registers,"places":places},
+                "remainders":{"scoped":scoped,"legacy":legacy,"uses":uses},
+                "declared":{"functions":declared,"here":declared_here,"callers":declared_callers},
+                "proved_receipts":{"functions":receipts,"here":receipt_here,"callers":receipt_callers}
+            });
+            return Ok(());
+        }
         writeln!(out, "functions: {} (failed {failed}, unresolved {unresolved}); blocks: {blocks}; ops: {ops}", self.functions.len())?;
         writeln!(out, "unmodeled instructions: {unmodeled_functions} functions; MXCSR-control guards: {mxcsr_sites} sites in {mxcsr_functions} functions")?;
-        let partial_types = self.functions.iter().filter(|f| f.partial_types).count();
         writeln!(out, "partial types: {partial_types} functions")?;
         if mxcsr_sites != 0 {
             writeln!(out, "  --assume-default-mxcsr omits these guards under the default-control precondition")?;
@@ -767,14 +911,11 @@ impl Index {
                 edges(EdgeKind::IndirectConstant), edges(EdgeKind::IndirectTable), edges(EdgeKind::IndirectTableRun),
                 edges(EdgeKind::IndirectField), edges(EdgeKind::IndirectParam), edges(EdgeKind::IndirectAbi))?;
         }
-        let initial_data_edges = edges(EdgeKind::IndirectInitialData);
-        initial_data_sites += legacy_sites.iter().filter(|(.., kind)| *kind == EdgeKind::IndirectInitialData).count();
         if initial_data_edges != 0 || initial_data_sites != 0 {
             writeln!(out, "indirect:initial_data: {initial_data_edges} initializer-only edges, {initial_data_sites} sites with writable initial bytes (corroborated, not exhaustive); ABI-conditional: {initial_abi_edges} edges, {initial_abi_sites} sites")?;
         }
         writeln!(out, "functions with unknown callers: {unknown_callers}; unknown calls: {unknown_calls}")?;
         writeln!(out, "caller-dead outputs: {dead} (plus {dead_open} among known callers only)")?;
-        let census=globals::counts(layouts);
         writeln!(out, "observed global layouts: {}; pointer-cell layouts: {}; strided tables: {}; image object/import labels: {}",
             census.observed_globals,census.pointer_cells,census.strided_tables,self.objects.len())?;
         writeln!(out, "observations: direct {direct_sites}, through pointer cells {pointer_sites}, strided {strided_sites} (including strided pointees); \
@@ -785,80 +926,45 @@ impl Index {
             writeln!(out, "delegated coordinates: pointer-cell pointees {}, direct global bytes {}, strided global elements {}",
                 delegated_kinds[0], delegated_kinds[1], delegated_kinds[2])?;
         }
-        let returning = self.functions.iter().filter(|f| !f.returns.is_empty()).count();
-        let evidenced = self.functions.iter().filter(|f| !f.caller_arguments.is_empty()).count();
-        let unmodeled = self.functions.iter().filter(|f| f.unmodeled).count();
         if unmodeled != 0 {
-            let here = self.functions.iter().filter(|f| f.unmodeled_here).count();
-            writeln!(out, "functions holding an instruction the lifter does not model: {here} in their own body, {unmodeled} counting \
+            writeln!(out, "functions holding an instruction the lifter does not model: {unmodeled_functions} in their own body, {unmodeled} counting \
                 the bodies they call (presence in analyzed code; their rows describe modeled instructions only)")?;
         }
         if returning + evidenced != 0 {
-            let facts: usize = self.functions.iter().map(|f| f.returns.len()).sum();
-            let fixed = self.functions.iter().filter(|f| f.returns_mode.is_some()).count();
-            let constant = self.functions.iter().flat_map(|f| &f.caller_arguments)
-                .filter(|a| a.nonconstant_sites == 0 && !a.constants_truncated && a.constants.len() == 1).count();
-            let registers: usize = self.functions.iter().map(|f| f.caller_arguments.len()).sum();
-            let partial = self.functions.iter().filter(|f| f.caller_arguments_incomplete).count();
             writeln!(out, "proved return values: {returning} functions, {facts} register facts at modeled returns \
                 ({} functions for any caller, {fixed} only at calls that establish their link mode)", returning - fixed)?;
             writeln!(out, "known-caller argument evidence: {evidenced} functions, {registers} registers ({constant} one constant at \
-                every included direct site); {partial} functions also have known call sites the evidence leaves out \
+                every included direct site); {incomplete} functions also have known call sites the evidence leaves out \
                 (a caller that failed analysis, or a computed call); not a proof about unknown callers")?;
         }
         writeln!(out, "functions with unknown reads: {unknown_reads}; unknown writes: {unknown_writes}")?;
-        let moded: Vec<_> = self.functions.iter().filter_map(|f| f.effects_mode).collect();
-        if !moded.is_empty() {
-            let closed = moded.iter().filter(|m| !m.unknown_read && !m.unknown_write && !m.unresolved_indirect).count();
-            writeln!(out, "  of them returning in one link mode only: {} ({closed} with no unresolved transfer or unknown memory \
-                at a call that establishes that mode; the flags count them for any caller)", moded.len())?;
+        if modes != 0 {
+            writeln!(out, "  of them returning in one link mode only: {modes} ({closed_modes} with no unresolved transfer or unknown memory \
+                at a call that establishes that mode; the flags count them for any caller)")?;
         }
-        let guarded = self.functions.iter().filter(|f| f.effects.guarded).count();
         if guarded != 0 {
             writeln!(out, "functions whose memory effects use a callee summary under the private-stack value contract \
                 (guarded-effects; their registers and return values do not): {guarded}")?;
         }
-        let origins = self.functions.iter().filter(|f| !f.return_origins.is_empty()).count();
         if origins != 0 {
-            let registers: usize = self.functions.iter().map(|f| f.return_origins.len()).sum();
-            let places: usize = self.functions.iter().flat_map(|f| &f.return_origins).map(|origin| origin.places.len()).sum();
-            writeln!(out, "proved return origins: {origins} functions, {registers} registers holding an address at one of \
+            writeln!(out, "proved return origins: {origins} functions, {origin_registers} registers holding an address at one of \
                 {places} described places at every modeled return")?;
-        }
-        let mut scoped = 0;
-        let mut legacy = 0;
-        let mut uses = 0;
-        for f in &self.functions {
-            for claim in &f.return_remainders {
-                if claim.scoped.is_some() { scoped += 1; } else { legacy += 1; }
-            }
-            uses += f.remainder_uses.len();
         }
         if scoped + legacy + uses != 0 {
             writeln!(out, "scoped remainder claims: {scoped} returns, {uses} call-site discharges; {legacy} legacy returns without scope or basis")?;
         }
-        let declared = self.functions.iter().filter(|f| f.declared).count();
         if declared != 0 {
-            let here = self.functions.iter().filter(|f| f.declared_here).count();
-            let callers = self.functions.iter().filter(|f| f.declared_callers).count();
             writeln!(out, "functions resting on a declared body (declared-contract; an assumption of the project, checked \
-                against nothing): {declared}, of them {here} analyzed as their own declared body; {callers} functions have \
+                against nothing): {declared}, of them {declared_here} analyzed as their own declared body; {declared_callers} functions have \
                 known-caller evidence observed in such rows")?;
         }
-        let receipts = self.functions.iter().filter(|f| f.proved_receipt).count();
-        let receipt_callers = self.functions.iter().filter(|f| f.proved_receipt_callers).count();
         if receipts != 0 || receipt_callers != 0 {
-            let here = self.functions.iter().filter(|f| f.proved_receipt_here).count();
             writeln!(out, "functions using a receipt proved against the lifted code (proved-receipt): {receipts}, \
-                of them {here} using their own receipt; {receipt_callers} functions have known-caller evidence observed in such rows")?;
+                of them {receipt_here} using their own receipt; {receipt_callers} functions have known-caller evidence observed in such rows")?;
         }
         Ok(())
     }
 
-}
-
-fn address(header: &Header, value: &str) -> Option<u64> {
-    hex_address(value).map(|addr| canonical_address(header, addr))
 }
 
 fn hex_address(value: &str) -> Option<u64> {
@@ -866,24 +972,18 @@ fn hex_address(value: &str) -> Option<u64> {
     u64::from_str_radix(digits, 16).ok()
 }
 
-fn canonical_address(header: &Header, addr: u64) -> u64 {
-    if header.semantic_contract.isa == "mips" && (0x8000_0000..=0xffff_ffff).contains(&addr) {
-        (addr as i32 as i64) as u64
-    } else {
-        addr
-    }
-}
-
 #[derive(Clone, Copy)]
 enum NameTier { Exact, Scoped, Substring }
 
 fn select_entry(
-    header: &Header,
+    index: &Index,
     value: &str,
     by_name: impl Fn(&str, NameTier) -> BTreeSet<Pc>,
     by_address: impl Fn(u64) -> BTreeSet<Pc>,
+    material: impl Fn(Pc) -> bool,
     label: impl Fn(Pc) -> String,
 ) -> Result<Pc, String> {
+    let header = &index.header;
     let named = |name| {
         let exact = by_name(name, NameTier::Exact);
         if exact.is_empty() { by_name(name, NameTier::Scoped) } else { exact }
@@ -899,7 +999,12 @@ fn select_entry(
     let matches = if !exact.is_empty() {
         exact
     } else if let Some(selector) = shaped.or_else(|| crate::overlay::PcSelector::parse(coordinate)) {
-        let normalized = selector.instruction(&header.semantic_contract.isa)?;
+        let normalized = match header.guest_abi() {
+            Some(abi) if header.semantic_contract.placement != crate::ImagePlacement::Unmapped =>
+                crate::GuestSite::resolve(abi, selector)?.selector(),
+            // Abstract snapshots may deliberately index non-machine contexts.
+            _ => selector.instruction(&header.semantic_contract.isa)?,
+        };
         let context = normalized.context;
         let qualified = qualifier.map(named);
         let matches_at = |addr| {
@@ -910,8 +1015,16 @@ fn select_entry(
         };
         // A short MIPS address can also be a literal indexed identity.
         if header.semantic_contract.isa == "mips" && normalized.pc != selector.pc {
-            let exact = matches_at(selector.pc);
-            if exact.is_empty() { matches_at(normalized.pc) } else { exact }
+            let raw = matches_at(selector.pc);
+            if raw.is_empty() { matches_at(normalized.pc) } else if raw.iter().copied().any(&material) { raw } else {
+                // A candidate-only target must not hide a material identity.
+                // Exact calls can have no corresponding name or body.
+                let canonical = matches_at(normalized.pc);
+                let called = |set: &BTreeSet<Pc>| index.functions.iter().any(|f| references::exact_call(f, |pc| set.contains(&pc)));
+                if canonical.is_empty() || called(&raw) { raw }
+                else if canonical.iter().copied().any(material) || called(&canonical) { canonical }
+                else { raw }
+            }
         } else { matches_at(normalized.pc) }
     } else {
         by_name(value, NameTier::Substring)
@@ -1958,13 +2071,20 @@ impl<'l, 'a> Tally<'l, 'a> {
     }
 }
 
-fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>], count: usize, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "Top globals by observation count (local first, then via_call; a pointer cell's storage and pointee share one row)")?;
-    if count == 0 {
-        return Ok(());
-    }
+fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>], count: usize,
+    json: Option<&mut serde_json::Value>, out: &mut impl Write,
+) -> io::Result<()> {
     let unmapped = layouts.iter().filter(|l| l.cell_coverage != globals::Coverage::Mapped).count();
-    if unmapped != 0 { writeln!(out, "  Excluded {unmapped} partially mapped or unmapped pointer-cell layouts")?; }
+    let mut rows = if let Some(report) = json {
+        report["excluded_pointer_cells"] = unmapped.into();
+        report["top_globals"] = serde_json::json!([]);
+        report["top_globals"].as_array_mut()
+    } else {
+        writeln!(out, "Top globals by observation count (local first, then via_call; a pointer cell's storage and pointee share one row)")?;
+        if count != 0 && unmapped != 0 { writeln!(out, "  Excluded {unmapped} partially mapped or unmapped pointer-cell layouts")?; }
+        None
+    };
+    if count == 0 { return Ok(()); }
     let cells: BTreeMap<_, _> = layouts.iter().filter(|l| l.cell_coverage == globals::Coverage::Mapped)
         .filter_map(|l| l.cell.map(|c| ((c.2, c.0, c.1), l))).collect();
     let max_bytes = cells.keys().map(|(_,_,bits)| u64::from(bits.div_ceil(8))).max().unwrap_or(0);
@@ -2022,6 +2142,29 @@ fn top_globals(names: &Names<'_>, symbols: &Symbols<'_>, layouts: &[Layout<'_>],
     for (.., n) in ranked.into_sorted_vec() {
         let tally = &tallies[n];
         let (local, delegated) = (&tally.totals.local, &tally.totals.delegated);
+        if let Some(rows) = &mut rows {
+            let counts = |s: &SiteCounts| serde_json::json!({
+                "reads":s.local.reads,"writes":s.local.writes,"functions":s.functions.len(),
+                "via_call":{"reads":s.delegated.reads,"writes":s.delegated.writes,"callers":s.callers.len()}
+            });
+            let describe = |layout: &Layout<'_>, sites: &SiteCounts| {
+                let mut row = counts(sites);
+                row["address"] = layout.base.into();
+                row["kind"] = if layout.cell.is_some() { "pointer-cell" } else { "global" }.into();
+                row["symbols"] = serde_json::json!(layout.identity.and_then(|key| symbols.get(&key)));
+                row["name"] = serde_json::json!(names.object(layout.base, layout_kind(layout)));
+                row["hardware"] = sites.hardware_spans.iter()
+                    .filter_map(|&(base,width)| hardware_label(names, base, width)).collect();
+                row
+            };
+            let mut row = describe(tally.title, &tally.totals);
+            if !tally.storage.is_empty() {
+                row["pointee"] = counts(&tally.pointee);
+                row["storage"] = tally.storage.values().map(|(layout, s)| describe(layout, s)).collect();
+            }
+            rows.push(row);
+            continue;
+        }
         write!(out, "  R{} W{} ({} functions)", local.reads, local.writes, tally.totals.functions.len())?;
         if !tally.totals.callers.is_empty() {
             write!(out, "; via_call R{} W{} ({} callers)", delegated.reads, delegated.writes, tally.totals.callers.len())?;

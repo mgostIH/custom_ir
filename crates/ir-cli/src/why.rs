@@ -1,10 +1,10 @@
 //! Read-only explanations over the same binary-backed subjects as `check`.
-use std::{borrow::Cow, io::Write};
+use std::io::Write;
 
 use arch_common::{Abi, Lifter};
 use ir_analysis::{Pc, extract::destination, frame::FrameContract, l3::Projection, project::{BoundSummaries, VerifiedSummary}, value::AbsVal};
 use ir_core::{ast::{BlockId, ContextId, Function, RegId, Term}, provenance::{Provenance, Site}};
-use ir_index::{WorkspaceSession, overlay::PcSelector, trace::Code};
+use ir_index::{GuestSite, WorkspaceSession, overlay::PcSelector};
 use ir_sat::{check::{self as sat_check, Scope, SiteReachability, Verdict}, prune, symabs::{self, ProjectionOrigin, Status, Unreachability}};
 use serde_json::{Value, json};
 
@@ -102,24 +102,24 @@ pub(super) fn validate_target(target: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn site_pc(isa: &str, text: &str) -> Result<Option<Code>, String> {
-    pc_selector(text).map(|s| s.normalize(isa).map(|s| Code(s.pc, s.context))).transpose()
+fn site_pc(abi: &arch_common::Abi<'_>, text: &str) -> Result<Option<GuestSite>, String> {
+    pc_selector(text).map(|s| GuestSite::resolve(abi, s)).transpose()
 }
 
 #[derive(Clone, Copy)]
 enum Operation { Call, Branch }
 
-fn operation_site(isa: &str, f: &Function, source: &Provenance, text: &str, operation: Operation) -> Result<BlockId, String> {
+fn operation_site(abi: &arch_common::Abi<'_>, f: &Function, source: &Provenance, text: &str, operation: Operation) -> Result<BlockId, String> {
     if let Some(at) = block_selector(text) {
         return f.blocks.get(at.0 as usize).map(|_| at).ok_or_else(|| format!("block {} does not exist", at.0));
     }
-    let pc = site_pc(isa, text)?.ok_or("expected bbN or 0xPC[/ctxN]")?;
+    let pc = site_pc(abi, text)?.ok_or("expected bbN or 0xPC[/ctxN]")?;
     let name = match operation { Operation::Call => "call", Operation::Branch => "conditional branch" };
     let mut matching = source.iter().filter_map(|(&site, bundle)| {
         let Site::Term(at) = site else { return None };
         let term = &f.blocks.get(at.0 as usize)?.term;
         (matches!((operation, term), (Operation::Call, Term::Call { .. }) | (Operation::Branch, Term::BranchIf { .. }))
-            && bundle.iter().any(|inst| pc.matches(inst.address.into()))).then_some(at)
+            && bundle.iter().any(|inst| pc.matches(inst.address))).then_some(at)
     });
     let at = matching.next().ok_or_else(|| format!("no retained {name} terminator has PC {text}"))?;
     if matching.next().is_some() {
@@ -153,11 +153,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--entry" => {
                 let addr = value(&flag, &mut args)?;
                 let parsed = if addr.contains("/ctx") { pc_selector(&addr) } else { PcSelector::parse(&addr) };
-                let PcSelector { pc, context: ctx } = parsed.ok_or_else(|| format!("invalid entry address {addr:?}"))?;
-                input.set_target(match ctx {
-                    Some(ctx) => Pc(ctx, pc).to_string(),
-                    None => format!("{pc:#x}"),
-                })?;
+                input.set_entry(parsed.ok_or_else(|| format!("invalid entry address {addr:?}"))?)?;
                 continue;
             }
             "--kind" => Kind::parse(&value(&flag, &mut args)?)?,
@@ -219,7 +215,7 @@ impl Report {
 }
 
 pub(crate) fn bound(
-    image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>, target: Option<&str>,
+    image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>, target: Option<guest::Target<'_>>,
     request: Request<'_>, settings: BoundOptions, trace: Option<&ir_index::trace::Trace>,
 ) -> Result<Report, String> {
     request.validate()?;
@@ -227,26 +223,22 @@ pub(crate) fn bound(
         image.image.check_index(session.header())?;
     }
     if matches!(request.kind, Kind::IndirectSite) {
-        return indirect::report(session.ok_or("indirect-site requires --index")?, target, request.site.expect("validated site"), trace, request.verify);
+        return indirect::report(session.ok_or("indirect-site requires --index")?, target.map(|t| t.text), request.site.expect("validated site"), trace, request.verify);
     }
-    let target = target.ok_or("why requires a function selector")?;
-    let explicit = pc_selector(target).and_then(|s| s.context.map(|ctx| Pc(ctx, s.pc)));
-    if let Some(Pc(ctx, pc)) = explicit {
-        let valid = match image.image {
-            Image::Real { .. } => pc & 1 == 0 && matches!(ContextId(ctx), arch_gba::ARM | arch_gba::THUMB),
-            Image::N64 { .. } => ContextId(ctx) == arch_mips::MIPS,
-            Image::Pe(_) | Image::Elf(_) => ctx == 0,
-        };
-        if !valid { return Err(format!("invalid guest entry {target:?}")); }
-    }
+    let guest::Target { text: target, root } = target.ok_or("why requires a function selector")?;
+    let explicit = match root {
+        check::BoundRoot::Explicit(check::ElfRoot::Entry(site)) => Some(site),
+        check::BoundRoot::Auto(_) | check::BoundRoot::Explicit(check::ElfRoot::Symbol(_)) => site_pc(image.abi(), target)?,
+    };
     if matches!(request.kind, Kind::L3) {
         return l3_report(image, session, target, request.site, &settings).map(Report::live);
     }
-    let selected_target = if let Some(entry) = explicit {
-        guest_pointer(image.image, entry)
-    } else {
-        session.map_or_else(|| Cow::Borrowed(target), |session| indexed_target(image.image, session, target))
-    };
+    let selected_target = if let Some(site) = explicit {
+        check::BoundRoot::Explicit(check::ElfRoot::Entry(site))
+    } else if let Some(session) = session && let Ok(Pc(ctx, pc)) = session.select_entry(target, None) {
+        check::BoundRoot::Explicit(check::ElfRoot::Entry(
+            GuestSite::resolve(image.abi(), PcSelector { pc, context: Some(ctx) })?))
+    } else { root };
     let baseline = BoundImage { receipts: None, ..*image };
     let pruning_only = matches!(request.kind, Kind::Smt) && request.value.is_none();
     let selected_image = if pruning_only { &baseline } else { image };
@@ -254,14 +246,14 @@ pub(crate) fn bound(
     let abi = image.abi();
     let (limits, replay, ordinary_ram, aligned, mxcsr) = (settings.limits, settings.replay_steps, settings.ordinary_ram, settings.aligned, settings.mxcsr);
     let synthesize = settings.synthesize;
-    selected_image.with_subject(selected_target.as_ref().into(), settings, false, |subject, arch, budget| {
-        if let Some(entry) = explicit && subject.entry.is_none_or(|at| at.context.0 != entry.0) {
+    selected_image.with_subject(selected_target, settings, false, |subject, arch, budget| {
+        if let Some(site) = explicit && subject.entry.is_none_or(|at| !site.matches(at)) {
             return Err(format!("entry {target:?} disagrees with the executable mapping"));
         }
         let at = request.site.map(|site| match request.kind {
-            Kind::GuardedReturn => operation_site(isa, subject.prepared.function(), &subject.provenance, site, Operation::Call),
-            Kind::Smt if pruning_only => operation_site(isa, subject.prepared.function(), &subject.provenance, site, Operation::Branch),
-            Kind::Smt => match site_pc(isa, site)? {
+            Kind::GuardedReturn => operation_site(abi, subject.prepared.function(), &subject.provenance, site, Operation::Call),
+            Kind::Smt if pruning_only => operation_site(abi, subject.prepared.function(), &subject.provenance, site, Operation::Branch),
+            Kind::Smt => match site_pc(abi, site)? {
                 Some(pc) => check::pc_site(&subject.provenance, subject.prepared.facts(), pc).map(|(block, _)| block),
                 None => subject.resolve_query_block(site, abi),
             },
@@ -323,17 +315,6 @@ fn abi_name(image: &Image) -> (&'static str, &'static str) {
         Image::Elf(_) => ("x86", "sysv"),
         Image::Pe(_) => ("x86", "win64"),
     }
-}
-
-fn indexed_target<'a>(image: &Image, session: &mut WorkspaceSession, target: &'a str) -> Cow<'a, str> {
-    if target.starts_with("0x") { return Cow::Borrowed(target); }
-    let Ok(entry) = session.select_entry(target, None) else { return Cow::Borrowed(target); };
-    guest_pointer(image, entry)
-}
-
-fn guest_pointer(image: &Image, entry: Pc) -> Cow<'static, str> {
-    let thumb = u64::from(matches!(image, Image::Real { .. }) && entry.0 == arch_gba::THUMB.0);
-    Cow::Owned(format!("{:#x}", entry.1 | thumb))
 }
 
 fn pc(source: &Provenance, at: BlockId) -> Option<Pc> {
@@ -430,7 +411,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
     render_with_audit(&mut std::io::sink(), image.image, session, target, options, resources,
         Some(Audit { bound: receipts, solver: &solver, output: &mut output }))?;
     let [strict, private] = output.ok_or("presentation did not produce both L3 projections")?;
-    let selected = selector.map(|text| l3_selector(isa, &private, text)).transpose()?;
+    let selected = selector.map(|text| l3_selector(image.abi(), &private, text)).transpose()?;
     let function = private.function.name.clone();
     let entry = Pc::from(private.entry);
     for (name, projection, frame, explanation) in [
@@ -496,8 +477,11 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
         "note":"Eligibility uses the canonical presentation and its projection-specific support inputs, before CFG cleanup. A guarded application retains the original call unless cleanup removes the guard-failure path."}))
 }
 
-fn l3_selector(isa: &str, private: &crate::inspect::l3_audit::Explanation, text: &str) -> Result<(u64, Option<ContextId>), String> {
-    if let Some(Code(pc, ctx)) = site_pc(isa, text)? { return Ok((pc, ctx.map(ContextId))); }
+fn l3_selector(abi: &arch_common::Abi<'_>, private: &crate::inspect::l3_audit::Explanation, text: &str) -> Result<(u64, Option<ContextId>), String> {
+    if let Some(site) = site_pc(abi, text)? {
+        let selector = site.selector();
+        return Ok((selector.pc, selector.context.map(ContextId)));
+    }
     let block = block_selector(text).ok_or("expected bbN or 0xPC[/ctxN]")?;
     let term = &private.function.blocks.get(block.0 as usize).ok_or_else(|| format!("block {} does not exist in the ABI-private view", block.0))?.term;
     if !matches!(term, Term::Call { .. }) { return Err(format!("bb{} is not a call in the ABI-private view", block.0)); }

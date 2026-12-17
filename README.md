@@ -163,6 +163,13 @@ guest addresses in the sign-extended boot mapping; `end` is exclusive. This
 assumption is about mapped RDRAM, not about the ROM file. The broader
 `--immutable-boot-payload` also freezes boot-time copies of writable data.
 
+`query INDEX --stats` prints the index census. Append `--top-globals N`
+to include ranked objects and `--format json` to produce one JSON document.
+MCP `index_stats` uses the same `top_globals` and `format` options (default
+`text`). To cap query witnesses, use `--witness-limit N` or request all with
+`--all-witnesses`; `--limit N` is specific to `--open-breakdown`. To cap
+audit findings use `audit ... --max-results N`.
+
 `query INDEX --indirect-sites` includes sites with no recovered destination.
 `--open-only`, `--witness-limit`, and `--all-witnesses` restrict or expand the listing;
 `--list-functions` enumerates indexed functions by entry address, and
@@ -262,6 +269,11 @@ effects; a possible clobber is not a definite result.
   total). The synthetic stack and return remain in place. Overlaps with
   code or other mappings are rejected, and gaps stay unmapped. This option
   cannot be combined with snapshots, seeds, batch runs or `--ir`.
+  MCP `eval_function` accepts `entry` as an address or symbol name and
+  `memory` as an array of the same inline `ADDR=HEX` strings, never paths.
+  The same region and byte limits apply.
+  For `eval_snapshot`, an optional `entry` checks the captured entry point;
+  it does not redirect execution.
   `eval --eval-call-sites`
   evaluates indexed call sites in a batch; combine it with `--write-overlay`
   to save presentation findings. `--snapshot TRACE --snapshot-id ID` replays
@@ -366,7 +378,7 @@ effects; a possible clobber is not a definite result.
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.
-- `mcp` serves a retained Schema V26 archive or QIDX v10 session over stdio.
+- `mcp` serves a retained Schema V27 archive or QIDX v10 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
   analysis accepts zero request-supplied filesystem paths. Tools include
@@ -379,10 +391,13 @@ effects; a possible clobber is not a definite result.
   or opt-in `include_contracts: true`, while inline-IR `check_*` calls return `metadata: null`.
   The bound session also supports optimization validation,
   observation challenges, and analysis explanations with CLI output parity.
-  `decompile_pseudo` and `export_ir` accept `assume_default_mxcsr`.
-  `decompile_pseudo` also accepts `view` (`canonical`, `guided`, or `clean`),
-  `root_only` (default `true`; set `false` to include discovered callees), and
-  `max_functions` (for parity with `inspect --max-functions N`).
+  `decompile_pseudo`, `export_ir`, `slice_function` and `specialize_function`
+  accept `assume_default_mxcsr`, `root_only` (default `true`) and `max_functions`
+  (for parity with `inspect --max-functions N`). Except for specialization,
+  these tools accept `view` (`canonical`, `guided`, or `clean`).
+  `mem2reg: true` implies `view: "clean"` with private stack promotion
+  and excludes `strict: true` and explicit non-clean views. GBA and N64
+  also accept `assume_aligned_loads: true`.
   MCP `selector` and `target` are aliases with parity.
   Overlay writes require opt-in `--writable-overlay`; it
   enables `annotate_symbol`, `define_struct` and `add_site_note` against the
@@ -704,8 +719,10 @@ corroborated dispatch slots. Select by table base or slot address. A complete
 target set applies only to its transfer site, never to an entire vtable.
 The dispatch section pairs targets only with retained writers or linked table
 words, distinguishing calls from jumps. It counts unattributed targets once
-per selected site, even when that site witnesses several tables. Witness
-limits affect examples, not counts; `--all-witnesses` removes the display cap.
+per selected site, even when that site witnesses several tables. Coalesced
+installations are repeats of a placement, not missing targets. The report
+counts omitted placements, incomplete scans and capped target sets separately.
+Witness limits affect examples, not counts; `--all-witnesses` removes the display cap.
 
 ### Linking indexes of several images
 
@@ -847,7 +864,7 @@ allocation. This excludes independent numeric access, for example through a
 fixed-address arena. `why --indirect-site` records both premises and the
 allocator origin. Do not rely on this corroboration for such arenas.
 
-Indexes use Schema V26. Each function includes direct and transitive global
+Indexes use Schema V27. Each function includes direct and transitive global
 read/write footprints: exact or bounded strided spans within one memory region,
 whole-region uncertainty, or unknown global access. Rebuild older indexes.
 `custom-ir query INDEX --write-query-cache PATH` builds a

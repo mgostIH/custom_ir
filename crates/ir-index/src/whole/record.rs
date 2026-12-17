@@ -15,6 +15,18 @@ use ir_analysis::globals::Accesses;
 use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
+fn pop_bx(abi: &Abi<'_>, inst: &ir_core::provenance::SourceInst, sites: &Provenance) -> bool {
+    if !matches!(abi.return_address, arch_common::ReturnAddress::Interwork { reg: arch_gba::LR })
+        || inst.address.context != arch_gba::THUMB { return false; }
+    let [lo, 0x47] = *inst.bytes else { return false };
+    if lo & !0x38 != 0 { return false; }
+    let mask = 1u8 << (lo >> 3);
+    sites.iter().any(|(site, sources)| matches!(site, Site::Inst(..))
+        && matches!(sources.as_ref(), [pop] if pop.address.context == inst.address.context
+            && pop.address.pc.checked_add(2) == Some(inst.address.pc)
+            && matches!(*pop.bytes, [regs, 0xbc] if regs & mask != 0)))
+}
+
 mod fields;
 mod references;
 pub(super) use references::{call_site_args, data_refs};
@@ -712,13 +724,17 @@ pub(super) fn summarize(
                 let block = BlockId(n as u32);
                 if !matches!(body.term, Term::IndirectJump { .. }) || frame.machine_returns.contains_key(&block) { continue; }
                 let Some([inst]) = sites.get(&Site::Term(block)).map(AsRef::as_ref) else { continue };
-                if !crate::display::ReturnEncoding::is_native(abi, inst) { continue; }
+                // BX rN alone is not a return encoding. Require both the
+                // immediately preceding matching POP and a reaching LR save.
+                if !(crate::display::ReturnEncoding::is_native(abi, inst)
+                    || frame.return_causes.contains_key(&block) && pop_bx(abi, inst, sites)) { continue; }
                 let mut line = format!("return-site-encoding {}", Pc::from(inst.address));
                 let reason = frame.return_rejections.get(&block).copied();
                 if let Some(reason) = reason { let _ = write!(line, " return-reject {reason}"); }
                 else if let Some(bit) = frame.fixed_return_link_bit(block) { let _ = write!(line, " conditional_link_bit={}", u8::from(bit)); }
-                if matches!(reason, Some("escaping_return_slot" | "argument_conflict" | "floor_above_slot"))
-                    && let Some((seed, point)) = frame.return_escape {
+                if let Some((seed, point)) = frame.return_causes.get(&block).copied().or_else(||
+                    matches!(reason, Some("escaping_return_slot" | "argument_conflict" | "floor_above_slot"))
+                        .then_some(frame.return_escape).flatten()) {
                     let id = match point { Site::Inst(id, _) | Site::Term(id) => id };
                     let _ = write!(line, " seed={seed} bb{}", id.0);
                     if let Some(pc) = source(sources, entry, point) { let _ = write!(line, " pc={pc}"); }

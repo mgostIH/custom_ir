@@ -43,6 +43,8 @@ pub(super) struct Runs {
     // None means membership alternatives exceeded the relay cap.
     relays: BTreeMap<Address, Option<Vec<Relay>>>,
     pub entries: BTreeMap<Address, LeafVtableEntry>,
+    exhausted: bool,
+    membership_incomplete: bool,
 }
 
 pub(super) struct Run {
@@ -81,10 +83,10 @@ pub(super) enum Receiver {
 
 pub(super) struct Answer {
     pub target: Address,
-    pub writer: FieldWriter,
+    pub writers: Vec<(FieldWriter, Option<Relay>)>,
+    pub writerless: bool,
     pub conditions: CodePtrConditions,
     pub receiver: Receiver,
-    pub relay: Option<Relay>,
     pub unchecked_membership: bool,
 }
 
@@ -146,7 +148,7 @@ impl Runs {
             let mut first_leaf = usize::MAX;
             let mut truncated = false;
             for index in 0..=super::MAX_DISPATCH_WORDS {
-                if budget == 0 { return Self::default(); }
+                if budget == 0 { return Self { exhausted: true, ..Default::default() }; }
                 budget -= 1;
                 let Some(slot) = table.checked_add(index * 8) else { break };
                 if index != 0 && stops.contains(&slot) { break; }
@@ -190,13 +192,14 @@ impl Runs {
                             end, table, writer: witness(writer, table + index as u64 * 8, target),
                             method_slots: Vec::new(), method_slots_truncated: false,
                         });
-                        if runs.entries.len() > MAX_LEAVES { return Self::default(); }
+                        if runs.entries.len() > MAX_LEAVES { return Self { exhausted: true, ..Default::default() }; }
                     }
                 }
             }
             runs.tables.insert(table, Run { words, first_leaf, writer });
         }
         if !complete_membership {
+            runs.membership_incomplete = true;
             runs.members.clear();
             return runs;
         }
@@ -225,11 +228,11 @@ impl Runs {
     }
 
     pub(super) fn answer(
-        &self, owner: Address, item: &Collected, site: &IndirectSite, index: u64,
-        conditions: CodePtrConditions, scopes: Option<&super::receiver::Scopes>,
+        &self, (owner, item): (Address, &Collected), site: &IndirectSite, index: u64,
+        conditions: CodePtrConditions, scopes: Option<&super::receiver::Scopes>, incomplete: &mut bool,
     ) -> Option<Answer> {
         let Some(ir_analysis::codeptr::Origin::Slot { access, .. }) = &site.origin else { return None };
-        if self.entries.is_empty() || access.width != Width::B64 || access.endian != Endian::Little
+        if access.width != Width::B64 || access.endian != Endian::Little
             || site.extension.is_some() || site.transfer != Some(Transfer::Context(owner.context))
             || item.discovery.calls.contains_key(&site.block)
         {
@@ -238,14 +241,27 @@ impl Runs {
         let facts = &item.facts;
         let (receiver, receiver_conditions) = super::receiver::at(item, site.block)?;
         let index = usize::try_from(index).ok()?;
+        if receiver == DispatchReceiver::EntryShape { return None; }
+        if self.exhausted || receiver == DispatchReceiver::Entry && self.membership_incomplete {
+            *incomplete = true;
+            return None;
+        }
+        if self.entries.is_empty() { return None; }
         let mut unchecked_membership = false;
-        let (table, target, writer, from) = match receiver {
+        let mut writers = Vec::new();
+        let mut writerless = false;
+        let mut premises = receiver_conditions.into();
+        let target = match receiver {
             DispatchReceiver::EntryShape => return None,
             DispatchReceiver::Store(site) => {
                 let &(_, table) = facts.table_stores.iter().find(|&&(store, _)| store == site)?;
                 let run = self.tables.get(&table)?;
                 if index < run.first_leaf || run.writer.is_none() { return None; }
-                (table, *run.words.get(index)?, writer(owner, item, site, table, conditions)?, None)
+                let target = *run.words.get(index)?;
+                let slot = table + index as u64 * 8;
+                if !slot.is_multiple_of(u64::from(access.align)) { return None; }
+                writers.push((witness(writer(owner, item, site, table, conditions)?, slot, target), None));
+                target
             }
             DispatchReceiver::Entry => {
                 // The caller itself occupies a slot of the table and passes its
@@ -256,7 +272,8 @@ impl Runs {
                 // strict leaf runs must agree. Membership beyond those runs
                 // can corroborate an alternative but cannot exclude one.
                 let relays = match self.relays.get(&owner) {
-                    Some(relays) => relays.as_ref()?.as_slice(),
+                    Some(Some(relays)) => relays.as_slice(),
+                    Some(None) => { *incomplete = true; return None; }
                     None => &[],
                 };
                 let own = self.members.get(&owner).into_iter().flatten().map(|&table| (table, None));
@@ -271,22 +288,28 @@ impl Runs {
                     })
                 });
                 let mut prior = None;
-                let mut pick = None;
+                let mut visited = BTreeSet::new();
                 for (table, relay) in own.chain(forwarded) {
+                    // A relay can revisit a table already witnessed by the
+                    // owner. It is not a second installer for that table.
+                    if !relays.is_empty() && !visited.insert(table) { continue; }
                     let run = &self.tables[&table];
                     let &target = run.words.get(index)?;
                     if prior.replace(target).is_some_and(|prior| prior != target) { return None; }
-                    if pick.is_none() && index >= run.first_leaf && let Some(writer) = run.writer {
-                        pick = Some((table, target, writer, relay));
+                    if index >= run.first_leaf && let Some(writer) = run.writer {
+                        let slot = table + index as u64 * 8;
+                        if !slot.is_multiple_of(u64::from(access.align)) { return None; }
+                        if let Some(relay) = relay { super::join_conditions(&mut premises, relay.conditions); }
+                        writers.push((witness(writer, slot, target), relay));
+                    } else {
+                        // Agreement on a target is not agreement on its placement.
+                        writerless = true;
                     }
                 }
-                pick?
+                if writers.is_empty() { return None; }
+                prior?
             }
         };
-        let slot = table + index as u64 * 8;
-        if !slot.is_multiple_of(u64::from(access.align)) { return None; }
-        let mut conditions = receiver_conditions.into();
-        if let Some(relay) = from { super::join_conditions(&mut conditions, relay.conditions); }
         let receiver = if receiver == DispatchReceiver::Entry && receiver_conditions.open_call_preservation
             && facts.register_only_receivers.binary_search(&site.block).is_err()
         {
@@ -295,7 +318,7 @@ impl Runs {
             // Observed stores do not pin the vptr passed by an external caller.
             Receiver::External
         } else { Receiver::Installed };
-        Some(Answer { target, writer: witness(writer, slot, target), conditions, receiver, relay: from, unchecked_membership })
+        Some(Answer { target, writers, writerless, conditions: premises, receiver, unchecked_membership })
     }
 }
 
@@ -351,7 +374,40 @@ mod tests {
         let site = IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
             extension: None, conditions: Default::default(),
             origin: Some(Origin::Slot { offset: (index * 8) as i64, vptr: Some(0), access, linked_table: None }), };
-        runs.answer(owner, item, &site, index, Default::default(), None).map(|answer| answer.target)
+        runs.answer((owner, item), &site, index, Default::default(), None, &mut false).map(|answer| answer.target)
+    }
+
+    #[test]
+    fn agreeing_member_tables_retain_each_non_catalog_leaf_placement() {
+        let (owner, leaf) = (at(0x110), at(0x120));
+        let mut reader = dispatcher(owner);
+        reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0),
+            transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(), extension: None,
+            origin: Some(Origin::Slot { offset: 8, access: Access { width: Width::B64, endian: Endian::Little, align: 8 },
+                vptr: Some(0), linked_table: None }) });
+        let mut items = BTreeMap::from([(at(0x100), installer(&[0x1000, 0x2000])), (owner, reader)]);
+        let loader = LeafVtables {
+            word: &|slot| match slot { 0x1000 | 0x2000 => Some(owner), 0x1008 | 0x2008 => Some(leaf), _ => None },
+            leaf_end: &|entry| (entry == leaf).then_some(entry.pc + 1),
+        };
+        let join = |items: &BTreeMap<_, _>| super::super::join(None, items, &ir_analysis::codeptr::Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| items.contains_key(&entry), &|pc| items.contains_key(&at(pc)), None,
+            &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+        let joined = join(&items);
+        let row = &joined.records[&owner][0];
+        assert_eq!(row.targets, [leaf.into()]);
+        assert_eq!(row.evidence.writers.iter().map(|w| w.base).collect::<Vec<_>>(), [0x1008, 0x2008]);
+        assert!(row.evidence.full_writer_inventory());
+        assert_eq!(row.virtual_word(), None);
+
+        items.get_mut(&at(0x100)).expect("installer").writer_sources.remove(&Site::Inst(BlockId(0), 1));
+        let mixed = join(&items);
+        let row = &mixed.records[&owner][0];
+        assert_eq!(row.targets, [leaf.into()]);
+        assert_eq!(row.evidence.writers.iter().map(|w| w.base).collect::<Vec<_>>(), [0x1008]);
+        assert!(row.evidence.installation_witnesses_coalesced);
+        assert_eq!(row.evidence.placement_witnesses_omitted, 0);
+        assert_eq!(row.virtual_word(), None);
     }
 
     #[test]
@@ -730,9 +786,14 @@ mod tests {
             let loader = LeafVtables { word: &|slot| words.get(((slot - table) / 8) as usize).copied(),
                 leaf_end: &|a| (a == leaf).then_some(a.pc + 1) };
             let runs = Runs::recover(loader, &items, &|a| items.contains_key(&a), &|_| Default::default(), None);
-            answer(runs, owner, &items[&owner], 1)
+            let site = IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+                extension: None, conditions: Default::default(), origin: Some(Origin::Slot { offset: 8, vptr: Some(0),
+                    access: Access { width: Width::B64, endian: Endian::Little, align: 8 }, linked_table: None }) };
+            let mut incomplete = false;
+            let result = runs.answer((owner, &items[&owner]), &site, 1, Default::default(), None, &mut incomplete);
+            (result.map(|answer| answer.target), incomplete)
         };
-        assert_eq!(run(MAX_RELAYS), Some(leaf));
-        assert_eq!(run(MAX_RELAYS + 1), None);
+        assert_eq!(run(MAX_RELAYS), (Some(leaf), false));
+        assert_eq!(run(MAX_RELAYS + 1), (None, true));
     }
 }

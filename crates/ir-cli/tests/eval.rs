@@ -1923,6 +1923,24 @@ fn trace_snapshot_n64_uses_only_captured_mutable_boot_ram() {
         else { assert_eq!(result["verdict"]["address"], json!(0xffff_ffff_8000_420cu64)); }
     }
     let args = ["eval","--n64",text(&rom),"--snapshot",text(&trace),"--snapshot-id","entry","--format","json"];
+    // The placed entry and return link are captured machine bits too.
+    for (entry, link) in [("0x80004200", "0xffffffff80005000"), ("0xffffffff80004200", "0x80005000")] {
+        fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
+            "kind":"snapshot","id":"entry","entry_rva":entry,"memory":[],
+            "regs":{"a0":"0xffffffff80004200","sp":"0xffffffff80006000","ra":link}
+        }]}).to_string()).expect("trace");
+        let rejected = fixture::invoke(&args);
+        assert!(!rejected.status.success() && String::from_utf8_lossy(&rejected.stderr).contains("non-canonical captured instruction"), "{rejected:?}");
+    }
+    // Snapshot registers are machine state, not analyst coordinate literals.
+    fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
+        "kind":"snapshot","id":"entry","entry_rva":"0xffffffff80004200","memory":[],
+        "regs":{"a0":"0x80004200","sp":"0xffffffff80006000","ra":"0xffffffff80005000"}
+    }]}).to_string()).expect("trace");
+    let run = fixture::invoke(&args);
+    let result: Value = serde_json::from_slice(&run.stdout).expect("verdict");
+    assert_eq!(result["final_regs"]["$a0"], "0x80004200");
+    assert_eq!(result["verdict"]["address"], 0x8000_420cu64, "{result}");
     for (insn, writable, valid) in [("8c82000c", false, true), ("24020063", false, false), ("8c82000c", true, false)] {
         fs::write(&trace, json!({"trace_version":1,"image_sha1":sha,"module_base":0,"records":[{
             "kind":"snapshot","id":"entry","entry_rva":"0xffffffff80004200",

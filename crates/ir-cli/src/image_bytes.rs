@@ -1,7 +1,7 @@
 //! Inspect only mapped bytes in an explicitly supplied guest image.
 use std::{fs, io::{self, Write}, path::Path};
 
-use ir_index::{Header, display::ImagePreview};
+use ir_index::{GuestDataAddr, Header, display::ImagePreview};
 
 pub(crate) const DEFAULT_LENGTH: usize = 64;
 pub(crate) const MAX_LENGTH: usize = 4096;
@@ -174,6 +174,19 @@ pub(crate) struct VerifiedBoot<'a> {
 }
 
 impl Image {
+    pub(crate) fn abi(&self) -> &'static arch_common::Abi<'static> {
+        match self {
+            Self::Real { .. } => &arch_gba::AAPCS,
+            Self::N64 { .. } => &arch_mips::O32,
+            Self::Elf(_) => &arch_x86::SYSV,
+            Self::Pe(_) => &arch_x86::WIN64,
+        }
+    }
+
+    pub(crate) fn data_address(&self, raw: u64) -> Result<GuestDataAddr, String> {
+        GuestDataAddr::resolve(self.abi(), raw)
+    }
+
     pub(crate) fn digest(&self) -> &str {
         match self {
             Self::Pe(image) => &image.digest,
@@ -234,7 +247,6 @@ impl Image {
                 Span { name: "cartridge ROM", start, end, bytes: bytes.get(offset..).filter(|bytes| !bytes.is_empty())? }
             }
             Self::N64 { image, .. } => {
-                let address = u32::try_from(address).map_or(address, |word| i64::from(word as i32) as u64);
                 let range = image.kernel_range();
                 if !range.contains(&address) { return None; }
                 let start = crate::n64::image::BOOT_START + (address - range.start) as usize;
@@ -245,8 +257,9 @@ impl Image {
         Some((address, span))
     }
 
-    pub(crate) fn read(&self, address: u64, length: usize) -> Result<ImagePreview, String> {
+    pub(crate) fn read(&self, address: GuestDataAddr, length: usize) -> Result<ImagePreview, String> {
         check_length(length)?;
+        let address = address.get();
         let (address, span) = self.locate(address).ok_or_else(|| format!("address {address:#x} is not mapped in the guest image"))?;
         if length > span.bytes.len() {
             return Err(format!("range at {address:#x} of {length} bytes crosses section {:?} ending at {:#x}", span.name, span.end));
@@ -254,8 +267,8 @@ impl Image {
         Ok(self.preview(address, span, length))
     }
 
-    pub(crate) fn preview_at(&self, address: u64, length: usize) -> Option<ImagePreview> {
-        let (address, span) = self.locate(address)?;
+    pub(crate) fn preview_at(&self, address: GuestDataAddr, length: usize) -> Option<ImagePreview> {
+        let (address, span) = self.locate(address.get())?;
         let length = length.min(span.bytes.len()).min(MAX_LENGTH);
         Some(self.preview(address, span, length))
     }
@@ -445,7 +458,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) 
     let length = length.unwrap_or(DEFAULT_LENGTH);
     check_length(length)?;
     let image = options.load()?.ok_or("read-bytes requires --pe, --elf, --real or --n64")?;
-    write_preview(out, &image.read(address, length)?, json.unwrap_or(false)).map_err(|e| e.to_string())
+    write_preview(out, &image.read(image.data_address(address)?, length)?, json.unwrap_or(false)).map_err(|e| e.to_string())
 }
 
 pub(crate) fn write_preview(out: &mut impl Write, preview: &ImagePreview, json: bool) -> io::Result<()> {

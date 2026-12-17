@@ -793,6 +793,13 @@ impl Index {
             }
             writeln!(out)?;
         }
+        for site in f.indirect_sites.iter().flatten().filter(|s| !s.evidence.full_writer_inventory()) {
+            write!(out, "    {:?} evidence", site.kind)?;
+            if let Some(block) = site.block { write!(out, " bb{block}")?; }
+            if let Some(pc) = site.source { write!(out, " @{pc}")?; }
+            site.evidence.write_limits(out)?;
+            writeln!(out)?;
+        }
         writeln!(out, "  diagnostics ({}):", f.diagnostics.len() + f.flow_losses.len())?;
         for diagnostic in &f.diagnostics {
             write!(out, "    ")?;

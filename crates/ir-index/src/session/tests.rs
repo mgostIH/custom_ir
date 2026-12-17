@@ -24,6 +24,37 @@ fn decorated_aliases_do_not_consume_explicit_coordinates() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[test]
+fn raw_mips_global_dependencies_match_without_competing_functions() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let (source, cache) = (dir.path().join("archive"), dir.path().join("cache"));
+    let index = Index {
+        header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40),
+            "mips", arch_mips::O32.name, Default::default()), ..Default::default() },
+        functions: vec![FunctionSummary {
+            name: "writer".into(), entry: Pc(0, 0x1000), blocks: 1, ops: 1,
+            accesses: vec![crate::Access { base: 0x8000_0100, width: 32, write: true, address_bits: 64,
+                arithmetic: "native".into(), site: Some((0,0)), ..Default::default() }],
+            field_deps: vec![crate::FieldDep { write: crate::FieldRef::Global(0), read: None,
+                effect: crate::Mutation::Zero, amount: 0 }],
+            direct_globals: crate::GlobalFootprint::unknown(),
+            transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default()
+        }], ..Default::default()
+    };
+    index.write(File::create(&source)?)?;
+    WorkspaceSession::write_query_cache(&source, &cache)?;
+    let mut archive = WorkspaceSession::open(&source)?;
+    let mut cached = WorkspaceSession::open_with_cache(&source, &cache)?;
+    for selector in ["0x80000100", "global:0x80000100"] {
+        let (mut expected, mut actual) = (Vec::new(), Vec::new());
+        archive.query_json("--field-deps", Some(selector), &mut expected)?;
+        cached.query_json("--field-deps", Some(selector), &mut actual)?;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&expected)?["hops"].as_array().expect("hops").len(), 1);
+        assert_eq!(actual, expected, "{selector}");
+    }
+    Ok(())
+}
+
 fn fixture() -> Index {
     let caller = Pc(0, 0x1000);
     let callee = Pc(1, 0x2000);
@@ -203,7 +234,14 @@ fn session_json_rejects_text_only_queries() {
         WorkspaceSession::open(&source).expect("open archive"),
         WorkspaceSession::open_with_cache(&source, &cache).expect("open cache"),
     ] {
-        for (flag, arg) in [("--stats", None), ("--callers", Some("Scope::method")), ("--failures", None)] {
+        let mut out = Vec::new();
+        session.query_json("--stats", None, &mut out).expect("structured census");
+        let stats: serde_json::Value = serde_json::from_slice(&out).expect("stats JSON");
+        assert_eq!(stats["functions"], 3);
+        assert_eq!(stats["direct_calls"], 3);
+        assert_eq!(stats["external_calls"], 2);
+        assert_eq!(stats["partial_types"], 1);
+        for (flag, arg) in [("--callers", Some("Scope::method")), ("--failures", None)] {
             let (status, out) = result(|out| session.query_json(flag, arg, out));
             assert!(status.expect_err(flag).contains("does not support JSON"), "{flag}");
             assert!(out.is_empty(), "{flag} wrote output before rejecting JSON");

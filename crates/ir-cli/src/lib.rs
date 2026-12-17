@@ -77,14 +77,15 @@ missing images are an error.";
 /// Usage of `custom-ir query`, followed by the shared query flags.
 pub const QUERY_USAGE: &str = "\
 Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
+       custom-ir query INDEX --stats [--top-globals N] [--format text|json]
        custom-ir query INDEX --list-functions [--format text|json] [--overlay PATH]
        custom-ir query INDEX --open-breakdown [--by-loss] [--limit N|--all-witnesses] [--format text|json] [--cache FILE]
        custom-ir query INDEX [--cache FILE] --batch [--keep-going] [--batch-format text|jsonl]
        custom-ir query INDEX --write-query-cache OUTPUT
-       custom-ir query INDEX --global-struct SELECTOR (--pe|--elf|--real|--n64) PATH
+       custom-ir query INDEX --global-struct SELECTOR (--pe|--elf|--real|--n64) PATH [--base HEX]
        custom-ir query INDEX QUERY... [--overlay PATH] [--project DIR] [--allow-sha1-mismatch]
        custom-ir query INDEX --indirect-sites [SELECTOR] [--trace FILE]
-       custom-ir query INDEX --layout SELECTOR [--trace FILE [--snapshot FILE]]
+       custom-ir query INDEX --layout SELECTOR [--trace FILE [--trace-base HEX] [--snapshot FILE]]
 
 Query an existing snapshot without lifting. --cache (also --cached-query) reads
 an explicit, source-checked query cache. --write-query-cache creates a new file without

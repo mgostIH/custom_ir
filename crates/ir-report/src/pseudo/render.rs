@@ -80,7 +80,7 @@ fn emitted_operands<'a>(
     site: Site, inst: &'a Inst,
 ) -> impl Iterator<Item = &'a Operand> + use<'a> {
     let (base, skip) = if let Some(rewrite) = rewrites.get(&site) {
-        (Some(rewrite.operand()), inst.args.len())
+        (rewrite.operand(), inst.args.len())
     } else {
         match addresses.get(&site) {
             Some(MemoryAddress::Field(base, _)) => (Some(*base), 1),
@@ -306,8 +306,20 @@ pub(super) fn function<'i>(
             listing.plan_call_outputs(observations, &hidden, &callbacks);
             listing.fold_call_assignments();
             listing.clean_producers(&hidden);
-            listing.elide_stack_setup(observations.reads.retains_state(entry));
-            listing.clean_producers(&hidden);
+            // Only rendered captures demand SP. Return-address mechanics and
+            // substituted entry-relative addresses have already been selected.
+            let sp = input.abi.stack_pointer;
+            if !host_observed && !input.analysis.unmodeled.contains(&entry)
+                // A stack-return proof includes the pop. Link-register
+                // returns prove the PC, not the caller's restored SP.
+                && input.analysis.frames.get(&entry).is_some_and(|frame| frame.stack_pointer() == Some(sp)
+                    && (matches!(input.abi.return_address, arch_common::ReturnAddress::Stack { .. })
+                        || frame.preserved_registers.contains(&sp)))
+                && !observations.registers.is_some_and(|regs| regs.contains_key(&sp))
+            {
+                listing.elide_writes([sp], &omitted, observations.registers);
+                listing.clean_producers(&hidden);
+            }
         } else {
             listing.plan_call_outputs(observations, &hidden, &callbacks);
         }
@@ -544,12 +556,41 @@ impl<'a> Listing<'a, '_, '_> {
         }
     }
 
+    // Collapse only wrapping operations in one bitvector ring. The base must
+    // be a proved SP capture, never a converted pointer or a dynamic index.
+    fn affine_stack(&self, inst: &Inst) -> Option<i64> {
+        let abi = self.input.abi;
+        let width = abi.pointer_width;
+        if abi.pointer_displacement != arch_common::PointerDisplacement::Native
+            || width != Width::B64 || inst.results.first()?.width != width
+        { return None; }
+        let mut current = inst;
+        let mut offset = 0i64;
+        for depth in 0..32 {
+            if !matches!(current.op, Op::Binary(Binary::Add | Binary::Sub))
+                || !current.args.iter().all(|arg| self.values.width(arg) == width) { return None; }
+            let result = Operand::Value(current.results[0].id);
+            let (base, delta) = self.values.base_offset(&result)?;
+            offset = offset.wrapping_add(delta);
+            let def = self.values.def(base)?;
+            if def.inst.op == Op::ReadReg(abi.stack_pointer, width) {
+                if let Some(start) = self.stack_reads.get(&def.inst.results[0].id) {
+                    return Some(start.wrapping_add(offset));
+                }
+                return (depth != 0 && entry_read(self.input, self.body, self.cfg, def.site, abi.stack_pointer)).then_some(offset);
+            }
+            current = def.inst;
+        }
+        None
+    }
+
     fn plan_expressions(&mut self) {
         for (n, block) in self.body.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 if self.dead[n][i] { continue; }
                 let rewrite = if matches!(inst.op, Op::Binary(Binary::Add | Binary::Sub)) {
-                    expr::shift_add(self.values, inst)
+                    self.affine_stack(inst).map(expr::Rewrite::EntryStack)
+                        .or_else(|| expr::shift_add(self.values, inst))
                 } else if self.input.isa == "x86" && matches!(inst.op, Op::Concat | Op::ZExt(Width::B3)) {
                     expr::mxcsr_rounding(self.values, inst, |reg| super::facts::mxcsr(self.input, reg))
                 } else {
@@ -626,6 +667,12 @@ impl<'a> Listing<'a, '_, '_> {
         // needs exactly the last reaching commit on every incoming path.
         let fetch = abi.program_counter.filter(|_| self.input.isa == "x86");
         regs.extend(fetch);
+        self.elide_writes(regs, omitted, observed);
+    }
+
+    fn elide_writes(&mut self, regs: impl IntoIterator<Item = RegId>, omitted: &[bool], observed: Option<&super::facts::RegisterReturns>) {
+        let abi = self.input.abi;
+        let fetch = abi.program_counter.filter(|_| self.input.isa == "x86");
         let exposed = |reg| observed.is_some_and(|outputs| outputs.contains_key(&reg));
         let len = self.body.blocks.len();
         let mut writes = Vec::new();
@@ -640,6 +687,21 @@ impl<'a> Listing<'a, '_, '_> {
                 let b = &self.body.blocks[n];
                 let after = b.term.edges().any(|e| live_in[index(e.block)]);
                 if omitted[n] { return false; }
+                if reg == abi.stack_pointer {
+                    return match &b.term {
+                        // An explicit call_stack assignment supplies the
+                        // pre-push value. Its operands are independent roots.
+                        Term::Call { .. } => self.mechanics.call_stack[n].is_none()
+                            || self.call_args[n].observation.retains_state(),
+                        // A proved frame-ready tail restores the entry SP
+                        // implicitly unless the call observes SP as data.
+                        Term::IndirectJump { .. } if self.mechanics.tails[n] =>
+                            self.call_args[n].reads(self.input, reg),
+                        Term::IndirectJump { .. } => self.mechanics.returns[n].is_none(),
+                        Term::TrapExit(_) | Term::Return(_) => true,
+                        Term::Jump(_) | Term::BranchIf { .. } => after,
+                    };
+                }
                 match &b.term {
                     Term::Call { .. } => self.call_args[n].reads(self.input, reg) || after && !self.call_kills(n, reg),
                     Term::IndirectJump { .. } if self.mechanics.returns[n].is_some() =>
@@ -658,7 +720,8 @@ impl<'a> Listing<'a, '_, '_> {
                 for (i, inst) in b.insts.iter().enumerate().rev() {
                     if self.dead[n][i] { continue; }
                     if let Op::ReadReg(r, _) = inst.op && r == reg {
-                        live |= Some(reg) == fetch || self.param_origin(inst, Site::Inst(BlockId(n as u32), i)).is_none();
+                        live |= reg == abi.stack_pointer || Some(reg) == fetch
+                            || self.param_origin(inst, Site::Inst(BlockId(n as u32), i)).is_none();
                     } else if let Op::WriteReg(r, _) = inst.op && r == reg {
                         if !live && let Some(writes) = dead_write.as_deref_mut() { writes.push((n, i)); }
                         live = false;
@@ -681,53 +744,6 @@ impl<'a> Listing<'a, '_, '_> {
             }
         }
         for (n, i) in writes { self.dead[n][i] = true; }
-    }
-
-    fn elide_stack_setup(&mut self, host_observed: bool) {
-        let abi = self.input.abi;
-        let sp = abi.stack_pointer;
-        if self.call_args.iter().any(|call| call.extra_reads.contains(&sp)) { return; }
-        let Some(frame) = self.input.analysis.frames.get(&self.entry) else { return; };
-        if host_observed || frame.stack_pointer() != Some(sp) { return; }
-        let mut writes = Vec::new();
-        let mut roots = Vec::new();
-        let mut has_return = false;
-        if !matches!(abi.return_address, arch_common::ReturnAddress::Stack { .. })
-            && !frame.preserved_registers.contains(&sp)
-        { return; }
-        for (n, b) in self.body.blocks.iter().enumerate() {
-            match b.term {
-                Term::IndirectJump { .. } if self.mechanics.returns[n].is_none() && !self.mechanics.tails[n] => return,
-                Term::IndirectJump { .. } => has_return = true,
-                Term::Return(_) if !frame.preserved_registers.contains(&sp) => return,
-                Term::Return(_) => has_return = true,
-                Term::Jump(_) | Term::BranchIf { .. } | Term::Call { .. } | Term::TrapExit(_) => {}
-            }
-            roots.extend(self.rendered[n].iter().copied());
-            for edge in b.term.edges() { roots.extend(self.edge_args(edge)); }
-            for (i, inst) in b.insts.iter().enumerate() {
-                if self.dead[n][i] || self.mechanics.reads.contains(&Site::Inst(BlockId(n as u32), i)) {
-                    continue;
-                }
-                if matches!(inst.op, Op::WriteReg(r, _) if r == sp) {
-                    writes.push((n, i));
-                } else if !inst.op.is_total_pure() && !matches!(inst.op, Op::ReadReg(..)) {
-                    roots.extend(&inst.args);
-                }
-            }
-        }
-        if !has_return { return; }
-        let mut seen = HashSet::new();
-        while let Some(arg) = roots.pop() {
-            if let Some(id) = value(arg) && seen.insert(id)
-                && let Some(def) = self.values.def(arg)
-            {
-                if matches!(def.inst.op, Op::ReadReg(r, _) if r == sp) { return; }
-                roots.extend(&def.inst.args);
-            }
-        }
-        for (n, i) in writes { self.dead[n][i] = true; }
-        self.mechanics.call_stack.fill(None);
     }
 
     fn fold(&mut self, across_blocks: bool) {
@@ -1325,6 +1341,7 @@ impl<'a> Listing<'a, '_, '_> {
                         write!(out, " * {:#x}:{width})", factor.low_u64())
                     }
                 }
+                expr::Rewrite::EntryStack(offset) => self.entry_stack(out, *offset),
                 expr::Rewrite::MxcsrRounding(capture) => {
                     write!(out, "rm(")?;
                     self.operand(out, capture, false)?;
@@ -1556,6 +1573,7 @@ impl<'a> Listing<'a, '_, '_> {
 
     fn has_entry_stack(&self) -> bool {
         !self.stack_reads.is_empty() || self.addresses.values().any(|a| matches!(a, MemoryAddress::Stack(_)))
+            || self.rewrites.values().any(|r| matches!(r, expr::Rewrite::EntryStack(_)))
     }
 
     fn entry_stack(&self, out: &mut impl Write, offset: i64) -> io::Result<()> {
@@ -1843,7 +1861,9 @@ impl<'a> Listing<'a, '_, '_> {
                 if let Some(rewrite) = self.rewrites.get(&site) {
                     let mut fuel = 8;
                     for arg in args { started = self.trace_condition(out, arg, started, &mut fuel)?; }
-                    started = visit(out, resolve_alias(&self.aliases, rewrite.operand()), started)?;
+                    if let Some(arg) = rewrite.operand() {
+                        started = visit(out, resolve_alias(&self.aliases, arg), started)?;
+                    }
                 } else if let Some(MemoryAddress::Field(base, _)) = self.addresses.get(&site)
                     && value(base).is_some_and(|id| self.folded.contains_key(&id))
                     && matches!(self.values.def(base).map(|d| &d.inst.op), Some(Op::ReadMem(_)))
@@ -2155,6 +2175,24 @@ impl<'a> Listing<'a, '_, '_> {
                 if trap_on_true { write!(out, ")")?; }
                 write!(out, ")")?;
             }
+        }
+        // The guard matcher has proved a single-predecessor flush-only
+        // prefix, followed by the matching trap. Keep the architectural
+        // commits in order, and all their source PCs, on the same statement.
+        if let Some(i) = resumes && i != 0 && matches!(trap_block.term, Term::TrapExit(_))
+            && trap_block.insts[i].args.is_empty()
+        {
+            write!(out, " else trap_exit[{reason}]; // trap[{reason}](); snapshot: {{")?;
+            for (j, flush) in trap_block.insts[..i].iter().enumerate() {
+                if !self.visible(index(trap.block), j, flush) { continue; }
+                write!(out, " ")?;
+                self.expression(out, flush, Some(Site::Inst(trap.block, j)))?;
+                write!(out, ";")?;
+            }
+            write!(out, " }}")?;
+            self.guard_trace(out, n, trap, resumes, true)?;
+            for j in 0..i { self.trace_part(out, Site::Inst(trap.block, j), true)?; }
+            return writeln!(out);
         }
         if explicit_callback {
             write!(out, " else {{ // trap[{reason}] ({mode})")?;

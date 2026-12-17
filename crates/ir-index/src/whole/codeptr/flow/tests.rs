@@ -265,7 +265,45 @@ fn over_budget_elf_members_cannot_narrow_shared_method_dispatch() -> Result<(),S
         if overflow {
             assert_eq!(row.completeness,Completeness::Open);
             assert!(row.targets.is_empty());
+            assert!(row.evidence.scan_incomplete);
+            assert_eq!(row.evidence.slot, Some(crate::DispatchSlot { offset: 8, vptr: None }));
         } else { assert_eq!(row.targets,[left.into(),right.into()]); }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_member_stamp_does_not_hide_another_constructor_or_a_writerless_provider() -> Result<(), String> {
+    let (owner, method) = (at(2), at(3));
+    let image = ReadOnlyImage::new(&[])?;
+    let head = 0x3000u64.to_le_bytes();
+    let spans = [(0x5000, head.as_slice())];
+    let initial = ReadOnlyImage::new(&spans)?;
+    let ctor = "%p: bv64 = read_reg[1, bv64]\nwrite_mem[bv64, le, align=1] %p, 0x2000:bv64\nret";
+    let caller = "write_reg[1, bv64] 0x5000:bv64\ncall 0:bv32, 2:bv64, out\nout: ret";
+    for (alternative, competing) in [("ret", false), (ctor, true), (caller, true)] {
+        let catalog = [local(at(1), ctor, &image)?, local(at(4), alternative, &image)?,
+            local(owner, "%p: bv64 = read_reg[1, bv64]
+                %table: bv64 = read_mem[bv64, le, align=1] %p
+                %slot: bv64 = add %table, 8:bv64
+                %ptr: bv64 = read_mem[bv64, le, align=1] %slot
+                call 0:bv32, %ptr, end
+              end: ret", &image)?];
+        let mut reader = collected();
+        reader.sources.insert(BlockId(0), owner.into());
+        reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
+            conditions: Default::default(), extension: None, origin: None });
+        let items = BTreeMap::from([(owner, reader), (method, collected())]);
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+        for table in [0x2000, 0x3000] { joined.prefixes.insert(table, leaf::Run::immutable(vec![owner, method])); }
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, Some(&initial), None, &|_| Default::default(), Transport::default());
+        let row = &joined.records[&owner][0];
+        assert_eq!(row.targets, [method.into()], "{row:?}");
+        assert_eq!(row.evidence.writers.len(), 1);
+        assert_eq!(row.evidence.conditions.initial_data_section, alternative == caller);
+        assert_eq!(row.evidence.installation_witnesses_coalesced, competing, "{row:?}");
+        assert_eq!(row.virtual_word(), (!competing).then_some((0x2000, 8, method.into())));
     }
     Ok(())
 }
@@ -327,20 +365,26 @@ fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<
             &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(),
             &BTreeMap::new(), Some(loader), None);
         if expected && catalogued {
-            // reserve_with_pending rejected a nonempty ordinary set.
-            // This row never contributed to uncorroborated.
-            let mut capped = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
-                &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(),
-                &BTreeMap::new(), Some(loader), None);
-            let site = &mut items.get_mut(&owner).expect("reader").facts.sites[0];
-            site.origin = Some(Origin::Slot { offset: 8, access: Access { width: Width::B64,
-                endian: Endian::Little, align: 1 }, vptr: Some(0), linked_table: None });
-            capped.records.get_mut(&owner).expect("open site")[0].reason = Some("target_budget_capped".into());
-            resolve(&catalog, &items, &mut capped, &arch_x86::WIN64, &image, None, Some(loader), &|_| Default::default(), Transport::default());
-            assert_eq!(capped.profile.uncorroborated, 0);
-            assert_eq!(capped.records[&owner][0].completeness, Completeness::Open);
-            assert!(capped.records[&owner][0].targets.is_empty());
-            assert_eq!(FlowLoss::for_site(&capped.records[&owner][0], &capped.losses[&owner]).expect("target cap").budget.as_deref(), Some("target_edge_cap"));
+            // reserve_with_pending rejected a nonempty ordinary set. Keep
+            // the slot even when only the body identifies the double load.
+            let slot = Origin::Slot { offset: 8, access: Access { width: Width::B64,
+                endian: Endian::Little, align: 1 }, vptr: Some(0), linked_table: None };
+            for origin in [None, Some(slot)] {
+                let mut capped = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+                    &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(),
+                    &BTreeMap::new(), Some(loader), None);
+                items.get_mut(&owner).expect("reader").facts.sites[0].origin = origin;
+                let row = &mut capped.records.get_mut(&owner).expect("open site")[0];
+                row.reason = Some("target_budget_capped".into());
+                row.evidence.target_set_incomplete = true;
+                resolve(&catalog, &items, &mut capped, &arch_x86::WIN64, &image, None, Some(loader), &|_| Default::default(), Transport::default());
+                let row = &capped.records[&owner][0];
+                assert_eq!(capped.profile.uncorroborated, 0);
+                assert_eq!(row.completeness, Completeness::Open);
+                assert!(row.targets.is_empty());
+                assert_eq!(FlowLoss::for_site(row, &capped.losses[&owner]).expect("target cap").budget.as_deref(), Some("target_edge_cap"));
+                assert_eq!(row.evidence.slot, Some(crate::DispatchSlot { offset: 8, vptr: None }));
+            }
             items.get_mut(&owner).expect("reader").facts.sites[0].origin = None;
         }
         resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, Some(loader), &|_| Default::default(), Transport::default());
@@ -405,7 +449,50 @@ fn collapsing_installations_by_table_or_by_target_never_certifies_one_writer() -
         resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
         let row = &joined.records[&owner][0];
         assert_eq!(row.targets, [method.into()], "{row:?}");
-        assert!(row.evidence.writers_truncated, "{row:?}");
+        assert_eq!(row.evidence.installation_witnesses_coalesced, alternate == 0x2000, "{row:?}");
+        assert_eq!(row.evidence.writers.len(), if alternate == 0x2000 { 1 } else { 2 });
+        assert_eq!(row.evidence.slot, Some(crate::DispatchSlot { offset: 8, vptr: None }));
+        assert_eq!(row.virtual_word(), None);
+        assert_eq!(row.evidence.placement_witnesses_omitted, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_installations_preserve_distinct_tables_without_certifying_a_unique_pin() -> Result<(), String> {
+    let (owner, method) = (at(1), at(4));
+    let image = ReadOnlyImage::new(&[])?;
+    let catalog = [local(owner, "call 0:bv32, 2:bv64, after
+      after:
+        %q: bv64 = read_reg[0, bv64]
+        %table: bv64 = read_mem[bv64, le, align=1] %q
+        %slot: bv64 = add %table, 8:bv64
+        %ptr: bv64 = read_mem[bv64, le, align=1] %slot
+        call 0:bv32, %ptr, end
+      end: ret", &image)?];
+    let mut reader = collected();
+    let block = BlockId(1);
+    reader.sources.insert(block, owner.into());
+    reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(owner.context)),
+        conditions: Default::default(), extension: None, origin: None });
+    let items = BTreeMap::from([(owner, reader), (method, collected())]);
+    let tables = [0x2000, 0x3000].map(|base| (base, crate::DispatchTable { base, bits: 64, big_endian: false,
+        targets: vec![owner.into(), method.into()] })).into_iter().collect();
+    for alternate in [0x2000, 0x3000] {
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+        let mut transport = Transport::default();
+        transport.links.tables = Some(&tables);
+        transport.links.stamps.insert(at(2), [0x2000, alternate].into_iter().enumerate().map(|(i, table)| crate::LinkedStamp {
+            binding: at(2).into(), entry: at(8).into(), stamp: flow::Stamp { register: 0, returned: true, offset: 0, table,
+                writer: at(8).into(), store: at(9 + i as u64).into(), stack_frame: false, open_call_preservation: false }
+        }).collect());
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), transport);
+        let row = &joined.records[&owner][0];
+        assert_eq!(row.targets, [method.into()], "{row:?}");
+        assert_eq!(row.evidence.linked_exports.len(), if alternate == 0x2000 { 1 } else { 2 });
+        assert_eq!(row.evidence.installation_witnesses_coalesced, alternate == 0x2000);
+        assert_eq!(row.virtual_word(), None);
     }
     Ok(())
 }
@@ -479,7 +566,7 @@ fn sibling_fields_remain_separate_and_an_unknown_child_does_not_inherit_the_pare
     let body = world.bodies[&at(1)].0;
     let writer = Writer::new(at(1), BlockId(0), &body.blocks[0].stores[0]).expect("parent store");
     let object = Path::new(Base::Entry(RegId(1)));
-    let stamp = Anchor { object, table: 0x4000, writer, conditions: CodePtrConditions::default() };
+    let stamp = Anchor { object, table: 0x4000, writer, conditions: CodePtrConditions::default(), coalesced: false };
     world.members.insert(at(4), Some(vec![stamp]));
     world.anchors.insert(stamp.table, Some(vec![stamp]));
     for (offset, expected) in [(8, vec![0x5000]), (16, vec![0x6000]), (24, vec![])] {
@@ -623,7 +710,7 @@ fn mutable_siblings_and_containers_are_qualified_by_member_table_and_field() -> 
     for (ctor, table, methods) in [(1, 0x4000, vec![3,4,5,7,8,10,11,13,14,15,16]), (2, 0x5000, vec![6,12,17])] {
         let store = &world.bodies[&at(ctor)].0.blocks[0].stores[0];
         let writer = Writer::new(at(ctor), BlockId(0), store).expect("stamp");
-        let stamp = Anchor { object: store.address.expect("receiver"), table, writer, conditions: Default::default() };
+        let stamp = Anchor { object: store.address.expect("receiver"), table, writer, conditions: Default::default(), coalesced: false };
         for id in methods { world.members.insert(at(id), Some(vec![stamp])); }
     }
     world.index_heap();
@@ -912,7 +999,7 @@ fn nonterminal_outwrite_reenters_setter_and_supersedes_constructor_child() -> Re
     assert!(found[&0x6000].caller.is_none());
     let store = &world.bodies[&at(1)].0.blocks[0].stores[0];
     let writer = Writer::new(at(1), BlockId(0), store).expect("stamp");
-    let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
+    let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default(), coalesced: false };
     world.members.insert(at(3), Some(vec![stamp]));
     world.anchors.insert(stamp.table, Some(vec![stamp]));
     let d = Demand::new(at(3), At::end(BlockId(0)), stamp.object).prepend(0)
@@ -1014,7 +1101,7 @@ fn shared_constructor_exit_does_not_mix_child_and_stamp_from_opposite_arms() -> 
         let mut world = test_world(&catalog, &image, &prefixes);
         let store = &world.bodies[&at(1)].0.blocks[0].stores[0];
         let writer = Writer::new(at(1), BlockId(0), store).expect("stamp");
-        let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
+        let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default(), coalesced: false };
         world.members.insert(at(2), Some(vec![stamp]));
         world.anchors.insert(stamp.table, Some(vec![stamp]));
         let d = Demand::new(at(2), At::end(BlockId(0)), stamp.object)
@@ -1149,7 +1236,7 @@ fn shared_child_store_cannot_mix_distinct_parent_stamps() -> Result<(), String> 
     let mut world = test_world(&catalog, &image, &prefixes);
     let store = &world.bodies[&at(1)].0.blocks[1].stores[0];
     let writer = Writer::new(at(1), BlockId(1), store).expect("left stamp");
-    let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
+    let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default(), coalesced: false };
     world.members.insert(at(2), Some(vec![stamp]));
     world.anchors.insert(stamp.table, Some(vec![stamp]));
     let d = Demand::new(at(2), At::end(BlockId(0)), stamp.object)
@@ -1359,7 +1446,7 @@ fn constructor_setter_with_two_writing_arguments_cannot_select_the_first() -> Re
     let mut world = test_world(&catalog, &image, &prefixes);
     let store = &world.bodies[&at(1)].0.blocks[0].stores[0];
     let writer = Writer::new(at(1), BlockId(0), store).expect("stamp");
-    let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
+    let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default(), coalesced: false };
     world.members.insert(at(3), Some(vec![stamp]));
     world.anchors.insert(stamp.table, Some(vec![stamp]));
     let d = Demand::new(at(3), At::end(BlockId(0)), stamp.object)
@@ -1833,7 +1920,7 @@ fn result_publication_before_a_shared_exit_keeps_sibling_fields_distinct() -> Re
         let mut world = test_world(&catalog, &image, &prefixes);
         let store = &world.bodies[&at(1)].0.blocks[1].stores[0];
         let writer = Writer::new(at(1), BlockId(1), store).expect("stamp");
-        let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
+        let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default(), coalesced: false };
         world.members.insert(at(2), Some(vec![stamp]));
         world.anchors.insert(stamp.table, Some(vec![stamp]));
         let d = Demand::new(at(2), At::end(BlockId(0)), Path::new(Base::Entry(world.this)))
@@ -2453,7 +2540,7 @@ fn indexed_parent_overwrite_blocks_the_ordinary_child_walk() -> Result<(), Strin
         let mut world = test_world(&catalog, &image, &prefixes);
         let store = &world.bodies[&at(1)].0.blocks[0].stores[0];
         let writer = Writer::new(at(1), BlockId(0), store).expect("stamp");
-        let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default() };
+        let stamp = Anchor { object: store.address.expect("receiver"), table: 0x4000, writer, conditions: Default::default(), coalesced: false };
         world.members.insert(at(2), Some(vec![stamp]));
         world.anchors.insert(stamp.table, Some(vec![stamp]));
         let d = Demand::new(at(2), At::end(BlockId(0)), stamp.object).prepend(0)

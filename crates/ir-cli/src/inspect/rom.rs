@@ -103,9 +103,8 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let mut roots = Vec::new();
     let selected = options.directional_or_specialized() && (!options.entries.is_empty() || !options.symbols.is_empty());
     let mut entries = options.entries.iter().map(|entry| {
-        let mode = mode.or(entry.arm().context.map(ir_core::ast::ContextId))
-            .ok_or("an untagged raw --entry needs --thumb or --arm")?;
-        entry_address(entry.pc, mode)
+        let mode = entry.selector().context.map(ContextId).ok_or("an untagged raw --entry needs --thumb or --arm")?;
+        entry_address(entry.code().address().pc, mode)
     }).collect::<Result<Vec<_>, String>>()?;
     for symbol in &options.symbols {
         let project = options.project.as_ref().filter(|_| selected).ok_or(RAW_ROM_SYMBOL)?;

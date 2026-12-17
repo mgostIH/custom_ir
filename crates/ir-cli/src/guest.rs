@@ -15,13 +15,30 @@ pub(super) struct Input {
     checkout: Option<String>,
     project: Option<String>,
     target: Option<String>,
+    entry: Option<ir_index::overlay::PcSelector>,
     settings: BoundOptions,
     format: TextFormat,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a> {
+    pub text: &'a str,
+    pub root: check::BoundRoot<'a>,
+}
+
+impl<'a> From<&'a str> for Target<'a> {
+    fn from(text: &'a str) -> Self { Self { text, root: text.into() } }
 }
 
 impl Input {
     pub(super) fn set_target(&mut self, target: String) -> Result<(), String> {
         assign(&mut self.target, target, "--symbol/--entry")
+    }
+
+    pub(super) fn set_entry(&mut self, pc: ir_index::overlay::PcSelector) -> Result<(), String> {
+        self.set_target(pc.to_string())?;
+        self.entry = Some(pc);
+        Ok(())
     }
 
     pub(super) fn take(&mut self, flag: &str, args: &mut Peekable<impl Iterator<Item = String>>) -> Result<bool, String> {
@@ -38,8 +55,8 @@ impl Input {
             "--symbol" => self.set_target(value(flag, args)?)?,
             "--entry" => {
                 let addr = value(flag, args)?;
-                let pc = image_bytes::parse_address(&addr).ok_or_else(|| format!("invalid entry address {addr:?}"))?;
-                self.set_target(format!("{pc:#x}"))?;
+                let pc = ir_index::overlay::PcSelector::parse(&addr).ok_or_else(|| format!("invalid entry address {addr:?}"))?;
+                self.set_entry(pc)?;
             }
             "--ram" => self.settings.ordinary_ram = true,
             "--private-stack" => self.settings.private_stack = true,
@@ -63,7 +80,7 @@ impl Input {
     }
 
     pub(super) fn run<T>(mut self,
-        f: impl FnOnce(&BoundImage<'_, '_>, Option<&str>, BoundOptions, TextFormat) -> Result<T, String>,
+        f: impl FnOnce(&BoundImage<'_, '_>, Option<Target<'_>>, BoundOptions, TextFormat) -> Result<T, String>,
     ) -> Result<T, String> {
         if self.checkout.is_some() && !self.real { return Err("--checkout requires --real".into()); }
         if self.real {
@@ -71,8 +88,14 @@ impl Input {
             self.image.take("--real", &mut [path.into_os_string().into_string().map_err(|_| "non-UTF-8 image path")?].into_iter())?;
         }
         let (image, source) = self.image.load_for_project(self.project.is_some())?;
-        with_image(&image.ok_or(INPUT)?, source, self.project.as_deref().map(Path::new),
-            |bound| f(bound, self.target.as_deref(), self.settings, self.format))
+        with_image(&image.ok_or(INPUT)?, source, self.project.as_deref().map(Path::new), |bound| {
+            let entry = self.entry.map(|pc| ir_index::GuestSite::resolve(bound.abi(), pc)).transpose()?;
+            let target = self.target.as_deref().map(|text| Target { text, root: match entry {
+                Some(site) => check::BoundRoot::Explicit(check::ElfRoot::Entry(site)),
+                None => text.into(),
+            }});
+            f(bound, target, self.settings, self.format)
+        })
     }
 }
 

@@ -98,17 +98,18 @@ fn select(options: &Options, symbol: impl Fn(&str) -> Result<Address, String>, c
         roots.push(symbol(wanted)?);
     }
     for entry in &options.entries {
-        roots.push(code_entry(entry.pc, &code_end)?);
+        roots.push(code_entry(entry.code(), &code_end)?);
     }
     roots.dedup();
     Ok(roots)
 }
 
-pub(crate) fn code_entry(pc: u64, code_end: impl Fn(u64) -> Option<u64>) -> Result<Address, String> {
+pub(crate) fn code_entry(entry: ir_index::GuestCodePc, code_end: impl Fn(u64) -> Option<u64>) -> Result<Address, String> {
+    let pc = entry.address().pc;
     if code_end(pc).is_none() {
         return Err(format!("entry {pc:#x} is outside the executable code"));
     }
-    Ok(Address { context: LONG, pc })
+    Ok(entry.address())
 }
 
 pub(crate) fn elf_start(image: &elf::Executable, at: Address) -> bool {

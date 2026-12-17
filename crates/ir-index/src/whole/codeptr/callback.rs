@@ -223,6 +223,9 @@ pub(super) struct Index<'a> {
     cells: BTreeMap<Location, Vec<Writer>>,
     shapes: BTreeMap<Field, ShapeWriters<'a>>,
     spent: Cell<usize>,
+    scan_incomplete: Cell<bool>,
+    target_set_incomplete: Cell<bool>,
+    refused_slot: Cell<Option<DispatchSlot>>,
 }
 
 pub(super) struct Answer {
@@ -230,32 +233,36 @@ pub(super) struct Answer {
     pub(super) initial: BTreeSet<Address>,
     pub(super) abi_targets: BTreeSet<Address>,
     pub(super) writers: Vec<FieldWriter>,
+    pub(super) writerless: bool,
     pub(super) slot: Option<DispatchSlot>,
     pub(super) conditions: CodePtrConditions,
-    pub(super) truncated: bool,
+    keys: BTreeSet<(Pc, u32, usize, u64, Pc)>,
     pub(super) reason: &'static str,
 }
 
 impl Answer {
     fn new(reason: &'static str) -> Self {
         Self { targets: BTreeSet::new(), initial: BTreeSet::new(), writers: Vec::new(), slot: None,
-            abi_targets: BTreeSet::new(),
-            conditions: CodePtrConditions::default(), truncated: false, reason }
+            abi_targets: BTreeSet::new(), writerless: false,
+            conditions: CodePtrConditions::default(), keys: BTreeSet::new(), reason }
     }
 
-    fn record_writer(&mut self, writer: &Writer, target: Address, base: u64, cap: usize, mut conditions: CodePtrConditions) {
+    fn record_writer(&mut self, writer: &Writer, target: Address, base: u64, mut conditions: CodePtrConditions) {
         super::join_conditions(&mut self.conditions, writer.conditions);
         super::join_conditions(&mut conditions, writer.conditions);
-        let Site::Inst(block, instruction) = writer.site else { return };
+        let Site::Inst(block, instruction) = writer.site else { self.writerless = true; return };
         let witness = FieldWriter {
             function: writer.function.into(), source: writer.source, block: block.0, instruction, target: target.into(),
             base, stride: 0, count: Some(1), parameter: None, conditions,
         };
-        if self.writers.contains(&witness) { return; }
-        if self.writers.len() < cap {
-            self.writers.push(witness);
-        } else {
-            self.truncated = true;
+        self.insert(witness);
+    }
+
+    // These local searches are bounded by the shape and path limits. Apply
+    // the site allowance only after merging their overlapping placements.
+    fn insert(&mut self, w: FieldWriter) {
+        if self.keys.insert((w.function, w.block, w.instruction, w.base, w.target)) {
+            self.writers.push(w);
         }
     }
 }
@@ -278,9 +285,31 @@ impl<'a> Index<'a> {
     }
 
     pub(super) fn charge(&self, steps: usize) -> bool {
-        let Some(consumed) = self.spent.get().checked_add(steps).filter(|&n| n <= JOIN_WORK) else { return false };
+        let Some(consumed) = self.spent.get().checked_add(steps).filter(|&n| n <= JOIN_WORK) else {
+            self.scan_incomplete.set(true);
+            return false;
+        };
         self.spent.set(consumed);
         true
+    }
+
+    /// Report this operation's work refusal independently of earlier scans.
+    pub(super) fn take_limits(&self, evidence: &mut crate::IndirectEvidence) -> bool {
+        let capped = self.scan_incomplete.take();
+        evidence.scan_incomplete |= capped;
+        evidence.target_set_incomplete |= self.target_set_incomplete.take();
+        if let Some(slot) = self.refused_slot.take() { evidence.slot.get_or_insert(slot); }
+        capped
+    }
+
+    fn scan_limit<T>(&self) -> Option<T> {
+        self.scan_incomplete.set(true);
+        None
+    }
+
+    fn target_limit<T>(&self) -> Option<T> {
+        self.target_set_incomplete.set(true);
+        None
     }
 
     /// Inspect only cells selected by the observed load. No unconstrained
@@ -289,14 +318,14 @@ impl<'a> Index<'a> {
         &self, loc: Location, align: u16, initial_data: &ReadOnlyImage<'_>, decode: &dyn Fn(u64) -> Option<Address>,
     ) -> Option<BTreeSet<Address>> {
         let count = if loc.stride == 0 { 1 } else { loc.count? };
-        if count > MAX_INITIAL_WORDS || !self.charge(count as usize) { return None; }
+        if count > MAX_INITIAL_WORDS || !self.charge(count as usize) { return self.scan_limit(); }
         let access = cell_access(loc, align)?;
         let mut targets = BTreeSet::new();
         for i in 0..count {
             let at = loc.base.checked_add(i.checked_mul(loc.stride)?)?;
             if let Some(target) = initial_data.read(at, access).and_then(|bits| decode(bits.low_u64())) {
                 targets.insert(target);
-                if targets.len() > MAX_ALTERNATIVES { return None; }
+                if targets.len() > MAX_ALTERNATIVES { return self.target_limit(); }
             }
         }
         (!targets.is_empty()).then_some(targets)
@@ -304,7 +333,7 @@ impl<'a> Index<'a> {
 
     fn initial_dispatch(
         &self, path: &InitialDispatch, images: (Option<&ReadOnlyImage<'_>>, Option<&ReadOnlyImage<'_>>),
-        cap: usize, decode: &dyn Fn(u64) -> Option<Address>,
+        decode: &dyn Fn(u64) -> Option<Address>,
     ) -> Option<Answer> {
         let mut answer = Answer::new("runtime_head_callback_table_slot");
         let mut strict_targets = BTreeSet::new();
@@ -318,7 +347,9 @@ impl<'a> Index<'a> {
             if !head.cell.base.is_multiple_of(u64::from(access.align)) {
                 continue;
             }
-            let writers = self.cells.get(&head.cell).into_iter().flatten().filter(|writer| writer.table);
+            let bucket = self.cells.get(&head.cell);
+            if bucket.is_some_and(|writers| writers.len() > MAX_SHAPE_BUCKET) { return self.scan_limit(); }
+            let writers = bucket.into_iter().flatten().filter(|writer| writer.table);
             let file = images.1.and_then(|data| data.read(head.cell.base, access))
                 .map(|bits| (bits.low_u64(), None));
             for (base, writer) in file.into_iter().chain(writers.map(|writer| (writer.value, Some(writer)))) {
@@ -333,7 +364,8 @@ impl<'a> Index<'a> {
                 while let Some((node, base, depth, writable, conditional, stack_frame)) = pending.pop_front() {
                     if !self.charge(1) { return None; }
                     if !seen.insert((node, base, writable, conditional, stack_frame)) { continue; }
-                    remaining = remaining.checked_sub(1)?;
+                    if remaining == 0 { return self.scan_limit(); }
+                    remaining -= 1;
                     if node == 0
                         && let Some((raw, from_data)) = initialized_word(images, base, path.target)
                         && let Some(target) = decode(raw)
@@ -347,10 +379,11 @@ impl<'a> Index<'a> {
                             strict_targets.insert(target);
                         }
                         if writable || from_data { answer.initial.insert(target); }
-                        if answer.targets.len() > MAX_ALTERNATIVES { return None; }
+                        answer.writerless |= writer.is_none();
+                        if answer.targets.len() > MAX_ALTERNATIVES { return self.target_limit(); }
                         if let Some(writer) = writer {
                             let at = base.checked_add_signed(path.target.offset)?;
-                            answer.record_writer(writer, target, at, cap, CodePtrConditions {
+                            answer.record_writer(writer, target, at, CodePtrConditions {
                                 open_call_preservation: conditional, stack_frame, ..Default::default()
                             });
                         }
@@ -360,8 +393,8 @@ impl<'a> Index<'a> {
                         let conditional = conditional || conditional_links & (1 << i) != 0;
                         let stack_frame = stack_frame || frame_links & (1 << i) != 0;
                         if let Some(read) = link.read {
-                            if depth < MAX_INITIAL_DEPTH
-                                && let Some((next, from_data)) = initialized_word(images, base, read)
+                            if depth >= MAX_INITIAL_DEPTH { self.scan_incomplete.set(true); continue; }
+                            if let Some((next, from_data)) = initialized_word(images, base, read)
                                 && next != 0
                             {
                                 pending.push_back((link.to, next, depth + 1, writable || from_data, conditional, stack_frame));
@@ -375,9 +408,6 @@ impl<'a> Index<'a> {
         }
         if answer.targets.is_empty() { return None; }
         answer.abi_targets.retain(|target| !strict_targets.contains(target));
-        if path.links.iter().all(|link| link.read.is_none()) {
-            answer.slot = Some(DispatchSlot { offset: path.target.offset, vptr: None });
-        }
         if !answer.initial.is_empty() {
             answer.conditions.initial_data_section = true;
             answer.reason = "initial_data_callback_table_slot";
@@ -387,12 +417,19 @@ impl<'a> Index<'a> {
 
     pub(super) fn query(
         &self, item: &Collected, site: &IndirectSite, image: Option<&ReadOnlyImage<'_>>,
-        cap: usize, decode: &dyn Fn(u64) -> Option<Address>, initial_data: Option<&ReadOnlyImage<'_>>,
+        decode: &dyn Fn(u64) -> Option<Address>, initial_data: Option<&ReadOnlyImage<'_>>,
     ) -> Option<Answer> {
         let paths = &item.facts.initial_dispatches;
         let path = paths.binary_search_by_key(&site.block, |&(block, _)| block).ok().map(|i| &paths[i].1);
-        let initialized = path.and_then(|path| self.initial_dispatch(path, (image, initial_data), cap, decode));
-        let shape = self.query_keys(item, site, (image, initial_data), cap, decode);
+        let mut initialized = path.and_then(|path| self.initial_dispatch(path, (image, initial_data), decode));
+        let shape = self.query_keys(item, site, (image, initial_data), decode);
+        if let Some(path) = path && (shape.is_none() || site.origin.is_some()) && path.links.iter().all(|link| link.read.is_none()) {
+            let slot = DispatchSlot { offset: path.target.offset, vptr: None };
+            if let Some(answer) = &mut initialized { answer.slot = Some(slot); }
+            else if shape.is_none() && (self.scan_incomplete.get() || self.target_set_incomplete.get()) {
+                self.refused_slot.set(Some(slot));
+            }
+        }
         match (initialized, shape) {
             (Some(mut answer), Some(shape)) => {
                 if !self.charge(shape.targets.len()) { return None; }
@@ -401,16 +438,10 @@ impl<'a> Index<'a> {
                     if !answer.targets.contains(&target) { answer.abi_targets.insert(target); }
                 }
                 answer.targets.extend(shape.targets);
-                if answer.targets.len() > MAX_ALTERNATIVES { return None; }
-                // A shape-only field witness does not name a table address.
-                if site.origin.is_none() { answer.slot = None; }
+                if answer.targets.len() > MAX_ALTERNATIVES { return self.target_limit(); }
                 answer.initial.extend(shape.initial);
-                for writer in shape.writers {
-                    if answer.writers.contains(&writer) { continue; }
-                    if answer.writers.len() < cap { answer.writers.push(writer); }
-                    else { answer.truncated = true; }
-                }
-                answer.truncated |= shape.truncated;
+                answer.writerless |= shape.writerless;
+                for writer in shape.writers { answer.insert(writer); }
                 super::join_conditions(&mut answer.conditions, shape.conditions);
                 Some(answer)
             }
@@ -420,7 +451,7 @@ impl<'a> Index<'a> {
 
     fn query_keys(
         &self, item: &Collected, site: &IndirectSite, (image, initial_data): (Option<&ReadOnlyImage<'_>>, Option<&ReadOnlyImage<'_>>),
-        cap: usize, decode: &dyn Fn(u64) -> Option<Address>,
+        decode: &dyn Fn(u64) -> Option<Address>,
     ) -> Option<Answer> {
         let slot = match site.origin {
             Some(Origin::Slot { offset, access, linked_table: None, .. }) => Some((offset, access)),
@@ -456,6 +487,7 @@ impl<'a> Index<'a> {
             answer.targets.insert(target);
             answer.initial.insert(target);
             answer.conditions.initial_data_section = true;
+            answer.writerless = true;
             answer.reason = "initial_data_callback_table_slot";
         }
         let mut add = |writer: &Writer| -> Option<()> {
@@ -503,24 +535,24 @@ impl<'a> Index<'a> {
                 answer.conditions.initial_data_section = true;
                 answer.reason = "initial_data_callback_table_slot";
             }
-            if answer.targets.len() > MAX_ALTERNATIVES { return None; }
-            answer.record_writer(writer, target, base, cap, CodePtrConditions::default());
+            if answer.targets.len() > MAX_ALTERNATIVES { return self.target_limit(); }
+            answer.record_writer(writer, target, base, CodePtrConditions::default());
             Some(())
         };
         match key {
             Key::Cell(loc) => {
                 if let Some(writers) = self.cells.get(loc) {
-                    if writers.len() > MAX_SHAPE_BUCKET { return None; }
+                    if writers.len() > MAX_SHAPE_BUCKET { return self.scan_limit(); }
                     for writer in writers { add(writer)?; }
                 }
             }
             Key::Shape { field, features } => {
                 let shapes = self.shapes.get(field)?;
-                if shapes.len() > MAX_SHAPE_BUCKET { return None; }
+                if shapes.len() > MAX_SHAPE_BUCKET { return self.scan_limit(); }
                 for (other, writers) in shapes {
                     charge(features.len() * other.len())?;
                     if compatible(features, other) {
-                        if writers.len() > MAX_SHAPE_BUCKET { return None; }
+                        if writers.len() > MAX_SHAPE_BUCKET { return self.scan_limit(); }
                         for writer in writers { add(writer)?; }
                     }
                 }
@@ -563,10 +595,10 @@ mod tests {
         let ro = [(0x800, table.as_slice())];
         let rw = [(0x900, back.as_slice())];
         let answer = index.initial_dispatch(&path, (Some(&ReadOnlyImage::new(&ro)?), Some(&ReadOnlyImage::new(&rw)?)),
-            2, &|raw| (raw == 0x100).then(|| at(raw))).ok_or("missing callback")?;
+            &|raw| (raw == 0x100).then(|| at(raw))).ok_or("missing callback")?;
         assert_eq!(answer.initial, BTreeSet::from([at(0x100)]));
         assert_eq!(answer.writers.iter().map(|w| w.instruction).collect::<Vec<_>>(), [0, 1]);
-        assert!(!answer.truncated);
+        assert!(!index.scan_incomplete.get());
         Ok(())
     }
 
@@ -689,6 +721,42 @@ mod tests {
         let witness = &row_writable.evidence.writers[0];
         assert_eq!((witness.function, witness.source), (writer.into(), Some(at(0x410).into())));
         assert_eq!((witness.base, slot.table(witness.base)), (0x870, Some(0x800)));
+
+        // The initialized head and a runtime installation name different
+        // tables with the same method. Only the runtime store has a PC.
+        let head = 0x900u64.to_be_bytes();
+        let aligned = Location::cell(0x700, 8, true);
+        let mut heads = unclassified.clone();
+        heads.get_mut(&owner).ok_or("reader")?.facts.initial_dispatches[0].1.heads[0].cell = aligned;
+        heads.get_mut(&writer).ok_or("writer")?.callbacks.stores[0].1 = Key::Cell(aligned);
+        let spans = [(aligned.base, head.as_slice()), (0x900, bytes.as_slice())];
+        let initialized = ReadOnlyImage::new(&spans)?;
+        let both = super::super::join(None, &heads, &Evaluations::new(&BTreeMap::new(), 0),
+            &|entry| entry == target, &|pc| pc == target.pc, Some(&image), &|_| Default::default(),
+            &BTreeMap::new(), None, Some(&initialized));
+        let mixed_head = &both.records[&owner][0];
+        assert_eq!(mixed_head.targets, [target.into()]);
+        assert_eq!(mixed_head.evidence.writers.len(), 1);
+        assert!(mixed_head.evidence.installation_witnesses_coalesced);
+        assert_eq!(mixed_head.virtual_word(), None);
+
+        // With no syntactic origin, refusing the entire initializer union
+        // still identifies the demand as a slot, not a bare field.
+        let mut capped = unclassified.clone();
+        let stores = &mut capped.get_mut(&writer).ok_or("missing writer")?.callbacks.stores;
+        let mut words = vec![0; 0x70];
+        for n in 0..=MAX_ALTERNATIVES {
+            stores.push((Site::Inst(BlockId(0), n + 1), Key::Cell(cell), 0x1000 + n as u64 * 8, true));
+            words.extend_from_slice(&(0x500 + n as u64).to_be_bytes());
+        }
+        let spans = [(0x1000, words.as_slice())];
+        let many = ReadOnlyImage::new(&spans)?;
+        let refused = super::super::join(None, &capped, &Evaluations::new(&BTreeMap::new(), 0),
+            &|_| true, &|_| true, Some(&many), &|_| Default::default(), &BTreeMap::new(), None, None);
+        let open = &refused.records[&owner][0];
+        assert_eq!(open.completeness, Completeness::Open);
+        assert_eq!(open.evidence.slot, Some(slot));
+        assert!(open.evidence.target_set_incomplete && !open.evidence.scan_incomplete);
 
         // A generic slot result can mask initializer provenance in the row's
         // reason, but neither result may replace a closed discovery proof.

@@ -25,6 +25,7 @@ fn blast_sites_respect_context_and_distinguish_omitted_coverage() {
     assert_eq!(report["complete"], 1, "{report}");
     assert_eq!(report["overlaps"][0]["layout_kind"], "global");
     assert_eq!(report["overlaps"][0]["write_sites"], json!([[0, 0x401240]]));
-    assert_eq!(run("0x401240/ctx1")["writes_considered"], 0);
+    let bad = fixture::invoke(&["audit", index, "--blast-radius", "--function", "mutate_initial", "--site", "0x401240/ctx1"]);
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("invalid instruction context"), "{bad:?}");
     fs::remove_dir_all(dir).expect("remove workspace");
 }

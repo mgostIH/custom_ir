@@ -12,10 +12,13 @@ fn frontier(item: CatalogEntry, block: BlockId, capped: bool) -> Result<(FlowLos
     let items = BTreeMap::from([(owner, reader)]);
     let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
         &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
-    if capped { joined.records.get_mut(&owner).expect("owner")[0].evidence.writers_truncated = true; }
+    if capped { joined.records.get_mut(&owner).expect("owner")[0].evidence.scan_incomplete = true; }
     resolve(&[item], &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
     let notes = joined.leaf_relays.remove(&owner).unwrap_or_default();
-    Ok((FlowLoss::for_site(&joined.records[&owner][0], &joined.losses[&owner]).expect("frontier").clone(), notes))
+    let row = &joined.records[&owner][0];
+    let loss = FlowLoss::for_site(row, &joined.losses[&owner]).expect("frontier");
+    assert_eq!(row.evidence.scan_incomplete, loss.budget.is_some(), "{loss:?}");
+    Ok((loss.clone(), notes))
 }
 
 #[test]
@@ -93,7 +96,7 @@ fn collection_and_admission_limits_survive_site_encoding() -> Result<(), String>
         assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some(reason)));
     }
     let (loss, _) = frontier(CatalogEntry::new(at(1), String::new()), BlockId(0), true)?;
-    assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some("writer_cap")));
+    assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some("join_work")));
     let narrow = Abi { pointer_width: Width::B16, ..*abi };
     for (body, abi, reason) in [(Some(&reentered), abi, Blocker::Reentered), (Some(&f), &narrow, Blocker::UnsupportedWidth),
         (None, abi, Blocker::NoBody)] {
@@ -224,6 +227,89 @@ fn exhausted_store_addresses_cannot_supply_fallback_aliases_or_payloads() -> Res
 }
 
 #[test]
+fn exhausted_store_path_cannot_certify_the_sibling_installation() -> Result<(), String> {
+    let mut text = String::from("%p0: bv64 = read_reg[2, bv64]\n");
+    for i in 1..=25 { text.push_str(&format!("%p{i}: bv64 = add %p{}, 8:bv64\n", i-1)); }
+    text.push_str("write_mem[bv64, le, align=1] %p25, 0x3000:bv64");
+    refused_sibling(&text, "operand_depth")
+}
+
+#[test]
+fn indexed_store_limit_cannot_hide_a_competing_installation() -> Result<(), String> {
+    let mut text = String::from("write_mem[bv64, le, align=1] %p, 0x3000:bv64
+        %n: bv64 = read_reg[2, bv64]
+        %bit: bv64 = and %n, 1:bv64
+        %stride: bv64 = mul %bit, 8:bv64\n");
+    for i in 0..=MAX_ALTERNATIVES {
+        text.push_str(&format!("%base{i}: bv64 = add %p, {}:bv64
+            %field{i}: bv64 = add %base{i}, %stride
+            write_mem[bv64, le, align=1] %field{i}, 0:bv64\n", (i + 1) * 16));
+    }
+    refused_sibling(&text, "indexed_stores")
+}
+
+fn refused_sibling(stores: &str, budget: &str) -> Result<(), String> {
+    let (owner, method) = (at(1), at(2));
+    let image = ReadOnlyImage::new(&[])?;
+    let text = format!("%p: bv64 = read_reg[1, bv64]
+        %condition: bv1 = read_reg[8, bv1]
+        br_if %condition, deep, known
+      deep:
+        {stores}
+        jump dispatch
+      known:
+        write_mem[bv64, le, align=1] %p, 0x2000:bv64
+        jump dispatch
+      dispatch:
+        %table: bv64 = read_mem[bv64, le, align=1] %p
+        %slot: bv64 = add %table, 8:bv64
+        %ptr: bv64 = read_mem[bv64, le, align=1] %slot
+        call 0:bv32, %ptr, end
+      end: ret");
+    let catalog = [local(owner, &text, &image)?];
+    let mut reader = collected();
+    reader.sources.insert(BlockId(3), owner.into());
+    reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(3), transfer: Some(Transfer::Context(owner.context)),
+        conditions: Default::default(), extension: None, origin: None });
+    let items = BTreeMap::from([(owner, reader), (method, collected())]);
+    let mut joined = super::super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+        &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+    joined.prefixes.insert(0x2000, leaf::Run::immutable(vec![owner, method]));
+    resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
+    let row = &joined.records[&owner][0];
+    assert!(row.evidence.scan_incomplete && !row.evidence.target_set_incomplete, "{row:?}");
+    assert_eq!(row.virtual_word(), None);
+    assert_eq!(row.evidence.slot, Some(crate::DispatchSlot { offset: 8, vptr: None }));
+    let loss = FlowLoss::for_site(row, &joined.losses[&owner]).expect("refused provider");
+    assert_eq!(loss.budget.as_deref(), Some(budget));
+    Ok(())
+}
+
+#[test]
+fn span_probe_exhaustion_marks_the_installed_result_demand() -> Result<(), String> {
+    let image = ReadOnlyImage::new(&[])?;
+    let catalog = [local(at(1), "call 0:bv32, 2:bv64, next
+        next: %p: bv64 = read_reg[0, bv64]
+        write_reg[1, bv64] %p
+        call 0:bv32, 3:bv64, out
+        out: ret", &image)?,
+        local(at(3), "%p: bv64 = read_reg[1, bv64]
+        %q: bv64 = add %p, 8:bv64
+        write_mem[bv8, le, align=1] %q, 7:bv8
+        ret", &image)?];
+    let prefixes = BTreeMap::new();
+    let world = test_world(&catalog, &image, &prefixes);
+    let demand = Demand::new(at(1), At::end(BlockId(2)), Path::new(Base::Result(BlockId(0), RegId(0))));
+    let call = &world.bodies[&at(1)].0.blocks[1];
+    assert_eq!(world.preserves_result(call, &demand, BlockId(1), 0, &mut Work::new(MAX_SITE_WORK)), Some(true));
+    let mut work = Work::for_site(1);
+    assert_eq!(world.preserves_result(call, &demand, BlockId(1), 0, &mut work), None);
+    assert_eq!(work.exhausted.and_then(|stop| stop.budget), Some("image_work"));
+    assert!(work.refusals.scan_incomplete && !work.refusals.target_set_incomplete);
+    Ok(())
+}
+
+#[test]
 fn guarded_jump_factory_notes_use_the_published_block() -> Result<(), String> {
     let owner = at(0x100);
     let image = ReadOnlyImage::new(&[])?;
@@ -330,6 +416,8 @@ fn all_rejections_are_byte_identical_on_cold_parallel_and_reused_sccs() -> Resul
         let program = match entry.pc {
             0x1000 | 0x1100 => "%sp: bv64 = read_reg[4, bv64]
                 write_mem[bv64, le, align=1] 0x8000:bv64, %sp
+                %alias: bv64 = read_mem[bv64, le, align=1] 0x8000:bv64
+                write_mem[bv8, le, align=1] %alias, 0:bv8
                 %target: bv64 = read_mem[bv64, le, align=1] %sp
                 %pop: bv64 = add %sp, 8:bv64
                 write_reg[4, bv64] %pop
@@ -394,7 +482,7 @@ fn all_rejections_are_byte_identical_on_cold_parallel_and_reused_sccs() -> Resul
         let index = crate::Index { functions, header, reuse: Some(table), ..Default::default() };
         let row = |pc| index.functions.iter().find(|f| f.entry == at(pc).into()).expect("entry");
         let has = |pc, text: &str| row(pc).diagnostics.iter().any(|d| d.contains(text));
-        assert!(has(0x1000,"return-reject escaping_return_slot seed=pointer_store"));
+        assert!(has(0x1000,"return-reject pointer_store_before_load seed=pointer_store"));
         assert!(has(0x1100,"return-reject wrong_exit_sp") && !has(0x1100,"seed=pointer_store"));
         assert!(has(0x2000,"stack-reject bb0 exposed"), "{:?}", row(0x2000).diagnostics);
         let budget = row(0x3000);

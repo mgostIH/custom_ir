@@ -71,7 +71,7 @@ impl<'a> Diagnostics<'a> {
         for (i, line) in f.diagnostics.iter().enumerate() {
             if let Some((key, reason)) = note(line) && (examples || matches!(key, NoteKey::Return(_))) {
                 let notes = out.notes.entry(key).or_default();
-                if examples && !reason.is_empty() { notes.push((i, reason)); }
+                if !reason.is_empty() { notes.push((i, reason)); }
             }
         }
         out
@@ -110,7 +110,9 @@ fn receiver_kind(receiver: Option<&str>) -> &'static str {
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd, Serialize)]
-struct Key {
+struct Key<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_rejection: Option<&'a str>,
     transfer_shape: &'static str,
     #[serde(serialize_with = "blocker_name")]
     blocker: Option<Blocker>,
@@ -147,7 +149,7 @@ impl Witness<'_> {
 #[derive(Serialize)]
 struct Group<'a> {
     #[serde(flatten)]
-    key: Key,
+    key: Key<'a>,
     count: usize,
     examples: Vec<Witness<'a>>,
 }
@@ -168,6 +170,9 @@ fn report(index: &Index, limit: usize) -> Breakdown<'_> {
             let frontier = diagnostics.losses.get(&(s.source.map(address), s.block, s.kind));
             let blocker = frontier.map(|l| l.blocker);
             let key = Key {
+                return_rejection: s.source.filter(|_| s.kind == SiteKind::IndirectJump)
+                    .and_then(|pc| diagnostics.notes.get(&NoteKey::Return(address(pc))))
+                    .and_then(|notes| notes.first()?.1.strip_prefix("return-reject ")?.split_ascii_whitespace().next()),
                 transfer_shape: shape(&diagnostics, s, &imports), blocker,
                 receiver_kind: receiver_kind(frontier.and_then(|l| l.receiver.as_deref())),
                 owner_relation: frontier.map_or("absent", |l| if l.owner == f.entry { "consumer" } else { "frontier" }),
@@ -218,6 +223,7 @@ pub(in crate::query) fn write(index: &Index, limit: usize, json: bool, out: &mut
         write!(out, "{} blocker={} receiver={} owner={}", key.transfer_shape,
             name.as_str().unwrap_or("no_diagnostic"), key.receiver_kind, key.owner_relation)?;
         if let Some(tag) = key.budget { write!(out, " budget={tag}")?; }
+        if let Some(reason) = key.return_rejection { write!(out, " return_rejection={reason}")?; }
         writeln!(out, ": {count}")?;
         for w in examples {
             write!(out, "  {} {}", w.function_entry, w.function_name)?;

@@ -57,10 +57,64 @@ pub const MAX_FIELD_COMPARISONS: usize = 1 << 22;
 const MAX_PARAMETER_SEED_WORDS: usize = 1 << 16;
 const MAX_PARAMETER_SEED_ROOTS: usize = 1024;
 
-const MAX_WRITERS_PER_SITE: usize = 32;
+pub(crate) const MAX_WRITERS_PER_SITE: usize = 32;
 /// Leading words of a read-only table examined for its dispatch extent.
 pub(crate) const MAX_DISPATCH_WORDS: u64 = 1024;
 const MAX_WRITERS_PER_FUNCTION: usize = 4096;
+
+/// At a fixed dispatch slot the word and target identify the placement.
+type Placement = (u64, Pc);
+type Installer = (Pc, u32, usize);
+type Omitted = BTreeMap<Placement, Installer>;
+
+/// Retain a deterministic prefix covering distinct targets first. The slot
+/// scan visits each table once. The shared slot memo keeps one installer
+/// per evicted key; additional callback and leaf evictions are site-local.
+#[derive(Default, Clone)]
+struct Placements {
+    writers: Vec<FieldWriter>,
+    distinct: usize,
+    shared: Option<Rc<Omitted>>,
+    omitted: Omitted,
+    coalesced: bool,
+    writerless: bool,
+}
+
+impl Placements {
+    fn insert(&mut self, writer: FieldWriter) {
+        if self.distinct < MAX_WRITERS_PER_SITE && !self.writers[..self.distinct].iter().any(|w| w.target == writer.target) {
+            self.writers.insert(self.distinct, writer);
+            self.distinct += 1;
+        } else {
+            self.writers.push(writer);
+        }
+        if self.writers.len() > MAX_WRITERS_PER_SITE {
+            let removed = self.writers.pop().expect("overflow");
+            self.omitted.insert((removed.base, removed.target), (removed.function, removed.block, removed.instruction));
+        }
+    }
+
+    fn merge(&mut self, writer: FieldWriter) {
+        let key = (writer.base, writer.target);
+        let installer = self.writers.iter().find(|w| (w.base, w.target) == key)
+            .map(|w| (w.function, w.block, w.instruction))
+            .or_else(|| self.omitted.get(&key).copied())
+            .or_else(|| self.shared.as_ref()?.get(&key).copied());
+        if let Some(old) = installer {
+            self.coalesced |= old != (writer.function, writer.block, writer.instruction);
+        } else {
+            self.insert(writer);
+        }
+    }
+
+    fn publish(mut self, evidence: &mut IndirectEvidence, cap: usize) {
+        evidence.installation_witnesses_coalesced |= self.coalesced || self.writerless && !self.writers.is_empty();
+        evidence.placement_witnesses_omitted = (self.omitted.len() + self.shared.as_deref().map_or(0, BTreeMap::len)) as u32;
+        evidence.scan_incomplete |= self.writers.len() > cap;
+        self.writers.truncate(cap);
+        evidence.writers = self.writers;
+    }
+}
 
 type TableBases = BTreeMap<(Address, RegId), BTreeMap<u64, Address>>;
 
@@ -590,8 +644,7 @@ pub(super) fn join(
     struct SlotAnswer {
         targets: Rc<BTreeSet<Address>>,
         conditions: CodePtrConditions,
-        writers: Vec<FieldWriter>,
-        writers_truncated: bool,
+        placements: Placements,
         used_fat_outside_vptr: bool,
         budget_capped: bool,
     }
@@ -618,7 +671,7 @@ pub(super) fn join(
             .flat_map(|(_, list)| list.iter().map(|&(l, writers)| (*l, writers)));
         let mut targets = BTreeSet::new();
         let mut witnesses: Vec<FieldWriter> = Vec::new();
-        let mut truncated = false;
+        let mut omitted = 0u32;
         let mut conditions = CodePtrConditions::default();
         for (candidate, writers) in near.chain(indexed) {
             comparisons += 1;
@@ -635,6 +688,7 @@ pub(super) fn join(
                 // Different caller arguments can narrow to the same stored word.
                 // Keep one witness per (writer, target), not one per raw argument.
                 let first_witness = witnesses.len();
+                let mut overflow = BTreeSet::new();
                 for &passed in constant.into_iter().chain(parameters.into_iter().flatten()) {
                     let Some(value) = extension.map_or(Some(passed), |ext| ext.apply(passed)) else { continue };
                     let bits = u32::from(candidate.bytes) * 8;
@@ -652,14 +706,14 @@ pub(super) fn join(
                         join_conditions(&mut witness.conditions, premised);
                         continue;
                     }
-                    if witnesses.len() < cap {
+                    if witnesses.len() < MAX_WRITERS_PER_SITE {
                         witnesses.push(FieldWriter {
                             function: writer.function, source: writer.source, block: block.0, instruction, target,
                             base: candidate.base, stride: candidate.stride, count: candidate.count,
                             parameter, conditions: premised,
                         });
-                    } else {
-                        truncated = true;
+                    } else if constant.is_some() || overflow.insert(target) {
+                        omitted += 1;
                     }
                 }
             }
@@ -671,18 +725,25 @@ pub(super) fn join(
             targets.extend(initial_only.iter().copied());
             conditions.initial_data_section = true;
         }
-        Some((targets, witnesses, truncated, conditions, initial_only))
+        let scan_incomplete = witnesses.len() > cap;
+        witnesses.truncate(cap);
+        Some((targets, witnesses, omitted, scan_incomplete, conditions, initial_only))
     };
     let decode = |site: &IndirectSite, value: u64| site.decode(value, trampolines).filter(|&target| entry(target));
     let callback_targets = |item: &Collected, site: &IndirectSite, cap: usize,
-                            primary: Option<&Rc<BTreeSet<Address>>>, row: &mut IndirectRecord| {
-        let answer = callback_index.query(item, site, image, cap, &|raw| decode(site, raw), initial_data)?;
+                            primary: Option<&Rc<BTreeSet<Address>>>, row: &mut IndirectRecord, placements: Option<&mut Placements>| {
+        let answer = callback_index.query(item, site, image, &|raw| decode(site, raw), initial_data);
+        callback_index.take_limits(&mut row.evidence);
+        let mut answer = answer?;
+        row.evidence.slot = row.evidence.slot.or(answer.slot);
         let initial = answer.initial;
         let mut abi_targets = answer.abi_targets;
         let targets = if let Some(primary) = primary {
             abi_targets.retain(|target| !primary.contains(target));
             let Some(targets) = union_targets(primary, answer.targets, |work| callback_index.charge(work)) else {
-                row.evidence.writers_truncated = true;
+                if !callback_index.take_limits(&mut row.evidence) {
+                    row.evidence.target_set_incomplete = true;
+                }
                 return None;
             };
             targets
@@ -692,9 +753,19 @@ pub(super) fn join(
         if matches!(row.reason.as_deref(), None | Some("residual_indirect_jump")) {
             row.reason = Some(answer.reason.into());
         }
-        row.evidence.slot = row.evidence.slot.or(answer.slot);
-        row.evidence.writers.extend(answer.writers);
-        row.evidence.writers_truncated |= answer.truncated;
+        if let Some(placements) = placements {
+            placements.writerless |= answer.writerless;
+            for writer in answer.writers { placements.merge(writer); }
+        } else if row.evidence.slot.is_some() {
+            let mut placements = Placements { writerless: answer.writerless, ..Default::default() };
+            for writer in answer.writers { placements.merge(writer); }
+            placements.publish(&mut row.evidence, cap);
+        } else {
+            row.evidence.placement_witnesses_omitted = answer.writers.len().saturating_sub(MAX_WRITERS_PER_SITE) as u32;
+            row.evidence.scan_incomplete |= answer.writers.len().min(MAX_WRITERS_PER_SITE) > cap;
+            answer.writers.truncate(cap);
+            row.evidence.writers = answer.writers;
+        }
         join_conditions(&mut row.evidence.conditions, answer.conditions);
         Some((targets, initial, abi_targets))
     };
@@ -827,8 +898,7 @@ pub(super) fn join(
         let format_key = (site.transfer, site.extension, bits, big);
         let mut targets = BTreeSet::new();
         let mut conditions = CodePtrConditions::default();
-        let mut writers = Vec::new();
-        let mut writers_truncated = false;
+        let mut placements = Placements::default();
         let mut used_fat_outside_vptr = false;
         let mut budget_capped = false;
 
@@ -857,22 +927,14 @@ pub(super) fn join(
             used_fat_outside_vptr |= from_fat_only;
             join_conditions(&mut conditions, writer.premises);
             if let Site::Inst(block, instruction) = writer.site {
-                writers_truncated |= writers.len() == MAX_WRITERS_PER_SITE
-                    || multiple.contains(&(table, if from_fat_only { None } else { vptr }));
-                if writers.len() < MAX_WRITERS_PER_SITE {
-                    writers.push(FieldWriter {
-                        function: writer.function,
-                        source: writer.source,
-                        block: block.0,
-                        instruction,
-                        target: target.into(),
-                        base: slot,
-                        stride: 0,
-                        count: Some(1),
-                        parameter: None,
-                        conditions: writer.premises,
-                    });
-                }
+                placements.coalesced |= multiple.contains(&(table, if from_fat_only { None } else { vptr }));
+                placements.insert(FieldWriter {
+                    function: writer.function, source: writer.source, block: block.0, instruction,
+                    target: target.into(), base: slot, stride: 0, count: Some(1), parameter: None,
+                    conditions: writer.premises,
+                });
+            } else {
+                placements.writerless = true;
             }
             true
         };
@@ -1005,11 +1067,13 @@ pub(super) fn join(
                 }
             }
         }
+        if !placements.omitted.is_empty() {
+            placements.shared = Some(Rc::new(std::mem::take(&mut placements.omitted)));
+        }
         let answer = SlotAnswer {
             targets: Rc::new(targets),
             conditions,
-            writers,
-            writers_truncated,
+            placements,
             used_fat_outside_vptr,
             budget_capped,
         };
@@ -1057,10 +1121,11 @@ pub(super) fn join(
         // unaligned offset names no word. Either way the slot corroborates nothing.
         let checkable = index.filter(|_| matches!(site.transfer, Some(Transfer::Context(_))));
         let mut slot_scan_capped = false;
-        let leaf = checkable.and_then(|index| leaf_runs.answer(owner.0, owner.1, site, index,
-            premises(owner.0), catalog_members));
+        let leaf = checkable.and_then(|index| leaf_runs.answer(owner, site, index,
+            premises(owner.0), catalog_members, &mut row.evidence.scan_incomplete));
         let (mut budget_empty, mut fat_outside, mut abi) = (false, false, false);
         let mut scoped = false;
+        let mut placements = Placements::default();
         // Even a validated leaf only corroborates its own structural run.
         // Never skip the ordinary scan: catalog layouts accept prefixes
         // (e.g. null slots and metadata) that strict leaf recovery does not.
@@ -1088,9 +1153,8 @@ pub(super) fn join(
                     answer = query_slot(site, offset, access, vptr, None, index, image);
                 }
             }
-            let take = answer.writers.len().min(cap);
-            row.evidence.writers.extend_from_slice(&answer.writers[..take]);
-            row.evidence.writers_truncated |= answer.budget_capped || answer.writers_truncated || answer.writers.len() > cap;
+            placements = answer.placements;
+            row.evidence.scan_incomplete |= answer.budget_capped;
             join_conditions(&mut row.evidence.conditions, answer.conditions);
             abi = row.evidence.conditions.abi();
             budget_empty = answer.budget_capped && answer.targets.is_empty();
@@ -1117,8 +1181,7 @@ pub(super) fn join(
         };
         if !targets.is_empty() && (leaf.is_some() || row.reason.is_none()) { row.reason = Some(generic_reason.into()); }
         row.evidence.receiver_scan = (scoped && !slot_scan_capped).then_some(crate::ReceiverScan::Scoped);
-        let callback_cap = cap.saturating_sub(row.evidence.writers.len());
-        if let Some((merged, initial, abi_targets)) = callback_targets(owner.1, site, callback_cap, Some(&targets), row) {
+        if let Some((merged, initial, abi_targets)) = callback_targets(owner.1, site, cap, Some(&targets), row, Some(&mut placements)) {
             if merged != targets { row.evidence.receiver_scan = None; }
             abi_only.extend(abi_targets);
             initial_only.extend(initial);
@@ -1127,9 +1190,14 @@ pub(super) fn join(
         }
         // A capped catalog scan cannot exclude targets, but it does not
         // invalidate a leaf already corroborated without an open-call premise.
-        if let Some(leaf::Answer { target, writer, conditions, receiver, relay, .. }) = leaf
+        let omitted_leaf = leaf.as_ref().is_some_and(|answer| !targets.contains(&answer.target));
+        if let Some(leaf::Answer { target, writers, writerless, conditions, receiver, .. }) = leaf
             && (!budget_empty || receiver != leaf::Receiver::Conditional)
-            && fits(&targets, target)
+            && {
+                let fits = fits(&targets, target);
+                row.evidence.target_set_incomplete |= !fits;
+                fits
+            }
             && let Some(merged) = union_targets(&targets, BTreeSet::from([target]), |work| callback_index.charge(work))
         {
             let competing = targets.iter().any(|&candidate| candidate != target);
@@ -1141,12 +1209,14 @@ pub(super) fn join(
                 leaf::Receiver::Installed if row.evidence.receiver_scan.is_some() => leaf::REASON,
                 leaf::Receiver::Installed | leaf::Receiver::External => leaf::MIXED_REASON,
             }.into());
-            if let Some(relay) = relay { leaf_relays.entry(owner.0).or_default().push((site.block, relay)); }
-            row.evidence.writers_truncated |= writer.base.checked_sub_signed(offset)
-                .is_some_and(|table| multiple.contains(&(table, vptr)));
-            if row.evidence.writers.len() < cap { row.evidence.writers.push(writer); }
-            else { row.evidence.writers_truncated = true; }
-            join_conditions(&mut row.evidence.conditions, writer.conditions);
+            placements.writerless |= writerless;
+            for (writer, relay) in writers {
+                if let Some(relay) = relay { leaf_relays.entry(owner.0).or_default().push((site.block, relay)); }
+                placements.coalesced |= writer.base.checked_sub_signed(offset)
+                    .is_some_and(|table| multiple.contains(&(table, vptr)));
+                placements.merge(writer);
+                join_conditions(&mut row.evidence.conditions, writer.conditions);
+            }
             join_conditions(&mut row.evidence.conditions, conditions);
             if receiver == leaf::Receiver::Conditional {
                 if !targets.contains(&target) { abi_only.insert(target); }
@@ -1155,14 +1225,19 @@ pub(super) fn join(
             }
             targets = merged;
             budget_empty = false;
-        } else if scoped && !slot_scan_capped && leaf.is_some_and(|answer| !targets.contains(&answer.target)) {
+        } else if scoped && !slot_scan_capped && omitted_leaf {
             // The retained catalog candidates do not exclude an omitted leaf.
             row.evidence.receiver_scan = None;
             if row.reason.as_deref() == Some(generic_reason) {
                 row.reason = Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan".into());
             }
         }
+        callback_index.take_limits(&mut row.evidence);
+        placements.publish(&mut row.evidence, cap);
         row.reason.get_or_insert_with(|| generic_reason.into());
+        if row.evidence.scan_incomplete || row.evidence.target_set_incomplete || row.evidence.receiver_scan.is_none() {
+            row.clear_receiver_scan();
+        }
         (targets, budget_empty, abi)
     };
     let join_parameter_table = |
@@ -1181,10 +1256,11 @@ pub(super) fn join(
         let mut targets = BTreeSet::new();
         if let Some(image) = image && let Some(bases) = table_bases.get(&(function, table.register)) {
             for &base in bases {
-                if *parameter_values >= MAX_FIELD_COMPARISONS { break; }
+                if *parameter_values >= MAX_FIELD_COMPARISONS { row.evidence.scan_incomplete = true; break; }
                 *parameter_values += 1;
                 let premised = base_premises.get(&(function, table.register, base)).copied().unwrap_or_default();
-                for (_, raw) in table.words(base, image).take(MAX_FIELD_COMPARISONS - *parameter_values) {
+                for (_, raw) in table.words(base, image) {
+                    if *parameter_values >= MAX_FIELD_COMPARISONS { row.evidence.scan_incomplete = true; break; }
                     *parameter_values += 1;
                     let Some(target) = decode(site, raw) else {
                         if table.bounds.is_none() { break; }
@@ -1199,7 +1275,7 @@ pub(super) fn join(
             row.reason = Some("immutable_table_from_known_callers_only".into());
         }
         let targets = Rc::new(targets);
-        if let Some((matches, _, _)) = callback_targets(item, site, cap, Some(&targets), row) {
+        if let Some((matches, _, _)) = callback_targets(item, site, cap, Some(&targets), row, None) {
             if targets.is_empty() {
                 row.origin = SiteOrigin::Field;
                 row.evidence.parameter_table = None;
@@ -1293,14 +1369,16 @@ pub(super) fn join(
                         row.origin = SiteOrigin::Field;
                         row.location = Some(location.base);
                         locations.insert(*location);
-                        if let Some((targets, writers, truncated, conditions, initial)) =
+                        if let Some((targets, writers, omitted, scan_incomplete, conditions, initial)) =
                             stored(location, item.callbacks.initial_alignment(site.block), &|raw| decode(site, raw), cap)
                         {
                             initial_only = initial;
                             conditional |= conditions.abi();
                             join_conditions(&mut row.evidence.conditions, conditions);
                             row.evidence.writers = writers;
-                            row.evidence.writers_truncated = truncated;
+                            row.evidence.placement_witnesses_omitted = omitted;
+                            row.evidence.scan_incomplete = scan_incomplete;
+                            callback_index.take_limits(&mut row.evidence);
                             row.reason = Some(if conditions.initial_data_section { "initial_data_callback_field" }
                                 else if targets.is_empty() { "no_admitted_stored_code_pointers" }
                                 else { "candidates_not_exhaustive" }.into());
@@ -1309,6 +1387,7 @@ pub(super) fn join(
                             (Some(EdgeKind::IndirectField), Some(Rc::new(targets)), Some(location.base))
                         } else {
                             profile.join_limited += 1;
+                            row.evidence.scan_incomplete = true;
                             row.reason = Some("join_budget_capped".into());
                             (None, None, Some(location.base))
                         }
@@ -1323,6 +1402,7 @@ pub(super) fn join(
                             });
                         conditional |= abi;
                         if budget_empty {
+                            row.evidence.scan_incomplete = true;
                             row.reason = Some("join_budget_capped".into());
                             profile.join_limited += 1;
                         } else if targets.is_empty() && jump.targets.is_empty() { uncorroborated.insert((function, site.block)); }
@@ -1337,7 +1417,7 @@ pub(super) fn join(
                         (Some(kind), Some(targets), None)
                     }
                     None => {
-                        if let Some((targets, initial, abi_targets)) = callback_targets(item, site, cap, None, &mut row) {
+                        if let Some((targets, initial, abi_targets)) = callback_targets(item, site, cap, None, &mut row, None) {
                             abi_only = abi_targets;
                             initial_only = initial;
                             row.origin = if row.evidence.slot.is_some() { SiteOrigin::TableRun } else { SiteOrigin::Field };
@@ -1387,7 +1467,6 @@ pub(super) fn join(
                         }
                     }
                 } else {
-                    row.evidence.writers_truncated |= !row.evidence.writers.is_empty();
                     row.evidence.writers.clear();
                     row.evidence.linked_table = None;
                 }
@@ -1498,20 +1577,23 @@ pub(super) fn join(
                     profile.field += 1;
                     locations.insert(*location);
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    if let Some((targets, writers, truncated, conditions, initial)) =
+                    if let Some((targets, writers, omitted, scan_incomplete, conditions, initial)) =
                         stored(location, item.callbacks.initial_alignment(site.block), &|raw| decode(site, raw), cap)
                     {
                         initial_only = initial;
                         conditional |= conditions.abi();
                         join_conditions(&mut row.evidence.conditions, conditions);
                         row.evidence.writers = writers;
-                        row.evidence.writers_truncated = truncated;
+                        row.evidence.placement_witnesses_omitted = omitted;
+                        row.evidence.scan_incomplete = scan_incomplete;
+                        callback_index.take_limits(&mut row.evidence);
                         if conditions.initial_data_section { row.reason = Some("initial_data_callback_field".into()); }
                         if targets.is_empty() { uncorroborated.insert((function, site.block)); }
                         targets_seen.extend(targets.iter().copied());
                         (Some(EdgeKind::IndirectField), Some(Rc::new(targets)))
                     } else {
                         profile.join_limited += 1;
+                        row.evidence.scan_incomplete = true;
                         row.reason = Some("join_budget_capped".into());
                         (None, None)
                     }
@@ -1545,6 +1627,7 @@ pub(super) fn join(
                         (Some(EdgeKind::IndirectParam), Some(targets))
                     } else {
                         profile.join_limited += 1;
+                        row.evidence.scan_incomplete = true;
                         row.reason = Some("join_budget_capped".into());
                         (None, None)
                     }
@@ -1576,6 +1659,7 @@ pub(super) fn join(
                     };
                     conditional |= abi;
                     if budget_empty {
+                        row.evidence.scan_incomplete = true;
                         row.reason = Some("join_budget_capped".into());
                         profile.join_limited += 1;
                     } else if targets.is_empty() { uncorroborated.insert((function, site.block)); }
@@ -1584,7 +1668,7 @@ pub(super) fn join(
                 }
                 None => {
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    if let Some((targets, initial, abi_targets)) = callback_targets(item, site, cap, None, row) {
+                    if let Some((targets, initial, abi_targets)) = callback_targets(item, site, cap, None, row, None) {
                         abi_only = abi_targets;
                         initial_only = initial;
                         if row.evidence.slot.is_some() {
@@ -1616,12 +1700,12 @@ pub(super) fn join(
             let local_complete = !conditional && matches!(origin, SiteOrigin::Constant | SiteOrigin::Table)
                 && count == local.len();
             let discovery_complete = !matches!(row.reason.as_deref(), Some(
-                "receiver_scoped_readonly_dispatch_slot_complete_scan" | "receiver_scoped_readonly_dispatch_slot_incomplete_scan"))
+                "receiver_scoped_readonly_dispatch_slot_complete_scan" | "receiver_scoped_readonly_dispatch_slot_incomplete_scan"
+                | "receiver_scoped_readonly_dispatch_slot_non_excluding"))
                 && count == discovered.len() && discovered.values().all(|&proved| proved);
             let exhaustive = discovery_complete || local_complete && !row.evidence.conditions.initial_data_section;
             let pending = if exhaustive { 0 } else { reserved };
             if !reserve_with_pending(&mut written, pending, count, &mut profile, row) {
-                row.evidence.writers_truncated |= !row.evidence.writers.is_empty();
                 row.evidence.writers.clear();
                 row.evidence.linked_table = None;
                 continue;
@@ -1681,13 +1765,13 @@ pub(super) fn join(
                 publish_proof(row, proof, boot_memory);
             }
             if row.evidence.receiver_scan.is_some_and(|scan| !row.supports_receiver_scan(scan)) {
-                row.evidence.receiver_scan = None;
+                row.clear_receiver_scan();
             }
             profile.leaf_vtable_sites += usize::from(matches!(row.reason.as_deref(),
                 Some(leaf::REASON | leaf::CONDITIONAL_REASON | leaf::MIXED_REASON)));
             profile.abi_conditional += usize::from(row.evidence.conditions.abi());
             profile.writer_witnesses += row.evidence.writers.len();
-            profile.writer_limited += usize::from(row.evidence.writers_truncated);
+            profile.writer_limited += usize::from(row.evidence.placement_witnesses_omitted != 0 || row.evidence.scan_incomplete);
             match row.completeness {
                 Completeness::Exhaustive => profile.closed += 1,
                 Completeness::Corroborated => profile.partial += 1,
@@ -1767,6 +1851,7 @@ fn union_targets(
 fn reserve_targets(written: &mut usize, count: usize, profile: &mut IndirectProfile, row: &mut IndirectRecord) -> bool {
     if count > MAX_FUNCTION_EDGES - *written {
         profile.truncated += 1;
+        row.evidence.target_set_incomplete = true;
         row.reason = Some("target_budget_capped".into());
         return false;
     }
@@ -1777,6 +1862,7 @@ fn reserve_targets(written: &mut usize, count: usize, profile: &mut IndirectProf
 fn reserve_with_pending(written: &mut usize, pending: usize, count: usize, profile: &mut IndirectProfile, row: &mut IndirectRecord) -> bool {
     if count > (MAX_FUNCTION_EDGES - *written).saturating_sub(pending) {
         profile.truncated += 1;
+        row.evidence.target_set_incomplete = true;
         row.reason = Some("target_budget_capped".into());
         return false;
     }
@@ -1802,6 +1888,21 @@ pub(super) struct Joined {
     pub producers: BTreeMap<Address, crate::InstalledProducer>,
 }
 
+impl IndirectRecord {
+    pub(crate) fn clear_receiver_scan(&mut self) {
+        self.evidence.receiver_scan = None;
+        match self.reason.as_deref() {
+            Some("receiver_scoped_readonly_dispatch_slot_complete_scan") => {
+                self.reason = Some(if self.evidence.scan_incomplete || self.evidence.target_set_incomplete {
+                    "receiver_scoped_readonly_dispatch_slot_incomplete_scan"
+                } else { "receiver_scoped_readonly_dispatch_slot_non_excluding" }.into());
+            }
+            Some(leaf::REASON) => self.reason = Some(leaf::MIXED_REASON.into()),
+            _ => {}
+        }
+    }
+}
+
 impl Joined {
     /// These are candidates in the static image, not exclusions in every
     /// relocation. Keep the provenance (including the direct call matching
@@ -1810,7 +1911,7 @@ impl Joined {
         for (&owner, sites) in &mut self.records {
             if !tainted(owner) { continue; }
             for site in sites {
-                site.evidence.receiver_scan = None;
+                site.clear_receiver_scan();
                 if site.completeness == Completeness::Corroborated && site.origin == SiteOrigin::Constant {
                     site.reason = Some("static_only_elf_reads".into());
                 }
@@ -1972,6 +2073,8 @@ mod tests {
         row.call_facts.direct = (0..blocks).map(|b| (b,target.into(),None)).collect();
         let capped = &row.indirect_sites.as_ref().expect("sites")[MAX_FUNCTION_EDGES];
         assert_eq!(capped.reason.as_deref(),Some("target_budget_capped"));
+        assert!(capped.evidence.target_set_incomplete);
+        assert!(!capped.evidence.scan_incomplete);
         assert!(capped.targets.is_empty());
         row.call_facts.validate(&row,None,&row.calls,true)?;
         row.blocks += 1;
@@ -2321,7 +2424,9 @@ mod tests {
             (SiteKind::IndirectJump, SiteOrigin::TableRun, Completeness::Corroborated));
         assert_eq!(by_block(5).evidence.slot, Some(DispatchSlot { offset: 0, vptr: Some(0) }));
         assert_eq!(pcs(5), [0x3000]);
-        assert!(by_block(5).evidence.writers_truncated);
+        assert!(by_block(5).evidence.installation_witnesses_coalesced);
+        assert_eq!(by_block(5).evidence.placement_witnesses_omitted, 0);
+        assert!(!by_block(5).evidence.scan_incomplete);
         assert!(joined.edges[&at(0x100)].iter().any(|e| Address::from(e.target).pc == 0x3000 && e.kind == EdgeKind::IndirectTableRun));
         Ok(())
     }
@@ -2625,6 +2730,45 @@ mod tests {
     }
 
     #[test]
+    fn placement_retention_prioritizes_coverage_and_counts_each_omission_once() {
+        let writer = |word, target, instruction| FieldWriter {
+            function: Pc(0, 0x100), source: None, block: 0, instruction, target: Pc(0, target),
+            base: word, stride: 0, count: Some(1), parameter: None,
+            conditions: CodePtrConditions { declared_body: instruction != 0, ..Default::default() },
+        };
+        let mut placements = Placements::default();
+        for word in 0..MAX_WRITERS_PER_SITE as u64 {
+            placements.merge(writer(word, 1, 0));
+        }
+        placements.merge(writer(100, 2, 1));
+        let evicted = MAX_WRITERS_PER_SITE as u64 - 1;
+        placements.merge(writer(evicted, 1, 0));
+        assert!(!placements.coalesced);
+        placements.shared = Some(Rc::new(std::mem::take(&mut placements.omitted)));
+        let memo = placements.clone();
+        placements.merge(writer(evicted, 1, 2));
+        assert!(placements.coalesced && !memo.coalesced);
+        let mut extra = memo.clone();
+        extra.merge(writer(101, 2, 0));
+        extra.merge(writer(101, 2, 1));
+        let mut overflow = IndirectEvidence::default();
+        extra.publish(&mut overflow, MAX_WRITERS_PER_SITE);
+        assert!(overflow.installation_witnesses_coalesced);
+        assert_eq!(overflow.placement_witnesses_omitted, 2);
+        let mut limited = IndirectEvidence::default();
+        placements.clone().publish(&mut limited, 2);
+        assert!(limited.scan_incomplete && !limited.target_set_incomplete);
+        assert_eq!(limited.placement_witnesses_omitted, 1);
+        assert_eq!(limited.writers, [writer(0, 1, 0), writer(100, 2, 1)]);
+        let mut full = IndirectEvidence::default();
+        placements.publish(&mut full, MAX_WRITERS_PER_SITE);
+        assert_eq!(full.placement_witnesses_omitted, 1);
+        assert!(full.installation_witnesses_coalesced && !full.scan_incomplete && !full.target_set_incomplete);
+        assert_eq!(full.writers.len(), MAX_WRITERS_PER_SITE);
+        assert!(full.writers.contains(&writer(100, 2, 1)));
+    }
+
+    #[test]
     fn writer_witness_cap_does_not_remove_candidates() {
         let at = |pc| Address { context: ContextId(0), pc };
         let owner = at(0x100);
@@ -2643,7 +2787,8 @@ mod tests {
         assert_eq!(row.completeness, Completeness::Corroborated);
         assert_eq!(row.targets.len(), MAX_WRITERS_PER_SITE + 1);
         assert_eq!(row.evidence.writers.len(), MAX_WRITERS_PER_SITE);
-        assert!(row.evidence.writers_truncated);
+        assert_eq!(row.evidence.placement_witnesses_omitted, 1);
+        assert!(!row.evidence.scan_incomplete && !row.evidence.target_set_incomplete);
         assert_eq!(joined.profile.writer_limited, 1);
     }
 

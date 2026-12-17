@@ -1,9 +1,9 @@
 //! Challenge observed register claims without making the observation a premise.
 use std::{collections::BTreeMap, io::Write, path::Path, sync::Arc};
 
-use arch_common::Lifter;
-use ir_core::{ast::{BlockId, ContextId, Function, Op}, provenance::{Address, Provenance, Site}};
-use ir_index::{overlay::{self, HypothesisEntry, Overlay, OverlayProvenance}, trace::{self, Trace}};
+use arch_common::{Abi, Lifter};
+use ir_core::{ast::{BlockId, Function, Op}, provenance::{Address, Provenance, Site}};
+use ir_index::{GuestSite, overlay::{HypothesisEntry, Overlay, OverlayProvenance, PcSelector}, trace::{self, Trace}};
 use ir_sat::check::{self as sat, BigInt, CheckOptions, Cmp, RegisterAtom, Scope, SiteReachability, Verdict};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -55,7 +55,7 @@ impl Request {
     pub(super) fn validate(&self) -> Result<(), String> {
         match &self.observation {
             Observation::Inline { pc, claim, observed_value, source } => {
-                Pc::parse(pc)?;
+                parse_pc(pc)?;
                 for atom in inline_claim(claim)? { atom?; }
                 if let Some(text) = observed_value {
                     bounded(text, "observed value", MAX_VALUE_BYTES)?;
@@ -65,7 +65,7 @@ impl Request {
             }
             Observation::Trace { record, pc } | Observation::Overlay { record, pc } => {
                 if record.is_some() == pc.is_some() { return Err("select exactly one observation record or PC".into()); }
-                if let Some(text) = pc { Pc::parse(text)?; }
+                if let Some(text) = pc { parse_pc(text)?; }
             }
         }
         Ok(())
@@ -78,43 +78,20 @@ fn bounded(text: &str, name: &str, max: usize) -> Result<(), String> {
     } else { Ok(()) }
 }
 
-#[derive(Clone, Copy)]
-struct Pc {
-    pc: u64,
-    context: Option<ContextId>,
+fn parse_pc(text: &str) -> Result<PcSelector, String> {
+    bounded(text, "PC", MAX_PC_BYTES)?;
+    PcSelector::parse(text).ok_or_else(|| format!("invalid PC {text:?}; expected hexadecimal PC[/ctxN]"))
 }
 
-impl Pc {
-    fn parse(text: &str) -> Result<Self, String> {
-        bounded(text, "PC", MAX_PC_BYTES)?;
-        let selector = overlay::PcSelector::parse(text).ok_or_else(|| format!("invalid PC {text:?}; expected hexadecimal PC[/ctxN]"))?;
-        Ok(Self { pc: selector.pc, context: selector.context.map(ContextId) })
-    }
-
-    fn address(pc: u64) -> Self { Self { pc, context: None } }
-
-    fn canonical(mut self, mips: bool) -> Self {
-        if mips && let Ok(word) = u32::try_from(self.pc) { self.pc = i64::from(word as i32) as u64; }
-        self
-    }
-
-    fn matches(self, address: Address) -> bool {
-        self.pc == address.pc && self.context.is_none_or(|context| context == address.context)
-    }
-
-    fn compatible(self, other: Self) -> bool {
-        self.pc == other.pc && (self.context.is_none() || other.context.is_none() || self.context == other.context)
-    }
-
-    fn shown(self) -> String {
-        if let Some(context) = self.context { format!("{:#x}/ctx{}", self.pc, context.0) }
-        else { format!("{:#x}", self.pc) }
-    }
+fn overlay_entry(row: &HypothesisEntry, abi: &Abi<'_>) -> Result<GuestSite, String> {
+    let mut at = parse_pc(&row.entry)?;
+    if !row.entry_mode_unknown { at.context.get_or_insert(0); }
+    GuestSite::resolve(abi, at)
 }
 
-fn overlay_entry(row: &HypothesisEntry, mips: bool) -> Result<Pc, String> {
-    let at = Pc::parse(&row.entry)?.canonical(mips);
-    Ok(if row.entry_mode_unknown { at } else { Pc { context: Some(at.context.unwrap_or(ContextId(0))), ..at } })
+fn compatible(left: GuestSite, right: GuestSite) -> bool {
+    let (a, b) = (left.selector(), right.selector());
+    a.pc == b.pc && (a.context.is_none() || b.context.is_none() || a.context == b.context)
 }
 
 type Claim<'a> = (&'a str, Cmp, BigInt);
@@ -132,7 +109,7 @@ fn inline_claim(text: &str) -> Result<impl Iterator<Item = Result<Claim<'_>, Str
 
 struct Selected<'a> {
     payload: Value,
-    pc: Option<Pc>,
+    pc: Option<GuestSite>,
     claims: Result<Vec<Claim<'a>>, String>,
 }
 
@@ -144,8 +121,8 @@ fn select_record<T>(rows: impl Iterator<Item = (usize, T)>, record: Option<usize
     Ok(selected)
 }
 
-fn trace_claims(row: &trace::Observation, entry: Address, mips: bool) -> Result<Vec<Claim<'_>>, String> {
-    if !Pc::address(row.entry).canonical(mips).matches(entry) {
+fn trace_claims<'a>(row: &'a trace::Observation, entry: Address, abi: &Abi<'_>) -> Result<Vec<Claim<'a>>, String> {
+    if !GuestSite::resolve(abi, PcSelector { pc: row.entry, context: None })?.matches(entry) {
         return Err(format!("trace observation belongs to {:#x}, not the selected function", row.entry));
     }
     let mut claims = Vec::with_capacity(row.non_null_regs.len() + 2 * row.reg_ranges.len());
@@ -161,18 +138,19 @@ fn trace_claims(row: &trace::Observation, entry: Address, mips: bool) -> Result<
     Ok(claims)
 }
 
-fn overlay_pc(row: &HypothesisEntry, mips: bool) -> Result<Pc, String> {
-    match row.claim.get("site") {
-        None | Some(Value::Null) => overlay_entry(row, mips),
-        Some(Value::String(text)) => Pc::parse(text),
-        Some(Value::Number(pc)) => pc.as_u64().map(Pc::address).ok_or_else(|| "invalid overlay observation site".into()),
-        Some(_) => Err("invalid overlay observation site".into()),
-    }
+fn overlay_pc(row: &HypothesisEntry, abi: &Abi<'_>) -> Result<GuestSite, String> {
+    let selector = match row.claim.get("site") {
+        None | Some(Value::Null) => return overlay_entry(row, abi),
+        Some(Value::String(text)) => parse_pc(text)?,
+        Some(Value::Number(pc)) => PcSelector { pc: pc.as_u64().ok_or("invalid overlay observation site")?, context: None },
+        Some(_) => return Err("invalid overlay observation site".into()),
+    };
+    GuestSite::resolve(abi, selector)
 }
 
-fn overlay_claims(row: &HypothesisEntry, entry: Address, mips: bool) -> Result<Vec<Claim<'_>>, String> {
+fn overlay_claims<'a>(row: &'a HypothesisEntry, entry: Address, abi: &Abi<'_>) -> Result<Vec<Claim<'a>>, String> {
     if row.provenance != OverlayProvenance::ObservedHypothesis { return Err("overlay record is not an observed-hypothesis".into()); }
-    if !overlay_entry(row, mips)?.matches(entry) {
+    if !overlay_entry(row, abi)?.matches(entry) {
         return Err(format!("overlay observation belongs to {}, not the selected function", row.entry));
     }
     let integer = |key| -> Result<BigInt, String> {
@@ -200,8 +178,9 @@ fn overlay_claims(row: &HypothesisEntry, entry: Address, mips: bool) -> Result<V
     }
 }
 
-fn select<'a>(obs: &'a Observation, evidence: Evidence<'a>, entry: Address, mips: bool) -> Result<Selected<'a>, String> {
-    let parse = |text: &str| Pc::parse(text).map(|pc| pc.canonical(mips));
+fn select<'a>(obs: &'a Observation, evidence: Evidence<'a>, entry: Address, abi: &Abi<'_>) -> Result<Selected<'a>, String> {
+    let parse = |text: &str| GuestSite::resolve(abi, parse_pc(text)?);
+    let site = |pc| GuestSite::resolve(abi, PcSelector { pc, context: None });
     let selected = match obs {
         Observation::Inline { pc, claim, observed_value, source } => Selected {
             pc: Some(parse(pc)?), claims: inline_claim(claim)?.collect(),
@@ -213,11 +192,11 @@ fn select<'a>(obs: &'a Observation, evidence: Evidence<'a>, entry: Address, mips
             let trace = evidence.trace.ok_or("no bound trace; supply --trace at startup")?;
             let pc = pc.as_deref().map(parse).transpose()?;
             let (i, row) = select_record(trace.observations.iter().map(|(&i, row)| (i, row)), *record, |row| {
-                Pc::address(row.entry).canonical(mips).matches(entry)
-                    && pc.is_some_and(|pc| pc.compatible(Pc::address(row.site.unwrap_or(row.entry)).canonical(mips)))
+                site(row.entry).is_ok_and(|at| at.matches(entry))
+                    && pc.is_some_and(|pc| site(row.site.unwrap_or(row.entry)).is_ok_and(|at| compatible(pc, at)))
             })?;
-            let resolved_pc = pc.unwrap_or_else(|| Pc::address(row.site.unwrap_or(row.entry)).canonical(mips));
-            Selected { pc: Some(resolved_pc), claims: trace_claims(row, entry, mips), payload: json!({
+            let resolved_pc = match pc { Some(pc) => pc, None => site(row.site.unwrap_or(row.entry))? };
+            Selected { pc: Some(resolved_pc), claims: trace_claims(row, entry, abi), payload: json!({
                 "kind":"trace", "provenance":"observed", "record":i, "payload":row.payload()?,
                 "image_sha1":trace.image_sha1, "image_base":trace.image_base, "module_base":trace.module_base,
                 "truncated":trace.truncated,
@@ -228,12 +207,12 @@ fn select<'a>(obs: &'a Observation, evidence: Evidence<'a>, entry: Address, mips
             let pc = pc.as_deref().map(parse).transpose()?;
             let (i, row) = select_record(overlay.hypotheses.iter().enumerate(), *record, |row| {
                 row.provenance == OverlayProvenance::ObservedHypothesis
-                    && overlay_entry(row, mips).is_ok_and(|at| at.matches(entry))
-                    && pc.is_some_and(|pc| overlay_pc(row, mips).is_ok_and(|at| pc.compatible(at.canonical(mips))))
+                    && overlay_entry(row, abi).is_ok_and(|at| at.matches(entry))
+                    && pc.is_some_and(|pc| overlay_pc(row, abi).is_ok_and(|at| compatible(pc, at)))
             })?;
-            let (resolved_pc, claims) = match overlay_pc(row, mips) {
-                Ok(at) => (Some(Pc { context: at.context.or(pc.and_then(|pc| pc.context)), ..at.canonical(mips) }),
-                    overlay_claims(row, entry, mips)),
+            let (resolved_pc, claims) = match overlay_pc(row, abi) {
+                Ok(at) => (Some(if at.selector().context.is_some() { at } else { pc.unwrap_or(at) }),
+                    overlay_claims(row, entry, abi)),
                 Err(error) => (None, Err(error)),
             };
             Selected { pc: resolved_pc, claims, payload: json!({
@@ -253,21 +232,19 @@ fn position(f: &Function, site: Site) -> usize {
     match site { Site::Inst(_, i) => i, Site::Term(block) => f.blocks[block.0 as usize].insts.len() }
 }
 
-fn exact_phase(f: &Function, facts: &ir_analysis::value::ValueAnalysis, provenance: &Provenance, pc: Pc, mips: bool)
+fn exact_phase(f: &Function, facts: &ir_analysis::value::ValueAnalysis, provenance: &Provenance, pc: GuestSite, mips: bool)
     -> Result<(Site, Address), String> {
     let mut sites = provenance.iter().filter(|(_, bundle)| bundle.iter().any(|source| pc.matches(source.address)));
-    if mips && let Some(previous) = pc.pc.checked_sub(4) {
-        let previous = Pc { pc: previous, ..pc };
-        if provenance.values().flat_map(|bundle| bundle.iter()).any(|source| previous.matches(source.address)
+    if mips && let Some(previous) = pc.code().address().pc.checked_sub(4)
+        && provenance.values().flat_map(|bundle| bundle.iter()).any(|source| source.address.pc == previous
             && arch_mips::Vr4300::delay_slot(source.address, &source.bytes) == Some(true)) {
-            return Err(format!("PC {} occupies a branch-likely delay slot that may be annulled or folded", pc.shown()));
-        }
+        return Err(format!("PC {} occupies a branch-likely delay slot that may be annulled or folded", pc.selector()));
     }
     let Some((&first, origin)) = sites.next() else {
-        return Err(format!("no instruction phase retained for PC {} in this function", pc.shown()));
+        return Err(format!("no instruction phase retained for PC {} in this function", pc.selector()));
     };
-    let ambiguous = || format!("PC {} has ambiguous instruction phases (multiple sites, modes, or source instances)", pc.shown());
-    if origin.len() != 1 { return Err(format!("PC {} is in a fused instruction bundle with no separate pre-effect phase", pc.shown())); }
+    let ambiguous = || format!("PC {} has ambiguous instruction phases (multiple sites, modes, or source instances)", pc.selector());
+    if origin.len() != 1 { return Err(format!("PC {} is in a fused instruction bundle with no separate pre-effect phase", pc.selector())); }
     let source = &origin[0];
     let mut spans = BTreeMap::from([(block(first), (first, first))]);
     for (&site, bundle) in sites {
@@ -296,7 +273,7 @@ fn exact_phase(f: &Function, facts: &ir_analysis::value::ValueAnalysis, provenan
             if !precedes { return Err(ambiguous()); }
         }
         if !has_slot {
-            return Err(format!("PC {} has no independently retained phase before its folded delay slot", pc.shown()));
+            return Err(format!("PC {} has no independently retained phase before its folded delay slot", pc.selector()));
         }
         return Ok((start, source.address));
     }
@@ -374,7 +351,7 @@ impl Report {
     }
 }
 
-pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, evidence: Evidence<'_>, settings: BoundOptions)
+pub(super) fn bound(image: &BoundImage<'_, '_>, target: crate::check::BoundRoot<'_>, request: Request, evidence: Evidence<'_>, settings: BoundOptions)
     -> Result<Report, String> {
     if let Some(trace) = evidence.trace.filter(|_| matches!(request.observation, Observation::Trace { .. })) {
         trace.check_image(image.image.digest())?;
@@ -387,13 +364,13 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: &str, request: Request, 
     let (limits, replay_steps, aligned) = (settings.limits, settings.replay_steps, settings.aligned);
     let required = request.require_reachable || settings.require_reachable;
     let flat = !settings.private_stack;
-    image.with_subject(target.into(), settings, true, |subject, arch, budget| {
+    image.with_subject(target, settings, true, |subject, arch, budget| {
         let mips = matches!(image.image, Image::N64 { .. });
         let gba = matches!(image.image, Image::Real { .. });
         let entry = subject.entry.ok_or("challenge requires a machine function entry")?;
-        let Selected { payload, pc, claims } = select(&request.observation, evidence, entry, mips)?;
+        let Selected { payload, pc, claims } = select(&request.observation, evidence, entry, image.abi())?;
         let mut data = json!({"schema":"custom-ir-challenge-v1", "target":subject.label, "entry":entry,
-            "image_sha1":image.image.digest(), "observation":payload, "pc":pc.map(Pc::shown),
+            "image_sha1":image.image.digest(), "observation":payload, "pc":pc.map(|s| s.selector().to_string()),
             "site_reachability":"undetermined"});
         if required { data["reachability_requirement"] = "undetermined".into(); }
         let f = subject.prepared.function();
@@ -535,7 +512,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
         settings.limits = limits;
         let trace = trace_path.as_deref().map(|path| crate::trace_audit::load_bound(path, Some(bound_image.image), None)).transpose()?;
         let overlay = overlay_path.as_deref().map(Path::new).map(Overlay::read).transpose()?;
-        let report = bound(bound_image, target, request, Evidence { trace: trace.as_ref(), overlay: overlay.as_ref() }, settings)?;
+        let report = bound(bound_image, target.root, request, Evidence { trace: trace.as_ref(), overlay: overlay.as_ref() }, settings)?;
         report.write(out, format == TextFormat::Json)?;
         Ok(report.outcome)
     })

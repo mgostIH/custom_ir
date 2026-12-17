@@ -132,7 +132,7 @@ pub(in crate::whole) fn record_scopes(catalog: &mut [crate::whole::CatalogEntry]
                 proof.matches(row,site,bits).then_some(proof)
             })();
             if let Some(scope) = scope { catalog[i].wire.receiver_scopes.push(scope); }
-            else { site.evidence.receiver_scan = None; }
+            else { site.clear_receiver_scan(); }
         }
     }
 }
@@ -493,7 +493,7 @@ mod tests {
         let joined = super::super::join(None, &collected, &Evaluations::new(&BTreeMap::new(), 0),
             &entry, &|pc| entry(at(pc)), Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
         let row = &joined.records[&owner][0];
-        assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot_complete_scan"));
+        assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot_non_excluding"));
         assert_eq!(row.targets, [owner.into(), at(0x4040).into()]);
         assert!(row.evidence.conditions.open_call_preservation);
         assert!(row.evidence.receiver_scan.is_none());

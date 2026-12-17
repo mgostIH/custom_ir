@@ -37,10 +37,10 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     use Completeness::{Corroborated, Exhaustive, Open};
     let narrowed = |src| site(src, Corroborated, Some("receiver_scoped_readonly_dispatch_slot"), &[31]);
     let mut truncated = narrowed(7);
-    truncated.evidence.writers_truncated = true;
+    truncated.evidence.scan_incomplete = true;
     let capped = |src, completeness, reason| {
         let mut row = site(src, completeness, reason, &[30]);
-        row.evidence.writers_truncated = true;
+        row.evidence.scan_incomplete = true;
         row
     };
     let scanned = |src, scan| {
@@ -48,6 +48,8 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
         row.origin = SiteOrigin::TableRun;
         row.block = Some((src-8) as u32);
         row.evidence.receiver_scan = Some(scan);
+        row.evidence.scan_incomplete = false;
+        row.evidence.installation_witnesses_coalesced = true;
         row.evidence.derivation = Some(ir_index::TargetDerivation::All);
         row.evidence.slot = Some(ir_index::DispatchSlot { offset:8,vptr:Some(0) });
         row.evidence.writers.push(ir_index::FieldWriter { function:Pc(0,0x5000),source:Some(Pc(0,0x5000)),
@@ -55,11 +57,11 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
         row
     };
     let conditional_leaf = site(11, Corroborated, Some("receiver_corroborated_leaf_vtable_assuming_vptr_unchanged"), &[30]);
-    let mut conditional_scan = site(12, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_complete_scan"), &[30]);
+    let mut conditional_scan = site(12, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_non_excluding"), &[30]);
     conditional_scan.evidence.conditions.open_call_preservation = true;
     let mixed_leaf = site(13, Corroborated, Some("receiver_corroborated_leaf_vtable_non_excluding"), &[30]);
     let sites = vec![site(1, Exhaustive, None, &[30]), site(2, Corroborated, None, &[31]),
-        site(3, Open, None, &[]), capped(5, Exhaustive, None), narrowed(6), truncated,
+        site(3, Open, None, &[]), site(5, Exhaustive, None, &[30]), narrowed(6), truncated,
         scanned(8, ir_index::ReceiverScan::Scoped),
         capped(9, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan")),
         scanned(10, ir_index::ReceiverScan::StructuralLeaf), conditional_leaf, conditional_scan, mixed_leaf];

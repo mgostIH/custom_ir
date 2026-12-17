@@ -1,6 +1,6 @@
 //! Secondary indexes over validated rows. No image, lifter, or query-supplied
 //! files are needed. Ordinals refer to this immutable session's own snapshot.
-use super::{Direction, FnName, Names, QueryOptions, Selector, address, field_offset, globals};
+use super::{Direction, FnName, Names, QueryOptions, Selector, field_offset, globals};
 use crate::{CallArgValue, CallEdge, FieldGuard, FieldType, FunctionSummary, Index, ParamField, Pc, display::Offset};
 use ir_analysis::codeptr::flow::Stamp;
 use serde::Serialize;
@@ -294,7 +294,8 @@ impl<'a> Lookup<'a, '_> {
             }
         }
         if let Some(selector) = named { return Ok(Subject::Object(selector)); }
-        if let Some(at) = address(&self.index.header, name)
+        if let Some(raw) = super::hex_address(name)
+            && let at = self.index.reference_address(self.names, raw)?
             && !self.atlas.rows.keys().chain(self.atlas.incoming.keys()).any(|pc| pc.1 == at) {
             return Ok(Subject::Object(Selector::Address(at)));
         }

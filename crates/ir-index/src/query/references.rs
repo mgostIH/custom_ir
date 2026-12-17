@@ -3,7 +3,7 @@ use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}, ops::Range};
 use ir_analysis::Pc;
 use serde::Serialize;
 
-use super::{FnName, Index, Names, NameTier, canonical_address, hex_address};
+use super::{FnName, Index, Names, NameTier, hex_address};
 use crate::{CallArgValue, CallSiteArg, DataRef, EdgeKind, FunctionSummary};
 use crate::display::Offset;
 
@@ -111,6 +111,12 @@ impl Reference {
     }
 }
 
+pub(super) fn exact_call(f: &FunctionSummary, matches: impl Fn(Pc) -> bool) -> bool {
+    f.calls.iter().any(|edge| matches(edge.target) && Reference::call(f, edge, false).is_some_and(Reference::exact))
+        || super::unsourced_calls(f).any(|site| site.completeness == crate::Completeness::Exhaustive
+            && site.targets.iter().copied().any(&matches))
+}
+
 impl std::fmt::Display for Reference {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(stride) = self.stride {
@@ -192,7 +198,7 @@ impl Index {
             .map(|o| o.base).collect()
     }
 
-    fn known_reference_address(&self, names: &Names<'_>, addr: u64) -> bool {
+    pub(super) fn known_reference_address(&self, names: &Names<'_>, addr: u64) -> bool {
         self.objects.iter().any(|o| addr == o.base || addr.checked_sub(o.base).is_some_and(|off| off < o.size))
             || names.sidecar.is_some_and(|overlay| overlay.global(addr).is_some())
             || names.overlay.into_iter().chain([names.stored]).any(|a| {
@@ -204,9 +210,10 @@ impl Index {
             || self.exports.iter().flat_map(|table| &table.symbols).any(|s| s.entry.is_some_and(|pc| pc.1 == addr))
             || self.function_aliases.iter().any(|(_, pc)| pc.1 == addr)
             || names.indexed_functions().values().any(|f| f.data_refs.binary_search_by_key(&addr, |r| r.addr).is_ok()
-                || accesses(f, Some(addr)).next().is_some()
-                || f.calls.iter().any(|edge| edge.target.1 == addr && (edge.kind.is_call() || edge.kind.indirect_confidence().is_some()))
-                || super::unsourced_calls(f).any(|site| site.targets.iter().any(|pc| pc.1 == addr)))
+                // Even a bounded stride is a set of possible addresses, not
+                // a material identity, unless it names a single element.
+                || accesses(f, Some(addr)).any(|r| r.stride.is_none() || r.bounds.is_some_and(|(lo, hi)| lo == hi))
+                || exact_call(f, |pc| pc.1 == addr))
     }
 
     pub(super) fn xrefs(&self, names: &Names<'_>, value: &str, json: bool, witnesses: super::WitnessOptions, out: &mut impl Write) -> io::Result<()> {
@@ -218,8 +225,7 @@ impl Index {
         let (addr, target) = if let Some(selector) = named {
             (selector.start(), None)
         } else if let Some(raw) = hex_address(value).filter(|_| !exact_function) {
-            let canonical = canonical_address(&self.header, raw);
-            (if raw == canonical || self.known_reference_address(names, raw) { raw } else { canonical }, None)
+            (self.reference_address(names, raw).map_err(io::Error::other)?, None)
         } else {
             let target = self.select_function(names, value, functions).map_err(io::Error::other)?;
             (target.1, Some(target))
@@ -242,6 +248,16 @@ impl Index {
             let refs: BTreeSet<_> = accesses(f, Some(addr)).chain(exact).collect();
             refs.into_iter().map(move |reference| (f, reference))
         });
+        // Both renderers enumerate functions by PC and references by key.
+        // Limit before attaching presentation metadata or sorting by rank.
+        let mut remaining = witnesses.cap(5);
+        let mut omitted = 0usize;
+        let rows = rows.filter(|(_, reference)| {
+            if !reference.possible_strided() { return true; }
+            if remaining == 0 { omitted += 1; return false; }
+            remaining -= 1;
+            true
+        });
         #[derive(Serialize)]
         struct Row<'a> {
             function: Pc, function_name: &'a str,
@@ -259,6 +275,7 @@ impl Index {
             references.sort_unstable_by_key(|row| (row.reference.rank(), row.function, row.reference));
             let mut result = serde_json::json!({"address": addr, "references": references,
                 "truncated_functions": truncated_functions, "call_args_truncated_functions": call_args_truncated_functions});
+            if omitted != 0 { result["omitted_possible_strided"] = omitted.into(); }
             if let Some(overlay) = names.sidecar {
                 if let Some(note) = overlay.global(addr) { result["overlay_global"] = serde_json::json!(note); }
                 if let Some(note) = target.and_then(|pc| overlay.function(pc)) { result["overlay_target"] = serde_json::json!(note); }
@@ -276,22 +293,17 @@ impl Index {
         };
         let mut other = Vec::new();
         let mut possible = Vec::new();
-        let mut possible_count = 0;
-        let cap = witnesses.cap(5);
         for (f, reference) in rows {
             match reference.rank() {
                 0 => render(f, reference)?,
                 1 => other.push((f, reference)),
-                _ => {
-                    if possible_count < cap { possible.push((f, reference)); }
-                    possible_count += 1;
-                }
+                _ => possible.push((f, reference)),
             }
         }
         for (f, reference) in other { render(f, reference)?; }
         for (f, reference) in possible { render(f, reference)?; }
-        if possible_count > cap {
-            writeln!(out, "  ... plus {} possible unbounded strided overlaps (pass --all-witnesses to list all)", possible_count - cap)?;
+        if omitted != 0 {
+            writeln!(out, "  ... plus {omitted} possible unbounded strided overlaps (pass --all-witnesses to list all)")?;
         }
         if truncated_functions != 0 { writeln!(out, "  Incomplete: {truncated_functions} functions omitted additional address operands.")?; }
         if call_args_truncated_functions != 0 {
@@ -476,6 +488,104 @@ mod tests {
     }
 
     #[test]
+    fn mips_unbounded_overlap_does_not_shadow_a_canonical_address() {
+        let raw = 0x8000_0100;
+        let signed = 0xffff_ffff_8000_0100;
+        let mut index = Index { header: Header { semantic_contract: crate::SemanticContract {
+            isa: "mips".into(), abi: arch_mips::O32.name.into(), ..Default::default()
+        }, ..Default::default() }, functions: vec![FunctionSummary {
+            entry: Pc(0, 0x1000), accesses: vec![crate::Access {
+                base: 0x100, stride: 4, width: 32, address_bits: 64, arithmetic: "native".into(), ..Default::default()
+            }], data_refs: vec![DataRef { addr: signed, source: Some(Pc(0, 0x1004)) }], ..Default::default()
+        }], ..Default::default() };
+        let canonical = xrefs(&index, "ffffffff80000100");
+        assert_eq!(canonical["address"], signed);
+        assert!(canonical["references"].as_array().expect("references").iter().any(|r| r["possible_strided"] == true));
+        assert_eq!(xrefs(&index, "80000100"), canonical);
+        let point = |index: &Index, text: &str| {
+            let address = xrefs(index, text)["address"].as_u64().expect("resolved reference");
+            for option in ["--who-touches", "--global-struct"] {
+                let mut out = Vec::new();
+                index.query(option, Some(text), &mut out).expect("data query");
+                let report = String::from_utf8(out).expect("report");
+                assert!(report.lines().next().is_some_and(|s| s.contains(&format!("for {address:#x}:"))), "{report}");
+            }
+            address
+        };
+        assert_eq!(point(&index, "80000100"), signed);
+        index.functions[0].accesses[0].base = raw - 4;
+        index.functions[0].accesses[0].bounds = Some((0,2));
+        assert_eq!(xrefs(&index, "80000100"), xrefs(&index, "ffffffff80000100"));
+        assert_eq!(point(&index, "80000100"), signed);
+        index.functions[0].accesses[0].bounds = Some((1,1));
+        assert_eq!(xrefs(&index, "80000100")["address"], raw);
+        assert_eq!(point(&index, "80000100"), raw);
+        index.functions[0].accesses[0].bounds = None;
+        index.functions[0].accesses[0].base = 0x1_0000_0000;
+        index.functions[0].accesses[0].stride = 0;
+        assert_eq!(xrefs(&index, "100000000")["address"], 0x1_0000_0000u64);
+        assert_eq!(point(&index, "100000000"), 0x1_0000_0000);
+        index.functions[0].accesses[0].base = raw;
+        assert_eq!(point(&index, "80000100"), raw);
+        assert_eq!(xrefs(&index, "80000100")["address"], raw);
+        index.functions[0].accesses.clear();
+        index.functions[0].data_refs.insert(0, DataRef { addr: raw, source: None });
+        assert_eq!(xrefs(&index, "80000100")["address"], raw);
+    }
+
+    #[test]
+    fn speculative_raw_target_does_not_hide_an_indexed_body() {
+        let short = 0x8000_0100;
+        let body = Pc(0, 0xffff_ffff_8000_0100);
+        let index = Index { header: Header { semantic_contract: crate::SemanticContract {
+            isa: "mips".into(), abi: arch_mips::O32.name.into(), ..Default::default()
+        }, ..Default::default() }, functions: vec![FunctionSummary {
+            entry: body, name: "body".into(), calls: vec![call(short, body.1, EdgeKind::IndirectTableRun)],
+            data_refs: vec![DataRef { addr: 0x1234, source: Some(body) }], ..Default::default()
+        }], ..Default::default() };
+        let names = index.query_names(None, None);
+        let (selectors, _) = crate::query::workspace::Selectors::build(&index);
+        for spelling in ["0x80000100", "0xffffffff80000100"] {
+            assert_eq!(selectors.select(&index, spelling), Ok(body));
+            assert_eq!(index.select_entry_for_presentation(spelling, None), Ok(body));
+            let mut out = Vec::new();
+            index.refs_from(&names, spelling, true, &mut out).expect("body evidence");
+            let json: serde_json::Value = serde_json::from_slice(&out).expect("refs from");
+            assert_eq!(json["references"][0]["address"], 0x1234);
+        }
+    }
+
+    #[test]
+    fn raw_direct_call_remains_selectable_beside_a_canonical_body() -> Result<(), Box<dyn std::error::Error>> {
+        let raw = Pc(0, 0x8000_0100);
+        let body = Pc(0, 0xffff_ffff_8000_0100);
+        let index = Index { header: Header { semantic_contract: crate::SemanticContract::new(
+            &"a".repeat(40), "mips", arch_mips::O32.name, Default::default()), ..Default::default()
+        }, functions: vec![FunctionSummary {
+            entry: body, name: "body".into(), calls: vec![call(raw.1, body.1, EdgeKind::Direct)],
+            transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default()
+        }], ..Default::default() };
+        let spelling = "0x80000100";
+        assert_eq!(index.select_entry_for_presentation(spelling, None)?, raw);
+        assert_eq!(xrefs(&index, spelling)["address"], raw.1);
+        let dir = tempfile::tempdir()?;
+        let (source, cache) = (dir.path().join("archive"), dir.path().join("query"));
+        index.write(std::fs::File::create(&source)?)?;
+        crate::WorkspaceSession::write_query_cache(&source, &cache)?;
+        for mut session in [crate::WorkspaceSession::open(&source)?, crate::WorkspaceSession::open_with_cache(&source, &cache)?] {
+            let mut out = Vec::new();
+            session.query("--function", Some(spelling), &mut out)?;
+            assert!(String::from_utf8(out)?.contains("referenced as a call target, no indexed body"));
+            let mut out = Vec::new();
+            session.query_json("--call-sites", Some(spelling), &mut out)?;
+            let report: serde_json::Value = serde_json::from_slice(&out)?;
+            assert_eq!(report["target"], serde_json::json!(raw));
+            assert_eq!(report["call_sites"][0]["call_pc"], serde_json::json!(body));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn xrefs_prefers_exact_function_names_and_raw_mips_addresses() {
         let raw = 0x8000_0100;
         let signed = 0xffff_ffff_8000_0100;
@@ -559,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn xrefs_rank_exact_before_unbounded_and_cap_only_text() -> Result<(), String> {
+    fn xrefs_keep_exact_and_bound_only_unbounded_overlaps_in_both_formats() -> Result<(), String> {
         let access = |pc, bounds| crate::Access {
             base: 0x2000, width: 32, address_bits: 32, arithmetic: "native".into(),
             source: Some(Pc(0, pc)), stride: 4, bounds, ..Default::default()
@@ -570,25 +680,26 @@ mod tests {
             calls: vec![call(0x2000, 0x1804, EdgeKind::Direct)],
             accesses: vec![access(0x1808, Some((0, 2)))], ..Default::default() };
         let index = Index { functions: vec![early, late], ..Default::default() };
-        let json = xrefs(&index, "0x2000");
-        let rows = json["references"].as_array().expect("references");
-        assert_eq!(rows.len(), 9);
-        assert!(rows[..2].iter().all(|row| row["exact"] == true && row["possible_strided"] == false));
-        assert!(rows[2..].iter().all(|row| row["exact"] == false && row["possible_strided"] == true));
-        for all in [false, true] {
-            let mut out = Vec::new();
-            let mut args = vec!["--query-index", "stored.idx", "--xrefs", "0x2000"];
-            if all { args.push("--all-witnesses"); }
-            crate::driver::IndexOptions::peel(args.into_iter().map(str::to_owned))?;
-            let options = super::super::QueryOptions {
-                witnesses: super::super::WitnessOptions { all, ..Default::default() }, ..Default::default()
+        for (limit, all, kept) in [(None, false, 5), (Some(0), false, 0), (Some(2), false, 2), (None, true, 7)] {
+            let render = |json| {
+                let mut out = Vec::new();
+                let options = super::super::QueryOptions { json,
+                    witnesses: super::super::WitnessOptions { all, limit, ..Default::default() }, ..Default::default()
+                };
+                index.query_with_options("--xrefs", Some("0x2000"), &mut out, None, None, options)?;
+                String::from_utf8(out).map_err(|e| e.to_string())
             };
-            index.query_with_options("--xrefs", Some("0x2000"), &mut out, None, None, options)?;
-            let text = std::str::from_utf8(&out).expect("text");
-            let noise = text.find("index=unbounded").expect("unbounded row");
-            assert!(text[..noise].contains("call target") && text[..noise].contains("index=0..=2"), "{text}");
-            assert_eq!(text.matches("index=unbounded").count(), if all { 7 } else { 5 });
-            assert_eq!(text.contains("plus 2 possible unbounded strided overlaps"), !all);
+            let text = render(false)?;
+            let before = text.split("index=unbounded").next().expect("prefix");
+            assert!(before.contains("call target") && before.contains("index=0..=2"), "{text}");
+            assert_eq!(text.matches("index=unbounded").count(), kept);
+            assert_eq!(text.contains(&format!("plus {} possible unbounded strided overlaps", 7 - kept)), !all);
+            let json: serde_json::Value = serde_json::from_str(&render(true)?).expect("xref report");
+            let rows = json["references"].as_array().expect("references");
+            assert_eq!(rows.len(), 2 + kept);
+            assert!(rows[..2].iter().all(|row| row["exact"] == true && row["possible_strided"] == false));
+            assert!(rows[2..].iter().all(|row| row["exact"] == false && row["possible_strided"] == true));
+            assert_eq!(json["omitted_possible_strided"].as_u64().unwrap_or_default(), (7 - kept) as u64);
         }
         Ok(())
     }

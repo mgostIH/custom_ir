@@ -217,6 +217,8 @@ fn caller_constant_and_writer_caps_are_independent_of_target_count() -> Result<(
         } else {
             assert_eq!(site.completeness, Completeness::Open);
             assert!(site.evidence.writer_accounting.is_none() && site.targets.is_empty());
+            assert_eq!(site.evidence.placement_witnesses_omitted as usize, n - MAX_WRITERS_PER_SITE);
+            assert!(!site.evidence.scan_incomplete && !site.evidence.target_set_incomplete);
         }
     }
     Ok(())

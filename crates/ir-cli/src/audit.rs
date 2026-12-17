@@ -3,6 +3,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, io::Write};
 
 use ir_analysis::Pc;
+use ir_index::NumericRejection;
 use ir_core::{
     ast::{Binary, Binding, Block, BlockId, Edge, Inst, Op, Operand, Term, ValueId, Width},
     provenance::{Address, Site},
@@ -18,9 +19,9 @@ use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, guest, 
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir audit INDEX --outlier-callers [--min-majority P] [--min-callers N] [--exclude-pointers]
-       custom-ir audit INDEX --arithmetic-anomalies (--elf|--pe|--real|--n64) PATH
+       custom-ir audit INDEX --arithmetic-anomalies ((--elf|--pe) PATH [--base HEX] | (--real|--n64) PATH)
                        [--function SELECTOR ...] [--max-functions N] [--max-ticks N]
-       custom-ir audit INDEX --rom-table-targets (--elf|--pe|--real|--n64) PATH
+       custom-ir audit INDEX --rom-table-targets ((--elf|--pe) PATH [--base HEX] | (--real|--n64) PATH)
                        [--function SELECTOR ...] [--max-oob-indices N]
        custom-ir audit INDEX --blast-radius --function SELECTOR
                        [--site 0xPC[/ctxN]] [--index-range LO..=HI]
@@ -51,7 +52,7 @@ in writable RAM regions.
 Blast radius: intersect bounded writes of --function (preserving stride gaps;
 failing closed on unbounded writes) against the indexed global RAM map and
 report overlapped globals and downstream readers.
-All queries return up to 128 results by default (max 4096).";
+All audit modes use --max-results N (default 128, range 1..=4096).";
 
 pub(super) const MAX_FUNCTIONS: usize = 64;
 pub(super) const MAX_RESULTS: usize = 4096;
@@ -131,7 +132,7 @@ impl Request {
             return Err("--exclude-pointers requires --outlier-callers".into());
         }
         if self.max_results.is_some_and(|n| !(1..=MAX_RESULTS).contains(&n)) {
-            return Err(format!("max_results must be in 1..={MAX_RESULTS}"));
+            return Err(format!("max_results (--max-results) must be in 1..={MAX_RESULTS}"));
         }
         match self.mode {
             Mode::OutlierCallers => {
@@ -230,8 +231,9 @@ impl Request {
                     writeln!(out, "Immutable boot premise [{start:#x}, {end:#x})").map_err(|e| e.to_string())?;
                 }
                 for pc in &report.inspected { writeln!(out, "Inspected {pc}").map_err(|e| e.to_string())?; }
-                if !report.numeric_admitted {
-                    writeln!(out,"Index numeric facts withheld: analysis assumptions, immutable bytes or code admission differ").map_err(|e|e.to_string())?;
+                writeln!(out, "numeric_admitted: {}", report.numeric_admitted).map_err(|e| e.to_string())?;
+                if let Some(reason) = report.numeric_rejection {
+                    writeln!(out, "Index numeric facts withheld: {reason}").map_err(|e| e.to_string())?;
                 }
                 writeln!(out,"Observed caller ranges: {} inspected; conditional attempts: {}; branch exclusions: {} (showing {}, omitted {}, truncated={})",
                     report.range_inspections.len(),report.conditional_attempts,report.conditional_edge_count,report.conditional_edges.len(),
@@ -289,7 +291,8 @@ impl Request {
                 let entry = session.select_entry(&self.functions[0], None)?;
                 let range = self.index_range.as_deref().map(parse_index_range).transpose()?;
                 let index = session.report_snapshot()?;
-                let site = self.site.as_deref().map(|s| parse_site_pc(s)?.normalize(&index.header.semantic_contract.isa))
+                let site = self.site.as_deref().map(|s| ir_index::GuestSite::resolve(
+                    index.header.guest_abi().ok_or("unknown guest ABI")?, parse_site_pc(s)?).map(ir_index::GuestSite::selector))
                     .transpose()?.map(|s| s.resolve(entry.0));
                 let report = blast_radius(index, entry, site, range, limit)?;
                 if self.format == TextFormat::Json { return json(out, self.mode, &report); }
@@ -389,6 +392,7 @@ struct BranchReport {
     inspected: Vec<Pc>,
     range_inspections: Vec<(Pc,bool)>,
     numeric_admitted: bool,
+    numeric_rejection: Option<NumericRejection>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     boot_rodata: Vec<(u64, u64)>,
     conditional_edges: Vec<ConditionalEdge>,
@@ -436,7 +440,6 @@ struct RomTableHit {
 #[derive(Default, Serialize)]
 struct RomTableReport {
     numeric_admitted: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     numeric_rejection: Option<NumericRejection>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     boot_rodata: Vec<(u64, u64)>,
@@ -451,47 +454,6 @@ struct RomTableReport {
     ram_targets: Vec<RomTableHit>,
 }
 
-enum NumericRejection {
-    MissingMatchedElf,
-    MissingConcreteEvidence,
-    Contract(ir_index::AdmissionRejection),
-}
-
-impl std::fmt::Display for NumericRejection {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingMatchedElf => out.write_str("missing matched cartridge ELF"),
-            Self::MissingConcreteEvidence => out.write_str("missing concrete immutable bytes or verified code"),
-            Self::Contract(reason) => write!(out, "numeric contract mismatch: {reason:?}"),
-        }
-    }
-}
-
-impl Serialize for NumericRejection {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-fn numeric_rejection(index: &ir_index::Index, image: &BoundImage<'_, '_>, boot: Option<&image_bytes::VerifiedBoot<'_>>)
-    -> Result<Option<NumericRejection>, String> {
-    let contract = &index.header.semantic_contract;
-    let placement = boot.map_or_else(|| image.image.placement(), |b| b.placement);
-    if matches!(image.image, Image::Real { .. }) && image.cartridge.is_none() {
-        return Ok(Some(NumericRejection::MissingMatchedElf));
-    }
-    let expected = match ir_index::AdmissionCapabilities(contract)
-        .numeric_requirements(placement, false, ir_index::MxcsrAssumption::Checked) {
-        Ok(expected) => expected,
-        Err(reason) => return Ok(Some(NumericRejection::Contract(reason))),
-    };
-    Ok(match image.audit_admission(boot)? {
-        None => Some(NumericRejection::MissingConcreteEvidence),
-        Some(actual) if actual != expected => Some(NumericRejection::Contract(ir_index::AdmissionRejection::ImageAdmission)),
-        Some(_) => None,
-    })
-}
-
 fn rom_tables(
     session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selectors: &[String],
     max_oob_indices: usize, limit: usize,
@@ -499,11 +461,10 @@ fn rom_tables(
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
     let verified = image.image.audit_boot_ranges(&index.header)?;
-    let numeric_rejection = numeric_rejection(index,image,verified.as_ref())?;
-    let numeric_admitted = numeric_rejection.is_none();
+    let admission = image.audit_admission(index, verified.as_ref());
     let boot = &index.header.semantic_contract.boot_rodata;
-    let candidates = rom_table_candidates(index, &selected, numeric_admitted);
-    let mut report = RomTableReport { numeric_admitted, numeric_rejection,
+    let candidates = rom_table_candidates(index, &selected, admission.token());
+    let mut report = RomTableReport { numeric_admitted: admission.token().is_some(), numeric_rejection: admission.rejection(),
         max_oob_indices, boot_rodata: boot.to_vec(), ..Default::default() };
     for c in candidates {
         let ptr_bytes = usize::from(c.ptr_bits / 8);
@@ -568,13 +529,15 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
     let boot = image.image.audit_boot_ranges(&index.header)?;
-    let numeric_admitted = numeric_rejection(index,image,boot.as_ref())?.is_none();
+    let admission = image.audit_admission(index, boot.as_ref());
+    let numeric = admission.token();
     let by_entry: BTreeMap<_,_> = index.functions.iter().map(|f| (f.entry,f)).collect();
     let mut functions: Vec<_> = index.functions.iter().filter(|f| selected.is_empty() || selected.contains(&f.entry)).collect();
-    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, numeric_admitted && f.caller_ranges.is_none(), f.entry));
+    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, numeric.and_then(|token| token.callers(f)).is_none(), f.entry));
     if !selected.is_empty() && functions.len() != selected.len() { return Err("selector requires an indexed function body".into()); }
     let mut report = BranchReport { selected: functions.len(), max_functions, max_ticks,
-        numeric_admitted, boot_rodata: index.header.semantic_contract.boot_rodata.clone(),
+        numeric_admitted: numeric.is_some(), numeric_rejection: admission.rejection(),
+        boot_rodata: index.header.semantic_contract.boot_rodata.clone(),
         max_lift_attempts: 4 * max_functions, ..Default::default() };
     let budget = SolverBudget::new(Limits::default().max_calls, max_ticks);
     let exhausted = || matches!(budget.remaining(), (0, _) | (_, 0..=3));
@@ -583,7 +546,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
         if exhausted() || report.visited == max_functions { break; }
         if f.declared_here || f.failure.is_some() || f.local_unresolved || f.unmodeled_here || f.effects.unknown_call
             || f.calls.iter().any(|c| c.kind == ir_index::EdgeKind::DirectExternal || c.kind == ir_index::EdgeKind::Direct
-                && (!numeric_admitted || by_entry.get(&c.target).is_none_or(|callee| callee.return_range.is_none())))
+                && numeric.and_then(|token| token.returns(by_entry.get(&c.target)?)).is_none())
             || matches!(&image.image, Image::Elf(elf) if elf.linkage_stub(f.entry.1)) {
             report.prefiltered += 1;
             if !selected.is_empty() && report.skipped.len() < limit {
@@ -599,7 +562,10 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
         // visits to this body by a callee or any of its descendants.
         let conditional_call = f.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct);
         let settings = BoundOptions { limits: policy.per_site, private_stack: conditional_call, ..Default::default() };
-        let result = image.with_budget(address, settings, &budget, boot.as_ref(), |subject| {
+        let entry = ir_index::GuestCodePc::resolve(image.abi(), ir_index::overlay::PcSelector {
+            pc: address.pc, context: Some(address.context.0),
+        })?;
+        let result = image.with_budget(entry, settings, &budget, boot.as_ref(), |subject| {
             if subject.entry != Some(address) { return Err("lifted entry context does not match index".into()); }
             if !conditional_call && subject.prepared.frame().is_some() {
                 return Err("unconditional audit requires flat memory".into());
@@ -614,7 +580,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                 check::open_transfer_except(subject,image.abi(),|block,target| {
                     let target = Pc::from(target);
                     let Some(callee) = by_entry.get(&target) else { return false };
-                    let Some(range) = &callee.return_range else { return false };
+                    let Some(range) = numeric.and_then(|token| token.returns(callee)) else { return false };
                     let Some(source) = subject.provenance.get(&Site::Term(block)).and_then(|b| b.last()).map(|i| Pc::from(i.address)) else { return false };
                     if callee.declared || callee.proved_receipt || callee.linked_library || target == f.entry
                         || range.link_mode.is_some_and(|mode| tokens.bit(&body.blocks[block.0 as usize].term) != Some(mode))
@@ -630,7 +596,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
             let has_returns = !premises.is_empty();
             report.return_ranges.extend(premises);
             let scope = Scope::new(&subject.prepared, policy.per_site).with_solver_budget(&budget);
-            let caller_ranges = f.caller_ranges.as_ref().filter(|_| numeric_admitted);
+            let caller_ranges = numeric.and_then(|token| token.callers(f));
             let callers_closed = caller_ranges.map(|c| c.callers_closed);
             let ranges = check::entry_domains(caller_ranges)?;
             let constrained = scope.with_entry_ranges(&ranges)?;
@@ -1078,6 +1044,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 "text" => TextFormat::Text, "json" => TextFormat::Json, _ => return Err("--format expects text or json".into()),
             }).is_some(),
             "--function" => { functions.push(next()?); continue; }
+            "--limit" | "--witness-limit" | "--all-witnesses" =>
+                return Err(format!("{flag} is a query option; audit uses --max-results N (1..={MAX_RESULTS})")),
             "--max-results" => max_results.replace(next()?.parse().map_err(bad)?).is_some(),
             "--min-callers" => min_callers.replace(next()?.parse().map_err(bad)?).is_some(),
             "--min-majority" => min_majority.replace(next()?.parse().map_err(|_| format!("invalid value for {flag}"))?).is_some(),

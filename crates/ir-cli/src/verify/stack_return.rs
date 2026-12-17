@@ -39,7 +39,7 @@ pub(super) fn run(input: Input<'_>, options: &Options<'_>, out: &mut impl Write,
         max_functions: 1, max_blocks_per_function: options.lift_budget, ..Limits::default()
     }, |at| elf_decode(&image, entry, at, &lifter), None)?;
     let mut binary = discovery.functions.remove(&entry).ok_or("missing lifted stack-return body")?;
-    let mut contract = contract::read(input.contract, None, options.max_bytes)?;
+    let mut contract = contract::read(input.contract, None, options.max_bytes, Some(abi))?;
     let (projection, footprint) = normalize(&mut binary, &spec, &mut contract, target, limits.max_bytes)?;
     if let Some(record) = record {
         record["contract"] = evidence::contract(&contract);

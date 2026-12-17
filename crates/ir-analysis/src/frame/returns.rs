@@ -7,7 +7,7 @@ use ir_core::{
     provenance::Site,
 };
 
-use super::Frame;
+use super::{Frame, token::Capture};
 
 /// The indirect L1 exit transfers to the ABI's actual entry return address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,6 +188,27 @@ impl<'a> Flow<'a> {
         id
     }
 
+    // Follow only value-preserving edges from this exit. A hazard in
+    // another branch, or on an unrelated load, is not a rejection cause.
+    fn obstruction(&self, root: Id, captures: &BTreeMap<Site, Capture>) -> Option<(&'static str, Site)> {
+        if captures.is_empty() { return None; }
+        let mut pending = vec![root];
+        let mut seen = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) { continue; }
+            match &self.rules[id] {
+                Rule::Load(_, site) => {
+                    if let Some(Err(cause)) = captures.get(site) { return Some(*cause); }
+                }
+                Rule::Select([_, yes, no]) => pending.extend([yes, no]),
+                Rule::Join(ids) => pending.extend(ids),
+                Rule::Copy(id) | Rule::Write(id, _) | Rule::Convert(id, ..) => pending.push(*id),
+                Rule::Other(_) | Rule::Unknown | Rule::Entry(_) => {}
+            }
+        }
+        None
+    }
+
     fn solve(&self) -> Vec<Fact> {
         let mut users = vec![Vec::new(); self.rules.len()];
         for (i, rule) in self.rules.iter().enumerate() {
@@ -254,7 +275,7 @@ pub(super) fn classify(
     frame: &mut Frame,
     preserves: Option<&crate::value::Preserves<'_>>,
     reachable: impl Fn(usize) -> bool,
-    captured: &[Site],
+    captures: &BTreeMap<Site, Capture>,
 ) {
     let link = match abi.return_address {
         ReturnAddress::Interwork { reg } | ReturnAddress::Link { reg, .. } => Some(reg),
@@ -302,13 +323,6 @@ pub(super) fn classify(
     };
     let mut flow = Flow::new(f);
     let mut memory = BTreeMap::new();
-    if let ReturnAddress::Stack { endian, .. } = abi.return_address {
-        for &read in captured {
-            if read_endian(at(f, read)) == endian {
-                memory.insert(read, flow.push(Rule::Entry(Entry::ReturnSlot)));
-            }
-        }
-    }
     let mut stores = BTreeMap::new();
     for web in &frame.scoped {
         let stores_of_web = web.writes.iter().map(|&site| at(f, site));
@@ -453,6 +467,27 @@ pub(super) fn classify(
         flow.rules[id] = Rule::Join(deps);
     }
     let facts = flow.solve();
+    // Only the exit matcher gets this second solution. Even a perfect
+    // return-token capture cannot justify restoring a GPR or a tail jump.
+    let mut original = Vec::new();
+    for (&read, &capture) in captures {
+        let Ok(write) = capture else { continue };
+        let load = at(f, read);
+        let endian = read_endian(load);
+        let source = if let Some(save) = write {
+            let store = at(f, save);
+            if read_endian(store) != endian { continue; }
+            flow.operand(&store.args[1])
+        } else if matches!(abi.return_address, ReturnAddress::Stack { endian: e, .. } if e == endian) {
+            flow.push(Rule::Entry(Entry::ReturnSlot))
+        } else { continue };
+        let id = flow.values[&load.results[0].id].id;
+        original.push((id, std::mem::replace(&mut flow.rules[id], Rule::Load(source, read))));
+    }
+    let alternate = (!original.is_empty()).then(|| flow.solve());
+    for (id, rule) in original { flow.rules[id] = rule; }
+    let tokens = alternate.as_deref().unwrap_or(&facts);
+    let mut token_only = false;
     let reg_at_exit = |n: usize, reg| {
         let state = &states[n];
         state.last.get(&reg).copied().unwrap_or_else(|| {
@@ -466,6 +501,32 @@ pub(super) fn classify(
     for (n, b) in f.blocks.iter().enumerate() {
         let block = BlockId(n as u32);
         if let Term::IndirectJump { context: mode, target } = &b.term {
+            let interwork = matches!(abi.return_address, ReturnAddress::Interwork { .. })
+                .then(|| ir_passes::returns::interwork_token(mode, target, |arg| flow.inst(arg))).flatten();
+            let fixed = if matches!(abi.return_address, ReturnAddress::Interwork { .. }) && interwork.is_none() {
+                fixed_token(&flow, abi, context, mode, target)
+            } else { None };
+            let raw = interwork.or(fixed.map(|(_, raw)| raw)).unwrap_or(target);
+            let root = flow.operand(raw);
+            let mut reject = |fallback| {
+                if let Some((reason, site)) = flow.obstruction(root, captures) {
+                    let seed = match reason {
+                        "pointer_store_before_load" => "pointer_store",
+                        "branch_condition_before_load" => "branch_condition",
+                        "argument_conflict" | "call_argument_above_spill" => "call_argument",
+                        "floor_above_slot" => "call_frame",
+                        _ => reason,
+                    };
+                    frame.return_causes.insert(block, (seed, site));
+                    reason
+                } else if fallback == "escaping_return_slot" && let Some((seed, site)) = frame.return_escape {
+                    // A rejected cookie or strict-memory contract has no
+                    // supplemental walk. Report its actual failed premise,
+                    // not an invented path from a publication to this load.
+                    frame.return_causes.insert(block, (seed, site));
+                    if seed == "return_value" { "result_escape" } else { seed }
+                } else { fallback }
+            };
             let matched = match abi.return_address {
                 ReturnAddress::None => None,
                 ReturnAddress::Stack { context: fixed, .. } => {
@@ -477,20 +538,28 @@ pub(super) fn classify(
                     } else if flow.width(target) != abi.pointer_width { Some("unsupported_width") }
                     else if stack_at_exit[n].is_none() { Some("sp_lost") }
                     else if wrong_exit_sp { Some("wrong_exit_sp") }
-                    else if !facts[flow.operand(target)].is(Entry::ReturnSlot) { Some(frame.return_slot_rejection.unwrap_or("no_web")) }
+                    else if !tokens[root].is(Entry::ReturnSlot) { Some(reject(frame.return_slot_rejection.unwrap_or("no_web"))) }
                     else { None };
                     if let Some(reason) = failure { frame.return_rejections.insert(block, reason); }
                     failure.is_none().then_some(None)
                 }
-                ReturnAddress::Link { reg, contexts } => (contexts.iter().any(|&c| context.is_none_or(|source| source == c)
-                    && flow.imm(mode, Width::B32) == Some(u64::from(c.0)))
-                    && flow.width(target) == abi.pointer_width
-                    && facts[flow.operand(target)].is(Entry::Register(reg))).then_some(None),
-                ReturnAddress::Interwork { reg } => ir_passes::returns::interwork_token(mode, target, |arg| flow.inst(arg)).and_then(|raw| {
+                ReturnAddress::Link { reg, contexts } => {
+                    if !contexts.iter().any(|&c| context.is_none_or(|source| source == c)
+                        && flow.imm(mode, Width::B32) == Some(u64::from(c.0))) {
+                        frame.return_rejections.insert(block, "wrong_context");
+                        None
+                    } else if flow.width(target) != abi.pointer_width {
+                        frame.return_rejections.insert(block, "unsupported_width");
+                        None
+                    } else { tokens[root].is(Entry::Register(reg)).then_some(None) }
+                }
+                ReturnAddress::Interwork { reg } => interwork.and_then(|raw| {
                     if flow.width(raw) != abi.pointer_width { return None; }
-                    let fact = facts[flow.operand(raw)];
+                    let fact = tokens[root];
+                    #[cfg(test)]
+                    if super::oracle_tests::ignoring(super::oracle_tests::Mutant::MissingLink) { return Some(None); }
                     if !fact.is(Entry::Register(reg)) { return None; }
-                    let mut carriers = widths.keys().copied().filter(|&r| fact_at_exit(n, r) == fact);
+                    let mut carriers = widths.keys().copied().filter(|&r| tokens[reg_at_exit(n, r)] == fact);
                     let scratch = if matches!(fact, Fact::Exact { load: Some(_), .. }) {
                         carriers.next().filter(|&r| r != reg && abi.results.contains(&r) && carriers.next().is_none())
                     } else {
@@ -501,17 +570,25 @@ pub(super) fn classify(
             };
             if let Some(scratch) = matched {
                 frame.machine_returns.insert(block, MachineReturn { scratch });
+                token_only |= facts[root] != tokens[root];
             } else {
                 if let ReturnAddress::Interwork { reg } = abi.return_address
-                    && let Some((bit, raw)) = fixed_token(&flow, abi, context, mode, target)
-                    && facts[flow.operand(raw)].is(Entry::Register(reg))
+                    && let Some((bit, _)) = fixed
+                    && tokens[root].is(Entry::Register(reg))
                     && fixed_mode.is_none_or(|prior| prior == bit)
                 {
                     fixed_mode = Some(bit);
+                    token_only |= facts[root] != tokens[root];
                     frame.fixed_returns.insert(block, bit);
                 } else {
                     fixed_complete = false;
-                    if link.is_some() { frame.return_rejections.insert(block, "link_not_restored"); }
+                    if link.is_some() {
+                        let failure = if matches!(abi.return_address, ReturnAddress::Interwork { .. })
+                            && interwork.is_none() && fixed.is_none() { "invalid_interwork_target" }
+                        else if stack_at_exit[n].is_none() { "sp_lost" }
+                        else { "no_entry_link_provenance" };
+                        frame.return_rejections.entry(block).or_insert_with(|| reject(failure));
+                    }
                 }
                 all_exits_known = false;
             }
@@ -544,7 +621,7 @@ pub(super) fn classify(
             frame.tail_ready.insert(block);
         }
     }
-    if return_exits.is_empty() { return; }
+    if return_exits.is_empty() || token_only { return; }
     if !all_exits_known {
         if !frame.fixed_returns.is_empty() {
             if restores_stack { writes.insert(abi.stack_pointer); }

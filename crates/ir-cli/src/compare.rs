@@ -104,11 +104,14 @@ impl Inline {
     }
 }
 
-enum Target { Symbol(String), Entry(u64) }
+enum Target { Symbol(String), Entry(ir_index::overlay::PcSelector) }
 
 impl Target {
-    fn root(&self) -> check::BoundRoot<'_> {
-        check::BoundRoot::Explicit(match self { Self::Symbol(name) => ElfRoot::Symbol(name), Self::Entry(pc) => ElfRoot::Entry(*pc) })
+    fn root(&self, image: &Image) -> Result<check::BoundRoot<'_>, String> {
+        Ok(check::BoundRoot::Explicit(match self {
+            Self::Symbol(name) => ElfRoot::Symbol(name),
+            Self::Entry(pc) => ElfRoot::Entry(ir_index::GuestSite::resolve(image.abi(), *pc)?),
+        }))
     }
 }
 
@@ -146,7 +149,7 @@ impl Source {
         let settings = BoundOptions { synthesize: true, require_reachable: true, ..settings() };
         match self {
             Self::Ir(pair) => check::check_inline(&mut bytes, pair, flag, query, settings, TextFormat::Json)?,
-            Self::Machine(img, target) => bound(&img).check(&mut bytes, target.root(), (flag, query), settings, TextFormat::Json, None)?,
+            Self::Machine(img, target) => bound(&img).check(&mut bytes, target.root(&img)?, (flag, query), settings, TextFormat::Json, None)?,
         };
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
@@ -160,10 +163,10 @@ impl Source {
             }
             Self::Machine(img, target) => {
                 let image = bound(&img);
-                image.with_subject(target.root(), settings(), false, |subject, _, _| {
+                image.with_subject(target.root(&img)?, settings(), false, |subject, _, _| {
                     let open = check::open_transfer(subject, image.abi())?.map(|issue| issue.to_string());
                     let readonly = subject.prepared.readonly();
-                    let side = Side { table: overlay(table, Some(readonly))?, image: readonly.into() };
+                    let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
                     f(Subject { label: &subject.label, function: subject.prepared.function(), open, side })
                 })
             }
@@ -178,12 +181,13 @@ struct Subject<'a> {
     side: Side<'a>,
 }
 
-fn overlay(text: Option<&str>, image: Option<&ir_passes::ReadOnlyImage<'_>>) -> Result<Option<Table>, String> {
+fn overlay(text: Option<&str>, image: Option<(&arch_common::Abi<'_>, &ir_passes::ReadOnlyImage<'_>)>) -> Result<Option<Table>, String> {
     let Some(text) = text else { return Ok(None); };
     let (address, data) = text.split_once(':').ok_or("expected table ADDR:DATA")?;
-    let base = image_bytes::parse_address(address).ok_or("invalid table address")?;
-    let bytes = if let Some(image) = image {
+    let mut base = image_bytes::parse_address(address).ok_or("invalid table address")?;
+    let bytes = if let Some((abi, image)) = image {
         let n = data.parse::<usize>().ok().filter(|n| (1..=compare::SEGMENT_WORK).contains(n)).ok_or("invalid table length")?;
+        base = ir_index::GuestDataAddr::span(abi, base, n as u64)?.get();
         image.ranges().iter().find_map(|&(at, bytes)| {
             let start = usize::try_from(base.checked_sub(at)?).ok()?;
             bytes.get(start..)?.get(..n)
@@ -231,7 +235,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
                     "ir" => input.ir = Some(value),
                     "symbol" => set(&mut input.target, Target::Symbol(value), &flag)?,
                     "entry" => {
-                        let pc = image_bytes::parse_address(&value).ok_or("expected hexadecimal entry")?;
+                        let pc = ir_index::overlay::PcSelector::parse(&value).ok_or("expected hexadecimal entry")?;
                         set(&mut input.target, Target::Entry(pc), &flag)?;
                     }
                     "elf" | "pe" | "base" => { input.image.take(&format!("--{field}"), &mut std::iter::once(value))?; }

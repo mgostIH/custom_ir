@@ -16,12 +16,13 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
             "--format" if matches!(value()?, "json" | "text") => (),
             "--format" => return Err("--format expects text or json".into()),
             "--elf" => elf = Some(Path::new(value()?)), "--rom" => rom = Some(Path::new(value()?)),
-            "--symbol" => symbol = Some(value()?), "--entry" => address = Some(cli::integer(value()?, flag)?),
+            "--symbol" => symbol = Some(value()?), "--entry" => address = Some(cli::guest_entry(value()?)?),
             "--mode" => mode = Some(cli::gba_mode(value()?)?), "--demo" => demo = Some(value()?),
             "--checkout" => checkout = Some(Path::new(value()?).to_owned()),
             _ => return Err(format!("{flag} does not apply to a scaffold (no proof is run)").into()),
         }
     }
+    let (address, mode) = cli::resolve_entry(address, mode)?;
     let paired;
     let fixture_rom;
     let raw_elf;
@@ -56,7 +57,7 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
     let cart = gba_image::ExecutableRom::new(&elf, rom_bytes)?;
     let selected = match (symbol, address) {
         (Some(name), None) => cart.select(&[name.to_owned()], &[], mode)?,
-        (None, Some(pc)) => cart.select(&[], &[pc], mode)?,
+        (None, Some(pc)) => cart.select(&[], &[pc.code().address().pc], mode)?,
         _ => return Err("select a single scaffold entry".into()),
     };
     let [entry] = selected.roots.as_slice() else { return Err("ambiguous scaffold entry".into()); };

@@ -106,7 +106,7 @@ fn interwork_requires_preserved_link_payload_and_the_matching_mode_mask() -> Res
         ("", LOAD, "%ctx", MASKS), // The local slot is not initialized with the entry value.
         ("write_mem[bv32, le, align=4] %slot, %other", LOAD, "%ctx", MASKS),
         ("write_mem[bv32, le, align=4] %slot, %lr\nwrite_mem[bv8, le, align=1] %slot, 1:bv8", LOAD, "%ctx", MASKS),
-        ("write_mem[bv32, le, align=4] %slot, %lr\nwrite_mem[bv32, le, align=4] %other, %slot", LOAD, "%ctx", MASKS),
+        ("write_mem[bv32, le, align=4] %slot, %lr\nwrite_mem[bv32, le, align=4] %other, %slot\nwrite_mem[bv32, le, align=4] %other, 0:bv32", LOAD, "%ctx", MASKS),
         (SAVE, "%raw: bv32 = read_mem[bv32, be, align=4] %slot", "%ctx", MASKS),
         (SAVE, LOAD, "1:bv32", MASKS),
         (SAVE, LOAD, "%ctx", "%bit, 0xfffffffc:bv32, 0xfffffffe:bv32"),
@@ -117,6 +117,9 @@ fn interwork_requires_preserved_link_payload_and_the_matching_mode_mask() -> Res
         let f = parse(&gba_return(save, load, mode, masks))?;
         assert!(recover(&f, &AAPCS)?.machine_returns.is_empty(), "{f}");
     }
+    let published = parse(&gba_return(&format!("{SAVE}\nwrite_mem[bv32, le, align=4] %other, %slot"), LOAD, "%ctx", MASKS))?;
+    assert_eq!(recover(&published, &AAPCS)?.machine_returns.len(), 1);
+    assert!(recover_with_contract(&published, &AAPCS, FrameContract::StrictFlatMemory)?.machine_returns.is_empty());
     let f = parse(&gba_return(&format!("{SAVE}\nwrite_mem[bv32, le, align=4] %other, 6:bv32"), LOAD, "%ctx", MASKS))?;
     assert!(recover_with_contract(&f, &AAPCS, FrameContract::StrictFlatMemory)?.machine_returns.is_empty());
     Ok(())
