@@ -137,7 +137,7 @@ impl Transport<'_> {
             if exported {
                 let reason = if result.binding.is_some() { Some("imported_binding") }
                     else if result.stamps.is_empty() { Some("no_stamp") }
-                    else if row.static_only_reads() { Some("static_only_reads") }
+                    else if row.unbound_static_reads() { Some("static_only_reads") }
                     else { None };
                 if let Some(reason) = reason {
                     for birth in verified.returned_births { reject(&mut self.facts, reason, At::end(birth)); }

@@ -3543,7 +3543,7 @@ fn an_exported_summary_moves_its_image_into_the_importers_window() -> Result<(),
     // The summary travels in the library's index unchanged.
     let index = Index {
         header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()), contracts: Vec::new() },
-        exports: Some(ir_index::ExportTable { image: (0x0300_0000, 0x0300_2000), symbols: vec![ir_index::Export {
+        exports: Some(ir_index::ExportTable { image: (0x0300_0000, 0x0300_2000), summaries_included: true, symbols: vec![ir_index::Export {
             name: Some("library".into()), ordinal: None, entry: Some(Pc::from(at(CALLEE))), forward: None, summary: Some(exported.clone()),
         }], tables: Vec::new() }),
         ..Index::default()

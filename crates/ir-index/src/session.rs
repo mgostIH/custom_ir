@@ -16,6 +16,7 @@ use snapshot::Snapshot;
 /// Presentation controls for an already opened index. They do not add proof premises.
 #[derive(Clone, Copy, Default)]
 pub struct QueryPresentation<'a> {
+    pub hardware: Option<HardwareNames<'a>>,
     pub json: bool,
     pub project: Option<&'a Project>,
     pub overlay: Option<&'a crate::overlay::Overlay>,
@@ -100,14 +101,26 @@ impl WorkspaceSession {
     pub fn query_with_presentation(&mut self, option: &str, arg: Option<&str>, out: impl Write,
         presentation: QueryPresentation<'_>,
     ) -> Result<(), String> {
-        let QueryPresentation { json, project, overlay, trace, witness_limit, by_loss } = presentation;
+        let QueryPresentation { json, project, overlay, trace, witness_limit, by_loss, hardware } = presentation;
         if by_loss && option != "--open-breakdown" { return Err("by_loss requires --open-breakdown".into()); }
         if witness_limit.is_some() && !supports_witness_limit(option) {
             return Err(format!("{option} does not accept a witness limit"));
         }
         if let Some(trace) = trace { trace.check_image(&self.header().semantic_contract.sha1)?; }
         let witnesses = WitnessOptions { limit: witness_limit, by_loss, ..Default::default() };
-        self.query_with_options(option, arg, out, project, None, QueryOptions { json, overlay, trace, witnesses, ..Default::default() })
+        self.query_with_options(option, arg, out, project, hardware, QueryOptions { json, overlay, trace, witnesses, ..Default::default() })
+    }
+
+    /// All presentation candidates, including names with no indexed body.
+    pub fn presentation_symbols(&self) -> Result<impl Iterator<Item = (&str, ir_analysis::Pc)>, String> {
+        let selectors = match &self.backing {
+            Backing::Archive { selectors, .. } => selectors,
+            Backing::Seekable(snapshot) => {
+                snapshot.require_certificate()?;
+                &snapshot.selectors
+            }
+        };
+        Ok(selectors.symbols())
     }
 
     /// Resolve a live inspection target using the same selectors as index queries.

@@ -969,6 +969,30 @@ fn real_inspection_defaults_to_an_executable_elf_entry_without_known_symbols() -
 }
 
 #[test]
+fn cartridge_command_selectors_distinguish_directories_from_raw_roms() -> Result<(), String> {
+    let dir = TestDir::new();
+    cartridge_fixture_with_code(&dir.0, &[0x07, 0x20, 0x70, 0x47], &[0x70, 0x47]);
+    let query = ["--symbol", "arbitrary_root", "--bounds", "return:r0", "--format", "json"];
+    let check = |options: &[&str]| custom_ir(&[&["check"][..], options, &query].concat());
+    let by_dir = check(&["--real", dir.path()])?;
+    assert_eq!(by_dir, check(&["--real", "--checkout", dir.path()])?);
+    assert_eq!(serde_json::from_slice::<Value>(&by_dir).expect("bounds")["observations"][0]["outer"]["unsigned"], json!([7,7]));
+    for flags in [["--real", dir.path(), "--checkout", "other"], ["--checkout", "other", "--real", dir.path()]] {
+        let error = check(&flags).expect_err("conflicting image directories");
+        assert!(error.contains("--real") && error.contains("--checkout"), "{error}");
+    }
+    let raw = dir.0.join("pokeemerald.gba");
+    for option in ["--real", "--rom"] {
+        let error = run(&[option, raw.to_str().expect("path"), "--symbol", "arbitrary_root"]).expect_err("no ELF symbols");
+        for hint in ["--real DIR", "ELF", "--rom FILE --entry ADDR", "--thumb", "--arm", "--project DIR",
+            "project roots without --symbol", "directional slicing or specialization"] {
+            assert!(error.contains(hint) && !error.contains("--function"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn cartridge_numeric_consumers_bind_nonempty_symbol_extents() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TestDir::new();
     // push {lr}; movs r0,7; bl odd_load; pop {pc}; pool; adds r0,1; bx lr

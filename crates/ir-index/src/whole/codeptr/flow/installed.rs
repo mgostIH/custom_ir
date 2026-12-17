@@ -51,7 +51,7 @@ pub(super) fn reserve_slots(load:&InstalledLoad, pins:Pins<'_>, world:&World<'_,
 
 
 fn eligible(row: &FunctionSummary) -> bool {
-    !row.unmodeled_here && !row.declared && !row.proved_receipt && !row.static_only_reads()
+    !row.unmodeled_here && !row.declared && !row.proved_receipt && !row.unbound_static_reads()
         && row.effects_mode.is_none() && row.returns_mode.is_none()
 }
 

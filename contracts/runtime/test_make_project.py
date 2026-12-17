@@ -65,7 +65,7 @@ class LocalElfSymbols(unittest.TestCase):
 
     def test_rejects_duplicate_index_keys(self):
         index, pack, _, _ = self.fixture()
-        for body in ('"version":24,"version":25', '"header":{"version":24,"version":25}'):
+        for body in ('"version":25,"version":26', '"header":{"version":25,"version":26}'):
             with self.subTest(body=body):
                 with gzip.open(index, "wt", encoding="utf-8") as out:
                     out.write('{"kind":"header",' + body + '}\n')

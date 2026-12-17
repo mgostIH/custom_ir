@@ -355,15 +355,26 @@ mod tests {
     }
 }
 
+// Selector pairs alone lose the distinction between local and linkable
+// names. Bind the typed source inventory without copying export summaries.
+struct ExportNames<'a>(&'a [crate::Export]);
+
+impl Serialize for ExportNames<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|e| (&e.name, e.ordinal, e.entry, &e.forward)))
+    }
+}
+
 impl Graph {
-    pub(crate) fn certificate(&self, selectors:&Selectors, objects:&[crate::ObjectName],
-        annotations:&ir_analysis::project::Annotations, stats:&str, slots:&[(u64,u16,Pc)]) -> String {
-        let digest = if objects.is_sorted() {
-            crate::session::sha256::serialized((selectors,objects,annotations,self,stats,slots))
+    pub(crate) fn certificate(&self, selectors: &Selectors, index: &Index, stats: &str, slots: &[(u64,u16,Pc)]) -> String {
+        let exports = index.exports.as_ref().map(|t| (t.image, t.summaries_included, ExportNames(&t.symbols)));
+        let source = (&index.annotations, &index.function_aliases, exports);
+        let digest = if index.objects.is_sorted() {
+            crate::session::sha256::serialized((selectors,&index.objects,source,self,stats,slots))
         } else {
-            let mut sorted: Vec<_> = objects.iter().collect();
+            let mut sorted: Vec<_> = index.objects.iter().collect();
             sorted.sort_unstable();
-            crate::session::sha256::serialized((selectors,sorted,annotations,self,stats,slots))
+            crate::session::sha256::serialized((selectors,sorted,source,self,stats,slots))
         };
         digest.iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -397,7 +408,7 @@ impl Graph {
                     graph.incoming.push((slot,owner));
                 }
             };
-            if index.header.semantic_contract.admission.elf_views_sha256.is_some() {
+            if index.header.semantic_contract.admission.split_views_sha256.is_some() {
                 // Failed rows can retain a direct edge without canonical facts.
                 f.global_callees().for_each(add_caller);
             } else {

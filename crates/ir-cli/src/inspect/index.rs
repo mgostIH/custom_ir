@@ -39,7 +39,7 @@ pub(super) struct Input<'a> {
     pub start: Instant,
     /// The image's own addresses `[start, end)`.
     pub extent: (u64, u64),
-    /// What it exports, without summaries (`--index-exports`).
+    /// Genuine loader exports; only `--index-exports` requests summary analysis.
     pub exports: Vec<Export>,
     /// Its imports (`--link`).
     pub imports: Vec<ImportRef>,
@@ -137,11 +137,21 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
     }
     let (sha1, isa, abi) = (&semantic.sha1, semantic.isa.as_str(), semantic.abi.as_str());
     let assumptions = semantic.assumptions;
-    let mut libraries: Vec<(LinkedLibrary, Index)> = Vec::new();
+    // Establish eligibility for the whole input set before identity,
+    // placement or name collisions can obscure a names-only archive.
+    let mut inputs = Vec::with_capacity(links.len());
     for (name, path) in links {
         let index = read_index(path, jobs)?;
+        if !index.exports.as_ref().is_some_and(|table| table.summaries_included) {
+            return Err(format!("linked library {name}={}: --link requires export summaries; rebuild the library index with --index-exports", path.display()));
+        }
+        inputs.push(index);
+    }
+    let mut libraries: Vec<(LinkedLibrary, Index)> = Vec::with_capacity(links.len());
+    for ((name, path), index) in links.iter().zip(inputs) {
         let header = &index.header.semantic_contract;
         let what = format!("linked library {name}={}", path.display());
+        let table = index.exports.as_ref().expect("preflighted export table");
         if (header.isa.as_str(), header.abi.as_str()) != (isa, abi) {
             return Err(format!("{what}: indexed for {}/{}, not {isa}/{abi}", header.isa, header.abi));
         }
@@ -157,9 +167,6 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
         {
             return Err(format!("{what}: built under other frame, private-stack or MXCSR contracts than this index"));
         }
-        let Some(table) = &index.exports else {
-            return Err(format!("{what}: the index has no export table (build it with --index-exports)"));
-        };
         if libraries.iter().any(|(held, _)| held.name.eq_ignore_ascii_case(name) || held.sha1.eq_ignore_ascii_case(&header.sha1)) {
             return Err(format!("{what}: the library is linked twice"));
         }
@@ -459,11 +466,17 @@ pub(super) fn build(
     build.linked_tables = Some(&linking.tables);
     let import_bindings = options.observed_vptr_stability.then(|| imports.iter().map(|i| i.at).collect());
     build.observed_vptr_stability = import_bindings.as_ref();
-    build.elf_imports = decode_admission.elf.map(|elf| &elf.import_words);
+    use crate::image_bytes::LoadedExecutable;
+    let pe_calls = match decode_admission.executable {
+        Some(LoadedExecutable::Elf(elf)) => { build.elf_imports = Some(&elf.import_words); None }
+        Some(LoadedExecutable::Pe(pe)) if !pe.import_table.is_empty() => Some((pe, ir_passes::ReadOnlyImage::new(readonly)?)),
+        _ => None,
+    };
     build.guard_dispatch = decode_admission.guard_dispatch;
     build.initial_thunk = decode_admission.initial_thunk;
     build.dispatch_data = dispatch_data;
     build.numeric_readonly = decode_admission.numeric_readonly;
+    if let ir_index::ImagePlacement::Pe32Plus { loader, .. } = image.placement { build.pe_loader = Some(loader); }
     let object_bases: BTreeSet<_> = objects.iter().map(|o| o.base).filter(|&addr| {
         // A cartridge ELF can name layout-only offsets. Preserve those names
         // for inspection, but do not use them to promote integers to addresses.
@@ -476,10 +489,8 @@ pub(super) fn build(
     build.initial_data = initial_data;
     build.leaf_vtables = leaf_vtables;
     build.layout_loader = layout_loader;
-    let exported_entries: BTreeSet<Address> = exports.iter().filter_map(|export| export.entry.map(Address::from)).collect();
-    if options.index_exports {
-        build.exports = Some(&exported_entries);
-    }
+    let exported_entries = options.index_exports.then(|| exports.iter().filter_map(|export| export.entry.map(Address::from)).collect());
+    build.exports = exported_entries.as_ref();
     let load_us = start.elapsed().as_micros() as u64;
     let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     let decode_time = AtomicU64::new(0);
@@ -495,13 +506,22 @@ pub(super) fn build(
     // One root's canonical discovery. Every call is independent (the SAT
     // resolver keeps no state between resolutions), so threads may share it.
     let (sat_indirect, proved_bodies) = (options.index_sat_indirect, &options.proved.bodies);
+    let proved_bounds = &options.proved.return_bounds;
+    let modeled = |target: Address| linking.imports.contains_key(&target) || declared.contains_key(&target)
+        || proved_bodies.contains_key(&target) || proved_bounds.contains_key(&target);
+    let hinted = |at| project.is_some_and(|p| p.targets.binary_search_by_key(&at, |hint| hint.source).is_ok());
     let discover_scoped_root = |root: Address, leaf_end: Option<u64>| {
         let mut decoder = |scope, at: Address| {
             if leaf_end.is_some_and(|end| at.context != root.context || !(root.pc..end).contains(&at.pc)) {
                 return Ok(None);
             }
             let start = Instant::now();
-            let unit = lift(scope, at);
+            let mut unit = lift(scope, at);
+            if let Some((pe, dispatch)) = &pe_calls && let Ok(Some(unit)) = &mut unit
+                && unit.computed_call.is_some() && !hinted(at) {
+                ir_analysis::discover::bind_external_call(unit, abi, dispatch, |slot, pc|
+                    pe.eager_binding(slot) == Some(pc) && !modeled(Address { context: arch_x86::LONG, pc }));
+            }
             decode_time.fetch_add(nanos(start.elapsed()), Ordering::Relaxed);
             unit
         };
@@ -509,11 +529,18 @@ pub(super) fn build(
         let resolver = resolver.as_mut().map(|resolver| resolver as &mut dyn IndirectResolver);
         let tails = ir_analysis::discover::Tails { starts: verified_entry, contract: frame, local_tables,
             numeric_readonly: decode_admission.numeric_readonly, ..ir_analysis::discover::Tails::REFUSED };
-        let d = if let Some(p) = project {
+        let mut d = if let Some(p) = project {
             p.discover_with_declared(&[root], abi, readonly, one, &mut decoder, resolver, proved_bodies, tails)?
         } else {
             discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver, tails)?
         };
+        // Inspect canonical calls, not just decoder redirects. A literal,
+        // propagated operand or project resolution can also name a synthetic
+        // binding and thereby import a modeled transfer.
+        if !d.static_only_reads && let Some((pe, _)) = &pe_calls && let Some(body) = d.functions.get(&root) {
+            d.static_only_reads = body.blocks.iter().filter_map(|b| ir_analysis::extract::destination(&b.term))
+                .any(|target| pe.synthetic_import(target.pc) && modeled(target));
+        }
         canonical_time.fetch_add(nanos(d.canonical_time), Ordering::Relaxed);
         Ok(d)
     };
@@ -532,13 +559,25 @@ pub(super) fn build(
     if !products.leaf_vtables.is_empty() {
         let leaves = &products.leaf_vtables;
         let entries = leaves.keys().map(|&at| (at, format!("{:#x}", at.pc))).collect::<BTreeMap<_, _>>();
-        let discover = |root| discover_scoped_root(root, Some(leaves[&root].end));
+        // Structural roots are a separate SCC partition. A tail into the
+        // primary catalog must inherit its numeric restrictions even though
+        // this pass treats the target's body as external.
+        let static_targets: BTreeSet<_> = functions.iter().filter(|row| row.static_only_reads())
+            .map(|row| Address::from(row.entry)).collect();
+        let discover = |root| {
+            let mut found = discover_scoped_root(root, Some(leaves[&root].end))?;
+            found.static_only_reads |= !static_targets.is_empty() && found.functions.get(&root).is_some_and(|body|
+                body.blocks.iter().filter_map(|b| ir_analysis::extract::destination(&b.term)).any(|a| static_targets.contains(&a)));
+            Ok(found)
+        };
         // These roots are not fed back into the original catalog, effect
         // summaries, immutable loads or export table. Their window is validated
         // independently and their rows state why the entry was analyzed.
         let options = whole::BuildOptions {
             frame_contract: frame,
             all_image_roots: Some(false),
+            numeric_readonly: build.numeric_readonly,
+            pe_loader: build.pe_loader,
             guard_dispatch: build.guard_dispatch,
             initial_thunk: build.initial_thunk,
             initial_data,
@@ -597,13 +636,22 @@ pub(super) fn build(
             p.bind_prefix(flow, &products.dispatch_tables);
         }
     }
-    let exports = options.index_exports.then(|| {
-        let mut symbols: Vec<Export> = exports.into_iter().map(|export| Export {
-            summary: export.entry.and_then(|entry| products.exports.get(&Address::from(entry)).cloned()), ..export
-        }).collect();
+    let function_aliases = match decode_admission.executable {
+        Some(LoadedExecutable::Elf(elf)) => elf.function_aliases.iter()
+            .filter(|(name, at)| elf.exports.get(name) != Some(&Some(at.pc)))
+            .map(|(name, at)| (name.clone(), (*at).into())).collect(),
+        Some(LoadedExecutable::Pe(_)) | None => Vec::new(),
+    };
+    let exports = (options.index_exports || !exports.is_empty()).then(|| {
+        let mut symbols = exports;
+        if options.index_exports {
+            for symbol in &mut symbols {
+                symbol.summary = symbol.entry.and_then(|entry| products.exports.get(&Address::from(entry)).cloned());
+            }
+        }
         symbols.sort_unstable_by(|a, b| (&a.name, a.ordinal).cmp(&(&b.name, b.ordinal)));
         symbols.dedup_by(|a, b| (&a.name, a.ordinal) == (&b.name, b.ordinal));
-        ExportTable { image: extent, symbols, tables: products.dispatch_tables }
+        ExportTable { image: extent, summaries_included: options.index_exports, symbols, tables: products.dispatch_tables }
     });
     let linked_bases: BTreeSet<_> = functions.iter().flat_map(|row| row.indirect_sites.iter().flatten())
         .flat_map(|site| site.evidence.linked_table.into_iter().chain(site.evidence.linked_exports.iter().map(|e| e.stamp.table)))
@@ -619,6 +667,7 @@ pub(super) fn build(
         objects,
         annotations: ir_index::driver::annotations(project),
         version: 0,
+        function_aliases,
         exports,
         linked_dispatch,
         linked_dispatch_entries,

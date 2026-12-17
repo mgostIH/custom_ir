@@ -620,6 +620,7 @@ pub(super) fn summarize(
     analysis: &Analysis,
     region: &RegionEffects,
     abi: &Abi<'_>,
+    numeric_safe: bool,
 ) -> Result<BTreeMap<Address, FunctionSummary>, String> {
     let pointer = abi.pointer_width;
     let mut roots = Vec::new();
@@ -804,8 +805,9 @@ pub(super) fn summarize(
                 (places.len() <= MAX_RETURN_PLACES).then_some(ReturnOrigin { register: reg.0, places })
             }).collect(),
             regular_accesses,
-            out_writes: local.out_writes.iter().filter(|_| effects_mode.is_none_or(|mode| !mode.unresolved_indirect && !mode.unknown_write))
-                .filter_map(|field| crate::OutWrite::from_analysis(field, pointer)).collect(),
+            out_writes: if numeric_safe && effects_mode.is_none_or(|mode| !mode.unresolved_indirect && !mode.unknown_write) {
+                local.out_writes.iter().filter_map(|field| crate::OutWrite::from_analysis(field, pointer)).collect()
+            } else { Vec::new() },
             linked_initializers: local.linked_initializers.clone(),
             declared: local.declared,
             proved_receipt: local.proved_receipt,

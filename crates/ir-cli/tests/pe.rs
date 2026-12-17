@@ -696,6 +696,7 @@ fn v19_pe_names_references_previews_and_paired_calls_survive_parallel_and_reuse(
         .map(|reference| reference.source.map(|pc| pc.1)).collect();
     assert!(!distinct.is_empty() && !distinct.contains(&Some(va(ENTRY_RVA + 40))), "{distinct:x?}");
     for index in [&serial, &linked] {
+        let load_bound = index == &linked;
         let index = path_arg(index);
         let run = |args: &[&str]| custom_ir(&[&["query", index][..], args].concat());
         let find = run(&["--find", "Sprite::create"]);
@@ -715,7 +716,9 @@ fn v19_pe_names_references_previews_and_paired_calls_survive_parallel_and_reuse(
         assert!(run(&["--find", "PlayLayer"]).contains("[RTTI]"));
         assert!(run(&["--who-touches", "PlayLayer"]).contains("constructor"));
         let refs: Value = serde_json::from_str(&run(&["--xrefs", "PlayLayer", "--format", "json"]))?;
-        assert!(refs["references"].as_array().expect("references").iter().any(|r| r["kind"] == "call_argument_value" && r["function_name"] == "constructor"));
+        let refs = refs["references"].as_array().expect("references");
+        assert!(refs.iter().any(|r| r["kind"] == "operand" && r["function_name"] == "constructor"));
+        assert_eq!(refs.iter().any(|r| r["kind"] == "call_argument_value" && r["function_name"] == "constructor"), !load_bound);
         let scalar: Value = serde_json::from_str(&run(&["--xrefs", "7", "--format", "json"]))?;
         assert_eq!(scalar["references"], json!([]));
         let witnesses: Value = serde_json::from_str(&run(&["--xrefs", &address(DATA + 0x60), "--format", "json"]))?;
@@ -732,6 +735,12 @@ fn v19_pe_names_references_previews_and_paired_calls_survive_parallel_and_reuse(
         for (row, (rva, arg, call_pc)) in calls.iter().zip([(TABLE, 7, 16), (DATA + 0x20, 9, 34)]) {
             assert_eq!(row["call_pc"], json!([arch_x86::LONG.0, va(ENTRY_RVA + call_pc)]));
             let args = row["args"].as_array().expect("call arguments");
+            // Binding a summary changes the concrete transfer. Keep both
+            // static sites but publish no scalar facts about their arguments.
+            if load_bound {
+                assert!(args.is_empty(), "{row}");
+                continue;
+            }
             let constant = |reg| args.iter().find(|arg| arg["register"] == reg).expect("argument register")["value"]["v"].clone();
             assert_eq!(constant(arch_x86::WIN64.args[0].0), va(rva));
             assert_eq!(constant(arch_x86::WIN64.args[1].0), arg);

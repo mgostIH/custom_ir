@@ -38,10 +38,10 @@ use ir_sat::{
 };
 
 use crate::inspect::executable::{self, Kind, PeDecoder};
-use crate::image_bytes::{Image, VerifiedBoot};
+use crate::image_bytes::{Image, LoadedExecutable, ReadonlyPurpose, VerifiedBoot};
 
 pub const USAGE: &str = "\
-Usage: custom-ir check (--ir FILE | --real --symbol NAME [--checkout DIR] | --n64 PATH --entry ADDR
+Usage: custom-ir check (--ir FILE | --real [DIR] --symbol NAME [--checkout DIR] | --n64 PATH --entry ADDR
                         | (--elf FILE | --pe FILE) (--symbol NAME | --entry ADDR) [--base HEX]) QUERY... [OPTIONS]
 
 Decide properties of one function at block terminators and sink sites, using the
@@ -101,7 +101,7 @@ Queries (repeatable):
 
 Inputs:
   --ir FILE                a text IR function; no immutable image bytes
-  --real --symbol NAME     canonical L1 of a GBA cartridge ELF function with immutable bytes as ROM tables;
+  --real [DIR] --symbol NAME  canonical L1 of a GBA cartridge ELF function with immutable bytes as ROM tables;
                            --checkout DIR selects the image directory. --entry ADDR also accepts a Thumb bit or ELF mapping.
   --n64 PATH --entry ADDR  canonical O32 root (registers $v0, $a0, $sp, etc.); optional
                            --assume-aligned-loads is a precondition for --n64; --project DIR clips its code.
@@ -760,11 +760,6 @@ impl BoundImage<'_, '_> {
 
 use crate::inspect::cartridge_admission;
 
-enum LoadedExecutable<'a> {
-    Elf(&'a crate::elf::Executable),
-    Pe(&'a crate::pe::Executable),
-}
-
 impl LoadedExecutable<'_> {
     fn admission(&self, project:Option<&Project>, spans:&[(u64,&[u8])]) -> Option<ir_index::ImageAdmission> {
         let (ranges,scopes) = match self {
@@ -773,16 +768,12 @@ impl LoadedExecutable<'_> {
         };
         let clipped = project.filter(|p| !p.manifest.code.is_empty()).map(|p| p.intersect_code(&ranges));
         let admitted = clipped.as_deref().unwrap_or(&ranges);
-        if let Self::Pe(image) = self
-            && admitted.iter().any(|r| image.overlaps_import_slot(r.start, (r.end-r.start) as usize)) { return None; }
-        if let Self::Elf(image) = self {
-            if !image.admits_numeric(admitted, spans) { return None; }
-            if image.split_readonly() {
-                let static_spans = image.readonly();
-                let dispatch = project_spans(project, &static_spans);
-                return Some(ir_index::ImageAdmission::from_scoped_ranges(admitted, &scopes, &dispatch)
-                    .with_eval_readonly(spans));
-            }
+        if !self.admits_numeric(admitted, spans) { return None; }
+        if self.split_readonly() {
+            let static_spans = self.readonly(ReadonlyPurpose::StaticDispatch);
+            let dispatch = project_spans(project, &static_spans);
+            return Some(ir_index::ImageAdmission::from_scoped_ranges(admitted, &scopes, &dispatch)
+                .with_eval_readonly(spans));
         }
         Some(ir_index::ImageAdmission::from_scoped_ranges(admitted,&scopes,spans))
     }
@@ -792,6 +783,10 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
     loaded: LoadedExecutable<'_>, (phase, project): (bool, Option<&Project>), use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let use_ranges = options.caller_index.is_some();
+    let purpose = if use_ranges { ReadonlyPurpose::EvalNumeric } else { ReadonlyPurpose::StaticDispatch };
+    let spans = loaded.readonly(purpose);
+    let spans = project_spans(project, &spans);
+    let admission = if use_ranges { loaded.admission(project, &spans) } else { None };
     let mxcsr_note = if mxcsr { crate::elf::DEFAULT_MXCSR_NOTE } else { "" };
     let label = |kind: Kind, entry: Address, functions: &BTreeMap<Address, (String, u64)>, digest: &str| {
         let name = functions.get(&entry)
@@ -804,9 +799,6 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
                 ElfRoot::Symbol(name) => executable::elf_symbol(image, name)?,
                 ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
             };
-            let spans = if use_ranges { image.eval_readonly() } else { image.readonly() };
-            let spans = project_spans(project, &spans);
-            let admission = if use_ranges { loaded.admission(project, &spans) } else { None };
             let lifter = crate::elf::analysis_lifter(mxcsr);
             with_executable_subject(options, entry, Kind::Elf.target().abi(), &spans,
                 (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.placement(), admission), (phase, project),
@@ -817,16 +809,11 @@ fn with_loaded_executable<T>(options: &Options<'_>, root: ElfRoot<'_>, mxcsr: bo
                 ElfRoot::Symbol(name) => executable::pe_symbol(image, name)?,
                 ElfRoot::Entry(pc) => executable::code_entry(pc, |pc| image.code_end(pc))?,
             };
-            let spans = image.readonly();
-            let spans = project_spans(project, &spans);
             let lifter = crate::pe::analysis_lifter(mxcsr);
-            let admission = if use_ranges {
-                loaded.admission(project, &project_spans(project, &image.eval_readonly()))
-            } else { None };
             let decoder = PeDecoder::new(image, &spans, &lifter, project)?;
             with_executable_subject(options, entry, Kind::Pe.target().abi(), &spans,
                 (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.placement(), admission), (phase, project),
-                |root, at| decoder.decode(root, at), use_subject)
+                |root, at| decoder.decode(root, at, purpose), use_subject)
         }
     }
 }
@@ -2405,8 +2392,9 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     if args.is_empty() || matches!(args, [only] if matches!(only.as_ref(), "--help" | "-h")) {
         return Ok(None);
     }
-    let mut args = args.iter().map(AsRef::as_ref);
+    let mut args = args.iter().map(AsRef::as_ref).peekable();
     let (mut ir, mut real, mut symbol, mut dir) = (None, false, None, None);
+    let mut real_dir = None;
     let (mut caller_index,mut use_ranges) = (None,false);
     let (mut executable, mut base) = (None, None);
     let mut assume_default_mxcsr = false;
@@ -2429,7 +2417,11 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
             "--use-caller-ranges" => {
                 if std::mem::replace(&mut use_ranges,true) { return Err("repeated --use-caller-ranges".into()); }
             }
-            "--real" => real = true,
+            "--real" => {
+                if real { return Err("repeated --real".into()); }
+                real = true;
+                real_dir = args.next_if(|arg| !arg.starts_with("--") && !arg.is_empty()).map(PathBuf::from);
+            }
             "--n64" => {
                 if rom.replace(Path::new(value().map_err(|_| crate::image_bytes::N64_PATH)?)).is_some() {
                     return Err("repeated --n64".into());
@@ -2452,7 +2444,9 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
             "--assume-aligned-loads" => aligned = true,
             "--format" => json = match value()? { "json" => true, "text" => false, _ => return Err("--format requires json or text".into()) },
             "--symbol" => symbol = Some(value()?),
-            "--checkout" => dir = Some(PathBuf::from(value()?)),
+            "--checkout" => {
+                if dir.replace(PathBuf::from(value()?)).is_some() { return Err("repeated --checkout".into()); }
+            }
             "--private-stack" => private_stack = true,
             "--ram" => ordinary_ram = true,
             "--inline-depth" => {
@@ -2478,6 +2472,12 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
             "--max-table-bytes" => limits.max_table_cells = size(value()?, flag)?,
             _ => return Err(format!("unknown option {flag:?}; try custom-ir help check")),
         }
+    }
+    if let Some(path) = real_dir {
+        if dir.as_ref().is_some_and(|checkout| *checkout != path) {
+            return Err("conflicting image directories for --real DIR and --checkout DIR".into());
+        }
+        dir = Some(path);
     }
     if assume_default_mxcsr && executable.is_none() {
         return Err("--assume-default-mxcsr requires --elf or --pe".into());

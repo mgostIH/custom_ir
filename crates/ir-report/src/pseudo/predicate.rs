@@ -308,6 +308,9 @@ impl<'a> Match<'a, '_> {
                             (flushes, Some(block.insts.len() - 1)),
                         _ => (block.insts.as_slice(), None),
                     };
+                    // A callback-free guard has no inline body in which to
+                    // show the fault's explicit architectural commits.
+                    if trap.is_none() && !flushes.is_empty() { continue; }
                     if !flushes.iter().all(|i| matches!(i.op, Op::WriteReg(..))) { continue; }
                     (*reason, trap, false)
                 }

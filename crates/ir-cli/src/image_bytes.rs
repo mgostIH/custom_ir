@@ -116,6 +116,48 @@ impl Options {
     }
 }
 
+/// Dispatch admits loader-bound symbols; evaluation and numeric proofs
+/// require actual immutable bytes, never synthetic addresses.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ReadonlyPurpose { StaticDispatch, EvalNumeric }
+
+#[derive(Clone, Copy)]
+pub(crate) enum LoadedExecutable<'a> {
+    Elf(&'a crate::elf::Executable),
+    Pe(&'a crate::pe::Executable),
+}
+
+impl<'a> LoadedExecutable<'a> {
+    pub(crate) fn readonly(self, purpose: ReadonlyPurpose) -> Vec<(u64, &'a [u8])> {
+        match self {
+            Self::Elf(image) => image.readonly(purpose),
+            Self::Pe(image) => image.readonly(purpose),
+        }
+    }
+
+    pub(crate) fn split_readonly(self) -> bool {
+        match self {
+            Self::Elf(image) => image.split_readonly(),
+            Self::Pe(image) => !image.import_table.is_empty(),
+        }
+    }
+
+    pub(crate) fn numeric_subset(self, project: Option<&ir_analysis::project::Project>) -> Option<Vec<(u64, &'a [u8])>> {
+        self.split_readonly().then(|| {
+            let spans = self.readonly(ReadonlyPurpose::EvalNumeric);
+            if let Some(p) = project.filter(|p| !p.manifest.memory.is_empty()) { p.readonly(&spans) } else { spans }
+        })
+    }
+
+    pub(crate) fn admits_numeric(self, code: &[ir_analysis::project::CodeRange], concrete: &[(u64, &[u8])]) -> bool {
+        match self {
+            Self::Elf(image) => image.admits_numeric(code, concrete),
+            Self::Pe(image) => !concrete.is_empty() && !code.iter().any(|r|
+                image.overlaps_import_slot(r.start, (r.end - r.start) as usize)),
+        }
+    }
+}
+
 pub(crate) enum Image {
     Pe(crate::pe::Executable),
     Elf(crate::elf::Executable),
@@ -158,14 +200,17 @@ impl Image {
         }
     }
 
-    pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
-        let target = match self {
+    pub(crate) fn target_identity(&self) -> (&'static str, &'static str) {
+        match self {
             Self::Pe(_) => crate::inspect::target::Target::Win64.identity(),
             Self::Elf(_) => crate::inspect::target::Target::X86.identity(),
             Self::Real { .. } => crate::inspect::target::Target::Gba.identity(),
             Self::N64 { .. } => ("mips", "o32"),
-        };
-        Self::check_identity(header,self.digest(),target,self.placement())
+        }
+    }
+
+    pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
+        Self::check_identity(header,self.digest(),self.target_identity(),self.placement())
     }
 
     pub(crate) fn check_identity(header:&Header,digest:&str,target:(&str,&str),placement:ir_index::ImagePlacement) -> Result<(),String> {
@@ -367,6 +412,7 @@ fn digest(bytes: &[u8]) -> String { crate::inspect::target::hex_digest(arch_comm
 
 pub(crate) fn parse_address(text: &str) -> Option<u64> {
     let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
     u64::from_str_radix(digits, 16).ok()
 }
 

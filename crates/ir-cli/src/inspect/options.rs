@@ -24,8 +24,8 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
                                 or a relocatable PE (default: its preferred image base)
   --assume-default-mxcsr         ELF/PE only: assume exception masks set, DAZ/FTZ off and reserved MXCSR
                                 bits clear at each modeled SSE instruction; RC and flags stay dynamic
-  --index-exports               ELF/PE index only: record each exported function's summary for images
-                                that call it (an export table after the rows)
+  --index-exports               ELF/PE: add summaries and dispatch tables for --link
+                                (export names are indexed by default)
   --link NAME=INDEX             ELF/PE only (repeatable): take the exports INDEX records for calls bound to
                                 library NAME (PE: the DLL name; ELF: any name, symbols match by name)
   --format text|brief|pseudo|dossier|ir-json|json|ir   Output format (default: text; json is for directional slices, ir for specialization)
@@ -88,6 +88,17 @@ pub(crate) enum View {
     Canonical,
     Guided,
     Clean { private_stack: bool },
+}
+
+impl View {
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "canonical" => Ok(Self::Canonical),
+            "guided" => Ok(Self::Guided),
+            "clean" => Ok(Self::Clean { private_stack: false }),
+            other => Err(format!("unknown L1 view {other:?}; expected canonical, guided or clean")),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -218,15 +229,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--inline-leaves" => options.specialize.inline_leaves = true,
             "--probe" => options.specialize.probe = true,
             "--saturate" => options.specialize.saturate = true,
-            "--view" => {
-                let selected = match value()?.as_str() {
-                    "canonical" => View::Canonical,
-                    "guided" => View::Guided,
-                    "clean" => View::Clean { private_stack: false },
-                    other => return Err(format!("unknown L1 view {other:?}; expected canonical, guided or clean")),
-                };
-                view = Some(selected);
-            }
+            "--view" => view = Some(View::parse(&value()?)?),
             "--mem2reg" => mem2reg = true,
             "--symbol" => options.symbols.push(value()?),
             "--entry" => {
@@ -429,7 +432,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         }
         Some("--rom") => {
             if !options.symbols.is_empty() && !(options.project.is_some() && options.directional_or_specialized()) {
-                return Err("--rom has no symbol table; use --entry or select a project --function for directional slicing or specialization".into());
+                return Err(super::rom::RAW_ROM_SYMBOL.into());
             }
             if (options.entries.is_empty() || options.mode.is_none() && options.entries.iter().any(|s| s.context.is_none())) && options.project.is_none() {
                 return Err("--rom requires at least one absolute --entry HEX and an explicit --arm or --thumb mode".into());

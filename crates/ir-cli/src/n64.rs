@@ -991,6 +991,7 @@ pub fn run(
             objects: Vec::new(),
             annotations: driver::annotations(project),
             version: 0,
+            function_aliases: Vec::new(),
             exports: None,
             linked_dispatch: Vec::new(),
             linked_dispatch_entries: Vec::new(),

@@ -6,6 +6,24 @@ use ir_analysis::{Pc, project::FunctionAnnotation};
 use super::*;
 use crate::{CallEdge, EdgeKind, FunctionSummary, Header, ObjectName, VIA_CALL_TRUNCATED};
 
+#[test]
+fn decorated_aliases_do_not_consume_explicit_coordinates() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let (source, cache) = (dir.path().join("archive"), dir.path().join("cache"));
+    let mut index = fixture();
+    index.function_aliases = vec![("entry@0x1000".into(), Pc(0,0x2000)), ("handler@8".into(), Pc(0,0x1000))];
+    index.write(File::create(&source)?)?;
+    WorkspaceSession::write_query_cache(&source, &cache)?;
+    for mut session in [WorkspaceSession::open(&source)?, WorkspaceSession::open_with_cache(&source, &cache)?] {
+        for name in ["handler@8", "entry@0x1000", "0x1000/ctx0"] {
+            let mut out = Vec::new();
+            session.query("--function", Some(name), &mut out)?;
+            assert!(String::from_utf8(out)?.contains("entry@0x1000/ctx0"), "{name}");
+        }
+    }
+    Ok(())
+}
+
 fn fixture() -> Index {
     let caller = Pc(0, 0x1000);
     let callee = Pc(1, 0x2000);
@@ -91,7 +109,7 @@ fn cache_binds_typed_semantics_not_header_prose() -> Result<(), Box<dyn std::err
         ("assumptions/frame", json!("strict_flat_memory")),
         ("admission/readonly_sha256", json!(vec![1; 32])),
         ("admission/eval_readonly_sha256", json!(vec![3; 32])),
-        ("admission/elf_views_sha256", json!(vec![4; 32])),
+        ("admission/split_views_sha256", json!(vec![4; 32])),
         ("admission/code_sha256", json!(vec![2; 32])),
         ("assumptions/memory", json!("precise_faults")),
         ("assumptions/memory_bus", json!("generic_bus")),

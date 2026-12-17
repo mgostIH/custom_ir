@@ -86,8 +86,8 @@ Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
        custom-ir query INDEX --indirect-sites [SELECTOR] [--trace FILE]
        custom-ir query INDEX --layout SELECTOR [--trace FILE [--snapshot FILE]]
 
-Query an existing snapshot without lifting. --cache reads an explicit,
-source-checked query cache. --write-query-cache creates a new file without
+Query an existing snapshot without lifting. --cache (also --cached-query) reads
+an explicit, source-checked query cache. --write-query-cache creates a new file without
 replacing any existing path. --batch reads one JSON array of flags per line,
 runs them in one session, and concatenates the normal query output. In text
 mode --keep-going prints line errors and continues. JSONL always continues and

@@ -209,12 +209,14 @@ impl SemanticContract {
         {
             return Err("index boot memory policy disagrees with effective readonly admission".into());
         }
-        if self.admission.elf_views_sha256 != self.admission.split_digest()
-            || self.admission.elf_views_sha256.is_some() && (!matches!(self.placement, ImagePlacement::Elf64 { .. })
-                || self.admission.readonly_sha256.is_none() || self.admission.code_sha256.is_none())
-        {
-            return Err("unbound concrete readonly admission".into());
-        }
+        let a = self.admission;
+        let bound = match a.split_views_sha256 {
+            Some(digest) => matches!(self.placement, ImagePlacement::Elf64 { .. } | ImagePlacement::Pe32Plus { .. })
+                && a.code_sha256.is_some() && (a.readonly_sha256.is_some() || a.eval_readonly_sha256.is_none())
+                && digest == a.split_digest(),
+            None => a.readonly_sha256 == a.eval_readonly_sha256,
+        };
+        if !bound { return Err("unbound concrete readonly admission".into()); }
         if self.memory_regions.iter().any(|r| r.start >= r.end)
             || self.memory_regions.windows(2).any(|p| p[0].end > p[1].start)
             || [&self.code_ranges, &self.boot_rodata].into_iter().any(|ranges|
@@ -304,26 +306,25 @@ pub struct ImageAdmission {
     /// a pre-split archive cannot certify how its numeric rows were produced.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub eval_readonly_sha256: Option<[u8; 32]>,
-    /// An ELF with distinct views commits to the ordered pair. This lets
-    /// image-free readers reject a substituted or missing half of the pair.
+    /// Distinct loader policies commit to the ordered pair even if project
+    /// restrictions leave the same byte spans in both views.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub elf_views_sha256: Option<[u8; 32]>,
+    pub split_views_sha256: Option<[u8; 32]>,
     pub code_sha256: Option<[u8; 32]>,
 }
 
 impl ImageAdmission {
-    fn split_digest(&self) -> Option<[u8; 32]> {
-        (self.readonly_sha256 != self.eval_readonly_sha256).then(||
-            // Earlier split snapshots did not separate static-only register
-            // transfers and exports. They cannot establish this contract.
-            crate::session::sha256::serialized(("elf-views-v2", self.readonly_sha256, self.eval_readonly_sha256)))
+    fn split_digest(&self) -> [u8; 32] {
+        crate::session::sha256::serialized(("executable-views-v3", self.readonly_sha256, self.eval_readonly_sha256))
     }
 
     /// The caller must enforce this view during analysis, not merely when
     /// consuming the archive. Static-only substitutions are not numeric facts.
     pub fn with_eval_readonly(mut self, spans: &[(u64, &[u8])]) -> Self {
         self.eval_readonly_sha256 = Self::from_ranges(&[], spans).readonly_sha256;
-        self.elf_views_sha256 = self.split_digest();
+        // A literal call can still use a synthetic binding after every
+        // import word has been clipped out of the dispatch view.
+        self.split_views_sha256 = Some(self.split_digest());
         self
     }
 
@@ -373,7 +374,7 @@ impl ImageAdmission {
             }
             digest.finish()
         });
-        Self { readonly_sha256, eval_readonly_sha256: readonly_sha256, elf_views_sha256: None, code_sha256 }
+        Self { readonly_sha256, eval_readonly_sha256: readonly_sha256, split_views_sha256: None, code_sha256 }
     }
 }
 

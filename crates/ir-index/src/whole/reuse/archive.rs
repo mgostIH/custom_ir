@@ -1,4 +1,4 @@
-//! V25 stores common evidence once. A reference is only an encoding: its
+//! V26 stores common evidence once. A reference is only an encoding: its
 //! expansion must pass the same pre-join validation and result digest as a
 //! standalone component. Never infer SCC facts from the joined row.
 use super::*;

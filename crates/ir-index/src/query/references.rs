@@ -202,6 +202,7 @@ impl Index {
             || names.function_entries().any(|pc| pc.1 == addr)
             || names.sidecar.is_some_and(|o| o.functions.keys().any(|key| crate::overlay::parse_pc(key).is_some_and(|pc| pc.1 == addr)))
             || self.exports.iter().flat_map(|table| &table.symbols).any(|s| s.entry.is_some_and(|pc| pc.1 == addr))
+            || self.function_aliases.iter().any(|(_, pc)| pc.1 == addr)
             || names.indexed_functions().values().any(|f| f.data_refs.binary_search_by_key(&addr, |r| r.addr).is_ok()
                 || accesses(f, Some(addr)).next().is_some()
                 || f.calls.iter().any(|edge| edge.target.1 == addr && (edge.kind.is_call() || edge.kind.indirect_confidence().is_some()))

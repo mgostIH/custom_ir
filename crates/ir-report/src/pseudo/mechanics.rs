@@ -179,12 +179,6 @@ impl<'a> Mechanics<'a> {
             .filter(|slot| slot.width == abi.pointer_width
                 && slot.offset.checked_add(i64::from(abi.call_return_stack_adjust)).is_some_and(|end| end <= 0))
             .flat_map(|slot| slot.writes.iter().copied()).collect();
-        let fetch = abi.program_counter.filter(|&reg| elide && input.isa == "x86"
-            && !host_observed
-            && !calls.iter().any(|call| call.extra_reads.contains(&reg))
-            && !body.blocks.iter().zip(dead.iter()).any(|(b, dead)| b.insts.iter().zip(dead).any(|(inst, &dead)| {
-                !dead && matches!(inst.op, Op::ReadReg(r, _) if r == reg)
-            })));
         for (n, block) in body.blocks.iter().enumerate() {
             let id = BlockId(n as u32);
             if elide {
@@ -256,18 +250,28 @@ impl<'a> Mechanics<'a> {
                         })
                     { dead[n][i] = true; }
                 }
-                if elide && !host_observed
+                // The proved return has no successor. Only the suffix of this
+                // block can observe a final commit, not a sibling fault arm.
+                if elide && let Term::IndirectJump { context, target } = &block.term
                     && matches!(abi.return_address, ReturnAddress::Interwork { .. } | ReturnAddress::Link { .. })
                 {
                     for (i, inst) in block.insts.iter().enumerate() {
-                        let Op::WriteReg(reg, _) = inst.op else { continue; };
-                        let mode = matches!(abi.return_address, ReturnAddress::Interwork { .. })
-                            && input.supplements.reg_names.and_then(|name| name(reg)) == Some("t");
-                        if (Some(reg) == abi.program_counter || mode
-                            || (reg == abi.stack_pointer && frame.is_some_and(|f| f.preserved_registers.contains(&reg))))
-                            && block.insts[i + 1..].iter().all(|other| {
-                                !matches!(other.op, Op::ReadReg(r, _) if r == reg)
-                                    && input.memory.register_effect(&other.op) == RegisterEffect::Preserve
+                        let Op::WriteReg(reg, width) = inst.op else { continue; };
+                        if observed.is_some_and(|regs| regs.contains_key(&reg)) { continue; }
+                        // A return proof certifies the transfer operands, not
+                        // arbitrary commits to the architectural PC or mode.
+                        let implicit = if Some(reg) == abi.program_counter {
+                            width == abi.pointer_width && inst.args[0] == *target
+                        } else if reg == abi.stack_pointer {
+                            width == abi.pointer_width && frame.is_some_and(|f| f.preserved_registers.contains(&reg))
+                        } else {
+                            width == Width::B1 && super::facts::interwork_mode(input, reg)
+                                && values.def(context).is_some_and(|mode| mode.inst.op == Op::ZExt(Width::B32)
+                                    && mode.inst.args == inst.args)
+                        };
+                        if implicit && block.insts[i + 1..].iter().all(|other| {
+                                !matches!(other.op, Op::ReadReg(r, _) | Op::WriteReg(r, _) if r == reg)
+                                && input.memory.register_effect(&other.op) == RegisterEffect::Preserve
                             })
                         {
                             dead[n][i] = true;
@@ -284,11 +288,6 @@ impl<'a> Mechanics<'a> {
                 })
             { dead[n][i] = true; }
             if elide && input.isa == "x86" {
-                if let Some(reg) = fetch {
-                    for (i, inst) in block.insts.iter().enumerate() {
-                        if matches!(inst.op, Op::WriteReg(r, _) if r == reg) { dead[n][i] = true; }
-                    }
-                }
                 // The compact call itself pushes the return word and presents
                 // the post-push SP to the callee, even if SP is a data input.
                 if stack_pushes && !local_unmodeled && !calls[n].observation.retains_state()

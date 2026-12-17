@@ -252,6 +252,11 @@ fn flag_mask(input: &Input<'_>, regs: &std::collections::BTreeSet<RegId>) -> u8 
 }
 
 
+pub(super) fn interwork_mode(input: &Input<'_>, reg: RegId) -> bool {
+    matches!(input.abi.return_address, arch_common::ReturnAddress::Interwork { .. })
+        && input.supplements.reg_names.and_then(|name| name(reg)) == Some("t")
+}
+
 #[derive(Default)]
 pub(super) struct CallFlagReads {
     observations: Observations,
@@ -347,6 +352,14 @@ impl CallFlagReads {
             })
     }
 
+    // A positive fetch read keeps the reaching commit, even if it is not
+    // an argument port or witnessed strongly enough to print as one.
+    pub fn pc_input(&self, input: &Input<'_>, effects: &BTreeMap<Address, Effects>,
+        owner: Address, block: BlockId, target: Option<Address>,
+    ) -> Option<RegId> {
+        input.abi.program_counter.filter(|&pc| self.inputs(input, effects, owner, block, target).any(|reg| reg == pc))
+    }
+
     pub fn retains_state(&self, entry: Address) -> bool {
         self.observations.local.contains(&entry) || self.observations.functions.contains_key(&entry)
     }
@@ -392,11 +405,19 @@ impl CallFlagReads {
     }
 
     pub fn register_returns(&self, input: &Input<'_>, effects: &BTreeMap<Address, Effects>) -> BTreeMap<Address, RegisterReturns> {
+        // A PC commit need not be the destination of the transfer. Likewise
+        // a link/interwork return can expose the restored SP to its caller.
+        let tracked = |reg| reg != input.abi.stack_pointer || matches!(input.abi.return_address,
+            arch_common::ReturnAddress::Link { .. } | arch_common::ReturnAddress::Interwork { .. });
         let mut regs: BTreeMap<_, _> = input.functions.values().flat_map(|f| &f.blocks).flat_map(|b| &b.insts)
             .filter_map(|inst| {
-                if let Op::ReadReg(reg, width) = inst.op
-                    && reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
-                { Some((reg, width)) } else { None }
+                if let Op::ReadReg(reg, width) = inst.op {
+                    return tracked(reg).then_some((reg, width));
+                }
+                // An opaque continuation jump observes the reaching PC even
+                // if the module has no explicit PC reads or host callbacks.
+                let Op::WriteReg(reg, width) = inst.op else { return None };
+                (Some(reg) == input.abi.program_counter).then_some((reg, width))
             }).collect();
         let mut host_snapshot = false;
         for (&entry, body) in input.functions {
@@ -406,9 +427,7 @@ impl CallFlagReads {
                 let target = call_target(input, entry, id, &b.term);
                 host_snapshot |= self.observes_call(entry, id, target);
                 for reg in self.inputs(input, effects, entry, id, target) {
-                    if reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter {
-                        regs.entry(reg).or_insert(Width::B1);
-                    }
+                    if tracked(reg) { regs.entry(reg).or_insert(Width::B1); }
                 }
             }
         }
@@ -416,21 +435,23 @@ impl CallFlagReads {
             for reg in effects.values().flat_map(|e| e.register_outputs.iter().copied())
                 .chain(self.indexed_writes.values().flatten().copied())
             {
-                if reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter {
-                    regs.entry(reg).or_insert(Width::B1);
-                }
+                if tracked(reg) { regs.entry(reg).or_insert(Width::B1); }
             }
         }
         let mut returns = BTreeMap::<_, RegisterReturns>::new();
-        // Snapshot continuation reads include implicit ABI exit lanes and
-        // opaque-call demands. In the compact ABI view they are not direct
-        // observations of an independently returned value.
-        if !abi_elisions(input) && let Some(snapshot) = input.supplements.index {
+        // Snapshot reads can include implicit ABI outputs. A PC or mode
+        // demand can retain a commit, never establish a result witness.
+        if let Some(snapshot) = input.supplements.index {
             for &entry in input.functions.keys() {
-                let observed = snapshot.continuation_reads(entry).map(RegId)
-                    .filter(|&reg| flag(input, reg, Width::B1) == 0 && !mxcsr(input, reg)
-                        && reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter);
-                returns.entry(entry).or_default().extend(observed.map(|reg| (reg, Demand::Possible)));
+                for reg in snapshot.continuation_reads(entry).map(RegId) {
+                    if Some(reg) == input.abi.program_counter || interwork_mode(input, reg) {
+                        regs.entry(reg).or_insert(Width::B1);
+                    } else if !abi_elisions(input) && flag(input, reg, Width::B1) == 0 && !mxcsr(input, reg)
+                        && reg != input.abi.stack_pointer
+                    {
+                        returns.entry(entry).or_default().insert(reg, Demand::Possible);
+                    }
+                }
             }
         }
         for (reg, width) in regs {
@@ -586,7 +607,11 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
 ) -> BTreeMap<Address, Demand> {
     let mut observed = BTreeMap::new();
     let mut forwarding = BTreeMap::<Address, Vec<(Address, Demand)>>::new();
+    let snapshot = input.supplements.index.filter(|_| Some(reg) == input.abi.program_counter || interwork_mode(input, reg));
     for (&entry, body) in input.functions {
+        if snapshot.is_some_and(|s| s.continuation_reads(entry).any(|r| r == reg.0)) {
+            Demand::Possible.record(&mut observed, entry);
+        }
         let tails = reads.tails(entry);
         for (n, b) in body.blocks.iter().enumerate() {
             let id = BlockId(n as u32);
@@ -616,7 +641,8 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
             let tail = tails.get(n) == Some(&true);
             let returns = matches!(b.term, Term::Return(_)) || machine_return || tail;
             let mut read = if reads.snapshots[&entry].contains(&Site::Term(id))
-                || status_readers.is_some() && matches!(b.term, Term::IndirectJump { .. }) && !tail && !machine_return
+                || (status_readers.is_some() || Some(reg) == input.abi.program_counter)
+                    && matches!(b.term, Term::IndirectJump { .. }) && !tail && !machine_return
             {
                 Demand::Witnessed
             } else if matches!(b.term, Term::Call { .. }) || tail {
@@ -710,11 +736,7 @@ fn mxcsr_status_readers(input: &Input<'_>, candidates: &CallTargets) -> BTreeMap
         { readers.insert(entry, Demand::Witnessed); }
         for (n, b) in body.blocks.iter().enumerate() {
             let block = BlockId(n as u32);
-            let target = match &b.term {
-                Term::Call { .. } => call_target(input, entry, block, &b.term),
-                Term::IndirectJump { context, target } => tail_target(input, entry, block, context, target),
-                Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => None,
-            };
+            let target = call_target(input, entry, block, &b.term);
             for callee in target.into_iter().chain(candidates.get(&(entry, block)).into_iter().flatten().copied()) {
                 let edge = if Some(callee) == target { Demand::Witnessed } else { Demand::Possible };
                 if input.functions.contains_key(&callee) {
@@ -737,7 +759,11 @@ fn mxcsr_status_readers(input: &Input<'_>, candidates: &CallTargets) -> BTreeMap
 }
 
 fn call_target(input: &Input<'_>, entry: Address, block: BlockId, term: &Term) -> Option<Address> {
-    destination(term).or_else(|| input.analysis.calls.get(&(entry, block)).and_then(|call| call.target))
+    match term {
+        Term::Call { .. } => destination(term).or_else(|| input.analysis.calls.get(&(entry, block))?.target),
+        Term::IndirectJump { context, target } => tail_target(input, entry, block, context, target),
+        Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => None,
+    }
 }
 
 fn term_bundle(provenance: Option<&Provenance>, site: Site) -> &[SourceInst] {
@@ -826,7 +852,8 @@ fn indexed_observed_inputs<'a>(input: &'a Input<'_>, row: &'a ir_index::Function
     // Wider data ports keep a resident producer's writes live even when
     // the call printer cannot claim they are witnessed result lanes.
     row.inputs.iter().copied().map(RegId).filter(move |&reg| {
-        direct.is_none_or(|inputs| inputs.binary_search(&reg.0).is_ok() || calls::indexed_speculative_input(input, reg))
+        Some(reg) == input.abi.program_counter
+            || direct.is_none_or(|inputs| inputs.binary_search(&reg.0).is_ok() || calls::indexed_speculative_input(input, reg))
     })
 }
 
@@ -892,22 +919,24 @@ struct Observations {
 impl Observations {
     fn seed_inputs(&mut self, input: &Input<'_>, target: Address, regs: impl Iterator<Item = RegId>) {
         for reg in regs {
-            if input.abi.open_call_flags.contains(&reg) || input.abi.is_arg_register(reg) {
+            if input.abi.open_call_flags.contains(&reg) || input.abi.is_arg_register(reg)
+                || Some(reg) == input.abi.program_counter || interwork_mode(input, reg)
+            {
                 self.forwarded_inputs.entry(target).or_default().insert(reg);
             }
         }
     }
 
-    fn resident(&mut self, input: &Input<'_>, effects: &BTreeMap<Address, Effects>, target: Address, indirect: bool) {
+    fn resident(&mut self, input: &Input<'_>, effects: &BTreeMap<Address, Effects>, target: Address, seed_inputs: bool) {
         let Some(e) = effects.get(&target) else {
             // A missing summary (e.g. exhausted analysis budget) is not an
             // external ABI call. Its body can read any register.
             Observation::Conservative.record(&mut self.functions, target);
             return;
         };
-        // Direct resident calls already participate in the effects fixed
-        // point. Snapshot and candidate edges are absent from that graph.
-        if indirect {
+        // Only direct resident calls participate in the effects fixed
+        // point. Even a constant jump is an opaque exit in that graph.
+        if seed_inputs {
             self.seed_inputs(input, target, e.register_inputs.union(&e.raw_register_inputs).copied());
         }
     }
@@ -970,13 +999,10 @@ fn call_observations(input: &Input<'_>, candidates: &CallTargets, effects: &BTre
                     }
                 }
             }
-            let direct = match &block.term {
-                Term::Call { .. } => call_target(input, entry, id, &block.term),
-                Term::IndirectJump { .. } if frame.is_some_and(|f| f.machine_returns.contains_key(&id)) => continue,
-                Term::IndirectJump { context, target } => tail_target(input, entry, id, context, target),
-                Term::TrapExit(_) => None,
-                Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) => continue,
-            };
+            if !matches!(block.term, Term::Call { .. } | Term::IndirectJump { .. })
+                || frame.is_some_and(|f| f.machine_returns.contains_key(&id))
+            { continue; }
+            let direct = call_target(input, entry, id, &block.term);
             for target in direct.into_iter().chain(candidates.get(&(entry, id)).into_iter().flatten().copied()) {
                 let is_direct = Some(target) == direct;
                 if !input.functions.contains_key(&target) {
@@ -992,7 +1018,7 @@ fn call_observations(input: &Input<'_>, candidates: &CallTargets, effects: &BTre
                         if reachable { cross_call = cross_call.max(decision.observation); }
                     }
                 } else {
-                    observations.resident(input, effects, target, !is_direct);
+                    observations.resident(input, effects, target, !is_direct || matches!(block.term, Term::IndirectJump { .. }));
                     if reachable {
                         callers.entry(target).or_default().push(entry);
                         if is_direct { direct_callers.entry(target).or_default().push(entry); }
@@ -1359,8 +1385,7 @@ pub(super) fn flag_writes(
     effects: &BTreeMap<Address, Effects>,
     entry: Address,
     observations: FlagObservations<'_>,
-    hidden: &[bool],
-    callbacks: &[bool], tails: &[bool], calls: &[CallArgs],
+    omitted: &[bool], tails: &[bool], calls: &[CallArgs],
 ) -> Vec<Vec<bool>> {
     let pass = Transfer::default();
     let abi_return = Transfer {
@@ -1377,7 +1402,7 @@ pub(super) fn flag_writes(
         .blocks
         .iter()
         .enumerate()
-        .map(|(n, b)| if hidden[n] { pass } else { match b.term {
+        .map(|(n, b)| if omitted[n] { pass } else { match b.term {
             Term::Jump(_) | Term::BranchIf { .. } => pass,
             Term::Return(_) => abi_return,
             Term::IndirectJump { .. }
@@ -1413,9 +1438,9 @@ pub(super) fn flag_writes(
     let transfers: Vec<_> = body
         .blocks
         .iter()
-        .zip(&terms).zip(hidden.iter().zip(callbacks))
-        .map(|((b, &term), (&hidden, &callback))| {
-            if hidden && !callback { term }
+        .zip(&terms).zip(omitted)
+        .map(|((b, &term), &omitted)| {
+            if omitted { term }
             else { b.insts.iter().rev().fold(term, |acc, inst| inst_transfer(inst).then(acc)) }
         })
         .collect();
@@ -1447,9 +1472,7 @@ pub(super) fn flag_writes(
         .iter()
         .enumerate()
         .map(|(n, b)| {
-            if hidden[n] && !callbacks[n] {
-                return vec![true; b.insts.len()];
-            }
+            if omitted[n] { return vec![true; b.insts.len()]; }
             let mut after = terms[n].before(successors(n, &live));
             let mut dead = vec![false; b.insts.len()];
             for (i, inst) in b.insts.iter().enumerate().rev() {
@@ -1481,10 +1504,12 @@ pub(super) fn undefined_flags(input: &Input<'_>, entry: Address, op: &Op) -> boo
 }
 
 /// Peel the original def-use graph backwards from dead flag writes. A
-/// projection joins the proof only after every use has joined it; uses in
-/// original edge bindings or terminators never do.
+/// projection or parameter can discharge its sources only when every use
+/// has joined the proof. Unused lanes never enter the worklist, and a
+/// forwarding cycle always has at least one outstanding use.
 fn flag_only_inputs(
     body: &Function, values: &Values<'_>, dead: &[Vec<bool>],
+    params: &HashMap<ValueId, (usize, usize)>, incoming: &[Vec<&Edge>],
     flag_input: impl Fn(Def<'_>) -> bool, flag_write: impl Fn(RegId, Width) -> bool,
 ) -> HashSet<Site> {
     let projection = |op: &Op| matches!(op, Op::Extract { .. } | Op::Trunc(_));
@@ -1510,7 +1535,7 @@ fn flag_only_inputs(
         for (i, inst) in b.insts.iter().enumerate() {
             let [result] = inst.results.as_slice() else { continue; };
             let def = Def { inst, site: Site::Inst(BlockId(n as u32), i), lane: 0 };
-            if !pending.contains_key(&result.id) && flag_input(def) { inputs.insert(def.site); }
+            if !dead[n][i] && !pending.contains_key(&result.id) && flag_input(def) { inputs.insert(def.site); }
         }
     }
     while let Some(arg) = work.pop() {
@@ -1518,10 +1543,14 @@ fn flag_only_inputs(
         let Some(remaining) = pending.get_mut(&id) else { continue; };
         *remaining -= 1;
         if *remaining != 0 { continue; }
+        if let Some(&(n, lane)) = params.get(&id) {
+            work.extend(incoming[n].iter().map(|edge| &edge.args[lane]));
+            continue;
+        }
         let Some(def) = values.def(arg) else { continue; };
         if projection(&def.inst.op) {
             work.extend(&def.inst.args);
-        } else if flag_input(def) {
+        } else if let Site::Inst(block, i) = def.site && !dead[index(block)][i] && flag_input(def) {
             inputs.insert(def.site);
         }
     }
@@ -1543,15 +1572,17 @@ pub(super) fn elide_producers<'a, A: Iterator<Item = &'a Operand>>(
     flag_input: impl Fn(Def<'_>) -> bool,
     flag_write: impl Fn(RegId, Width) -> bool,
 ) -> HashSet<ValueId> {
-    let flag_inputs = flag_only_inputs(body, values, dead, flag_input, flag_write);
-    let removable = |site, inst| inst_is_removable(site, inst, &removable_read, &flag_inputs);
     let mut incoming = vec![Vec::new(); body.blocks.len()];
     let mut params = HashMap::new();
+    for (n, b) in body.blocks.iter().enumerate() {
+        for (i, p) in b.params.iter().enumerate() { params.insert(p.id, (n, i)); }
+        for edge in b.term.edges() { incoming[index(edge.block)].push(edge); }
+    }
+    let flag_inputs = flag_only_inputs(body, values, dead, &params, &incoming, flag_input, flag_write);
+    let removable = |site, inst| inst_is_removable(site, inst, &removable_read, &flag_inputs);
     let mut work = Vec::new();
     for (n, b) in body.blocks.iter().enumerate() {
         let block = BlockId(n as u32);
-        for (i, p) in b.params.iter().enumerate() { params.insert(p.id, (n, i)); }
-        for edge in b.term.edges() { incoming[index(edge.block)].push(edge); }
         for (i, inst) in b.insts.iter().enumerate() {
             let site = Site::Inst(block, i);
             if !dead[n][i] && !removable(site, inst) { work.extend(args(site, inst)); }
@@ -1632,7 +1663,7 @@ pub(super) fn mxcsr_status<'a>(
     input: &Input<'_>, entry: Address, body: &'a Function, cfg: &Cfg, values: &Values<'a>,
     dead: &mut [Vec<bool>], rendered: &[Vec<&'a Operand>], guard_controls: &[Option<&'a Operand>],
     observes: impl Fn(usize, RegId) -> bool,
-    tails: &[bool], hidden: &[bool], observes_return: bool,
+    tails: &[bool], omitted: &[bool], observes_return: bool,
 ) -> (HashMap<ValueId, &'a Operand>, bool) {
     let mut aliases = HashMap::new();
     if !abi_elisions(input) || input.discovery.is_declared(entry) || input.discovery.is_proved_receipt(entry) {
@@ -1685,7 +1716,7 @@ pub(super) fn mxcsr_status<'a>(
             let machine_return = input.analysis.frames.get(&entry)
                 .is_some_and(|f| f.machine_returns.contains_key(&BlockId(n as u32)));
             let mut status = b.term.edges().any(|edge| live[index(edge.block)])
-                || observes(n, reg) || !hidden[n] && matches!(b.term, Term::TrapExit(_))
+                || observes(n, reg) || !omitted[n] && matches!(b.term, Term::TrapExit(_))
                 || observes_return && (matches!(b.term, Term::Return(_)) || machine_return || tails[n])
                 || matches!(b.term, Term::IndirectJump { .. }) && !tails[n] && !machine_return;
             for (i, inst) in b.insts.iter().enumerate().rev() {

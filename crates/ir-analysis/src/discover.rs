@@ -920,6 +920,30 @@ fn decode_raw(
     Ok(unit)
 }
 
+/// Pre-bind only a load used exclusively as a computed machine call target.
+/// The caller must certify an immutable slot naming an unmodeled external:
+/// the ABI transfer then remains open. Keep the original SSA use so the
+/// canonical call still carries its computed-transfer witness. A jump (even
+/// if later recognized as a tail), guard, or second use cannot qualify.
+pub fn bind_external_call(unit: &mut Lifted, abi: &Abi<'_>, image: &ReadOnlyImage<'_>, external: impl FnOnce(u64, u64) -> bool) {
+    let Some(call) = unit.computed_call else { return };
+    let [block] = unit.function.blocks.as_mut_slice() else { return };
+    let Term::IndirectJump { context: Operand::Imm(_), target: Operand::Value(id) } = &block.term else { return };
+    // The final architectural PC commit duplicates the transfer operand;
+    // no argument, memory write or other instruction may observe it.
+    let Some((commit, before)) = block.insts.split_last() else { return };
+    if call.block != BlockId(0) || !matches!(commit.op, Op::WriteReg(reg, Width::B64) if Some(reg) == abi.program_counter)
+        || commit.args != [Operand::Value(*id)] || before.iter().any(|i| i.args.contains(&Operand::Value(*id))) { return; }
+    let Some(load) = block.insts.iter_mut().find(|i| matches!(i.results.as_slice(), [b] if b.id == *id)) else { return };
+    let (Op::ReadMem(access), [Operand::Imm(slot)]) = (&load.op, load.args.as_slice()) else { return };
+    if access.width != Width::B64 || slot.width() != Width::B64 { return; }
+    let Some(value) = image.read(slot.low_u64(), *access) else { return };
+    if external(slot.low_u64(), value.low_u64()) {
+        load.op = Op::Const(value);
+        load.args.clear();
+    }
+}
+
 /// `probed` is a raw window this scope already decoded (see `Local::probed`).
 fn decode_window<D>(
     input: &mut Inputs<'_, '_, '_, '_, D>,

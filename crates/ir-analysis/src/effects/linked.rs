@@ -651,6 +651,15 @@ impl ExportSummary {
         self == &Self::dispatch_only(abi)
     }
 
+    /// Load-bound dispatch certificates may accompany an opaque binding,
+    /// but cannot supply scalar, preservation, memory or structure promises.
+    pub fn is_opaque_binding(&self, abi: &arch_common::Abi<'_>, declared: bool) -> bool {
+        let empty = if declared { Self::opaque_declared(abi) } else { Self::dispatch_only(abi) };
+        self.effects == empty.effects && self.interface == empty.interface
+            && self.returns == empty.returns && self.structure.is_none()
+            && self.flow.as_ref().is_none_or(|flow| flow.extents.is_empty())
+    }
+
     fn opaque_interface(abi: &arch_common::Abi<'_>, arch_host_observer: bool, returns: WireReturns) -> Self {
         let declared_noreturn = returns.never;
         let mut unknown_causes = UnknownCauses::default();

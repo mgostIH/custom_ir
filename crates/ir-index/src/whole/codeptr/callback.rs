@@ -688,7 +688,7 @@ mod tests {
         assert_eq!(slot.offset, 0x70);
         let witness = &row_writable.evidence.writers[0];
         assert_eq!((witness.function, witness.source), (writer.into(), Some(at(0x410).into())));
-        assert_eq!((witness.base, slot.table(witness.base)), (0x870, 0x800));
+        assert_eq!((witness.base, slot.table(witness.base)), (0x870, Some(0x800)));
 
         // A generic slot result can mask initializer provenance in the row's
         // reason, but neither result may replace a closed discovery proof.

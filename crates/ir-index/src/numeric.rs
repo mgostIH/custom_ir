@@ -255,8 +255,8 @@ impl Directory {
     }
 
     pub(crate) fn validate_admission(&self, header: &crate::Header) -> Result<(),String> {
-        if header.semantic_contract.admission.elf_views_sha256.is_some() && (self.covered || !self.exposed.is_empty()) {
-            return Err("split ELF cannot certify numeric exposure coverage".into());
+        if header.semantic_contract.admission.split_views_sha256.is_some() && (self.covered || !self.exposed.is_empty()) {
+            return Err("split executable cannot certify numeric exposure coverage".into());
         }
         Ok(())
     }
@@ -414,7 +414,7 @@ pub(crate) fn validate(index: &crate::Index, abi: &Abi<'_>) -> Result<(),String>
     if !rows.iter().any(has_evidence) { return Ok(()); }
     let mut exposed = BTreeSet::new();
     if rows.iter().any(|f| f.entry_coverage.is_some()) {
-        if index.header.semantic_contract.admission.elf_views_sha256.is_some()
+        if index.header.semantic_contract.admission.split_views_sha256.is_some()
             || !complete_rows(rows) || !rows.is_sorted_by_key(|r| r.entry)
             || rows.iter().any(|f| f.entry_witness.is_none())
             || !rows.iter().any(|f| f.entry_witness.is_some_and(|w| w.root)) {

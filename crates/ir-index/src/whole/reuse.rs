@@ -235,7 +235,7 @@ impl SccRecord {
             && (self.members.iter().any(|m| m.export.is_some() || !m.row.static_only_reads())
                 || self.passed.iter().any(|p| p.value.is_some() || p.place.is_some())
                 || self.uses.values().any(|u| !u.incomplete || !u.observed.is_empty())) {
-            return Err("semantic results in static-only ELF component".into());
+            return Err("semantic results in static-only executable component".into());
         }
         let mut observed = BTreeMap::new();
         let mut lanes = std::collections::BTreeSet::new();

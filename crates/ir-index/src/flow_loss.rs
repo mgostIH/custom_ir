@@ -1,4 +1,4 @@
-//! Named frontiers for inspection; positional fields on the V25 wire.
+//! Named frontiers for inspection; positional fields on the V26 wire.
 use crate::{Completeness, FunctionSummary, IndirectRecord, Pc, SiteKind};
 use ir_analysis::codeptr::flow::{At, Base, Blocker};
 use serde::{Deserialize, Serialize};

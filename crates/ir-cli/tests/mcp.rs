@@ -60,6 +60,35 @@ fn cli_and_bound_pseudo_use_the_same_canonical_x86_decode() {
 }
 
 #[test]
+fn decompile_views_and_root_scope_match_cli_bytes() {
+    let dir = TempDir::new();
+    let path = dir.join("caller.elf");
+    let image = path_text(&path);
+    fs::write(image, eval_elf::image()).expect("write fixture");
+    let mut mcp = Client::start(&["--elf", image]);
+    let target = "first_caller";
+    for view in ["canonical", "guided", "clean"] {
+        for root_only in [true, false] {
+            let mut args = vec!["inspect", "--elf", image, "--symbol", target, "--format", "pseudo", "--view", view];
+            if root_only { args.push("--root-only"); }
+            let cli = cli_output(&args);
+            assert_eq!(cli.contains("fn decrypt("), !root_only, "{cli}");
+            let result = mcp.tool("decompile_pseudo", json!({"target":target,"view":view,"root_only":root_only}), false);
+            assert_tool_bytes(&result, &cli);
+            if root_only {
+                assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":target,"view":view}), false), &cli);
+            }
+        }
+    }
+    for arguments in [json!({"target":target,"view":"other"}), json!({"target":target,"view":null}),
+        json!({"target":target,"root_only":null}), json!({"target":target,"root_only":"true"})] {
+        let reply = mcp.request("tools/call", json!({"name":"decompile_pseudo","arguments":arguments}));
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    mcp.finish();
+}
+
+#[test]
 fn executable_specialization_never_admits_synthetic_import_bytes() {
     use pe_fixture::{CODE, ENTRY_RVA, IMAGE_BASE, ImportModule, ImportSymbol, PeBuilder, READ_WRITE};
     let dir = TempDir::new();
@@ -1554,6 +1583,9 @@ fn list_functions_matches_cli_and_uses_overlay_names_in_archive_and_qidx() {
     for cache_args in [&[][..], &["--cache", cache][..]] {
         let mut mcp = Client::start(&[&["--index", source, "--overlay", notes][..], cache_args].concat());
         for format in ["text", "json"] {
+            let tables = cli_output(&["query", source, "--overlay", notes, "--indirect-tables", "DISPCNT", "--format", format]);
+            let query = mcp.tool("query_index", json!({"option":"--indirect-tables","arg":"DISPCNT","format":format}), false);
+            assert_tool_bytes(&query, &tables);
             let cli = cli_output(&[&["query", source, "--overlay", notes, "--list-functions", "--format", format][..], cache_args].concat());
             let body = mcp.tool("query_index", json!({"option":"--list-functions","format":format}), false);
             assert_tool_bytes(&body, &cli);
@@ -2238,6 +2270,70 @@ fn evaluated_annotations_round_trip_without_becoming_proof_premises() {
     overlay.write_atomic(&hypotheses).expect("publish hypotheses");
     assert_eq!(plain, run(&["inspect", "--elf", elf, "--symbol", "first_caller", "--root-only", "--index", archive,
         "--format", "pseudo", "--pseudo-strict", "--overlay", path_text(&hypotheses)]));
+}
+
+#[test]
+fn elf_text_aliases_select_the_same_body_live_and_in_both_query_sessions() {
+    let dir = TempDir::new();
+    let (elf, archive, cache) = (dir.join("alias.elf"), dir.join("alias.index"), dir.join("alias.qidx"));
+    let (elf, archive, cache) = (path_text(&elf), path_text(&archive), path_text(&cache));
+    fs::write(elf, eval_elf::image()).expect("write fixture");
+    let alias = "load_frame_alias";
+    let cli = cli_output(&["inspect", "--elf", elf, "--symbol", alias, "--max-functions", "1", "--format", "pseudo"]);
+    assert!(cli.contains("fn read_frame("), "{cli}");
+    let mut mcp = Client::start(&["--elf", elf]);
+    assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target": alias}), false), &cli);
+    let limited = cli_output(&["inspect", "--elf", elf, "--symbol", "first_caller", "--max-functions", "1", "--format", "pseudo"]);
+    assert!(limited.contains("FunctionLimit"), "{limited}");
+    assert_tool_bytes(&mcp.tool("decompile_pseudo", json!({"target":"first_caller","max_functions":1}), false), &limited);
+    for invalid in [json!(null), json!(0), json!(u64::MAX)] {
+        let request = json!({"name":"decompile_pseudo","arguments":{"target":alias,"max_functions":invalid}});
+        assert_eq!(mcp.request("tools/call", request)["error"]["code"], -32602);
+    }
+    mcp.finish();
+
+    eval_elf::build_index(elf, archive);
+    let index = Index::read(fs::read(archive).expect("archive").as_slice()).expect("valid index");
+    assert!(index.exports.iter().flat_map(|t| &t.symbols).all(|s| s.name.as_deref() != Some(alias)));
+    cli_output(&["query", archive, "--write-query-cache", cache]);
+    let expected = cli_output(&["query", archive, "--function", "read_frame"]);
+    let found = cli_output(&["query", archive, "--find", alias]);
+    assert!(found.contains("(alias load_frame_alias)") && !found.contains("(export "), "{found}");
+    assert_eq!(found, cli_output(&["query", archive, "--cached-query", cache, "--find", alias]));
+    assert_eq!(expected, cli_output(&["query", archive, "--function", alias]));
+    assert_eq!(expected, cli_output(&["query", archive, "--cached-query", cache, "--function", alias]));
+    let mut mcp = Client::start(&["--index", archive, "--cache", cache]);
+    for format in ["text", "json"] {
+        let cli = cli_output(&["query", archive, "--indirect-tables", "--format", format, "--witness-limit", "1"]);
+        assert_tool_bytes(&mcp.tool("query_index", json!({"option":"--indirect-tables","format":format,"witness_limit":1}), false), &cli);
+    }
+    mcp.finish();
+}
+
+#[test]
+fn qualified_coordinates_outrank_literal_aliases_in_query_eval_and_bound_inspection() {
+    let dir = TempDir::new();
+    let (elf, archive) = (dir.join("qualified.elf"), dir.join("qualified.index"));
+    let (elf, archive) = (path_text(&elf), path_text(&archive));
+    fs::write(elf, eval_elf::image()).expect("write fixture");
+    eval_elf::build_index(elf, archive);
+    let mut index = Index::read(fs::read(archive).expect("archive").as_slice()).expect("valid index");
+    let entry = |name| index.functions.iter().find(|f| f.name == name).expect("fixture function").entry;
+    let (wanted, other) = (entry("input_dependent"), entry("masked_result"));
+    let selectors = [format!("input_dependent@{:#x}", wanted.1), format!("input_dependent@{wanted}")];
+    for name in &selectors { index.function_aliases.push((name.clone(), other)); }
+    index.function_aliases.sort_unstable();
+    index.write(File::create(archive).expect("archive")).expect("write aliases");
+    let mut client = Client::start(&["--elf", elf, "--index", archive]);
+    let expected = cli_output(&["query", archive, "--function", "input_dependent"]);
+    for selector in selectors {
+        assert_eq!(cli_output(&["query", archive, "--function", &selector]), expected);
+        let result = cli_output(&["eval", "--elf", elf, "--index", archive, "--entry", &selector, "--reg", "rdi=123", "--format", "json"]);
+        assert_eq!(serde_json::from_str::<Value>(&result).expect("eval result")["entry"], json!(wanted));
+        let pseudo = client.tool("decompile_pseudo", json!({"target":selector}), false);
+        assert!(output(&pseudo).contains("fn input_dependent("), "{pseudo}");
+    }
+    client.finish();
 }
 
 #[test]

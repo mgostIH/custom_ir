@@ -439,7 +439,7 @@ pub(super) fn split_bytes(start: u64, width: u16, regions: &[GlobalRegion], mut 
     covered == end - start
 }
 
-/// Published may summaries retain the V25 bank-partition contract. Query
+/// Published may summaries retain the V26 bank-partition contract. Query
 /// evidence can additionally resolve sparse jumps over unmapped holes.
 pub(super) fn clipped(access: &Access, regions: &[GlobalRegion], mut emit: impl FnMut(GlobalSpan)) -> bool {
     let Ok(form) = Form::validate(access) else { return false };
@@ -618,7 +618,7 @@ pub(super) struct Counts {
 pub(super) fn counts(layouts:&[Layout<'_>]) -> Counts {
     let mut counts = Counts { observed_globals: 0, pointer_cells: 0, delegated_pointer_cells: 0, unmapped_pointer_cells: 0, strided_tables: 0 };
     for layout in layouts {
-        // The V25 certificate includes the exact --stats census of *all*
+        // The V26 certificate includes the exact --stats census of *all*
         // recorded observations. Count unmapped cells separately, not instead.
         counts.unmapped_pointer_cells += usize::from(layout.cell_coverage != Coverage::Mapped);
         if layout.cell.is_some() {
@@ -673,7 +673,7 @@ impl<'a> Layout<'a> {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Projection { Published, Query }
 
-/// The exact --stats census is signed by V25 and cached in QIDX v10.
+/// The exact --stats census is signed by V26 and cached in QIDX v10.
 pub(super) fn census_layouts(index: &Index) -> Result<Vec<Layout<'_>>, String> {
     build(index, Projection::Published).map(|p| p.0)
 }

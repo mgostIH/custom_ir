@@ -1,7 +1,7 @@
 use ir_core::{ast::{RegId, Width}, text::parse};
 use ir_sat::{
-    compare::{Contract, Observe, Proof, Side, Table, Verdict, compare},
-    equiv::{RamExit, RamLimits},
+    compare::{Contract, MAX_ROM_BYTES, Observe, Proof, SEGMENT_WORK, Side, Table, Verdict, compare},
+    equiv::{PrivateStack, RamExit, RamLimits},
 };
 
 fn run(left: &str, right: &str, contract: &Contract) -> Result<Verdict, String> {
@@ -382,6 +382,233 @@ fn large_overlay_charges_only_visible_loader_bytes() -> Result<(), String> {
         let right = load.replace("42:bv8", &format!("{expected}:bv8"));
         assert!(matches!(run(&left, &right, &contract)?, Verdict::Equivalent(_)));
     }
+    Ok(())
+}
+
+const IMAGE_BASE: u64 = 0x100000;
+const IMAGE_LEN: usize = 0x80001;
+const READ_BYTE: &str = "fn @load(%p:bv64) -> bv8 { entry:
+    %x:bv8 = read_mem[bv8, le, align=1] %p
+    ret %x
+}";
+
+fn returned(exit: &RamExit) -> u64 {
+    let RamExit::Return(values) = exit else { panic!("{exit:?}") };
+    values[0].low_u64()
+}
+
+#[test]
+fn large_identical_images_share_symbolic_reads_but_not_offsets() -> Result<(), String> {
+    let bytes: Vec<_> = (0..IMAGE_LEN).map(|i| i as u8).collect();
+    let copy = bytes.clone();
+    let left = [(IMAGE_BASE, bytes.as_slice())];
+    let right = [(IMAGE_BASE, copy.as_slice())];
+    let images = [ir_passes::ReadOnlyImage::new(&left)?, ir_passes::ReadOnlyImage::new(&right)?];
+    let c = Contract { sides: images.each_ref().map(|img| Side { image: img.into(), ..Side::default() }), ..Contract::default() };
+    let result = run(READ_BYTE, READ_BYTE, &c)?;
+    assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
+
+    // Keep both loads unconstrained during construction, but allow a
+    // difference to be observed only when both bytes are in the image.
+    let shifted = |offset| format!("fn @next(%p:bv64) -> bv8 {{ entry:
+        %q:bv64 = add %p, {offset}:bv64
+        %x:bv8 = read_mem[bv8, le, align=1] %q
+        %index:bv64 = sub %p, {IMAGE_BASE}:bv64
+        %inside:bv1 = ult %index, {}:bv64
+        br_if %inside, observe, skip
+      observe: ret %x
+      skip: ret 0:bv8
+    }}", IMAGE_LEN - 1);
+    let result = run(&shifted(0), &shifted(1), &c)?;
+    let Verdict::Divergent(d) = result else { panic!("{result:?}") };
+    assert_eq!(d.first, "return[0]");
+    let p = d.replay.inputs[0].low_u64();
+    assert!((IMAGE_BASE..IMAGE_BASE + IMAGE_LEN as u64 - 1).contains(&p));
+    let index = (p - IMAGE_BASE) as usize;
+    assert_eq!(returned(&d.replay.left.exit), u64::from(bytes[index]));
+    assert_eq!(returned(&d.replay.right.exit), u64::from(bytes[index + 1]));
+    assert_ne!(returned(&d.replay.left.exit), returned(&d.replay.right.exit));
+    Ok(())
+}
+
+#[test]
+fn one_changed_byte_in_large_coincident_images_has_an_exact_witness() -> Result<(), String> {
+    let bytes = vec![0x51; IMAGE_LEN];
+    let mut changed = bytes.clone();
+    let offset = 0x52345;
+    changed[offset] ^= 0x80;
+    let left = [(IMAGE_BASE, bytes.as_slice())];
+    let right = [(IMAGE_BASE, changed.as_slice())];
+    let images = [ir_passes::ReadOnlyImage::new(&left)?, ir_passes::ReadOnlyImage::new(&right)?];
+    let c = Contract { sides: images.each_ref().map(|img| Side { image: img.into(), ..Side::default() }), ..Contract::default() };
+    let result = run(READ_BYTE, READ_BYTE, &c)?;
+    let Verdict::Divergent(d) = result else { panic!("{result:?}") };
+    let at = IMAGE_BASE + offset as u64;
+    assert_eq!(d.first, "return[0]");
+    assert_eq!(d.replay.inputs[0].low_u64(), at);
+    assert!(!d.replay.memory.contains_key(&at));
+    assert_eq!(returned(&d.replay.left.exit), 0x51);
+    assert_eq!(returned(&d.replay.right.exit), 0xd1);
+    Ok(())
+}
+
+#[test]
+fn explicit_overlays_split_large_images_and_override_partial_reads() -> Result<(), String> {
+    let bytes = vec![0x33; IMAGE_LEN];
+    let spans = [(IMAGE_BASE, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let base = IMAGE_BASE + 0x42345;
+    let sides = [0x11, 0x22].map(|b| Side { image: (&image).into(), table: Some(Table { base, bytes: vec![b] }) });
+    let c = Contract { sides, ..Contract::default() };
+    let word = READ_BYTE.replace("bv8", "bv16");
+    let result = run(&word, &word, &c)?;
+    let Verdict::Divergent(d) = result else { panic!("{result:?}") };
+    let at = d.replay.inputs[0].low_u64();
+    let expected = if at == base { [0x3311, 0x3322] } else {
+        assert_eq!(at, base - 1);
+        [0x1133, 0x2233]
+    };
+    assert_eq!([returned(&d.replay.left.exit), returned(&d.replay.right.exit)], expected);
+
+    // A replay at just one boundary cannot certify the other fragment. Keep
+    // the load symbolic and check each side against the concrete word.
+    for (at, left, right) in [(base - 1, 0x1133, 0x2233), (base, 0x3311, 0x3322)] {
+        let read = word.replace("ret %x", &format!("%hit:bv1 = eq %p, {at}:bv64
+            br_if %hit, observe, skip
+          observe: ret %x
+          skip: ret 0:bv16"));
+        for (value, left_side) in [(left, true), (right, false)] {
+            let literal = read.replace("ret %x", &format!("ret {value}:bv16"));
+            let result = if left_side { run(&read, &literal, &c)? } else { run(&literal, &read, &c)? };
+            assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_writes_fault_atomically_on_large_images_and_overlay_extensions() -> Result<(), String> {
+    let bytes = vec![0; IMAGE_LEN];
+    let spans = [(IMAGE_BASE, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let end = IMAGE_BASE + IMAGE_LEN as u64;
+    let side = || Side { image: (&image).into(), ..Side::default() };
+    let store = |at| format!("fn @store() -> () {{ entry:
+        write_mem[bv16, le, align=1] {at}:bv64, 0x1234:bv16
+        ret
+    }}");
+    let both = Contract { sides: [side(), side()], observe: Observe::Ram, ..Contract::default() };
+    let first = store(IMAGE_BASE - 1);
+    // The low byte is mutable but the high byte faults. Neither low byte
+    // may become observable in the terminal RAM snapshot.
+    let result = run(&first, &first.replace("0x1234", "0x12ab"), &both)?;
+    assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
+
+    let extension = Side { table: Some(Table { base: end - 1, bytes: vec![1, 2] }), ..side() };
+    for (at, sides) in [(IMAGE_BASE - 1, [side(), Side::default()]), (end, [extension, side()])] {
+        let c = Contract { sides, observe: Observe::Ram, ..Contract::default() };
+        let write = store(at);
+        let result = run(&write, &write, &c)?;
+        let Verdict::Divergent(d) = result else { panic!("{result:?}") };
+        assert_eq!(d.first, "exit.fault");
+        let fault = d.faults[0].expect("immutable write");
+        assert_eq!((fault.address, fault.write), (at, true));
+        assert_eq!(d.replay.left.exit, RamExit::Fault);
+        assert_eq!(d.replay.right.exit, RamExit::Return(vec![]));
+        for (i, byte) in [0x34, 0x12].into_iter().enumerate() {
+            let addr = at + i as u64;
+            assert_eq!(d.replay.left.memory[&addr], d.replay.memory.get(&addr).copied().unwrap_or(d.replay.default_byte));
+            assert_eq!(d.replay.right.memory[&addr], byte);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_byte_limit_counts_distinct_mappings_across_sides_and_cuts() -> Result<(), String> {
+    let bytes = vec![0; MAX_ROM_BYTES / 2 + 1];
+    let left = [(0, bytes.as_slice())];
+    let right = [(1, bytes.as_slice())];
+    let first = ir_passes::ReadOnlyImage::new(&left)?;
+    let shifted = ir_passes::ReadOnlyImage::new(&right)?;
+    let mut c = Contract { sides: std::array::from_fn(|_| Side { image: (&first).into(), ..Side::default() }), ..Contract::default() };
+    // Only one copy fits. Both sides load it before and after the paired cut.
+    let loop_ir = "fn @probe(%p:bv64) -> () { entry:
+        %x:bv8 = read_mem[bv8, le, align=1] %p
+        jump head
+      head:
+        %y:bv8 = read_mem[bv8, le, align=1] %p
+        jump head
+    }";
+    let result = run(loop_ir, loop_ir, &c)?;
+    assert!(matches!(result, Verdict::Equivalent(Proof::Lockstep { .. })), "{result:?}");
+    c.sides[1].image = (&shifted).into();
+    let result = run(READ_BYTE, READ_BYTE, &c)?;
+    assert!(matches!(result, Verdict::Unknown { kind: "budget", ref reason } if reason.contains("retained ROM")), "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn retained_byte_limit_accumulates_distinct_slices_across_a_cut() -> Result<(), String> {
+    // Split a single mapping around 2^32. Entry can reach only the lower
+    // half and the step only the upper half. Each fits, but not their sum.
+    let bytes = vec![0; MAX_ROM_BYTES + 2];
+    let spans = [((1u64 << 32) - (bytes.len() / 2) as u64, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let c = Contract { sides: std::array::from_fn(|_| Side { image: (&image).into(), ..Side::default() }), ..Contract::default() };
+    let lower = "%x:bv8 = read_mem[bv8, le, align=1] %p";
+    let upper = "%y:bv8 = read_mem[bv8, le, align=1] %q";
+    let probe = |entry: &str, step: &str| {
+        let body = format!("fn @probe(%p:bv32) -> () {{ entry:
+            {entry}
+            jump head
+          head:
+            %wide:bv64 = zext[bv64] %p
+            %q:bv64 = add %wide, 4294967296:bv64
+            {step}
+            jump head
+        }}");
+        run(&body, &body, &c)
+    };
+    for result in [probe(lower, "")?, probe("", upper)?] {
+        assert!(matches!(result, Verdict::Equivalent(Proof::Lockstep { .. })), "{result:?}");
+    }
+    let result = probe(lower, upper)?;
+    assert!(matches!(result, Verdict::Unknown { kind: "loop", ref reason }
+        if reason.starts_with("lockstep: retained ROM byte budget exhausted")), "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn repeated_wide_constant_reads_consume_segment_work_without_rom() -> Result<(), String> {
+    use std::fmt::Write;
+    let mut body = String::from("fn @wide() -> () { entry:\n");
+    for i in 0..=SEGMENT_WORK / 512 {
+        writeln!(body, "%x{i}:bv4096 = read_mem[bv4096, le, align=1] 0:bv64").expect("write to string");
+    }
+    body.push_str("ret\n}");
+    let result = run(&body, &body, &Contract::default())?;
+    assert!(matches!(result, Verdict::Unknown { kind: "budget", ref reason }
+        if reason.contains("segment work")), "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn private_stack_disjointness_bounds_the_combined_span_scan() -> Result<(), String> {
+    let spans: Vec<_> = (0..=SEGMENT_WORK / 2).map(|i| (i as u64 * 2, &[1u8][..])).collect();
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let c = Contract {
+        sides: std::array::from_fn(|_| Side { image: (&image).into(), ..Side::default() }),
+        private_stack: Some(PrivateStack { sp: RegId(4), frame: 8, alignment: 8 }),
+        ..Contract::default()
+    };
+    let body = "fn @stack() -> bv64 { entry:
+        %sp:bv64 = read_reg[4, bv64]
+        ret %sp
+    }";
+    let result = run(body, body, &c)?;
+    assert!(matches!(result, Verdict::Unknown { kind: "budget", ref reason }
+        if reason.contains("stack disjointness")), "{result:?}");
     Ok(())
 }
 

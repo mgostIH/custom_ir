@@ -113,7 +113,7 @@ fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> i
     Ok(())
 }
 
-/// V25 retains successful value-flow witnesses as prose. Only their leading
+/// V26 retains successful value-flow witnesses as prose. Only their leading
 /// transfer, table and slot coordinates are addresses; leave the proof and
 /// unrelated diagnostics (including numeric constants) verbatim.
 pub(super) fn write_diagnostic(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary, line: &str) -> io::Result<()> {
@@ -515,8 +515,7 @@ impl Index {
                 entries.entry(pc).or_default();
             }
         }
-        for symbol in self.exports.iter().flat_map(|table| &table.symbols) {
-            let (Some(pc), Some(name)) = (symbol.entry, symbol.name.as_deref()) else { continue };
+        for (name, pc) in self.aliases() {
             if entries.contains_key(&pc) { continue; }
             let (matches, alias) = search(name);
             if matches { entries.insert(pc, (Some(name), alias)); }
@@ -582,7 +581,8 @@ impl Index {
             let indexed = f.map(|f| f.name.as_str());
             write!(out, "  function {}", super::FunctionLabel(names, indexed.or(name), pc))?;
             if let Some(name) = name.filter(|name| indexed.is_some() && Some(*name) != indexed) {
-                write!(out, " (export {name})")?;
+                let local = self.function_aliases.binary_search_by(|(alias, entry)| (alias.as_str(), *entry).cmp(&(name, pc))).is_ok();
+                write!(out, " ({} {name})", if local { "alias" } else { "export" })?;
             }
             if let Some(alias) = alias { write!(out, " ({alias})")?; }
             match f {

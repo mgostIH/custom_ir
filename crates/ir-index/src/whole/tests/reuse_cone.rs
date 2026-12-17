@@ -59,7 +59,7 @@ fn run_exporting(bodies: &[Function], jobs: usize, reuse: Option<&ReuseTable>, e
     let header = Header { semantic_contract: SemanticContract::new(&"a".repeat(40), "gba", AAPCS.name, Default::default()),
         ..Default::default() };
     let exports = exports.map(|entries| crate::ExportTable {
-        image: (0x1000, 0x2000), tables: Vec::new(),
+        image: (0x1000, 0x2000), summaries_included: true, tables: Vec::new(),
         symbols: entries.iter().enumerate().map(|(i, entry)| crate::Export {
             ordinal: Some(i as u32 + 1), name: None, entry: Some((*entry).into()), forward: None,
             summary: Some(products.exports[entry].clone()),

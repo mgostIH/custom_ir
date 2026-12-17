@@ -13,10 +13,50 @@ struct Case {
 }
 
 const ELF: Case = Case { command: "inspect", loader: "--elf", opt_in: &["--assume-default-mxcsr"], selector: "decrypt" };
+const PE: Case = Case { command: "inspect", loader: "--pe", opt_in: &["--assume-default-mxcsr"], selector: "scalar" };
 const BOOT: Case = Case { command: "n64", loader: "--n64", opt_in: &["--immutable-boot-rodata", "8000423c..80004244"],
     selector: "0xffffffff80004200" };
 
+fn split_pe() -> Vec<u8> {
+    use pe_fixture::{CODE, ENTRY_RVA, Export, ExportTarget, ImportModule, ImportSymbol, PeBuilder};
+    let mut image = PeBuilder::new(true);
+    image.entry = ENTRY_RVA;
+    image.imports = vec![ImportModule { name: "external.dll", symbols: &[ImportSymbol::Name("visit")] }];
+    let mut code = vec![0xcc; 0x120];
+    let mut function = |offset: usize, name, bytes: &[u8]| {
+        code[offset..offset+bytes.len()].copy_from_slice(bytes);
+        image.exports.push(Export { name: Some(name), ordinal: image.exports.len() as u32 + 1,
+            target: ExportTarget::Code(ENTRY_RVA + offset as u32) });
+    };
+    // Same eager slot (RVA 0x2100), used as an argument, a call target,
+    // a return value, a jump target, and a branch condition respectively.
+    function(0, "data_call", &[0x48,0x83,0xec,0x28, 0x48,0x8b,0x0d,0xf5,0x10,0,0,
+        0xe8,0x80,0,0,0, 0x48,0x83,0xc4,0x28,0xc3]);
+    function(0x20, "open_call", &[0x48,0x83,0xec,0x28, 0xff,0x15,0xd6,0x10,0,0,
+        0xb9,6,0,0,0, 0xe8,0x4c,0,0,0, 0x48,0x83,0xc4,0x28,0xc3]);
+    function(0x40, "plain_call", &[0x48,0x83,0xec,0x28, 0xb9,8,0,0,0,
+        0xe8,0x32,0,0,0, 0x48,0x83,0xc4,0x28,0xc3]);
+    function(0x60, "stub_call", &[0x48,0x83,0xec,0x28, 0xe8,0x47,0,0,0,
+        0xb9,7,0,0,0, 0xe8,0x0d,0,0,0, 0x48,0x83,0xc4,0x28,0xc3]);
+    function(0x80, "scalar", &[0x48,0x89,0xc8,0xc3]);
+    function(0x90, "receive", &[0x48,0x89,0xc8,0xc3]);
+    function(0xa0, "read_slot", &[0x48,0x8b,0x05,0x59,0x10,0,0,0xc3]);
+    function(0xb0, "jump_slot", &[0xff,0x25,0x4a,0x10,0,0]);
+    function(0xc0, "test_slot", &[0x48,0x83,0x3d,0x38,0x10,0,0,0, 0x74,6,
+        0xb8,1,0,0,0,0xc3, 0x31,0xc0,0xc3]);
+    // A caller of a static-only body must see an opaque result, while
+    // retaining an independent argument assigned after the call.
+    function(0xe0, "opaque_call", &[0x48,0x83,0xec,0x28, 0xe8,0xb7,0xff,0xff,0xff,
+        0x48,0x89,0xc1, 0xba,11,0,0,0, 0xe8,0x0a,0,0,0, 0x48,0x83,0xc4,0x28,0xc3]);
+    function(0x100, "pair", &[0x48,0x8d,0x04,0x11,0xc3]);
+    // mov rax,[rip+iat]; mov [rcx],rax; ret
+    function(0x110, "store_slot", &[0x48,0x8b,0x05,0xe9,0x0f,0,0, 0x48,0x89,0x01,0xc3]);
+    image.section(".text", ENTRY_RVA, 0x200, CODE, code);
+    image.build()
+}
+
 fn fixture(case: &Case) -> Vec<u8> {
+    if case.loader == PE.loader { return split_pe(); }
     if case.loader == BOOT.loader {
         return boot_payload(&[0x2c81_0002, 0x1020_0007, 0, 0x0004_5080, 0x3c01_8000, 0x002a_0821,
             0x8c2a_423c, 0x0140_0008, 0, 0x03e0_0008, 0, 0x03e0_0008, 0, 0x03e0_0008, 0,
@@ -30,7 +70,7 @@ fn fixture(case: &Case) -> Vec<u8> {
     image
 }
 
-fn query_premises(client: &mut Client, elf: &str, index: &str, selector: &str) -> Result<()> {
+fn query_premises(client: &mut Client, case: &Case, image: &str, index: &str) -> Result<()> {
     let tools = client.request("tools/list", json!({}));
     for tool in tools["result"]["tools"].as_array().expect("tool schema") {
         let properties = &tool["inputSchema"]["properties"];
@@ -41,7 +81,8 @@ fn query_premises(client: &mut Client, elf: &str, index: &str, selector: &str) -
     }
     let mut baseline = None;
     for enabled in [false, true, true, false] {
-        let mut args = vec!["check", "--elf", elf, "--symbol", selector, "--bounds", "return:rax", "--format", "json"];
+        let selector = case.selector;
+        let mut args = vec!["check", case.loader, image, "--symbol", selector, "--bounds", "return:rax", "--format", "json"];
         if enabled { args.extend(["--index", index, "--use-caller-ranges"]); }
         let cli = cli_output(&args);
         let tool = client.tool("check_bounds", json!({"target":selector,"query":"return:rax","format":"json",
@@ -67,8 +108,8 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     let archive = fs::read(source)?;
     let index = Index::read(archive.as_slice())?;
     let contract = &index.header.semantic_contract;
-    assert_eq!(index.version, 25);
-    assert_eq!(contract.assumptions.assume_default_mxcsr == ir_index::MxcsrAssumption::DefaultControlsAtOpSites, enabled && case.loader == ELF.loader);
+    assert_eq!(index.version, ir_index::CURRENT_SCHEMA_VERSION);
+    assert_eq!(contract.assumptions.assume_default_mxcsr == ir_index::MxcsrAssumption::DefaultControlsAtOpSites, enabled && case.loader != BOOT.loader);
     assert_eq!(!contract.boot_rodata.is_empty(), enabled && case.loader == BOOT.loader);
     let row = index.functions.iter().find(|f| f.name == case.selector || format!("{:#x}",f.entry.1) == case.selector).expect("witness");
     if case.loader == BOOT.loader {
@@ -97,7 +138,40 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     assert_eq!(metadata["contracts"], json!(index.header.contracts));
     assert_eq!(metadata["contracts_sha256"], ir_index::display::contracts_sha256(&index.header)?);
     assert_tool_bytes(&client.tool("query_function", json!({"selector":case.selector,"format":"json"}), false), &cli);
-    if !enabled && case.loader == ELF.loader { query_premises(&mut client, image, source, case.selector)?; }
+    if !enabled && case.loader != BOOT.loader { query_premises(&mut client, case, image, source)?; }
+    if case.loader == PE.loader {
+        assert!(contract.admission.split_views_sha256.is_some());
+        for (flag, mode) in [("--arithmetic-anomalies", "arithmetic_anomalies"), ("--rom-table-targets", "rom_table_targets")] {
+            let cli = cli_output(&["audit",source,"--pe",image,flag,"--format","json"]);
+            let report: Value = serde_json::from_str(&cli)?;
+            assert_eq!(report["numeric_admitted"], !enabled, "{report}");
+            if flag == "--rom-table-targets" {
+                let text = cli_output(&["audit",source,"--pe",image,flag]);
+                if enabled {
+                    let reason = "numeric contract mismatch: Mxcsr";
+                    assert_eq!(report["numeric_rejection"], reason);
+                    assert!(text.contains(reason), "{text}");
+                } else { assert!(report["numeric_rejection"].is_null()); }
+                assert!(text.contains(&format!("numeric_admitted: {}", !enabled)), "{text}");
+            }
+            assert_tool_bytes(&client.tool("audit",json!({"mode":mode,"format":"json"}),false), &cli);
+        }
+        if !enabled {
+            for name in ["plain_call", "data_call"] {
+                let listing = cli_output(&["inspect","--pe",image,"--index",source,"--symbol",name,"--root-only","--format","pseudo"]);
+                assert!(listing.contains("eval immutable mappings only; no synthetic import bytes"), "{listing}");
+                assert!(listing.contains("rest on the matched canonical snapshot"), "{listing}");
+                if name == "data_call" { assert!(listing.contains("0x140002100"), "{listing}"); }
+                assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":name}),false), &listing);
+            }
+            let mut changed = fs::read(image)?;
+            changed[0x200] ^= 1;
+            let altered = format!("{image}.altered");
+            fs::write(&altered, changed)?;
+            assert!(!eval_elf::invoke(&["check","--pe",&altered,"--symbol",case.selector,"--bounds","return:rax",
+                "--index",source,"--use-caller-ranges"]).status.success());
+        }
+    }
     client.finish();
     assert_eq!(fs::read(source)?, archive);
 
@@ -119,13 +193,13 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     let (header, rest) = std::str::from_utf8(&archive)?.split_once('\n').expect("header");
     let mut header: Value = serde_json::from_str(header)?;
     let semantic = &mut header["header"]["semantic_contract"];
-    if case.loader == ELF.loader { semantic["boot_rodata"] = json!([[0x402000, 0x402004]]); }
+    if case.loader != BOOT.loader { semantic["boot_rodata"] = json!([[0x402000, 0x402004]]); }
     else { semantic["boot_rodata"] = json!([[0xffff_ffff_8000_423cu64, 0xffff_ffff_8000_4240u64]]); }
     let forged = format!("{header}\n{rest}");
     assert!(Index::read(forged.as_bytes()).is_err());
 
     let mut changed = row.clone();
-    if case.loader == ELF.loader {
+    if case.loader != BOOT.loader {
         changed.caller_ranges.as_mut().expect("observed callers").callers_closed = true;
     } else {
         changed.indirect_sites.as_mut().expect("boot switch")[0].evidence.boot_memory = Some(ir_index::BootMemory::Mutable);
@@ -263,6 +337,25 @@ fn split_elf_pseudo_requires_concrete_data_and_verified_code() -> Result<()> {
 }
 
 #[test]
+fn compact_elf_refuses_an_unverified_immediate() -> Result<()> {
+    let dir = TempDir::new();
+    let (elf, index) = (dir.join("relocated.elf"), dir.join("relocated.index"));
+    let (elf, index) = (path_text(&elf), path_text(&index));
+    let mut image = eval_elf::split_relro(true);
+    image[0x2300..0x2308].copy_from_slice(&0x401001u64.to_le_bytes());
+    image[0x2308..0x2310].copy_from_slice(&37u64.to_le_bytes()); // R_X86_64_IRELATIVE
+    fs::write(elf, image)?;
+    eval_elf::build_index(elf, index);
+    let listing = cli_output(&["inspect","--elf",elf,"--index",index,"--symbol","first_caller","--root-only","--format","pseudo"]);
+    assert!(listing.contains("unverified loader bytes") && !listing.contains("call decrypt"), "{listing}");
+    let mut client = Client::start(&["--elf",elf,"--index",index]);
+    client.initialize("2025-11-25");
+    assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":"first_caller"}),false), &listing);
+    client.finish();
+    Ok(())
+}
+
+#[test]
 fn hoisted_strong_import_requires_the_static_elf_premise() -> Result<()> {
     use ir_index::Completeness;
     let dir = TempDir::new();
@@ -335,7 +428,7 @@ fn split_elf_numeric_contract() -> Result<()> {
     let pseudo = cli_output(&["inspect","--elf",elf,"--index",source,"--symbol","first_caller","--root-only",
         "--format","pseudo","--pseudo-strict"]);
     assert!(pseudo.contains("indexed callees"), "{pseudo}");
-    query_premises(&mut mcp, elf, source, "decrypt")?;
+    query_premises(&mut mcp, &ELF, elf, source)?;
     mcp.finish();
     let (header, rest) = std::str::from_utf8(&archive)?.split_once('\n').expect("header");
     let mut header: Value = serde_json::from_str(header)?;
@@ -424,8 +517,48 @@ fn linked_elf_returns_do_not_freeze_synthetic_got_inequality() -> Result<()> {
 }
 
 #[test]
+fn pe_imports_are_only_open_call_targets_not_numeric_values() -> Result<()> {
+    let dir = TempDir::new();
+    let (image, source) = (dir.join("input"), dir.join("source"));
+    let (image, source) = (path_text(&image), path_text(&source));
+    fs::write(image, split_pe())?;
+    cli_output(&["inspect","--pe",image,"--index-all","--index-exports","--index-out",source]);
+    let pseudo = dir.join("pseudo");
+    let mixed = eval_elf::invoke(&["inspect","--pe",image,"--index-all","--index-exports","--format","pseudo","--index-out",path_text(&pseudo)]);
+    assert!(!mixed.status.success() && String::from_utf8_lossy(&mixed.stderr).contains("indexing uses canonical L1"));
+    assert!(!pseudo.exists(), "a display decoder must not publish an index");
+    let index = Index::read(fs::read(source)?.as_slice())?;
+    let row = |name| index.functions.iter().find(|f| f.name == name).expect("export");
+    for name in ["read_slot","data_call","jump_slot","test_slot","store_slot"] {
+        let f = row(name);
+        assert!(f.failure.is_none() && f.static_only_reads() && f.return_range.is_none(), "{name}: {f:?}");
+        assert!(f.out_writes.is_empty() && f.calls.iter().all(|edge| edge.args.is_empty()), "{name}: {f:?}");
+        let symbol = index.exports.as_ref().expect("exports").symbols.iter()
+            .find(|s| s.entry == Some(f.entry)).expect("exported function");
+        assert!(symbol.summary.as_ref().expect("binding").is_dispatch_only(&arch_x86::WIN64));
+    }
+    assert!(row("receive").caller_ranges.is_none());
+    let caller = row("opaque_call");
+    assert!(!caller.static_only_reads() && caller.effects.unknown_call && caller.return_range.is_none());
+    let pair = row("pair").caller_ranges.as_ref().expect("independent assignment after opaque transfer");
+    assert_eq!(pair.registers.iter().map(|r| (r.register, r.unsigned)).collect::<Vec<_>>(), [(2,(11,11))]);
+    for name in ["open_call","plain_call","stub_call"] { assert!(!row(name).static_only_reads(), "{name}"); }
+    let ranges = row("scalar").caller_ranges.as_ref().expect("observed integers");
+    assert_eq!(ranges.sites, 3);
+    assert_eq!(ranges.registers.iter().find(|r| r.register == 1).expect("first argument").unsigned, (6,8));
+    let binding = index.objects.iter().find(|o| o.provenance == Some(ir_index::ObjectProvenance::PeImport))
+        .expect("eager import").base;
+    for f in &index.functions {
+        for fact in f.caller_ranges.iter().flat_map(|r| &r.registers).chain(f.return_range.iter().flat_map(|r| &r.registers)) {
+            assert!(![fact.unsigned.0, fact.unsigned.1].contains(&binding), "{}", f.name);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn contract_matrix() -> Result<()> {
-    for case in [ELF, BOOT] {
+    for case in [ELF, PE, BOOT] {
         let dir = TempDir::new();
         let (image, profile, out) = (dir.join("image"), dir.join("profile"), dir.join("out.jsonl"));
         let (image, profile, out) = (path_text(&image), path_text(&profile), path_text(&out));

@@ -26,6 +26,17 @@ pub fn linked_targets<'a>(site: &'a crate::IndirectRecord, calls: &'a [crate::Ca
     edges.chain(slots).filter(|pc| site.targets.binary_search(pc).is_ok())
 }
 
+/// Corroborate an annotated undefined-flag read with the complete original
+/// instruction, not just a nonempty source annotation. This checks the
+/// encoding, not the authenticity of a supplied function or its provenance.
+pub fn x86_undefined_flags(source: &ir_core::provenance::SourceInst) -> bool {
+    use arch_common::{Lifter, Window};
+    use ir_core::ast::{Op, Width};
+    !source.bytes.is_empty() && arch_x86::X86.lift(Window { address: source.address, bytes: &source.bytes })
+        .is_ok_and(|unit| unit.len == source.bytes.len() && unit.function.blocks.iter().flat_map(|b| &b.insts)
+            .any(|i| i.op == Op::ReadInput(arch_x86::UNDEFINED_FLAGS, Width::B16)))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReturnEncoding {
     Machine,

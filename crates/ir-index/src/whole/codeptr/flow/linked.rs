@@ -199,7 +199,7 @@ impl World<'_, '_, '_> {
                 } else if let Some(callee) = block.callee { line.push_str(&format!(" callee={:#x}", callee.pc)); }
                 notes.entry(entry).or_default().push(line);
             };
-            if row.static_only_reads() { reject("static_only_reads"); continue; }
+            if row.unbound_static_reads() { reject("static_only_reads"); continue; }
             if row.unmodeled_here { reject("unmodeled"); continue; }
             if row.proved_receipt { reject("proved_receipt"); continue; }
             if row.effects_mode.is_some() || row.returns_mode.is_some() { reject("mode_dependent"); continue; }
@@ -253,7 +253,7 @@ impl World<'_, '_, '_> {
                 reject(if prior != 0 || self.prefixes.is_empty() { "prefix_unvalidated" } else { "no_stamp" });
             }
             let (extents, fresh) = match lane {
-                ExportLane::Ordinary => (if row.unmodeled { Vec::new() } else { body.extents.clone() }, None),
+                ExportLane::Ordinary => (if row.unmodeled || row.static_only_reads() { Vec::new() } else { body.extents.clone() }, None),
                 ExportLane::Fresh(origin) => (Vec::new(), Some(origin.clone())),
             };
             if !stamps.is_empty() || !extents.is_empty() {

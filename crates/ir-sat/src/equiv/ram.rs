@@ -30,7 +30,7 @@ use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
 use super::ObservationKind;
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
-use crate::compare::{Fault, ReadTables, SEGMENT_WORK, Side};
+use crate::compare::{Fault, ReadTables, RomPool, SEGMENT_WORK, Side};
 
 pub(crate) mod relational;
 
@@ -541,8 +541,9 @@ const RETURN: u64 = 0;
 const JUMP: u64 = 1;
 const FAULT: u64 = 2;
 
-struct Engine {
+struct Engine<'a> {
     s: Solver,
+    roms: RomPool<'a>,
     params: Vec<Term>,
     initial: BTreeMap<RegId, Term>,
     memory: Term,
@@ -571,7 +572,7 @@ struct Engine {
     induction_step: bool,
 }
 
-impl Engine {
+impl<'a> Engine<'a> {
     fn new(mut s: Solver, left: &Function, bank: &BTreeMap<RegId, Width>, contract: &RamContract) -> Result<Self, String> {
         let params = left.params.iter().enumerate()
             .map(|(i, p)| s.declare_bv(&format!("arg{i}"), u32::from(p.width.bits()))).collect();
@@ -604,6 +605,7 @@ impl Engine {
         Ok(Self {
             relaxed: s.tt(), s, params, initial, memory, reads: BTreeMap::new(), tags: HashMap::new(), domain, window,
             canonical_48: false,
+            roms: RomPool::default(),
             host_registers: BTreeMap::new(),
             deps: window.map(|(_, _, sp)| SpDeps { sp, memo: HashMap::new() }),
             sp_reg: contract.private_stack.map(|stack| stack.sp),
@@ -817,7 +819,7 @@ impl Engine {
     }
 
     fn segment(&mut self, f: &Function, limits: RamLimits, header: Option<usize>, resume: Option<State>,
-        comparison: Option<&Side<'_>>,
+        comparison: Option<&'a Side<'a>>,
     ) -> Result<Summary, String> {
         let s = &mut self.s;
         let none = s.ff();
@@ -885,9 +887,8 @@ impl Engine {
                         }));
                         let write = matches!(inst.op, Op::WriteMem(_));
                         let count = usize::from(access.width.bits() / 8);
-                        let span_count = |side: &crate::compare::Side<'_>| side.image.0.len() + usize::from(side.table.is_some());
                         if write && let Some(side) = overlay {
-                            work = work.saturating_add(span_count(side));
+                            work = work.saturating_add(side.span_count());
                             if work > SEGMENT_WORK { return Err("table work budget exhausted".into()); }
                             let overlap = side.overlap(&mut self.s, address, count);
                             fault = self.s.or2(fault, overlap);
@@ -924,10 +925,14 @@ impl Engine {
                                 }
                             }
                         } else {
+                            if comparison.is_some() {
+                                // Every read lowers one byte at a time, even at a constant
+                                // address or inside a proved image-free stack window.
+                                work = work.saturating_add(count + overlay.map_or(0, Side::span_count));
+                                if work > SEGMENT_WORK { return Err("segment work budget exhausted".into()); }
+                            }
                             if let Some(side) = overlay {
-                                work = work.saturating_add(span_count(side).saturating_mul(count));
-                                if work > SEGMENT_WORK { return Err("table work budget exhausted".into()); }
-                                side.prepare_read(s, address, count, &mut roms, &mut work)?;
+                                side.prepare_read(s, address, count, &mut self.roms, &mut roms, &mut work)?;
                             }
                             let mut value: Option<Term> = None;
                             for i in (0..count).rev() {

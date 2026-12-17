@@ -488,6 +488,7 @@ pub(super) fn call_evidence(
             }
         }
         extra_reads.extend(direct_reads.iter().chain(&candidate_reads).copied());
+        extra_reads.extend(observers.pc_input(input, effects, entry, block, callee));
         CallArgs {
             target: callee, known, observation, direct_host, extra_reads, direct_reads, candidate_reads, snapshot_args,
             has_direct_witnesses: live.is_some_and(|e| !e.direct_inputs_incomplete)

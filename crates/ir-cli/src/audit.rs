@@ -269,6 +269,10 @@ impl Request {
                 for (start, end) in &report.boot_rodata {
                     writeln!(out, "Immutable boot premise [{start:#x}, {end:#x})").map_err(|e| e.to_string())?;
                 }
+                writeln!(out, "numeric_admitted: {}", report.numeric_admitted).map_err(|e| e.to_string())?;
+                if let Some(reason) = report.numeric_rejection {
+                    writeln!(out, "Index numeric facts withheld: {reason}").map_err(|e| e.to_string())?;
+                }
                 for bound in report.caller_bounds {
                     writeln!(out,"table {:#x} in {}: caller_bound={:?}",bound.table_base,bound.function,bound.caller_bound)
                         .map_err(|e|e.to_string())?;
@@ -431,6 +435,9 @@ struct RomTableHit {
 
 #[derive(Default, Serialize)]
 struct RomTableReport {
+    numeric_admitted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    numeric_rejection: Option<NumericRejection>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     boot_rodata: Vec<(u64, u64)>,
     max_oob_indices: usize,
@@ -444,13 +451,45 @@ struct RomTableReport {
     ram_targets: Vec<RomTableHit>,
 }
 
-fn admits_numeric(index: &ir_index::Index, image: &BoundImage<'_, '_>, boot: Option<&image_bytes::VerifiedBoot<'_>>) -> Result<bool, String> {
+enum NumericRejection {
+    MissingMatchedElf,
+    MissingConcreteEvidence,
+    Contract(ir_index::AdmissionRejection),
+}
+
+impl std::fmt::Display for NumericRejection {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingMatchedElf => out.write_str("missing matched cartridge ELF"),
+            Self::MissingConcreteEvidence => out.write_str("missing concrete immutable bytes or verified code"),
+            Self::Contract(reason) => write!(out, "numeric contract mismatch: {reason:?}"),
+        }
+    }
+}
+
+impl Serialize for NumericRejection {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+fn numeric_rejection(index: &ir_index::Index, image: &BoundImage<'_, '_>, boot: Option<&image_bytes::VerifiedBoot<'_>>)
+    -> Result<Option<NumericRejection>, String> {
     let contract = &index.header.semantic_contract;
     let placement = boot.map_or_else(|| image.image.placement(), |b| b.placement);
-    if matches!(image.image, Image::Real { .. }) && image.cartridge.is_none() { return Ok(false); }
-    let Ok(expected) = ir_index::AdmissionCapabilities(contract)
-        .numeric_requirements(placement, false, ir_index::MxcsrAssumption::Checked) else { return Ok(false) };
-    Ok(image.audit_admission(boot)? == Some(expected))
+    if matches!(image.image, Image::Real { .. }) && image.cartridge.is_none() {
+        return Ok(Some(NumericRejection::MissingMatchedElf));
+    }
+    let expected = match ir_index::AdmissionCapabilities(contract)
+        .numeric_requirements(placement, false, ir_index::MxcsrAssumption::Checked) {
+        Ok(expected) => expected,
+        Err(reason) => return Ok(Some(NumericRejection::Contract(reason))),
+    };
+    Ok(match image.audit_admission(boot)? {
+        None => Some(NumericRejection::MissingConcreteEvidence),
+        Some(actual) if actual != expected => Some(NumericRejection::Contract(ir_index::AdmissionRejection::ImageAdmission)),
+        Some(_) => None,
+    })
 }
 
 fn rom_tables(
@@ -460,10 +499,12 @@ fn rom_tables(
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
     let verified = image.image.audit_boot_ranges(&index.header)?;
-    let numeric_admitted = admits_numeric(index,image,verified.as_ref())?;
+    let numeric_rejection = numeric_rejection(index,image,verified.as_ref())?;
+    let numeric_admitted = numeric_rejection.is_none();
     let boot = &index.header.semantic_contract.boot_rodata;
     let candidates = rom_table_candidates(index, &selected, numeric_admitted);
-    let mut report = RomTableReport { max_oob_indices, boot_rodata: boot.to_vec(), ..Default::default() };
+    let mut report = RomTableReport { numeric_admitted, numeric_rejection,
+        max_oob_indices, boot_rodata: boot.to_vec(), ..Default::default() };
     for c in candidates {
         let ptr_bytes = usize::from(c.ptr_bits / 8);
         let first_probe = match c.in_bounds_range {
@@ -527,7 +568,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
     let boot = image.image.audit_boot_ranges(&index.header)?;
-    let numeric_admitted = admits_numeric(index,image,boot.as_ref())?;
+    let numeric_admitted = numeric_rejection(index,image,boot.as_ref())?.is_none();
     let by_entry: BTreeMap<_,_> = index.functions.iter().map(|f| (f.entry,f)).collect();
     let mut functions: Vec<_> = index.functions.iter().filter(|f| selected.is_empty() || selected.contains(&f.entry)).collect();
     functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, numeric_admitted && f.caller_ranges.is_none(), f.entry));

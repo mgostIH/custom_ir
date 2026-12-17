@@ -471,7 +471,10 @@ fn tools(writable: bool) -> Value {
                 "max_total_steps": count(eval::MAX_TOTAL_STEPS), "max_sites": count(eval::MAX_SITES),
                 "assume_default_mxcsr": boolean, "include_initial_data": boolean}), &[]),
         function_tool("decompile_pseudo", "Render a function from the startup-bound guest image and active index/overlay.",
-            "target", json!({"strict": boolean, "verbose": boolean, "smt_prune": boolean, "assume_default_mxcsr": boolean}), &[]),
+            "target", json!({"strict": boolean, "verbose": boolean, "smt_prune": boolean, "assume_default_mxcsr": boolean,
+                "max_functions": count(ir_analysis::discover::Limits::default().max_functions),
+                "view": {"type": "string", "enum": ["canonical", "guided", "clean"], "default": "canonical"},
+                "root_only": {"type": "boolean", "default": true}}), &[]),
         function_tool("export_ir", "Export structured L1 JSON from the startup-bound guest image and optional matching index.",
             "target", json!({"assume_default_mxcsr": boolean}), &[]),
         function_tool("slice_function", "Compute a directional slice from the startup-bound guest image.",
@@ -666,6 +669,12 @@ struct CallSites {
 struct Decompile {
     #[serde(default, alias = "selector", deserialize_with = "present_string")]
     target: Option<String>,
+    #[serde(default, deserialize_with = "present_number")]
+    max_functions: Option<usize>,
+    #[serde(default, deserialize_with = "present_string")]
+    view: Option<String>,
+    #[serde(default, deserialize_with = "present_number")]
+    root_only: Option<bool>,
     #[serde(default)]
     strict: bool,
     #[serde(default)]
@@ -774,9 +783,17 @@ struct LearnMachine {
 fn inspect_options(name: &str, arguments: Value) -> Result<(String, InspectOptions), InvalidParams> {
     let (target, options) = match name {
         "decompile_pseudo" => {
-            let Decompile { target, strict, verbose, smt_prune, assume_default_mxcsr } = parse(arguments)?;
+            let Decompile { target, max_functions, view, root_only, strict, verbose, smt_prune, assume_default_mxcsr } = parse(arguments)?;
             if strict && smt_prune { return Err(invalid("smt_prune cannot be combined with strict")); }
             let mut options = InspectOptions::bound(InspectFormat::Pseudo, assume_default_mxcsr, false);
+            if let Some(max) = max_functions {
+                if !(1..=options.limits.max_functions).contains(&max) {
+                    return Err(invalid(format!("max_functions must be in 1..={}", options.limits.max_functions)));
+                }
+                options.limits.max_functions = max;
+            }
+            if let Some(view) = view { options.view = View::parse(&view).map_err(invalid)?; }
+            if let Some(root_only) = root_only { options.root_only = root_only; }
             options.pseudo_strict = strict;
             options.verbose = verbose;
             options.smt_prune = smt_prune;
@@ -1207,6 +1224,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
     let mut out = Bounded::new(cap);
     let mut query = |option: &str, arg: Option<&str>, format: Format, witness_limit, by_loss| {
         with_active(active, |active| active.session.query_with_presentation(option, arg, &mut out, QueryPresentation {
+            hardware: crate::inspect::indexed_hardware(&active.session.header().semantic_contract.isa),
             json: format == Format::Json, overlay: overlay.value.as_ref(), trace: trace.map(|t| t.trace), witness_limit, by_loss,
             project: project.map(|(loaded, _)| *loaded),
         }))
@@ -1464,7 +1482,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
                 return Err(invalid("query option is not allowlisted"));
             }
             if format == Format::Json && !matches!(option.as_str(), "--address" | "--symbol" | "--explain-unknown"
-                | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--list-functions" | "--open-breakdown") {
+                | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--list-functions" | "--open-breakdown" | "--indirect-tables") {
                 return Err(invalid("query option does not support JSON"));
             }
             query(&option, arg.as_deref(), format, query_witness_limit(witness_limit, all_witnesses)?, by_loss)

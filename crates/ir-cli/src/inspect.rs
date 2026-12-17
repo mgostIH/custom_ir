@@ -28,6 +28,7 @@ pub(crate) mod smt_prune;
 pub mod target;
 
 use crate::format::Format;
+use crate::image_bytes::LoadedExecutable;
 use options::{Options, Source, USAGE, View};
 use target::Target;
 
@@ -44,7 +45,7 @@ struct DecodeAdmission<'a> {
     ranges: &'a [ir_analysis::project::CodeRange],
     scopes: &'a [(ir_analysis::Pc, u64, u64)],
     numeric_readonly: Option<&'a [(u64, &'a [u8])]>,
-    elf: Option<&'a crate::elf::Executable>,
+    executable: Option<LoadedExecutable<'a>>,
     guard_dispatch: Option<u64>,
     initial_thunk: Option<ir_index::whole::InitialThunk<'a>>,
 }
@@ -71,9 +72,9 @@ impl<'a> DecodeAdmission<'a> {
 
     fn register_admission(self, readonly: &[(u64, &[u8])], project: Option<&Project>) -> Option<ir_index::ImageAdmission> {
         let code = self.code(project);
-        if let Some(elf) = self.elf {
-            let concrete = if elf.split_readonly() { self.numeric_readonly? } else { readonly };
-            if !elf.admits_numeric(&code, concrete) { return None; }
+        if let Some(executable) = self.executable {
+            let concrete = if executable.split_readonly() { self.numeric_readonly? } else { readonly };
+            if !executable.admits_numeric(&code, concrete) { return None; }
         }
         Some(self.capture(readonly, &code))
     }
@@ -104,12 +105,13 @@ impl<'a> Inspection<'a> {
     fn report_image(self, options: &Options) -> Image<'a> {
         let mut image = self.image;
         if executable::compact_pseudo(options)
-            && let Some(DecodeAdmission { numeric_readonly, elf: Some(elf), .. }) = self.decode_admission
+            && let Some(DecodeAdmission { numeric_readonly, executable: Some(executable), .. }) = self.decode_admission
         {
             // With identical numeric and dispatch mappings there is no
             // separate subset. Both paths use the final project restriction.
             if let Some(concrete) = numeric_readonly { image.readonly = concrete; }
-            image.readonly_contract = executable::eval_contract(options, elf.includes_eval_relro(image.readonly));
+            let relro = matches!(executable, LoadedExecutable::Elf(elf) if elf.includes_eval_relro(image.readonly));
+            image.readonly_contract = executable::eval_contract(options, relro);
         }
         image
     }
@@ -194,8 +196,8 @@ fn inspect_static_with_audit(
     // ELF process entry is 16-byte aligned, whereas a normal call pushes
     // eight bytes first. A shared analysis of both can assume only mod 8.
     let entry_abi;
-    let module = if module.decode_admission.and_then(|admission| admission.elf)
-        .is_some_and(|elf| module.roots.contains(&elf.entry))
+    let module = if let Some(LoadedExecutable::Elf(elf)) = module.decode_admission.and_then(|a| a.executable)
+        && module.roots.contains(&elf.entry)
     {
         entry_abi = Abi { entry_stack: None, ..*module.abi };
         Inspection { abi: &entry_abi, ..module }

@@ -1142,7 +1142,8 @@ pub(super) fn join(
                 leaf::Receiver::Installed | leaf::Receiver::External => leaf::MIXED_REASON,
             }.into());
             if let Some(relay) = relay { leaf_relays.entry(owner.0).or_default().push((site.block, relay)); }
-            row.evidence.writers_truncated |= multiple.contains(&(writer.base.wrapping_sub_signed(offset), vptr));
+            row.evidence.writers_truncated |= writer.base.checked_sub_signed(offset)
+                .is_some_and(|table| multiple.contains(&(table, vptr)));
             if row.evidence.writers.len() < cap { row.evidence.writers.push(writer); }
             else { row.evidence.writers_truncated = true; }
             join_conditions(&mut row.evidence.conditions, writer.conditions);

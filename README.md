@@ -256,7 +256,13 @@ effects; a possible clobber is not a definite result.
   jsonl` retains the session across request errors.
 - `read-bytes` reports initial mapped image bytes and decoded previews; it
   does not read live process memory.
-- `eval` runs sandboxed IR with explicit inputs. `eval --eval-call-sites`
+- `eval` runs sandboxed IR with explicit inputs. Use `--entry TARGET` or
+  `--symbol TARGET` for a single machine run. Repeat `--mem ADDR=HEX` to
+  supply writable bytes at hexadecimal guest addresses (256 regions, 1 MiB
+  total). The synthetic stack and return remain in place. Overlaps with
+  code or other mappings are rejected, and gaps stay unmapped. This option
+  cannot be combined with snapshots, seeds, batch runs or `--ir`.
+  `eval --eval-call-sites`
   evaluates indexed call sites in a batch; combine it with `--write-overlay`
   to save presentation findings. `--snapshot TRACE --snapshot-id ID` replays
   an `ir-trace` v2 snapshot (optional `--reg` overrides, failing closed on
@@ -360,7 +366,7 @@ effects; a possible clobber is not a definite result.
   both it and `opt_ir` accept `probe`. Use `why --indirect-site`
   (and MCP `explain_why` with `kind: "indirect_site"`) to inspect flow evidence and loss frontiers on
   open indirect call/jump sites.
-- `mcp` serves a retained Schema V25 archive or QIDX v10 session over stdio.
+- `mcp` serves a retained Schema V26 archive or QIDX v10 session over stdio.
   Configure `--index`, optional `--cache`, the guest image, optional
   `--project` receipts, and optional `--trace` sidecar at startup. Sandboxed
   analysis accepts zero request-supplied filesystem paths. Tools include
@@ -374,6 +380,9 @@ effects; a possible clobber is not a definite result.
   The bound session also supports optimization validation,
   observation challenges, and analysis explanations with CLI output parity.
   `decompile_pseudo` and `export_ir` accept `assume_default_mxcsr`.
+  `decompile_pseudo` also accepts `view` (`canonical`, `guided`, or `clean`),
+  `root_only` (default `true`; set `false` to include discovered callees), and
+  `max_functions` (for parity with `inspect --max-functions N`).
   MCP `selector` and `target` are aliases with parity.
   Overlay writes require opt-in `--writable-overlay`; it
   enables `annotate_symbol`, `define_struct` and `add_site_note` against the
@@ -525,6 +534,7 @@ custom-ir query emerald.index --find Encrypt          # function and object name
 custom-ir query emerald.index --function Random       # one record: signature, accesses, transfers
 custom-ir query emerald.index --failures             # failed records grouped by reason
 custom-ir query emerald.index --indirect-tables gMain   # code-pointer tables/fields indirect calls load from, with callers
+custom-ir query library.index --indirect-tables --format json --witness-limit 2
 custom-ir inspect --real --symbol CalculateMonStats --max-functions 1 --format brief \
   --summary-only --index emerald.index               # evidence without L1 blocks
 custom-ir verify --demo GetCameraCoords --real --sat --proof-dir proof/
@@ -689,11 +699,22 @@ through an import slot, directly or through a `jmp [rip+slot]` thunk, is a
 direct external edge. The loader refuses what it does not model. Use
 `--assume-default-mxcsr` for code dominated by scalar SSE.
 
+`query --indirect-tables [SELECTOR]` shows located tables and fields, then
+corroborated dispatch slots. Select by table base or slot address. A complete
+target set applies only to its transfer site, never to an entire vtable.
+The dispatch section pairs targets only with retained writers or linked table
+words, distinguishing calls from jumps. It counts unattributed targets once
+per selected site, even when that site witnesses several tables. Witness
+limits affect examples, not counts; `--all-witnesses` removes the display cap.
+
 ### Linking indexes of several images
 
-A library's index built with `--index-exports` records an export table: each
-exported function's effects, interface and return values as callers in other
-images take them. V15 can also carry a bounded structural graph. A caller gets
+ELF and PE indexes include export names by default. `query --find` and
+`--function` also recognize folded names and local ELF text aliases, including
+with a query cache. Local aliases are not exports. To use a library with
+`--link`, build it with `--index-exports`: this adds dispatch tables and
+exported functions' effects, interfaces and return values for other images.
+The index can also carry a bounded structural graph. A caller gets
 a fresh instance; foreign witnesses retain their source image. An absent or
 over-budget graph is not evidence that the callee places no requirements. A host
 built with `--link NAME=LIBRARY.index` (repeatable; or `linked_libraries` in
@@ -826,7 +847,7 @@ allocation. This excludes independent numeric access, for example through a
 fixed-address arena. `why --indirect-site` records both premises and the
 allocator origin. Do not rely on this corroboration for such arenas.
 
-Indexes use Schema V25. Each function includes direct and transitive global
+Indexes use Schema V26. Each function includes direct and transitive global
 read/write footprints: exact or bounded strided spans within one memory region,
 whole-region uncertainty, or unknown global access. Rebuild older indexes.
 `custom-ir query INDEX --write-query-cache PATH` builds a

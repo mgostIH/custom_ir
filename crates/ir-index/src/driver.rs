@@ -129,7 +129,7 @@ macro_rules! query_usage {
         --max-depth N              Call-depth bound (default: none for --transitive-effects, 8 for --call-paths)\n    \
         --find PATTERN             Case-insensitive substring over raw and demangled function names and object names\n    \
         --failures                 Failed functions grouped by failure reason\n    \
-        --indirect-tables [SELECTOR] Code-pointer tables and fields, with owning callers and targets\n    \
+        --indirect-tables [SELECTOR] Located tables/fields and corroborated dispatch slots (table base or slot address)\n    \
         --indirect-sites [TARGET]   Indirect transfers by function; --open-only selects sites without candidates\n    \
         --open-breakdown            Partition open indirect sites by recorded evidence (default 5 examples per bucket)\n    \
         --by-loss                   Group --open-breakdown by transfer, frontier and budget (--limit N caps examples per group)\n    \
@@ -384,7 +384,7 @@ impl IndexOptions {
         writeln!(digest, "{} {} {modified:?} {file:?}", exe.display(), meta.len()).map_err(|error| error.to_string())?;
         serde_json::to_writer(&mut digest, &(
             &semantic.isa, &semantic.abi, semantic.execution_mode, semantic.view, semantic.placement, semantic.assumptions,
-            semantic.admission.code_sha256, semantic.admission.elf_views_sha256,
+            semantic.admission.code_sha256, semantic.admission.split_views_sha256,
         )).map_err(|error| error.to_string())?;
         let fingerprint = arch_common::image_sha1(&digest.finish()).iter().map(|byte| format!("{byte:02x}")).collect();
         // Bind the file before starting discovery, not on the reader thread.
@@ -605,7 +605,7 @@ impl IndexOptions {
                 rest.drain(at..at + 2);
                 if result.json && (result.queries.is_empty() || !result.queries.iter().all(|(flag, _)| supports_json(flag, result.witnesses))) {
                     return Err("--format json requires --function, --list-functions, --find, --explain-unknown, --xrefs, \
-                        --refs-from, --call-sites, --global-struct, --field-accesses, --layout, --touches, --open-breakdown, or --who-touches with --selector-breakdown".into());
+                        --refs-from, --call-sites, --global-struct, --field-accesses, --layout, --touches, --indirect-tables, --open-breakdown, or --who-touches with --selector-breakdown".into());
                 }
             }
             let indexing = [

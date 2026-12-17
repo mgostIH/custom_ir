@@ -71,7 +71,7 @@ pub(super) struct ImageIr<'a> {
 pub(super) fn image_eval(image: &Image, text: &str, inputs: BTreeMap<u32, Literal>, opts: SingleOptions) -> Result<Value, String> {
     opts.validate()?;
     if inputs.len() > MAX_REGS { return Err("too many read_input bindings".into()); }
-    single_with_allocator(image, None, &opts, Allocator::default(), None, Some(ImageIr { text, inputs }))
+    single_run(image, None, &opts, RunOptions { inline: Some(ImageIr { text, inputs }), ..Default::default() })
 }
 
 impl ImageIr<'_> {

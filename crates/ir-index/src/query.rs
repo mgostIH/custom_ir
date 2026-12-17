@@ -16,6 +16,7 @@ mod references;
 use crate::symbol;
 mod unknown;
 mod open_breakdown;
+mod tables;
 pub(super) mod workspace;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -89,7 +90,7 @@ pub(super) fn supports_json(option: &str, witnesses: WitnessOptions) -> bool {
     match option {
         "--function" | "--address" | "--symbol" | "--find" | "--explain-unknown" | "--list-functions"
         | "--field-accesses" | "--field-deps" | "--layout" | "--touches"
-        | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--open-breakdown" => true,
+        | "--xrefs" | "--refs-from" | "--call-sites" | "--global-struct" | "--open-breakdown" | "--indirect-tables" => true,
         "--who-touches" => witnesses.selector_breakdown,
         _ => false,
     }
@@ -232,7 +233,7 @@ impl Index {
             }
             "--indirect-tables" => {
                 let selector = arg.map(|value| self.select_global(&names, value)).transpose()?;
-                self.indirect_tables(&names, selector, options.witnesses, &mut out)
+                tables::write(self, &names, selector, options.witnesses.limit(), options.json, &mut out)
             }
             "--transitive-effects" => {
                 self.transitive_effects(&names, required()?, options.max_depth, options.witnesses.cap(12), &mut out)
@@ -286,11 +287,16 @@ impl Index {
         self.select_function(&names, value, names.indexed_functions())
     }
 
+    fn aliases(&self) -> impl Iterator<Item = (&str, Pc)> {
+        self.exports.iter().flat_map(|table| &table.symbols).filter_map(|s| s.name.as_deref().zip(s.entry))
+            .chain(self.function_aliases.iter().map(|(name, pc)| (name.as_str(), *pc)))
+    }
+
     /// Names available from the active snapshot, without applying a match tier.
     pub fn presentation_symbols(&self) -> impl Iterator<Item = (&str, Pc)> + '_ {
         self.functions.iter().map(|f| (f.name.as_str(), f.entry))
             .chain(self.annotations.functions.iter().map(|f| (f.name.as_str(), f.address)))
-            .chain(self.exports.iter().flat_map(|table| &table.symbols).filter_map(|s| s.name.as_deref().zip(s.entry)))
+            .chain(self.aliases())
             .chain(self.objects.iter().filter_map(|o| o.import_entry().map(|pc| (o.name.as_str(), pc))))
     }
 
@@ -306,15 +312,12 @@ impl Index {
             .chain(names.sidecar.into_iter().flat_map(|o| &o.functions).filter_map(|(key, note)| {
                 note.name.as_deref().is_some_and(hit).then(|| overlay::parse_pc(key)).flatten()
             }))
-            .chain(self.exports.iter().flat_map(|table| &table.symbols)
-                .filter_map(|symbol| symbol.name.as_deref().is_some_and(hit).then_some(symbol.entry).flatten()))
+            .chain(self.aliases().filter_map(|(name, pc)| hit(name).then_some(pc)))
             .chain(self.objects.iter().filter_map(|o| hit(&o.name).then(|| o.import_entry()).flatten()))
             .collect()
     }
 
     fn select_function(&self, names: &Names<'_>, value: &str, functions: &BTreeMap<Pc, &FunctionSummary>) -> Result<Pc, String> {
-        let aliases = || self.exports.iter().flat_map(|table| &table.symbols)
-            .filter_map(|symbol| Some((symbol.entry?, symbol.name.as_deref()?)));
         let imports = || self.objects.iter().filter_map(|o| Some((o.import_entry()?, o.name.as_str())));
         let addresses = |addr| {
             functions.keys().copied()
@@ -322,7 +325,7 @@ impl Index {
                 .chain(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()))
                 .chain(names.function_entries())
                 .chain(names.sidecar.into_iter().flat_map(|o| o.functions.keys()).filter_map(|key| overlay::parse_pc(key)))
-                .chain(aliases().map(|(pc, _)| pc))
+                .chain(self.aliases().map(|(_, pc)| pc))
                 .chain(imports().map(|(pc, _)| pc))
                 .filter(|pc| pc.1 == addr).collect()
         };
@@ -396,8 +399,12 @@ impl Index {
                     // candidate was read from the slot, not written there.
                     if let Some(slot) = &site.evidence.slot {
                         let placed = linked_location(site, writer.base);
+                        let Some(table) = slot.table(writer.base) else {
+                            writeln!(out, "  invalid table placement for slot {:#x}", writer.base)?;
+                            continue;
+                        };
                         write!(out, "  slot candidate {} from table {} stored by {writer_name} bb{}.{} at {at}; read at slot {}",
-                            names.pc(writer.target, linked.contains(&writer.target)), names.address(slot.table(writer.base), placed),
+                            names.pc(writer.target, linked.contains(&writer.target)), names.address(table, placed),
                             writer.block, writer.instruction, names.address(writer.base, placed))?;
                     } else if site.writer_uses_shape_offset() {
                         write!(out, "  store candidate {} by {writer_name} bb{}.{} at {at} writing shape field {:+#x}",
@@ -848,58 +855,6 @@ impl Index {
         Ok(())
     }
 
-    /// Read-only code-pointer tables and writable code-pointer locations that indirect
-    /// calls load from: their call sites and the targets recorded for them.
-    fn indirect_tables(&self, names: &Names<'_>, selector: Option<Selector>, witnesses: WitnessOptions, out: &mut impl Write) -> io::Result<()> {
-        let functions = names.indexed_functions();
-        let bytes = selector.map(|s| s.bytes(&self.header.semantic_contract.memory_regions));
-        let limit = witnesses.limit();
-        // Per (location, kind): the (caller, source) call sites, and the targets.
-        type Group = (BTreeMap<(Pc, Pc), crate::CodePtrConditions>, BTreeSet<Pc>);
-        let mut groups: BTreeMap<(u64, &str), Group> = BTreeMap::new();
-        for function in &self.functions {
-            for edge in function.calls.iter().filter(|e| is_indirect(e)) {
-                if let Some(base) = edge.location
-                    && bytes.as_ref().is_none_or(|bytes| bytes.contains(&u128::from(base)))
-                {
-                    let group = groups.entry((base, edge.kind.as_str())).or_default();
-                    let abi = group.0.entry((function.entry, edge.source)).or_default();
-                    let edge_abi = edge_abi(function, edge);
-                    abi.stack_frame |= edge_abi.stack_frame;
-                    abi.open_call_preservation |= edge_abi.open_call_preservation;
-                    abi.observed_vptr_stability |= edge_abi.observed_vptr_stability;
-                    group.1.insert(edge.target);
-                }
-            }
-        }
-        writeln!(out, "Indirect-call locations: {} (targets of `table` rows are complete for their sites; others corroborate)", groups.len())?;
-        for ((base, kind), (sites, targets)) in &groups {
-            let plural = |count| if count == 1 { "" } else { "s" };
-            writeln!(out, "  {} {}: {} call site{}, {} target{}",
-                names.object_labels().address(*base), kind.trim_start_matches("indirect:"), sites.len(), plural(sites.len()),
-                targets.len(), plural(targets.len()))?;
-            for (&(caller, source), abi) in sites.iter().take(limit) {
-                write!(out, "    caller {} at {source}", FnName(names, functions.get(&caller).copied(), caller))?;
-                if abi.abi() { write!(out, " [{abi}]")?; }
-                writeln!(out)?;
-            }
-            for &target in targets.iter().take(limit) {
-                writeln!(out, "    target {}", FnName(names, functions.get(&target).copied(), target))?;
-            }
-            if limit != 0 {
-                let sites = sites.len().saturating_sub(limit);
-                let targets = targets.len().saturating_sub(limit);
-                match (sites, targets) {
-                    (0, 0) => {}
-                    (sites, 0) => writeln!(out, "    … {sites} call site{} omitted (use --all-witnesses)", plural(sites))?,
-                    (0, targets) => writeln!(out, "    … {targets} target{} omitted (use --all-witnesses)", plural(targets))?,
-                    (sites, targets) => writeln!(out, "    … {sites} call site{} and {targets} target{} omitted (use --all-witnesses)",
-                        plural(sites), plural(targets))?,
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 fn address(header: &Header, value: &str) -> Option<u64> {
@@ -934,9 +889,13 @@ fn select_entry(
         if exact.is_empty() { by_name(name, NameTier::Scoped) } else { exact }
     };
     let (qualifier, coordinate) = value.rsplit_once('@').map_or((None, value), |(name, coord)| (Some(name), coord));
-    let shaped = crate::overlay::PcSelector::function(value)?;
+    // A bare @N suffix can be part of a decorated name. Explicit @0x...
+    // and /ctx coordinates always retain their qualification semantics.
+    let decorated = qualifier.is_some() && !crate::overlay::PcSelector::explicit_coordinate(coordinate);
+    let exact_name = if decorated { by_name(value, NameTier::Exact) } else { BTreeSet::new() };
+    let shaped = if exact_name.is_empty() { crate::overlay::PcSelector::function(value)? } else { None };
     let literal = shaped.is_some() || value.starts_with(|c: char| c.is_ascii_digit());
-    let exact = if literal { BTreeSet::new() } else { named(value) };
+    let exact = if !exact_name.is_empty() || literal { exact_name } else { named(value) };
     let matches = if !exact.is_empty() {
         exact
     } else if let Some(selector) = shaped.or_else(|| crate::overlay::PcSelector::parse(coordinate)) {
@@ -1060,7 +1019,7 @@ impl fmt::Display for UnsourcedCall<'_> {
 fn linked_location(site: &IndirectRecord, location: u64) -> bool {
     let evidence = &site.evidence;
     evidence.linked_table.into_iter().chain(evidence.linked_exports.iter().map(|e| e.stamp.table))
-        .any(|table| location == table || evidence.slot.is_some_and(|s| s.table(location) == table))
+        .any(|table| location == table || evidence.slot.is_some_and(|s| s.table(location) == Some(table)))
 }
 
 fn write_unsourced_call_location(out: &mut impl Write, names: &Names<'_>, site: &IndirectRecord) -> io::Result<()> {

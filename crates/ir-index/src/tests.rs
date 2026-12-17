@@ -634,7 +634,7 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
 #[test]
 fn export_tables_round_trip_and_reject_malformed_records() {
     let mut index = make_index();
-    index.exports = Some(ExportTable { image: (0x1000, 0x2000), symbols: vec![
+    index.exports = Some(ExportTable { image: (0x1000, 0x2000), summaries_included: false, symbols: vec![
         Export { name: None, ordinal: Some(2), entry: None, forward: Some("other.b".into()), summary: None },
         Export { name: Some("a".into()), ordinal: Some(1), entry: Some(Pc(0, 0x1100)), forward: None, summary: None },
     ], tables: Vec::new() });
@@ -662,7 +662,7 @@ fn malformed_v17_dispatch_layouts_are_rejected_on_read() {
     let mut index = make_index();
     index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", "sysv", Default::default());
     index.functions.push(function(Pc(0, 0x1100), "method", vec![]));
-    index.exports = Some(ExportTable { image: (0x1000, 0x2000), symbols: Vec::new(), tables: vec![
+    index.exports = Some(ExportTable { image: (0x1000, 0x2000), summaries_included: true, symbols: Vec::new(), tables: vec![
         DispatchTable { base: 0x1800, bits: 64, big_endian: false, targets: vec![Pc(0, 0x1100)] },
     ] });
     let current = wire(&index);
@@ -1121,7 +1121,7 @@ fn dependency_exports_reject_slot_targets_inside_other_tables() -> Result<(), St
     ];
     let table = |base, target| DispatchTable { base, bits: 64, big_endian: false, targets: vec![target] };
     index.exports = Some(ExportTable {
-        image: (0x1000, 0x2000), symbols: Vec::new(), tables: vec![table(0x1200, outside), table(0x1300, method)],
+        image: (0x1000, 0x2000), summaries_included: true, symbols: Vec::new(), tables: vec![table(0x1200, outside), table(0x1300, method)],
     });
     let bytes = wire(&index);
     assert_eq!(Index::read(bytes.as_slice())?.exports, index.exports);
@@ -1153,7 +1153,7 @@ fn linked_dispatch_reexports_require_code_entries_outside_all_table_spans() -> R
     let table = |base| DispatchTable { base, bits: 32, big_endian: false, targets: vec![method] };
     index.linked_dispatch = vec![table(window + 0x200), table(window + 0x300)];
     index.linked_dispatch_entries = vec![method];
-    index.exports = Some(ExportTable { image: (0x1000, 0x2000), symbols: Vec::new(), tables: index.linked_dispatch.clone() });
+    index.exports = Some(ExportTable { image: (0x1000, 0x2000), summaries_included: true, symbols: Vec::new(), tables: index.linked_dispatch.clone() });
     let bytes = wire(&index);
     let archive = Index::read(bytes.as_slice())?;
     assert_eq!(archive.linked_dispatch_entries, vec![method]);
@@ -1328,6 +1328,257 @@ fn a_function_query_without_an_index_names_the_live_selector() {
     }
     // Other queries have no live counterpart to suggest.
     assert_eq!(peel(&["--real", "--stats"]).err().as_deref(), Some("index queries require --query-index FILE"));
+}
+
+#[test]
+fn indirect_tables_never_cross_product_partial_dispatch_evidence() -> Result<(), String> {
+    let mut index = make_index();
+    let owner = Pc(1, 0x100);
+    let mut f = function(owner, "dispatch", vec![]);
+    let [a, b, missing, c, d] = [0x200, 0x300, 0x400, 0x500, 0x600].map(|p| Pc(1, p));
+    let writer = |word, target| FieldWriter {
+        function: owner, source: None, block: 0, instruction: 0, target, base: word,
+        stride: 0, count: Some(1), parameter: None, conditions: Default::default(),
+    };
+    let run = |block, source, offset, vptr, targets, writers| IndirectRecord {
+        block: Some(block), source, kind: SiteKind::ComputedCall, origin: SiteOrigin::TableRun,
+        completeness: Completeness::Corroborated, location: None, reason: None, targets,
+        evidence: IndirectEvidence { slot: Some(DispatchSlot { offset, vptr }), writers, ..Default::default() },
+    };
+    let mut partial = run(0, Some(Pc(1, 0x104)), 8, Some(0), vec![a, b, missing],
+        vec![writer(0x1008, a), writer(0x2008, b), writer(0x1008, a)]);
+    partial.evidence.writers_truncated = true;
+    let mut jump = run(1, None, -8, Some(16), vec![c], vec![writer(0x2ff8, c)]);
+    jump.kind = SiteKind::IndirectJump;
+    let flow = run(2, Some(Pc(1, 0x108)), 8, Some(0), vec![b], vec![writer(0x2008, b)]);
+    let mut linked = run(3, Some(Pc(1, 0x10c)), 8, None, vec![d], vec![]);
+    linked.evidence.linked_table = Some(0x4000);
+    index.linked_dispatch.push(DispatchTable { base: 0x4000, bits: 64, big_endian: false, targets: vec![a, d] });
+    let secondary = run(4, None, 8, Some(16), vec![a], vec![writer(0x1008, a)]);
+    f.indirect_sites = Some(vec![partial, jump, flow, linked, secondary]);
+    f.calls = vec![
+        CallEdge { kind: EdgeKind::IndirectTableRun, source: Pc(1, 0x108), location: Some(0x2008), target: b, reads: None, args: vec![] },
+        CallEdge { kind: EdgeKind::IndirectTable, source: Pc(1, 0x110), location: Some(0x5000), target: a, reads: None, args: vec![] },
+    ];
+    index.functions.push(f);
+    let all = query_json(&index, "--indirect-tables", "0x1000..0x6000", WitnessOptions { all: true, ..Default::default() })?;
+    let locations = all["locations"].as_array().expect("locations");
+    assert_eq!(locations.len(), 1);
+    assert_eq!(locations[0]["address"], 0x5000);
+    assert_eq!(locations[0]["sites"][0]["completeness"], "exhaustive");
+    let dispatch = &all["corroborated_dispatch"];
+    assert_eq!(dispatch["unattributed_site_targets"], 1);
+    assert_eq!(dispatch["truncated_writer_sites"], 1);
+    assert_eq!(dispatch["call_sites"], 4);
+    assert_eq!(dispatch["jump_sites"], 1);
+    assert_eq!(dispatch["distinct_slot_addresses"], 4);
+    assert_eq!(dispatch["call_slot_addresses"], 3);
+    assert_eq!(dispatch["jump_slot_addresses"], 1);
+    assert_eq!(dispatch["unattributed_call_targets"], 1);
+    assert_eq!(dispatch["unattributed_jump_targets"], 0);
+    let mut observed = Vec::new();
+    for row in dispatch["slots"].as_array().expect("slots") {
+        let base = row["table_base"].as_u64().expect("base");
+        let word = row["slot_address"].as_u64().expect("word");
+        let slot = DispatchSlot { offset: row["slot_offset"].as_i64().expect("offset"), vptr: row["vptr_offset"].as_i64() };
+        assert_eq!(slot.table(word), Some(base));
+        for witness in row["witnesses"].as_array().expect("witnesses") {
+            let target: Pc = serde_json::from_value(witness["target"].clone()).expect("target");
+            let block = witness["block"].as_u64().expect("block");
+            let site = &index.functions[0].indirect_sites.as_ref().expect("sites")[block as usize];
+            assert_eq!(Some(slot), site.evidence.slot);
+            assert!(site.evidence.writers.iter().any(|w| w.base == word && w.target == target)
+                || site.evidence.linked_table == Some(base) && dispatch::layout(&index.linked_dispatch, base)
+                    .and_then(|t| t.slot(slot.offset)) == Some(target));
+            observed.push((base, word, block, target));
+        }
+    }
+    assert_eq!(observed, [(0x1000, 0x1008, 0, a), (0x1000, 0x1008, 4, a), (0x2000, 0x2008, 0, b),
+        (0x2000, 0x2008, 2, b), (0x3000, 0x2ff8, 1, c), (0x4000, 0x4008, 3, d)]);
+    let text = query(&index, "--indirect-tables", Some("0x2ff8"))?;
+    assert!(text.contains("table=0x3000 slot=-0x8") && text.contains("jump dispatch@0x100/ctx1 at no_pc bb1"), "{text}");
+    let cap = WitnessOptions { limit: Some(1), ..Default::default() };
+    let selected = query_json(&index, "--indirect-tables", "0x2000", cap)?;
+    let slots = selected["corroborated_dispatch"]["slots"].as_array().expect("slots");
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0]["witness_count"], 2);
+    assert_eq!(slots[0]["witnesses"].as_array().expect("limited").len(), 1);
+    assert_eq!(selected["corroborated_dispatch"]["unattributed_site_targets"], 1);
+    let mut other = index.functions[0].clone();
+    other.entry = Pc(1, 0x800);
+    index.functions.push(other);
+    let canonical = query_json(&index, "--indirect-tables", "0x2000", cap)?;
+    index.functions.reverse();
+    for row in &mut index.functions { row.indirect_sites.as_mut().expect("records").reverse(); }
+    assert_eq!(canonical, query_json(&index, "--indirect-tables", "0x2000", cap)?);
+    Ok(())
+}
+
+#[test]
+fn dispatch_placement_never_wraps() -> Result<(), String> {
+    let slot = |offset| DispatchSlot { offset, vptr: None };
+    assert_eq!(slot(i64::MIN).table(0), Some(1 << 63));
+    assert_eq!(slot(i64::MIN).table(1 << 63), None);
+    assert_eq!(slot(-1).table(u64::MAX), None);
+    assert_eq!(slot(1).table(0), None);
+    let mut index = make_index();
+    let owner = Pc(1, 0x100);
+    let target = Pc(1, 0x200);
+    let mut row = function(owner, "dispatcher", vec![]);
+    row.indirect_sites = Some(vec![IndirectRecord {
+        block: Some(0), source: None, kind: SiteKind::ComputedCall, origin: SiteOrigin::TableRun,
+        completeness: Completeness::Corroborated, location: None, targets: vec![target], reason: None,
+        evidence: IndirectEvidence { slot: Some(slot(1)), writers: vec![FieldWriter {
+            function: owner, source: None, block: 0, instruction: 0, target, base: 0,
+            stride: 0, count: Some(1), parameter: None, conditions: Default::default(),
+        }], ..Default::default() },
+    }]);
+    index.functions.push(row);
+    let text = query(&index, "--indirect-tables", None)?;
+    assert!(text.contains("0 groups") && text.contains("1 unattributed site-target") && !text.contains("0xffff"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn sibling_transfers_do_not_borrow_each_others_slot_words() -> Result<(), String> {
+    let mut index = make_index();
+    let owner = Pc(1, 0x100);
+    let target = Pc(1, 0x200);
+    let mut row = function(owner, "siblings", vec![]);
+    let mut records = Vec::new();
+    for (block, word) in [(0, 0x1008), (1, 0x2008)] {
+        let writer = FieldWriter { function: owner, source: None, block, instruction: 0, target, base: word,
+            stride: 0, count: Some(1), parameter: None, conditions: Default::default() };
+        records.push(IndirectRecord {
+            block: Some(block), source: Some(owner), kind: SiteKind::ComputedCall, origin: SiteOrigin::TableRun,
+            completeness: Completeness::Corroborated, location: None, targets: vec![target], reason: None,
+            evidence: IndirectEvidence { slot: Some(DispatchSlot { offset: 8, vptr: Some(0) }),
+                writers: vec![writer], ..Default::default() },
+        });
+        row.calls.push(CallEdge { source: owner, target, location: Some(word), kind: EdgeKind::IndirectTableRun,
+            reads: None, args: vec![] });
+    }
+    row.indirect_sites = Some(records);
+    index.functions.push(row);
+    let report = query_json(&index, "--indirect-tables", "0x1000..0x3000", WitnessOptions::default())?;
+    assert_eq!(report["locations"], serde_json::json!([]));
+    let slots = report["corroborated_dispatch"]["slots"].as_array().expect("slots");
+    assert_eq!(slots.len(), 2);
+    for (block, slot) in slots.iter().enumerate() {
+        assert_eq!(slot["slot_address"], 0x1008 + block * 0x1000);
+        assert_eq!(slot["witnesses"][0]["block"], block);
+    }
+    Ok(())
+}
+
+#[test]
+fn located_edges_exclude_discovery_only_candidates() -> Result<(), String> {
+    let mut index = make_index();
+    let owner = Pc(1, 0x100);
+    let [local, discovered, traced] = [Pc(1, 0x200), Pc(1, 0x300), Pc(1, 0x400)];
+    let mut row = function(owner, "mixed", vec![]);
+    for (target, kind, location) in [(local, EdgeKind::IndirectField, Some(0x1000)),
+        (discovered, EdgeKind::StaticCall, None), (traced, EdgeKind::TraceCall, None)] {
+        row.calls.push(CallEdge { source: owner, target, kind, location, reads: None, args: vec![] });
+    }
+    row.indirect_sites = Some(vec![IndirectRecord {
+        block: Some(0), source: Some(owner), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
+        completeness: Completeness::Corroborated, location: Some(0x1000), targets: vec![local, discovered, traced], reason: None,
+        evidence: IndirectEvidence { derivation: Some(TargetDerivation::Subset(vec![local, discovered])), ..Default::default() },
+    }]);
+    index.functions.push(row);
+    let report = query_json(&index, "--indirect-tables", "0x1000", WitnessOptions { all: true, ..Default::default() })?;
+    let location = &report["locations"][0];
+    assert_eq!(location["targets"], serde_json::json!([local]));
+    assert_eq!(location["sites"][0]["targets"], serde_json::json!([local]));
+    Ok(())
+}
+
+#[test]
+fn trace_only_sibling_cannot_steal_flow_edge_or_hide_native_jump() -> Result<(), String> {
+    let mut index = make_index();
+    let owner = Pc(1, 0x100);
+    let [a, b] = [Pc(1, 0x200), Pc(1, 0x300)];
+    let mut row = function(owner, "siblings", vec![]);
+    row.calls.push(CallEdge { source: owner, target: b, kind: EdgeKind::IndirectTableRun, location: Some(0x1000),
+        reads: None, args: vec![] });
+    row.indirect_sites = Some(vec![
+        IndirectRecord {
+            block: Some(0), source: Some(owner), kind: SiteKind::IndirectJump, origin: SiteOrigin::Table,
+            completeness: Completeness::Corroborated, location: Some(0x1000), targets: vec![a, b], reason: None,
+            evidence: IndirectEvidence { derivation: Some(TargetDerivation::All), ..Default::default() },
+        },
+        IndirectRecord {
+            block: Some(1), source: Some(owner), kind: SiteKind::ComputedCall, origin: SiteOrigin::TableRun,
+            completeness: Completeness::Corroborated, location: None, targets: vec![b], reason: None,
+            evidence: IndirectEvidence { slot: Some(DispatchSlot { offset: 8, vptr: None }), ..Default::default() },
+        },
+        IndirectRecord {
+            block: Some(2), source: None, kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
+            completeness: Completeness::Corroborated, location: Some(0x2000), targets: vec![a, b], reason: None,
+            evidence: IndirectEvidence { derivation: Some(TargetDerivation::Subset(vec![a])), ..Default::default() },
+        },
+        IndirectRecord {
+            block: Some(3), source: None, kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
+            completeness: Completeness::Corroborated, location: Some(0x2080), targets: vec![a], reason: None,
+            evidence: IndirectEvidence::default(),
+        },
+    ]);
+    index.functions.push(row);
+    let report = query_json(&index, "--indirect-tables", "0x1000..0x2100", WitnessOptions { all: true, ..Default::default() })?;
+    let locations = report["locations"].as_array().expect("locations");
+    assert_eq!(locations.len(), 2);
+    assert!(locations.iter().all(|loc| loc["address"] == 0x1000));
+    let table = locations.iter().find(|loc| loc["kind"] == "table").expect("native jump table");
+    let flow = locations.iter().find(|loc| loc["kind"] == "table_run").expect("flow edge");
+    assert_eq!(table["sites"][0]["block"], 0);
+    assert_eq!(table["sites"][0]["targets"], serde_json::json!([a, b]));
+    assert_eq!(flow["sites"][0]["block"], 1);
+    assert_eq!(flow["sites"][0]["targets"], serde_json::json!([b]));
+    Ok(())
+}
+
+#[test]
+fn located_transfers_keep_their_kind_and_individual_bounds() -> Result<(), String> {
+    let mut index = make_index();
+    let owner = Pc(1, 0x100);
+    let [a, b] = [Pc(1, 0x200), Pc(1, 0x300)];
+    let mut row = function(owner, "dispatch", vec![]);
+    let bounded = |block, targets| IndirectRecord {
+        block: Some(block), source: None, kind: SiteKind::IndirectJump, origin: SiteOrigin::Table,
+        completeness: Completeness::Exhaustive, location: Some(0x1000), targets, reason: None, evidence: Default::default(),
+    };
+    let mut flow = bounded(2, vec![b]);
+    flow.source = Some(owner);
+    flow.location = None;
+    flow.origin = SiteOrigin::TableRun;
+    flow.completeness = Completeness::Corroborated;
+    flow.evidence.slot = Some(DispatchSlot { offset: 8, vptr: None });
+    row.calls.push(CallEdge { source: owner, target: b, location: Some(0x2008), kind: EdgeKind::IndirectTableRun,
+        reads: None, args: vec![] });
+    let mut independent = flow.clone();
+    independent.source = None;
+    independent.block = Some(3);
+    independent.location = Some(0x3000);
+    independent.evidence.writers.push(FieldWriter {
+        function: owner, source: None, block: 0, instruction: 0, target: b, base: 0x4008,
+        stride: 0, count: Some(1), parameter: None, conditions: Default::default(),
+    });
+    row.indirect_sites = Some(vec![bounded(0, vec![a]), bounded(1, vec![a,b]), flow, independent]);
+    index.functions.push(row);
+    let text = query(&index, "--indirect-tables", None)?;
+    assert!(text.contains("bb0 Exhaustive targets=1 0x200/ctx1") && text.contains("bb1 Exhaustive targets=2 0x200/ctx1 0x300/ctx1"), "{text}");
+    assert!(text.contains("Selected sites: 0 calls, 1 indirect jumps") && text.contains("0 unattributed site-target"), "{text}");
+    let json = query_json(&index, "--indirect-tables", "0x1000..0x5000", WitnessOptions::default())?;
+    let locations = json["locations"].as_array().expect("locations");
+    assert_eq!(locations.len(), 3);
+    assert_eq!(locations[0]["sites"][0]["targets"], serde_json::json!([a]));
+    assert_eq!(locations[0]["sites"][1]["targets"], serde_json::json!([a,b]));
+    assert_eq!(locations[1]["jump_sites"], 1);
+    assert_eq!(locations[1]["sites"][0]["block"], 2);
+    assert_eq!(locations[2]["address"], 0x3000);
+    assert_eq!(locations[2]["sites"][0]["targets"], serde_json::json!([b]));
+    Ok(())
 }
 
 #[test]

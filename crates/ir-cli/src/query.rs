@@ -49,8 +49,8 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
                     return Err("repeated --project".into());
                 }
             }
-            "--cache" | "--write-query-cache" => {
-                let slot = if arg == "--cache" { &mut cache } else { &mut output };
+            "--cache" | "--cached-query" | "--write-query-cache" => {
+                let slot = if arg == "--write-query-cache" { &mut output } else { &mut cache };
                 let path = args.next().filter(|value| !value.starts_with("--"))
                     .ok_or_else(|| format!("{arg} requires a path"))?;
                 if slot.replace(path).is_some() { return Err(format!("repeated {arg}")); }

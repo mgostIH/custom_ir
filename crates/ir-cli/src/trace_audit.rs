@@ -307,7 +307,7 @@ impl<'index> Audit<'index> {
                     // Retain a writer as inventory only. Its displayed target
                     // is not a bound on a possibly writable word.
                     self.charge(evidence.writers.len())?;
-                    gap |= !evidence.writers.iter().any(|w| Vptr::Module(slot.table(w.base)) == ptr);
+                    gap |= !evidence.writers.iter().any(|w| slot.table(w.base).map(Vptr::Module) == Some(ptr));
                 }
             } else if dst.is_none() { gap = true; }
             // Missing mode is a wildcard for exclusion, never for membership.

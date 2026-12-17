@@ -20,12 +20,14 @@ fn archive(index: &Index) -> std::result::Result<Vec<u8>, String> {
     emit(Record::Header { version: CURRENT_SCHEMA_VERSION, header: &index.header, annotations: &index.annotations,
         query_digest: index.query_digest(1)? })?;
     for data in &index.objects { emit(Record::Object { data })?; }
+    for (name, entry) in &index.function_aliases { emit(Record::FunctionAlias { name, entry: *entry })?; }
     for data in &index.functions { emit(Record::Function { data })?; }
     if !index.linked_dispatch.is_empty() {
         emit(Record::LinkedDispatch { tables: index.linked_dispatch.as_slice(), entries: index.linked_dispatch_entries.as_slice() })?;
     }
     if let Some(exports) = &index.exports {
-        emit(Record::Exports { image: exports.image, symbols: exports.symbols.len(), tables: exports.tables.as_slice() })?;
+        emit(Record::Exports { image: exports.image, summaries_included: exports.summaries_included,
+            symbols: exports.symbols.len(), tables: exports.tables.as_slice() })?;
         for data in &exports.symbols { emit(Record::Export { data })?; }
     }
     emit(Record::End { objects: index.objects.len(), functions: index.functions.len(), delegation_truncated: vec![] })?;
@@ -95,6 +97,88 @@ fn fixture(names: &[&str]) -> Index {
 }
 
 #[test]
+fn names_only_exports_cannot_smuggle_link_evidence() -> Result {
+    let mut index = fixture(&["body"]);
+    let entry = index.functions[0].entry;
+    index.function_aliases.push(("local".into(), entry));
+    let mut table = crate::ExportTable {
+        image: (0x1000, 0x6000), summaries_included: false, tables: vec![],
+        symbols: vec![crate::Export { name: Some("public".into()), entry: Some(entry),
+            ordinal: None, forward: None, summary: None }],
+    };
+    let names = table.fingerprint()?;
+    table.summaries_included = true;
+    assert_ne!(names, table.fingerprint()?);
+    table.summaries_included = false;
+    index.exports = Some(table);
+    matrix(&index, &[
+        ("hidden summary", |i| i.exports.as_mut().expect("exports").symbols[0].summary =
+            Some(ir_analysis::effects::ExportSummary::dispatch_only(&arch_x86::WIN64))),
+        ("hidden table", |i| i.exports.as_mut().expect("exports").tables.push(crate::DispatchTable {
+            base: 0x4000, bits: 64, big_endian: false, targets: vec![i.functions[0].entry],
+        })),
+        ("duplicate alias", |i| i.function_aliases.push(i.function_aliases[0].clone())),
+        ("empty alias", |i| i.function_aliases[0].0.clear()),
+        ("blank alias", |i| i.function_aliases[0].0 = " \t".into()),
+        ("invalid context", |i| i.function_aliases[0].1 = Pc(99, 0x1000)),
+        ("outside executable ranges", |i| i.function_aliases[0].1 = Pc(0, u64::MAX)),
+        ("linked alias", |i| {
+            let contract = &mut i.header.semantic_contract;
+            contract.code_ranges.push((0x2000, 0x3000));
+            contract.linked_exports.push(crate::whole::LinkedLibrary {
+                name: "dependency".into(), sha1: "b".repeat(40), exports_sha256: "c".repeat(64), bound: 1, declared: false,
+                placement: ir_analysis::effects::Placement { start: 0, end: 0x1000, window: 0x2000 },
+            });
+            i.function_aliases[0].1 = Pc(0, 0x2100);
+        }),
+    ], &[("--function", "public"), ("--function", "local"), ("--list-functions", "")])
+}
+
+#[test]
+fn cached_names_and_link_capability_must_agree_with_the_source() -> Result {
+    let dir = tempfile::tempdir()?;
+    let (source, cache) = (dir.path().join("archive"), dir.path().join("cache"));
+    let mut original = fixture(&["body"]);
+    let entry = original.functions[0].entry;
+    original.function_aliases.push(("local".into(), entry));
+    original.exports = Some(crate::ExportTable {
+        image: (0x1000, 0x6000), summaries_included: false, tables: vec![],
+        symbols: vec![crate::Export { name: Some("public".into()), entry: Some(entry),
+            ordinal: None, forward: None, summary: None }],
+    });
+    let proof = original.query_digest(1)?;
+    let cases: &[Case] = &[
+        ("capability", |i| i.exports.as_mut().expect("exports").summaries_included = true),
+        ("visibility", |i| {
+            let name = i.exports.as_mut().expect("exports").symbols[0].name.as_mut().expect("name");
+            std::mem::swap(name, &mut i.function_aliases[0].0);
+        }),
+        ("local", |i| i.function_aliases[0].0 = "renamed".into()),
+        ("export", |i| i.exports.as_mut().expect("exports").symbols[0].name = Some("renamed".into())),
+        ("body", |i| i.functions[0].name = "renamed".into()),
+        ("annotation", |i| i.annotations.functions.push(FunctionAnnotation { address: Pc(0,0x1000), name: "extra".into() })),
+        ("import", |i| i.objects.push(ObjectName { base: 0x4000, size: 0, name: "library!extra".into(),
+            provenance: Some(crate::ObjectProvenance::PeImport) })),
+    ];
+    for &(label, change) in cases {
+        let mut changed = original.clone();
+        change(&mut changed);
+        let altered = changed.query_digest(1)?;
+        assert_ne!(proof, altered, "{label}");
+        let bytes = String::from_utf8(archive(&changed)?)?.replacen(&altered, &proof, 1);
+        assert!(Index::read(bytes.as_bytes()).is_err_and(|e| e.contains("digest")), "{label}");
+        std::fs::write(&source, &bytes)?;
+        // Repair both seals but leave the stale selector inventory in place.
+        write_snapshot(original.clone(), digest(bytes.as_bytes()), &mut File::create(&cache)?)?;
+        let mut out = Vec::new();
+        let result = WorkspaceSession::open_with_cache(&source, &cache)
+            .and_then(|mut s| s.query("--function", Some("local"), &mut out));
+        assert!(result.is_err_and(|e| e.contains("source archive")) && out.is_empty(), "{label}");
+    }
+    Ok(())
+}
+
+#[test]
 fn escaped_record_kinds_work_in_seekable_queries() -> Result {
     let mut index = fixture(&["reader"]);
     split_elf(&mut index);
@@ -126,19 +210,29 @@ fn split_elf(index: &mut Index) {
 }
 
 #[test]
-fn elf_numeric_image_is_bound_in_both_archive_and_directory() -> Result {
+fn executable_numeric_image_is_bound_in_both_archive_and_directory() -> Result {
     let mut index = fixture(&["reader"]);
     split_elf(&mut index);
-    matrix(&index, &[
+    for placement in [index.header.semantic_contract.placement, crate::ImagePlacement::Pe32Plus {
+        load_base: 0, loader: crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+    }] {
+        index.header.semantic_contract.placement = placement;
+        check_split(&index)?;
+    }
+    Ok(())
+}
+
+fn check_split(index: &Index) -> Result {
+    matrix(index, &[
         ("numeric substitution", |i| i.header.semantic_contract.admission.eval_readonly_sha256 = Some([7;32])),
         ("dispatch substitution", |i| i.header.semantic_contract.admission.readonly_sha256 = Some([8;32])),
         ("empty numeric", |i| i.header.semantic_contract.admission.eval_readonly_sha256 = None),
-        ("missing binding", |i| i.header.semantic_contract.admission.elf_views_sha256 = None),
+        ("missing binding", |i| i.header.semantic_contract.admission.split_views_sha256 = None),
         ("dispatch as concrete", |i| {
             let a = &mut i.header.semantic_contract.admission;
             a.eval_readonly_sha256 = a.readonly_sha256;
         }),
-        ("non-ELF", |i| {
+        ("non-executable", |i| {
             let c = &mut i.header.semantic_contract;
             c.placement = crate::ImagePlacement::Unmapped;
             c.execution_mode = c.placement.execution_mode();
@@ -171,14 +265,67 @@ fn static_only_rows_cannot_certify_registers_or_semantic_exports() -> Result {
             i.functions[0].call_facts.direct[0].2 = None;
         }),
     ], &[("--function","reader"),("--function","leaf"),("--list-functions","")])?;
-    index.exports = Some(crate::ExportTable { image: (0x1000,0x6000), tables:vec![], symbols:vec![crate::Export {
+    index.exports = Some(crate::ExportTable { image: (0x1000,0x6000), summaries_included: true, tables:vec![], symbols:vec![crate::Export {
         name:Some("reader".into()), entry:Some(entry), ordinal:None, forward:None,
         summary:Some(ExportSummary::dispatch_only(&arch_x86::WIN64)),
     }] });
+    static_only_mutations(&index)?;
+    index.header.semantic_contract.placement = crate::ImagePlacement::Pe32Plus {
+        load_base: 0, loader: crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+    };
+    for row in &mut index.functions { row.diagnostics = vec![crate::BOUND_DISPATCH_READS.into()]; }
+    static_only_mutations(&index)?;
+    index.exports = None;
+    index.functions[0].diagnostics = vec![crate::OPAQUE_STATIC_CALLS.into()];
+    let effects = &mut index.functions[0].effects;
+    effects.unknown_call = true;
+    effects.unknown_read = true;
+    effects.unknown_write = true;
+    effects.host_observer = true;
+    let queries = &[("--function","reader"),("--function","leaf"),("--list-functions","")];
     matrix(&index, &[
+        ("barrier carrying precise effects", |i| i.functions[0].effects.unknown_write = false),
+        ("barrier inside the same recursive component", |i| {
+            let (caller, callee) = (i.functions[0].entry, i.functions[1].entry);
+            call(&mut i.functions[1], 0, callee, caller);
+            i.functions[1].transitive_globals = GlobalFootprint::unknown();
+        }),
+        ("split removed with markers retained", |i| {
+            let admission = &mut i.header.semantic_contract.admission;
+            admission.eval_readonly_sha256 = admission.readonly_sha256;
+            admission.split_views_sha256 = None;
+        }),
+        ("barrier stripped", |i| i.functions[0].diagnostics.clear()),
+        ("callee marker stripped", |i| i.functions[1].diagnostics.clear()),
+        ("barrier on static body", |i| i.functions[0].diagnostics.push(crate::BOUND_DISPATCH_READS.into())),
+        ("barrier on unbound loader", split_elf),
+    ], queries)?;
+    let failed = &mut index.functions[0];
+    failed.failure = Some("block budget exceeded".into());
+    failed.call_facts = Default::default();
+    failed.effects = Default::default();
+    failed.direct_globals = GlobalFootprint::unknown();
+    matrix(&index, &[("missing failed boundary", |i| i.functions[0].diagnostics.clear())], queries)
+}
+
+fn static_only_mutations(index: &Index) -> Result {
+    use ir_analysis::effects::ExportSummary;
+    matrix(index, &[
         ("synthetic argument", |i| i.functions[0].calls[0].args.push(crate::CallSiteArg {
             register:1, value:crate::CallArgValue::Const { v:7 },
         })),
+        ("synthetic out-write", |i| i.functions[0].out_writes.push(crate::OutWrite {
+            register:1, return_min_bytes:None, offset:0, bits:64, big_endian:false,
+            value:Some(crate::RegisterFact { register:1, bits:64, unsigned:(7,7), signed:(7,7), known_zero:!7, known_one:7 }),
+            places:vec![], dispatch_table:None,
+        })),
+        ("extent on opaque export", |i| {
+            let e = &mut i.exports.as_mut().expect("exports").symbols[0];
+            e.summary.as_mut().expect("binding").flow = Some(Box::new(ir_analysis::codeptr::flow::ExportFlow {
+                entry:e.entry.expect("entry"), stamps:vec![], fresh:None, installed:None,
+                extents:vec![ir_analysis::memory::AccessExtent { register:1, bytes:8, alias:None }],
+            }));
+        }),
         ("spurious preservation", |i| i.functions[0].preserved.push(1)),
         ("spurious overwrite", |i| i.functions[0].must_write_regs.push(1)),
         ("semantic export", |i| {
@@ -648,7 +795,7 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     row.installed_return = Some(Box::new(p));
     let mut summary = ir_analysis::effects::ExportSummary::dispatch_only(&arch_x86::WIN64);
     summary.flow = Some(Box::new(flow));
-    index.exports = Some(crate::ExportTable {image:(0x1000,0x6000),tables,symbols:vec![crate::Export {
+    index.exports = Some(crate::ExportTable {image:(0x1000,0x6000),summaries_included:true,tables,symbols:vec![crate::Export {
         name:Some("produce".into()),entry:Some(producer),ordinal:None,forward:None,summary:Some(summary),
     }]});
     let row = &mut index.functions[0];
@@ -1115,7 +1262,7 @@ fn confined_publications_calls_and_return_slots() -> Result {
         stamps: vec![returned.stamps[0]], fresh: Some(returned.origin.clone()), extents: vec![] };
     flow.sync_preserved_slots();
     summary.flow = Some(Box::new(flow));
-    exported.exports = Some(crate::ExportTable { image: (0x1000,0x6000), tables: vec![crate::DispatchTable {
+    exported.exports = Some(crate::ExportTable { image: (0x1000,0x6000), summaries_included: true, tables: vec![crate::DispatchTable {
         base: 0x4000, bits: 64, big_endian: false, targets: vec![target] }], symbols: vec![crate::Export {
             name: Some("make".into()), entry: Some(factory), ordinal: None, forward: None, summary: Some(summary) }] });
     matrix(&exported, &[

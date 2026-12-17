@@ -307,6 +307,104 @@ fn variants_stay_resident_for_direct_callers_the_planner_did_not_scan() -> Resul
 }
 
 #[test]
+fn replay_cannot_reintroduce_static_out_writes() -> Result<(), String> {
+    let owner = Address::from(Pc(0,0x2000));
+    let entries = BTreeMap::from([(owner,"store".into())]);
+    let image = [(0x4000, &[1u8; 8][..])];
+    let options = BuildOptions { reusable:Some("test"), numeric_readonly:Some(&[]),
+        pe_loader:Some(crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots), ..Default::default() };
+    let build = |restricted| build_exporting(&entries, &arch_x86::WIN64, &image, Limits::default(), options, |entry| {
+        let mut found = Discovery::default();
+        found.static_only_reads = restricted;
+        found.functions.insert(entry, parse("fn @store() -> () { entry:
+            %p: bv64 = read_reg[1, bv64]
+            write_mem[bv64, le, align=1] %p, 0x5000:bv64
+            ret }")?);
+        found.provenance.insert(entry, Provenance::new());
+        Ok(found)
+    });
+    let (mut concrete, _, _) = build(false)?;
+    let (restricted, _, mut products) = build(true)?;
+    assert!(!concrete[0].out_writes.is_empty() && restricted[0].out_writes.is_empty());
+    let record = &mut products.components[0];
+    record.validate(&arch_x86::WIN64)?;
+    record.members[0].row.out_writes = std::mem::take(&mut concrete[0].out_writes);
+    record.summary_digest = record.summary_digest();
+    assert!(record.validate(&arch_x86::WIN64).expect_err("replayed write").contains("static-only"));
+    Ok(())
+}
+
+#[test]
+fn structural_pe_boundary_survives_pruning_and_failure() -> Result<(), String> {
+    let (owner, target) = (Address::from(Pc(0,0x2000)), Address::from(Pc(0,0x3000)));
+    let entries = BTreeMap::from([(owner,"owner".into()), (target,"target".into())]);
+    let image = [(0x4000, &[1u8; 8][..])];
+    let options = BuildOptions { numeric_readonly:Some(&[]),
+        pe_loader:Some(crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots), ..Default::default() };
+    for failed in [false, true] {
+        let limits = if failed { Limits { max_blocks_per_function:1, ..Default::default() } } else { Limits::default() };
+        let (rows, _) = build_with_options(&entries, &arch_x86::WIN64, &image, limits, options, |entry| {
+            let body = if entry == owner {
+                "fn @owner() -> () { entry: br_if 0:bv1, unreachable, exit
+                 unreachable: call 0:bv32, 0x3000:bv64, exit
+                 exit: ret }"
+            } else { "fn @target() -> () { entry: ret }" };
+            let mut found = Discovery::default();
+            found.static_only_reads = entry == target;
+            found.functions.insert(entry, parse(body)?);
+            found.provenance.insert(entry, Provenance::new());
+            Ok(found)
+        })?;
+        let row = rows.iter().find(|r| r.entry == owner.into()).expect("caller");
+        assert_eq!(row.failure.is_some(), failed, "{:?}", row.failure);
+        // This fixture has no machine witness: on failure the canonical
+        // edge disappears together with the rest of the call facts.
+        assert_eq!(row.opaque_static_calls(), !failed);
+        assert!(!row.static_only_reads());
+        row.validate_static_only(row.calls.iter())?;
+        row.validate_static_closure(|pc| pc == target.into())?;
+        if !failed { assert!(row.effects.unknown_call && row.effects.unknown_read && row.effects.unknown_write); }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_reload_drops_unsourced_boundaries_before_replay() -> Result<(), String> {
+    let (owner, target) = (Address::from(Pc(0,0x2000)), Address::from(Pc(0,0x3000)));
+    let entries = BTreeMap::from([(owner,"owner".into()), (target,"target".into())]);
+    let build = |reuse| {
+        let options = BuildOptions { reusable:Some("test"), reuse, cache:CacheLimits::DISABLED,
+            numeric_readonly:Some(&[]), pe_loader:Some(crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots),
+            ..Default::default() };
+        let mut loaded = false;
+        build_exporting(&entries, &arch_x86::WIN64, &[(0x4000, &[1;8])], Limits::default(), options, |entry| {
+            let body = if entry == owner {
+                if std::mem::replace(&mut loaded, true) { return Err("body unavailable on reload".into()); }
+                "fn @owner() -> () { entry: call 0:bv32, 0x3000:bv64, exit
+ exit: ret }"
+            } else { "fn @target() -> () { entry: ret }" };
+            let mut found = Discovery::default();
+            found.static_only_reads = entry == target;
+            found.functions.insert(entry, parse(body)?);
+            found.provenance.insert(entry, Provenance::new());
+            Ok(found)
+        })
+    };
+    let (rows, _, products) = build(None)?;
+    let row = rows.iter().find(|r| r.entry == owner.into()).expect("caller");
+    assert!(row.failure.as_deref().is_some_and(|e| e.contains("body unavailable on reload")));
+    assert!(!row.opaque_static_calls());
+    let saved = products.components.iter().flat_map(|c| &c.members).find(|m| m.row.entry == row.entry).expect("caller record");
+    assert_eq!(saved.row.opaque_static_calls(), row.opaque_static_calls());
+    let table = crate::ReuseTable { fingerprint:"test".into(), schedule:products.schedule,
+        components:products.components, ..Default::default() };
+    let (warm, profile, _) = build(Some(&table))?;
+    assert_eq!(rows, warm);
+    assert_eq!(profile.reused_sccs, 2);
+    Ok(())
+}
+
+#[test]
 fn failed_split_elf_caller_keeps_folded_targets_as_candidates_only() -> Result<(), String> {
     use ir_analysis::discover::{Tails, discover_scoped};
     let abi = &arch_x86::WIN64;

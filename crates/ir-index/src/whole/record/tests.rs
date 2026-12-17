@@ -79,7 +79,7 @@ fn global_witnesses_stay_with_the_memory_operation_across_calls() -> Result<(), 
     ]);
     let analysis = analyze_with_provenance(&fs, &AAPCS, &sources)?;
     let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &sources, Default::default())?;
-    let records = summarize(&fs, &sources, &analysis, &region, &AAPCS)?;
+    let records = summarize(&fs, &sources, &analysis, &region, &AAPCS, true)?;
     let [first, second] = [&records[&a], &records[&b]];
     assert_eq!(first.accesses.len(), 4);
     assert_eq!(second.accesses.len(), 4);
@@ -138,7 +138,7 @@ fn payload_effects_and_bidirectional_shortest_paths() -> Result<(), String> {
     let analysis = analyze(&fs,&AAPCS)?;
     let sources = BTreeMap::new();
     let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
-    let records = summarize(&fs,&sources,&analysis,&region,&AAPCS)?;
+    let records = summarize(&fs,&sources,&analysis,&region,&AAPCS, true)?;
     let mut index = crate::Index { functions:records.into_values().collect(),..Default::default() };
     index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40),"gba",AAPCS.name,Default::default());
     for row in &mut index.functions {
@@ -217,7 +217,7 @@ fn affine_requires_the_exact_indexed_base_and_calls_keep_payload_gaps_visible() 
     let analysis = analyze(&fs,&AAPCS)?;
     let sources = BTreeMap::new();
     let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
-    let records = summarize(&fs,&sources,&analysis,&region,&AAPCS)?;
+    let records = summarize(&fs,&sources,&analysis,&region,&AAPCS, true)?;
     let row = &records[&owner];
     let effect = |base| row.field_deps.iter().find(|d| matches!(d.write,crate::FieldRef::Global(i) if row.accesses[i as usize].direct_addr() == Some(base))).expect("store");
     assert_eq!(effect(8200).effect,Computed);
@@ -245,7 +245,7 @@ fn wrapping_and_narrowed_minima_are_not_clamps() -> Result<(),String> {
     let analysis = analyze(&fs,&AAPCS)?;
     let sources = BTreeMap::new();
     let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
-    let records = summarize(&fs,&sources,&analysis,&region,&AAPCS)?;
+    let records = summarize(&fs,&sources,&analysis,&region,&AAPCS, true)?;
     let deps = &records[&owner].field_deps;
     assert_eq!(deps.len(),2);
     assert!(deps.iter().all(|d| d.read.is_some() && d.effect == crate::Mutation::Computed && d.effect.may_wrap()));
@@ -273,7 +273,7 @@ fn payload_and_catalog_gaps_survive_empty_forward_queries() -> Result<(),String>
         let analysis = analyze(&fs,&AAPCS)?;
         let sources = BTreeMap::new();
         let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
-        let records = summarize(&fs,&sources,&analysis,&region,&AAPCS)?;
+        let records = summarize(&fs,&sources,&analysis,&region,&AAPCS, true)?;
         assert!(records[&owner].field_payload_incomplete);
         let mut index = crate::Index { functions:records.into_values().collect(),..Default::default() };
         index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40),"gba",AAPCS.name,Default::default());
@@ -438,7 +438,7 @@ fn fixed_mode_encodings_outlive_a_conditional_or_discarded_link_proof() -> Resul
             let provenance = BTreeMap::from([(entry, Provenance::from([(Site::Term(BlockId(1)), [inst.clone()].into())]))]);
             let analysis = analyze_with_provenance(&fs, &AAPCS, &provenance)?;
             let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
-            let rows = summarize(&fs, &provenance, &analysis, &region, &AAPCS)?;
+            let rows = summarize(&fs, &provenance, &analysis, &region, &AAPCS, true)?;
             let notes = &rows[&entry].diagnostics;
             let encoding = notes.iter().find(|line| line.starts_with("return-site-encoding "));
             assert_eq!(encoding.is_some(), native, "{notes:?}");
@@ -463,7 +463,7 @@ fn altered_link_register_is_a_return_encoding_only_with_matching_source_bytes() 
         let provenance = BTreeMap::from([(entry, Provenance::from([(Site::Term(BlockId(0)), [inst].into())]))]);
         let analysis = analyze_with_provenance(&fs, &O32, &provenance)?;
         let region = effects::summarize_region(&fs, &analysis, &O32, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
-        let rows = summarize(&fs, &provenance, &analysis, &region, &O32)?;
+        let rows = summarize(&fs, &provenance, &analysis, &region, &O32, true)?;
         let row = &rows[&entry];
         assert!(row.machine_return_sites.is_empty());
         assert_eq!(row.diagnostics.iter().any(|d| d.contains("return-reject link_not_restored")), native);
@@ -496,7 +496,7 @@ fn sign_extension_and_logical_field_are_independent_wire_facts() -> Result<(), S
     ]))]);
     let analysis = analyze_with_provenance(&fs, &O32, &provenance)?;
     let region = effects::summarize_region(&fs, &analysis, &O32, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
-    let records = summarize(&fs, &provenance, &analysis, &region, &O32)?;
+    let records = summarize(&fs, &provenance, &analysis, &region, &O32, true)?;
     let record = &records[&entry];
     let [table] = record.accesses.as_slice() else { panic!("expected one table access") };
     assert_eq!((table.base, table.offset, table.field_offset, table.stride, table.address_bits),
@@ -535,7 +535,7 @@ fn summary_schema_contains_only_interface_reachable_shapes() -> Result<(), Strin
         assert!(!a.frames[&entry].scoped.is_empty(), "fixture includes a real frame web");
         let sources = BTreeMap::new();
         let region = effects::summarize_region(fs, &a, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &sources, Default::default())?;
-        summarize(fs, &sources, &a, &region, &AAPCS)
+        summarize(fs, &sources, &a, &region, &AAPCS, true)
     };
     let baseline = analyze_records(&fs)?;
     fs.insert(at(0x1000), parse("fn @unrelated() -> () {
@@ -586,7 +586,7 @@ fn recursive_register_pointee_uses_a_back_reference() -> Result<(), String> {
     let analysis = analyze(&fs, &AAPCS)?;
     let sources = BTreeMap::new();
     let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &sources, Default::default())?;
-    let records = summarize(&fs, &sources, &analysis, &region, &AAPCS)?;
+    let records = summarize(&fs, &sources, &analysis, &region, &AAPCS, true)?;
     let record = &records[&entry];
     assert_eq!(record.input_types[&0], "ptr -> S0");
     assert_eq!(record.shapes, ["S0 recursive { +0 bv32 R:ptr -> S0; }"]);

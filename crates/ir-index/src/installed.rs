@@ -251,7 +251,7 @@ impl FunctionSummary {
             for (i,arm) in p.origin.chain.iter().enumerate() {
                 let row = lookup(arm.owner).ok_or("missing installed return wrapper")?;
                 let block = *arm.route.last().ok_or("empty return route")?;
-                if row.failure.is_some() || row.declared || row.unmodeled_here || row.proved_receipt || row.static_only_reads()
+                if row.failure.is_some() || row.declared || row.unmodeled_here || row.proved_receipt || row.unbound_static_reads()
                     || arm.route.iter().chain(arm.null.iter().chain(&arm.reloads).flatten())
                         .chain(arm.alternatives.iter().flat_map(|(r,_)| r)).any(|&b| b >= row.blocks) {
                     return Err(format!("invalid installed return arm in {}",row.entry));

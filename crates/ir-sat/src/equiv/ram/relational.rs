@@ -23,7 +23,7 @@ pub fn register_widths(fs: [&Function; 2]) -> Result<BTreeMap<RegId, Width>, Str
     Ok(bank)
 }
 
-fn engine(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Engine, String> {
+fn engine<'a>(fs: [&Function; 2], c: &'a Contract<'a>, limits: RamLimits) -> Result<Engine<'a>, String> {
     let mut bank = register_widths(fs)?;
     for (&id, &width) in &c.entry_widths {
         if bank.insert(id, width).is_some_and(|w| w != width) {
@@ -65,6 +65,11 @@ fn engine(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Engine,
             let canonical = canonical_interval(s, lo, top);
             e.domain = s.and2(e.domain, canonical);
         }
+        // Reserve the entire disjointness scan before building any span
+        // constraints. A truncated conjunction would weaken the stack contract.
+        if c.sides.iter().map(Side::span_count).sum::<usize>() > SEGMENT_WORK {
+            return Err("stack disjointness work budget exhausted".into());
+        }
         for (start, end) in c.sides.iter().flat_map(Side::ranges) {
             let start = s.bv_u64(start, 64);
             let end = s.bv_u64(end, 64);
@@ -72,6 +77,7 @@ fn engine(fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Engine,
             let above = s.bvult(end, lo);
             let outside = s.or2(below, above);
             e.domain = s.and2(e.domain, outside);
+            if s.over_limit() { return Err("solver term budget exhausted".into()); }
         }
         if solve(s, &[e.domain])?.is_none() { return Err("contract: empty stack domain".into()); }
     }
@@ -87,8 +93,8 @@ fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, String> 
     }
 }
 
-impl Engine {
-    fn pair(&mut self, fs: [&Function; 2], c: &Contract, limits: RamLimits, cuts: Option<[usize; 2]>,
+impl<'a> Engine<'a> {
+    fn pair(&mut self, fs: [&Function; 2], c: &'a Contract<'a>, limits: RamLimits, cuts: Option<[usize; 2]>,
         starts: [Option<State>; 2]) -> Result<[Summary; 2], String> {
         let mut run = |i: usize, start| {
             let mut out = self.segment(fs[i], limits, cuts.map(|h| h[i]), start, Some(&c.sides[i]))?;

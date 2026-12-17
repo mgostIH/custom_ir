@@ -4,7 +4,7 @@ set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/.."
 
 # Run independent test binaries concurrently. The index selection keeps the
-# entire semantic and reuse matrices but omits isolated archive-size stress.
+# entire semantic, indirect_tables and reuse matrices but omits isolated archive-size stress.
 analysis=
 index=
 cleanup() {
@@ -35,8 +35,11 @@ analysis=
 trap - INT TERM EXIT
 [ "$status" = 0 ] || exit "$status"
 cargo test --locked -p ir-cli --lib -- query_pc_selectors_round_trip immutable_boot_table_is_conditional
-cargo test --locked -p ir-cli --test audit --test challenge --test inspect --test eval -- \
+cargo test --locked -p ir-cli --test audit --test challenge --test inspect -- \
     blast_sites_respect_context flat_memory_return_hint inspection_and_boot_reject_repeated \
-    option_diagnostics_are_specific thumb_eval_preserves_opaque
-cargo test --locked -p ir-cli --test mcp --test link
+    option_diagnostics_are_specific cartridge_command_selectors
+cargo test --locked -p ir-cli -p ir-sat --test eval --test link --test compare
+# Run the full MCP target (including contract_matrix and binary compare)
+# against the optimized CLI: the relational queries dominate debug runtime.
+cargo test --locked --release -p ir-cli --test mcp
 python3 -B -m unittest discover -s contracts/runtime

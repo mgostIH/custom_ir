@@ -16,6 +16,7 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::Mutex};
 
 use arch_common::{Lifted, Lifter, Window, image_sha1};
 use arch_x86::LONG;
+use crate::image_bytes::ReadonlyPurpose;
 use ir_core::provenance::Address;
 
 const PAGE: u32 = 4096;
@@ -382,11 +383,10 @@ impl Executable {
         }
     }
 
-    pub fn readonly(&self) -> Vec<(u64, &[u8])> {
-        self.memory_spans(self.readonly.iter().copied())
-    }
-
-    pub(crate) fn eval_readonly(&self) -> Vec<(u64, &[u8])> {
+    pub(crate) fn readonly(&self, purpose: ReadonlyPurpose) -> Vec<(u64, &[u8])> {
+        if purpose == ReadonlyPurpose::StaticDispatch || self.import_table.is_empty() {
+            return self.memory_spans(self.readonly.iter().copied());
+        }
         let holes: Vec<_> = self.import_table.iter().map(|import| {
             let rva = (import.slot - self.base) as u32;
             (rva, rva + 8)
@@ -524,7 +524,11 @@ impl Executable {
             if let Some(root) = self.roots.range(at(self.base, rva)..).next() {
                 limit = limit.min(self.rva(root.pc)?);
             }
-            let (end, exit) = arch_x86::win64_leaf(self.backed(boundary, limit - boundary)?, self.base + u64::from(boundary), pc)?;
+            // The forward scan establishes the instruction boundary as well
+            // as the body. Neither part may consume a loader-patched byte.
+            let start = self.base + u64::from(boundary);
+            let (end, exit) = arch_x86::win64_leaf(self.backed(boundary, limit - boundary)?, start, pc)?;
+            if self.overlaps_import_slot(start, (end - start) as usize) { return None; }
             match exit {
                 LeafExit::Return => return entry_end.or(Some(end)),
                 LeafExit::Tail(target) => {
@@ -1259,7 +1263,7 @@ mod tests {
     #[test]
     fn sections_and_loader_mutability() -> Result<(), String> {
         let image = Executable::load(&fixture(true), None)?;
-        let readonly = image.readonly();
+        let readonly = image.readonly(ReadonlyPurpose::StaticDispatch);
         let immutable = |rva: u32| {
             let pc = IMAGE_BASE + u64::from(rva);
             readonly.iter().any(|&(start, bytes)| (start..start + bytes.len() as u64).contains(&pc))
@@ -1297,6 +1301,56 @@ mod tests {
         assert!(error(&bytes, None).contains("raw data exceeds the file"));
     }
 
+    fn executable_iat() -> Result<Executable, String> {
+        use pe_fixture::{CODE, ImportModule, ImportSymbol, PeBuilder};
+        let mut builder = PeBuilder::new(true);
+        builder.imports.push(ImportModule { name:"external.dll", symbols:&[ImportSymbol::Name("visit")] });
+        let mut text = vec![0xcc; 0x40];
+        text[0] = 0xc3;
+        text[0x10..0x12].copy_from_slice(&[0xeb, 0x0c]); // tail to mov
+        text[0x1e..0x20].copy_from_slice(&[0x48, 0xb8]); // mov rax,imm64
+        text[0x20..0x30].fill(0); // IAT slot and terminator
+        text[0x30] = 0xc3;
+        text[0x38] = 0xc3;
+        builder.section(".text", ENTRY_RVA, text.len() as u32, CODE, text);
+        let mut bytes = builder.build();
+        const DIRECTORIES: usize = 0x98 + 112;
+        let descriptor = file_offset(&bytes, u32_at(&bytes, DIRECTORIES + IMPORT * 8));
+        for offset in [descriptor + 16, DIRECTORIES + IAT * 8] {
+            bytes[offset..offset+4].copy_from_slice(&(ENTRY_RVA + 0x20).to_le_bytes());
+        }
+        Executable::load(&bytes, None)
+    }
+
+    #[test]
+    fn leaf_evidence_requires_a_concrete_boundary_body_and_tail_chain() -> Result<(), String> {
+        let mut image = executable_iat()?;
+        image.track_leaf_boundaries();
+        let site = |offset| at(image.base, ENTRY_RVA + offset);
+        assert_eq!(image.leaf_end(site(0)), Some(site(1).pc)); // ends before slot
+        let text = image.backed(ENTRY_RVA, 0x40).expect("fixture code section");
+        for offset in [0x1e, 0x38, 0x10] {
+            // Each is structurally decodable without the loader restriction.
+            assert!(arch_x86::win64_leaf(text, site(0).pc, site(offset).pc).is_some());
+            assert_eq!(image.leaf_end(site(offset)), None, "offset {offset:#x}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn patched_instruction_immediate_is_not_code_in_either_view() -> Result<(), String> {
+        let image = executable_iat()?;
+        let at = at(image.base, ENTRY_RVA + 0x1e);
+        let lifter = analysis_lifter(false);
+        for purpose in [ReadonlyPurpose::StaticDispatch, ReadonlyPurpose::EvalNumeric] {
+            let readonly = image.readonly(purpose);
+            let decoder = crate::inspect::executable::PeDecoder::new(&image, &readonly, &lifter, None)?;
+            let error = decoder.decode(at, at, purpose).expect_err("overlapping instruction");
+            assert!(error.contains("unverified loader bytes"), "{error}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn eager_imports_are_only_immutable_in_static_analysis() -> Result<(), String> {
         const SECTION_TABLE: usize = 0x98 + 0xf0;
@@ -1305,16 +1359,16 @@ mod tests {
             .expect("fixture .rdata section") * 40 + SECTION_TABLE + 36;
         let slot = IMAGE_BASE + u64::from(NAMED_IAT_RVA);
         let readonly_image = Executable::load(&bytes, None)?;
-        assert!(readonly_image.readonly().iter().any(|(start, bytes)| (*start..*start + bytes.len() as u64).contains(&slot)));
+        assert!(readonly_image.readonly(ReadonlyPurpose::StaticDispatch).iter().any(|(start, bytes)| (*start..*start + bytes.len() as u64).contains(&slot)));
         assert!(!readonly_image.immutable_bytes(slot, 8));
-        assert!(readonly_image.eval_readonly().iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
+        assert!(readonly_image.readonly(ReadonlyPurpose::EvalNumeric).iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
         let writable = u32_at(&bytes, flags) | WRITE;
         bytes[flags..flags + 4].copy_from_slice(&writable.to_le_bytes());
         let image = Executable::load(&bytes, None)?;
         assert!(image.readonly.iter().any(|&(start, end)| start == NAMED_IAT_RVA && end == start + 8));
         assert!(!image.readonly.iter().any(|&(start, end)| (start..end).contains(&(NAMED_IAT_RVA + 8))));
         assert!(!image.immutable_bytes(IMAGE_BASE + u64::from(NAMED_IAT_RVA), 8));
-        assert!(image.eval_readonly().iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
+        assert!(image.readonly(ReadonlyPurpose::EvalNumeric).iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
         assert!(image.initial_data_spans().iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
         Ok(())
     }

@@ -47,6 +47,7 @@ pub(super) struct Snapshot {
     pub(super) selectors: Selectors,
     dependencies: Graph,
     static_only: std::collections::BTreeSet<crate::Pc>,
+    barriers: std::collections::BTreeSet<crate::Pc>,
     rows: Vec<Row>,
     slots: Vec<(u64, u16, crate::Pc)>,
     windows: crate::LinkedWindows,
@@ -94,7 +95,7 @@ impl Snapshot {
             header
         };
         if reader.finish() != archive_digest { return Err(invalid("query cache source SHA-256 mismatch")); }
-        let (mut index,query_digest,static_only) = source_metadata.map_err(invalid)?;
+        let (index,query_digest,crate::SplitMarkers { static_only, barriers, mut bodies }) = source_metadata.map_err(invalid)?;
         cache.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; length];
         cache.read_exact(&mut bytes)?;
@@ -107,14 +108,13 @@ impl Snapshot {
         let Directory { header: cache_header, annotations, objects, selectors, dependencies, stats, slots, linked_dispatch } = serde_json::from_slice(json)?;
         dependencies.validate(selectors.body_count()).map_err(invalid)?;
         dependencies.numeric.validate_admission(&index.header).map_err(invalid)?;
-        let certified = dependencies.certificate(&selectors,&objects,&annotations,&stats,&slots) == query_digest;
+        let certified = annotations == index.annotations && objects == index.objects
+            && dependencies.certificate(&selectors,&index,&stats,&slots) == query_digest;
         Index::validate_slots(&slots).map_err(invalid)?;
         if linked_dispatch.iter().any(|t| t.targets.iter().enumerate()
             .any(|(i, &pc)| slots.binary_search(&(t.base, i as u16, pc)).is_err())) {
             return Err(invalid("linked dispatch disagrees with immutable slot directory"));
         }
-        index.annotations = annotations;
-        index.objects = objects;
         index.validate_directory().map_err(invalid)?;
         if version != index.version || cache_header.semantic_contract != index.header.semantic_contract {
             return Err(invalid("query cache directory header disagrees with source archive"));
@@ -122,11 +122,21 @@ impl Snapshot {
         selectors.validate().map_err(invalid)?;
         // Check the reverse closure even for a directory-only query. No
         // transitive decode is needed for an opaque caller's global footprint.
+        let mut witnessed = std::collections::BTreeSet::new();
         for &entry in &static_only {
-            let slot = selectors.body_slot(entry).ok_or_else(|| invalid("missing static-only ELF row"))?;
-            if dependencies.callers(slot).any(|i| !static_only.contains(&selectors.body(dependencies.caller_slot(i)).1)) {
-                return Err(invalid("missing static-only ELF dependency"));
+            let slot = selectors.body_slot(entry).ok_or_else(|| invalid("missing static-only executable row"))?;
+            for i in dependencies.callers(slot) {
+                let caller = selectors.body(dependencies.caller_slot(i)).1;
+                if static_only.contains(&caller) { continue; }
+                if !barriers.contains(&caller) { return Err(invalid("missing static-only executable dependency")); }
+                witnessed.insert(caller);
             }
+        }
+        if witnessed != barriers { return Err(invalid("unwitnessed opaque call boundary")); }
+        if !barriers.is_empty() {
+            crate::validate_static_components(selectors.body_count(),
+                |slot| dependencies.callers(slot).map(|edge| dependencies.caller_slot(edge)),
+                |slot| static_only.contains(&selectors.body(slot).1)).map_err(invalid)?;
         }
         let (rows, extra) = rows.as_chunks::<ROW_ENTRY_LEN>();
         if !extra.is_empty() || rows.len() != selectors.body_count() { return Err(invalid("query directory row count mismatch")); }
@@ -146,8 +156,10 @@ impl Snapshot {
         if !windows.0.is_empty() {
             for i in 0..rows.len() { windows.validate_entry(selectors.body(i).1).map_err(invalid)?; }
         }
+        selectors.validate_sources(&index, &mut bodies).map_err(invalid)?;
+        index.validate_aliases(&windows, |pc| selectors.body_slot(pc).is_some()).map_err(invalid)?;
         let imports = index.objects.iter().filter_map(ObjectName::import_entry).collect();
-        let mut snapshot = Self { index, stats, selectors, dependencies, static_only, rows, slots, windows, imports, cache, archive, archive_digest, certified,
+        let mut snapshot = Self { index, stats, selectors, dependencies, static_only, barriers, rows, slots, windows, imports, cache, archive, archive_digest, certified,
             decoded: BTreeMap::new(), proved: Default::default(), buffer: Vec::new(), full: None };
         snapshot.validate_exports().map_err(invalid)?;
         Ok(snapshot)
@@ -162,7 +174,7 @@ impl Snapshot {
         let images = self.index.header.semantic_contract.linked_exports.iter()
             .map(|lib| lib.sha1.parse::<ir_analysis::model::SourceImage>()).collect::<Result<std::collections::BTreeSet<_>,_>>()?;
         for t in &table.tables { required.extend(t.targets.iter().copied()); }
-        if self.index.header.semantic_contract.admission.elf_views_sha256.is_some() {
+        if self.index.header.semantic_contract.admission.split_views_sha256.is_some() {
             required.extend(table.symbols.iter().filter(|s| s.summary.is_some()).filter_map(|s| s.entry));
         }
         for summary in table.symbols.iter().filter_map(|s| s.summary.as_ref()) {
@@ -267,9 +279,10 @@ impl Snapshot {
                 return Err(invalid("query body identity does not match directory"));
             }
             body.validate_row(&self.index.header).map_err(invalid)?;
-            if self.index.header.semantic_contract.admission.elf_views_sha256.is_some() {
-                if body.static_only_reads() != self.static_only.contains(&body.entry) {
-                    return Err(invalid("query body disagrees with source ELF marker"));
+            if self.index.header.semantic_contract.admission.split_views_sha256.is_some() {
+                if body.static_only_reads() != self.static_only.contains(&body.entry)
+                    || body.opaque_static_calls() != self.barriers.contains(&body.entry) {
+                    return Err(invalid("query body disagrees with source split-view marker"));
                 }
                 body.validate_static_closure(|pc| self.static_only.contains(&pc)).map_err(invalid)?;
             }
@@ -949,7 +962,7 @@ mod tests {
                 flow.stamps.retain(|s| s.table == store.table);
                 flow.sync_preserved_slots();
                 summary.flow = Some(Box::new(flow));
-                filtered.exports = Some(crate::ExportTable { image: (0x1000,0x3000),
+                filtered.exports = Some(crate::ExportTable { image: (0x1000,0x3000), summaries_included: true,
                     tables: vec![crate::DispatchTable { base: store.table, bits: 64, big_endian: false, targets: vec![target] }],
                     symbols: vec![crate::Export { name: Some("factory".into()), ordinal: None, entry: Some(writer),
                         summary: Some(summary), forward: None }] });
@@ -984,8 +997,10 @@ mod tests {
                 dangling.objects[0].base += 16;
                 assert!(dangling.write(Vec::new()).expect_err("dangling binding").to_string().contains("no import record"));
                 write_snapshot(dangling, digest(&archive), &mut File::create(&cache)?)?;
+                // The source still has a valid import. The cache's redirected
+                // import now fails the source projection check at open.
                 let error = WorkspaceSession::open_with_cache(&source, &cache).err().expect("dangling cached binding");
-                assert!(error.contains("no import record"), "{error}");
+                assert!(error.contains("selector names disagree with source archive"), "{error}");
             }
             if linked {
                 for mutation in 0..5 {
@@ -1102,8 +1117,13 @@ mod tests {
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
         // The archive admits exports before the independent witness record.
-        let reordered = std::str::from_utf8(&archive)?.replace(r#"{"kind":"linked_dispatch"#,
-            "{\"kind\":\"exports\",\"image\":[4096,8192],\"symbols\":0,\"tables\":[]}\n{\"kind\":\"linked_dispatch");
+        let mut exporting = index.clone();
+        exporting.exports = Some(crate::ExportTable {
+            image: (4096, 8192), summaries_included: false, symbols: vec![], tables: vec![],
+        });
+        let reordered = std::str::from_utf8(&archive)?.replace(&index.query_digest(1)?, &exporting.query_digest(1)?)
+            .replace(r#"{"kind":"linked_dispatch"#,
+            "{\"kind\":\"exports\",\"image\":[4096,8192],\"summaries_included\":false,\"symbols\":0,\"tables\":[]}\n{\"kind\":\"linked_dispatch");
         let reordered_path = dir.path().join("reordered");
         std::fs::write(&reordered_path,reordered)?;
         WorkspaceSession::write_query_cache(&reordered_path,&cache)?;

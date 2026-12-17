@@ -161,12 +161,18 @@ impl PcSelector {
         Some(Self { pc: parse_address(address)?, context })
     }
 
+    /// An explicit coordinate after `@` wins over a literal symbol.
+    /// Bare numeric suffixes can instead be part of a decorated name.
+    pub fn explicit_coordinate(coord: &str) -> bool {
+        coord.starts_with("0x") || coord.starts_with("0X") || coord.contains("/ctx")
+    }
+
     /// Recognize the coordinate part of a name@PC or literal before any
     /// symbol lookup. Malformed coordinates must not become substring queries.
     pub fn function(value: &str) -> Result<Option<Self>, String> {
         let coord = value.rsplit_once('@').map_or(value, |(_, pc)| pc);
         let unsigned = coord.strip_prefix(['+', '-']).unwrap_or(coord);
-        let shaped = coord.contains("/ctx") || unsigned.starts_with("0x") || unsigned.starts_with("0X")
+        let shaped = Self::explicit_coordinate(unsigned)
             || (unsigned != coord || coord.starts_with(|c: char| c.is_ascii_digit()))
                 && !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_hexdigit());
         if !shaped { return Ok(None); }

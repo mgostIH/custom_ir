@@ -1034,6 +1034,91 @@ fn force_does_not_override_runtime_sandbox_or_step_budget() {
 }
 
 #[test]
+fn analyst_memory_is_writable_sparse_and_separate_from_snapshots() {
+    let f = Fixture::new(false);
+    let args = ["--symbol", "mutate_initial", "--reg", "rdi=0x403000", "--inspect-mem", "rdi:4",
+        "--mem", "0x403003=EF", "--mem", "0x403000=2a", "--mem", "403001=ab"];
+    let result = f.checked(&args);
+    assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
+    assert_eq!(result["final_regs"]["rax"], "0x2b");
+    assert_eq!(result["inspected_memory"][0]["preview"]["hex"], "2bab");
+    assert_eq!(result["inspected_memory"][0]["truncated"], true);
+    assert_eq!(result["provenance"], "analyst_mem");
+    assert_eq!(result["inputs"]["memory"][0]["initial"]["hex"], "2a");
+    assert!(result["contracts"]["stack_bytes"].as_u64().is_some_and(|size| size > 0));
+    let entry = [&["--entry"][..], &args[1..]].concat();
+    assert_eq!(f.checked(&entry), result);
+    let missing = f.checked(&["--symbol", "mutate_initial", "--mem", "402fff=00", "--mem", "403001=00"]);
+    assert_eq!(missing["verdict"]["kind"], "UnmappedRead", "{missing}");
+    assert_eq!(missing["verdict"]["address"], 0x403000);
+}
+
+#[test]
+fn analyst_memory_rejects_bad_bytes_conflicts_and_reserved_domains() {
+    let f = Fixture::new(false);
+    let reject = |args: &[&str], message: &str| {
+        let run = f.eval(args);
+        let diagnostic = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && diagnostic.contains(message), "{args:?}: {diagnostic}");
+    };
+    for (extra, message) in [
+        (&["--mem", "abc"][..], "ADDR=HEX"),
+        (&["--mem", "wrong=aa"], "hexadecimal guest address"),
+        (&["--mem", "0x+10=aa"], "hexadecimal guest address"),
+        (&["--mem", "+10=aa"], "hexadecimal guest address"),
+        (&["--mem", "-10=aa"], "hexadecimal guest address"),
+        (&["--mem", "0X=aa"], "hexadecimal guest address"),
+        (&["--mem", "123="], "nonempty"),
+        (&["--mem", "123=a"], "byte pairs"),
+        (&["--mem", "123=0g"], "byte pairs"),
+        (&["--mem", "0xfffffffffffffffe=aabb"], "overflows"),
+        (&["--mem", "0x400fff=0001"], "executable code"),
+        (&["--mem", "0x402000=ff"], "immutable-image-bytes"),
+        (&["--mem", "0x403000=ff", "--include-initial-data"], "initial-data-bytes"),
+        (&["--mem", "0x7fff00000000=ff"], "sandbox stack"),
+        (&["--mem", "0x7ffefffffff0=ff"], "return boundary"),
+        (&["--mem", "0x700000000003=ff", "--buf", "rdi=4"], "overlapping memory"),
+        (&["--mem", "0x7100000fffff=ff", "--alloc", "consume"], "sandbox heap"),
+        (&["--mem", "0x9001=ab", "--mem", "9000=0123"], "overlapping --mem"),
+        (&["--mem", "9000=ab", "--mem", "0x9000=ab"], "overlapping --mem"),
+        (&["--entry", "consume"], "--entry or --symbol"),
+        (&["--eval-call-sites", "consume"], "select exactly one"),
+    ] {
+        reject(&[&["--symbol", "consume"][..], extra].concat(), message);
+    }
+    reject(&["--entry", "consume", "--symbol", "consume"], "--entry or --symbol");
+    for flag in ["--snapshot", "--snapshot-id", "--seed", "--eval-call-sites", "--ir"] {
+        reject(&[flag, "unopened", "--mem", "1000=ff"], &format!("--mem cannot be combined with {flag}"));
+    }
+    reject(&["--symbol", "consume", "--ir", "unopened", "--mem", "1000=ff"], "--mem cannot be combined with --ir");
+    reject(&["--mem", "1000=ff"].repeat(257), "at most 256");
+}
+
+#[test]
+fn analyst_memory_respects_cartridge_pointer_width() {
+    let f = Fixture::new(false);
+    let path = f.dir.join("fixture.gba");
+    let mut rom = vec![0; 0xc0];
+    rom.extend([0x70, 0x47]); // bx lr
+    fs::write(&path, rom).expect("fixture ROM");
+    for (mapping, expected) in [("0xffffffff=aabb", "pointer domain"), ("0x080000c0=70", "executable code")] {
+        let run = fixture::invoke(&["eval", "--real", text(&path), "--entry", "0x080000c1", "--mem", mapping]);
+        assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains(expected), "{run:?}");
+    }
+}
+
+#[test]
+fn analyst_memory_runs_emerald_random() {
+    let Some(dir) = std::env::var_os("POKEEMERALD_DIR") else { return; };
+    let run = fixture::invoke(&["eval", "--real", text(Path::new(&dir)), "--symbol", "Random",
+        "--mem", "0x3005d80=01000000", "--mem", "0x20249c0=00000000", "--format", "json"]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let result: Value = serde_json::from_slice(&run.stdout).expect("eval JSON");
+    assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
+    assert_eq!(result["final_regs"]["r0"], "0x41c6");
+}
+
+#[test]
 fn mutable_image_data_requires_explicit_private_copy() {
     let fixture = Fixture::new(false);
     let args = ["--entry", "mutate_initial"];
@@ -1480,6 +1565,30 @@ fn guest_n64_register_and_buffer_budgets_are_separate() {
 }
 
 #[test]
+fn partial_index_names_do_not_shadow_live_functions_or_require_bodies() {
+    let fixture = Fixture::new(true);
+    let expected = fixture.checked(&["--entry", "read_frame", "--reg", "rdi=0x402000"]);
+    fixture.rewrite_index(|archive| {
+        let row = archive.functions.iter().find(|f| f.name == "masked_result").expect("unrelated body");
+        archive.functions = vec![ir_index::FunctionSummary {
+            entry: row.entry, name: "read_frame_helper".into(), ..Default::default()
+        }];
+        assert!(archive.function_aliases.iter().any(|(name, _)| name == "load_frame_alias"));
+    });
+    let index = text(&fixture.index);
+    for symbol in ["read_frame", "load_frame_alias"] {
+        let actual = fixture.checked(&["--index", index, "--entry", symbol, "--reg", "rdi=0x402000"]);
+        assert_eq!(actual["verdict"], expected["verdict"]);
+        assert_eq!(actual["final_regs"], expected["final_regs"]);
+    }
+    let batch = fixture.eval(&["--index", index, "--eval-call-sites", "load_frame_alias"]);
+    assert!(!batch.status.success() && String::from_utf8_lossy(&batch.stderr).contains("missing_function_summary"));
+    fixture.rewrite_index(|archive| archive.functions[0].name = "read_frame".into());
+    let conflict = fixture.eval(&["--index", index, "--entry", "read_frame"]);
+    assert!(!conflict.status.success() && String::from_utf8_lossy(&conflict.stderr).contains("ambiguous function"));
+}
+
+#[test]
 fn forced_target_without_summary_uses_lifted_inputs_and_skips_unknown_arguments() {
     let fixture = Fixture::new(true);
     fixture.rewrite_index(|archive| {
@@ -1729,6 +1838,54 @@ fn trace_snapshot_relocates_pe_image_data() {
 }
 
 #[test]
+fn analyst_memory_rejects_n64_callee_windows_before_and_during_execution() {
+    let fixture = Fixture::new(false);
+    let rom = fixture.dir.join("callee.z64");
+    // A direct callee is admitted even when execution stops before the
+    // call; a computed target first becomes known at runtime.
+    for (call, stop) in [(0x0c00_1084u32, true), (0x0080_f809, false)] {
+        let mut bytes = vec![0; 0x1018];
+        for (offset, word) in [(0, 0x8037_1240u32), (8, 0x8000_4200), (0x1000, call),
+            (0x1008, 0x03e0_0008), (0x1010, 0x03e0_0008)] {
+            bytes[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        fs::write(&rom, bytes).expect("ROM");
+        let mut args = vec!["eval", "--n64", text(&rom), "--entry", "0x80004200", "--reg", "a0=0xffffffff80004210",
+            "--mem", "0xffffffff80004216=aa", "--format", "json"];
+        if stop { args.extend(["--stop-at", "0x80004200"]); }
+        let run = fixture::invoke(&args);
+        assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr)
+            .contains("--mem overlaps N64 executable code at 0xffffffff80004216"), "{run:?}");
+    }
+}
+
+#[test]
+fn analyst_memory_separates_indexed_boot_code_from_adjacent_data() {
+    let fixture = Fixture::new(false);
+    let rom = fixture.dir.join("indexed.z64");
+    let mut bytes = vec![0; 0x1018];
+    for (offset, word) in [(0, 0x8037_1240u32), (8, 0x8000_4200),
+        (0x1000, 0x03e0_0008), (0x1010, 0x03e0_0008)] {
+        bytes[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    fs::write(&rom, bytes).expect("ROM");
+    let index = fixture::invoke(&["n64", "--n64", text(&rom), "--entry", "0x80004210",
+        "--index-all", "--index-out", text(&fixture.index)]);
+    assert!(index.status.success(), "{index:?}");
+    for (region, data) in [("0xffffffff8000420f=aa", true), ("0xffffffff80004210=aa", false)] {
+        let run = fixture::invoke(&["eval", "--n64", text(&rom), "--entry", "0x80004200", "--index", text(&fixture.index),
+            "--mem", region, "--format", "json"]);
+        assert_eq!(run.status.success(), data, "{run:?}");
+        if data {
+            let result: Value = serde_json::from_slice(&run.stdout).expect("verdict");
+            assert_eq!(result["verdict"]["kind"], "Returned", "{result}");
+        } else {
+            assert!(String::from_utf8_lossy(&run.stderr).contains("--mem overlaps N64 executable code"));
+        }
+    }
+}
+
+#[test]
 fn trace_snapshot_n64_uses_only_captured_mutable_boot_ram() {
     let fixture = Fixture::new(false);
     let rom = fixture.dir.join("snapshot.z64");
@@ -1740,6 +1897,17 @@ fn trace_snapshot_n64_uses_only_captured_mutable_boot_ram() {
     }
     let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     fs::write(&rom, bytes).expect("ROM");
+    for (region, valid) in [("0xffffffff8000420c=0000002a", true), ("0xffffffff80004207=00", false)] {
+        let run = fixture::invoke(&["eval", "--n64", text(&rom), "--entry", "0x80004200", "--reg", "a0=0xffffffff80004200",
+            "--mem", region, "--format", "json"]);
+        assert_eq!(run.status.success(), valid, "{run:?}");
+        if valid {
+            let result: Value = serde_json::from_slice(&run.stdout).expect("verdict");
+            assert_eq!(result["final_regs"]["$v0"], "0x2a", "{result}");
+        } else {
+            assert!(String::from_utf8_lossy(&run.stderr).contains("--mem overlaps N64 executable code"));
+        }
+    }
     for (memory, kind) in [(json!([]), "UnmappedRead"), (json!([{
         "addr":"0xffffffff8000420c","bytes_hex":"0000002a","writable":true
     }]), "Returned")] {
@@ -2028,5 +2196,25 @@ fn branch_proof_stops_at_undefined_overflow_read() -> Result<(), Box<dyn std::er
     assert_eq!(report["checked_branches"], 0, "{report}");
     assert_eq!(report["dead_edges"], json!([]));
     assert!(report["skipped"][0][1].as_str().is_some_and(|why| why.contains("0x401158")), "{report}");
+    Ok(())
+}
+
+#[test]
+fn bare_qualified_coordinate_outranks_substring_alias() -> Result<(), Box<dyn std::error::Error>> {
+    let f = Fixture::new(true);
+    let mut target = None;
+    f.rewrite_index(|archive| {
+        let first = archive.functions.iter().find(|r| r.name == "read_frame").expect("read_frame").entry;
+        let second = archive.functions.iter().find(|r| r.name == "masked_result").expect("masked_result").entry;
+        target = Some(first);
+        archive.function_aliases.push(("foo".into(), first));
+        archive.function_aliases.push((format!("foo@{:x}_extra", first.1), second));
+        archive.function_aliases.sort();
+        archive.function_aliases.dedup();
+    });
+    let target = target.expect("target");
+    let query = format!("foo@{:x}", target.1);
+    let got = f.checked(&["--index", text(&f.index), "--symbol", &query, "--reg", "rdi=0x402000"]);
+    assert_eq!(got["entry"], json!([target.0, target.1]), "{got}");
     Ok(())
 }

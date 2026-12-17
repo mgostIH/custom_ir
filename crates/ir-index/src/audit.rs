@@ -256,6 +256,9 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>, numeric_admi
     };
     for f in &index.functions {
         if !selected.is_empty() && !selected.contains(&f.entry) { continue; }
+        // Neither the location nor the local guard is a concrete witness
+        // if discovery could have pruned the CFG using static bindings.
+        if f.static_only_reads() { continue; }
         let bounded_ptr_reads: Vec<(&Access, u64)> = f.accesses.iter().filter_map(|a| {
             if a.write || a.cell || a.stride <= 0 || a.width != default_bits && a.width != native_bits { return None; }
             let form = globals::Form::validate(a).ok()?;

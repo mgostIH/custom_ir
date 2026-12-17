@@ -1492,6 +1492,9 @@ pub struct BuildOptions<'a> {
     /// A stricter immutable image for value analysis. Discovery must report
     /// any substitutions outside it via `Discovery::static_only_reads`.
     pub numeric_readonly: Option<&'a [(u64, &'a [u8])]>,
+    /// A load-bound IAT can certify static dispatch under the loader model,
+    /// not concrete register or scalar facts about the installed addresses.
+    pub pe_loader: Option<crate::PeLoaderModel>,
     /// Loader-provided, relocated initial bytes of mapped writable, non-executable
     /// data. These ranges must be disjoint from `readonly`; they are only used
     /// to corroborate observed callback loads, never as semantic memory.
@@ -1733,7 +1736,7 @@ fn build_once(
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, observed_vptr_stability, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_entries, linked_methods, linked_tables, dispatch_data, numeric_readonly, initial_data, elf_imports, guard_dispatch, initial_thunk, all_image_roots, unrestricted_catalog, data_ranges, memory_regions, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, replay_input, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
+    let BuildOptions { frame_contract, private_stack_values, observed_vptr_stability, sample_memory, delegation, declared, declared_allocators, proved, proved_return_bounds, linked, linked_sources, linked_entries, linked_methods, linked_tables, dispatch_data, numeric_readonly, pe_loader, initial_data, elf_imports, guard_dispatch, initial_thunk, all_image_roots, unrestricted_catalog, data_ranges, memory_regions, boot_memory, object_bases, exports, max_region_nodes, reusable, reuse, replay_input, cache: _, jobs, discover, leaf_vtables, layout_loader } = options;
     if replay_input.is_some() && (reuse.is_some() || reusable.is_none()) {
         return Err("archive replay needs a build fingerprint and no other reuse source".into());
     }
@@ -1820,38 +1823,6 @@ fn build_once(
         .map(|(&a,item)| (a,std::mem::take(&mut item.bounded_returns))).collect();
     let start = Instant::now();
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
-    // Narrow only callers with a concrete request and a verified leaf.
-    // This pass, like the rest of the flow catalog, also runs on SCC replay.
-    let mut extents = BTreeMap::new();
-    for (&entry, item) in addresses.iter().zip(&catalog) {
-        if let Some(body) = &item.flow {
-            for &e in &body.extents { extents.insert((entry, ir_core::ast::RegId(e.register)), e); }
-        }
-    }
-    for (&entry, (summary, _)) in linked.into_iter().flatten() {
-        if linked_source(entry).is_none() { continue; }
-        if let Some(flow) = &summary.flow {
-            for &e in &flow.extents {
-                if e.alias.is_none_or(|r| abi.results.contains(&ir_core::ast::RegId(r))) {
-                    extents.insert((entry, ir_core::ast::RegId(e.register)), e);
-                }
-            }
-        }
-    }
-    for (&entry, item) in addresses.iter().zip(&mut catalog) {
-        if !item.flow.as_ref().is_some_and(|body| body.requests.iter().any(|k| extents.contains_key(k))) { continue; }
-        let (body, sources) = match item.canonical.as_ref().and_then(|stored| cache.artifact(stored)) {
-            Some(artifact) => artifact,
-            None => {
-                cache.profile.reloads += 1;
-                reload_uncached(entry, item, &mut load)?
-            }
-        };
-        if let Some(sources) = sources {
-            item.set_flow(ir_analysis::codeptr::flow::collect_with_dispatch(&body, abi, frame_contract, &sources,
-                &|callee, reg| extents.get(&(callee, reg)).copied(), guard_dispatch));
-        }
-    }
     let trampolines: BTreeMap<Address, ir_analysis::codeptr::Trampoline> = addresses.iter().zip(&catalog)
         .filter_map(|(&a, item)| Some((a, item.trampoline.clone()?))).collect();
     let known_entry = |a: Address| indices.contains_key(&a) && !rejected_seeds.contains(&a);
@@ -2009,19 +1980,54 @@ fn build_once(
     let component_callees: Vec<BTreeSet<usize>> = components.iter().enumerate().map(|(id, members)| {
         members.iter().flat_map(|&i| &edges[i]).map(|&j| component[j]).filter(|&c| c != id).collect()
     }).collect();
-    // Static dispatch can already have folded a load (or pruned a branch)
-    // before region analysis. Such an SCC and its reverse dependency cone
-    // may still supply dispatch evidence, never numeric premises.
+    // A folded load or branch can affect any member of a recursive group.
+    // PE callers can analyze an ordinary direct call across this boundary
+    // as opaque (below). A trampoline substitution is not an ordinary call;
+    // retain the dependency there, and in the unbound ELF dispatch model.
     let mut static_only = Vec::new();
     if numeric.is_some() {
         static_only.reserve_exact(components.len());
         for (members, callees) in components.iter().zip(&component_callees) {
             let tainted = members.iter().any(|&i| catalog[i].static_only_reads)
-                || callees.iter().any(|&callee| static_only[callee]);
+                || (pe_loader.is_none() || members.iter().any(|&i| !through[i].is_empty()))
+                    && callees.iter().any(|&callee| static_only[callee]);
             static_only.push(tainted);
         }
     }
     let numeric_safe = |id: usize| !static_only.get(id).copied().unwrap_or(false);
+    // Narrow only callers with a concrete request and a verified leaf.
+    // This pass, like the rest of the flow catalog, also runs on SCC replay.
+    let mut extents = BTreeMap::new();
+    for ((&entry, item), &id) in addresses.iter().zip(&catalog).zip(&component) {
+        if !numeric_safe(id) { continue; }
+        if let Some(body) = &item.flow {
+            for &e in &body.extents { extents.insert((entry, ir_core::ast::RegId(e.register)), e); }
+        }
+    }
+    for (&entry, (summary, _)) in linked.into_iter().flatten() {
+        if linked_source(entry).is_none() { continue; }
+        if let Some(flow) = &summary.flow {
+            for &e in &flow.extents {
+                if e.alias.is_none_or(|r| abi.results.contains(&ir_core::ast::RegId(r))) {
+                    extents.insert((entry, ir_core::ast::RegId(e.register)), e);
+                }
+            }
+        }
+    }
+    for (&entry, item) in addresses.iter().zip(&mut catalog) {
+        if !item.flow.as_ref().is_some_and(|body| body.requests.iter().any(|k| extents.contains_key(k))) { continue; }
+        let (body, sources) = match item.canonical.as_ref().and_then(|stored| cache.artifact(stored)) {
+            Some(artifact) => artifact,
+            None => {
+                cache.profile.reloads += 1;
+                reload_uncached(entry, item, &mut load)?
+            }
+        };
+        if let Some(sources) = sources {
+            item.set_flow(ir_analysis::codeptr::flow::collect_with_dispatch(&body, abi, frame_contract, &sources,
+                &|callee, reg| extents.get(&(callee, reg)).copied(), guard_dispatch));
+        }
+    }
     let linked_declares = |target| linked.and_then(|bound| bound.get(target))
         .is_some_and(|(summary, _)| summary.uses_declared_contract());
     let declares = declared.is_some_and(|bodies| !bodies.is_empty())
@@ -2150,11 +2156,21 @@ fn build_once(
         }
         None => Vec::new(),
     };
-    // Failed members can retain direct edges too. Mark the entire reverse
-    // cone before replay or analysis, independently of summary success.
+    // Failure removes unsourced canonical calls. Only retained machine
+    // edges can witness a boundary in a failed row, including on replay.
+    let failed_boundary = |item: &CatalogEntry| item.edges.iter().any(|e| e.wire.kind.is_direct()
+        && indices.get(&e.wire.target.into()).is_some_and(|&j| !numeric_safe(component[j])));
     for (members, &tainted) in components.iter().zip(&static_only) {
         if tainted {
-            for &i in members { catalog[i].wire.diagnostics.push(crate::STATIC_ONLY_READS.into()); }
+            let marker = if pe_loader.is_some() { crate::BOUND_DISPATCH_READS } else { crate::STATIC_ONLY_READS };
+            for &i in members { catalog[i].wire.diagnostics.push(marker.into()); }
+        } else if pe_loader.is_some() {
+            for &i in members {
+                if edges[i].iter().any(|&j| !numeric_safe(component[j]))
+                    && (catalog[i].wire.failure.is_none() || failed_boundary(&catalog[i])) {
+                    catalog[i].wire.diagnostics.push(crate::OPAQUE_STATIC_CALLS.into());
+                }
+            }
         }
     }
     // Every component's digest in analysis order, failed ones too: two
@@ -2195,7 +2211,9 @@ fn build_once(
                     return Err(Miss::Unavailable);
                 }
                 let record = record.compare(inputs, digest)?;
-                if record.members.iter().any(|m| m.row.static_only_reads() == numeric_safe(id)) {
+                if record.members.iter().zip(&ordered).any(|(m, &i)| m.row.static_only_reads() == numeric_safe(id)
+                    || m.row.opaque_static_calls() != (catalog[i].wire.opaque_static_calls()
+                        && (m.row.failure.is_none() || failed_boundary(&catalog[i])))) {
                     return Err(Miss::GlobalEvidence);
                 }
                 // Without a width model we cannot certify cached arguments.
@@ -2400,7 +2418,12 @@ fn build_once(
             let own: BTreeSet<Address> = members.iter().map(|&i| addresses[i]).collect();
             let callees: BTreeSet<Address> = members.iter()
                 .flat_map(|&i| edges[i].iter().map(|&j| addresses[j]).chain(st.catalog[i].direct.iter().map(|&(_, a)| a)))
-                .filter(|a| !own.contains(a))
+                // One shared deny-list for type / numeric schemes, generic
+                // effects and all specialized footprint variants. Omission
+                // uses the ordinary ABI-only unknown-call transfer, never a
+                // summary inferred from the static view (even for replay).
+                .filter(|a| !own.contains(a) && (!numeric_safe || static_only.is_empty()
+                    || indices.get(a).is_none_or(|&i| !static_only[component[i]])))
                 .collect();
             fn published_for<V>(map: &BTreeMap<Address, Arc<V>>, wanted: &BTreeSet<Address>) -> Vec<(Address, Arc<V>)> {
                 wanted.iter().filter_map(|a| Some((*a, Arc::clone(map.get(a)?)))).collect()
@@ -2499,7 +2522,7 @@ fn build_once(
                     let records = effects::summarize_region_with_variants(fs, &analysis, abi, &*imports, Some(&footprint_variants),
                         &transfers, sources, delegation)
                         .and_then(|mut region| {
-                        let mut records = record::summarize(fs, sources, &analysis, &region, abi)?;
+                        let mut records = record::summarize(fs, sources, &analysis, &region, abi, numeric_safe)?;
                         let effects = &mut region.effects;
                         // Finish every fallible step before writing rows or accumulating caller evidence.
                         if !fs.keys().eq(records.keys()) {
@@ -2533,7 +2556,7 @@ fn build_once(
                                 let uses = scc_uses.entry(callee).or_default();
                                 // Evidence resting on another image's summary has no
                                 // premise the callee's row can state: it is withheld.
-                                if effect.linked {
+                                if effect.linked && numeric_safe {
                                     uses.incomplete = true;
                                     continue;
                                 }
@@ -2617,6 +2640,16 @@ fn build_once(
                             summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
                             summary.local_unresolved = item.wire.local_unresolved;
                             summary.call_observations = observations;
+                            if item.wire.opaque_static_calls() {
+                                // Structural edges survive pruning and body replacement. The
+                                // published row must describe the boundary even when the solver
+                                // never reached the call and produced no open-call effect.
+                                summary.effects.unknown_call = true;
+                                summary.effects.unknown_read = true;
+                                summary.effects.unknown_write = true;
+                                summary.effects.host_observer = true;
+                                summary.out_writes.clear();
+                            }
                             if numeric_safe {
                                 summary.return_range = crate::ReturnRange::project(&summary, abi);
                             } else {
@@ -2853,6 +2886,9 @@ fn build_once(
             for (i, error) in failed {
                 let item = &mut st.catalog[i];
                 item.failed(error);
+                if item.wire.opaque_static_calls() && !failed_boundary(item) {
+                    item.wire.diagnostics.retain(|d| d != crate::OPAQUE_STATIC_CALLS);
+                }
                 for &(_, target) in &item.direct {
                     st.scc_uses.entry(target).or_default().incomplete = true;
                 }
@@ -3053,7 +3089,7 @@ fn build_once(
     };
     let mut joined = codeptr::join(boot_memory, &collected, &evaluations, &known_entry, &known_entry_pc, image,
         &|a| premises(&catalog, a), linked_tables, leaf_vtables, initial_data);
-    if !static_only.is_empty() {
+    if pe_loader.is_none() && !static_only.is_empty() {
         joined.restrict_static_only(|a| !numeric_safe(component[indices[&a]]));
     }
     // Close global footprints before ownership decisions, after freezing

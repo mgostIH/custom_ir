@@ -77,8 +77,10 @@ pub struct Index {
     /// Schema of a read snapshot, or zero for an in-memory build. Writing
     /// always uses [`CURRENT_SCHEMA_VERSION`].
     pub version: u32,
-    /// What this image exports to others, with summaries for linking (V14,
-    /// `--index-exports`).
+    /// Additional text symbols for presentation only, sorted by name and PC.
+    /// These are neither external entry points nor library bindings.
+    pub function_aliases: Vec<(String, Pc)>,
+    /// Genuine image exports, optionally with summaries for linking.
     pub exports: Option<ExportTable>,
     /// Validated dependency layouts used by this index's re-exports or dispatch sites.
     pub linked_dispatch: Vec<DispatchTable>,
@@ -990,9 +992,9 @@ pub struct DispatchSlot {
 }
 
 impl DispatchSlot {
-    /// The table a slot address belongs to.
-    pub fn table(&self, slot: u64) -> u64 {
-        slot.wrapping_add_signed(self.offset.wrapping_neg())
+    /// The table a slot address belongs to, if the placement does not wrap.
+    pub fn table(&self, slot: u64) -> Option<u64> {
+        slot.checked_sub_signed(self.offset)
     }
 }
 
@@ -1169,33 +1171,90 @@ mod ports {
     }
 }
 
-// V25 carries analysis limitations in the row diagnostics. This one applies
+// V26 carries analysis limitations in the row diagnostics. This one applies
 // to the entire SCC and its callers, not just the instruction doing the load.
-const STATIC_ONLY_READS: &str = "static-only ELF reads: register transfers and semantic exports withheld";
+const STATIC_ONLY_READS: &str = "static-only executable reads: register transfers and semantic exports withheld";
+const BOUND_DISPATCH_READS: &str = "load-bound dispatch only: register transfers and semantic exports withheld";
+const OPAQUE_STATIC_CALLS: &str = "load-bound callees analyzed as opaque ABI calls";
+
+fn static_marker(d: &str) -> bool { matches!(d, STATIC_ONLY_READS | BOUND_DISPATCH_READS) }
+
+/// QIDX v10 projects these claims from source records, not the cache.
+/// Each opaque boundary must be witnessed by a restricted callee.
+#[derive(Default)]
+struct SplitMarkers {
+    bodies: Vec<(Pc, String)>,
+    static_only: BTreeSet<Pc>,
+    barriers: BTreeSet<Pc>,
+}
+
+// Opaque summaries cut dependencies only *between* regions. A direct-call
+// cycle is solved jointly and therefore cannot contain both kinds of rows.
+// Transposing the graph (as in QIDX's caller directory) preserves SCCs.
+fn validate_static_components<I: Iterator<Item = usize>>(count: usize,
+    adjacent: impl Fn(usize) -> I, restricted: impl Fn(usize) -> bool) -> Result<(), String> {
+    let edges: Vec<Vec<_>> = (0..count).map(|i| adjacent(i).collect()).collect();
+    for members in ir_analysis::module::components::callee_first(&edges) {
+        if let [first, rest @ ..] = members.as_slice() && !rest.is_empty()
+            && rest.iter().any(|&i| restricted(i) != restricted(*first)) {
+            return Err("mixed static-only and numeric rows in a recursive component".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_boundary(entry: Pc, failed: bool, effects: &EffectFlags) -> Result<(), String> {
+    if !failed && !(effects.unknown_call && effects.unknown_read && effects.unknown_write && effects.host_observer) {
+        return Err(format!("non-opaque effects at split-view boundary {entry}"));
+    }
+    Ok(())
+}
+
+fn validate_markers(diagnostics: &[String], semantic: &SemanticContract) -> Result<(), String> {
+    let mut markers = diagnostics.iter().map(String::as_str).filter(|&d| static_marker(d) || d == OPAQUE_STATIC_CALLS);
+    if let Some(marker) = markers.next() && (semantic.admission.split_views_sha256.is_none() || markers.next().is_some()
+        || marker != STATIC_ONLY_READS && !matches!(semantic.placement, ImagePlacement::Pe32Plus { .. })) {
+        return Err("inconsistent split-view analysis markers".into());
+    }
+    Ok(())
+}
 
 impl FunctionSummary {
     /// Static dispatch analysis folded a word absent from the concrete image,
     /// here or in a dependency. The row cannot certify register dataflow.
     pub fn static_only_reads(&self) -> bool {
+        self.diagnostics.iter().any(|d| static_marker(d))
+    }
+
+    /// Some loaders do not establish stable bindings even for dispatch.
+    /// Those rows can only contribute candidates, not exclusions or flow.
+    fn unbound_static_reads(&self) -> bool {
         self.diagnostics.iter().any(|d| d == STATIC_ONLY_READS)
     }
 
     fn validate_static_only<'a>(&self, calls: impl Iterator<Item=&'a CallEdge>) -> Result<(), String> {
-        if self.static_only_reads() && (self.return_range.is_some() || !self.returns.is_empty()
+        if self.opaque_static_calls() { validate_boundary(self.entry, self.failure.is_some(), &self.effects)?; }
+        if !self.static_only_reads() { return Ok(()); }
+        let unbound = self.unbound_static_reads();
+        if self.return_range.is_some() || !self.returns.is_empty() || !self.out_writes.is_empty()
             || self.returns_mode.is_some() || !self.return_origins.is_empty() || !self.return_remainders.is_empty()
             || !self.remainder_uses.is_empty() || !self.preserved.is_empty() || !self.must_write_regs.is_empty()
             || self.call_observations.iter().any(|o| o.3.is_some()) || !self.call_facts.computed.is_empty()
-            || self.indirect_sites.iter().flatten().any(|s| s.completeness == Completeness::Exhaustive
+            || unbound && self.indirect_sites.iter().flatten().any(|s| s.completeness == Completeness::Exhaustive
                 || s.evidence.receiver_scan.is_some())
-            || calls.into_iter().any(|e| !e.args.is_empty() || e.reads.is_some() || e.kind.exhaustive())) {
-            return Err(format!("invalid proof from static-only ELF reads at {}", self.entry));
+            || calls.into_iter().any(|e| !e.args.is_empty() || e.reads.is_some() || unbound && e.kind.exhaustive()) {
+            return Err(format!("invalid proof from static-only executable reads at {}", self.entry));
         }
         Ok(())
     }
 
+    fn opaque_static_calls(&self) -> bool {
+        self.diagnostics.iter().any(|d| d == OPAQUE_STATIC_CALLS)
+    }
+
     fn validate_static_closure(&self, marked: impl Fn(Pc) -> bool) -> Result<(), String> {
-        if !self.static_only_reads() && self.global_callees().any(marked) {
-            return Err(format!("missing static-only ELF dependency at {}", self.entry));
+        if !self.static_only_reads() && self.global_callees().any(marked) != self.opaque_static_calls() {
+            return Err(format!("missing static-only executable dependency at {}", self.entry));
         }
         Ok(())
     }
@@ -1720,7 +1779,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 25;
+pub const CURRENT_SCHEMA_VERSION: u32 = 26;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
@@ -1742,12 +1801,13 @@ const TRAILER_ALLOWANCE: usize = 8 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Record<H, A, O, F, E, C, D, P> {
+enum Record<H, A, O, F, E, C, D, P, N = String> {
     Header { version: u32, header: H, annotations: A, query_digest: String },
     Object { data: O },
     Function { data: F },
+    FunctionAlias { name: N, entry: Pc },
     /// Image range and immutable dispatch table prefixes, followed by its symbols.
-    Exports { image: (u64, u64), symbols: usize, tables: D },
+    Exports { image: (u64, u64), summaries_included: bool, symbols: usize, tables: D },
     LinkedDispatch { tables: D, entries: P },
     /// One exported symbol (V14), after the `exports` head.
     Export { data: E },
@@ -1768,13 +1828,15 @@ enum Record<H, A, O, F, E, C, D, P> {
     },
 }
 
-/// What an image exports to other images (V14, `--index-exports`).
+/// Image exports. Only an explicit summary build is eligible for linking.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportTable {
     /// The image's own addresses `[start, end)`: an importer moves these
     /// to a window of its own.
     pub image: (u64, u64),
+    /// `--index-exports` was requested, even if some or all exports lack summaries.
+    pub summaries_included: bool,
     /// Sorted by name, then ordinal.
     pub symbols: Vec<Export>,
     /// Bounded and sorted by starting address; windows also admit re-exports
@@ -1844,6 +1906,9 @@ impl ExportTable {
     }
 
     fn validate(&self, entries: &BTreeMap<Pc, &FunctionSummary>, linked: &[DispatchTable], header: &Header) -> Result<(), String> {
+        if !self.summaries_included && (!self.tables.is_empty() || self.symbols.iter().any(|e| e.summary.is_some())) {
+            return Err("names-only export table carries summaries or dispatch tables".into());
+        }
         let conservative = header.semantic_contract.assumptions.conservative_host_observations();
         let (start, end) = self.image;
         if start >= end {
@@ -1882,10 +1947,13 @@ impl ExportTable {
                 return Err(format!("export {:?}/{:?}: needs a name or ordinal, and at most one function or forwarder", export.name, export.ordinal));
             }
             if let Some(summary) = &export.summary {
-                if header.semantic_contract.admission.elf_views_sha256.is_some() {
-                    let row = export.entry.and_then(|entry| entries.get(&entry)).ok_or("missing split ELF export row")?;
-                    if row.static_only_reads() && query::register_model(header).is_none_or(|(_,abi)| !summary.is_dispatch_only(abi)) {
-                        return Err(format!("semantic export from static-only ELF reads at {}", row.entry));
+                if header.semantic_contract.admission.split_views_sha256.is_some() {
+                    let row = export.entry.and_then(|entry| entries.get(&entry)).ok_or("missing split executable export row")?;
+                    if row.static_only_reads() && query::register_model(header).is_none_or(|(_,abi)| {
+                        if row.unbound_static_reads() { !summary.is_dispatch_only(abi) }
+                        else { !summary.is_opaque_binding(abi, row.declared) }
+                    }) {
+                        return Err(format!("semantic export from static-only executable reads at {}", row.entry));
                     }
                 }
                 summary.validate()?;
@@ -1920,7 +1988,7 @@ impl ExportTable {
 }
 
 type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::archive::Owned, Vec<DispatchTable>, Vec<Pc>>;
-type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, whole::archive::Borrowed<'a>, &'a [DispatchTable], &'a [Pc]>;
+type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, whole::archive::Borrowed<'a>, &'a [DispatchTable], &'a [Pc], &'a str>;
 
 // Canonical data rows already identify their type before the payload. Decode
 // directly into it instead of building serde's internally tagged content tree.
@@ -2296,6 +2364,7 @@ impl Index {
             objects: self.objects.clone(),
             annotations: self.annotations.clone(),
             version: self.version,
+            function_aliases: self.function_aliases.clone(),
             exports: self.exports.clone(),
             linked_dispatch: self.linked_dispatch.clone(),
             linked_dispatch_entries: self.linked_dispatch_entries.clone(),
@@ -2321,7 +2390,7 @@ impl Index {
         let (selectors,ordinals) = query::workspace::Selectors::build(self);
         let mut stats = Vec::new();
         self.query("--stats", None, &mut stats)?;
-        Ok(query::dependencies::Graph::build_with_jobs(self,&ordinals,jobs).certificate(&selectors,&self.objects,&self.annotations,
+        Ok(query::dependencies::Graph::build_with_jobs(self,&ordinals,jobs).certificate(&selectors,self,
             std::str::from_utf8(&stats).expect("stats are UTF-8"), &self.slot_inventory()))
     }
 
@@ -2335,7 +2404,8 @@ impl Index {
             (table.components.len() + 1).saturating_add(table.leaf.as_ref().map_or(0, |leaf| leaf.components.len() + 1))
         });
         let linked = usize::from(!self.linked_dispatch.is_empty());
-        let mut count = self.functions.len().saturating_add(self.objects.len()).saturating_add(exports).saturating_add(components).saturating_add(linked);
+        let mut count = self.functions.len().saturating_add(self.objects.len()).saturating_add(self.function_aliases.len())
+            .saturating_add(exports).saturating_add(components).saturating_add(linked);
         if count > MAX_INDEX_RECORDS - 2 {
             return Err("index exceeds total record limit".into());
         }
@@ -2356,6 +2426,9 @@ impl Index {
         for data in objects {
             record(&mut out, &mut buffer, &mut remaining, Record::Object { data })?;
         }
+        for (name, entry) in &self.function_aliases {
+            record(&mut out, &mut buffer, &mut remaining, Record::FunctionAlias { name, entry: *entry })?;
+        }
         for &data in &functions {
             let mut row = Cow::Borrowed(data);
             if was_fitted && data.delegation_truncated && !fits_record(data) {
@@ -2371,7 +2444,9 @@ impl Index {
         }
         let mut shared_exports = BTreeMap::new();
         if let Some(table) = &self.exports {
-            record(&mut out, &mut buffer, &mut remaining, Record::Exports { image: table.image, symbols: table.symbols.len(), tables: &table.tables })?;
+            record(&mut out, &mut buffer, &mut remaining, Record::Exports {
+                image: table.image, summaries_included: table.summaries_included, symbols: table.symbols.len(), tables: &table.tables,
+            })?;
             for (i, data) in table.symbols.iter().enumerate() {
                 // Structure is optional: don't discard a linkable ABI/effect
                 // summary merely because its additional graph exceeded the cap.
@@ -2380,7 +2455,7 @@ impl Index {
                     serde_json::to_vec(&row).is_ok_and(|bytes| bytes.len() < MAX_RECORD_BYTES)
                 };
                 let mut smaller;
-                let data = if fits(data) {
+                let data = if data.summary.is_none() || fits(data) {
                     if self.reuse.is_some() && let (Some(entry), Some(summary)) = (data.entry, &data.summary) {
                         shared_exports.insert(entry, (i, summary));
                     }
@@ -2447,18 +2522,24 @@ impl Index {
         }
     }
 
-    /// QIDX v10 has slot claims but no independent code witnesses or ELF
-    /// markers. Project just the latter from split-image function records.
-    fn read_metadata(mut input: impl BufRead) -> Result<(Self, String, BTreeSet<Pc>), String> {
+    /// Project source markers for the reverse dependency check without
+    /// deserializing unrelated code, numeric evidence or replay records.
+    fn read_metadata(mut input: impl BufRead) -> Result<(Self, String, SplitMarkers), String> {
         use serde::de::IgnoredAny;
         #[derive(Deserialize)]
         struct Marker {
             entry: Pc,
+            name: String,
+            failure: Option<IgnoredAny>,
+            #[serde(default)]
+            effects: EffectFlags,
+            #[serde(default)]
+            out_writes: Vec<IgnoredAny>,
             #[serde(default, with = "compact::diagnostics")]
             diagnostics: Vec<String>,
         }
-        type Metadata = Record<Header, IgnoredAny, IgnoredAny, Option<Marker>, Export, IgnoredAny, Vec<DispatchTable>, Vec<Pc>>;
-        fn metadata<const SPLIT: bool>(bytes: &[u8]) -> serde_json::Result<Metadata> {
+        type Metadata = Record<Header, Annotations, ObjectName, Option<Marker>, Export, IgnoredAny, Vec<DispatchTable>, Vec<Pc>>;
+        fn metadata(bytes: &[u8]) -> serde_json::Result<Metadata> {
             // Avoid buffering the large function and replay payloads. Never
             // skip an export record, including noncanonical JSON spellings.
             #[derive(Deserialize)]
@@ -2466,23 +2547,24 @@ impl Index {
             #[derive(Deserialize)]
             struct Function { data: Marker }
             let function = || Ok(Record::Function { data: Some(serde_json::from_slice::<Function>(bytes)?.data) });
-            if SPLIT && bytes.starts_with(br#"{"kind":"function","#) { return function(); }
+            // The header cannot authorize skipping this check: removing a
+            // split digest must not hide restrictions still present on rows.
+            if bytes.starts_with(br#"{"kind":"function","#) { return function(); }
             match serde_json::from_slice::<Envelope<'_>>(bytes)?.kind.as_ref() {
-                "function" if SPLIT => function(),
-                "function" | "component" | "component_part" | "object" | "reuse" => Ok(Record::Function { data: None }),
+                "function" => function(),
+                "component" | "component_part" | "reuse" => Ok(Record::Function { data: None }),
                 _ => serde_json::from_slice(bytes),
             }
         }
-        fn first(input: impl BufRead) -> Result<(Index, String, BTreeSet<Pc>), String> {
+        fn first(input: impl BufRead) -> Result<(Index, String, SplitMarkers), String> {
             let mut rows = Records::<_,Metadata>::new(input);
-            rows.parse = metadata::<false>;
-            let Some((Record::Header { version, header, query_digest: proof, .. }, _)) = rows.next()? else {
+            rows.parse = metadata;
+            let Some((Record::Header { version, header, annotations, query_digest: proof }, _)) = rows.next()? else {
                 return Err("missing index header".into());
             };
             check_schema_version(version)?;
-            if header.semantic_contract.admission.elf_views_sha256.is_some() { rows.parse = metadata::<true>; }
-            let mut marked = BTreeSet::new();
-            let mut index = Index { version, header, ..Default::default() };
+            let mut marked = SplitMarkers::default();
+            let mut index = Index { version, header, annotations, ..Default::default() };
             let mut count = 0;
             loop {
                 let (r,_) = rows.next()?.ok_or("missing index trailer")?;
@@ -2493,10 +2575,11 @@ impl Index {
                         index.linked_dispatch = tables;
                         index.linked_dispatch_entries = entries;
                     }
-                    Record::Exports { image, symbols, tables } => {
+                    Record::FunctionAlias { name, entry } => index.function_aliases.push((name, entry)),
+                    Record::Exports { image, summaries_included, symbols, tables } => {
                         if index.exports.is_some() { return Err("index carries two export tables".into()); }
                         count = symbols;
-                        index.exports = Some(ExportTable { image, symbols: Vec::new(), tables });
+                        index.exports = Some(ExportTable { image, summaries_included, symbols: Vec::new(), tables });
                     }
                     Record::Export { data } => {
                         let table = index.exports.as_mut().ok_or("missing export table")?;
@@ -2505,9 +2588,19 @@ impl Index {
                     }
                     Record::Header { .. } => return Err("repeated index header".into()),
                     Record::Function { data: Some(row) } => {
-                        if row.diagnostics.iter().any(|d| d == STATIC_ONLY_READS) { marked.insert(row.entry); }
+                        marked.bodies.push((row.entry, row.name));
+                        validate_markers(&row.diagnostics, &index.header.semantic_contract)?;
+                        if row.diagnostics.iter().any(|d| static_marker(d)) {
+                            if !row.out_writes.is_empty() { return Err("out-write from static-only executable reads".into()); }
+                            marked.static_only.insert(row.entry);
+                        }
+                        if row.diagnostics.iter().any(|d| d == OPAQUE_STATIC_CALLS) {
+                            validate_boundary(row.entry, row.failure.is_some(), &row.effects)?;
+                            marked.barriers.insert(row.entry);
+                        }
                     }
-                    Record::Object { .. } | Record::Function { data: None } | Record::Reuse { .. } | Record::Component { .. }
+                    Record::Object { data } => index.objects.push(data),
+                    Record::Function { data: None } | Record::Reuse { .. } | Record::Component { .. }
                     | Record::ComponentPart { .. } => {}
                 }
             }
@@ -2573,13 +2666,17 @@ impl Index {
                     within_rows(remaining)?;
                     index.functions.push(data);
                 }
-                Record::Exports { image, symbols, tables } => {
+                Record::FunctionAlias { name, entry } => {
+                    within_rows(remaining)?;
+                    index.function_aliases.push((name, entry));
+                }
+                Record::Exports { image, summaries_included, symbols, tables } => {
                     within_rows(remaining)?;
                     if index.exports.is_some() {
                         return Err("index carries two export tables".into());
                     }
                     exports = symbols;
-                    index.exports = Some(ExportTable { image, symbols: Vec::new(), tables });
+                    index.exports = Some(ExportTable { image, summaries_included, symbols: Vec::new(), tables });
                 }
                 Record::LinkedDispatch { tables, entries } => {
                     within_rows(remaining)?;
@@ -3024,14 +3121,13 @@ impl FunctionSummary {
         function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
         function.validate_fields(query::register_model(header))?;
         function.validate_accesses(query::register_model(header))?;
-        if header.semantic_contract.admission.elf_views_sha256.is_some() {
+        validate_markers(&self.diagnostics, &header.semantic_contract)?;
+        if header.semantic_contract.admission.split_views_sha256.is_some() {
             if self.entry_coverage.is_some() || self.entry_witness.is_some()
                 || self.caller_ranges.as_ref().is_some_and(|c| c.callers_closed) {
-                return Err(format!("split ELF cannot certify caller coverage at {}", self.entry));
+                return Err(format!("split executable cannot certify caller coverage at {}", self.entry));
             }
             self.validate_static_only(self.calls.iter())?;
-        } else if self.static_only_reads() {
-            return Err(format!("static-only reads without split ELF views at {}", self.entry));
         }
         function.validate_numeric(query::register_model(header))?;
         function.validate_dependencies()?;
@@ -3285,15 +3381,21 @@ impl Index {
             witness_images.insert(library.sha1.parse::<ir_analysis::model::SourceImage>()?);
         }
         let window = self.validate_linked_layout()?;
+        self.validate_aliases(&window, |entry| entries.contains_key(&entry))?;
         if let Some(exports) = &self.exports {
             exports.validate(&entries, &self.linked_dispatch, header)?;
         }
         if entries.values().any(|row| !row.registry_checks.is_empty()) {
             ownership::validate_catalog(entries.values().copied())?;
         }
+        if header.semantic_contract.admission.split_views_sha256.is_some() && entries.values().any(|f| f.opaque_static_calls()) {
+            let rows: Vec<_> = entries.values().copied().collect();
+            validate_static_components(rows.len(), |i| rows[i].global_callees()
+                .filter_map(|pc| rows.binary_search_by_key(&pc, |row| row.entry).ok()), |i| rows[i].static_only_reads())?;
+        }
         let imports = self.objects.iter().filter_map(ObjectName::import_entry).collect();
         for &function in entries.values() {
-            if header.semantic_contract.admission.elf_views_sha256.is_some() {
+            if header.semantic_contract.admission.split_views_sha256.is_some() {
                 function.validate_static_closure(|pc| entries.get(&pc).is_some_and(|f| f.static_only_reads()))?;
             }
             function.validate_global_closure(&header.semantic_contract.memory_regions,
@@ -3349,7 +3451,7 @@ impl Index {
                         continue;
                     };
                     let omitted = f.field_deps_truncated && f.field_deps.is_empty();
-                    if row.static_only_reads() != f.static_only_reads()
+                    if row.static_only_reads() != f.static_only_reads() || row.opaque_static_calls() != f.opaque_static_calls()
                         || row.return_range != f.return_range || row.returns != f.returns || row.returns_mode != f.returns_mode
                         || row.call_observations != f.call_observations || row.accesses != f.accesses
                         || row.field_payload_incomplete != f.field_payload_incomplete
@@ -3365,11 +3467,38 @@ impl Index {
         Ok(())
     }
 
+    fn validate_aliases(&self, windows: &LinkedWindows, indexed: impl Fn(Pc) -> bool) -> Result<(), String> {
+        let contract = &self.header.semantic_contract;
+        for &(_, entry @ Pc(context, pc)) in &self.function_aliases {
+            windows.validate_entry(entry)?;
+            let valid = match contract.isa.as_str() {
+                "x86" => context == arch_x86::LONG.0,
+                "gba" | "arm" => (context == arch_gba::ARM.0 && pc.is_multiple_of(4)
+                    || context == arch_gba::THUMB.0 && pc.is_multiple_of(2)) && u32::try_from(pc).is_ok(),
+                "mips" => (context == arch_mips::MIPS.0 || context == arch_mips::MIPS_FR1.0)
+                    && pc.is_multiple_of(4) && pc as i32 as i64 as u64 == pc,
+                _ => false,
+            };
+            // Partial indexes can omit the body, but not the executable range.
+            let ranges = &contract.code_ranges;
+            let i = ranges.partition_point(|&(_, end)| end <= pc);
+            if !valid || !(indexed(entry) || ranges.get(i).is_some_and(|&(start, _)| start <= pc)) {
+                return Err(format!("invalid local function alias entry {entry}"));
+            }
+        }
+        Ok(())
+    }
+
     /// The archive and seekable directory expose the same names and extents
     /// before any particular function body has been selected.
     fn validate_directory(&self) -> Result<(), String> {
         self.header.semantic_contract.validate(&self.objects)?;
         self.annotations.validate()?;
+        if self.function_aliases.iter().any(|(name, _)| name.trim().is_empty())
+            || !self.function_aliases.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err("empty, duplicate or unsorted function aliases".into());
+        }
         let mut symbols = BTreeSet::new();
         for object in &self.objects {
             if object.name.trim().is_empty() || object.end() > 1u128 << 64

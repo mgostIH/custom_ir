@@ -153,7 +153,12 @@ fn linking_refuses_incompatible_duplicate_or_ambiguous_libraries() -> Result<()>
 
     let plain = scratch.path("plain.index");
     custom_ir(&["elf", &library, "--index-all", "--index-out", &plain]);
-    refuse(&["--link", &format!("libfill.so={plain}")], "no export table");
+    let table = read(&plain)?.exports.expect("dynamic export names");
+    assert!(!table.summaries_included && table.tables.is_empty());
+    assert!(table.symbols.iter().any(|e| e.name.as_deref() == Some("fill") && e.summary.is_none()));
+    refuse(&["--link", &format!("libfill.so={plain}")], "--index-exports");
+    refuse(&["--link", &link, "--link", &format!("same.so={plain}")], "--index-exports");
+    refuse(&["--link", &link, "--link", &format!("again.so={lib_index}"), "--link", &format!("plain.so={plain}")], "--index-exports");
     let mxcsr = scratch.path("mxcsr.index");
     custom_ir(&["elf", &library, "--assume-default-mxcsr", "--index-all", "--index-exports", "--index-out", &mxcsr]);
     refuse(&["--link", &format!("libfill.so={mxcsr}")], "other frame, private-stack or MXCSR contracts");
@@ -188,6 +193,48 @@ fn linking_refuses_incompatible_duplicate_or_ambiguous_libraries() -> Result<()>
 }
 
 const LIBRARY_BASE: u64 = 0x1_8000_0000;
+
+#[test]
+fn folded_pe_exports_are_searchable_but_not_linkable_by_default() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let (dll, archive, cache) = (scratch.path("fold.dll"), scratch.path("fold.index"), scratch.path("fold.qidx"));
+    let mut image = PeBuilder::new(true);
+    image.base = LIBRARY_BASE;
+    image.exports = vec![
+        Export { name: Some("first"), ordinal: 1, target: ExportTarget::Code(0x1000) },
+        Export { name: Some("second"), ordinal: 2, target: ExportTarget::Code(0x1000) },
+        Export { name: Some("second_data"), ordinal: 3, target: ExportTarget::Code(0x3000) },
+    ];
+    image.section(".text", 0x1000, 0x200, CODE, vec![0xc3]);
+    image.section(".data", 0x3000, 0x200, READ_WRITE, vec![1, 2, 3, 4]);
+    fs::write(&dll, image.build())?;
+    custom_ir(&["pe", &dll, "--index-all", "--index-out", &archive]);
+    let index = read(&archive)?;
+    assert_eq!(row(&index, "first").entry.1, LIBRARY_BASE + 0x1000);
+    let table = index.exports.expect("PE names");
+    assert!(!table.summaries_included && table.tables.is_empty());
+    assert!(table.symbols.iter().all(|e| e.summary.is_none()));
+    let data = table.symbols.iter().find(|e| e.name.as_deref() == Some("second_data")).expect("data export");
+    assert_eq!((data.ordinal, data.entry), (Some(3), None));
+    custom_ir(&["query", &archive, "--write-query-cache", &cache]);
+    refused(&["pe", &dll, "--symbol", "second_data"], "no function symbol");
+    refused(&["query", &archive, "--function", "second_data"], "no indexed function");
+    refused(&["query", &archive, "--cached-query", &cache, "--function", "second_data"], "no indexed function");
+    for (flag, name) in [("--find", "econd"), ("--function", "second")] {
+        let args = ["query", &archive, flag, name];
+        let plain = invoke(&args);
+        let cached = invoke(&[&args[..], &["--cached-query", &cache]].concat());
+        assert!(plain.status.success() && cached.status.success(), "{plain:?} {cached:?}");
+        assert_eq!(plain.stdout, cached.stdout);
+        let text = String::from_utf8(plain.stdout)?;
+        assert!(text.contains("0x180001000"), "{text}");
+    }
+    let exe = scratch.path("host.exe");
+    fs::write(&exe, host_exe())?;
+    refused(&["pe", &exe, "--link", &format!("fill.dll={archive}"), "--index-all", "--index-out",
+        &scratch.path("host.index")], "--index-exports");
+    Ok(())
+}
 
 /// `fill(p)` stores 42 to `p[8]` and 1 to a global of the DLL's own;
 /// ordinal-only export 2 stores its second argument to `*p`.
@@ -296,6 +343,40 @@ fn pe_host_binds_dll_exports_by_name_and_ordinal_only_in_the_named_dll() -> Resu
     assert!(other.effects.unknown_call && !other.linked_library, "{other:?}");
     let lines = linked_lines(&linked);
     assert!(lines.len() == 1 && lines[0].starts_with("fill.dll: SHA-1 ") && lines[0].contains(" (2 imports bound) at 0x7e0000000000 from 0x180000000.."), "{lines:?}");
+
+    // A literal call into the import namespace performs no immutable load,
+    // but applying the linked callee still needs the loader binding.
+    let mut host = host_exe();
+    let at = pe_fixture::file_offset(&host, 0x100b);
+    let target = row(&alone, "call_fill").calls[0].target.1;
+    let displacement = i32::try_from(target - (pe_fixture::IMAGE_BASE + 0x1010))?;
+    host[at] = 0xe8;
+    host[at+1..at+5].copy_from_slice(&displacement.to_le_bytes());
+    host[at+5] = 0x90;
+    fs::write(&exe, host)?;
+    custom_ir(&["pe", &exe, "--link", &format!("fill.dll={dll_index}"), "--index-all", "--index-out", &linked_path]);
+    let literal = read(&linked_path)?;
+    let caller = row(&literal, "call_fill");
+    assert!(caller.linked_library && caller.static_only_reads() && caller.return_range.is_none(), "{caller:?}");
+
+    // Restrict both views to code. The byte hashes now coincide but the
+    // literal call still applies the import binding under the loader model.
+    let project = scratch.0.join("restricted");
+    fs::create_dir(&project)?;
+    let contract = &literal.header.semantic_contract;
+    fs::write(project.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+        "version":1, "sha1":contract.sha1, "isa":contract.isa, "abi":contract.abi,
+        "load_base":pe_fixture::IMAGE_BASE, "memory":[{"kind":"immutable",
+            "start":pe_fixture::IMAGE_BASE + 0x1000,"end":pe_fixture::IMAGE_BASE + 0x1200}]
+    }))?)?;
+    custom_ir(&["pe", &exe, "--link", &format!("fill.dll={dll_index}"), "--project", project.to_str().expect("UTF-8 path"),
+        "--index-all", "--index-out", &linked_path]);
+    let restricted = read(&linked_path)?;
+    let a = restricted.header.semantic_contract.admission;
+    assert_eq!(a.readonly_sha256, a.eval_readonly_sha256);
+    assert!(a.readonly_sha256.is_some() && a.split_views_sha256.is_some());
+    let caller = row(&restricted, "call_fill");
+    assert!(caller.linked_library && caller.static_only_reads() && caller.return_range.is_none(), "{caller:?}");
     Ok(())
 }
 
@@ -364,6 +445,11 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
             linked = read(&host_index)?;
         }
         let row = row(&linked, caller);
+        if format == "pe" {
+            assert!(row.linked_library && row.declared && row.static_only_reads());
+            assert!(row.remainder_uses.is_empty() && row.return_range.is_none());
+            continue;
+        }
         let [site] = row.remainder_uses.as_slice() else { panic!("no linked discharge in {row:?}") };
         assert_eq!((site.claim.register, site.claim.divisor, site.claim.scoped.bits), (result, divisor, 64));
         assert_eq!(site.claim.scoped.basis.trust, RemainderTrust::DeclaredContract);
@@ -1129,14 +1215,14 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     assert!(run["reuse_misses"].as_object().is_some_and(|m| !m.is_empty() && m.values().all(|n| n == 0)));
     let made = read(&index)?;
     let factory = row(&made, "make");
-    assert!(factory.declared && factory.out_writes.iter().any(|f| f.register == reg && f.offset == 0
-        && f.return_min_bytes == Some(16)), "{factory:?}");
+    assert!(factory.declared && factory.static_only_reads() && factory.out_writes.is_empty(), "{factory:?}");
     let exports = made.exports.as_ref().expect("exports");
     assert_eq!(exports.tables.iter().map(|t| t.base).collect::<Vec<_>>(), [LIBRARY_BASE + 0x6000]);
     let flow = exports.symbols.iter().find(|e| e.name.as_deref() == Some("make"))
         .and_then(|e| e.summary.as_ref()?.flow.as_ref()).expect("fresh export");
     let origin = flow.fresh.as_ref().expect("declared provenance");
     assert_eq!((origin.min_bytes, origin.depth, origin.nullable), (16, 1, true));
+    assert!(flow.extents.is_empty() && flow.stamps.iter().any(|s| s.returned && s.register == reg && s.offset == 0));
     assert!(origin.fresh_unaliased && flow.stamps[0].stack_frame && flow.stamps[0].open_call_preservation);
     let mut invalid = read(&index)?;
     let release = invalid.header.semantic_contract.allocators.iter().find(|(_, op)| matches!(op, Allocation::Release { .. })).expect("release").0;
@@ -1188,7 +1274,15 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
         assert!(f.declared && f.linked_library);
         let dispatched = f.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("virtual slot");
         let corroborated = checked && !overwrite;
-        assert_eq!(dispatched.evidence.linked_table.is_some(), corroborated, "{dispatched:?}");
+        // The declared import is a load-bound dispatch premise, not a
+        // scalar out-write summary. Require the exact returned stamp.
+        assert!(f.static_only_reads() && f.return_range.is_none());
+        assert_eq!(dispatched.evidence.linked_exports.len(), usize::from(corroborated), "{dispatched:?}");
+        if corroborated {
+            let binding = dispatched.evidence.linked_exports[0];
+            assert!(binding.stamp.returned && binding.stamp.table - binding.entry.1 == 0x5000);
+            assert_eq!(dispatched.targets[0].1 - binding.entry.1, 0x70);
+        }
         assert_eq!(dispatched.completeness == ir_index::Completeness::Corroborated, corroborated, "{dispatched:?}");
         if corroborated {
             assert!(dispatched.evidence.conditions.declared_body && dispatched.evidence.conditions.linked_library);

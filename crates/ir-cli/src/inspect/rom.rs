@@ -11,6 +11,10 @@ use super::{Inspection, options::Options, target::{Target, hex_digest}};
 
 pub(super) const ORIGIN: &str = "raw cartridge at 0x08000000; explicit roots and direct exits, or project-declared code; no ELF or reliable inferred code/data map; unconfirmed indirect targets and the cartridge header are not decoded; first 0x100 bytes are not folded";
 
+pub(super) const RAW_ROM_SYMBOL: &str = "A raw ROM has no symbol table. Use --real DIR with a matched ELF and ROM for --symbol, \
+    --rom FILE --entry ADDR with --thumb or --arm, or --project DIR to inspect project roots without --symbol. \
+    Raw ROM projects accept --symbol only for directional slicing or specialization.";
+
 pub(super) fn label(path: &Path) -> String { format!("raw GBA ROM {}", path.display()) }
 
 pub(super) fn root_name(address: Address, project: Option<&ir_analysis::project::Project>) -> String {
@@ -104,7 +108,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         entry_address(entry.pc, mode)
     }).collect::<Result<Vec<_>, String>>()?;
     for symbol in &options.symbols {
-        let project = options.project.as_ref().filter(|_| selected).ok_or("raw ROM --function requires an inspection project")?;
+        let project = options.project.as_ref().filter(|_| selected).ok_or(RAW_ROM_SYMBOL)?;
         let mut matches = project.entries.keys().copied().filter(|&at| project.function_name(at) == Some(symbol));
         let at = matches.next().ok_or_else(|| format!("unknown project entry {symbol:?}"))?;
         if matches.next().is_some() { return Err(format!("ambiguous project entry {symbol:?}")); }

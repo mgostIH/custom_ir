@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{Lifted, Lifter, Window, image_sha1};
 use arch_x86::LONG;
+use crate::image_bytes::ReadonlyPurpose;
 use ir_core::provenance::Address;
 use object::{
     LittleEndian, Object, ObjectSection, ObjectSymbol, SymbolKind, SymbolScope,
@@ -767,12 +768,11 @@ impl Executable {
 
     /// The immutable spans with their loaded bytes.
     /// Each piece stays within one segment and crosses no section boundary.
-    pub fn readonly(&self) -> Vec<(u64, &[u8])> {
-        self.memory_spans(&self.readonly)
-    }
-
-    pub(crate) fn eval_readonly(&self) -> Vec<(u64, &[u8])> {
-        self.memory_spans(&self.eval_readonly)
+    pub(crate) fn readonly(&self, purpose: ReadonlyPurpose) -> Vec<(u64, &[u8])> {
+        self.memory_spans(match purpose {
+            ReadonlyPurpose::StaticDispatch => &self.readonly,
+            ReadonlyPurpose::EvalNumeric => &self.eval_readonly,
+        })
     }
 
     /// Numeric spans are a subset of eval_readonly, which already excludes
@@ -788,12 +788,6 @@ impl Executable {
     /// determine whether a second mapping and digest are needed.
     pub(crate) fn split_readonly(&self) -> bool { self.readonly != self.eval_readonly }
 
-    pub(crate) fn numeric_subset(&self, project: Option<&ir_analysis::project::Project>) -> Option<Vec<(u64, &[u8])>> {
-        self.split_readonly().then(|| {
-            let spans = self.eval_readonly();
-            if let Some(p) = project.filter(|p| !p.manifest.memory.is_empty()) { p.readonly(&spans) } else { spans }
-        })
-    }
 
     /// A split image must have an independently verified data region.
     /// Executable bytes, padding and fragments of the import-bearing region
@@ -1369,7 +1363,7 @@ mod tests {
         let mut loaded = image(&[], &[]);
         loaded.memory.push((BASE + 0x1000, vec![7; 0x100]));
         loaded.readonly = immutable(vec![(BASE + 0xf00, BASE + 0x1000), (BASE + 0x1000, BASE + 0x1080)], &[]);
-        let pieces: Vec<_> = loaded.readonly().into_iter().map(|(at, bytes)| (at, bytes.len())).collect();
+        let pieces: Vec<_> = loaded.readonly(ReadonlyPurpose::StaticDispatch).into_iter().map(|(at, bytes)| (at, bytes.len())).collect();
         assert_eq!(pieces, [(BASE + 0xf00, 0x100), (BASE + 0x1000, 0x80)]);
     }
 

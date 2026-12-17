@@ -164,7 +164,13 @@ pub(super) fn function<'i>(
         .map(|n| (!opts.strict).then(|| matcher.guard(n)).flatten())
         .collect();
     let mut hidden = vec![false; body.blocks.len()];
-    for (_, trap, _, _) in guards.iter().flatten() { hidden[index(trap.block)] = true; }
+    // Rendering an inline guard does not discharge the fault's reaching
+    // state, even for an empty trap_exit without a host callback.
+    let mut omitted = vec![false; body.blocks.len()];
+    for (guard, trap, _, _) in guards.iter().flatten() {
+        hidden[index(trap.block)] = true;
+        omitted[index(trap.block)] = matches!(guard, Guard::Alignment { proved: true, .. });
+    }
     let callbacks: Vec<_> = body.blocks.iter().enumerate().map(|(n, b)| {
         hidden[n] && observations.reads.hidden_callback(entry, BlockId(n as u32), &b.insts)
     }).collect();
@@ -189,7 +195,7 @@ pub(super) fn function<'i>(
     let mut dead = if opts.strict {
         body.blocks.iter().map(|b| vec![false; b.insts.len()]).collect()
     } else {
-        flag_writes(body, input, &cfg, &values, effects, entry, observations, &hidden, &callbacks, &tails, &call_args)
+        flag_writes(body, input, &cfg, &values, effects, entry, observations, &omitted, &tails, &call_args)
     };
     let elided = !opts.strict && body.blocks.iter().enumerate().any(|(n, block)| {
         !hidden[n] && block.insts.iter().zip(&dead[n]).any(|(i, &dead)| dead && matches!(i.op, Op::WriteReg(..)))
@@ -290,12 +296,12 @@ pub(super) fn function<'i>(
                         || call.target.is_none_or(|target| !input.functions.contains_key(&target))
                             && call.extra_reads.contains(&reg)
                 },
-                &listing.mechanics.tails, &hidden, observations.reads.observes_mxcsr_return(entry));
+                &listing.mechanics.tails, &omitted, observations.reads.observes_mxcsr_return(entry));
             listing.pop_live_edges(edge_starts);
             if listing.elided_mxcsr_status || !listing.aliases.is_empty() { listing.clean_producers(&hidden); }
         }
         if abi_elisions(input) {
-            listing.elide_register_writes(&hidden, &callbacks, observations.registers);
+            listing.elide_register_writes(&omitted, observations.registers);
             listing.clean_producers(&hidden);
             listing.plan_call_outputs(observations, &hidden, &callbacks);
             listing.fold_call_assignments();
@@ -528,7 +534,7 @@ impl<'a> Listing<'a, '_, '_> {
         }
         let undef = |def: Def<'_>| undefined_flags(self.input, self.entry, &def.inst.op)
             && self.provenance.and_then(|p| p.get(&def.site))
-                .is_some_and(|b| b.iter().any(|src| !src.bytes.is_empty()));
+                .is_some_and(|b| b.iter().any(ir_index::display::x86_undefined_flags));
         self.live_params = elide_producers(self.body, self.values, &mut self.dead, &self.rendered, &self.aliases,
             |site, inst| emitted_operands(&self.addresses, &self.rewrites, site, inst), |def| {
                 self.mechanics.reads.contains(&def.site) || matches!(def.inst.op, Op::ReadReg(..))
@@ -610,11 +616,16 @@ impl<'a> Listing<'a, '_, '_> {
 
 impl<'a> Listing<'a, '_, '_> {
 
-    fn elide_register_writes(&mut self, hidden: &[bool], callbacks: &[bool], observed: Option<&super::facts::RegisterReturns>) {
+    fn elide_register_writes(&mut self, omitted: &[bool], observed: Option<&super::facts::RegisterReturns>) {
         let abi = self.input.abi;
         let mut regs: BTreeSet<_> = abi.all_arg_registers().chain(abi.all_result_registers())
             .filter(|r| !abi.callee_saved.contains(r)).collect();
         regs.extend(&self.mechanics.spilled);
+        // Synthetic x86 fetch commits are not ABI outputs. Use the same
+        // backward demand as other writes: an observing call, read or trap
+        // needs exactly the last reaching commit on every incoming path.
+        let fetch = abi.program_counter.filter(|_| self.input.isa == "x86");
+        regs.extend(fetch);
         let exposed = |reg| observed.is_some_and(|outputs| outputs.contains_key(&reg));
         let len = self.body.blocks.len();
         let mut writes = Vec::new();
@@ -628,7 +639,7 @@ impl<'a> Listing<'a, '_, '_> {
             let before_term = |n: usize, live_in: &[bool]| {
                 let b = &self.body.blocks[n];
                 let after = b.term.edges().any(|e| live_in[index(e.block)]);
-                if hidden[n] { return callbacks[n] || after; }
+                if omitted[n] { return false; }
                 match &b.term {
                     Term::Call { .. } => self.call_args[n].reads(self.input, reg) || after && !self.call_kills(n, reg),
                     Term::IndirectJump { .. } if self.mechanics.returns[n].is_some() =>
@@ -647,7 +658,7 @@ impl<'a> Listing<'a, '_, '_> {
                 for (i, inst) in b.insts.iter().enumerate().rev() {
                     if self.dead[n][i] { continue; }
                     if let Op::ReadReg(r, _) = inst.op && r == reg {
-                        live |= self.param_origin(inst, Site::Inst(BlockId(n as u32), i)).is_none();
+                        live |= Some(reg) == fetch || self.param_origin(inst, Site::Inst(BlockId(n as u32), i)).is_none();
                     } else if let Op::WriteReg(r, _) = inst.op && r == reg {
                         if !live && let Some(writes) = dead_write.as_deref_mut() { writes.push((n, i)); }
                         live = false;

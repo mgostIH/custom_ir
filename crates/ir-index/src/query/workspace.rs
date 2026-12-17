@@ -20,11 +20,7 @@ pub(crate) struct Selectors {
 
 impl Selectors {
     pub(crate) fn build(index: &Index) -> (Self, Vec<usize>) {
-        let mut names: Vec<_> = index.functions.iter().map(|f| (f.name.clone(), f.entry))
-            .chain(index.annotations.functions.iter().map(|ann| (ann.name.clone(), ann.address)))
-            .chain(index.exports.iter().flat_map(|table| &table.symbols).filter_map(|s| Some((s.name.clone()?, s.entry?))))
-            .chain(index.objects.iter().filter_map(|o| Some((o.name.clone(), o.import_entry()?))))
-            .collect();
+        let mut names: Vec<_> = index.presentation_symbols().map(|(name, pc)| (name.to_owned(), pc)).collect();
         names.sort_unstable();
         names.dedup();
         let mut ordinals: Vec<_> = (0..index.functions.len()).collect();
@@ -58,6 +54,26 @@ impl Selectors {
             || !self.called.windows(2).all(|pair| pair[0] < pair[1])
         {
             return Err("invalid query directory ordering or body slot".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn symbols(&self) -> impl Iterator<Item = (&str, Pc)> {
+        self.names.iter().map(|(name, entry)| (name.as_str(), *entry))
+    }
+
+    pub(crate) fn validate_sources(&self, index: &Index, bodies: &mut [(Pc, String)]) -> Result<(), String> {
+        bodies.sort_unstable_by_key(|&(pc, _)| pc);
+        if bodies.len() != self.body_count() || bodies.iter().enumerate()
+            .any(|(slot, (entry, name))| self.body(slot) != (name.as_str(), *entry)) {
+            return Err("query body names disagree with source archive".into());
+        }
+        let mut names: Vec<_> = index.presentation_symbols()
+            .chain(bodies.iter().map(|(pc, name)| (name.as_str(), *pc))).collect();
+        names.sort_unstable();
+        names.dedup();
+        if self.symbols().ne(names) {
+            return Err("query selector names disagree with source archive".into());
         }
         Ok(())
     }

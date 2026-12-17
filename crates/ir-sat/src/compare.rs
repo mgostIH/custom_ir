@@ -2,7 +2,7 @@
 //! position, register identity, RAM address and host-read (ordinal, width). An immutable
 //! overlay belongs to the program, not to the shared mutable RAM. The contract does
 //! not silently equate different addresses, ignore a fault, or assume termination.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 
 use ir_core::ast::{Access, Function, RegId, Width};
 use ir_passes::ReadOnlyImage;
@@ -22,8 +22,11 @@ pub enum Observe {
     Ram,
 }
 
-/// Total construction work per relational segment, including copied ROM bytes.
+/// Symbolic construction work per relational segment, including per-byte span guards.
 pub const SEGMENT_WORK: usize = 250_000;
+
+/// Maximum immutable byte storage retained by one relational solver.
+pub const MAX_ROM_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Table {
@@ -54,6 +57,10 @@ pub struct Side<'a> {
 }
 
 impl Side<'_> {
+    pub(crate) fn span_count(&self) -> usize {
+        self.image.0.len() + usize::from(self.table.is_some())
+    }
+
     pub(crate) fn ranges(&self) -> impl Iterator<Item = (u64, u64)> {
         self.image.0.iter().map(|&(base, bytes)| (base, base + (bytes.len() - 1) as u64))
             .chain(self.table.iter().map(|t| (t.base, t.last())))
@@ -80,21 +87,21 @@ impl Side<'_> {
 
     /// Materialize only the reachable part of each span. On non-faulting
     /// paths the last byte cannot wrap. Explicit overlays take priority.
-    pub(crate) fn prepare_read(&self, s: &mut Terms, address: Term, count: usize,
-        roms: &mut ReadTables, work: &mut usize) -> Result<(), String> {
+    pub(crate) fn prepare_read<'a>(&'a self, s: &mut Terms, address: Term, count: usize,
+        pool: &mut RomPool<'a>, roms: &mut ReadTables, work: &mut usize) -> Result<(), String> {
         roms.active.clear();
         if s.bv_value(address).is_some() { return Ok(()); }
         let (lo, hi) = s.domain(address).map_or((0, u64::MAX), |d| (d.lo, d.hi));
         let last = hi.saturating_add(count as u64 - 1);
-        let mut admit = |base: u64, bytes: &[u8], from: u64, to: u64| -> Result<(), String> {
-            let key = (from, to);
-            let id = match roms.cache.entry(key) {
+        let mut admit = |layer, base: u64, bytes: &'a [u8], from: u64, to: u64| -> Result<(), String> {
+            // One membership guard per loaded byte, including both pieces of a split.
+            *work = work.saturating_add(count);
+            if *work > SEGMENT_WORK { return Err("table work budget exhausted".into()); }
+            let id = match roms.cache.entry((from, to)) {
                 std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     let slice = &bytes[(from - base) as usize..=(to - base) as usize];
-                    *work = work.saturating_add(slice.len());
-                    if *work > SEGMENT_WORK { return Err("table work budget exhausted".into()); }
-                    *slot.insert(s.add_rom(RomTable::new(from, slice)))
+                    *slot.insert(pool.intern(s, layer, from, slice)?)
                 }
             };
             roms.active.push(id);
@@ -105,16 +112,15 @@ impl Side<'_> {
             let to = last.min(base + (bytes.len() - 1) as u64);
             if from > to { continue; }
             if let Some(t) = &self.table && t.base <= to && t.last() >= from {
-                // Charge only visible bytes. Strict inequalities keep the
-                // endpoints valid even at zero and the last machine address.
-                if from < t.base { admit(base, bytes, from, t.base - 1)?; }
-                if t.last() < to { admit(base, bytes, t.last() + 1, to)?; }
+                // Strict inequalities keep both endpoints valid even at zero and u64::MAX.
+                if from < t.base { admit(Layer::Image, base, bytes, from, t.base - 1)?; }
+                if t.last() < to { admit(Layer::Image, base, bytes, t.last() + 1, to)?; }
             } else {
-                admit(base, bytes, from, to)?;
+                admit(Layer::Image, base, bytes, from, to)?;
             }
         }
         if let Some(t) = &self.table && lo <= t.last() && t.base <= last {
-            admit(t.base, &t.bytes, lo.max(t.base), last.min(t.last()))?;
+            admit(Layer::Overlay, t.base, &t.bytes, lo.max(t.base), last.min(t.last()))?;
         }
         Ok(())
     }
@@ -138,6 +144,34 @@ impl Side<'_> {
     }
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Layer { Image, Overlay }
+
+/// Shared only within one solver. Slice keys hash and compare the actual bytes
+/// (not their pointers); the base and slice length fix both address endpoints.
+#[derive(Default)]
+pub(crate) struct RomPool<'a> {
+    ids: HashMap<(Layer, u64, &'a [u8]), RomId>,
+    retained: usize,
+}
+
+impl<'a> RomPool<'a> {
+    fn intern(&mut self, s: &mut Terms, layer: Layer, from: u64, bytes: &'a [u8]) -> Result<RomId, String> {
+        const EXHAUSTED: &str = "retained ROM byte budget exhausted";
+        if bytes.len() > MAX_ROM_BYTES { return Err(EXHAUSTED.into()); }
+        match self.ids.entry((layer, from, bytes)) {
+            Entry::Occupied(slot) => Ok(*slot.get()),
+            Entry::Vacant(slot) => {
+                if bytes.len() > MAX_ROM_BYTES - self.retained { return Err(EXHAUSTED.into()); }
+                self.retained += bytes.len();
+                Ok(*slot.insert(s.add_rom(RomTable::new(from, bytes))))
+            }
+        }
+    }
+}
+
+/// One segment on one immutable side: repeated loads need not rehash the
+/// same visible slices. Never use this address-only index across sides.
 #[derive(Default)]
 pub(crate) struct ReadTables {
     cache: BTreeMap<(u64, u64), RomId>,
