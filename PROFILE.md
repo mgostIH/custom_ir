@@ -4305,3 +4305,69 @@ Frozen Rust commit: `169926e7eff7dbc5b67b8d9243bc372903263904` (`target/release/
 - **Track 3A & 3B (`--indirect-tables` & aliases):** `cpp_hard` `10` groups / `10` distinct slots / `14` calls / `0` unattributed (CLI == MCP exact); `libcocos2d` `3,862` groups / `3,855` distinct slots / `1,926` calls / `215` jumps / `56,570` unattributed (CLI == MCP 64 KiB cap exact); `libcocos2d` default QIDX `find`/`function` exact; `--link` cleanly rejects names-only indexes; `cpp_hard` ELF alias lookup CLI == MCP exact (`1,606 B`).
 - **Track 4 (`eval --mem`, CLI/MCP parity & `pseudo` C1/C2):** `eval --mem` `emerald::Random` returns `r0=0x41c6` (`306` steps); `check --real DIR` and raw-ROM diagnostics verified; `obf_medium::read_input` `[0, bv16]` C1 elided; `SM64::jal_80254f44` C2 trailing `sp`/`pc` elided; `abi_hard::caller_mixed_abis` `rip` writes `10 -> 3`; `6/6` `--pseudo-strict` SHA-256 byte-identical vs. R41; `6/6` MCP `decompile_pseudo` `{view, root_only}` CLI-exact.
 - **Live `trace-audit` v2 (`4/4`):** `0` discrepancies, `0` ambiguous (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open).
+
+## 45 — Round 43
+
+Frozen Rust commit: `80aaf904af63dcab1bd2a0cfbd67837dbe165f01` (`target/release/custom-ir` SHA-256 `c0594bc630dec3a8332c44738c0e93f0ec4300d52a9310b6e1178cead74805c6`). Schema V27 + QIDX v10 strictly verified; sibling `../sat_solver` pinned at `654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`). Verified non-PE archive: `/home/dennis/.cache/custom_ir-round43-80aaf90-evidence.tar.gz` (`8,863,325` bytes, SHA-256 `82f417b6fa843a7308c8f8dade38e25e06d4bbe65cb01686c240672fce64747f`, `17/17` OK, `0` PE files/indexes).
+
+### Determinism (`j1 == j12`, 21/21 byte-identical via `tools/cert_round.py`)
+
+| Target | `j1` s | `j12` s | Plain Bytes | Identical SHA-256 (12) | Parity |
+| --- | ---: | ---: | ---: | --- | --- |
+| `c_sys_easy` | 0.023 | 0.010 | 6,640 | `72a0954b90d7` | `==` |
+| `c_sys_medium` | 0.028 | 0.015 | 7,883 | `7e9e111deae0` | `==` |
+| `c_sys_hard` | 0.022 | 0.011 | 7,087 | `5fa34b0860b7` | `==` |
+| `cpp_hard` | 0.184 | 0.076 | 25,921 | `a61d77fb69cc` | `==` |
+| `abi_hard` | 0.025 | 0.013 | 7,134 | `a2fcbb6e2ddc` | `==` |
+| `obf_easy` | 0.027 | 0.019 | 6,618 | `efe16317da16` | `==` |
+| `obf_medium` | 0.046 | 0.026 | 6,436 | `76f7a2e740aa` | `==` |
+| `obf_hard` | 0.024 | 0.014 | 6,760 | `520db2873005` | `==` |
+| `rust_hard` | 27.44 | 7.90 | 335,099 | `6f9188cf64ba` | `==` |
+| `emerald` | 77.97 | 9.78 | 7,256,933 | `0c90078ed9da` | `==` |
+| `sm64-default` (2,300 entries) | 27.43 | 4.27 | 1,096,771 | `c7173ac47e2a` | `==` |
+| `zlib1.alone` | 5.56 | 1.54 | 239,584 | `a34ab71418c8` | `==` |
+| `sqlite3.alone` | 65.66 | 16.38 | 2,460,343 | `162fa5a4182a` | `==` |
+| `fmod.alone` | 203.67 | 23.77 | 5,345,662 | `fa79a8e4e6a5` | `==` |
+| `libcocos2d.alone` | 23.98 | 4.10 | 14,044,136 | `cfc2bf1c19f2` | `==` |
+| `libExtensions.alone` | 2.00 | 0.43 | 912,170 | `ac999145eb7c` | `==` |
+| `libcocos2d.linked` | 24.07 | 4.06 | 14,006,048 | `51ae5fe9d91d` | `==` |
+| `libExtensions.linked` | 4.27 | 1.85 | 608,560 | `062cffc5919d` | `==` |
+| `GeometryDash.linked` | 321.51 | 45.22 | 11,112,428 | `1d16a1aa9c1f` | `==` |
+| `libExtensions.linked+optin` | 4.30 | 1.88 | 608,687 | `e7069eeef864` | `==` |
+| `GeometryDash.linked+optin` | 321.96 | 44.69 | 11,334,937 | `e4129da4e471` | `==` |
+
+### Quiet-Host Paired R42 (`169926e`) → R43 (`80aaf90`) A/B & Cold/Warm Reuse (`--jobs 12`)
+
+| Target | R42 → R43 Cold s | R43 Warm s (Reused / Misses) | R42 → R43 Plain Bytes | `open` | `corr` | `exh` | `MachineReturn` |
+| --- | ---: | ---: | ---: | --- | --- | --- | --- |
+| `c_sys_easy` | 0.011 → 0.009 | 0.007 (22 / 0) | 6,639 → 6,640 | 2 → 2 | 1 → 1 | 2 → 2 | 27 → 27 |
+| `c_sys_medium` | 0.013 → 0.014 | 0.011 (29 / 0) | 7,894 → 7,883 | 3 → 3 | 9 → 9 | 0 → 0 | 23 → 23 |
+| `c_sys_hard` | 0.011 → 0.010 | 0.008 (18 / 0) | 7,085 → 7,087 | 5 → 5 | 2 → 2 | 0 → 0 | 24 → 24 |
+| `cpp_hard` | 0.072 → 0.071 | 0.038 (100 / 0) | 25,907 → 25,921 | 9 → 9 | 39 → 39 | 0 → 0 | 60 → 60 |
+| `abi_hard` | 0.014 → 0.013 | 0.008 (25 / 0) | 7,134 → 7,134 | 3 → 3 | 1 → 1 | 0 → 0 | 22 → 22 |
+| `obf_easy` | 0.019 → 0.019 | 0.010 (22 / 0) | 6,618 → 6,618 | 2 → 2 | 2 → 2 | 0 → 0 | 19 → 19 |
+| `obf_medium` | 0.025 → 0.027 | 0.011 (23 / 0) | 6,435 → 6,436 | 3 → 3 | 2 → 2 | 2 → 2 | 20 → 20 |
+| `obf_hard` | 0.015 → 0.015 | 0.010 (21 / 0) | 6,759 → 6,760 | 3 → 3 | 1 → 1 | 1 → 1 | 27 → 27 |
+| `rust_hard` | 7.73 → 8.06 | 0.96 (577 / 0) | 334,425 → 335,099 | **126 → 119 (-7)** | 1,661 → 1,661 | 164 → 164 | **524 → 533 (+9)** |
+| `emerald` | 9.50 → 9.81 | 3.92 (15,903 / 0) | 7,236,615 → 7,256,933 | **778 → 765 (-13)** | 318 → 318 | 708 → 708 | **15,268 → 15,282 (+14)** |
+| `sm64-default` | 4.26 → 4.25 | 1.13 (2,300 / 0) | 1,092,438 → 1,096,771 | **320 → 319 (-1)** | 0 → 0 | 0 → 0 | **2,173 → 2,174 (+1)** |
+| `zlib1.alone` | 1.45 → 1.52 | 0.25 (185 / 0) | 239,674 → 239,584 | **62 → 60 (-2)** | 2 → 2 | 94 → 94 | **240 → 242 (+2)** |
+| `sqlite3.alone` | 15.03 → 15.54 | 1.67 (1,470 / 0) | 2,462,273 → 2,460,343 | **772 → 737 (-35)** | 1,705 → 1,705 | 93 → 93 | **2,140 → 2,181 (+41)** |
+| `fmod.alone` | 22.32 → 22.40 | 3.33 (3,838 / 0) | 5,372,429 → 5,345,662 | **1,525 → 1,475 (-50)** | 443 → 442 (-1) | 442 → 442 | **3,744 → 3,797 (+53)** |
+| `libcocos2d.alone` | 3.54 → 3.89 | 2.99 (5,361 / 0) | 13,975,440 → 14,044,136 | **667 → 658 (-9)** | 2,150 → 2,150 | 2,230 → 2,230 | **5,536 → 5,549 (+13)** |
+| `libExtensions.alone` | 0.33 → 0.39 | 0.33 (1,071 / 0) | 912,383 → 912,170 | **348 → 343 (-5)** | 528 → 528 | 1,646 → 1,646 | **770 → 775 (+5)** |
+| `libcocos2d.linked` | 3.57 → 3.92 | 3.01 (5,361 / 0) | 13,939,573 → 14,006,048 | **667 → 658 (-9)** | 2,150 → 2,150 | 2,230 → 2,230 | **5,536 → 5,549 (+13)** |
+| `libExtensions.linked` | 1.80 → 1.79 | 1.75 (1,071 / 0) | 607,137 → 608,560 | **348 → 343 (-5)** | 528 → 528 | 1,646 → 1,646 | **770 → 775 (+5)** |
+| `GeometryDash.linked` | 41.22 → 41.86 | 14.57 (16,119 / 0) | 11,085,815 → 11,112,428 | 24,857 → 24,877 (+20)* | 9,623 → 9,559 (-64)* | 61,234 → 61,234 | **16,014 → 16,060 (+46)** |
+| `libExtensions.linked+optin` | 1.81 → 1.82 | 1.75 (1,071 / 0) | 607,245 → 608,687 | **348 → 343 (-5)** | 528 → 528 | 1,646 → 1,646 | **770 → 775 (+5)** |
+| `GeometryDash.linked+optin` | 41.24 → 41.76 | 14.41 (16,119 / 0) | 11,310,270 → 11,334,937 | 23,468 → 23,488 (+20)* | 11,012 → 10,948 (-64)* | 61,234 → 61,234 | **16,014 → 16,060 (+46)** |
+
+*\*On `GeometryDash.linked` and `GeometryDash.linked+optin`, `44` previously open sites moved to `MachineReturn`, while `64` previously corroborated sites tightened soundly to `Open` (`16` budget-frontier + `48` PE competing-table / `omitted_members` soundness tightenings; `0` lost `Exhaustive`, `0` `Open → Exhaustive`, `0` lost `MachineReturn`).*
+
+### Live Track 1–4 Verification & `trace-audit` v2
+
+- **Track 1 (SM64 metamorphic & DefaultN64):** `check --n64 SM64 --entry 0x802471a4 --ram --depends-on bb0:%8:mem:0x8033b06c:4` == `0xffffffff8033b06c` (`VALUE DEPENDENT`, exit `1`, identical witnesses); `eval --mem` and `query --xrefs 0x8032d93c` (`162` refs) identical across both spellings; invalid `/ctx1` rejected; `audit --arithmetic-anomalies --function 0x8027a718` returns `numeric_admitted: true`.
+- **Track 2 (CLI == MCP & schema coverage):** exact parity on `rust_hard --stats --format json` (`index_stats`), `abi_hard::caller_mixed_abis` `decompile_pseudo` (`clean` + `mem2reg` + `root_only`), and `emerald::Random` `eval_function` (`memory=["0x03005d80=01020304"]`); permanent `schema_coverage.rs` passes.
+- **Track 3 (100% 184-site `MachineReturn` byte audit):** `184/184` newly recovered `MachineReturn` PCs across x86-64, ARM/Thumb, and MIPS O32 verified against guest machine bytes; all 6 negative sentinels (`Emerald 0x82df496`, `0x8012f50`, `SM64 0x80246000`, `0x80285838`, `0x80287430`, `0x80303030`) verified unpromoted.
+- **Track 4 (`--indirect-tables` V27 & `pseudo`):** `cpp_hard` `0` omitted/incomplete/unattributed (`14` coalesced); `libcocos2d.alone` `unattributed_site_targets` `56,570 → 42,018` (`-25.7%`, `1,829` placement-omitted sites, `385` scan-incomplete, `0` target-set-incomplete); `SM64::0x80254f44` `284 → 110` lines; `CCDirector::sharedDirector` affine stack fold verified; `4/4` `--pseudo-strict` SHA-256 byte-identical vs. R42.
+- **Live `trace-audit` v2 (`4/4`):** `0` discrepancies, `0` ambiguous (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open).

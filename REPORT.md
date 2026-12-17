@@ -9,6 +9,48 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 43 freeze and live certification
+
+Frozen Rust commit on `master`: `80aaf904af63dcab1bd2a0cfbd67837dbe165f01`
+(atop `40e964b` Round 43 four-track merge + `9f99f4b` strict move-only split of
+`validate.rs`, `codeptr/tests.rs`, and `pseudo/render/region.rs` + `80aaf90`
+Phase 1/2 `scan_incomplete` admission and PE competing-table soundness fix).
+Release `custom-ir` SHA-256:
+`c0594bc630dec3a8332c44738c0e93f0ec4300d52a9310b6e1178cead74805c6`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+Clean single-version cutover to **Schema V27** (`CURRENT_SCHEMA_VERSION = 27`;
+zero legacy V26 shims) with **QIDX v10** (`IRQIDX\x0a\0`) unchanged (zero new
+external crates, zero new `unsafe`).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round43-80aaf90-evidence.tar.gz`
+(8,863,325 bytes; SHA-256
+`82f417b6fa843a7308c8f8dade38e25e06d4bbe65cb01686c240672fce64747f`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+17 regular files (all 11 approved non-PE `j1` indexes, quiet-host certification
+logs, and `cert_b_summary.{md,json}`), 0 commercial PE indexes, and 0 guest
+binaries. See [PROFILE §45](PROFILE.md#45--round-43) for full measurement
+tables.
+
+### Implementation summary (Compile-Time Shell Hardening, Cross-ISA Return-Token Proofs, V27 Evidence Completeness & Monolithic Split)
+
+- **Track 1 — Typed `GuestDataAddr` / `GuestCodePc`, Canonical `--xrefs` & Unified `NumericAdmission` (`ir-cli/src/{guest,check,eval,image_bytes,audit,n64,mcp,inspect/*}.rs`, `ir-index/src/{query/references,query/lookup,semantic,session/snapshot}.rs`):**
+  - Replaced raw `u64` guest addresses across `ir-cli` and `ir-index` with compile-time newtypes (`GuestDataAddr` / `GuestCodePc`), unified `NumericAdmission` (fixing `check.rs` default N64 boot admission without touching boot RAM immutability), and canonicalized `--xrefs` / `--depends-on` / `eval --mem` / `slice-to` / `read-bytes` across 32-bit and sign-extended 64-bit MIPS KSEG0 spellings while rejecting invalid `/ctx1` selectors and non-canonical gap addresses.
+  - Added the permanent N64 KSEG0 metamorphic suite (`crates/ir-cli/tests/support/guest_coordinates.rs`) and `contract_matrix.rs` DefaultN64 tests.
+  - Live result: `check --n64 SM64 --entry 0x802471a4 --ram --depends-on bb0:%8:mem:0x8033b06c:4` and `0xffffffff8033b06c` both return **`VALUE DEPENDENT`** (exit `1`, exact witnesses); `eval --mem` and `query --xrefs 0x8032d93c` (`162` references) are exact across both spellings; `audit --arithmetic-anomalies --function 0x8027a718` reports `numeric_admitted: true`.
+- **Track 2 — CLI/MCP Parity (`eval` memory, `pseudo` `mem2reg`/`aligned`, `stats` JSON), Option Diagnostics & Automated Schema-Coverage Gate (`ir-cli/src/{mcp,inspect/options,n64,eval,check}.rs`, `ir-index/src/{query,session/snapshot}.rs`, `crates/ir-cli/tests/support/schema_coverage.rs`):**
+  - Closed all 6 CLI↔MCP gaps (`eval_function` `memory`, `decompile_pseudo` `mem2reg` / `assume_aligned_loads`, `index_stats` JSON format, truthful `check --index`, and unified option diagnostics across `n64`/`inspect`/`mcp`) and added a permanent parser-probed CLI↔MCP schema-coverage test (`schema_coverage.rs`).
+  - Live result: exact CLI == MCP parity verified on `rust_hard --stats --format json`, `abi_hard::caller_mixed_abis` `decompile_pseudo` (`view=clean`, `mem2reg=true`, `root_only=true`), and `emerald::Random` `eval_function` (`memory=["0x03005d80=01020304"]`).
+- **Track 3 — Cross-ISA Return-Token Noninterference, Affine `LinkLoans`, Causal Diagnostics & Concrete Frame Oracle (`ir-analysis/src/frame/{mod,token,loans,returns,oracle_tests}.rs`, `ir-index/src/{whole,query/open_breakdown/by_loss}.rs`):**
+  - Decoupled return-token noninterference (`frame/token.rs`) from whole-frame privatization, generalized `LinkLoans` (`frame/loans.rs`) to bounded affine byte intervals and non-capturing callees, replaced opaque `link_not_restored` diagnostics with causal first-rejection reasons (`by_loss.rs`), and added concrete executable `ir_eval` counterexample tests (`frame/oracle_tests.rs`).
+  - Live result: **`+184` newly recovered `MachineReturn` sites** across all 7 corpora (`rust_hard` `+9`, `zlib1` `+2`, `sqlite3` `+41`, `fmod` `+53`, `libcocos2d` `+13`, `libExtensions` `+5`, `GeometryDash` `+46`, `emerald` `+14`, `sm64-default` `+1`) with **100% (`184/184`) machine-byte verified** (`0` lost `MachineReturn`, `0` lost `Exhaustive`, and all 6 Emerald/SM64 negative sentinels verified unpromoted).
+- **Track 4 + Code Quality Refactorings — Schema V27 Dispatch Completeness, Sound `pseudo` Cleanup, `tools/cert_round.py`, Monotone Placement/Refusal & Move-Only Splits (`ir-index/src/{lib,validate,whole/codeptr/*,query/tables}.rs`, `ir-report/src/pseudo/{render,render/region,expr}.rs`, `tools/cert_round.py`):**
+  - Split `IndirectEvidence::writers_truncated` cleanly into 4 orthogonal V27 completeness fields (`installation_witnesses_coalesced`, `placement_witnesses_omitted`, `scan_incomplete`, `target_set_incomplete`), unified monotone `PlacementCollector` / `RefusalState` across `codeptr` (fixing multi-table singleton collapse, PE competing-table `omitted_members`, and Phase 1/2 `scan_incomplete` admission), compacted sound presentation-only `pseudo` trap/affine-stack/SP-liveness output (`SM64::0x80254f44` `284 -> 110` lines, `CCDirector::sharedDirector` affine stack fold, **`4/4` `--pseudo-strict` SHA-256 byte-identical** vs. R42), and shipped reusable `tools/cert_round.py` (`4/4` unit tests).
+  - Extracted 3 strictly move-only modules (`ir-index/src/validate.rs` `1,219` LOC, `ir-index/src/whole/codeptr/tests.rs` `912` LOC, `ir-report/src/pseudo/render/region.rs` `712` LOC; `-2,828` LOC out of the 3 largest files with zero logic changes).
+  - Live result: `cpp_hard --indirect-tables` reports `0` omitted/incomplete/unattributed sites (`14` coalesced installation sites), `libcocos2d.alone` reduces `unattributed_site_targets` **`-25.7%`** (`56,570 -> 42,018`), and post-certification audit caught and closed a Phase 1/2 `scan_incomplete` interaction bug before freeze (restoring `442` `GeometryDash.linked` corroborated sites while keeping `64` genuine budget-frontier & PE competing-table soundness tightenings).
+
 ## Round 42 freeze and live certification
 
 Frozen Rust commit on `master`: `169926e7eff7dbc5b67b8d9243bc372903263904`.
