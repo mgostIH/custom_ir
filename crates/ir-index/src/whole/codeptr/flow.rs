@@ -280,7 +280,7 @@ impl World<'_, '_, '_> {
         Span::scalar(field, self.width.bits()).overlaps(Span::scalar(offset, bits), self.width)
     }
 
-    fn index(&mut self, catalog: &[CatalogEntry]) {
+    fn index(&mut self, catalog: &[CatalogEntry], membership_incomplete: bool, omitted_members: &BTreeSet<Address>) {
         let mut effects = Vec::new();
         for item in catalog {
             let owner = Address::from(item.wire.entry);
@@ -451,13 +451,19 @@ impl World<'_, '_, '_> {
                 self.rebound.insert(owner);
             }
         }
-        // Omitted ELF prefixes could contain any of the admitted methods.
+        // Omitted PE or ELF prefixes could contain any of the admitted methods.
         // Mark membership incomplete without discarding independent stores.
-        let truncated_members = self.loader.is_none() && self.tables.len() > crate::dispatch::MAX_TABLES;
+        let truncated_members = membership_incomplete
+            || self.loader.is_none() && self.tables.len() > crate::dispatch::MAX_TABLES;
         // Unlike the family scan, never look past an unvalidated prefix word.
         for (&table, anchors) in &self.anchors {
             let run = &self.prefixes[&table];
-            if run.words.len() < 2 { continue; }
+            if run.words.len() < 2 {
+                for &member in &run.words {
+                    if self.bodies.contains_key(&member) { self.members.insert(member, None); }
+                }
+                continue;
+            }
             let Some(anchors) = anchors.as_ref().filter(|_| !truncated_members) else {
                 for &member in &run.words {
                     if self.bodies.contains_key(&member) { self.members.insert(member, None); }
@@ -480,6 +486,9 @@ impl World<'_, '_, '_> {
                 if set.len() == MAX_ALTERNATIVES { *bucket = None; }
                 else { set.push(representative); }
             }
+        }
+        for &member in omitted_members {
+            if self.bodies.contains_key(&member) { self.members.insert(member, None); }
         }
         self.index_heap();
     }
@@ -1346,8 +1355,21 @@ fn admission_limit(row: &IndirectRecord) -> Option<&'static str> {
     }
 }
 
+// An auxiliary Phase 1 scan cap (`callback_index` shape bucket or `leaf_runs`
+// relay/membership cap) leaves an Open site with zero Phase 1 targets; allow
+// independent Phase 2 IR dataflow resolution and fresh certification, while
+// hard Phase 1 limits (`join_budget_capped`, `target_budget_capped`, target or
+// writer caps) and any limit on a Corroborated row still stop Phase 2 entry.
+fn phase_entry_blocked(row: &IndirectRecord) -> Option<&'static str> {
+    let block = row.completeness != Completeness::Open
+        || matches!(row.reason.as_deref(), Some("join_budget_capped" | "target_budget_capped"))
+        || row.evidence.target_set_incomplete
+        || row.evidence.placement_witnesses_omitted != 0;
+    block.then(|| admission_limit(row)).flatten()
+}
+
 fn admitted(row: &IndirectRecord) -> bool {
-    row.completeness != Completeness::Exhaustive && admission_limit(row).is_none()
+    row.completeness != Completeness::Exhaustive && phase_entry_blocked(row).is_none()
 }
 
 fn site_for<'a>(item: &'a Collected, row: &IndirectRecord) -> Option<&'a IndirectSite> {
@@ -1723,8 +1745,9 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
         writes: BTreeMap::new(), links: transport.links,
-        prefixes: &joined.prefixes, tables, image, initial, loader, premises, this, args:abi.args, width: abi.pointer_width };
-    world.index(catalog);
+        prefixes: &joined.prefixes,
+        tables, image, initial, loader, premises, this, args:abi.args, width: abi.pointer_width };
+    world.index(catalog, joined.membership_incomplete, &joined.omitted_members);
     world.producers(abi);
     let registry = if transport.all_image_roots && joined.leaf_vtables.is_empty() {
         registry::Registry::build(&world, catalog, collected, abi)
@@ -1768,7 +1791,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             let i = order.as_ref().map_or(n,|o| o[n]);
             let row = &mut rows[i];
             if row.completeness == Completeness::Exhaustive { continue; }
-            if let Some(tag) = admission_limit(row) {
+            if let Some(tag) = phase_entry_blocked(row) {
                 // A join refusal precludes providers, not classification of
                 // an otherwise unclassified double load. Keep it visible
                 // even if the diagnostic inventory is already full.
@@ -1783,6 +1806,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 }
                 continue;
             }
+            let phase1_scan_incomplete = std::mem::replace(&mut row.evidence.scan_incomplete, false);
+            'site: {
             // A shape says nothing about how a direct veneer consumes the
             // word. Only the trampoline path can certify that transfer.
             if row.kind != SiteKind::TrampolineCall && row.completeness == Completeness::Corroborated && row.writer_uses_shape_offset()
@@ -1844,10 +1869,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     refused.scan_incomplete |= writers + extra_writers > MAX_WRITERS_PER_FUNCTION;
                     refused.observe_writers(row.evidence.writers.len() + extra_writers);
                     refused.record(row);
-                    if !row.evidence.full_writer_inventory() { continue; }
+                    if !row.evidence.full_writer_inventory() { break 'site; }
                     if !observed.admit_leaves(cell,&mut leaves,leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len())) {
                         row.evidence.scan_incomplete = true;
-                        continue;
+                        break 'site;
                     }
                     let before = row.evidence.conditions.abi();
                     join_conditions(&mut row.evidence.conditions, conditions);
@@ -1882,7 +1907,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     profile.flow_sites += 1;
                     profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
                 } else { refused.record(row); }
-                continue;
+                break 'site;
             }
             let site = site_for(item, row);
             let origin = row.origin;
@@ -1944,7 +1969,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 && let Some((targets, conditions, actuals)) = world.forwarded_callback(owner, site, abi, &known, &mut remaining, &mut row.evidence) {
                 if edges + targets.len() > MAX_FUNCTION_EDGES {
                     row.evidence.target_set_incomplete = true;
-                    continue;
+                    record(FlowLoss::limited(row, owner.into(), "edge_cap"));
+                    break 'site;
                 }
                 let before = row.evidence.conditions.abi();
                 join_conditions(&mut row.evidence.conditions, conditions);
@@ -1966,7 +1992,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 profile.uncorroborated = joined.uncorroborated.len();
                 profile.partial += 1;
                 profile.open -= 1;
-                continue;
+                break 'site;
             }
             if let Some(site) = site && let Some(source) = row.source && row.targets.is_empty()
                 && let Some((cell, accounting, conditions,basis)) = registry.lookup(owner, site).and_then(|cell| Some((cell, crate::WriterAccounting {
@@ -1979,12 +2005,18 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                         observed.lookup(&world, owner, site, &mut refused)
                     } else { None }.map(|(c,a,p,b)| (c,a,p,Some(b)))
                 }) {
-                row.evidence.scan_incomplete |= writers + cell.writers.len() > MAX_WRITERS_PER_FUNCTION;
-                row.evidence.target_set_incomplete |= edges + cell.targets.len() > MAX_FUNCTION_EDGES;
-                if row.evidence.scan_incomplete || row.evidence.target_set_incomplete { continue; }
+                let edge_cap = edges + cell.targets.len() > MAX_FUNCTION_EDGES;
+                let writer_cap = writers + cell.writers.len() > MAX_WRITERS_PER_FUNCTION;
+                row.evidence.scan_incomplete |= writer_cap;
+                row.evidence.target_set_incomplete |= edge_cap;
+                if edge_cap || writer_cap {
+                    record(FlowLoss::limited(row, owner.into(), if edge_cap { "edge_cap" } else { "writer_cap" }));
+                    break 'site;
+                }
                 if !observed.admit_leaves(cell,&mut leaves,leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len())) {
                     row.evidence.scan_incomplete = true;
-                    continue;
+                    record(FlowLoss::limited(row, owner.into(), "leaf_cap"));
+                    break 'site;
                 }
                 let before = row.evidence.conditions.abi();
                 join_conditions(&mut row.evidence.conditions, conditions);
@@ -2030,7 +2062,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 profile.uncorroborated = joined.uncorroborated.len();
                 profile.partial += 1;
                 profile.open -= 1;
-                continue;
+                break 'site;
             }
             refused.record(row);
             // An initial import thunk is an observation, not an assertion
@@ -2048,7 +2080,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 if edges >= MAX_FUNCTION_EDGES {
                     row.evidence.target_set_incomplete = true;
                     record(FlowLoss::limited(row, owner.into(), "edge_cap"));
-                    continue;
+                    break 'site;
                 }
                 row.evidence.conditions.initial_data_section = true;
                 row.evidence.derivation = Some(crate::TargetDerivation::All);
@@ -2067,15 +2099,16 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 profile.flow_sites += 1;
                 profile.partial += 1;
                 profile.open -= 1;
-                continue;
+                break 'site;
             }
             let query = site.and_then(|site| world.query(owner, site, &transport.facts)
                 .or_else(|| pairs::query(owner, world.bodies.get(&owner)?.0, site, pair?)));
             let (Some(source), Some(site), Some(mut query)) = (row.source, site, query)
                 else {
+                    row.evidence.scan_incomplete |= phase1_scan_incomplete;
                     if let Some(tag) = admission_limit(row) {
                         record(FlowLoss::limited(row, owner.into(), tag));
-                        continue;
+                        break 'site;
                     }
                     let mut loss = FlowLoss::new(row, owner.into(), Blocker::UnresolvedReceiver);
                     if let Some(site) = site {
@@ -2103,11 +2136,11 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     }
                     row.evidence.scan_incomplete |= loss.budget.is_some();
                     record(loss);
-                    continue;
+                    break 'site;
                 };
             if !row.targets.is_empty() {
                 record(FlowLoss::new(row, owner.into(), Blocker::UnresolvedReceiver));
-                continue;
+                break 'site;
             }
             if loader.is_some() && query.dispatch && let Base::Load(at) = query.start.value.base
                 && let Some(&(receiver, access)) = world.bodies[&owner].0.reads.get(&at)
@@ -2144,7 +2177,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 if work.refusals.is_empty() { work.refusals.scan_incomplete = true; }
                 work.refusals.record(&mut rows[i]);
                 record(failure);
-                continue;
+                break 'site;
             }
             let mut candidates = BTreeMap::<Address, (u64, Evidence, Option<u64>)>::new();
             let mut placements = Vec::new();
@@ -2197,11 +2230,11 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 record(loss);
                 // A failed validation must not turn a wide family into a
                 // seemingly tight set by dropping its unresolved alternatives.
-                continue;
+                break 'site;
             }
             let Some((_, first, _)) = candidates.values().next() else {
                 record(work.failure(row, &query, false));
-                continue;
+                break 'site;
             };
             let added = candidates.iter().filter(|(target, (_, _, end))| end.is_some() && !leaves.contains_key(*target)).count();
             if let Some(limit) = capacity_limit(edges + candidates.len(), writers + placements.len(),
@@ -2214,18 +2247,18 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 loss.point(query.start.at, Some(query.start.value.base));
                 loss.field = Some(query.offset);
                 record(loss);
-                continue;
+                break 'site;
             }
             // A complete-inventory certificate must not erase a refusal
             // already observed while resolving the same transfer.
             if (work.installed.is_some() || first.fresh.is_some()) && let Some(tag) = admission_limit(row) {
                 record(FlowLoss::limited(row, owner.into(), tag));
-                continue;
+                break 'site;
             }
             if let Some(load) = &work.installed
                 && !installed::reserve_slots(load,pins,&world,&mut joined.reserved_slots) {
                 record(FlowLoss::new(row,owner.into(),Blocker::UnvalidatedTablePrefix));
-                continue;
+                break 'site;
             }
             let row = &mut rows[i];
             let original = row.evidence.conditions;
@@ -2286,6 +2319,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
             profile.partial += 1;
             profile.open -= 1;
+            }
+            if rows[i].completeness == Completeness::Open {
+                rows[i].evidence.scan_incomplete |= phase1_scan_incomplete;
+            }
         }
         if order.is_some() && let Some(losses) = joined.losses.get_mut(&owner) {
             losses.sort_by_key(|loss| loss.block);

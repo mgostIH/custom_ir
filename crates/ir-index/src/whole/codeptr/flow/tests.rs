@@ -517,7 +517,7 @@ fn registration_cell_is_bound_to_the_actual_not_another_global() -> Result<(), S
         writes: BTreeMap::new(),
         prefixes: &BTreeMap::new(), tables: BTreeSet::new(), image: &image, initial: None, loader: None,
         premises: &|_| Default::default(), this: RegId(1), width: Width::B64 };
-    world.index(&catalog);
+    world.index(&catalog, false, &BTreeSet::new());
     let mut work = Work::new(MAX_SITE_WORK);
     let query = Demand::new(at(3), At::end(BlockId(0)), Path::new(Base::Entry(RegId(1))));
     world.providers(query, &mut work).expect("bounded call and publication");
@@ -562,7 +562,7 @@ fn sibling_fields_remain_separate_and_an_unknown_child_does_not_inherit_the_pare
         writes: BTreeMap::new(),
         prefixes: &BTreeMap::new(), tables: BTreeSet::new(), image: &image, initial: None, loader: None,
         premises: &|_| Default::default(), this: RegId(1), width: Width::B64 };
-    world.index(&catalog);
+    world.index(&catalog, false, &BTreeSet::new());
     let body = world.bodies[&at(1)].0;
     let writer = Writer::new(at(1), BlockId(0), &body.blocks[0].stores[0]).expect("parent store");
     let object = Path::new(Base::Entry(RegId(1)));
@@ -594,7 +594,7 @@ fn test_world_width<'a, 'i>(catalog: &'a [CatalogEntry], image: &'a ReadOnlyImag
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(), writes: BTreeMap::new(),
         prefixes, tables: BTreeSet::new(), image, initial: None, loader: None,
         premises: &|_| Default::default(), this: RegId(1), width };
-    world.index(catalog);
+    world.index(catalog, false, &BTreeSet::new());
     world
 }
 
@@ -3129,5 +3129,275 @@ fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() ->
             assert!(site.targets.is_empty() && site.evidence.writers.is_empty());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn auxiliary_phase1_scan_incomplete_does_not_block_independent_flow_proof() -> Result<(), String> {
+    let (owner, method) = (at(0x100), at(0x200));
+    let table = [owner.pc, method.pc].map(u64::to_le_bytes).concat();
+    let spans = [(0x2000, table.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    let stamped = "%p: bv64 = read_reg[1, bv64]
+        write_mem[bv64, le, align=1] %p, 0x2000:bv64
+        %v: bv64 = read_mem[bv64, le, align=1] %p
+        %slot: bv64 = add %v, 8:bv64
+        %fn: bv64 = read_mem[bv64, le, align=1] %slot
+        call 0:bv32, %fn, done
+      done: ret";
+    let unstamped = "%p: bv64 = read_reg[1, bv64]
+        %v: bv64 = read_mem[bv64, le, align=1] %p
+        %slot: bv64 = add %v, 8:bv64
+        %fn: bv64 = read_mem[bv64, le, align=1] %slot
+        call 0:bv32, %fn, done
+      done: ret";
+    for (body, reason, expected_corroborated) in [
+        (stamped, "no_table_stored_at_the_vptr_offset_reaches_the_slot", true),
+        (unstamped, "no_table_stored_at_the_vptr_offset_reaches_the_slot", false),
+        (stamped, "join_budget_capped", false),
+    ] {
+        let catalog = [local(owner, body, &image)?, local(method, "ret", &image)?];
+        let mut reader = collected();
+        reader.sources.insert(BlockId(0), owner.into());
+        reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0),
+            transfer: Some(Transfer::Context(owner.context)), conditions: Default::default(), extension: None,
+            origin: Some(Origin::Slot { offset: 8, access: Access { width: Width::B64, endian: Endian::Little, align: 1 },
+                vptr: Some(0), linked_table: None }) });
+        let items = BTreeMap::from([(owner, reader), (method, collected())]);
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+        joined.prefixes.insert(0x2000, leaf::Run::immutable(vec![owner, method]));
+        let row = &mut joined.records.get_mut(&owner).expect("owner")[0];
+        row.reason = Some(reason.into());
+        row.evidence.scan_incomplete = true;
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
+        let row = &joined.records[&owner][0];
+        if expected_corroborated {
+            assert_eq!(row.completeness, Completeness::Corroborated, "{row:?} losses={:?}", joined.losses.get(&owner));
+            assert_eq!(row.targets, [method.into()]);
+            assert!(!row.evidence.scan_incomplete, "{row:?}");
+            assert_eq!(row.virtual_word(), Some((0x2000, 8, method.into())));
+        } else {
+            assert_eq!(row.completeness, Completeness::Open, "{row:?}");
+            assert!(row.targets.is_empty());
+            assert!(row.evidence.scan_incomplete, "{row:?}");
+            let loss = FlowLoss::for_site(row, &joined.losses[&owner]).expect("loss");
+            if reason == "join_budget_capped" {
+                assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some("join_work")));
+            } else {
+                assert_ne!(loss.budget.as_deref(), Some("join_work"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pe_incomplete_membership_blocks_member_stamp_without_blocking_local_installation() -> Result<(), String> {
+    let (ctor_short, ctor_competing, member, local_owner, target_short, target_long, unsupported) =
+        (at(0x100), at(0x110), at(0x120), at(0x130), at(0x200), at(0x210), at(0x220));
+    let long_words = super::super::MAX_DISPATCH_WORDS as usize + 2;
+    let (short_table, local_table, long_table, trunc_table, short_trunc_table) =
+        (0x2000u64, 0x3000u64, 0x10000u64, 0x20000u64, 0x30000u64);
+    let short_entries = vec![member, target_short];
+    let local_entries = vec![local_owner, target_short];
+    let mut long_entries = vec![target_long; long_words];
+    long_entries[long_words - 1] = member;
+    let trunc_entries = vec![unsupported, target_long, member];
+    let short_trunc_entries = vec![member, unsupported];
+    let tables = BTreeMap::from([
+        (short_table, short_entries),
+        (local_table, local_entries),
+        (long_table, long_entries),
+        (trunc_table, trunc_entries),
+        (short_trunc_table, short_trunc_entries),
+    ]);
+    let table_bytes: Vec<(u64, Vec<u8>)> = tables.iter()
+        .map(|(&base, entries)| (base, entries.iter().flat_map(|a| a.pc.to_le_bytes()).collect()))
+        .collect();
+    let spans: Vec<(u64, &[u8])> = table_bytes.iter().map(|(base, b)| (*base, b.as_slice())).collect();
+    let image = ReadOnlyImage::new(&spans)?;
+    let word = |slot: u64| -> Option<Address> {
+        let (&base, entries) = tables.range(..=slot).next_back()?;
+        let delta = slot - base;
+        delta.is_multiple_of(8).then(|| entries.get((delta / 8) as usize).copied()).flatten()
+    };
+    let loader = leaf::LeafVtables {
+        word: &word,
+        leaf_end: &|entry| matches!(entry, e if e == target_short || e == target_long).then_some(entry.pc + 4),
+    };
+    let ctor_ir = |table| format!("%p: bv64 = read_reg[1, bv64]\nwrite_mem[bv64, le, align=1] %p, {table:#x}:bv64\nret");
+    let member_ir = "%p: bv64 = read_reg[1, bv64]
+        %v: bv64 = read_mem[bv64, le, align=1] %p
+        %slot: bv64 = add %v, 8:bv64
+        %fn: bv64 = read_mem[bv64, le, align=1] %slot
+        call 0:bv32, %fn, done
+      done: ret";
+    let local_ir = format!("%p: bv64 = read_reg[1, bv64]
+        write_mem[bv64, le, align=1] %p, {local_table:#x}:bv64
+        %v: bv64 = read_mem[bv64, le, align=1] %p
+        %slot: bv64 = add %v, 8:bv64
+        %fn: bv64 = read_mem[bv64, le, align=1] %slot
+        call 0:bv32, %fn, done
+      done: ret");
+    let make_ctor = |owner: Address, table: u64| {
+        let mut c = collected();
+        c.facts.table_stores.push((Site::Inst(BlockId(0), 1), table));
+        c.facts.table_store_offsets.push((Site::Inst(BlockId(0), 1), 0));
+        c.facts.receiver_table_stores.push((Site::Inst(BlockId(0), 1), Default::default()));
+        c.writer_sources.insert(Site::Inst(BlockId(0), 1), owner.into());
+        c
+    };
+    let make_local = || {
+        let mut c = collected();
+        c.sources.insert(BlockId(0), local_owner.into());
+        c.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0),
+            transfer: Some(Transfer::Context(local_owner.context)), conditions: Default::default(), extension: None,
+            origin: Some(Origin::Slot { offset: 8, access: Access { width: Width::B64, endian: Endian::Little, align: 1 },
+                vptr: Some(0), linked_table: None }) });
+        c.facts.table_stores.push((Site::Inst(BlockId(0), 1), local_table));
+        c.facts.table_store_offsets.push((Site::Inst(BlockId(0), 1), 0));
+        c.writer_sources.insert(Site::Inst(BlockId(0), 1), local_owner.into());
+        c
+    };
+    // Member has no Phase 1 dispatch_receivers so Phase 2 World.members alone decides its pin.
+    let make_member = || {
+        let mut r = collected();
+        r.sources.insert(BlockId(0), member.into());
+        r.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0),
+            transfer: Some(Transfer::Context(member.context)), conditions: Default::default(), extension: None,
+            origin: Some(Origin::Slot { offset: 8, access: Access { width: Width::B64, endian: Endian::Little, align: 1 },
+                vptr: Some(0), linked_table: None }) });
+        r
+    };
+    let run_case = |competing_table: Option<u64>| -> Result<super::super::Joined, String> {
+        let mut catalog = vec![
+            local(ctor_short, &ctor_ir(short_table), &image)?,
+            local(member, member_ir, &image)?,
+            local(local_owner, &local_ir, &image)?,
+        ];
+        let mut items = BTreeMap::from([
+            (ctor_short, make_ctor(ctor_short, short_table)),
+            (member, make_member()),
+            (local_owner, make_local()),
+        ]);
+        if let Some(table) = competing_table {
+            catalog.push(local(ctor_competing, &ctor_ir(table), &image)?);
+            items.insert(ctor_competing, make_ctor(ctor_competing, table));
+        }
+        let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+            &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
+        resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, Some(loader), &|_| Default::default(), Transport::default());
+        Ok(joined)
+    };
+    // 1. Complete-membership control: single constructor for short_table proves the unique member pin.
+    let control = run_case(None)?;
+    assert!(!control.membership_incomplete && !control.omitted_members.contains(&member));
+    let ctrl_member = &control.records[&member][0];
+    assert_eq!(ctrl_member.completeness, Completeness::Corroborated, "{ctrl_member:?}");
+    assert_eq!(ctrl_member.targets, [target_short.into()]);
+    assert_eq!(ctrl_member.virtual_word(), Some((short_table, 8, target_short.into())));
+    // 2. Three competing-table truncations (over-length, unsupported prefix, short truncated):
+    //    member pin is withheld, while independent local_owner on distinct local_table still resolves.
+    for (competing, expect_incomplete, expect_omitted) in [
+        (long_table, true, false),
+        (trunc_table, false, true),
+        (short_trunc_table, false, true),
+    ] {
+        let joined = run_case(Some(competing))?;
+        assert_eq!(joined.membership_incomplete, expect_incomplete, "table={competing:#x}");
+        assert_eq!(joined.omitted_members.contains(&member), expect_omitted, "table={competing:#x}");
+        let member_row = &joined.records[&member][0];
+        assert_eq!(member_row.completeness, Completeness::Open, "table={competing:#x} {member_row:?}");
+        assert!(member_row.targets.is_empty(), "table={competing:#x}");
+        assert_eq!(member_row.virtual_word(), None, "table={competing:#x}");
+        let local_row = &joined.records[&local_owner][0];
+        assert_eq!(local_row.completeness, Completeness::Corroborated, "table={competing:#x} {local_row:?}");
+        assert_eq!(local_row.targets, [target_short.into()], "table={competing:#x}");
+        assert!(!local_row.evidence.scan_incomplete, "table={competing:#x} {local_row:?}");
+        assert_eq!(local_row.virtual_word(), Some((local_table, 8, target_short.into())), "table={competing:#x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn capped_parameter_table_scan_preserves_join_refusal_through_flow_resolve() -> Result<(), String> {
+    let (caller, burner, victim, target) = (at(0x100), at(0x200), at(0x300), at(0x400));
+    let (burn_table, victim_table) = (0x10000u64, 0x30000u64);
+    let burn_bases = 1024usize;
+    let burn_words = 2048usize;
+    let burn_bytes = vec![0u8; (burn_bases + burn_words) * 8];
+    let victim_bytes = [target.pc, target.pc].map(u64::to_le_bytes).concat();
+    let spans = [(burn_table, burn_bytes.as_slice()), (victim_table, victim_bytes.as_slice())];
+    let image = ReadOnlyImage::new(&spans)?;
+    let caller_ir = format!("
+        write_reg[1, bv64] {victim_table:#x}:bv64
+        call 0:bv32, {victim_pc:#x}:bv64, done
+      done: ret", victim_pc = victim.pc);
+    let victim_ir = "%base: bv64 = read_reg[1, bv64]
+        %fn: bv64 = read_mem[bv64, le, align=1] %base
+        call 0:bv32, %fn, done
+      done: ret";
+    let catalog = [
+        local(caller, &caller_ir, &image)?,
+        local(victim, victim_ir, &image)?,
+        local(target, "ret", &image)?,
+    ];
+    let mut caller_c = collected();
+    for b in 0..burn_bases {
+        caller_c.facts.table_arguments.push((burner, RegId(1), burn_table + (b as u64) * 8));
+    }
+    caller_c.facts.table_arguments.push((victim, RegId(1), victim_table));
+    let mut burner_c = collected();
+    let burn_param = ir_analysis::codeptr::ParameterTable {
+        register: RegId(1), offset: 0, stride: 8,
+        access: Access { width: Width::B64, endian: Endian::Little, align: 1 },
+        address_width: Width::B64,
+        bounds: Some((0, (burn_words - 1) as u64)),
+        base_extension: None,
+        arithmetic: ir_analysis::stride::AddressArithmetic::Native,
+    };
+    for i in 0..5u32 {
+        burner_c.facts.sites.push(IndirectSite {
+            forwarded: false, block: BlockId(i),
+            transfer: Some(Transfer::Context(burner.context)), conditions: Default::default(), extension: None,
+            origin: Some(Origin::ParameterTable(burn_param)),
+        });
+    }
+    let mut victim_c = collected();
+    victim_c.sources.insert(BlockId(0), victim.into());
+    victim_c.facts.sites.push(IndirectSite {
+        forwarded: false, block: BlockId(0),
+        transfer: Some(Transfer::Context(victim.context)), conditions: Default::default(), extension: None,
+        origin: Some(Origin::ParameterTable(ir_analysis::codeptr::ParameterTable {
+            register: RegId(1), offset: 0, stride: 8,
+            access: Access { width: Width::B64, endian: Endian::Little, align: 1 },
+            address_width: Width::B64,
+            bounds: None,
+            base_extension: None,
+            arithmetic: ir_analysis::stride::AddressArithmetic::Native,
+        })),
+    });
+    let items = BTreeMap::from([
+        (caller, caller_c),
+        (burner, burner_c),
+        (victim, victim_c),
+        (target, collected()),
+    ]);
+    let mut joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0),
+        &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
+    let pre = &joined.records[&victim][0];
+    assert_eq!(pre.completeness, Completeness::Open, "{pre:?}");
+    assert!(pre.evidence.scan_incomplete, "{pre:?}");
+    assert_eq!(pre.reason.as_deref(), Some("join_budget_capped"), "{pre:?}");
+    assert!(joined.profile.join_limited > 0, "{:?}", joined.profile);
+    resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
+    let post = &joined.records[&victim][0];
+    assert_eq!(post.completeness, Completeness::Open, "{post:?}");
+    assert!(post.targets.is_empty(), "{post:?}");
+    assert!(post.evidence.scan_incomplete, "{post:?}");
+    assert_eq!(post.reason.as_deref(), Some("join_budget_capped"), "{post:?}");
+    let loss = FlowLoss::for_site(post, &joined.losses[&victim]).expect("join_work loss");
+    assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some("join_work")));
     Ok(())
 }

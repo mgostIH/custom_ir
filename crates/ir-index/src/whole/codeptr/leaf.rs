@@ -40,11 +40,12 @@ const MAX_RELAYS: usize = 32;
 pub(super) struct Runs {
     pub(super) tables: BTreeMap<u64, Run>,
     members: BTreeMap<Address, Vec<u64>>,
+    pub(super) omitted_members: BTreeSet<Address>,
     // None means membership alternatives exceeded the relay cap.
     relays: BTreeMap<Address, Option<Vec<Relay>>>,
     pub entries: BTreeMap<Address, LeafVtableEntry>,
-    exhausted: bool,
-    membership_incomplete: bool,
+    pub(super) exhausted: bool,
+    pub(super) membership_incomplete: bool,
 }
 
 pub(super) struct Run {
@@ -164,6 +165,7 @@ impl Runs {
                     // Still record competing members beyond an unsupported body.
                     let bases = runs.members.entry(target).or_default();
                     if bases.last() != Some(&table) { bases.push(table); }
+                    if truncated { runs.omitted_members.insert(target); }
                 } else if !truncated {
                     if ends.entry(target).or_insert_with(|| (loader.leaf_end)(target)).is_some() {
                         first_leaf = first_leaf.min(words.len());
@@ -195,6 +197,9 @@ impl Runs {
                         if runs.entries.len() > MAX_LEAVES { return Self { exhausted: true, ..Default::default() }; }
                     }
                 }
+            }
+            if words.len() < 2 {
+                runs.omitted_members.extend(words.iter().copied().filter(|&target| known(target)));
             }
             runs.tables.insert(table, Run { words, first_leaf, writer });
         }

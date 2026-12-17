@@ -1243,7 +1243,7 @@ pub(super) fn join(
     let join_parameter_table = |
         (function, item): (Address, &Collected), site: &IndirectSite, table: &codeptr::ParameterTable,
         cap: usize, parameter_values: &mut usize, row: &mut IndirectRecord,
-    | -> (EdgeKind, Rc<BTreeSet<Address>>) {
+    | -> (Option<EdgeKind>, Rc<BTreeSet<Address>>, bool) {
         row.origin = SiteOrigin::Param;
         row.evidence.parameter_table = Some(ParameterTable {
             register: table.register.0, offset: table.offset, stride: table.stride,
@@ -1254,13 +1254,14 @@ pub(super) fn join(
             },
         });
         let mut targets = BTreeSet::new();
+        let mut budget_capped = false;
         if let Some(image) = image && let Some(bases) = table_bases.get(&(function, table.register)) {
             for &base in bases {
-                if *parameter_values >= MAX_FIELD_COMPARISONS { row.evidence.scan_incomplete = true; break; }
+                if *parameter_values >= MAX_FIELD_COMPARISONS { budget_capped = true; break; }
                 *parameter_values += 1;
                 let premised = base_premises.get(&(function, table.register, base)).copied().unwrap_or_default();
                 for (_, raw) in table.words(base, image) {
-                    if *parameter_values >= MAX_FIELD_COMPARISONS { row.evidence.scan_incomplete = true; break; }
+                    if *parameter_values >= MAX_FIELD_COMPARISONS { budget_capped = true; break; }
                     *parameter_values += 1;
                     let Some(target) = decode(site, raw) else {
                         if table.bounds.is_none() { break; }
@@ -1271,6 +1272,7 @@ pub(super) fn join(
                 }
             }
         }
+        row.evidence.scan_incomplete |= budget_capped;
         if !targets.is_empty() {
             row.reason = Some("immutable_table_from_known_callers_only".into());
         }
@@ -1279,14 +1281,18 @@ pub(super) fn join(
             if targets.is_empty() {
                 row.origin = SiteOrigin::Field;
                 row.evidence.parameter_table = None;
-                return (EdgeKind::IndirectField, matches);
+                return (Some(EdgeKind::IndirectField), matches, false);
             }
-            return (EdgeKind::IndirectParam, matches);
+            return (Some(EdgeKind::IndirectParam), matches, false);
         }
         if targets.is_empty() {
+            if budget_capped {
+                row.reason = Some("join_budget_capped".into());
+                return (None, targets, true);
+            }
             row.reason = Some("parameter_table_contents_unknown".into());
         }
-        (EdgeKind::IndirectParam, targets)
+        (Some(EdgeKind::IndirectParam), targets, false)
     };
     let mut profile = IndirectProfile::default();
     // Discovery refusals and unclassified sites never entered this count.
@@ -1410,11 +1416,15 @@ pub(super) fn join(
                         (if budget_empty { None } else { Some(EdgeKind::IndirectTableRun) }, Some(targets), None)
                     }
                     Some(Origin::ParameterTable(table)) => {
-                        let (kind, targets) = join_parameter_table((function, item), site, table, cap, &mut parameter_values, &mut row);
+                        let (kind, targets, budget_empty) = join_parameter_table((function, item), site, table, cap, &mut parameter_values, &mut row);
                         conditional |= row.evidence.conditions.abi();
-                        if targets.is_empty() && jump.targets.is_empty() { uncorroborated.insert((function, site.block)); }
+                        if budget_empty {
+                            profile.join_limited += 1;
+                        } else if targets.is_empty() && jump.targets.is_empty() {
+                            uncorroborated.insert((function, site.block));
+                        }
                         targets_seen.extend(targets.iter().copied());
-                        (Some(kind), Some(targets), None)
+                        (kind, Some(targets), None)
                     }
                     None => {
                         if let Some((targets, initial, abi_targets)) = callback_targets(item, site, cap, None, &mut row, None) {
@@ -1636,11 +1646,15 @@ pub(super) fn join(
                     profile.parameter += 1;
                     profile.parameter_tables += 1;
                     let cap = MAX_WRITERS_PER_SITE.min(MAX_WRITERS_PER_FUNCTION - written_writers);
-                    let (kind, targets) = join_parameter_table((function, item), site, table, cap, &mut parameter_values, row);
+                    let (kind, targets, budget_empty) = join_parameter_table((function, item), site, table, cap, &mut parameter_values, row);
                     conditional |= row.evidence.conditions.abi();
-                    if targets.is_empty() { uncorroborated.insert((function, site.block)); }
+                    if budget_empty {
+                        profile.join_limited += 1;
+                    } else if targets.is_empty() {
+                        uncorroborated.insert((function, site.block));
+                    }
                     targets_seen.extend(targets.iter().copied());
-                    (Some(kind), Some(targets))
+                    (kind, Some(targets))
                 }
                 Some(Origin::Slot { offset, access, vptr, linked_table }) => {
                     profile.table_run += 1;
@@ -1800,7 +1814,9 @@ pub(super) fn join(
     profile.uncorroborated = uncorroborated.len();
     Joined { edges, targets: targets_seen, profile, records, uncorroborated, registry_checks: BTreeMap::new(), leaf_vtables: leaf_runs.entries,
         callback_checks: BTreeMap::new(), reserved_slots: BTreeMap::new(),
-        prefixes: leaf_runs.tables, leaf_relays, losses: BTreeMap::new(), producers: BTreeMap::new() }
+        prefixes: leaf_runs.tables, membership_incomplete: leaf_runs.membership_incomplete || leaf_runs.exhausted,
+        omitted_members: leaf_runs.omitted_members,
+        leaf_relays, losses: BTreeMap::new(), producers: BTreeMap::new() }
 }
 
 fn certify(row: &mut IndirectRecord, derived: impl Fn(Address) -> bool) {
@@ -1883,6 +1899,8 @@ pub(super) struct Joined {
     pub profile: IndirectProfile,
     pub leaf_vtables: BTreeMap<Address, leaf::LeafVtableEntry>,
     prefixes: BTreeMap<u64, leaf::Run>,
+    membership_incomplete: bool,
+    omitted_members: BTreeSet<Address>,
     pub leaf_relays: BTreeMap<Address, Vec<String>>,
     pub losses: BTreeMap<Address, Vec<crate::FlowLoss>>,
     pub producers: BTreeMap<Address, crate::InstalledProducer>,
