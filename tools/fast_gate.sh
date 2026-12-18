@@ -41,12 +41,10 @@ cargo test --locked -p ir-cli --test audit --test challenge --test inspect -- \
 cargo test --locked -p ir-cli -p ir-sat --test eval --test link --test compare
 cargo test --locked -p ir-runtime
 if [ "$(uname -s):$(uname -m)" = Linux:x86_64 ]; then
-    adapter_dir=$(mktemp -d)
-    trap 'rm -rf -- "$adapter_dir"' EXIT
-    gcc -std=c11 -O2 -Wall -Wextra -Werror tools/runtime/linux_ptrace_adapter.c -o "$adapter_dir/linux_ptrace_adapter"
-    CUSTOM_IR_TEST_ADAPTER="$adapter_dir/linux_ptrace_adapter" cargo test --locked -p ir-cli --test runtime
-    rm -rf -- "$adapter_dir"
-    trap - EXIT
+    cargo build --locked -p ir-linux-adapter
+    cargo test --locked -p ir-linux-adapter
+    cargo test --locked -p ir-cli --test runtime
+    cargo build --locked --release -p ir-linux-adapter
 fi
 # Run the full MCP target (including contract_matrix and binary compare)
 # against the optimized CLI: the relational queries dominate debug runtime.

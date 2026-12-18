@@ -1118,6 +1118,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir-linux-adapter"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "arch-x86",
+ "iced-x86",
+ "ir-core",
+ "ir-runtime",
+ "libc",
+ "object 0.41.0",
+]
+
+[[package]]
 name = "ir-passes"
 version = "0.1.0"
 dependencies = [

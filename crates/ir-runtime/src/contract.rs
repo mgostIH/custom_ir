@@ -10,7 +10,7 @@ pub enum Arch { X86_64, Gba, MipsO32 }
 /// Aggregate x86 status word. The IR also exposes individual flag registers.
 pub const X86_RFLAGS: RegId = RegId(u16::MAX);
 
-pub(crate) const X86_FLAGS: [(RegId, u32); 7] = [(arch_x86::CF, 0), (arch_x86::PF, 2), (arch_x86::AF, 4), (arch_x86::ZF, 6), (arch_x86::SF, 7), (arch_x86::DF, 10), (arch_x86::OF, 11)];
+pub const X86_FLAGS: [(RegId, u32); 7] = [(arch_x86::CF, 0), (arch_x86::PF, 2), (arch_x86::AF, 4), (arch_x86::ZF, 6), (arch_x86::SF, 7), (arch_x86::DF, 10), (arch_x86::OF, 11)];
 
 impl Arch {
     pub const fn isa(self) -> &'static str {

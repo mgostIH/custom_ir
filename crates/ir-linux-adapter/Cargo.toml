@@ -1,0 +1,18 @@
+[package]
+name = "ir-linux-adapter"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+arch-common = { path = "../lifters/arch-common" }
+arch-x86 = { path = "../lifters/arch-x86" }
+iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+ir-core = { path = "../ir-core" }
+ir-runtime = { path = "../ir-runtime" }
+libc = "0.2"
+object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
+
+[lints.clippy]
+unwrap_used = "warn"
+wildcard_enum_match_arm = "deny"

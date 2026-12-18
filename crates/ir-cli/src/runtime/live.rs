@@ -282,7 +282,7 @@ pub(crate) fn probe(input: LiveImage<'_>, index: Option<&mut WorkspaceSession>, 
     let image = Image::new(input)?;
     let (specs, cap, duration) = observation_specs(&image, index, options)?;
     let deadline = start + duration;
-    let adapter = process::locate(adapter, deadline)?;
+    let adapter = process::locate(adapter)?;
     collect(&image, &adapter, &specs, args, cap, deadline)
 }
 
@@ -295,7 +295,7 @@ pub(crate) fn diverge(input: LiveImage<'_>, index: Option<&mut WorkspaceSession>
     let (specs, cap, duration) = observation_specs(&image, index, options)?;
     if specs.is_empty() { return Err("diverge requires at least one probe or a nonempty index plan".into()); }
     let deadline = start + duration;
-    let adapter = process::locate(adapter, deadline)?;
+    let adapter = process::locate(adapter)?;
     let a = collect(&image, &adapter, &specs, a, cap, deadline)?;
     let b = collect(&image, &adapter, &specs, b, cap, deadline)?;
     let divergence = match find_divergence(&a, &b) {
@@ -375,7 +375,7 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
         Ok((addr, u64::from(len), module))
     }).collect::<Result<Vec<_>, String>>()?;
     let deadline = start + duration;
-    let adapter = process::locate(adapter, deadline)?;
+    let adapter = process::locate(adapter)?;
     let mut process = image.open(&adapter, &args, deadline, MAX_EVENTS)?;
     let machine = process.machine();
     let id = machine.install(ProbeSpec { trigger: Trigger::Exec(Coord { context: 0, addr }), projections: vec![], mode: ProbeMode::Break }).map_err(runtime_error)?;

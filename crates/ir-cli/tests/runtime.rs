@@ -1,6 +1,6 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use std::{fs, io::{BufReader, BufWriter, Write}, path::{Path, PathBuf}, process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio}, sync::atomic::{AtomicU64, Ordering}, thread, time::{Duration, Instant}};
+use std::{fs, io::{BufReader, BufWriter, Write}, path::{Path, PathBuf}, process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio}, sync::{OnceLock, atomic::{AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
 
 use ir_core::ast::{Bits, Endian, RegId, Width};
 use ir_runtime::{AccessKind, AddrSpan, Arch, Capability, Coord, EventPayload, ImageContract, MemSpanQuery, MutableMachine, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, StateDelta, StateQuery, StopReason, TargetAddr, Trigger, X86_RFLAGS, transport::TransportMachine};
@@ -13,6 +13,25 @@ mod runtime_elf;
 const CLI: &str = env!("CARGO_BIN_EXE_custom-ir");
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+fn test_adapter() -> &'static Path {
+    static ADAPTER: OnceLock<PathBuf> = OnceLock::new();
+    ADAPTER.get_or_init(|| {
+        if let Some(path) = std::env::var_os("CUSTOM_IR_PTRACE_ADAPTER") {
+            return fs::canonicalize(path).expect("CUSTOM_IR_PTRACE_ADAPTER");
+        }
+        let sibling = Path::new(CLI).with_file_name("ir-linux-adapter");
+        if !sibling.is_file() {
+            let profile = sibling.parent().expect("CLI profile");
+            let mut build = Command::new(env!("CARGO"));
+            build.args(["build", "--locked", "--offline", "-p", "ir-linux-adapter"]);
+            if profile.ends_with("release") { build.arg("--release"); }
+            check(build.output().expect("build test adapter"));
+            assert!(sibling.is_file(), "missing built adapter: {}", sibling.display());
+        }
+        sibling
+    })
+}
+
 struct Fixture { dir: PathBuf, image: PathBuf, adapter: PathBuf }
 impl Fixture {
     fn new() -> Self {
@@ -20,15 +39,7 @@ impl Fixture {
         fs::create_dir(&dir).expect("isolated fixture directory");
         let image = dir.join("fixture.elf");
         runtime_elf::build(&image, false);
-        let adapter = if let Some(adapter) = std::env::var_os("CUSTOM_IR_TEST_ADAPTER") { PathBuf::from(adapter) }
-        else {
-            let adapter = dir.join("linux_ptrace_adapter");
-            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/runtime/linux_ptrace_adapter.c");
-            let result = Command::new("gcc").args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
-                .arg(source).arg("-o").arg(&adapter).output().expect("C11 compiler");
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-            adapter
-        };
+        let adapter = test_adapter().to_owned();
         Self { dir, image, adapter }
     }
 
@@ -39,10 +50,15 @@ impl Fixture {
     }
 
     fn connect(&self, args: &[&str]) -> (Child, Wire) {
+        self.connect_with_limit(args, 8192)
+    }
+
+    fn connect_with_limit(&self, args: &[&str], limit: usize) -> (Child, Wire) {
         let data = fs::read(&self.image).expect("guest image");
         let expected = ImageContract { arch: Arch::X86_64, sha1: ir_runtime::ImageDigest(arch_common::image_sha1(&data)),
             placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
-        let mut adapter = Command::new(&self.adapter).arg(&self.image).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("adapter");
+        let mut adapter = Command::new(&self.adapter).arg(&self.image).args(args)
+            .env("IRPB_EVENT_LIMIT", limit.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("adapter");
         let reader = BufReader::new(adapter.stdout.take().expect("adapter stdout"));
         let writer = BufWriter::new(adapter.stdin.take().expect("adapter stdin"));
         match TransportMachine::connect(reader, writer, &expected) {
@@ -139,7 +155,7 @@ fn runtime_adapter_mutates_selected_state_and_reaps_the_stopped_guest() {
 }
 
 #[test]
-fn runtime_drains_more_than_one_page_without_losing_causal_order() {
+fn runtime_drains_repeated_hits_in_causal_order() {
     let fixture = Fixture::new();
     let (adapter, mut wire) = fixture.connect(&[]);
     wire.install(ProbeSpec { trigger: Trigger::Exec(coord(fixture.symbol("marker"))), mode: ProbeMode::Stream,
@@ -430,6 +446,62 @@ fn redirected_frame_does_not_inherit_the_paused_return_goal() {
 }
 
 #[test]
+fn apply_retargets_a_paused_return_after_the_callee_moves_sp() {
+    let fixture = Fixture::new();
+    for link in [false, true] {
+        let (adapter, mut wire) = fixture.connect(&["s"]);
+        let pid = guest_pid(&adapter);
+        let at = |name| ProbeSpec { trigger: Trigger::Exec(coord(fixture.symbol(name))), mode: ProbeMode::Break, projections: vec![] };
+        let entry = wire.install(at("visit_node")).expect("entry");
+        let inside = wire.install(at("inside_node")).expect("after push");
+        wire.run(RunUntil::Trigger(entry)).expect("entry");
+        let query = StateQuery { regs: vec![arch_x86::RSP], mem_spans: vec![] };
+        let slot = wire.snapshot(&query).expect("saved return slot").regs[&arch_x86::RSP].low_u64();
+        let reg = RegId(12);
+        let goal = if link {
+            wire.apply(&StateDelta {
+                regs: [(reg, Bits::from_u64(Width::B64, fixture.symbol("sample")))].into(),
+                ..StateDelta::default()
+            }).expect("original link");
+            RunUntil::Return(ReturnBoundary::LinkRegister { reg })
+        } else {
+            RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little })
+        };
+        assert_eq!(wire.run(goal).expect("pause").reason, StopReason::ProbeHit(inside));
+        let destination = fixture.symbol("exit_guest");
+        let mut delta = StateDelta { mem: vec![(slot, destination.to_le_bytes().to_vec())], ..StateDelta::default() };
+        if link { delta.regs.insert(reg, Bits::from_u64(Width::B64, destination)); }
+        wire.apply(&delta).expect("redirect return");
+        assert_eq!(wire.run(goal).expect("resume").reason, StopReason::Returned(coord(destination).into()));
+        drop(wire);
+        reaps(adapter, pid);
+    }
+}
+
+#[test]
+fn immutable_flags_and_reserved_mxcsr_bits_fail_before_any_write() {
+    let fixture = Fixture::new();
+    let (adapter, mut wire) = fixture.connect(&[]);
+    let pid = guest_pid(&adapter);
+    let addr = fixture.symbol("state");
+    let query = StateQuery {
+        regs: vec![X86_RFLAGS, arch_x86::MXCSR],
+        mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: addr, len: 8 })],
+    };
+    let before = wire.snapshot(&query).expect("flags and writable memory");
+    for (reg, mask) in [(X86_RFLAGS, 1 << 9), (X86_RFLAGS, 1 << 21), (X86_RFLAGS, 2), (arch_x86::MXCSR, 1 << 16)] {
+        let original = &before.regs[&reg];
+        let value = Bits::from_u64(original.width(), original.low_u64() ^ mask);
+        let error = wire.apply(&StateDelta { regs: [(reg, value)].into(), mem: vec![(addr, vec![88])] })
+            .expect_err("kernel-masked flags");
+        assert!(matches!(error, RuntimeError::Protocol(ir_runtime::ProtocolError::InvalidValue)), "{error}");
+        assert_eq!(wire.snapshot(&query).expect("state after rejection"), before);
+    }
+    drop(wire);
+    reaps(adapter, pid);
+}
+
+#[test]
 fn oversized_occurrences_do_not_leak_a_prefix() {
     let fixture = Fixture::new();
     let (adapter, mut wire) = fixture.connect(&[]);
@@ -451,24 +523,37 @@ fn ordinary_guest_signal_reaches_its_handler() {
     let source = fixture.dir.join("handled.c");
     fs::write(&source, r#"
 #include <signal.h>
+#include <pthread.h>
 #include <unistd.h>
 static volatile sig_atomic_t caught;
 static void record(int sig) { caught=sig; }
+static void *worker(void *arg) { return arg; }
 int main(int argc, char **argv) {
-    if (argc>1) { fork(); return 0; }
+    if (argc>1) {
+        pthread_t thread;
+        switch (*argv[1]) {
+            case 'f': fork(); break;
+            case 'v': if (!vfork()) _exit(0); break;
+            case 'c': pthread_create(&thread,0,worker,0); break;
+            case 'e': execl("/bin/true","true",(char *)0); break;
+        }
+        return 0;
+    }
     signal(SIGUSR1,record); raise(SIGUSR1);
     if (caught!=SIGUSR1) return 1;
     signal(SIGTRAP,record); raise(SIGTRAP);
     return caught==SIGTRAP ? 7 : 2;
 }
 "#).expect("guest source");
-    check(Command::new("gcc").arg(source).arg("-o").arg(&fixture.image).output().expect("signal fixture"));
+    check(Command::new("gcc").arg("-pthread").arg(source).arg("-o").arg(&fixture.image).output().expect("signal fixture"));
     let report = report(&mut fixture.cli("probe"));
     assert_eq!(report["stop"]["reason"]["code"], 7, "{report}");
-    let trace = fixture.dir.join("fork.json");
-    let stopped = fixture.cli("probe").arg("--trace-out").arg(&trace).args(["--", "fork"]).output().expect("process-tree stop");
-    assert!(!stopped.status.success() && !trace.exists());
-    assert!(String::from_utf8_lossy(&stopped.stderr).contains("observation incomplete"));
+    for kind in ["fork", "vfork", "clone", "exec"] {
+        let trace = fixture.dir.join(format!("{kind}.json"));
+        let stopped = fixture.cli("probe").arg("--trace-out").arg(&trace).args(["--", kind]).output().expect("process-tree stop");
+        assert!(!stopped.status.success() && !trace.exists(), "{kind}");
+        assert!(String::from_utf8_lossy(&stopped.stderr).contains("observation incomplete"), "{kind}");
+    }
 }
 
 #[test]
@@ -480,7 +565,7 @@ fn readable_prefix_ends_before_an_unbacked_file_page() {
 #include <unistd.h>
 #include <sys/mman.h>
 __attribute__((noinline)) long visit(long **node) { return (long)node[1]; }
-int main(void) {
+int main(int argc, char **argv) {
     FILE *f=tmpfile();
     long page=sysconf(_SC_PAGESIZE);
     if (!f || ftruncate(fileno(f),page)) return 1;
@@ -488,7 +573,7 @@ int main(void) {
     if (data==MAP_FAILED) return 2;
     long **node=(long **)data;
     node[0]=(long *)(data+page);
-    return visit(node);
+    return visit(argc>1 ? (long **)(data+page-sizeof(long *)) : node);
 }
 "#).expect("guest source");
     check(Command::new("gcc").arg(source).arg("-o").arg(&fixture.image).output().expect("file mapping fixture"));
@@ -497,27 +582,236 @@ int main(void) {
         assert_eq!(result["status"], "ExactMatch", "{result}");
         assert_eq!(result["chase_ends"][0]["kind"], "Unavailable");
     }
+    let (adapter, mut wire) = fixture.connect(&["straddle"]);
+    let pid = guest_pid(&adapter);
+    let entry = wire.install(ProbeSpec {
+        trigger: Trigger::Exec(coord(fixture.symbol("visit"))), mode: ProbeMode::Break, projections: vec![],
+    }).expect("visit entry");
+    assert_eq!(wire.run(RunUntil::Trigger(entry)).expect("entry").reason, StopReason::ProbeHit(entry));
+    let reg = RegId(7);
+    let state = wire.snapshot(&StateQuery {
+        regs: vec![reg], mem_spans: vec![MemSpanQuery::PointerChase {
+            reg, offsets: vec![0], node_len: 64, width: Width::B64, endian: Endian::Little,
+            mode: ir_runtime::ChaseMode::ReadablePrefix, offset: 0, len: 64,
+        }],
+    }).expect("node crosses EOF");
+    assert_eq!(state.chase_ends, [ir_runtime::ChaseEnd::Unavailable(state.regs[&reg].low_u64())]);
+    assert_eq!(state.mem.segments().len(), 0, "partial node leaked");
+    drop(wire);
+    reaps(adapter, pid);
 }
 
 #[test]
-fn cold_adapter_build_obeys_the_request_deadline() {
+fn adapter_diagnostic_and_sibling_discovery_cover_both_cargo_layouts() {
     let fixture = Fixture::new();
-    let cache = fixture.dir.join("empty-cache");
-    // Do not pick up a prebuilt adapter adjacent to the workspace binary.
-    let isolated = fixture.dir.join("isolated");
-    fs::create_dir(&isolated).expect("isolated CLI");
-    let binary = isolated.join("custom-ir");
+    let deps = fixture.dir.join("deps");
+    fs::create_dir(&deps).expect("isolated CLI");
+    let binary = deps.join("custom-ir");
     if let Err(error) = fs::hard_link(CLI, &binary) {
         assert_eq!(error.kind(), std::io::ErrorKind::CrossesDevices);
         fs::copy(CLI, &binary).expect("copy across filesystems");
     }
-    let output = Command::new(binary).args(["runtime", "probe", "--elf"]).arg(&fixture.image)
-        .args(["--timeout-ms", "1"]).env_remove("CUSTOM_IR_PTRACE_ADAPTER").env("XDG_CACHE_HOME", &cache)
-        .output().expect("deadline-bounded cold build");
+    let mut command = Command::new(binary);
+    command.args(["runtime", "probe", "--format", "json", "--elf"]).arg(&fixture.image)
+        .env_remove("CUSTOM_IR_PTRACE_ADAPTER");
+    let output = command.output().expect("missing adapter");
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("deadline elapsed"));
-    let built = cache.join("custom-ir");
-    assert!(!built.exists() || fs::read_dir(built).expect("cache").next().is_none());
+    assert!(diagnostic.contains("cargo build --locked -p ir-linux-adapter") && diagnostic.contains("--adapter"), "{diagnostic}");
+    let sibling = fixture.dir.join("ir-linux-adapter");
+    std::os::unix::fs::symlink(&fixture.adapter, &sibling).expect("profile sibling");
+    assert_eq!(report(&mut command)["stop"]["reason"]["code"], 0);
+    fs::rename(sibling, deps.join("ir-linux-adapter")).expect("direct sibling");
+    assert_eq!(report(&mut command)["stop"]["reason"]["code"], 0);
+}
+
+#[test]
+fn guest_trap_flag_reaches_the_sigtrap_handler_during_continue() {
+    let fixture = Fixture::new();
+    let source = fixture.dir.join("trace.c");
+    fs::write(&source, r#"
+#define _GNU_SOURCE
+#include <signal.h>
+#include <ucontext.h>
+static volatile sig_atomic_t caught;
+volatile long watched;
+static void record(int sig, siginfo_t *info, void *raw) {
+    ucontext_t *ctx = raw;
+    ctx->uc_mcontext.gregs[REG_EFL] &= ~0x100;
+    if (sig == SIGTRAP && info->si_code == TRAP_TRACE) caught++;
+}
+int main(void) {
+    struct sigaction action = {.sa_sigaction=record, .sa_flags=SA_SIGINFO};
+    sigaction(SIGTRAP,&action,0);
+    __asm__ volatile ("pushfq; orq $0x100, (%%rsp); popfq; .globl tf_store; tf_store: movq $1, watched(%%rip)" ::: "cc", "memory");
+    return caught == 1 ? 17 : 1;
+}
+"#).expect("guest source");
+    check(Command::new("gcc").arg("-no-pie").arg(source).arg("-o").arg(&fixture.image).output().expect("trap fixture"));
+    assert_eq!(report(&mut fixture.cli("probe"))["stop"]["reason"]["code"], 17);
+    for step in [false, true] {
+        let (adapter, mut wire) = fixture.connect(&[]);
+        let pid = guest_pid(&adapter);
+        if step {
+            let entry = wire.install(ProbeSpec {
+                trigger: Trigger::Exec(coord(fixture.symbol("tf_store"))), mode: ProbeMode::Break, projections: vec![],
+            }).expect("step site");
+            assert_eq!(wire.run(RunUntil::Trigger(entry)).expect("store").reason, StopReason::ProbeHit(entry));
+            wire.drain_events().expect("entry event");
+        }
+        let span = AddrSpan { start: fixture.symbol("watched"), len: 8 };
+        let watch = wire.install(ProbeSpec {
+            trigger: Trigger::MemAccess { span, access: AccessKind::Write },
+            mode: ProbeMode::Break, projections: vec![Projection::WriteDelta],
+        }).expect("watch");
+        assert_eq!(wire.run(RunUntil::Exit).expect("store").reason, StopReason::ProbeHit(watch));
+        let events = wire.drain_events().expect("simultaneous watch hit");
+        let EventPayload::WatchHit { delta: Some(delta), .. } = &events[0].payload else { panic!("no watch delta"); };
+        assert_eq!(delta.new_bytes, 1u64.to_le_bytes());
+        assert_eq!(wire.run(RunUntil::Exit).expect("handler").reason, StopReason::Exited(17));
+        drop(wire);
+        reaps(adapter, pid);
+    }
+}
+
+#[test]
+fn dual_watch_overflow_advances_even_the_unpublished_slot() {
+    let fixture = Fixture::new();
+    let source = fixture.dir.join("stores.S");
+    fs::write(&source, r#"
+        .text
+        .globl _start
+    _start:
+        lea data(%rip),%rdi
+        movq $1,(%rdi)
+        movq $2,(%rdi)
+        movq $3,(%rdi)
+        xor %edi,%edi
+        mov $60,%eax
+        syscall
+        .bss
+        .balign 8
+    data: .zero 65536
+        .section .note.GNU-stack,"",@progbits
+    "#).expect("guest source");
+    check(Command::new("gcc").args(["-nostdlib", "-no-pie"]).arg(source)
+        .arg("-o").arg(&fixture.image).output().expect("store fixture"));
+    let span = AddrSpan { start: fixture.symbol("data"), len: 8 };
+    let trigger = Trigger::MemAccess { span, access: AccessKind::Write };
+    for (limit, previous) in [(1, 1u64), (8192, 2)] {
+        let (adapter, mut wire) = fixture.connect_with_limit(&[], limit);
+        let pid = guest_pid(&adapter);
+        let first = wire.install(ProbeSpec { trigger, mode: ProbeMode::Stream,
+            projections: vec![Projection::MemSlice { base: RegId(7), offset: 0, len: 65536 }; 32] }).expect("large watch");
+        let second = wire.install(ProbeSpec { trigger, mode: ProbeMode::Break,
+            projections: vec![Projection::WriteDelta] }).expect("second slot");
+        if limit == 1 {
+            assert_eq!(wire.run(RunUntil::Exit).expect("event cap").reason, StopReason::StepLimit);
+            assert!(wire.drain_events().expect("no prefix").is_empty());
+        } else {
+            assert_eq!(wire.run(RunUntil::Exit).expect("first store").reason, StopReason::ProbeHit(second));
+            assert!(matches!(wire.run(RunUntil::Exit), Err(RuntimeError::EventQueueFull)));
+            let events = wire.drain_events().expect("one committed store");
+            assert_eq!(events.len(), 34);
+            assert!(events.iter().all(|e| e.epoch == events[0].epoch));
+        }
+        wire.remove(first).expect("disable large watch");
+        assert_eq!(wire.run(RunUntil::Exit).expect("next store").reason, StopReason::ProbeHit(second));
+        let events = wire.drain_events().expect("next delta");
+        let EventPayload::WatchHit { delta: Some(delta), .. } = &events[0].payload else { panic!("missing delta") };
+        assert_eq!(delta.old_bytes, previous.to_le_bytes());
+        assert_eq!(delta.new_bytes, (previous + 1).to_le_bytes());
+        drop(wire);
+        reaps(adapter, pid);
+    }
+}
+
+#[test]
+fn breakpoint_writes_require_private_code_and_the_expected_live_byte() {
+    let fixture = Fixture::new();
+    let source = fixture.dir.join("mapping.c");
+    fs::write(&source, r#"
+#include <sys/mman.h>
+__asm__(".pushsection .text; .balign 4096; .globl site; site: call *%rax; .skip 4094; .popsection");
+extern unsigned char site[];
+int main(int argc, char **argv) {
+    int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+    if (*argv[1] == 's') {
+        if (mmap(site,4096,prot,MAP_SHARED|MAP_FIXED|MAP_ANONYMOUS,-1,0) != site) return 1;
+    } else {
+        if (mprotect(site,4096,prot)) return 2;
+        if (*argv[1] == 'c') site[0] = 0x90;
+    }
+    __asm__ volatile (".globl paused; paused: nop" ::: "memory");
+    return 0;
+}
+"#).expect("mapping source");
+    check(Command::new("gcc").arg("-no-pie").arg(source).arg("-o").arg(&fixture.image).output().expect("mapping fixture"));
+    let site = coord(fixture.symbol("site"));
+    let probe = |trigger| ProbeSpec { trigger, mode: ProbeMode::Break, projections: vec![] };
+    for arg in ["shared", "changed", "private"] {
+        let (adapter, mut wire) = fixture.connect(&[arg]);
+        let pid = guest_pid(&adapter);
+        let original = wire.install(probe(Trigger::Exec(site))).expect("original site");
+        let pause = wire.install(probe(Trigger::Exec(coord(fixture.symbol("paused"))))).expect("pause");
+        assert_eq!(wire.run(RunUntil::Trigger(pause)).expect("after remap").reason, StopReason::ProbeHit(pause));
+        if arg == "private" {
+            let call = wire.install(probe(Trigger::CallBoundary(site))).expect("call boundary");
+            let transfer = wire.install(probe(Trigger::Transfer {
+                at: site, kind: ir_runtime::TransferKind::IndirectCall,
+            })).expect("indirect transfer");
+            let rewrite = StateDelta { mem: vec![(site.addr + 1, vec![0xe0])], ..StateDelta::default() };
+            for id in [call, transfer] {
+                assert!(matches!(wire.apply(&rewrite), Err(RuntimeError::ReadOnlyMemory(_))));
+                wire.remove(id).expect("drop transfer reference");
+            }
+            wire.apply(&rewrite).expect("exec-only probe no longer protects ModR/M");
+            wire.remove(original).expect("restore byte");
+        } else {
+            if arg == "shared" {
+                assert!(matches!(wire.install(probe(Trigger::Exec(coord(site.addr + 1)))), Err(RuntimeError::InvalidProbe)));
+            }
+            assert!(matches!(wire.remove(original), Err(RuntimeError::RemoteIo)));
+            assert!(matches!(wire.snapshot(&StateQuery::default()), Err(RuntimeError::RemoteIo)));
+        }
+        drop(wire);
+        reaps(adapter, pid);
+    }
+}
+
+#[test]
+fn failed_return_breakpoint_restoration_poisons_one_framed_session() {
+    let fixture = Fixture::new();
+    let source = fixture.dir.join("unmap.S");
+    fs::write(&source, r#"
+        .text
+        .globl _start
+    _start:
+        lea continuation(%rip),%rdi
+        mov $4096,%esi
+        mov $11,%eax
+        syscall
+    pause_here:
+        nop
+        ud2
+        .balign 4096
+    continuation:
+        ret
+        .section .note.GNU-stack,"",@progbits
+    "#).expect("guest source");
+    check(Command::new("gcc").args(["-nostdlib", "-no-pie"]).arg(source)
+        .arg("-o").arg(&fixture.image).output().expect("unmap fixture"));
+    let (adapter, mut wire) = fixture.connect(&[]);
+    let pid = guest_pid(&adapter);
+    wire.install(ProbeSpec { trigger: Trigger::Exec(coord(fixture.symbol("pause_here"))),
+        mode: ProbeMode::Break, projections: vec![] }).expect("interrupt the return");
+    let goal = ReturnBoundary::Address(coord(fixture.symbol("continuation")));
+    assert!(matches!(wire.run(RunUntil::Return(goal)), Err(RuntimeError::RemoteIo)));
+    // A second error left on the stream would mask this server-side diagnostic.
+    assert!(matches!(wire.run(RunUntil::Steps(u64::MAX)), Err(RuntimeError::StepBudgetExceeded { .. })));
+    assert!(matches!(wire.snapshot(&StateQuery::default()), Err(RuntimeError::RemoteIo)));
+    drop(wire);
+    reaps(adapter, pid);
 }
 
 #[test]
@@ -536,6 +830,38 @@ fn syscall_single_step_and_truncated_header_have_distinct_outcomes() {
     let mut adapter = Command::new(&fixture.adapter).arg(&fixture.image).stdin(Stdio::piped()).spawn().expect("adapter");
     adapter.stdin.take().expect("stdin").write_all(b"IRPB").expect("partial header");
     assert!(!adapter.wait().expect("protocol error").success());
+}
+
+#[test]
+fn stepping_a_syscall_that_unmaps_its_own_page_uses_the_pre_step_decode() {
+    let fixture = Fixture::new();
+    let source = fixture.dir.join("self-unmap.S");
+    fs::write(&source, r#"
+        .text
+        .balign 4096
+        .globl _start
+    _start:
+        lea _start(%rip),%rdi
+        mov $4096,%esi
+        mov $11,%eax
+        jmp unmap
+        .org 4094
+    unmap:
+        syscall
+    next_page:
+        mov $60,%eax
+        xor %edi,%edi
+        syscall
+        .section .note.GNU-stack,"",@progbits
+    "#).expect("self-unmap source");
+    check(Command::new("gcc").args(["-nostdlib", "-no-pie"]).arg(source)
+        .arg("-o").arg(&fixture.image).output().expect("self-unmap fixture"));
+    let (adapter, mut wire) = fixture.connect(&[]);
+    let pid = guest_pid(&adapter);
+    assert_eq!(wire.run(RunUntil::Steps(5)).expect("step munmap").location, coord(fixture.symbol("next_page")).into());
+    assert_eq!(wire.run(RunUntil::Exit).expect("no spurious trap").reason, StopReason::Exited(0));
+    drop(wire);
+    reaps(adapter, pid);
 }
 
 #[test]

@@ -185,6 +185,20 @@ pub fn serve_with_limits<R: Read, W: Write, M: MutableMachine + ReversibleMachin
     })
 }
 
+/// Serve a mutable backend without advertising or implementing checkpoints.
+pub fn serve_mutable<R: Read, W: Write, M: MutableMachine>(
+    reader: R, writer: W, machine: &mut M, caps: Capabilities,
+) -> Result<(), RuntimeError> {
+    if caps.supports(Capability::Reversible) {
+        return Err(RuntimeError::UnsupportedCapability(Capability::Reversible));
+    }
+    serve_inner(reader, writer, machine, caps, ServerLimits::default(), |m, request| match request {
+        OptionalRequest::Apply(delta) => m.apply(&delta).map(|()| Message::ApplyResponse),
+        OptionalRequest::Checkpoint | OptionalRequest::Restore(_) | OptionalRequest::Release(_) =>
+            Err(RuntimeError::UnsupportedCapability(Capability::Reversible)),
+    })
+}
+
 /// Expose an observable backend without requiring mutation or checkpoint implementations.
 pub fn serve_observable<R: Read, W: Write, M: ObservableMachine>(reader: R, writer: W, machine: &mut M, limits: ServerLimits) -> Result<(), RuntimeError> {
     let caps = Capabilities::from_bits(CAP_OBSERVE)?;

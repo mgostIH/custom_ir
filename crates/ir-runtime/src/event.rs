@@ -41,7 +41,7 @@ pub struct RuntimeEvent { pub epoch: Epoch, pub probe_id: ProbeId, pub payload: 
 impl RuntimeEvent {
     // Account for vector capacity, tree nodes and boxed wide register values
     // as well as payload bytes. Overcharging small rows bounds sparse captures.
-    pub(crate) fn retained_bytes(&self) -> usize {
+    pub fn retained_bytes(&self) -> usize {
         let root = |count| if count == 0 { 0 } else { 512 };
         let regs_bytes = |regs: &BTreeMap<RegId, Bits>| {
             root(regs.len()) + regs.values().map(|value| 128 + usize::from(value.width().bits().div_ceil(8))).sum::<usize>()

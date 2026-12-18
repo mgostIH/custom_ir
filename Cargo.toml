@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/ir-core", "crates/ir-eval", "crates/ir-passes", "crates/ir-analysis", "crates/ir-index",
-    "crates/ir-report", "crates/ir-runtime",
+    "crates/ir-report", "crates/ir-runtime", "crates/ir-linux-adapter",
     "crates/ir-lean", "crates/ir-sat", "crates/ir-cranelift", "crates/ir-fuzz", "crates/ir-cli",
     "crates/gba-image", "crates/gba-replay", "crates/emerald-save",
     "crates/lifters/arch-common", "crates/lifters/arch-gba", "crates/lifters/arch-x86",

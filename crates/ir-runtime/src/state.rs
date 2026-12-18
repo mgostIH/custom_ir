@@ -8,7 +8,7 @@ use crate::{AddrSpan, Boundary, Coord, MemoryWriteError, RuntimeError, TargetAdd
 pub struct Epoch(pub u64);
 
 impl Epoch {
-    pub(crate) fn advance(&mut self) -> Result<Self, RuntimeError> {
+    pub fn advance(&mut self) -> Result<Self, RuntimeError> {
         self.0 = self.0.checked_add(1).ok_or(RuntimeError::EpochExhausted)?;
         Ok(*self)
     }
@@ -260,15 +260,27 @@ impl PartialState {
     }
 
     pub(crate) fn select_with(&self, query: &StateQuery, read: impl Fn(RegId) -> Result<Bits, RuntimeError>) -> Result<Self, RuntimeError> {
-        query.validate()?;
+        query.capture_with(self.location, self.epoch, read, |mem, span| self.mem.capture(mem, span))
+    }
+}
+
+impl StateQuery {
+    /// Resolve a query against a stopped machine. `capture` must add the whole
+    /// span with its permissions or leave the output unchanged on missing memory.
+    pub fn capture_with(
+        &self, location: TargetAddr, epoch: Epoch,
+        mut read: impl FnMut(RegId) -> Result<Bits, RuntimeError>,
+        mut capture: impl FnMut(&mut MemoryMap, AddrSpan) -> Result<(), RuntimeError>,
+    ) -> Result<PartialState, RuntimeError> {
+        self.validate()?;
         let mut regs = BTreeMap::new();
         let mut mem = MemoryMap::default();
         let mut chase_ends = Vec::new();
-        let register_addr = |reg| word(reg, &read(reg)?);
-        for &reg in &query.regs {
+        for &reg in &self.regs {
             if let std::collections::btree_map::Entry::Vacant(entry) = regs.entry(reg) { entry.insert(read(reg)?); }
         }
-        for span in &query.mem_spans {
+        let mut register_addr = |reg| word(reg, &read(reg)?);
+        for span in &self.mem_spans {
             let span = match span {
                 MemSpanQuery::Absolute(span) => *span,
                 MemSpanQuery::RegRelative { reg, offset, len } => AddrSpan::new(relative(register_addr(*reg)?, *offset)?, u64::from(*len))?,
@@ -280,21 +292,21 @@ impl PartialState {
                         let step = steps.next();
                         let start = relative(addr, step.copied().unwrap_or(*offset))?;
                         let size = if step.is_some() { u64::from(width.bits() / 8).max(u64::from(*node_len)) } else { u64::from(*len) };
-                        let capture = AddrSpan::new(start, size).and_then(|span| self.mem.capture(&mut mem, span));
-                        if *mode == ChaseMode::ReadablePrefix && matches!(capture, Err(RuntimeError::MissingMemorySpan(_) | RuntimeError::InvalidSpan(_))) {
+                        let result = AddrSpan::new(start, size).and_then(|span| capture(&mut mem, span));
+                        if *mode == ChaseMode::ReadablePrefix && matches!(result, Err(RuntimeError::MissingMemorySpan(_) | RuntimeError::InvalidSpan(_))) {
                             break ChaseEnd::Unavailable(start);
                         }
-                        capture?;
+                        result?;
                         if step.is_none() { break ChaseEnd::DepthLimit; }
-                        addr = read_word(&self.mem, start, *width, *endian)?;
+                        addr = read_word(&mem, start, *width, *endian)?;
                     };
                     chase_ends.push(end);
                     continue;
                 }
             };
-            self.mem.capture(&mut mem, span)?;
+            capture(&mut mem, span)?;
         }
-        Ok(Self { location: self.location, chase_ends, regs, mem, epoch: self.epoch })
+        Ok(PartialState { location, chase_ends, regs, mem, epoch })
     }
 }
 

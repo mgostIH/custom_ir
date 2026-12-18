@@ -4,8 +4,9 @@ A pure-Rust, multi-level binary IR for lossless lifting, verified simplification
 and static analysis of machine code. The first real target is the Game Boy
 Advance (ARM7TDMI: ARM and Thumb); VR4300 (N64, big-endian MIPS III) and an
 x86-64 subset share the same core. `cargo test` needs no ROM, emulator, external
-solver, prover, compiler or Python: SAT and SMT queries run in-process on the
-sibling pure-Rust `sat_solver` checkout.
+solver, prover or Python: SAT and SMT queries run in-process on the sibling
+pure-Rust `sat_solver` checkout. Linux x86-64 runtime integration tests use
+GCC to build small guest fixtures.
 
 ## The four levels
 
@@ -40,6 +41,9 @@ graph LR
   analysis --> replay
   cranelift --> replay
   report --> cli[ir-cli]
+  index --> runtime[ir-runtime]
+  runtime --> cli
+  runtime --> adapter[ir-linux-adapter]
   sat --> cli
   image --> cli
   replay --> cli
@@ -62,8 +66,9 @@ graph LR
 | `ir-index` | Whole-program streaming analysis (`whole`), gzipped NDJSON index, queries, index CLI driver |
 | `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays |
 | `ir-runtime` | Pure safe Rust dynamic execution & observation engine: typed contracts/recordings/probes/events, `IrEvalMachine`, `ir-trace v2` bridge, `diff_exec`/`find_divergence`/`plan_probes`, and `IRPB\x01` binary transport |
+| `ir-linux-adapter` | Linux x86-64 live observation and mutation of a launched child; the `ptrace` and OS boundary is isolated in `sys.rs` |
 | `ir-sat` | SAT/SMT over the sibling `../sat_solver` (`sat-cdcl`, word-level `sat-smt`): exact equivalence and contract verification with certificates, RAM translation validation, path projections, symbolic abstraction, indirect-target resolution, `check` (reachability and assertions), offline SMT-LIB2 solving |
-| `ir-cranelift` | Native JIT/AOT from verified IR; the only `unsafe` block in the workspace |
+| `ir-cranelift` | Native JIT/AOT from verified IR; isolates the native invocation boundary |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
 | `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
 | `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `audit`, `eval`, `runtime`, `overlay`, `trace-audit`, `trace-diff`, `read-bytes`, `verify`, `check`, `why`, `compare`, `learn`, `mcp`, `n64`, `elf`, `pe` |
@@ -93,6 +98,11 @@ cargo run --release -p ir-cli --bin custom-ir -- verify --demo GetCameraCoords -
 cargo run --release -p ir-cli --bin custom-ir -- check \
   --ir crates/ir-cli/src/verify/data/sanitize_item_id.ir --bounds bb0:%3 --assert 'bb0:%3 <= 376'
 ```
+
+For live Linux x86-64 `runtime` commands, build the CLI and its sibling with
+`cargo build --locked --release -p ir-cli -p ir-linux-adapter`. To select a
+different adapter, use `--adapter PATH` or `CUSTOM_IR_PTRACE_ADAPTER` (in
+that order). Live commands execute the supplied ELF, not a sandboxed copy.
 
 ### Proofs, samples and replay
 
