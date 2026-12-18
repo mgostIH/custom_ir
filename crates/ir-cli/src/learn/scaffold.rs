@@ -202,8 +202,9 @@ fn accesses(f: &ir_index::FunctionSummary, abi: &'static arch_common::Abi<'stati
     relative.chain(absolute)
 }
 
-pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String> {
-    let mut args = crate::strings(args.to_vec())?.into_iter();
+pub(super) fn run<'a>(args: impl Iterator<Item = &'a OsString>, out: &mut impl Write) -> Result<(), String> {
+    let mut args = args.map(|arg| arg.to_str().map(str::to_owned).ok_or_else(|| format!("argument {arg:?} is not UTF-8")))
+        .collect::<Result<Vec<_>, _>>()?.into_iter();
     let mut index = None;
     let mut list = false;
     let mut request = Request { entry: None, handlers: None, format: None };

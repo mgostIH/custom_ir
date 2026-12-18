@@ -7,8 +7,27 @@ fn scaffold_can_follow_its_options_and_leading_flags_are_not_paths() {
         run(&args, &mut Vec::new()).expect_err("no index or contract supplied")
     };
     assert_eq!(error(&["--entry", "tick", "--scaffold"]), "--scaffold requires --index");
+    assert_eq!(error(&["--entry", "--scaffold", "--scaffold"]), "--scaffold requires --index");
     assert!(error(&["--elf", "foo", "--scaffold"]).starts_with("unknown option --elf\nUsage:"));
     assert!(error(&["--bogus", "foo"]).starts_with("unknown option --bogus\nUsage:"));
+}
+
+#[test]
+fn dash_prefixed_contract_paths_are_not_options() -> Result<(), String> {
+    for argv in [
+        &["-machine.json"][..],
+        &["--", "-machine.json"],
+        &["--", "--machine.json"],
+        &["--", "--scaffold"],
+    ] {
+        let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let Invocation::Contract { path, options } = invocation(&args)? else {
+            return Err(format!("expected a contract path for {argv:?}"));
+        };
+        assert_eq!(path, Path::new(argv[argv.len() - 1]));
+        assert!(options.is_empty());
+    }
+    Ok(())
 }
 
 #[test]

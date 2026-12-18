@@ -23,7 +23,7 @@ mod tree;
 pub(super) mod wire;
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir learn MACHINE.json [--elf PATH | --pe PATH | --real [DIR] | --n64 PATH [--project DIR]] [--format text|json]
+Usage: custom-ir learn [--] MACHINE.json [--elf PATH | --pe PATH | --real [DIR] | --n64 PATH [--project DIR]] [--format text|json]
        [--base HEX] [--assume-default-mxcsr] [--include-initial-data]
        custom-ir learn --scaffold --index INDEX (--entry SEL | --handlers SEL,... | --handler SEL ...) [--format json]
 
@@ -1154,26 +1154,41 @@ impl<'a> Machine<'a> {
     }
 }
 
-pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String> {
-    let (path, options) = args.split_first().ok_or(USAGE)?;
-    if path == "--scaffold" { return scaffold::run(options, out); }
+enum Invocation<'a> {
+    Contract { path: &'a Path, options: &'a [OsString] },
+    Scaffold { before: &'a [OsString], after: &'a [OsString] },
+}
+
+fn invocation(args: &[OsString]) -> Result<Invocation<'_>, String> {
+    let (first, rest) = args.split_first().ok_or(USAGE)?;
+    if first == "--" {
+        let (path, options) = rest.split_first().ok_or(USAGE)?;
+        return Ok(Invocation::Contract { path: Path::new(path), options });
+    }
+    let starts_with_option = first.as_encoded_bytes().starts_with(b"--");
     let mut flags = args.iter().enumerate();
     while let Some((index, flag)) = flags.next() {
+        if flag == "--" { break; }
         if flag == "--scaffold" {
-            if !path.as_encoded_bytes().starts_with(b"-") {
+            if !starts_with_option {
                 return Err(format!("--scaffold does not take a MACHINE.json path\n{USAGE}"));
             }
-            let mut options = args.to_vec();
-            options.remove(index);
-            return scaffold::run(&options, out);
+            return Ok(Invocation::Scaffold { before: &args[..index], after: &args[index + 1..] });
         }
         // Selector operands may themselves look like flags.
         if matches!(flag.to_str(), Some("--entry" | "--handlers" | "--handler")) { flags.next(); }
     }
-    if path.as_encoded_bytes().starts_with(b"-") {
-        return Err(format!("unknown option {}\n{USAGE}", path.to_string_lossy()));
+    if starts_with_option {
+        return Err(format!("unknown option {}\n{USAGE}", first.to_string_lossy()));
     }
-    let path = Path::new(path);
+    Ok(Invocation::Contract { path: Path::new(first), options: rest })
+}
+
+pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String> {
+    let (path, options) = match invocation(args)? {
+        Invocation::Contract { path, options } => (path, options),
+        Invocation::Scaffold { before, after } => return scaffold::run(before.iter().chain(after), out),
+    };
     let mut c: Contract =
         serde_json::from_slice(&ir_core::io::read_file(path, 1 << 20).map_err(|e| format!("{}: {e}", path.display()))?)
             .map_err(|e| format!("{}: {e}", path.display()))?;
