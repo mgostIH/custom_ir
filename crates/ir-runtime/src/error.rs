@@ -2,10 +2,19 @@ use std::{fmt, io};
 
 use ir_core::ast::{RegId, TrapReason, Width};
 
-use crate::{AddrSpan, Arch, CheckpointId, Coord, ImageDigest, ProbeId};
+use crate::{AddrSpan, Arch, CheckpointId, Coord, ImageDigest, ProbeId, TargetAddr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Capability { Observe, Mutate, Reversible, HardwareWatchpoint }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Boundary { ExternalCall(TargetAddr), ExternalJump(TargetAddr), UnmappedCode(TargetAddr), HostOp(Coord) }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectionFailure { MissingRegister(RegId), MissingMemorySpan(AddrSpan), InvalidAddress(u64) }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TraceLoss { ExternalVptrWithoutSample, MipsFr1Snapshot }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FaultKind {
@@ -45,10 +54,11 @@ pub enum RuntimeError {
     MissingMemorySpan(AddrSpan),
     ReadOnlyMemory(AddrSpan),
     MisalignedMemory(AddrSpan),
-    ExternalBoundary(Coord),
+    ExternalBoundary(Boundary),
     MissingRegister(RegId),
     RegisterWidth { reg: RegId, expected: Width, actual: Width },
     UnknownRegister(RegId),
+    ContradictoryFlags(RegId),
     UnknownProbe(ProbeId),
     UnknownCheckpoint(CheckpointId),
     UnsupportedCapability(Capability),
@@ -57,6 +67,9 @@ pub enum RuntimeError {
     IdExhausted,
     InvalidProgram(Coord, String),
     Trace(String),
+    UnexportableEvent { epoch: crate::Epoch, reason: TraceLoss },
+    FrameTooLarge(u64),
+    StepBudgetExceeded { requested: u64, max_steps: u64 },
     Protocol(ProtocolError),
     Io(io::Error),
     RemoteIo,

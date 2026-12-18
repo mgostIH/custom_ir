@@ -1,6 +1,6 @@
-use ir_core::ast::{Bits, RegId};
+use ir_core::{ast::{Bits, RegId}, provenance::Address};
 
-use crate::{AddrSpan, Coord, FaultKind, MemSpanQuery, MemoryMap, ObservableMachine, PartialState, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, StopReport};
+use crate::{AddrSpan, Boundary, Coord, FaultKind, ImageContract, MemSpanQuery, MemoryMap, ObservableMachine, PartialState, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, StopReport, TargetAddr, machine::resolve_return, state::word};
 
 #[derive(Clone, Debug, Default)]
 pub struct DiffConfig {
@@ -22,7 +22,8 @@ pub enum DiffSide { Live, Ir }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BoundaryKind {
-    MissingMemorySpan(AddrSpan), ExternalCall(Coord), Syscall(Coord), UnmodeledOp(Coord), Fault(FaultKind), StepLimit,
+    MissingMemorySpan(AddrSpan), ExternalCall(TargetAddr), ExternalJump(TargetAddr), UnmappedCode(TargetAddr), HostOp(Coord),
+    Syscall(Coord), UnmodeledOp(Coord), Fault(FaultKind), StepLimit,
     Exited(i32), ProbeHit(crate::ProbeId),
 }
 
@@ -34,7 +35,9 @@ pub struct MemDiff { pub addr: u64, pub live: Vec<u8>, pub ir: Vec<u8> }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DifferentialReport {
-    ExactMatch { final_regs_checked: usize, mem_bytes_checked: usize, live_steps: u64, ir_steps: u64 },
+    /// Equality over exactly these captured architectural registers and byte
+    /// spans (all captured writable spans, plus explicit memory checks).
+    ExactMatch { checked_regs: Vec<RegId>, checked_spans: Vec<AddrSpan>, mem_bytes_checked: usize, live_steps: u64, ir_steps: u64 },
     Mismatch { reg_diffs: Vec<RegDiff>, mem_diffs: Vec<MemDiff> },
     StoppedAtBoundary { side: DiffSide, kind: BoundaryKind },
 }
@@ -48,17 +51,48 @@ fn capture_error(side: DiffSide, error: RuntimeError) -> Result<DifferentialRepo
         BoundaryKind::Fault(FaultKind::MissingRegister(reg))
     } else if let RuntimeError::RegisterWidth { reg, .. } = error {
         BoundaryKind::Fault(FaultKind::RegisterWidth(reg))
+    } else if let RuntimeError::ExternalBoundary(reason) = error {
+        external(reason)
+    } else if let RuntimeError::ReadOnlyMemory(span) = error {
+        BoundaryKind::Fault(FaultKind::ReadOnlyMemory(span))
+    } else if let RuntimeError::MisalignedMemory(span) = error {
+        BoundaryKind::Fault(FaultKind::MisalignedMemory(span))
+    } else if matches!(error, RuntimeError::InvalidAddress(_) | RuntimeError::InvalidSpan(_)) {
+        BoundaryKind::Fault(FaultKind::InvalidAddress)
+    } else if matches!(error, RuntimeError::StepBudgetExceeded { .. }) {
+        BoundaryKind::StepLimit
     } else {
         return Err(error);
     };
     Ok(boundary(side, kind))
 }
 
-fn check_stop(side: DiffSide, stop: StopReport) -> Result<u64, DifferentialReport> {
+fn external(boundary: Boundary) -> BoundaryKind {
+    match boundary {
+        Boundary::ExternalCall(target) => BoundaryKind::ExternalCall(target),
+        Boundary::ExternalJump(target) => BoundaryKind::ExternalJump(target),
+        Boundary::UnmappedCode(target) => BoundaryKind::UnmappedCode(target),
+        Boundary::HostOp(at) => BoundaryKind::HostOp(at),
+    }
+}
+
+fn check_stop(side: DiffSide, stop: StopReport, expected: Address, image: &ImageContract, return_boundary: ReturnBoundary) -> Result<u64, DifferentialReport> {
     let kind = match stop.reason {
-        StopReason::Returned(_) => return Ok(stop.steps),
+        StopReason::Returned(target) => {
+            let matched = match (return_boundary, target) {
+                (ReturnBoundary::Address(at), TargetAddr::Module(target)) => at == target,
+                (ReturnBoundary::Address(_), TargetAddr::External(_)) => false,
+                (ReturnBoundary::StackSlot { .. } | ReturnBoundary::LinkRegister { .. }, TargetAddr::External(raw)) => raw == expected.pc,
+                (ReturnBoundary::StackSlot { .. } | ReturnBoundary::LinkRegister { .. }, TargetAddr::Module(at)) => {
+                    expected.context.0 == at.context && image.placement.module_rva(at.addr).is_some()
+                        && image.placement.static_to_runtime(at.addr) == Some(expected.pc)
+                }
+            };
+            if matched { return Ok(stop.steps); }
+            BoundaryKind::Fault(FaultKind::ReturnAddressMismatch)
+        }
         StopReason::MissingMemorySpan(span) => BoundaryKind::MissingMemorySpan(span),
-        StopReason::ExternalBoundary(at) => BoundaryKind::ExternalCall(at),
+        StopReason::ExternalBoundary(reason) => external(reason),
         StopReason::Fault(FaultKind::Syscall) => BoundaryKind::Syscall(stop.coord),
         StopReason::Fault(FaultKind::UnmodeledOp) => BoundaryKind::UnmodeledOp(stop.coord),
         StopReason::Fault(fault) => BoundaryKind::Fault(fault),
@@ -96,6 +130,7 @@ pub fn diff_exec<M: ObservableMachine, E: ObservableMachine>(live: &mut M, make_
     match return_boundary {
         ReturnBoundary::StackSlot { sp, offset, width, .. } => {
             add_reg(&mut entry_query, sp);
+            add_reg(&mut post_query, sp);
             let len = u32::from(width.bits().div_ceil(8));
             entry_query.mem_spans.push(MemSpanQuery::RegRelative { reg: sp, offset, len });
         }
@@ -108,12 +143,18 @@ pub fn diff_exec<M: ObservableMachine, E: ObservableMachine>(live: &mut M, make_
         if len != 0 { entry_query.mem_spans.push(MemSpanQuery::RegRelative { reg: sp, offset: -i64::from(below), len }); }
     }
     let mut initial = match live.snapshot(&entry_query) { Ok(state) => state, Err(error) => return capture_error(DiffSide::Live, error) };
+    let expected = match resolve_return(live.contract(), return_boundary, initial.coord, &initial.mem, |reg| {
+        word(reg, initial.regs.get(&reg).ok_or(RuntimeError::MissingRegister(reg))?)
+    }) {
+        Ok((target, _)) => target,
+        Err(error) => return capture_error(DiffSide::Live, error),
+    };
     let spans = compare_spans(&initial, &config.mem_spans)?;
     post_query.mem_spans.extend(spans.iter().copied().map(MemSpanQuery::Absolute));
     if config.read_only_image.segments().len() != 0 {
         let mut mem = MemoryMap::default();
         for (addr, segment) in config.read_only_image.segments() { mem.insert(addr, segment.bytes.clone(), false)?; }
-        for (addr, segment) in initial.mem.segments() { mem.insert(addr, segment.bytes.clone(), segment.writable)?; }
+        for (addr, segment) in initial.mem.into_segments() { mem.insert(addr, segment.bytes, segment.writable)?; }
         initial.mem = mem;
     }
     let mut ir = make_ir(initial)?;
@@ -126,12 +167,11 @@ pub fn diff_exec<M: ObservableMachine, E: ObservableMachine>(live: &mut M, make_
         return Err(RuntimeError::RuntimePlacementMismatch { expected: a.runtime_base, actual: b.runtime_base });
     }
     let goal = RunUntil::Return(return_boundary);
-    let live_stop = live.run(goal)?;
-    let live_steps = match check_stop(DiffSide::Live, live_stop) { Ok(steps) => steps, Err(report) => return Ok(report) };
+    let live_stop = match live.run(goal) { Ok(stop) => stop, Err(error) => return capture_error(DiffSide::Live, error) };
+    let live_steps = match check_stop(DiffSide::Live, live_stop, expected, live.contract(), return_boundary) { Ok(steps) => steps, Err(report) => return Ok(report) };
     let live = match live.snapshot(&post_query) { Ok(state) => state, Err(error) => return capture_error(DiffSide::Live, error) };
-    let ir_stop = ir.run(goal)?;
-    let ir_steps = match check_stop(DiffSide::Ir, ir_stop) { Ok(steps) => steps, Err(report) => return Ok(report) };
-    if live_stop.coord != ir_stop.coord { return Ok(boundary(DiffSide::Ir, BoundaryKind::Fault(FaultKind::ReturnAddressMismatch))); }
+    let ir_stop = match ir.run(goal) { Ok(stop) => stop, Err(error) => return capture_error(DiffSide::Ir, error) };
+    let ir_steps = match check_stop(DiffSide::Ir, ir_stop, expected, ir.contract(), return_boundary) { Ok(steps) => steps, Err(report) => return Ok(report) };
     let ir = match ir.snapshot(&post_query) { Ok(state) => state, Err(error) => return capture_error(DiffSide::Ir, error) };
     let mut reg_diffs = Vec::new();
     for &reg in &post_query.regs {
@@ -141,7 +181,7 @@ pub fn diff_exec<M: ObservableMachine, E: ObservableMachine>(live: &mut M, make_
     }
     let mut mem_diffs = Vec::new();
     let mut mem_bytes_checked = 0;
-    for span in spans {
+    for &span in &spans {
         let a = match live.mem.read_cow(span.start, span.len) { Ok(bytes) => bytes, Err(span) => return Ok(boundary(DiffSide::Live, BoundaryKind::MissingMemorySpan(span))) };
         let b = match ir.mem.read_cow(span.start, span.len) { Ok(bytes) => bytes, Err(span) => return Ok(boundary(DiffSide::Ir, BoundaryKind::MissingMemorySpan(span))) };
         mem_bytes_checked += a.len();
@@ -154,6 +194,6 @@ pub fn diff_exec<M: ObservableMachine, E: ObservableMachine>(live: &mut M, make_
         }
     }
     Ok(if reg_diffs.is_empty() && mem_diffs.is_empty() {
-        DifferentialReport::ExactMatch { final_regs_checked: post_query.regs.len(), mem_bytes_checked, live_steps, ir_steps }
+        DifferentialReport::ExactMatch { checked_regs: post_query.regs, checked_spans: spans, mem_bytes_checked, live_steps, ir_steps }
     } else { DifferentialReport::Mismatch { reg_diffs, mem_diffs } })
 }

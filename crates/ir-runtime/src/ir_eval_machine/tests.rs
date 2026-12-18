@@ -53,8 +53,7 @@ fn native_x86_pie_returns_to_stack_token_and_preserves_runtime_data() {
     assert_eq!((stop.reason, stop.steps), (StopReason::ProbeHit(entry), 0));
     let stop = machine.run(RunUntil::Return(RETURN)).expect("execute and return");
     let runtime_return = 0x7200_0000_0000;
-    let expected = Coord { context: 0, addr: 0x5555_5555_4000 + (runtime_return - 0x5600_0000_0000) };
-    assert_eq!(stop.reason, StopReason::Returned(expected));
+    assert_eq!(stop.reason, StopReason::Returned(TargetAddr::External(runtime_return)));
     let state = machine.snapshot(&StateQuery { regs: vec![SP], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })] }).expect("returned snapshot");
     assert_eq!(state.regs[&SP].low_u64(), STACK + 8);
     assert_eq!(state.mem.read_exact(DATA, 8), Ok(9u64.to_le_bytes().to_vec()));
@@ -117,12 +116,20 @@ fn call_boundary_and_transfer_use_the_taken_destination() {
     let id = m.install(ProbeSpec { trigger: Trigger::CallBoundary(ENTRY), projections: vec![Projection::Regs(vec![RAX]), Projection::TransferTarget], mode: ProbeMode::Stream }).expect("call samples");
     assert_eq!(m.run(RunUntil::Trigger(id)).expect("stop before callee body").reason, StopReason::ProbeHit(id));
     let events = m.drain_events().expect("call events");
-    assert!(matches!(&events[0].payload, EventPayload::CallSample { site: ENTRY, callee: t, regs, .. } if *t == callee && regs[&RAX] == 9));
-    assert!(matches!(events[1].payload, EventPayload::Transfer { dst, kind: TransferKind::DirectCall, .. } if dst == callee));
+    assert!(matches!(events[0].payload, EventPayload::Transfer { dst: TargetAddr::Module(dst), kind: TransferKind::DirectCall, .. } if dst == callee));
+    assert!(matches!(&events[1].payload, EventPayload::CallSample { site: ENTRY, callee: TargetAddr::Module(t), regs, .. } if *t == callee && regs[&RAX] == 9));
+    assert_eq!(events[0].epoch, events[1].epoch);
     assert_eq!(m.run(RunUntil::Exit).expect("return to root").reason, StopReason::Exited(0));
     body.remove(&callee);
-    let mut m = IrEvalMachine::new(contract(), &body, initial(ENTRY)).expect("machine");
-    assert_eq!(m.run(RunUntil::Exit).expect("unmapped call").reason, StopReason::ExternalBoundary(callee));
+    let mut seed = initial(ENTRY);
+    seed.regs.insert(RDI, Bits::from_u64(Width::B64, DATA));
+    let mut m = IrEvalMachine::new(contract(), &body, seed).expect("machine");
+    let brk = m.install(ProbeSpec { trigger: Trigger::CallBoundary(ENTRY), projections: vec![Projection::Count, Projection::ReceiverVptr { reg: RDI, offset: 0x100, vptr_offset: None }], mode: ProbeMode::Stream }).expect("call without GPR capture");
+    assert_eq!(m.run(RunUntil::Trigger(brk)).expect("trigger before call frontier").reason, StopReason::ProbeHit(brk));
+    assert_eq!(m.run(RunUntil::Exit).expect("unmapped call").reason, StopReason::ExternalBoundary(Boundary::ExternalCall(TargetAddr::External(callee.addr))));
+    let events = m.drain_events().expect("events");
+    assert!(!events.iter().any(|e| matches!(e.payload, EventPayload::CallSample { .. })));
+    assert!(events.iter().any(|e| matches!(e.payload, EventPayload::ProjectionOmitted { failure: ProjectionFailure::MissingMemorySpan(_), .. })));
 }
 
 #[test]
@@ -132,14 +139,14 @@ fn link_boundary_matches_captured_target_and_rejects_rewritten_link() {
     let body = program(vec![], Term::IndirectJump { context: n(Width::B32, 1), target: n(Width::B32, dst.addr) });
     let mut c = contract();
     c.arch = Arch::Gba;
-    let mut initial = initial(ENTRY);
+    let mut initial = PartialState { coord: ENTRY, epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
     initial.regs.insert(link, Bits::from_u64(Width::B32, dst.addr | 1));
     let mut m = IrEvalMachine::new(c.clone(), &body, initial.clone()).expect("link replay");
     let goal = RunUntil::Return(ReturnBoundary::LinkRegister { reg: link });
-    assert_eq!(m.run(goal).expect("return").reason, StopReason::Returned(dst));
+    assert_eq!(m.run(goal).expect("return").reason, StopReason::Returned(TargetAddr::External(dst.addr)));
     initial.regs.insert(link, Bits::from_u64(Width::B32, 0x700));
     let mut m = IrEvalMachine::new(c, &body, initial).expect("changed link");
-    assert_eq!(m.run(goal).expect("different target").reason, StopReason::ExternalBoundary(dst));
+    assert_eq!(m.run(goal).expect("different target").reason, StopReason::ExternalBoundary(Boundary::ExternalJump(TargetAddr::External(dst.addr))));
 }
 
 #[test]
@@ -148,7 +155,7 @@ fn matching_a_stack_target_without_consuming_its_token_is_not_a_return() {
     let move_sp = Inst { op: Op::WriteReg(SP, Width::B64), results: vec![], args: vec![n(Width::B64, STACK + 8)] };
     let body = program(vec![move_sp], Term::IndirectJump { context: n(Width::B32, 0), target: n(Width::B64, dst.addr) });
     let mut m = IrEvalMachine::new(contract(), &body, initial(ENTRY)).expect("machine");
-    assert_eq!(m.run(RunUntil::Return(RETURN)).expect("jump").reason, StopReason::ExternalBoundary(dst));
+    assert_eq!(m.run(RunUntil::Return(RETURN)).expect("jump").reason, StopReason::ExternalBoundary(Boundary::ExternalJump(TargetAddr::External(dst.addr))));
 }
 
 #[test]
@@ -173,7 +180,7 @@ fn syscall_and_host_io_are_explicit_execution_boundaries() {
     let device = Inst { op: Op::DeviceRead(0, Width::B8), results: vec![Binding { id: ValueId(0), width: Width::B8 }], args: vec![] };
     let body = program(vec![device], Term::Return(vec![]));
     let mut m = IrEvalMachine::new(c, &body, initial(ENTRY)).expect("machine");
-    assert_eq!(m.run(RunUntil::Exit).expect("device frontier").reason, StopReason::ExternalBoundary(ENTRY));
+    assert_eq!(m.run(RunUntil::Exit).expect("device frontier").reason, StopReason::ExternalBoundary(Boundary::HostOp(ENTRY)));
 }
 
 #[test]
@@ -188,14 +195,280 @@ fn branches_and_diff_detect_a_changed_write_without_losing_entry_capture() {
     let delta = |n| StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, n))].into(), mem: vec![] };
     let divergence = find_branch_divergence(&mut live, &delta(1), &delta(2), RunUntil::Exit).expect("branch replay").expect("different write");
     assert_eq!((divergence.index, divergence.kind), (0, DivergenceKind::WriteDelta));
+    assert!(matches!(live.restore(CheckpointId(1)), Err(RuntimeError::UnknownCheckpoint(CheckpointId(1)))));
+    let abstract_return = ReturnBoundary::Address(Coord { addr: ENTRY.addr + 1, ..ENTRY });
     let config = DiffConfig { final_regs: vec![RAX, RAX], mem_spans: vec![AddrSpan { start: DATA, len: 8 }], stack_window: Some(StackWindow { sp: SP, below: 8, above: 8 }), ..Default::default() };
-    let report = diff_exec(&mut live, |state| IrEvalMachine::new(c.clone(), &b, state), RETURN, &config).expect("differential run");
+    let report = diff_exec(&mut live, |state| IrEvalMachine::new(c.clone(), &b, state), abstract_return, &config).expect("differential run");
     assert_eq!(report, DifferentialReport::Mismatch { reg_diffs: vec![], mem_diffs: vec![crate::engines::MemDiff { addr: DATA, live: vec![9], ir: vec![11] }] });
     let mut live = IrEvalMachine::new(c.clone(), &a, initial(ENTRY)).expect("live");
-    let report = diff_exec(&mut live, |state| IrEvalMachine::new(c.clone(), &a, state), RETURN, &config).expect("match");
-    assert!(matches!(report, DifferentialReport::ExactMatch { final_regs_checked: 1, mem_bytes_checked: 24, .. }));
+    let report = diff_exec(&mut live, |state| IrEvalMachine::new(c.clone(), &a, state), abstract_return, &config).expect("match");
+    assert!(matches!(report, DifferentialReport::ExactMatch { checked_regs, mem_bytes_checked: 24, .. } if checked_regs == [RAX]));
     let mut live = IrEvalMachine::new(c.clone(), &a, initial(ENTRY)).expect("live");
     let config = DiffConfig { mem_spans: vec![], ..config };
-    let report = diff_exec(&mut live, |state| IrEvalMachine::new(c, &a, state), RETURN, &config).expect("capture omits destination");
+    let report = diff_exec(&mut live, |state| IrEvalMachine::new(c, &a, state), abstract_return, &config).expect("capture omits destination");
     assert_eq!(report, DifferentialReport::StoppedAtBoundary { side: DiffSide::Ir, kind: BoundaryKind::MissingMemorySpan(AddrSpan { start: DATA, len: 8 }) });
+}
+
+fn lift(c: &ImageContract, at: Coord, bytes: &[u8]) -> Lifted {
+    let runtime = c.placement.static_to_runtime(at.addr).expect("mapped runtime address");
+    c.arch.lifter().lift(Window { address: Coord { addr: runtime, ..at }.into(), bytes }).expect("lift unit")
+}
+
+fn sparse(coord: Coord, regs: impl IntoIterator<Item = (RegId, Bits)>) -> PartialState {
+    PartialState { coord, epoch: Epoch(0), regs: regs.into_iter().collect(), mem: MemoryMap::default() }
+}
+
+#[test]
+fn raw_pie_target_cannot_alias_a_static_return() {
+    let static_base = 0x5555_5555_4000;
+    let runtime_base = 0x5600_0000_0000;
+    let at = Coord { context: 0, addr: static_base + 8 };
+    let expected = Coord { context: 0, addr: static_base + 0x20 };
+    let placement = Placement { static_base, runtime_base, mapping_spans: vec![AddrSpan { start: runtime_base, len: 0x100 }] };
+    let image = ImageContract { placement, ..contract() };
+    let body = Function { name: "jump".into(), params: vec![], returns: vec![], blocks: vec![Block { params: vec![], insts: vec![],
+        term: Term::IndirectJump { context: n(Width::B32, 0), target: n(Width::B64, expected.addr) } }] };
+    let map = BTreeMap::from([(at, body)]);
+    let mut m = IrEvalMachine::new(image, &map, sparse(at, [])).expect("machine");
+    let id = m.install(ProbeSpec { trigger: Trigger::Transfer { at, kind: TransferKind::IndirectJump }, projections: vec![Projection::TransferTarget], mode: ProbeMode::Break }).expect("probe");
+    let until = RunUntil::Return(ReturnBoundary::Address(expected));
+    assert_eq!(m.run(until).expect("break before frontier").reason, StopReason::ProbeHit(id));
+    assert_eq!(m.run(until).expect("not a return").reason, StopReason::ExternalBoundary(Boundary::ExternalJump(TargetAddr::External(expected.addr))));
+    let events = m.drain_events().expect("events");
+    assert!(matches!(events[0].payload, EventPayload::Transfer { dst: TargetAddr::External(raw), .. } if raw == expected.addr));
+}
+
+#[test]
+fn gba_unaligned_transfers_use_physical_bus_addresses_and_rotate_load() {
+    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let load_at = Coord { addr: 0x0800_0000, ..ENTRY };
+    let store_at = Coord { addr: load_at.addr + 4, ..load_at };
+    let body = BTreeMap::from([(load_at, lift(&c, load_at, &0xe591_0000u32.to_le_bytes())), (store_at, lift(&c, store_at, &0xe582_0000u32.to_le_bytes()))]);
+    let data = 0x0200_0000;
+    let mut seed = sparse(load_at, [(RegId(1), Bits::from_u64(Width::B32, data + 1)), (RegId(2), Bits::from_u64(Width::B32, data + 0x13))]);
+    seed.mem.insert(data, vec![0x11, 0x22, 0x33, 0x44], false).expect("read-only source");
+    seed.mem.insert(data + 0x10, vec![0; 4], true).expect("write destination");
+    let mut m = IrEvalMachine::new(c, &body, seed).expect("machine");
+    let destination = AddrSpan { start: data + 0x10, len: 4 };
+    let id = m.install(ProbeSpec { trigger: Trigger::MemAccess { span: destination, access: AccessKind::Write }, projections: vec![Projection::WriteDelta], mode: ProbeMode::Stream }).expect("physical watch");
+    assert_eq!(m.run(RunUntil::Trigger(id)).expect("store").reason, StopReason::ProbeHit(id));
+    let state = m.snapshot(&StateQuery { regs: vec![RegId(0)], mem_spans: vec![MemSpanQuery::Absolute(destination)] }).expect("post store");
+    assert_eq!(state.regs[&RegId(0)].low_u64(), 0x1144_3322);
+    assert_eq!(state.mem.read_exact(destination.start, 4), Ok(vec![0x22, 0x33, 0x44, 0x11]));
+}
+
+#[test]
+fn mips_link_match_uses_pre_slot_target_and_each_instruction_is_observed_once() {
+    let c = ImageContract { arch: Arch::MipsO32, ..contract() };
+    let slot = Coord { addr: ENTRY.addr + 4, ..ENTRY };
+    let lr = RegId(31);
+    // jr $ra; addiu $ra,$ra,4
+    let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &[3, 0xe0, 0, 8, 0x27, 0xff, 0, 4]))]);
+    let seed = sparse(ENTRY, [(lr, Bits::from_u64(Width::B64, 0x300))]);
+    let mut m = IrEvalMachine::new(c, &body, seed).expect("machine");
+    for at in [ENTRY, slot] {
+        m.install(ProbeSpec { trigger: Trigger::Exec(at), projections: vec![Projection::Count], mode: ProbeMode::Stream }).expect("instruction probe");
+    }
+    let id = m.install(ProbeSpec { trigger: Trigger::Transfer { at: ENTRY, kind: TransferKind::IndirectJump }, projections: vec![Projection::TransferTarget], mode: ProbeMode::Break }).expect("return transfer probe");
+    let until = RunUntil::Return(ReturnBoundary::LinkRegister { reg: lr });
+    assert_eq!(m.run(until).expect("probe precedence").reason, StopReason::ProbeHit(id));
+    assert_eq!(m.run(until).expect("saved return").reason, StopReason::Returned(TargetAddr::External(0x300)));
+    assert_eq!(m.snapshot(&StateQuery { regs: vec![lr], mem_spans: vec![] }).expect("post slot").regs[&lr].low_u64(), 0x304);
+    let observed: Vec<_> = m.drain_events().expect("executed sources").into_iter().filter_map(|e| if let EventPayload::Hit { coord, .. } = e.payload { Some(coord) } else { None }).collect();
+    assert_eq!(observed, [ENTRY, slot]);
+}
+
+#[test]
+fn all_fetched_bytes_are_mapped_including_executed_delay_slot() {
+    let c = ImageContract { placement: Placement { mapping_spans: vec![AddrSpan { start: ENTRY.addr, len: 2 }], ..contract().placement }, ..contract() };
+    let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &[0x48, 0x89, 0x07]))]);
+    let mut m = IrEvalMachine::new(c, &body, initial(ENTRY)).expect("machine");
+    let stop = m.run(RunUntil::Exit).expect("incomplete native fetch");
+    assert_eq!((stop.steps, stop.reason), (0, StopReason::MissingMemorySpan(AddrSpan { start: ENTRY.addr + 2, len: 1 })));
+    let c = ImageContract { arch: Arch::MipsO32, placement: Placement { mapping_spans: vec![AddrSpan { start: ENTRY.addr, len: 6 }], ..contract().placement }, ..contract() };
+    let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &[3, 0xe0, 0, 8, 0x27, 0xff, 0, 4]))]);
+    let lr = RegId(31);
+    let mut m = IrEvalMachine::new(c, &body, sparse(ENTRY, [(lr, Bits::from_u64(Width::B64, 0x300))])).expect("MIPS");
+    assert_eq!(m.run(RunUntil::Exit).expect("partial delay slot fetch").reason, StopReason::MissingMemorySpan(AddrSpan { start: ENTRY.addr + 6, len: 2 }));
+    assert_eq!(m.snapshot(&StateQuery { regs: vec![lr], mem_spans: vec![] }).expect("before slot").regs[&lr].low_u64(), 0x300);
+}
+
+#[test]
+fn changed_loader_unit_never_reuses_another_functions_executable() {
+    let first = program(vec![], Term::IndirectJump { context: n(Width::B32, 0), target: n(Width::B64, ENTRY.addr) });
+    let second = program(vec![write_inst(DATA, n(Width::B64, 27))], Term::Return(vec![]));
+    let visits = std::cell::Cell::new(0);
+    let loader = |at| {
+        let n = visits.get();
+        visits.set(n + 1);
+        if n == 0 { first.get(&at).map(IrUnit::from) } else { second.get(&at).map(IrUnit::from) }
+    };
+    let mut m = IrEvalMachine::new(contract(), loader, initial(ENTRY)).expect("machine").with_fuel(6);
+    assert_eq!(m.run(RunUntil::Exit).expect("second body").reason, StopReason::Exited(0));
+    let mem = m.snapshot(&StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })] }).expect("state").mem;
+    assert_eq!(mem.read_exact(DATA, 8), Ok(27u64.to_le_bytes().to_vec()));
+}
+
+#[test]
+fn bare_ir_return_cannot_fabricate_architectural_return_and_binds_abstract_results() {
+    let mut body = program(vec![], Term::Return(vec![n(Width::B64, 25)]));
+    body.get_mut(&ENTRY).expect("entry").returns = vec![Width::B64];
+    let mut m = IrEvalMachine::new(contract(), &body, initial(ENTRY)).expect("machine");
+    assert_eq!(m.run(RunUntil::Return(RETURN)).expect("reject bare return").reason, StopReason::Fault(FaultKind::ReturnAddressMismatch));
+    let outputs = [RAX];
+    let load = |at| body.get(&at).map(|function| IrUnit { outputs: &outputs, ..IrUnit::from(function) });
+    let mut m = IrEvalMachine::new(contract(), load, initial(ENTRY)).expect("machine");
+    let target = Coord { addr: ENTRY.addr + 16, ..ENTRY };
+    assert_eq!(m.run(RunUntil::Return(ReturnBoundary::Address(target))).expect("abstract return").reason, StopReason::Returned(target.into()));
+    assert_eq!(m.return_values(), &[Bits::from_u64(Width::B64, 25)]);
+    assert_eq!(m.snapshot(&StateQuery { regs: vec![RAX], mem_spans: vec![] }).expect("bound result").regs[&RAX].low_u64(), 25);
+}
+
+#[test]
+fn thumb_stack_return_uses_tag_and_the_actual_loaded_ssa_token() {
+    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let mut seed = sparse(ENTRY, [(arch_gba::SP, Bits::from_u64(Width::B32, 0x200))]);
+    seed.mem.insert(0x200, vec![1, 6, 0, 0], true).expect("tagged token");
+    let original = Binding { id: ValueId(0), width: Width::B32 };
+    let masked = Binding { id: ValueId(1), width: Width::B32 };
+    let read = Inst { op: Op::ReadMem(Access { width: Width::B32, endian: Endian::Little, align: 1 }), results: vec![original], args: vec![n(Width::B32, 0x200)] };
+    let mask = Inst { op: Op::Binary(ir_core::ast::Binary::And), results: vec![masked], args: vec![Operand::Value(original.id), n(Width::B32, 0xffff_fffe)] };
+    let sp = Inst { op: Op::WriteReg(arch_gba::SP, Width::B32), results: vec![], args: vec![n(Width::B32, 0x204)] };
+    for (target, expected) in [(Operand::Value(masked.id), StopReason::Returned(TargetAddr::External(0x600))),
+        (n(Width::B32, 0x600), StopReason::ExternalBoundary(Boundary::ExternalJump(TargetAddr::External(0x600))))] {
+        let body = program(vec![read.clone(), mask.clone(), sp.clone()], Term::IndirectJump { context: n(Width::B32, 1), target });
+        let mut m = IrEvalMachine::new(c.clone(), &body, seed.clone()).expect("machine");
+        let boundary = ReturnBoundary::StackSlot { sp: arch_gba::SP, offset: 0, width: Width::B32, endian: Endian::Little };
+        assert_eq!(m.run(RunUntil::Return(boundary)).expect("stack boundary").reason, expected);
+    }
+}
+
+#[test]
+fn mips_pointer_sampling_preserves_full_width_and_syscall_has_its_own_boundary() {
+    let c = ImageContract { arch: Arch::MipsO32, ..contract() };
+    let receiver = RegId(4);
+    let sample = 0x1122_3344_5566_7788u64;
+    let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &[0, 0, 0, 0x0c]))]);
+    let mut seed = sparse(ENTRY, [(receiver, Bits::from_u64(Width::B64, DATA))]);
+    seed.mem.insert(DATA, sample.to_be_bytes().to_vec(), false).expect("vptr cell");
+    let mut m = IrEvalMachine::new(c, &body, seed).expect("machine");
+    m.install(ProbeSpec { trigger: Trigger::Exec(ENTRY), projections: vec![Projection::ReceiverVptr { reg: receiver, offset: 0, vptr_offset: None }], mode: ProbeMode::Stream }).expect("vptr probe");
+    assert_eq!(m.run(RunUntil::Exit).expect("syscall").reason, StopReason::Fault(FaultKind::Syscall));
+    assert!(m.drain_events().expect("events").iter().any(|e| matches!(e.payload, EventPayload::VptrSample { vptr: ObservedVptr::External(raw), .. } if raw == sample)));
+}
+
+#[test]
+fn applying_pc_and_mode_selects_gba_and_mips_contexts() {
+    for (arch, initial_context, target_context) in [(Arch::Gba, 0, 1), (Arch::MipsO32, 1, 1)] {
+        let c = ImageContract { arch, ..contract() };
+        let at = Coord { context: initial_context, ..ENTRY };
+        let target = Coord { context: target_context, addr: ENTRY.addr + 8 };
+        let mut body = program(vec![], Term::Return(vec![]));
+        let f = body.remove(&ENTRY).expect("entry fixture");
+        body.insert(target, f);
+        let mut m = IrEvalMachine::new(c, &body, sparse(at, [])).expect("machine");
+        let mut regs = BTreeMap::from([(arch.pc_register(), Bits::from_u64(arch.pointer_width(), target.addr))]);
+        if arch == Arch::Gba { regs.insert(arch_gba::T, Bits::from_u64(Width::B1, 1)); }
+        m.apply(&StateDelta { regs, mem: vec![] }).expect("redirect");
+        assert_eq!(m.snapshot(&StateQuery::default()).expect("position").coord, target);
+        assert_eq!(m.run(RunUntil::Exit).expect("target entry").reason, StopReason::Exited(0));
+    }
+}
+
+#[test]
+fn invalid_flags_and_vector_call_sample_are_rejected_before_execution() {
+    let flag = arch_x86::CF;
+    let regs = [(X86_RFLAGS, Bits::from_u64(Width::B64, 0)), (flag, Bits::from_u64(Width::B1, 1))];
+    let body = program(vec![], Term::Return(vec![]));
+    assert!(matches!(IrEvalMachine::new(contract(), &body, sparse(ENTRY, regs.clone())), Err(RuntimeError::ContradictoryFlags(r)) if r == flag));
+    assert!(matches!(IrEvalMachine::new(contract(), &body, sparse(ENTRY, [(flag, Bits::from_u64(Width::B8, 1))])), Err(RuntimeError::RegisterWidth { reg, .. }) if reg == flag));
+    let mut m = IrEvalMachine::new(contract(), &body, sparse(ENTRY, [regs[0].clone()])).expect("machine");
+    assert!(matches!(m.apply(&StateDelta { regs: regs.into(), mem: vec![] }), Err(RuntimeError::ContradictoryFlags(r)) if r == flag));
+    let bad = ProbeSpec { trigger: Trigger::CallBoundary(ENTRY), projections: vec![Projection::Regs(vec![RegId(32)])], mode: ProbeMode::Break };
+    assert!(matches!(m.install(bad), Err(RuntimeError::InvalidProbe)));
+    let s = m.snapshot(&StateQuery { regs: vec![flag, X86_RFLAGS], mem_spans: vec![] }).expect("unchanged flags");
+    assert_eq!(s.regs[&flag].low_u64(), s.regs[&X86_RFLAGS].low_u64() & 1);
+}
+
+#[test]
+fn uncaptured_probe_projection_does_not_stop_a_committed_store() {
+    let body = program(vec![write_inst(DATA, n(Width::B64, 17))], Term::Return(vec![]));
+    let mut m = IrEvalMachine::new(contract(), &body, initial(ENTRY)).expect("machine");
+    let mut spec = watch();
+    spec.projections.push(Projection::MemSlice { base: RDI, offset: 0x100, len: 2 });
+    let id = m.install(spec).expect("watch");
+    assert_eq!(m.run(RunUntil::Trigger(id)).expect("done store").reason, StopReason::ProbeHit(id));
+    assert_eq!(m.run(RunUntil::Exit).expect("continue after missing projection").reason, StopReason::Exited(0));
+    let events = m.drain_events().expect("events");
+    assert!(matches!(&events[0].payload, EventPayload::MemAccess { new_bytes: Some(bytes), .. } if bytes[0] == 17));
+    assert!(matches!(events[1].payload, EventPayload::ProjectionOmitted { failure: ProjectionFailure::MissingMemorySpan(AddrSpan { start, len: 2 }), .. } if start == DATA+0x100));
+}
+
+#[test]
+fn thumb_paired_call_observes_both_fetched_halfwords() {
+    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let start = Coord { context: 1, addr: 0x0800_0000 };
+    let suffix = Coord { addr: start.addr + 2, ..start };
+    let body = BTreeMap::from([(start, lift(&c, start, &[0, 0xf0, 0, 0xf8]))]);
+    let mut m = IrEvalMachine::new(c, &body, sparse(start, [])).expect("machine");
+    for at in [start, suffix] {
+        m.install(ProbeSpec { trigger: Trigger::Exec(at), projections: vec![Projection::Count], mode: ProbeMode::Stream }).expect("execution probe");
+    }
+    assert!(matches!(m.run(RunUntil::Exit).expect("call").reason, StopReason::ExternalBoundary(Boundary::ExternalCall(_))));
+    let hits: Vec<_> = m.drain_events().expect("events").into_iter().filter_map(|e| if let EventPayload::Hit { coord, .. } = e.payload { Some(coord) } else { None }).collect();
+    assert_eq!(hits, [start, suffix]);
+}
+
+#[test]
+fn diff_checks_native_stack_pointer_even_when_not_explicitly_requested() {
+    let c = contract();
+    let a = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &[0xc3]))]);
+    let b = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &[0xc2, 8, 0]))]);
+    let mut live = IrEvalMachine::new(c.clone(), &a, initial(ENTRY)).expect("live");
+    let report = diff_exec(&mut live, |s| IrEvalMachine::new(c.clone(), &b, s), RETURN, &DiffConfig::default()).expect("caller pop mismatch");
+    assert_eq!(report, DifferentialReport::Mismatch { reg_diffs: vec![crate::engines::RegDiff { reg: SP, live: Bits::from_u64(Width::B64, STACK + 8), ir: Bits::from_u64(Width::B64, STACK + 16) }], mem_diffs: vec![] });
+    let mut live = IrEvalMachine::new(c.clone(), &a, initial(ENTRY)).expect("live");
+    let report = diff_exec(&mut live, |s| IrEvalMachine::new(c, &a, s), RETURN, &DiffConfig::default()).expect("equal stack return");
+    assert!(matches!(report, DifferentialReport::ExactMatch { checked_regs, checked_spans, .. } if checked_regs == [SP] && checked_spans == [AddrSpan { start: STACK, len: 8 }]));
+}
+
+#[test]
+fn branch_failure_drains_observations_and_releases_the_checkpoint() {
+    let first = program(vec![write_inst(DATA, n(Width::B64, 10))], Term::IndirectJump { context: n(Width::B32, 0), target: n(Width::B64, ENTRY.addr + 1) });
+    let invalid = Function { name: "untyped".into(), params: vec![], returns: vec![], blocks: vec![] };
+    let mut body = first;
+    body.insert(Coord { addr: ENTRY.addr + 1, ..ENTRY }, invalid);
+    let mut m = IrEvalMachine::new(contract(), &body, initial(ENTRY)).expect("machine");
+    m.install(watch()).expect("write observer");
+    let result = find_branch_divergence(&mut m, &StateDelta::default(), &StateDelta::default(), RunUntil::Exit);
+    assert!(matches!(result, Err(RuntimeError::InvalidProgram(..))));
+    assert!(m.drain_events().expect("no residual branch events").is_empty());
+    assert!(matches!(m.restore(CheckpointId(1)), Err(RuntimeError::UnknownCheckpoint(CheckpointId(1)))));
+}
+
+struct ReturnReport<M>(M, Option<TargetAddr>);
+impl<M: ObservableMachine> ObservableMachine for ReturnReport<M> {
+    fn contract(&self) -> &ImageContract { self.0.contract() }
+    fn snapshot(&mut self, q: &StateQuery) -> Result<PartialState, RuntimeError> { self.0.snapshot(q) }
+    fn install(&mut self, p: ProbeSpec) -> Result<ProbeId, RuntimeError> { self.0.install(p) }
+    fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> { self.0.remove(id) }
+    fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> {
+        let mut stop = self.0.run(until)?;
+        if let Some(target) = self.1 { stop.reason = StopReason::Returned(target); }
+        Ok(stop)
+    }
+    fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> { self.0.drain_events() }
+}
+
+#[test]
+fn diff_checks_the_reported_return_target_on_each_side_not_just_stop_coord() {
+    let c = contract();
+    let body = program(vec![], Term::Return(vec![]));
+    let expected = Coord { addr: ENTRY.addr + 1, ..ENTRY };
+    for side in [DiffSide::Live, DiffSide::Ir] {
+        let wrong = TargetAddr::Module(Coord { addr: ENTRY.addr + 2, ..ENTRY });
+        let mut live = ReturnReport(IrEvalMachine::new(c.clone(), &body, initial(ENTRY)).expect("live"), (side == DiffSide::Live).then_some(wrong));
+        let report = diff_exec(&mut live, |s| Ok(ReturnReport(IrEvalMachine::new(c.clone(), &body, s)?, (side == DiffSide::Ir).then_some(wrong))), ReturnBoundary::Address(expected), &DiffConfig::default()).expect("wrong reported target");
+        assert_eq!(report, DifferentialReport::StoppedAtBoundary { side, kind: BoundaryKind::Fault(FaultKind::ReturnAddressMismatch) });
+    }
 }

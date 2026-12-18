@@ -1,6 +1,6 @@
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
-use ir_core::{ast::{ContextId, RegId, Width}, provenance::Address};
+use ir_core::{ast::{Bits, ContextId, RegId, Width}, provenance::Address};
 
 use crate::RuntimeError;
 
@@ -10,13 +10,15 @@ pub enum Arch { X86_64, Gba, MipsO32 }
 /// Aggregate x86 status word. The IR also exposes individual flag registers.
 pub const X86_RFLAGS: RegId = RegId(u16::MAX);
 
+pub(crate) const X86_FLAGS: [(RegId, u32); 7] = [(arch_x86::CF, 0), (arch_x86::PF, 2), (arch_x86::AF, 4), (arch_x86::ZF, 6), (arch_x86::SF, 7), (arch_x86::DF, 10), (arch_x86::OF, 11)];
+
 impl Arch {
     pub const fn isa(self) -> &'static str {
         match self { Self::X86_64 => "x86", Self::Gba => "gba", Self::MipsO32 => "mips" }
     }
 
     pub const fn pointer_width(self) -> Width {
-        match self { Self::X86_64 => Width::B64, Self::Gba | Self::MipsO32 => Width::B32 }
+        match self { Self::X86_64 | Self::MipsO32 => Width::B64, Self::Gba => Width::B32 }
     }
 
     pub fn lifter(self) -> &'static dyn arch_common::Lifter {
@@ -25,6 +27,50 @@ impl Arch {
 
     pub fn register_name(self, reg: RegId) -> Option<&'static str> {
         if self == Self::X86_64 && reg == X86_RFLAGS { Some("rflags") } else { self.lifter().register(reg).map(|r| r.name) }
+    }
+
+    pub(crate) fn pc_register(self) -> RegId {
+        match self { Self::X86_64 => arch_x86::RIP, Self::Gba => arch_gba::PC, Self::MipsO32 => arch_mips::PC }
+    }
+
+    pub(crate) fn register_width(self, reg: RegId) -> Option<Width> {
+        if self == Self::X86_64 && reg == X86_RFLAGS { Some(Width::B64) } else { self.lifter().register(reg).map(|r| r.width) }
+    }
+
+    pub(crate) fn is_gpr(self, reg: RegId) -> bool {
+        reg.0 < match self { Self::X86_64 | Self::Gba => 16, Self::MipsO32 => 32 }
+    }
+
+    pub(crate) fn validate_reg(self, reg: RegId, value: &Bits) -> Result<(), RuntimeError> {
+        let expected = self.register_width(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
+        let actual = value.width();
+        if expected != actual { return Err(RuntimeError::RegisterWidth { reg, expected, actual }); }
+        Ok(())
+    }
+
+    pub(crate) fn validate_regs(self, regs: &BTreeMap<RegId, Bits>) -> Result<(), RuntimeError> {
+        for (&reg, value) in regs { self.validate_reg(reg, value)?; }
+        if self == Self::X86_64 && let Some(flags) = regs.get(&X86_RFLAGS) {
+            for &(reg, bit) in &X86_FLAGS {
+                if regs.get(&reg).is_some_and(|value| value.low_u64() != (flags.low_u64() >> bit & 1)) {
+                    return Err(RuntimeError::ContradictoryFlags(reg));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Normalize an architectural return token, before comparing it with the
+    /// taken transfer. GBA uses bit zero as an instruction-set tag.
+    pub(crate) fn return_address(self, context: u32, addr: u64) -> Address {
+        match self {
+            Self::Gba => {
+                let thumb = addr & 1 != 0;
+                Address { context: ContextId(u32::from(thumb)), pc: addr & if thumb { !1 } else { !3 } }
+            }
+            Self::MipsO32 => Address { context: ContextId(context), pc: if addr <= u64::from(u32::MAX) { i64::from(addr as i32) as u64 } else { addr } },
+            Self::X86_64 => Address { context: ContextId(context), pc: addr },
+        }
     }
 }
 
@@ -101,10 +147,58 @@ impl Placement {
     pub fn runtime_to_static(&self, addr: u64) -> Option<u64> { self.rva_to_static(self.runtime_to_rva(addr)?) }
     pub fn contains_runtime_addr(&self, addr: u64) -> bool { self.mapping_spans.iter().any(|span| span.contains(addr)) }
 
+    /// Empty mapping metadata supplies no membership evidence. An execution
+    /// backend can separately establish module membership with its code loader.
+    pub fn target(&self, address: Address) -> TargetAddr {
+        if self.contains_runtime_addr(address.pc) && let Some(addr) = self.runtime_to_static(address.pc) {
+            TargetAddr::Module(Coord { context: address.context.0, addr })
+        } else {
+            TargetAddr::External(address.pc)
+        }
+    }
+
+    pub(crate) fn missing_mapping(&self, span: AddrSpan) -> Option<AddrSpan> {
+        if self.mapping_spans.is_empty() { return None; }
+        self.fragments(span, false).find_map(|(part, mapped)| (!mapped).then_some(part))
+    }
+
+    /// Partition a valid span at image mapping boundaries without a hull or a
+    /// relocation guess. Fragments stay in their input address space.
+    pub(crate) fn fragments(&self, span: AddrSpan, static_space: bool) -> impl Iterator<Item = (AddrSpan, bool)> {
+        let end = span.end().unwrap_or(span.start);
+        let mut start = span.start;
+        std::iter::from_fn(move || {
+            if start >= end { return None; }
+            let mappings = || self.mapping_spans.iter().filter_map(|mapping| {
+                let base = if static_space { self.runtime_to_static(mapping.start)? } else { mapping.start };
+                Some((base, base.checked_add(mapping.len)?))
+            });
+            let mut covered = start;
+            // Do not distinguish adjoining or overlapping mappings from a
+            // single continuous image interval in normalized comparisons.
+            while covered < end {
+                let Some(next) = mappings().filter_map(|(base, limit)| (base <= covered && limit > covered).then_some(limit)).max() else { break; };
+                covered = next;
+            }
+            let module = covered > start;
+            let next = if module { covered.min(end) } else {
+                mappings().map(|(base, _)| base).filter(|&base| base > start).min().unwrap_or(end).min(end)
+            };
+            let fragment = AddrSpan { start, len: next - start };
+            start = next;
+            Some((fragment, module))
+        })
+    }
+
+    pub(crate) fn module_rva(&self, addr: u64) -> Option<u64> {
+        let runtime = self.static_to_runtime(addr)?;
+        (self.mapping_spans.is_empty() || self.contains_runtime_addr(runtime)).then_some(self.static_to_rva(addr)?)
+    }
+
     pub fn validate(&self) -> Result<(), RuntimeError> {
         for &span in &self.mapping_spans {
             span.validate()?;
-            if self.runtime_to_static(span.start).is_none() || self.runtime_to_static(span.start + (span.len - 1)).is_none() {
+            if self.runtime_to_static(span.start).and_then(|start| start.checked_add(span.len)).is_none() {
                 return Err(RuntimeError::InvalidSpan(span));
             }
         }
@@ -129,6 +223,15 @@ impl ImageContract {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Coord { pub context: u32, pub addr: u64 }
+
+/// A taken destination is a canonical image coordinate only with mapping
+/// evidence (or an identity placement with no map). Raw values never alias it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum TargetAddr { Module(Coord), External(u64) }
+
+impl From<Coord> for TargetAddr {
+    fn from(coord: Coord) -> Self { Self::Module(coord) }
+}
 
 impl From<ir_index::Pc> for Coord {
     fn from(ir_index::Pc(context, addr): ir_index::Pc) -> Self { Self { context, addr } }

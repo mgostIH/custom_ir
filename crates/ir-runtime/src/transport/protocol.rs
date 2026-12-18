@@ -15,10 +15,11 @@
 //! 03   Install: ProbeSpec                83   InstallResponse: ProbeId
 //! 04   Remove: ProbeId                   84   RemoveResponse: empty
 //! 05   Run: RunUntil                     85   RunResponse: StopReport
-//! 06   DrainEvents: empty                86   DrainEventsResponse: vec<RuntimeEvent>
+//! 06   DrainEvents: empty                86   DrainEventsResponse: more:bool, vec<RuntimeEvent>
 //! 07   Apply: StateDelta                 87   ApplyResponse: empty
 //! 08   Checkpoint: empty                 88   CheckpointResponse: CheckpointId
 //! 09   Restore: CheckpointId             89   RestoreResponse: empty
+//! 0a   ReleaseCheckpoint: CheckpointId   8a   ReleaseCheckpointResponse: empty
 //!                                         ff   Error: RuntimeError
 //! ```
 //!
@@ -26,6 +27,15 @@
 //! `8`; observing is required, the other bits are independent. Hardware
 //! watchpoints advertise a mechanism, not permission to install probes.
 //! There is no implicit request retry. End the session by closing the stream.
+//! A drain page commits only after its complete frame is written; `more` asks
+//! the client for a further page. An indivisible oversized observation stays
+//! queued and is reported as an error. Snapshot errors do not close the session.
+//! Independent collection limits are 32 projections per probe, 128 rows per
+//! register map, 4096 segments per memory map, 16384 events per drain page,
+//! and 4096 elements for other non-byte collections. Byte blobs/strings are
+//! bounded by the frame size. Implementations additionally bound decoded heap
+//! (48 MiB in this implementation). Events from the same causal occurrence
+//! share an epoch; the order within it is preserved.
 //!
 //! Primitive encodings:
 //! - Tags, booleans and option presence are `u8`. Booleans are `0`/`1`;
@@ -49,6 +59,8 @@
 //! - `ImageContract` = arch, digest, placement. `Placement` = static base
 //!   `u64`, runtime base `u64`, vector of mapped runtime `AddrSpan` values.
 //!   Non-code addresses in queries, memory and watch spans are runtime values.
+//!   `TargetAddr`: `0` followed by a module `Coord`, or `1` followed by an
+//!   external runtime `u64`. Never reinterpret an external target as an RVA.
 //! - `PartialState` = coord, register map of `Bits`, memory, epoch; memory
 //!   is `u32 count` followed by `(addr:u64,writable:bool,blob)`, strictly
 //!   ascending, nonoverlapping, nonempty, and coalesced by permission.
@@ -67,11 +79,11 @@
 //! In `WireError`, register error payloads use raw IR IDs (`u16`) so the
 //! error can identify a value that does not name a valid wire register.
 
-use std::io::{self, Read, Write};
+use std::{collections::VecDeque, io::{self, Read, Write}};
 
 use ir_core::ast::{Endian, TrapReason};
 
-use crate::{AccessKind, AddrSpan, Arch, Capability, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, MemSpanQuery, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProtocolError, ReturnBoundary, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TransferKind, Trigger};
+use crate::{AccessKind, AddrSpan, Arch, Boundary, Capability, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, MemSpanQuery, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnBoundary, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TraceLoss, TransferKind, Trigger};
 
 mod codec;
 use codec::{Decoder, Encoder, Result, Wire};
@@ -81,6 +93,10 @@ pub const MAGIC: [u8; 4] = *b"IRPB";
 pub const VERSION: u8 = 1;
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PROJECTIONS_PER_PROBE: usize = 32;
+pub const MAX_REGS_PER_MAP: usize = 128;
+pub const MAX_MEM_SEGMENTS: usize = 4096;
+pub const MAX_EVENTS_PER_DRAIN: usize = 16384;
 pub const CAP_OBSERVE: u16 = 1;
 pub const CAP_MUTATE: u16 = 2;
 pub const CAP_REVERSIBLE: u16 = 4;
@@ -114,13 +130,15 @@ pub enum Message {
     Run(RunUntil),
     RunResponse(StopReport),
     DrainEvents,
-    DrainEventsResponse(Vec<RuntimeEvent>),
+    DrainEventsResponse { more: bool, events: Vec<RuntimeEvent> },
     Apply(StateDelta),
     ApplyResponse,
     Checkpoint,
     CheckpointResponse(CheckpointId),
     Restore(CheckpointId),
     RestoreResponse,
+    ReleaseCheckpoint(CheckpointId),
+    ReleaseCheckpointResponse,
     Error(RuntimeError),
 }
 
@@ -140,8 +158,10 @@ macro_rules! structure {
 }
 
 macro_rules! union {
-    ($type:ty, $bad:expr, {$($tag:literal => $variant:ident $(($($tuple:ident),+))? $({$($field:ident),+})?),+ $(,)?}) => {
+    ($type:ty, $bad:expr, {$($tag:literal => $variant:ident $(($($tuple:ident),+))? $({$($field:ident),+})?),+ $(,)?} $(, $limit:expr)?) => {
         impl Wire for $type {
+            $(const MAX_ELEMENTS: usize = $limit;)?
+            fn known_tag(tag: u8) -> bool { [$($tag),+].contains(&tag) }
             fn get_tag(tag: u8, input: &mut Decoder<'_>) -> Result<Self> {
                 let _ = &input;
                 match tag {
@@ -175,9 +195,46 @@ structure!(Placement { static_base, runtime_base, mapping_spans });
 structure!(PartialState { coord, regs, mem, epoch });
 structure!(StateDelta { regs, mem });
 structure!(StateQuery { regs, mem_spans });
-structure!(ProbeSpec { trigger, projections, mode });
 structure!(StopReport { coord, epoch, reason, steps });
-structure!(RuntimeEvent { epoch, probe_id, payload });
+
+impl Wire for ProbeSpec {
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        self.validate_for_arch(out.arch).map_err(|_| ProtocolError::InvalidValue)?;
+        self.trigger.put(out)?;
+        self.projections.put(out)?;
+        self.mode.put(out)
+    }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> {
+        let spec = Self { trigger: Wire::get(input)?, projections: Wire::get(input)?, mode: Wire::get(input)? };
+        spec.validate_for_arch(input.arch).map_err(|_| ProtocolError::InvalidValue)?;
+        Ok(spec)
+    }
+}
+
+fn validate_payload(payload: &EventPayload) -> Result<()> {
+    if let EventPayload::MemAccess { addr, width, kind, old_bytes, new_bytes, .. } = payload
+        && (*width == 0 || addr.checked_add(u64::from(*width)).is_none()
+            || old_bytes.iter().chain(new_bytes).any(|bytes| !kind.writes() || bytes.len() != *width as usize))
+    {
+        return Err(ProtocolError::InvalidValue);
+    }
+    Ok(())
+}
+
+impl Wire for RuntimeEvent {
+    const MAX_ELEMENTS: usize = MAX_EVENTS_PER_DRAIN;
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        validate_payload(&self.payload)?;
+        self.epoch.put(out)?;
+        self.probe_id.put(out)?;
+        self.payload.put(out)
+    }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> {
+        let event = Self { epoch: Wire::get(input)?, probe_id: Wire::get(input)?, payload: Wire::get(input)? };
+        validate_payload(&event.payload)?;
+        Ok(event)
+    }
+}
 
 impl Wire for Capabilities {
     fn put(&self, out: &mut Encoder) -> Result<()> { self.0.put(out) }
@@ -190,10 +247,11 @@ union!(Message, ProtocolError::UnknownMessage, {
     0x03 => Install(spec), 0x83 => InstallResponse(id),
     0x04 => Remove(id), 0x84 => RemoveResponse,
     0x05 => Run(goal), 0x85 => RunResponse(stop),
-    0x06 => DrainEvents, 0x86 => DrainEventsResponse(events),
+    0x06 => DrainEvents, 0x86 => DrainEventsResponse { more, events },
     0x07 => Apply(delta), 0x87 => ApplyResponse,
     0x08 => Checkpoint, 0x88 => CheckpointResponse(id),
     0x09 => Restore(id), 0x89 => RestoreResponse,
+    0x0a => ReleaseCheckpoint(id), 0x8a => ReleaseCheckpointResponse,
     0xff => Error(error),
 });
 union!(Arch, invalid, { 1 => X86_64, 2 => Gba, 3 => MipsO32 });
@@ -209,7 +267,7 @@ union!(Trigger, invalid, { 0 => Exec(coord), 1 => Transfer { at, kind }, 2 => Me
 union!(Projection, invalid, {
     0 => Count, 1 => Regs(regs), 2 => TransferTarget,
     3 => ReceiverVptr { reg, offset, vptr_offset }, 4 => MemSlice { base, offset, len }, 5 => WriteDelta,
-});
+}, MAX_PROJECTIONS_PER_PROBE);
 union!(ProbeMode, invalid, { 0 => Stream, 1 => Break });
 union!(RunUntil, invalid, { 0 => Steps(steps), 1 => Trigger(id), 2 => Return(boundary), 3 => Exit });
 union!(ReturnBoundary, invalid, { 0 => StackSlot { sp, offset, width, endian }, 1 => LinkRegister { reg }, 2 => Address(coord) });
@@ -218,6 +276,10 @@ union!(FaultKind, invalid, {
     0 => Syscall, 1 => UnmodeledOp, 2 => Trap(reason), 3 => MissingRegister(reg), 4 => RegisterWidth(reg),
     5 => ReadOnlyMemory(span), 6 => MisalignedMemory(span), 7 => InvalidAddress, 8 => ReturnAddressMismatch,
 });
+union!(TargetAddr, invalid, { 0 => Module(coord), 1 => External(addr) });
+union!(Boundary, invalid, { 0 => ExternalCall(target), 1 => ExternalJump(target), 2 => UnmappedCode(target), 3 => HostOp(coord) });
+union!(ProjectionFailure, invalid, { 0 => MissingRegister(reg), 1 => MissingMemorySpan(span), 2 => InvalidAddress(addr) });
+union!(TraceLoss, invalid, { 0 => ExternalVptrWithoutSample, 1 => MipsFr1Snapshot });
 union!(StopReason, invalid, {
     0 => StepLimit, 1 => ProbeHit(id), 2 => Returned(coord), 3 => Exited(code), 4 => Fault(kind), 5 => ExternalBoundary(coord), 6 => MissingMemorySpan(span),
 });
@@ -228,7 +290,7 @@ union!(EventPayload, invalid, {
     2 => MemAccess { coord, addr, width, kind, old_bytes, new_bytes },
     3 => CallSample { site, callee, regs, return_reg, owner },
     4 => VptrSample { site, receiver_addr, vptr, vptr_offset, vptr_at_load, owner },
-    5 => Snapshot { id, state, note }, 6 => Stop { coord, reason },
+    5 => Snapshot { id, state, note }, 6 => Stop { coord, reason }, 7 => ProjectionOmitted { coord, failure },
 });
 union!(ProtocolError, invalid, {
     0 => WrongMagic, 1 => WrongVersion(version), 2 => UnknownMessage(tag), 3 => InvalidFlags(flags),
@@ -249,7 +311,7 @@ enum WireError {
     MissingMemorySpan(AddrSpan),
     ReadOnlyMemory(AddrSpan),
     MisalignedMemory(AddrSpan),
-    ExternalBoundary(Coord),
+    ExternalBoundary(Boundary),
     MissingRegister(u16),
     RegisterWidth { reg: u16, expected: ir_core::ast::Width, actual: ir_core::ast::Width },
     UnknownRegister(u16),
@@ -263,6 +325,10 @@ enum WireError {
     Trace(String),
     Protocol(ProtocolError),
     RemoteIo,
+    ContradictoryFlags(u16),
+    UnexportableEvent { epoch: Epoch, reason: TraceLoss },
+    FrameTooLarge(u64),
+    StepBudgetExceeded { requested: u64, max_steps: u64 },
 }
 
 union!(WireError, invalid, {
@@ -273,7 +339,8 @@ union!(WireError, invalid, {
     12 => RegisterWidth { reg, expected, actual }, 13 => UnknownRegister(reg), 14 => UnknownProbe(id),
     15 => UnknownCheckpoint(id), 16 => UnsupportedCapability(capability), 17 => InvalidProbe,
     18 => EpochExhausted, 19 => IdExhausted, 20 => InvalidProgram(at, diagnostic), 21 => Trace(diagnostic),
-    22 => Protocol(error), 23 => RemoteIo,
+    22 => Protocol(error), 23 => RemoteIo, 24 => ContradictoryFlags(reg), 25 => UnexportableEvent { epoch, reason },
+    26 => FrameTooLarge(len), 27 => StepBudgetExceeded { requested, max_steps },
 });
 
 impl Wire for RuntimeError {
@@ -293,6 +360,10 @@ impl Wire for RuntimeError {
             Self::MissingRegister(reg) => WireError::MissingRegister(reg.0),
             &Self::RegisterWidth { reg, expected, actual } => WireError::RegisterWidth { reg: reg.0, expected, actual },
             Self::UnknownRegister(reg) => WireError::UnknownRegister(reg.0),
+            Self::ContradictoryFlags(reg) => WireError::ContradictoryFlags(reg.0),
+            &Self::UnexportableEvent { epoch, reason } => WireError::UnexportableEvent { epoch, reason },
+            &Self::FrameTooLarge(len) => WireError::FrameTooLarge(len),
+            &Self::StepBudgetExceeded { requested, max_steps } => WireError::StepBudgetExceeded { requested, max_steps },
             &Self::UnknownProbe(id) => WireError::UnknownProbe(id),
             &Self::UnknownCheckpoint(id) => WireError::UnknownCheckpoint(id),
             &Self::UnsupportedCapability(cap) => WireError::UnsupportedCapability(cap),
@@ -322,6 +393,10 @@ impl Wire for RuntimeError {
             WireError::MissingRegister(reg) => Self::MissingRegister(ir_core::ast::RegId(reg)),
             WireError::RegisterWidth { reg, expected, actual } => Self::RegisterWidth { reg: ir_core::ast::RegId(reg), expected, actual },
             WireError::UnknownRegister(reg) => Self::UnknownRegister(ir_core::ast::RegId(reg)),
+            WireError::ContradictoryFlags(reg) => Self::ContradictoryFlags(ir_core::ast::RegId(reg)),
+            WireError::UnexportableEvent { epoch, reason } => Self::UnexportableEvent { epoch, reason },
+            WireError::FrameTooLarge(len) => Self::FrameTooLarge(len),
+            WireError::StepBudgetExceeded { requested, max_steps } => Self::StepBudgetExceeded { requested, max_steps },
             WireError::UnknownProbe(id) => Self::UnknownProbe(id),
             WireError::UnknownCheckpoint(id) => Self::UnknownCheckpoint(id),
             WireError::UnsupportedCapability(cap) => Self::UnsupportedCapability(cap),
@@ -349,9 +424,13 @@ pub(super) fn write_apply(out: &mut impl Write, arch: Arch, delta: &StateDelta) 
 }
 
 fn write_encoded(out: &mut impl Write, arch: Arch, encode: impl FnOnce(&mut Encoder) -> Result<()>) -> std::result::Result<(), RuntimeError> {
-    let mut encoder = Encoder { bytes: Vec::new(), arch };
+    let mut encoder = Encoder::new(arch);
     encode(&mut encoder)?;
-    let (&tag, payload) = encoder.bytes.split_first().expect("message tag");
+    write_frame(out, &encoder.bytes)
+}
+
+fn write_frame(out: &mut impl Write, bytes: &[u8]) -> std::result::Result<(), RuntimeError> {
+    let (&tag, payload) = bytes.split_first().expect("message tag");
     let mut header = [0; HEADER_BYTES];
     header[..4].copy_from_slice(&MAGIC);
     header[4] = VERSION;
@@ -363,8 +442,35 @@ fn write_encoded(out: &mut impl Write, arch: Arch, encode: impl FnOnce(&mut Enco
     Ok(())
 }
 
+/// Serialize directly from the server queue. No observation is removed until
+/// the page has been encoded and completely written.
+pub(super) fn write_event_page(out: &mut impl Write, arch: Arch, events: &VecDeque<RuntimeEvent>) -> std::result::Result<usize, RuntimeError> {
+    let mut encoder = Encoder::new(arch);
+    encoder.raw(&[0x86, 0, 0, 0, 0, 0])?;
+    let mut count = 0;
+    for event in events.iter().take(MAX_EVENTS_PER_DRAIN) {
+        let at = encoder.mark();
+        if let Err(error) = encoder.charge(size_of::<RuntimeEvent>()).and_then(|()| event.put(&mut encoder)) {
+            if count == 0 {
+                return Err(if let ProtocolError::Oversized(len) = error { RuntimeError::FrameTooLarge(len) } else { error.into() });
+            }
+            encoder.rewind(at);
+            break;
+        }
+        count += 1;
+    }
+    encoder.bytes[1] = u8::from(count < events.len());
+    encoder.bytes[2..6].copy_from_slice(&(count as u32).to_le_bytes());
+    write_frame(out, &encoder.bytes)?;
+    Ok(count)
+}
+
 /// Returns `None` only for EOF before a header starts. A partial frame is an error.
 pub fn read_message(input: &mut impl Read, arch: Arch) -> std::result::Result<Option<Message>, RuntimeError> {
+    read_expected(input, arch, |_| true)
+}
+
+pub(super) fn read_expected(input: &mut impl Read, arch: Arch, allowed: impl FnOnce(u8) -> bool) -> std::result::Result<Option<Message>, RuntimeError> {
     let mut header = [0; HEADER_BYTES];
     loop {
         match input.read(&mut header[..1]) {
@@ -382,11 +488,13 @@ pub fn read_message(input: &mut impl Read, arch: Arch) -> std::result::Result<Op
     if header[4] != VERSION { return Err(ProtocolError::WrongVersion(header[4]).into()); }
     let flags = u16::from_le_bytes([header[6], header[7]]);
     if flags != 0 { return Err(ProtocolError::InvalidFlags(flags).into()); }
+    if !Message::known_tag(header[5]) { return Err(ProtocolError::UnknownMessage(header[5]).into()); }
+    if !allowed(header[5]) { return Err(ProtocolError::UnexpectedResponse.into()); }
     let len = u32::from_le_bytes(header[8..].try_into().expect("fixed length"));
     if len as usize > MAX_FRAME_BYTES { return Err(ProtocolError::Oversized(u64::from(len)).into()); }
     let mut payload = vec![0; len as usize];
     exact(input, &mut payload)?;
-    let mut decoder = Decoder { bytes: &payload, arch };
+    let mut decoder = Decoder::new(&payload, arch);
     let message = Message::get_tag(header[5], &mut decoder)?;
     if !decoder.bytes.is_empty() { return Err(ProtocolError::TrailingBytes.into()); }
     Ok(Some(message))

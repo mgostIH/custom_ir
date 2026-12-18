@@ -4,7 +4,7 @@ use ir_core::ast::{Access, Bits, Block, Endian, Function, Inst, Op, Operand, Reg
 
 use super::*;
 use crate::{AccessKind, AddrSpan, Coord, Epoch, EventPayload, ImageDigest, IrEvalMachine, MemSpanQuery, MemoryMap, ProbeMode, Projection, StopReason, Trigger, X86_RFLAGS};
-use protocol::{HEADER_BYTES, MAGIC, MAX_FRAME_BYTES, VERSION};
+use protocol::{HEADER_BYTES, MAGIC, MAX_EVENTS_PER_DRAIN, MAX_FRAME_BYTES, MAX_MEM_SEGMENTS, MAX_PROJECTIONS_PER_PROBE, MAX_REGS_PER_MAP, VERSION, read_message};
 
 const ARCH: Arch = Arch::X86_64;
 const ENTRY: Coord = Coord { context: 0, addr: 0x100 };
@@ -64,6 +64,7 @@ fn malformed_headers_and_boundaries() {
     input[6] = 0;
     input[5] = 0x70;
     assert_eq!(malformed(&input), ProtocolError::UnknownMessage(0x70));
+    input[5] = 0x05;
     input[8..12].copy_from_slice(&((MAX_FRAME_BYTES as u32) + 1).to_le_bytes());
     assert_eq!(malformed(&input[..HEADER_BYTES]), ProtocolError::Oversized(MAX_FRAME_BYTES as u64 + 1));
     assert!(read_message(&mut &[][..], ARCH).expect("clean EOF").is_none());
@@ -78,7 +79,7 @@ fn malformed_headers_and_boundaries() {
 fn malformed_body_is_strict_without_excessive_allocation() {
     assert_eq!(malformed(&frame(0x05, &[4])), ProtocolError::InvalidValue);
     assert_eq!(malformed(&frame(0x08, &[0])), ProtocolError::TrailingBytes);
-    assert_eq!(malformed(&frame(0x02, &[255; 4])), ProtocolError::Truncated);
+    assert_eq!(malformed(&frame(0x02, &[255; 4])), ProtocolError::Oversized(u64::from(u32::MAX)));
     // Apply: two register rows with a duplicate wire ID.
     let bad_map = [2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0];
     assert_eq!(malformed(&frame(0x07, &bad_map)), ProtocolError::InvalidValue);
@@ -99,7 +100,7 @@ fn nested_messages_preserve_variants_and_wide_values() {
     mem.insert(DATA + 3, vec![1], true).expect("distinct permissions");
     let x = Bits::from_le_bytes(Width::new(128).expect("xmm width"), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]);
     let state = PartialState { coord: ENTRY, epoch: Epoch(20), regs: [(RegId(32), x), (X86_RFLAGS, Bits::from_u64(Width::B64, 0x202))].into(), mem };
-    let dst = Coord { addr: ENTRY.addr + 1, ..ENTRY };
+    let dst = Coord { addr: ENTRY.addr + 1, ..ENTRY }.into();
     let payloads = [
         EventPayload::Hit { coord: ENTRY, regs: state.regs.clone() },
         EventPayload::Transfer { src: ENTRY, dst, kind: crate::TransferKind::IndirectCall, vptr: Some(crate::ObservedVptr::Module(ENTRY.addr + 64)), vptr_offset: Some(-16), owner: Some(ENTRY) },
@@ -110,8 +111,8 @@ fn nested_messages_preserve_variants_and_wide_values() {
         EventPayload::Stop { coord: ENTRY, reason: StopReason::MissingMemorySpan(AddrSpan { start: DATA + 4, len: 7 }) },
     ];
     let expected: Vec<_> = payloads.into_iter().enumerate().map(|(i, payload)| RuntimeEvent { epoch: Epoch(15 + i as u64), probe_id: ProbeId(7), payload }).collect();
-    let bytes = encode(&Message::DrainEventsResponse(expected.clone()));
-    let Some(Message::DrainEventsResponse(events)) = read_message(&mut bytes.as_slice(), ARCH).expect("events") else { panic!("event response"); };
+    let bytes = encode(&Message::DrainEventsResponse { more: false, events: expected.clone() });
+    let Some(Message::DrainEventsResponse { more: false, events }) = read_message(&mut bytes.as_slice(), ARCH).expect("events") else { panic!("event response"); };
     assert_eq!(events, expected);
     let spec = ProbeSpec { trigger: Trigger::Transfer { at: ENTRY, kind: crate::TransferKind::IndirectCall }, projections: vec![Projection::TransferTarget, Projection::ReceiverVptr { reg: RegId(7), offset: -8, vptr_offset: Some(12) }, Projection::MemSlice { base: RegId(7), offset: 99, len: 64 }], mode: ProbeMode::Break };
     let Some(Message::Install(decoded)) = read_message(&mut encode(&Message::Install(spec.clone())).as_slice(), ARCH).expect("probe") else { panic!("install request"); };
@@ -209,6 +210,8 @@ fn every_machine_rpc_round_trips_against_in_process_execution() {
         let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 2 })] };
         assert_eq!(client.snapshot(&query).expect("after write").mem.read_exact(DATA, 2), Ok(vec![7, 0]));
         client.restore(checkpoint).expect("restore");
+        client.release_checkpoint(checkpoint).expect("release checkpoint");
+        assert!(matches!(client.restore(checkpoint), Err(RuntimeError::UnknownCheckpoint(id)) if id == checkpoint));
         let before = client.snapshot(&query).expect("restored");
         assert_eq!(before.mem.read_exact(DATA, 2), Ok(vec![1, 0]));
         assert!(before.epoch > stop.epoch);
@@ -220,4 +223,94 @@ fn every_machine_rpc_round_trips_against_in_process_execution() {
         drop(client);
         remote.join().expect("server thread").expect("serve through EOF");
     });
+}
+
+#[test]
+fn headers_reject_wrong_phase_before_reading_any_body() {
+    let desired_body = MAX_FRAME_BYTES as u32;
+    let mut bytes = frame(0x82, &[]);
+    bytes[8..].copy_from_slice(&desired_body.to_le_bytes());
+    assert!(matches!(TransportMachine::connect(Cursor::new(bytes), vec![], &contract()),
+        Err(RuntimeError::Protocol(ProtocolError::UnexpectedResponse))));
+}
+
+#[test]
+fn decoded_caps_and_architectural_values_are_checked_at_the_wire_boundary() {
+    let count = |n: usize| (n as u32).to_le_bytes();
+    let mut install = vec![0; 13]; // Exec tag plus Coord.
+    install.extend(count(MAX_PROJECTIONS_PER_PROBE + 1));
+    assert_eq!(malformed(&frame(0x03, &install)), ProtocolError::Oversized((MAX_PROJECTIONS_PER_PROBE + 1) as u64));
+    let mut duplicate = vec![0; 13];
+    duplicate.extend(count(2));
+    duplicate.extend([0, 0, 0]); // Count, Count, Stream.
+    assert_eq!(malformed(&frame(0x03, &duplicate)), ProtocolError::InvalidValue);
+    assert_eq!(malformed(&frame(0x07, &count(MAX_REGS_PER_MAP + 1))), ProtocolError::Oversized((MAX_REGS_PER_MAP + 1) as u64));
+    let mut state = vec![0; 16]; // Coord then empty register map.
+    state.extend(count(MAX_MEM_SEGMENTS + 1));
+    assert_eq!(malformed(&frame(0x82, &state)), ProtocolError::Oversized((MAX_MEM_SEGMENTS + 1) as u64));
+    let mut drain = vec![0];
+    drain.extend(count(MAX_EVENTS_PER_DRAIN + 1));
+    assert_eq!(malformed(&frame(0x86, &drain)), ProtocolError::Oversized((MAX_EVENTS_PER_DRAIN + 1) as u64));
+    let mut bad_width = count(1).to_vec();
+    bad_width.extend([16, 0, 1, 0, 1]); // RIP as one bit.
+    bad_width.extend(count(0));
+    assert_eq!(malformed(&frame(0x07, &bad_width)), ProtocolError::InvalidValue);
+    let mut flags = count(2).to_vec();
+    flags.extend([17, 0, 64, 0]);
+    flags.extend(0u64.to_le_bytes()); // Aggregate with carry clear.
+    flags.extend([0x11, 0x80, 1, 0, 1]); // Individual carry set.
+    flags.extend(count(0));
+    assert_eq!(malformed(&frame(0x07, &flags)), ProtocolError::InvalidValue);
+    let valid = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::MemAccess { coord: ENTRY, addr: DATA, width: 1, kind: AccessKind::Write, old_bytes: Some(vec![3]), new_bytes: Some(vec![8]) } };
+    let mut record = encode(&Message::DrainEventsResponse { more: false, events: vec![valid] });
+    record[HEADER_BYTES + 42] = 2;
+    assert_eq!(malformed(&record), ProtocolError::InvalidValue);
+}
+
+struct ObserveView<M>(M);
+impl<M: ObservableMachine> ObservableMachine for ObserveView<M> {
+    fn contract(&self) -> &ImageContract { self.0.contract() }
+    fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> { self.0.snapshot(query) }
+    fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> { self.0.install(spec) }
+    fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> { self.0.remove(id) }
+    fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> { self.0.run(until) }
+    fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> { self.0.drain_events() }
+}
+
+#[test]
+fn observe_only_server_bounds_steps_and_pages_large_captures_without_loss() {
+    let image = contract();
+    let map = BTreeMap::from([(ENTRY, Function { name: "entry".into(), params: vec![], returns: vec![], blocks: vec![Block { params: vec![], insts: vec![], term: Term::Return(vec![]) }] })]);
+    let size = MAX_FRAME_BYTES / 2 + 1024;
+    let mut mem = MemoryMap::default();
+    mem.insert(DATA, vec![7; size * 2], true).expect("mapped capture");
+    let base = RegId(7);
+    let seed = PartialState { coord: ENTRY, epoch: Epoch(0), regs: [(base, Bits::from_u64(Width::B64, DATA))].into(), mem };
+    let mut m = IrEvalMachine::new(image.clone(), &map, seed).expect("machine");
+    for offset in [0, size as i64] {
+        m.install(ProbeSpec { trigger: Trigger::Exec(ENTRY), projections: vec![Projection::MemSlice { base, offset, len: size as u32 }], mode: ProbeMode::Stream }).expect("large capture probe");
+    }
+    let mut observable = ObserveView(m);
+    let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: (size * 2) as u64 })] };
+    let hello = Message::Hello { arch: ARCH, sha1: image.sha1, static_base: 0 };
+    let turns = [hello, Message::Restore(CheckpointId(1)), Message::Run(RunUntil::Steps(2)), Message::Snapshot(query), Message::Run(RunUntil::Steps(1)), Message::DrainEvents, Message::DrainEvents, Message::DrainEvents];
+    let input: Vec<_> = turns.iter().flat_map(encode).collect();
+    let mut output = vec![];
+    serve_observable(input.as_slice(), &mut output, &mut observable, ServerLimits { max_steps: 1 }).expect("observe-only session");
+    let mut output = output.as_slice();
+    let mut reply = || read_message(&mut output, ARCH).expect("valid response").expect("response frame");
+    assert!(matches!(reply(), Message::HelloResponse { capabilities, .. } if capabilities.bits() == CAP_OBSERVE));
+    assert!(matches!(reply(), Message::Error(RuntimeError::UnsupportedCapability(Capability::Reversible))));
+    assert!(matches!(reply(), Message::Error(RuntimeError::StepBudgetExceeded { requested: 2, max_steps: 1 })));
+    assert!(matches!(reply(), Message::Error(RuntimeError::FrameTooLarge(_))));
+    assert!(matches!(reply(), Message::RunResponse(StopReport { steps: 1, reason: StopReason::Exited(0), .. })));
+    for (page, more) in [(0, true), (1, false)] {
+        let Message::DrainEventsResponse { more: actual, events } = reply() else { panic!("drain page"); };
+        assert_eq!(actual, more);
+        let mut snapshots = events.iter().filter_map(|event| if let EventPayload::Snapshot { state, .. } = &event.payload { Some(state) } else { None });
+        let capture = snapshots.next().expect("one large event per page");
+        assert_eq!(capture.mem.segments().next().expect("captured span").0, DATA + page * size as u64);
+        assert!(snapshots.next().is_none());
+    }
+    assert!(matches!(reply(), Message::DrainEventsResponse { more: false, events } if events.is_empty()));
 }

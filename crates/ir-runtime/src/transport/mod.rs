@@ -1,12 +1,12 @@
 //! Safe synchronous IRPB client and server-side capability dispatch.
 
-use std::io::{Read, Write};
+use std::{collections::VecDeque, io::{Read, Write}};
 
 use crate::{Arch, Capability, CheckpointId, ImageContract, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport};
 
 pub mod protocol;
 pub use protocol::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities};
-use protocol::{Message, read_message, write_message};
+use protocol::{Message, read_expected, write_message};
 
 pub struct TransportMachine<R, W> {
     reader: R,
@@ -14,6 +14,7 @@ pub struct TransportMachine<R, W> {
     contract: ImageContract,
     capabilities: Capabilities,
     closed: bool,
+    received: Vec<RuntimeEvent>,
 }
 
 impl<R: Read, W: Write> TransportMachine<R, W> {
@@ -22,7 +23,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
     pub fn connect(mut reader: R, mut writer: W, expected: &ImageContract) -> Result<Self, RuntimeError> {
         let arch = expected.arch;
         write_message(&mut writer, arch, &Message::Hello { arch, sha1: expected.sha1, static_base: expected.placement.static_base })?;
-        let response = required(&mut reader, arch)?;
+        let response = required(&mut reader, arch, |tag| matches!(tag, 0x81 | 0xff))?;
         if let Message::Error(error) = response { return Err(error); }
         let Message::HelloResponse { contract, capabilities } = response else {
             return Err(ProtocolError::UnexpectedResponse.into());
@@ -30,18 +31,18 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         verify_contract(&contract, expected)?;
         contract.placement.validate()?;
         require(capabilities, Capability::Observe)?;
-        Ok(Self { reader, writer, contract, capabilities, closed: false })
+        Ok(Self { reader, writer, contract, capabilities, closed: false, received: Vec::new() })
     }
 
     pub fn capabilities(&self) -> Capabilities { self.capabilities }
 
     pub fn into_streams(self) -> (R, W) { (self.reader, self.writer) }
 
-    fn exchange<T>(&mut self, request: Message, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
-        self.send(|writer, arch| write_message(writer, arch, &request), response)
+    fn exchange<T>(&mut self, request: Message, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
+        self.send(|writer, arch| write_message(writer, arch, &request), tag, response)
     }
 
-    fn send<T>(&mut self, request: impl FnOnce(&mut W, Arch) -> Result<(), RuntimeError>, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
+    fn send<T>(&mut self, request: impl FnOnce(&mut W, Arch) -> Result<(), RuntimeError>, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
         if self.closed { return Err(ProtocolError::Closed.into()); }
         if let Err(error) = request(&mut self.writer, self.contract.arch) {
             // Encoding happens before any write. Only an I/O failure makes the
@@ -49,7 +50,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
             if matches!(error, RuntimeError::Io(_)) { self.closed = true; }
             return Err(error);
         }
-        match required(&mut self.reader, self.contract.arch) {
+        match required(&mut self.reader, self.contract.arch, |actual| actual == tag || actual == 0xff) {
             Ok(Message::Error(error)) => Err(error),
             Ok(message) => response(message).ok_or_else(|| { self.closed = true; ProtocolError::UnexpectedResponse.into() }),
             Err(error) => { self.closed = true; Err(error) }
@@ -69,60 +70,110 @@ fn require(caps: Capabilities, capability: Capability) -> Result<(), RuntimeErro
     if caps.supports(capability) { Ok(()) } else { Err(RuntimeError::UnsupportedCapability(capability)) }
 }
 
-fn required(input: &mut impl Read, arch: Arch) -> Result<Message, RuntimeError> {
-    read_message(input, arch)?.ok_or(ProtocolError::Closed.into())
+fn required(input: &mut impl Read, arch: Arch, allowed: impl FnOnce(u8) -> bool) -> Result<Message, RuntimeError> {
+    read_expected(input, arch, allowed)?.ok_or(ProtocolError::Closed.into())
 }
 
 impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     fn contract(&self) -> &ImageContract { &self.contract }
 
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
-        self.send(|writer, arch| protocol::write_snapshot(writer, arch, query), |message| if let Message::SnapshotResponse(state) = message { Some(state) } else { None })
+        self.send(|writer, arch| protocol::write_snapshot(writer, arch, query), 0x82, |message| if let Message::SnapshotResponse(state) = message { Some(state) } else { None })
     }
 
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> {
-        spec.validate()?;
-        self.exchange(Message::Install(spec), |message| if let Message::InstallResponse(id) = message { Some(id) } else { None })
+        spec.validate_for_arch(self.contract.arch)?;
+        self.exchange(Message::Install(spec), 0x83, |message| if let Message::InstallResponse(id) = message { Some(id) } else { None })
     }
 
     fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> {
-        self.exchange(Message::Remove(id), |message| matches!(message, Message::RemoveResponse).then_some(()))
+        self.exchange(Message::Remove(id), 0x84, |message| matches!(message, Message::RemoveResponse).then_some(()))
     }
 
     fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> {
-        self.exchange(Message::Run(until), |message| if let Message::RunResponse(stop) = message { Some(stop) } else { None })
+        self.exchange(Message::Run(until), 0x85, |message| if let Message::RunResponse(stop) = message { Some(stop) } else { None })
     }
 
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
-        self.exchange(Message::DrainEvents, |message| if let Message::DrainEventsResponse(events) = message { Some(events) } else { None })
+        loop {
+            let (more, events) = self.exchange(Message::DrainEvents, 0x86, |message| {
+                if let Message::DrainEventsResponse { more, events } = message && (!more || !events.is_empty()) {
+                    Some((more, events))
+                } else { None }
+            })?;
+            if self.received.is_empty() { self.received = events; } else { self.received.extend(events); }
+            if !more { return Ok(std::mem::take(&mut self.received)); }
+        }
     }
 }
 
 impl<R: Read, W: Write> MutableMachine for TransportMachine<R, W> {
     fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> {
         require(self.capabilities, Capability::Mutate)?;
-        self.send(|writer, arch| protocol::write_apply(writer, arch, delta), |message| matches!(message, Message::ApplyResponse).then_some(()))
+        self.contract.arch.validate_regs(&delta.regs)?;
+        self.send(|writer, arch| protocol::write_apply(writer, arch, delta), 0x87, |message| matches!(message, Message::ApplyResponse).then_some(()))
     }
 }
 
 impl<R: Read, W: Write> ReversibleMachine for TransportMachine<R, W> {
     fn checkpoint(&mut self) -> Result<CheckpointId, RuntimeError> {
         require(self.capabilities, Capability::Reversible)?;
-        self.exchange(Message::Checkpoint, |message| if let Message::CheckpointResponse(id) = message { Some(id) } else { None })
+        self.exchange(Message::Checkpoint, 0x88, |message| if let Message::CheckpointResponse(id) = message { Some(id) } else { None })
     }
 
     fn restore(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
         require(self.capabilities, Capability::Reversible)?;
-        self.exchange(Message::Restore(id), |message| matches!(message, Message::RestoreResponse).then_some(()))
+        self.exchange(Message::Restore(id), 0x89, |message| matches!(message, Message::RestoreResponse).then_some(()))
+    }
+
+    fn release_checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+        require(self.capabilities, Capability::Reversible)?;
+        self.exchange(Message::ReleaseCheckpoint(id), 0x8a, |message| matches!(message, Message::ReleaseCheckpointResponse).then_some(()))
     }
 }
 
-/// Dispatch one stream to a typed machine until EOF. Unadvertised operations
-/// are rejected before reaching the machine. Malformed requests fail closed.
-pub fn serve<R: Read, W: Write, M: MutableMachine + ReversibleMachine>(mut reader: R, mut writer: W, machine: &mut M, capabilities: Capabilities) -> Result<(), RuntimeError> {
+#[derive(Clone, Copy, Debug)]
+pub struct ServerLimits { pub max_steps: u64 }
+
+impl Default for ServerLimits {
+    fn default() -> Self { Self { max_steps: 1_000_000 } }
+}
+
+enum OptionalRequest { Apply(StateDelta), Checkpoint, Restore(CheckpointId), Release(CheckpointId) }
+
+impl OptionalRequest {
+    fn capability(&self) -> Capability {
+        match self { Self::Apply(_) => Capability::Mutate, Self::Checkpoint | Self::Restore(_) | Self::Release(_) => Capability::Reversible }
+    }
+}
+
+/// Dispatch one stream to a typed machine until EOF.
+pub fn serve<R: Read, W: Write, M: MutableMachine + ReversibleMachine>(reader: R, writer: W, machine: &mut M, caps: Capabilities) -> Result<(), RuntimeError> {
+    serve_with_limits(reader, writer, machine, caps, ServerLimits::default())
+}
+
+pub fn serve_with_limits<R: Read, W: Write, M: MutableMachine + ReversibleMachine>(reader: R, writer: W, machine: &mut M, caps: Capabilities, limits: ServerLimits) -> Result<(), RuntimeError> {
+    serve_inner(reader, writer, machine, caps, limits, |m, request| match request {
+        OptionalRequest::Apply(delta) => m.apply(&delta).map(|()| Message::ApplyResponse),
+        OptionalRequest::Checkpoint => m.checkpoint().map(Message::CheckpointResponse),
+        OptionalRequest::Restore(id) => m.restore(id).map(|()| Message::RestoreResponse),
+        OptionalRequest::Release(id) => m.release_checkpoint(id).map(|()| Message::ReleaseCheckpointResponse),
+    })
+}
+
+/// Expose an observable backend without requiring mutation or checkpoint implementations.
+pub fn serve_observable<R: Read, W: Write, M: ObservableMachine>(reader: R, writer: W, machine: &mut M, limits: ServerLimits) -> Result<(), RuntimeError> {
+    let caps = Capabilities::from_bits(CAP_OBSERVE)?;
+    serve_inner(reader, writer, machine, caps, limits, |_, request| Err(RuntimeError::UnsupportedCapability(request.capability())))
+}
+
+fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
+    mut reader: R, mut writer: W, machine: &mut M, capabilities: Capabilities, limits: ServerLimits,
+    mut optional: impl FnMut(&mut M, OptionalRequest) -> Result<Message, RuntimeError>,
+) -> Result<(), RuntimeError> {
     let actual = machine.contract();
     let actual_arch = actual.arch;
-    let Message::Hello { arch, sha1, static_base } = required(&mut reader, actual_arch)? else {
+    let Message::Hello { arch, sha1, static_base } = required(&mut reader, actual_arch, |tag| tag == 0x01)? else {
         return Err(ProtocolError::UnexpectedResponse.into());
     };
     let expected = ImageContract { arch, sha1, placement: Placement { static_base, runtime_base: 0, mapping_spans: vec![] } };
@@ -132,19 +183,44 @@ pub fn serve<R: Read, W: Write, M: MutableMachine + ReversibleMachine>(mut reade
         return Ok(());
     }
     write_message(&mut writer, arch, &Message::HelloResponse { contract: actual.clone(), capabilities })?;
-    while let Some(request) = read_message(&mut reader, arch)? {
+    let mut pending = VecDeque::new();
+    while let Some(request) = read_expected(&mut reader, arch, |tag| (0x02..=0x0a).contains(&tag))? {
+        let mut dispatch = |machine, request: OptionalRequest| {
+            require(capabilities, request.capability())?;
+            optional(machine, request)
+        };
         let response = match request {
             Message::Snapshot(query) => machine.snapshot(&query).map(Message::SnapshotResponse),
-            Message::Install(spec) => spec.validate().and_then(|()| machine.install(spec)).map(Message::InstallResponse),
+            Message::Install(spec) => machine.install(spec).map(Message::InstallResponse),
             Message::Remove(id) => machine.remove(id).map(|()| Message::RemoveResponse),
+            Message::Run(RunUntil::Steps(requested)) if requested > limits.max_steps => {
+                Err(RuntimeError::StepBudgetExceeded { requested, max_steps: limits.max_steps })
+            }
             Message::Run(until) => machine.run(until).map(Message::RunResponse),
-            Message::DrainEvents => machine.drain_events().map(Message::DrainEventsResponse),
-            Message::Apply(delta) => require(capabilities, Capability::Mutate).and_then(|()| machine.apply(&delta)).map(|()| Message::ApplyResponse),
-            Message::Checkpoint => require(capabilities, Capability::Reversible).and_then(|()| machine.checkpoint()).map(Message::CheckpointResponse),
-            Message::Restore(id) => require(capabilities, Capability::Reversible).and_then(|()| machine.restore(id)).map(|()| Message::RestoreResponse),
-            Message::Hello { .. } | Message::HelloResponse { .. } | Message::SnapshotResponse(_) | Message::InstallResponse(_) | Message::RemoveResponse | Message::RunResponse(_) | Message::DrainEventsResponse(_) | Message::ApplyResponse | Message::CheckpointResponse(_) | Message::RestoreResponse | Message::Error(_) => return Err(ProtocolError::UnexpectedResponse.into()),
+            Message::DrainEvents => {
+                let ready = if pending.is_empty() {
+                    machine.drain_events().map(|events| { pending = events.into(); })
+                } else { Ok(()) };
+                match ready.and_then(|()| protocol::write_event_page(&mut writer, arch, &pending)) {
+                    Ok(count) => { pending.drain(..count); continue; }
+                    Err(error @ RuntimeError::Io(_)) => return Err(error),
+                    Err(error) => Err(error),
+                }
+            }
+            Message::Apply(delta) => dispatch(machine, OptionalRequest::Apply(delta)),
+            Message::Checkpoint => dispatch(machine, OptionalRequest::Checkpoint),
+            Message::Restore(id) => dispatch(machine, OptionalRequest::Restore(id)),
+            Message::ReleaseCheckpoint(id) => dispatch(machine, OptionalRequest::Release(id)),
+            Message::Hello { .. } | Message::HelloResponse { .. } | Message::SnapshotResponse(_) | Message::InstallResponse(_) | Message::RemoveResponse | Message::RunResponse(_) | Message::DrainEventsResponse { .. } | Message::ApplyResponse | Message::CheckpointResponse(_) | Message::RestoreResponse | Message::ReleaseCheckpointResponse | Message::Error(_) => return Err(ProtocolError::UnexpectedResponse.into()),
         };
-        write_message(&mut writer, arch, &response.unwrap_or_else(Message::Error))?;
+        let reply = response.unwrap_or_else(Message::Error);
+        if let Err(error) = write_message(&mut writer, arch, &reply) {
+            if let RuntimeError::Protocol(ProtocolError::Oversized(len)) = error {
+                write_message(&mut writer, arch, &Message::Error(RuntimeError::FrameTooLarge(len)))?;
+            } else if let RuntimeError::Protocol(_) = error {
+                write_message(&mut writer, arch, &Message::Error(error))?;
+            } else { return Err(error); }
+        }
     }
     Ok(())
 }

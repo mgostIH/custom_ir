@@ -1,14 +1,17 @@
 //! Export the evidence fields supported by the frozen ir-trace v2 schema.
 //! Epochs, probe IDs, hit register values, write bytes, and stops have no v2
 //! fields; retain the IRPB stream when these execution details are needed.
+//! External destinations are not image edges and are omitted, never rebased.
+//! External vptr evidence requires a companion sample at the same occurrence.
+//! V2 cannot carry FR=1 snapshot context; the exporter rejects such snapshots.
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 
 use ir_core::ast::{Bits, RegId};
 use ir_index::trace::{EdgeKind, Trace};
 use serde::Serialize;
 
-use crate::{AccessKind, AddrSpan, Arch, Coord, EventPayload, ImageContract, ObservedVptr, RuntimeError, RuntimeEvent, TransferKind};
+use crate::{AccessKind, AddrSpan, Arch, Coord, EventPayload, ImageContract, ObservedVptr, RuntimeError, RuntimeEvent, TargetAddr, TraceLoss, TransferKind};
 
 #[derive(Serialize)]
 struct Document {
@@ -30,6 +33,13 @@ struct Edge {
     vptr_offset: Option<i64>,
     owner_rva: Option<u64>,
     owner_context: Option<u32>,
+}
+
+impl Edge {
+    fn enrich(&mut self, other: Self) {
+        (self.vptr_rva, self.vptr_offset) = (self.vptr_rva, self.vptr_offset).max((other.vptr_rva, other.vptr_offset));
+        (self.owner_rva, self.owner_context) = (self.owner_rva, self.owner_context).max((other.owner_rva, other.owner_context));
+    }
 }
 
 #[derive(Serialize)]
@@ -65,14 +75,29 @@ fn named<V, R>(arch: Arch, regs: &BTreeMap<RegId, V>, encode: impl Fn(&V) -> R) 
 
 fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String, RuntimeError> {
     contract.placement.validate()?;
-    let rva = |addr| contract.placement.static_to_rva(addr).filter(|&rva| contract.placement.rva_to_runtime(rva).is_some()).ok_or(RuntimeError::InvalidAddress(addr));
+    let rva = |addr| contract.placement.module_rva(addr).ok_or(RuntimeError::InvalidAddress(addr));
     let owner_fields = |owner: Option<Coord>| -> Result<_, RuntimeError> { Ok((owner.map(|o| rva(o.addr)).transpose()?, owner.map(|o| o.context))) };
     let mut records = Vec::new();
-    let mut edges = BTreeMap::<Edge, usize>::new();
+    let mut occurrences = BTreeMap::new();
+    let mut hits = BTreeSet::new();
+    let samples: BTreeSet<_> = events.iter().filter_map(|event| {
+        if let EventPayload::VptrSample { site, vptr: ObservedVptr::External(raw), vptr_offset, owner, .. } = event.payload {
+            Some((event.epoch, site, raw, vptr_offset, owner))
+        } else { None }
+    }).collect();
     for event in events {
         let record = match &event.payload {
-            EventPayload::Hit { coord, .. } => Record::Hit { rva: rva(coord.addr)?, count: 1, context: coord.context },
+            EventPayload::Hit { coord, .. } => {
+                if !hits.insert((event.epoch, *coord)) { continue; }
+                Record::Hit { rva: rva(coord.addr)?, count: 1, context: coord.context }
+            }
             EventPayload::Transfer { src, dst, kind, vptr, vptr_offset, owner } => {
+                if let Some(ObservedVptr::External(raw)) = *vptr
+                    && !samples.contains(&(event.epoch, *src, raw, *vptr_offset, *owner))
+                {
+                    return Err(RuntimeError::UnexportableEvent { epoch: event.epoch, reason: TraceLoss::ExternalVptrWithoutSample });
+                }
+                let TargetAddr::Module(dst) = dst else { continue; };
                 let (owner_rva, owner_context) = owner_fields(*owner)?;
                 let vptr_rva = match vptr { Some(ObservedVptr::Module(addr)) => Some(rva(*addr)?), Some(ObservedVptr::External(_)) | None => None };
                 let edge = Edge { src_rva: rva(src.addr)?, dst_rva: rva(dst.addr)?, edge_kind: match kind {
@@ -80,17 +105,14 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String
                     TransferKind::IndirectCall => EdgeKind::IndirectCall,
                     TransferKind::IndirectJump => EdgeKind::IndirectJump,
                 }, src_context: src.context, dst_context: dst.context, vptr_rva, vptr_offset: vptr_offset.filter(|_| vptr_rva.is_some()), owner_rva, owner_context };
-                match edges.entry(edge) {
-                    std::collections::btree_map::Entry::Vacant(slot) => { slot.insert(records.len()); Record::Edge { edge, count: 1 } }
-                    std::collections::btree_map::Entry::Occupied(slot) => {
-                        if let Record::Edge { count, .. } = &mut records[*slot.get()] {
-                            *count = count.checked_add(1).ok_or_else(|| RuntimeError::Trace("edge count overflow".into()))?;
-                        }
-                        continue;
-                    }
-                }
+                // Probe-local projections can differ for one taken edge.
+                // Keep one count with the strongest deterministic edge enrichment.
+                occurrences.entry((event.epoch, *src, *dst, *kind))
+                    .and_modify(|saved: &mut Edge| saved.enrich(edge)).or_insert(edge);
+                continue;
             }
             EventPayload::CallSample { site, callee, regs, return_reg, owner } => {
+                let TargetAddr::Module(callee) = callee else { continue; };
                 let (owner_rva, owner_context) = owner_fields(*owner)?;
                 Record::CallSample { site_rva: rva(site.addr)?, callee_rva: rva(callee.addr)?, regs: named(contract.arch, regs, |n| *n)?, return_reg: *return_reg, site_context: site.context, callee_context: callee.context, owner_rva, owner_context }
             }
@@ -109,6 +131,9 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String
                 range(kind.writes())?
             }
             EventPayload::Snapshot { id, state, note } => {
+                if contract.arch == Arch::MipsO32 && state.coord.context != 0 {
+                    return Err(RuntimeError::UnexportableEvent { epoch: event.epoch, reason: TraceLoss::MipsFr1Snapshot });
+                }
                 let mut regs = named(contract.arch, &state.regs, reg_hex)?;
                 // V2 keeps the ARM/Thumb snapshot mode in the architectural T bit.
                 if contract.arch == Arch::Gba {
@@ -121,10 +146,16 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String
                 }
                 Record::Snapshot { id: id.clone(), entry_rva: rva(state.coord.addr)?, regs, memory: state.mem.segments().map(|(addr, s)| Memory { addr, bytes_hex: hex(s.bytes.iter().copied(), s.bytes.len() * 2), writable: s.writable }).collect(), note: note.clone() }
             }
-            EventPayload::Stop { .. } => continue,
+            EventPayload::Stop { .. } | EventPayload::ProjectionOmitted { .. } => continue,
         };
         records.push(record);
     }
+    let mut edges = BTreeMap::<Edge, u64>::new();
+    for edge in occurrences.into_values() {
+        let count = edges.entry(edge).or_default();
+        *count = count.checked_add(1).ok_or_else(|| RuntimeError::Trace("edge count overflow".into()))?;
+    }
+    records.extend(edges.into_iter().map(|(edge, count)| Record::Edge { edge, count }));
     serde_json::to_string(&Document { trace_version: 2, image_sha1: contract.sha1.to_string(), module_base: contract.placement.runtime_base, arch: contract.arch.isa(), records }).map_err(|e| RuntimeError::Trace(e.to_string()))
 }
 
@@ -153,19 +184,21 @@ mod tests {
         let c = ImageContract { arch: Arch::X86_64, sha1: ImageDigest([0xab; 20]), placement: Placement { static_base, runtime_base, mapping_spans: vec![] } };
         let at = |rva| Coord { context: 0, addr: static_base + rva };
         let event = |epoch, payload| RuntimeEvent { epoch: Epoch(epoch), probe_id: ProbeId(1), payload };
-        let transfer = EventPayload::Transfer { src: at(4), dst: at(8), kind: TransferKind::IndirectCall, vptr: Some(ObservedVptr::Module(at(24).addr)), vptr_offset: Some(-8), owner: Some(at(1)) };
+        let transfer = EventPayload::Transfer { src: at(4), dst: at(8).into(), kind: TransferKind::IndirectCall, vptr: Some(ObservedVptr::Module(at(24).addr)), vptr_offset: Some(-8), owner: Some(at(1)) };
         let mut mem = MemoryMap::default();
         mem.insert(runtime_base + 32, vec![0x12, 0xab], true).expect("capture span");
-        let events = [event(1, EventPayload::Hit { coord: at(4), regs: BTreeMap::new() }), event(2, transfer.clone()), event(3, transfer),
-            event(4, EventPayload::CallSample { site: at(4), callee: at(8), regs: [(RegId(7), 99)].into(), return_reg: Some(6), owner: Some(at(1)) }),
+        let events = [event(1, EventPayload::Hit { coord: at(4), regs: BTreeMap::new() }), event(2, transfer.clone()),
+            RuntimeEvent { probe_id: ProbeId(2), ..event(2, transfer.clone()) }, event(3, transfer),
+            event(4, EventPayload::CallSample { site: at(4), callee: at(8).into(), regs: [(RegId(7), 99)].into(), return_reg: Some(6), owner: Some(at(1)) }),
             event(5, EventPayload::VptrSample { site: at(4), receiver_addr: runtime_base + 32, vptr: ObservedVptr::External(0x7000_0000_0000), vptr_offset: None, vptr_at_load: true, owner: Some(at(1)) }),
             event(6, EventPayload::MemAccess { coord: at(12), addr: runtime_base + 32, width: 2, kind: AccessKind::ReadWrite, old_bytes: None, new_bytes: None }),
             event(7, EventPayload::Snapshot { id: "capture".into(), state: PartialState { coord: at(4), regs: [(RegId(0), Bits::from_u64(Width::B64, 42))].into(), mem, epoch: Epoch(7) }, note: Some("observed".into()) })];
         let text = to_ir_trace_v2_json(&c, &events).expect("export");
         let json: serde_json::Value = serde_json::from_str(&text).expect("document");
         assert_eq!(json["module_base"], runtime_base);
-        assert_eq!(json["records"][1]["src_rva"], 4);
-        assert_eq!(json["records"][1]["count"], 2);
+        let row = json["records"].as_array().expect("records").iter().find(|row| row["kind"] == "edge").expect("edge");
+        assert_eq!(row["src_rva"], 4);
+        assert_eq!(row["count"], 2);
         let trace = Trace::parse(&text, &c.sha1.to_string(), static_base).expect("parse").bind_isa("x86").expect("bind");
         assert_eq!(trace.hits_at(at(4).into()), Some(1));
         let (edge, count) = trace.edges[&at(4).addr].first_key_value().expect("aggregated edge");
@@ -192,5 +225,27 @@ mod tests {
         let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot { id: "capture".into(), state, note: None } };
         let trace = to_ir_trace_v2(&c, &[event]).expect("Thumb snapshot");
         assert_eq!(trace.exact(trace.snapshot_pc(&trace.snapshots["capture"])), Some(coord.into()));
+    }
+
+    #[test]
+    fn external_coordinates_and_v2_losses_are_not_silently_rebased() {
+        let arch = Arch::X86_64;
+        let placement = Placement { static_base: 0x1000, runtime_base: 0x5000, mapping_spans: vec![AddrSpan { start: 0x5000, len: 0x20 }] };
+        let contract = ImageContract { arch, sha1: ImageDigest([8; 20]), placement };
+        let src = Coord { context: 0, addr: 0x1004 };
+        let mk = |dst, vptr| RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Transfer { src, dst, kind: TransferKind::IndirectCall, vptr, vptr_offset: None, owner: None } };
+        let trace = to_ir_trace_v2(&contract, &[mk(TargetAddr::External(0x1008), None)]).expect("external edge omitted");
+        assert!(trace.edges.is_empty());
+        assert!(matches!(to_ir_trace_v2(&contract, &[mk(Coord { addr: 0x1020, ..src }.into(), None)]), Err(RuntimeError::InvalidAddress(0x1020))));
+        let vptr = ObservedVptr::External(0x1008);
+        let transfer = mk(Coord { addr: 0x1008, ..src }.into(), Some(vptr));
+        assert!(matches!(to_ir_trace_v2(&contract, std::slice::from_ref(&transfer)), Err(RuntimeError::UnexportableEvent { reason: TraceLoss::ExternalVptrWithoutSample, .. })));
+        let sample = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::VptrSample { site: src, receiver_addr: 0x6000, vptr, vptr_offset: None, vptr_at_load: false, owner: None } };
+        let trace = to_ir_trace_v2(&contract, &[transfer, sample]).expect("paired evidence");
+        assert_eq!(trace.vptr_samples[&src.addr][0].vptr, ir_index::trace::Vptr::External(0x1008));
+        let mips = ImageContract { arch: Arch::MipsO32, ..contract };
+        let state = PartialState { coord: Coord { context: 1, ..src }, epoch: Epoch(1), regs: BTreeMap::new(), mem: MemoryMap::default() };
+        let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot { id: "capture".into(), state, note: None } };
+        assert!(matches!(to_ir_trace_v2(&mips, &[event]), Err(RuntimeError::UnexportableEvent { reason: TraceLoss::MipsFr1Snapshot, .. })));
     }
 }

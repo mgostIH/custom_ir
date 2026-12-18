@@ -29,6 +29,8 @@ impl IntervalMap {
         self.0.iter().map(|(&start, segment)| (start, segment))
     }
 
+    pub(crate) fn into_segments(self) -> impl Iterator<Item = (u64, MemSegment)> { self.0.into_iter() }
+
     /// Map new bytes and permissions, preserving both unaffected sides of every overlap.
     pub fn insert(&mut self, addr: u64, bytes: Vec<u8>, writable: bool) -> Result<(), RuntimeError> {
         let span = AddrSpan::new(addr, bytes.len() as u64)?;

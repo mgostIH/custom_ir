@@ -1,12 +1,12 @@
 //! In-process execution over verified IR and explicitly captured memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{ComputedCall, DirectCall, Lifted};
-use ir_core::{ast::{Access, BarrierReason, Bits, Endian, Function, Operand, RegId, Term, TrapReason, Width}, provenance::{Address, Provenance, Site}};
+use ir_core::{ast::{Access, BarrierReason, Binary, Bits, Endian, Function, Op, Operand, RegId, Term, TrapReason, ValueId, Width}, provenance::{Address, Provenance, Site}};
 use ir_eval::{Event, Executable, Exit, Machine, MachineEnv, Step};
 
-use crate::{AccessKind, AddrSpan, Arch, CheckpointId, Coord, EventPayload, FaultKind, ImageContract, MemSpanQuery, MutableMachine, ObservableMachine, ObservedVptr, PartialState, Probe, ProbeId, ProbeMode, ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TransferKind, Trigger, X86_RFLAGS, state::{read_word, relative, word}};
+use crate::{AccessKind, AddrSpan, Arch, Boundary, CheckpointId, Coord, EventPayload, FaultKind, ImageContract, MemSpanQuery, MutableMachine, ObservableMachine, ObservedVptr, PartialState, Probe, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, X86_RFLAGS, contract::X86_FLAGS, state::{read_word, relative, word}};
 
 /// One IR entry or lifted instruction bundle. Lift native instructions at their
 /// runtime address, so architectural PC-relative computations need no rewriting.
@@ -14,6 +14,8 @@ use crate::{AccessKind, AddrSpan, Arch, CheckpointId, Coord, EventPayload, Fault
 pub struct IrUnit<'a> {
     pub function: &'a Function,
     pub inputs: &'a [RegId],
+    /// Optional architectural bindings for non-architectural IR return values.
+    pub outputs: &'a [RegId],
     /// Original instruction coordinates in runtime address space.
     pub provenance: Option<&'a Provenance>,
     pub direct_call: Option<DirectCall>,
@@ -23,12 +25,12 @@ pub struct IrUnit<'a> {
 
 impl<'a> From<&'a Function> for IrUnit<'a> {
     fn from(function: &'a Function) -> Self {
-        Self { function, inputs: &[], provenance: None, direct_call: None, computed_call: None, explicit_jump: true }
+        Self { function, inputs: &[], outputs: &[], provenance: None, direct_call: None, computed_call: None, explicit_jump: true }
     }
 }
 impl<'a> From<&'a Lifted> for IrUnit<'a> {
     fn from(lift: &'a Lifted) -> Self {
-        Self { function: &lift.function, inputs: &[], provenance: Some(&lift.provenance), direct_call: lift.direct_call, computed_call: lift.computed_call, explicit_jump: lift.explicit_jump }
+        Self { function: &lift.function, inputs: &[], outputs: &[], provenance: Some(&lift.provenance), direct_call: lift.direct_call, computed_call: lift.computed_call, explicit_jump: lift.explicit_jump }
     }
 }
 
@@ -52,22 +54,22 @@ struct Frame<'a> {
     machine: Machine<'a>,
     entry: Coord,
     owner: Coord,
-    last_exec: Option<Coord>,
-    read_return_slot: bool,
+    observed_sources: BTreeSet<Coord>,
+    slot_values: BTreeSet<ValueId>,
 }
 
 #[derive(Clone, Copy)]
 enum Caller {
-    Native { resume: Coord, owner: Coord },
+    Native { resume: Address, owner: Coord },
     Ir,
 }
 
 #[derive(Clone, Copy)]
 struct Goal {
     boundary: ReturnBoundary,
-    target: Coord,
+    target: Address,
     depth: usize,
-    stack: Option<(RegId, u64, u64)>,
+    stack: Option<(RegId, AddrSpan, Endian)>,
 }
 
 #[derive(Clone)]
@@ -78,7 +80,9 @@ struct Execution<'a> {
     callers: Vec<Caller>,
     continuations: Vec<Frame<'a>>,
     terminal: Option<StopReason>,
+    deferred: Option<StopReason>,
     goal: Option<Goal>,
+    returns: Vec<Bits>,
 }
 
 pub struct IrEvalMachine<'a, P> {
@@ -91,29 +95,34 @@ pub struct IrEvalMachine<'a, P> {
     next_probe: u64,
     next_checkpoint: u64,
     fuel: u64,
-    validated: BTreeMap<Coord, Executable<'a>>,
+    validated: BTreeMap<usize, Executable<'a>>,
 }
 
 impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     pub fn new(contract: ImageContract, program: P, mut initial: PartialState) -> Result<Self, RuntimeError> {
         contract.placement.validate()?;
-        if contract.arch == Arch::X86_64 {
-            if let Some(flags) = initial.regs.get(&X86_RFLAGS) {
-                check_reg(&initial, contract.arch, X86_RFLAGS, flags)?;
-                let flags = flags.low_u64();
-                for &(reg, offset) in &FLAGS {
-                    initial.regs.entry(reg).or_insert_with(|| Bits::from_u64(Width::B1, flags >> offset));
-                }
-            }
-            if let Some(pc) = contract.placement.static_to_runtime(initial.coord.addr) {
-                initial.regs.entry(arch_x86::RIP).or_insert_with(|| Bits::from_u64(Width::B64, pc));
+        let arch = contract.arch;
+        arch.validate_regs(&initial.regs)?;
+        if arch == Arch::X86_64 && let Some(flags) = initial.regs.get(&X86_RFLAGS) {
+            let flags = flags.low_u64();
+            for &(reg, offset) in &X86_FLAGS {
+                initial.regs.entry(reg).or_insert_with(|| Bits::from_u64(Width::B1, flags >> offset));
             }
         }
-        Ok(Self { contract, program, state: Execution { state: initial, frame: None, pending: None, callers: vec![], continuations: vec![], terminal: None, goal: None }, probes: BTreeMap::new(), events: vec![], checkpoints: BTreeMap::new(), next_probe: 1, next_checkpoint: 1, fuel: 1_000_000, validated: BTreeMap::new() })
+        let pc = arch.pc_register();
+        let addr = contract.placement.static_to_runtime(initial.coord.addr).ok_or(RuntimeError::InvalidAddress(initial.coord.addr))?;
+        initial.regs.entry(pc).or_insert_with(|| Bits::from_u64(arch.pointer_width(), addr));
+        if arch == Arch::Gba {
+            initial.regs.entry(arch_gba::T).or_insert_with(|| Bits::from_u64(Width::B1, initial.coord.context.into()));
+        }
+        Ok(Self { contract, program, state: Execution { state: initial, frame: None, pending: None, callers: vec![], continuations: vec![], terminal: None, deferred: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: vec![], checkpoints: BTreeMap::new(), next_probe: 1, next_checkpoint: 1, fuel: 1_000_000, validated: BTreeMap::new() })
     }
 
     /// Bound non-step-limited runs so a cyclic program cannot hang its caller.
     pub fn with_fuel(mut self, fuel: u64) -> Self { self.fuel = fuel; self }
+
+    /// Values of the most recently completed abstract IR return.
+    pub fn return_values(&self) -> &[Bits] { &self.state.returns }
 
     fn context(&mut self, until: RunUntil) -> Observation<'_> {
         Observation { contract: &self.contract, state: &mut self.state.state, probes: &self.probes, events: &mut self.events, requested: if let RunUntil::Trigger(id) = until { Some(id) } else { None }, hit: None }
@@ -121,23 +130,33 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
 
     fn frame(&mut self, entry: Coord, owner: Coord, unit: IrUnit<'a>) -> Result<Frame<'a>, RuntimeError> {
         let invalid = |e| RuntimeError::InvalidProgram(entry, e);
+        if !unit.outputs.is_empty() && (unit.outputs.len() != unit.function.returns.len()
+            || unit.outputs.iter().zip(&unit.function.returns).any(|(&reg, &width)| self.contract.arch.register_width(reg) != Some(width))) {
+            return Err(invalid("invalid architectural return bindings".into()));
+        }
         let args: Vec<_> = unit.inputs.iter().map(|&reg| read_reg(&self.state.state, self.contract.arch, reg)).collect::<Result<_, _>>()?;
-        let exec = match self.validated.entry(entry) {
+        let exec = match self.validated.entry(std::ptr::from_ref(unit.function).addr()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Executable::new(unit.function).map_err(invalid)?),
         };
         let machine = exec.start(&args).map_err(invalid)?;
-        Ok(Frame { unit, machine, entry, owner, last_exec: None, read_return_slot: false })
+        Ok(Frame { unit, machine, entry, owner, observed_sources: BTreeSet::new(), slot_values: BTreeSet::new() })
     }
 
     fn source(&self, frame: &Frame<'_>, site: Site) -> Coord {
         frame.unit.provenance.and_then(|map| map.get(&site)).and_then(|bundle| bundle.first()).and_then(|inst| {
-            Some(Coord { context: inst.address.context.0, addr: self.contract.placement.runtime_to_static(inst.address.pc)? })
+            let placement = &self.contract.placement;
+            let addr = placement.runtime_to_static(inst.address.pc)?;
+            placement.module_rva(addr).map(|_| Coord { context: inst.address.context.0, addr })
         }).unwrap_or(frame.entry)
     }
 
-    fn destination(&self, address: Address) -> Coord {
-        Coord { context: address.context.0, addr: self.contract.placement.runtime_to_static(address.pc).unwrap_or(address.pc) }
+    fn destination(&self, address: Address) -> (TargetAddr, Option<IrUnit<'a>>) {
+        let placement = &self.contract.placement;
+        let addr = placement.runtime_to_static(address.pc).map(|addr| Coord { context: address.context.0, addr });
+        let unit = addr.and_then(|at| self.load(at));
+        let target = placement.target(address);
+        if unit.is_some() && let Some(at) = addr { (TargetAddr::Module(at), unit) } else { (target, unit) }
     }
 
     fn load(&self, at: Coord) -> Option<IrUnit<'a>> {
@@ -149,69 +168,42 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
 
     fn goal(&self, boundary: ReturnBoundary) -> Result<Goal, RuntimeError> {
         let state = &self.state.state;
-        let reg = |reg| word(reg, &read_reg(state, self.contract.arch, reg)?);
-        let context = state.coord.context;
-        let from_runtime = |addr| self.destination(Address { context: ir_core::ast::ContextId(context), pc: addr });
-        let (target, stack) = match boundary {
-            ReturnBoundary::Address(at) => (at, None),
-            ReturnBoundary::LinkRegister { reg: lr } => {
-                let mut value = reg(lr)?;
-                let mut at = from_runtime(value);
-                match self.contract.arch {
-                    Arch::Gba => {
-                        at.context = u32::from(value & 1 != 0);
-                        value &= if at.context == 1 { !1 } else { !3 };
-                        at.addr = from_runtime(value).addr;
-                    }
-                    Arch::MipsO32 => { at.addr = from_runtime(i64::from(value as i32) as u64).addr; }
-                    Arch::X86_64 => {}
-                }
-                (at, None)
-            }
-            ReturnBoundary::StackSlot { sp, offset, width, endian } => {
-                let entry_sp = reg(sp)?;
-                let slot = relative(entry_sp, offset)?;
-                let value = read_word(&state.mem, slot, width, endian)?;
-                let end = slot.checked_add(u64::from(width.bits() / 8)).ok_or(RuntimeError::InvalidAddress(slot))?;
-                (from_runtime(value), Some((sp, slot, end)))
-            }
-        };
+        let (target, stack) = crate::machine::resolve_return(&self.contract, boundary, state.coord, &state.mem, |reg| {
+            word(reg, &read_reg(state, self.contract.arch, reg)?)
+        })?;
         Ok(Goal { boundary, target, stack, depth: self.state.callers.len() })
     }
 
-    fn goal_matches(&self, target: Coord, frame: &Frame<'_>) -> bool {
+    fn goal_matches(&self, target: Address, operand: &Operand, frame: &Frame<'_>) -> bool {
         self.state.goal.is_some_and(|goal| {
-            if goal.depth != self.state.callers.len() || goal.target != target { return false; }
-            match goal.boundary {
-                ReturnBoundary::Address(_) => true,
-                ReturnBoundary::StackSlot { .. } => goal.stack.is_some_and(|(sp, _, end)| {
-                    frame.read_return_slot && read_reg(&self.state.state, self.contract.arch, sp).is_ok_and(|value| value.low_u64() >= end)
-                }),
-                ReturnBoundary::LinkRegister { .. } => self.goal(goal.boundary).is_ok_and(|current| current.target == target),
-            }
+            self.state.callers.len() == goal.depth && goal.target == target
+                && goal.stack.is_none_or(|(sp, slot, _)| {
+                    matches!(operand, Operand::Value(id) if frame.slot_values.contains(id))
+                        && read_reg(&self.state.state, self.contract.arch, sp)
+                            .is_ok_and(|value| value.low_u64() >= slot.start + slot.len)
+                })
         })
     }
 
-    fn abstract_return(&mut self) -> Result<Option<StopReason>, RuntimeError> {
-        let goal = self.state.goal.filter(|g| g.depth == self.state.callers.len());
-        if let Some(goal) = goal {
-            let actual = match goal.boundary {
-                ReturnBoundary::StackSlot { width, endian, .. } => {
-                    let (_, slot, _) = goal.stack.expect("resolved stack slot");
-                    let value = match read_word(&self.state.state.mem, slot, width, endian) {
-                        Ok(value) => value,
-                        Err(error) => return Ok(Some(stop_for(error)?)),
-                    };
-                    self.destination(Address { context: ir_core::ast::ContextId(goal.target.context), pc: value })
-                }
-                ReturnBoundary::LinkRegister { .. } => match self.goal(goal.boundary) {
-                    Ok(resolved) => resolved.target,
-                    Err(error) => return Ok(Some(stop_for(error)?)),
-                },
-                ReturnBoundary::Address(at) => at,
-            };
-            if actual != goal.target { return Ok(Some(StopReason::Fault(FaultKind::ReturnAddressMismatch))); }
+    fn set_destination(&mut self, addr: Address, target: TargetAddr) {
+        let arch = self.contract.arch;
+        self.state.state.regs.insert(arch.pc_register(), Bits::from_u64(arch.pointer_width(), addr.pc));
+        if arch == Arch::Gba {
+            self.state.state.regs.insert(arch_gba::T, Bits::from_u64(Width::B1, addr.context.0.into()));
         }
+        if let TargetAddr::Module(at) = target { self.state.state.coord = at; }
+    }
+
+    fn abstract_return(&mut self, values: Vec<Bits>, outputs: &[RegId]) -> Option<StopReason> {
+        let goal = self.state.goal.filter(|g| g.depth == self.state.callers.len());
+        // A bare SSA return carries results, not an architectural transfer.
+        if goal.is_some_and(|goal| !matches!(goal.boundary, ReturnBoundary::Address(_))) {
+            return Some(StopReason::Fault(FaultKind::ReturnAddressMismatch));
+        }
+        for (&reg, value) in outputs.iter().zip(&values) {
+            write_reg(&mut self.state.state, self.contract.arch, reg, value.clone());
+        }
+        self.state.returns = values;
         match self.state.callers.pop() {
             Some(Caller::Ir) => {
                 let caller = self.state.continuations.pop().expect("suspended IR caller");
@@ -219,15 +211,18 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                 self.state.frame = Some(caller);
             }
             Some(Caller::Native { resume, owner }) => {
-                self.state.state.coord = resume;
-                self.state.pending = self.load(resume).map(|unit| (unit, owner));
+                let (target, unit) = self.destination(resume);
+                self.set_destination(resume, target);
+                self.state.pending = unit.map(|unit| (unit, owner));
+                if unit.is_none() { return Some(StopReason::ExternalBoundary(Boundary::UnmappedCode(target))); }
             }
             None => {}
         }
-        if let Some(goal) = goal {
-            self.state.state.coord = goal.target;
+        if let Some(Goal { boundary: ReturnBoundary::Address(at), target, .. }) = goal {
+            self.set_destination(target, at.into());
+            return Some(StopReason::Returned(at.into()));
         }
-        Ok(goal.map(|g| StopReason::Returned(g.target)))
+        None
     }
 
     fn stop(&mut self, reason: StopReason, steps: u64) -> Result<StopReport, RuntimeError> {
@@ -247,7 +242,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                 Some(frame) => frame,
                 None => {
                     let Some((unit, owner)) = self.state.pending.take().or_else(|| self.load(at).map(|unit| (unit, at))) else {
-                        let reason = StopReason::ExternalBoundary(at);
+                        let reason = StopReason::ExternalBoundary(Boundary::UnmappedCode(at.into()));
                         self.state.terminal = Some(reason);
                         return self.stop(reason, steps);
                     };
@@ -264,28 +259,62 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
             };
             let site = frame.machine.site().expect("running frame");
             let coord = self.source(&frame, site);
-            self.state.state.coord = coord;
-            if frame.last_exec != Some(coord) {
-                frame.last_exec = Some(coord);
-                frame.read_return_slot = false;
-                let owner = frame.owner;
-                let mut obs = self.context(until);
-                if let Err(error) = obs.exec(coord, owner) {
-                    let reason = stop_for(error)?;
-                    self.state.terminal = Some(reason);
-                    return self.stop(reason, steps);
-                }
-                if let Some(hit) = obs.hit {
-                    self.state.frame = Some(frame);
-                    return self.stop(StopReason::ProbeHit(hit), steps);
+            let bundle = frame.unit.provenance.and_then(|map| map.get(&site));
+            let placement = &self.contract.placement;
+            let source_coord = |addr: Address| Some(Coord { context: addr.context.0, addr: placement.runtime_to_static(addr.pc)? });
+            if let Some(bundle) = bundle {
+                for inst in bundle.iter() {
+                    let span = AddrSpan::new(inst.address.pc, inst.bytes.len() as u64)?;
+                    if let Some(missing) = self.contract.placement.missing_mapping(span) {
+                        let reason = StopReason::MissingMemorySpan(missing);
+                        self.state.terminal = Some(reason);
+                        return self.stop(reason, steps);
+                    }
                 }
             }
+            let arch = self.contract.arch;
+            let sources = bundle.into_iter().flat_map(|bundle| bundle.iter()).filter_map(|inst| source_coord(inst.address))
+                .chain(bundle.is_none().then_some(coord));
+            // Borrow the placement separately so observations can mutate state.
+            let mut obs = Observation { contract: &self.contract, state: &mut self.state.state, probes: &self.probes, events: &mut self.events, requested: if let RunUntil::Trigger(id) = until { Some(id) } else { None }, hit: None };
+            for at in sources {
+                if frame.observed_sources.insert(at) {
+                    obs.state.coord = at;
+                    obs.state.epoch.advance()?;
+                    obs.exec(at, frame.owner);
+                    if let Some(hit) = obs.hit {
+                        self.state.frame = Some(frame);
+                        return self.stop(StopReason::ProbeHit(hit), steps);
+                    }
+                }
+            }
+            self.state.state.coord = coord;
             self.state.state.epoch.advance()?;
-            let return_slot = self.state.goal.and_then(|goal| goal.stack.map(|(_, start, end)| AddrSpan { start, len: end - start }));
+            let return_slot = self.state.goal.and_then(|goal| goal.stack.map(|(_, span, endian)| (span, endian)));
             let (step, hit) = {
                 let mut env = Env { observation: self.context(until), failure: None, return_slot, read_return_slot: false };
-                let step = frame.machine.step(&mut env);
-                frame.read_return_slot |= env.read_return_slot;
+                let step = if arch == Arch::Gba {
+                    let mut bus = arch_gba::bus::GbaBus { inner: env };
+                    let step = frame.machine.step(&mut bus);
+                    env = bus.inner;
+                    step
+                } else {
+                    frame.machine.step(&mut env)
+                };
+                if step.is_ok() && let Site::Inst(block, ip) = site && return_slot.is_some() {
+                    let inst = &frame.unit.function.blocks[block.0 as usize].insts[ip];
+                    let from_slot = |op: &Operand| matches!(op, Operand::Value(id) if frame.slot_values.contains(id));
+                    let derived = env.read_return_slot || match (&inst.op, inst.args.as_slice()) {
+                        (Op::Binary(Binary::And), [operand, Operand::Imm(mask)]) | (Op::Binary(Binary::And), [Operand::Imm(mask), operand]) if arch == Arch::Gba => {
+                            matches!(mask.low_u64(), 0xffff_fffe | 0xffff_fffc) && from_slot(operand)
+                        }
+                        (Op::ZExt(_) | Op::Trunc(_), [operand]) => from_slot(operand),
+                        _ => false,
+                    };
+                    for result in &inst.results {
+                        if derived { frame.slot_values.insert(result.id); } else { frame.slot_values.remove(&result.id); }
+                    }
+                }
                 let resolved = match (step, env.failure) {
                     (Ok(step), None) => Ok(step),
                     (Err(_), Some(error)) => Err(stop_for(error)?),
@@ -306,15 +335,16 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                 }
                 Ok(Step::Exit(Exit::Trap(reason))) => {
                     let fault = match reason {
-                        TrapReason::Unimplemented if self.contract.arch == Arch::X86_64 && is_syscall(&frame, site) => FaultKind::Syscall,
+                        TrapReason::Unimplemented if arch == Arch::X86_64 && is_syscall(&frame, site) => FaultKind::Syscall,
+                        TrapReason::Arch(8) if arch == Arch::MipsO32 && is_mips_syscall(&frame, site) => FaultKind::Syscall,
                         TrapReason::Unimplemented => FaultKind::UnmodeledOp,
                         TrapReason::FpSubnormal | TrapReason::FpRoundingMode | TrapReason::FpControlState | TrapReason::Arch(_) => FaultKind::Trap(reason),
                     };
                     terminal = Some(StopReason::Fault(fault));
                 }
-                Ok(Step::Exit(Exit::Return(_))) => {
+                Ok(Step::Exit(Exit::Return(values))) => {
                     let root = self.state.callers.is_empty();
-                    match self.abstract_return()? {
+                    match self.abstract_return(values, frame.unit.outputs) {
                         Some(reason @ StopReason::Returned(_)) => returned = Some(reason),
                         Some(reason) => terminal = Some(reason),
                         None if root => terminal = Some(StopReason::Exited(0)),
@@ -324,16 +354,15 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                 Ok(Step::Exit(Exit::Call(address) | Exit::IndirectJump(address))) => {
                     let block = match site { Site::Term(block) => block, Site::Inst(_, _) => unreachable!("only terminators transfer") };
                     let term = &frame.unit.function.blocks[block.0 as usize].term;
-                    let dst = self.destination(address);
-                    let is_runtime_coordinate = self.contract.placement.runtime_to_static(address.pc).is_some();
+                    let (dst, unit) = self.destination(address);
                     let direct = frame.unit.direct_call.filter(|call| call.block == block);
                     let computed = frame.unit.computed_call.filter(|call| call.block == block);
                     let (kind, resume, is_ir_call) = match term {
                         Term::Call { target, .. } => (Some(if matches!(target, Operand::Imm(_)) { TransferKind::DirectCall } else { TransferKind::IndirectCall }), None, true),
                         Term::IndirectJump { target, .. } => if let Some(call) = direct {
-                            (Some(TransferKind::DirectCall), Some(self.destination(call.resume)), false)
+                            (Some(TransferKind::DirectCall), Some(call.resume), false)
                         } else if let Some(call) = computed {
-                            (Some(TransferKind::IndirectCall), Some(self.destination(call.resume)), false)
+                            (Some(TransferKind::IndirectCall), Some(call.resume), false)
                         } else {
                             let computed = frame.unit.provenance.is_none() || matches!(target, Operand::Value(_));
                             ((frame.unit.explicit_jump && computed).then_some(TransferKind::IndirectJump), None, false)
@@ -342,48 +371,45 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                     };
                     if let Some(kind) = kind {
                         let mut obs = self.context(until);
-                        if let Err(error) = obs.transfer(coord, dst, kind, frame.owner) { terminal = Some(stop_for(error)?); }
+                        obs.transfer(coord, dst, kind, frame.owner);
                         hit = hit.or(obs.hit);
                     }
-                    if terminal.is_none() {
-                        let mut owner = frame.owner;
-                        let is_call = is_ir_call || resume.is_some();
-                        let matched = !is_call && self.goal_matches(dst, &frame);
-                        if is_ir_call {
-                            self.state.callers.push(Caller::Ir);
-                            self.state.continuations.push(frame);
-                            owner = dst;
-                        } else if let Some(resume) = resume {
-                            self.state.callers.push(Caller::Native { resume, owner });
-                            owner = dst;
-                        } else if let Some(&Caller::Native { resume, owner: saved }) = self.state.callers.last() && resume == dst {
-                            self.state.callers.pop();
-                            owner = saved;
-                        }
-                        self.state.state.coord = dst;
-                        if matched {
-                            self.state.goal = None;
-                            returned = Some(StopReason::Returned(dst));
-                        }
-                        // Return-to-caller may intentionally name an address outside the
-                        // replayed program. It is still an observed return, not a loaded call.
-                        if let Some(unit) = is_runtime_coordinate.then(|| self.load(dst)).flatten() {
-                            self.state.pending = Some((unit, owner));
-                        } else if !matched {
-                            terminal = Some(StopReason::ExternalBoundary(dst));
-                        }
+                    let is_call = is_ir_call || resume.is_some();
+                    let explicit = frame.unit.explicit_jump;
+                    let matched = matches!(term, Term::IndirectJump { target, .. } if !is_call && self.goal_matches(address, target, &frame));
+                    let mut owner = frame.owner;
+                    if is_ir_call {
+                        self.state.callers.push(Caller::Ir);
+                        self.state.continuations.push(frame);
+                    } else if let Some(resume) = resume {
+                        self.state.callers.push(Caller::Native { resume, owner });
+                    } else if let Some(&Caller::Native { resume, owner: saved }) = self.state.callers.last() && resume == address {
+                        self.state.callers.pop();
+                        owner = saved;
+                    }
+                    if is_call && let TargetAddr::Module(at) = dst { owner = at; }
+                    let reported = if matched && let Some(Goal { boundary: ReturnBoundary::Address(at), .. }) = self.state.goal {
+                        TargetAddr::Module(at)
+                    } else { dst };
+                    self.set_destination(address, reported);
+                    self.state.pending = unit.map(|unit| (unit, owner));
+                    if matched {
+                        returned = Some(StopReason::Returned(reported));
+                    } else if unit.is_none() {
+                        let boundary = if is_call { Boundary::ExternalCall(dst) }
+                            else if kind.is_some() || explicit { Boundary::ExternalJump(dst) }
+                            else { Boundary::UnmappedCode(dst) };
+                        terminal = Some(StopReason::ExternalBoundary(boundary));
                     }
                 }
             }
-            if let Some(reason) = terminal {
-                self.state.terminal = Some(reason);
-                return self.stop(reason, steps);
+            self.state.terminal = terminal;
+            if returned.is_some() { self.state.goal = None; }
+            if let Some(id) = hit {
+                self.state.deferred = returned;
+                return self.stop(StopReason::ProbeHit(id), steps);
             }
-            if let Some(reason) = returned {
-                self.state.goal = None;
-                return self.stop(reason, steps);
-            }
-            if let Some(id) = hit { return self.stop(StopReason::ProbeHit(id), steps); }
+            if let Some(reason) = terminal.or(returned) { return self.stop(reason, steps); }
         }
         self.stop(StopReason::StepLimit, steps)
     }
@@ -392,6 +418,12 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
 fn is_syscall(frame: &Frame<'_>, site: Site) -> bool {
     frame.unit.provenance.and_then(|p| p.get(&site)).and_then(|b| b.first()).is_some_and(|source| {
         source.bytes.strip_suffix(&[0x0f, 0x05]).is_some_and(|prefix| prefix.iter().all(|byte| matches!(byte, 0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67 | 0xf2 | 0xf3)))
+    })
+}
+
+fn is_mips_syscall(frame: &Frame<'_>, site: Site) -> bool {
+    frame.unit.provenance.and_then(|p| p.get(&site)).into_iter().flat_map(|bundle| bundle.iter()).any(|source| {
+        <[u8; 4]>::try_from(source.bytes.as_ref()).is_ok_and(|bytes| u32::from_be_bytes(bytes) & 0xfc00_003f == 0x0c)
     })
 }
 
@@ -409,7 +441,8 @@ fn stop_for(error: RuntimeError) -> Result<StopReason, RuntimeError> {
             | RuntimeError::UnknownRegister(_) | RuntimeError::UnknownProbe(_) | RuntimeError::UnknownCheckpoint(_)
             | RuntimeError::UnsupportedCapability(_) | RuntimeError::InvalidProbe | RuntimeError::EpochExhausted
             | RuntimeError::IdExhausted | RuntimeError::InvalidProgram(..) | RuntimeError::Trace(_) | RuntimeError::Protocol(_)
-            | RuntimeError::Io(_) | RuntimeError::RemoteIo) => return Err(error),
+            | RuntimeError::Io(_) | RuntimeError::RemoteIo | RuntimeError::ContradictoryFlags(_) | RuntimeError::UnexportableEvent { .. }
+            | RuntimeError::FrameTooLarge(_) | RuntimeError::StepBudgetExceeded { .. }) => return Err(error),
     })
 }
 
@@ -428,7 +461,7 @@ impl<'a, P: IrProgram<'a>> ObservableMachine for IrEvalMachine<'a, P> {
     }
 
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> {
-        spec.validate()?;
+        spec.validate_for_arch(self.contract.arch)?;
         let id = ProbeId(next_id(&mut self.next_probe)?);
         self.probes.insert(id, Probe::new(id, spec));
         Ok(id)
@@ -440,9 +473,10 @@ impl<'a, P: IrProgram<'a>> ObservableMachine for IrEvalMachine<'a, P> {
 
     fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> {
         if let RunUntil::Trigger(id) = until && !self.probes.contains_key(&id) { return Err(RuntimeError::UnknownProbe(id)); }
-        if let Some(reason) = self.state.terminal { return self.stop(reason, 0); }
+        if let Some(reason) = self.state.deferred.take().or(self.state.terminal) { return self.stop(reason, 0); }
         if let RunUntil::Return(boundary) = until {
             if !self.state.goal.is_some_and(|g| g.boundary == boundary) {
+                if let Some(frame) = &mut self.state.frame { frame.slot_values.clear(); }
                 match self.goal(boundary) {
                     Ok(goal) => self.state.goal = Some(goal),
                     Err(error) => return self.stop(stop_for(error)?, 0),
@@ -460,29 +494,26 @@ impl<'a, P: IrProgram<'a>> ObservableMachine for IrEvalMachine<'a, P> {
 
 impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
     fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> {
+        let arch = self.contract.arch;
+        arch.validate_regs(&delta.regs)?;
         let state = &mut self.state.state;
-        for (&reg, value) in &delta.regs { check_reg(state, self.contract.arch, reg, value)?; }
         for (addr, bytes) in &delta.mem { state.mem.check_write(*addr, bytes.len() as u64)?; }
         state.epoch.advance()?;
-        // Expand an aggregate flag edit before applying any explicit flag overrides.
-        if self.contract.arch == Arch::X86_64 && let Some(flags) = delta.regs.get(&X86_RFLAGS) {
-            write_reg(state, self.contract.arch, X86_RFLAGS, flags.clone());
-        }
-        for (&reg, value) in &delta.regs {
-            if reg != X86_RFLAGS || self.contract.arch != Arch::X86_64 { write_reg(state, self.contract.arch, reg, value.clone()); }
-        }
+        for (&reg, value) in &delta.regs { write_reg(state, arch, reg, value.clone()); }
         for (addr, bytes) in &delta.mem { state.mem.write_prechecked(*addr, bytes); }
-        if self.contract.arch == Arch::X86_64 && let Some(pc) = delta.regs.get(&arch_x86::RIP) {
-            let addr = pc.low_u64();
-            let context = state.coord.context;
-            if self.contract.placement.static_to_runtime(state.coord.addr) != Some(addr) {
-                let at = Coord { context, addr: self.contract.placement.runtime_to_static(addr).unwrap_or(addr) };
-                state.coord = at;
-                self.state.frame = None;
-                self.state.pending = None;
-                self.state.goal = None;
-                self.state.terminal = self.contract.placement.runtime_to_static(addr).is_none().then_some(StopReason::ExternalBoundary(at));
-            }
+        let pc = arch.pc_register();
+        let mode_edit = arch == Arch::Gba && delta.regs.contains_key(&arch_gba::T);
+        if delta.regs.contains_key(&pc) || mode_edit {
+            let context = if mode_edit { state.regs[&arch_gba::T].low_u64() as u32 } else { state.coord.context };
+            let addr = state.regs[&pc].low_u64();
+            let address = Address { context: ir_core::ast::ContextId(context), pc: addr & if arch == Arch::Gba { if context == 1 { !1 } else { !3 } } else { u64::MAX } };
+            let (target, unit) = self.destination(address);
+            self.set_destination(address, target);
+            self.state.frame = None;
+            self.state.pending = if let TargetAddr::Module(at) = target { unit.map(|unit| (unit, at)) } else { None };
+            self.state.goal = None;
+            self.state.deferred = None;
+            self.state.terminal = unit.is_none().then_some(StopReason::ExternalBoundary(Boundary::UnmappedCode(target)));
         }
         Ok(())
     }
@@ -502,35 +533,29 @@ impl<'a, P: IrProgram<'a>> ReversibleMachine for IrEvalMachine<'a, P> {
         self.state.state.epoch = epoch;
         Ok(())
     }
-}
 
-const FLAGS: [(RegId, u32); 7] = [(arch_x86::CF, 0), (arch_x86::PF, 2), (arch_x86::AF, 4), (arch_x86::ZF, 6), (arch_x86::SF, 7), (arch_x86::DF, 10), (arch_x86::OF, 11)];
+    fn release_checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+        self.checkpoints.remove(&id.0).map(|_| ()).ok_or(RuntimeError::UnknownCheckpoint(id))
+    }
+}
 
 fn read_reg(state: &PartialState, arch: Arch, reg: RegId) -> Result<Bits, RuntimeError> {
     if arch == Arch::X86_64 && reg == X86_RFLAGS {
         let mut bits = state.regs.get(&reg).ok_or(RuntimeError::MissingRegister(reg))?.low_u64();
-        for &(flag, offset) in &FLAGS {
+        for &(flag, offset) in &X86_FLAGS {
             let value = state.regs.get(&flag).ok_or(RuntimeError::MissingRegister(flag))?.low_u64() & 1;
             bits = bits & !(1 << offset) | value << offset;
         }
         return Ok(Bits::from_u64(Width::B64, bits));
     }
-    state.regs.get(&reg).cloned().ok_or(RuntimeError::MissingRegister(reg))
-}
-
-fn check_reg(state: &PartialState, arch: Arch, reg: RegId, value: &Bits) -> Result<(), RuntimeError> {
-    let expected = if arch == Arch::X86_64 && reg == X86_RFLAGS { Some(Width::B64) } else {
-        arch.lifter().register(reg).map(|desc| desc.width).or_else(|| state.regs.get(&reg).map(Bits::width))
-    };
-    if let Some(expected) = expected && expected != value.width() {
-        return Err(RuntimeError::RegisterWidth { reg, expected, actual: value.width() });
-    }
-    Ok(())
+    let value = state.regs.get(&reg).ok_or(RuntimeError::MissingRegister(reg))?;
+    arch.validate_reg(reg, value)?;
+    Ok(value.clone())
 }
 
 fn write_reg(state: &mut PartialState, arch: Arch, reg: RegId, value: Bits) {
     if arch == Arch::X86_64 && reg == X86_RFLAGS {
-        for &(flag, offset) in &FLAGS { state.regs.insert(flag, Bits::from_u64(Width::B1, value.low_u64() >> offset)); }
+        for &(flag, offset) in &X86_FLAGS { state.regs.insert(flag, Bits::from_u64(Width::B1, value.low_u64() >> offset)); }
     }
     state.regs.insert(reg, value);
 }
@@ -545,28 +570,40 @@ struct Observation<'a> {
 }
 
 impl Observation<'_> {
-    fn emit(&mut self, id: ProbeId, payload: EventPayload) -> Result<(), RuntimeError> {
-        let epoch = self.state.epoch.advance()?;
-        self.events.push(RuntimeEvent { epoch, probe_id: id, payload });
-        Ok(())
+    fn emit(&mut self, id: ProbeId, payload: EventPayload) {
+        self.events.push(RuntimeEvent { epoch: self.state.epoch, probe_id: id, payload });
     }
 
     fn mark(&mut self, probe: &Probe) {
-        if (probe.mode == ProbeMode::Break || self.requested == Some(probe.id)) && self.hit.is_none() { self.hit = Some(probe.id); }
+        if self.requested == Some(probe.id) || probe.mode == ProbeMode::Break && self.hit.is_none() { self.hit = Some(probe.id); }
     }
 
-    fn regs(&self, probe: &Probe) -> Result<BTreeMap<RegId, Bits>, RuntimeError> {
+    fn capture<T>(&mut self, id: ProbeId, result: Result<T, RuntimeError>) -> Option<T> {
+        let failure = match result {
+            Ok(value) => return Some(value),
+            Err(RuntimeError::MissingRegister(reg) | RuntimeError::RegisterWidth { reg, .. } | RuntimeError::UnknownRegister(reg)) => ProjectionFailure::MissingRegister(reg),
+            Err(RuntimeError::MissingMemorySpan(span)) => ProjectionFailure::MissingMemorySpan(span),
+            Err(RuntimeError::InvalidAddress(addr) | RuntimeError::InvalidSpan(AddrSpan { start: addr, .. })) => ProjectionFailure::InvalidAddress(addr),
+            Err(error) => unreachable!("unexpected capture error: {error}"),
+        };
+        self.emit(id, EventPayload::ProjectionOmitted { coord: self.state.coord, failure });
+        None
+    }
+
+    fn regs(&mut self, probe: &Probe) -> BTreeMap<RegId, Bits> {
         let mut regs = BTreeMap::new();
         for projection in &probe.projections {
             if let Projection::Regs(ids) = projection {
                 for &reg in ids {
-                    if let std::collections::btree_map::Entry::Vacant(slot) = regs.entry(reg) {
-                        slot.insert(read_reg(self.state, self.contract.arch, reg)?);
+                    if let std::collections::btree_map::Entry::Vacant(slot) = regs.entry(reg)
+                        && let Some(value) = self.capture(probe.id, read_reg(self.state, self.contract.arch, reg))
+                    {
+                        slot.insert(value);
                     }
                 }
             }
         }
-        Ok(regs)
+        regs
     }
 
     fn vptr(&self, probe: &Probe) -> Result<Option<(u64, ObservedVptr, Option<i64>)>, RuntimeError> {
@@ -578,7 +615,6 @@ impl Observation<'_> {
         let cell = relative(receiver, vptr_offset.unwrap_or(0))?;
         let endian = match self.contract.arch { Arch::X86_64 | Arch::Gba => Endian::Little, Arch::MipsO32 => Endian::Big };
         let value = read_word(&self.state.mem, cell, self.contract.arch.pointer_width(), endian)?;
-        let value = match self.contract.arch { Arch::MipsO32 => i64::from(value as i32) as u64, Arch::X86_64 | Arch::Gba => value };
         let placement = &self.contract.placement;
         let vptr = if placement.contains_runtime_addr(value) {
             ObservedVptr::Module(placement.runtime_to_static(value).ok_or(RuntimeError::InvalidAddress(value))?)
@@ -586,66 +622,66 @@ impl Observation<'_> {
         Ok(Some((receiver, vptr, vptr_offset)))
     }
 
-    fn slices(&mut self, probe: &Probe) -> Result<(), RuntimeError> {
+    fn slices(&mut self, probe: &Probe) {
         let mem_spans: Vec<_> = probe.projections.iter().filter_map(|p| match *p {
             Projection::MemSlice { base: reg, offset, len } => Some(MemSpanQuery::RegRelative { reg, offset, len }),
             Projection::Count | Projection::Regs(_) | Projection::TransferTarget | Projection::ReceiverVptr { .. } | Projection::WriteDelta => None,
         }).collect();
         if !mem_spans.is_empty() {
-            let mut state = self.state.select_with(&StateQuery { regs: vec![], mem_spans }, |reg| read_reg(self.state, self.contract.arch, reg))?;
-            state.epoch = self.state.epoch.advance()?;
-            let id = format!("probe-{}-{}", probe.id.0, state.epoch.0);
-            self.events.push(RuntimeEvent { epoch: state.epoch, probe_id: probe.id, payload: EventPayload::Snapshot { id, state, note: None } });
+            let value = self.state.select_with(&StateQuery { regs: vec![], mem_spans }, |reg| read_reg(self.state, self.contract.arch, reg));
+            if let Some(state) = self.capture(probe.id, value) {
+                let id = format!("probe-{}-{}", probe.id.0, state.epoch.0);
+                self.emit(probe.id, EventPayload::Snapshot { id, state, note: None });
+            }
         }
-        Ok(())
     }
 
-    fn exec(&mut self, coord: Coord, owner: Coord) -> Result<(), RuntimeError> {
+    fn exec(&mut self, coord: Coord, owner: Coord) {
         for probe in self.probes.values().filter(|p| p.trigger == Trigger::Exec(coord)) {
-            self.emit(probe.id, EventPayload::Hit { coord, regs: self.regs(probe)? })?;
-            if let Some((receiver_addr, vptr, vptr_offset)) = self.vptr(probe)? {
-                self.emit(probe.id, EventPayload::VptrSample { site: coord, receiver_addr, vptr, vptr_offset, vptr_at_load: false, owner: Some(owner) })?;
+            let regs = self.regs(probe);
+            self.emit(probe.id, EventPayload::Hit { coord, regs });
+            if let Some((receiver_addr, vptr, vptr_offset)) = self.capture(probe.id, self.vptr(probe)).flatten() {
+                self.emit(probe.id, EventPayload::VptrSample { site: coord, receiver_addr, vptr, vptr_offset, vptr_at_load: false, owner: Some(owner) });
             }
-            self.slices(probe)?;
+            self.slices(probe);
             self.mark(probe);
         }
-        Ok(())
     }
 
-    fn transfer(&mut self, src: Coord, dst: Coord, kind: TransferKind, owner: Coord) -> Result<(), RuntimeError> {
+    fn transfer(&mut self, src: Coord, dst: TargetAddr, kind: TransferKind, owner: Coord) {
         for probe in self.probes.values().filter(|p| p.trigger == (Trigger::Transfer { at: src, kind }) || p.trigger == Trigger::CallBoundary(src) && kind != TransferKind::IndirectJump) {
-            let vptr = self.vptr(probe)?;
-            let regs = self.regs(probe)?;
-            if probe.trigger == Trigger::CallBoundary(src) {
-                let regs = regs.iter().map(|(&reg, value)| Ok((reg, word(reg, value)?))).collect::<Result<_, RuntimeError>>()?;
-                self.emit(probe.id, EventPayload::CallSample { site: src, callee: dst, regs, return_reg: None, owner: Some(owner) })?;
-                if probe.projections.contains(&Projection::TransferTarget) {
-                    self.emit(probe.id, EventPayload::Transfer { src, dst, kind, vptr: vptr.map(|(_, vptr, _)| vptr), vptr_offset: vptr.and_then(|(_, _, off)| off), owner: Some(owner) })?;
-                }
-            } else {
-                self.emit(probe.id, EventPayload::Transfer { src, dst, kind, vptr: vptr.map(|(_, vptr, _)| vptr), vptr_offset: vptr.and_then(|(_, _, off)| off), owner: Some(owner) })?;
-                if !regs.is_empty() { self.emit(probe.id, EventPayload::Hit { coord: src, regs })?; }
+            let vptr = self.capture(probe.id, self.vptr(probe)).flatten();
+            let regs = self.regs(probe);
+            let call = probe.trigger == Trigger::CallBoundary(src);
+            if !call || probe.projections.contains(&Projection::TransferTarget) || regs.is_empty() {
+                self.emit(probe.id, EventPayload::Transfer { src, dst, kind, vptr: vptr.map(|(_, vptr, _)| vptr), vptr_offset: vptr.and_then(|(_, _, off)| off), owner: Some(owner) });
+            }
+            if !regs.is_empty() {
+                let payload = if call {
+                    EventPayload::CallSample { site: src, callee: dst, regs: regs.into_iter().map(|(reg, value)| (reg, value.low_u64())).collect(), return_reg: None, owner: Some(owner) }
+                } else {
+                    EventPayload::Hit { coord: src, regs }
+                };
+                self.emit(probe.id, payload);
             }
             if let Some((receiver_addr, vptr, vptr_offset)) = vptr {
-                self.emit(probe.id, EventPayload::VptrSample { site: src, receiver_addr, vptr, vptr_offset, vptr_at_load: false, owner: Some(owner) })?;
+                self.emit(probe.id, EventPayload::VptrSample { site: src, receiver_addr, vptr, vptr_offset, vptr_at_load: false, owner: Some(owner) });
             }
-            self.slices(probe)?;
+            self.slices(probe);
             self.mark(probe);
         }
-        Ok(())
     }
 
-    fn access(&mut self, span: AddrSpan, kind: AccessKind, old: Option<&[u8]>, new: Option<&[u8]>) -> Result<(), RuntimeError> {
+    fn access(&mut self, span: AddrSpan, kind: AccessKind, old: Option<&[u8]>, new: Option<&[u8]>) {
         let coord = self.state.coord;
         for probe in self.probes.values().filter(|p| watches(p, span, kind)) {
             let delta = probe.projections.contains(&Projection::WriteDelta);
-            self.emit(probe.id, EventPayload::MemAccess { coord, addr: span.start, width: span.len as u32, kind, old_bytes: old.filter(|_| delta).map(<[u8]>::to_vec), new_bytes: new.filter(|_| delta).map(<[u8]>::to_vec) })?;
-            let regs = self.regs(probe)?;
-            if !regs.is_empty() { self.emit(probe.id, EventPayload::Hit { coord, regs })?; }
-            self.slices(probe)?;
+            self.emit(probe.id, EventPayload::MemAccess { coord, addr: span.start, width: span.len as u32, kind, old_bytes: old.filter(|_| delta).map(<[u8]>::to_vec), new_bytes: new.filter(|_| delta).map(<[u8]>::to_vec) });
+            let regs = self.regs(probe);
+            if !regs.is_empty() { self.emit(probe.id, EventPayload::Hit { coord, regs }); }
+            self.slices(probe);
             self.mark(probe);
         }
-        Ok(())
     }
 }
 
@@ -656,7 +692,7 @@ fn watches(probe: &Probe, span: AddrSpan, kind: AccessKind) -> bool {
 struct Env<'a> {
     observation: Observation<'a>,
     failure: Option<RuntimeError>,
-    return_slot: Option<AddrSpan>,
+    return_slot: Option<(AddrSpan, Endian)>,
     read_return_slot: bool,
 }
 
@@ -670,15 +706,15 @@ impl Env<'_> {
                 return Ok(Some(bits));
             }
             Event::WriteReg(reg, bits) => {
-                check_reg(obs.state, obs.contract.arch, reg, bits)?;
+                obs.contract.arch.validate_reg(reg, bits)?;
                 write_reg(obs.state, obs.contract.arch, reg, bits.clone());
             }
             Event::ReadMem(addr, access) => {
                 let span = access_span(addr, access)?;
                 let bytes = obs.state.mem.read_cow(addr, span.len).map_err(RuntimeError::MissingMemorySpan)?;
                 let value = match access.endian { Endian::Little => Bits::from_le_bytes(access.width, &bytes), Endian::Big => Bits::from_be_bytes(access.width, &bytes) };
-                self.read_return_slot |= self.return_slot == Some(span);
-                obs.access(span, AccessKind::Read, None, None)?;
+                self.read_return_slot |= self.return_slot == Some((span, access.endian)) && access.width.bits().is_multiple_of(8);
+                obs.access(span, AccessKind::Read, None, None);
                 return Ok(Some(value));
             }
             Event::WriteMem(addr, access, value) => {
@@ -703,10 +739,10 @@ impl Env<'_> {
                     obs.state.mem.write_without_delta(addr, bytes)?;
                     None
                 };
-                obs.access(span, AccessKind::Write, old.as_deref(), Some(bytes))?;
+                obs.access(span, AccessKind::Write, old.as_deref(), Some(bytes));
             }
             Event::Trap(_) | Event::Barrier(BarrierReason::Fence) => {}
-            Event::ReadInput(_, _) | Event::DeviceRead(_, _) | Event::DeviceWrite(_, _) | Event::Barrier(BarrierReason::Arch(_)) => return Err(RuntimeError::ExternalBoundary(obs.state.coord)),
+            Event::ReadInput(_, _) | Event::DeviceRead(_, _) | Event::DeviceWrite(_, _) | Event::Barrier(BarrierReason::Arch(_)) => return Err(RuntimeError::ExternalBoundary(Boundary::HostOp(obs.state.coord))),
         }
         Ok(None)
     }

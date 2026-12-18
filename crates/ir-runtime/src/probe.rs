@@ -1,6 +1,6 @@
 use ir_core::ast::RegId;
 
-use crate::{AddrSpan, Coord, RuntimeError};
+use crate::{AddrSpan, Arch, Coord, RuntimeError};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ProbeId(pub u64);
@@ -47,6 +47,7 @@ impl ProbeSpec {
     pub fn validate(&self) -> Result<(), RuntimeError> {
         if let Trigger::MemAccess { span, .. } = self.trigger { span.validate()?; }
         let mut vptr = false;
+        let mut count = false;
         for projection in &self.projections {
             match projection {
                 Projection::TransferTarget if !matches!(self.trigger, Trigger::Transfer { .. } | Trigger::CallBoundary(_)) => return Err(RuntimeError::InvalidProbe),
@@ -58,7 +59,28 @@ impl ProbeSpec {
                 }
                 Projection::MemSlice { len: 0, .. } => return Err(RuntimeError::InvalidProbe),
                 Projection::WriteDelta if !matches!(self.trigger, Trigger::MemAccess { access, .. } if access.writes()) => return Err(RuntimeError::InvalidProbe),
-                Projection::Count | Projection::Regs(_) | Projection::TransferTarget | Projection::MemSlice { .. } | Projection::WriteDelta => {}
+                Projection::Count => {
+                    if count { return Err(RuntimeError::InvalidProbe); }
+                    count = true;
+                }
+                Projection::Regs(_) | Projection::TransferTarget | Projection::MemSlice { .. } | Projection::WriteDelta => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_for_arch(&self, arch: Arch) -> Result<(), RuntimeError> {
+        self.validate()?;
+        for projection in &self.projections {
+            match projection {
+                Projection::Regs(regs) => for &reg in regs {
+                    arch.register_width(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
+                    if matches!(self.trigger, Trigger::CallBoundary(_)) && !arch.is_gpr(reg) { return Err(RuntimeError::InvalidProbe); }
+                },
+                Projection::ReceiverVptr { reg, .. } | Projection::MemSlice { base: reg, .. } => {
+                    if !arch.is_gpr(*reg) { return Err(RuntimeError::InvalidProbe); }
+                }
+                Projection::Count | Projection::TransferTarget | Projection::WriteDelta => {}
             }
         }
         Ok(())
