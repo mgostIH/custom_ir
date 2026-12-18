@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, io::{Read, Write}};
 
-use crate::{Arch, Capability, CheckpointId, ImageContract, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport};
+use crate::{Arch, Capability, CheckpointId, ImageContract, MAX_QUEUED_EVENT_BYTES, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport};
 
 pub mod protocol;
 pub use protocol::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities};
@@ -15,6 +15,7 @@ pub struct TransportMachine<R, W> {
     capabilities: Capabilities,
     closed: bool,
     received: Vec<RuntimeEvent>,
+    received_bytes: usize,
 }
 
 impl<R: Read, W: Write> TransportMachine<R, W> {
@@ -23,7 +24,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
     pub fn connect(mut reader: R, mut writer: W, expected: &ImageContract) -> Result<Self, RuntimeError> {
         let arch = expected.arch;
         write_message(&mut writer, arch, &Message::Hello { arch, sha1: expected.sha1, static_base: expected.placement.static_base })?;
-        let response = required(&mut reader, arch, |tag| matches!(tag, 0x81 | 0xff))?;
+        let response = required(&mut reader, arch, None, |tag| matches!(tag, 0x81 | 0xff))?;
         if let Message::Error(error) = response { return Err(error); }
         let Message::HelloResponse { contract, capabilities } = response else {
             return Err(ProtocolError::UnexpectedResponse.into());
@@ -31,7 +32,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         verify_contract(&contract, expected)?;
         contract.placement.validate()?;
         require(capabilities, Capability::Observe)?;
-        Ok(Self { reader, writer, contract, capabilities, closed: false, received: Vec::new() })
+        Ok(Self { reader, writer, contract, capabilities, closed: false, received: Vec::new(), received_bytes: 0 })
     }
 
     pub fn capabilities(&self) -> Capabilities { self.capabilities }
@@ -50,7 +51,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
             if matches!(error, RuntimeError::Io(_)) { self.closed = true; }
             return Err(error);
         }
-        match required(&mut self.reader, self.contract.arch, |actual| actual == tag || actual == 0xff) {
+        match required(&mut self.reader, self.contract.arch, Some(&self.contract.placement), |actual| actual == tag || actual == 0xff) {
             Ok(Message::Error(error)) => Err(error),
             Ok(message) => response(message).ok_or_else(|| { self.closed = true; ProtocolError::UnexpectedResponse.into() }),
             Err(error) => { self.closed = true; Err(error) }
@@ -70,14 +71,15 @@ fn require(caps: Capabilities, capability: Capability) -> Result<(), RuntimeErro
     if caps.supports(capability) { Ok(()) } else { Err(RuntimeError::UnsupportedCapability(capability)) }
 }
 
-fn required(input: &mut impl Read, arch: Arch, allowed: impl FnOnce(u8) -> bool) -> Result<Message, RuntimeError> {
-    read_expected(input, arch, allowed)?.ok_or(ProtocolError::Closed.into())
+fn required(input: &mut impl Read, arch: Arch, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> Result<Message, RuntimeError> {
+    read_expected(input, arch, placement, allowed)?.ok_or(ProtocolError::Closed.into())
 }
 
 impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     fn contract(&self) -> &ImageContract { &self.contract }
 
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
+        query.validate()?;
         self.send(|writer, arch| protocol::write_snapshot(writer, arch, query), 0x82, |message| if let Message::SnapshotResponse(state) = message { Some(state) } else { None })
     }
 
@@ -95,15 +97,27 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     }
 
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
-        loop {
+        for _ in 0..protocol::MAX_DRAIN_PAGES {
             let (more, events) = self.exchange(Message::DrainEvents, 0x86, |message| {
                 if let Message::DrainEventsResponse { more, events } = message && (!more || !events.is_empty()) {
                     Some((more, events))
                 } else { None }
             })?;
+            self.received_bytes += events.iter().map(RuntimeEvent::retained_bytes).sum::<usize>();
+            if self.received_bytes > MAX_QUEUED_EVENT_BYTES {
+                self.closed = true;
+                self.received = Vec::new();
+                return Err(RuntimeError::EventQueueFull);
+            }
             if self.received.is_empty() { self.received = events; } else { self.received.extend(events); }
-            if !more { return Ok(std::mem::take(&mut self.received)); }
+            if !more {
+                self.received_bytes = 0;
+                return Ok(std::mem::take(&mut self.received));
+            }
         }
+        self.closed = true;
+        self.received = Vec::new();
+        Err(RuntimeError::DrainPageLimit)
     }
 }
 
@@ -173,7 +187,7 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
 ) -> Result<(), RuntimeError> {
     let actual = machine.contract();
     let actual_arch = actual.arch;
-    let Message::Hello { arch, sha1, static_base } = required(&mut reader, actual_arch, |tag| tag == 0x01)? else {
+    let Message::Hello { arch, sha1, static_base } = required(&mut reader, actual_arch, None, |tag| tag == 0x01)? else {
         return Err(ProtocolError::UnexpectedResponse.into());
     };
     let expected = ImageContract { arch, sha1, placement: Placement { static_base, runtime_base: 0, mapping_spans: vec![] } };
@@ -184,7 +198,7 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
     }
     write_message(&mut writer, arch, &Message::HelloResponse { contract: actual.clone(), capabilities })?;
     let mut pending = VecDeque::new();
-    while let Some(request) = read_expected(&mut reader, arch, |tag| (0x02..=0x0a).contains(&tag))? {
+    while let Some(request) = read_expected(&mut reader, arch, None, |tag| (0x02..=0x0a).contains(&tag))? {
         let mut dispatch = |machine, request: OptionalRequest| {
             require(capabilities, request.capability())?;
             optional(machine, request)
@@ -201,10 +215,12 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
                 let ready = if pending.is_empty() {
                     machine.drain_events().map(|events| { pending = events.into(); })
                 } else { Ok(()) };
-                match ready.and_then(|()| protocol::write_event_page(&mut writer, arch, &pending)) {
-                    Ok(count) => { pending.drain(..count); continue; }
-                    Err(error @ RuntimeError::Io(_)) => return Err(error),
-                    Err(error) => Err(error),
+                if let Err(error) = ready { Err(error) } else {
+                    match protocol::write_event_page(&mut writer, arch, &pending) {
+                        Ok(count) => { pending.drain(..count); continue; }
+                        Err(error @ RuntimeError::Io(_)) => return Err(error),
+                        Err(error) => { pending.pop_front(); Err(error) }
+                    }
                 }
             }
             Message::Apply(delta) => dispatch(machine, OptionalRequest::Apply(delta)),

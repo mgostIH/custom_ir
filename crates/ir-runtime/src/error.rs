@@ -11,10 +11,10 @@ pub enum Capability { Observe, Mutate, Reversible, HardwareWatchpoint }
 pub enum Boundary { ExternalCall(TargetAddr), ExternalJump(TargetAddr), UnmappedCode(TargetAddr), HostOp(Coord) }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProjectionFailure { MissingRegister(RegId), MissingMemorySpan(AddrSpan), InvalidAddress(u64) }
+pub enum ProjectionFailure { MissingRegister(RegId), MissingMemorySpan(AddrSpan), InvalidAddress(u64), CaptureTooLarge }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TraceLoss { ExternalVptrWithoutSample, MipsFr1Snapshot }
+pub enum TraceLoss { ExternalVptrWithoutSample, MipsSnapshot }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FaultKind {
@@ -70,6 +70,9 @@ pub enum RuntimeError {
     UnexportableEvent { epoch: crate::Epoch, reason: TraceLoss },
     FrameTooLarge(u64),
     StepBudgetExceeded { requested: u64, max_steps: u64 },
+    InconsistentPosition(Coord),
+    EventQueueFull,
+    DrainPageLimit,
     Protocol(ProtocolError),
     Io(io::Error),
     RemoteIo,

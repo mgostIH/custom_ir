@@ -81,8 +81,10 @@ fn check_stop(side: DiffSide, stop: StopReport, expected: Address, image: &Image
         StopReason::Returned(target) => {
             let matched = match (return_boundary, target) {
                 (ReturnBoundary::Address(at), TargetAddr::Module(target)) => at == target,
-                (ReturnBoundary::Address(_), TargetAddr::External(_)) => false,
-                (ReturnBoundary::StackSlot { .. } | ReturnBoundary::LinkRegister { .. }, TargetAddr::External(raw)) => raw == expected.pc,
+                (ReturnBoundary::Address(_), TargetAddr::External { .. }) => false,
+                (ReturnBoundary::StackSlot { .. } | ReturnBoundary::LinkRegister { .. }, TargetAddr::External { context, addr }) => {
+                    context == expected.context.0 && addr == expected.pc
+                },
                 (ReturnBoundary::StackSlot { .. } | ReturnBoundary::LinkRegister { .. }, TargetAddr::Module(at)) => {
                     expected.context.0 == at.context && image.placement.module_rva(at.addr).is_some()
                         && image.placement.static_to_runtime(at.addr) == Some(expected.pc)

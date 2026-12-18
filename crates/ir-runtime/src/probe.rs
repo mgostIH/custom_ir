@@ -2,6 +2,9 @@ use ir_core::ast::RegId;
 
 use crate::{AddrSpan, Arch, Coord, RuntimeError};
 
+pub const MAX_MEM_SLICE_BYTES: u32 = 64 * 1024;
+pub const MAX_PROJECTIONS_PER_PROBE: usize = 32;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ProbeId(pub u64);
 
@@ -46,6 +49,7 @@ pub struct ProbeSpec { pub trigger: Trigger, pub projections: Vec<Projection>, p
 impl ProbeSpec {
     pub fn validate(&self) -> Result<(), RuntimeError> {
         if let Trigger::MemAccess { span, .. } = self.trigger { span.validate()?; }
+        if self.projections.len() > MAX_PROJECTIONS_PER_PROBE { return Err(RuntimeError::InvalidProbe); }
         let mut vptr = false;
         let mut count = false;
         for projection in &self.projections {
@@ -57,13 +61,15 @@ impl ProbeSpec {
                     }
                     vptr = true;
                 }
-                Projection::MemSlice { len: 0, .. } => return Err(RuntimeError::InvalidProbe),
+                Projection::MemSlice { len, .. } => {
+                    if *len == 0 || *len > MAX_MEM_SLICE_BYTES { return Err(RuntimeError::InvalidProbe); }
+                }
                 Projection::WriteDelta if !matches!(self.trigger, Trigger::MemAccess { access, .. } if access.writes()) => return Err(RuntimeError::InvalidProbe),
                 Projection::Count => {
                     if count { return Err(RuntimeError::InvalidProbe); }
                     count = true;
                 }
-                Projection::Regs(_) | Projection::TransferTarget | Projection::MemSlice { .. } | Projection::WriteDelta => {}
+                Projection::Regs(_) | Projection::TransferTarget | Projection::WriteDelta => {}
             }
         }
         Ok(())
@@ -74,8 +80,8 @@ impl ProbeSpec {
         for projection in &self.projections {
             match projection {
                 Projection::Regs(regs) => for &reg in regs {
-                    arch.register_width(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
-                    if matches!(self.trigger, Trigger::CallBoundary(_)) && !arch.is_gpr(reg) { return Err(RuntimeError::InvalidProbe); }
+                    let width = arch.register_width(reg).ok_or(RuntimeError::UnknownRegister(reg))?;
+                    if matches!(self.trigger, Trigger::CallBoundary(_)) && width.bits() > 64 { return Err(RuntimeError::InvalidProbe); }
                 },
                 Projection::ReceiverVptr { reg, .. } | Projection::MemSlice { base: reg, .. } => {
                     if !arch.is_gpr(*reg) { return Err(RuntimeError::InvalidProbe); }

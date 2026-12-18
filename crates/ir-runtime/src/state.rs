@@ -87,7 +87,7 @@ impl IntervalMap {
             MemoryWriteError::ReadOnlyMemory(_) => unreachable!("reads ignore write permissions"),
         })?;
         let mut bytes = Vec::new();
-        self.visit(addr, end, |_, data, _| bytes.extend_from_slice(data));
+        self.visit(addr, end, |_, data, _| { bytes.extend_from_slice(data); Ok(()) })?;
         Ok(Cow::Owned(bytes))
     }
 
@@ -132,13 +132,14 @@ impl IntervalMap {
         read_only.map_or(Ok(end), |span| Err(MemoryWriteError::ReadOnlyMemory(span)))
     }
 
-    fn visit(&self, mut pos: u64, end: u64, mut visit: impl FnMut(u64, &[u8], bool)) {
+    fn visit<E>(&self, mut pos: u64, end: u64, mut visit: impl FnMut(u64, &[u8], bool) -> Result<(), E>) -> Result<(), E> {
         while pos < end {
             let (&start, segment) = self.0.range(..=pos).next_back().expect("validated interval");
             let next = end.min(segment_end(start, segment));
-            visit(pos, &segment.bytes[(pos - start) as usize..(next - start) as usize], segment.writable);
+            visit(pos, &segment.bytes[(pos - start) as usize..(next - start) as usize], segment.writable)?;
             pos = next;
         }
+        Ok(())
     }
 
     fn write_checked(&mut self, addr: u64, end: u64, bytes: &[u8], mut old: Option<&mut Vec<u8>>) {
@@ -156,16 +157,19 @@ impl IntervalMap {
     fn capture(&self, target: &mut Self, span: AddrSpan) -> Result<(), RuntimeError> {
         span.validate()?;
         let end = self.check(span.start, span.len, false)?;
-        let mut result = Ok(());
         self.visit(span.start, end, |addr, bytes, writable| {
-            if result.is_ok() { result = target.insert(addr, bytes.to_vec(), writable); }
-        });
-        result
+            target.insert(addr, bytes.to_vec(), writable)?;
+            if target.0.len() > MAX_MEM_SEGMENTS { return Err(RuntimeError::FrameTooLarge(target.0.len() as u64)); }
+            Ok(())
+        })
     }
 }
 
 fn segment_end(start: u64, segment: &MemSegment) -> u64 { start + segment.bytes.len() as u64 }
 
+/// A capture anchored at a canonical image coordinate. Outside the image,
+/// a stop carries the actual external cursor; a capture can still read data
+/// registers and memory, but cannot include incompatible PC or mode values.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PartialState {
     pub coord: Coord,
@@ -182,6 +186,28 @@ pub struct StateDelta {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StateQuery { pub regs: Vec<RegId>, pub mem_spans: Vec<MemSpanQuery> }
+
+pub const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_MEM_SEGMENTS: usize = 4096;
+
+impl StateQuery {
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        let mut bytes = 0u64;
+        for span in &self.mem_spans {
+            let size = match span {
+                MemSpanQuery::Absolute(span) => { span.validate()?; span.len }
+                MemSpanQuery::RegRelative { len, .. } => u64::from(*len),
+                MemSpanQuery::PointerChase { offsets, width, len, .. } => {
+                    let cells = (offsets.len() as u64).saturating_mul(u64::from(width.bits().div_ceil(8)));
+                    u64::from(*len).saturating_add(cells)
+                }
+            };
+            bytes = bytes.saturating_add(size);
+            if bytes > MAX_SNAPSHOT_BYTES { return Err(RuntimeError::FrameTooLarge(bytes)); }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MemSpanQuery {
@@ -214,6 +240,7 @@ impl PartialState {
     }
 
     pub(crate) fn select_with(&self, query: &StateQuery, read: impl Fn(RegId) -> Result<Bits, RuntimeError>) -> Result<Self, RuntimeError> {
+        query.validate()?;
         let mut regs = BTreeMap::new();
         let mut mem = MemoryMap::default();
         let register_addr = |reg| word(reg, &read(reg)?);

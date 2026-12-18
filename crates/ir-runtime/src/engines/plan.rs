@@ -43,7 +43,8 @@ pub fn plan_probes(index: &Index, options: &ProbePlanOptions) -> Vec<ProbeSpec> 
         let Some(at) = site.source.map(Coord::from) else { continue; };
         let kind = match site.kind {
             SiteKind::ComputedCall => TransferKind::IndirectCall,
-            SiteKind::TrampolineCall => TransferKind::DirectCall,
+            // The row identifies the caller, not the veneer's computed jump.
+            SiteKind::TrampolineCall => continue,
             SiteKind::IndirectJump => TransferKind::IndirectJump,
         };
         retain_first(&mut transfers, Trigger::Transfer { at, kind }, options.max_probes);
@@ -95,7 +96,7 @@ mod tests {
     use ir_index::{DispatchSlot, FunctionSummary, Header, ImagePlacement, IndirectEvidence, IndirectRecord, Pc, SemanticContract, SiteOrigin};
 
     #[test]
-    fn trampoline_is_direct_and_neither_site_invents_a_live_receiver() {
+    fn trampoline_caller_is_skipped_and_computed_site_does_not_invent_a_receiver() {
         let site = |n, kind, completeness| IndirectRecord { block: None, source: Some(Pc(0, n)), kind, origin: SiteOrigin::Field, completeness, location: None, reason: None, targets: vec![], evidence: IndirectEvidence { slot: Some(DispatchSlot { offset: 4, vptr: Some(-8) }), ..Default::default() } };
         let field = ir_index::Access { base: 380, offset: 2, width: 32, address_bits: 64, arithmetic: "native".into(), write: true, ..Default::default() };
         let function = FunctionSummary { entry: Pc(0, 100), indirect_sites: Some(vec![site(104, SiteKind::TrampolineCall, Completeness::Corroborated), site(102, SiteKind::ComputedCall, Completeness::Open)]), direct_globals: ir_index::GlobalFootprint { reads: vec![], writes: vec![GlobalSpan::StridedRange { base: 400, stride: 8, count_bound: 3, width: 2 }] }, accesses: vec![field], ..Default::default() };
@@ -104,9 +105,9 @@ mod tests {
         let options = ProbePlanOptions { max_probes: 5, include_global_writes: true, placement: Some(placement), ..Default::default() };
         let probes = plan_probes(&index, &options);
         assert_eq!(probes[0], ProbeSpec { trigger: Trigger::Transfer { at: Pc(0, 102).into(), kind: TransferKind::IndirectCall }, projections: vec![Projection::TransferTarget], mode: ProbeMode::Stream });
-        assert_eq!(probes[1], ProbeSpec { trigger: Trigger::Transfer { at: Pc(0, 104).into(), kind: TransferKind::DirectCall }, projections: vec![Projection::TransferTarget], mode: ProbeMode::Stream });
-        assert_eq!(probes[2].trigger, Trigger::MemAccess { span: AddrSpan { start: 382, len: 4 }, access: AccessKind::Write });
-        assert_eq!(probes[3].trigger, Trigger::MemAccess { span: AddrSpan { start: 1400, len: 2 }, access: AccessKind::Write });
-        assert_eq!(probes[4].trigger, Trigger::MemAccess { span: AddrSpan { start: 1408, len: 2 }, access: AccessKind::Write });
+        assert_eq!(probes[1].trigger, Trigger::MemAccess { span: AddrSpan { start: 382, len: 4 }, access: AccessKind::Write });
+        assert_eq!(probes[2].trigger, Trigger::MemAccess { span: AddrSpan { start: 1400, len: 2 }, access: AccessKind::Write });
+        assert_eq!(probes[3].trigger, Trigger::MemAccess { span: AddrSpan { start: 1408, len: 2 }, access: AccessKind::Write });
+        assert_eq!(probes[4].trigger, Trigger::MemAccess { span: AddrSpan { start: 1416, len: 2 }, access: AccessKind::Write });
     }
 }

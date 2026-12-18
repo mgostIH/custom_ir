@@ -3,7 +3,7 @@
 //! fields; retain the IRPB stream when these execution details are needed.
 //! External destinations are not image edges and are omitted, never rebased.
 //! External vptr evidence requires a companion sample at the same occurrence.
-//! V2 cannot carry FR=1 snapshot context; the exporter rejects such snapshots.
+//! V2 cannot faithfully carry MIPS snapshot context; the exporter rejects them.
 
 use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 
@@ -33,13 +33,6 @@ struct Edge {
     vptr_offset: Option<i64>,
     owner_rva: Option<u64>,
     owner_context: Option<u32>,
-}
-
-impl Edge {
-    fn enrich(&mut self, other: Self) {
-        (self.vptr_rva, self.vptr_offset) = (self.vptr_rva, self.vptr_offset).max((other.vptr_rva, other.vptr_offset));
-        (self.owner_rva, self.owner_context) = (self.owner_rva, self.owner_context).max((other.owner_rva, other.owner_context));
-    }
 }
 
 #[derive(Serialize)]
@@ -78,7 +71,8 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String
     let rva = |addr| contract.placement.module_rva(addr).ok_or(RuntimeError::InvalidAddress(addr));
     let owner_fields = |owner: Option<Coord>| -> Result<_, RuntimeError> { Ok((owner.map(|o| rva(o.addr)).transpose()?, owner.map(|o| o.context))) };
     let mut records = Vec::new();
-    let mut occurrences = BTreeMap::new();
+    let mut occurrences = BTreeSet::new();
+    let mut edges = BTreeMap::<Edge, u64>::new();
     let mut hits = BTreeSet::new();
     let samples: BTreeSet<_> = events.iter().filter_map(|event| {
         if let EventPayload::VptrSample { site, vptr: ObservedVptr::External(raw), vptr_offset, owner, .. } = event.payload {
@@ -105,10 +99,10 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String
                     TransferKind::IndirectCall => EdgeKind::IndirectCall,
                     TransferKind::IndirectJump => EdgeKind::IndirectJump,
                 }, src_context: src.context, dst_context: dst.context, vptr_rva, vptr_offset: vptr_offset.filter(|_| vptr_rva.is_some()), owner_rva, owner_context };
-                // Probe-local projections can differ for one taken edge.
-                // Keep one count with the strongest deterministic edge enrichment.
-                occurrences.entry((event.epoch, *src, *dst, *kind))
-                    .and_modify(|saved: &mut Edge| saved.enrich(edge)).or_insert(edge);
+                if occurrences.insert((event.epoch, *src, *dst, *kind, *vptr, *vptr_offset, *owner)) {
+                    let count = edges.entry(edge).or_default();
+                    *count = count.checked_add(1).ok_or_else(|| RuntimeError::Trace("edge count overflow".into()))?;
+                }
                 continue;
             }
             EventPayload::CallSample { site, callee, regs, return_reg, owner } => {
@@ -131,8 +125,8 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String
                 range(kind.writes())?
             }
             EventPayload::Snapshot { id, state, note } => {
-                if contract.arch == Arch::MipsO32 && state.coord.context != 0 {
-                    return Err(RuntimeError::UnexportableEvent { epoch: event.epoch, reason: TraceLoss::MipsFr1Snapshot });
+                if contract.arch == Arch::MipsO32 {
+                    return Err(RuntimeError::UnexportableEvent { epoch: event.epoch, reason: TraceLoss::MipsSnapshot });
                 }
                 let mut regs = named(contract.arch, &state.regs, reg_hex)?;
                 // V2 keeps the ARM/Thumb snapshot mode in the architectural T bit.
@@ -146,14 +140,9 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String
                 }
                 Record::Snapshot { id: id.clone(), entry_rva: rva(state.coord.addr)?, regs, memory: state.mem.segments().map(|(addr, s)| Memory { addr, bytes_hex: hex(s.bytes.iter().copied(), s.bytes.len() * 2), writable: s.writable }).collect(), note: note.clone() }
             }
-            EventPayload::Stop { .. } | EventPayload::ProjectionOmitted { .. } => continue,
+            EventPayload::RegCapture { .. } | EventPayload::Stop { .. } | EventPayload::ProjectionOmitted { .. } => continue,
         };
         records.push(record);
-    }
-    let mut edges = BTreeMap::<Edge, u64>::new();
-    for edge in occurrences.into_values() {
-        let count = edges.entry(edge).or_default();
-        *count = count.checked_add(1).ok_or_else(|| RuntimeError::Trace("edge count overflow".into()))?;
     }
     records.extend(edges.into_iter().map(|(edge, count)| Record::Edge { edge, count }));
     serde_json::to_string(&Document { trace_version: 2, image_sha1: contract.sha1.to_string(), module_base: contract.placement.runtime_base, arch: contract.arch.isa(), records }).map_err(|e| RuntimeError::Trace(e.to_string()))
@@ -215,6 +204,24 @@ mod tests {
     fn fixed_image_round_trip() { verify(0, 0); }
 
     #[test]
+    fn exact_transfer_evidence_is_preserved_and_register_captures_are_not_hits() {
+        let c = ImageContract { arch: Arch::X86_64, sha1: ImageDigest([0xab; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
+        let at = |addr| Coord { context: 0, addr };
+        let event = |epoch, payload| RuntimeEvent { epoch: Epoch(epoch), probe_id: ProbeId(1), payload };
+        let edge = |vptr, off, owner| EventPayload::Transfer { src: at(4), dst: at(8).into(), kind: TransferKind::IndirectCall, vptr: Some(ObservedVptr::Module(vptr)), vptr_offset: Some(off), owner: Some(at(owner)) };
+        let a = edge(24, -4, 1);
+        let b = edge(28, -8, 2);
+        let trace = to_ir_trace_v2(&c, &[
+            event(1, EventPayload::Hit { coord: at(4), regs: BTreeMap::new() }),
+            event(2, EventPayload::RegCapture { coord: at(4), regs: [(RegId(0), Bits::from_u64(Width::B64, 42))].into() }),
+            event(2, a.clone()), event(2, a.clone()), event(2, b), event(3, a),
+        ]).expect("exact projected evidence");
+        assert_eq!(trace.hits_at(at(4).into()), Some(1));
+        assert_eq!(trace.edges[&4].iter().map(|(edge, count)| (edge.vptr, edge.vptr_offset, edge.owner, *count)).collect::<Vec<_>>(),
+            [(Some(24), Some(-4), Some(1), 2), (Some(28), Some(-8), Some(2), 1)]);
+    }
+
+    #[test]
     fn pie_relaxes_only_image_coordinates() { verify(0x5555_5555_4000, 0x5600_0000_0000); }
 
     #[test]
@@ -234,7 +241,7 @@ mod tests {
         let contract = ImageContract { arch, sha1: ImageDigest([8; 20]), placement };
         let src = Coord { context: 0, addr: 0x1004 };
         let mk = |dst, vptr| RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Transfer { src, dst, kind: TransferKind::IndirectCall, vptr, vptr_offset: None, owner: None } };
-        let trace = to_ir_trace_v2(&contract, &[mk(TargetAddr::External(0x1008), None)]).expect("external edge omitted");
+        let trace = to_ir_trace_v2(&contract, &[mk(TargetAddr::External { context: 0, addr: 0x1008 }, None)]).expect("external edge omitted");
         assert!(trace.edges.is_empty());
         assert!(matches!(to_ir_trace_v2(&contract, &[mk(Coord { addr: 0x1020, ..src }.into(), None)]), Err(RuntimeError::InvalidAddress(0x1020))));
         let vptr = ObservedVptr::External(0x1008);
@@ -244,8 +251,10 @@ mod tests {
         let trace = to_ir_trace_v2(&contract, &[transfer, sample]).expect("paired evidence");
         assert_eq!(trace.vptr_samples[&src.addr][0].vptr, ir_index::trace::Vptr::External(0x1008));
         let mips = ImageContract { arch: Arch::MipsO32, ..contract };
-        let state = PartialState { coord: Coord { context: 1, ..src }, epoch: Epoch(1), regs: BTreeMap::new(), mem: MemoryMap::default() };
-        let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot { id: "capture".into(), state, note: None } };
-        assert!(matches!(to_ir_trace_v2(&mips, &[event]), Err(RuntimeError::UnexportableEvent { reason: TraceLoss::MipsFr1Snapshot, .. })));
+        for context in [0, 1] {
+            let state = PartialState { coord: Coord { context, ..src }, epoch: Epoch(1), regs: BTreeMap::new(), mem: MemoryMap::default() };
+            let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot { id: "capture".into(), state, note: None } };
+            assert!(matches!(to_ir_trace_v2(&mips, &[event]), Err(RuntimeError::UnexportableEvent { reason: TraceLoss::MipsSnapshot, .. })));
+        }
     }
 }

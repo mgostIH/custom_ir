@@ -17,8 +17,25 @@ impl Arch {
         match self { Self::X86_64 => "x86", Self::Gba => "gba", Self::MipsO32 => "mips" }
     }
 
-    pub const fn pointer_width(self) -> Width {
+    pub const fn register_pointer_bits(self) -> Width {
         match self { Self::X86_64 | Self::MipsO32 => Width::B64, Self::Gba => Width::B32 }
+    }
+
+    pub const fn stored_pointer_bytes(self) -> u16 {
+        match self { Self::X86_64 => 8, Self::Gba | Self::MipsO32 => 4 }
+    }
+
+    pub(crate) fn validate_position(self, coord: Coord, regs: &BTreeMap<RegId, Bits>, placement: Option<&Placement>) -> Result<(), RuntimeError> {
+        if self == Self::Gba && (coord.context > 1 || regs.get(&arch_gba::T).is_some_and(|t| t.low_u64() != u64::from(coord.context))) {
+            return Err(RuntimeError::InconsistentPosition(coord));
+        }
+        if let Some(placement) = placement
+            && let Some(pc) = regs.get(&self.pc_register())
+            && placement.static_to_runtime(coord.addr) != Some(pc.low_u64())
+        {
+            return Err(RuntimeError::InconsistentPosition(coord));
+        }
+        Ok(())
     }
 
     pub fn lifter(self) -> &'static dyn arch_common::Lifter {
@@ -153,7 +170,7 @@ impl Placement {
         if self.contains_runtime_addr(address.pc) && let Some(addr) = self.runtime_to_static(address.pc) {
             TargetAddr::Module(Coord { context: address.context.0, addr })
         } else {
-            TargetAddr::External(address.pc)
+            TargetAddr::External { context: address.context.0, addr: address.pc }
         }
     }
 
@@ -224,10 +241,10 @@ impl ImageContract {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Coord { pub context: u32, pub addr: u64 }
 
-/// A taken destination is a canonical image coordinate only with mapping
-/// evidence (or an identity placement with no map). Raw values never alias it.
+/// A taken destination is canonical only with mapping or loader evidence.
+/// External values keep their runtime address and execution context.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum TargetAddr { Module(Coord), External(u64) }
+pub enum TargetAddr { Module(Coord), External { context: u32, addr: u64 } }
 
 impl From<Coord> for TargetAddr {
     fn from(coord: Coord) -> Self { Self::Module(coord) }

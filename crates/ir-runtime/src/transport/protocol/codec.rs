@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use ir_core::ast::{Bits, RegId, Width};
 
-use crate::{AddrSpan, Arch, ImageDigest, MemoryMap, ProtocolError, X86_RFLAGS};
+use crate::{AddrSpan, Arch, ImageDigest, MAX_SNAPSHOT_BYTES, MemoryMap, Placement, ProtocolError, X86_RFLAGS, contract::X86_FLAGS};
 
 use super::{MAX_FRAME_BYTES, MAX_MEM_SEGMENTS, MAX_REGS_PER_MAP};
 
@@ -42,12 +42,13 @@ impl Encoder {
 pub(super) struct Decoder<'a> {
     pub bytes: &'a [u8],
     pub arch: Arch,
+    pub placement: Option<&'a Placement>,
     heap_left: usize,
 }
 
 impl<'a> Decoder<'a> {
-    pub fn new(bytes: &'a [u8], arch: Arch) -> Self {
-        Self { bytes, arch, heap_left: DECODED_HEAP }
+    pub fn new(bytes: &'a [u8], arch: Arch, placement: Option<&'a Placement>) -> Self {
+        Self { bytes, arch, placement, heap_left: DECODED_HEAP }
     }
 
     fn charge(&mut self, bytes: usize) -> Result<()> {
@@ -61,6 +62,11 @@ impl<'a> Decoder<'a> {
         let (head, tail) = self.bytes.split_at_checked(len).ok_or(ProtocolError::Truncated)?;
         self.bytes = tail;
         Ok(head)
+    }
+
+    pub fn blob(&mut self, max: usize) -> Result<Vec<u8>> {
+        let count = self.count(max, 1)?;
+        Ok(self.raw(count)?.to_vec())
     }
 
     fn count(&mut self, max: usize, element_size: usize) -> Result<usize> {
@@ -197,8 +203,11 @@ impl RegisterValue for Bits {
 
 impl RegisterValue for u64 {
     fn validate(arch: Arch, regs: &BTreeMap<RegId, Self>) -> Result<()> {
-        if regs.is_empty() || regs.iter().any(|(&reg, &value)| !arch.is_gpr(reg)
-            || arch.register_width(reg).is_none_or(|w| w.bits() < 64 && value >> w.bits() != 0)) {
+        if regs.is_empty() || regs.iter().any(|(&reg, &value)| {
+            arch.register_width(reg).is_none_or(|w| w.bits() > 64 || w.bits() < 64 && value >> w.bits() != 0)
+        }) || arch == Arch::X86_64 && regs.get(&X86_RFLAGS).is_some_and(|flags| {
+            X86_FLAGS.iter().any(|&(reg, bit)| regs.get(&reg).is_some_and(|v| *v != (flags >> bit & 1)))
+        }) {
             return Err(ProtocolError::InvalidValue);
         }
         Ok(())
@@ -259,6 +268,8 @@ impl Wire for MemoryMap {
     fn put(&self, out: &mut Encoder) -> Result<()> {
         let rows = self.segments();
         if rows.len() > MAX_MEM_SEGMENTS { return Err(ProtocolError::Oversized(rows.len() as u64)); }
+        let bytes = self.segments().map(|(_, seg)| seg.bytes.len() as u64).sum::<u64>();
+        if bytes > MAX_SNAPSHOT_BYTES { return Err(ProtocolError::Oversized(bytes)); }
         let count = rows.len() as u32;
         out.charge(rows.len().saturating_mul(size_of::<(u64, crate::MemSegment)>() * 2))?;
         count.put(out)?;
@@ -267,12 +278,14 @@ impl Wire for MemoryMap {
     }
     fn get(input: &mut Decoder<'_>) -> Result<Self> {
         let count = input.count(MAX_MEM_SEGMENTS, size_of::<(u64, crate::MemSegment)>() * 2)?;
+        let mut available = MAX_SNAPSHOT_BYTES as usize;
         let mut last = None;
         let mut map = MemoryMap::default();
         for _ in 0..count {
             let addr = u64::get(input)?;
             let writable = bool::get(input)?;
-            let bytes = Vec::<u8>::get(input)?;
+            let bytes = input.blob(available)?;
+            available -= bytes.len();
             if bytes.is_empty() || last.is_some_and(|(end, prior)| end > addr || end == addr && prior == writable) { return Err(ProtocolError::InvalidValue); }
             last = Some((addr.checked_add(bytes.len() as u64).ok_or(ProtocolError::InvalidValue)?, writable));
             map.insert(addr, bytes, writable).map_err(|_| ProtocolError::InvalidValue)?;

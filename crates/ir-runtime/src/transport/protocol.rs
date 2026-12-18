@@ -28,12 +28,16 @@
 //! watchpoints advertise a mechanism, not permission to install probes.
 //! There is no implicit request retry. End the session by closing the stream.
 //! A drain page commits only after its complete frame is written; `more` asks
-//! the client for a further page. An indivisible oversized observation stays
-//! queued and is reported as an error. Snapshot errors do not close the session.
+//! the client for a further page (at most 1024 per drain). An unencodable head
+//! observation is discarded and reported as a framed error so later events
+//! can still be drained. Snapshot errors do not close the session.
 //! Independent collection limits are 32 projections per probe, 128 rows per
 //! register map, 4096 segments per memory map, 16384 events per drain page,
 //! and 4096 elements for other non-byte collections. Byte blobs/strings are
-//! bounded by the frame size. Implementations additionally bound decoded heap
+//! bounded by the frame size. Each probe slice is limited to 64 KiB; the sum
+//! of requested snapshot data (including pointer chase cells) and snapshot
+//! memory itself is limited to 4 MiB. Snapshot IDs and notes are limited to
+//! 64 KiB each. Implementations additionally bound decoded heap
 //! (48 MiB in this implementation). Events from the same causal occurrence
 //! share an epoch; the order within it is preserved.
 //!
@@ -59,8 +63,8 @@
 //! - `ImageContract` = arch, digest, placement. `Placement` = static base
 //!   `u64`, runtime base `u64`, vector of mapped runtime `AddrSpan` values.
 //!   Non-code addresses in queries, memory and watch spans are runtime values.
-//!   `TargetAddr`: `0` followed by a module `Coord`, or `1` followed by an
-//!   external runtime `u64`. Never reinterpret an external target as an RVA.
+//!   `TargetAddr`: `0` followed by a module `Coord`, or `1` followed by external
+//!   `context:u32,runtime_addr:u64`. Never reinterpret an external target as an RVA.
 //! - `PartialState` = coord, register map of `Bits`, memory, epoch; memory
 //!   is `u32 count` followed by `(addr:u64,writable:bool,blob)`, strictly
 //!   ascending, nonoverlapping, nonempty, and coalesced by permission.
@@ -87,15 +91,16 @@ use crate::{AccessKind, AddrSpan, Arch, Boundary, Capability, CheckpointId, Coor
 
 mod codec;
 use codec::{Decoder, Encoder, Result, Wire};
+pub use crate::{MAX_MEM_SEGMENTS, MAX_PROJECTIONS_PER_PROBE};
+use crate::event::MAX_SNAPSHOT_TEXT_BYTES;
 pub use codec::{native_register, wire_register};
 
 pub const MAGIC: [u8; 4] = *b"IRPB";
 pub const VERSION: u8 = 1;
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_PROJECTIONS_PER_PROBE: usize = 32;
 pub const MAX_REGS_PER_MAP: usize = 128;
-pub const MAX_MEM_SEGMENTS: usize = 4096;
+pub const MAX_DRAIN_PAGES: usize = 1024;
 pub const MAX_EVENTS_PER_DRAIN: usize = 16384;
 pub const CAP_OBSERVE: u16 = 1;
 pub const CAP_MUTATE: u16 = 2;
@@ -192,10 +197,45 @@ structure!(ProbeId, u64);
 structure!(CheckpointId, u64);
 structure!(ImageContract { arch, sha1, placement });
 structure!(Placement { static_base, runtime_base, mapping_spans });
-structure!(PartialState { coord, regs, mem, epoch });
 structure!(StateDelta { regs, mem });
-structure!(StateQuery { regs, mem_spans });
 structure!(StopReport { coord, epoch, reason, steps });
+
+impl Wire for PartialState {
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        out.arch.validate_position(self.coord, &self.regs, None).map_err(|_| ProtocolError::InvalidValue)?;
+        self.coord.put(out)?;
+        self.regs.put(out)?;
+        self.mem.put(out)?;
+        self.epoch.put(out)
+    }
+
+    fn get(input: &mut Decoder<'_>) -> Result<Self> {
+        let coord = Wire::get(input)?;
+        let regs = Wire::get(input)?;
+        input.arch.validate_position(coord, &regs, input.placement).map_err(|_| ProtocolError::InvalidValue)?;
+        Ok(Self { coord, regs, mem: Wire::get(input)?, epoch: Wire::get(input)? })
+    }
+}
+
+impl Wire for StateQuery {
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        validate_query(self)?;
+        self.regs.put(out)?;
+        self.mem_spans.put(out)
+    }
+
+    fn get(input: &mut Decoder<'_>) -> Result<Self> {
+        let query = Self { regs: Wire::get(input)?, mem_spans: Wire::get(input)? };
+        validate_query(&query)?;
+        Ok(query)
+    }
+}
+
+fn validate_query(query: &StateQuery) -> Result<()> {
+    query.validate().map_err(|error| {
+        if let RuntimeError::FrameTooLarge(bytes) = error { ProtocolError::Oversized(bytes) } else { ProtocolError::InvalidValue }
+    })
+}
 
 impl Wire for ProbeSpec {
     fn put(&self, out: &mut Encoder) -> Result<()> {
@@ -212,8 +252,13 @@ impl Wire for ProbeSpec {
 }
 
 fn validate_payload(payload: &EventPayload) -> Result<()> {
+    if let EventPayload::Snapshot { id, note, .. } = payload
+        && let Some(len) = std::iter::once(id.len()).chain(note.as_ref().map(String::len)).find(|&n| n > MAX_SNAPSHOT_TEXT_BYTES)
+    {
+        return Err(ProtocolError::Oversized(len as u64));
+    }
     if let EventPayload::MemAccess { addr, width, kind, old_bytes, new_bytes, .. } = payload
-        && (*width == 0 || addr.checked_add(u64::from(*width)).is_none()
+        && (*width == 0 || *width > u32::from(u16::MAX.div_ceil(8)) || addr.checked_add(u64::from(*width)).is_none()
             || old_bytes.iter().chain(new_bytes).any(|bytes| !kind.writes() || bytes.len() != *width as usize))
     {
         return Err(ProtocolError::InvalidValue);
@@ -276,10 +321,10 @@ union!(FaultKind, invalid, {
     0 => Syscall, 1 => UnmodeledOp, 2 => Trap(reason), 3 => MissingRegister(reg), 4 => RegisterWidth(reg),
     5 => ReadOnlyMemory(span), 6 => MisalignedMemory(span), 7 => InvalidAddress, 8 => ReturnAddressMismatch,
 });
-union!(TargetAddr, invalid, { 0 => Module(coord), 1 => External(addr) });
+union!(TargetAddr, invalid, { 0 => Module(coord), 1 => External { context, addr } });
 union!(Boundary, invalid, { 0 => ExternalCall(target), 1 => ExternalJump(target), 2 => UnmappedCode(target), 3 => HostOp(coord) });
-union!(ProjectionFailure, invalid, { 0 => MissingRegister(reg), 1 => MissingMemorySpan(span), 2 => InvalidAddress(addr) });
-union!(TraceLoss, invalid, { 0 => ExternalVptrWithoutSample, 1 => MipsFr1Snapshot });
+union!(ProjectionFailure, invalid, { 0 => MissingRegister(reg), 1 => MissingMemorySpan(span), 2 => InvalidAddress(addr), 3 => CaptureTooLarge });
+union!(TraceLoss, invalid, { 0 => ExternalVptrWithoutSample, 1 => MipsSnapshot });
 union!(StopReason, invalid, {
     0 => StepLimit, 1 => ProbeHit(id), 2 => Returned(coord), 3 => Exited(code), 4 => Fault(kind), 5 => ExternalBoundary(coord), 6 => MissingMemorySpan(span),
 });
@@ -291,6 +336,7 @@ union!(EventPayload, invalid, {
     3 => CallSample { site, callee, regs, return_reg, owner },
     4 => VptrSample { site, receiver_addr, vptr, vptr_offset, vptr_at_load, owner },
     5 => Snapshot { id, state, note }, 6 => Stop { coord, reason }, 7 => ProjectionOmitted { coord, failure },
+    8 => RegCapture { coord, regs },
 });
 union!(ProtocolError, invalid, {
     0 => WrongMagic, 1 => WrongVersion(version), 2 => UnknownMessage(tag), 3 => InvalidFlags(flags),
@@ -329,6 +375,9 @@ enum WireError {
     UnexportableEvent { epoch: Epoch, reason: TraceLoss },
     FrameTooLarge(u64),
     StepBudgetExceeded { requested: u64, max_steps: u64 },
+    InconsistentPosition(Coord),
+    EventQueueFull,
+    DrainPageLimit,
 }
 
 union!(WireError, invalid, {
@@ -341,6 +390,7 @@ union!(WireError, invalid, {
     18 => EpochExhausted, 19 => IdExhausted, 20 => InvalidProgram(at, diagnostic), 21 => Trace(diagnostic),
     22 => Protocol(error), 23 => RemoteIo, 24 => ContradictoryFlags(reg), 25 => UnexportableEvent { epoch, reason },
     26 => FrameTooLarge(len), 27 => StepBudgetExceeded { requested, max_steps },
+    28 => InconsistentPosition(coord), 29 => EventQueueFull, 30 => DrainPageLimit,
 });
 
 impl Wire for RuntimeError {
@@ -364,6 +414,9 @@ impl Wire for RuntimeError {
             &Self::UnexportableEvent { epoch, reason } => WireError::UnexportableEvent { epoch, reason },
             &Self::FrameTooLarge(len) => WireError::FrameTooLarge(len),
             &Self::StepBudgetExceeded { requested, max_steps } => WireError::StepBudgetExceeded { requested, max_steps },
+            &Self::InconsistentPosition(coord) => WireError::InconsistentPosition(coord),
+            Self::EventQueueFull => WireError::EventQueueFull,
+            Self::DrainPageLimit => WireError::DrainPageLimit,
             &Self::UnknownProbe(id) => WireError::UnknownProbe(id),
             &Self::UnknownCheckpoint(id) => WireError::UnknownCheckpoint(id),
             &Self::UnsupportedCapability(cap) => WireError::UnsupportedCapability(cap),
@@ -397,6 +450,9 @@ impl Wire for RuntimeError {
             WireError::UnexportableEvent { epoch, reason } => Self::UnexportableEvent { epoch, reason },
             WireError::FrameTooLarge(len) => Self::FrameTooLarge(len),
             WireError::StepBudgetExceeded { requested, max_steps } => Self::StepBudgetExceeded { requested, max_steps },
+            WireError::InconsistentPosition(coord) => Self::InconsistentPosition(coord),
+            WireError::EventQueueFull => Self::EventQueueFull,
+            WireError::DrainPageLimit => Self::DrainPageLimit,
             WireError::UnknownProbe(id) => Self::UnknownProbe(id),
             WireError::UnknownCheckpoint(id) => Self::UnknownCheckpoint(id),
             WireError::UnsupportedCapability(cap) => Self::UnsupportedCapability(cap),
@@ -465,12 +521,18 @@ pub(super) fn write_event_page(out: &mut impl Write, arch: Arch, events: &VecDeq
     Ok(count)
 }
 
-/// Returns `None` only for EOF before a header starts. A partial frame is an error.
+/// Decode a frame without a session placement. Use `read_for_contract` to
+/// additionally verify architectural PC values against canonical coordinates.
 pub fn read_message(input: &mut impl Read, arch: Arch) -> std::result::Result<Option<Message>, RuntimeError> {
-    read_expected(input, arch, |_| true)
+    read_expected(input, arch, None, |_| true)
 }
 
-pub(super) fn read_expected(input: &mut impl Read, arch: Arch, allowed: impl FnOnce(u8) -> bool) -> std::result::Result<Option<Message>, RuntimeError> {
+/// Decode using the negotiated image placement. Returns `None` only at clean EOF.
+pub fn read_for_contract(input: &mut impl Read, contract: &ImageContract) -> std::result::Result<Option<Message>, RuntimeError> {
+    read_expected(input, contract.arch, Some(&contract.placement), |_| true)
+}
+
+pub(super) fn read_expected(input: &mut impl Read, arch: Arch, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> std::result::Result<Option<Message>, RuntimeError> {
     let mut header = [0; HEADER_BYTES];
     loop {
         match input.read(&mut header[..1]) {
@@ -494,7 +556,7 @@ pub(super) fn read_expected(input: &mut impl Read, arch: Arch, allowed: impl FnO
     if len as usize > MAX_FRAME_BYTES { return Err(ProtocolError::Oversized(u64::from(len)).into()); }
     let mut payload = vec![0; len as usize];
     exact(input, &mut payload)?;
-    let mut decoder = Decoder::new(&payload, arch);
+    let mut decoder = Decoder::new(&payload, arch, placement);
     let message = Message::get_tag(header[5], &mut decoder)?;
     if !decoder.bytes.is_empty() { return Err(ProtocolError::TrailingBytes.into()); }
     Ok(Some(message))

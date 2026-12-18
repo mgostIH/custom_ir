@@ -1,7 +1,7 @@
 use crate::{AddrSpan, Coord, Epoch, EventPayload, FaultKind, MemoryMap, MutableMachine, Placement, ProjectionFailure, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StopReason};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DivergenceKind { EventKind, Coord, ControlTarget, WriteDelta, RegDelta, MissingInA, MissingInB }
+pub enum DivergenceKind { EventKind, CausalGrouping, Coord, ControlTarget, WriteDelta, RegDelta, MissingInA, MissingInB }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Divergence {
@@ -49,7 +49,7 @@ fn compare(pa: &Placement, a: &RuntimeEvent, pb: &Placement, b: &RuntimeEvent) -
     if std::mem::discriminant(&a.payload) != std::mem::discriminant(&b.payload) { return Some(D::EventKind); }
     if a.payload.coord() != b.payload.coord() { return Some(D::Coord); }
     match (&a.payload, &b.payload) {
-        (E::Hit { regs: a, .. }, E::Hit { regs: b, .. }) => (a != b).then_some(D::RegDelta),
+        (E::Hit { regs: a, .. }, E::Hit { regs: b, .. }) | (E::RegCapture { regs: a, .. }, E::RegCapture { regs: b, .. }) => (a != b).then_some(D::RegDelta),
         (E::Transfer { dst: a, kind: ka, vptr: va, vptr_offset: oa, owner: wa, .. }, E::Transfer { dst: b, kind: kb, vptr: vb, vptr_offset: ob, owner: wb, .. }) => {
             if ka != kb { Some(D::EventKind) } else { (a != b || va != vb || oa != ob || wa != wb).then_some(D::ControlTarget) }
         }
@@ -75,16 +75,17 @@ fn compare(pa: &Placement, a: &RuntimeEvent, pb: &Placement, b: &RuntimeEvent) -
         | (E::Stop { reason: StopReason::Fault(FaultKind::MisalignedMemory(a)), .. }, E::Stop { reason: StopReason::Fault(FaultKind::MisalignedMemory(b)), .. }) => {
             (!same_span(pa, *a, pb, *b)).then_some(D::EventKind)
         }
+        (E::Stop { reason: StopReason::Returned(a), .. }, E::Stop { reason: StopReason::Returned(b), .. }) => (a != b).then_some(D::ControlTarget),
         (E::Stop { reason: a, .. }, E::Stop { reason: b, .. }) => (a != b).then_some(D::EventKind),
         (E::ProjectionOmitted { failure: ProjectionFailure::MissingMemorySpan(a), .. }, E::ProjectionOmitted { failure: ProjectionFailure::MissingMemorySpan(b), .. }) => (!same_span(pa, *a, pb, *b)).then_some(D::EventKind),
         (E::ProjectionOmitted { failure: ProjectionFailure::InvalidAddress(a), .. }, E::ProjectionOmitted { failure: ProjectionFailure::InvalidAddress(b), .. }) => (normalized(pa, *a) != normalized(pb, *b)).then_some(D::EventKind),
         (E::ProjectionOmitted { failure: a, .. }, E::ProjectionOmitted { failure: b, .. }) => (a != b).then_some(D::EventKind),
-        (E::Hit { .. } | E::Transfer { .. } | E::MemAccess { .. } | E::CallSample { .. } | E::VptrSample { .. } | E::Snapshot { .. } | E::Stop { .. } | E::ProjectionOmitted { .. }, _) => Some(D::EventKind),
+        (E::Hit { .. } | E::RegCapture { .. } | E::Transfer { .. } | E::MemAccess { .. } | E::CallSample { .. } | E::VptrSample { .. } | E::Snapshot { .. } | E::Stop { .. } | E::ProjectionOmitted { .. }, _) => Some(D::EventKind),
     }
 }
 
-/// The supplied order defines causality. Epochs identify differing rows but are
-/// not compared as values: a restore intentionally does not rewind the clock.
+/// Compare relative causal grouping, not absolute epoch values: a restore
+/// intentionally does not rewind the clock.
 pub fn find_divergence(a: &[RuntimeEvent], b: &[RuntimeEvent]) -> Option<Divergence> {
     let identity = Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] };
     find_divergence_with_placements(&identity, a, &identity, b)
@@ -93,8 +94,12 @@ pub fn find_divergence(a: &[RuntimeEvent], b: &[RuntimeEvent]) -> Option<Diverge
 /// Normalize only confirmed module data addresses. Register values are opaque
 /// bit patterns, not necessarily pointers; unrelated absolute addresses stay raw.
 pub fn find_divergence_with_placements(pa: &Placement, a: &[RuntimeEvent], pb: &Placement, b: &[RuntimeEvent]) -> Option<Divergence> {
+    let mut previous = (None, None);
     for (index, (a, b)) in a.iter().zip(b).enumerate() {
-        if let Some(kind) = compare(pa, a, pb, b) { return Some(Divergence { index, epoch_a: Some(a.epoch), epoch_b: Some(b.epoch), coord: a.payload.coord(), kind }); }
+        let repeated = (previous.0 == Some(a.epoch), previous.1 == Some(b.epoch));
+        let kind = if repeated.0 == repeated.1 { compare(pa, a, pb, b) } else { Some(DivergenceKind::CausalGrouping) };
+        if let Some(kind) = kind { return Some(Divergence { index, epoch_a: Some(a.epoch), epoch_b: Some(b.epoch), coord: a.payload.coord(), kind }); }
+        previous = (Some(a.epoch), Some(b.epoch));
     }
     let index = a.len().min(b.len());
     if let Some(event) = a.get(index) {
@@ -119,10 +124,11 @@ pub fn find_branch_divergence<M: MutableMachine + ReversibleMachine>(machine: &m
         let b = machine.drain_events()?;
         Ok(find_divergence(&a, &b))
     })();
-    let restored = machine.restore(checkpoint);
-    let released = machine.release_checkpoint(checkpoint);
+    let recovered = machine.restore(checkpoint).and_then(|()| machine.release_checkpoint(checkpoint));
     let cleared = machine.drain_events();
-    result.and_then(|divergence| { cleared?; restored?; released?; Ok(divergence) })
+    recovered?;
+    cleared?;
+    result
 }
 
 #[cfg(test)]
@@ -132,6 +138,19 @@ mod tests {
 
     fn write(epoch: u64, value: u8) -> RuntimeEvent {
         RuntimeEvent { epoch: Epoch(epoch), probe_id: ProbeId(1), payload: EventPayload::MemAccess { coord: Coord { context: 0, addr: 9 }, addr: 16, width: 1, kind: AccessKind::Write, old_bytes: Some(vec![0]), new_bytes: Some(vec![value]) } }
+    }
+
+    #[test]
+    fn grouping_is_relative_but_external_execution_context_is_not() {
+        let mut a = [write(3, 5), write(3, 6)];
+        let mut b = [write(40, 5), write(40, 6)];
+        assert!(find_divergence(&a, &b).is_none());
+        b[1].epoch = Epoch(41);
+        assert!(matches!(find_divergence(&a, &b), Some(Divergence { index: 1, kind: DivergenceKind::CausalGrouping, .. })));
+        for (events, context) in [(&mut a, 0), (&mut b, 1)] {
+            events[0].payload = EventPayload::Stop { coord: Coord { context: 0, addr: 9 }, reason: StopReason::Returned(crate::TargetAddr::External { context, addr: 16 }) };
+        }
+        assert!(matches!(find_divergence(&a, &b), Some(Divergence { index: 0, kind: DivergenceKind::ControlTarget, .. })));
     }
 
     #[test]

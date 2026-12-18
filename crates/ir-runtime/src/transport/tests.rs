@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, io::{self, Cursor}, sync::mpsc, thread};
 use ir_core::ast::{Access, Bits, Block, Endian, Function, Inst, Op, Operand, RegId, Term, Width};
 
 use super::*;
-use crate::{AccessKind, AddrSpan, Coord, Epoch, EventPayload, ImageDigest, IrEvalMachine, MemSpanQuery, MemoryMap, ProbeMode, Projection, StopReason, Trigger, X86_RFLAGS};
+use crate::{AccessKind, AddrSpan, Coord, Epoch, EventPayload, ImageDigest, IrEvalMachine, MAX_MEM_SLICE_BYTES, MAX_SNAPSHOT_BYTES, MemSpanQuery, MemoryMap, ProbeMode, Projection, StopReason, TargetAddr, Trigger, X86_RFLAGS};
 use protocol::{HEADER_BYTES, MAGIC, MAX_EVENTS_PER_DRAIN, MAX_FRAME_BYTES, MAX_MEM_SEGMENTS, MAX_PROJECTIONS_PER_PROBE, MAX_REGS_PER_MAP, VERSION, read_message};
 
 const ARCH: Arch = Arch::X86_64;
@@ -105,10 +105,11 @@ fn nested_messages_preserve_variants_and_wide_values() {
         EventPayload::Hit { coord: ENTRY, regs: state.regs.clone() },
         EventPayload::Transfer { src: ENTRY, dst, kind: crate::TransferKind::IndirectCall, vptr: Some(crate::ObservedVptr::Module(ENTRY.addr + 64)), vptr_offset: Some(-16), owner: Some(ENTRY) },
         EventPayload::MemAccess { coord: ENTRY, addr: DATA, width: 2, kind: AccessKind::Write, old_bytes: Some(vec![1, 2]), new_bytes: Some(vec![3, 4]) },
-        EventPayload::CallSample { site: ENTRY, callee: dst, regs: [(RegId(3), u64::MAX)].into(), return_reg: Some(3), owner: None },
+        EventPayload::CallSample { site: ENTRY, callee: dst, regs: [(RegId(3), u64::MAX), (arch_x86::CF, 1), (X86_RFLAGS, 0x203)].into(), return_reg: Some(3), owner: None },
+        EventPayload::RegCapture { coord: ENTRY, regs: state.regs.clone() },
         EventPayload::VptrSample { site: ENTRY, receiver_addr: DATA, vptr: crate::ObservedVptr::External(u64::MAX - 1), vptr_offset: None, vptr_at_load: true, owner: None },
         EventPayload::Snapshot { id: "capture".into(), state, note: Some("observé".into()) },
-        EventPayload::Stop { coord: ENTRY, reason: StopReason::MissingMemorySpan(AddrSpan { start: DATA + 4, len: 7 }) },
+        EventPayload::Stop { coord: ENTRY, reason: StopReason::Returned(TargetAddr::External { context: 1, addr: DATA }) },
     ];
     let expected: Vec<_> = payloads.into_iter().enumerate().map(|(i, payload)| RuntimeEvent { epoch: Epoch(15 + i as u64), probe_id: ProbeId(7), payload }).collect();
     let bytes = encode(&Message::DrainEventsResponse { more: false, events: expected.clone() });
@@ -267,33 +268,45 @@ fn decoded_caps_and_architectural_values_are_checked_at_the_wire_boundary() {
     assert_eq!(malformed(&record), ProtocolError::InvalidValue);
 }
 
-struct ObserveView<M>(M);
-impl<M: ObservableMachine> ObservableMachine for ObserveView<M> {
-    fn contract(&self) -> &ImageContract { self.0.contract() }
-    fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> { self.0.snapshot(query) }
-    fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> { self.0.install(spec) }
-    fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> { self.0.remove(id) }
-    fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> { self.0.run(until) }
-    fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> { self.0.drain_events() }
+struct Observations<M> {
+    machine: M,
+    snapshot: Option<PartialState>,
+    queued: Vec<RuntimeEvent>,
+}
+impl<M: ObservableMachine> ObservableMachine for Observations<M> {
+    fn contract(&self) -> &ImageContract { self.machine.contract() }
+    fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
+        if let Some(state) = self.snapshot.take() { Ok(state) } else { self.machine.snapshot(query) }
+    }
+    fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> { self.machine.install(spec) }
+    fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> { self.machine.remove(id) }
+    fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> { self.machine.run(until) }
+    fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
+        let mut events = std::mem::take(&mut self.queued);
+        events.extend(self.machine.drain_events()?);
+        Ok(events)
+    }
 }
 
 #[test]
-fn observe_only_server_bounds_steps_and_pages_large_captures_without_loss() {
+fn observable_server_pages_valid_events_and_discards_an_unencodable_head() {
     let image = contract();
     let map = BTreeMap::from([(ENTRY, Function { name: "entry".into(), params: vec![], returns: vec![], blocks: vec![Block { params: vec![], insts: vec![], term: Term::Return(vec![]) }] })]);
-    let size = MAX_FRAME_BYTES / 2 + 1024;
-    let mut mem = MemoryMap::default();
-    mem.insert(DATA, vec![7; size * 2], true).expect("mapped capture");
-    let base = RegId(7);
-    let seed = PartialState { coord: ENTRY, epoch: Epoch(0), regs: [(base, Bits::from_u64(Width::B64, DATA))].into(), mem };
-    let mut m = IrEvalMachine::new(image.clone(), &map, seed).expect("machine");
-    for offset in [0, size as i64] {
-        m.install(ProbeSpec { trigger: Trigger::Exec(ENTRY), projections: vec![Projection::MemSlice { base, offset, len: size as u32 }], mode: ProbeMode::Stream }).expect("large capture probe");
-    }
-    let mut observable = ObserveView(m);
-    let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: (size * 2) as u64 })] };
+    let seed = PartialState { coord: ENTRY, epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
+    let m = IrEvalMachine::new(image.clone(), &map, seed.clone()).expect("machine");
+    let capture = |index: u64, len| {
+        let mut state = seed.clone();
+        state.mem.insert(DATA + index * MAX_SNAPSHOT_BYTES, vec![index as u8; len], true).expect("captured bytes");
+        state
+    };
+    let size = MAX_SNAPSHOT_BYTES as usize;
+    let queued = (0..5).map(|id| RuntimeEvent { epoch: Epoch(id), probe_id: ProbeId(id), payload: EventPayload::Snapshot {
+        id: id.to_string(), state: capture(id, size + usize::from(id == 0)), note: None,
+    } }).collect();
+    let mut observable = Observations { machine: m, snapshot: Some(capture(0, size + 1)), queued };
     let hello = Message::Hello { arch: ARCH, sha1: image.sha1, static_base: 0 };
-    let turns = [hello, Message::Restore(CheckpointId(1)), Message::Run(RunUntil::Steps(2)), Message::Snapshot(query), Message::Run(RunUntil::Steps(1)), Message::DrainEvents, Message::DrainEvents, Message::DrainEvents];
+    let turns = [hello, Message::Restore(CheckpointId(1)), Message::Run(RunUntil::Steps(2)), Message::Snapshot(StateQuery::default()),
+        Message::Run(RunUntil::Steps(1)), Message::DrainEvents, Message::DrainEvents, Message::DrainEvents, Message::DrainEvents];
     let input: Vec<_> = turns.iter().flat_map(encode).collect();
     let mut output = vec![];
     serve_observable(input.as_slice(), &mut output, &mut observable, ServerLimits { max_steps: 1 }).expect("observe-only session");
@@ -304,13 +317,76 @@ fn observe_only_server_bounds_steps_and_pages_large_captures_without_loss() {
     assert!(matches!(reply(), Message::Error(RuntimeError::StepBudgetExceeded { requested: 2, max_steps: 1 })));
     assert!(matches!(reply(), Message::Error(RuntimeError::FrameTooLarge(_))));
     assert!(matches!(reply(), Message::RunResponse(StopReport { steps: 1, reason: StopReason::Exited(0), .. })));
-    for (page, more) in [(0, true), (1, false)] {
+    assert!(matches!(reply(), Message::Error(RuntimeError::FrameTooLarge(n)) if n == MAX_SNAPSHOT_BYTES + 1));
+    for (ids, more) in [(&[1, 2, 3][..], true), (&[4][..], false)] {
         let Message::DrainEventsResponse { more: actual, events } = reply() else { panic!("drain page"); };
         assert_eq!(actual, more);
-        let mut snapshots = events.iter().filter_map(|event| if let EventPayload::Snapshot { state, .. } = &event.payload { Some(state) } else { None });
-        let capture = snapshots.next().expect("one large event per page");
-        assert_eq!(capture.mem.segments().next().expect("captured span").0, DATA + page * size as u64);
-        assert!(snapshots.next().is_none());
+        let snapshots: Vec<_> = events.iter().filter_map(|event| if let EventPayload::Snapshot { state, .. } = &event.payload {
+            Some((state.mem.segments().next().expect("captured span").0 - DATA) / MAX_SNAPSHOT_BYTES)
+        } else { None }).collect();
+        assert_eq!(snapshots, ids);
     }
     assert!(matches!(reply(), Message::DrainEventsResponse { more: false, events } if events.is_empty()));
+}
+
+#[test]
+fn client_rejects_mismatched_runtime_pc_in_pie_snapshot_decoding() {
+    let mut image = contract();
+    image.placement.runtime_base = 0x2000;
+    image.placement.mapping_spans[0].start += 0x2000;
+    let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
+    for (pc, valid) in [(0x2000 + ENTRY.addr, true), (ENTRY.addr, false)] {
+        let state = PartialState { coord: ENTRY, epoch: Epoch(1), regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() };
+        let mut wire = hello.clone();
+        wire.extend(encode(&Message::SnapshotResponse(state.clone())));
+        let mut m = TransportMachine::connect(Cursor::new(wire), vec![], &image).expect("hello");
+        let captured = m.snapshot(&StateQuery { regs: vec![arch_x86::RIP], mem_spans: vec![] });
+        if valid { assert_eq!(captured.expect("relocated snapshot"), state); }
+        else { assert!(matches!(captured, Err(RuntimeError::Protocol(ProtocolError::InvalidValue)))); }
+    }
+
+    let mut payload = vec![0; 12];
+    payload[0] = 1; // Thumb coordinate.
+    payload.extend(1u32.to_le_bytes());
+    payload.extend(arch_gba::T.0.to_le_bytes());
+    payload.extend([1, 0, 0]); // Width=1, T=0 (ARM).
+    payload.extend([0; 12]); // Empty memory and epoch.
+    let bytes = frame(0x82, &payload);
+    assert!(matches!(read_message(&mut bytes.as_slice(), Arch::Gba), Err(RuntimeError::Protocol(ProtocolError::InvalidValue))));
+}
+
+#[test]
+fn wire_rejects_over_budget_requests_before_machine_execution() {
+    let mut query = vec![0; 4]; // No registers.
+    query.extend(2u32.to_le_bytes());
+    for bytes in [MAX_SNAPSHOT_BYTES, 1] {
+        query.push(0); // Absolute span.
+        query.extend(DATA.to_le_bytes());
+        query.extend(bytes.to_le_bytes());
+    }
+    assert_eq!(malformed(&frame(0x02, &query)), ProtocolError::Oversized(MAX_SNAPSHOT_BYTES + 1));
+    let mut projection = vec![0; 13]; // Exec tag plus Coord.
+    projection.extend(1u32.to_le_bytes());
+    projection.push(4); // MemSlice.
+    projection.extend([0; 10]); // RAX and offset zero.
+    projection.extend((MAX_MEM_SLICE_BYTES + 1).to_le_bytes());
+    projection.push(0);
+    assert_eq!(malformed(&frame(0x03, &projection)), ProtocolError::InvalidValue);
+    let mut snapshot = vec![0; 16]; // Coord then empty register map.
+    snapshot.extend(1u32.to_le_bytes());
+    snapshot.extend([0; 9]); // Address and permission.
+    snapshot.extend((MAX_SNAPSHOT_BYTES as u32 + 1).to_le_bytes());
+    assert_eq!(malformed(&frame(0x82, &snapshot)), ProtocolError::Oversized(MAX_SNAPSHOT_BYTES + 1));
+}
+
+#[test]
+fn terminal_more_pages_cannot_keep_a_drain_request_running() {
+    let image = contract();
+    let mut wire = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
+    let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Hit { coord: ENTRY, regs: BTreeMap::new() } };
+    let page = encode(&Message::DrainEventsResponse { more: true, events: vec![event] });
+    for _ in 0..protocol::MAX_DRAIN_PAGES { wire.extend(&page); }
+    let mut m = TransportMachine::connect(Cursor::new(wire), vec![], &image).expect("hello");
+    assert!(matches!(m.drain_events(), Err(RuntimeError::DrainPageLimit)));
+    assert!(matches!(m.drain_events(), Err(RuntimeError::Protocol(ProtocolError::Closed))));
 }
