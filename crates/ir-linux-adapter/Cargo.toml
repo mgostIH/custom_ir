@@ -13,6 +13,9 @@ ir-runtime = { path = "../ir-runtime" }
 libc = "0.2"
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
 
+[lints.rust]
+unsafe_code = "deny"
+
 [lints.clippy]
 unwrap_used = "warn"
 wildcard_enum_match_arm = "deny"

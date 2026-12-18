@@ -3,6 +3,9 @@
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/.."
 
+python3 -B tools/check_workspace_policy.py
+python3 -B -m unittest discover -s tools -p 'test_workspace_policy.py'
+
 # Run independent test binaries concurrently. The index selection keeps the
 # entire semantic, indirect_tables and reuse matrices but omits isolated archive-size stress.
 analysis=

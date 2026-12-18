@@ -1,0 +1,550 @@
+import re
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from tools.check_workspace_policy import check_workspace
+
+
+ROOT_LINTS = """
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+wildcard_enum_match_arm = "deny"
+"""
+EXPLICIT_LINTS = ROOT_LINTS.replace("workspace.lints", "lints").replace('"forbid"', '"deny"')
+INHERITED_LINTS = "[lints]\nworkspace = true\n"
+MAIN = "crates/ir-linux-adapter/src/main.rs"
+CRANELIFT = "crates/ir-cranelift/src/lib.rs"
+ADAPTER_DENY = "#![deny(unsafe_code)]\n"
+ADAPTER_ALLOW = "#[allow(unsafe_code)]\nmod sys;\n"
+
+
+class WorkspacePolicy(unittest.TestCase):
+    root: Path
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.workspace(ROOT_LINTS)
+        self.member("ordinary", INHERITED_LINTS)
+        for name in ("ir-cranelift", "ir-linux-adapter"):
+            self.member(name, EXPLICIT_LINTS)
+        self.write(MAIN, ADAPTER_DENY + ADAPTER_ALLOW)
+        self.write("crates/ir-linux-adapter/src/sys.rs", "unsafe fn audited() {}\n")
+        self.write(CRANELIFT, "#[allow(unsafe_code)]\nfn invoke() { unsafe {} }\n")
+
+    def write(self, path: str, text: str) -> None:
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+
+    def workspace(self, lints: str, members: str = '["crates/*"]', exclude: str = "[]") -> None:
+        self.write("Cargo.toml", f"[workspace]\nmembers = {members}\nexclude = {exclude}\n" + lints)
+
+    def member(self, name: str, lints: str) -> None:
+        self.write(f"crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\n' + lints)
+
+    def reject(self, path: str, message: str) -> None:
+        with self.assertRaisesRegex(ValueError, rf"^{re.escape(path)}(?::\d+)?: .*{re.escape(message)}"):
+            check_workspace(self.root)
+
+    def test_missing_workspace_manifest_is_a_policy_error(self):
+        (self.root / "Cargo.toml").unlink()
+        self.reject("Cargo.toml", "workspace manifest is missing")
+
+    def test_workspace_levels_cannot_be_weakened(self):
+        for original, replacement in (('"forbid"', '"deny"'), ('"deny"', '"warn"')):
+            with self.subTest(original=original):
+                self.workspace(ROOT_LINTS.replace(original, replacement))
+                self.reject("Cargo.toml", "expected [workspace.lints.")
+
+    def test_ordinary_members_must_inherit_without_overrides(self):
+        allow = '[lints.rust]\nunsafe_code = "allow"\n'
+        for lints in ("", allow, INHERITED_LINTS + allow,
+                      INHERITED_LINTS + '[lints.clippy]\nunwrap_used = "allow"\n'):
+            with self.subTest(lints=lints):
+                self.member("ordinary", lints)
+                self.reject("crates/ordinary/Cargo.toml", "workspace = true with no overrides")
+
+    def test_audited_members_must_deny_unsafe_and_match_clippy(self):
+        for name in ("ir-cranelift", "ir-linux-adapter"):
+            for removed, message in (
+                ('[lints.rust]\nunsafe_code = "deny"\n', 'unsafe_code = "deny"'),
+                ('wildcard_enum_match_arm = "deny"\n', "[lints.clippy] must match"),
+            ):
+                with self.subTest(name=name, removed=removed):
+                    self.member(name, EXPLICIT_LINTS.replace(removed, ""))
+                    self.reject(f"crates/{name}/Cargo.toml", message)
+            self.member(name, EXPLICIT_LINTS)
+
+    def test_explicit_member_takes_precedence_over_exclude(self):
+        excluded = '["crates/ordinary"]'
+        self.member("ordinary", "")
+        self.workspace(ROOT_LINTS, exclude=excluded)
+        check_workspace(self.root)
+        self.workspace(ROOT_LINTS, '["crates/*", "crates/ordinary"]', excluded)
+        self.reject("crates/ordinary/Cargo.toml", "workspace = true with no overrides")
+
+    def test_exclude_is_a_literal_directory_prefix(self):
+        path = "crates/ordinary/vendor/pkg/Cargo.toml"
+        self.write(path, '[package]\nname = "pkg"\n')
+        members = '["crates/*", "crates/ordinary/vendor/*"]'
+        self.workspace(ROOT_LINTS, members, '["crates/ordinary/vendor"]')
+        check_workspace(self.root)
+        self.workspace(ROOT_LINTS, members, '["crates/ordinary/vendor/*"]')
+        self.reject(path, "workspace = true with no overrides")
+
+    def test_workspace_member_globs_match_only_directories(self):
+        self.write("crates/README.md", "Not a package.")
+        check_workspace(self.root)
+        self.workspace(ROOT_LINTS, '["crates/READ*"]')
+        self.reject("Cargo.toml", "matches no directories")
+
+    def test_explicit_member_must_have_a_manifest_even_when_excluded(self):
+        path = self.root / "missing"
+        self.workspace(ROOT_LINTS, '["missing"]', '["missing"]')
+        for exists in (False, True):
+            with self.subTest(exists=exists):
+                if exists:
+                    path.mkdir()
+                self.reject("missing/Cargo.toml", "workspace member has no Cargo.toml")
+
+    def test_rust_lint_tables_reject_aliases_and_priorities(self):
+        alias = 'unsafe-code = { level = "allow", priority = 1 }'
+        for root, lints, level in ((True, ROOT_LINTS, "forbid"), (False, EXPLICIT_LINTS, "deny")):
+            exact = f'unsafe_code = "{level}"'
+            for replacement in (f"{exact}\n{alias}", f'unsafe_code = {{ level = "{level}", priority = 1 }}'):
+                with self.subTest(root=root, replacement=replacement):
+                    altered = lints.replace(exact, replacement)
+                    if root:
+                        self.workspace(altered)
+                        self.reject("Cargo.toml", f'{exact} only')
+                    else:
+                        self.member("ir-linux-adapter", altered)
+                        self.reject("crates/ir-linux-adapter/Cargo.toml", f'{exact} only')
+            self.workspace(ROOT_LINTS)
+
+    def test_non_table_toml_values_produce_policy_errors(self):
+        for manifest, key in (
+            ("workspace = false\n", "workspace"),
+            ("[workspace]\nlints = false\n", "lints"),
+            ("[workspace.lints]\nrust = false\n", "rust"),
+            (ROOT_LINTS.split("[workspace.lints.clippy]")[0].replace(
+                "[workspace.lints.rust]", "[workspace.lints]\nclippy = false\n[workspace.lints.rust]"
+            ), "clippy"),
+        ):
+            with self.subTest(key=key):
+                self.write("Cargo.toml", manifest)
+                self.reject("Cargo.toml", f"{key} must be a TOML table")
+        self.workspace(ROOT_LINTS)
+        path = "crates/ordinary/Cargo.toml"
+        self.write(path, 'lints = false\n[package]\nname = "ordinary"\n')
+        self.reject(path, "lints must be a TOML table")
+        self.write(path, "package = false\n" + INHERITED_LINTS)
+        self.reject(path, "package must be a TOML table")
+        self.member("ordinary", INHERITED_LINTS)
+        for key in ("rust", "clippy"):
+            with self.subTest(member_table=key):
+                lints = '[lints]\nrust = { unsafe_code = "deny" }\nclippy = { unwrap_used = "warn", wildcard_enum_match_arm = "deny" }\n'
+                self.member("ir-linux-adapter", re.sub(rf"{key} = \{{[^}}]*\}}", f"{key} = false", lints))
+                self.reject("crates/ir-linux-adapter/Cargo.toml", f"{key} must be a TOML table")
+
+    def test_in_tree_path_dependencies_are_checked_even_without_a_member_entry(self):
+        self.write("implicit/Cargo.toml", '[package]\nname = "implicit"\n')
+        for table in ("dependencies", "dev_dependencies", "build_dependencies"):
+            with self.subTest(table=table):
+                self.member("ordinary", INHERITED_LINTS + f'[{table}]\nimplicit = {{ path = "../../implicit" }}\n')
+                self.reject("implicit/Cargo.toml", "workspace = true with no overrides")
+        self.workspace(ROOT_LINTS, exclude='["implicit"]')
+        check_workspace(self.root)
+
+    def test_weakening_attributes_in_ordinary_or_adapter_module(self):
+        for member, file in (("ordinary", "lib.rs"), ("ir-linux-adapter", "machine.rs")):
+            path = f"crates/{member}/src/{file}"
+            for lint in ("allow", "expect", "warn"):
+                with self.subTest(path=path, lint=lint):
+                    self.write(path, f'#[{lint}(unused, unsafe_code, reason = "test")]\nfn stray() {{}}\n')
+                    self.reject(path, f"unapproved {lint}(unsafe_code)")
+            self.write(path, "")
+
+    def test_conditional_and_inner_weakening_attributes(self):
+        path = "crates/ordinary/src/lib.rs"
+        for attr, lint in (
+            ("#![allow(unsafe_code)]", "allow"),
+            ("#[cfg_attr(unix, allow(unsafe_code))]", "allow"),
+            ('#[cfg_attr(any(unix, target_os = "test"), inline, '
+             'cfg_attr(unix, r#expect(/* reason */ r#unsafe_code)))]', "expect"),
+            ("#[cfg_attr(unix, warn(unsafe_code))]", "warn"),
+            ("#[cfg_attr(unix, warn(rust::unsafe_code))]", "warn"),
+            ("#[allow(r#rust::r#unsafe_code)]", "allow"),
+            ("#[expect(rust::unsafe-code)]", "expect"),
+        ):
+            with self.subTest(attr=attr):
+                self.write(path, attr + "\nfn stray() {}\n")
+                self.reject(path, f"unapproved {lint}(unsafe_code)")
+
+    def test_unsafe_in_rust_sources_outside_the_audited_files(self):
+        for file in ("src/lib.rs", "src/target/nested.rs", "tests/example.rs", "benches/example.rs",
+                     "examples/example.rs", "build.rs"):
+            path = f"crates/ordinary/{file}"
+            with self.subTest(path=path):
+                self.write(path, "mod nested { fn stray() { unsafe {} } }\n")
+                self.reject(path, "unsafe token outside an audited file")
+                self.write(path, "")
+
+    def test_unsafe_items_and_tokens_in_macro_inputs(self):
+        path = "crates/ir-linux-adapter/src/machine.rs"
+        for source in (
+            "unsafe fn stray() {}", "unsafe impl Send for T {}", "unsafe trait T {}",
+            'unsafe extern "C" {}',
+            'consume!(r##"/* not a comment \"# */"##, /* /* nested */ */ unsafe {});',
+            "macro_rules! stray { () => {{ unsafe {} }}; }",
+        ):
+            with self.subTest(source=source):
+                self.write(path, source)
+                self.reject(path, "unsafe token outside an audited file")
+
+    def test_only_the_top_level_sys_declaration_may_be_allowed(self):
+        for source in (
+            "#[allow(unsafe_code)]\nfn main() {}\n",
+            ADAPTER_ALLOW + "#[allow(unsafe_code)]\nfn main() {}\n",
+            ADAPTER_ALLOW + ADAPTER_ALLOW,
+            "mod nested { " + ADAPTER_ALLOW + "}\n",
+            "#[cfg_attr(unix, allow(unsafe_code))]\nmod sys;\n",
+        ):
+            with self.subTest(source=source):
+                self.write(MAIN, ADAPTER_DENY + source)
+                self.reject(MAIN, "unapproved allow(unsafe_code)")
+
+    def test_adapter_main_must_keep_crate_level_deny(self):
+        for prefix in ("", "fn other() {}\n" + ADAPTER_DENY, "mod other {" + ADAPTER_DENY + "}\n"):
+            with self.subTest(prefix=prefix):
+                self.write(MAIN, prefix + ADAPTER_ALLOW)
+                self.reject(MAIN, "expected #![deny(unsafe_code)] among leading inner attributes")
+
+    def test_adapter_main_accepts_other_leading_inner_attributes(self):
+        prefix = '//! Adapter docs\n#![doc = "More docs"]\n'
+        self.write(MAIN, prefix + ADAPTER_DENY + ADAPTER_ALLOW)
+        check_workspace(self.root)
+        for lint in ("allow", "expect", "warn"):
+            with self.subTest(lint=lint):
+                self.write(MAIN, prefix + ADAPTER_DENY + f"#![{lint}(unsafe_code)]\n" + ADAPTER_ALLOW)
+                self.reject(MAIN, f"unapproved {lint}(unsafe_code)")
+
+    def test_audited_items_cannot_have_a_direct_or_conditional_path(self):
+        for path, prefix, item in ((MAIN, ADAPTER_DENY, "mod sys;"), (CRANELIFT, "", "fn invoke() {}")):
+            for attr in ('#[path = "shadow.inc"]', '#[cfg_attr(unix, path = "shadow.inc")]'):
+                for before_allow in (False, True):
+                    with self.subTest(path=path, attr=attr, before_allow=before_allow):
+                        allow = "#[allow(unsafe_code)]"
+                        attrs = (attr, allow) if before_allow else (allow, attr)
+                        self.write(str(Path(path).with_name("shadow.inc")), "fn harmless() {}\n")
+                        self.write(path, prefix + "\n".join((*attrs, "#[doc = \"gap\"]", item)))
+                        self.reject(path, "#[path] cannot redirect an audited item")
+            self.write(path, prefix + "#[allow(unsafe_code)]\n" + item)
+
+    def test_audited_items_accept_only_the_exact_unsafe_lint(self):
+        for path, prefix, item in ((MAIN, ADAPTER_DENY, "mod sys;"), (CRANELIFT, "", "fn invoke() {}")):
+            allow = "#[allow(unsafe_code)]\n"
+            self.write(path, prefix + "#[deny(unused)]\n" + allow + item)
+            check_workspace(self.root)
+            for lint in ("deny", "forbid", "warn", "allow", "expect"):
+                with self.subTest(path=path, lint=lint):
+                    meta = f"{lint}(rust::unsafe_code)"
+                    attr = f"#[{meta}]\n" if lint == "deny" else f"#[cfg_attr(unix, {meta})]\n"
+                    self.write(path, prefix + (attr + allow if lint == "deny" else allow + attr) + item)
+                    self.reject(path, f"unapproved {lint}(unsafe_code)")
+            self.write(path, prefix + allow + item)
+
+    def test_macro_attribute_metavariables_fail_closed_only_when_risky(self):
+        for path, binder, attr in (
+            (CRANELIFT, "$level:ident", "$level(unsafe_code)"),
+            (CRANELIFT, "$meta:meta", "$meta"),
+            ("crates/ordinary/src/lib.rs", "$level:ident", "$level(rust::unsafe_code)"),
+        ):
+            with self.subTest(path=path, attr=attr):
+                self.write(path, f"macro_rules! attrs {{ ({binder}) => {{ #[{attr}] fn f() {{}} }}; }}")
+                self.reject(path, "unapproved macro-generated(unsafe_code)")
+            self.write(path, "")
+        self.write("crates/ordinary/src/lib.rs", "macro_rules! attrs { ($m:meta) => { #[$m] fn f() {} }; }")
+        check_workspace(self.root)
+
+    def test_deep_cfg_attr_is_checked_without_recursion(self):
+        path = "crates/ordinary/src/lib.rs"
+        start, end = "#[" + "cfg_attr(unix, " * 1100, ")" * 1100 + "]\nfn f() {}\n"
+        self.write(path, start + "inline" + end)
+        check_workspace(self.root)
+        self.write(path, start + "warn(rust::unsafe_code)" + end)
+        self.reject(path, "unapproved warn(unsafe_code)")
+
+    def test_cranelift_allow_must_be_on_private_invoke(self):
+        self.write(CRANELIFT, "#[allow(unsafe_code)]\nfn other() { unsafe {} }\n")
+        self.reject(CRANELIFT, "unapproved allow(unsafe_code)")
+
+    def test_comments_and_literals_do_not_read_as_code(self):
+        self.write("crates/ordinary/src/lib.rs", r'''
+// unsafe {} #[allow(unsafe_code)]
+/* outer /* nested */ #[expect(unsafe_code)] unsafe {} */
+fn ordinary<'a>(_: &'a str) {
+    let _ = "escaped \" unsafe {} #[allow(unsafe_code)]";
+    let _ = r###"unsafe {} "## #[allow(unsafe_code)]"###;
+    let _ = br#"unsafe { /*"#;
+    let _ = cr#"#[allow(unsafe_code)]"#;
+    let _ = b"unsafe {}";
+    let _ = c"unsafe {}";
+    let _ = '\u{27}';
+    let _ = b'\'';
+    let r#unsafe = ();
+    let caféunsafe = ();
+}
+''')
+        self.write("crates/ordinary/target/generated.rs", "unsafe {}\n")
+        check_workspace(self.root)
+
+    def test_rust_shebang_and_bare_cr_in_line_comments(self):
+        path = "crates/ordinary/src/lib.rs"
+        prefix = "#!/bin/unsafe --arg\n// still a comment\r unsafe {}\r\n"
+        self.write(path, prefix + "fn safe() {}\n")
+        check_workspace(self.root)
+        self.write(path, prefix + "fn stray() { unsafe {} }\n")
+        with self.assertRaisesRegex(ValueError, rf"^{re.escape(path)}:3: unsafe token"):
+            check_workspace(self.root)
+        # Whitespace and a normal comment don't turn an inner attribute into a shebang.
+        self.write(path, "#! /* gap */ [warn(unsafe_code)]\n")
+        self.reject(path, "unapproved warn(unsafe_code)")
+        self.write(path, "#!/*\nfn main() {}\n")
+        check_workspace(self.root)
+        self.write(path, "#!/*\nfn main() { unsafe {} }\n")
+        with self.assertRaisesRegex(ValueError, rf"^{re.escape(path)}:2: unsafe token"):
+            check_workspace(self.root)
+
+    def test_literal_suffix_is_not_an_unsafe_token(self):
+        path = "crates/ordinary/src/lib.rs"
+        suffixes = '''sink!("a"unsafe, b"a"unsafe, c"a"unsafe, r#"a"#unsafe,
+                         br#"a"#unsafe, cr#"a"#unsafe, 'a'unsafe, b'a'unsafe,
+                         0unsafe, 0x1unsafe, 1.2unsafe);\n'''
+        self.write(path, suffixes)
+        check_workspace(self.root)
+        self.write(path, suffixes + 'sink!("a" unsafe {});\n')
+        self.reject(path, "unsafe token outside an audited file")
+
+    def test_includes_and_relative_paths_scan_non_rs_targets_transitively(self):
+        path = "crates/ordinary/src/lib.rs"
+        target = "crates/ordinary/src/support/source.inc"
+        linked = "shared.inc"
+        for directive in (
+            'include!(r#"support/source.inc"#,);',
+            r'#[path = "support/\u{73}ource.inc"] mod support;',
+            '#[cfg_attr(unix, path = "support/source.inc")] mod support;',
+        ):
+            with self.subTest(directive=directive):
+                self.write(path, directive)
+                self.write(target, 'include!{"../../../../shared.inc"}')
+                self.write(linked, "fn harmless() {}\n")
+                check_workspace(self.root)
+                self.write(linked, "unsafe fn stray() {}\n")
+                self.reject(linked, "unsafe token outside an audited file")
+
+    def test_renamed_include_is_rejected_only_in_audited_crates(self):
+        alias = "use std::include as load;\n"
+        self.write("crates/ordinary/src/lib.rs", alias)
+        check_workspace(self.root)
+        for path in (CRANELIFT, "crates/ir-linux-adapter/src/machine.rs"):
+            with self.subTest(path=path):
+                self.write(path, alias.replace("include", "r#include") if path == CRANELIFT else alias)
+                self.reject(path, "audited crates require literal include! calls")
+            self.write(path, 'r#include!("safe.inc");\n')
+            self.write(str(Path(path).with_name("safe.inc")), "fn included() {}\n")
+            check_workspace(self.root)
+
+    def test_nested_path_uses_module_directories_and_restores_the_parent(self):
+        base = "crates/ordinary/src"
+        for filename, stem in (("lib.rs", ""), ("main.rs", ""), ("mod.rs", ""), ("foo.rs", "/foo")):
+            with self.subTest(filename=filename):
+                self.write(f"{base}/{filename}", """
+mod outer {
+    mod r#middle { #[path = "inner.inc"] mod inner; }
+    #[path = "sibling.inc"] mod sibling;
+}
+#[path = "flat.inc"] mod flat;
+""")
+                target = f"{base}{stem}/outer/middle/inner.inc"
+                self.write(f"{base}{stem}/outer/sibling.inc", "")
+                self.write(f"{base}/flat.inc", "")
+                self.write(target, "fn harmless() {}\n")
+                check_workspace(self.root)
+                self.write(target, "unsafe fn stray() {}\n")
+                self.reject(target, "unsafe token outside an audited file")
+                self.write(f"{base}/{filename}", "")
+
+    def test_inline_path_override_is_relative_to_the_enclosing_directory(self):
+        base = "crates/ordinary/src"
+        target = f"{base}/alternate/override/inner.inc"
+        self.write(f"{base}/foo.rs", """
+#[path = "alternate"]
+#[doc = "Inline module"]
+pub(crate) mod outer {
+    #[path = "override"]
+    mod nested { #[path = "inner.inc"] mod inner; }
+}
+""")
+        self.write(target, "fn harmless() {}\n")
+        check_workspace(self.root)
+        self.write(target, "unsafe fn stray() {}\n")
+        self.reject(target, "unsafe token outside an audited file")
+
+    def test_conditional_inline_path_checks_both_module_directories(self):
+        base = "crates/ordinary/src"
+        self.write(f"{base}/lib.rs", """
+#[cfg_attr(unix, path = "alternate")]
+mod outer { #[path = "inner.inc"] mod inner; }
+""")
+        for folder in ("outer", "alternate"):
+            self.write(f"{base}/{folder}/inner.inc", "")
+        check_workspace(self.root)
+        for folder in ("outer", "alternate"):
+            target = f"{base}/{folder}/inner.inc"
+            self.write(target, "unsafe fn stray() {}\n")
+            self.reject(target, "unsafe token outside an audited file")
+            self.write(target, "")
+
+    def test_source_reference_rejects_target_escape_missing_and_dynamic_paths(self):
+        path = CRANELIFT
+        self.write("crates/ir-cranelift/target/generated.inc", "fn harmless() {}\n")
+        for directive, message in (
+            ('#[path = "../target/generated.inc"] mod shadow;', "source path enters target/"),
+            ('include!("../target/generated.inc");', "source path enters target/"),
+            ('include!("../../../../outside.inc");', "source path escapes the workspace"),
+            ('#[path = "missing.inc"] mod shadow;', "source path is not a file"),
+            ('include!("missing.inc");', "source path is not a file"),
+            ('include!(concat!("a", ".inc"));', "expected a literal Rust source path"),
+            ('#[path = env!("GENERATED")] mod shadow;', "expected a literal Rust source path"),
+        ):
+            with self.subTest(directive=directive):
+                self.write(path, directive)
+                self.reject(path, message)
+
+    def test_custom_build_source_must_be_inside_member_and_scanned(self):
+        path = "crates/ordinary/Cargo.toml"
+
+        def build(value: str) -> None:
+            self.write(path, f'[package]\nname = "ordinary"\nbuild = {value}\n' + INHERITED_LINTS)
+
+        build('"build.inc"')
+        self.write("crates/ordinary/build.inc", "fn main() {}\n")
+        check_workspace(self.root)
+        self.write("crates/ordinary/build.inc", "fn main() { unsafe {} }\n")
+        self.reject("crates/ordinary/build.inc", "unsafe token outside an audited file")
+        self.write("crates/ordinary/target/build.inc", "fn main() {}\n")
+        self.write("build.inc", "fn main() {}\n")
+        for value, message in (
+            ('"target/build.inc"', "source path enters target/"),
+            ('"../../build.inc"', "package.build must stay inside the member"),
+            ('"missing.inc"', "source path is not a file"),
+            ("17", "package.build must be a source path"),
+        ):
+            with self.subTest(value=value):
+                build(value)
+                self.reject(path, message)
+        build("false")
+        check_workspace(self.root)
+        build("true")
+        check_workspace(self.root)  # No default build.rs yet.
+        default = "crates/ordinary/build.rs"
+        self.write(default, "include!(\"default.inc\");\n")
+        self.write("crates/ordinary/default.inc", "fn main() {}\n")
+        check_workspace(self.root)
+        self.write("crates/ordinary/default.inc", "unsafe fn stray() {}\n")
+        self.reject("crates/ordinary/default.inc", "unsafe token outside an audited file")
+
+    def test_explicit_cargo_targets_scan_non_rs_entry_points(self):
+        base = "crates/ordinary"
+        source = f"{base}/entry.inc"
+        for header in ("[lib]", "[[bin]]", "[[test]]", "[[example]]", "[[bench]]"):
+            with self.subTest(header=header):
+                self.member("ordinary", INHERITED_LINTS + f'{header}\nname = "entry"\npath = "entry.inc"\n')
+                self.write(source, 'mod nested { #[path = "inner.inc"] mod inner; }\n')
+                self.write(f"{base}/nested/inner.inc", "fn harmless() {}\n")
+                check_workspace(self.root)
+                self.write(f"{base}/nested/inner.inc", "unsafe fn stray() {}\n")
+                self.reject(f"{base}/nested/inner.inc", "unsafe token outside an audited file")
+
+    def test_explicit_target_paths_cannot_leave_the_member_or_point_to_unscanned_sources(self):
+        base = "crates/ordinary"
+        self.write("outside.inc", "fn harmless() {}\n")
+        self.write(f"{base}/target/entry.inc", "fn harmless() {}\n")
+        self.write(f"{base}/entry.inc", "fn harmless() {}\n")
+        (self.root / base / "symlink.inc").symlink_to("entry.inc")
+        for target, message in (
+            ("../../outside.inc", "lib.path must stay inside the member"),
+            ("../../../outside.inc", "source path escapes the workspace"),
+            ("target/entry.inc", "source path enters target/"),
+            ("missing.inc", "source path is not a file"),
+            ("symlink.inc", "symlink is not allowed"),
+        ):
+            with self.subTest(target=target):
+                self.member("ordinary", INHERITED_LINTS + f'[lib]\npath = "{target}"\n')
+                self.reject(f"{base}/Cargo.toml", message)
+
+    def test_symlinked_source_files_and_directories_are_rejected(self):
+        self.write("elsewhere/hidden.rs", "unsafe fn hidden() {}\n")
+        for suffix, target in (("shadow.rs", "elsewhere/hidden.rs"), ("shadow", "elsewhere")):
+            with self.subTest(suffix=suffix):
+                path = "crates/ordinary/" + suffix
+                link = self.root / path
+                link.symlink_to(self.root / target)
+                self.reject(path, "symlink is not allowed")
+                link.unlink()
+        check_workspace(self.root)
+
+    def test_inaccessible_source_directory_fails_closed(self):
+        error = PermissionError("cannot walk member sources")
+
+        def inaccessible(_member, *, onerror):
+            onerror(error)
+
+        with patch("tools.check_workspace_policy.os.walk", inaccessible):
+            with self.assertRaisesRegex(PermissionError, str(error)):
+                check_workspace(self.root)
+
+
+class FastGatePolicy(unittest.TestCase):
+    commands = (
+        "set -eu",
+        "python3 -B tools/check_workspace_policy.py",
+        "python3 -B -m unittest discover -s tools -p 'test_workspace_policy.py'",
+    )
+
+    def assert_policy_prelude(self, script: str) -> None:
+        lines = [line.strip() for line in script.splitlines() if not line.lstrip().startswith("#")]
+        first_cargo = next(i for i, line in enumerate(lines) if line.startswith("cargo "))
+        prelude = lines[:first_cargo]
+        for command in self.commands:
+            self.assertIn(command, prelude)
+        indexes = [prelude.index(command) for command in self.commands]
+        self.assertEqual(indexes, sorted(indexes))
+        through_policy = indexes[-1] + 1
+        self.assertNotRegex(
+            "\n".join(prelude),
+            r"(?m)(?:^|[;&|])\s*set\b[^\n]*(?:\+[A-Za-z]*[eu][A-Za-z]*\b|\+o\s+(?:errexit|nounset)\b)",
+        )
+        self.assertNotRegex("\n".join(prelude[:through_policy]), r"\|\||(?<!&)&(?!&)")
+        # Cleanup commands after the policy may use ||; a surrounding group may not.
+        self.assertNotRegex("\n".join(prelude[through_policy:]), r"(?m)^[})]\s*(?:\|\||&(?!&))")
+
+    def test_gate_runs_both_policy_checks_with_errexit_before_cargo(self):
+        gate = Path(__file__).resolve().with_name("fast_gate.sh")
+        self.assert_policy_prelude(gate.read_text(encoding="utf-8"))
+
+    def test_policy_prelude_rejects_errexit_bypasses(self):
+        strict, check, unit = self.commands
+        for bypass in (f"set +e\n{check}\n{unit}", f"set +u\n{check}\n{unit}",
+                       f"{check} || true\n{unit}", f"{check}\n{unit} &", f"{{\n{check}\n{unit}\n}} &"):
+            with self.subTest(bypass=bypass):
+                with self.assertRaises(AssertionError):
+                    self.assert_policy_prelude(f"{strict}\n{bypass}\ncargo test\n")
