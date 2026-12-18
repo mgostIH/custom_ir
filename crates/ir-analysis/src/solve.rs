@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
 
+use crate::error::{AFFINE_STAGE, AnalysisBudget, AnalysisError};
 use crate::fx::{FxHashMap, FxHashSet};
 use crate::model::{Affine, AffineKind, Field, Graph, Inferred, Node, Tag, Witnesses};
 
@@ -63,28 +64,23 @@ struct FieldWork {
 }
 
 impl FieldWork {
-    fn charge(&mut self, units: usize, stage: &str) -> Result<(), String> {
-        self.remaining = self.remaining.checked_sub(units).ok_or_else(|| {
-            format!("{stage} exceeds analysis field work budget ({} units)", self.limit)
-        })?;
+    fn charge(&mut self, units: usize, stage: &'static str) -> Result<(), AnalysisError> {
+        self.remaining = self.remaining.checked_sub(units)
+            .ok_or(AnalysisBudget::FieldWork { stage, limit: self.limit })?;
         Ok(())
     }
 }
 
-fn relation_space(rows: usize, limit: usize) -> Result<(), String> {
+fn relation_space(rows: usize, limit: usize) -> Result<(), AnalysisError> {
     if rows > limit {
-        return Err(format!(
-            "field closure exceeds analysis relation budget ({limit} live rows)"
-        ));
+        return Err(AnalysisBudget::FieldRelation { limit }.into());
     }
     Ok(())
 }
 
-fn projection_space(rows: usize, limit: usize) -> Result<(), String> {
+fn projection_space(rows: usize, limit: usize) -> Result<(), AnalysisError> {
     if rows > limit {
-        return Err(format!(
-            "affine field projection exceeds analysis observation budget ({limit} rows)"
-        ));
+        return Err(AnalysisBudget::AffineObservation { limit }.into());
     }
     Ok(())
 }
@@ -113,19 +109,20 @@ impl Saturation<'_> {
 /// Saturate the graph, returning one sketch per input node. Edges refer to those same
 /// nodes, so recursive shapes remain finite. Scalar evidence is not checked for consistency.
 pub fn solve(g: &Graph) -> Result<Vec<Inferred>, String> {
-    Ok(saturate(g)?.types)
+    saturate(g).map(|solved| solved.types).map_err(|error| error.to_string())
 }
 
 /// Materialize a particular field view. Scalar and variance facts do not depend on it.
 pub fn solve_view(g: &Graph, view: FieldView) -> Result<Vec<Inferred>, String> {
-    Ok(solve_with(g, FieldLimits { view, ..FIELD_LIMITS }, None)?.types)
+    solve_with(g, FieldLimits { view, ..FIELD_LIMITS }, None)
+        .map(|solved| solved.types).map_err(|error| error.to_string())
 }
 
-pub(crate) fn saturate(g: &Graph) -> Result<Saturation<'_>, String> {
+pub(crate) fn saturate(g: &Graph) -> Result<Saturation<'_>, AnalysisError> {
     saturate_profiled(g, None)
 }
 
-pub(crate) fn saturate_profiled<'g>(g: &'g Graph, phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, String> {
+pub(crate) fn saturate_profiled<'g>(g: &'g Graph, phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, AnalysisError> {
     solve_with(g, FIELD_LIMITS, phases)
 }
 
@@ -142,21 +139,21 @@ pub(crate) fn saturate_profiled<'g>(g: &'g Graph, phases: Option<&mut KernelPhas
 /// offsets reached only through two or more displacing steps inside such a cycle are
 /// omitted. Widened demands are memoized independently of their path, so the work
 /// is polynomial in the graph.
-pub(crate) fn saturate_widened_profiled<'g>(g: &'g Graph, phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, String> {
+pub(crate) fn saturate_widened_profiled<'g>(g: &'g Graph, phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, AnalysisError> {
     solve_with(g, FieldLimits { widen_general: true, ..FIELD_LIMITS }, phases)
 }
 
 #[cfg(test)]
-pub(crate) fn saturate_with_work_budget(g: &Graph, work: usize) -> Result<Saturation<'_>, String> {
+pub(crate) fn saturate_with_work_budget(g: &Graph, work: usize) -> Result<Saturation<'_>, AnalysisError> {
     solve_with(g, FieldLimits { work, ..FIELD_LIMITS }, None)
 }
 
 #[cfg(test)]
-fn saturate_with_limits(g: &Graph, limits: FieldLimits) -> Result<Saturation<'_>, String> {
+fn saturate_with_limits(g: &Graph, limits: FieldLimits) -> Result<Saturation<'_>, AnalysisError> {
     solve_with(g, limits, None)
 }
 
-fn solve_with<'g>(g: &'g Graph, limits: FieldLimits, mut phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, String> {
+fn solve_with<'g>(g: &'g Graph, limits: FieldLimits, mut phases: Option<&mut KernelPhases>) -> Result<Saturation<'g>, AnalysisError> {
     validate(g)?;
     let mut subtypes = Cow::Borrowed(&g.subtypes);
     add_affine_identities(&g.affines, &mut subtypes);
@@ -170,7 +167,7 @@ fn solve_with<'g>(g: &'g Graph, limits: FieldLimits, mut phases: Option<&mut Ker
     // exact pass never allocates sketches that its widened retry cannot use.
     let mut types = Vec::new();
     types.try_reserve_exact(nodes)
-        .map_err(|error| format!("allocating sketches for {nodes} nodes: {error}"))?;
+        .map_err(|error| AnalysisError::Internal(format!("allocating sketches for {nodes} nodes: {error}")))?;
     // Hubs carry no final sketch; they relay shape and evidence while solving.
     types.resize_with(nodes, Inferred::default);
     if let Some(projected) = projected {
@@ -189,7 +186,7 @@ fn saturate_fields(
     subtypes: &mut Cow<'_, Subtypes>,
     limits: FieldLimits,
     mut phases: Option<&mut KernelPhases>,
-) -> Result<(Projected, usize), String> {
+) -> Result<(Projected, usize), AnalysisError> {
     let mut work = FieldWork {
         limit: limits.work,
         remaining: limits.work,
@@ -257,7 +254,7 @@ fn saturate_fields(
 /// nodes, but would still join weak components (shape groups, scheme liveness).
 /// An edge is kept iff its source is a graph node or a hub some graph node
 /// reaches, and its destination is a graph node or a hub reaching one.
-fn prune_hubs(subtypes: &mut Cow<'_, Subtypes>, original: usize, nodes: usize, work: &mut FieldWork) -> Result<(), String> {
+fn prune_hubs(subtypes: &mut Cow<'_, Subtypes>, original: usize, nodes: usize, work: &mut FieldWork) -> Result<(), AnalysisError> {
     if nodes == original {
         return Ok(());
     }
@@ -304,7 +301,7 @@ fn project_fields(
     subtypes: &Subtypes,
     limits: FieldLimits,
     work: &mut FieldWork,
-) -> Result<Projected, String> {
+) -> Result<Projected, AnalysisError> {
     let graph = AddressGraph::new(g, subtypes, work)?;
     graph.project(graph.observations.iter().copied(), limits, &mut ProjectionScratch::default(), work)
 }
@@ -388,7 +385,7 @@ impl Projected {
         db: &mut closure::Closure,
         limits: FieldLimits,
         work: &mut FieldWork,
-    ) -> Result<(), String> {
+    ) -> Result<(), AnalysisError> {
         let mut rows = self.direct.len() + self.inherited.len() + self.sketches.len();
         for (old, new, relation) in [
             (&mut self.direct, next.direct, Some(true)),
@@ -635,7 +632,6 @@ enum Cycle {
     General,
 }
 
-const AFFINE_STAGE: &str = "affine field projection";
 const OUTSIDE: usize = usize::MAX;
 const DIRTY: usize = usize::MAX - 1;
 
@@ -676,7 +672,7 @@ struct ProjectionScratch {
 }
 
 impl<'a> AddressGraph<'a> {
-    fn new(g: &'a Graph, subtypes: &Subtypes, work: &mut FieldWork) -> Result<Self, String> {
+    fn new(g: &'a Graph, subtypes: &Subtypes, work: &mut FieldWork) -> Result<Self, AnalysisError> {
         work.charge(
             g.count
                 .saturating_add(subtypes.len())
@@ -710,7 +706,7 @@ impl<'a> AddressGraph<'a> {
         Ok(graph)
     }
 
-    fn add_subtypes(&mut self, fresh: &Subtypes, work: &mut FieldWork) -> Result<(), String> {
+    fn add_subtypes(&mut self, fresh: &Subtypes, work: &mut FieldWork) -> Result<(), AnalysisError> {
         work.charge(fresh.len(), AFFINE_STAGE)?;
         self.finished.clear();
         // Closure hubs enter the graph with the first edge that names them.
@@ -755,7 +751,7 @@ impl<'a> AddressGraph<'a> {
         self.classify(work)
     }
 
-    fn mark_descendants(&mut self, seed: Node, work: &mut FieldWork) -> Result<(), String> {
+    fn mark_descendants(&mut self, seed: Node, work: &mut FieldWork) -> Result<(), AnalysisError> {
         if self.component[seed.0] == DIRTY {
             return Ok(());
         }
@@ -774,14 +770,14 @@ impl<'a> AddressGraph<'a> {
         Ok(())
     }
 
-    fn mark(&mut self, node: Node, work: &mut FieldWork) -> Result<(), String> {
+    fn mark(&mut self, node: Node, work: &mut FieldWork) -> Result<(), AnalysisError> {
         work.charge(1usize.saturating_add(self.edges[node.0].forward.len()), AFFINE_STAGE)?;
         self.component[node.0] = DIRTY;
         self.pending.push((node, 0));
         Ok(())
     }
 
-    fn classify(&mut self, work: &mut FieldWork) -> Result<(), String> {
+    fn classify(&mut self, work: &mut FieldWork) -> Result<(), AnalysisError> {
         // Kosaraju's second pass, restricted to the changed part of the graph.
         // Using original node ids for component ids lets unaffected SCCs keep
         // their classifications even when the dirty SCCs merge.
@@ -830,7 +826,7 @@ impl<'a> AddressGraph<'a> {
         limits: FieldLimits,
         scratch: &mut ProjectionScratch,
         work: &mut FieldWork,
-    ) -> Result<Projected, String> {
+    ) -> Result<Projected, AnalysisError> {
         let observations = self.finished.iter().filter(|n| n.0 < self.original).flat_map(|n| {
             self.observations[self.observation_offsets[n.0]..self.observation_offsets[n.0 + 1]].iter().copied()
         });
@@ -843,7 +839,7 @@ impl<'a> AddressGraph<'a> {
         limits: FieldLimits,
         scratch: &mut ProjectionScratch,
         work: &mut FieldWork,
-    ) -> Result<Projected, String> {
+    ) -> Result<Projected, AnalysisError> {
         // Acyclic joins can also have exponentially many candidate offsets. Fail
         // explicitly on such inputs rather than conflating independent paths.
         const MAX_DEMANDS: u32 = 1_000_000;
@@ -968,7 +964,7 @@ impl<'a> AddressGraph<'a> {
                     }
                     remaining = remaining
                         .checked_sub(1)
-                        .ok_or("affine field projection exceeds analysis state budget")?;
+                        .ok_or(AnalysisBudget::AffineState)?;
                     work.charge(self.edges[next.node()].backward.len(), AFFINE_STAGE)?;
                     if track_path && self.cycles[there] == Cycle::General && !closed {
                         on_path[step.to.0] = Some(pending.len());
@@ -1017,7 +1013,7 @@ impl<'a> AddressGraph<'a> {
         frame: &mut Frame,
         hub_preds: &mut FxHashMap<usize, Vec<Node>>,
         work: &mut FieldWork,
-    ) -> Result<Option<Step<'a>>, String> {
+    ) -> Result<Option<Step<'a>>, AnalysisError> {
         let at = frame.demand.node();
         let edges = &self.edges[at];
         let direct = &edges.backward;
@@ -1068,7 +1064,7 @@ impl<'a> AddressGraph<'a> {
     /// deduplicated. A path from `at` back to itself stands for no pair: explicit
     /// variance never relates a node to itself. Each hub is queued once and
     /// charged for its edges, so the walk is linear in the hub edges it reads.
-    fn through_hubs(&self, at: usize, work: &mut FieldWork) -> Result<Vec<Node>, String> {
+    fn through_hubs(&self, at: usize, work: &mut FieldWork) -> Result<Vec<Node>, AnalysisError> {
         let mut found = Vec::new();
         let mut seen = FxHashSet::default();
         let mut pending: Vec<Node> = self.edges[at].backward.iter().map(|step| step.to)
@@ -1093,12 +1089,12 @@ impl<'a> AddressGraph<'a> {
     }
 }
 
-fn validate(g: &Graph) -> Result<(), String> {
+fn validate(g: &Graph) -> Result<(), AnalysisError> {
     let check = |Node(id)| {
         if id < g.count {
             Ok(())
         } else {
-            Err(format!("graph node {id} is outside 0..{}", g.count))
+            Err(AnalysisError::Internal(format!("graph node {id} is outside 0..{}", g.count)))
         }
     };
     for &(sub, sup) in &g.subtypes {
@@ -1113,7 +1109,7 @@ fn validate(g: &Graph) -> Result<(), String> {
         check(a.base)?;
         check(a.result)?;
         if a.width.bits() > 64 || (a.kind == AffineKind::Alignment && a.delta != 0) {
-            return Err(format!("invalid affine displacement: {a:?}"));
+            return Err(AnalysisError::Internal(format!("invalid affine displacement: {a:?}")));
         }
     }
     for &(node, _) in g.requires.iter().chain(&g.produces) {
@@ -1130,12 +1126,12 @@ fn validate(g: &Graph) -> Result<(), String> {
         check(narrow)?;
         check(wide)?;
         if !matches!(tag, Tag::Signed | Tag::Unsigned) {
-            return Err(format!("invalid extension tag: {tag:?}"));
+            return Err(AnalysisError::Internal(format!("invalid extension tag: {tag:?}")));
         }
     }
     i64::try_from(g.count)
         .map(|_| ())
-        .map_err(|_| format!("too many graph nodes: {}", g.count))
+        .map_err(|_| AnalysisError::Internal(format!("too many graph nodes: {}", g.count)))
 }
 
 #[cfg(test)]
@@ -1160,12 +1156,12 @@ mod tests {
     fn check_budget(g: &Graph, limits: FieldLimits, diagnostic: &str) {
         match saturate_with_limits(g, limits) {
             Ok(_) => panic!("expected {diagnostic}"),
-            Err(error) => assert!(error.contains(diagnostic), "{error}"),
+            Err(error) => assert!(error.to_string().contains(diagnostic), "{error}"),
         }
     }
 
     #[test]
-    fn variance_preflights_the_store_load_join_but_not_disjoint_pairs() -> Result<(), String> {
+    fn variance_preflights_the_store_load_join_but_not_disjoint_pairs() -> Result<(), AnalysisError> {
         let limits = FieldLimits {
             relation_rows: 256,
             ..FIELD_LIMITS
@@ -1242,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn affine_projection_bounds_terminal_fanout() -> Result<(), String> {
+    fn affine_projection_bounds_terminal_fanout() -> Result<(), AnalysisError> {
         let mut g = Graph::default();
         let [address, target] = std::array::from_fn(|_| g.fresh());
         let bases: [Node; 12] = std::array::from_fn(|_| g.fresh());
@@ -1281,7 +1277,7 @@ mod tests {
     /// factorially many simple paths: exact projection runs out of work, while the
     /// widened fallback walks each first step once and keeps the one-step rows.
     #[test]
-    fn widened_projection_bounds_dense_shifting_cycles() -> Result<(), String> {
+    fn widened_projection_bounds_dense_shifting_cycles() -> Result<(), AnalysisError> {
         let mut g = Graph::default();
         let target = g.fresh();
         let nodes: [Node; 10] = std::array::from_fn(|_| g.fresh());
@@ -1302,7 +1298,7 @@ mod tests {
     }
 
     #[test]
-    fn shape_budget_counts_distinct_shared_targets_and_retained_witnesses() -> Result<(), String> {
+    fn shape_budget_counts_distinct_shared_targets_and_retained_witnesses() -> Result<(), AnalysisError> {
         let mut g = Graph::default();
         let [a, b, unwitnessed, target] = std::array::from_fn(|_| g.fresh());
         let missing: [Node; 16] = std::array::from_fn(|_| g.fresh());
@@ -1362,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn shape_budget_counts_projection_duplicates_after_capping_origins() -> Result<(), String> {
+    fn shape_budget_counts_projection_duplicates_after_capping_origins() -> Result<(), AnalysisError> {
         let mut g = Graph::default();
         let [base, derived, alias, target] = std::array::from_fn(|_| g.fresh());
         let raw = load(8);

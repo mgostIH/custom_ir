@@ -456,7 +456,7 @@ fn analyze_fixture(
         imports, wanted: &functions.keys().copied().collect(), exports: &mut exports, code: Some(&code),
         times: &mut Default::default(), frame_contract: Default::default(), guard: None,
         counts: &mut Default::default(), footprint_only: false,
-    })?;
+    }).map_err(|error| error.to_string())?;
     Ok((analysis, exports))
 }
 

@@ -1,6 +1,6 @@
 use super::components;
 use crate::{
-    Signature,
+    AnalysisBudget, AnalysisError, Signature,
     model::{Affine, AffineKind, Claim, Field, Graph, Node, Tag, TransferSites, Witnesses},
     solve::{Disjoint, Saturation},
 };
@@ -63,7 +63,7 @@ impl PackedGraph {
             .ok().map(|i| &self.field_origins[i].1)
     }
 
-    pub(super) fn append_to(&self, g: &mut Graph, limit: usize) -> Result<usize, String> {
+    pub(super) fn append_to(&self, g: &mut Graph, limit: usize) -> Result<usize, AnalysisError> {
         let offset = super::reserve_nodes(g, self.count, limit)?;
         let v = |n: Node| super::rebase(n, offset);
         g.subtypes.extend(self.subtypes.iter().map(|&(a, b)| (v(a), v(b))));
@@ -88,7 +88,7 @@ pub(super) fn project(
     interface: &Signature,
     width: impl Fn(Node) -> Option<Width>,
     limit: usize,
-) -> Result<Summary, String> {
+) -> Result<Summary, AnalysisError> {
     // Machine call sites can only bind ABI registers. Explicit SSA parameters and
     // returns are still exposed on Analysis::signatures for the original function.
     let roots: BTreeSet<_> = interface
@@ -202,19 +202,19 @@ pub(super) fn project(
     let map = |n: Node| {
         ports[n.0]
             .map(|p| colors[p.0])
-            .ok_or("missing interface port")
+            .ok_or_else(|| AnalysisError::Internal("missing interface port".into()))
     };
     let signature = Signature {
         inputs: interface
             .inputs
             .iter()
             .map(|(&r, &n)| Ok((r, map(n)?)))
-            .collect::<Result<_, String>>()?,
+            .collect::<Result<_, AnalysisError>>()?,
         outputs: interface
             .outputs
             .iter()
             .map(|(&r, &n)| Ok((r, map(n)?)))
-            .collect::<Result<_, String>>()?,
+            .collect::<Result<_, AnalysisError>>()?,
         ..Signature::default()
     };
     let mut graph = remap(out, &colors);
@@ -328,7 +328,7 @@ fn project_subtypes(
     ports: &[Option<Node>],
     out: &mut Graph,
     limit: usize,
-) -> Result<(), String> {
+) -> Result<(), AnalysisError> {
     project_subtypes_within(g, ports, out, limit, PROJECTION_STEPS)
 }
 
@@ -338,11 +338,11 @@ fn project_subtypes_within(
     out: &mut Graph,
     limit: usize,
     steps: usize,
-) -> Result<(), String> {
+) -> Result<(), AnalysisError> {
     let mut remaining = steps;
     let mut charge = |n| {
-        remaining = remaining.checked_sub(n).ok_or("type summary projection exceeds analysis work budget")?;
-        Ok::<(), String>(())
+        remaining = remaining.checked_sub(n).ok_or(AnalysisBudget::SummaryWork)?;
+        Ok::<(), AnalysisBudget>(())
     };
     let mut reverse = vec![Neighbors::default(); g.count];
     let mut weak = Disjoint::new(g.count);
@@ -485,9 +485,9 @@ impl Neighbors {
     }
 }
 
-fn fresh(g: &mut Graph, limit: usize) -> Result<Node, String> {
+fn fresh(g: &mut Graph, limit: usize) -> Result<Node, AnalysisError> {
     if g.count >= limit {
-        return Err("type summary exceeds analysis node budget".into());
+        return Err(AnalysisBudget::SummaryNode.into());
     }
     Ok(g.fresh())
 }
@@ -656,7 +656,7 @@ mod tests {
     use ir_core::ast::RegId;
 
     #[test]
-    fn projected_bounds_preserve_variance_without_using_shape_as_a_flow() -> Result<(), String> {
+    fn projected_bounds_preserve_variance_without_using_shape_as_a_flow() -> Result<(), Box<dyn std::error::Error>> {
         for common_subtype in [false, true] {
             let mut raw = Graph::default();
             let a = raw.fresh();
@@ -715,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_transit_hub_between_many_ports() -> Result<(), String> {
+    fn keeps_a_transit_hub_between_many_ports() -> Result<(), Box<dyn std::error::Error>> {
         const SIDE: usize = 40;
         let mut g = Graph::default();
         let v = g.fresh();

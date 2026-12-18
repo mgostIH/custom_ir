@@ -545,6 +545,7 @@ impl<'m> PreparedModule<'m> {
         let bound = self.summary.as_ref().map(|log| log.bound);
         crate::module::analyze_for_report(&self.functions, abi, limit, &self.provenance, frame,
             (bound.is_some() || !image.is_empty()).then_some(&image), bound)
+            .map_err(|error| error.to_string())
     }
 
     fn analyze_with_image(
@@ -565,7 +566,7 @@ impl<'m> PreparedModule<'m> {
                 log.bound,
             )
         } else {
-            crate::module::analyze(
+            crate::module::analyze_with_error(
                 &self.functions,
                 abi,
                 limit,
@@ -573,6 +574,7 @@ impl<'m> PreparedModule<'m> {
                 frame,
                 (!image.is_empty()).then_some(image),
             )
+            .map_err(|error| error.to_string())
         }
     }
 

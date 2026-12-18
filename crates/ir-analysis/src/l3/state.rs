@@ -81,6 +81,7 @@ pub fn analyze(
     bound: &BoundSummaries,
 ) -> Result<Analysis, String> {
     module::analyze_stateful(functions, abi, limit, provenance, frame, readonly, bound)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) type Sites = BTreeMap<Address, BTreeMap<BlockId, StatefulCall>>;

@@ -235,7 +235,7 @@ fn observe(g: &mut Graph, at: Node, offset: i64, target: Node, witness: Option<u
 }
 
 /// Production rows, bucketed the way `Projected` stores them.
-fn production(g: &Graph, limits: FieldLimits) -> Result<Projected, String> {
+fn production(g: &Graph, limits: FieldLimits) -> Result<Projected, crate::AnalysisError> {
     let mut work = FieldWork { limit: limits.work, remaining: limits.work };
     project_fields(g, &g.subtypes, limits, &mut work)
 }
@@ -252,7 +252,8 @@ fn bucket(rows: &Rows, kinds: &[Kind]) -> BTreeMap<Observation, Witnesses> {
 
 fn agree_in(g: &Graph, case: &str, widen: bool) -> Result<Rows, String> {
     let (expected, _) = Reference::new(g).project(widen);
-    let actual = production(g, FieldLimits { widen_general: widen, ..FIELD_LIMITS })?;
+    let actual = production(g, FieldLimits { widen_general: widen, ..FIELD_LIMITS })
+        .map_err(|error| error.to_string())?;
     assert_eq!(actual.direct, bucket(&expected, &[Kind::Direct]), "{case}: direct rows");
     assert_eq!(actual.inherited, bucket(&expected, &[Kind::Inherited]), "{case}: inherited rows");
     assert_eq!(actual.sketches, bucket(&expected, &[Kind::Aligned, Kind::Logical]), "{case}: sketch rows");

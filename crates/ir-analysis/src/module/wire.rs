@@ -163,7 +163,7 @@ mod tests {
         let mut loads = Vec::new();
         let field = Field { access: AccessKind::Load, offset: 4, width: Width::B32, big_endian: false };
         for insert_store in [true, false] {
-            let offset = linked.constraints.graph.append_to(&mut region, 100)?;
+            let offset = linked.constraints.graph.append_to(&mut region, 100).map_err(|error| error.to_string())?;
             let a = Node(a.0 + offset);
             let b = Node(b.0 + offset);
             let load = region.fresh();

@@ -14,7 +14,7 @@ use ir_core::{
 use ir_passes::ReadOnlyImage;
 
 use crate::{
-    Analysis, CallInfo, ConstantAccess, ImmutableLiteral, Node, Signature, StridedAccess, frame,
+    Analysis, AnalysisError, CallInfo, ConstantAccess, ImmutableLiteral, Node, Signature, StridedAccess, frame,
     module, value,
 };
 
@@ -51,7 +51,7 @@ pub enum BodyError {
     DuplicateBody { address: Address },
     BodyMismatch { expected: BodyId, actual: BodyId },
     MissingBody { address: Address },
-    Analysis(String),
+    Analysis(AnalysisError),
 }
 
 impl fmt::Display for BodyError {
@@ -84,12 +84,12 @@ impl std::error::Error for BodyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Verify(err) => Some(err),
+            Self::Analysis(err) => Some(err),
             Self::InvalidProvenanceSite { .. }
             | Self::InvalidCanonicalMap { .. }
             | Self::DuplicateBody { .. }
             | Self::BodyMismatch { .. }
-            | Self::MissingBody { .. }
-            | Self::Analysis(_) => None,
+            | Self::MissingBody { .. } => None,
         }
     }
 }
@@ -399,7 +399,8 @@ impl AnalyzedModule {
                 Entry::Occupied(_) => return Err(BodyError::DuplicateBody { address }),
             }
         }
-        let image = ReadOnlyImage::new(readonly).map_err(BodyError::Analysis)?;
+        let image = ReadOnlyImage::new(readonly)
+            .map_err(|error| BodyError::Analysis(AnalysisError::Internal(error)))?;
         let image = (!image.is_empty()).then_some(&image);
         let analysis =
             module::analyze_canonical(&by_address, abi, max_nodes, frame_contract, image)

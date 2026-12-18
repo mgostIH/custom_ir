@@ -990,7 +990,7 @@ fn a_declared_range_is_one_bounded_region() -> Result<(), String> {
 }
 
 #[test]
-fn guarded_select_fields_are_instantiated_only_at_proved_calls() -> Result<(), String> {
+fn guarded_select_fields_are_instantiated_only_at_proved_calls() -> Result<(), Box<dyn std::error::Error>> {
     use ir_analysis::{
         AccessKind, Field,
         effects::{DelegationLimits, Transfers, summarize_region_with_variants},

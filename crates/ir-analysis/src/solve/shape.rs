@@ -1,5 +1,6 @@
 use super::{FieldView, Projected, Subtypes};
 use crate::{
+    AnalysisBudget, AnalysisError,
     model::{Field, Graph, Inferred, Node, SketchFields, Tag, Witnesses},
     module::components::{Adjacency, try_for_each_callee_first},
 };
@@ -18,13 +19,9 @@ struct ShapeBudget {
 }
 
 impl ShapeBudget {
-    fn charge(&mut self, slots: usize) -> Result<(), String> {
-        self.remaining = self.remaining.checked_sub(slots).ok_or_else(|| {
-            format!(
-                "field sketch materialization exceeds analysis shape budget ({} target and provenance slots)",
-                self.limit
-            )
-        })?;
+    fn charge(&mut self, slots: usize) -> Result<(), AnalysisError> {
+        self.remaining = self.remaining.checked_sub(slots)
+            .ok_or(AnalysisBudget::FieldShape { limit: self.limit })?;
         Ok(())
     }
 
@@ -34,7 +31,7 @@ impl ShapeBudget {
         field: Field,
         target: Node,
         origins: Option<&Witnesses>,
-    ) -> Result<(), String> {
+    ) -> Result<(), AnalysisError> {
         let target_slots = usize::from(fields.targets.entry(field).or_default().insert(target));
         if let Some(origins) = origins.filter(|set| !set.is_empty()) {
             match fields.origins.entry((field, target)) {
@@ -62,7 +59,7 @@ pub(super) fn record(
     types: &mut [Inferred],
     limit: usize,
     view: FieldView,
-) -> Result<(), String> {
+) -> Result<(), AnalysisError> {
     let mut budget = ShapeBudget {
         limit,
         remaining: limit,
@@ -180,7 +177,7 @@ pub(super) fn record(
 /// Collapse mutual subtyping first; then every component's supertype sets are
 /// final before it is visited. A transit node with one contributing successor
 /// shares that successor's set instead of copying it at every step of a chain.
-fn required(subtypes: &Subtypes, types: &mut [Inferred], budget: &mut ShapeBudget) -> Result<(), String> {
+fn required(subtypes: &Subtypes, types: &mut [Inferred], budget: &mut ShapeBudget) -> Result<(), AnalysisError> {
     for ty in &mut *types {
         ty.additive_fields = true;
     }
@@ -235,7 +232,7 @@ fn sketch_slots(fields: &SketchFields) -> usize {
 fn merge_required(
     sources: &mut Vec<(Arc<SketchFields>, usize)>,
     budget: &mut ShapeBudget,
-) -> Result<SketchFields, String> {
+) -> Result<SketchFields, AnalysisError> {
     // Clone the largest tree directly rather than reinserting every entry.
     let (largest, _) = sources
         .iter()

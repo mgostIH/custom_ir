@@ -1,7 +1,7 @@
 //! Materialize one component and analyze its resident bodies.
 use super::*;
 use catalog::diagnostic_message;
-use ir_analysis::{discover::DiagnosticKind, module};
+use ir_analysis::{AnalysisBudget, AnalysisError, discover::DiagnosticKind, module};
 use std::ops::{Index, IndexMut};
 
 /// One component's catalog entries, out of the shared slots while it is analyzed.
@@ -236,7 +236,7 @@ impl Context<'_, '_, '_, '_> {
                 // Keep the existing singleton retries for combined node pressure:
                 // they can recover complete types for individual SCC members.
                 Err(error) if module::region_type_budget(&error)
-                    && (members.len() == 1 || error != "type constraints exceed analysis node budget") =>
+                    && (members.len() == 1 || !matches!(error, AnalysisError::Budget(AnalysisBudget::TypeConstraintNode))) =>
                 {
                     (specialization.used, specialization.fallback, _) = selection_counts;
                     specialization.witnesses.truncate(selection_counts.2);
@@ -246,7 +246,8 @@ impl Context<'_, '_, '_, '_> {
                     analysis_times.widened_regions.clear();
                     analysis_times.reduced_summaries.clear();
                     analysis_times.withheld_summaries.clear();
-                    let analysis = analyze_types(true, &mut analysis_times, &mut *specialization, &mut attempt_exports)?;
+                    let analysis = analyze_types(true, &mut analysis_times, &mut *specialization, &mut attempt_exports)
+                        .map_err(|error| error.to_string())?;
                     analysis_times.partial_regions.extend(fs.keys().copied());
                     type_budget = Some(format!("partial types: {error}; type constraints omitted"));
                     Ok(analysis)
@@ -255,7 +256,7 @@ impl Context<'_, '_, '_, '_> {
             };
             specialization.uses.clear();
             schedule::lock(peaks).sample("type_region", Some(addresses[members[0]]), members.len());
-            let mut analysis = analysis?;
+            let mut analysis = analysis.map_err(|error| error.to_string())?;
             profile.largest_nodes = profile.largest_nodes.max(analysis.constraints.count);
             region_nodes = Some(analysis.constraints.count);
             let start = Instant::now();

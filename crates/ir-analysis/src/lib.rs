@@ -18,6 +18,7 @@ pub mod body;
 pub mod codeptr;
 pub mod discover;
 pub mod effects;
+pub mod error;
 mod fx;
 pub mod extract;
 pub mod frame;
@@ -40,6 +41,7 @@ pub mod timing;
 pub mod value;
 pub mod view;
 pub use body::{AnalyzedBody, AnalyzedModule, BodyError, BodyId, CanonicalBody, CanonicalMap};
+pub use error::{AnalysisBudget, AnalysisError};
 pub use literal::ImmutableLiteral;
 pub use model::{
     AccessKind, Claim, ConstantAccess, Direction, Field, Graph, Inferred, Node, Origin, Strength,
@@ -242,7 +244,8 @@ pub fn analyze_with_readonly(
 ) -> Result<Analysis, String> {
     let image = ReadOnlyImage::new(readonly)?;
     let image = (!image.is_empty()).then_some(&image);
-    module::analyze(functions, abi, max_nodes, provenance, frame_contract, image)
+    module::analyze_with_error(functions, abi, max_nodes, provenance, frame_contract, image)
+        .map_err(|error| error.to_string())
 }
 
 /// Analyze verified canonical bodies and retain ownership of them alongside the facts.

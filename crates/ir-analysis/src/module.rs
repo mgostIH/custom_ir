@@ -1,5 +1,5 @@
 use crate::{
-    Analysis, CallInfo, Signature,
+    Analysis, AnalysisBudget, AnalysisError, CallInfo, Signature,
     body::CanonicalBody,
     extract::{Interface, destination, extract, interfaces},
     frame,
@@ -12,7 +12,7 @@ use crate::{
     timing::{KernelPhases, Timer},
 };
 use arch_common::Abi;
-use ir_core::{ast::{BlockId, Function, Op, RegId, Term, TrapReason, Width}, provenance::{Address, Provenance}, verify::verify};
+use ir_core::{ast::{BlockId, Function, Op, RegId, Term, TrapReason, Width}, provenance::{Address, Provenance}, verified::VerifiedFunction};
 use ir_passes::ReadOnlyImage;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -73,13 +73,13 @@ fn remap_signature(s: &Signature, map: impl Fn(Node) -> Node) -> Signature {
     }
 }
 
-fn reserve_nodes(g: &mut Graph, count: usize, limit: usize) -> Result<usize, String> {
+fn reserve_nodes(g: &mut Graph, count: usize, limit: usize) -> Result<usize, AnalysisError> {
     let offset = g.count;
-    g.count = offset.checked_add(count).filter(|&n| n <= limit).ok_or("type constraints exceed analysis node budget")?;
+    g.count = offset.checked_add(count).filter(|&n| n <= limit).ok_or(AnalysisBudget::TypeConstraintNode)?;
     Ok(offset)
 }
 
-fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, String> {
+fn append(g: &mut Graph, source: &Graph, limit: usize) -> Result<usize, AnalysisError> {
     let offset = reserve_nodes(g, source.count, limit)?;
     let v = |n| rebase(n, offset);
     g.subtypes
@@ -358,7 +358,7 @@ fn reduced_summary(
     limit: usize,
     max: usize,
     already_omitted: &[usize],
-) -> Result<Option<summary::Summary>, String> {
+) -> Result<Option<summary::Summary>, AnalysisError> {
     for (graph, _) in omission_levels(region, instances, max, already_omitted) {
         let Some(solved) = field_budget_retry(solve::saturate(&graph))? else { continue; };
         let mut summary = match summary::project(&graph, &solved, interface, &width, limit) {
@@ -374,26 +374,21 @@ fn reduced_summary(
     Ok(None)
 }
 
-fn is_field_budget(error: &str) -> bool {
-    error.contains(" exceeds analysis field work budget (")
-        || error.starts_with("field closure exceeds analysis relation budget (")
-        || error.starts_with("affine field projection exceeds analysis observation budget (")
-        || error == "affine field projection exceeds analysis state budget"
-        || error.starts_with("field sketch materialization exceeds analysis shape budget (")
+fn is_field_budget(error: &AnalysisError) -> bool {
+    matches!(error, AnalysisError::Budget(budget) if budget.is_field_budget())
 }
 
-fn is_summary_budget(error: &str) -> bool {
-    is_field_budget(error) || matches!(error,
-        "type summary projection exceeds analysis work budget" | "type summary exceeds analysis node budget")
+fn is_summary_budget(error: &AnalysisError) -> bool {
+    matches!(error, AnalysisError::Budget(budget) if budget.is_summary_budget())
 }
 
 /// Whether only the region's type constraints exhausted a budget. A caller
 /// may retry without solving types, but must not suppress other analysis errors.
-pub fn region_type_budget(error: &str) -> bool {
-    error == "type constraints exceed analysis node budget" || is_summary_budget(error)
+pub fn region_type_budget(error: &AnalysisError) -> bool {
+    matches!(error, AnalysisError::Budget(budget) if budget.is_region_type_budget())
 }
 
-fn field_budget_retry<T>(result: Result<T, String>) -> Result<Option<T>, String> {
+fn field_budget_retry<T>(result: Result<T, AnalysisError>) -> Result<Option<T>, AnalysisError> {
     match result {
         Ok(solved) => Ok(Some(solved)),
         Err(error) if is_field_budget(&error) => Ok(None),
@@ -410,7 +405,7 @@ fn reduced_region(
     region: &Graph,
     instances: &[Instance],
     max: usize,
-) -> Result<Option<ReducedRegion>, String> {
+) -> Result<Option<ReducedRegion>, AnalysisError> {
     for (graph, omitted) in omission_levels(region, instances, max, &[]) {
         if let Some(solved) = field_budget_retry(solve::saturate(&graph).map(solve::Saturation::into_owned))? {
             return Ok(Some((graph, solved, omitted)));
@@ -421,7 +416,7 @@ fn reduced_region(
 
 /// Keep scalar, register, and value facts when even local field constraints
 /// cannot be closed. Node IDs stay unchanged for signatures and IR witnesses.
-fn omit_fields(graph: &mut Graph, error: String, allowed: bool) -> Result<solve::Saturation<'static>, String> {
+fn omit_fields(graph: &mut Graph, error: AnalysisError, allowed: bool) -> Result<solve::Saturation<'static>, AnalysisError> {
     if !allowed || !is_field_budget(&error) { return Err(error); }
     graph.fields.clear();
     graph.field_origins.clear();
@@ -511,14 +506,15 @@ impl std::ops::Index<&Address> for Bodies<'_> {
     }
 }
 
-pub(super) fn analyze(
+/// Analyze raw functions, retaining verification and budget failures as typed errors.
+pub fn analyze_with_error(
     fs: &BTreeMap<Address, Function>,
     abi: &Abi<'_>,
     limit: usize,
     provenance: &BTreeMap<Address, Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-) -> Result<Analysis, String> {
+) -> Result<Analysis, AnalysisError> {
     analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, frame_contract, image, Context::default())
 }
 
@@ -528,7 +524,7 @@ pub(super) fn analyze_canonical(
     limit: usize,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-) -> Result<Analysis, String> {
+) -> Result<Analysis, AnalysisError> {
     analyze_impl(Bodies::Canonical(bodies), abi, limit, frame_contract, image, Context::default())
 }
 
@@ -540,7 +536,7 @@ pub(super) fn analyze_for_report(
     frame: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
     bound: Option<&BoundSummaries>,
-) -> Result<(Analysis, AnalysisTimes), String> {
+) -> Result<(Analysis, AnalysisTimes), AnalysisError> {
     let mut times = AnalysisTimes::default();
     let context = Context { bound, times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
     let analysis = analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, frame, image, context)?;
@@ -555,7 +551,7 @@ pub fn analyze_stateful(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
     bound: &BoundSummaries,
-) -> Result<Analysis, String> {
+) -> Result<Analysis, AnalysisError> {
     let context = Context { bound: Some(bound), ..Context::default() };
     analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, frame_contract, image, context)
 }
@@ -565,10 +561,10 @@ fn stateful_scheme(
     bound: &BoundSummary,
     abi: &Abi<'_>,
     limit: usize,
-) -> Result<summary::Summary, String> {
+) -> Result<summary::Summary, AnalysisError> {
     let contract = &bound.record.contract;
     let spec = &bound.spec;
-    let ranges = crate::value::analyze_verified_with_image(spec, None)?;
+    let ranges = crate::value::analyze_verified_with_image(spec, None).map_err(AnalysisError::Internal)?;
     let (_, indexed, _) = crate::stride::recover_verified(spec, &ranges, abi, None);
     let context = crate::extract::ExtractContext {
         indexed,
@@ -583,7 +579,7 @@ fn stateful_scheme(
     let known = BTreeMap::from([(target, Interface::default())]);
     let mut local = extract(target, spec, abi, &known, &frame::Frame::default(), context, None);
     if local.graph.count > limit {
-        return Err("stateful spec exceeds analysis node budget".into());
+        return Err(AnalysisBudget::StatefulSpecNode.into());
     }
     // The specification's SSA sites are not evidence of guest instruction sites.
     for evidence in local.graph.tag_origins.values_mut().chain(local.graph.field_origins.values_mut()) {
@@ -624,7 +620,7 @@ pub fn analyze_region(
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     image: Option<&ReadOnlyImage<'_>>,
     region: Region<'_>,
-) -> Result<Analysis, String> {
+) -> Result<Analysis, AnalysisError> {
     let context = Context {
         imports: Some(region.imports),
         exports: Some((region.wanted, region.exports)),
@@ -666,11 +662,11 @@ fn analyze_impl(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
     Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks, omit_local_fields, footprint_only }: Context<'_>,
-) -> Result<Analysis, String> {
+) -> Result<Analysis, AnalysisError> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
     if let Bodies::Legacy(functions, _) = fs {
-        for (a, f) in functions {
-            verify(f).map_err(|e| format!("{a:?}: {e}"))?;
+        for f in functions.values() {
+            VerifiedFunction::verify(f).map_err(AnalysisError::Verification)?;
         }
     }
     let mut stateful = match bound {
@@ -717,7 +713,7 @@ fn analyze_impl(
             }
         }
         Ok((addr, frame))
-    }).collect::<Result<BTreeMap<_, _>, String>>()?;
+    }).collect::<Result<BTreeMap<_, _>, String>>().map_err(AnalysisError::Internal)?;
     if guard.is_some() {
         // A missing dispatch arm remains missing even if the transfer's target
         // became a singleton. Only canonical local edges and proved returns count.
@@ -729,7 +725,7 @@ fn analyze_impl(
                     || matches!(block.term, Term::Call { .. }) && destination(&block.term).is_none()
                     || block.insts.iter().any(|i| matches!(i.op, Op::Trap(TrapReason::Unimplemented)))
                 {
-                    return Err("guarded path reaches an unresolved transfer or instruction".into());
+                    return Err(AnalysisError::Internal("guarded path reaches an unresolved transfer or instruction".into()));
                 }
             }
         }
@@ -914,13 +910,13 @@ fn analyze_impl(
                 let entry = Some(g.key.entry());
                 if g.private_stack_values {
                     crate::value::analyze_frame_registers(f, image, abi, entry, frame, calls,
-                        crate::value::SpillFacts::GuardValues)?
+                        crate::value::SpillFacts::GuardValues)
                 } else if footprint_only {
                     // An effect summary places a reloaded pointer where the generic one does.
                     crate::value::analyze_frame_registers(f, image, abi, entry, frame, calls,
-                        crate::value::SpillFacts::Origins)?
+                        crate::value::SpillFacts::Origins)
                 } else {
-                    crate::value::analyze_registers(f, image, entry, calls)?
+                    crate::value::analyze_registers(f, image, entry, calls)
                 }
             } else {
                 // This is the primary canonical view, regardless of optional
@@ -928,8 +924,8 @@ fn analyze_impl(
                 // failure must not make a register-dependent precision loss fatal.
                 crate::value::analyze_frame_registers(f, image, abi, None, frame, calls,
                     crate::value::SpillFacts::Origins)
-                    .or_else(|_| crate::value::analyze_verified_with_image(f, image))?
-            };
+                    .or_else(|_| crate::value::analyze_verified_with_image(f, image))
+            }.map_err(AnalysisError::Internal)?;
             // A guarded body's returns hold only under its entry precondition. Elsewhere
             // export only under a closed returning-path proof: it validates the
             // frame's return recognition against what the callees actually keep.
@@ -1029,7 +1025,7 @@ fn analyze_impl(
                 offset
             } else if region.count == 0 {
                 if local.graph.count > remaining {
-                    return Err("type constraints exceed analysis node budget".into());
+                    return Err(AnalysisBudget::TypeConstraintNode.into());
                 }
                 region = local.graph;
                 0
@@ -1110,13 +1106,13 @@ fn analyze_impl(
                                     imported_widened |= scheme.widened;
                                     instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced, proved_receipt: scheme.proved_receipt });
                                 }
-                                Err(error) if !fallbacks => return Err(error),
-                                Err(_) => skipped = true,
+                                Err(AnalysisError::Budget(AnalysisBudget::TypeConstraintNode)) if fallbacks => skipped = true,
+                                Err(error) => return Err(error),
                             }
                         } else if withheld[j] {
                             skipped = true;
                         } else {
-                            return Err("missing callee summary".into());
+                            return Err(AnalysisError::Internal("missing callee summary".into()));
                         }
                         uses[j] -= 1;
                         if uses[j] == 0 {
@@ -1148,8 +1144,8 @@ fn analyze_impl(
                                 }
                                 instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced, proved_receipt: scheme.proved_receipt });
                             }
-                            Err(error) if !fallbacks => return Err(error),
-                            Err(_) => skipped = true,
+                            Err(AnalysisError::Budget(AnalysisBudget::TypeConstraintNode)) if fallbacks => skipped = true,
+                            Err(error) => return Err(error),
                         }
                     }
                 } else if let Some(record) = stateful_call.as_ref()
@@ -1160,7 +1156,7 @@ fn analyze_impl(
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
                             let callee = bound.and_then(|m| m.get(&record.callee))
-                                .ok_or("missing bound stateful spec")?;
+                                .ok_or_else(|| AnalysisError::Internal("missing bound stateful spec".into()))?;
                             entry.insert(stateful_scheme(record.callee, callee, abi, limit)?)
                         }
                     };
@@ -1239,8 +1235,8 @@ fn analyze_impl(
                 if imported_widened && let Some(stats) = attempts.as_deref_mut() { stats.inherited_widening_without_retry += 1; }
                 solved
             }
-            Err(error) if fallbacks && is_field_budget(&error) => {
-                let retry = if error.starts_with("affine field projection") {
+            Err(AnalysisError::Budget(budget)) if fallbacks && budget.is_field_budget() => {
+                let retry = if budget.is_affine_projection_budget() {
                     if let Some(stats) = attempts.as_deref_mut() { stats.widened_retries += 1; }
                     let _kernel = Timer::new(kernel);
                     field_budget_retry(solve::saturate_widened_profiled(&region, phases))?
@@ -1260,7 +1256,7 @@ fn analyze_impl(
                             partial = true;
                             solved
                         } else {
-                            let solved = omit_fields(&mut region, error, omit_local_fields)?;
+                            let solved = omit_fields(&mut region, budget.into(), omit_local_fields)?;
                             partial = true;
                             solved
                         }
@@ -1414,15 +1410,15 @@ mod tests {
     }
 
     #[test]
-    fn inspection_retains_local_nodes_after_field_closure_budget() -> Result<(), String> {
+    fn inspection_retains_local_nodes_after_field_closure_budget() -> Result<(), AnalysisError> {
         let mut graph = Graph::default();
         for offset in 0..2 {
             let [base, value] = std::array::from_fn(|_| graph.fresh());
             graph.field(base, Field { offset, width: Width::B32, access: AccessKind::Load, big_endian: false }, value);
         }
         let Err(error) = solve::saturate_with_work_budget(&graph, 10) else { panic!("field closure unexpectedly fit the work budget"); };
-        assert!(error.contains("field closure exceeds analysis field work budget"), "{error}");
-        assert_eq!(omit_fields(&mut graph, error.clone(), false).err().as_deref(), Some(error.as_str()));
+        assert_eq!(error, AnalysisBudget::FieldWork { stage: "field closure", limit: 10 }.into());
+        assert_eq!(omit_fields(&mut graph, error.clone(), false).err(), Some(error.clone()));
         assert_eq!(graph.fields.len(), 2);
         let partial = omit_fields(&mut graph, error, true)?;
         assert!(graph.fields.is_empty());
@@ -1431,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    fn body_return_survives_an_undischarged_receipt() -> Result<(), String> {
+    fn body_return_survives_an_undischarged_receipt() -> Result<(), Box<dyn std::error::Error>> {
         use crate::effects::{self, DelegationLimits, Effects, Transfers};
         use crate::value::*;
         let callee = Address { context: arch_gba::THUMB, pc: 8192 };
@@ -1516,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn reduced_and_widened_imports_taint_the_caller_and_its_export() -> Result<(), String> {
+    fn reduced_and_widened_imports_taint_the_caller_and_its_export() -> Result<(), Box<dyn std::error::Error>> {
         let address = |pc| Address { context: arch_gba::ARM, pc };
         let (caller, callee) = (address(4096), address(8192));
         let fs = BTreeMap::from([(caller, ir_core::text::parse("fn @caller() -> () {
@@ -1558,7 +1554,7 @@ mod tests {
     }
 
     #[test]
-    fn primary_effects_use_the_same_facts_with_or_without_guarded_imports() -> Result<(), String> {
+    fn primary_effects_use_the_same_facts_with_or_without_guarded_imports() -> Result<(), Box<dyn std::error::Error>> {
         use crate::effects::{self, DelegationLimits, Effects, Transfers};
         let address = |pc| Address { context: arch_gba::ARM, pc };
         let (caller, callee) = (address(4096), address(8192));
@@ -1652,7 +1648,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_summaries_drop_large_instances_first_and_are_marked() -> Result<(), String> {
+    fn oversized_summaries_drop_large_instances_first_and_are_marked() -> Result<(), Box<dyn std::error::Error>> {
         let (g, instances, interface) = region();
         let full = summary::project(&g, &solve::saturate(&g)?, &interface, |_| None, 1_000)?;
         assert!(!full.reduced);
@@ -1680,11 +1676,11 @@ mod tests {
             width: Width::B32, kind: crate::model::AffineKind::Alignment });
         let error = reduced_summary(&g, &instances, &interface, |_| None, 1_000, 4, &[])
             .err().expect("invalid local affine must propagate");
-        assert!(error.starts_with("invalid affine displacement"), "{error}");
+        assert!(matches!(&error, AnalysisError::Internal(message) if message.starts_with("invalid affine displacement")), "{error}");
     }
 
     #[test]
-    fn subthreshold_imports_can_degrade_to_a_local_region() -> Result<(), String> {
+    fn subthreshold_imports_can_degrade_to_a_local_region() -> Result<(), Box<dyn std::error::Error>> {
         let (g, instances, signature) = region();
         let (graph, solved, omitted) = reduced_region(&g, &instances, MAX_SUMMARY_NODES)?.ok_or("no local fallback")?;
         assert_eq!(omitted, [0, 1]);
@@ -1695,18 +1691,28 @@ mod tests {
 
     #[test]
     fn field_budget_retries_propagate_non_budget_errors() {
-        let allocation_error = "allocating sketches for 42 nodes: memory allocation failed";
-        assert_eq!(field_budget_retry::<()>(Err(allocation_error.into())).err().as_deref(), Some(allocation_error));
+        let allocation_error = AnalysisError::Internal("allocating sketches for 42 nodes: memory allocation failed".into());
+        assert_eq!(field_budget_retry::<()>(Err(allocation_error.clone())), Err(allocation_error));
 
         let (mut g, instances, _) = region();
         g.affine(Affine { base: Node(0), result: Node(1), delta: 1,
             width: Width::B32, kind: crate::model::AffineKind::Alignment });
         let error = reduced_region(&g, &instances, MAX_SUMMARY_NODES).err().expect("invalid local affine must propagate");
-        assert!(error.starts_with("invalid affine displacement"), "{error}");
+        assert!(matches!(&error, AnalysisError::Internal(message) if message.starts_with("invalid affine displacement")), "{error}");
     }
 
     #[test]
-    fn dropped_instances_keep_node_ids_and_only_their_relations_go() -> Result<(), String> {
+    fn budget_diagnostic_text_does_not_trigger_retries() {
+        let error = AnalysisError::Internal(AnalysisBudget::FieldRelation { limit: 1 }.to_string());
+        assert!(!is_field_budget(&error));
+        assert!(!is_summary_budget(&error));
+        assert!(!region_type_budget(&error));
+        assert_eq!(field_budget_retry::<()>(Err(error.clone())), Err(error.clone()));
+        assert_eq!(omit_fields(&mut Graph::default(), error.clone(), true).err(), Some(error));
+    }
+
+    #[test]
+    fn dropped_instances_keep_node_ids_and_only_their_relations_go() -> Result<(), Box<dyn std::error::Error>> {
         let (g, instances, _) = region();
         let range = (instances[0].start, instances[0].start + instances[0].nodes);
         let reduced = without(&g, &[range]);

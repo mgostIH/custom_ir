@@ -470,7 +470,7 @@ entry:
     let analysis = module::analyze_region(&fns, &AAPCS, MAX_SOLVE_NODES, &sources, None, module::Region {
         imports: &imports, wanted: &BTreeSet::from([GETTER]), exports: &mut exports, times: &mut times,
         frame_contract: Default::default(), guard: None, counts: &mut counts, code: None, footprint_only: false,
-    })?;
+    }).map_err(|error| error.to_string())?;
     let f = &fns[&GETTER];
     let effects = crate::effects::summarize_variant(&fns, &analysis, &AAPCS, &BTreeMap::new(), None, &sources, Default::default())?;
     let work = Build {
@@ -498,7 +498,7 @@ fn specialization_fixture(
     let analysis = module::analyze_region(fns, &AAPCS, MAX_SOLVE_NODES, &BTreeMap::new(), None, module::Region {
         imports: &BTreeMap::new(), wanted: &BTreeSet::from([GETTER]), exports: &mut exports, times: &mut AnalysisTimes::default(),
         frame_contract: Default::default(), guard: None, counts: &mut Counts::default(), code: None, footprint_only: false,
-    })?;
+    }).map_err(|error| error.to_string())?;
     let export = exports.remove(&GETTER).ok_or("missing generic type scheme")?;
     Ok((analysis, export, demand))
 }

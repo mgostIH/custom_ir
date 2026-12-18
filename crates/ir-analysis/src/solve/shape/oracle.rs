@@ -4,7 +4,7 @@ use super::super::{
 };
 use super::record;
 use crate::{
-    AccessKind, Analysis, Field, Graph, Inferred, Node, Origin, Witnesses, analyze_with_provenance,
+    AccessKind, Analysis, AnalysisError, Field, Graph, Inferred, Node, Origin, Witnesses, analyze_with_provenance,
     layout::Layout,
     model::{Affine, AffineKind, SketchFields},
 };
@@ -130,7 +130,7 @@ fn assert_sketches(types: &[Inferred], expected: &[Eager], case: impl Debug) {
 }
 
 // The reference compares one sketch per graph node, so derived pairs stay explicit edges.
-fn closure(g: &Graph) -> Result<(Cow<'_, Subtypes>, Projected), String> {
+fn closure(g: &Graph) -> Result<(Cow<'_, Subtypes>, Projected), AnalysisError> {
     let mut subtypes = Cow::Borrowed(&g.subtypes);
     add_affine_identities(&g.affines, &mut subtypes);
     let limits = FieldLimits { hub_threshold: usize::MAX, ..FIELD_LIMITS };
@@ -263,7 +263,7 @@ fn shift(g: &mut Graph, base: Node, result: Node, delta: i64, kind: AffineKind) 
 }
 
 #[test]
-fn affine_and_bidirectional_subtype_inheritance_preserve_own_precedence() -> Result<(), String> {
+fn affine_and_bidirectional_subtype_inheritance_preserve_own_precedence() -> Result<(), Box<dyn std::error::Error>> {
     // Exchange the order in which the opposing sites' witness sets are merged.
     for reverse in [false, true] {
         let mut g = Graph::default();
@@ -333,7 +333,7 @@ fn affine_and_bidirectional_subtype_inheritance_preserve_own_precedence() -> Res
 }
 
 #[test]
-fn seeded_graphs_match_eager_targets_witnesses_and_layouts() -> Result<(), String> {
+fn seeded_graphs_match_eager_targets_witnesses_and_layouts() -> Result<(), Box<dyn std::error::Error>> {
     for seed in 0..16u64 {
         let mut state = seed + 1;
         let mut choose = |len| {
@@ -380,7 +380,7 @@ fn seeded_graphs_match_eager_targets_witnesses_and_layouts() -> Result<(), Strin
 }
 
 #[test]
-fn projected_calls_preserve_all_labels_and_rebase_fresh_payloads() -> Result<(), String> {
+fn projected_calls_preserve_all_labels_and_rebase_fresh_payloads() -> Result<(), Box<dyn std::error::Error>> {
     let caller = parse("fn @caller() -> () {
         entry:
             %second: bv32 = read_reg[1, bv32]
@@ -466,7 +466,7 @@ fn distinct_slots(types: &[Inferred]) -> (usize, usize) {
 }
 
 #[test]
-fn required_merge_charges_only_retained_targets_and_witnesses() -> Result<(), String> {
+fn required_merge_charges_only_retained_targets_and_witnesses() -> Result<(), AnalysisError> {
     let mut g = Graph::default();
     let [base, relay, shared, left, right, target, extra, spare] = std::array::from_fn(|_| g.fresh());
     let subtypes = Subtypes::from([
@@ -489,7 +489,7 @@ fn required_merge_charges_only_retained_targets_and_witnesses() -> Result<(), St
     let run = |limit| {
         let mut types = vec![Inferred::default(); g.count];
         record(&g, &subtypes, &projected, &mut types, limit, super::FieldView::Required)?;
-        Ok::<_, String>(types)
+        Ok::<_, AnalysisError>(types)
     };
 
     // Seed slots: 8 left, 5 right, 4 base (including an empty projected seed).
@@ -507,7 +507,7 @@ fn required_merge_charges_only_retained_targets_and_witnesses() -> Result<(), St
         assert_eq!(types[node.0].inheritance_key(), merged.inheritance_key());
     }
     assert_eq!(
-        run(slots - 1).expect_err("union is one slot over budget"),
+        run(slots - 1).expect_err("union is one slot over budget").to_string(),
         format!(
             "field sketch materialization exceeds analysis shape budget ({} target and provenance slots)",
             slots - 1,
@@ -517,7 +517,7 @@ fn required_merge_charges_only_retained_targets_and_witnesses() -> Result<(), St
 }
 
 #[test]
-fn get_mon_data_shape_fanout_is_charged_once_for_all_missing_recipients() -> Result<(), String> {
+fn get_mon_data_shape_fanout_is_charged_once_for_all_missing_recipients() -> Result<(), AnalysisError> {
     const FIELDS: usize = 60;
     const CALLS: usize = 35;
     let mut g = Graph::default();
@@ -594,7 +594,7 @@ fn get_mon_data_shape_fanout_is_charged_once_for_all_missing_recipients() -> Res
     };
     match saturate_with_limits(&g, too_small) {
         Err(error) => assert!(
-            error.contains("field sketch materialization exceeds analysis shape budget"),
+            error.to_string().contains("field sketch materialization exceeds analysis shape budget"),
             "{error}"
         ),
         Ok(_) => panic!("expected a shape-budget error at {} slots", too_small.shape_slots),

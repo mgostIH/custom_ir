@@ -3,6 +3,7 @@ use super::{
     Saturation, Subtypes, add_affine_identities, closure::Closure, evidence, project_fields,
     saturate_with_limits, shape,
 };
+use crate::AnalysisError;
 use crate::model::{
     AccessKind, Affine, AffineKind, Claim, Direction, Field, Graph, Inferred, Node, Origin, Strength, Tag, Witnesses,
 };
@@ -104,7 +105,7 @@ struct Comparison {
 const PAIRS: FieldLimits = FieldLimits { hub_threshold: usize::MAX, ..FIELD_LIMITS };
 
 impl Comparison {
-    fn new(count: usize, sub: &Subtypes) -> Result<Self, String> {
+    fn new(count: usize, sub: &Subtypes) -> Result<Self, AnalysisError> {
         let mut work = field_work();
         Ok(Self {
             expected: Naive::new(sub),
@@ -114,12 +115,12 @@ impl Comparison {
         })
     }
 
-    fn field(&mut self, observation: Observation, direct: bool) -> Result<(), String> {
+    fn field(&mut self, observation: Observation, direct: bool) -> Result<(), AnalysisError> {
         self.expected.field(observation, direct);
         self.actual.field(observation, direct, &mut self.work)
     }
 
-    fn run(&mut self, case: impl Debug) -> Result<Subtypes, String> {
+    fn run(&mut self, case: impl Debug) -> Result<Subtypes, AnalysisError> {
         let expected = self.expected.run();
         let actual = self.actual.run(&mut self.work)?;
         assert_eq!(actual, expected, "{case:?}: newly derived Variance");
@@ -142,7 +143,7 @@ fn retain(old: &mut BTreeMap<Observation, Witnesses>, next: BTreeMap<Observation
 
 // Rebuild the full projection on the oracle side and compare against delta
 // evaluation of both stages. The shape oracle checks recording itself.
-fn compare<'g>(g: &'g Graph, case: impl Debug) -> Result<Saturation<'g>, String> {
+fn compare<'g>(g: &'g Graph, case: impl Debug) -> Result<Saturation<'g>, AnalysisError> {
     let mut seeds = Cow::Borrowed(&g.subtypes);
     add_affine_identities(&g.affines, &mut seeds);
     let mut check = Comparison::new(g.count, &seeds)?;
@@ -194,7 +195,7 @@ fn store(offset: i64) -> Field {
 }
 
 #[test]
-fn seeded_diamonds_and_cycles_match_the_six_rules() -> Result<(), String> {
+fn seeded_diamonds_and_cycles_match_the_six_rules() -> Result<(), AnalysisError> {
     for seed in 0..24u64 {
         let mut state = seed + 1;
         let mut choose = |len| {
@@ -222,13 +223,13 @@ fn seeded_diamonds_and_cycles_match_the_six_rules() -> Result<(), String> {
             };
             g.field(Node(choose(12)), field, Node(choose(12)));
         }
-        compare(&g, seed).map_err(|error| format!("seed {seed}: {error}"))?;
+        compare(&g, seed).map_err(|error| AnalysisError::Internal(format!("seed {seed}: {error}")))?;
     }
     Ok(())
 }
 
 #[test]
-fn late_cycles_and_direct_witnesses_keep_original_node_ids() -> Result<(), String> {
+fn late_cycles_and_direct_witnesses_keep_original_node_ids() -> Result<(), AnalysisError> {
     let [a, b, x, y, low, high] = std::array::from_fn(Node);
     let mut check = Comparison::new(6, &Subtypes::from([(a, b), (low, high), (x, y)]))?;
     check.field((a, load(0), x), true)?;
@@ -250,7 +251,7 @@ fn late_cycles_and_direct_witnesses_keep_original_node_ids() -> Result<(), Strin
 }
 
 #[test]
-fn variance_reopens_affine_projection_without_promoting_inherited_fields() -> Result<(), String> {
+fn variance_reopens_affine_projection_without_promoting_inherited_fields() -> Result<(), AnalysisError> {
     let mut g = Graph::default();
     let [low, high, base, address, source, stored, payload, second_base, output, leaf, own, aligned, guard] =
         std::array::from_fn(|_| g.fresh());
@@ -295,7 +296,7 @@ fn variance_reopens_affine_projection_without_promoting_inherited_fields() -> Re
     );
     assert_eq!(actual.types[base.0][&load(8)], BTreeSet::from([own, payload]));
     for view in [super::FieldView::Observed, super::FieldView::RelatedCandidate] {
-        let types = super::solve_view(&g, view)?;
+        let types = super::solve_view(&g, view).map_err(AnalysisError::Internal)?;
         assert_eq!(types[base.0][&load(8)], BTreeSet::from([own]));
         assert_eq!(types[aligned.0].field(&load(4)).is_some(), view == super::FieldView::RelatedCandidate);
     }
@@ -313,7 +314,7 @@ fn variance_reopens_affine_projection_without_promoting_inherited_fields() -> Re
 }
 
 #[test]
-fn variance_closes_a_cycle_with_two_affine_sources() -> Result<(), String> {
+fn variance_closes_a_cycle_with_two_affine_sources() -> Result<(), AnalysisError> {
     let mut g = Graph::default();
     let [p, x, q, y, join, target] = std::array::from_fn(|_| g.fresh());
     for (base, result, delta) in [(p, x, 8), (q, y, 16)] {
@@ -335,7 +336,7 @@ fn variance_closes_a_cycle_with_two_affine_sources() -> Result<(), String> {
 }
 
 #[test]
-fn affine_delta_skips_unaffected_observations_and_retains_dormant_edges() -> Result<(), String> {
+fn affine_delta_skips_unaffected_observations_and_retains_dormant_edges() -> Result<(), AnalysisError> {
     let mut g = Graph::default();
     let [bridge, read, entry, base, result, other_base, other_result, target, dormant] =
         std::array::from_fn(|_| g.fresh());
@@ -372,7 +373,7 @@ fn affine_delta_skips_unaffected_observations_and_retains_dormant_edges() -> Res
 }
 
 #[test]
-fn staged_affine_deltas_match_full_rescans() -> Result<(), String> {
+fn staged_affine_deltas_match_full_rescans() -> Result<(), AnalysisError> {
     for seed in 0..32u64 {
         let mut state = seed + 1;
         let mut choose = |len| {
@@ -432,7 +433,7 @@ fn staged_affine_deltas_match_full_rescans() -> Result<(), String> {
 }
 
 #[test]
-fn dense_variance_fails_closed_with_tight_budgets() -> Result<(), String> {
+fn dense_variance_fails_closed_with_tight_budgets() -> Result<(), AnalysisError> {
     let mut g = Graph::default();
     let base = g.fresh();
     for _ in 0..8 {
@@ -451,7 +452,7 @@ fn dense_variance_fails_closed_with_tight_budgets() -> Result<(), String> {
     ] {
         match saturate_with_limits(&g, limits) {
             Ok(_) => panic!("expected {diagnostic}, got a solved graph"),
-            Err(error) => assert!(error.contains(diagnostic), "{error}"),
+            Err(error) => assert!(error.to_string().contains(diagnostic), "{error}"),
         }
     }
     Ok(())
@@ -488,7 +489,7 @@ fn weak(solved: &Saturation<'_>, count: usize) -> Vec<usize> {
 }
 
 #[test]
-fn hubs_preserve_pairs_weak_components_sketches_and_evidence() -> Result<(), String> {
+fn hubs_preserve_pairs_weak_components_sketches_and_evidence() -> Result<(), AnalysisError> {
     // Small enough that exponential random walks fail fast on either side.
     const SMALL_WORK: usize = 1_000_000;
     let (mut decided, mut hubbed, mut exhausted) = (0, 0, 0);
@@ -549,11 +550,11 @@ fn hubs_preserve_pairs_weak_components_sketches_and_evidence() -> Result<(), Str
                 // Hubs change which pairs reach each affine projection round. On
                 // dense random cycles that walk is exponential, so a round can
                 // exhaust the metered budget; that fails closed and is counted.
-                Err(error) if error.contains("budget") => {
+                Err(AnalysisError::Budget(_)) => {
                     exhausted += 1;
                     continue;
                 }
-                Err(error) => return Err(format!("seed {seed}, threshold {threshold}: {error}")),
+                Err(error) => return Err(AnalysisError::Internal(format!("seed {seed}, threshold {threshold}: {error}"))),
             };
             hubbed += usize::from(solved.nodes > g.count);
             let case = format!("seed {seed}, threshold {threshold}");
@@ -571,7 +572,7 @@ fn hubs_preserve_pairs_weak_components_sketches_and_evidence() -> Result<(), Str
 }
 
 #[test]
-fn a_store_hub_through_a_node_and_back_adds_no_copy_step() -> Result<(), String> {
+fn a_store_hub_through_a_node_and_back_adds_no_copy_step() -> Result<(), AnalysisError> {
     // `b` stores `t` and inherits the distinct stored targets of 20 bases: the
     // store slot becomes a hub with both `t -> H` (a super target) and `H -> t`
     // (the direct target). Explicit pairs never relate `t` to itself.

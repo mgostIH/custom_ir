@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ir_core::ast::Width;
 
 use super::{FieldLimits, FieldWork, Observation, Subtypes, relation_space};
+use crate::AnalysisError;
 use crate::fx::{FxHashMap, FxHashSet};
 use crate::model::{AccessKind, Node};
 
@@ -182,7 +183,7 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn own(&mut self, fact: Fact, pending: &mut Pending, work: &mut FieldWork) -> Result<(), String> {
+    fn own(&mut self, fact: Fact, pending: &mut Pending, work: &mut FieldWork) -> Result<(), AnalysisError> {
         work.charge(1, STAGE)?;
         let slot = fact.slot();
         if self.own[slot].contains(fact.target) {
@@ -203,7 +204,7 @@ impl Bucket {
         fact: Fact,
         pending: &mut Pending,
         work: &mut FieldWork,
-    ) -> Result<(), String> {
+    ) -> Result<(), AnalysisError> {
         work.charge(1, STAGE)?;
         let slot = fact.slot();
         if let Some(hub) = self.hubs[slot] {
@@ -230,7 +231,7 @@ impl Bucket {
         Ok(())
     }
 
-    fn insert_super(&mut self, fact: Fact, pending: &mut Pending, work: &mut FieldWork) -> Result<(), String> {
+    fn insert_super(&mut self, fact: Fact, pending: &mut Pending, work: &mut FieldWork) -> Result<(), AnalysisError> {
         let slot = fact.slot();
         pending.reserve(2)?; // the fact and its propagation delta
         self.supers[slot].insert(fact.target);
@@ -423,14 +424,14 @@ struct Pending {
 }
 
 impl Pending {
-    fn reserve(&mut self, count: usize) -> Result<(), String> {
+    fn reserve(&mut self, count: usize) -> Result<(), AnalysisError> {
         let rows = self.rows.saturating_add(count);
         relation_space(rows, self.limit)?;
         self.rows = rows;
         Ok(())
     }
 
-    fn variance(&mut self, edge: (Id, Id), work: &mut FieldWork) -> Result<(), String> {
+    fn variance(&mut self, edge: (Id, Id), work: &mut FieldWork) -> Result<(), AnalysisError> {
         work.charge(1, STAGE)?;
         if edge.0 != edge.1 && !self.seen.contains(&edge) {
             self.reserve(2)?; // canonical variance and its edge/output delta
@@ -440,10 +441,10 @@ impl Pending {
         Ok(())
     }
 
-    fn hub(&mut self, load: bool) -> Result<Id, String> {
+    fn hub(&mut self, load: bool) -> Result<Id, AnalysisError> {
         let hub = self.next_node;
         self.next_node = hub.checked_add(1).filter(|&n| n < MIDDLE_RANK)
-            .ok_or_else(|| format!("{STAGE}: hub nodes exceed 31-bit ids"))?;
+            .ok_or_else(|| AnalysisError::Internal(format!("{STAGE}: hub nodes exceed 31-bit ids")))?;
         self.unplaced.push(load);
         Ok(hub)
     }
@@ -470,10 +471,10 @@ impl Closure {
         sub: &Subtypes,
         limits: FieldLimits,
         work: &mut FieldWork,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, AnalysisError> {
         relation_space(sub.len(), limits.relation_rows)?;
         let count = Id::try_from(count).ok().filter(|&n| n < MIDDLE_RANK)
-            .ok_or_else(|| format!("{STAGE}: {count} nodes exceed 31-bit ids"))?;
+            .ok_or_else(|| AnalysisError::Internal(format!("{STAGE}: {count} nodes exceed 31-bit ids")))?;
         let (component_of, components) = if sub.is_empty() {
             work.charge(count as usize, STAGE)?;
             ((0..count).collect(), (0..count).map(|id| Component::new(id, 1)).collect())
@@ -527,7 +528,7 @@ impl Closure {
         (base, field, target): Observation,
         direct: bool,
         work: &mut FieldWork,
-    ) -> Result<(), String> {
+    ) -> Result<(), AnalysisError> {
         self.check_live()?;
         let result = (|| {
             let base = self.root(base.0 as Id, work)?;
@@ -546,16 +547,16 @@ impl Closure {
 
     /// Drain all work and return exact variance pairs first proved since the
     /// previous drain, including pairs that were already seed subtype edges.
-    pub(super) fn run(&mut self, work: &mut FieldWork) -> Result<Subtypes, String> {
+    pub(super) fn run(&mut self, work: &mut FieldWork) -> Result<Subtypes, AnalysisError> {
         self.check_live()?;
         let result = self.drain(work);
         self.failed = result.is_err();
         result
     }
 
-    fn check_live(&self) -> Result<(), String> {
+    fn check_live(&self) -> Result<(), AnalysisError> {
         if self.failed {
-            return Err("field closure cannot continue after a budget error".into());
+            return Err(AnalysisError::Internal("field closure cannot continue after a budget error".into()));
         }
         Ok(())
     }
@@ -568,17 +569,17 @@ impl Closure {
     /// Give each newly allocated hub its own component. Reordering only reuses
     /// ranks of existing components, so the next rank below or above all of them
     /// is free (see [`MIDDLE_RANK`]).
-    fn place_hubs(&mut self, work: &mut FieldWork) -> Result<(), String> {
+    fn place_hubs(&mut self, work: &mut FieldWork) -> Result<(), AnalysisError> {
         work.charge(self.pending.unplaced.len(), STAGE)?;
         for load in std::mem::take(&mut self.pending.unplaced) {
             let id = self.components.len() as Id;
             let rank = if load {
                 let rank = self.ranks.0;
-                self.ranks.0 = rank.checked_sub(1).ok_or_else(|| format!("{STAGE}: hub ranks exhausted"))?;
+                self.ranks.0 = rank.checked_sub(1).ok_or_else(|| AnalysisError::Internal(format!("{STAGE}: hub ranks exhausted")))?;
                 rank
             } else {
                 let rank = self.ranks.1;
-                self.ranks.1 = rank.checked_add(1).ok_or_else(|| format!("{STAGE}: hub ranks exhausted"))?;
+                self.ranks.1 = rank.checked_add(1).ok_or_else(|| AnalysisError::Internal(format!("{STAGE}: hub ranks exhausted")))?;
                 rank
             };
             self.component_of.push(id);
@@ -588,7 +589,7 @@ impl Closure {
         Ok(())
     }
 
-    fn drain(&mut self, work: &mut FieldWork) -> Result<Subtypes, String> {
+    fn drain(&mut self, work: &mut FieldWork) -> Result<Subtypes, AnalysisError> {
         let mut delta = Subtypes::new();
         loop {
             self.place_hubs(work)?;
@@ -610,7 +611,7 @@ impl Closure {
         }
     }
 
-    fn root(&mut self, node: Id, work: &mut FieldWork) -> Result<Id, String> {
+    fn root(&mut self, node: Id, work: &mut FieldWork) -> Result<Id, AnalysisError> {
         work.charge(1, STAGE)?;
         let mut base = self.component_of[node as usize];
         while self.components[base as usize].parent != base {
@@ -623,7 +624,7 @@ impl Closure {
         Ok(base)
     }
 
-    fn link(&mut self, from: Id, to: Id) -> Result<bool, String> {
+    fn link(&mut self, from: Id, to: Id) -> Result<bool, AnalysisError> {
         debug_assert!(self.components[from as usize].rank < self.components[to as usize].rank);
         if self.components[from as usize].outgoing.contains(to) {
             return Ok(false);
@@ -634,7 +635,7 @@ impl Closure {
         Ok(true)
     }
 
-    fn add_edge(&mut self, from: Id, to: Id, work: &mut FieldWork) -> Result<(), String> {
+    fn add_edge(&mut self, from: Id, to: Id, work: &mut FieldWork) -> Result<(), AnalysisError> {
         if from == to {
             return Ok(());
         }
@@ -649,7 +650,7 @@ impl Closure {
         Ok(())
     }
 
-    fn backfill(&mut self, from: Id, to: Id, work: &mut FieldWork) -> Result<(), String> {
+    fn backfill(&mut self, from: Id, to: Id, work: &mut FieldWork) -> Result<(), AnalysisError> {
         let [receiver, source] = self.components.get_disjoint_mut([from as usize, to as usize]).expect("quotient edge");
         for fact in source.supers(from) {
             receiver.bucket(self.labels[fact.label as usize], fact.label).add_super(fact, &mut self.pending, work)?;
@@ -657,7 +658,7 @@ impl Closure {
         Ok(())
     }
 
-    fn propagate(&mut self, fact: Fact, work: &mut FieldWork) -> Result<(), String> {
+    fn propagate(&mut self, fact: Fact, work: &mut FieldWork) -> Result<(), AnalysisError> {
         work.charge(1, STAGE)?;
         let (before, tail) = self.components.split_at_mut(fact.base as usize);
         let (source, after) = tail.split_first_mut().expect("field component");
@@ -680,7 +681,7 @@ impl Closure {
     // A backward edge from `from` to `to` can only affect the closed rank
     // interval [to, from]. F reaches forward from `to`, B backwards from
     // `from`; exactly F ∩ B becomes strongly connected after insertion.
-    fn reorder(&mut self, from: Id, to: Id, work: &mut FieldWork) -> Result<Option<Id>, String> {
+    fn reorder(&mut self, from: Id, to: Id, work: &mut FieldWork) -> Result<Option<Id>, AnalysisError> {
         self.affected.clear();
         let high = self.components[from as usize].rank;
         let low = self.components[to as usize].rank;
@@ -728,7 +729,7 @@ impl Closure {
         Ok(survivor)
     }
 
-    fn visit(&mut self, start: Id, bound: Id, direction: u8, work: &mut FieldWork) -> Result<(), String> {
+    fn visit(&mut self, start: Id, bound: Id, direction: u8, work: &mut FieldWork) -> Result<(), AnalysisError> {
         work.charge(1, STAGE)?;
         let forward = direction == FORWARD;
         let mut cursor = self.affected.len();
@@ -751,7 +752,7 @@ impl Closure {
         Ok(())
     }
 
-    fn merge(&mut self, survivor: Id, work: &mut FieldWork) -> Result<(), String> {
+    fn merge(&mut self, survivor: Id, work: &mut FieldWork) -> Result<(), AnalysisError> {
         for i in 0..self.affected.len() {
             let (_, dead) = self.affected[i];
             if dead == survivor || self.components[dead as usize].parent != survivor {
@@ -769,7 +770,7 @@ impl Closure {
         Ok(())
     }
 
-    fn redirect(&mut self, dead: Id, survivor: Id, work: &mut FieldWork) -> Result<(), String> {
+    fn redirect(&mut self, dead: Id, survivor: Id, work: &mut FieldWork) -> Result<(), AnalysisError> {
         for to in std::mem::take(&mut self.components[dead as usize].outgoing) {
             work.charge(1, STAGE)?;
             self.components[to as usize].incoming.remove(dead);
@@ -791,7 +792,7 @@ impl Closure {
         Ok(())
     }
 
-    fn merge_fields(&mut self, dead: Id, survivor: Id, work: &mut FieldWork) -> Result<(), String> {
+    fn merge_fields(&mut self, dead: Id, survivor: Id, work: &mut FieldWork) -> Result<(), AnalysisError> {
         for (label, id, bucket) in std::mem::take(&mut self.components[dead as usize].buckets) {
             work.charge(1, STAGE)?;
             let into = &mut self.components[survivor as usize].buckets;
