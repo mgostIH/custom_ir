@@ -1,7 +1,7 @@
 //! ARM7TDMI L0 lifter. GPRs are bv32; NZCV and T are separate bv1 registers.
 //! Context and R15 identify the current instruction. Architectural PC reads include the pipeline bias.
 //! Privileged state transitions and unmapped devices are never approximated.
-use arch_common::{DirectCall, Lifted, Lifter, RegDesc, Window};
+use arch_common::{DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
 use build::{Builder, Val, word};
 use ir_core::{ast::*, provenance::*};
 use unarm::{Cond, Ins, Options, Reg, Version};
@@ -334,12 +334,13 @@ impl Lifter for GbaLifter {
             b.unimplemented();
         }
         // A Thumb halfword on its own is not a direct call: the suffix uses incoming LR.
-        let direct_call = if let Ins::Bl { target, .. } = ins
+        let transfer = if let Ins::Bl { target, .. } = ins
             && cond.is_some()
             && (!thumb || len == 4)
         {
-            Some(DirectCall {
+            Transfer::DirectCall(DirectCall {
                 block: b.current_block(),
+                original_target: None,
                 target: Address {
                     pc: target.addr.into(),
                     ..w.address
@@ -349,12 +350,13 @@ impl Lifter for GbaLifter {
                     ..w.address
                 },
             })
+        } else if b.has_target() && !(thumb && raw as u16 & 0xf800 == 0xf800) {
+            // All writes to PC set Flow::Target. Exclude a standalone BL
+            // suffix: it links, but its destination depends on incoming LR.
+            Transfer::Jump
         } else {
-            None
+            Transfer::Other
         };
-        // All writes to PC (including loads and ALU results) set Flow::Target.
-        // A standalone Thumb BL suffix also writes LR but has no direct_call.
-        let jump = b.has_target() && direct_call.is_none() && !(thumb && raw as u16 & 0xf800 == 0xf800);
         let (blocks, fallthroughs) = b.finish(next);
         let function = Function {
             name: format!("{}_{pc:08x}", if thumb { "thumb" } else { "arm" }),
@@ -381,7 +383,7 @@ impl Lifter for GbaLifter {
             }
             provenance.insert(Site::Term(id), bundle.clone());
         }
-        Ok(Lifted::new(function, provenance, len as usize).with_direct_call(direct_call)
-            .with_explicit_jump(jump).with_fallthroughs(fallthroughs))
+        Ok(Lifted::new(function, provenance, len as usize)
+            .with_exits(Exits::new(transfer, fallthroughs)))
     }
 }

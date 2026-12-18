@@ -132,7 +132,7 @@ fn thumb_bundle_reports_call_but_standalone_suffix_does_not() -> Result<(), Stri
         address,
         bytes: &bytes,
     })?;
-    let call = pair.direct_call.ok_or("missing Thumb BL")?;
+    let call = pair.exits.direct_call().ok_or("missing Thumb BL")?;
     assert_eq!(call.block, BlockId(0));
     assert_eq!(call.target, Address { pc: 2, ..address });
     assert_eq!(call.resume, call.target);
@@ -142,12 +142,32 @@ fn thumb_bundle_reports_call_but_standalone_suffix_does_not() -> Result<(), Stri
         address,
         bytes: &bytes[..2],
     })?;
-    assert!(head.direct_call.is_none());
+    assert!(head.exits.call_site().is_none());
     let tail = Gba.lift(Window {
         address: Address { pc: 0, ..address },
         bytes: &bytes[2..],
     })?;
-    assert!(tail.direct_call.is_none());
+    assert!(tail.exits.call_site().is_none());
+    Ok(())
+}
+
+#[test]
+fn attaching_a_guarded_call_consumes_only_the_taken_exit() -> Result<(), String> {
+    let mut unit = Gba.lift(Window {
+        address: at(0x1000),
+        bytes: &0x0b00_0002u32.to_le_bytes(), // bleq 0x1010
+    })?;
+    let (taken, _) = unit.exits.call_site().ok_or("missing conditional call")?;
+    let Term::BranchIf { no, .. } = &unit.function.blocks[0].term else {
+        return Err("missing predicate".into());
+    };
+    let untaken = no.block;
+    let resume = ir_analysis::view::attach_call(&mut unit, Width::B32)?.ok_or("missing resume")?;
+    assert!(matches!(&unit.function.blocks[taken.0 as usize].term,
+        Term::Call { continuation, .. } if continuation.block == resume));
+    assert!(unit.exits.is_fallthrough(untaken));
+    assert!(unit.exits.call_site().is_none());
+    assert_eq!(ir_analysis::view::attach_call(&mut unit, Width::B32)?, None);
     Ok(())
 }
 
@@ -158,7 +178,7 @@ fn conditional_arm_bl_is_only_a_call_on_the_taken_path() -> Result<(), String> {
         address,
         bytes: &0x0b00_0002u32.to_le_bytes(), // bleq 0x1010
     })?;
-    let call = unit.direct_call.ok_or("missing conditional ARM BL")?;
+    let call = unit.exits.direct_call().ok_or("missing conditional ARM BL")?;
     let Term::BranchIf { yes, no, .. } = &unit.function.blocks[0].term else {
         return Err("missing ARM predicate".into());
     };

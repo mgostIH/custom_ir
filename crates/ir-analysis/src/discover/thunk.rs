@@ -110,7 +110,7 @@ pub(super) fn from_admitted(windows: &BTreeMap<Address, Lifted>, entry: Address,
 }
 
 fn following(unit: &Lifted, at: Address, (blocks, insts): &mut (usize, usize)) -> Option<Option<Address>> {
-    if unit.direct_call.is_some() || unit.computed_call.is_some()
+    if unit.exits.call_site().is_some()
         || !unit.function.params.is_empty() || !unit.function.returns.is_empty()
     {
         return None;

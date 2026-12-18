@@ -1,9 +1,8 @@
 use std::{io::Write, path::{Path, PathBuf}};
 
 use ir_index::WorkspaceSession;
-use ir_runtime::{Coord, ProbeSpec, RuntimeEvent, StopReport, engines::{Divergence, ProbePlanOptions, plan_probes}};
+use ir_runtime::{Arch, Coord, RuntimeEvent, StopReport, engines::{DifferentialReport, Divergence, ProbePlanOptions, plan_probes}};
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use crate::{elf, format::Format};
 
@@ -25,7 +24,9 @@ pub(crate) const MAX_ARGUMENT_BYTES: usize = 4096;
 pub(crate) const MAX_SPANS: usize = 64;
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir runtime probe --elf PATH [--index INDEX] [--plan-open | --plan-all]
+Usage: custom-ir runtime plan --index INDEX [--target SEL] [--open-only] [--include-global-writes]
+             [--max-probes N] [--format text|json]
+       custom-ir runtime probe --elf PATH [--index INDEX] [--plan-open | --plan-all]
              [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:w|rw] ...] [--trace-out FILE]
              [--max-events N] [--timeout-ms N] [--adapter PATH] [--format text|json] [-- ARGS...]
        custom-ir runtime diff-exec --elf PATH (--symbol NAME | --entry HEX)
@@ -37,7 +38,9 @@ Usage: custom-ir runtime probe --elf PATH [--index INDEX] [--plan-open | --plan-
 
 Probe forms: exec:SELECTOR[:regs=REG,REG], transfer:SELECTOR[:call|jump|direct][:vptr=REG+OFF],
 call:SELECTOR[:regs=REG,REG], and watch:ADDR_OR_SYMBOL[+OFF]:LEN[:w|rw].
-Transfer kind is inferred from the instruction when omitted.
+Plan uses only the index and reports semantic sites in index coordinates, without running a process.
+Live probes infer the machine transfer kind, including indirect tail jumps, and skip planned returns.
+Use call: at a call instruction and exec: at a function entry.
 Numeric ELF coordinates are link-time virtual addresses; static@HEX explicitly includes
 an analysis load base. Watch addresses within the image are relocated. Hardware watch hits
 report the stopped PC and watched interval, not a decoded memory operation.
@@ -125,7 +128,13 @@ pub(crate) struct DiffArgs {
     pub args: Vec<String>,
 }
 
+pub(crate) struct DiffRun {
+    pub arch: Arch,
+    pub report: DifferentialReport,
+}
+
 pub(crate) struct DivergeRun {
+    pub arch: Arch,
     pub divergence: Option<Divergence>,
     pub events_a: usize,
     pub events_b: usize,
@@ -135,23 +144,25 @@ pub(crate) struct DivergeRun {
     pub event_b: Option<RuntimeEvent>,
 }
 
-pub(crate) fn plan(session: &mut WorkspaceSession, args: PlanArgs) -> Result<Vec<ProbeSpec>, String> {
+pub(crate) fn write_plan(session: &mut WorkspaceSession, args: PlanArgs, format: Format, out: &mut impl Write) -> Result<(), String> {
     let max_probes = bounded(args.max_probes, MAX_PROBES, MAX_PROBES, "max_probes")?;
     let function_entry = args.target.as_deref().map(|name| {
         crate::image_bytes::validate_selector(name)?;
         session.select_entry(name, None).map(Coord::from)
     }).transpose()?;
-    Ok(plan_probes(session.report_snapshot()?, &ProbePlanOptions { max_probes, function_entry,
-        include_corroborated_sites: !args.open_only, include_global_writes: args.include_global_writes, ..ProbePlanOptions::default() }))
-}
-
-pub(crate) fn plan_json(plan: &[ProbeSpec], session: &WorkspaceSession) -> Value {
-    let arch = match session.header().semantic_contract.isa.as_str() {
-        "gba" => ir_runtime::Arch::Gba,
-        "mips" => ir_runtime::Arch::MipsO32,
-        _ => ir_runtime::Arch::X86_64,
+    let options = ProbePlanOptions {
+        max_probes,
+        function_entry,
+        include_corroborated_sites: !args.open_only,
+        include_global_writes: args.include_global_writes,
+        ..ProbePlanOptions::default()
     };
-    json!({"probes": plan.iter().map(|p| render::probe_spec(arch, p)).collect::<Vec<_>>()})
+    let isa = &session.header().semantic_contract.isa;
+    let arch = [Arch::X86_64, Arch::Gba, Arch::MipsO32].into_iter()
+        .find(|arch| arch.isa() == isa).ok_or_else(|| format!("unsupported runtime ISA {isa}"))?;
+    let index = session.report_snapshot()?;
+    let specs = plan_probes(index, &options);
+    render::write_plan(arch, &specs, index, &options, format, out)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -162,7 +173,7 @@ pub(crate) fn probe(_: LiveImage<'_>, _: Option<&mut WorkspaceSession>, _: Obser
     Err("live runtime requires Linux x86-64".into())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-pub(crate) fn diff(_: LiveImage<'_>, _: DiffArgs, _: Option<&Path>) -> Result<ir_runtime::engines::DifferentialReport, String> {
+pub(crate) fn diff(_: LiveImage<'_>, _: DiffArgs, _: Option<&Path>) -> Result<DiffRun, String> {
     Err("live runtime requires Linux x86-64".into())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -187,10 +198,43 @@ fn count<T: std::str::FromStr>(value: &str, flag: &str) -> Result<T, String> {
     value.parse().map_err(|_| format!("{flag} expects an integer"))
 }
 
+fn output_format(value: &str) -> Result<Format, String> {
+    match value {
+        "text" => Ok(Format::Text),
+        "json" => Ok(Format::Json),
+        _ => Err("--format expects text or json".into()),
+    }
+}
+
+fn run_plan(mut args: std::iter::Peekable<impl Iterator<Item = String>>, out: &mut impl Write) -> Result<(), String> {
+    let mut index = None;
+    let mut options = PlanArgs::default();
+    let mut format = None;
+    while let Some(flag) = args.next() {
+        let mut value = || args.next_if(|s| crate::image_bytes::is_value(s))
+            .ok_or_else(|| format!("{flag} requires a value"));
+        match flag.as_str() {
+            "--index" => one(&mut index, value()?, &flag)?,
+            "--target" => one(&mut options.target, value()?, &flag)?,
+            "--open-only" if !options.open_only => options.open_only = true,
+            "--include-global-writes" if !options.include_global_writes => options.include_global_writes = true,
+            "--open-only" | "--include-global-writes" => return Err(format!("repeated {flag}")),
+            "--max-probes" => one(&mut options.max_probes, count(&value()?, &flag)?, &flag)?,
+            "--format" => one(&mut format, output_format(&value()?)?, &flag)?,
+            _ => return Err(format!("unknown option {flag}\n{USAGE}")),
+        }
+    }
+    let mut session = WorkspaceSession::open(index.ok_or("runtime plan requires --index")?)?;
+    write_plan(&mut session, options, format.unwrap_or_default(), out)
+}
+
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let mut args = args.into_iter().peekable();
     let command = args.next().ok_or(USAGE)?;
     if args.peek().is_some_and(|s| s == "--help" || s == "-h") { return writeln!(out, "{USAGE}").map_err(|e| e.to_string()); }
+    if command == "plan" {
+        return run_plan(args, out);
+    }
     let observing = matches!(command.as_str(), "probe" | "diverge");
     if !observing && command != "diff-exec" { return Err(format!("unknown runtime command {command}\n{USAGE}")); }
     let mut observe = ObserveArgs::default();
@@ -204,7 +248,10 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut second_args = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
-            "--" if command != "diverge" => { target_args = args.collect(); break; }
+            "--" if command != "diverge" => {
+                target_args = args.collect();
+                break;
+            }
             "--run-a" if command == "diverge" => {
                 target_args = std::iter::from_fn(|| args.next_if(|s| s != "--run-b")).collect();
                 args.next().ok_or("diverge requires --run-b after --run-a")?;
@@ -223,10 +270,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         match flag.as_str() {
             "--elf" => one(&mut path, value()?, &flag)?,
             "--adapter" => one(&mut adapter, value()?.into(), &flag)?,
-            "--format" => {
-                let format_value = match value()?.as_str() { "text" => Format::Text, "json" => Format::Json, _ => return Err("--format expects text or json".into()) };
-                one(&mut format, format_value, &flag)?;
-            }
+            "--format" => one(&mut format, output_format(&value()?)?, &flag)?,
             "--index" if observing => one(&mut index, value()?, &flag)?,
             "--probe" if observing => observe.probes.push(value()?),
             "--watch" if observing => observe.watches.push(value()?),
@@ -265,8 +309,12 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         }
         "diff-exec" => {
             diff_args.args = target_args;
-            write_diff(&diff(image, diff_args, adapter.as_deref())?, format, out)
+            write_diff(&diff(image, diff_args, adapter.as_deref())?, &elf, format, out)
         }
-        _ => write_divergence(&diverge(image, index.as_mut(), observe, &target_args, &second_args.expect("validated run arguments"), adapter.as_deref())?, format, out),
+        _ => {
+            let second_args = second_args.expect("validated run arguments");
+            let report = diverge(image, index.as_mut(), observe, &target_args, &second_args, adapter.as_deref())?;
+            write_divergence(&report, &elf, format, out)
+        }
     }
 }

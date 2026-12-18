@@ -97,6 +97,12 @@ xor_value:
     xor $31,%rax
     ret
 .size xor_value,.-xor_value
+.globl store_global
+.type store_global,@function
+store_global:
+    mov %rax,state(%rip)
+    ret
+.size store_global,.-store_global
 .data
 .balign 8
 .globl state

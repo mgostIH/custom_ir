@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use ir_index::{Completeness, GlobalSpan, Index, SiteKind};
+use ir_index::{Completeness, FunctionSummary, GlobalSpan, Index, SiteKind};
 
 use crate::{AccessKind, AddrSpan, Coord, Placement, ProbeMode, ProbeSpec, Projection, TransferKind, Trigger};
 
@@ -22,6 +22,38 @@ impl Default for ProbePlanOptions {
     }
 }
 
+impl ProbePlanOptions {
+    fn rows<'a>(&'a self, index: &'a Index) -> impl Iterator<Item = &'a FunctionSummary> {
+        index.functions.iter().filter(|row| self.function_entry.is_none_or(|entry| entry == Coord::from(row.entry)))
+    }
+
+    /// Eligible semantic sites before deduplication and budgeting. A live
+    /// backend must bind these coordinates to instructions before counting them.
+    pub fn transfer_sites<'a>(&'a self, index: &'a Index)
+        -> impl Iterator<Item = (&'a FunctionSummary, Coord, TransferKind)>
+    {
+        self.rows(index).flat_map(move |row| {
+            row.indirect_sites.iter().flatten().filter_map(move |site| {
+                let included = match site.completeness {
+                    Completeness::Open => self.include_open_sites,
+                    Completeness::Corroborated => self.include_corroborated_sites,
+                    Completeness::Exhaustive => false,
+                };
+                if !included {
+                    return None;
+                }
+                let kind = match site.kind {
+                    SiteKind::ComputedCall => TransferKind::IndirectCall,
+                    // The row identifies the caller, not the veneer's computed jump.
+                    SiteKind::TrampolineCall => return None,
+                    SiteKind::IndirectJump => TransferKind::IndirectJump,
+                };
+                Some((row, Coord::from(site.source?), kind))
+            })
+        })
+    }
+}
+
 fn retain_first<T: Ord>(set: &mut BTreeSet<T>, value: T, cap: usize) {
     set.insert(value);
     if set.len() > cap { set.pop_last(); }
@@ -32,24 +64,11 @@ fn retain_first<T: Ord>(set: &mut BTreeSet<T>, value: T, cap: usize) {
 /// physical receiver register at the transfer. Never extrapolate one from the ABI.
 pub fn plan_probes(index: &Index, options: &ProbePlanOptions) -> Vec<ProbeSpec> {
     if options.max_probes == 0 { return vec![]; }
-    let rows = || index.functions.iter().filter(|row| options.function_entry.is_none_or(|entry| entry == Coord::from(row.entry)));
     let mut transfers = BTreeSet::new();
-    for site in rows().flat_map(|row| row.indirect_sites.iter().flatten()) {
-        if !match site.completeness {
-            Completeness::Open => options.include_open_sites,
-            Completeness::Corroborated => options.include_corroborated_sites,
-            Completeness::Exhaustive => false,
-        } { continue; }
-        let Some(at) = site.source.map(Coord::from) else { continue; };
-        let kind = match site.kind {
-            SiteKind::ComputedCall => TransferKind::IndirectCall,
-            // The row identifies the caller, not the veneer's computed jump.
-            SiteKind::TrampolineCall => continue,
-            SiteKind::IndirectJump => TransferKind::IndirectJump,
-        };
-        retain_first(&mut transfers, Trigger::Transfer { at, kind }, options.max_probes);
+    for (_, at, kind) in options.transfer_sites(index) {
+        retain_first(&mut transfers, (at, kind), options.max_probes);
     }
-    let mut result: Vec<_> = transfers.into_iter().map(|trigger| ProbeSpec { trigger, projections: vec![Projection::TransferTarget], mode: ProbeMode::Stream }).collect();
+    let mut result: Vec<_> = transfers.into_iter().map(|(at, kind)| ProbeSpec::transfer(at, kind)).collect();
     let remaining = options.max_probes - result.len();
     if !options.include_global_writes || remaining == 0 { return result; }
     let placement = options.placement.as_ref().filter(|p| {
@@ -82,7 +101,7 @@ pub fn plan_probes(index: &Index, options: &ProbePlanOptions) -> Vec<ProbeSpec> 
             GlobalSpan::UnboundedRegion { .. } | GlobalSpan::UnknownGlobal => {}
         }
     };
-    for row in rows() {
+    for row in options.rows(index) {
         for &span in &row.direct_globals.writes { add_span(span); }
         for field in row.accesses.iter().filter(|access| access.write) { field.visit_absolute_spans(&mut add_span); }
     }
@@ -93,7 +112,7 @@ pub fn plan_probes(index: &Index, options: &ProbePlanOptions) -> Vec<ProbeSpec> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ir_index::{DispatchSlot, FunctionSummary, Header, ImagePlacement, IndirectEvidence, IndirectRecord, Pc, SemanticContract, SiteOrigin};
+    use ir_index::{DispatchSlot, Header, ImagePlacement, IndirectEvidence, IndirectRecord, Pc, SemanticContract, SiteOrigin};
 
     #[test]
     fn trampoline_caller_is_skipped_and_computed_site_does_not_invent_a_receiver() {

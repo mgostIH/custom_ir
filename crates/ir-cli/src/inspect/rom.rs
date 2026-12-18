@@ -76,7 +76,7 @@ impl Decoder<'_> {
         // machine exits known from an individual admitted instruction are seeds.
         let (_, exits) = ir_passes::cfg::window_exits(address, &unit)?;
         self.admitted.extend(exits.into_iter().map(|(_, target)| target));
-        if let Some(call) = unit.direct_call {
+        if let Some(call) = unit.exits.direct_call() {
             self.admitted.extend([call.target, call.resume]);
         }
         Ok(Some(unit))

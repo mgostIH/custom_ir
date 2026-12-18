@@ -1,6 +1,6 @@
 //! A lifter consumes one architectural instruction or ordered instruction bundle.
 use ir_core::{
-    ast::{ContextId, Endian, Function, RegId, Width},
+    ast::{BlockId, ContextId, Endian, Function, RegId, Width},
     provenance::{Address, Provenance},
 };
 mod fingerprint;
@@ -16,20 +16,7 @@ pub struct Window<'a> {
 pub struct Lifted {
     pub function: Function,
     pub provenance: Provenance,
-    /// The architecture's statically recognized taken call exit, if any.
-    pub direct_call: Option<DirectCall>,
-    /// Encoded machine target when a loader redirects this call through a thunk.
-    pub original_call_target: Option<Address>,
-    /// The architecture's recognized computed (register-target) call exit, if any.
-    pub computed_call: Option<ComputedCall>,
-    /// The window performs an explicit, non-linking control transfer.
-    /// Either exit of a conditional jump can be a tail. A sequential
-    /// instruction's implicit next PC and a call's resume cannot.
-    pub explicit_jump: bool,
-    /// Exit blocks that advance sequentially, including a failed predicate.
-    /// A taken transfer can have the same destination but is not fallthrough.
-    /// Kept inline (a guarded instruction can have two sequential exits).
-    pub fallthroughs: [Option<ir_core::ast::BlockId>; 2],
+    pub exits: Exits,
     /// Number of original bytes consumed. Bytes beyond this belong to subsequent windows.
     pub len: usize,
 }
@@ -38,37 +25,73 @@ impl Lifted {
     pub fn new(function: Function, provenance: Provenance, len: usize) -> Self {
         // Abstract IR has explicit jumps. Machine lifters distinguish those
         // from the implicit advancement they also encode as IndirectJump.
-        Self { function, provenance, len, direct_call: None, original_call_target: None, computed_call: None, explicit_jump: true, fallthroughs: [None; 2] }
+        Self { function, provenance, len, exits: Exits::new(Transfer::Jump, [None; 2]) }
     }
 
-    /// Remap the exits when a transformation moves original terminators.
-    /// Keep this destructuring exhaustive: every new field needs a remapping decision.
-    pub fn remap_blocks(&mut self, map: impl Fn(ir_core::ast::BlockId) -> ir_core::ast::BlockId) {
-        let Self { function: _, provenance: _, direct_call, original_call_target: _, computed_call,
-            explicit_jump: _, fallthroughs, len: _ } = self;
-        if let Some(call) = direct_call { call.block = map(call.block); }
-        if let Some(call) = computed_call { call.block = map(call.block); }
-        for block in fallthroughs.iter_mut().flatten() { *block = map(*block); }
-    }
-
-    pub fn with_fallthroughs(mut self, fallthroughs: [Option<ir_core::ast::BlockId>; 2]) -> Self {
-        self.fallthroughs = fallthroughs;
+    pub fn with_exits(mut self, exits: Exits) -> Self {
+        self.exits = exits;
         self
     }
+}
 
-    pub fn with_explicit_jump(mut self, jump: bool) -> Self {
-        self.explicit_jump = jump;
-        self
+/// A window has at most one taken call. Even a conditional jump's untaken
+/// arm can be a tail candidate, but it is not a taken transfer at runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Transfer {
+    Jump,
+    DirectCall(DirectCall),
+    ComputedCall(ComputedCall),
+    /// No tail-eligible jump or ABI call (includes returns and traps).
+    Other,
+}
+
+/// Sequential exits are identified by block, never by destination: a taken
+/// branch may target the next PC. A guarded instruction can have two.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Exits {
+    pub transfer: Transfer,
+    sequential: [Option<BlockId>; 2],
+}
+
+impl Exits {
+    pub fn new(transfer: Transfer, sequential: [Option<BlockId>; 2]) -> Self {
+        Self { transfer, sequential }
     }
 
-    pub fn with_direct_call(mut self, call: Option<DirectCall>) -> Self {
-        self.direct_call = call;
-        self
+    pub fn is_fallthrough(&self, block: BlockId) -> bool {
+        self.sequential.contains(&Some(block))
     }
 
-    pub fn with_computed_call(mut self, call: Option<ComputedCall>) -> Self {
-        self.computed_call = call;
-        self
+    pub fn is_jump(&self) -> bool {
+        matches!(self.transfer, Transfer::Jump)
+    }
+
+    pub fn direct_call(&self) -> Option<DirectCall> {
+        match self.transfer {
+            Transfer::DirectCall(call) => Some(call),
+            Transfer::Jump | Transfer::ComputedCall(_) | Transfer::Other => None,
+        }
+    }
+
+    pub fn call_site(&self) -> Option<(BlockId, Address)> {
+        match self.transfer {
+            Transfer::DirectCall(call) => Some((call.block, call.resume)),
+            Transfer::ComputedCall(call) => Some((call.block, call.resume)),
+            Transfer::Jump | Transfer::Other => None,
+        }
+    }
+
+    /// Remap original terminators, including the taken arm of a guarded call.
+    pub fn remap_blocks(&mut self, map: impl Fn(BlockId) -> BlockId) {
+        let Self { transfer, sequential } = self;
+        match transfer {
+            Transfer::DirectCall(call) => call.block = map(call.block),
+            Transfer::ComputedCall(call) => call.block = map(call.block),
+            Transfer::Jump | Transfer::Other => {}
+        }
+        for block in sequential.iter_mut().flatten() {
+            *block = map(*block);
+        }
     }
 }
 
@@ -88,8 +111,10 @@ pub trait Lifter: Sync {
 /// the predicate's not-taken path. It does not replace the original L0 terminator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DirectCall {
-    pub block: ir_core::ast::BlockId,
+    pub block: BlockId,
     pub target: Address,
+    /// Encoded machine target if a loader redirected the call through a thunk.
+    pub original_target: Option<Address>,
     pub resume: Address,
 }
 
@@ -99,7 +124,7 @@ pub struct DirectCall {
 /// [`DirectCall`] it describes one taken exit and does not replace the L0 terminator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ComputedCall {
-    pub block: ir_core::ast::BlockId,
+    pub block: BlockId,
     pub resume: Address,
 }
 

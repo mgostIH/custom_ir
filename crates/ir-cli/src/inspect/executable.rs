@@ -233,12 +233,12 @@ impl<'a> PeDecoder<'a> {
             || self.image.decode_scoped(root, at, self.lifter))?;
         if purpose == ReadonlyPurpose::StaticDispatch && !self.image.imports.is_empty()
             && let Some(unit) = &mut unit
-            && let Some(call) = &mut unit.direct_call
+            && let arch_common::Transfer::DirectCall(call) = &mut unit.exits.transfer
             && let Some(target) = self.bound_thunk(Some(at), call.target).filter(|target| *target != call.target)
         {
             // Discovery links the call through this metadata. Its machine
             // push of the caller's return address and its original PC stay intact.
-            unit.original_call_target = Some(call.target);
+            call.original_target = Some(call.target);
             call.target = target;
         }
         Ok(unit)

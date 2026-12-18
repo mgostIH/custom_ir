@@ -370,7 +370,9 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
         }
         blocks[current.0 as usize].term = term;
         if let Some(bundle) = term_bundle { unit.provenance.insert(Site::Term(current), bundle); }
-        if current != first { unit.remap_blocks(|id| if id == first { current } else { id }); }
+        if current != first {
+            unit.exits.remap_blocks(|id| if id == first { current } else { id });
+        }
     }
     Ok(())
 }
@@ -391,9 +393,11 @@ mod tests {
               %flag:bv1 = read_reg[20, bv1]
               ret
         }")?;
-        let mut unit = Lifted::new(body, Default::default(), 0).with_fallthroughs([Some(BlockId(0)), None]);
+        let exits = arch_common::Exits::new(arch_common::Transfer::Other, [Some(BlockId(0)), None]);
+        let mut unit = Lifted::new(body, Default::default(), 0).with_exits(exits);
         guard(&mut unit)?;
-        let exit = unit.fallthroughs[0].expect("sequential exit");
+        let exit = (0..unit.function.blocks.len()).map(|i| BlockId(i as u32))
+            .find(|&block| unit.exits.is_fallthrough(block)).expect("sequential exit");
         assert_ne!(exit, BlockId(0));
         assert!(matches!(unit.function.blocks[exit.0 as usize].term, Term::Return(_)));
         Ok(())

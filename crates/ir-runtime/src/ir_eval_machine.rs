@@ -2,7 +2,7 @@
 
 use std::{collections::{BTreeMap, BTreeSet}, io, time::Instant};
 
-use arch_common::{ComputedCall, DirectCall, Lifted};
+use arch_common::{Exits, Lifted, Transfer};
 use ir_core::{ast::{Access, BarrierReason, Binary, Bits, BlockId, Edge, Endian, Function, Op, Operand, RegId, Term, TrapReason, ValueId, Width}, provenance::{Address, Provenance, Site}};
 use ir_eval::{Event, Executable, Exit, Machine, MachineEnv, Step};
 
@@ -18,21 +18,24 @@ pub struct IrUnit<'a> {
     pub outputs: &'a [RegId],
     /// Original instruction coordinates in runtime address space.
     pub provenance: Option<&'a Provenance>,
-    pub direct_call: Option<DirectCall>,
-    pub computed_call: Option<ComputedCall>,
-    pub explicit_jump: bool,
-    /// Native sequential exits; `None` for abstract IR units.
-    pub native_fallthroughs: Option<&'a [Option<BlockId>; 2]>,
+    /// Abstract IR has no implicit instruction advancement.
+    pub native_exits: Option<&'a Exits>,
 }
 
 impl<'a> From<&'a Function> for IrUnit<'a> {
     fn from(function: &'a Function) -> Self {
-        Self { function, inputs: &[], outputs: &[], provenance: None, direct_call: None, computed_call: None, explicit_jump: true, native_fallthroughs: None }
+        Self { function, inputs: &[], outputs: &[], provenance: None, native_exits: None }
     }
 }
 impl<'a> From<&'a Lifted> for IrUnit<'a> {
     fn from(lift: &'a Lifted) -> Self {
-        Self { function: &lift.function, inputs: &[], outputs: &[], provenance: Some(&lift.provenance), direct_call: lift.direct_call, computed_call: lift.computed_call, explicit_jump: lift.explicit_jump, native_fallthroughs: Some(&lift.fallthroughs) }
+        Self {
+            function: &lift.function,
+            inputs: &[],
+            outputs: &[],
+            provenance: Some(&lift.provenance),
+            native_exits: Some(&lift.exits),
+        }
     }
 }
 
@@ -59,6 +62,127 @@ struct Frame<'a> {
     instruction: Option<Coord>,
     instruction_sites: BTreeSet<Site>,
     slot_values: BTreeSet<ValueId>,
+}
+
+struct StepOutcome {
+    step: Result<Step, StopReason>,
+    hit: Option<ProbeId>,
+}
+
+impl Frame<'_> {
+    fn starts_instruction(&self, arch: Arch, coord: Coord, site: Site) -> bool {
+        // A delayed branch's final IR stages are attributed back to the
+        // branch after its slot. They do not execute the branch a second time.
+        if self.unit.native_exits.is_some() && arch == Arch::MipsO32
+            && coord == self.entry && self.instruction.is_some()
+        {
+            return false;
+        }
+        self.instruction != Some(coord) || self.instruction_sites.contains(&site)
+    }
+
+    fn step(&mut self, site: Site, mut env: Env<'_>) -> Result<StepOutcome, RuntimeError> {
+        let function = self.unit.function;
+        let tracking = env.return_slot.is_some();
+        let slots = &mut self.slot_values;
+        let mut bind = |edge: &Edge| {
+            if tracking && !slots.is_empty() && !edge.args.is_empty() {
+                bind_slot_args(function, slots, edge);
+            }
+        };
+        if let Site::Term(block) = site {
+            match &function.blocks[block.0 as usize].term {
+                Term::Jump(edge) | Term::Call { continuation: edge, .. } => bind(edge),
+                Term::BranchIf { .. } | Term::Return(_) | Term::IndirectJump { .. } | Term::TrapExit(_) => {}
+            }
+        }
+        let step = if self.unit.native_exits.is_some() && env.gba_mmio {
+            let mut bus = arch_gba::bus::GbaBus { inner: env };
+            let step = self.machine.step_with_branch(&mut bus, |decision| bind(decision.edge));
+            env = bus.inner;
+            step
+        } else {
+            self.machine.step_with_branch(&mut env, |decision| bind(decision.edge))
+        };
+        if step.is_ok() && tracking && let Site::Inst(block, ip) = site {
+            let inst = &function.blocks[block.0 as usize].insts[ip];
+            track_slot_results(slots, inst, env.read_return_slot, env.observation.contract.arch);
+        }
+        let result = match (step, env.failure) {
+            (Ok(step), None) => Ok(step),
+            (Err(_), Some(error)) => Err(stop_for(error)?),
+            (Err(_), None) => Err(StopReason::Fault(FaultKind::UnmodeledOp)),
+            (Ok(_), Some(_)) => unreachable!("host errors stop the interpreter"),
+        };
+        Ok(StepOutcome { step: result, hit: env.observation.hit })
+    }
+
+    fn transfer(&self, block: BlockId) -> (Option<TransferKind>, Option<Caller>) {
+        match &self.unit.function.blocks[block.0 as usize].term {
+            Term::Call { target, .. } => {
+                let kind = match target {
+                    Operand::Imm(_) => TransferKind::DirectCall,
+                    Operand::Value(_) => TransferKind::IndirectCall,
+                };
+                (Some(kind), Some(Caller::Ir))
+            }
+            Term::IndirectJump { target, .. } => {
+                let Some(exits) = self.unit.native_exits else {
+                    return (Some(TransferKind::IndirectJump), None);
+                };
+                if exits.is_fallthrough(block) {
+                    return (None, None);
+                }
+                let native = |resume| Some(Caller::Native { resume, owner: self.owner });
+                match exits.transfer {
+                    Transfer::DirectCall(call) if call.block == block =>
+                        (Some(TransferKind::DirectCall), native(call.resume)),
+                    Transfer::ComputedCall(call) if call.block == block =>
+                        (Some(TransferKind::IndirectCall), native(call.resume)),
+                    Transfer::Jump if matches!(target, Operand::Value(_)) =>
+                        (Some(TransferKind::IndirectJump), None),
+                    Transfer::Other | Transfer::Jump | Transfer::DirectCall(_) | Transfer::ComputedCall(_) =>
+                        (None, None),
+                }
+            }
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) =>
+                unreachable!("only a call or machine jump transfers between units"),
+        }
+    }
+}
+
+fn bind_slot_args(function: &Function, slots: &mut BTreeSet<ValueId>, edge: &Edge) {
+    // Read every argument before rebinding any loop-carried parameters.
+    let carries: Vec<_> = edge.args.iter().map(|operand| {
+        matches!(operand, Operand::Value(id) if slots.contains(id))
+    }).collect();
+    for (param, carries) in function.blocks[edge.block.0 as usize].params.iter().zip(carries) {
+        if carries {
+            slots.insert(param.id);
+        } else {
+            slots.remove(&param.id);
+        }
+    }
+}
+
+fn track_slot_results(slots: &mut BTreeSet<ValueId>, inst: &ir_core::ast::Inst, loaded: bool, arch: Arch) {
+    let from_slot = |op: &Operand| matches!(op, Operand::Value(id) if slots.contains(id));
+    let derived = loaded || match (&inst.op, inst.args.as_slice()) {
+        (Op::Binary(Binary::And), [operand, Operand::Imm(mask)] | [Operand::Imm(mask), operand])
+            if arch == Arch::Gba =>
+        {
+            matches!(mask.low_u64(), 0xffff_fffe | 0xffff_fffc) && from_slot(operand)
+        }
+        (Op::ZExt(_) | Op::Trunc(_), [operand]) => from_slot(operand),
+        _ => false,
+    };
+    for result in &inst.results {
+        if derived {
+            slots.insert(result.id);
+        } else {
+            slots.remove(&result.id);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -174,8 +298,23 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     /// Values of the most recently completed abstract IR return.
     pub fn return_values(&self) -> &[Bits] { &self.state.returns }
 
-    fn context(&mut self, until: RunUntil) -> Observation<'_> {
-        Observation { contract: &self.contract, state: &mut self.state.state, probes: &self.probes, events: &mut self.events, requested: if let RunUntil::Trigger(id) = until { Some(id) } else { None }, hit: None }
+    fn environment(&mut self, until: RunUntil) -> Env<'_> {
+        let observation = Observation {
+            contract: &self.contract,
+            state: &mut self.state.state,
+            probes: &self.probes,
+            events: &mut self.events,
+            requested: if let RunUntil::Trigger(id) = until { Some(id) } else { None },
+            hit: None,
+        };
+        Env {
+            observation,
+            auxiliary_regs: &mut self.state.auxiliary_regs,
+            failure: None,
+            return_slot: self.state.goal.and_then(|goal| goal.stack.map(|(_, span, endian)| (span, endian))),
+            read_return_slot: false,
+            gba_mmio: self.contract.arch == Arch::Gba,
+        }
     }
 
     fn frame(&mut self, entry: Coord, owner: Coord, unit: IrUnit<'a>) -> Result<Frame<'a>, RuntimeError> {
@@ -292,220 +431,192 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         Ok(StopReport { epoch, location, reason, steps })
     }
 
+    fn take_frame(&mut self) -> Result<Frame<'a>, RuntimeError> {
+        let at = self.state.state.module_coord()?;
+        if let Some(frame) = self.state.frame.take() {
+            return Ok(frame);
+        }
+        let (unit, owner) = self.state.pending.take()
+            .or_else(|| self.load(at).map(|unit| (unit, at)))
+            .ok_or(RuntimeError::ExternalBoundary(Boundary::UnmappedCode(at.into())))?;
+        self.frame(at, owner, unit)
+    }
+
+    fn begin_instruction(&mut self, frame: &mut Frame<'_>, site: Site, coord: Coord, until: RunUntil)
+        -> Result<Option<StopReason>, RuntimeError>
+    {
+        let bundle = frame.unit.provenance.and_then(|map| map.get(&site));
+        if let Some(bundle) = bundle {
+            for inst in bundle.iter() {
+                let span = AddrSpan::new(inst.address.pc, inst.bytes.len() as u64)?;
+                if let Some(missing) = self.contract.placement.missing_mapping(span) {
+                    let reason = StopReason::MissingMemorySpan(missing);
+                    self.state.terminal = Some(reason);
+                    return Ok(Some(reason));
+                }
+            }
+        }
+        if frame.starts_instruction(self.contract.arch, coord, site) {
+            self.state.state.location = coord.into();
+            self.state.state.epoch.advance()?;
+            let mut obs = self.environment(until).observation;
+            obs.exec(coord, frame.owner);
+            obs.events.ready()?;
+            // Only commit the instruction start after the entire occurrence
+            // was queued. Resuming a break must not fire the same probe twice.
+            frame.instruction = Some(coord);
+            frame.instruction_sites.clear();
+            if let Some(id) = obs.hit {
+                return Ok(Some(StopReason::ProbeHit(id)));
+            }
+        }
+        frame.instruction = Some(coord);
+        if frame.unit.native_exits.is_none() && bundle.is_some() {
+            frame.instruction_sites.insert(site);
+        }
+        self.state.state.location = coord.into();
+        self.state.state.epoch.advance()?;
+        Ok(None)
+    }
+
+    fn follow_transfer(&mut self, frame: Frame<'a>, site: Site, coord: Coord, address: Address, until: RunUntil)
+        -> (Option<ProbeId>, Option<TargetAddr>)
+    {
+        let Site::Term(block) = site else { unreachable!("only terminators transfer") };
+        let (dst, unit) = self.destination(address);
+        let (kind, caller) = frame.transfer(block);
+        let hit = kind.and_then(|kind| {
+            let mut obs = self.environment(until).observation;
+            obs.transfer(coord, dst, kind, frame.owner);
+            obs.hit
+        });
+        let explicit = frame.unit.native_exits.is_none_or(|exits| !exits.is_fallthrough(block));
+        let term = &frame.unit.function.blocks[block.0 as usize].term;
+        let matched = caller.is_none() && matches!(term, Term::IndirectJump { target, .. }
+            if self.goal_matches(address, target, &frame, explicit));
+        let mut owner = frame.owner;
+        if let Some(caller) = caller {
+            self.state.callers.push(caller);
+            if matches!(caller, Caller::Ir) {
+                self.state.continuations.push(frame);
+            }
+            if let TargetAddr::Module(at) = dst {
+                owner = at;
+            }
+        } else if explicit && let Some(&Caller::Native { resume, owner: saved }) = self.state.callers.last()
+            && resume == address
+        {
+            self.state.callers.pop();
+            owner = saved;
+        }
+        let reported = if matched && let Some(Goal { boundary: ReturnBoundary::Address(at), .. }) = self.state.goal {
+            TargetAddr::Module(at)
+        } else {
+            dst
+        };
+        self.set_destination(address, reported);
+        self.state.pending = unit.map(|unit| (unit, owner));
+        if unit.is_none() {
+            // An intact return token is not proof of a call.
+            let boundary = if caller.is_some() {
+                Boundary::ExternalCall(dst)
+            } else if matched || !explicit {
+                Boundary::UnmappedCode(reported)
+            } else {
+                Boundary::ExternalJump(dst)
+            };
+            self.state.terminal = Some(StopReason::ExternalBoundary(boundary));
+        }
+        (hit, matched.then_some(reported))
+    }
+
+    fn finish_step(&mut self, frame: Frame<'a>, site: Site, coord: Coord, until: RunUntil,
+        outcome: StepOutcome) -> Option<StopReason>
+    {
+        let StepOutcome { step, mut hit } = outcome;
+        let mut returned = None;
+        match step {
+            Err(reason) => self.state.terminal = Some(reason),
+            Ok(Step::Advanced(_)) => {
+                if let Some(next) = frame.machine.site() {
+                    self.state.state.location = self.source(&frame, next).into();
+                }
+                self.state.frame = Some(frame);
+            }
+            Ok(Step::Exit(Exit::Trap(reason))) => {
+                let fault = match reason {
+                    TrapReason::Unimplemented if self.contract.arch == Arch::X86_64 && is_syscall(&frame, site) => FaultKind::Syscall,
+                    TrapReason::Arch(8) if self.contract.arch == Arch::MipsO32 && is_mips_syscall(&frame, site) => FaultKind::Syscall,
+                    TrapReason::Unimplemented => FaultKind::UnmodeledOp,
+                    TrapReason::FpSubnormal | TrapReason::FpRoundingMode | TrapReason::FpControlState
+                        | TrapReason::Arch(_) => FaultKind::Trap(reason),
+                };
+                self.state.terminal = Some(StopReason::Fault(fault));
+            }
+            Ok(Step::Exit(Exit::Return(values))) => {
+                let root = self.state.callers.is_empty();
+                match self.abstract_return(values, frame.unit.outputs) {
+                    Some(StopReason::Returned(target)) => returned = Some(target),
+                    Some(reason) => self.state.terminal = Some(reason),
+                    None if root => self.state.terminal = Some(StopReason::Exited(0)),
+                    None => {}
+                }
+            }
+            Ok(Step::Exit(Exit::Call(address) | Exit::IndirectJump(address))) => {
+                let (transfer_hit, target) = self.follow_transfer(frame, site, coord, address, until);
+                hit = hit.or(transfer_hit);
+                returned = target;
+            }
+        }
+        if returned.is_some() {
+            self.state.goal = None;
+        }
+        // A probe, return and terminal boundary can coincide, in that order.
+        if let Some(id) = hit {
+            self.state.pending_return = returned;
+            return Some(StopReason::ProbeHit(id));
+        }
+        returned.map(StopReason::Returned).or(self.state.terminal)
+    }
+
     fn run_steps(&mut self, until: RunUntil, fuel: u64) -> Result<StopReport, RuntimeError> {
-        let mut steps = 0;
-        while steps < fuel {
+        for steps in 0..fuel {
             if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(RuntimeError::Io(io::Error::new(io::ErrorKind::TimedOut, "runtime replay deadline elapsed")));
             }
-            if let Some(reason) = self.state.terminal { return self.stop(reason, steps); }
-            let at = self.state.state.module_coord()?;
-            let mut frame = match self.state.frame.take() {
-                Some(frame) => frame,
-                None => {
-                    let Some((unit, owner)) = self.state.pending.take().or_else(|| self.load(at).map(|unit| (unit, at))) else {
-                        let reason = StopReason::ExternalBoundary(Boundary::UnmappedCode(at.into()));
-                        self.state.terminal = Some(reason);
-                        return self.stop(reason, steps);
-                    };
-                    match self.frame(at, owner, unit) {
-                        Ok(frame) => frame,
-                        Err(error @ (RuntimeError::MissingRegister(_) | RuntimeError::RegisterWidth { .. })) => {
-                            let reason = stop_for(error)?;
-                            self.state.terminal = Some(reason);
-                            return self.stop(reason, steps);
-                        }
-                        Err(error) => return Err(error),
-                    }
+            let mut frame = match self.take_frame() {
+                Ok(frame) => frame,
+                Err(error @ (RuntimeError::MissingRegister(_) | RuntimeError::RegisterWidth { .. }
+                    | RuntimeError::ExternalBoundary(_))) =>
+                {
+                    let reason = stop_for(error)?;
+                    self.state.terminal = Some(reason);
+                    return self.stop(reason, steps);
                 }
+                Err(error) => return Err(error),
             };
             let site = frame.machine.site().expect("running frame");
             let coord = self.source(&frame, site);
-            let bundle = frame.unit.provenance.and_then(|map| map.get(&site));
-            let placement = &self.contract.placement;
-            let arch = self.contract.arch;
-            let native = frame.unit.native_fallthroughs.is_some();
-            if let Some(bundle) = bundle {
-                for inst in bundle.iter() {
-                    let span = AddrSpan::new(inst.address.pc, inst.bytes.len() as u64)?;
-                    if let Some(missing) = placement.missing_mapping(span) {
-                        let reason = StopReason::MissingMemorySpan(missing);
-                        self.state.terminal = Some(reason);
-                        return self.stop(reason, steps);
+            match self.begin_instruction(&mut frame, site, coord, until) {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    if self.state.terminal.is_none() {
+                        self.state.frame = Some(frame);
                     }
+                    return self.stop(reason, steps);
                 }
-            }
-            let previous = frame.instruction.replace(coord);
-            // The MIPS branch's final IR stages are attributed back to the
-            // branch after its delay slot; they do not execute the branch again.
-            let completing_branch = native && arch == Arch::MipsO32 && coord == frame.entry && previous.is_some();
-            let changed = previous != Some(coord) && !completing_branch;
-            let repeats = !native && bundle.is_some() && frame.instruction_sites.contains(&site);
-            if changed || repeats {
-                self.state.state.location = coord.into();
-                self.state.state.epoch.advance()?;
-                let mut obs = self.context(until);
-                obs.exec(coord, frame.owner);
-                let hit = obs.hit;
-                if let Err(error) = self.events.ready() {
-                    frame.instruction = previous;
+                Err(error) => {
                     self.state.frame = Some(frame);
                     return Err(error);
                 }
-                frame.instruction_sites.clear();
-                if let Some(id) = hit {
-                    self.state.frame = Some(frame);
-                    return self.stop(StopReason::ProbeHit(id), steps);
-                }
             }
-            if !native && bundle.is_some() { frame.instruction_sites.insert(site); }
-            self.state.state.location = coord.into();
-            self.state.state.epoch.advance()?;
-            let return_slot = self.state.goal.and_then(|goal| goal.stack.map(|(_, span, endian)| (span, endian)));
-            let (step, hit) = {
-                let obs = Observation { contract: &self.contract, state: &mut self.state.state, probes: &self.probes,
-                    events: &mut self.events, requested: if let RunUntil::Trigger(id) = until { Some(id) } else { None }, hit: None };
-                let mut env = Env { observation: obs, auxiliary_regs: &mut self.state.auxiliary_regs,
-                    failure: None, return_slot, read_return_slot: false, gba_mmio: arch == Arch::Gba };
-                let function = frame.unit.function;
-                let slots = &mut frame.slot_values;
-                let mut edge = |edge: &Edge| {
-                    if return_slot.is_some() && !slots.is_empty() && !edge.args.is_empty() {
-                        // Edge arguments bind in parallel, including loop-carried tokens.
-                        let params = &function.blocks[edge.block.0 as usize].params;
-                        let carries: Vec<_> = edge.args.iter().map(|operand| matches!(operand, Operand::Value(id) if slots.contains(id))).collect();
-                        for (param, carries) in params.iter().zip(carries) {
-                            if carries { slots.insert(param.id); } else { slots.remove(&param.id); }
-                        }
-                    }
-                };
-                if let Site::Term(block) = site {
-                    match &function.blocks[block.0 as usize].term {
-                        Term::Jump(target) | Term::Call { continuation: target, .. } => edge(target),
-                        Term::BranchIf { .. } | Term::Return(_) | Term::IndirectJump { .. } | Term::TrapExit(_) => {}
-                    }
-                }
-                let step = if native && env.gba_mmio {
-                    let mut bus = arch_gba::bus::GbaBus { inner: env };
-                    let step = frame.machine.step_with_branch(&mut bus, |decision| edge(decision.edge));
-                    env = bus.inner;
-                    step
-                } else {
-                    frame.machine.step_with_branch(&mut env, |decision| edge(decision.edge))
-                };
-                if step.is_ok() && let Site::Inst(block, ip) = site && return_slot.is_some() {
-                    let inst = &frame.unit.function.blocks[block.0 as usize].insts[ip];
-                    let from_slot = |op: &Operand| matches!(op, Operand::Value(id) if frame.slot_values.contains(id));
-                    let derived = env.read_return_slot || match (&inst.op, inst.args.as_slice()) {
-                        (Op::Binary(Binary::And), [operand, Operand::Imm(mask)]) | (Op::Binary(Binary::And), [Operand::Imm(mask), operand]) if arch == Arch::Gba => {
-                            matches!(mask.low_u64(), 0xffff_fffe | 0xffff_fffc) && from_slot(operand)
-                        }
-                        (Op::ZExt(_) | Op::Trunc(_), [operand]) => from_slot(operand),
-                        _ => false,
-                    };
-                    for result in &inst.results {
-                        if derived { frame.slot_values.insert(result.id); } else { frame.slot_values.remove(&result.id); }
-                    }
-                }
-                let resolved = match (step, env.failure) {
-                    (Ok(step), None) => Ok(step),
-                    (Err(_), Some(error)) => Err(stop_for(error)?),
-                    (Err(_), None) => Err(StopReason::Fault(FaultKind::UnmodeledOp)),
-                    (Ok(_), Some(_)) => unreachable!("host errors stop the interpreter"),
-                };
-                (resolved, env.observation.hit)
-            };
-            steps += 1;
-            let mut hit = hit;
-            let mut terminal = None;
-            let mut returned = None;
-            match step {
-                Err(reason) => terminal = Some(reason),
-                Ok(Step::Advanced(_)) => {
-                    if let Some(next) = frame.machine.site() { self.state.state.location = self.source(&frame, next).into(); }
-                    self.state.frame = Some(frame);
-                }
-                Ok(Step::Exit(Exit::Trap(reason))) => {
-                    let fault = match reason {
-                        TrapReason::Unimplemented if arch == Arch::X86_64 && is_syscall(&frame, site) => FaultKind::Syscall,
-                        TrapReason::Arch(8) if arch == Arch::MipsO32 && is_mips_syscall(&frame, site) => FaultKind::Syscall,
-                        TrapReason::Unimplemented => FaultKind::UnmodeledOp,
-                        TrapReason::FpSubnormal | TrapReason::FpRoundingMode | TrapReason::FpControlState | TrapReason::Arch(_) => FaultKind::Trap(reason),
-                    };
-                    terminal = Some(StopReason::Fault(fault));
-                }
-                Ok(Step::Exit(Exit::Return(values))) => {
-                    let root = self.state.callers.is_empty();
-                    match self.abstract_return(values, frame.unit.outputs) {
-                        Some(reason @ StopReason::Returned(_)) => returned = Some(reason),
-                        Some(reason) => terminal = Some(reason),
-                        None if root => terminal = Some(StopReason::Exited(0)),
-                        None => {}
-                    }
-                }
-                Ok(Step::Exit(Exit::Call(address) | Exit::IndirectJump(address))) => {
-                    let block = match site { Site::Term(block) => block, Site::Inst(_, _) => unreachable!("only terminators transfer") };
-                    let term = &frame.unit.function.blocks[block.0 as usize].term;
-                    let (dst, unit) = self.destination(address);
-                    let explicit_transfer = frame.unit.native_fallthroughs.is_none_or(|exits| !exits.contains(&Some(block)));
-                    let direct = frame.unit.direct_call.filter(|call| call.block == block);
-                    let computed = frame.unit.computed_call.filter(|call| call.block == block);
-                    let (kind, resume, is_ir_call) = match term {
-                        Term::Call { target, .. } => (Some(if matches!(target, Operand::Imm(_)) { TransferKind::DirectCall } else { TransferKind::IndirectCall }), None, true),
-                        Term::IndirectJump { target, .. } => if let Some(call) = direct {
-                            (Some(TransferKind::DirectCall), Some(call.resume), false)
-                        } else if let Some(call) = computed {
-                            (Some(TransferKind::IndirectCall), Some(call.resume), false)
-                        } else {
-                            let computed = !native || matches!(target, Operand::Value(_));
-                            ((explicit_transfer && frame.unit.explicit_jump && computed).then_some(TransferKind::IndirectJump), None, false)
-                        },
-                        Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => unreachable!("the evaluator reports its terminator"),
-                    };
-                    if let Some(kind) = kind {
-                        let mut obs = self.context(until);
-                        obs.transfer(coord, dst, kind, frame.owner);
-                        hit = hit.or(obs.hit);
-                    }
-                    let is_call = is_ir_call || resume.is_some();
-                    let matched = matches!(term, Term::IndirectJump { target, .. } if !is_call
-                        && self.goal_matches(address, target, &frame, explicit_transfer));
-                    let mut owner = frame.owner;
-                    if is_ir_call {
-                        self.state.callers.push(Caller::Ir);
-                        self.state.continuations.push(frame);
-                    } else if let Some(resume) = resume {
-                        self.state.callers.push(Caller::Native { resume, owner });
-                    } else if explicit_transfer && let Some(&Caller::Native { resume, owner: saved }) = self.state.callers.last() && resume == address {
-                        self.state.callers.pop();
-                        owner = saved;
-                    }
-                    if is_call && let TargetAddr::Module(at) = dst { owner = at; }
-                    let reported = if matched && let Some(Goal { boundary: ReturnBoundary::Address(at), .. }) = self.state.goal {
-                        TargetAddr::Module(at)
-                    } else { dst };
-                    self.set_destination(address, reported);
-                    self.state.pending = unit.map(|unit| (unit, owner));
-                    if matched { returned = Some(StopReason::Returned(reported)); }
-                    if unit.is_none() {
-                        // An intact return token is not proof of a call.
-                        let boundary = if is_call { Boundary::ExternalCall(dst) }
-                            else if matched || !explicit_transfer { Boundary::UnmappedCode(reported) }
-                            else { Boundary::ExternalJump(dst) };
-                        terminal = Some(StopReason::ExternalBoundary(boundary));
-                    }
-                }
+            let outcome = frame.step(site, self.environment(until))?;
+            if let Some(reason) = self.finish_step(frame, site, coord, until, outcome) {
+                return self.stop(reason, steps + 1);
             }
-            self.state.terminal = terminal;
-            if returned.is_some() { self.state.goal = None; }
-            if let Some(id) = hit {
-                if let Some(StopReason::Returned(target)) = returned { self.state.pending_return = Some(target); }
-                return self.stop(StopReason::ProbeHit(id), steps);
-            }
-            if let Some(reason) = returned.or(terminal) { return self.stop(reason, steps); }
             self.events.ready()?;
         }
-        self.stop(StopReason::StepLimit, steps)
+        self.stop(StopReason::StepLimit, fuel)
     }
 }
 
@@ -756,20 +867,26 @@ impl Observation<'_> {
 
     fn exec(&mut self, coord: Coord, owner: Coord) {
         for probe in self.probes.values().filter(|p| p.trigger == Trigger::Exec(coord)) {
-            if self.events.full { break; }
+            self.mark(probe);
+            if self.events.full {
+                continue;
+            }
             let regs = self.regs(probe);
             self.emit(probe.id, EventPayload::Hit { coord, regs });
             if let Some((receiver_addr, vptr, vptr_offset)) = self.capture(probe.id, self.vptr(probe)).flatten() {
                 self.emit(probe.id, EventPayload::VptrSample { site: coord, receiver_addr, vptr, vptr_offset, vptr_at_load: false, owner: Some(owner) });
             }
             self.slices(probe);
-            self.mark(probe);
         }
     }
 
     fn transfer(&mut self, src: Coord, dst: TargetAddr, kind: TransferKind, owner: Coord) {
         for probe in self.probes.values().filter(|p| p.trigger == (Trigger::Transfer { at: src, kind }) || p.trigger == Trigger::CallBoundary(src) && kind != TransferKind::IndirectJump) {
-            if self.events.full { break; }
+            // A committed transfer cannot be replayed after draining the queue.
+            self.mark(probe);
+            if self.events.full {
+                continue;
+            }
             let vptr = self.capture(probe.id, self.vptr(probe)).flatten();
             let regs = self.regs(probe);
             let call = probe.trigger == Trigger::CallBoundary(src);
@@ -788,21 +905,22 @@ impl Observation<'_> {
                 self.emit(probe.id, EventPayload::VptrSample { site: src, receiver_addr, vptr, vptr_offset, vptr_at_load: false, owner: Some(owner) });
             }
             self.slices(probe);
-            self.mark(probe);
         }
     }
 
     fn access(&mut self, span: AddrSpan, kind: MemoryOp, change: Option<(&[u8], &[u8])>) {
         let coord = self.state.module_coord().expect("executing a unit");
         for probe in self.probes.values().filter(|p| watches(p, span, kind)) {
-            if self.events.full { break; }
+            self.mark(probe);
+            if self.events.full {
+                continue;
+            }
             let delta = change.filter(|_| probe.projections.contains(&Projection::WriteDelta))
                 .map(|(old, new)| WriteDelta { old_bytes: old.to_vec(), new_bytes: new.to_vec() });
             self.emit(probe.id, EventPayload::MemAccess { coord, addr: span.start, width: span.len as u32, kind, delta });
             let regs = self.regs(probe);
             if !regs.is_empty() { self.emit(probe.id, EventPayload::RegCapture { location: coord.into(), regs }); }
             self.slices(probe);
-            self.mark(probe);
         }
     }
 }

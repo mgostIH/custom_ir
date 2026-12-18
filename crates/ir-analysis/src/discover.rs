@@ -697,7 +697,7 @@ fn discover_inner(
                 let direct = immediate_address(context, target);
                 if let Some(target) = direct {
                     let unit = &local.units[&location.0];
-                    let original_target = unit.original_call_target.unwrap_or(target);
+                    let original_target = local.redirects.get(&location).copied().unwrap_or(target);
                     let call_source = linked.provenance.get(&site).and_then(|bundle| bundle.first()).map_or(location.0, |inst| inst.address);
                     let call = DirectCallSite { source: call_source, original_target, linked_target: target };
                     if original_target != target {
@@ -898,6 +898,8 @@ struct DecodedWindow {
     exits: StaticExits,
     /// The block `attach_call` synthesized as the call's resume, if any.
     resume: Option<BlockId>,
+    /// Encoded target of a loader-redirected call that survived thunk expansion.
+    redirect: Option<(BlockId, Address)>,
 }
 
 fn decode_raw(
@@ -926,7 +928,7 @@ fn decode_raw(
 /// canonical call still carries its computed-transfer witness. A jump (even
 /// if later recognized as a tail), guard, or second use cannot qualify.
 pub fn bind_external_call(unit: &mut Lifted, abi: &Abi<'_>, image: &ReadOnlyImage<'_>, external: impl FnOnce(u64, u64) -> bool) {
-    let Some(call) = unit.computed_call else { return };
+    let arch_common::Transfer::ComputedCall(call) = unit.exits.transfer else { return };
     let [block] = unit.function.blocks.as_mut_slice() else { return };
     let Term::IndirectJump { context: Operand::Imm(_), target: Operand::Value(id) } = &block.term else { return };
     // The final architectural PC commit duplicates the transfer operand;
@@ -958,8 +960,8 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
         Some(staged) => staged?,
         None => decode_raw(&mut input.decode, input.abi.pointer_width, entry, address)?,
     };
-    let call = unit.direct_call;
-    let mut resume = view::attach_call(&mut unit, &input.abi).map_err(DiagnosticKind::InvalidLift)?;
+    let call = unit.exits.direct_call();
+    let mut resume = view::attach_call(&mut unit, input.abi.pointer_width).map_err(DiagnosticKind::InvalidLift)?;
     if unit.function.blocks.len() > remaining {
         return Err(DiagnosticKind::BlockLimit);
     }
@@ -985,7 +987,9 @@ where D: FnMut(Address, Address) -> Result<Option<Lifted>, String>,
     }
     let (count, exits) = cfg::window_exits(address, &unit).map_err(DiagnosticKind::InvalidLift)?;
     let exits = exits.into_iter().map(|(block, target)| ((address, block), target)).collect();
-    Ok(DecodedWindow { unit, count, exits, resume })
+    let redirect = call.filter(|_| resume.is_some())
+        .and_then(|call| call.original_target.map(|target| (call.block, target)));
+    Ok(DecodedWindow { unit, count, exits, resume, redirect })
 }
 
 struct Recovered {
@@ -1016,6 +1020,7 @@ struct Local {
     /// Synthesized call resumes: they share the call's source PC, so an observation
     /// there names the callee and never the resume.
     resumes: BTreeSet<Location>,
+    redirects: BTreeMap<Location, Address>,
     /// Static exits to another function's entry, held back from the body
     /// until [`Self::recover`] decides whether each is a tail call.
     deferred: BTreeMap<Location, Address>,
@@ -1044,6 +1049,7 @@ impl Local {
             external_static: BTreeSet::new(),
             dispatch: BTreeMap::new(), ids: BTreeMap::new(), blocks: 0, diagnostics: BTreeSet::new(),
             dead: BTreeSet::new(),
+            redirects: BTreeMap::new(),
             edges: BTreeMap::new(), resumes: BTreeSet::new(), deferred: BTreeMap::new(), probed: BTreeMap::new(),
             tails: BTreeMap::new(), not_tails: BTreeSet::new(),
             closed_jumps: BTreeMap::new(), residual_jumps: Vec::new(), tables: BTreeMap::new(),
@@ -1174,6 +1180,17 @@ impl Local {
         kinds.insert(evidence);
     }
 
+    fn insert_window(&mut self, address: Address, window: DecodedWindow) -> StaticExits {
+        let DecodedWindow { unit, count, exits, resume, redirect } = window;
+        self.blocks += count;
+        self.resumes.extend(resume.map(|block| (address, block)));
+        if let Some((block, target)) = redirect {
+            self.redirects.insert((address, block), target);
+        }
+        self.units.insert(address, unit);
+        exits
+    }
+
     fn admit<D>(
         &mut self,
         input: &mut Inputs<'_, '_, '_, '_, D>,
@@ -1189,8 +1206,8 @@ impl Local {
         }
         if reserve >= remaining { return Err(DiagnosticKind::BlockLimit); }
         let probed = self.probed.remove(&address);
-        let DecodedWindow { unit, count, exits, resume } = match decode_window(input, self.entry, address, remaining, probed) {
-            Ok(unit) => unit,
+        let window = match decode_window(input, self.entry, address, remaining, probed) {
+            Ok(window) => window,
             // The budget is no property of the address: undoing a tail call
             // frees a block, and the window may fit then.
             Err(DiagnosticKind::BlockLimit) => return Err(DiagnosticKind::BlockLimit),
@@ -1199,11 +1216,10 @@ impl Local {
                 return Err(kind);
             }
         };
-        if count > remaining - reserve { return Err(DiagnosticKind::BlockLimit); }
-        self.blocks += count;
-        self.resumes.extend(resume.map(|block| (address, block)));
-        self.units.insert(address, unit);
-        Ok(exits)
+        if window.count > remaining - reserve {
+            return Err(DiagnosticKind::BlockLimit);
+        }
+        Ok(self.insert_window(address, window))
     }
 
     fn follow<D>(&mut self, input: &mut Inputs<'_, '_, '_, '_, D>, exits: StaticExits)
@@ -1223,7 +1239,7 @@ impl Local {
             }
             // Another function's entry waits for the tail-call check in `recover`.
             if target != self.entry && !self.resumes.contains(&site) && !self.units.contains_key(&target)
-                && unit.explicit_jump && input.tails.enabled && (input.tails.starts)(target)
+                && unit.exits.is_jump() && input.tails.enabled && (input.tails.starts)(target)
             {
                 self.deferred.insert(site, target);
                 continue;
@@ -1315,7 +1331,7 @@ impl Local {
                             && ((input.tails.starts)(callee) || self.refused(input, callee)),
                     };
                     // The call's continuation takes a block of the budget.
-                    let ready = self.units[&site.0].explicit_jump && (deferred || refused) && !self.not_tails.contains(&site)
+                    let ready = self.units[&site.0].exits.is_jump() && (deferred || refused) && !self.not_tails.contains(&site)
                         && self.blocks < input.limits.max_blocks_per_function && tail_ready(&linked, id);
                     if ready && self.tail_call(site) {
                         round.grew = true;
@@ -1607,11 +1623,8 @@ impl Local {
         let origin = (exit.location.0, exit.dispatch.origin);
         let mut pending = Vec::new();
         for (target, window) in staged {
-            if let Some(DecodedWindow { unit, count, exits, resume }) = window {
-                self.blocks += count;
-                self.resumes.extend(resume.map(|block| (target, block)));
-                self.units.insert(target, unit);
-                pending.extend(exits);
+            if let Some(window) = window {
+                pending.extend(self.insert_window(target, window));
             }
             exit.dispatch.project_entries.remove(&target);
             exit.dispatch.attempted.insert(target);
@@ -1700,7 +1713,7 @@ impl Local {
         // frame check (including revalidation after CFG growth) as a direct jmp.
         if evidence == (EdgeEvidence::RomStatic { exhaustive: true })
             && input.tails.enabled && target != self.entry && (input.tails.starts)(target)
-            && !self.units.contains_key(&target) && self.units[&exit.location.0].explicit_jump
+            && !self.units.contains_key(&target) && self.units[&exit.location.0].exits.is_jump()
             && self.blocks + GUARD_BLOCKS < input.limits.max_blocks_per_function
         {
             self.add_guard(round, exit, target)?;

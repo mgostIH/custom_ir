@@ -325,7 +325,7 @@ fn link_complete(name: &str, mode: Mode, pc: u64, units: &Windows) -> Result<Fun
     // This benchmark measures whole intraprocedural functions. The machine
     // linker treats a call as a jump; it does not schedule its continuation.
     for (address, unit) in units {
-        if unit.direct_call.is_some() {
+        if unit.exits.direct_call().is_some() {
             return Err(format!(
                 "{name}: direct call at {:#x} requires call-aware linkage",
                 address.pc

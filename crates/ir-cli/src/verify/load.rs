@@ -135,7 +135,7 @@ fn lift(
             return Err(format!("lift window budget exhausted at {address:?} (limit {budget})"));
         }
         let (_, exits) = window_exits(address, &unit)?;
-        if let Some(call) = unit.direct_call {
+        if let Some(call) = unit.exits.direct_call() {
             resumes.insert((call.target, call.resume));
             for destination in [call.target, call.resume] {
                 if seen.insert(destination) { pending.push_back(destination); }
@@ -155,7 +155,7 @@ fn lift(
         .filter_map(|(target, resume)| (units.contains_key(&target) && units.contains_key(&resume)).then_some(resume))
         .collect();
     for (address, block) in dynamic {
-        let direct = units[&address].direct_call.filter(|call| call.block.0 as usize == block);
+        let direct = units[&address].exits.direct_call().filter(|call| call.block.0 as usize == block);
         // Thumb BL's suffix reads the architectural LR written by the prefix.
         // Pure SSA alone cannot see through that read; use the decoded call's
         // direct destination only as a guard against the computed transfer.

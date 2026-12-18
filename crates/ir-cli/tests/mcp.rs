@@ -27,6 +27,46 @@ mod schema_coverage;
 mod runtime_elf;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn assert_runtime_plans(elf: &str, archive: &str) {
+    use object::{Object, ObjectSymbol};
+
+    let bytes = fs::read(elf).expect("fixture ELF");
+    let file = object::File::parse(&*bytes).expect("ELF symbols");
+    let symbol = |name| file.symbols().find(|s| s.name() == Ok(name)).expect("fixture symbol").address();
+    let dispatch = symbol("dispatch");
+    let mut client = Client::start(&["--index", archive]);
+    let default_plan = client.tool("runtime_plan_probes", json!({}), false);
+    assert_tool_bytes(&default_plan, &cli_output(&["runtime", "plan", "--index", archive, "--format", "json"]));
+
+    let filtered = cli_output(&["runtime", "plan", "--index", archive, "--target", "dispatch",
+        "--open-only", "--max-probes", "1", "--format", "json"]);
+    let options = json!({"target":"dispatch","open_only":true,"max_probes":1});
+    assert_tool_bytes(&client.tool("runtime_plan_probes", options, false), &filtered);
+    let plan: Value = serde_json::from_str(&filtered).expect("filtered plan");
+    assert_eq!(plan["probes"], json!([{
+        "trigger":{"kind":"Transfer","coord":{"context":0,"addr":dispatch},"transfer_kind":"IndirectCall"},
+        "projections":[{"kind":"TransferTarget"}],
+        "mode":"Stream"
+    }]));
+    let text = cli_output(&["runtime", "plan", "--index", archive, "--target", "dispatch",
+        "--open-only", "--format", "text"]);
+    assert!(text.contains(&format!("indirect call at {dispatch:#x} in dispatch — target (stream)")), "{text}");
+
+    let writes = cli_output(&["runtime", "plan", "--index", archive, "--include-global-writes", "--format", "json"]);
+    assert_tool_bytes(&client.tool("runtime_plan_probes", json!({"include_global_writes":true}), false), &writes);
+    let plan: Value = serde_json::from_str(&writes).expect("global plan");
+    let watch = json!({
+        "trigger":{"kind":"MemAccess","span":{"start":symbol("state"),"len":8},"access":"Write"},
+        "projections":[{"kind":"WriteDelta"}],
+        "mode":"Stream"
+    });
+    let default: Value = serde_json::from_str(output(&default_plan)).expect("default plan");
+    assert!(!default["probes"].as_array().expect("default probes").contains(&watch));
+    assert!(plan["probes"].as_array().expect("probes with writes").contains(&watch), "{plan}");
+    client.finish();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn runtime_startup_opt_in_and_cli_parity() {
     let dir = TempDir::new();
@@ -56,11 +96,7 @@ fn runtime_startup_opt_in_and_cli_parity() {
     }
     pie.finish();
 
-    let mut index_only = Client::start(&["--index", archive]);
-    let indexed = index_only.tool("runtime_plan_probes", json!({}), false);
-    let indexed = serde_json::from_str::<Value>(output(&indexed)).expect("typed probe plan");
-    assert!(indexed["probes"].as_array().expect("probe list").iter().any(|p| p["trigger"]["kind"] == "Transfer"));
-    index_only.finish();
+    assert_runtime_plans(elf, archive);
 
     let mut disabled = Client::start(&["--index", archive, "--elf", elf]);
     let list = disabled.request("tools/list", json!({}));

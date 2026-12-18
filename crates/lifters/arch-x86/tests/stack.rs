@@ -46,7 +46,7 @@ fn call_and_ret_commit_the_return_address_and_stack_cleanup() -> Result<(), Stri
     let mut h = host(0x1000, 0x1010, &[0; 16]);
     let bytes = &[0xe8, 0xfb, 0x0f, 0, 0];
     let call = lift(bytes)?;
-    let meta = call.direct_call.ok_or("missing direct call")?;
+    let meta = call.exits.direct_call().ok_or("missing direct call")?;
     assert_eq!(meta.target.pc, 0x5000);
     assert_eq!(meta.resume.pc, 0x4005);
     assert!(matches!(
@@ -58,7 +58,7 @@ fn call_and_ret_commit_the_return_address_and_stack_cleanup() -> Result<(), Stri
         bytes,
     })?;
     assert_eq!(
-        view.direct_call,
+        view.exits.direct_call(),
         Some(arch_common::DirectCall {
             block: BlockId(0),
             ..meta
@@ -80,10 +80,9 @@ fn call_and_ret_commit_the_return_address_and_stack_cleanup() -> Result<(), Stri
 fn computed_call_metadata_points_to_the_taken_exit() -> Result<(), String> {
     for (bytes, block) in [(&[0xff, 0xd0][..], BlockId(6)), (&[0xff, 0x10], BlockId(10))] {
         let call = lift(bytes)?;
-        assert_eq!(call.direct_call, None);
         assert_eq!(
-            call.computed_call,
-            Some(arch_common::ComputedCall {
+            call.exits.transfer,
+            arch_common::Transfer::ComputedCall(arch_common::ComputedCall {
                 block,
                 resume: Address { context: LONG, pc: ENTRY.pc + 2 },
             })
@@ -94,7 +93,7 @@ fn computed_call_metadata_points_to_the_taken_exit() -> Result<(), String> {
         ));
     }
     for bytes in [[0xff, 0xe0], [0xff, 0x20]] {
-        assert_eq!(lift(&bytes)?.computed_call, None);
+        assert!(lift(&bytes)?.exits.is_jump());
     }
     Ok(())
 }
@@ -105,7 +104,7 @@ fn stack_and_target_faults_do_not_commit_partial_state() -> Result<(), String> {
     let mut h = host(0x1000, 0x1010, &[0x55; 16]);
     h.0.regs.insert(RegId(0), Bits::from_u64(Width::B64, bad));
     let indirect = lift(&[0xff, 0xd0])?; // call rax
-    assert_eq!(indirect.direct_call, None);
+    assert_eq!(indirect.exits.direct_call(), None);
     assert_eq!(exec(&indirect, &mut h)?, Exit::Trap(GP));
     assert_eq!(h.0.regs[&RSP].low_u64(), 0x1010);
     assert_eq!(h.0.bytes, [0x55; 16]);
@@ -177,7 +176,7 @@ fn specialization_keeps_statically_noncanonical_control_targets() -> Result<(), 
             address: Address { context: LONG, pc },
             bytes,
         })?;
-        assert_eq!(unit.direct_call, None);
+        assert_eq!(unit.exits.call_site(), None);
         let mut h = host(0x1000, 0x1008, &[0x55; 8]);
         h.0.regs.insert(ZF, Bits::from_u64(Width::B1, 1));
         h.0.regs.insert(RIP, Bits::from_u64(Width::B64, pc));

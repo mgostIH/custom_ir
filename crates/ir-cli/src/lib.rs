@@ -58,7 +58,7 @@ Commands:
   opt      Verify and optionally optimize a standalone L1 IR function
   trace-audit  Compare runtime witnesses with recorded static indirect sites
   trace-diff   Isolate runtime witnesses across captures of the same image
-  runtime  Observe, compare, or replay a Linux x86-64 executable against lifted IR
+  runtime      Plan probes from an index or observe and replay a Linux x86-64 executable
   diff     Compare two whole-image index snapshots without lifting
   scorecard  Extract deterministic evaluation metrics from an index
   mcp      Serve index and inspection tools over stdio JSON-RPC (read-only by default)

@@ -110,7 +110,7 @@ fn branch_link_replays_bundled_or_separate_halves() -> Result<(), String> {
             bytes: &bytes,
         })?;
         assert_eq!(lifted.len, 4);
-        let call = lifted.direct_call.ok_or("missing fused Thumb BL")?;
+        let call = lifted.exits.direct_call().ok_or("missing fused Thumb BL")?;
         assert_eq!(call.block, BlockId(0));
         assert_eq!(call.target, at(THUMB, (pc + 4).wrapping_add_signed(delta)));
         assert_eq!(call.resume, at(THUMB, pc + 4));
@@ -146,7 +146,7 @@ fn branch_link_replays_bundled_or_separate_halves() -> Result<(), String> {
         address: at(ARM, pc),
         bytes: &bl,
     })?;
-    let call = lifted.direct_call.ok_or("missing ARM BL")?;
+    let call = lifted.exits.direct_call().ok_or("missing ARM BL")?;
     assert_eq!(call.block, BlockId(0));
     assert_eq!(call.target, at(ARM, pc));
     assert_eq!(call.resume, at(ARM, pc + 4));

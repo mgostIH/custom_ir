@@ -1,5 +1,3 @@
-use std::io::Write;
-
 use serde_json::{Value, json};
 
 use crate::{format::Format, runtime::{self, DiffArgs, DivergeArgs, LiveImage, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CHASE_DEPTH, MAX_EVENTS, MAX_PROBES, MAX_SPANS, MAX_STACK_BYTES, MAX_STEPS, MAX_TIMEOUT_MS, PlanArgs, ProbeArgs}};
@@ -46,10 +44,7 @@ pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_
     if name == "runtime_plan_probes" {
         let args: PlanArgs = parse(arguments)?;
         let session = &mut context.active.as_mut().ok_or_else(|| invalid("runtime_plan_probes requires --index at startup"))?.session;
-        return Ok(runtime::plan(session, args).and_then(|plan| {
-            serde_json::to_writer(&mut context.out, &runtime::plan_json(&plan, session)).map_err(|e| e.to_string())?;
-            writeln!(context.out).map_err(|e| e.to_string())
-        }));
+        return Ok(runtime::write_plan(session, args, Format::Json, &mut context.out));
     }
     let image = live.ok_or_else(|| invalid("live runtime requires --elf and --allow-live-runtime at startup"))?;
     let index = context.active.as_mut().map(|active| &mut active.session);
@@ -59,10 +54,11 @@ pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_
             runtime::probe(image, index, options, &args, None).and_then(|r| runtime::write_probe(&r, image.elf, Format::Json, &mut context.out))
         }
         "runtime_diff_exec" => runtime::diff(image, parse::<DiffArgs>(arguments)?, None)
-            .and_then(|r| runtime::write_diff(&r, Format::Json, &mut context.out)),
+            .and_then(|r| runtime::write_diff(&r, image.elf, Format::Json, &mut context.out)),
         "runtime_diverge" => {
             let (options, a, b) = parse::<DivergeArgs>(arguments)?.split();
-            runtime::diverge(image, index, options, &a, &b, None).and_then(|r| runtime::write_divergence(&r, Format::Json, &mut context.out))
+            runtime::diverge(image, index, options, &a, &b, None)
+                .and_then(|r| runtime::write_divergence(&r, image.elf, Format::Json, &mut context.out))
         }
         _ => return Err(invalid("unknown runtime tool")),
     })

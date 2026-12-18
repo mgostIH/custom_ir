@@ -382,8 +382,8 @@ fn lifted_thumb_call_rebinds_parallel_results_and_refuses_other_mode() -> Result
     let bound = bound(abi, GBA_HELPER, THUMB_SWAP,
         "fn @swap(%a: bv32, %b: bv32) -> (bv32, bv32) { entry: ret %b, %a }", contract(abi, 2, 2), vec![])?;
     let mut lifted = arch_gba::Gba.lift(Window { address: GBA_CALLER, bytes: &[0, 0xf0, 0x0e, 0xf8] })?;
-    let call = lifted.direct_call.as_ref().expect("Thumb BL").block;
-    crate::view::attach_call(&mut lifted, abi)?;
+    let call = lifted.exits.direct_call().expect("Thumb BL").block;
+    crate::view::attach_call(&mut lifted, abi.pointer_width)?;
     lifted.function.blocks.last_mut().expect("resume").term = Term::Return(vec![]);
     let mut wrong = lifted.function.clone();
     let Term::Call { ref mut context, .. } = wrong.blocks[call.0 as usize].term else { panic!("expected Call"); };
@@ -440,7 +440,7 @@ fn lifted_mips_call_reads_argument_after_delay_slot() -> Result<(), String> {
         "fn @word(%a: bv64) -> bv64 { entry: ret %a }", c, vec![])?;
     // jal 0x1020; addiu $a0,$zero,19 (the delay slot supplies the input).
     let mut lifted = arch_mips::Vr4300.lift(Window { address: MIPS_CALLER, bytes: &[0x0c, 0, 4, 8, 0x24, 4, 0, 19] })?;
-    crate::view::attach_call(&mut lifted, abi)?;
+    crate::view::attach_call(&mut lifted, abi.pointer_width)?;
     lifted.function.blocks.last_mut().expect("resume").term = Term::Return(vec![]);
     let report = substitute(&mut lifted.function, &lifted.provenance, abi, &bound)?;
     assert_eq!(report.applied[0].callee, MIPS_HELPER);

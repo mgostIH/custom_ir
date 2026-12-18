@@ -47,6 +47,14 @@ pub enum ProbeMode { Stream, Break }
 pub struct ProbeSpec { pub trigger: Trigger, pub projections: Vec<Projection>, pub mode: ProbeMode }
 
 impl ProbeSpec {
+    pub fn transfer(at: Coord, kind: TransferKind) -> Self {
+        Self {
+            trigger: Trigger::Transfer { at, kind },
+            projections: vec![Projection::TransferTarget],
+            mode: ProbeMode::Stream,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), RuntimeError> {
         if let Trigger::MemAccess { span, .. } = self.trigger { span.validate()?; }
         if self.projections.len() > MAX_PROJECTIONS_PER_PROBE { return Err(RuntimeError::InvalidProbe); }

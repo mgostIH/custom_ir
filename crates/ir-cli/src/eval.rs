@@ -662,7 +662,7 @@ impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
             }?;
             if unit.as_ref().is_some_and(|unit| !verified_instruction(self.guest.image, at, unit)) { return Ok(None); }
             if let Some(unit) = &unit
-                && let Some(block) = unit.direct_call.map(|call| call.block).or(unit.computed_call.map(|call| call.block))
+                && let Some((block, _)) = unit.exits.call_site()
                 && let Some(bundle) = unit.provenance.get(&IrSite::Term(block))
                 && let Some(point) = bundle.last()
                 && let Some(end) = at.pc.checked_add(unit.len as u64)
@@ -1105,8 +1105,12 @@ fn check_boot_code(image: &crate::n64::image::Image, entry: Address, index: Opti
         let end = at.pc + unit.as_ref().map_or(4, |u| u.len as u64);
         if let Some(pc) = overlap(at.pc, end) { return Err(format!("--mem overlaps N64 executable code at {pc:#x}")); }
         let Some(unit) = unit else { continue; };
-        if let Some(call) = unit.direct_call { pending.extend([call.target, call.resume]); }
-        if let Some(call) = unit.computed_call { pending.push(call.resume); }
+        if let Some(call) = unit.exits.direct_call() {
+            pending.push(call.target);
+        }
+        if let Some((_, resume)) = unit.exits.call_site() {
+            pending.push(resume);
+        }
         let (_, exits) = ir_passes::cfg::window_exits(at, &unit)?;
         pending.extend(exits.into_iter().map(|(_, target)| target));
     }

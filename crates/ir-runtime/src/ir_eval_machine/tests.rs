@@ -512,6 +512,33 @@ fn queue_full_preserves_breakpoint_before_the_paired_return() {
 }
 
 #[test]
+fn stream_overflow_does_not_hide_a_later_break_on_the_same_return() {
+    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &0xe12f_ff1eu32.to_le_bytes()))]); // BX LR
+    let addr = ENTRY.addr + 64;
+    let seed = sparse(ENTRY, [(arch_gba::LR, Bits::from_u64(Width::B32, addr))]);
+    let mut m = IrEvalMachine::new(c, &body, seed).expect("native link replay");
+    let stream = ProbeSpec::transfer(ENTRY, TransferKind::IndirectJump);
+    let first = m.install(stream.clone()).expect("stream the return");
+    let second = m.install(ProbeSpec { mode: ProbeMode::Break, ..stream }).expect("break on the return");
+    let prior = RuntimeEvent {
+        epoch: Epoch(0),
+        probe_id: first,
+        payload: EventPayload::Hit { coord: ENTRY, regs: BTreeMap::new() },
+    };
+    for _ in 0..MAX_QUEUED_EVENT_BYTES / prior.retained_bytes() {
+        m.events.push(prior.clone());
+    }
+    let run = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR });
+    assert!(matches!(m.run(run), Err(RuntimeError::EventQueueFull)));
+    let events = m.drain_events().expect("drain prior observations");
+    assert_eq!(events.last(), Some(&prior));
+    assert_eq!(m.run(run).expect("pending breakpoint").reason, StopReason::ProbeHit(second));
+    assert_eq!(m.run(run).expect("pending return").reason,
+        StopReason::Returned(TargetAddr::External { context: 0, addr }));
+}
+
+#[test]
 fn conditional_fallthrough_is_not_an_external_jump_or_link_return() {
     let c = ImageContract { arch: Arch::Gba, ..contract() };
     let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &0x1a00_0002u32.to_le_bytes()))]); // BNE

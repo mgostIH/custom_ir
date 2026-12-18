@@ -212,7 +212,7 @@ impl Image {
         let mut predicate = self.lift(self.validator, self.stop)?;
         let call = predicate
             .get(&at(self.call))
-            .and_then(|u| u.direct_call)
+            .and_then(|u| u.exits.direct_call())
             .ok_or("predicate checksum BL did not lift as a direct call")?;
         if call.block != BlockId(0)
             || call.target != at(self.checksum)

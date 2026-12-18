@@ -4,7 +4,7 @@
 //! boundaries, not a simulation of the CP0 exception vector, EPC/BD, caches or TLB.
 //! COP1 contexts assume CU1 is enabled. `MIPS` selects Status.FR=0 (O32 pairs);
 //! `MIPS_FR1` selects FR=1. A privileged status transition requires a new context.
-use arch_common::{Abi, ComputedCall, DirectCall, Lifted, Lifter, RegDesc, Window};
+use arch_common::{Abi, ComputedCall, DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
 use build::{Builder, Val, lit};
 use ir_core::{
     ast::*,
@@ -210,7 +210,12 @@ fn lift_control(
     ctrl: Control,
     slot: u32,
     slot_source: Bundle,
-) -> (Option<DirectCall>, Option<ComputedCall>) {
+) -> Transfer {
+    let non_call = if matches!(ctrl.link, None | Some(0)) {
+        Transfer::Jump
+    } else {
+        Transfer::Other
+    };
     let branch = b.source.clone();
     let address = branch[0].address;
     let pc = address.pc;
@@ -247,7 +252,7 @@ fn lift_control(
         scalar(b, slot)
     }
     if !b.live() {
-        return (None, None);
+        return non_call;
     }
     b.source = branch;
     if let Some(c) = cond
@@ -263,11 +268,11 @@ fn lift_control(
     // A call returns to the link it passes; a delay slot that rewrites `$ra` passes
     // another return address, so the transfer stays a plain machine jump.
     if ctrl.link != Some(31) || b.source_writes(&slot_bundle, RegId(31)) {
-        return (None, None);
+        return non_call;
     }
     match direct {
-        Some(target) => (Some(DirectCall { block, target, resume }), None),
-        None => (None, Some(ComputedCall { block, resume })),
+        Some(target) => Transfer::DirectCall(DirectCall { block, target, original_target: None, resume }),
+        None => Transfer::ComputedCall(ComputedCall { block, resume }),
     }
 }
 impl Lifter for Vr4300 {
@@ -306,12 +311,10 @@ impl Vr4300 {
         let raw = word(w.bytes)?;
         let pc = w.address.pc;
         let mut b = Builder::new(bundle(w.address, &w.bytes[..4]), aligned_loads);
-        let mut jump = false;
-        let (len, (direct_call, computed_call)) = if pc & 3 != 0 {
+        let (len, transfer) = if pc & 3 != 0 {
             b.trap(TrapReason::Arch(4));
-            (4, (None, None))
+            (4, Transfer::Other)
         } else if let Some(ctrl) = Control::decode(pc, raw) {
-            jump = matches!(ctrl.link, None | Some(0));
             let slot = word(&w.bytes[4..])?;
             let source = bundle(
                 Address {
@@ -326,10 +329,10 @@ impl Vr4300 {
             if b.live() {
                 b.sequential_exit(lit(Width::B64, pc.wrapping_add(4)));
             }
-            (4, (None, None))
+            (4, Transfer::Other)
         };
         let (function, provenance, fallthrough) = b.finish();
-        Ok(Lifted::new(function, provenance, len).with_direct_call(direct_call)
-            .with_computed_call(computed_call).with_explicit_jump(jump).with_fallthroughs([fallthrough, None]))
+        Ok(Lifted::new(function, provenance, len)
+            .with_exits(Exits::new(transfer, [fallthrough, None])))
     }
 }

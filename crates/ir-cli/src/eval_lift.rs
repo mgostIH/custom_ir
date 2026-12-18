@@ -2,7 +2,7 @@
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::Arc};
 
 use arch_common::Lifted;
-use ir_core::{ast::{Binding, Bits, Block, BlockId, Edge, Function, Inst, Op, Operand, Term, Unary, ValueId, Width}, provenance::{Address, Site}};
+use ir_core::{ast::{Binding, BlockId, Function, Inst, Op, Operand, Unary, ValueId, Width}, provenance::{Address, Site}};
 use ir_eval::sandbox::ResolvedFunction;
 use ir_passes::{ReadOnlyImage, canonicalize_observing_registers_with_sources, cfg, specialize::use_register};
 
@@ -13,7 +13,9 @@ pub(super) const MAX_BLOCKS: usize = 4096;
 pub(super) fn prepare_x86(unit: &mut Lifted) -> Result<(), String> {
     crate::eval_status::guard(unit)?;
     // Call metadata still refers to the decoded blocks until linking.
-    if unit.direct_call.is_none() && unit.computed_call.is_none() { normalize_x86(unit)?; }
+    if unit.exits.call_site().is_none() {
+        normalize_x86(unit)?;
+    }
     Ok(())
 }
 
@@ -109,8 +111,14 @@ pub(super) fn body(
     let mut remaining = MAX_BLOCKS;
     while let Some(at) = pending.pop_front() {
         let Some(mut unit) = decode(at)? else { continue };
-        attach_call(&mut unit, width)?;
-        if x86 && (unit.direct_call.is_some() || unit.computed_call.is_some()) { normalize_x86(&mut unit)?; }
+        if let Some(resume) = ir_analysis::view::attach_call(&mut unit, width)? {
+            if !unit.provenance.contains_key(&Site::Term(resume)) {
+                return Err("lifted call has no provenance".into());
+            }
+            if x86 {
+                normalize_x86(&mut unit)?;
+            }
+        }
         let (blocks, exits) = cfg::window_exits(at, &unit)?;
         remaining = remaining.checked_sub(blocks).ok_or("eval lifted block limit reached")?;
         units.insert(at, unit);
@@ -124,32 +132,4 @@ pub(super) fn body(
     if !units.contains_key(&entry) { return Ok(None); }
     let (function, provenance) = cfg::link_with_provenance(entry, &units)?;
     Ok(Some(ResolvedFunction { function: Arc::new(function), provenance: Arc::new(provenance) }))
-}
-
-fn attach_call(unit: &mut Lifted, width: Width) -> Result<(), String> {
-    let (block, direct, resume) = match (unit.direct_call, unit.computed_call) {
-        (None, None) => return Ok(()),
-        (Some(call), None) => (call.block, Some(call.target), call.resume),
-        (None, Some(call)) => (call.block, None, call.resume),
-        (Some(_), Some(_)) => return Err("ambiguous lifted call metadata".into()),
-    };
-    let operand = |width: Width, n: u64| Operand::Imm(Bits::from_u64(width, n));
-    let coordinate = |at: Address| {
-        let pc = Bits::from_u64(width, at.pc);
-        if pc.low_u64() != at.pc { return Err("lifted call address exceeds the ABI pointer width"); }
-        Ok((operand(Width::B32, u64::from(at.context.0)), Operand::Imm(pc)))
-    };
-    let (resume_ctx, resume_pc) = coordinate(resume)?;
-    let continuation = BlockId(unit.function.blocks.len() as u32);
-    let term = &mut unit.function.blocks.get_mut(block.0 as usize).ok_or("invalid lifted call site")?.term;
-    let Term::IndirectJump { context, target } = term else { return Err("lifted call is not a machine jump".into()); };
-    let (context, target) = match direct {
-        Some(at) => coordinate(at)?,
-        None => (context.clone(), target.clone()),
-    };
-    *term = Term::Call { context, target, continuation: Edge { block: continuation, args: Vec::new() } };
-    unit.function.blocks.push(Block { params: Vec::new(), insts: Vec::new(), term: Term::IndirectJump { context: resume_ctx, target: resume_pc } });
-    let bundle = unit.provenance.get(&Site::Term(block)).cloned().ok_or("lifted call has no provenance")?;
-    unit.provenance.insert(Site::Term(continuation), bundle);
-    Ok(())
 }

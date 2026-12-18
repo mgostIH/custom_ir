@@ -143,7 +143,7 @@ fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term
     use ir_core::ast::Operand;
     let invalid = "call-site PC is neither a machine call nor a matching tail jump";
     let dest = ir_analysis::extract::destination(term)
-        .filter(|&dest| unit.explicit_jump && valid_address(guest, dest)).ok_or(invalid)?;
+        .filter(|&dest| unit.exits.is_jump() && valid_address(guest, dest)).ok_or(invalid)?;
     // Prune constant branches and resolve local targets on the decoded
     // window, never on supplied IR. Only surviving exits can justify a tail.
     unit.provenance = ir_passes::canonicalize_with_sources(&mut unit.function, &unit.provenance, image)?.provenance;
@@ -212,8 +212,7 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
         if provenance.contains_key(&IrSite::Term(block)) { return Err("duplicate call-site block".into()); }
         let mut unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
             |_, _| Err("call-site overlaps unverified loader bytes".into()))?.ok_or("unavailable call site")?;
-        let call = unit.direct_call.map(|c| (c.block, c.resume)).or_else(|| unit.computed_call.map(|c| (c.block, c.resume)));
-        let bundle = if let Some((site, resume)) = call {
+        let bundle = if let Some((site, resume)) = unit.exits.call_site() {
             let bundle = unit.provenance.get(&IrSite::Term(site)).ok_or("missing machine call provenance")?;
             // Paired instructions already carry a multi-part bundle. A
             // delayed transfer labels slot effects separately, so include

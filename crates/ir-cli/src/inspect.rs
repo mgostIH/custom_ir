@@ -301,7 +301,7 @@ impl SpecializationLift {
                 if supported && unsupported(unit) { self.guards.insert(at); }
             }
             crate::eval_lift::preserve_uses(unit, widths)?;
-        } else if self.x86 && unit.direct_call.is_none() && unit.computed_call.is_none() {
+        } else if self.x86 && unit.exits.call_site().is_none() {
             crate::eval_lift::normalize_x86(unit)?;
         }
         Ok(())
@@ -366,7 +366,7 @@ fn report_discovery(
         let mut resolve = |block, target| {
             let source = discovered.provenance.get(&entry)?.get(&ir_core::provenance::Site::Term(block))?.first()?;
             let unit = decode(entry, source.address).ok()??;
-            let resume = unit.direct_call.map(|c| c.resume).or_else(|| unit.computed_call.map(|c| c.resume))?;
+            let (_, resume) = unit.exits.call_site()?;
             if leaves.len() >= 16 && !leaves.contains_key(&target) { return None; }
             let (function, provenance) = leaves.entry(target).or_insert_with(|| {
                 // No ambient data assumptions in the leaf: transfer uses the

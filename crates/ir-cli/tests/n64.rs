@@ -105,7 +105,7 @@ fn fixture_bounds_code_and_preserves_jal_slot() -> Result<(), String> {
     assert!(decode(&bytes[..0x18], JAL, None).is_err());
 
     let lifted = decode(&bytes, JAL, None)?.expect("JAL is in text");
-    let call = lifted.direct_call.expect("direct call");
+    let call = lifted.exits.direct_call().expect("direct call");
     assert_eq!(
         (lifted.len, call.target, call.resume),
         (8, HELPER, at(0x1c))

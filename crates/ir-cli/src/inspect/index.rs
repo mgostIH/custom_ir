@@ -518,7 +518,7 @@ pub(super) fn build(
             let start = Instant::now();
             let mut unit = lift(scope, at);
             if let Some((pe, dispatch)) = &pe_calls && let Ok(Some(unit)) = &mut unit
-                && unit.computed_call.is_some() && !hinted(at) {
+                && matches!(unit.exits.transfer, arch_common::Transfer::ComputedCall(_)) && !hinted(at) {
                 ir_analysis::discover::bind_external_call(unit, abi, dispatch, |slot, pc|
                     pe.eager_binding(slot) == Some(pc) && !modeled(Address { context: arch_x86::LONG, pc }));
             }

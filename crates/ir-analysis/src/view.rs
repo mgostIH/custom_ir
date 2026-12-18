@@ -1,6 +1,6 @@
 //! Construct a call-aware analysis view from machine windows. The executable L0/L1 artifacts
-//! are unchanged. Only direct calls explicitly classified by an architecture become `Call`.
-use arch_common::{Abi, Lifted};
+//! are unchanged. Only calls explicitly classified by an architecture become `Call`.
+use arch_common::{Abi, Lifted, Transfer};
 use ir_core::{
     ast::*,
     provenance::{Address, Provenance, Site},
@@ -128,27 +128,19 @@ pub fn link_calls(
     abi: &Abi<'_>,
 ) -> Result<Function, String> {
     for unit in units.values_mut() {
-        attach_call(unit, abi)?;
+        attach_call(unit, abi.pointer_width)?;
     }
     ir_passes::canonicalize(&ir_passes::cfg::link(entry, &units)?)
 }
 
-/// Turns a window's call metadata into `Term::Call`, returning the synthesized resume
+/// Consumes a window's call metadata into `Term::Call`, returning the synthesized resume
 /// block (an empty jump to the return address labeled with the call's bundle).
-pub(crate) fn attach_call(unit: &mut Lifted, abi: &Abi<'_>) -> Result<Option<BlockId>, String> {
-    let width = abi.pointer_width;
-    let (block, call, resume) = match (unit.direct_call.take(), unit.computed_call.take()) {
-        (None, None) => return Ok(None),
-        (Some(_), Some(_)) => return Err("a window recognizes both a direct and a computed call".into()),
-        (Some(call), None) => {
-            if !fits(width, call.target.pc) {
-                return Err("call address outside ABI pointer width".into());
-            }
-            (call.block, Some(address_operands(width, call.target)), call.resume)
-        }
-        (None, Some(call)) => (call.block, None, call.resume),
+pub fn attach_call(unit: &mut Lifted, width: Width) -> Result<Option<BlockId>, String> {
+    let Some((block, resume)) = unit.exits.call_site() else {
+        return Ok(None);
     };
-    if !fits(width, resume.pc) {
+    let direct = unit.exits.direct_call().map(|call| call.target);
+    if !fits(width, resume.pc) || direct.is_some_and(|target| !fits(width, target.pc)) {
         return Err("call address outside ABI pointer width".into());
     }
     let (resume_ctx, resume_pc) = address_operands(width, resume);
@@ -159,8 +151,10 @@ pub(crate) fn attach_call(unit: &mut Lifted, abi: &Abi<'_>) -> Result<Option<Blo
         return Err("call site does not end in a machine jump".into());
     };
     // A computed call transfers through the jump's own operands.
-    let (context, target) = call.unwrap_or_else(|| (jump_context.clone(), jump_target.clone()));
+    let (context, target) = direct.map(|at| address_operands(width, at))
+        .unwrap_or_else(|| (jump_context.clone(), jump_target.clone()));
     b.term = Term::Call { context, target, continuation: Edge { block: next, args: vec![] } };
+    unit.exits.transfer = Transfer::Other;
     blocks.push(Block {
         params: vec![],
         insts: vec![],

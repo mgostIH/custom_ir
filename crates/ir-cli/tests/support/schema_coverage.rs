@@ -322,6 +322,7 @@ fn runtime_cli_flags_are_bound_or_published_by_mode() {
         .filter(|s| !s.is_empty()).collect();
     let mut classified = BTreeSet::new();
     for (subcommand, tool, bindings, private) in [
+        ("plan", "runtime_plan_probes", "target open-only include-global-writes max-probes", "index format"),
         ("probe", "runtime_probe", "probe:probes watch:watches plan-open plan-all timeout-ms max-events", "elf index adapter format trace-out"),
         ("diverge", "runtime_diverge", "probe:probes watch:watches plan-open plan-all timeout-ms max-events run-a run-b", "elf index adapter format"),
         ("diff-exec", "runtime_diff_exec", "entry symbol mem-span mem-abs stack-bytes max-steps timeout-ms chase-depth", "elf adapter format"),

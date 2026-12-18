@@ -51,6 +51,13 @@ impl Fixture {
         }
     }
 
+    fn build_index(&self) -> PathBuf {
+        let path = self.dir.join("fixture.index");
+        check(Command::new(CLI).args(["inspect", "--elf"]).arg(&self.image)
+            .args(["--index-all", "--index-out"]).arg(&path).output().expect("index fixture"));
+        path
+    }
+
     fn symbol(&self, name: &str) -> u64 {
         let bytes = fs::read(&self.image).expect("ELF bytes");
         object::File::parse(&*bytes).expect("ELF symbols").symbols().find(|s| s.name() == Ok(name)).expect("fixture symbol").address()
@@ -152,8 +159,7 @@ fn runtime_drains_more_than_one_page_without_losing_causal_order() {
 fn runtime_probe_exports_auditable_edges_and_exact_write_deltas() {
     let fixture = Fixture::new();
     let trace = fixture.dir.join("trace.json");
-    let index = fixture.dir.join("fixture.index");
-    check(Command::new(CLI).args(["inspect", "--elf"]).arg(&fixture.image).args(["--index-all", "--index-out"]).arg(&index).output().expect("build fixture index"));
+    let index = fixture.build_index();
     let result = report(fixture.cli("probe").args(["--probe", "transfer:dispatch", "--watch", "state+8:8", "--trace-out"]).arg(&trace).args(["--", "b"]));
     assert_eq!(result["stop"]["reason"]["kind"], "Exited");
     let events = result["events"].as_array().expect("runtime events");
@@ -170,6 +176,152 @@ fn runtime_probe_exports_auditable_edges_and_exact_write_deltas() {
     assert_eq!(document["truncated"], true);
     assert_eq!(capped["complete"], false);
     assert_eq!(capped["event_count"], 1);
+}
+
+#[test]
+fn dynamic_plan_binds_plt_and_got_tail_calls_as_machine_jumps() {
+    let fixture = Fixture::new();
+    let source = fixture.dir.join("dynamic.S");
+    fs::write(&source, r#"
+        .text
+        .globl main
+        .type main,@function
+    main:
+        sub $8, %rsp
+        call getpid@PLT
+        call tail
+        xor %eax, %eax
+        add $8, %rsp
+        ret
+        .size main,.-main
+        .globl tail
+        .type tail,@function
+    tail:
+        jmp *getuid@GOTPCREL(%rip)
+        .size tail,.-tail
+        .section .note.GNU-stack,"",@progbits
+    "#).expect("write dynamic fixture");
+    check(Command::new("gcc").args(["-no-pie", "-Wl,-z,lazy"]).arg(source)
+        .arg("-o").arg(&fixture.image).output().expect("link against libc"));
+    let index = fixture.build_index();
+    let plan = report(Command::new(CLI).args(["runtime", "plan", "--format", "json", "--index"]).arg(&index));
+    let tail = fixture.symbol("tail");
+    let bytes = fs::read(&fixture.image).expect("linked instructions");
+    let file = object::File::parse(&*bytes).expect("ELF");
+    use object::ObjectSection;
+    let plt = file.section_by_name(".plt").expect("PLT");
+    let in_plt = plt.address()..plt.address() + plt.size();
+    let planned = plan["probes"].as_array().expect("semantic probes");
+    assert!(planned.iter().any(|spec| {
+        let trigger = &spec["trigger"];
+        trigger["transfer_kind"] == "IndirectCall"
+            && trigger["coord"]["addr"].as_u64().is_some_and(|at| in_plt.contains(&at) || at == tail)
+    }), "{plan}");
+    let result = report(fixture.cli("probe").arg("--index").arg(&index).args(["--plan-all", "--"]));
+    assert_eq!(result["stop"]["reason"], serde_json::json!({"kind":"Exited","code":0}));
+    let jumps: Vec<_> = result["events"].as_array().expect("live events").iter()
+        .map(|event| &event["payload"])
+        .filter(|payload| payload["transfer_kind"] == "IndirectJump")
+        .filter_map(|payload| payload["src"]["addr"].as_u64()).collect();
+    assert!(jumps.iter().any(|at| in_plt.contains(at)), "{result}");
+    assert!(jumps.contains(&tail), "{result}");
+    let manual = report(fixture.cli("probe").args(["--probe", "transfer:tail:jump"]));
+    assert_eq!(manual["events"][0]["payload"]["transfer_kind"], "IndirectJump");
+}
+
+#[test]
+fn manual_transfer_and_plan_all_capture_a_single_occurrence() {
+    let fixture = Fixture::new();
+    let index = fixture.build_index();
+    let dispatch = fixture.symbol("dispatch");
+    let result = report(fixture.cli("probe").arg("--index").arg(index)
+        .args(["--probe", "transfer:dispatch", "--probe", "exec:sample", "--plan-all", "--"]));
+    let transfers: Vec<_> = result["events"].as_array().expect("events").iter()
+        .filter(|event| event["payload"]["src"]["addr"] == dispatch).collect();
+    assert_eq!(transfers.len(), 1, "{result}");
+    assert_eq!(transfers[0]["payload"]["dst"]["coord"]["addr"], fixture.symbol("add_value"));
+}
+
+#[test]
+fn live_plan_budget_counts_bound_unique_transfers_not_semantic_exits() {
+    let fixture = Fixture::new();
+    let source = fixture.dir.join("returns.S");
+    // A pushed register replaces the return token: the semantic exits are
+    // unresolved jumps but the actual RET instructions cannot be probed.
+    fs::write(&source, r#"
+        .text
+        .macro exit_site
+        .type return_\@,@function
+    return_\@:
+        push %rax
+        ret
+        .size return_\@,.-return_\@
+        .endm
+        .rept 255
+        exit_site
+        .endr
+        .globl _start
+        .type _start,@function
+    _start:
+        lea marker(%rip),%rax
+        call first
+        call second
+        xor %edi,%edi
+        mov $60,%eax
+        syscall
+        .size _start,.-_start
+        .type first,@function
+    first:
+        call *%rax
+        ret
+        .size first,.-first
+        .type second,@function
+    second:
+        call *%rax
+        ret
+        .size second,.-second
+        .type marker,@function
+    marker:
+        ret
+        .size marker,.-marker
+        .section .note.GNU-stack,"",@progbits
+    "#).expect("write fixture");
+    check(Command::new("gcc").args(["-nostdlib", "-no-pie"]).arg(source)
+        .arg("-o").arg(&fixture.image).output().expect("link fixture"));
+    let index = fixture.build_index();
+    let first = fixture.symbol("first");
+    let second = fixture.symbol("second");
+    let plan = report(Command::new(CLI).args(["runtime", "plan", "--format", "json", "--index"]).arg(&index));
+    let candidates = plan["probes"].as_array().expect("semantic candidates");
+    assert_eq!(candidates.len(), 256);
+    assert_eq!(candidates[255]["trigger"]["coord"]["addr"], first);
+    for mode in ["--plan-all", "--plan-open"] {
+        let result = report(fixture.cli("probe").arg("--index").arg(&index)
+            .args(["--probe", "transfer:first", mode, "--"]));
+        let sources: Vec<_> = result["events"].as_array().expect("events").iter()
+            .map(|event| event["payload"]["src"]["addr"].as_u64().expect("transfer")).collect();
+        assert_eq!(sources, [first, second], "{mode}");
+    }
+}
+
+#[test]
+fn invalid_probe_selectors_explain_site_requirements() {
+    let fixture = Fixture::new();
+    for (flag, value, expected) in [
+        ("--watch", "MISSING_SYM:4", "ELF symbol"),
+        ("--probe", "call:sample", "call instruction site"),
+        ("--probe", "transfer:marker", "call or indirect jump"),
+    ] {
+        let output = fixture.cli("probe").args([flag, value]).output().expect("runtime CLI");
+        assert!(!output.status.success());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+        if flag == "--watch" {
+            assert!(!diagnostic.contains("function symbol"), "{diagnostic}");
+        } else if value.starts_with("call:") {
+            assert!(diagnostic.contains("exec:"), "{diagnostic}");
+        }
+    }
 }
 
 #[test]

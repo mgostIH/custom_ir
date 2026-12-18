@@ -75,7 +75,7 @@ fn all_orders_agree_on_hash_header_mapping_and_decode() -> Result<(), String> {
 
         let bundle = image.decode(image.entry, None)?.ok_or("missing entry bundle")?;
         assert_eq!(bundle.len, 8);
-        let call = bundle.direct_call.ok_or("missing direct call")?;
+        let call = bundle.exits.direct_call().ok_or("missing direct call")?;
         assert_eq!(call.target, addr(ENTRY + 0x10));
         assert_eq!(call.resume, addr(ENTRY + 8));
         let clipped = image.decode(image.entry, Some(ENTRY + 4)).expect_err("project excludes delay slot");
@@ -93,7 +93,7 @@ fn all_orders_agree_on_hash_header_mapping_and_decode() -> Result<(), String> {
         // Selecting a different entry decodes at its existing address; the map stays put.
         let selected = image.decode(addr(ENTRY + 8), None)?.ok_or("missing final word")?;
         assert_eq!(selected.len, 4);
-        assert!(selected.direct_call.is_none());
+        assert!(selected.exits.call_site().is_none());
         assert_eq!(image.kernel_range(), ENTRY..ENTRY + 12);
         for pc in [
             ENTRY - 4,

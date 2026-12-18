@@ -1,12 +1,12 @@
 use std::{cell::OnceCell, path::Path, time::{Duration, Instant}};
 
-use arch_common::{Lifted, Lifter};
+use arch_common::{Lifted, Lifter, Transfer};
 use ir_core::{ast::{Bits, Endian, Operand, RegId, Term, Width}, provenance::Address};
 use ir_index::{WorkspaceSession, overlay::parse_address};
 use ir_runtime::{AccessKind, AddrSpan, Arch, Coord, ImageContract, IrEvalMachine, IrUnit, MemSpanQuery, MemoryMap, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, Recording, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, TransferKind, Trigger, TruncationReason, X86_RFLAGS, engines::{BoundaryKind, Comparison, DiffConfig, DiffSide, DifferentialReport, StackWindow, diff_exec, find_divergence}};
 use object::{Object, ObjectSegment, ObjectSymbol};
 
-use super::{DiffArgs, DivergeRun, LiveImage, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CHASE_DEPTH, MAX_EVENTS, MAX_PROBES, MAX_SPANS, MAX_STACK_BYTES, MAX_STEPS, MAX_TIMEOUT_MS, ObserveArgs, PlanArgs, bounded, process::{self, AdapterProcess}};
+use super::{DiffArgs, DiffRun, DivergeRun, LiveImage, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CHASE_DEPTH, MAX_EVENTS, MAX_PROBES, MAX_SPANS, MAX_STACK_BYTES, MAX_STEPS, MAX_TIMEOUT_MS, ObserveArgs, ProbePlanOptions, bounded, process::{self, AdapterProcess}};
 use crate::{elf, eval_status, image_bytes::{ReadonlyPurpose, validate_selector}, inspect::executable::elf_symbol};
 
 fn timeout(value: Option<u64>) -> Result<Duration, String> {
@@ -92,7 +92,11 @@ impl<'a> Image<'a> {
             } else if let Some(addr) = partial.next() {
                 if partial.any(|other| other != addr) { return Err(format!("ambiguous ELF symbol {name:?}")); }
                 addr
-            } else { self.symbol(name, index)? }
+            } else {
+                let missing = || format!("no defined ELF symbol named or containing {name:?}");
+                let session = index.ok_or_else(missing)?;
+                Self::index_symbol(name, session).map_err(|error| format!("{}; {error}", missing()))?
+            }
         } else { self.symbol(name, index)? };
         addr.checked_add_signed(offset).ok_or_else(|| format!("address offset overflows: {selector:?}"))
     }
@@ -100,13 +104,33 @@ impl<'a> Image<'a> {
     fn symbol(&self, name: &str, index: Option<&mut WorkspaceSession>) -> Result<u64, String> {
         match elf_symbol(self.input.elf, name) {
             Ok(at) => at.pc.checked_sub(self.input.elf.base).ok_or_else(|| "symbol precedes the analysis load base".into()),
-            Err(error) => {
-                let session = index.ok_or(error)?;
-                let base = session.header().semantic_contract.placement.load_base();
-                let at = Coord::from(session.select_entry(name, None)?);
-                at.addr.checked_sub(base).filter(|_| at.context == 0).ok_or_else(|| format!("not an ELF coordinate: {at:?}"))
-            }
+            Err(error) => Self::index_symbol(name, index.ok_or(error)?),
         }
+    }
+
+    fn index_symbol(name: &str, session: &mut WorkspaceSession) -> Result<u64, String> {
+        let base = session.header().semantic_contract.placement.load_base();
+        let at = Coord::from(session.select_entry(name, None)?);
+        at.addr.checked_sub(base).filter(|_| at.context == arch_x86::LONG.0)
+            .ok_or_else(|| format!("not an ELF coordinate: {}:{:#x}", at.context, at.addr))
+    }
+
+    /// The index describes ABI semantics, not opcodes. A computed call can
+    /// be a GOT tail jump, and a computed exit can be a machine return.
+    fn machine_transfer(&self, at: Coord) -> Result<Option<TransferKind>, String> {
+        let elf = self.input.elf;
+        let pc = elf.base.checked_add(at.addr).ok_or("transfer address overflows")?;
+        let address = Address { pc, ..at.into() };
+        let unit = elf.decode(address, None, &arch_x86::X86)?
+            .ok_or_else(|| format!("no instruction at transfer site {:#x}", at.addr))?;
+        Ok(match unit.exits.transfer {
+            Transfer::DirectCall(_) => Some(TransferKind::DirectCall),
+            Transfer::ComputedCall(_) => Some(TransferKind::IndirectCall),
+            Transfer::Jump if unit.function.blocks.iter().any(|b| {
+                matches!(b.term, Term::IndirectJump { target: Operand::Value(_), .. })
+            }) => Some(TransferKind::IndirectJump),
+            Transfer::Jump | Transfer::Other => None,
+        })
     }
 
     fn open(&self, adapter: &Path, args: &[String], deadline: Instant, cap: usize) -> Result<AdapterProcess, String> {
@@ -149,31 +173,55 @@ fn spec(image: &Image<'_>, s: &str, index: Option<&mut WorkspaceSession>) -> Res
     let trigger = match kind {
         "exec" | "call" => {
             if let Some(regs) = projection { projections.push(Projection::Regs(regs.split(',').map(reg).collect::<Result<_, _>>()?)); }
-            if kind == "call" { Trigger::CallBoundary(at) } else { Trigger::Exec(at) }
+            if kind == "call" {
+                if !matches!(image.machine_transfer(at)?, Some(TransferKind::DirectCall | TransferKind::IndirectCall)) {
+                    return Err(format!("call: requires a call instruction site; {:#x} is not a call. Use exec: for a function entry", at.addr));
+                }
+                Trigger::CallBoundary(at)
+            } else {
+                Trigger::Exec(at)
+            }
         }
         "transfer" => {
-            let pc = image.input.elf.base.checked_add(at.addr).ok_or("transfer address overflows")?;
-            let lift = image.input.elf.decode(Address { context: arch_x86::LONG, pc }, None, &arch_x86::X86)?
-                .ok_or_else(|| format!("no instruction at transfer site {:#x}", at.addr))?;
-            let actual = if lift.direct_call.is_some() { Some(TransferKind::DirectCall) }
-                else if lift.computed_call.is_some() { Some(TransferKind::IndirectCall) }
-                else if lift.explicit_jump && lift.function.blocks.iter().any(|b| matches!(b.term, Term::IndirectJump { target: Operand::Value(_), .. })) {
-                    Some(TransferKind::IndirectJump)
-                } else { None };
-            let actual = actual.ok_or_else(|| format!("expected a call or indirect jump at {:#x}", at.addr))?;
+            let actual = image.machine_transfer(at)?
+                .ok_or_else(|| format!("expected a call or indirect jump at {:#x}", at.addr))?;
             if transfer_kind.is_some_and(|expected| actual != expected) {
                 return Err(format!("transfer at {:#x} is {actual:?}, not {:?}", at.addr, transfer_kind.expect("requested kind")));
             }
-            projections.push(Projection::TransferTarget);
+            let mut spec = ProbeSpec::transfer(at, actual);
             if let Some(expr) = projection {
                 let (reg, offset) = reg_relative(expr)?;
-                projections.push(Projection::ReceiverVptr { reg, offset, vptr_offset: Some(0) });
+                spec.projections.push(Projection::ReceiverVptr { reg, offset, vptr_offset: Some(0) });
             }
-            Trigger::Transfer { at, kind: actual }
+            return Ok(spec);
         }
         _ => return Err(format!("unknown probe kind {kind:?}")),
     };
     Ok(ProbeSpec { trigger, projections, mode: ProbeMode::Stream })
+}
+
+fn append_plan(image: &Image<'_>, session: &mut WorkspaceSession, open_only: bool, specs: &mut Vec<ProbeSpec>) -> Result<(), String> {
+    let offset = session.header().semantic_contract.placement.load_base();
+    let options = ProbePlanOptions { include_corroborated_sites: !open_only, ..Default::default() };
+    // A coordinate has only one machine opcode, even when several semantic
+    // roles or owners refer to it. Decode once, in index coordinate order.
+    let mut sites: Vec<_> = options.transfer_sites(session.report_snapshot()?).map(|(_, at, _)| at).collect();
+    sites.sort_unstable();
+    sites.dedup();
+    for mut at in sites {
+        at.addr = at.addr.checked_sub(offset).ok_or("probe plan address precedes index load base")?;
+        let Some(kind) = image.machine_transfer(at)? else {
+            continue;
+        };
+        let spec = ProbeSpec::transfer(at, kind);
+        if !specs.contains(&spec) {
+            specs.push(spec);
+            if specs.len() == MAX_PROBES {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn observation_specs(image: &Image<'_>, mut index: Option<&mut WorkspaceSession>, options: ObserveArgs) -> Result<(Vec<ProbeSpec>, usize, Duration), String> {
@@ -194,27 +242,13 @@ fn observation_specs(image: &Image<'_>, mut index: Option<&mut WorkspaceSession>
     for input in watches { specs.push(watch(image, &input, index.as_deref_mut())?); }
     if plan_open || plan_all {
         let session = index.ok_or("probe planning requires a bound index")?;
-        let offset = session.header().semantic_contract.placement.load_base();
-        if count < MAX_PROBES {
-            for mut p in super::plan(session, PlanArgs { open_only: plan_open, max_probes: Some(MAX_PROBES-count), ..PlanArgs::default() })? {
-                if let Trigger::Transfer { at, kind } = &mut p.trigger {
-                    at.addr = at.addr.checked_sub(offset).ok_or("probe plan address precedes index load base")?;
-                    // A computed exit in a summary may be a return rather than
-                    // a native jump. Never install a jump probe on that exit.
-                    if *kind == TransferKind::IndirectJump {
-                        let elf = image.input.elf;
-                        let pc = elf.base.checked_add(at.addr).ok_or("planned address overflows")?;
-                        if let Some(unit) = elf.decode(Address { context: arch_x86::LONG, pc }, None, &arch_x86::X86)?
-                            && elf.bytes(pc).and_then(|b| b.get(..unit.len)).is_some_and(arch_x86::is_return_encoding) {
-                            continue;
-                        }
-                    }
-                }
-                specs.push(p);
-            }
+        if specs.len() < MAX_PROBES {
+            append_plan(image, session, plan_open, &mut specs)?;
         }
     }
-    for p in &specs { p.validate_for_arch(Arch::X86_64).map_err(runtime_error)?; }
+    for p in &specs {
+        p.validate_for_arch(image.expected.arch).map_err(runtime_error)?;
+    }
     Ok((specs, cap, duration))
 }
 
@@ -272,7 +306,7 @@ pub(crate) fn diverge(input: LiveImage<'_>, index: Option<&mut WorkspaceSession>
     let (events_a, events_b) = (a.events.len(), b.events.len());
     let event_a = divergence.and_then(|d| a.events.into_iter().nth(d.index));
     let event_b = divergence.and_then(|d| b.events.into_iter().nth(d.index));
-    Ok(DivergeRun { divergence, events_a, events_b, event_a, event_b, stop_a: a.stop, stop_b: b.stop })
+    Ok(DivergeRun { arch: a.contract.arch, divergence, events_a, events_b, event_a, event_b, stop_a: a.stop, stop_b: b.stop })
 }
 
 const PAGE: usize = 256;
@@ -301,13 +335,16 @@ impl<'a> Program<'a> {
     }
 }
 
-pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Path>) -> Result<DifferentialReport, String> {
+pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Path>) -> Result<DiffRun, String> {
     let start = Instant::now();
     let DiffArgs { symbol, entry, mem_span, mem_abs, stack_bytes, max_steps, timeout_ms, chase_depth, args } = options;
     validate_arguments(&args)?;
     let image = Image::new(input)?;
     let addr = match (symbol, entry) {
-        (Some(name), None) => { validate_selector(&name)?; image.symbol(&name, None)? }
+        (Some(name), None) => {
+            validate_selector(&name)?;
+            image.symbol(&name, None)?
+        }
         (None, Some(hex)) => image.numeric(&hex)?.ok_or("--entry expects a hexadecimal address")?,
         _ => return Err("diff-exec requires exactly one --symbol or --entry".into()),
     };
@@ -351,7 +388,8 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
             StopReason::ProbeHit(_) | StopReason::Returned(_) | StopReason::ExternalBoundary(_) | StopReason::MissingMemorySpan(_) =>
                 return Err(format!("did not reach entry {addr:#x}: {:?}", stop.reason)),
         };
-        return Ok(DifferentialReport::StoppedAtBoundary { side: DiffSide::Live, kind });
+        let report = DifferentialReport::StoppedAtBoundary { side: DiffSide::Live, kind };
+        return Ok(DiffRun { arch: machine.contract().arch, report });
     }
     machine.remove(id).map_err(runtime_error)?;
     let contract = machine.contract().clone();
@@ -374,7 +412,9 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
     let program = Program::new(elf);
     let flags = eval_status::FLAGS.into_iter().filter_map(eval_status::validity)
         .map(|r| (r, Bits::from_u64(Width::B1, 1))).collect();
-    diff_exec(machine, |state| Ok(IrEvalMachine::new(contract, |at| program.load(at), state)?
+    let arch = contract.arch;
+    let report = diff_exec(machine, |state| Ok(IrEvalMachine::new(contract, |at| program.load(at), state)?
         .with_auxiliary_regs(flags)?.with_fuel(fuel).with_deadline(deadline)),
-        ReturnBoundary::StackSlot { sp, offset: 0, width: Width::B64, endian: Endian::Little }, &config).map_err(runtime_error)
+        ReturnBoundary::StackSlot { sp, offset: 0, width: Width::B64, endian: Endian::Little }, &config).map_err(runtime_error)?;
+    Ok(DiffRun { arch, report })
 }

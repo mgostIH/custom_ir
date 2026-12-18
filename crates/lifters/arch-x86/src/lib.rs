@@ -1,6 +1,6 @@
 //! A 48-bit canonical x86-64 user-mode profile with legacy SSE. Exceptions during
 //! memory translation remain host events. Unsupported encodings trap before architectural writes.
-use arch_common::{Lifted, Lifter, RegDesc, Window};
+use arch_common::{ComputedCall, DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
 use build::Builder;
 use iced_x86::{Code, Decoder, DecoderOptions, EncodingKind, Mnemonic as M, OpKind};
 use ir_core::{ast::*, provenance::*};
@@ -281,28 +281,26 @@ impl Lifter for AnalysisView {
                 })() == Ok(true);
         // A successful call has one final taken exit after all memory and
         // canonical-address guards. Never attach metadata to a rejected encoding.
-        let direct_call = (supported
-            && i.code() == Code::Call_rel32_64
-            && canonical(i.near_branch_target()))
-        .then(|| arch_common::DirectCall {
-            block: b.current_block(),
-            target: Address {
-                context: LONG,
-                pc: i.near_branch_target(),
-            },
-            resume: Address {
-                context: LONG,
-                pc: i.next_ip(),
-            },
-        });
-        let computed_call = (supported && i.code() == Code::Call_rm64)
-            .then(|| arch_common::ComputedCall {
-                block: b.current_block(),
-                resume: Address {
-                    context: LONG,
-                    pc: i.next_ip(),
-                },
-            });
+        let block = b.current_block();
+        let resume = Address { context: LONG, pc: i.next_ip() };
+        let transfer = if !supported {
+            Transfer::Other
+        } else if i.code() == Code::Call_rel32_64 && canonical(i.near_branch_target()) {
+            Transfer::DirectCall(DirectCall {
+                block,
+                target: Address { context: LONG, pc: i.near_branch_target() },
+                original_target: None,
+                resume,
+            })
+        } else if i.code() == Code::Call_rm64 {
+            Transfer::ComputedCall(ComputedCall { block, resume })
+        } else if matches!(i.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64 | Code::Jmp_rm64)
+            || i.is_jcc_short_or_near()
+        {
+            Transfer::Jump
+        } else {
+            Transfer::Other
+        };
         let (blocks, fallthrough) = if supported {
             b.finish()
         } else {
@@ -327,12 +325,7 @@ impl Lifter for AnalysisView {
             }
             provenance.insert(Site::Term(id), bundle.clone());
         }
-        let jump = supported && (matches!(i.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64 | Code::Jmp_rm64)
-            || i.is_jcc_short_or_near());
         Ok(Lifted::new(function, provenance, len)
-            .with_direct_call(direct_call)
-            .with_computed_call(computed_call)
-            .with_explicit_jump(jump)
-            .with_fallthroughs([fallthrough, None]))
+            .with_exits(Exits::new(transfer, [fallthrough, None])))
     }
 }

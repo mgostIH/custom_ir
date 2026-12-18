@@ -4,8 +4,10 @@ use ir_core::ast::{Bits, RegId};
 use ir_runtime::{AddrSpan, Arch, Boundary, Completeness, Coord, EventPayload, FaultKind, ObservedVptr, ProbeSpec, Projection, ProjectionFailure, Recording, StopReason, TargetAddr, Trigger, engines::{BoundaryKind, DifferentialReport}};
 use serde_json::{Value, json};
 
-use super::DivergeRun;
+use super::{DiffRun, DivergeRun, ProbePlanOptions};
 use crate::{elf::Executable, format::Format};
+
+mod text;
 
 fn name(arch: Arch, reg: RegId) -> &'static str { arch.register_name(reg).expect("validated register") }
 fn tag(kind: impl std::fmt::Debug) -> String { format!("{kind:?}") }
@@ -26,18 +28,19 @@ fn vptr(t: ObservedVptr) -> Value {
 fn reg_bits(arch: Arch, regs: &BTreeMap<RegId, Bits>) -> Value {
     Value::Object(regs.iter().map(|(&reg, value)| (name(arch, reg).to_owned(), json!({"bits":value.width().bits(),"value":value.to_string()}))).collect())
 }
-fn fault(fault: FaultKind) -> Value {
+fn fault(arch: Arch, fault: FaultKind) -> Value {
     match fault {
+        FaultKind::Trap(ir_core::ast::TrapReason::Arch(code)) => json!({"kind":"Trap","reason":"Arch","code":code}),
         FaultKind::Trap(reason) => json!({"kind":"Trap","reason":tag(reason)}),
-        FaultKind::MissingRegister(reg) => json!({"kind":"MissingRegister","reg":name(Arch::X86_64, reg)}),
-        FaultKind::RegisterWidth(reg) => json!({"kind":"RegisterWidth","reg":name(Arch::X86_64, reg)}),
+        FaultKind::MissingRegister(reg) => json!({"kind":"MissingRegister","reg":name(arch, reg)}),
+        FaultKind::RegisterWidth(reg) => json!({"kind":"RegisterWidth","reg":name(arch, reg)}),
         FaultKind::ReadOnlyMemory(s) => json!({"kind":"ReadOnlyMemory","span":span(s)}),
         FaultKind::MisalignedMemory(s) => json!({"kind":"MisalignedMemory","span":span(s)}),
         other @ (FaultKind::Syscall | FaultKind::UnmodeledOp | FaultKind::InvalidAddress | FaultKind::ReturnAddressMismatch) =>
             json!({"kind":tag(other)}),
     }
 }
-fn boundary(kind: BoundaryKind) -> Value {
+fn boundary(arch: Arch, kind: BoundaryKind) -> Value {
     match kind {
         BoundaryKind::MissingMemorySpan(s) => json!({"kind":"MissingMemorySpan","span":span(s)}),
         BoundaryKind::ExternalCall(t) => json!({"kind":"ExternalCall","target":target(t)}),
@@ -46,28 +49,44 @@ fn boundary(kind: BoundaryKind) -> Value {
         BoundaryKind::HostOp(at) => json!({"kind":"HostOp","coord":coord(at)}),
         BoundaryKind::Syscall(at) => json!({"kind":"Syscall","coord":coord(at)}),
         BoundaryKind::UnmodeledOp(at) => json!({"kind":"UnmodeledOp","coord":coord(at)}),
-        BoundaryKind::Fault(f) => json!({"kind":"Fault","fault":fault(f)}),
+        BoundaryKind::Fault(f) => json!({"kind":"Fault","fault":fault(arch, f)}),
         BoundaryKind::StepLimit => json!({"kind":"StepLimit"}),
         BoundaryKind::Exited(code) => json!({"kind":"Exited","code":code}),
         BoundaryKind::ProbeHit(id) => json!({"kind":"ProbeHit","probe_id":id.0}),
     }
 }
-fn stop(reason: StopReason) -> Value {
-    match reason {
-        StopReason::Returned(t) => json!({"kind":"Returned","target":target(t)}),
-        StopReason::ExternalBoundary(b) => json!({"kind":"ExternalBoundary","boundary":boundary(match b {
-            Boundary::ExternalCall(t) => BoundaryKind::ExternalCall(t), Boundary::ExternalJump(t) => BoundaryKind::ExternalJump(t),
-            Boundary::UnmappedCode(t) => BoundaryKind::UnmappedCode(t), Boundary::HostOp(at) => BoundaryKind::HostOp(at),
-        })}),
-        StopReason::Fault(f) => boundary(BoundaryKind::Fault(f)),
-        StopReason::MissingMemorySpan(s) => boundary(BoundaryKind::MissingMemorySpan(s)),
-        StopReason::Exited(code) => boundary(BoundaryKind::Exited(code)),
-        StopReason::StepLimit => boundary(BoundaryKind::StepLimit),
-        StopReason::ProbeHit(id) => boundary(BoundaryKind::ProbeHit(id)),
+enum StopDetail {
+    Returned(TargetAddr),
+    Boundary(BoundaryKind),
+}
+
+fn stop_detail(reason: StopReason) -> StopDetail {
+    StopDetail::Boundary(match reason {
+        StopReason::Returned(t) => return StopDetail::Returned(t),
+        StopReason::ExternalBoundary(b) => match b {
+            Boundary::ExternalCall(t) => BoundaryKind::ExternalCall(t),
+            Boundary::ExternalJump(t) => BoundaryKind::ExternalJump(t),
+            Boundary::UnmappedCode(t) => BoundaryKind::UnmappedCode(t),
+            Boundary::HostOp(at) => BoundaryKind::HostOp(at),
+        },
+        StopReason::Fault(f) => BoundaryKind::Fault(f),
+        StopReason::MissingMemorySpan(s) => BoundaryKind::MissingMemorySpan(s),
+        StopReason::Exited(code) => BoundaryKind::Exited(code),
+        StopReason::StepLimit => BoundaryKind::StepLimit,
+        StopReason::ProbeHit(id) => BoundaryKind::ProbeHit(id),
+    })
+}
+
+fn stop(arch: Arch, reason: StopReason) -> Value {
+    match stop_detail(reason) {
+        StopDetail::Returned(t) => json!({"kind":"Returned","target":target(t)}),
+        StopDetail::Boundary(kind) if matches!(reason, StopReason::ExternalBoundary(_)) =>
+            json!({"kind":"ExternalBoundary","boundary":boundary(arch, kind)}),
+        StopDetail::Boundary(kind) => boundary(arch, kind),
     }
 }
 
-pub(super) fn probe_spec(arch: Arch, p: &ProbeSpec) -> Value {
+fn probe_spec(arch: Arch, p: &ProbeSpec) -> Value {
     let trigger = match p.trigger {
         Trigger::Exec(at) => json!({"kind":"Exec","coord":coord(at)}),
         Trigger::CallBoundary(at) => json!({"kind":"CallBoundary","coord":coord(at)}),
@@ -89,13 +108,12 @@ fn delta_json(delta: &ir_runtime::WriteDelta) -> Value {
     json!({"old_bytes":delta.old_bytes,"new_bytes":delta.new_bytes})
 }
 
-// A stop inside a symbol gives context, not proof of the issuing instruction.
-fn stop_function<'a>(elf: &'a Executable, payload: &EventPayload) -> Option<&'a str> {
-    let EventPayload::WatchHit { stop_location: TargetAddr::Module(at), .. } = payload else { return None; };
+fn function(elf: &Executable, at: Coord) -> Option<(&str, u64)> {
     let pc = elf.base.checked_add(at.addr)?;
-    let key = ir_core::provenance::Address { context: arch_x86::LONG, pc };
+    let key = ir_core::provenance::Address { pc, ..at.into() };
     let (&entry, (name, _)) = elf.functions.range(..=key).next_back()?;
-    (pc.checked_sub(entry.pc)? < elf.extent(entry)?).then_some(name)
+    let offset = pc.checked_sub(entry.pc)?;
+    (entry.context == key.context && (offset == 0 || offset < elf.extent(entry)?)).then_some((name, offset))
 }
 
 fn payload(arch: Arch, e: &EventPayload) -> Value {
@@ -120,7 +138,7 @@ fn payload(arch: Arch, e: &EventPayload) -> Value {
             ProjectionFailure::InvalidAddress(a) => json!({"kind":"InvalidAddress","addr":a}),
             ProjectionFailure::CaptureTooLarge => json!({"kind":"CaptureTooLarge"}),
         }}),
-        EventPayload::Stop { location, reason } => json!({"kind":"Stop","location":target(*location),"reason":stop(*reason)}),
+        EventPayload::Stop { location, reason } => json!({"kind":"Stop","location":target(*location),"reason":stop(arch, *reason)}),
     }
 }
 
@@ -129,29 +147,37 @@ fn json_line(out: &mut impl Write, value: &Value) -> Result<(), String> {
     writeln!(out).map_err(|e| e.to_string())
 }
 
+pub(super) fn write_plan(arch: Arch, specs: &[ProbeSpec], index: &ir_index::Index, options: &ProbePlanOptions,
+    format: Format, out: &mut impl Write) -> Result<(), String>
+{
+    if format == Format::Json {
+        let probes: Vec<_> = specs.iter().map(|p| probe_spec(arch, p)).collect();
+        return json_line(out, &json!({"probes":probes}));
+    }
+    text::plan(arch, specs, index, options, out).map_err(|e| e.to_string())
+}
+
 pub(crate) fn write_probe(report: &Recording, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {
     let Recording { contract, stop: stopped, events, completeness } = report;
     let complete = *completeness == Completeness::Complete;
     if format == Format::Json {
         let event_json: Vec<_> = events.iter().map(|e| {
             let mut data = payload(contract.arch, &e.payload);
-            if let Some(name) = stop_function(elf, &e.payload) { data["stop_function"] = Value::from(name); }
+            // A watch stop gives context, not proof of the issuing instruction.
+            if let EventPayload::WatchHit { stop_location: TargetAddr::Module(at), .. } = &e.payload
+                && let Some((name, _)) = function(elf, *at)
+            {
+                data["stop_function"] = Value::from(name);
+            }
             json!({"epoch":e.epoch.0,"probe_id":e.probe_id.0,"payload":data})
         }).collect();
         return json_line(out, &json!({"image_sha1":contract.sha1.to_string(),"arch":contract.arch.isa(),
             "placement":{"static_base":contract.placement.static_base,"runtime_base":contract.placement.runtime_base,
                 "mapping_spans":contract.placement.mapping_spans.iter().copied().map(span).collect::<Vec<_>>()},
-            "stop":{"location":target(stopped.location),"reason":stop(stopped.reason),"epoch":stopped.epoch.0,"steps":stopped.steps},
+            "stop":{"location":target(stopped.location),"reason":stop(contract.arch, stopped.reason),"epoch":stopped.epoch.0,"steps":stopped.steps},
             "complete":complete,"event_count":events.len(),"events":event_json}));
     }
-    writeln!(out, "{} at {:#x}: {} events{}; {:?}", contract.sha1, contract.placement.runtime_base, events.len(),
-        if complete { "" } else { " (event limit)" }, stopped.reason).map_err(|e| e.to_string())?;
-    for event in events {
-        write!(out, "#{} probe {} {:?}", event.epoch.0, event.probe_id.0, event.payload).map_err(|e| e.to_string())?;
-        if let Some(name) = stop_function(elf, &event.payload) { write!(out, " (stopped in {name})").map_err(|e| e.to_string())?; }
-        writeln!(out).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    text::probe(report, elf, out).map_err(|e| e.to_string())
 }
 
 fn chase_json(ends: &[ir_runtime::ChaseEnd]) -> Vec<Value> {
@@ -163,34 +189,32 @@ fn chase_json(ends: &[ir_runtime::ChaseEnd]) -> Vec<Value> {
     }).collect()
 }
 
-pub(crate) fn write_diff(report: &DifferentialReport, format: Format, out: &mut impl Write) -> Result<(), String> {
+pub(crate) fn write_diff(run: &DiffRun, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {
+    let arch = run.arch;
+    let report = &run.report;
     if format == Format::Json {
         let value = match report {
             DifferentialReport::ExactMatch { chase_ends, checked_regs, checked_spans, mem_bytes_checked, live_steps, ir_steps } =>
-                json!({"status":"ExactMatch","chase_ends":chase_json(chase_ends),"checked_regs":checked_regs.iter().map(|&reg| name(Arch::X86_64,reg)).collect::<Vec<_>>(),
+                json!({"status":"ExactMatch","chase_ends":chase_json(chase_ends),"checked_regs":checked_regs.iter().map(|&reg| name(arch,reg)).collect::<Vec<_>>(),
                     "checked_spans":checked_spans.iter().copied().map(span).collect::<Vec<_>>(),"mem_bytes_checked":mem_bytes_checked,"native_single_steps":live_steps,"ir_steps":ir_steps}),
             DifferentialReport::Mismatch { chase_ends, reg_diffs, mem_diffs } => json!({"status":"Mismatch","chase_ends":chase_json(chase_ends),
-                "reg_diffs":reg_diffs.iter().map(|r| json!({"reg":name(Arch::X86_64,r.reg),"live":r.live.to_string(),"ir":r.ir.to_string()})).collect::<Vec<_>>(),
+                "reg_diffs":reg_diffs.iter().map(|r| json!({"reg":name(arch,r.reg),"live":r.live.to_string(),"ir":r.ir.to_string()})).collect::<Vec<_>>(),
                 "mem_diffs":mem_diffs.iter().map(|m| json!({"addr":m.addr,"live":m.live,"ir":m.ir})).collect::<Vec<_>>()}),
-            DifferentialReport::StoppedAtBoundary { side, kind } => json!({"status":"StoppedAtBoundary","side":tag(side),"boundary":boundary(*kind)}),
+            DifferentialReport::StoppedAtBoundary { side, kind } => json!({"status":"StoppedAtBoundary","side":tag(side),"boundary":boundary(arch,*kind)}),
         };
         return json_line(out, &value);
     }
-    writeln!(out, "{report:?}").map_err(|e| e.to_string())
+    text::diff(run, elf, out).map_err(|e| e.to_string())
 }
 
-pub(crate) fn write_divergence(report: &DivergeRun, format: Format, out: &mut impl Write) -> Result<(), String> {
-    let DivergeRun { divergence, events_a, events_b, event_a, event_b, stop_a, stop_b } = report;
+pub(crate) fn write_divergence(report: &DivergeRun, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {
+    let DivergeRun { arch, divergence, events_a, events_b, event_a, event_b, stop_a, stop_b } = report;
     if format == Format::Json {
         return json_line(out, &json!({"status":if divergence.is_some() { "Divergence" } else { "NoDivergence" },
             "divergence":divergence.map(|d| json!({"index":d.index,"epoch_a":d.epoch_a.map(|e| e.0),"epoch_b":d.epoch_b.map(|e| e.0),
-                "location":target(d.location),"kind":tag(d.kind),"event_a":event_a.as_ref().map(|e| payload(Arch::X86_64,&e.payload)),
-                "event_b":event_b.as_ref().map(|e| payload(Arch::X86_64,&e.payload))})),"events_a":events_a,"events_b":events_b,"stop_a":stop(stop_a.reason),"stop_b":stop(stop_b.reason)}));
+                "location":target(d.location),"kind":tag(d.kind),"event_a":event_a.as_ref().map(|e| payload(*arch,&e.payload)),
+                "event_b":event_b.as_ref().map(|e| payload(*arch,&e.payload))})),"events_a":events_a,"events_b":events_b,
+                "stop_a":stop(*arch,stop_a.reason),"stop_b":stop(*arch,stop_b.reason)}));
     }
-    if let Some(d) = divergence {
-        writeln!(out, "Divergence at event {} ({:?}): {:?}; stops {:?} vs {:?}", d.index, d.location, d.kind, stop_a.reason, stop_b.reason).map_err(|e| e.to_string())?;
-        if let Some(e) = event_a { writeln!(out, "A: {:?}", e.payload).map_err(|e| e.to_string())?; }
-        if let Some(e) = event_b { writeln!(out, "B: {:?}", e.payload).map_err(|e| e.to_string())?; }
-        Ok(())
-    } else { writeln!(out, "NoDivergence ({events_a} events vs {events_b})").map_err(|e| e.to_string()) }
+    text::divergence(report, elf, out).map_err(|e| e.to_string())
 }
