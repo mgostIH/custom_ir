@@ -1,5 +1,6 @@
 //! Row-local checks run on full and targeted reads. The latter must fetch the
 //! source and footprint rows, not trust a serialized disjointness verdict.
+use crate::IndirectReason;
 use crate::{FunctionSummary, GlobalRegion, GlobalSpan, Header, LinkedStamp, Pc};
 use ir_analysis::{codeptr::flow::Stamp, frame::FrameContract, memory::{ConfinedEscape, Freshness, Preservation, PreservationStep, Publication}};
 use serde::{Deserialize, Serialize};
@@ -170,9 +171,9 @@ impl crate::IndirectRecord {
 
     pub(super) fn validate_ownership(&self, header: &Header) -> Result<(), String> {
         let e = &self.evidence;
-        if matches!(self.reason.as_deref(), Some("observed_mutable_callback_writers" | "singleton_global_assuming_no_external_runtime_registration_override"))
+        if matches!(self.reason, Some(IndirectReason::ObservedMutableCallbackWriters | IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride))
                 && e.writer_accounting.is_none()
-            || self.reason.as_deref() == Some("separated_fat_pointer") && e.fat_pointer.is_none() {
+            || self.reason == Some(IndirectReason::SeparatedFatPointer) && e.fat_pointer.is_none() {
             return Err("missing ownership evidence".into());
         }
         if e.writer_accounting.is_none() && e.fat_pointer.is_none() {
@@ -182,7 +183,7 @@ impl crate::IndirectRecord {
             return Err("ownership evidence requires a corroborated transfer".into());
         }
         if let Some(a) = e.writer_accounting {
-            let closed = self.reason.as_deref() == Some("singleton_global_assuming_no_external_runtime_registration_override");
+            let closed = self.reason == Some(IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride);
             let initializer = match a.coverage {
                 WriterCoverage::ClosedImageObserved { initializer } => {
                     let FieldBase::GlobalBase(cell) = a.field.base else { return Err("closed registry requires a global cell".into()) };

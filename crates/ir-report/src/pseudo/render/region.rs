@@ -468,18 +468,31 @@ impl<'a> Listing<'a, '_, '_> {
                 return Ok(true);
             }
         }
-        let Term::BranchIf { cond, yes, no } = &self.body.blocks[latch].term else { return Ok(false); };
-        let (back, exit, inverted) = if index(yes.block) == n {
+        // A split backedge can have a separate, empty jump block carrying
+        // the parallel assignments. Never hoist those onto the exit edge.
+        let (test, again, jump) = if let Term::Jump(edge) = &self.body.blocks[latch].term {
+            let [test] = self.cfg.pred[latch].as_slice() else { return Ok(false); };
+            if latch == 0 || latch == n || index(edge.block) != n || self.guards[*test].is_some()
+                || !self.body.blocks[latch].insts.is_empty() || !self.body.blocks[latch].params.is_empty()
+            { return Ok(false); }
+            (*test, latch, Some(edge))
+        } else {
+            (latch, n, None)
+        };
+        let Term::BranchIf { cond, yes, no } = &self.body.blocks[test].term else { return Ok(false); };
+        let (back, exit, inverted) = if index(yes.block) == again {
             (yes, no, false)
-        } else if index(no.block) == n {
+        } else if index(no.block) == again {
             (no, yes, true)
         } else {
             return Ok(false);
         };
-        if emitted[latch] || !condition(cond) || index(exit.block) == latch { return Ok(false); }
+        let back = jump.unwrap_or(back);
+        if emitted[latch] || !condition(cond) || index(exit.block) == latch || index(exit.block) == test { return Ok(false); }
         let mut claimed = emitted.to_vec();
-        let Some(nodes) = self.region(cfg, n, n, latch, &mut claimed, 24, Some(lp)) else { return Ok(false); };
-        if n != latch && cfg.pred[latch].iter().any(|&p| !claimed[p] || emitted[p]) { return Ok(false); }
+        let Some(nodes) = self.region(cfg, n, n, test, &mut claimed, 24, Some(lp)) else { return Ok(false); };
+        if n != test && cfg.pred[test].iter().any(|&p| !claimed[p] || emitted[p]) { return Ok(false); }
+        claimed[test] = true;
         claimed[latch] = true;
         if !complete(&claimed, emitted, exit) { return Ok(false); }
         if let Some((p, edge)) = preheader { self.bind(out, edge, 2, Some(Site::Term(BlockId(p as u32))))?; }
@@ -487,26 +500,27 @@ impl<'a> Listing<'a, '_, '_> {
         writeln!(out, "    do {{")?;
         self.region_nodes(out, &nodes, 3, emitted, Some(n))?;
         emitted[latch] = true;
-        if latch == n { self.instructions(out, n, 3)?; }
-        else { self.region_instructions(out, latch, 3)?; }
+        emitted[test] = true;
+        if test == n { self.instructions(out, n, 3)?; }
+        else { self.region_instructions(out, test, 3)?; }
         if self.edge_args(back).next().is_some() {
             // Evaluate the condition with the old parameter values. Parallel
             // backedge bindings are performed only on the continuing edge.
             write!(out, "      loop_more_bb{n}: bv1 = ")?;
-            self.condition(out, latch, cond, inverted)?;
+            self.condition(out, test, cond, inverted)?;
             write!(out, ";")?;
-            self.trace(out, Site::Term(BlockId(latch as u32)), false)?;
+            self.trace(out, Site::Term(BlockId(test as u32)), false)?;
             writeln!(out, "\n      if (loop_more_bb{n}) {{")?;
-            self.bind(out, back, 4, None)?;
+            self.bind(out, back, 4, jump.map(|_| Site::Term(BlockId(latch as u32))))?;
             writeln!(out, "      }}\n    }} while (loop_more_bb{n});")?;
         } else {
             write!(out, "    }} while (")?;
-            self.condition(out, latch, cond, inverted)?;
+            self.condition(out, test, cond, inverted)?;
             write!(out, ");")?;
-            self.trace(out, Site::Term(BlockId(latch as u32)), false)?;
+            self.trace(out, Site::Term(BlockId(test as u32)), false)?;
             writeln!(out)?;
         }
-        self.loop_exit(out, n, latch, exit, emitted, fallthrough)?;
+        self.loop_exit(out, n, test, exit, emitted, fallthrough)?;
         Ok(true)
     }
 

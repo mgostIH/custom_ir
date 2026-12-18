@@ -10,16 +10,17 @@ use serde_json::{Value, json};
 use crate::check::{BoundImage, BoundOptions};
 use crate::eval;
 use crate::format::{Format as InspectFormat, IrFormat, TextFormat as Format};
-use crate::image_bytes::{self, Image, Options as ImageOptions};
+use crate::image_bytes::{self, Image, Options as ImageOptions, SELECTOR_BYTES};
 use crate::inspect::{bound as inspection, options::{Options as InspectOptions, View}, slice_view};
 use crate::{audit, challenge, guest, learn, opt, standalone, why};
 
 mod overlay;
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir mcp [--index PATH [--cache PATH]] [(--pe|--elf|--real|--n64) PATH] [--max-output-bytes N]
+Usage: custom-ir mcp [--index PATH [--cache PATH]] [((--pe|--elf|--n64) PATH | --real [PATH])] [--max-output-bytes N]
                      [--project PATH] [--overlay PATH [--writable-overlay]] [--trace FILE [--trace-base HEX] [--snapshot FILE]]
 
+--real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).
 Serve one read-only index bound by --index. An explicit QIDX cache must match that index.
 read_image_bytes reads only the guest image loaded at startup, if supplied.
 eval_function, eval_call_sites, decompile_pseudo, export_ir, slice_function,
@@ -27,6 +28,7 @@ specialize_function, learn_machine, check_*, challenge_observation and explain_w
 The check tools also accept verified inline L1 IR in place of a function selector.
 Call-site evaluation requires a matching startup index.
 audit reads the bound index; dead branch proofs also require a matching startup image.
+scaffold_machine suggests editable contracts from the bound index alone.
 opt_ir, eval_ir and compare_functions accept verified inline L1 IR (up to 256 KiB each) without an image
 or filesystem access. learn_machine accepts a bounded inline JSON contract;
 file-backed bodies are forbidden. These analysis tools accept no filesystem paths.
@@ -376,7 +378,6 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 
 // Unicode White_Space, matching Rust's trim; ECMAScript \s has a different set.
 const NON_BLANK: &str = r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
-const SELECTOR_BYTES: usize = 1024;
 const MAX_LANDMARKS: usize = 16;
 const MAX_HOPS: usize = 16;
 
@@ -465,6 +466,8 @@ fn tools(writable: bool) -> Value {
                 "functions":{"type":"array","maxItems":audit::MAX_FUNCTIONS,
                     "items":{"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK}},
                 "max_functions":count(audit::MAX_FUNCTIONS),"max_results":count(audit::MAX_RESULTS),
+                "per_function_ticks":{"type":"integer","minimum":1,"description":"Clamped to max_ticks; defaults to 250000 on sweeps and the full allowance on targeted audits."},
+                "include_trap_guards":boolean,"divisions_only":boolean,
                 "max_ticks":{"type":"integer","minimum":1,"maximum":ir_sat::path::Limits::default().max_ticks},
                 "max_oob_indices":count(audit::MAX_OOB_INDICES),
                 "site":{"type":"string","maxLength":64,"pattern":NON_BLANK,"description":"Hex PC[/ctxN] or CTX:PC; defaults to the function context."},
@@ -534,6 +537,7 @@ fn tools(writable: bool) -> Value {
             json!({"ir": ir, "abi": abi_schema(), "args": regs, "regs": regs, "buffers": buffers,
                 "entry": literal, "inputs": regs, "include_initial_data": boolean, "assume_default_mxcsr": boolean,
                 "inspect_mem": inspections, "max_steps": count(eval::MAX_STEPS), "format": format}), &["ir"]),
+        scaffold_tool(),
         tool("learn_machine", "Learn a reset machine from the startup-bound image and a bounded inline contract; no bodies or paths.",
             json!({"contract": learn_schema(&literal, &regs), "assume_default_mxcsr": boolean,
                 "include_initial_data": boolean, "format": format}), &["contract"]),
@@ -644,6 +648,16 @@ fn observation_schema() -> Value {
 
 fn abi_schema() -> Value { json!({"type": "string", "enum": ["sysv", "win64", "o32", "aapcs"]}) }
 
+fn scaffold_tool() -> Value {
+    let selector = json!({"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK});
+    let mut definition = tool("scaffold_machine",
+        "Suggest a JSON machine contract from the active index. Review candidate cells, reset bases, inputs and helper assumptions before use. No paths.",
+        json!({"entry":selector,"handlers":{"type":"array","minItems":1,"maxItems":learn::MAX_HANDLERS,"items":selector},
+            "format":{"const":"json"}}), &[]);
+    definition["inputSchema"]["oneOf"] = json!([{"required":["entry"]},{"required":["handlers"]}]);
+    definition
+}
+
 fn learn_schema(literal: &Value, regs: &Value) -> Value {
     let object = |properties, required: &[&str]| json!({"type": "object", "additionalProperties": false, "properties": properties, "required": required});
     let list = |items: &Value, max| json!({"type": "array", "maxItems": max, "items": items});
@@ -652,23 +666,46 @@ fn learn_schema(literal: &Value, regs: &Value) -> Value {
         "address": literal, "register": literal, "reg": literal, "width": width,
         "offset": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
     });
-    let mut input = coordinates.clone();
-    input["name"] = json!({"type": "string", "maxLength": learn::MAX_INPUT_NAME_BYTES});
-    input["values"] = list(literal, learn::MAX_VALUES);
-    input["range"] = json!({"type": "array", "minItems": 2, "maxItems": 2, "items": literal});
-    input["domain"] = json!({"const": "full"});
     let mut state = object(coordinates, &["width"]);
-    state["if"] = json!({"required": ["register"]});
-    state["else"] = json!({"properties": {"width": {"enum": [8, 16, 32, 64]}}});
-    object(json!({
-        "abi": abi_schema(), "initial": literal, "state": state,
+    let ram_width = json!({"enum": [8, 16, 32, 64]});
+    state["oneOf"] = json!([
+        {"required":["address"],"properties":{"register":false,"reg":false,"offset":false,"width":ram_width}},
+        {"required":["register"],"properties":{"address":false,"reg":false,"offset":false}},
+        {"required":["reg","offset"],"properties":{"address":false,"register":false,"width":ram_width}}
+    ]);
+    let mut input = state.clone();
+    input["required"] = json!(["width","name"]);
+    input["properties"]["name"] = json!({"type":"string","minLength":1,"maxLength":learn::MAX_INPUT_NAME_BYTES});
+    input["properties"]["values"] = json!({"type":"array","minItems":1,"maxItems":learn::MAX_VALUES,"items":literal});
+    input["properties"]["range"] = json!({"type":"array","minItems":2,"maxItems":2,"items":literal});
+    input["properties"]["domain"] = json!({"const":"full"});
+    input["allOf"] = json!([{"oneOf":[{"required":["values"]},{"required":["range"]},{"required":["domain"]}]}]);
+    let mut named = state.clone();
+    named["properties"]["name"] = json!({"type":"string","pattern":NON_BLANK,"maxLength":learn::MAX_INPUT_NAME_BYTES});
+    named["required"] = json!(["width","name"]);
+    let cells = json!({"type":"array","minItems":1,"maxItems":learn::MAX_CELLS,"items":named});
+    let tuple = json!({"type":"array","minItems":1,"maxItems":learn::MAX_CELLS,"items":literal});
+    let mut schema = object(json!({
+        "abi": abi_schema(), "initial": {"anyOf":[literal,tuple]}, "state": state,
+        "states":cells,"observe":cells,
+        "max_states":{"type":"integer","minimum":1,"maximum":learn::MAX_STATES,
+            "description":"Reachable state cap. Defaults to 64 for legacy scalar machines or 256 with states or observe."},
         "entry": literal, "private_stack": {"type": "boolean"}, "big_endian": {"type": "boolean"},
         "registers": regs, "result_register": literal, "link_register": literal,
-        "memory": list(&object(json!({"address": literal, "width": width, "value": literal}), &["address", "width", "value"]), learn::MAX_RESETS),
-        "inputs": list(&object(input, &["name", "width"]), learn::MAX_INPUTS),
+        "memory": list(&object(json!({"address": literal, "width": ram_width, "value": literal}), &["address", "width", "value"]), learn::MAX_RESETS),
+        "inputs": list(&input, learn::MAX_INPUTS),
         "handlers": list(literal, learn::MAX_HANDLERS), "assume_disjoint": list(literal, learn::MAX_HELPERS),
         "table": object(json!({"address": literal, "count": {"type": "integer", "minimum": 1, "maximum": learn::MAX_HANDLERS}}), &["address", "count"]),
-    }), &["initial", "state"])
+    }), &["initial"]);
+    let arities: Vec<_> = (1..=learn::MAX_CELLS).map(|n| {
+        let size = json!({"type":"array","minItems":n,"maxItems":n});
+        json!({"properties":{"initial":size,"states":size}})
+    }).collect();
+    schema["oneOf"] = json!([
+        {"required":["state"],"not":{"required":["states"]},"properties":{"initial":literal}},
+        {"required":["states"],"not":{"required":["state"]},"oneOf":arities}
+    ]);
+    schema
 }
 
 #[derive(Deserialize)]
@@ -1027,10 +1064,7 @@ struct Why {
 }
 
 fn selector(target: &str) -> Result<(), InvalidParams> {
-    if target.trim().is_empty() || target.len() > SELECTOR_BYTES || !target.chars().all(image_bytes::printable) {
-        return Err(invalid(format!("expected a printable nonempty selector up to {SELECTOR_BYTES} bytes")));
-    }
-    Ok(())
+    image_bytes::validate_selector(target).map_err(invalid)
 }
 
 fn function_target(target: Option<String>) -> Result<String, InvalidParams> {
@@ -1518,6 +1552,11 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             let (report, format) = request.run(image).map_err(invalid)?;
             if format == Format::Json { eval::write_json(&mut out, &report) }
             else { eval::write_text(&mut out, &report).map_err(|e| e.to_string()) }
+        }
+        "scaffold_machine" => {
+            let request: learn::scaffold::Request = parse(arguments)?;
+            let selected = request.validate().map_err(invalid)?;
+            with_active(active, |active| selected.write(&mut active.session, &mut out))
         }
         "learn_machine" => {
             let LearnMachine { contract, assume_default_mxcsr, include_initial_data, format } = parse(arguments)?;

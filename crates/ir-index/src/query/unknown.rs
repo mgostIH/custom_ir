@@ -79,7 +79,7 @@ pub(super) fn render(index: &Index, names: &Names<'_>, out: &mut impl Write) -> 
         if let Some(sites) = &row.indirect_sites {
             inventoried += 1;
             for site in sites.iter().filter(|site| site.completeness != Completeness::Exhaustive) {
-                *reasons.entry(site.reason.as_deref().unwrap_or("unspecified")).or_default() += 1;
+                *reasons.entry(site.reason.as_ref().map_or("unspecified", crate::IndirectReason::as_str)).or_default() += 1;
             }
         }
     }

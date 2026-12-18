@@ -1,5 +1,6 @@
 //! Both files describe the *same* altered evidence. Only semantic checks,
 //! not stale query certificates or archive/cache checksums, can reject it.
+use crate::IndirectReason;
 use super::*;
 use crate::{Access, CallEdge, CodePtrConditions, Completeness, DispatchSlot, EdgeKind, FieldBase, FieldDep,
     FieldKey, FieldRef, FieldWriter, FreshStore, GlobalFootprint, GlobalRegion, GlobalSpan, IndirectEvidence,
@@ -340,9 +341,9 @@ fn call(row: &mut FunctionSummary, block: u32, source: Pc, target: Pc) {
     row.call_facts.direct.push((block, target, Some(source)));
 }
 
-fn site(source: Pc, target: Pc, reason: &str, evidence: IndirectEvidence) -> IndirectRecord {
+fn site(source: Pc, target: Pc, reason: IndirectReason, evidence: IndirectEvidence) -> IndirectRecord {
     IndirectRecord { source: Some(source), block: Some(0), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
-        location: None, completeness: Completeness::Corroborated, reason: Some(reason.into()), targets: vec![target], evidence }
+        location: None, completeness: Completeness::Corroborated, reason: Some(reason), targets: vec![target], evidence }
 }
 
 fn writer(function: Pc, target: Pc, base: u64) -> FieldWriter {
@@ -356,15 +357,15 @@ fn indirect_completeness_rejects_impossible_budget_and_installation_claims() -> 
     let owner = index.functions[0].entry;
     let target = index.functions[1].entry;
     index.functions[0].transitive_globals = GlobalFootprint::unknown();
-    index.functions[0].indirect_sites = Some(vec![site(owner, target, "candidates_not_exhaustive", Default::default())]);
+    index.functions[0].indirect_sites = Some(vec![site(owner, target, IndirectReason::CandidatesNotExhaustive, Default::default())]);
     matrix(&index, &[
         ("coalesced without any installation", |i| evidence(i).installation_witnesses_coalesced = true),
         ("omitted below site allowance", |i| evidence(i).placement_witnesses_omitted = 1),
-        ("unflagged scan cap", |i| i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some("join_budget_capped".into())),
-        ("unflagged target cap", |i| i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some("target_budget_capped".into())),
+        ("unflagged scan cap", |i| i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some(IndirectReason::JoinBudgetCapped)),
+        ("unflagged target cap", |i| i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some(IndirectReason::TargetBudgetCapped)),
         ("target refusal retains corroborated status", |i| {
             let s = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
-            s.reason = Some("target_budget_capped".into());
+            s.reason = Some(IndirectReason::TargetBudgetCapped);
             s.targets.clear();
             s.evidence.target_set_incomplete = true;
         }),
@@ -538,7 +539,7 @@ fn unsourced_recursive_and_external_calls_require_footprint_closure() -> Result 
 fn receiver_index() -> Index {
     let mut index = fixture(&["reader","target"]);
     let [reader,target] = [index.functions[0].entry,index.functions[1].entry];
-    let mut transfer = site(reader,target,"display only", IndirectEvidence {
+    let mut transfer = site(reader,target,IndirectReason::CandidatesNotExhaustive, IndirectEvidence {
         slot:Some(DispatchSlot { offset:8,vptr:Some(0) }),
         receiver_scan:Some(crate::ReceiverScan::Scoped),
         writers:vec![writer(reader,target,0x4008)],
@@ -648,14 +649,14 @@ fn receiver_scan_requires_static_witnesses_without_open_preservation() -> Result
             i.functions[0].receiver_scopes.clear();
             let site = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
             site.evidence.receiver_scan = None;
-            site.reason = Some("receiver_scoped_readonly_dispatch_slot_complete_scan".into());
+            site.reason = Some(IndirectReason::ReceiverScopedReadonlyDispatchSlotCompleteScan);
         }),
         ("complete scan wording after a refusal", |i| {
             i.functions[0].receiver_scopes.clear();
             let site = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
             site.evidence.receiver_scan = None;
             site.evidence.scan_incomplete = true;
-            site.reason = Some("receiver_scoped_readonly_dispatch_slot_complete_scan".into());
+            site.reason = Some(IndirectReason::ReceiverScopedReadonlyDispatchSlotCompleteScan);
         }),
         ("work cap precludes complete receiver scan",|i| evidence(i).scan_incomplete = true),
         ("target cap precludes complete receiver scan",|i| evidence(i).target_set_incomplete = true),
@@ -697,10 +698,18 @@ fn frontier_requires_its_site_and_budget_tag() -> Result {
     let row = &mut index.functions[0];
     let site = IndirectRecord { source: Some(row.entry), block: Some(0), kind: SiteKind::ComputedCall,
         origin: SiteOrigin::Unclassified, location: None, completeness: Completeness::Open,
-        reason: None, targets: Vec::new(), evidence: Default::default() };
+        reason: Some(IndirectReason::UnclassifiedOrigin), targets: Vec::new(), evidence: Default::default() };
     row.transitive_globals = GlobalFootprint::unknown();
-    row.flow_losses.push(crate::FlowLoss::limited(&site, row.entry, "providers"));
+    row.flow_losses.push(crate::FlowLoss::limited(&site, row.entry, crate::BudgetKind::Providers));
     row.indirect_sites = Some(vec![site]);
+    // Unknown tags cannot be constructed in the semantic matrix. Corrupt the
+    // serialized row instead, including the positional flow-loss tuple.
+    let wire = serde_json::to_string(row)?;
+    for tag in ["providers", "unclassified_origin"] {
+        let invalid = wire.replace(tag, "arbitrary");
+        let err = serde_json::from_str::<FunctionSummary>(&invalid).expect_err("unknown diagnostic");
+        assert!(err.to_string().contains("arbitrary"), "{tag}: {err}");
+    }
     fn close(index: &mut Index, completeness: Completeness) {
         let row = &mut index.functions[0];
         let site = &mut row.indirect_sites.as_mut().expect("site")[0];
@@ -711,7 +720,6 @@ fn frontier_requires_its_site_and_budget_tag() -> Result {
     matrix(&index, &[
         ("orphan frontier", |i| i.functions[0].flow_losses[0].block = None),
         ("missing budget tag", |i| i.functions[0].flow_losses[0].budget = None),
-        ("unknown budget tag", |i| i.functions[0].flow_losses[0].budget = Some("arbitrary".into())),
         ("point outside owner", |i| i.functions[0].flow_losses[0].at_block = Some(1)),
         ("instruction outside owner", |i| i.functions[0].flow_losses[0].instruction = Some(3)),
         ("instruction without block", |i| {
@@ -771,13 +779,13 @@ fn fresh_binding_cannot_be_downgraded_to_an_ordinary_stamp() -> Result {
     row.declared = true;
     row.linked_library = true;
     row.transitive_globals = GlobalFootprint::unknown();
-    row.indirect_sites = Some(vec![site(row.entry, target, "fresh_object_declared_contract", IndirectEvidence {
+    row.indirect_sites = Some(vec![site(row.entry, target, IndirectReason::FreshObjectDeclaredContract, IndirectEvidence {
         fresh: Some(origin), linked_exports: vec![link], slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }),
         conditions: CodePtrConditions { linked_library: true, declared_body: true, fresh_unaliased: true, ..Default::default() },
         ..Default::default() })]);
     fn downgrade(index: &mut Index) {
         let site = &mut index.functions[0].indirect_sites.as_mut().expect("site")[0];
-        site.reason = Some("linked_export_stamp_assuming_fields_unchanged".into());
+        site.reason = Some(IndirectReason::LinkedExportStampAssumingFieldsUnchanged);
         site.evidence.fresh = None;
         site.evidence.conditions.fresh_unaliased = false;
         site.evidence.conditions.declared_body = false;
@@ -799,8 +807,8 @@ fn fresh_binding_cannot_be_downgraded_to_an_ordinary_stamp() -> Result {
 #[test]
 fn conditional_register_and_initializer_targets_cannot_be_promoted() -> Result {
     for (reason,conditions) in [
-        ("guard_dispatch_register_forwarding",CodePtrConditions {open_call_preservation:true,..Default::default()}),
-        ("initial_data_import_thunk_mutable_callback",CodePtrConditions {initial_data_section:true,..Default::default()}),
+        (IndirectReason::GuardDispatchRegisterForwarding,CodePtrConditions {open_call_preservation:true,..Default::default()}),
+        (IndirectReason::InitialDataImportThunkMutableCallback,CodePtrConditions {initial_data_section:true,..Default::default()}),
     ] {
         let mut index = fixture(&["reader","target"]);
         let target = index.functions[1].entry;
@@ -859,7 +867,7 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     row.installed_predecessors = vec![(1,0),(2,1)];
     row.transitive_globals = GlobalFootprint::unknown();
     let conditions = CodePtrConditions {observed_vptr_stability:true,open_call_preservation:true,..Default::default()};
-    let mut r = site(Pc(0,reader.1+2),target,crate::installed::REASON,IndirectEvidence {
+    let mut r = site(Pc(0,reader.1+2),target,IndirectReason::InstalledReturnAssumingFieldsUnchanged,IndirectEvidence {
         installed:Some(Box::new(InstalledLoad {binding:producer,call:0,load:(2,1),displacement:0,
             crossings:vec![LiveCall::Import {block:1,target:import}]})),
         conditions,slot:Some(DispatchSlot {offset:8,vptr:Some(0)}),
@@ -968,7 +976,7 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     row.installed_loads.remove(0);
     let prior = &mut row.indirect_sites.as_mut().expect("sites")[0];
     prior.origin = SiteOrigin::TableRun;
-    prior.reason = Some("slot_of_readonly_tables_stored_at_the_vptr_offset".into());
+    prior.reason = Some(IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset);
     prior.evidence = IndirectEvidence {slot:Some(DispatchSlot {offset:8,vptr:Some(0)}),
         derivation:Some(crate::TargetDerivation::All),..Default::default()};
     matrix(&scoped,&[
@@ -1102,7 +1110,7 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
     row.linked_library = true;
     row.transitive_globals = GlobalFootprint::unknown();
     call(row,0,caller,binding);
-    let mut r = site(Pc(0,caller.1+1),target,crate::installed::REASON,IndirectEvidence {
+    let mut r = site(Pc(0,caller.1+1),target,IndirectReason::InstalledReturnAssumingFieldsUnchanged,IndirectEvidence {
         installed:Some(Box::new(crate::InstalledLoad {binding,call:0,load:(1,0),displacement:320,crossings:vec![]})),
         linked_exports:vec![crate::LinkedStamp {binding,entry,stamp:s}],
         conditions:CodePtrConditions {linked_library:true,..Default::default()},
@@ -1121,7 +1129,7 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
         ("lost factory",|i| i.header.semantic_contract.linked_installations.clear()),
         ("shifted downgrade",|i| {
             i.functions[0].installed_loads.clear();
-            i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some("returned_stamp_assuming_fields_unchanged".into());
+            i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some(IndirectReason::ReturnedStampAssumingFieldsUnchanged);
             evidence(i).installed = None;
             evidence(i).linked_exports[0].binding.1 += 8;
         }),
@@ -1153,7 +1161,7 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
     row.installed_loads.remove(0);
     let prior = &mut row.indirect_sites.as_mut().expect("sites")[0];
     prior.origin = SiteOrigin::TableRun;
-    prior.reason = Some("linked_readonly_dispatch_table".into());
+    prior.reason = Some(IndirectReason::LinkedReadonlyDispatchSlot);
     prior.evidence.installed = None;
     prior.evidence.linked_exports.clear();
     prior.evidence.linked_table = Some(s.table);
@@ -1201,7 +1209,7 @@ fn folded_transfer_requires_the_same_canonical_direct_call() -> Result {
     row.blocks = 2;
     row.transitive_globals = GlobalFootprint::unknown();
     call(row, 0, row.entry, target);
-    let mut folded = site(row.entry, target, "folded_computed_call", IndirectEvidence {
+    let mut folded = site(row.entry, target, IndirectReason::CandidatesNotExhaustive, IndirectEvidence {
         derivation: Some(crate::TargetDerivation::FoldedCall), ..Default::default()
     });
     folded.origin = SiteOrigin::Constant;
@@ -1258,7 +1266,7 @@ fn confined_publications_calls_and_return_slots() -> Result {
     f.confined_return = Some(Box::new(ConfinedReturn { origin: origin.clone(),
         stamps: vec![returned, Stamp { offset: 24, table: 0x4100, ..returned }] }));
     let conditions = CodePtrConditions { declared_body: true, fresh_unaliased: true, ..Default::default() };
-    let site = site(reader, target, "fresh_object_declared_contract", IndirectEvidence {
+    let site = site(reader, target, IndirectReason::FreshObjectDeclaredContract, IndirectEvidence {
         fresh: Some(origin), conditions, writers: vec![FieldWriter { conditions, ..writer(factory, target, 0x4000) }],
         slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }), ..Default::default() });
     let row = &mut index.functions[0];
@@ -1354,7 +1362,7 @@ fn immutable_table_copy_binds_the_actual_and_both_lanes() -> Result {
         conditions:Default::default(), tail:false };
     call(&mut index.functions[1],0,caller,setter);
     index.functions[1].callback_actuals.push(arg);
-    let mut s = site(reader,target,"observed_mutable_callback_writers",Default::default());
+    let mut s = site(reader,target,IndirectReason::ObservedMutableCallbackWriters,Default::default());
     s.location = Some(0x4008);
     let w = FieldWriter { parameter:Some(2),instruction:1,..writer(setter,target,0x4008) };
     s.evidence.writers.push(w);
@@ -1493,7 +1501,7 @@ fn callback_targets_require_their_supplying_calls() -> Result {
     let (reader,caller,setter,target) = (index.functions[0].entry,index.functions[1].entry,index.functions[2].entry,index.functions[3].entry);
     let mut arg = Actual { caller, callee:reader, block:0, source:caller, formal:1, payload:Payload::Constant(target.1),
         conditions:Default::default(), tail:false };
-    let mut s = site(reader,target,"callback_forwarded_by_known_callers",Default::default());
+    let mut s = site(reader,target,IndirectReason::CallbackForwardedByKnownCallers,Default::default());
     s.origin = SiteOrigin::Param;
     let row = &mut index.functions[0];
     row.transitive_globals = GlobalFootprint::unknown();
@@ -1531,7 +1539,7 @@ fn callback_targets_require_their_supplying_calls() -> Result {
     row.calls[0].target = setter;
     let row = &mut index.functions[0];
     let s = &mut row.indirect_sites.as_mut().expect("site")[0];
-    s.reason = Some("observed_mutable_callback_writers".into());
+    s.reason = Some(IndirectReason::ObservedMutableCallbackWriters);
     s.origin = SiteOrigin::Field;
     s.evidence.writers.push(w);
     s.evidence.writer_accounting = Some(WriterAccounting { field, installation:None, coverage:WriterCoverage::OpaqueOrExternal });
@@ -1581,7 +1589,7 @@ fn stack_and_layout_callbacks_keep_their_distinct_witnesses() -> Result {
         let field = FieldKey { base:FieldBase::Object(reader),byte_offset:40 };
         let mut w = writer(caller,target,40);
         w.conditions.stack_frame = stack;
-        let s = site(reader,target,"observed_mutable_callback_writers",IndirectEvidence {
+        let s = site(reader,target,IndirectReason::ObservedMutableCallbackWriters,IndirectEvidence {
             writer_accounting:Some(WriterAccounting { field,coverage:WriterCoverage::OpaqueOrExternal,installation:None }),
             conditions:w.conditions,writers:vec![w],..Default::default()
         });
@@ -1627,7 +1635,7 @@ fn registry_closure_binds_the_writer_and_disjoint_catalog() -> Result {
     store(&mut index.functions[1], 0x4000);
     store(&mut index.functions[3], 0x5000);
     index.functions[1].callback_stores.push(CallbackStore::write(field, &w));
-    let mut s = site(reader, target, "singleton_global_assuming_no_external_runtime_registration_override", IndirectEvidence {
+    let mut s = site(reader, target, IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride, IndirectEvidence {
         writers: vec![w], writer_accounting: Some(WriterAccounting { field, installation: None,
             coverage: WriterCoverage::ClosedImageObserved { initializer: None } }), ..Default::default() });
     s.location = Some(0x4000);

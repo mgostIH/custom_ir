@@ -3,6 +3,7 @@
 #[path = "support/pe_fixture.rs"]
 mod pe_fixture;
 
+use ir_index::IndirectReason;
 use std::{error::Error, fs, path::{Path, PathBuf}, process::{Command, Output}, sync::atomic::{AtomicUsize, Ordering}};
 
 use ir_index::{EdgeKind, Index};
@@ -100,7 +101,7 @@ fn guard_dispatch_is_a_loader_premise_not_a_direct_transfer() -> Result<(), Box<
                     assert_eq!(site.targets,[ir_analysis::Pc(0,IMAGE_BASE+u64::from(PRIMARY_RVA))]);
                     assert!(site.evidence.conditions.open_call_preservation);
                     if tail {
-                        assert_eq!(site.reason.as_deref(),Some("guard_dispatch_register_forwarding"));
+                        assert_eq!(site.reason,Some(IndirectReason::GuardDispatchRegisterForwarding));
                         let (image,cold,warm) = (dir.0.join("transfer.exe"),dir.0.join("cold.index"),dir.0.join("warm.index"));
                         custom_ir(&["pe",path_arg(&image),"--index-all","--index-reusable","--index-out",path_arg(&cold)]);
                         custom_ir(&["pe",path_arg(&image),"--index-all","--index-reusable","--reuse-index",path_arg(&cold),

@@ -28,7 +28,7 @@ pub(crate) mod smt_prune;
 pub mod target;
 
 use crate::format::Format;
-use crate::image_bytes::LoadedExecutable;
+use crate::image_bytes::{LoadedExecutable, RealPath};
 use options::{Options, Source, USAGE, View};
 use target::Target;
 
@@ -702,10 +702,9 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
             if multi_json { out.write_all(b"]}\n").map_err(|e| e.to_string())?; }
             Ok(())
         }
-        Source::Real => real::run(&gba_image::checkout(options.checkout.clone())?, &mut options, out),
-        Source::RealPath(path) if path.is_dir() => real::run(&path, &mut options, out),
-        Source::RealPath(path) => rom::run(&path, &mut options, out),
-        Source::Rom(path) => rom::run(&path, &mut options, out),
+        Source::Real(RealPath::Checkout(dir)) => real::run(&gba_image::checkout(dir)?, &mut options, out),
+        Source::Real(RealPath::Direct(path)) if path.is_dir() => real::run(&path, &mut options, out),
+        Source::Real(RealPath::Direct(path)) | Source::Rom(path) => rom::run(&path, &mut options, out),
         Source::Executable(kind, path) => executable::run(kind, &path, &mut options, out),
         Source::Hardware { traces } => {
             hybrid::run(&gba_image::checkout(options.checkout.clone())?, traces, &mut options, out)

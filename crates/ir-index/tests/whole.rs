@@ -2049,7 +2049,7 @@ fn site_inventory_keeps_closed_and_residual_versions_of_the_same_jump() -> Resul
         assert_eq!((row.source, row.kind, row.completeness), (Some(at(MAIN).into()), SiteKind::IndirectJump, expectation));
         assert_eq!(row.targets.len(), limit);
         assert!(row.targets.iter().all(|t| [Pc::from(at(CALLEE)), at(OTHER).into()].contains(t)));
-        assert_eq!(row.reason.as_deref(), (limit == 1).then_some("residual_indirect_jump"));
+        assert_eq!(row.reason, (limit == 1).then_some(ir_index::IndirectReason::ResidualIndirectJump));
     }
     Ok(())
 }

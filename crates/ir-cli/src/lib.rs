@@ -70,9 +70,9 @@ Commands:
   learn    Recover a helper-aware finite state machine under a declared input contract
   help     Print this help, or the options of one command: custom-ir help COMMAND
 
-Real GBA runs (inspect --real/--hardware, verify --real, check --real) use
-a matched cartridge ELF and ROM. Specify their directory with --checkout DIR;
-missing images are an error.";
+Use --real DIR or --real --checkout DIR for a matched cartridge ELF and ROM.
+With --real alone the directory comes from the environment. For inspect
+--hardware use --checkout DIR. Missing images are an error.";
 
 /// Usage of `custom-ir query`, followed by the shared query flags.
 pub const QUERY_USAGE: &str = "\

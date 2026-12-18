@@ -83,9 +83,9 @@ impl Transport<'_> {
                 || row.returns_mode.is_some() || !row.declared || body.blocks.len() > 512
                 || item.direct.iter().any(|&(_, callee)| callee == owner) {
                 if demanded[*i] && (exported || row.declared) && let Some(at) = rejection::candidate(body) {
-                    let reason = if row.failure.is_some() { "analysis_failed" } else if row.unmodeled_here { "unmodeled" }
-                        else if row.proved_receipt { "proved_receipt" } else if row.effects_mode.is_some() || row.returns_mode.is_some() { "mode_dependent" }
-                        else if !row.declared { "no_seed" } else if body.blocks.len() > 512 { "blocks_limit" } else { "recursive" };
+                    let reason = if row.failure.is_some() { FactoryRejection::AnalysisFailed } else if row.unmodeled_here { FactoryRejection::Unmodeled }
+                        else if row.proved_receipt { FactoryRejection::ProvedReceipt } else if row.effects_mode.is_some() || row.returns_mode.is_some() { FactoryRejection::ModeDependent }
+                        else if !row.declared { FactoryRejection::NoSeed } else if body.blocks.len() > 512 { FactoryRejection::Body(FlowRejection::BlocksLimit) } else { FactoryRejection::Recursive };
                     reject(&mut self.facts, reason, at);
                 }
                 continue;
@@ -98,13 +98,13 @@ impl Transport<'_> {
             }
             if !demanded[*i] { continue; }
             let Some(seed) = body.blocks.iter().position(|b| b.callee.is_some_and(|callee| sources.contains_key(&callee))) else {
-                if let Some(at) = rejection::candidate(body) { reject(&mut self.facts, "no_seed", at); }
+                if let Some(at) = rejection::candidate(body) { reject(&mut self.facts, FactoryRejection::NoSeed, at); }
                 continue;
             };
             let seed = At::end(BlockId(seed as u32));
-            let Some(left) = budget.checked_sub(item.size.items) else { reject(&mut self.facts, "work", seed); continue };
+            let Some(left) = budget.checked_sub(item.size.items) else { reject(&mut self.facts, FactoryRejection::Budget(BudgetKind::Work), seed); continue };
             budget = left;
-            let Some(f) = load(owner) else { reject(&mut self.facts, "no_body", seed); continue };
+            let Some(f) = load(owner) else { reject(&mut self.facts, FactoryRejection::Body(FlowRejection::NoBody), seed); continue };
             let env = fresh::Environment {
                 regions: options.memory_regions,
                 method: &|table, offset| {
@@ -119,10 +119,10 @@ impl Transport<'_> {
                 },
             };
             let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, &env, |a| sources.get(&a).cloned(), preserves, |callee| {
-                let item = &catalog[*indices.get(&callee).ok_or("no_export_summary")?];
+                let item = &catalog[*indices.get(&callee).ok_or(FactoryRejection::NoExportSummary)?];
                 let body = rejection::helper_body(item)?;
-                budget = budget.checked_sub(item.size.items).ok_or("helper_load_work")?;
-                Ok((body, load(callee).ok_or("load_failed")?))
+                budget = budget.checked_sub(item.size.items).ok_or(FactoryRejection::HelperLoadWork)?;
+                Ok((body, load(callee).ok_or(FactoryRejection::LoadFailed)?))
             });
             if let Some(summary) = verified.forwarded { sources.insert(owner, Source::Forwarded(summary)); }
             self.facts.reads.extend(verified.reads.into_iter().map(|(at, obj)| ((owner, at), obj)));
@@ -135,9 +135,9 @@ impl Transport<'_> {
             let Some(result) = verified.returned else { continue };
             self.facts.sources.insert(owner);
             if exported {
-                let reason = if result.binding.is_some() { Some("imported_binding") }
-                    else if result.stamps.is_empty() { Some("no_stamp") }
-                    else if row.unbound_static_reads() { Some("static_only_reads") }
+                let reason = if result.binding.is_some() { Some(FactoryRejection::ImportedBinding) }
+                    else if result.stamps.is_empty() { Some(FactoryRejection::NoStamp) }
+                    else if row.unbound_static_reads() { Some(FactoryRejection::StaticOnlyReads) }
                     else { None };
                 if let Some(reason) = reason {
                     for birth in verified.returned_births { reject(&mut self.facts, reason, At::end(birth)); }

@@ -1,5 +1,6 @@
 //! Bounded candidate joins by exact cell, or by an observed structural field.
 //! Shape matches are not heap aliases or statements about when a store ran.
+use crate::IndirectReason;
 use std::{cell::Cell, collections::{BTreeMap, BTreeSet, VecDeque}};
 
 use ir_analysis::{Analysis, codeptr::{IndirectSite, InitialDispatch, InitialRead, Location, Origin}, model::{Strength, Tag}};
@@ -237,11 +238,11 @@ pub(super) struct Answer {
     pub(super) slot: Option<DispatchSlot>,
     pub(super) conditions: CodePtrConditions,
     keys: BTreeSet<(Pc, u32, usize, u64, Pc)>,
-    pub(super) reason: &'static str,
+    pub(super) reason: IndirectReason,
 }
 
 impl Answer {
-    fn new(reason: &'static str) -> Self {
+    fn new(reason: IndirectReason) -> Self {
         Self { targets: BTreeSet::new(), initial: BTreeSet::new(), writers: Vec::new(), slot: None,
             abi_targets: BTreeSet::new(), writerless: false,
             conditions: CodePtrConditions::default(), keys: BTreeSet::new(), reason }
@@ -335,7 +336,7 @@ impl<'a> Index<'a> {
         &self, path: &InitialDispatch, images: (Option<&ReadOnlyImage<'_>>, Option<&ReadOnlyImage<'_>>),
         decode: &dyn Fn(u64) -> Option<Address>,
     ) -> Option<Answer> {
-        let mut answer = Answer::new("runtime_head_callback_table_slot");
+        let mut answer = Answer::new(IndirectReason::RuntimeHeadCallbackTableSlot);
         let mut strict_targets = BTreeSet::new();
         let mut remaining = MAX_INITIAL_NODES;
         let mut seen = BTreeSet::new();
@@ -410,7 +411,7 @@ impl<'a> Index<'a> {
         answer.abi_targets.retain(|target| !strict_targets.contains(target));
         if !answer.initial.is_empty() {
             answer.conditions.initial_data_section = true;
-            answer.reason = "initial_data_callback_table_slot";
+            answer.reason = IndirectReason::InitialDataCallbackTableSlot;
         }
         Some(answer)
     }
@@ -468,10 +469,10 @@ impl<'a> Index<'a> {
             return None;
         }
         let reason = match (key, slot) {
-            (Key::Cell(_), Some(_)) => "mutable_global_dispatch_slot",
+            (Key::Cell(_), Some(_)) => IndirectReason::MutableGlobalDispatchSlot,
             (Key::Cell(_), None) => return None,
-            (Key::Shape { .. }, Some(_)) => "shape_scoped_callback_table_slot",
-            (Key::Shape { .. }, None) => "shape_scoped_callback_field",
+            (Key::Shape { .. }, Some(_)) => IndirectReason::ShapeScopedCallbackTableSlot,
+            (Key::Shape { .. }, None) => IndirectReason::ShapeScopedCallbackField,
         };
         let charge = |steps| self.charge(steps).then_some(());
         let mut answer = Answer::new(reason);
@@ -488,7 +489,7 @@ impl<'a> Index<'a> {
             answer.initial.insert(target);
             answer.conditions.initial_data_section = true;
             answer.writerless = true;
-            answer.reason = "initial_data_callback_table_slot";
+            answer.reason = IndirectReason::InitialDataCallbackTableSlot;
         }
         let mut add = |writer: &Writer| -> Option<()> {
             charge(1)?;
@@ -533,7 +534,7 @@ impl<'a> Index<'a> {
             if initialized {
                 answer.initial.insert(target);
                 answer.conditions.initial_data_section = true;
-                answer.reason = "initial_data_callback_table_slot";
+                answer.reason = IndirectReason::InitialDataCallbackTableSlot;
             }
             if answer.targets.len() > MAX_ALTERNATIVES { return self.target_limit(); }
             answer.record_writer(writer, target, base, CodePtrConditions::default());
@@ -804,7 +805,7 @@ mod tests {
             &|entry| entry == target || (0x1000..0x1400).contains(&entry.pc), &|pc| pc == target.pc,
             None, &|_| Default::default(), &BTreeMap::new(), None, Some(&image));
         let rows = &full.records[&owner];
-        assert_eq!(rows[0].reason.as_deref(), Some("target_budget_capped"));
+        assert_eq!(rows[0].reason, Some(IndirectReason::TargetBudgetCapped));
         assert!(rows[1..].iter().all(|row| row.completeness == Completeness::Exhaustive && row.targets.len() == 1024));
         let reader = crowded.get_mut(&owner).ok_or("missing reader")?;
         for site in &mut reader.facts.sites[1..] {

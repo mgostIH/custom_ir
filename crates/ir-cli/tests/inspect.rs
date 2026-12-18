@@ -119,6 +119,9 @@ fn option_diagnostics_are_specific() {
         (&["--real", "--entry", "0x100000000"], "a GBA --entry is a 32-bit address"),
         (&["--real", "--entry", "0x08000101/ctx0"], "conflicting instruction context"),
         (&["--real", "--entry", "--thumb"], "requires a value"),
+        (&["--real", ""], "--real requires a nonempty path"),
+        (&["--real", "--checkout", ""], "--checkout requires a nonempty path"),
+        (&["--real", "--checkout", "-h"], "--checkout requires a directory path"),
         (&["--real", "--entry", "8000100", "--thumb", "--arm"], "mutually exclusive"),
         (&["--fixture", "x86", "--assume-aligned-loads"], "GBA/N64 contract"),
         (&["--fixture", "x86", "--assume-default-mxcsr"], "requires --elf or --pe"),
@@ -974,12 +977,17 @@ fn cartridge_command_selectors_distinguish_directories_from_raw_roms() -> Result
     cartridge_fixture_with_code(&dir.0, &[0x07, 0x20, 0x70, 0x47], &[0x70, 0x47]);
     let query = ["--symbol", "arbitrary_root", "--bounds", "return:r0", "--format", "json"];
     let check = |options: &[&str]| custom_ir(&[&["check"][..], options, &query].concat());
+    let inspect = |options: &[&str]| run(&[options, &["--symbol", "arbitrary_root", "--format", "ir-json"]].concat());
+    let direct = inspect(&["--real", dir.path()])?;
+    assert_eq!(direct, inspect(&["--real", "--checkout", dir.path()])?);
     let by_dir = check(&["--real", dir.path()])?;
     assert_eq!(by_dir, check(&["--real", "--checkout", dir.path()])?);
     assert_eq!(serde_json::from_slice::<Value>(&by_dir).expect("bounds")["observations"][0]["outer"]["unsigned"], json!([7,7]));
     for flags in [["--real", dir.path(), "--checkout", "other"], ["--checkout", "other", "--real", dir.path()]] {
-        let error = check(&flags).expect_err("conflicting image directories");
-        assert!(error.contains("--real") && error.contains("--checkout"), "{error}");
+        for result in [inspect(&flags), check(&flags)] {
+            let error = result.expect_err("conflicting image directories");
+            assert!(error.contains("conflicting image directories") && error.contains("--real") && error.contains("--checkout"), "{error}");
+        }
     }
     let raw = dir.0.join("pokeemerald.gba");
     for option in ["--real", "--rom"] {
@@ -988,6 +996,35 @@ fn cartridge_command_selectors_distinguish_directories_from_raw_roms() -> Result
             "project roots without --symbol", "directional slicing or specialization"] {
             assert!(error.contains(hint) && !error.contains("--function"), "{error}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn cartridge_command_selectors_never_treat_a_checkout_file_as_a_raw_rom() -> Result<(), String> {
+    let dir = TestDir::new();
+    cartridge_fixture_with_code(&dir.0, &[0x07, 0x20, 0x70, 0x47], &[0x70, 0x47]);
+    let raw = dir.0.join("pokeemerald.gba");
+    let file = raw.to_str().expect("fixture path");
+    for (command, query) in [
+        ("read-bytes", &["--address", "0x08000100", "--length", "4"][..]),
+        ("inspect", &["--entry", "0x08000100", "--thumb"][..]),
+    ] {
+        let invoke = |options: &[&str]| custom_ir(&[&[command][..], options, query].concat());
+        let direct = invoke(&["--real", file])?;
+        if command == "read-bytes" {
+            assert_eq!(direct, invoke(&["--real", dir.path()])?);
+        } else {
+            assert_eq!(direct, invoke(&["--rom", file])?);
+        }
+        for flags in [&["--real", "--checkout", file][..], &["--real", file, "--checkout", file], &["--checkout", file, "--real", file]] {
+            let error = invoke(flags).expect_err("explicit checkout requires a directory");
+            assert!(error.contains(file), "{command} {flags:?}: {error}");
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
+            .args([command, "--real"]).args(query).env(gba_image::CHECKOUT_ENV, file).output().map_err(|error| error.to_string())?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains(file), "{command}: {error}");
     }
     Ok(())
 }

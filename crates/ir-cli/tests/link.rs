@@ -6,6 +6,7 @@
 #[path = "support/pe_fixture.rs"]
 mod pe_fixture;
 
+use ir_index::IndirectReason;
 use std::{error::Error, fs, path::{Path, PathBuf}, process::{Command, Output}, sync::atomic::{AtomicUsize, Ordering}};
 
 use ir_index::{FunctionSummary, Index, MemoryBusPolicy};
@@ -659,7 +660,7 @@ fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
     assert_eq!(sites.len(), 1, "{sites:?}");
     assert_eq!(sites[0].targets, [rect_area], "{sites:?}");
     assert_eq!(sites[0].completeness, ir_index::Completeness::Corroborated);
-    assert_eq!(sites[0].reason.as_deref(), Some("slot_of_readonly_tables_stored_at_the_vptr_offset"));
+    assert_eq!(sites[0].reason, Some(IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset));
     assert_eq!(sites[0].evidence.slot, Some(ir_index::DispatchSlot { offset: 0, vptr: Some(0) }));
     let rdi = arch_x86::SYSV.args[0].0;
     let init = row(&lib, "shape_init");
@@ -1378,7 +1379,7 @@ fn copied_callbacks_replay_and_parallelize_without_closing_mutable_cells() -> Re
         assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
         assert_eq!(site.targets, [row(&index, target).entry]);
         assert_eq!(site.evidence.writers[0].source, Some(ir_analysis::Pc(0, base + 0x1007)));
-        assert_eq!(site.reason.as_deref(), Some("singleton_global_assuming_no_external_runtime_registration_override"));
+        assert_eq!(site.reason, Some(IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride));
     }
     let adjacent = row(&index, "use_adjacent").indirect_sites.as_deref().unwrap_or(&[]);
     assert_eq!(adjacent[0].completeness, ir_index::Completeness::Open);

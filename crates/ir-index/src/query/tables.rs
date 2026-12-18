@@ -61,12 +61,26 @@ struct Witness {
     conditions: CodePtrConditions,
 }
 
+#[repr(transparent)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+struct TableBase(u64);
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+struct SlotAddress(u64);
+
+impl TableBase {
+    fn slot(self, offset: i64) -> Option<SlotAddress> { self.0.checked_add_signed(offset).map(SlotAddress) }
+}
+
 #[derive(Serialize)]
 struct Slot {
-    table_base: u64,
+    table_base: TableBase,
     slot_offset: i64,
     vptr_offset: Option<i64>,
-    slot_address: u64,
+    slot_address: SlotAddress,
     witness_count: usize,
     witnesses: Vec<Witness>,
 }
@@ -124,13 +138,13 @@ struct Report {
 // A linked stamp identifies a table, not a target. Read only the exact word
 // of its validated placed prefix, including for mixed host/library sites.
 fn placements<'a>(index: &'a Index, site: &'a IndirectRecord, slot: DispatchSlot)
-    -> impl Iterator<Item = (u64, Pc, bool)> + 'a {
+    -> impl Iterator<Item = (TableBase, Pc, bool)> + 'a {
     let evidence = &site.evidence;
     let writers = evidence.writers.iter().filter(|w| !site.writer_uses_shape_offset()
         && w.stride == 0 && w.count == Some(1) && w.parameter.is_none())
-        .filter_map(move |w| Some((slot.table(w.base)?, w.target, false)));
+        .filter_map(move |w| Some((TableBase(slot.table(w.base)?), w.target, false)));
     let linked = evidence.linked_table.into_iter().chain(evidence.linked_exports.iter().map(|e| e.stamp.table))
-        .filter_map(move |base| Some((base, crate::dispatch::layout(&index.linked_dispatch, base)?.slot(slot.offset)?, true)));
+        .filter_map(move |base| Some((TableBase(base), crate::dispatch::layout(&index.linked_dispatch, base)?.slot(slot.offset)?, true)));
     writers.chain(linked).filter(move |(_, target, _)| site.targets.binary_search(target).is_ok())
 }
 
@@ -139,9 +153,9 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
     let selected = |address: u64| range.as_ref().is_none_or(|r| r.contains(&u128::from(address)));
     let mut dispatch = Dispatch::default();
     let mut open = None;
-    let mut slots = BTreeMap::<(u64, DispatchSlot), Slot>::new();
+    let mut slots = BTreeMap::<(TableBase, DispatchSlot), Slot>::new();
     // A word can serve both calls and jumps and have several receiver offsets.
-    let mut words = BTreeMap::<u64, (bool, bool)>::new();
+    let mut words = BTreeMap::<SlotAddress, (bool, bool)>::new();
     type Group = (BTreeMap<Site, LocatedSite>, BTreeSet<Pc>);
     let mut locations = BTreeMap::<(u64, &'static str), Group>::new();
     let mut located = BTreeMap::new();
@@ -229,10 +243,10 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
             if let Some(slot) = site.evidence.slot && site.completeness == Completeness::Corroborated {
                 placed.clear();
                 for (base, target, linked) in placements(index, site, slot) {
-                    let Some(word) = base.checked_add_signed(slot.offset) else { continue };
+                    let Some(word) = base.slot(slot.offset) else { continue };
                     // Remove only this exact projection, never another
                     // independent location or another target at this word.
-                    located.remove(&(id, word, target));
+                    located.remove(&(id, word.0, target));
                     placed.entry((target, base)).or_insert((word, linked));
                 }
                 // A writerless Flow transfer may have only located edges.
@@ -250,7 +264,7 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
                         attributed += 1;
                         previous = Some(target);
                     }
-                    if !selected(base) && !selected(word) { continue; }
+                    if !selected(base.0) && !selected(word.0) { continue; }
                     included = true;
                     let (call, jump) = words.entry(word).or_default();
                     if site.kind == SiteKind::IndirectJump { *jump = true; } else { *call = true; }
@@ -345,9 +359,9 @@ pub(super) fn write(index: &Index, names: &Names<'_>, selector: Option<Selector>
         d.call_slot_addresses, d.unattributed_call_targets, d.jump_slot_addresses, d.unattributed_jump_targets)?;
     for row in d.slots {
         let slot = DispatchSlot { offset: row.slot_offset, vptr: row.vptr_offset };
-        let linked = crate::dispatch::layout(&index.linked_dispatch, row.table_base).is_some();
-        writeln!(out, "  table={} {slot} word={} witnesses={}", names.address(row.table_base, linked),
-            names.address(row.slot_address, linked), row.witness_count)?;
+        let linked = crate::dispatch::layout(&index.linked_dispatch, row.table_base.0).is_some();
+        writeln!(out, "  table={} {slot} word={} witnesses={}", names.address(row.table_base.0, linked),
+            names.address(row.slot_address.0, linked), row.witness_count)?;
         for witness in row.witnesses {
             witness.site.write(names, out)?;
             write!(out, " -> {} ({})", target_name(witness.target, linked), if witness.linked { "linked table" } else { "writer" })?;

@@ -103,6 +103,7 @@ pub(super) struct Match<'a, 'f> {
     pub cfg: &'f Cfg,
     pub input: &'f Input<'f>,
     pub entry: Address,
+    pub adrift: Option<&'f [bool]>,
 }
 
 impl<'a> Match<'a, '_> {
@@ -404,12 +405,16 @@ impl<'a> Match<'a, '_> {
         if self.input.frame != FrameContract::AbiPrivateLocals
             || frame.contract() != FrameContract::AbiPrivateLocals
             || frame.stack_pointer() != Some(abi.stack_pointer)
+            || frame.stack_pointer_width() != Some(abi.pointer_width)
             || frame.stack_alignment() != Some(abi.stack_alignment)
             || abi.pointer_displacement != PointerDisplacement::Native
         {
             return false;
         }
         self.sp_offset(ptr, 24).or_else(|| {
+            if self.adrift.is_some_and(|adrift| adrift[index(success)]) {
+                return None;
+            }
             frame.slots.values().find(|slot| {
                 slot.reads.iter().chain(&slot.writes).any(|site| match *site {
                     ir_core::provenance::Site::Inst(block, i) if block == success =>

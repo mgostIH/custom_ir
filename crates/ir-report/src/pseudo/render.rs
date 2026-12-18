@@ -2,13 +2,15 @@
 mod expr;
 #[path = "render/region.rs"]
 mod region;
+#[path = "render/forward.rs"]
+mod forward;
 
 use super::{
     PresentationOverlay, PseudoOptions, calls,
     cfg::{Cfg, NaturalLoop, index},
     facts::{
         Def, FlagObservations, Values, abi_elisions, elide_producers, entry_read, flag_writes,
-        mxcsr_status, register_unchanged, resolve_alias, unchanged_between, undefined_flags, value,
+        mxcsr_status, register_unchanged, resolve_alias, scratch, unchanged_between, undefined_flags, value,
     },
     mechanics::{Mechanics, Preservation, ReturnValue, call_preservation, call_preserves},
     predicate::{Guard, Match, Predicate},
@@ -40,6 +42,17 @@ struct FieldLabel<'a> {
 impl FieldLabel<'_> {
     fn inferred(&self) -> bool {
         matches!(self.evidence, "Retypd" | "indexed Retypd")
+    }
+}
+
+struct FrameCoordinates<'a, 'b> {
+    frame: &'a ir_analysis::frame::Frame,
+    adrift: Option<&'b [bool]>,
+}
+
+impl FrameCoordinates<'_, '_> {
+    pub(super) fn is_adrift(&self, n: usize) -> bool {
+        self.adrift.is_some_and(|adrift| adrift[n])
     }
 }
 
@@ -148,10 +161,14 @@ pub(super) fn function<'i>(
         cfg: &cfg,
         input,
         entry,
+        adrift: observations.reads.adrift(entry),
     };
-    let guards: Vec<_> = (0..body.blocks.len())
+    let mut guards: Vec<_> = (0..body.blocks.len())
         .map(|n| (!opts.strict).then(|| matcher.guard(n)).flatten())
         .collect();
+    let repeated = if !opts.strict && abi_elisions(input) {
+        forward::repeated_alignment(body, &cfg, &mut guards)
+    } else { HashSet::new() };
     let mut hidden = vec![false; body.blocks.len()];
     // Rendering an inline guard does not discharge the fault's reaching
     // state, even for an empty trap_exit without a host callback.
@@ -263,7 +280,8 @@ pub(super) fn function<'i>(
     };
     if !opts.strict {
         let host_observed = observations.reads.retains_state(entry);
-        listing.plan_memory_addresses(host_observed, observations.reads);
+        let coordinates = listing.frame_coordinates(observations.reads);
+        listing.plan_memory_addresses(host_observed, coordinates.as_ref());
         for (n, b) in body.blocks.iter().enumerate() {
             if let Some(base) = listing.call_dispatch(n, &b.term).map(|dispatch| dispatch.base) {
                 listing.rendered[n].push(base);
@@ -315,8 +333,12 @@ pub(super) fn function<'i>(
         for (n, arg) in listing.mechanics.call_stack.iter().enumerate() {
             if let Some((base, _)) = arg { listing.rendered[n].push(base); }
         }
-        listing.plan_expressions();
-        if !listing.rewrites.is_empty() { listing.clean_producers(&hidden); }
+        let old_aliases = listing.aliases.len();
+        if let Some(coordinates) = coordinates { listing.forward_loads(&coordinates); }
+        listing.forward_parameters();
+        listing.compress_aliases();
+        listing.plan_expressions(&hidden);
+        if !listing.rewrites.is_empty() || listing.aliases.len() != old_aliases { listing.clean_producers(&hidden); }
         listing.plan_entry_params();
         listing.plan_entry_aliases(register_names);
         listing.push_live_edges(&hidden);
@@ -341,11 +363,11 @@ pub(super) fn function<'i>(
                 ..
             } = kind
             {
-                write!(
-                    out,
-                    "  // proved: {bytes}B stack alignment under {} frame",
-                    input.abi_name
-                )?;
+                if repeated.contains(&n) {
+                    write!(out, "  // proved: {bytes}B alignment by earlier guard")?;
+                } else {
+                    write!(out, "  // proved: {bytes}B stack alignment under {} frame", input.abi_name)?;
+                }
                 listing.guard_trace(out, n, trap, resumes, true)?;
                 writeln!(out)?;
             }
@@ -416,45 +438,23 @@ pub(super) fn function<'i>(
 }
 
 impl<'a> Listing<'a, '_, '_> {
-    fn plan_memory_addresses(&mut self, host_observed: bool, reads: &super::facts::CallFlagReads) {
-        if abi_elisions(self.input)
-            && self.input.abi.pointer_displacement == arch_common::PointerDisplacement::Native
-            && let Some(frame) = self.input.analysis.frames.get(&self.entry)
-            && frame.stack_pointer() == Some(self.input.abi.stack_pointer)
+    /// Offset-based rendering and disjointness proofs both need the
+    /// recovered entry-SP coordinate to survive every path to the site.
+    fn frame_coordinates<'b>(&self, reads: &'b super::facts::CallFlagReads) -> Option<FrameCoordinates<'a, 'b>> {
+        let frame = self.input.analysis.frames.get(&self.entry)?;
+        let abi = self.input.abi;
+        if !abi_elisions(self.input) || frame.slots.is_empty() || frame.contract() != self.input.frame
+            || frame.stack_pointer() != Some(abi.stack_pointer) || frame.stack_pointer_width() != Some(abi.pointer_width)
+        { return None; }
+        Some(FrameCoordinates { frame, adrift: reads.adrift(self.entry) })
+    }
+
+    fn plan_memory_addresses(&mut self, host_observed: bool, coordinates: Option<&FrameCoordinates<'_, '_>>) {
+        if self.input.abi.pointer_displacement == arch_common::PointerDisplacement::Native
+            && let Some(coordinates) = coordinates
         {
+            let frame = coordinates.frame;
             use ir_analysis::frame::{SlotKind, SlotLifetime};
-            // After a call containing an unmodeled instruction, its return
-            // need not leave the frame at the recovered entry-SP coordinate.
-            let mut adrift = vec![false; self.body.blocks.len()];
-            let mut work: Vec<_> = self.input.analysis.unmodeled_calls
-                .range((self.entry, BlockId(0))..=(self.entry, BlockId(u32::MAX)))
-                .flat_map(|&(_, block)| self.body.blocks[index(block)].term.edges().map(|edge| index(edge.block)))
-                .collect();
-            for (n, block) in self.body.blocks.iter().enumerate() {
-                if !matches!(block.term, Term::Call { .. }) { continue; }
-                let id = BlockId(n as u32);
-                let delta = self.input.analysis.calls.get(&(self.entry, id)).and_then(ir_analysis::CallInfo::return_stack_delta);
-                let resident = self.call_args[n].target.is_some_and(|target| self.input.functions.contains_key(&target));
-                let expected = i64::from(self.input.abi.call_return_stack_adjust);
-                let candidate_adrift = reads.candidates_at(self.entry, id)
-                    .filter(|target| self.input.functions.contains_key(target))
-                    .any(|target| {
-                        !self.effects.get(&target).is_some_and(Effects::register_transfer_safe)
-                            || self.input.analysis.return_stack_delta(target) != Some(expected)
-                            // Raw frame facts can also carry stack addresses in callee-saved registers.
-                            || self.input.abi.callee_saved.iter().copied().any(|reg| {
-                                reg != self.input.abi.stack_pointer && !self.input.analysis.preserves_at_call(target, reg)
-                            })
-                    });
-                if candidate_adrift || delta.map_or(resident, |delta| delta != expected) {
-                    work.extend(block.term.edges().map(|edge| index(edge.block)));
-                }
-            }
-            while let Some(n) = work.pop() {
-                if !std::mem::replace(&mut adrift[n], true) {
-                    work.extend(self.body.blocks[n].term.edges().map(|edge| index(edge.block)));
-                }
-            }
             // Aliasing loses the history of the bytes, not their addresses.
             // Only project those addresses through calls with recognized
             // machine setup, and never through a host-observable function.
@@ -475,7 +475,7 @@ impl<'a> Listing<'a, '_, '_> {
                     MemoryAddress::Stack(slot.offset)
                 };
                 for &site in slot.reads.iter().chain(&slot.writes) {
-                    if let Site::Inst(block, i) = site && !adrift[index(block)] {
+                    if let Site::Inst(block, i) = site && !coordinates.is_adrift(index(block)) {
                         self.addresses.insert(site, address);
                         if !stack { continue; }
                         // Recover the value of an actual SP capture from the
@@ -503,6 +503,11 @@ impl<'a> Listing<'a, '_, '_> {
                 if self.addresses.contains_key(&site) { continue; }
                 let addr = &inst.args[0];
                 let (base, offset) = self.values.base_offset(addr).unwrap_or((addr, 0));
+                if let Some(Def { inst, lane: 0, .. }) = self.values.def(addr)
+                    && matches!(inst.op, Op::Binary(Binary::Add | Binary::Sub))
+                    && expr::split_constant(self.values, inst).is_some()
+                    && self.affine_stack(inst).is_none()
+                { continue; }
                 if self.field(base, offset).is_some() {
                     self.addresses.insert(site, MemoryAddress::Field(base, offset));
                 }
@@ -573,13 +578,40 @@ impl<'a> Listing<'a, '_, '_> {
         None
     }
 
-    fn plan_expressions(&mut self) {
+    fn plan_expressions(&mut self, hidden: &[bool]) {
+        // Only discard the two flag bindings if neither is demanded by
+        // instructions, projected terminators, or live parallel edge bindings.
+        let mut unused = HashSet::new();
+        for (n, b) in self.body.blocks.iter().enumerate() {
+            for (i, inst) in b.insts.iter().enumerate() {
+                if !self.dead[n][i] && inst.op == Op::Sbb && inst.args[0] == inst.args[1] {
+                    unused.extend(inst.results[1..].iter().map(|b| b.id));
+                }
+            }
+        }
+        if !unused.is_empty() {
+            let starts = self.push_live_edges(hidden);
+            for (n, b) in self.body.blocks.iter().enumerate() {
+                let args = b.insts.iter().zip(&self.dead[n]).filter(|(_, dead)| !**dead).flat_map(|(i, _)| &i.args);
+                for arg in args.chain(self.rendered[n].iter().copied()) {
+                    if let Some(id) = value(resolve_alias(&self.aliases, arg)) { unused.remove(&id); }
+                }
+            }
+            self.pop_live_edges(starts);
+        }
         for (n, block) in self.body.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 if self.dead[n][i] { continue; }
                 let rewrite = if matches!(inst.op, Op::Binary(Binary::Add | Binary::Sub)) {
                     self.affine_stack(inst).map(expr::Rewrite::EntryStack)
                         .or_else(|| expr::shift_add(self.values, inst))
+                        .or_else(|| expr::split_constant(self.values, inst))
+                } else if inst.op == Op::Sbb && inst.results[1..].iter().all(|b| unused.contains(&b.id)) {
+                    expr::borrow_mask(self.values, inst)
+                } else if matches!(inst.op, Op::Binary(Binary::LShr | Binary::AShr)) {
+                    expr::shift_mask(self.values, inst)
+                } else if matches!(inst.op, Op::Extract { width: Width::B1, .. } | Op::Binary(Binary::Or) | Op::Unary(Unary::Not)) {
+                    expr::signed_zero(self.values, inst)
                 } else if self.input.isa == "x86" && matches!(inst.op, Op::Concat | Op::ZExt(Width::B3)) {
                     expr::mxcsr_rounding(self.values, inst, |reg| super::facts::mxcsr(self.input, reg))
                 } else {
@@ -651,17 +683,22 @@ impl<'a> Listing<'a, '_, '_> {
         let mut regs: BTreeSet<_> = abi.all_arg_registers().chain(abi.all_result_registers())
             .filter(|r| !abi.callee_saved.contains(r)).collect();
         regs.extend(&self.mechanics.spilled);
-        // Synthetic x86 fetch commits are not ABI outputs. Use the same
-        // backward demand as other writes: an observing call, read or trap
-        // needs exactly the last reaching commit on every incoming path.
-        let fetch = abi.program_counter.filter(|_| self.input.isa == "x86");
-        regs.extend(fetch);
+        // No "not callee saved" complement: that would include control
+        // state, the link register and, on PIC ABIs, implicit call inputs.
+        // Track only documented scratch lanes and synthetic fetch commits.
+        for inst in self.body.blocks.iter().flat_map(|b| &b.insts) {
+            if let Op::WriteReg(reg, width) = inst.op && width == abi.pointer_width
+                && !abi.callee_saved.contains(&reg) && reg != abi.stack_pointer
+                && scratch(self.input, reg)
+            { regs.insert(reg); }
+        }
+        regs.extend(abi.program_counter.filter(|_| matches!(self.input.isa, "x86" | "mips")));
         self.elide_writes(regs, omitted, observed);
     }
 
     fn elide_writes(&mut self, regs: impl IntoIterator<Item = RegId>, omitted: &[bool], observed: Option<&super::facts::RegisterReturns>) {
         let abi = self.input.abi;
-        let fetch = abi.program_counter.filter(|_| self.input.isa == "x86");
+        let fetch = abi.program_counter;
         let exposed = |reg| observed.is_some_and(|outputs| outputs.contains_key(&reg));
         let len = self.body.blocks.len();
         let mut writes = Vec::new();
@@ -669,6 +706,7 @@ impl<'a> Listing<'a, '_, '_> {
         let mut queued = vec![false; len];
         let mut work = VecDeque::new();
         for reg in regs {
+            let volatile = scratch(self.input, reg);
             live_in.fill(false);
             queued.fill(true);
             work.extend((0..len).rev());
@@ -692,11 +730,14 @@ impl<'a> Listing<'a, '_, '_> {
                     };
                 }
                 match &b.term {
-                    Term::Call { .. } => self.call_args[n].reads(self.input, reg) || after && !self.call_kills(n, reg),
+                    Term::Call { .. } => self.call_args[n].reads(self.input, reg)
+                        || volatile && !self.call_args[n].known && ir_analysis::extract::destination(&b.term).is_none()
+                        || after && !self.call_kills(n, reg),
                     Term::IndirectJump { .. } if self.mechanics.returns[n].is_some() =>
                         abi.is_result_register(reg) || exposed(reg),
                     Term::IndirectJump { .. } if self.mechanics.tails[n] => {
                         self.call_args[n].reads(self.input, reg)
+                            || volatile && !self.call_args[n].known
                             || (abi.is_result_register(reg) || exposed(reg)) && !self.call_kills(n, reg)
                     }
                     Term::Return(_) => exposed(reg) || abi.is_result_register(reg),
@@ -790,7 +831,7 @@ impl<'a> Listing<'a, '_, '_> {
                     self.folded.insert(result.id, expr::Size::ATOM);
                     continue;
                 }
-                let carry = self.simple_carry(inst);
+                let carry = self.simple_carry(inst) || matches!(self.rewrites.get(&site), Some(expr::Rewrite::BorrowMask { .. }));
                 if !carry && (inst.results.len() != 1 || !(param.is_some() || inst.op.is_total_pure())) {
                     continue;
                 }
@@ -1157,7 +1198,7 @@ impl<'a> Listing<'a, '_, '_> {
             indent(out, depth)?;
             let infix = self.opts.infix && matches!(inst.op, Op::Binary(_));
             if self.opts.strict && !infix && !matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_))
-                || matches!(inst.op, Op::Fp(_))
+                || matches!(inst.op, Op::Fp(_)) && !inst.args.iter().any(|a| value(a).is_some_and(|id| self.aliases.contains_key(&id)))
             {
                 write!(
                     out,
@@ -1165,7 +1206,9 @@ impl<'a> Listing<'a, '_, '_> {
                     display_inst(inst, self.input.supplements.reg_names)
                 )?;
             } else {
-                let result_len = if self.simple_carry(inst) { 1 } else { inst.results.len() };
+                let result_len = if self.simple_carry(inst) || matches!(self.rewrites.get(&site), Some(expr::Rewrite::BorrowMask { .. })) {
+                    1
+                } else { inst.results.len() };
                 for (i, result) in inst.results[..result_len].iter().enumerate() {
                     if i != 0 {
                         write!(out, ", ")?;
@@ -1330,6 +1373,36 @@ impl<'a> Listing<'a, '_, '_> {
                         write!(out, " * {:#x}:{width})", factor.low_u64())
                     }
                 }
+                expr::Rewrite::BorrowMask { condition, nonzero } => {
+                    let width = inst.results[0].width;
+                    write!(out, "select<{width}>(")?;
+                    self.operand(out, condition, false)?;
+                    if *nonzero { write!(out, " != 0")?; }
+                    write!(out, ", ")?;
+                    self.literal(out, &Bits::low_ones(width, width.bits()), false)?;
+                    write!(out, ", 0x0:{width})")
+                }
+                expr::Rewrite::SignedZero(x, op) => {
+                    write!(out, "(s{}(", self.values.width(x).bits())?;
+                    self.operand(out, x, false)?;
+                    write!(out, ") {op} 0)")
+                }
+                expr::Rewrite::Extend { base, bits, signed } => {
+                    let sign = if *signed { 's' } else { 'z' };
+                    write!(out, "{sign}ext{}(trunc{bits}(", self.values.width(base).bits())?;
+                    self.operand(out, base, false)?;
+                    write!(out, "))")
+                }
+                expr::Rewrite::Offset { base, sext, delta } => {
+                    write!(out, "(")?;
+                    self.literal(out, delta, false)?;
+                    write!(out, " + ")?;
+                    if *sext { write!(out, "sext{}(", delta.width().bits())?; }
+                    self.operand(out, base, false)?;
+                    if *sext { write!(out, ")")?; }
+                    write!(out, ")")
+                }
+                expr::Rewrite::Literal(bits) => self.literal(out, bits, false),
                 expr::Rewrite::EntryStack(offset) => self.entry_stack(out, *offset),
                 expr::Rewrite::MxcsrRounding(capture) => {
                     write!(out, "rm(")?;
@@ -1387,6 +1460,10 @@ impl<'a> Listing<'a, '_, '_> {
             (Op::Trunc(w), _) => write!(out, "trunc{}", w.bits())?,
             (Op::LaneMap { lane, op }, _) => write!(out, "lane_map<{lane}, {}>", op.name())?,
             (Op::ByteSelect, _) => write!(out, "byte_select<{}>", inst.results[0].width)?,
+            (Op::Fp(fp), _) => {
+                let op = Inst { op: Op::Fp(*fp), args: Vec::new(), results: Vec::new() };
+                write!(out, "{op}")?;
+            }
             (Op::ReadInput(id, w), _) => write!(out, "read_input[{id}, {w}]")?,
             (Op::Havoc(w), _) => write!(out, "havoc<{w}>")?,
             (Op::Trap(reason), _) => write!(out, "trap[{reason}]")?,

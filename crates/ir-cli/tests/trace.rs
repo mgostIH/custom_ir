@@ -1,3 +1,4 @@
+use ir_index::IndirectReason;
 use std::{fs, path::{Path, PathBuf}};
 
 use ir_analysis::Pc;
@@ -29,13 +30,13 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let index = scratch.0.join("sites.jsonl");
     let trace = scratch.0.join("runtime.ndjson");
     let sha = "f".repeat(40);
-    let site = |src: u64, completeness, reason: Option<&str>, targets: &[u64]| IndirectRecord {
+    let site = |src: u64, completeness, reason: Option<IndirectReason>, targets: &[u64]| IndirectRecord {
         block: None, source: Some(Pc(0, 0x5000 + src)), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
-        completeness, location: None, reason: reason.map(str::to_owned),
+        completeness, location: None, reason,
         targets: targets.iter().map(|rva| Pc(0, 0x5000 + rva)).collect(), evidence: Default::default(),
     };
     use Completeness::{Corroborated, Exhaustive, Open};
-    let narrowed = |src| site(src, Corroborated, Some("receiver_scoped_readonly_dispatch_slot"), &[31]);
+    let narrowed = |src| site(src, Corroborated, Some(IndirectReason::ReceiverScopedReadonlyDispatchSlotNonExcluding), &[31]);
     let mut truncated = narrowed(7);
     truncated.evidence.scan_incomplete = true;
     let capped = |src, completeness, reason| {
@@ -44,7 +45,7 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
         row
     };
     let scanned = |src, scan| {
-        let mut row = capped(src, Corroborated, Some("display_only"));
+        let mut row = capped(src, Corroborated, Some(IndirectReason::CandidatesNotExhaustive));
         row.origin = SiteOrigin::TableRun;
         row.block = Some((src-8) as u32);
         row.evidence.receiver_scan = Some(scan);
@@ -56,14 +57,14 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
             block:0,instruction:0,base:0x6008,stride:0,count:Some(1),parameter:None,target:row.targets[0],conditions:Default::default() });
         row
     };
-    let conditional_leaf = site(11, Corroborated, Some("receiver_corroborated_leaf_vtable_assuming_vptr_unchanged"), &[30]);
-    let mut conditional_scan = site(12, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_non_excluding"), &[30]);
+    let conditional_leaf = site(11, Corroborated, Some(IndirectReason::ReceiverCorroboratedLeafVtableAssumingVptrUnchanged), &[30]);
+    let mut conditional_scan = site(12, Corroborated, Some(IndirectReason::ReceiverScopedReadonlyDispatchSlotNonExcluding), &[30]);
     conditional_scan.evidence.conditions.open_call_preservation = true;
-    let mixed_leaf = site(13, Corroborated, Some("receiver_corroborated_leaf_vtable_non_excluding"), &[30]);
+    let mixed_leaf = site(13, Corroborated, Some(IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding), &[30]);
     let sites = vec![site(1, Exhaustive, None, &[30]), site(2, Corroborated, None, &[31]),
         site(3, Open, None, &[]), site(5, Exhaustive, None, &[30]), narrowed(6), truncated,
         scanned(8, ir_index::ReceiverScan::Scoped),
-        capped(9, Corroborated, Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan")),
+        capped(9, Corroborated, Some(IndirectReason::ReceiverScopedReadonlyDispatchSlotIncompleteScan)),
         scanned(10, ir_index::ReceiverScan::StructuralLeaf), conditional_leaf, conditional_scan, mixed_leaf];
     let installation = ir_index::FreshStore { block:0,instruction:0,source:Pc(0,0x5000),table:0x6000,receiver_offset:0 };
     let receiver_scopes = sites.iter().filter_map(|s| Some(ir_index::ReceiverScope {

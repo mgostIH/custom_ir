@@ -22,6 +22,7 @@
 //! Stored and passed values are decoded by the consuming site's own transfer.
 //! Each function has a shared site-target allowance; a set is retained whole
 //! or not at all. Legacy `indirect:*` edges also require source provenance.
+use crate::IndirectReason;
 use std::{collections::{BTreeMap, BTreeSet}, rc::Rc};
 
 use ir_analysis::{
@@ -750,8 +751,8 @@ pub(super) fn join(
         } else {
             Rc::new(answer.targets)
         };
-        if matches!(row.reason.as_deref(), None | Some("residual_indirect_jump")) {
-            row.reason = Some(answer.reason.into());
+        if matches!(row.reason, None | Some(IndirectReason::ResidualIndirectJump)) {
+            row.reason = Some(answer.reason);
         }
         if let Some(placements) = placements {
             placements.writerless |= answer.writerless;
@@ -1106,10 +1107,10 @@ pub(super) fn join(
             if let Some(target) = linked.get(&base).and_then(|table| table.target(offset, access, site)) {
                 row.evidence.linked_table = Some(base);
                 row.evidence.conditions.linked_library = true;
-                row.reason = Some("linked_readonly_dispatch_slot".into());
+                row.reason = Some(IndirectReason::LinkedReadonlyDispatchSlot);
                 return (Rc::new(BTreeSet::from([target])), false, false);
             }
-            row.reason = Some("linked_dispatch_slot_unavailable".into());
+            row.reason = Some(IndirectReason::LinkedDispatchSlotUnavailable);
             return (Rc::new(BTreeSet::new()), false, false);
         }
         let width = i64::from(access.width.bits() / 8);
@@ -1165,21 +1166,21 @@ pub(super) fn join(
             Rc::new(BTreeSet::new())
         };
         let generic_reason = if slot_scan_capped && scoped {
-            "receiver_scoped_readonly_dispatch_slot_incomplete_scan"
+            IndirectReason::ReceiverScopedReadonlyDispatchSlotIncompleteScan
         } else if slot_scan_capped {
-            "join_budget_capped"
+            IndirectReason::JoinBudgetCapped
         } else if scoped {
-            "receiver_scoped_readonly_dispatch_slot_complete_scan"
+            IndirectReason::ReceiverScopedReadonlyDispatchSlotCompleteScan
         } else {
             match (checkable, vptr, targets.is_empty(), fat_outside) {
-                (None, ..) => "slot_extent_not_checkable",
-                (Some(_), Some(_), true, _) => "no_table_stored_at_the_vptr_offset_reaches_the_slot",
-                (Some(_), Some(_), false, false) => "slot_of_readonly_tables_stored_at_the_vptr_offset",
-                (Some(_), Some(_), false, true) | (Some(_), None, false, _) => "slot_of_stored_readonly_tables",
-                (Some(_), None, true, _) => "no_stored_table_holds_a_target_at_the_slot",
+                (None, ..) => IndirectReason::SlotExtentNotCheckable,
+                (Some(_), Some(_), true, _) => IndirectReason::NoTableStoredAtTheVptrOffsetReachesTheSlot,
+                (Some(_), Some(_), false, false) => IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset,
+                (Some(_), Some(_), false, true) | (Some(_), None, false, _) => IndirectReason::SlotOfStoredReadonlyTables,
+                (Some(_), None, true, _) => IndirectReason::NoStoredTableHoldsATargetAtTheSlot,
             }
         };
-        if !targets.is_empty() && (leaf.is_some() || row.reason.is_none()) { row.reason = Some(generic_reason.into()); }
+        if !targets.is_empty() && (leaf.is_some() || row.reason.is_none()) { row.reason = Some(generic_reason); }
         row.evidence.receiver_scan = (scoped && !slot_scan_capped).then_some(crate::ReceiverScan::Scoped);
         if let Some((merged, initial, abi_targets)) = callback_targets(owner.1, site, cap, Some(&targets), row, Some(&mut placements)) {
             if merged != targets { row.evidence.receiver_scan = None; }
@@ -1205,10 +1206,10 @@ pub(super) fn join(
                 .then_some(crate::ReceiverScan::StructuralLeaf);
             row.reason = Some(match receiver {
                 leaf::Receiver::Conditional if slot_scan_capped => generic_reason,
-                leaf::Receiver::Conditional => leaf::CONDITIONAL_REASON,
-                leaf::Receiver::Installed if row.evidence.receiver_scan.is_some() => leaf::REASON,
-                leaf::Receiver::Installed | leaf::Receiver::External => leaf::MIXED_REASON,
-            }.into());
+                leaf::Receiver::Conditional => IndirectReason::ReceiverCorroboratedLeafVtableAssumingVptrUnchanged,
+                leaf::Receiver::Installed if row.evidence.receiver_scan.is_some() => IndirectReason::ReceiverCorroboratedLeafVtable,
+                leaf::Receiver::Installed | leaf::Receiver::External => IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding,
+            });
             placements.writerless |= writerless;
             for (writer, relay) in writers {
                 if let Some(relay) = relay { leaf_relays.entry(owner.0).or_default().push((site.block, relay)); }
@@ -1228,13 +1229,13 @@ pub(super) fn join(
         } else if scoped && !slot_scan_capped && omitted_leaf {
             // The retained catalog candidates do not exclude an omitted leaf.
             row.evidence.receiver_scan = None;
-            if row.reason.as_deref() == Some(generic_reason) {
-                row.reason = Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan".into());
+            if row.reason == Some(generic_reason) {
+                row.reason = Some(IndirectReason::ReceiverScopedReadonlyDispatchSlotIncompleteScan);
             }
         }
         callback_index.take_limits(&mut row.evidence);
         placements.publish(&mut row.evidence, cap);
-        row.reason.get_or_insert_with(|| generic_reason.into());
+        row.reason.get_or_insert(generic_reason);
         if row.evidence.scan_incomplete || row.evidence.target_set_incomplete || row.evidence.receiver_scan.is_none() {
             row.clear_receiver_scan();
         }
@@ -1274,7 +1275,7 @@ pub(super) fn join(
         }
         row.evidence.scan_incomplete |= budget_capped;
         if !targets.is_empty() {
-            row.reason = Some("immutable_table_from_known_callers_only".into());
+            row.reason = Some(IndirectReason::ImmutableTableFromKnownCallersOnly);
         }
         let targets = Rc::new(targets);
         if let Some((matches, _, _)) = callback_targets(item, site, cap, Some(&targets), row, None) {
@@ -1287,10 +1288,10 @@ pub(super) fn join(
         }
         if targets.is_empty() {
             if budget_capped {
-                row.reason = Some("join_budget_capped".into());
+                row.reason = Some(IndirectReason::JoinBudgetCapped);
                 return (None, targets, true);
             }
-            row.reason = Some("parameter_table_contents_unknown".into());
+            row.reason = Some(IndirectReason::ParameterTableContentsUnknown);
         }
         (Some(EdgeKind::IndirectParam), targets, false)
     };
@@ -1337,7 +1338,7 @@ pub(super) fn join(
             let mut row = IndirectRecord {
                 block: jump.block.map(|b| b.0), source: jump.source, kind: SiteKind::IndirectJump,
                 origin: if jump.constant { SiteOrigin::Constant } else if jump.table.is_some() { SiteOrigin::Table } else { SiteOrigin::Unclassified },
-                completeness: Completeness::Open, reason: Some("residual_indirect_jump".into()),
+                completeness: Completeness::Open, reason: Some(IndirectReason::ResidualIndirectJump),
                 location: jump.table, targets: Vec::new(),
                 evidence: IndirectEvidence::default(),
             };
@@ -1358,15 +1359,15 @@ pub(super) fn join(
                 let (kind, targets, location) = match &site.origin {
                     Some(Origin::Constant(target)) if site.forwarded => {
                         row.origin = SiteOrigin::Constant;
-                        row.reason = Some("guard_dispatch_register_forwarding".into());
+                        row.reason = Some(IndirectReason::GuardDispatchRegisterForwarding);
                         targets_seen.insert(*target);
                         (Some(EdgeKind::IndirectAbi), Some(Rc::new(BTreeSet::from([*target]))), None)
                     }
                     Some(Origin::Table { location, targets, .. }) if site.conditions.open_call_preservation => {
                         row.origin = SiteOrigin::TableRun;
                         row.location = Some(location.base);
-                        row.reason = Some(if site.forwarded { "guard_dispatch_register_forwarding" }
-                            else { "candidates_not_exhaustive" }.into());
+                        row.reason = Some(if site.forwarded { IndirectReason::GuardDispatchRegisterForwarding }
+                            else { IndirectReason::CandidatesNotExhaustive });
                         tables.insert(*location);
                         targets_seen.extend(targets.iter().copied());
                         (Some(EdgeKind::IndirectAbi), Some(Rc::new(targets.iter().copied().collect())), Some(location.base))
@@ -1385,16 +1386,16 @@ pub(super) fn join(
                             row.evidence.placement_witnesses_omitted = omitted;
                             row.evidence.scan_incomplete = scan_incomplete;
                             callback_index.take_limits(&mut row.evidence);
-                            row.reason = Some(if conditions.initial_data_section { "initial_data_callback_field" }
-                                else if targets.is_empty() { "no_admitted_stored_code_pointers" }
-                                else { "candidates_not_exhaustive" }.into());
+                            row.reason = Some(if conditions.initial_data_section { IndirectReason::InitialDataCallbackField }
+                                else if targets.is_empty() { IndirectReason::NoAdmittedStoredCodePointers }
+                                else { IndirectReason::CandidatesNotExhaustive });
                             if targets.is_empty() { uncorroborated.insert((function, site.block)); }
                             targets_seen.extend(targets.iter().copied());
                             (Some(EdgeKind::IndirectField), Some(Rc::new(targets)), Some(location.base))
                         } else {
                             profile.join_limited += 1;
                             row.evidence.scan_incomplete = true;
-                            row.reason = Some("join_budget_capped".into());
+                            row.reason = Some(IndirectReason::JoinBudgetCapped);
                             (None, None, Some(location.base))
                         }
                     }
@@ -1409,7 +1410,7 @@ pub(super) fn join(
                         conditional |= abi;
                         if budget_empty {
                             row.evidence.scan_incomplete = true;
-                            row.reason = Some("join_budget_capped".into());
+                            row.reason = Some(IndirectReason::JoinBudgetCapped);
                             profile.join_limited += 1;
                         } else if targets.is_empty() && jump.targets.is_empty() { uncorroborated.insert((function, site.block)); }
                         targets_seen.extend(targets.iter().copied());
@@ -1457,10 +1458,10 @@ pub(super) fn join(
                     if count != 0 {
                         if count != 1 && row.evidence.linked_table.take().is_some() {
                             // The layout witnesses only its slot target, not the discovery union.
-                            row.reason = Some("discovery_and_linked_dispatch_candidates".into());
+                            row.reason = Some(IndirectReason::DiscoveryAndLinkedDispatchCandidates);
                         }
-                        if count > 1 && row.reason.as_deref() == Some(leaf::REASON) {
-                            row.reason = Some(leaf::MIXED_REASON.into());
+                        if count > 1 && row.reason == Some(IndirectReason::ReceiverCorroboratedLeafVtable) {
+                            row.reason = Some(IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding);
                         }
                         row.completeness = Completeness::Corroborated;
                         row.targets.reserve_exact(count);
@@ -1497,7 +1498,7 @@ pub(super) fn join(
                     row.reason = None;
                 } else if !row.targets.is_empty() {
                     row.completeness = Completeness::Corroborated;
-                    if jump.residual.is_none() { row.reason = Some("conflicting_resolution_evidence".into()); }
+                    if jump.residual.is_none() { row.reason = Some(IndirectReason::ConflictingResolutionEvidence); }
                 }
             }
             publish_proof(&mut row, jump.proof, boot_memory);
@@ -1597,14 +1598,14 @@ pub(super) fn join(
                         row.evidence.placement_witnesses_omitted = omitted;
                         row.evidence.scan_incomplete = scan_incomplete;
                         callback_index.take_limits(&mut row.evidence);
-                        if conditions.initial_data_section { row.reason = Some("initial_data_callback_field".into()); }
+                        if conditions.initial_data_section { row.reason = Some(IndirectReason::InitialDataCallbackField); }
                         if targets.is_empty() { uncorroborated.insert((function, site.block)); }
                         targets_seen.extend(targets.iter().copied());
                         (Some(EdgeKind::IndirectField), Some(Rc::new(targets)))
                     } else {
                         profile.join_limited += 1;
                         row.evidence.scan_incomplete = true;
-                        row.reason = Some("join_budget_capped".into());
+                        row.reason = Some(IndirectReason::JoinBudgetCapped);
                         (None, None)
                     }
                 }
@@ -1638,7 +1639,7 @@ pub(super) fn join(
                     } else {
                         profile.join_limited += 1;
                         row.evidence.scan_incomplete = true;
-                        row.reason = Some("join_budget_capped".into());
+                        row.reason = Some(IndirectReason::JoinBudgetCapped);
                         (None, None)
                     }
                 }
@@ -1674,7 +1675,7 @@ pub(super) fn join(
                     conditional |= abi;
                     if budget_empty {
                         row.evidence.scan_incomplete = true;
-                        row.reason = Some("join_budget_capped".into());
+                        row.reason = Some(IndirectReason::JoinBudgetCapped);
                         profile.join_limited += 1;
                     } else if targets.is_empty() { uncorroborated.insert((function, site.block)); }
                     targets_seen.extend(targets.iter().copied());
@@ -1713,9 +1714,9 @@ pub(super) fn join(
             profile.unsourced += usize::from(row.source.is_none());
             let local_complete = !conditional && matches!(origin, SiteOrigin::Constant | SiteOrigin::Table)
                 && count == local.len();
-            let discovery_complete = !matches!(row.reason.as_deref(), Some(
-                "receiver_scoped_readonly_dispatch_slot_complete_scan" | "receiver_scoped_readonly_dispatch_slot_incomplete_scan"
-                | "receiver_scoped_readonly_dispatch_slot_non_excluding"))
+            let discovery_complete = !matches!(row.reason, Some(
+                IndirectReason::ReceiverScopedReadonlyDispatchSlotCompleteScan | IndirectReason::ReceiverScopedReadonlyDispatchSlotIncompleteScan
+                | IndirectReason::ReceiverScopedReadonlyDispatchSlotNonExcluding))
                 && count == discovered.len() && discovered.values().all(|&proved| proved);
             let exhaustive = discovery_complete || local_complete && !row.evidence.conditions.initial_data_section;
             let pending = if exhaustive { 0 } else { reserved };
@@ -1726,12 +1727,12 @@ pub(super) fn join(
             }
             written_writers += row.evidence.writers.len();
             if count == 0 {
-                row.reason.get_or_insert_with(|| match origin {
-                    SiteOrigin::Field => "no_admitted_stored_code_pointers", SiteOrigin::Param => "no_admitted_argument_targets",
-                    SiteOrigin::TableRun | SiteOrigin::Table => "no_admitted_table_targets",
-                    SiteOrigin::Constant => "no_admitted_target",
-                    SiteOrigin::Unclassified => "unclassified_origin",
-                }.into());
+                row.reason.get_or_insert(match origin {
+                    SiteOrigin::Field => IndirectReason::NoAdmittedStoredCodePointers, SiteOrigin::Param => IndirectReason::NoAdmittedArgumentTargets,
+                    SiteOrigin::TableRun | SiteOrigin::Table => IndirectReason::NoAdmittedTableTargets,
+                    SiteOrigin::Constant => IndirectReason::NoAdmittedTarget,
+                    SiteOrigin::Unclassified => IndirectReason::UnclassifiedOrigin,
+                });
                 continue;
             }
             if exhaustive {
@@ -1749,7 +1750,7 @@ pub(super) fn join(
                 row.reason = None;
             } else {
                 row.completeness = Completeness::Corroborated;
-                row.reason.get_or_insert_with(|| "candidates_not_exhaustive".into());
+                row.reason.get_or_insert(IndirectReason::CandidatesNotExhaustive);
             }
             row.targets.reserve_exact(count);
             row.targets.extend(local.iter().chain(discovered.keys().filter(|&t| !local.contains(t))).copied().map(Pc::from));
@@ -1781,8 +1782,8 @@ pub(super) fn join(
             if row.evidence.receiver_scan.is_some_and(|scan| !row.supports_receiver_scan(scan)) {
                 row.clear_receiver_scan();
             }
-            profile.leaf_vtable_sites += usize::from(matches!(row.reason.as_deref(),
-                Some(leaf::REASON | leaf::CONDITIONAL_REASON | leaf::MIXED_REASON)));
+            profile.leaf_vtable_sites += usize::from(matches!(row.reason,
+                Some(IndirectReason::ReceiverCorroboratedLeafVtable | IndirectReason::ReceiverCorroboratedLeafVtableAssumingVptrUnchanged | IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding)));
             profile.abi_conditional += usize::from(row.evidence.conditions.abi());
             profile.writer_witnesses += row.evidence.writers.len();
             profile.writer_limited += usize::from(row.evidence.placement_witnesses_omitted != 0 || row.evidence.scan_incomplete);
@@ -1803,7 +1804,7 @@ pub(super) fn join(
             let key = Some(block.0);
             let start = rows.partition_point(|row| row.block < key);
             if !rows[start..].iter().take_while(|row| row.block == key)
-                .any(|row| matches!(row.reason.as_deref(), Some(leaf::REASON | leaf::CONDITIONAL_REASON | leaf::MIXED_REASON)))
+                .any(|row| matches!(row.reason, Some(IndirectReason::ReceiverCorroboratedLeafVtable | IndirectReason::ReceiverCorroboratedLeafVtableAssumingVptrUnchanged | IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding)))
             {
                 return None;
             }
@@ -1838,7 +1839,7 @@ fn publish_proof(row: &mut IndirectRecord, proof: ir_analysis::discover::Transfe
         row.evidence.boot_memory = Some(policy);
         if row.completeness == Completeness::Exhaustive {
             row.completeness = Completeness::Corroborated;
-            row.reason = Some("immutable_boot_rodata_contract".into());
+            row.reason = Some(IndirectReason::ImmutableBootRodataContract);
         }
     }
 }
@@ -1868,7 +1869,7 @@ fn reserve_targets(written: &mut usize, count: usize, profile: &mut IndirectProf
     if count > MAX_FUNCTION_EDGES - *written {
         profile.truncated += 1;
         row.evidence.target_set_incomplete = true;
-        row.reason = Some("target_budget_capped".into());
+        row.reason = Some(IndirectReason::TargetBudgetCapped);
         return false;
     }
     *written += count;
@@ -1879,7 +1880,7 @@ fn reserve_with_pending(written: &mut usize, pending: usize, count: usize, profi
     if count > (MAX_FUNCTION_EDGES - *written).saturating_sub(pending) {
         profile.truncated += 1;
         row.evidence.target_set_incomplete = true;
-        row.reason = Some("target_budget_capped".into());
+        row.reason = Some(IndirectReason::TargetBudgetCapped);
         return false;
     }
     reserve_targets(written, count, profile, row)
@@ -1909,13 +1910,13 @@ pub(super) struct Joined {
 impl IndirectRecord {
     pub(crate) fn clear_receiver_scan(&mut self) {
         self.evidence.receiver_scan = None;
-        match self.reason.as_deref() {
-            Some("receiver_scoped_readonly_dispatch_slot_complete_scan") => {
+        match self.reason {
+            Some(IndirectReason::ReceiverScopedReadonlyDispatchSlotCompleteScan) => {
                 self.reason = Some(if self.evidence.scan_incomplete || self.evidence.target_set_incomplete {
-                    "receiver_scoped_readonly_dispatch_slot_incomplete_scan"
-                } else { "receiver_scoped_readonly_dispatch_slot_non_excluding" }.into());
+                    IndirectReason::ReceiverScopedReadonlyDispatchSlotIncompleteScan
+                } else { IndirectReason::ReceiverScopedReadonlyDispatchSlotNonExcluding });
             }
-            Some(leaf::REASON) => self.reason = Some(leaf::MIXED_REASON.into()),
+            Some(IndirectReason::ReceiverCorroboratedLeafVtable) => self.reason = Some(IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding),
             _ => {}
         }
     }
@@ -1931,11 +1932,11 @@ impl Joined {
             for site in sites {
                 site.clear_receiver_scan();
                 if site.completeness == Completeness::Corroborated && site.origin == SiteOrigin::Constant {
-                    site.reason = Some("static_only_elf_reads".into());
+                    site.reason = Some(IndirectReason::StaticOnlyElfReads);
                 }
                 if site.completeness == Completeness::Exhaustive {
                     site.completeness = Completeness::Corroborated;
-                    site.reason = Some("static_only_elf_reads".into());
+                    site.reason = Some(IndirectReason::StaticOnlyElfReads);
                     self.profile.closed -= 1;
                     self.profile.partial += 1;
                 }

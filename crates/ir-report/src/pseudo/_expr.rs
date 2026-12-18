@@ -3,6 +3,11 @@ use ir_core::ast::*;
 
 pub(super) enum Rewrite<'a> {
     Multiply(&'a Operand, Bits),
+    BorrowMask { condition: &'a Operand, nonzero: bool },
+    SignedZero(&'a Operand, &'static str),
+    Extend { base: &'a Operand, bits: u16, signed: bool },
+    Offset { base: &'a Operand, sext: bool, delta: Bits },
+    Literal(Bits),
     MxcsrRounding(&'a Operand),
     EntryStack(i64),
 }
@@ -10,10 +15,102 @@ pub(super) enum Rewrite<'a> {
 impl<'a> Rewrite<'a> {
     pub(super) fn operand(&self) -> Option<&'a Operand> {
         match self {
-            Self::Multiply(base, _) | Self::MxcsrRounding(base) => Some(base),
-            Self::EntryStack(_) => None,
+            Self::Multiply(base, _) | Self::MxcsrRounding(base) | Self::SignedZero(base, _)
+            | Self::Extend { base, .. } | Self::Offset { base, .. }
+            | Self::BorrowMask { condition: base, .. } => Some(base),
+            Self::EntryStack(_) | Self::Literal(_) => None,
         }
     }
+}
+
+fn zero(values: &Values<'_>, arg: &Operand) -> bool {
+    values.bits(arg).is_some_and(|bits| bits.low_u64() == 0 && bits.as_biguint().is_none_or(|v| v.bits() == 0))
+}
+
+/// Only lane zero is being replaced. The producing subtract's borrow,
+/// unlike its signed overflow, tests y != 0 iff its input borrow was zero.
+pub(super) fn borrow_mask<'a>(values: &Values<'a>, root: &'a Inst) -> Option<Rewrite<'a>> {
+    let (Op::Sbb, [x, other, carry]) = (&root.op, root.args.as_slice()) else { return None; };
+    if x != other { return None; }
+    if let Some(Def { inst, lane: 1, .. }) = values.def(carry)
+        && let (Op::Sbb, [a, y, c]) = (&inst.op, inst.args.as_slice())
+        && zero(values, a) && zero(values, c)
+    {
+        return Some(Rewrite::BorrowMask { condition: y, nonzero: true });
+    }
+    Some(Rewrite::BorrowMask { condition: carry, nonzero: false })
+}
+
+pub(super) fn signed_zero<'a>(values: &Values<'a>, root: &'a Inst) -> Option<Rewrite<'a>> {
+    let sign = |inst: &'a Inst| {
+        let (Op::Extract { lo, width: Width::B1 }, [x]) = (&inst.op, inst.args.as_slice()) else { return None; };
+        (*lo == values.width(x).bits() - 1).then_some(x)
+    };
+    let (inst, negated) = match (&root.op, root.args.as_slice()) {
+        (Op::Unary(Unary::Not), [arg]) => (values.def(arg)?.inst, true),
+        _ => (root, false),
+    };
+    if let Some(x) = sign(inst) {
+        return Some(Rewrite::SignedZero(x, if negated { ">=" } else { "<" }));
+    }
+    let (Op::Binary(Binary::Or), [a, b]) = (&inst.op, inst.args.as_slice()) else { return None; };
+    for (bit, eq) in [(a, b), (b, a)] {
+        if let Some(x) = values.def(bit).and_then(|d| sign(d.inst))
+            && let Some(test) = values.def(eq)
+            && let (Op::Binary(Binary::Eq), [lhs, rhs]) = (&test.inst.op, test.inst.args.as_slice())
+            && (lhs == x && zero(values, rhs) || rhs == x && zero(values, lhs))
+        {
+            return Some(Rewrite::SignedZero(x, if negated { ">" } else { "<=" }));
+        }
+    }
+    None
+}
+
+pub(super) fn shift_mask<'a>(values: &Values<'a>, root: &'a Inst) -> Option<Rewrite<'a>> {
+    let (Op::Binary(op @ (Binary::LShr | Binary::AShr)), [left, count]) = (&root.op, root.args.as_slice()) else {
+        return None;
+    };
+    let inner = values.def(left)?.inst;
+    let (Op::Binary(Binary::Shl), [base, shift]) = (&inner.op, inner.args.as_slice()) else { return None; };
+    let n = values.bits(count)?;
+    if values.bits(shift)? != n || n.as_biguint().is_some_and(|v| v.bits() > 16) { return None; }
+    let shift = u16::try_from(n.low_u64()).ok()?;
+    let bits = values.width(base).bits().checked_sub(shift)?;
+    (shift != 0 && matches!(bits, 8 | 16 | 32))
+        .then_some(Rewrite::Extend { base, bits, signed: *op == Binary::AShr })
+}
+
+/// Reassociate modulo one address width. Across sext we need a proof
+/// about the *inner* signed addition, not just a word-pointer ABI: an
+/// effective address is still a full-width L1 add, even on a word ABI.
+pub(super) fn split_constant<'a>(values: &Values<'a>, root: &Inst) -> Option<Rewrite<'a>> {
+    let out = root.results.first()?;
+    let width = out.width;
+    if width.bits() > 64 { return None; }
+    let result = Operand::Value(out.id);
+    let (inner, outer) = values.base_offset(&result)?;
+    let delta = |k: i64| Bits::from_u64(width, k.wrapping_add(outer) as u64);
+    let def = values.def(inner)?;
+    if let (Op::SExt(_), [word]) = (&def.inst.op, def.inst.args.as_slice()) {
+        let bits = values.width(word).bits();
+        let as_signed = |x: u64| ((x << (64 - bits)) as i64) >> (64 - bits);
+        if let Some(k) = values.small(word) {
+            return Some(Rewrite::Literal(delta(as_signed(k))));
+        }
+        let (base, k) = values.base_offset(word)?;
+        let k = as_signed(k as u64);
+        // zext of a narrower word lies in [0, 2^n-1]. Check both
+        // endpoints before moving the displacement across the extension.
+        let source = values.def(base)?.inst;
+        let (Op::ZExt(_), [narrow]) = (&source.op, source.args.as_slice()) else { return None; };
+        let src_bits = values.width(narrow).bits();
+        if src_bits >= bits { return None; }
+        let max = (1i128 << src_bits) - 1;
+        if max + i128::from(k) >= 1i128 << (bits - 1) { return None; }
+        return Some(Rewrite::Offset { base, sext: true, delta: delta(k) });
+    }
+    let (base, k) = values.base_offset(inner)?;
+    Some(Rewrite::Offset { base, sext: false, delta: delta(k) })
 }
 
 /// Count leaves as well as operations. A depth limit alone still allows a
@@ -148,10 +245,8 @@ mod tests {
 
     fn factor(body: &Function) -> Option<(&Operand, Bits)> {
         let values = Values::new(body);
-        match shift_add(&values, body.blocks[0].insts.last()?)? {
-            Rewrite::Multiply(base, factor) => Some((base, factor)),
-            Rewrite::MxcsrRounding(_) | Rewrite::EntryStack(_) => unreachable!(),
-        }
+        let Rewrite::Multiply(base, factor) = shift_add(&values, body.blocks[0].insts.last()?)? else { unreachable!() };
+        Some((base, factor))
     }
 
     #[test]

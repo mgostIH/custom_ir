@@ -5,11 +5,11 @@ use super::*;
 impl Stack {
     // A home alias may outlive the call. Bounded argument accesses can
     // also invalidate reloads, but never before this call's continuation.
-    pub(super) fn call_exposures(&mut self, trace: &Local<'_>, order: &[BlockId]) -> Result<(), &'static str> {
+    pub(super) fn call_exposures(&mut self, trace: &Local<'_>, order: &[BlockId]) -> Result<(), FactoryRejection> {
         let abi = trace.abi;
         let mut seeds = BTreeMap::<Interval, Vec<BlockId>>::new();
         for (&(id, _), &region) in &self.bounded {
-            let Term::Call { continuation, .. } = &trace.f.blocks[id.0 as usize].term else { return Err("untracked_continuation") };
+            let Term::Call { continuation, .. } = &trace.f.blocks[id.0 as usize].term else { return Err(FactoryRejection::UntrackedContinuation) };
             seeds.entry(region).or_default().push(continuation.block);
         }
         for &id in order {
@@ -23,14 +23,14 @@ impl Stack {
                 self.exposure_seed[next].get_or_insert(At::end(id));
                 continue;
             };
-            let home = Interval::new(sp, abi.call_stack_home, abi.pointer_width).ok_or("outside_frame")?;
+            let home = Interval::new(sp, abi.call_stack_home, abi.pointer_width).ok_or(FactoryRejection::OutsideFrame)?;
             seeds.entry(home).or_default().push(continuation.block);
         }
         let mut seen = vec![None; self.outgoing.len()];
         let mut fuel = 1usize << 19;
         for (home, mut pending) in seeds {
             while let Some(id) = pending.pop() {
-                fuel = fuel.checked_sub(1).ok_or("stack_home_fuel")?;
+                fuel = fuel.checked_sub(1).ok_or(FactoryRejection::StackHomeFuel)?;
                 let i = id.0 as usize;
                 if seen[i].replace(home) == Some(home) { continue; }
                 self.outgoing[i].extend(home);
@@ -155,12 +155,12 @@ impl Local<'_> {
             // A saved-register root is only evidence that SP-relative recovery
             // could not track it, never a proof that it is a frame pointer.
             let mut base = self.f.blocks[i].insts.get(at.index).and_then(|op| op.args.first());
-            let mut reason = "no_sp_base";
+            let mut reason = FactoryRejection::NoSpBase;
             for _ in 0..16 {
                 let Some(inst) = base.and_then(|arg| self.defining(arg)) else { break };
                 match (&inst.op, inst.args.as_slice()) {
                     (Op::ReadReg(r, _), _) if *r != self.abi.stack_pointer && self.abi.callee_saved.contains(r) => {
-                        reason = "fp_untracked";
+                        reason = FactoryRejection::FpUntracked;
                         break;
                     }
                     (Op::Binary(Binary::Add | Binary::Sub), [p, Operand::Imm(_)])
@@ -304,7 +304,7 @@ impl Slice<'_, '_> {
                 }
             }
         }
-        self.loss = Some((SliceFailure::Budget("stack_search"), at));
+        self.loss = Some((SliceFailure::Budget(BudgetKind::StackSearch), at));
         None
     }
 }

@@ -411,7 +411,10 @@ fn learn_matched_cartridge_infers_aapcs_and_handles_thumb_interwork() {
         "initial":0, "entry":"0x08000101", "state":{"register":"r0","width":8},
         "inputs":[{"name":"byte","register":"r1","width":1,"domain":"full"}]
     }).to_string());
-    let learned = json_output(&["learn", path(&machine), "--real", "--checkout", path(&dir.0), "--format", "json"]);
+    let learned = json_output(&["learn", path(&machine), "--real", path(&dir.0), "--format", "json"]);
+    assert_eq!(learned, json_output(&["learn", path(&machine), "--real", "--checkout", path(&dir.0), "--format", "json"]));
+    rejected(&["learn", path(&machine), "--real", path(&dir.0), "--checkout", "other"], "conflicting image directories");
+    rejected(&["learn", path(&machine), "--real", path(&dir.0.join("pokeemerald.gba"))], "matched cartridge directory");
     assert_eq!(learned["contract"]["abi"], "aapcs");
     assert_eq!(learned["equivalence"], "unsat-lifted-ir");
     assert_eq!(learned["machine"]["states"], json!([0,1]));

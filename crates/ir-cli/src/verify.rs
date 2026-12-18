@@ -763,6 +763,17 @@ entry:
         assert_eq!(status, Outcome::Success);
         let (_, explicit) = run(&[&args[..], &["--elf", &elf_path, "--rom", &rom_path]].concat())?;
         assert_eq!(scaffold, explicit);
+        assert_eq!(scaffold, run(&[&args[..], &["--real", checkout]].concat())?.1);
+        let demo = ["--demo", "SanitizeItemId", "--fuzz", "--cases", "2"];
+        for flags in [&["--real", checkout][..], &["--real", "--checkout", checkout]] {
+            let (status, report) = run(&[&demo[..], flags].concat())?;
+            assert_eq!(status, Outcome::Success);
+            assert!(report.contains("real paired ELF/ROM") && report.contains("DIFFERENTIAL PASSED: 2 cases"), "{report}");
+        }
+        for mode in [&args[..], &demo[..]] {
+            let error = run(&[mode, &["--real", checkout, "--checkout", "other"]].concat()).expect_err("conflicting paths");
+            assert!(error.to_string().contains("conflicting image directories"), "{error}");
+        }
         let contract: serde_json::Value = serde_json::from_str(&scaffold)?;
         assert_eq!(contract["binary_exit"]["indirect"]["mode"], "thumb");
         fs::remove_file(rom_path)?;

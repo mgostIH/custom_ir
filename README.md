@@ -531,9 +531,11 @@ any value. A declared body at the same entry takes precedence.
 ### Real Emerald ROM
 
 Real runs read `pokeemerald.elf` and `pokeemerald.gba` (SHA-1
-`f3ae088181bf583e55daf962a92bb46f4f1d07b7`) from `--checkout DIR`, otherwise from
-`$POKEEMERALD_DIR`. A missing checkout or image is an error with a non-zero
-exit, never a silent skip.
+`f3ae088181bf583e55daf962a92bb46f4f1d07b7`). Use `--real DIR` or
+`--real --checkout DIR` with `inspect`, `check`, `eval`, `audit`, `mcp`,
+`learn`, `read-bytes` or `verify` (including `--scaffold-contract`).
+`--real` alone takes the directory from `$POKEEMERALD_DIR`. Conflicting
+directories or missing images are errors, never silent skips.
 
 ```sh
 export POKEEMERALD_DIR=../Github/pokeemerald

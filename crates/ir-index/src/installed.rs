@@ -5,7 +5,6 @@ use ir_analysis::codeptr::flow::{ExportFlow, InstalledReturn, Stamp};
 use crate::session::sha256::serialized;
 
 pub(crate) const PREMISE: &str = "observed-vptr-stability: bound imports and pinned non-cleanup virtual calls (including secondary slot zero and positive slots on other receivers) preserve this live, non-null object's generation and installed vptr; no retirement or replacement (corroboration only)";
-pub(crate) const REASON: &str = "installed_return_assuming_fields_unchanged";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -288,7 +287,7 @@ impl FunctionSummary {
             let c = e.conditions;
             let Some(load) = e.installed.as_deref() else {
                 if c.observed_vptr_stability || e.writers.iter().any(|w| w.conditions.observed_vptr_stability)
-                    || site.reason.as_deref() == Some(REASON) || e.linked_exports.iter().any(|l|
+                    || site.reason == Some(IndirectReason::InstalledReturnAssumingFieldsUnchanged) || e.linked_exports.iter().any(|l|
                         header.semantic_contract.installed(l.binding).is_some() || header.semantic_contract.linked_installations.iter()
                             .any(|(_,p)| p.origin.chain.first().is_some_and(|a| a.owner == l.entry))) {
                     return Err("missing installed return proof".into());
@@ -327,7 +326,7 @@ impl FunctionSummary {
                 return Err(format!("invalid installation coordinates in {} at {:?}",self.entry,site.source));
             }
             if site.completeness != Completeness::Corroborated || e.derivation != Some(TargetDerivation::All)
-                || site.reason.as_deref() != Some(REASON) || e.fresh.is_some() || c.fresh_unaliased || e.linked_table.is_some()
+                || site.reason != Some(IndirectReason::InstalledReturnAssumingFieldsUnchanged) || e.fresh.is_some() || c.fresh_unaliased || e.linked_table.is_some()
                 || !e.full_writer_inventory() || dispatch::slot_index(slot.offset,bits).is_none() || stamp.stack_frame && !c.stack_frame
                 || (stamp.open_call_preservation || !load.crossings.is_empty()) && !c.open_call_preservation
                 || load.crossings.len() > 32

@@ -106,7 +106,7 @@ pub struct CallbackCheck {
 
 impl IndirectRecord {
     pub(crate) fn observed_callback(&self) -> bool {
-        self.reason.as_deref() == Some("callback_forwarded_by_known_callers")
+        self.reason == Some(IndirectReason::CallbackForwardedByKnownCallers)
             || self.evidence.writer_accounting.is_some_and(|a| a.coverage == WriterCoverage::OpaqueOrExternal)
     }
 }

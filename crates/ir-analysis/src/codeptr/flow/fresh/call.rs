@@ -27,11 +27,11 @@ impl MethodEffects {
 
 impl Walk<'_, '_> {
     pub(super) fn call<'a>(&mut self, id: BlockId, state: &mut State, depth: u8,
-        load: &mut impl FnMut(Address) -> Result<(&'a Body, Function), &'static str>) -> Option<()> {
+        load: &mut impl FnMut(Address) -> Result<(&'a Body, Function), FactoryRejection>) -> Option<()> {
         self.point = At::end(id);
         if state.slot.is_some() { return None; }
         let block = &self.body.blocks[id.0 as usize];
-        if depth >= 5 { return self.reject("call_depth", block.callee.or(state.method)); }
+        if depth >= 5 { return self.reject(FactoryRejection::Budget(BudgetKind::CallDepth), block.callee.or(state.method)); }
         let callee = match block.callee {
             Some(target) => target,
             // A virtual call needs the same full effect proof as a direct
@@ -78,7 +78,7 @@ impl Walk<'_, '_> {
             let mut child = Walk { owner: callee, env: self.env, trace, body, stack: None, frame: self.frame, hidden,
                 work: self.work, rejection: self.rejection, point: At::end(BlockId(0)) };
             if hidden { child.recover_stack()?; }
-            if body.frame_conditions.open_call_preservation { return child.reject("conditional_frame", None); }
+            if body.frame_conditions.open_call_preservation { return child.reject(FactoryRejection::ConditionalFrame, None); }
             state.object.include(Conditions { stack_frame: hidden || body.frame_conditions.stack_frame, ..Default::default() });
             #[cfg(test)]
             if oracle::ignoring(oracle::Mutant::Argument) && let [first, second, ..] = abi.args
@@ -94,15 +94,15 @@ impl Walk<'_, '_> {
             while let Some((at, mut borrowed)) = pending.pop() {
                 child.point = At::end(at);
                 visits += 1;
-                if visits > 1024 { return child.reject("visit_limit", None); }
+                if visits > 1024 { return child.reject(FactoryRejection::VisitLimit, None); }
                 let b = &f.blocks[at.0 as usize];
                 if !b.params.is_empty() || body.blocks[at.0 as usize].unresolved_tail { return None; }
-                child.block(at, &mut borrowed, None).or_else(|| child.reject("unsupported_use", None))?;
+                child.block(at, &mut borrowed, None).or_else(|| child.reject(FactoryRejection::UnsupportedUse, None))?;
                 if body.exits.contains(&at) {
                     if hidden && child.stack.as_ref()?.exit_sp(&child.trace, at)? != i64::from(abi.call_return_stack_adjust) {
                         return None;
                     }
-                    if borrowed.spill.is_some() { return child.reject("spill_live_at_exit", None); }
+                    if borrowed.spill.is_some() { return child.reject(FactoryRejection::SpillLiveAtExit, None); }
                     if let Some(summary) = &mut result { summary.join(borrowed)?; }
                     else { result = Some(MethodEffects { object: borrowed.object, registers: borrowed.registers }); }
                     continue;
@@ -205,9 +205,9 @@ mod oracle {
         let source = Provenance::from([(Site::Inst(BlockId(1), 1), [SourceInst {
             address: address(17), bytes: Box::new([]),
         }].into())]);
-        let body = collect(&caller, abi, frame, &source, &|_, _| None)?;
-        let helper_body = collect(&helper, abi, frame, &Provenance::new(), &|_, _| None)?;
-        let retire_body = collect(&retire, abi, frame, &Provenance::new(), &|_, _| None)?;
+        let body = collect(&caller, abi, frame, &source, &|_, _| None).map_err(|e| e.to_string())?;
+        let helper_body = collect(&helper, abi, frame, &Provenance::new(), &|_, _| None).map_err(|e| e.to_string())?;
+        let retire_body = collect(&retire, abi, frame, &Provenance::new(), &|_, _| None).map_err(|e| e.to_string())?;
         let env = Environment { regions: &[], method: &|table, slot| ((table, slot) == (64, 0)).then_some(address(3)),
             buffer: &|_| false, preservation: &|_, _| None };
         let prove = || analyze(address(16), &caller, &body, abi, frame, &env,
@@ -216,7 +216,7 @@ mod oracle {
             })), |_, _| false, |pc| match pc.pc {
                 2 => Ok((&helper_body, helper.clone())),
                 3 => Ok((&retire_body, retire.clone())),
-                _ => Err("unmodeled"),
+                _ => Err(FactoryRejection::Unmodeled),
             });
         let load = At { block: BlockId(2), index: 0 };
         assert!(!prove().reads.contains_key(&load));

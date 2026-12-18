@@ -1,5 +1,5 @@
 //! Named frontiers for inspection; positional fields on the V26 wire.
-use crate::{Completeness, FunctionSummary, IndirectRecord, Pc, SiteKind};
+use crate::{BudgetKind, Completeness, FunctionSummary, IndirectRecord, Pc, SiteKind};
 use ir_analysis::codeptr::flow::{At, Base, Blocker};
 use serde::{Deserialize, Serialize};
 
@@ -57,7 +57,7 @@ frontier! {
     #[serde(skip_serializing_if = "Option::is_none")]
     stack_interval: Option<(i64, i64)>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    budget: Option<String>,
+    budget: Option<BudgetKind>,
 }
 
 /// Require an unambiguous one-to-one subsequence of the open inventory.
@@ -86,9 +86,9 @@ impl FlowLoss {
             at_block: row.block, instruction: None, receiver: None, field: None, publications: 0, coordinate: row.location }
     }
 
-    pub(crate) fn limited(row: &IndirectRecord, owner: Pc, tag: &str) -> Self {
+    pub(crate) fn limited(row: &IndirectRecord, owner: Pc, tag: BudgetKind) -> Self {
         let mut loss = Self::new(row, owner, Blocker::BudgetExhausted);
-        loss.budget = Some(tag.to_owned());
+        loss.budget = Some(tag);
         loss
     }
 
@@ -105,11 +105,6 @@ impl FlowLoss {
 
     fn valid(&self, row: &FunctionSummary) -> bool {
         (self.blocker == Blocker::BudgetExhausted) == self.budget.is_some()
-            && self.budget.as_deref().is_none_or(|tag| matches!(tag,
-                "work" | "image_work" | "join_work" | "blocks_limit" | "member_tables" | "providers" | "indexed_stores"
-                | "call_depth" | "field_depth" | "forwarding_depth" | "operand_depth" | "slice_fuel"
-                | "parameter_queue" | "register_queue" | "stack_search" | "edge_cap" | "target_edge_cap"
-                | "writer_cap" | "site_writers_cap" | "leaf_cap"))
             && (self.instruction.is_none() || self.at_block.is_some())
             && (self.owner != row.entry || self.within(row))
             && self.stack_interval.is_none_or(|(lo, hi)| lo < hi)

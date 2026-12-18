@@ -256,6 +256,10 @@ fn help_and_unknown_commands() {
     let body = text(&help.stdout);
     assert!(body.contains("matched cartridge ELF and ROM") && body.contains("--checkout DIR"), "{body}");
     assert!(!body.to_ascii_lowercase().contains("emerald"), "{body}");
+    for command in ["inspect", "check", "eval", "audit", "mcp", "learn", "read-bytes", "verify"] {
+        let usage = custom_ir(&["help", command]);
+        assert!(usage.status.success() && !text(&usage.stdout).contains(gba_image::CHECKOUT_ENV), "{command}");
+    }
     for args in [&["frobnicate"][..], &["help", "frobnicate"]] {
         let unknown = custom_ir(args);
         assert_eq!(unknown.status.code(), Some(1));

@@ -88,10 +88,7 @@ impl<'a> Values<'a> {
         }
     }
 
-    pub fn base_offset<'b>(&self, arg: &'b Operand) -> Option<(&'b Operand, i64)>
-    where
-        'a: 'b,
-    {
+    pub fn base_offset(&self, arg: &Operand) -> Option<(&'a Operand, i64)> {
         let Def { inst, lane: 0, .. } = self.def(arg)? else {
             return None;
         };
@@ -252,6 +249,19 @@ fn flag_mask(input: &Input<'_>, regs: &std::collections::BTreeSet<RegId>) -> u8 
 }
 
 
+/// An explicit allowlist, not the complement of callee-saved. In
+/// particular, O32 PIC calls can consume $t9 and $gp implicitly.
+pub(super) fn scratch(input: &Input<'_>, reg: RegId) -> bool {
+    let name = input.supplements.reg_names.and_then(|name| name(reg));
+    matches!((input.isa, input.abi.name, name),
+        // SysV r10 may carry a static chain, even at a direct call
+        // whose nested callee was omitted from discovery.
+        ("x86", "win64", Some("r10" | "r11"))
+        | ("x86", "sysv", Some("r11"))
+        | ("mips", "o32", Some("$t0" | "$t1" | "$t2" | "$t3" | "$t4" | "$t5" | "$t6" | "$t7" | "$t8"))
+        | ("gba", "aapcs", Some("r12")))
+}
+
 pub(super) fn interwork_mode(input: &Input<'_>, reg: RegId) -> bool {
     matches!(input.abi.return_address, arch_common::ReturnAddress::Interwork { .. })
         && input.supplements.reg_names.and_then(|name| name(reg)) == Some("t")
@@ -261,6 +271,7 @@ pub(super) fn interwork_mode(input: &Input<'_>, reg: RegId) -> bool {
 pub(super) struct CallFlagReads {
     observations: Observations,
     candidates: CallTargets,
+    adrift: BTreeMap<Address, Vec<bool>>,
     status_readers: BTreeMap<Address, Demand>,
     status_returns: BTreeMap<Address, Demand>,
     flag_returns: BTreeMap<Address, FlagReturns>,
@@ -270,25 +281,79 @@ pub(super) struct CallFlagReads {
     pub semantic_ports: std::cell::RefCell<BTreeMap<Address, super::calls::SemanticPorts>>,
 }
 
+/// Blocks reachable after any call whose stack adjustment, register transfer,
+/// or callee-saved base preservation is not established against `input.abi`.
+fn adrift_frame_blocks(
+    input: &Input<'_>,
+    entry: Address,
+    body: &Function,
+    effects: &BTreeMap<Address, Effects>,
+    candidates: &CallTargets,
+) -> Option<Vec<bool>> {
+    input.analysis.frames.get(&entry)?;
+    let abi = input.abi;
+    let mut work: Vec<_> = input.analysis.unmodeled_calls
+        .range((entry, BlockId(0))..=(entry, BlockId(u32::MAX)))
+        .flat_map(|&(_, block)| body.blocks[index(block)].term.edges().map(|edge| index(edge.block)))
+        .collect();
+    let expected = i64::from(abi.call_return_stack_adjust);
+    // Frame recovery also carries stack addresses in callee-saved
+    // registers. A correct SP delta alone cannot protect those facts.
+    let clobbers_base = |target| abi.callee_saved.iter().copied().any(|reg| {
+        reg != abi.stack_pointer && !input.analysis.preserves_at_call(target, reg)
+    });
+    for (n, block) in body.blocks.iter().enumerate() {
+        if !matches!(block.term, Term::Call { .. }) { continue; }
+        let id = BlockId(n as u32);
+        let delta = input.analysis.calls.get(&(entry, id)).and_then(ir_analysis::CallInfo::return_stack_delta);
+        let resident = call_target(input, entry, id, &block.term)
+            .filter(|target| input.functions.contains_key(target));
+        let candidate_adrift = candidates.get(&(entry, id)).into_iter().flatten().copied()
+            .filter(|target| input.functions.contains_key(target))
+            .any(|target| {
+                !effects.get(&target).is_some_and(Effects::register_transfer_safe)
+                    || input.analysis.return_stack_delta(target) != Some(expected)
+                    || clobbers_base(target)
+            });
+        if candidate_adrift || delta.map_or(resident.is_some(), |delta| delta != expected)
+            || resident.is_some_and(clobbers_base)
+        {
+            work.extend(block.term.edges().map(|edge| index(edge.block)));
+        }
+    }
+    if work.is_empty() { return None; }
+    let mut adrift = vec![false; body.blocks.len()];
+    while let Some(n) = work.pop() {
+        if !std::mem::replace(&mut adrift[n], true) {
+            work.extend(body.blocks[n].term.edges().map(|edge| index(edge.block)));
+        }
+    }
+    Some(adrift)
+}
+
 impl CallFlagReads {
     pub fn new(input: &Input<'_>, effects: &BTreeMap<Address, Effects>) -> Self {
         let candidates = candidate_call_targets(input);
-        let observations = call_observations(input, &candidates, effects);
-        let status_readers = mxcsr_status_readers(input, &candidates);
+        let adrift: BTreeMap<Address, Vec<bool>> = input.functions.iter().filter_map(|(&entry, body)| {
+            Some((entry, adrift_frame_blocks(input, entry, body, effects, &candidates)?))
+        }).collect();
+        let observations = call_observations(input, &candidates, effects, &adrift);
+        let status_readers = mxcsr_status_readers(input, &candidates, &adrift);
         let snapshots = input.functions.iter().map(|(&entry, body)| {
             let values = Values::new(body);
             let cfg = std::cell::OnceCell::new();
+            let block_adrift = adrift.get(&entry).map(Vec::as_slice);
             let mut sites = HashSet::new();
             for (n, b) in body.blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
                 let trap_exit = matches!(b.term, Term::TrapExit(_));
                 let explicit_exit = trap_exit && terminal_snapshot(&Match {
-                    input, entry, body, values: &values, cfg: cfg.get_or_init(|| Cfg::new(body)),
+                    input, entry, body, values: &values, cfg: cfg.get_or_init(|| Cfg::new(body)), adrift: block_adrift,
                 }, n);
                 if explicit_exit { sites.insert(Site::Term(id)); }
                 // A guard spelling does not remove its callback.
                 if trap_exit && !explicit_exit && cfg.get().is_some_and(|cfg| {
-                    let matcher = Match { input, entry, body, values: &values, cfg };
+                    let matcher = Match { input, entry, body, values: &values, cfg, adrift: block_adrift };
                     omitted_trap_arm(&matcher, n)
                 }) { continue; }
                 sites.extend(b.insts.iter().enumerate().filter_map(|(i, inst)| {
@@ -304,7 +369,7 @@ impl CallFlagReads {
             }).collect();
         let indexed_writes = transitive_indexed_writes(input, &candidates, &tails);
         let mut reads = Self {
-            observations, candidates, status_readers, status_returns: BTreeMap::new(), tails,
+            observations, candidates, adrift, status_readers, status_returns: BTreeMap::new(), tails,
             flag_returns: BTreeMap::new(), snapshots, indexed_writes, semantic_ports: Default::default(),
         };
         reads.status_returns = mxcsr_register(input).map_or_else(BTreeMap::new, |reg| {
@@ -312,6 +377,10 @@ impl CallFlagReads {
         });
         reads.flag_returns = caller_flags(input, effects, &reads);
         reads
+    }
+
+    pub fn adrift(&self, owner: Address) -> Option<&[bool]> {
+        self.adrift.get(&owner).map(Vec::as_slice)
     }
 
     pub fn tails(&self, owner: Address) -> &[bool] {
@@ -352,12 +421,13 @@ impl CallFlagReads {
             })
     }
 
-    // A positive fetch read keeps the reaching commit, even if it is not
-    // an argument port or witnessed strongly enough to print as one.
-    pub fn pc_input(&self, input: &Input<'_>, effects: &BTreeMap<Address, Effects>,
+    // All candidate sources can demand a fetch or scratch commit, even
+    // when the evidence is not strong enough to print an argument port.
+    pub fn implicit_inputs<'a>(&'a self, input: &'a Input<'_>, effects: &'a BTreeMap<Address, Effects>,
         owner: Address, block: BlockId, target: Option<Address>,
-    ) -> Option<RegId> {
-        input.abi.program_counter.filter(|&pc| self.inputs(input, effects, owner, block, target).any(|reg| reg == pc))
+    ) -> impl Iterator<Item = RegId> + 'a {
+        self.inputs(input, effects, owner, block, target)
+            .filter(move |&reg| Some(reg) == input.abi.program_counter || scratch(input, reg))
     }
 
     pub fn retains_state(&self, entry: Address) -> bool {
@@ -417,7 +487,7 @@ impl CallFlagReads {
                 // An opaque continuation jump observes the reaching PC even
                 // if the module has no explicit PC reads or host callbacks.
                 let Op::WriteReg(reg, width) = inst.op else { return None };
-                (Some(reg) == input.abi.program_counter).then_some((reg, width))
+                (Some(reg) == input.abi.program_counter || scratch(input, reg)).then_some((reg, width))
             }).collect();
         let mut host_snapshot = false;
         for (&entry, body) in input.functions {
@@ -444,7 +514,7 @@ impl CallFlagReads {
         if let Some(snapshot) = input.supplements.index {
             for &entry in input.functions.keys() {
                 for reg in snapshot.continuation_reads(entry).map(RegId) {
-                    if Some(reg) == input.abi.program_counter || interwork_mode(input, reg) {
+                    if Some(reg) == input.abi.program_counter || interwork_mode(input, reg) || scratch(input, reg) {
                         regs.entry(reg).or_insert(Width::B1);
                     } else if !abi_elisions(input) && flag(input, reg, Width::B1) == 0 && !mxcsr(input, reg)
                         && reg != input.abi.stack_pointer
@@ -607,7 +677,8 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
 ) -> BTreeMap<Address, Demand> {
     let mut observed = BTreeMap::new();
     let mut forwarding = BTreeMap::<Address, Vec<(Address, Demand)>>::new();
-    let snapshot = input.supplements.index.filter(|_| Some(reg) == input.abi.program_counter || interwork_mode(input, reg));
+    let volatile = scratch(input, reg);
+    let snapshot = input.supplements.index.filter(|_| Some(reg) == input.abi.program_counter || interwork_mode(input, reg) || volatile);
     for (&entry, body) in input.functions {
         if snapshot.is_some_and(|s| s.continuation_reads(entry).any(|r| r == reg.0)) {
             Demand::Possible.record(&mut observed, entry);
@@ -641,7 +712,7 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
             let tail = tails.get(n) == Some(&true);
             let returns = matches!(b.term, Term::Return(_)) || machine_return || tail;
             let mut read = if reads.snapshots[&entry].contains(&Site::Term(id))
-                || (status_readers.is_some() || Some(reg) == input.abi.program_counter)
+                || (status_readers.is_some() || Some(reg) == input.abi.program_counter || volatile)
                     && matches!(b.term, Term::IndirectJump { .. }) && !tail && !machine_return
             {
                 Demand::Witnessed
@@ -719,17 +790,18 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
 
 /// A whole-register input summary cannot distinguish a status read from a
 /// control check. Classify uses of the captured word before following calls.
-fn mxcsr_status_readers(input: &Input<'_>, candidates: &CallTargets) -> BTreeMap<Address, Demand> {
+fn mxcsr_status_readers(input: &Input<'_>, candidates: &CallTargets, adrift: &BTreeMap<Address, Vec<bool>>) -> BTreeMap<Address, Demand> {
     let mut readers = BTreeMap::new();
     let Some(reg) = mxcsr_register(input) else { return readers; };
     let mut callers = BTreeMap::<Address, Vec<(Address, Demand)>>::new();
     for (&entry, body) in input.functions {
         let values = Values::new(body);
         let cfg = std::cell::OnceCell::new();
+        let block_adrift = adrift.get(&entry).map(Vec::as_slice);
         if body.blocks.iter().enumerate().any(|(n, b)| {
             b.insts.iter().any(|inst| observes_snapshot(input, &values, inst))
                 || matches!(b.term, Term::TrapExit(_)) && terminal_snapshot(&Match {
-                    input, entry, body, cfg: cfg.get_or_init(|| Cfg::new(body)), values: &values,
+                    input, entry, body, cfg: cfg.get_or_init(|| Cfg::new(body)), values: &values, adrift: block_adrift,
                 }, n)
         })
             || !mxcsr_status_captures(input, &values, body, reg, &cfg).status.is_empty()
@@ -920,7 +992,7 @@ impl Observations {
     fn seed_inputs(&mut self, input: &Input<'_>, target: Address, regs: impl Iterator<Item = RegId>) {
         for reg in regs {
             if input.abi.open_call_flags.contains(&reg) || input.abi.is_arg_register(reg)
-                || Some(reg) == input.abi.program_counter || interwork_mode(input, reg)
+                || Some(reg) == input.abi.program_counter || interwork_mode(input, reg) || scratch(input, reg)
             {
                 self.forwarded_inputs.entry(target).or_default().insert(reg);
             }
@@ -943,7 +1015,7 @@ impl Observations {
 }
 
 // Host callbacks can read registers and stack bytes that are not in the ABI inputs.
-fn call_observations(input: &Input<'_>, candidates: &CallTargets, effects: &BTreeMap<Address, Effects>) -> Observations {
+fn call_observations(input: &Input<'_>, candidates: &CallTargets, effects: &BTreeMap<Address, Effects>, adrift: &BTreeMap<Address, Vec<bool>>) -> Observations {
     let mut callers = BTreeMap::<Address, Vec<Address>>::new();
     let mut direct_callers = BTreeMap::<Address, Vec<Address>>::new();
     let mut observations = Observations::default();
@@ -955,6 +1027,7 @@ fn call_observations(input: &Input<'_>, candidates: &CallTargets, effects: &BTre
         let ranges = input.analysis.ranges.get(&entry);
         let cfg = std::cell::OnceCell::new();
         let values = std::cell::OnceCell::new();
+        let block_adrift = adrift.get(&entry).map(Vec::as_slice);
         let mut local_observer = input.analysis.unmodeled.contains(&entry);
         let mut cross_call = if !abi && local_observer { Observation::Conservative } else { Observation::Abi };
         let mut local_witnessed_host = false;
@@ -969,7 +1042,7 @@ fn call_observations(input: &Input<'_>, candidates: &CallTargets, effects: &BTre
             if reachable && !(local_observer && cross_call == Observation::Host && local_witnessed_host) {
                 let omitted = matches!(block.term, Term::TrapExit(_)) && {
                     let cfg = cfg.get_or_init(|| Cfg::new(body));
-                    let matcher = Match { values: values.get_or_init(|| Values::new(body)), body, cfg, input, entry };
+                    let matcher = Match { values: values.get_or_init(|| Values::new(body)), body, cfg, input, entry, adrift: block_adrift };
                     omitted_trap_arm(&matcher, n)
                 };
                 if !omitted {

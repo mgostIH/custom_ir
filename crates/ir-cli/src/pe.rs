@@ -35,7 +35,41 @@ const CONFIG: usize = 10;
 const IAT: usize = 12;
 const DELAY: usize = 13;
 
-type Span = (u32, u32);
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Rva(u32);
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VAddr(u64);
+
+type Span = (Rva, Rva);
+
+impl Rva {
+    fn checked_add(self, bytes: u32) -> Option<Self> { self.0.checked_add(bytes).map(Self) }
+    fn checked_sub(self, start: Self) -> Option<u32> { self.0.checked_sub(start.0) }
+    fn saturating_sub(self, bytes: u32) -> Self { Self(self.0.saturating_sub(bytes)) }
+    fn is_multiple_of(self, alignment: u32) -> bool { self.0.is_multiple_of(alignment) }
+}
+
+// Only validated spans use unchecked arithmetic. Subtracting two RVAs gives a byte count.
+impl std::ops::Add<u32> for Rva {
+    type Output = Self;
+    fn add(self, bytes: u32) -> Self { Self(self.0 + bytes) }
+}
+
+impl std::ops::Sub for Rva {
+    type Output = u32;
+    fn sub(self, start: Self) -> u32 { self.0 - start.0 }
+}
+
+impl std::fmt::LowerHex for Rva {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { std::fmt::LowerHex::fmt(&self.0, out) }
+}
+
+fn rva_to_va(base: u64, rva: Rva) -> Option<VAddr> { base.checked_add(u64::from(rva.0)).map(VAddr) }
+
+fn va_to_rva(base: u64, va: VAddr) -> Option<Rva> { u32::try_from(va.0.checked_sub(base)?).ok().map(Rva) }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ImportName {
@@ -68,7 +102,7 @@ pub struct Export {
 
 struct Section {
     name: [u8; 8],
-    start: u32,
+    start: Rva,
     offset: u32,
     backed: u32,
     flags: u32,
@@ -77,15 +111,15 @@ struct Section {
 }
 
 impl Section {
-    fn end(&self) -> u32 { self.start + self.bytes.len() as u32 }
+    fn end(&self) -> Rva { self.start + self.bytes.len() as u32 }
 }
 
 /// Union of decoded instruction ranges outside pdata, keyed by RVA.
 #[derive(Default)]
-struct DecodedCode(BTreeMap<u32, u32>);
+struct DecodedCode(BTreeMap<Rva, Rva>);
 
 impl DecodedCode {
-    fn insert(&mut self, mut start: u32, mut end: u32) {
+    fn insert(&mut self, mut start: Rva, mut end: Rva) {
         if let Some((&lo, &hi)) = self.0.range(..=start).next_back() && start <= hi {
             if end <= hi { return; }
             start = lo;
@@ -114,12 +148,12 @@ pub struct Executable {
     readonly: Vec<Span>,
     initial_data: Vec<Span>,
     /// All pdata ranges, indexed by start: (end, owning primary start).
-    ranges: BTreeMap<u32, (u32, u32)>,
+    ranges: BTreeMap<Rva, Span>,
     /// Populated by catalog discovery only when structural leaf recovery is enabled.
     decoded_code: Option<Mutex<DecodedCode>>,
     relocations: usize,
     /// File-backed, aligned DIR64 words in immutable non-executable sections.
-    table_fixups: Vec<u32>,
+    table_fixups: Vec<Rva>,
     config_slots: usize,
     pub(crate) guard_dispatch: Option<u64>,
 }
@@ -136,7 +170,12 @@ fn u64_at(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(*data[at..].first_chunk().expect("validated PE field"))
 }
 
-fn at(base: u64, rva: u32) -> Address { Address { context: LONG, pc: base + u64::from(rva) } }
+fn rva_at(data: &[u8], at: usize) -> Rva { Rva(u32_at(data, at)) }
+
+// The loader has already checked base + SizeOfImage for mapped RVAs.
+fn at(base: u64, rva: Rva) -> Address {
+    Address { context: LONG, pc: rva_to_va(base, rva).expect("validated PE image span").0 }
+}
 
 fn canonical_span(start: u64, size: u64) -> bool {
     let Some(end) = start.checked_add(size) else { return false };
@@ -145,7 +184,7 @@ fn canonical_span(start: u64, size: u64) -> bool {
 
 fn overlap(a: Span, b: Span) -> bool { a.0 < b.1 && b.0 < a.1 }
 
-fn insert_slot(slots: &mut BTreeMap<u32, u32>, start: u32, end: u32, what: &str) -> Result<(), String> {
+fn insert_slot<T: Copy + Ord + std::fmt::LowerHex>(slots: &mut BTreeMap<T, T>, start: T, end: T, what: &str) -> Result<(), String> {
     if slots.range(..end).next_back().is_some_and(|(_, &prev_end)| prev_end > start) {
         return Err(format!("overlapping {what} at RVA {start:#x}"));
     }
@@ -209,11 +248,11 @@ impl Executable {
             return Err("invalid PE data-directory count".into());
         }
         let mut raw = BTreeMap::from([(0, headers)]);
-        let mut virtual_spans = raw.clone();
-        let mut sections = vec![Section { name: *b"headers\0", start: 0, offset: 0, backed: headers, flags: 0, rdata: false, bytes: bytes[..headers as usize].to_vec() }];
+        let mut virtual_spans = BTreeMap::from([(Rva(0), Rva(headers))]);
+        let mut sections = vec![Section { name: *b"headers\0", start: Rva(0), offset: 0, backed: headers, flags: 0, rdata: false, bytes: bytes[..headers as usize].to_vec() }];
         for record in bytes[optional_end..section_end].as_chunks::<40>().0 {
             let size = u32_at(record, 8);
-            let start = u32_at(record, 12);
+            let start = rva_at(record, 12);
             let raw_size = u32_at(record, 16);
             let offset = u32_at(record, 20);
             let flags = u32_at(record, 36);
@@ -226,7 +265,7 @@ impl Executable {
                 bytes.get(offset as usize..end as usize).ok_or("PE section raw data exceeds the file")?
             };
             if size == 0 && raw_size == 0 { continue; }
-            let end = start.checked_add(size).filter(|&end| end <= image_size).ok_or("PE section exceeds SizeOfImage")?;
+            let end = start.checked_add(size).filter(|&end| end <= Rva(image_size)).ok_or("PE section exceeds SizeOfImage")?;
             if size == 0 || !start.is_multiple_of(section_align)
                 || raw_size > size.next_multiple_of(file_align) {
                 return Err(format!("malformed PE section at RVA {start:#x}"));
@@ -266,6 +305,7 @@ impl Executable {
                 }
                 continue;
             }
+            let (start, end) = (Rva(start), Rva(end));
             image.backed(start, size).ok_or_else(|| format!("PE data directory {i} is not file-backed"))?;
             insert_slot(&mut directory_spans, start, end, "PE data directories")?;
             *dst = Some((start, end));
@@ -295,36 +335,32 @@ impl Executable {
             image.base = base.unwrap_or(preferred);
         }
         image.apply_fixups(preferred, &fixups);
-        image.finish(&dirs, u32_at(opt, 16), fixups, image_size, image.base != preferred)?;
+        image.finish(&dirs, rva_at(opt, 16), fixups, image_size, image.base != preferred)?;
         if image.digest.is_empty() { image.digest = hash(); }
         Ok(image)
     }
 
-    fn section(&self, rva: u32) -> Option<&Section> {
+    fn section(&self, rva: Rva) -> Option<&Section> {
         let i = self.sections.partition_point(|section| section.start <= rva);
         self.sections.get(i.checked_sub(1)?).filter(|section| rva < section.end())
     }
 
-    fn backed(&self, rva: u32, len: u32) -> Option<&[u8]> {
+    fn backed(&self, rva: Rva, len: u32) -> Option<&[u8]> {
         let section = self.section(rva)?;
         let start = rva - section.start;
         let end = start.checked_add(len)?;
         (end <= section.backed).then(|| &section.bytes[start as usize..end as usize])
     }
 
-    fn mapped(&self, rva: u32, len: u32) -> bool {
+    fn mapped(&self, rva: Rva, len: u32) -> bool {
         self.section(rva).is_some_and(|s| len <= s.end() - rva)
     }
 
-    fn code_rva_end(&self, rva: u32) -> Option<u32> {
+    fn code_rva_end(&self, rva: Rva) -> Option<Rva> {
         self.section(rva).filter(|section| section.flags & EXECUTE != 0).map(Section::end)
     }
 
-    fn rva(&self, address: u64) -> Option<u32> {
-        u32::try_from(address.checked_sub(self.base)?).ok()
-    }
-
-    fn write_word(&mut self, rva: u32, word: u64) {
+    fn write_word(&mut self, rva: Rva, word: u64) {
         let index = self.sections.partition_point(|s| s.start <= rva) - 1;
         let section = &mut self.sections[index];
         let start = (rva - section.start) as usize;
@@ -332,12 +368,13 @@ impl Executable {
     }
 
     pub fn code_end(&self, pc: u64) -> Option<u64> {
-        Some(self.base + u64::from(self.code_rva_end(self.rva(pc)?)?))
+        let rva = va_to_rva(self.base, VAddr(pc))?;
+        Some(at(self.base, self.code_rva_end(rva)?).pc)
     }
 
     pub(crate) fn code_bytes(&self, address: Address, len: u64) -> Option<&[u8]> {
         if address.context != LONG { return None; }
-        let rva = self.rva(address.pc)?;
+        let rva = va_to_rva(self.base, VAddr(address.pc))?;
         let section = self.section(rva).filter(|s| s.flags & EXECUTE != 0)?;
         let start = (rva - section.start) as usize;
         section.bytes.get(start..start.checked_add(usize::try_from(len).ok()?)?)
@@ -349,7 +386,7 @@ impl Executable {
 
     pub fn decode(&self, address: Address, limit: Option<u64>, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
         if address.context != LONG { return Ok(None); }
-        let Some(rva) = self.rva(address.pc) else { return Ok(None) };
+        let Some(rva) = va_to_rva(self.base, VAddr(address.pc)) else { return Ok(None) };
         let Some(section) = self.section(rva).filter(|s| s.flags & EXECUTE != 0) else { return Ok(None) };
         let size = limit.map_or(u64::MAX, |end| end.saturating_sub(address.pc)).min(u64::from(section.end() - rva));
         if size == 0 { return Ok(None); }
@@ -357,20 +394,20 @@ impl Executable {
         lifter.lift(Window { address, bytes: &section.bytes[start..start + size as usize] }).map(Some)
     }
 
-    fn function_range(&self, rva: u32) -> Option<(u32, u32)> {
+    fn function_range(&self, rva: Rva) -> Option<Span> {
         self.ranges.range(..=rva).next_back().and_then(|(_, &(end, owner))| (rva < end).then_some((end, owner)))
     }
 
     pub fn decode_scoped(&self, root: Address, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
-        let owner = self.rva(root.pc).and_then(|rva| self.function_range(rva)).map(|(_, owner)| owner);
-        let rva = self.rva(address.pc);
+        let owner = va_to_rva(self.base, VAddr(root.pc)).and_then(|rva| self.function_range(rva)).map(|(_, owner)| owner);
+        let rva = va_to_rva(self.base, VAddr(address.pc));
         let range = rva.and_then(|rva| self.function_range(rva));
         match (owner, range) {
-            (Some(owner), Some((end, actual))) if owner == actual => self.decode(address, Some(self.base + u64::from(end)), lifter),
+            (Some(owner), Some((end, actual))) if owner == actual => self.decode(address, Some(at(self.base, end).pc), lifter),
             // A leaf not represented in pdata must not swallow a known body.
             (None, None) => {
                 let unit = self.decode(address, rva.and_then(|rva| self.ranges.range(rva..).next())
-                    .map(|(&start, _)| self.base + u64::from(start)), lifter)?;
+                    .map(|(&start, _)| at(self.base, start).pc), lifter)?;
                 if let (Some(decoded), Some(unit), Some(start)) = (&self.decoded_code, &unit, rva)
                     && unit.len != 0
                 {
@@ -388,7 +425,7 @@ impl Executable {
             return self.memory_spans(self.readonly.iter().copied());
         }
         let holes: Vec<_> = self.import_table.iter().map(|import| {
-            let rva = (import.slot - self.base) as u32;
+            let rva = va_to_rva(self.base, VAddr(import.slot)).expect("validated import slot");
             (rva, rva + 8)
         }).collect();
         let mut spans = Vec::new();
@@ -402,7 +439,7 @@ impl Executable {
 
     pub(crate) fn executable_bytes(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
         self.sections.iter().filter(|section| section.flags & EXECUTE != 0)
-            .map(|section| (self.base + u64::from(section.start), section.bytes.as_slice()))
+            .map(|section| (at(self.base, section.start).pc, section.bytes.as_slice()))
     }
 
     pub(crate) fn initial_data_spans(&self) -> Vec<(u64, &[u8])> {
@@ -412,37 +449,37 @@ impl Executable {
     fn memory_spans(&self, spans: impl Iterator<Item = Span>) -> Vec<(u64, &[u8])> {
         spans.map(|(start, end)| {
             let section = self.section(start).expect("immutable spans lie in a section");
-            (self.base + u64::from(start), &section.bytes[(start - section.start) as usize..(end - section.start) as usize])
+            (at(self.base, start).pc, &section.bytes[(start - section.start) as usize..(end - section.start) as usize])
         }).collect()
     }
 
     pub(crate) fn dispatch_data(&self) -> Vec<(u64, u64)> {
         self.sections.iter().filter(|section| section.rdata).map(|section| {
-            (self.base + u64::from(section.start), self.base + u64::from(section.end()))
+            (at(self.base, section.start).pc, at(self.base, section.end()).pc)
         }).collect()
     }
 
     pub(crate) fn data_ranges(&self) -> Vec<(u64, u64)> {
-        self.sections.iter().filter(|s| s.start != 0 && s.flags & EXECUTE == 0)
-            .map(|s| (self.base + u64::from(s.start), self.base + u64::from(s.end()))).collect()
+        self.sections.iter().filter(|s| s.start != Rva(0) && s.flags & EXECUTE == 0)
+            .map(|s| (at(self.base, s.start).pc, at(self.base, s.end()).pc)).collect()
     }
 
     pub(crate) fn initial_data(&self, address: u64) -> Option<&[u8]> {
-        let rva = self.rva(address)?;
-        let s = self.section(rva).filter(|s| s.start != 0 && s.flags & EXECUTE == 0)?;
+        let rva = va_to_rva(self.base, VAddr(address))?;
+        let s = self.section(rva).filter(|s| s.start != Rva(0) && s.flags & EXECUTE == 0)?;
         let offset = rva - s.start;
         s.bytes.get(offset as usize..s.backed as usize)
     }
 
     pub(crate) fn byte_span(&self, address: u64) -> Option<crate::image_bytes::Span<'_>> {
-        let rva = self.rva(address)?;
+        let rva = va_to_rva(self.base, VAddr(address))?;
         let s = self.section(rva)?;
         let len = s.name.iter().position(|&b| b == 0).unwrap_or(s.name.len());
         let name = std::str::from_utf8(&s.name[..len]).ok().filter(|name| {
             !name.is_empty() && name.bytes().all(|b| matches!(b, b' '..=b'~'))
         }).unwrap_or("PE section");
         Some(crate::image_bytes::Span {
-            name, start: self.base + u64::from(s.start), end: self.base + u64::from(s.end()),
+            name, start: at(self.base, s.start).pc, end: at(self.base, s.end()).pc,
             bytes: &s.bytes[(rva - s.start) as usize..],
         })
     }
@@ -454,34 +491,34 @@ impl Executable {
     }
 
     pub(crate) fn immutable_bytes(&self, address: u64, len: usize) -> bool {
-        let Some(rva) = self.rva(address) else { return false; };
-        let Some(end) = u64::from(rva).checked_add(len as u64) else { return false };
-        if !self.section(rva).is_some_and(|s| s.flags & WRITE == 0 && end <= u64::from(s.end())) { return false; }
+        let Some(rva) = va_to_rva(self.base, VAddr(address)) else { return false; };
+        let Some(end) = u64::from(rva.0).checked_add(len as u64) else { return false };
+        if !self.section(rva).is_some_and(|s| s.flags & WRITE == 0 && end <= u64::from(s.end().0)) { return false; }
         if self.overlaps_import_slot(address, len) { return false; }
         self.readonly.partition_point(|&(start, _)| start <= rva).checked_sub(1)
-            .is_some_and(|i| end <= u64::from(self.readonly[i].1))
+            .is_some_and(|i| end <= u64::from(self.readonly[i].1.0))
     }
 
     pub(crate) fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
-        let rva = self.rva(address)?;
+        let rva = va_to_rva(self.base, VAddr(address))?;
         let section = self.section(rva)?;
-        (section.start != 0 && section.flags & WRITE != 0 && section.flags & EXECUTE == 0).then_some("writable_section")
+        (section.start != Rva(0) && section.flags & WRITE != 0 && section.flags & EXECUTE == 0).then_some("writable_section")
     }
 
-    fn immutable_word(&self, rva: u32) -> Option<u64> {
+    fn immutable_word(&self, rva: Rva) -> Option<u64> {
         let i = self.readonly.partition_point(|&(start, _)| start <= rva).checked_sub(1)?;
         (rva.checked_add(8)? <= self.readonly[i].1).then_some(())?;
         Some(u64_at(self.backed(rva, 8)?, 0))
     }
 
-    fn backed_code(&self, rva: u32) -> Option<&Section> {
+    fn backed_code(&self, rva: Rva) -> Option<&Section> {
         self.section(rva).filter(|s| s.flags & (EXECUTE | WRITE) == EXECUTE && rva - s.start < s.backed)
     }
 
     pub(crate) fn table_word(&self, pc: u64) -> Option<Address> {
-        let rva = self.rva(pc)?;
+        let rva = va_to_rva(self.base, VAddr(pc))?;
         self.table_fixups.binary_search(&rva).ok()?;
-        let target = self.rva(self.immutable_word(rva)?)?;
+        let target = va_to_rva(self.base, VAddr(self.immutable_word(rva)?))?;
         self.backed_code(target)?;
         Some(at(self.base, target))
     }
@@ -491,8 +528,8 @@ impl Executable {
     }
 
     pub(crate) fn initial_thunk_pair(&self, stub: u64, slot: u64) -> bool {
-        self.rva(stub).is_some_and(|rva| self.backed_code(rva).is_some() && self.backed(rva,6).is_some())
-            && self.rva(slot).is_some_and(|rva| self.section(rva).is_some_and(|s| s.flags & WRITE == 0)
+        va_to_rva(self.base, VAddr(stub)).is_some_and(|rva| self.backed_code(rva).is_some() && self.backed(rva,6).is_some())
+            && va_to_rva(self.base, VAddr(slot)).is_some_and(|rva| self.section(rva).is_some_and(|s| s.flags & WRITE == 0)
                 && self.backed(rva,8).is_some())
     }
 
@@ -511,7 +548,7 @@ impl Executable {
         // bounded chain only until an ABI return, an image root or an eager IAT.
         // A receiver-dependent tail is admissible only as the entry's own body.
         for _ in 0..4 {
-            let rva = self.rva(pc)?;
+            let rva = va_to_rva(self.base, VAddr(pc))?;
             let section = self.backed_code(rva)?;
             if self.roots.contains(&at(self.base, rva)) { return entry_end; }
             if self.function_range(rva).is_some() { return None; }
@@ -522,11 +559,11 @@ impl Executable {
             if let Some((&start, _)) = self.ranges.range(rva..).next() { limit = limit.min(start); }
             if let Some((&start, _)) = decoded.0.range(rva..).next() { limit = limit.min(start); }
             if let Some(root) = self.roots.range(at(self.base, rva)..).next() {
-                limit = limit.min(self.rva(root.pc)?);
+                limit = limit.min(va_to_rva(self.base, VAddr(root.pc))?);
             }
             // The forward scan establishes the instruction boundary as well
             // as the body. Neither part may consume a loader-patched byte.
-            let start = self.base + u64::from(boundary);
+            let start = at(self.base, boundary).pc;
             let (end, exit) = arch_x86::win64_leaf(self.backed(boundary, limit - boundary)?, start, pc)?;
             if self.overlaps_import_slot(start, (end - start) as usize) { return None; }
             match exit {
@@ -544,7 +581,7 @@ impl Executable {
 
     /// The loaded image's own addresses: its headers and every section.
     pub fn image(&self) -> (u64, u64) {
-        (self.base, self.base + u64::from(self.sections.iter().map(Section::end).max().unwrap_or(PAGE).max(PAGE)))
+        (self.base, at(self.base, self.sections.iter().map(Section::end).max().unwrap_or(Rva(PAGE)).max(Rva(PAGE))).pc)
     }
 
     pub fn mappings(&self) -> Vec<ir_report::dossier::ImageMapping> {
@@ -555,13 +592,13 @@ impl Executable {
 
     pub(crate) fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
         self.sections.iter().filter(|section| section.flags & EXECUTE != 0).map(|section| ir_analysis::project::CodeRange {
-            context: LONG.0, start: self.base + u64::from(section.start), end: self.base + u64::from(section.end()),
+            context: LONG.0, start: at(self.base, section.start).pc, end: at(self.base, section.end()).pc,
         }).collect()
     }
 
     pub(crate) fn decode_scopes(&self) -> Vec<(ir_analysis::Pc, u64, u64)> {
         self.ranges.iter().map(|(&start, &(end, owner))| {
-            (ir_analysis::Pc(LONG.0, self.base + u64::from(owner)), self.base + u64::from(start), self.base + u64::from(end))
+            (ir_analysis::Pc(LONG.0, at(self.base, owner).pc), at(self.base, start).pc, at(self.base, end).pc)
         }).collect()
     }
 
@@ -594,11 +631,11 @@ impl Executable {
 struct Metadata<'a> {
     image: &'a Executable,
     spans: Vec<Span>,
-    fixups: &'a BTreeMap<u32, u32>,
+    fixups: &'a BTreeMap<Rva, Rva>,
 }
 
 impl<'a> Metadata<'a> {
-    fn read(&mut self, rva: u32, len: u32, name: &str) -> Result<&'a [u8], String> {
+    fn read(&mut self, rva: Rva, len: u32, name: &str) -> Result<&'a [u8], String> {
         let bytes = self.image.backed(rva, len).ok_or_else(|| format!("{name} at RVA {rva:#x} is not file-backed"))?;
         if self.fixups.range(..rva + len).next_back().is_some_and(|(_, &end)| end > rva) {
             return Err(format!("DIR64 relocation overlaps {name} at RVA {rva:#x}"));
@@ -607,7 +644,7 @@ impl<'a> Metadata<'a> {
         Ok(bytes)
     }
 
-    fn text(&mut self, rva: u32, limit: u32, name: &str) -> Result<&'a str, String> {
+    fn text(&mut self, rva: Rva, limit: Rva, name: &str) -> Result<&'a str, String> {
         let section = self.image.section(rva).ok_or_else(|| format!("unmapped {name} at RVA {rva:#x}"))?;
         let end = limit.min(section.start + section.backed);
         let bytes = end.checked_sub(rva).and_then(|len| self.image.backed(rva, len)).unwrap_or_default();
@@ -631,42 +668,42 @@ impl<'a> Metadata<'a> {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct RuntimeFunction {
-    begin: u32,
-    end: u32,
-    unwind: u32,
+    begin: Rva,
+    end: Rva,
+    unwind: Rva,
 }
 
 impl RuntimeFunction {
     fn read(record: &[u8]) -> Self {
-        Self { begin: u32_at(record, 0), end: u32_at(record, 4), unwind: u32_at(record, 8) }
+        Self { begin: rva_at(record, 0), end: rva_at(record, 4), unwind: rva_at(record, 8) }
     }
 }
 
 struct ImportSlot {
     dll: String,
     name: ImportName,
-    rva: u32,
+    rva: Rva,
 }
 
 /// `slots` includes eager terminators, so no other write can alias them.
 #[derive(Default)]
 struct Imports {
-    slots: BTreeMap<u32, u32>,
+    slots: BTreeMap<Rva, Rva>,
     eager: Vec<ImportSlot>,
     holes: Vec<Span>,
     delayed: usize,
 }
 
 impl Executable {
-    fn finish(&mut self, dirs: &[Option<Span>; 16], entry: u32, fixups: BTreeMap<u32, u32>, size: u32, rebased: bool) -> Result<(), String> {
+    fn finish(&mut self, dirs: &[Option<Span>; 16], entry: Rva, fixups: BTreeMap<Rva, Rva>, size: u32, rebased: bool) -> Result<(), String> {
         self.relocations = fixups.len();
         let mut metadata = Metadata {
             image: self, fixups: &fixups,
             spans: dirs.iter().enumerate().filter(|(i, _)| *i != IAT).filter_map(|(_, &span)| span)
-                .chain([(0, self.sections[0].end())]).collect(),
+                .chain([(Rva(0), self.sections[0].end())]).collect(),
         };
         let mut additional = BTreeSet::new();
-        if entry != 0 { additional.insert(entry); }
+        if entry != Rva(0) { additional.insert(entry); }
         let ranges = if let Some(dir) = dirs[EXCEPTION] { metadata.unwind(dir, &mut additional)? } else { BTreeMap::new() };
         let exports = if let Some(dir) = dirs[EXPORT] { metadata.exports(dir)? } else { Vec::new() };
         let Imports { slots, eager, mut holes, delayed } = metadata.imports(dirs)?;
@@ -701,9 +738,9 @@ impl Executable {
         let iat = |span: Span| dirs[IAT].is_some_and(|dir| overlap(dir,span))
             || slots.range(..span.1).next_back().is_some_and(|(_, &end)| end > span.0);
         self.guard_dispatch = guard_dispatch.filter(|&va| {
-            let Some(slot) = self.rva(va) else { return false };
+            let Some(slot) = va_to_rva(self.base, VAddr(va)) else { return false };
             let Some(pointer) = self.backed(slot,8) else { return false };
-            let Some(stub) = self.rva(u64_at(pointer,0)) else { return false };
+            let Some(stub) = va_to_rva(self.base, VAddr(u64_at(pointer,0))) else { return false };
             let cell = (slot,slot+8);
             slot.is_multiple_of(8) && self.section(slot).is_some_and(|s| s.flags & WRITE == 0)
                 && !iat(cell) && !touches(&protected,cell)
@@ -718,11 +755,10 @@ impl Executable {
                 && self.section(rva).is_some_and(|s| s.flags & (EXECUTE | WRITE) == 0)
                 && self.immutable_word(rva).is_some()
         }).collect();
-        self.entry = (entry != 0).then(|| at(self.base, entry));
         self.roots.extend(self.ranges.iter().filter(|&(&start, &(_, owner))| start == owner).map(|(&start, _)| at(self.base, start)));
         for export in exports.iter().filter(|e| e.name.is_some()).chain(exports.iter().filter(|e| e.name.is_none())) {
             if let ExportTarget::Address(pc) = export.target && self.code_end(pc).is_some() {
-                let rva = self.rva(pc).expect("export in executable section");
+                let rva = va_to_rva(self.base, VAddr(pc)).expect("export in executable section");
                 additional.insert(rva);
                 let length = self.ranges.get(&rva).map_or(0, |&(end, _)| u64::from(end - rva));
                 let name = export.name.clone().unwrap_or_else(|| format!("#{}", export.ordinal));
@@ -740,11 +776,12 @@ impl Executable {
             }
             self.roots.insert(at(self.base, rva));
         }
+        self.entry = (entry != Rva(0)).then(|| at(self.base, entry));
         self.exports = exports;
         Ok(())
     }
 
-    fn dir64_fixups(&self, dirs: &[Option<Span>; 16], stripped: bool) -> Result<BTreeMap<u32, u32>, String> {
+    fn dir64_fixups(&self, dirs: &[Option<Span>; 16], stripped: bool) -> Result<BTreeMap<Rva, Rva>, String> {
         let mut targets = BTreeMap::new();
         let Some((start, end)) = dirs[RELOC] else {
             return Ok(targets);
@@ -752,11 +789,11 @@ impl Executable {
         if stripped { return Err("PE base relocation directory contradicts RELOCS_STRIPPED".into()); }
         let mut table = self.backed(start, end - start).expect("validated relocation directory");
         let forbidden = dirs.iter().enumerate().filter(|(i, _)| !matches!(*i, TLS | CONFIG))
-            .filter_map(|(_, &dir)| dir).chain([(0, self.sections[0].end())]).collect::<Vec<_>>();
+            .filter_map(|(_, &dir)| dir).chain([(Rva(0), self.sections[0].end())]).collect::<Vec<_>>();
         let mut previous_page = None;
         while !table.is_empty() {
             if table.len() < 8 { return Err("truncated PE base relocation block".into()); }
-            let page = u32_at(table, 0);
+            let page = rva_at(table, 0);
             let size = u32_at(table, 4) as usize;
             if !page.is_multiple_of(PAGE) || previous_page.is_some_and(|last| page <= last)
                 || size < 8 || !size.is_multiple_of(4) || size > table.len() {
@@ -781,7 +818,7 @@ impl Executable {
         Ok(targets)
     }
 
-    fn apply_fixups(&mut self, preferred: u64, targets: &BTreeMap<u32, u32>) {
+    fn apply_fixups(&mut self, preferred: u64, targets: &BTreeMap<Rva, Rva>) {
         if self.base != preferred {
             let delta = self.base.wrapping_sub(preferred);
             for &rva in targets.keys() {
@@ -793,7 +830,7 @@ impl Executable {
 
     fn bind(&mut self, eager: Vec<ImportSlot>, size: u32) -> Result<(), String> {
         let mut symbols = BTreeMap::new();
-        let mut next = self.base + u64::from(size);
+        let mut next = at(self.base, Rva(size)).pc;
         for ImportSlot { dll, name, rva } in eager {
             let address = match symbols.entry((dll.clone(), name.clone())) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
@@ -813,7 +850,7 @@ impl Executable {
             };
             *self.import_counts.entry(dll.clone()).or_default() += 1;
             self.write_word(rva, address);
-            self.import_table.push(Import { dll, name, slot: self.base + u64::from(rva), address });
+            self.import_table.push(Import { dll, name, slot: at(self.base, rva).pc, address });
         }
         self.import_table.sort_unstable_by_key(|import| import.slot);
         Ok(())
@@ -858,11 +895,11 @@ fn touches(spans: &[Span], span: Span) -> bool {
 }
 
 impl Metadata<'_> {
-    fn unwind(&mut self, dir: Span, roots: &mut BTreeSet<u32>) -> Result<BTreeMap<u32, (u32, u32)>, String> {
+    fn unwind(&mut self, dir: Span, roots: &mut BTreeSet<Rva>) -> Result<BTreeMap<Rva, Span>, String> {
         let data = self.directory(dir, 12, "PE exception")?;
         if !dir.0.is_multiple_of(4) { return Err("unaligned PE exception directory".into()); }
         let records: Vec<_> = data.as_chunks::<12>().0.iter().map(|record| RuntimeFunction::read(record)).collect();
-        let mut last_end = 0;
+        let mut last_end = Rva(0);
         let mut chain = Vec::with_capacity(records.len());
         for record in &records {
             let RuntimeFunction { begin, end, unwind } = *record;
@@ -870,7 +907,7 @@ impl Metadata<'_> {
                 return Err(format!("invalid, unsorted or overlapping PE RUNTIME_FUNCTION at RVA {begin:#x}"));
             }
             last_end = end;
-            if unwind == 0 || !unwind.is_multiple_of(4) {
+            if unwind == Rva(0) || !unwind.is_multiple_of(4) {
                 return Err(format!("invalid PE UNWIND_INFO RVA {unwind:#x}"));
             }
             let header = self.read(unwind, 4, "PE UNWIND_INFO")?;
@@ -892,9 +929,9 @@ impl Metadata<'_> {
             } else {
                 chain.push(None);
                 if flags & 3 != 0 {
-                    let handler = u32_at(info, offset);
+                    let handler = rva_at(info, offset);
                     if self.image.code_rva_end(handler).is_some() { roots.insert(handler); }
-                    else if handler == 0 || !self.image.mapped(handler, 1) {
+                    else if handler == Rva(0) || !self.image.mapped(handler, 1) {
                         return Err(format!("unmapped PE unwind handler at RVA {handler:#x}"));
                     }
                 }
@@ -924,13 +961,13 @@ impl Metadata<'_> {
     fn exports(&mut self, dir: Span) -> Result<Vec<Export>, String> {
         if dir.1 - dir.0 < 40 { return Err("truncated PE export directory".into()); }
         let header = self.read(dir.0, 40, "PE export header")?;
-        self.text(u32_at(header, 12), dir.1, "PE export DLL name")?;
+        self.text(rva_at(header, 12), dir.1, "PE export DLL name")?;
         let base = u32_at(header, 16);
         let functions = u32_at(header, 20);
         let names = u32_at(header, 24);
         let read_table = |metadata: &mut Self, field, count: u32, width, what| {
             if count == 0 { return Ok(&[][..]); }
-            let rva = u32_at(header, field);
+            let rva = rva_at(header, field);
             let size = count.checked_mul(width).ok_or("PE export table size overflow")?;
             if rva < dir.0 || dir.1.checked_sub(rva).is_none_or(|remaining| size > remaining) {
                 return Err(format!("{what} extends outside the PE export directory"));
@@ -947,7 +984,7 @@ impl Metadata<'_> {
             if i >= functions || u32_at(addresses, i as usize * 4) == 0 {
                 return Err("PE export name refers to a missing ordinal".into());
             }
-            let rva = u32_at(ptr, 0);
+            let rva = rva_at(ptr, 0);
             if rva < dir.0 { return Err("PE export name lies outside the export directory".into()); }
             let name = self.text(rva, dir.1, "PE export name")?;
             if previous.is_some_and(|last| last >= name) { return Err("unsorted or duplicate PE export names".into()); }
@@ -956,8 +993,8 @@ impl Metadata<'_> {
         }
         let mut exports = Vec::new();
         for (i, row) in addresses.as_chunks::<4>().0.iter().enumerate() {
-            let rva = u32_at(row, 0);
-            if rva == 0 { continue; }
+            let rva = rva_at(row, 0);
+            if rva == Rva(0) { continue; }
             let ordinal = base.checked_add(i as u32).ok_or("PE export ordinal overflow")?;
             let target = if (dir.0..dir.1).contains(&rva) {
                 let forwarder = self.text(rva, dir.1, "PE forwarded export")?;
@@ -968,7 +1005,7 @@ impl Metadata<'_> {
                 }
                 ExportTarget::Forwarder(forwarder.to_owned())
             } else if self.image.mapped(rva, 1) {
-                ExportTarget::Address(self.image.base + u64::from(rva))
+                ExportTarget::Address(at(self.image.base, rva).pc)
             } else {
                 return Err(format!("PE export ordinal {ordinal} is unmapped at RVA {rva:#x}"));
             };
@@ -1004,17 +1041,17 @@ impl Metadata<'_> {
                 if terminated { return Err(format!("nonzero descriptor after {what} terminator")); }
                 let (name, lookup, iat) = if is_delay {
                     if u32_at(record, 0) != 1 { return Err("unsupported PE delay-import descriptor attributes (expected RVAs)".into()); }
-                    let handle = u32_at(record, 8);
+                    let handle = rva_at(record, 8);
                     self.hole(handle, 8, "PE delay-import module handle", &mut imports.holes)?;
-                    (u32_at(record, 4), u32_at(record, 16), u32_at(record, 12))
+                    (rva_at(record, 4), rva_at(record, 16), rva_at(record, 12))
                 } else {
-                    (u32_at(record, 12), u32_at(record, 0), u32_at(record, 16))
+                    (rva_at(record, 12), rva_at(record, 0), rva_at(record, 16))
                 };
-                if name == 0 || iat == 0 || !iat.is_multiple_of(8) || is_delay && (lookup == 0 || lookup == iat) {
+                if name == Rva(0) || iat == Rva(0) || !iat.is_multiple_of(8) || is_delay && (lookup == Rva(0) || lookup == iat) {
                     return Err(format!("invalid {what} descriptor"));
                 }
-                let dll = self.text(name, u32::MAX, "PE import DLL name")?.to_ascii_lowercase();
-                let lookup = if lookup == 0 { iat } else { lookup };
+                let dll = self.text(name, Rva(u32::MAX), "PE import DLL name")?.to_ascii_lowercase();
+                let lookup = if lookup == Rva(0) { iat } else { lookup };
                 if !lookup.is_multiple_of(8) { return Err(format!("unaligned {what} lookup table")); }
                 let mut offset = 0;
                 loop {
@@ -1037,8 +1074,8 @@ impl Metadata<'_> {
                         if is_delay {
                             imports.holes.push((iat, slot + 8));
                             for field in [20, 24] {
-                                let rva = u32_at(record, field);
-                                if rva != 0 { self.read(rva, offset + 8, "PE delay bound/unload IAT")?; }
+                                let rva = rva_at(record, field);
+                                if rva != Rva(0) { self.read(rva, offset + 8, "PE delay bound/unload IAT")?; }
                             }
                         }
                         break;
@@ -1047,9 +1084,9 @@ impl Metadata<'_> {
                         if entry & !(ORDINAL | 0xffff) != 0 { return Err("reserved bits set in PE ordinal import".into()); }
                         ImportName::Ordinal(entry as u16)
                     } else {
-                        let rva = u32::try_from(entry).map_err(|_| "invalid PE hint/name RVA")?;
+                        let rva = Rva(u32::try_from(entry).map_err(|_| "invalid PE hint/name RVA")?);
                         self.read(rva, 2, "PE import hint")?;
-                        ImportName::Name(self.text(rva + 2, u32::MAX, "PE import symbol")?.to_owned())
+                        ImportName::Name(self.text(rva + 2, Rva(u32::MAX), "PE import symbol")?.to_owned())
                     };
                     if is_delay { imports.delayed += 1; }
                     else { imports.eager.push(ImportSlot { dll: dll.clone(), name, rva: slot }); }
@@ -1061,16 +1098,16 @@ impl Metadata<'_> {
         Ok(imports)
     }
 
-    fn hole(&self, rva: u32, width: u32, what: &str, holes: &mut Vec<Span>) -> Result<(), String> {
-        if rva == 0 || !self.image.mapped(rva, width) {
+    fn hole(&self, rva: Rva, width: u32, what: &str, holes: &mut Vec<Span>) -> Result<(), String> {
+        if rva == Rva(0) || !self.image.mapped(rva, width) {
             return Err(format!("{what} slot at RVA {rva:#x} is not mapped"));
         }
         holes.push((rva, rva + width));
         Ok(())
     }
 
-    fn va(&self, pointer: u64, what: &str) -> Result<u32, String> {
-        self.image.rva(pointer).ok_or_else(|| format!("{what} VA {pointer:#x} lies outside the PE image"))
+    fn va(&self, pointer: VAddr, what: &str) -> Result<Rva, String> {
+        va_to_rva(self.image.base, pointer).ok_or_else(|| format!("{what} VA {:#x} lies outside the PE image", pointer.0))
     }
 
     /// VA-bearing metadata may contain DIR64 entries, but the loader must
@@ -1105,7 +1142,7 @@ impl Metadata<'_> {
             if let Some(bytes) = data.get(offset..offset + 8) {
                 let pointer = u64_at(bytes, 0);
                 if pointer != 0 {
-                    self.hole(self.va(pointer, "PE load-config slot")?, 8, "PE load-config", holes)?;
+                    self.hole(self.va(VAddr(pointer), "PE load-config slot")?, 8, "PE load-config", holes)?;
                     count += 1;
                 }
             }
@@ -1117,21 +1154,21 @@ impl Metadata<'_> {
         Ok((count, dispatch))
     }
 
-    fn tls(&mut self, dir: Span, roots: &mut BTreeSet<u32>, holes: &mut Vec<Span>) -> Result<(), String> {
+    fn tls(&mut self, dir: Span, roots: &mut BTreeSet<Rva>, holes: &mut Vec<Span>) -> Result<(), String> {
         if dir.1 - dir.0 != 40 { return Err("invalid PE TLS directory size".into()); }
         self.va_fixups(dir, &[0, 8, 16, 24], "PE TLS directory")?;
         let data = self.image.backed(dir.0, 40).expect("validated TLS directory");
         let start = u64_at(data, 0);
         let end = u64_at(data, 8);
         if start != 0 || end != 0 {
-            let rva = self.va(start, "PE TLS template")?;
-            let len = self.va(end, "PE TLS template end")?.checked_sub(rva).ok_or("invalid PE TLS template range")?;
+            let rva = self.va(VAddr(start), "PE TLS template")?;
+            let len = self.va(VAddr(end), "PE TLS template end")?.checked_sub(rva).ok_or("invalid PE TLS template range")?;
             if !self.image.mapped(rva, len) { return Err("unmapped PE TLS template".into()); }
         }
-        self.hole(self.va(u64_at(data, 16), "PE TLS index")?, 4, "PE TLS index", holes)?;
+        self.hole(self.va(VAddr(u64_at(data, 16)), "PE TLS index")?, 4, "PE TLS index", holes)?;
         let callbacks = u64_at(data, 24);
         if callbacks == 0 { return Ok(()); }
-        let mut rva = self.va(callbacks, "PE TLS callbacks")?;
+        let mut rva = self.va(VAddr(callbacks), "PE TLS callbacks")?;
         if !rva.is_multiple_of(8) { return Err("unaligned PE TLS callback array".into()); }
         loop {
             let bytes = self.image.backed(rva, 8).ok_or("unterminated PE TLS callback array")?;
@@ -1139,8 +1176,8 @@ impl Metadata<'_> {
             self.spans.push((rva, rva + 8));
             let callback = u64_at(bytes, 0);
             if callback == 0 { return Ok(()); }
-            roots.insert(self.va(callback, "PE TLS callback")?);
-            rva += 8;
+            roots.insert(self.va(VAddr(callback), "PE TLS callback")?);
+            rva = rva + 8;
         }
     }
 }
@@ -1155,8 +1192,29 @@ mod tests {
     use pe_fixture::{CFG_SLOT_RVA, DELAY_IAT_RVA, ENTRY_END_RVA, ENTRY_RVA, FRAGMENT_RVA, IMAGE_BASE, NAMED_IAT_RVA,
         ORDINAL_IAT_RVA, PDATA_RVA, PRIMARY_RVA, RELOC_RVA, RELOCATED_POINTER_RVA, THUNK_RVA, file_offset, fixture};
 
+    #[test]
+    fn rva_conversions_refuse_wraparound_and_truncation() {
+        let base = 1 << 33;
+        let last = VAddr(base + u64::from(u32::MAX));
+        assert_eq!(rva_to_va(base, Rva(u32::MAX)), Some(last));
+        assert_eq!(va_to_rva(base, last), Some(Rva(u32::MAX)));
+        assert_eq!(va_to_rva(base, VAddr(last.0 + 1)), None);
+        assert_eq!(va_to_rva(base, VAddr(base - 1)), None);
+        assert_eq!(rva_to_va(u64::MAX, Rva(1)), None);
+    }
+
     fn error(bytes: &[u8], base: Option<u64>) -> String {
         Executable::load(bytes, base).err().expect("malformed image must be refused")
+    }
+
+    #[test]
+    fn entry_outside_high_image_is_rejected_before_va_conversion() {
+        let mut pe = pe_fixture::PeBuilder::new(false);
+        pe.base = u64::MAX - 0xffff;
+        pe.entry = 0x1_0000;
+        pe.section(".text", ENTRY_RVA, 0x200, pe_fixture::CODE, vec![0xc3]);
+        let diagnostic = error(&pe.build(), None);
+        assert!(diagnostic.contains("function root at RVA 0x10000 is not executable"), "{diagnostic}");
     }
 
     #[test]
@@ -1241,7 +1299,7 @@ mod tests {
         bytes[dirs+IAT*8..dirs+IAT*8+8].fill(0);
         bytes[stub+8..stub+16].fill(0);
         let image = Executable::load(&bytes,None)?;
-        assert_ne!(image.backed(THUNK_RVA,2),Some([0xff,0xe0].as_slice()));
+        assert_ne!(image.backed(Rva(THUNK_RVA),2),Some([0xff,0xe0].as_slice()));
         assert_eq!(image.guard_dispatch,None);
         Ok(())
     }
@@ -1251,7 +1309,7 @@ mod tests {
         let mut image = Executable::load(&fixture(false),None)?;
         let (stub,slot) = (IMAGE_BASE+u64::from(THUNK_RVA),IMAGE_BASE+u64::from(ORDINAL_IAT_RVA));
         assert!(image.initial_thunk_pair(stub,slot));
-        for rva in [THUNK_RVA,ORDINAL_IAT_RVA] {
+        for rva in [Rva(THUNK_RVA), Rva(ORDINAL_IAT_RVA)] {
             let i = image.sections.partition_point(|s| s.start <= rva)-1;
             image.sections[i].flags |= WRITE;
             assert!(!image.initial_thunk_pair(stub,slot));
@@ -1279,10 +1337,10 @@ mod tests {
         assert_eq!(image.delay_imports, 1);
         assert_eq!(image.config_slots, 1);
         assert_eq!(image.mappings().len(), 1);
-        assert_eq!(image.mappings()[0].guest, at(IMAGE_BASE, ENTRY_RVA));
+        assert_eq!(image.mappings()[0].guest, at(IMAGE_BASE, Rva(ENTRY_RVA)));
         assert!(image.code_end(IMAGE_BASE + u64::from(THUNK_RVA)).is_some());
         assert!(image.code_end(IMAGE_BASE + u64::from(NAMED_IAT_RVA)).is_none());
-        let data = image.section(RELOCATED_POINTER_RVA).expect("fixture data section");
+        let data = image.section(Rva(RELOCATED_POINTER_RVA)).expect("fixture data section");
         assert_eq!(data.bytes.len(), 0x800);
         assert!(data.bytes[8..].iter().all(|&byte| byte == 0));
         Ok(())
@@ -1326,9 +1384,9 @@ mod tests {
     fn leaf_evidence_requires_a_concrete_boundary_body_and_tail_chain() -> Result<(), String> {
         let mut image = executable_iat()?;
         image.track_leaf_boundaries();
-        let site = |offset| at(image.base, ENTRY_RVA + offset);
+        let site = |offset| at(image.base, Rva(ENTRY_RVA + offset));
         assert_eq!(image.leaf_end(site(0)), Some(site(1).pc)); // ends before slot
-        let text = image.backed(ENTRY_RVA, 0x40).expect("fixture code section");
+        let text = image.backed(Rva(ENTRY_RVA), 0x40).expect("fixture code section");
         for offset in [0x1e, 0x38, 0x10] {
             // Each is structurally decodable without the loader restriction.
             assert!(arch_x86::win64_leaf(text, site(0).pc, site(offset).pc).is_some());
@@ -1340,7 +1398,7 @@ mod tests {
     #[test]
     fn patched_instruction_immediate_is_not_code_in_either_view() -> Result<(), String> {
         let image = executable_iat()?;
-        let at = at(image.base, ENTRY_RVA + 0x1e);
+        let at = at(image.base, Rva(ENTRY_RVA + 0x1e));
         let lifter = analysis_lifter(false);
         for purpose in [ReadonlyPurpose::StaticDispatch, ReadonlyPurpose::EvalNumeric] {
             let readonly = image.readonly(purpose);
@@ -1365,8 +1423,8 @@ mod tests {
         let writable = u32_at(&bytes, flags) | WRITE;
         bytes[flags..flags + 4].copy_from_slice(&writable.to_le_bytes());
         let image = Executable::load(&bytes, None)?;
-        assert!(image.readonly.iter().any(|&(start, end)| start == NAMED_IAT_RVA && end == start + 8));
-        assert!(!image.readonly.iter().any(|&(start, end)| (start..end).contains(&(NAMED_IAT_RVA + 8))));
+        assert!(image.readonly.iter().any(|&(start, end)| start == Rva(NAMED_IAT_RVA) && end == start + 8));
+        assert!(!image.readonly.iter().any(|&(start, end)| (start..end).contains(&Rva(NAMED_IAT_RVA + 8))));
         assert!(!image.immutable_bytes(IMAGE_BASE + u64::from(NAMED_IAT_RVA), 8));
         assert!(image.readonly(ReadonlyPurpose::EvalNumeric).iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
         assert!(image.initial_data_spans().iter().all(|(start, bytes)| !(*start..*start + bytes.len() as u64).contains(&slot)));
@@ -1378,8 +1436,8 @@ mod tests {
         let mut bytes = fixture(false);
         let base = IMAGE_BASE - 0x1_0000;
         let image = Executable::load(&bytes, Some(base))?;
-        assert_eq!(image.entry, Some(at(base, ENTRY_RVA)));
-        assert_eq!(u64_at(image.backed(RELOCATED_POINTER_RVA, 8).expect("fixture data pointer"), 0), base + u64::from(ENTRY_RVA));
+        assert_eq!(image.entry, Some(at(base, Rva(ENTRY_RVA))));
+        assert_eq!(u64_at(image.backed(Rva(RELOCATED_POINTER_RVA), 8).expect("fixture data pointer"), 0), base + u64::from(ENTRY_RVA));
         let first = file_offset(&bytes, RELOC_RVA + 8);
         let fixup = u16_at(&bytes, first);
         bytes[first..first + 2].copy_from_slice(&((fixup & 0x0fff) | 0x3000).to_le_bytes());
@@ -1396,16 +1454,16 @@ mod tests {
     fn chained_ranges_belong_to_the_primary_and_cycles_are_refused() -> Result<(), String> {
         let mut bytes = fixture(false);
         let image = Executable::load(&bytes, None)?;
-        let entry = at(IMAGE_BASE, ENTRY_RVA);
-        let owner = at(IMAGE_BASE, PRIMARY_RVA);
-        let fragment = at(IMAGE_BASE, FRAGMENT_RVA);
-        assert_eq!(image.ranges[&ENTRY_RVA], (ENTRY_END_RVA, ENTRY_RVA));
-        assert_eq!(image.ranges[&PRIMARY_RVA], (PRIMARY_RVA + 2, PRIMARY_RVA));
-        assert_eq!(image.ranges[&FRAGMENT_RVA], (FRAGMENT_RVA + 5, PRIMARY_RVA));
+        let entry = at(IMAGE_BASE, Rva(ENTRY_RVA));
+        let owner = at(IMAGE_BASE, Rva(PRIMARY_RVA));
+        let fragment = at(IMAGE_BASE, Rva(FRAGMENT_RVA));
+        assert_eq!(image.ranges[&Rva(ENTRY_RVA)], (Rva(ENTRY_END_RVA), Rva(ENTRY_RVA)));
+        assert_eq!(image.ranges[&Rva(PRIMARY_RVA)], (Rva(PRIMARY_RVA + 2), Rva(PRIMARY_RVA)));
+        assert_eq!(image.ranges[&Rva(FRAGMENT_RVA)], (Rva(FRAGMENT_RVA + 5), Rva(PRIMARY_RVA)));
         assert_eq!(image.roots, BTreeSet::from([entry, owner]));
         let lifter = analysis_lifter(false);
         assert!(image.decode_scoped(owner, fragment, &lifter)?.is_some());
-        assert!(image.decode_scoped(owner, at(IMAGE_BASE, PRIMARY_RVA + 2), &lifter)?.is_none());
+        assert!(image.decode_scoped(owner, at(IMAGE_BASE, Rva(PRIMARY_RVA + 2)), &lifter)?.is_none());
         assert!(image.decode_scoped(entry, fragment, &lifter)?.is_none());
         let record = file_offset(&bytes, PDATA_RVA + 24);
         let record_bytes: [u8; 12] = bytes[record..record + 12].try_into().expect("fixture unwind record");
@@ -1429,8 +1487,8 @@ mod tests {
         assert_eq!(image.import_counts, BTreeMap::from([("fixture-a.dll".into(), 1), ("fixture-b.dll".into(), 1)]));
         assert_eq!(named.name, ImportName::Name("Acquire".into()));
         assert_eq!(ordinal.name, ImportName::Ordinal(17));
-        assert_eq!(u64_at(image.backed(NAMED_IAT_RVA, 8).expect("fixture named IAT slot"), 0), named.address);
-        assert_eq!(u64_at(image.backed(ORDINAL_IAT_RVA, 8).expect("fixture ordinal IAT slot"), 0), ordinal.address);
+        assert_eq!(u64_at(image.backed(Rva(NAMED_IAT_RVA), 8).expect("fixture named IAT slot"), 0), named.address);
+        assert_eq!(u64_at(image.backed(Rva(ORDINAL_IAT_RVA), 8).expect("fixture ordinal IAT slot"), 0), ordinal.address);
         assert_eq!(image.exports[1].target, ExportTarget::Forwarder("other_module.Forwarded".into()));
         assert_eq!(image.exports[2].name, None);
         assert_eq!(image.exports[2].ordinal, 3);
@@ -1465,7 +1523,7 @@ mod tests {
         builder.section(".text", ENTRY_RVA, text.len() as u32, CODE, text);
         let mut image = Executable::load(&builder.build(), None)?;
         image.track_leaf_boundaries();
-        let site = |offset| at(image.base, ENTRY_RVA + offset);
+        let site = |offset| at(image.base, Rva(ENTRY_RVA + offset));
         let decode = |root, addr| image.decode_scoped(root, addr, &analysis_lifter(false));
         assert_eq!(decode(site(0x11), site(0x11))?.expect("first export").len, 10);
         assert_eq!(decode(site(0x40), site(0x40))?.expect("second export").len, 5);
@@ -1493,10 +1551,10 @@ mod tests {
         builder.section(".const", RELOCATED_POINTER_RVA, 8, READ_ONLY, vec![0; 8]);
         let mut image = Executable::load(&builder.build(), None)?;
         let binding = image.import_table[0].address;
-        image.write_word(RELOCATED_POINTER_RVA, binding);
-        assert_eq!(image.immutable_word(RELOCATED_POINTER_RVA), Some(binding));
+        image.write_word(Rva(RELOCATED_POINTER_RVA), binding);
+        assert_eq!(image.immutable_word(Rva(RELOCATED_POINTER_RVA)), Some(binding));
         image.track_leaf_boundaries();
-        let site = |offset| at(image.base, ENTRY_RVA + offset);
+        let site = |offset| at(image.base, Rva(ENTRY_RVA + offset));
         assert_eq!(image.leaf_end(site(0x10)), Some(site(0x16).pc));
         assert_eq!(image.leaf_end(site(0x20)), None);
         Ok(())
@@ -1519,7 +1577,7 @@ mod tests {
         builder.section(".text", ENTRY_RVA, text.len() as u32, CODE, text);
         let mut image = Executable::load(&builder.build(), None)?;
         image.track_leaf_boundaries();
-        let site = |offset| at(image.base, ENTRY_RVA + offset);
+        let site = |offset| at(image.base, Rva(ENTRY_RVA + offset));
         let root = site(0x10);
         let end = image.leaf_end(root).ok_or("virtual leaf was refused")?;
         assert_eq!(end, site(0x17).pc);

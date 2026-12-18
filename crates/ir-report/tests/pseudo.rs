@@ -3,6 +3,7 @@
     reason = "fixture construction and expected output are test assertions"
 )]
 
+use ir_index::IndirectReason;
 use arch_common::{Abi, ArgBankLayout, PointerDisplacement, ReturnAddress};
 use ir_analysis::{
     Pc,
@@ -26,6 +27,9 @@ use ir_report::{
     pseudo::{PresentationOverlay, PseudoOptions, render_pseudo_to_string},
 };
 use std::{collections::BTreeMap, fmt::Write as _, io::Cursor, sync::Arc};
+
+#[path = "pseudo/clean.rs"]
+mod clean;
 
 const ENTRY: Address = address(0x1000);
 const CALLEE: Address = address(0x2000);
@@ -63,6 +67,8 @@ fn reg_name(reg: RegId) -> Option<&'static str> {
         2 => Some("rdx"),
         4 => Some("rsp"),
         7 => Some("rdi"),
+        10 => Some("r10"),
+        11 => Some("r11"),
         16 => Some("rip"),
         17 => Some("cf"),
         18 => Some("pf"),
@@ -1199,7 +1205,8 @@ entry:
     write_reg[4, bv64] %pop
     indirect_jump 0:bv32, %addr
 }").show(false);
-    assert!(text.contains("bv64 local_0 =") && text.contains("= local_0;"), "{text}");
+    assert!(text.contains("bv64 local_0 = %2;") && text.contains("rbx:bv64 = %2;")
+        && text.contains("%2: bv64 = read_reg<bv64>(rbx);"), "{text}");
     assert_eq!(text.matches("rbx:bv64 = ").count(), 2, "{text}");
     assert!(text.contains("return ") && !text.contains("jump_indirect"), "{text}");
 }
@@ -2687,7 +2694,7 @@ done:
         s.block = Some(i as u32);
         s.evidence.conditions.stack_frame = true;
         s.evidence.conditions.declared_body = true;
-        s.reason = Some("singleton_global_assuming_no_external_runtime_registration_override".into());
+        s.reason = Some(IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride);
         s.evidence.boot_memory = Some(ir_index::BootMemory::ImmutablePayload);
         s
     }).collect();
@@ -2826,7 +2833,7 @@ done:
                     completeness: Completeness::Corroborated,
                     location: Some(0x3090),
                     targets: vec![CALLEE.into()],
-                    reason: conditions.linked_library.then(|| "linked_readonly_dispatch_slot".into()),
+                    reason: conditions.linked_library.then_some(IndirectReason::LinkedReadonlyDispatchSlot),
                     evidence: IndirectEvidence {
                         conditions,
                         slot: conditions.linked_library.then_some(ir_index::DispatchSlot { offset: 0, vptr: Some(0) }),
@@ -3488,8 +3495,12 @@ done(%v: bv64, %unused: bv64):
     ret %v
 }}")).show(false);
         let (before, call) = text.split_once("indirect(").unwrap();
-        assert!(before.contains("%1: bv64 = read_reg<bv64>(rax);"), "{text}");
-        assert!(call.contains("goto bb1(") && call.contains("%1") && !call.contains("rax:bv64"), "{text}");
+        let (expected, result) = if setup.is_empty() {
+            ("%1: bv64 = read_reg<bv64>(rax);", "return (%1);")
+        } else {
+            ("%2: bv64 = (rax:bv64 + 0x1:bv64);", "return (%2);")
+        };
+        assert!(before.contains(expected) && call.contains(result) && !call.contains("rax:bv64"), "{text}");
     }
 }
 
@@ -3515,13 +3526,13 @@ entry:
     }
     let text = fixture.show(false);
     let caller = text.split("fn producer(").next().unwrap();
-    assert!(caller.contains("%1: bv64 = read_reg<bv64>(rax);"), "{text}");
-    assert!(caller.lines().any(|line| line.contains("overwrite(") && line.contains("goto bb2((%1 + 0x1:bv64))")), "{text}");
-    assert!(!caller.contains("Redundant call-result captures"), "{text}");
+    let (capture, after) = caller.split_once("overwrite(").unwrap();
+    assert!(capture.contains("*(bv64*)(%0) = rax:bv64;") && capture.contains("%2: bv64 = (rax:bv64 + 0x1:bv64);")
+        && after.contains("return (%2);") && !after.contains("rax:bv64"), "{text}");
 }
 
 #[test]
-fn structured_arm_declares_its_bound_parameter() {
+fn structured_arm_substitutes_its_constant_parameter() {
     let text = Fixture::new("fn @structured(%cond: bv1, %addr: bv64) -> () {
 entry:
     br_if %cond, arm(42:bv64), done
@@ -3531,8 +3542,8 @@ arm(%v: bv64):
 done:
     ret
 }").show(false);
-    assert!(text.contains("bind bb1(0x2a:bv64);") && text.contains("bb1(%2: bv64):")
-        && text.contains(" = %2;"), "{text}");
+    assert!(text.contains("if (%0)") && text.contains(" = 0x2a:bv64;")
+        && !text.contains("bb1(") && !text.contains("%2"), "{text}");
 }
 
 #[test]
@@ -3927,7 +3938,7 @@ done(%last: bv64):
 }").show(false);
     assert_eq!(text.matches("bb1(%1: bv64):").count(), 1, "{text}");
     assert!(text.contains("bind bb1(%0);") && text.contains("if (loop_more_bb1)"), "{text}");
-    assert!(text.contains("} while (loop_more_bb1);") && text.contains("goto bb2(%1);")
+    assert!(text.contains("} while (loop_more_bb1);") && text.contains("return (%1);")
         && !text.contains("goto bb1("), "{text}");
 }
 
@@ -4616,15 +4627,18 @@ done:
 
 #[test]
 fn folded_call_continuation_discloses_the_exact_assumed_saved_lane() {
-    let mut fixture = Fixture::new("fn @caller() -> bv64 {
+    let mut fixture = Fixture::new("fn @caller(%skip: bv1) -> bv64 {
 entry:
+    br_if %skip, done(0:bv64), invoke
+invoke:
     %saved: bv64 = read_reg[3, bv64]
     call 0:bv32, 0x2000:bv64, done(%saved)
 done(%old: bv64):
+    write_reg[0, bv64] %old
     ret %old
 }");
     let text = fixture.show(false);
-    assert!(text.contains("ABI preservation assumed") && text.contains("goto bb1(rbx:bv64)"), "{text}");
+    assert!(text.contains("ABI preservation assumed") && text.contains("bb2(rbx:bv64)"), "{text}");
     let verbose = fixture.render(&PseudoOptions { verbose: true, ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(verbose.contains("assumed preserved: rbx"), "{verbose}");
     fixture.functions.insert(CALLEE, parse("fn @partial(%target: bv64) -> () {
@@ -4635,7 +4649,7 @@ next:
     ret
 }").unwrap());
     let text = fixture.show(false);
-    assert!(text.contains("read_reg<bv64>(rbx);") && text.contains("goto bb1(%0)") && !text.lines().any(|line| {
+    assert!(text.contains("read_reg<bv64>(rbx);") && text.contains("bb2(%1)") && !text.lines().any(|line| {
         line.contains("partial(") && line.contains("ABI preservation assumed")
     }), "{text}");
 }
@@ -5275,7 +5289,7 @@ done(%left: bv64, %right: bv64):
     assert!(text.contains("bind bb1(%0, %1);") && text.contains("do {"), "{text}");
     let (body, exit) = text.split_once("} while (loop_more_bb1);").unwrap();
     assert!(body.contains("if (loop_more_bb1) {\n        bind bb1(%3, %2);"), "{text}");
-    assert!(exit.contains("goto bb2(%2, %3);"), "{text}");
+    assert!(exit.contains("return (%2, %3);"), "{text}");
 }
 
 #[test]
@@ -6022,9 +6036,8 @@ done(%value: bv64):
     ret %value
 }").show(false);
     let (before, after) = text.split_once("trap[7]();").unwrap();
-    assert!(before.contains("= read_reg<bv64>(rax);"), "{text}");
-    let binding = after.lines().find(|line| line.contains("bb2(")).unwrap();
-    assert!(!binding.contains("rax:bv64"), "{text}");
+    assert!(before.contains("%2: bv64 = (rax:bv64 + 0x1:bv64);"), "{text}");
+    assert!(after.contains("return (%2);") && !after.contains("rax:bv64"), "{text}");
 }
 
 #[test]

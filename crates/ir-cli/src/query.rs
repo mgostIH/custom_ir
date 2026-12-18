@@ -8,7 +8,7 @@ use crate::image_bytes::{Image, Options as ImageOptions};
 use crate::overlay::Options as OverlayOptions;
 
 pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Write) -> Result<(), String> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     let source = args.next().filter(|path| !path.starts_with('-'))
         .ok_or("usage: custom-ir query INDEX QUERY... (see custom-ir help query)")?;
     let (mut cache, mut output, mut batch) = (None, None, false);

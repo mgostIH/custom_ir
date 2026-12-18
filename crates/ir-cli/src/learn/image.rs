@@ -5,19 +5,17 @@ use ir_analysis::discover::{self, EdgeEvidence, Limits, Tails};
 use ir_passes::ReadOnlyImage;
 
 pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Result<(Program, Setup, &'static str), String> {
-    let mut args = crate::strings(options.to_vec())?.into_iter();
+    let mut args = crate::strings(options.to_vec())?.into_iter().peekable();
     let mut seen = BTreeSet::new();
-    let mut image = Options::default();
-    let (mut real, mut checkout, mut rom, mut project) = (false, None, None, None);
+    let mut image = Options::matched_cartridge_only();
+    let (mut rom, mut project) = (None, None);
     let (mut mxcsr, mut initial_data) = (false, false);
     let mut format = "text";
     while let Some(flag) = args.next() {
         if !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
-        if !matches!(flag.as_str(), "--real" | "--n64") && image.take(&flag, &mut args)? { continue; }
+        if flag != "--n64" && image.take(&flag, &mut args)? { continue; }
         let mut value = || image_bytes::value(&flag, &mut args);
         match flag.as_str() {
-            "--real" => real = true,
-            "--checkout" => checkout = Some(PathBuf::from(value()?)),
             "--n64" => rom = Some(value()?),
             "--project" => project = Some(value()?),
             "--assume-default-mxcsr" => mxcsr = true,
@@ -27,13 +25,6 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
             },
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
-    }
-    if real {
-        let dir = gba_image::checkout(checkout)?;
-        let dir = dir.into_os_string().into_string().map_err(|_| "checkout path is not UTF-8")?;
-        image.take("--real", &mut std::iter::once(dir))?;
-    } else if checkout.is_some() {
-        return Err("--checkout requires --real".into());
     }
     if let Some(dir) = project {
         if image.is_set() || mxcsr || initial_data || !c.handlers.is_empty() || !c.bodies.is_empty() || c.entry.is_some() {
@@ -52,7 +43,7 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
         return Ok((program, setup, format));
     }
     if let Some(rom) = rom {
-        image.take("--n64", &mut std::iter::once(rom))?;
+        image.take("--n64", &mut std::iter::once(rom).peekable())?;
     }
     let Some(image) = image.load()? else {
         if mxcsr || initial_data || c.table.is_some() { return Err("image options and tables require a guest image".into()); }
@@ -95,7 +86,9 @@ fn bind_coordinates(c: &mut Contract, abi: &arch_common::Abi<'_>, setup: &mut Se
         *addr = ir_index::GuestDataAddr::span(abi, *addr, u64::from(bits).div_ceil(8))?.get();
         Ok(())
     };
-    if let Some(addr) = &mut c.state.address { bind(addr, c.state.width)?; }
+    for cell in c.state.iter_mut().chain(c.states.iter_mut().flatten()).chain(c.observe.iter_mut().flatten()) {
+        if let Some(addr) = &mut cell.address { bind(addr, cell.width)?; }
+    }
     for input in &mut c.inputs {
         if let Some(addr) = &mut input.address { bind(addr, input.width)?; }
     }

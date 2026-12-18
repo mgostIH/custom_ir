@@ -749,7 +749,7 @@ impl World<'_, '_, '_> {
             at = prev;
             let call = &body.blocks[at.0 as usize];
             if call.callee.is_none() && !call.indirect_call { continue; }
-            if crossed.len() == 32 { return work.limit("call_depth",&start,At::end(at)); }
+            if crossed.len() == 32 { return work.limit(BudgetKind::CallDepth,&start,At::end(at)); }
             if call.indirect_call {
                 let Some((table,receiver,slot,target)) = self.virtual_binding(body,at,&start,p,stability.map(|s| s.1)) else {
                     work.stop(start,At::end(at),Blocker::InterveningCallClobber)?;

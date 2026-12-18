@@ -4,6 +4,7 @@
 //! callbacks, body-level blockers, and opaque/unattributed. No negative label
 //! proves unsolvability. Call adjacency, raw ABI registers and unlisted chains
 //! cannot identify a site's receiver or writer.
+use crate::IndirectReason;
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use ir_analysis::Pc;
@@ -52,7 +53,7 @@ struct Example<'a> {
     block: Option<u32>,
     kind: SiteKind,
     origin: SiteOrigin,
-    reason: Option<&'a str>,
+    reason: Option<IndirectReason>,
     evidence: Evidence<'a>,
 }
 
@@ -220,14 +221,15 @@ impl Facts {
     }
 
     fn classify<'a>(&self, f: &'a FunctionSummary, s: &'a IndirectRecord) -> (Bucket, Evidence<'a>) {
-        let reason = s.reason.as_deref().unwrap_or_default();
         if let Some(base) = s.evidence.linked_table {
             return (Bucket::CrossDll, Evidence { address: Some(base), ..evidence("linked_table") });
         }
-        if reason == "linked_dispatch_slot_unavailable" {
-            return (Bucket::CrossDll, evidence(reason));
+        match s.reason {
+            Some(reason @ IndirectReason::LinkedDispatchSlotUnavailable) => return (Bucket::CrossDll, evidence(reason.as_str())),
+            Some(reason @ (IndirectReason::JoinBudgetCapped | IndirectReason::TargetBudgetCapped
+                | IndirectReason::ReceiverScopedReadonlyDispatchSlotIncompleteScan)) => return (Bucket::Local, evidence(reason.as_str())),
+            _ => {}
         }
-        if blocked(reason) { return (Bucket::Local, evidence(reason)); }
         if s.evidence.target_set_incomplete { return (Bucket::Local, evidence("target_set_incomplete")); }
         if s.evidence.scan_incomplete { return (Bucket::Local, evidence("scan_incomplete")); }
         if s.evidence.placement_witnesses_omitted != 0 { return (Bucket::Local, evidence("placement_witnesses_omitted")); }
@@ -359,7 +361,7 @@ fn report(index: &Index, limit: usize) -> Report<'_> {
             open_sites += 1;
             if limit != 0 {
                 let example = Example { ordinal, function_entry: f.entry, function_name: &f.name, site_pc: s.source,
-                    block: s.block, kind: s.kind, origin: s.origin, reason: s.reason.as_deref(), evidence };
+                    block: s.block, kind: s.kind, origin: s.origin, reason: s.reason, evidence };
                 if limit == usize::MAX {
                     row.examples.push(example);
                 } else {
@@ -448,8 +450,8 @@ mod tests {
         let entry = Pc(0, 0x1000);
         let mut f = FunctionSummary { entry, ..Default::default() };
         let mut rows = Vec::new();
-        for (i, (owner, receiver, tag)) in [(entry, "entry:r1", "work"), (entry, "entry:r2", "work"),
-            (entry, "result:bb1:r0", "work"), (entry, "entry:r1", "stack_search"), (Pc(0, 0x2000), "entry:r1", "work")].into_iter().enumerate() {
+        for (i, (owner, receiver, tag)) in [(entry, "entry:r1", crate::BudgetKind::Work), (entry, "entry:r2", crate::BudgetKind::Work),
+            (entry, "result:bb1:r0", crate::BudgetKind::Work), (entry, "entry:r1", crate::BudgetKind::StackSearch), (Pc(0, 0x2000), "entry:r1", crate::BudgetKind::Work)].into_iter().enumerate() {
             let mut s = dispatch(0);
             s.source = Some(Pc(0, 0x1050-i as u64));
             let mut loss = crate::FlowLoss::limited(&s, owner, tag);
@@ -460,7 +462,7 @@ mod tests {
             }
             f.flow_losses.push(loss);
             // Duplicate diagnostic keys must keep the original first frontier.
-            f.flow_losses.push(crate::FlowLoss::limited(&s, owner, "providers"));
+            f.flow_losses.push(crate::FlowLoss::limited(&s, owner, crate::BudgetKind::Providers));
             rows.push(s);
         }
         rows.push(site(SiteOrigin::Unclassified));
@@ -496,7 +498,7 @@ mod tests {
         let mut second = first.clone();
         second.block = Some(1);
         second.source = Some(Pc(0, 0x1030));
-        let loss = crate::FlowLoss::limited(&first, Pc(0, 0x1000), "work");
+        let loss = crate::FlowLoss::limited(&first, Pc(0, 0x1000), crate::BudgetKind::Work);
         let f = FunctionSummary { entry: Pc(0, 0x1000), indirect_sites: Some(vec![first, second.clone()]),
             flow_losses: vec![loss], ..Default::default() };
         let index = Index { functions: vec![f], ..Default::default() };
@@ -736,7 +738,7 @@ mod tests {
         mutable.location = Some(0x8000);
         let mut local = site(SiteOrigin::Param);
         local.evidence.parameter_table = Some(table(1, 16, 8));
-        local.reason = Some("join_budget_capped".into()); // An explicit cap takes precedence.
+        local.reason = Some(IndirectReason::JoinBudgetCapped); // An explicit cap takes precedence.
         let mut opaque = site(SiteOrigin::Unclassified);
         opaque.kind = SiteKind::IndirectJump;
         let mk = |entry, s| FunctionSummary { entry, indirect_sites: Some(vec![s]), ..Default::default() };

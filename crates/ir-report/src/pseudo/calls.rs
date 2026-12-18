@@ -1,3 +1,4 @@
+use ir_index::IndirectReason;
 use super::{
     PresentationOverlay,
     cfg::{Cfg, index},
@@ -303,7 +304,7 @@ impl CallArgs {
 fn modeled_fp_guard_leaf(input: &Input<'_>, entry: Address, body: &Function) -> bool {
     let values = super::facts::Values::new(body);
     let cfg = Cfg::new(body);
-    let matcher = super::predicate::Match { input, entry, body, cfg: &cfg, values: &values };
+    let matcher = super::predicate::Match { input, entry, body, cfg: &cfg, values: &values, adrift: None };
     body.blocks.iter().enumerate().all(|(n, b)| {
         match b.term {
             Term::Call { .. } => return false,
@@ -488,7 +489,7 @@ pub(super) fn call_evidence(
             }
         }
         extra_reads.extend(direct_reads.iter().chain(&candidate_reads).copied());
-        extra_reads.extend(observers.pc_input(input, effects, entry, block, callee));
+        extra_reads.extend(observers.implicit_inputs(input, effects, entry, block, callee));
         CallArgs {
             target: callee, known, observation, direct_host, extra_reads, direct_reads, candidate_reads, snapshot_args,
             has_direct_witnesses: live.is_some_and(|e| !e.direct_inputs_incomplete)
@@ -835,8 +836,7 @@ impl<'a> Listing<'a, '_, '_> {
 fn tags(record: &ir_index::IndirectRecord, strict: bool) -> impl Iterator<Item = (&'static str, ir_index::CodePtrConditions)> {
     use ir_index::CodePtrConditions as C;
     let c = record.evidence.conditions;
-    let reason = record.reason.as_deref().unwrap_or_default();
-    let assumption = reason.split_once("_assuming_").map(|(_, premise)| premise);
+    let reason = record.reason;
     [
         (c.open_call_preservation, "preserve", C { open_call_preservation: true, ..C::default() }),
         (c.stack_frame, "frame", C { stack_frame: true, ..C::default() }),
@@ -846,15 +846,26 @@ fn tags(record: &ir_index::IndirectRecord, strict: bool) -> impl Iterator<Item =
         (c.initial_data_section, "initial-data", C { initial_data_section: true, ..C::default() }),
         (c.fresh_unaliased, "fresh", C { fresh_unaliased: true, ..C::default() }),
         (c.observed_vptr_stability, "observed-vptr-stability", C { observed_vptr_stability: true, ..C::default() }),
-        (record.evidence.boot_memory.is_some() || reason == "immutable_boot_rodata_contract", "boot", C::default()),
-        (!strict && reason == "static_only_elf_reads", "static-elf", C::default()),
-        (assumption == Some("no_external_runtime_registration_override"), "registration", C::default()),
-        (assumption == Some("fields_unchanged"), "fields", C::default()),
-        (assumption == Some("elements_unchanged"), "elements", C::default()),
-        (assumption == Some("vptr_unchanged"), "stable-vptr", C::default()),
+        (record.evidence.boot_memory.is_some() || reason == Some(IndirectReason::ImmutableBootRodataContract), "boot", C::default()),
+        (!strict && reason == Some(IndirectReason::StaticOnlyElfReads), "static-elf", C::default()),
+        (reason == Some(IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride), "registration", C::default()),
+        (matches!(reason, Some(
+            IndirectReason::CallerStampAssumingFieldsUnchanged
+            | IndirectReason::ChildStampAssumingFieldsUnchanged
+            | IndirectReason::InitializedFlowAssumingFieldsUnchanged
+            | IndirectReason::InstalledReturnAssumingFieldsUnchanged
+            | IndirectReason::LinkedExportStampAssumingFieldsUnchanged
+            | IndirectReason::LocalStampAssumingFieldsUnchanged
+            | IndirectReason::RegistrationFlowAssumingFieldsUnchanged
+            | IndirectReason::ReturnedStampAssumingFieldsUnchanged
+            | IndirectReason::ValueFlowAssumingFieldsUnchanged)), "fields", C::default()),
+        (reason == Some(IndirectReason::ContainerFlowAssumingElementsUnchanged), "elements", C::default()),
+        (matches!(reason, Some(
+            IndirectReason::MemberStampAssumingVptrUnchanged
+            | IndirectReason::ReceiverCorroboratedLeafVtableAssumingVptrUnchanged)), "stable-vptr", C::default()),
         (record.evidence.fresh.as_ref().is_some_and(|p| p.fresh_except_escaped_to.is_some()), "confined", C::default()),
-        (reason == "immutable_table_from_known_callers_only", "known-callers", C::default()),
-        (reason == "observed_mutable_callback_writers", "mutable", C::default()),
+        (reason == Some(IndirectReason::ImmutableTableFromKnownCallersOnly), "known-callers", C::default()),
+        (reason == Some(IndirectReason::ObservedMutableCallbackWriters), "mutable", C::default()),
     ].into_iter().filter_map(|(active, tag, condition)| active.then_some((tag, condition)))
 }
 
@@ -1188,7 +1199,7 @@ impl Listing<'_, '_, '_> {
             };
             let scope = match record.origin {
                 SiteOrigin::Field
-                    if record.reason.as_deref() == Some("shape_scoped_callback_field") =>
+                    if record.reason == Some(IndirectReason::ShapeScopedCallbackField) =>
                 {
                     " receiver-scoped"
                 }
@@ -1244,7 +1255,7 @@ impl Listing<'_, '_, '_> {
                 write!(out, " {}", record.evidence.conditions)?;
             }
             if let Some(reason) = &record.reason {
-                write!(out, "; {}", super::render::note_text(reason))?;
+                write!(out, "; {}", super::render::note_text(reason.as_str()))?;
             }
             if let Some(table) = &record.evidence.parameter_table {
                 write!(

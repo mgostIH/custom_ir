@@ -31,21 +31,21 @@ fn forwarded_tail_table_and_spilled_import_remain_conditional() {
         writer_sources:BTreeMap::new(),callbacks:Default::default()})]);
     let resolve = |items: &BTreeMap<_,_>| join(items,&Evaluations::new(&BTreeMap::new(),0),&|_| true,None,&|_| Default::default(),None);
     let mut joined = resolve(&items);
-    assert_eq!(joined.records[&owner][0].reason.as_deref(),Some("guard_dispatch_register_forwarding"));
+    assert_eq!(joined.records[&owner][0].reason,Some(IndirectReason::GuardDispatchRegisterForwarding));
     joined.restrict_static_only(|_| true);
     let rows = &joined.records[&owner];
     assert_eq!(rows[0].targets,[at(0x200).into(),at(0x300).into()]);
     assert_eq!(rows[0].completeness,Completeness::Corroborated);
     assert!(rows[0].evidence.conditions.open_call_preservation);
     assert_eq!(joined.edges[&owner].iter().filter(|e| e.kind == EdgeKind::IndirectAbi).map(|e| e.target).collect::<Vec<_>>(),rows[0].targets);
-    assert_eq!(rows[1].reason.as_deref(),Some("static_only_elf_reads"));
+    assert_eq!(rows[1].reason,Some(IndirectReason::StaticOnlyElfReads));
     assert_eq!(rows[1].completeness,Completeness::Corroborated);
     assert!(!rows[1].evidence.conditions.open_call_preservation);
 
     items.get_mut(&owner).expect("caller").facts.tail_sites[0].forwarded = false;
     let ordinary = resolve(&items);
     let row = &ordinary.records[&owner][0];
-    assert_eq!(row.reason.as_deref(),Some("candidates_not_exhaustive"));
+    assert_eq!(row.reason,Some(IndirectReason::CandidatesNotExhaustive));
     assert_eq!(row.completeness,Completeness::Corroborated);
     assert_eq!(row.targets,rows[0].targets);
 
@@ -54,7 +54,7 @@ fn forwarded_tail_table_and_spilled_import_remain_conditional() {
     site.origin = Some(Origin::Constant(at(0x300)));
     let forwarded = resolve(&items);
     let row = &forwarded.records[&owner][0];
-    assert_eq!(row.reason.as_deref(),Some("guard_dispatch_register_forwarding"));
+    assert_eq!(row.reason,Some(IndirectReason::GuardDispatchRegisterForwarding));
     assert_eq!(row.completeness,Completeness::Corroborated);
     assert_eq!(row.targets,[at(0x200).into(),at(0x300).into()]);
     assert_eq!(row.evidence.derivation,Some(crate::TargetDerivation::Subset(vec![at(0x300).into()])));
@@ -128,7 +128,7 @@ fn folds_alone_can_exhaust_the_function_target_budget() -> Result<(),String> {
     let mut row = crate::FunctionSummary {entry:owner.into(),blocks,indirect_sites:joined.records.remove(&owner),..Default::default()};
     row.call_facts.direct = (0..blocks).map(|b| (b,target.into(),None)).collect();
     let capped = &row.indirect_sites.as_ref().expect("sites")[MAX_FUNCTION_EDGES];
-    assert_eq!(capped.reason.as_deref(),Some("target_budget_capped"));
+    assert_eq!(capped.reason,Some(IndirectReason::TargetBudgetCapped));
     assert!(capped.evidence.target_set_incomplete);
     assert!(!capped.evidence.scan_incomplete);
     assert!(capped.targets.is_empty());
@@ -297,7 +297,7 @@ fn indirect_edges_per_function_are_bounded_by_whole_sites() {
     let collected = BTreeMap::from([(at(0x100), Collected { facts: Facts { sites, ..Facts::default() }, sources,
         writer_sources: BTreeMap::new(), discovery: Discovered::default(), callbacks: Default::default() })]);
     let Joined { edges, targets: seen, profile, records, .. } = join(&collected, &Evaluations::new(&BTreeMap::new(), 0), &|_| true, None, &|_| Default::default(), None);
-    assert_eq!(records[&at(0x100)][4].reason.as_deref(), Some("target_budget_capped"));
+    assert_eq!(records[&at(0x100)][4].reason, Some(IndirectReason::TargetBudgetCapped));
     assert_eq!((profile.closed, profile.partial, profile.open), (4,0,2));
     assert_eq!((profile.edges, profile.truncated), (4 * 1024, 2));
     let sources: BTreeSet<Pc> = edges[&at(0x100)].iter().map(|e| e.source).collect();
@@ -325,7 +325,7 @@ fn site_inventory_keeps_bounded_constant_targets_without_source() {
     assert_eq!((joined.profile.closed, joined.profile.open, joined.profile.truncated), (MAX_FUNCTION_EDGES, 1, 1));
     let rows = &joined.records[&at(0x100)];
     assert_eq!((rows[0].source, rows[0].targets.as_slice()), (None, &[Pc::from(at(0x10_000))][..]));
-    assert_eq!(rows[MAX_FUNCTION_EDGES].reason.as_deref(), Some("target_budget_capped"));
+    assert_eq!(rows[MAX_FUNCTION_EDGES].reason, Some(IndirectReason::TargetBudgetCapped));
 }
 
 /// Review regression: the field join's store comparisons are bounded independently
@@ -389,7 +389,7 @@ fn vtable_slots_match_the_vptr_offset_and_stay_inside_the_table() -> Result<(), 
     // Slot 4 lies past A (its fourth word is data) and past B: neither the next
     // table's entries nor anything else corroborate it.
     assert_eq!(targets(1), Vec::<u64>::new());
-    assert_eq!(joined.records[&at(0x100)][1].reason.as_deref(), Some("no_table_stored_at_the_vptr_offset_reaches_the_slot"));
+    assert_eq!(joined.records[&at(0x100)][1].reason, Some(IndirectReason::NoTableStoredAtTheVptrOffsetReachesTheSlot));
     // The secondary vptr at offset 8 takes C alone.
     assert_eq!(targets(2), [0x4010]);
     assert_eq!(joined.records[&at(0x100)][2].completeness, Completeness::Corroborated);
@@ -470,7 +470,7 @@ fn metadata_headed_fat_pointer_vtables_and_virtual_tail_jumps_corroborate_cleanl
     let by_block = |b: u32| rows.iter().find(|r| r.block == Some(b)).expect("row");
     let pcs = |b: u32| by_block(b).targets.iter().map(|&pc| Address::from(pc).pc).collect::<Vec<_>>();
     assert_eq!(pcs(0), [0x2000, 0x2020, 0x2040]);
-    assert_eq!(by_block(0).reason.as_deref(), Some("slot_of_stored_readonly_tables"));
+    assert_eq!(by_block(0).reason, Some(IndirectReason::SlotOfStoredReadonlyTables));
     assert_eq!(pcs(1), [0x2010]);
     assert_eq!(pcs(2), Vec::<u64>::new(), "adjacent ZST vtable must not bleed into preceding vtable");
     assert_eq!(pcs(3), [0x2030], "fat-pointer drop_in_place matches without pulling in vptr=0 C++ tables");
@@ -672,7 +672,7 @@ fn slot_join_matches_the_rule_and_kills_its_mutants() -> Result<(), String> {
             assert_ne!(row.completeness, Completeness::Exhaustive, "case {case} site {n}");
             assert_eq!(row.evidence.slot, Some(DispatchSlot { offset, vptr }));
             let uncheckable = offset < 0 || offset % 4 != 0 || trampoline;
-            assert_eq!(row.reason.as_deref() == Some("slot_extent_not_checkable"), uncheckable, "case {case} site {n}: {:?}", row.reason);
+            assert_eq!(row.reason == Some(IndirectReason::SlotExtentNotCheckable), uncheckable, "case {case} site {n}: {:?}", row.reason);
             for (kill, mutant) in killed.iter_mut().zip([Mutant::AnyVptr, Mutant::NoExtent, Mutant::Writable, Mutant::BadHeader]) {
                 *kill |= rule(mutant, offset, vptr, trampoline) != got;
             }

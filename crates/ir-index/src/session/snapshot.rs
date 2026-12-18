@@ -917,7 +917,7 @@ mod tests {
                 declared: true, linked_library: linked, indirect_sites: Some(vec![crate::IndirectRecord {
                     block: Some(0), source: Some(caller), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::Field,
                     completeness: crate::Completeness::Corroborated, location: None, targets: vec![target], evidence,
-                    reason: Some("fresh_object_declared_contract".into()) }]), ..Default::default() });
+                    reason: Some(crate::IndirectReason::FreshObjectDeclaredContract) }]), ..Default::default() });
             let site = &index.functions[0].indirect_sites.as_ref().expect("caller")[0];
             index.functions[0].confined_loads = vec![site.confined_load(caller).expect("checked load")];
             if linked {
@@ -1228,7 +1228,7 @@ mod tests {
         let field = FieldKey { base: FieldBase::GlobalBase(0x4000), byte_offset: 0 };
         let site = crate::IndirectRecord { source: Some(reader), block: Some(0), kind: crate::SiteKind::ComputedCall,
             origin: crate::SiteOrigin::Field, location: Some(0x4000), completeness: crate::Completeness::Corroborated,
-            reason: Some("singleton_global_assuming_no_external_runtime_registration_override".into()), targets: vec![target],
+            reason: Some(crate::IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride), targets: vec![target],
             evidence: crate::IndirectEvidence {
                 conditions: crate::CodePtrConditions { initial_data_section: true, ..Default::default() },
                 writer_accounting: Some(WriterAccounting { field, installation: None,

@@ -8,6 +8,8 @@ use crate::memory::{Exposures, Interval, Object, Root, checked_coordinate, displ
 mod alternatives;
 mod arms;
 pub use arms::{InstalledReturn, ReturnArm, Generation, ReturnPath};
+mod diagnostic;
+pub use diagnostic::{BudgetKind, FactoryRejection, FlowRejection};
 mod extent;
 pub mod fresh;
 mod parameters;
@@ -135,7 +137,7 @@ impl Path {
 #[derive(Clone, Copy, Debug)]
 pub enum SliceFailure {
     Blocked(Blocker),
-    Budget(&'static str),
+    Budget(BudgetKind),
 }
 
 impl From<Blocker> for SliceFailure {
@@ -143,7 +145,7 @@ impl From<Blocker> for SliceFailure {
 }
 
 impl SliceFailure {
-    pub fn parts(self) -> (Blocker, Option<&'static str>) {
+    pub fn parts(self) -> (Blocker, Option<BudgetKind>) {
         match self {
             Self::Blocked(reason) => (reason, None),
             Self::Budget(tag) => (Blocker::BudgetExhausted, Some(tag)),
@@ -153,7 +155,7 @@ impl SliceFailure {
 
 #[derive(Clone, Copy, Debug)]
 pub struct StackRejection {
-    pub reason: &'static str,
+    pub reason: FactoryRejection,
     pub interval: Option<Interval>,
     pub seed: Option<Address>,
 }
@@ -271,7 +273,7 @@ pub struct Body {
     pub null_edges: BTreeMap<(BlockId,BlockId),Base>,
     pub partial_writes: BTreeMap<At, (Option<Address>, Interval)>,
     pub stack_rejections: BTreeMap<At, StackRejection>,
-    pub stack_recovery_failure: Option<&'static str>,
+    pub stack_recovery_failure: Option<FactoryRejection>,
 }
 
 pub fn stack_argument(abi: &Abi<'_>, offset: i64) -> bool {
@@ -391,7 +393,7 @@ struct Stack {
 }
 
 impl Stack {
-    fn recover(trace: &Local<'_>, order: &[BlockId], lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>) -> Result<Self, &'static str> {
+    fn recover(trace: &Local<'_>, order: &[BlockId], lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>) -> Result<Self, FactoryRejection> {
         let abi = trace.abi;
         let n = trace.f.blocks.len();
         let mut stack = Self {
@@ -414,7 +416,7 @@ impl Stack {
                 }
             }
         }
-        let count = n.checked_mul(lanes.len()).filter(|&k| k <= 1 << 18).ok_or("stack_register_fuel")?;
+        let count = n.checked_mul(lanes.len()).filter(|&k| k <= 1 << 18).ok_or(FactoryRejection::StackRegisterFuel)?;
         stack.entry.resize(count, Sp::Unreached);
         // A forwarded SSA parameter is an equation, not an escape.
         // Its sources must agree, including at a loop fixed point.
@@ -496,7 +498,7 @@ impl Stack {
         // The continuation SP includes call_return_stack_adjust. Even
         // with no explicit address argument, the callee can return a
         // pointer into its home area. A conflicting join loses the proof.
-        stack.escapes(trace, order, lookup).ok_or("stack_escape_fuel")?;
+        stack.escapes(trace, order, lookup).ok_or(FactoryRejection::StackEscapeFuel)?;
         if abi.call_stack_home != 0 || !stack.bounded.is_empty() {
             stack.call_exposures(trace, order)?;
         }
@@ -592,10 +594,10 @@ impl Stack {
             && sources.get(&Site::Inst(at.block, at.index)) == Some(term)
     }
 
-    fn private_failure(&self, abi: &Abi<'_>, at: At, region: Interval) -> Option<(Blocker, &'static str)> {
-        if self.outgoing[at.block.0 as usize].intersects(region) { return Some((Blocker::StackEscapeVeto, "exposed")); }
-        if at.index >= self.exposed[at.block.0 as usize] { return Some((Blocker::UnknownStackExtent, "exposed")); }
-        (!Self::frame_region(abi, region)).then_some((Blocker::UnknownStackExtent, "outside_frame"))
+    fn private_failure(&self, abi: &Abi<'_>, at: At, region: Interval) -> Option<(Blocker, FactoryRejection)> {
+        if self.outgoing[at.block.0 as usize].intersects(region) { return Some((Blocker::StackEscapeVeto, FactoryRejection::Exposed)); }
+        if at.index >= self.exposed[at.block.0 as usize] { return Some((Blocker::UnknownStackExtent, FactoryRejection::Exposed)); }
+        (!Self::frame_region(abi, region)).then_some((Blocker::UnknownStackExtent, FactoryRejection::OutsideFrame))
     }
 
     fn private(&self, abi: &Abi<'_>, at: At, region: Interval) -> Result<(), Blocker> {
@@ -725,7 +727,7 @@ impl Slice<'_, '_> {
         let result = if allowance == 0 { None } else { run(self) };
         *pool -= allowance - self.work;
         if self.work == 0 {
-            self.loss = Some((SliceFailure::Budget("slice_fuel"), at));
+            self.loss = Some((SliceFailure::Budget(BudgetKind::SliceFuel), at));
             None
         } else { result }
     }
@@ -790,7 +792,7 @@ impl Slice<'_, '_> {
     fn register(&mut self, at: At, reg: RegId, depth: u8, nullable: bool) -> Option<Path> {
         let t = self.trace;
         if depth == 0 || reg == t.abi.stack_pointer {
-            self.loss = Some((if depth == 0 { SliceFailure::Budget("operand_depth") } else { Blocker::UnknownStackExtent.into() }, at));
+            self.loss = Some((if depth == 0 { SliceFailure::Budget(BudgetKind::OperandDepth) } else { Blocker::UnknownStackExtent.into() }, at));
             return None;
         }
         let mut pending = [at; MAX_TRACE_STEPS];
@@ -838,7 +840,7 @@ impl Slice<'_, '_> {
                     }
                     if !pending[..count].contains(&At::end(prev)) {
                         let Some(next) = pending.get_mut(count) else {
-                            self.loss = Some((SliceFailure::Budget("register_queue"), At::end(prev)));
+                            self.loss = Some((SliceFailure::Budget(BudgetKind::RegisterQueue), At::end(prev)));
                             return None;
                         };
                         *next = At::end(prev);
@@ -856,7 +858,7 @@ impl Slice<'_, '_> {
         self.spend(1)?;
         let t = self.trace;
         let width = t.abi.pointer_width;
-        if depth == 0 { self.loss = Some((SliceFailure::Budget("operand_depth"), At::end(use_block))); return None; }
+        if depth == 0 { self.loss = Some((SliceFailure::Budget(BudgetKind::OperandDepth), At::end(use_block))); return None; }
         if let Operand::Imm(k) = value {
             return (k.width() == width).then(|| Path::new(Base::Static(k.low_u64())));
         }
@@ -946,17 +948,17 @@ fn combine(found: &mut Option<Path>, value: Path, nullable: bool) -> Option<()> 
 /// replay. Do not solve frame/value analysis again: ordinary returns are L1
 /// terms; machine exits must subsequently match the SCC's verified sites.
 pub fn collect(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &Provenance,
-    lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>) -> Result<Body, &'static str> {
+    lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>) -> Result<Body, FlowRejection> {
     collect_with_dispatch(f, abi, contract, sources, lookup, None)
 }
 
 /// The loader's forwarding premise changes only the target demand, never
 /// the call edge, the register clobber model or the lifted instruction.
 pub fn collect_with_dispatch(f: &Function, abi: &Abi<'_>, contract: FrameContract, sources: &Provenance,
-    lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>, guard_dispatch: Option<u64>) -> Result<Body, &'static str> {
-    if !matches!(abi.pointer_width.bits(), 32 | 64) { return Err("unsupported_width"); }
-    if f.blocks.len() > 4096 { return Err("blocks_limit"); }
-    if reentered(f) { return Err("reentered"); }
+    lookup: &dyn Fn(Address, RegId) -> Option<crate::memory::AccessExtent>, guard_dispatch: Option<u64>) -> Result<Body, FlowRejection> {
+    if !matches!(abi.pointer_width.bits(), 32 | 64) { return Err(FlowRejection::UnsupportedWidth); }
+    if f.blocks.len() > 4096 { return Err(FlowRejection::BlocksLimit); }
+    if reentered(f) { return Err(FlowRejection::Reentered); }
     let mut pred = vec![Vec::new(); f.blocks.len()];
     let mut reached = vec![false; f.blocks.len()];
     let mut order = vec![BlockId(0)];
@@ -1106,7 +1108,7 @@ pub fn collect_with_dispatch(f: &Function, abi: &Abi<'_>, contract: FrameContrac
         // destination() denotes a call with a continuation only. A direct
         // jump out of the function has no local result register definition.
         if let Term::IndirectJump { context: Operand::Imm(c), target: Operand::Imm(t) } = &b.term {
-            block.callee = Some(Address { context: ContextId(u32::try_from(c.low_u64()).map_err(|_| "unsupported_width")?), pc: t.low_u64() });
+            block.callee = Some(Address { context: ContextId(u32::try_from(c.low_u64()).map_err(|_| FlowRejection::UnsupportedWidth)?), pc: t.low_u64() });
             out.direct_tails.push(id);
         } else if matches!(b.term, Term::IndirectJump { .. })
             && let Some(bundle) = sources.get(&Site::Term(id))

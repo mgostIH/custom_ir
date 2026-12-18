@@ -9,7 +9,7 @@ use super::load::{DEFAULT_LIFT_BUDGET, ElfEntry};
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir verify SOURCE --spec SPEC.ir --contract INTERFACE.json [OPTIONS]\n\
-       custom-ir verify --demo NAME [--real [--checkout DIR]] [--mutant] [--inductive [--invariant STYLE]] [--houdini] [--entry-range rN=LO:HI] [OPTIONS]\n\
+       custom-ir verify --demo NAME [--real [DIR]] [--mutant] [--inductive [--invariant STYLE]] [--houdini] [--entry-range rN=LO:HI] [OPTIONS]\n\
 \n\
 Choose one source:\n\
   --guest-ir GUEST.ir                      already lifted mnemonic IR\n\
@@ -27,7 +27,7 @@ Options:\n\
   --format text|json                       versioned machine-readable evidence; text is the default\n\
   --require exact-total                    exit 2 unless exact equivalence with termination was proved\n\
   --scaffold-contract                      print editable AAPCS starter JSON (no proof)\n\
-                                           --real [--checkout DIR] --symbol NAME, an explicit ELF entry, or --demo\n\
+                                           --real [DIR] --symbol NAME, an explicit ELF entry, or --demo\n\
   --sat (default)                          exact sat-smt proof under the explicit interface\n\
   --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
                                            (--max-bytes also bounds a contract's region bytes\n\
@@ -76,7 +76,8 @@ Options:\n\
   --block-budget N                         differential/replay fuel (default 8192)\n\
   --lift-budget N                          maximum decoded windows (default 4096)\n\
   --assume-aligned-loads                   GBA view requiring naturally aligned dynamic loads\n\
-  --real [--checkout DIR]                  use pokeemerald.elf/.gba in DIR (default: $POKEEMERALD_DIR)\n\
+  --real [DIR]                             use the matched cartridge ELF and ROM (default: configured checkout)\n\
+  --checkout DIR                           alternate spelling of the directory with --real\n\
   --help                                   show usage and interface JSON format\n\
 \n\
 Real checksum example: --demo CalculateChecksum --real --fuzz";
@@ -91,8 +92,8 @@ pub(super) enum Guest<'a> {
 
 pub(super) enum Input<'a> {
     Files { guest: Guest<'a>, spec: &'a Path, contract: &'a Path },
-    /// `real` is `Some` for `--real`, holding an explicit `--checkout` if given;
-    /// otherwise the checkout comes from `POKEEMERALD_DIR`.
+    /// `real` is `Some` for `--real`, holding the explicit directory if given;
+    /// otherwise the checkout comes from the environment.
     Demo {
         name: &'a str, real: Option<Option<&'a Path>>, mutant: bool, inductive: bool, invariant: Style, entry_range: Option<EntryRange>,
         extra_results: bool,
@@ -133,6 +134,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     let mut args = args.iter().map(AsRef::as_ref).peekable();
     let mut seen = BTreeSet::new();
     let (mut guest_ir, mut spec, mut contract, mut elf, mut rom) = (None, None, None, None, None);
+    let mut real_dir = None;
     let (mut entry, mut symbol, mut mode, mut demo, mut checkout) = (None, None, None, None, None);
     let (mut proof_dir, mut counterexample, mut replay, mut engine) = (None, None, None, None);
     let (mut export_summary, mut entry_range, mut invariant, mut callee_summary) = (None, None, None, None);
@@ -152,7 +154,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             _ => arg,
         };
         if !seen.insert(flag) { return Err(format!("repeated option {flag}")); }
-        let mut value = || args.next().filter(|v| !v.starts_with("--") && !v.is_empty())
+        let mut value = || args.next().filter(|v| crate::image_bytes::is_value(v))
             .ok_or_else(|| format!("{flag} requires a value"));
         match flag {
             "--format" => json = match value()? { "json" => true, "text" => false, _ => return Err("--format expects text or json".into()) },
@@ -166,14 +168,15 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             "--mode" => mode = Some(gba_mode(value()?)?),
             "--symbol" => symbol = Some(value()?),
             "--demo" => demo = Some(value()?),
-            "--checkout" => checkout = Some(Path::new(value()?)),
+            "--checkout" => checkout = Some(Path::new(crate::image_bytes::checkout_path(&mut args)?)),
             "--entry-range" => entry_range = Some(EntryRange::parse(value()?)?),
             "--invariant" => invariant = Some(match value()? {
                 "quotient" => Style::Quotient,
                 "multiplicative" => Style::Multiplicative,
                 other => return Err(format!("--invariant expects quotient or multiplicative, got {other:?}")),
             }),
-            "--real" | "--mutant" | "--inductive" | "--fixture" | "--assume-aligned-loads" | "--houdini" | "--trace-obligations"
+            "--real" => real_dir = crate::image_bytes::optional_path(&mut args)?.map(Path::new),
+            "--mutant" | "--inductive" | "--fixture" | "--assume-aligned-loads" | "--houdini" | "--trace-obligations"
             | "--extra-results" => (),
             "--sat" => engine = Some(Engine::Sat),
             "--fuzz" => engine = Some(Engine::Fuzz),
@@ -208,7 +211,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     if houdini && trace_obligations { return Err("--trace-obligations does not apply to --houdini".into()); }
     let invariant = invariant.unwrap_or(Style::Quotient);
     if checkout.is_some() && !seen.contains("--real") { return Err("--checkout requires --real".into()); }
-    let real = seen.contains("--real").then_some(checkout);
+    let real = seen.contains("--real").then_some(crate::image_bytes::real_dir(real_dir, checkout)?);
     let input = if let Some(name) = demo {
         if guest_ir.is_some() || spec.is_some() || contract.is_some() || elf.is_some() || rom.is_some()
             || entry.is_some() || symbol.is_some() || mode.is_some() || fixture

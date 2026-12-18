@@ -6,19 +6,21 @@ use super::{cli, demo, load};
 
 pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Result<()> {
     let (mut elf, mut rom, mut symbol, mut address, mut mode, mut demo, mut checkout) = (None, None, None, None, None, None, None);
-    let mut args = args.iter().map(AsRef::as_ref);
+    let mut real_dir = None;
+    let mut args = args.iter().map(AsRef::as_ref).peekable();
     let mut seen = BTreeSet::new();
     while let Some(flag) = args.next() {
         if !seen.insert(flag) { return Err(format!("repeated option {flag}").into()); }
-        let mut value = || args.next().filter(|v| !v.starts_with("--") && !v.is_empty()).ok_or_else(|| format!("{flag} needs a value"));
+        let mut value = || args.next().filter(|v| crate::image_bytes::is_value(v)).ok_or_else(|| format!("{flag} needs a value"));
         match flag {
-            "--scaffold-contract" | "--real" => (),
+            "--scaffold-contract" => (),
+            "--real" => real_dir = crate::image_bytes::optional_path(&mut args)?.map(Path::new),
             "--format" if matches!(value()?, "json" | "text") => (),
             "--format" => return Err("--format expects text or json".into()),
             "--elf" => elf = Some(Path::new(value()?)), "--rom" => rom = Some(Path::new(value()?)),
             "--symbol" => symbol = Some(value()?), "--entry" => address = Some(cli::guest_entry(value()?)?),
             "--mode" => mode = Some(cli::gba_mode(value()?)?), "--demo" => demo = Some(value()?),
-            "--checkout" => checkout = Some(Path::new(value()?).to_owned()),
+            "--checkout" => checkout = Some(Path::new(crate::image_bytes::checkout_path(&mut args)?)),
             _ => return Err(format!("{flag} does not apply to a scaffold (no proof is run)").into()),
         }
     }
@@ -28,6 +30,7 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
     let raw_elf;
     let raw_rom;
     let real = seen.contains("--real");
+    let checkout = crate::image_bytes::real_dir(real_dir, checkout)?.map(Path::to_owned);
     let (elf_bytes, rom_bytes) = match (demo, elf, rom, symbol, address) {
         (Some(name), None, None, None, None) if mode.is_none() && (real || checkout.is_none()) => {
             demo::domain(name, false)?;
@@ -51,7 +54,7 @@ pub(super) fn run<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> super::Res
             raw_elf = load::read_elf(e)?; raw_rom = load::read_rom(r)?;
             (raw_elf.as_slice(), raw_rom.as_slice())
         }
-        _ => return Err("--scaffold-contract requires --real [--checkout DIR] --symbol NAME, --demo NAME [--real], or paired --elf/--rom with one --symbol/--entry".into()),
+        _ => return Err("--scaffold-contract requires --real [DIR] --symbol NAME, --demo NAME [--real], or paired --elf/--rom with one --symbol/--entry".into()),
     };
     let elf = gba_image::parse_elf(elf_bytes)?;
     let cart = gba_image::ExecutableRom::new(&elf, rom_bytes)?;

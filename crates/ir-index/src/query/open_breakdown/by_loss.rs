@@ -119,7 +119,7 @@ struct Key<'a> {
     receiver_kind: &'static str,
     owner_relation: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    budget: Option<String>,
+    budget: Option<crate::BudgetKind>,
 }
 
 fn blocker_name<S: serde::Serializer>(reason: &Option<Blocker>, s: S) -> Result<S::Ok, S::Error> {
@@ -176,7 +176,7 @@ fn report(index: &Index, limit: usize) -> Breakdown<'_> {
                 transfer_shape: shape(&diagnostics, s, &imports), blocker,
                 receiver_kind: receiver_kind(frontier.and_then(|l| l.receiver.as_deref())),
                 owner_relation: frontier.map_or("absent", |l| if l.owner == f.entry { "consumer" } else { "frontier" }),
-                budget: frontier.filter(|l| l.blocker == Blocker::BudgetExhausted).and_then(|l| l.budget.clone()),
+                budget: frontier.filter(|l| l.blocker == Blocker::BudgetExhausted).and_then(|l| l.budget),
             };
             let (count, examples) = groups.entry(key).or_default();
             *count += 1;

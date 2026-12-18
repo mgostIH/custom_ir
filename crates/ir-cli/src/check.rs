@@ -2426,7 +2426,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
     let mut queries = Vec::new();
     let mut limits = Limits::default();
     while let Some(flag) = args.next() {
-        let mut value = || args.next().filter(|v| !v.starts_with("--") && !v.is_empty()).ok_or_else(|| format!("{flag} requires a value"));
+        let mut value = || args.next().filter(|v| crate::image_bytes::is_value(v)).ok_or_else(|| format!("{flag} requires a value"));
         match flag {
             "--ir" => ir = Some(Path::new(value()?)),
             "--index" => {
@@ -2438,7 +2438,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
             "--real" => {
                 if real { return Err("repeated --real".into()); }
                 real = true;
-                real_dir = args.next_if(|arg| !arg.starts_with("--") && !arg.is_empty()).map(PathBuf::from);
+                real_dir = crate::image_bytes::optional_path(&mut args)?.map(PathBuf::from);
             }
             "--n64" => {
                 if rom.replace(Path::new(value().map_err(|_| crate::image_bytes::N64_PATH)?)).is_some() {
@@ -2463,7 +2463,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
             "--format" => json = match value()? { "json" => true, "text" => false, _ => return Err("--format requires json or text".into()) },
             "--symbol" => symbol = Some(value()?),
             "--checkout" => {
-                if dir.replace(PathBuf::from(value()?)).is_some() { return Err("repeated --checkout".into()); }
+                if dir.replace(PathBuf::from(crate::image_bytes::checkout_path(&mut args)?)).is_some() { return Err("repeated --checkout".into()); }
             }
             "--private-stack" => private_stack = true,
             "--ram" => ordinary_ram = true,
@@ -2498,12 +2498,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Parsed<'_>>, String> {
         || queries.is_empty() || queries.iter().any(|(q, _)| !matches!(*q, "--reach" | "--bounds"))) {
         return Err("--use-caller-ranges requires --index INDEX and image-backed --reach or --bounds".into());
     }
-    if let Some(path) = real_dir {
-        if dir.as_ref().is_some_and(|checkout| *checkout != path) {
-            return Err("conflicting image directories for --real DIR and --checkout DIR".into());
-        }
-        dir = Some(path);
-    }
+    let dir = crate::image_bytes::real_dir(real_dir, dir)?;
     if assume_default_mxcsr && executable.is_none() {
         return Err("--assume-default-mxcsr requires --elf or --pe".into());
     }

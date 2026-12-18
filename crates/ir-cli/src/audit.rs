@@ -19,14 +19,16 @@ use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, guest, 
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir audit INDEX --outlier-callers [--min-majority P] [--min-callers N] [--exclude-pointers]
-       custom-ir audit INDEX --arithmetic-anomalies ((--elf|--pe) PATH [--base HEX] | (--real|--n64) PATH)
+       custom-ir audit INDEX --arithmetic-anomalies ((--elf|--pe) PATH [--base HEX] | --real [PATH] | --n64 PATH)
                        [--function SELECTOR ...] [--max-functions N] [--max-ticks N]
-       custom-ir audit INDEX --rom-table-targets ((--elf|--pe) PATH [--base HEX] | (--real|--n64) PATH)
+                       [--per-function-ticks N] [--include-trap-guards] [--divisions-only]
+       custom-ir audit INDEX --rom-table-targets ((--elf|--pe) PATH [--base HEX] | --real [PATH] | --n64 PATH)
                        [--function SELECTOR ...] [--max-oob-indices N]
        custom-ir audit INDEX --blast-radius --function SELECTOR
                        [--site 0xPC[/ctxN]] [--index-range LO..=HI]
 All: [--cache QIDX] [--max-results N] [--format text|json]
 
+--real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).
 Outliers: narrowest inclusive unsigned interval covering P (default 0.85,
 0.5 < P <= 1) of at least N (default 4) distinct known direct callers per
 callee input register. Ties are joined. Only exact indexed constants give site
@@ -39,11 +41,17 @@ modulo by zero (SAT with ir-eval replay verification). Re-lift the matching
 image (--real DIR requires the matched cartridge ELF and ROM). Skip declared
 bodies and open CFGs. Check up to 16 branches and 16 div/rem ops per function
 in context/PC order within each body. Prefer candidates with observed caller
-ranges. Only closed flat-memory exclusions are unconditional. Direct-call
+ranges, scheduling smaller CFGs first within a sweep. Only closed flat-memory
+exclusions are unconditional. Direct-call
 proofs assume private stack slots, indexed normal returns and no re-entry
 before the continuation. Numeric premises require matching immutable bytes
 and code admission.
-Default 16 functions (max 64), 2000000 SAT ticks across the request.
+Default 16 functions (max 1024), 2000000 SAT ticks across the request.
+The request allows 16 solver calls per requested function, minimum 512, max 16384.
+Sweeps allow 250000 ticks per function by default; explicit selectors or a
+one-function limit use the full allowance. --include-trap-guards includes
+ISA memory-fault branches. --divisions-only checks only div/rem sites and
+counts only bodies containing such sites toward the function limit.
 
 ROM-table targets: scan indexed read-only dispatch tables over up to N
 (default 64, max 4096) out-of-range indices and flag decoded entries landing
@@ -54,7 +62,7 @@ failing closed on unbounded writes) against the indexed global RAM map and
 report overlapped globals and downstream readers.
 All audit modes use --max-results N (default 128, range 1..=4096).";
 
-pub(super) const MAX_FUNCTIONS: usize = 64;
+pub(super) const MAX_FUNCTIONS: usize = 1024;
 pub(super) const MAX_RESULTS: usize = 4096;
 pub(super) const MAX_OOB_INDICES: usize = 4096;
 const MAX_TOTAL_OOB_ENTRIES: usize = 65_536;
@@ -84,6 +92,12 @@ pub(super) struct Request {
     max_functions: Option<usize>,
     #[serde(default, deserialize_with = "crate::mcp::present_number")]
     max_ticks: Option<u64>,
+    #[serde(default, deserialize_with = "crate::mcp::present_number")]
+    per_function_ticks: Option<u64>,
+    #[serde(default)]
+    include_trap_guards: bool,
+    #[serde(default)]
+    divisions_only: bool,
     #[serde(default, deserialize_with = "crate::mcp::present_number")]
     max_oob_indices: Option<usize>,
     #[serde(default, deserialize_with = "crate::mcp::present_string")]
@@ -131,6 +145,11 @@ impl Request {
         if self.exclude_pointers && !matches!(self.mode, Mode::OutlierCallers) {
             return Err("--exclude-pointers requires --outlier-callers".into());
         }
+        if !matches!(self.mode, Mode::ArithmeticAnomalies)
+            && (self.per_function_ticks.is_some() || self.include_trap_guards || self.divisions_only)
+        {
+            return Err("--per-function-ticks, --include-trap-guards and --divisions-only require --arithmetic-anomalies".into());
+        }
         if self.max_results.is_some_and(|n| !(1..=MAX_RESULTS).contains(&n)) {
             return Err(format!("max_results (--max-results) must be in 1..={MAX_RESULTS}"));
         }
@@ -158,6 +177,9 @@ impl Request {
                 let ticks = Limits::default().max_ticks;
                 if self.max_ticks.is_some_and(|n| !(1..=ticks).contains(&n)) {
                     return Err(format!("max_ticks must be in 1..={ticks}"));
+                }
+                if self.per_function_ticks == Some(0) {
+                    return Err("per_function_ticks must be positive".into());
                 }
             }
             Mode::RomTableTargets => {
@@ -218,13 +240,18 @@ impl Request {
                 if matches!(image.image, Image::Real { .. }) && image.cartridge.is_none() {
                     return Err("arithmetic anomaly audit requires a matched cartridge ELF and ROM".into());
                 }
-                let report = branches(session, image, &self.functions, self.max_functions.unwrap_or(16),
-                    self.max_ticks.unwrap_or(2_000_000), limit)?;
+                let report = branches(session, image, self, limit)?;
                 if self.format == TextFormat::Json { return json(out, self.mode, &report); }
                 writeln!(out, "Functions: {}/{}; skipped: {}; branches checked: {}; divisions checked: {}; SAT calls: {}; ticks: {}/{}; dead edges: {} (showing {}); div-zero: {} (showing {})",
                     report.visited, report.selected, report.skipped.len(), report.checked_branches, report.checked_divisions,
                     report.sat_calls, report.ticks, report.max_ticks, report.dead_edge_count, report.dead_edges.len(),
                     report.div_zero_count, report.div_zeros.len()).map_err(|e| e.to_string())?;
+                writeln!(out, "max_calls: {}; budget_exhausted: {}; calls_exhausted: {}; ticks_exhausted: {}",
+                    report.max_calls, report.budget_exhausted, report.calls_exhausted, report.ticks_exhausted)
+                    .map_err(|e| e.to_string())?;
+                writeln!(out, "per_function_ticks: {}; per_function_budget_hits: {}; skipped_trap_guards: {}; omitted branches: {}; omitted divisions: {}",
+                    report.per_function_ticks, report.per_function_budget_hits, report.skipped_trap_guards,
+                    report.omitted_branches, report.omitted_divisions).map_err(|e| e.to_string())?;
                 writeln!(out, "Lift attempts: {}/{}; prefiltered: {}{}", report.lift_attempts, report.max_lift_attempts,
                     report.prefiltered, if report.lift_limit_reached { " (attempt cap reached)" } else { "" }).map_err(|e| e.to_string())?;
                 for (start, end) in &report.boot_rodata {
@@ -407,9 +434,15 @@ struct BranchReport {
     prefiltered: usize,
     skipped: Vec<(Pc, String)>,
     max_ticks: u64,
+    per_function_ticks: u64,
+    per_function_budget_hits: usize,
+    skipped_trap_guards: usize,
     sat_calls: usize,
+    max_calls: usize,
     ticks: u64,
     budget_exhausted: bool,
+    calls_exhausted: bool,
+    ticks_exhausted: bool,
     checked_branches: usize,
     omitted_branches: usize,
     dead_edge_count: usize,
@@ -418,6 +451,107 @@ struct BranchReport {
     omitted_divisions: usize,
     div_zero_count: usize,
     div_zeros: Vec<DivZero>,
+}
+
+fn call_limit(max_functions: usize) -> usize {
+    Limits::default().max_calls.max(max_functions.saturating_mul(16)).min(16_384)
+}
+
+fn exhausted(budget: &SolverBudget) -> bool {
+    matches!(budget.remaining(), (0, _) | (_, 0..=3))
+}
+
+impl BranchReport {
+    fn charge(&mut self, calls: usize, ticks: u64) {
+        self.sat_calls += calls;
+        self.ticks = self.ticks.saturating_add(ticks);
+        self.calls_exhausted = self.sat_calls >= self.max_calls;
+        self.ticks_exhausted = self.max_ticks.saturating_sub(self.ticks) < 4;
+        self.budget_exhausted = self.calls_exhausted || self.ticks_exhausted;
+    }
+
+    // A site is checked once, after its last required query completes.
+    fn branch(&mut self, budget: &SolverBudget, conditional_only: bool, caller_ranges: bool,
+        solve: impl Fn(bool) -> Result<prune::Constancy<bool>, String>) -> Result<Option<(bool, bool)>, String> {
+        use prune::Constancy::*;
+        let mut conditional = conditional_only;
+        loop {
+            if exhausted(budget) {
+                self.conditional_truncated |= conditional || caller_ranges;
+                self.omitted_branches += 1;
+                return Ok(None);
+            }
+            if conditional { self.conditional_attempts += 1; }
+            match solve(conditional)? {
+                Constant(live) => {
+                    self.checked_branches += 1;
+                    return Ok(Some((live, conditional)));
+                }
+                Interrupted(_) => {
+                    self.conditional_truncated |= conditional || caller_ranges;
+                    self.omitted_branches += 1;
+                    return Ok(None);
+                }
+                NotEstablished if !conditional && caller_ranges => conditional = true,
+                NotEstablished => {
+                    self.checked_branches += 1;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn division(&mut self, budget: &SolverBudget, caller_ranges: bool,
+        solve: impl Fn(bool) -> Result<Verdict, String>) -> Result<Option<ir_sat::check::Witness>, String> {
+        let mut constrained = caller_ranges;
+        while !exhausted(budget) {
+            match solve(constrained)? {
+                Verdict::Witnessed(witness) => {
+                    self.checked_divisions += 1;
+                    return Ok(Some(witness));
+                }
+                Verdict::Unknown(ir_sat::path::Unknown::Budget(_)) => break,
+                Verdict::Unknown(_) | Verdict::Proved if constrained => constrained = false,
+                Verdict::Unknown(_) | Verdict::Proved => {
+                    self.checked_divisions += 1;
+                    return Ok(None);
+                }
+            }
+        }
+        self.omitted_divisions += 1;
+        Ok(None)
+    }
+}
+
+/// Guard evidence for a candidate table target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RomTableGuard {
+    GuardedByClosedCallers, GuardedLocally, ObservedCallersOnly, PossibleCallerBoundByTableGeometry,
+    UnguardedOrCallerBound,
+}
+
+ir_analysis::diagnostic_strings! { RomTableGuard {
+    GuardedByClosedCallers => "guarded_by_closed_callers",
+    GuardedLocally => "guarded_locally",
+    ObservedCallersOnly => "observed_callers_only",
+    PossibleCallerBoundByTableGeometry => "possible_caller_bound_by_table_geometry",
+    UnguardedOrCallerBound => "unguarded_or_caller_bound",
+} }
+
+#[test]
+fn rom_table_guard_wire_names() {
+    use RomTableGuard::*;
+    for tag in [
+        GuardedByClosedCallers, GuardedLocally, ObservedCallersOnly, PossibleCallerBoundByTableGeometry,
+        UnguardedOrCallerBound,
+    ] {
+        let wire = format!("\"{}\"", tag.as_str());
+        assert_eq!(serde_json::to_string(&tag).expect("serialize tag"), wire);
+        assert_eq!(serde_json::from_str::<RomTableGuard>(&wire).expect("deserialize tag"), tag);
+        assert!(serde_json::from_str::<RomTableGuard>(&format!("{{{wire}:null}}")).is_err());
+    }
+    assert!(serde_json::from_str::<RomTableGuard>(r#""unknown_tag""#).is_err());
 }
 
 #[derive(Serialize)]
@@ -433,7 +567,7 @@ struct RomTableHit {
     target_context: u32,
     target: u64,
     region: &'static str,
-    guard: &'static str,
+    guard: RomTableGuard,
     caller_bound: Option<ir_index::audit::CallerBound>,
 }
 
@@ -511,11 +645,11 @@ fn rom_tables(
                         target: decoded.pc, region,
                         caller_bound: c.caller_bound,
                         guard: if c.local_guard_upper.is_some_and(|upper| idx > upper) {
-                            "guarded_locally"
+                            RomTableGuard::GuardedLocally
                         } else if let Some(b) = c.caller_bound.filter(|b| idx > b.upper) {
-                            if !b.exact_producer { "possible_caller_bound_by_table_geometry" }
-                            else if b.callers_closed { "guarded_by_closed_callers" } else { "observed_callers_only" }
-                        } else { "unguarded_or_caller_bound" },
+                            if !b.exact_producer { RomTableGuard::PossibleCallerBoundByTableGeometry }
+                            else if b.callers_closed { RomTableGuard::GuardedByClosedCallers } else { RomTableGuard::ObservedCallersOnly }
+                        } else { RomTableGuard::UnguardedOrCallerBound },
                     });
                 }
             }
@@ -524,29 +658,50 @@ fn rom_tables(
     Ok(report)
 }
 
-fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selectors: &[String],
-    max_functions: usize, max_ticks: u64, limit: usize) -> Result<BranchReport, String> {
-    let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
+fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, request: &Request,
+    limit: usize) -> Result<BranchReport, String> {
+    let selected = request.functions.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
+    let max_functions = request.max_functions.unwrap_or(16);
+    let max_ticks = request.max_ticks.unwrap_or(2_000_000);
+    let per_function_ticks = request.per_function_ticks.unwrap_or(
+        if selected.is_empty() && max_functions > 1 { 250_000 } else { max_ticks }
+    ).min(max_ticks);
     let index = session.report_snapshot()?;
     let boot = image.image.audit_boot_ranges(&index.header)?;
     let admission = image.audit_admission(index, boot.as_ref());
     let numeric = admission.token();
     let by_entry: BTreeMap<_,_> = index.functions.iter().map(|f| (f.entry,f)).collect();
     let mut functions: Vec<_> = index.functions.iter().filter(|f| selected.is_empty() || selected.contains(&f.entry)).collect();
-    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, numeric.and_then(|token| token.callers(f)).is_none(), f.entry));
+    // A sub-budget bounds one outlier, but a prefix of large CFGs can still
+    // consume the request. Prefer short jobs within each evidence class.
+    let sweep = selected.is_empty() && max_functions > 1 && !request.divisions_only;
+    functions.sort_unstable_by_key(|f| (!f.arithmetic_candidate, numeric.and_then(|token| token.callers(f)).is_none(),
+        sweep.then_some((f.blocks, f.ops)), f.entry));
     if !selected.is_empty() && functions.len() != selected.len() { return Err("selector requires an indexed function body".into()); }
     let mut report = BranchReport { selected: functions.len(), max_functions, max_ticks,
         numeric_admitted: numeric.is_some(), numeric_rejection: admission.rejection(),
         boot_rodata: index.header.semantic_contract.boot_rodata.clone(),
-        max_lift_attempts: 4 * max_functions, ..Default::default() };
-    let budget = SolverBudget::new(Limits::default().max_calls, max_ticks);
-    let exhausted = || matches!(budget.remaining(), (0, _) | (_, 0..=3));
+        per_function_ticks, max_calls: call_limit(max_functions),
+        max_lift_attempts: if request.divisions_only { 16 } else { 4 } * max_functions, ..Default::default() };
+    report.charge(0, 0);
     let policy = prune::Budget::default();
+    // In division-only mode do not issue speculative indirect-target SAT
+    // queries while discovering bodies which may have no obligations at all.
+    let mut discovery = policy.per_site;
+    if request.divisions_only { discovery.max_calls = 0; }
+    let faults = if request.include_trap_guards { Faults::None } else {
+        match image.image {
+            Image::N64 { .. } => Faults::Mips,
+            Image::Elf(_) | Image::Pe(_) => Faults::X86,
+            Image::Real { .. } => Faults::None,
+        }
+    };
     for f in functions {
-        if exhausted() || report.visited == max_functions { break; }
+        let remaining = max_ticks.saturating_sub(report.ticks);
+        if report.budget_exhausted || report.visited == max_functions { break; }
         if f.declared_here || f.failure.is_some() || f.local_unresolved || f.unmodeled_here || f.effects.unknown_call
             || f.calls.iter().any(|c| c.kind == ir_index::EdgeKind::DirectExternal || c.kind == ir_index::EdgeKind::Direct
-                && numeric.and_then(|token| token.returns(by_entry.get(&c.target)?)).is_none())
+                && (request.divisions_only || numeric.and_then(|token| token.returns(by_entry.get(&c.target)?)).is_none()))
             || matches!(&image.image, Image::Elf(elf) if elf.linkage_stub(f.entry.1)) {
             report.prefiltered += 1;
             if !selected.is_empty() && report.skipped.len() < limit {
@@ -561,7 +716,10 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
         // matched return bounds the normal continuation, not intermediate
         // visits to this body by a callee or any of its descendants.
         let conditional_call = f.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct);
-        let settings = BoundOptions { limits: policy.per_site, private_stack: conditional_call, ..Default::default() };
+        let settings = BoundOptions { limits: discovery, private_stack: conditional_call, ..Default::default() };
+        let allowance = remaining.min(per_function_ticks);
+        let omitted_before = report.omitted_branches + report.omitted_divisions;
+        let budget = SolverBudget::new(report.max_calls - report.sat_calls, allowance);
         let entry = ir_index::GuestCodePc::resolve(image.abi(), ir_index::overlay::PcSelector {
             pc: address.pc, context: Some(address.context.0),
         })?;
@@ -593,6 +751,9 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                 })?
             };
             if let Some(open) = open { return Err(open.to_string()); }
+            let div_sites = if conditional_call { Vec::new() }
+                else { ordered_divisions(body, &subject.provenance, policy.sites, &mut report) };
+            if request.divisions_only && div_sites.is_empty() { return Ok(()); }
             let has_returns = !premises.is_empty();
             report.return_ranges.extend(premises);
             let scope = Scope::new(&subject.prepared, policy.per_site).with_solver_budget(&budget);
@@ -600,9 +761,8 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
             let callers_closed = caller_ranges.map(|c| c.callers_closed);
             let ranges = check::entry_domains(caller_ranges)?;
             let constrained = scope.with_entry_ranges(&ranges)?;
-            let candidates = ordered_branches(scope.function(), &subject.provenance, policy.sites, &mut report);
-            let div_sites = if conditional_call { Vec::new() }
-                else { ordered_divisions(scope.function(), &subject.provenance, policy.sites, &mut report) };
+            let candidates = if request.divisions_only { Vec::new() }
+                else { ordered_branches(body, &subject.provenance, policy.sites, faults, conditional_call || !ranges.is_empty(), &mut report) };
             // A closed fallback may have no obligations after re-lifting.
             // Count the inspection but never report it as a solver check.
             report.visited += 1;
@@ -611,51 +771,33 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
                 report.range_inspections.push((f.entry,closed));
             }
             for (pc, at) in candidates {
-                if exhausted() { report.omitted_branches += 1; continue; }
-                report.checked_branches += 1;
-                let unconditional = if conditional_call { None } else { prune::excluded_branch(&scope, at, &[])? };
-                let live = if let Some(live) = unconditional {
-                    report.dead_edge_count += 1;
-                    live
-                } else {
-                    if !conditional_call && ranges.is_empty() { continue; }
-                    if exhausted() { report.conditional_truncated = true; continue; }
-                    report.conditional_attempts += 1;
-                    let Some(live) = prune::excluded_branch(&constrained, at, &returns)? else { continue };
+                let Some((live, conditional)) = report.branch(&budget, conditional_call, !ranges.is_empty(), |conditional| {
+                    if conditional { prune::excluded_branch(&constrained, at, &returns) }
+                    else { prune::excluded_branch(&scope, at, &[]) }
+                })? else { continue };
+                if conditional {
                     report.conditional_edge_count += 1;
                     if report.conditional_edges.len() == limit {
                         report.conditional_omitted += 1;
                         report.conditional_truncated = true;
                         continue;
                     }
-                    live
-                };
+                } else { report.dead_edge_count += 1; }
                 let Term::BranchIf { yes, no, .. } = &scope.function().blocks[at.0 as usize].term else { unreachable!() };
                 let edge = DeadEdge { function: f.entry, block: at.0, pc, dead_condition: !live,
                     callers_closed, dead_target: if live { no.block.0 } else { yes.block.0 } };
-                if unconditional.is_none() {
+                if conditional {
                     report.conditional_edges.push(ConditionalEdge { edge, caller_ranges:!ranges.is_empty(),
                         return_ranges:has_returns, private_stack:conditional_call, normal_continuation_no_reentry:has_returns });
                 }
                 else if report.dead_edges.len() + report.div_zeros.len() < limit { report.dead_edges.push(edge); }
             }
             for (pc, at, idx, op_name, marked_div0) in div_sites {
-                if exhausted() { report.omitted_divisions += 1; continue; }
-                report.checked_divisions += 1;
-                let solve = |s: &Scope<'_, '_>| if marked_div0 {
-                    ir_sat::check::reach(s, at)
-                } else {
-                    check_division_zero(s, at, idx)
-                };
-                // Prefer a concrete observed-domain witness, but never erase
-                // an unconstrained finding merely because callers are open.
-                let verdict = if ranges.is_empty() { solve(&scope)? } else {
-                    match solve(&constrained)? {
-                        hit @ Verdict::Witnessed(_) => hit,
-                        Verdict::Unknown(_) | Verdict::Proved => solve(&scope)?,
-                    }
-                };
-                let Verdict::Witnessed(witness) = verdict else { continue; };
+                // Prefer an observed-domain witness, falling back to the full domain.
+                let Some(witness) = report.division(&budget, !ranges.is_empty(), |restricted| {
+                    let s = if restricted { &constrained } else { &scope };
+                    if marked_div0 { ir_sat::check::reach(s, at) } else { check_division_zero(s, at, idx) }
+                })? else { continue };
                 let matches_caller_ranges = caller_ranges.and_then(|c| c.matches(|r|
                     witness.registers.get(&ir_core::ast::RegId(r)).map(|v| v.low_u64())));
                 report.div_zero_count += 1;
@@ -680,10 +822,19 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, selector
             }
             Ok(())
         });
+        // The backend charges at term boundaries. Account for the actual
+        // work (even an overrun or failed lift), never the reserved allowance.
+        let (calls, ticks) = budget.work();
+        report.charge(calls, ticks);
+        // An allowance below one gate can prevent the first query. It
+        // should not turn an obligation-free lift into a budget hit.
+        if allowance == per_function_ticks && budget.remaining().1 < 4
+            && (calls != 0 || report.omitted_branches + report.omitted_divisions > omitted_before)
+        {
+            report.per_function_budget_hits += 1;
+        }
         if let Err(why) = result && report.skipped.len() < limit { report.skipped.push((f.entry, why)); }
     }
-    report.budget_exhausted = exhausted();
-    (report.sat_calls, report.ticks) = budget.work();
     Ok(report)
 }
 
@@ -995,17 +1146,60 @@ fn ordered_divisions(f: &ir_core::ast::Function, source: &ir_core::provenance::P
     sites
 }
 
+// Trap numbers are ISA-specific (e.g. 4 is a breakpoint on x86).
+#[derive(Clone, Copy)]
+enum Faults { None, Mips, X86 }
+
+impl Faults {
+    fn pure(self, b: &Block) -> bool {
+        let Term::TrapExit(reason) = b.term else { return false };
+        matches!((self, reason),
+            (Self::Mips, ir_core::ast::TrapReason::Arch(4 | 5)) |
+            (Self::X86, arch_x86::GP | arch_x86::SS))
+            && b.insts.iter().all(|i| i.op == Op::Trap(reason))
+    }
+}
+
+// A fault number alone is not evidence of a data access: e.g. x86 also
+// raises #GP for a noncanonical jump target or a privileged instruction.
+// Follow only guards from this very instruction (first byte, last byte,
+// optional vector alignment), never a successor guest instruction.
+fn memory_guard(f: &ir_core::ast::Function, source: &ir_core::provenance::Provenance,
+    faults: Faults, mut at: BlockId) -> bool {
+    let origin = |site| source.get(&site).and_then(|b| b.last()).map(|i| i.address);
+    let Some(pc) = origin(Site::Term(at)) else { return false };
+    for _ in 0..3 {
+        let Term::BranchIf { yes, no, .. } = &f.blocks[at.0 as usize].term else { break };
+        at = if faults.pure(&f.blocks[yes.block.0 as usize]) { no.block }
+            else if faults.pure(&f.blocks[no.block.0 as usize]) { yes.block }
+            else { break };
+        if f.blocks[at.0 as usize].insts.iter().enumerate().any(|(i, inst)|
+            matches!(inst.op, Op::ReadMem(_) | Op::WriteMem(_)) && origin(Site::Inst(at, i)) == Some(pc))
+        {
+            return true;
+        }
+        if origin(Site::Term(at)) != Some(pc) { break; }
+    }
+    false
+}
+
 fn ordered_branches(f: &ir_core::ast::Function, source: &ir_core::provenance::Provenance,
-    cap: usize, report: &mut BranchReport) -> Vec<(Option<Pc>, BlockId)> {
+    cap: usize, faults: Faults, has_conditional: bool, report: &mut BranchReport) -> Vec<(Option<Pc>, BlockId)> {
     let mut sites: Vec<_> = f.blocks.iter().enumerate().filter_map(|(i, b)| {
         let Term::BranchIf { yes, no, .. } = &b.term else { return None; };
-        // Exclude internal zero-divisor guard branches targeted at marked div0 blocks.
-        if marked_div0_op(&f.blocks[yes.block.0 as usize]).is_some()
-            || marked_div0_op(&f.blocks[no.block.0 as usize]).is_some()
+        let yes = &f.blocks[yes.block.0 as usize];
+        let no = &f.blocks[no.block.0 as usize];
+        // Marked guards are obligations in ordered_divisions, not skipped
+        // faults. Also retain possible unmarked guards of partial operators.
+        if marked_div0_op(yes).is_some() || marked_div0_op(no).is_some() { return None; }
+        let at = BlockId(i as u32);
+        if !matches!(faults, Faults::None) && memory_guard(f, source, faults, at)
+            && !yes.insts.iter().chain(&no.insts).any(|i| matches!(i.op,
+                Op::Binary(Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem)))
         {
+            report.skipped_trap_guards += 1;
             return None;
         }
-        let at = BlockId(i as u32);
         let pc = source.get(&Site::Term(at)).and_then(|b| b.last()).map(|inst| Pc::from(inst.address));
         Some((pc, at))
     }).collect();
@@ -1013,6 +1207,7 @@ fn ordered_branches(f: &ir_core::ast::Function, source: &ir_core::provenance::Pr
     let key = |&(pc, at): &(Option<Pc>, BlockId)| (pc.is_none(), pc, at);
     if sites.len() > cap {
         report.omitted_branches += sites.len() - cap;
+        report.conditional_truncated |= has_conditional;
         sites.select_nth_unstable_by_key(cap, key);
         sites.truncate(cap);
     }
@@ -1021,13 +1216,14 @@ fn ordered_branches(f: &ir_core::ast::Function, source: &ir_core::provenance::Pr
 }
 
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     let path = args.next().filter(|s| !s.starts_with('-')).ok_or(USAGE)?;
     let mut image = image_bytes::Options::default();
     let (mut cache, mut mode, mut format) = (None, None, None);
     let (mut max_results, mut min_callers, mut min_majority, mut max_functions, mut max_ticks) = (None, None, None, None, None);
     let (mut max_oob_indices, mut site, mut index_range) = (None, None, None);
     let mut exclude_pointers = false;
+    let (mut per_function_ticks, mut include_trap_guards, mut divisions_only) = (None, false, false);
     let mut functions = Vec::new();
     while let Some(flag) = args.next() {
         if image.take(&flag, &mut args)? { continue; }
@@ -1051,6 +1247,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--min-majority" => min_majority.replace(next()?.parse().map_err(|_| format!("invalid value for {flag}"))?).is_some(),
             "--max-functions" => max_functions.replace(next()?.parse().map_err(bad)?).is_some(),
             "--max-ticks" => max_ticks.replace(next()?.parse().map_err(bad)?).is_some(),
+            "--per-function-ticks" => per_function_ticks.replace(next()?.parse().map_err(bad)?).is_some(),
+            "--include-trap-guards" => std::mem::replace(&mut include_trap_guards, true),
+            "--divisions-only" => std::mem::replace(&mut divisions_only, true),
             "--max-oob-indices" => max_oob_indices.replace(next()?.parse().map_err(bad)?).is_some(),
             "--site" => site.replace(next()?).is_some(),
             "--index-range" => index_range.replace(next()?).is_some(),
@@ -1059,6 +1258,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         if repeated { return Err(format!("repeated or conflicting {flag}")); }
     }
     let request = Request { mode: mode.ok_or(USAGE)?, format: format.unwrap_or_default(), max_results,
+        per_function_ticks, include_trap_guards, divisions_only,
         min_majority, min_callers, exclude_pointers, functions, max_functions, max_ticks, max_oob_indices, site, index_range };
     request.validate()?;
     if matches!(request.mode, Mode::OutlierCallers | Mode::BlastRadius) && image.is_set() {
@@ -1122,8 +1322,99 @@ fn branch_allowance_prefers_machine_order_to_link_order() {
         source.insert(Site::Term(BlockId(i)), [SourceInst { address, bytes: Box::default() }].into());
     }
     let mut report = BranchReport::default();
-    let sites = ordered_branches(&f, &source, 16, &mut report);
+    let sites = ordered_branches(&f, &source, 16, Faults::Mips, true, &mut report);
     assert_eq!(report.omitted_branches, 2);
+    assert!(report.conditional_truncated);
     assert_eq!(sites.iter().map(|(_, b)| b.0).collect::<Vec<_>>(),
         [17,15,16,13,14,11,12,9,10,7,8,5,6,3,4,1]);
+}
+
+#[test]
+fn marked_zero_divisor_is_not_a_skipped_guard() -> Result<(), String> {
+    let source = ir_core::provenance::Provenance::new();
+    let mut f = ir_core::text::parse("fn @f(%x:bv1) -> () {
+        entry: br_if %x, fault, normal
+        fault: trap_exit[4]
+        normal: ret }")?;
+    f.blocks[1].insts.push(Inst {
+        results: vec![Binding { id: ValueId(1), width: Width::B8 }],
+        op: Op::ReadInput(AUDIT_DIV0_UDIV, Width::B8),
+        args: vec![],
+    });
+    let mut report = BranchReport::default();
+    assert!(ordered_branches(&f, &source, 16, Faults::Mips, false, &mut report).is_empty());
+    assert_eq!(report.skipped_trap_guards, 0);
+    assert_eq!(ordered_divisions(&f, &source, 16, &mut report), [(None, BlockId(1), 0, "udiv", true)]);
+    Ok(())
+}
+
+#[test]
+fn call_limited_sweep_reports_its_stop_even_with_ticks_left() {
+    let mut report = BranchReport { max_ticks: 2_000_000, max_calls: call_limit(128), ..Default::default() };
+    for _ in 0..128 { report.charge(16, 100); }
+    assert!(report.budget_exhausted && report.calls_exhausted && !report.ticks_exhausted);
+    assert_eq!(report.sat_calls, report.max_calls);
+    assert!(report.max_calls > Limits::default().max_calls);
+}
+
+#[test]
+fn budget_interruptions_are_not_completed_obligations() -> Result<(), String> {
+    use ir_sat::path::{Budget, Unknown};
+    let mut report = BranchReport::default();
+    let budget = SolverBudget::new(1, 4);
+    report.division(&budget, false, |_| Ok(Verdict::Unknown(Unknown::Budget(Budget::Ticks))))?;
+    report.branch(&budget, false, false, |_| Ok(prune::Constancy::Interrupted(Budget::Calls)))?;
+    report.branch(&SolverBudget::new(0, 1000), true, false, |_| panic!("no calls left"))?;
+    assert_eq!((report.checked_divisions, report.checked_branches), (0, 0));
+    assert_eq!((report.omitted_divisions, report.omitted_branches), (1, 2));
+    assert!(report.conditional_truncated);
+    Ok(())
+}
+
+#[test]
+fn noncanonical_jump_target_is_not_a_memory_guard() -> Result<(), String> {
+    let f = ir_core::text::parse("fn @f(%x:bv1) -> () {
+        entry: br_if %x, bad_target, fallthrough
+        bad_target: trap_exit[2]
+        fallthrough: indirect_jump 0:bv32, 4096:bv64 }")?;
+    let mut report = BranchReport::default();
+    let mut source = ir_core::provenance::Provenance::new();
+    let bundle: ir_core::provenance::Bundle = [ir_core::provenance::SourceInst {
+        address: Address::from(Pc(0, 4094)), bytes: Box::default(),
+    }].into();
+    for i in 0..3 { source.insert(Site::Term(BlockId(i)), bundle.clone()); }
+    assert_eq!(ordered_branches(&f, &source, 16, Faults::X86, false, &mut report).len(), 1);
+    assert_eq!(report.skipped_trap_guards, 0);
+    Ok(())
+}
+
+#[test]
+fn only_pure_memory_fault_arms_are_filtered() -> Result<(), String> {
+    let mut source = ir_core::provenance::Provenance::new();
+    let bundle: ir_core::provenance::Bundle = [ir_core::provenance::SourceInst {
+        address: Address::from(Pc(0, 4096)), bytes: Box::default(),
+    }].into();
+    source.insert(Site::Term(BlockId(0)), bundle.clone());
+    source.insert(Site::Inst(BlockId(2), 0), bundle);
+    for (before, normal, skipped) in [
+        ("", "", true),
+        ("write_reg[1, bv8] 1:bv8", "", false),
+        ("write_mem[bv8, le, align=1] 16:bv32, 1:bv8", "", false),
+        ("", "%q:bv8 = urem 3:bv8, %x", false),
+    ] {
+        let f = ir_core::text::parse(&format!("fn @f(%x:bv8) -> () {{
+            entry: %z:bv1 = eq %x, 0:bv8
+            br_if %z, fault, normal
+            fault: {before}
+            trap_exit[4]
+            normal: %load:bv32 = read_mem[bv32, le, align=4] 16:bv32
+            {normal}
+            ret }}"))?;
+        let mut report = BranchReport::default();
+        assert_eq!(ordered_branches(&f, &source, 16, Faults::Mips, false, &mut report).is_empty(), skipped);
+        assert_eq!(report.skipped_trap_guards, usize::from(skipped));
+        assert_eq!(ordered_branches(&f, &source, 16, Faults::None, false, &mut report).len(), 1);
+        assert_eq!(ordered_branches(&f, &source, 16, Faults::X86, false, &mut report).len(), 1);
+    }
+    Ok(())
 }

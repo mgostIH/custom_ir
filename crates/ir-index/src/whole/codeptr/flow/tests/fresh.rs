@@ -19,7 +19,7 @@ fn proof_crossing(program: &str, source: Source, helper: Option<&str>, preserves
     Ok(analyze(at(10), &f, &body, abi, FrameContract::AbiPrivateLocals,
         &flow::fresh::Environment { regions: &[], method: &|_, _| None, buffer: &|_| false, preservation: &|_, _| None },
         |entry| (entry == at(1)).then(|| source.clone()), preserves,
-        |entry| helper.as_ref().filter(|_| entry == at(2)).map(|(body, f)| (body, f.clone())).ok_or("load_failed")))
+        |entry| helper.as_ref().filter(|_| entry == at(2)).map(|(body, f)| (body, f.clone())).ok_or(FactoryRejection::LoadFailed)))
 }
 
 fn birth() -> Source {
@@ -126,9 +126,9 @@ fn virtual_init_and_buffer_publication_require_intact_fresh_slots() -> Result<()
             &env, |a| (a == at(1)).then(birth), |_, _| false, |a| {
                 let (body, text) = match a.pc {
                     2 => (&helper, init.as_str()), 4 => (&disjoint, after), 5 => (&alias, reload),
-                    _ => return Err("load_failed"),
+                    _ => return Err(FactoryRejection::LoadFailed),
                 };
-                Ok((body, function(text).map_err(|_| "parse")?))
+                Ok((body, function(text).map_err(|_| FactoryRejection::LoadFailed)?))
             });
         assert_eq!(verified.returned.is_some(), allowed, "{program}");
         if allowed && off == 0 && suffix.is_empty() {
@@ -137,7 +137,7 @@ fn virtual_init_and_buffer_publication_require_intact_fresh_slots() -> Result<()
                 let caller = local_abi(at(10), &changed, abi)?.flow.expect("factory");
                 let failed = analyze(at(10), &function(&changed)?, &caller, abi, FrameContract::AbiPrivateLocals,
                     &env, |a| (a == at(1)).then(birth), |_, _| false, |a|
-                        (a == at(2)).then_some((&helper, function(&init).map_err(|_| "parse")?)).ok_or("load_failed"));
+                        (a == at(2)).then_some((&helper, function(&init).map_err(|_| FactoryRejection::LoadFailed)?)).ok_or(FactoryRejection::LoadFailed));
                 assert!(failed.returned.is_none());
                 assert!(failed.reads.contains_key(&caller.dispatches[&BlockId(1)].table));
             }
@@ -356,7 +356,7 @@ fn symbolic_forwarding_excludes_only_its_own_concrete_failure() -> Result<(), St
     let result = proof(&mixed, birth(), None)?;
     assert!(result.forwarded.is_some());
     let [(id, failure)] = result.rejected_births.as_slice() else { panic!("{:?}", result.rejected_births) };
-    assert_eq!((*id, failure.reason), (BlockId(0), "escape"));
+    assert_eq!((*id, failure.reason), (BlockId(0), FactoryRejection::Escape));
     Ok(())
 }
 
@@ -576,8 +576,8 @@ fn earlier_escape_and_returned_generation_have_independent_rejections() -> Resul
 #[test]
 fn fresh_walk_distinguishes_work_depth_and_helper_visits() -> Result<(), String> {
     let program = format!("{ALLOCATE}\nwrite_reg[1, bv64] %p\ncall 0:bv32, 2:bv64, done\ndone: ret");
-    for (helper, expected) in [("call 0:bv32, 2:bv64, done\ndone: ret", "call_depth"),
-        ("jump cycle\ncycle: %c: bv1 = read_reg[19, bv1]\nbr_if %c, cycle, done\ndone: ret", "visit_limit")] {
+    for (helper, expected) in [("call 0:bv32, 2:bv64, done\ndone: ret", FactoryRejection::Budget(BudgetKind::CallDepth)),
+        ("jump cycle\ncycle: %c: bv1 = read_reg[19, bv1]\nbr_if %c, cycle, done\ndone: ret", FactoryRejection::VisitLimit)] {
         let failure = proof(&program, birth(), Some(helper))?.rejection.expect("helper budget");
         assert_eq!((failure.owner, failure.reason), (at(2), expected));
     }
@@ -585,17 +585,17 @@ fn fresh_walk_distinguishes_work_depth_and_helper_visits() -> Result<(), String>
     let mut f = parse(&format!("fn @factory() -> () {{ entry: {ALLOCATE}\nwrite_reg[0, bv64] %p\nret }}"))?;
     let insts = &mut f.blocks[1].insts;
     insts.resize(32768, insts[1].clone());
-    let body = flow::collect(&f, abi, FrameContract::AbiPrivateLocals, &Provenance::new(), &|_, _| None).map_err(str::to_owned)?;
+    let body = flow::collect(&f, abi, FrameContract::AbiPrivateLocals, &Provenance::new(), &|_, _| None).map_err(|e| e.to_string())?;
     let facts = analyze(at(10), &f, &body, abi, FrameContract::AbiPrivateLocals,
         &flow::fresh::Environment { regions: &[], method: &|_, _| None, buffer: &|_| false, preservation: &|_, _| None },
-        |entry| (entry == at(1)).then(birth), |_, _| false, |_| Err("unexpected load"));
-    assert_eq!(facts.rejection.expect("walk budget").reason, "walk_work");
+        |entry| (entry == at(1)).then(birth), |_, _| false, |_| Err(FactoryRejection::LoadFailed));
+    assert_eq!(facts.rejection.expect("walk budget").reason, FactoryRejection::WalkWork);
     Ok(())
 }
 
 #[test]
 fn failed_factory_reports_first_spill_or_escape_before_result_checks() -> Result<(), String> {
-    for (store, delta, reason) in [("%home", 8, "positive_home_spill"), ("%home", 48, "outside_frame"), ("0x5000:bv64", 8, "escape")] {
+    for (store, delta, reason) in [("%home", 8, FactoryRejection::PositiveHomeSpill), ("%home", 48, FactoryRejection::OutsideFrame), ("0x5000:bv64", 8, FactoryRejection::Escape)] {
         // The allocator's own home is below entry SP, disjoint from this spill.
         let program = format!("%sp: bv64 = read_reg[4, bv64]\n%frame: bv64 = sub %sp, 48:bv64\nwrite_reg[4, bv64] %frame
             {ALLOCATE}\n{STAMP}\n%home: bv64 = add %sp, {delta}:bv64\nwrite_mem[bv64, le, align=1] {store}, %p\nret");
@@ -617,7 +617,7 @@ fn literal_null_exit_does_not_mask_escape_on_the_other_arm() -> Result<(), Strin
       empty: write_reg[0, bv64] 0:bv64
         ret");
     let failure = proof(&program, birth(), None)?.rejection.expect("rejected export");
-    assert_eq!((failure.reason, failure.at), ("escape", At { block: BlockId(2), index: 0 }));
+    assert_eq!((failure.reason, failure.at), (FactoryRejection::Escape, At { block: BlockId(2), index: 0 }));
     Ok(())
 }
 
@@ -645,10 +645,10 @@ fn private_spill_requires_exact_isolation_across_all_callee_paths() -> Result<()
     let stamp = proof(&export, birth(), Some(safe))?.returned.and_then(|o| o.stamps.first().map(|s| s.0)).expect("export");
     assert!(stamp.stack_frame && stamp.open_call_preservation);
     let exposed = program.replace("call 0:bv32, 2:", "write_reg[1, bv64] %cell\ncall 0:bv32, 2:");
-    assert_eq!(proof(&exposed, birth(), Some(safe))?.rejection.expect("live spill").reason, "exposed");
+    assert_eq!(proof(&exposed, birth(), Some(safe))?.rejection.expect("live spill").reason, FactoryRejection::Exposed);
     let read = "%sp: bv64 = read_reg[4, bv64]\n%arg: bv64 = add %sp, 48:bv64\n%x: bv64 = read_mem[bv64, le, align=1] %arg\nret";
     let failed = proof(&program, birth(), Some(read))?.rejection.expect("nested argument read");
-    assert_eq!((failed.owner, failed.at.index, failed.reason), (at(2), 2, "hidden_home"));
+    assert_eq!((failed.owner, failed.at.index, failed.reason), (at(2), 2, FactoryRejection::HiddenHome));
     for (p, h) in [(&program, None), (&program, Some(read)), (&exposed, Some(safe)),
         (&program.replace("16:bv64", "40:bv64"), Some(safe)),
         (&program.replace("after:", "after: write_mem[bv8, le, align=1] %cell, 0:bv8"), Some(safe))] {
@@ -693,8 +693,8 @@ fn nested_direct_borrow_propagates_aliases_and_vetoes_publication() -> Result<()
         let result = analyze(at(10), &function(&program)?, &caller, abi, FrameContract::AbiPrivateLocals,
             &flow::fresh::Environment { regions: &[], method: &|_, _| None, buffer: &|_| false, preservation: &|_, _| None },
             |entry| (entry == at(1)).then_some(birth()), |_, _| false, |entry| {
-                if entry == at(2) { Ok((&outer, function(middle).map_err(|_| "parse")?)) }
-                else if entry == at(3) { Ok((&inner, function(&leaf).map_err(|_| "parse")?)) } else { Err("load_failed") }
+                if entry == at(2) { Ok((&outer, function(middle).map_err(|_| FactoryRejection::LoadFailed)?)) }
+                else if entry == at(3) { Ok((&inner, function(&leaf).map_err(|_| FactoryRejection::LoadFailed)?)) } else { Err(FactoryRejection::LoadFailed) }
             });
         assert_eq!(result.returned.and_then(|o| o.stamps.first().map(|s| s.0)).map(|s| s.writer), expected.then_some(at(3).into()));
     }

@@ -1,4 +1,5 @@
 //! Image-bound runtime witnesses. Neither a missing edge nor a recorded range is a proof.
+use crate::IndirectReason;
 use std::{
     collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path,
 };
@@ -59,7 +60,7 @@ impl CallFacts {
             if site.source != source || site.origin != crate::SiteOrigin::Constant { return true; }
             if folds == crate::whole::MAX_FUNCTION_EDGES {
                 return site.completeness != crate::Completeness::Open || !site.targets.is_empty()
-                    || site.evidence.derivation.is_some() || site.reason.as_deref() != Some("target_budget_capped");
+                    || site.evidence.derivation.is_some() || site.reason != Some(IndirectReason::TargetBudgetCapped);
             }
             folds += 1;
             site.evidence.derivation != Some(crate::TargetDerivation::FoldedCall) || site.targets != [target]

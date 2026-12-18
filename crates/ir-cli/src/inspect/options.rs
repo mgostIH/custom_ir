@@ -7,6 +7,7 @@ use ir_core::ast::ContextId;
 use super::executable::Kind;
 use super::{slice_view, specialize_view};
 use crate::format::Format;
+use crate::image_bytes::{self, RealPath};
 
 pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|thumb|x86] | --real [PATH] | --rom PATH | --elf PATH | --pe PATH | --n64 PATH | --hardware TRACE...]
   --help                        Print this help; -- ends option parsing after a source selector
@@ -170,8 +171,7 @@ impl Options {
 
 pub(super) enum Source {
     Fixture(Option<String>),
-    RealPath(PathBuf),
-    Real,
+    Real(RealPath),
     Rom(PathBuf),
     Executable(Kind, PathBuf),
     Hardware { traces: Vec<PathBuf> },
@@ -217,7 +217,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         let arg = if arg == "-h" { "--help".to_owned() } else { arg };
         unique.check(&arg, true)?;
         let mut value = || {
-            if args.peek().is_none_or(|next| next.starts_with("--")) {
+            if args.peek().is_none_or(|next| !image_bytes::is_value(next)) {
                 return Err(format!("{arg} requires a value"));
             }
             Ok(args.next().expect("peeked argument"))
@@ -279,7 +279,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 options.links.push((name.to_owned(), path.into()));
             }
             "--index" => options.index_file = Some(value()?.into()),
-            "--checkout" => options.checkout = Some(value()?.into()),
+            "--checkout" => options.checkout = Some(image_bytes::checkout_path(&mut args)?.into()),
             "--emit-ir" => options.emit_ir = true,
             "--export-ir" => options.export_ir = Some(value()?.into()),
             "--slice" => options.slices.push(value()?),
@@ -444,11 +444,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             if options.mode.is_some() && !has_queries {
                 return Err("--arm or --thumb with --real requires --entry or --symbol".into());
             }
-            match values.next() {
-                Some(path) if options.checkout.is_none() => Source::RealPath(path.into()),
-                Some(_) => return Err("--real PATH and --checkout are mutually exclusive".into()),
-                None => Source::Real,
-            }
+            let direct = values.next().map(|path| image_bytes::nonempty_path("--real", path)).transpose()?;
+            Source::Real(RealPath::new(direct.map(PathBuf::from), options.checkout.take())?)
         }
         Some("--rom") => {
             if !options.symbols.is_empty() && !(options.project.is_some() && options.directional_or_specialized()) {
@@ -488,13 +485,13 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.export_ir.is_some() && (options.emit_ir || options.assume_aligned_loads || options.use_summaries || options.format != Format::Text || !options.slices.is_empty()
         || options.index.index_out.is_some() || match &source {
-            Source::Real | Source::RealPath(_) | Source::Rom(_) | Source::Executable(..) => options.entries.len() + options.symbols.len() != 1,
+            Source::Real(_) | Source::Rom(_) | Source::Executable(..) => options.entries.len() + options.symbols.len() != 1,
             Source::Fixture(mode) => mode.is_none(),
             Source::Hardware { .. } | Source::Help => true,
         }) {
         return Err("--export-ir requires one selected root or one fixture architecture and no other report".into());
     }
-    if options.checkout.is_some() && !matches!(source, Source::Real | Source::Hardware { .. }) {
+    if options.checkout.is_some() && !matches!(source, Source::Hardware { .. }) {
         return Err("--checkout selects the cartridge image directory for --real or --hardware".into());
     }
     Ok((source, options))

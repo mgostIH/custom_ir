@@ -205,19 +205,19 @@ fn unknown_causes_deduplicate_cycles_diamonds_and_overlapping_roots() -> Result<
     {
         index.functions[from].calls.push(CallEdge { target: pcs[to], source: Pc(0, pcs[from].1 + site), kind, reads: None, location: None, args: Vec::new() });
     }
-    let site = |complete, reason: &str| IndirectRecord { block: None, source: None, kind: SiteKind::ComputedCall,
-        origin: SiteOrigin::Unclassified, completeness: complete, location: None, reason: Some(reason.into()),
+    let site = |complete, reason: IndirectReason| IndirectRecord { block: None, source: None, kind: SiteKind::ComputedCall,
+        origin: SiteOrigin::Unclassified, completeness: complete, location: None, reason: Some(reason),
         targets: Vec::new(), evidence: IndirectEvidence::default() };
-    index.functions[0].indirect_sites = Some(vec![site(Completeness::Open, "unresolved_a"),
-        site(Completeness::Exhaustive, "closed_only"), site(Completeness::Corroborated, "unresolved_a")]);
+    index.functions[0].indirect_sites = Some(vec![site(Completeness::Open, IndirectReason::UnclassifiedOrigin),
+        site(Completeness::Exhaustive, IndirectReason::CandidatesNotExhaustive), site(Completeness::Corroborated, IndirectReason::UnclassifiedOrigin)]);
     let report = query(&index, "--unknown-causes", None)?;
     for line in ["Unknown writes: 4 blocked functions (0 whose analysis failed, 1 unattributed)", "non_affine_address: 3 distinct consumers",
         "unresolved_transfer: 1 distinct consumers", "left@0x200/ctx0: non_affine_address (3 consumers)",
-        "right@0x300/ctx0: non_affine_address (3 consumers)", "unresolved_a: 2 sites"]
+        "right@0x300/ctx0: non_affine_address (3 consumers)", "unclassified_origin: 2 sites"]
     {
         assert!(report.contains(line), "missing {line:?}: {report}");
     }
-    assert!(!report.contains("closed_only"), "{report}");
+    assert!(!report.contains("candidates_not_exhaustive"), "{report}");
     Ok(())
 }
 
@@ -1358,7 +1358,7 @@ fn indirect_tables_never_cross_product_partial_dispatch_evidence() -> Result<(),
     let secondary = run(4, None, 8, Some(16), vec![a], vec![writer(0x1008, a)]);
     let mut rejected = run(5, None, 8, None, vec![], vec![]);
     rejected.completeness = Completeness::Open;
-    rejected.reason = Some("target_budget_capped".into());
+    rejected.reason = Some(IndirectReason::TargetBudgetCapped);
     rejected.evidence.target_set_incomplete = true;
     f.indirect_sites = Some(vec![partial, jump, flow, linked, secondary, rejected]);
     f.calls = vec![
@@ -1867,7 +1867,7 @@ fn optional_flow_diagnostics_never_evict_parameter_fields() {
     let site = IndirectRecord { block: Some(0), source: Some(f.entry), kind: SiteKind::ComputedCall,
         origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
         reason: None, targets: vec![], evidence: Default::default() };
-    let loss = FlowLoss::limited(&site, f.entry, "work");
+    let loss = FlowLoss::limited(&site, f.entry, crate::BudgetKind::Work);
     f.flow_losses.push(loss.clone());
     f.name = "x".repeat(MAX_RECORD_BYTES - 1 - record_bytes(&f).expect("row"));
     f.diagnostics.push("factory-reject bb0 fresh escape".into());
@@ -2077,7 +2077,7 @@ fn site_inventory_stats_fall_back_to_edges_for_uninventoried_functions() -> Resu
     caller.indirect_sites = Some(vec![
         IndirectRecord { block: Some(0), source: Some(Pc(0, 0x100)), kind: SiteKind::TrampolineCall,
             origin: SiteOrigin::Field, completeness: Completeness::Open, location: Some(0x3020),
-            reason: Some("no_admitted_stored_code_pointers".into()), targets: Vec::new(), evidence: Default::default() },
+            reason: Some(IndirectReason::NoAdmittedStoredCodePointers), targets: Vec::new(), evidence: Default::default() },
         IndirectRecord { block: Some(1), source: None, kind: SiteKind::IndirectJump,
             origin: SiteOrigin::Unclassified, completeness: Completeness::Exhaustive, location: None,
             reason: None, targets: vec![Pc(0, 0x104)], evidence: Default::default() },
@@ -2851,7 +2851,7 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
     reader.blocks = 2;
     reader.indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: Some(Pc(1, 0x304)), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
-        completeness: Completeness::Corroborated, location: Some(0x500), reason: Some("candidates_not_exhaustive".into()),
+        completeness: Completeness::Corroborated, location: Some(0x500), reason: Some(IndirectReason::CandidatesNotExhaustive),
         targets: vec![Pc(1, 0x200)],
         evidence: IndirectEvidence { conditions: CodePtrConditions { declared_body: true, ..Default::default() }, ..Default::default() },
     }]);
@@ -3036,7 +3036,7 @@ fn local_fresh_witness_requires_one_sourced_matching_writer_and_an_aligned_slot(
         stride: 0, count: Some(1), target: Pc(1, 0x300), parameter: None, conditions };
     caller.indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: Some(caller.entry), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
-        completeness: Completeness::Corroborated, location: None, reason: Some("fresh_object_declared_contract".into()),
+        completeness: Completeness::Corroborated, location: None, reason: Some(IndirectReason::FreshObjectDeclaredContract),
         targets: vec![writer.target], evidence: IndirectEvidence { conditions, writers: vec![writer],
             slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }),
             fresh: Some(ir_analysis::memory::Freshness { allocator, bits: 32, register: 0, min_bytes: 8,

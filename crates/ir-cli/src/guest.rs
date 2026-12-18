@@ -11,8 +11,6 @@ const INPUT: &str = "choose one guest image: --elf FILE, --pe FILE, --real [DIR]
 #[derive(Default)]
 pub(super) struct Input {
     image: image_bytes::Options,
-    real: bool,
-    checkout: Option<String>,
     project: Option<String>,
     target: Option<String>,
     entry: Option<ir_index::overlay::PcSelector>,
@@ -42,15 +40,7 @@ impl Input {
     }
 
     pub(super) fn take(&mut self, flag: &str, args: &mut Peekable<impl Iterator<Item = String>>) -> Result<bool, String> {
-        let optional_path = |args: &mut Peekable<_>| {
-            if args.peek().is_some_and(|s: &String| !s.starts_with("--")) { args.next() } else { None }
-        };
         match flag {
-            "--real" => {
-                if std::mem::replace(&mut self.real, true) { return Err("repeated --real".into()); }
-                if let Some(path) = optional_path(args) { assign(&mut self.checkout, path, flag)?; }
-            }
-            "--checkout" => assign(&mut self.checkout, value(flag, args)?, flag)?,
             "--project" => assign(&mut self.project, value(flag, args)?, flag)?,
             "--symbol" => self.set_target(value(flag, args)?)?,
             "--entry" => {
@@ -75,18 +65,13 @@ impl Input {
     }
 
     pub(super) fn index_only(&self) -> Option<(Option<&str>, TextFormat)> {
-        (!self.real && self.checkout.is_none() && !self.image.is_set() && self.project.is_none())
+        (!self.image.is_set() && self.project.is_none())
             .then_some((self.target.as_deref(), self.format))
     }
 
-    pub(super) fn run<T>(mut self,
+    pub(super) fn run<T>(self,
         f: impl FnOnce(&BoundImage<'_, '_>, Option<Target<'_>>, BoundOptions, TextFormat) -> Result<T, String>,
     ) -> Result<T, String> {
-        if self.checkout.is_some() && !self.real { return Err("--checkout requires --real".into()); }
-        if self.real {
-            let path = gba_image::checkout(self.checkout.map(Into::into))?;
-            self.image.take("--real", &mut [path.into_os_string().into_string().map_err(|_| "non-UTF-8 image path")?].into_iter())?;
-        }
         let (image, source) = self.image.load_for_project(self.project.is_some())?;
         with_image(&image.ok_or(INPUT)?, source, self.project.as_deref().map(Path::new), |bound| {
             let entry = self.entry.map(|pc| ir_index::GuestSite::resolve(bound.abi(), pc)).transpose()?;

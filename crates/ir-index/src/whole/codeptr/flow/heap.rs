@@ -417,7 +417,7 @@ impl World<'_, '_, '_> {
         let callee = self.bodies[&d.owner].0.blocks[block.0 as usize].callee?;
         let (body, row) = self.bodies[&callee];
         if row.unmodeled_here || row.effects_mode.is_some() { return Some(()); }
-        if d.depth >= MAX_CALLS { return work.limit("call_depth", &d, At::end(block)); }
+        if d.depth >= MAX_CALLS { return work.limit(BudgetKind::CallDepth, &d, At::end(block)); }
         d.bindings[d.depth] = Some((d.owner, block));
         d.depth += 1;
         d.owner = callee;

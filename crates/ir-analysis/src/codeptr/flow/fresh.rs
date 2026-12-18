@@ -53,7 +53,7 @@ pub enum Source {
 pub struct Rejection {
     pub owner: Address,
     pub at: At,
-    pub reason: &'static str,
+    pub reason: FactoryRejection,
     pub callee: Option<Address>,
 }
 
@@ -179,7 +179,7 @@ struct Walk<'a, 'e> {
 }
 
 impl Walk<'_, '_> {
-    fn reject<T>(&self, reason: &'static str, callee: Option<Address>) -> Option<T> {
+    fn reject<T>(&self, reason: FactoryRejection, callee: Option<Address>) -> Option<T> {
         if self.rejection.get().is_none() {
             self.rejection.set(Some(Rejection { owner: self.owner, at: self.point, reason, callee }));
         }
@@ -213,8 +213,8 @@ impl Walk<'_, '_> {
     fn disjoint(&self, address: &Operand, width: Width, state: &State) -> Option<()> {
         if !self.hidden && state.spill.is_none() { return Some(()); }
         let region = self.cell(address, width)?;
-        if self.hidden && region.end() > i64::from(self.trace.abi.call_return_stack_adjust) { return self.reject("hidden_home", None); }
-        if state.spill.is_some_and(|(slot, _)| slot.overlaps(region)) { return self.reject("spill_overlap", None); }
+        if self.hidden && region.end() > i64::from(self.trace.abi.call_return_stack_adjust) { return self.reject(FactoryRejection::HiddenHome, None); }
+        if state.spill.is_some_and(|(slot, _)| slot.overlaps(region)) { return self.reject(FactoryRejection::SpillOverlap, None); }
         Some(())
     }
 
@@ -363,7 +363,7 @@ impl Walk<'_, '_> {
         let width = self.trace.abi.pointer_width;
         let b = &self.trace.f.blocks[id.0 as usize];
         state.method = None;
-        self.work = self.work.checked_sub(1 + b.insts.len()).or_else(|| self.reject("walk_work", None))?;
+        self.work = self.work.checked_sub(1 + b.insts.len()).or_else(|| self.reject(FactoryRejection::WalkWork, None))?;
         for (index, inst) in b.insts.iter().enumerate() {
             let at = At { block: id, index };
             self.point = at;
@@ -395,13 +395,13 @@ impl Walk<'_, '_> {
                             self.cell(&inst.args[0], width)
                         };
                         let Some(cell) = cell else {
-                            if alias != Value::Pointer(0) || self.hidden || state.spill.is_some() { return self.reject("escape", None); }
-                            self.publish(state, at).or_else(|| self.reject("escape", None))?;
+                            if alias != Value::Pointer(0) || self.hidden || state.spill.is_some() { return self.reject(FactoryRejection::Escape, None); }
+                            self.publish(state, at).or_else(|| self.reject(FactoryRejection::Escape, None))?;
                             continue;
                         };
                         self.private_cell(at, cell)?;
-                        if cell.end() > 0 { return self.reject("positive_home_spill", None); }
-                        if state.spill.is_some_and(|(prev, _)| prev != cell) { return self.reject("multiple_spills", None); }
+                        if cell.end() > 0 { return self.reject(FactoryRejection::PositiveHomeSpill, None); }
+                        if state.spill.is_some_and(|(prev, _)| prev != cell) { return self.reject(FactoryRejection::MultipleSpills, None); }
                         state.object.include(Conditions { stack_frame: true, ..Default::default() });
                         state.spill = Some((cell, alias));
                     } else if let Some(slot) = state.slot {
@@ -488,7 +488,7 @@ impl Walk<'_, '_> {
 #[allow(clippy::too_many_arguments)]
 pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, frame: FrameContract,
     env: &Environment<'_>, source: impl Fn(Address) -> Option<Source>, preserves: impl Fn(Address, RegId) -> bool,
-    mut load: impl FnMut(Address) -> Result<(&'a Body, Function), &'static str>) -> Certificates {
+    mut load: impl FnMut(Address) -> Result<(&'a Body, Function), FactoryRejection>) -> Certificates {
     let mut out = Certificates::default();
     if f.blocks.len() != body.blocks.len() || f.blocks.len() > 512 { return out; }
     let trace = Local { f, abi, defs: definitions(f), pred: Vec::new(), params: OnceCell::new() };
@@ -518,7 +518,7 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             out.rejected_births.push((previous, failure));
         }
         if body.frame_conditions.open_call_preservation {
-            walk.reject::<()>("conditional_frame", Some(callee));
+            walk.reject::<()>(FactoryRejection::ConditionalFrame, Some(callee));
             continue;
         }
         if !matches!(birth, Source::Factory(_)) && let Some(mut summary) = forward::prove(&walk.trace, body, id, callee, birth.clone(), &preserves) {
@@ -527,22 +527,22 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             out.forwarded = Some(summary);
             forwarded_birth = Some(id);
         }
-        if repeated.contains(&n) { walk.reject::<()>("repeated_birth", Some(callee)); continue; }
+        if repeated.contains(&n) { walk.reject::<()>(FactoryRejection::RepeatedBirth, Some(callee)); continue; }
         if matches!(birth, Source::Declared(Allocation::AlignedOut { .. })) && walk.recover_stack().is_none() {
-            walk.reject::<()>("no_sp_base", Some(callee));
+            walk.reject::<()>(FactoryRejection::NoSpBase, Some(callee));
             continue;
         }
-        let Some(state) = walk.start(id, callee, birth) else { walk.reject::<()>("forward_failed", Some(callee)); continue };
+        let Some(state) = walk.start(id, callee, birth) else { walk.reject::<()>(FactoryRejection::ForwardFailed, Some(callee)); continue };
         let birth_id = id;
         let mut paths = vec![(id, continuation, state)];
         while let Some((prev, edge, mut state)) = paths.pop() {
             let id = edge.block;
             let b = &f.blocks[id.0 as usize];
             walk.point = At::end(id);
-            if repeated.contains(&(id.0 as usize)) { walk.reject::<()>("loop_carried", None); continue; }
-            let Some(join) = join::enter(f, body, abi, prev, edge, &mut state) else { walk.reject::<()>("join_failed", None); continue };
+            if repeated.contains(&(id.0 as usize)) { walk.reject::<()>(FactoryRejection::LoopCarried, None); continue; }
+            let Some(join) = join::enter(f, body, abi, prev, edge, &mut state) else { walk.reject::<()>(FactoryRejection::JoinFailed, None); continue };
             if !matches!(join, join::Join::Continue) { state.success = false; }
-            if walk.block(id, &mut state, Some(&mut out)).is_none() { walk.reject::<()>("unsupported_use", None); continue; }
+            if walk.block(id, &mut state, Some(&mut out)).is_none() { walk.reject::<()>(FactoryRejection::UnsupportedUse, None); continue; }
             walk.point = At::end(id);
             if let join::Join::NonNull(next) = join {
                 state.success = true;
@@ -552,7 +552,7 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             if body.exits.contains(&id) {
                 let Some(&reg) = abi.results.first() else { continue };
                 if state.slot.is_some() || state.spill.is_some() || state.registers.get(&reg) != Some(&Value::Pointer(0)) {
-                    if !null_exit(id, reg.0) { walk.reject::<()>("return_alias", None); }
+                    if !null_exit(id, reg.0) { walk.reject::<()>(FactoryRejection::ReturnAlias, None); }
                     continue;
                 }
                 let mut object = state.object;
@@ -568,7 +568,7 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
             match &b.term {
                 Term::Call { continuation, .. } => {
                     if walk.call(id, &mut state, 0, &mut load).is_some() { paths.push((id, continuation, state)); }
-                    else { walk.reject::<()>("call_unverified", body.blocks[id.0 as usize].callee); }
+                    else { walk.reject::<()>(FactoryRejection::CallUnverified, body.blocks[id.0 as usize].callee); }
                 }
                 Term::Jump(edge) => paths.push((id, edge, state)),
                 Term::BranchIf { cond, yes, no } if yes.block != no.block => {
@@ -598,8 +598,8 @@ pub fn analyze<'a>(owner: Address, f: &Function, body: &Body, abi: &Abi<'_>, fra
     out.rejection = out.rejected_births.first().map(|&(_, failure)| failure).or_else(|| {
         if forwarded_birth.is_some() { return None; }
         let (block, callee, reason) = match seed {
-            Some((b, c)) => (b, Some(c), "forward_failed"),
-            None => (BlockId(0), None, "no_seed"),
+            Some((b, c)) => (b, Some(c), FactoryRejection::ForwardFailed),
+            None => (BlockId(0), None, FactoryRejection::NoSeed),
         };
         Some(Rejection { owner, at: At::end(block), reason, callee })
     });

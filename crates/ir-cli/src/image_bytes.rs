@@ -1,14 +1,16 @@
 //! Inspect only mapped bytes in an explicitly supplied guest image.
-use std::{fs, io::{self, Write}, path::Path};
+use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
 use ir_index::{GuestDataAddr, Header, display::ImagePreview};
 
 pub(crate) const DEFAULT_LENGTH: usize = 64;
 pub(crate) const MAX_LENGTH: usize = 4096;
+const IMAGE_CONFLICT: &str = "--pe, --elf, --real and --n64 are mutually exclusive";
 pub(super) const N64_PATH: &str = "use --n64 PATH to select an N64 ROM";
-pub(crate) const USAGE: &str = "Usage: custom-ir read-bytes (--pe|--elf|--real|--n64) PATH --address ADDR \
+pub(crate) const USAGE: &str = "Usage: custom-ir read-bytes ((--pe|--elf|--n64) PATH | --real [PATH]) --address ADDR \
 [--length N] [--format text|json] [--base HEX]\n\
-Read initial guest image bytes (default 64, maximum 4096). --real accepts a cartridge ROM or a matched image directory.";
+Read initial guest image bytes (default 64, maximum 4096). --real accepts a cartridge ROM or a matched image directory.\n\
+--real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).";
 
 pub(crate) struct Span<'a> {
     pub name: &'a str,
@@ -21,18 +23,86 @@ pub(crate) struct Span<'a> {
 pub(super) type SnapshotBinding<'a> = &'a mut dyn FnMut(&str) -> Result<u64, String>;
 
 #[derive(Clone, Copy)]
-enum Kind { Pe, Elf, Real, N64 }
+enum Kind { Pe, Elf, Real, Checkout, N64 }
+
+// Only a directly supplied path may designate a raw ROM. An explicit checkout
+// (even if it repeats the direct path) and the environment both require a pair.
+pub(super) enum RealPath {
+    Direct(PathBuf),
+    Checkout(Option<PathBuf>),
+}
+
+impl RealPath {
+    pub(super) fn new(direct: Option<PathBuf>, checkout: Option<PathBuf>) -> Result<Self, String> {
+        match (direct, checkout) {
+            (Some(path), None) => Ok(Self::Direct(path)),
+            (direct, checkout) => Ok(Self::Checkout(real_dir(direct, checkout)?)),
+        }
+    }
+}
+
+pub(super) fn real_dir<P: AsRef<Path>>(direct: Option<P>, checkout: Option<P>) -> Result<Option<P>, String> {
+    if let (Some(a), Some(b)) = (&direct, &checkout) && a.as_ref() != b.as_ref() {
+        return Err("conflicting image directories for --real DIR and --checkout DIR".into());
+    }
+    Ok(direct.or(checkout))
+}
+
+pub(super) fn is_value(arg: &str) -> bool { !arg.is_empty() && arg != "-h" && !arg.starts_with("--") }
+
+pub(super) fn nonempty_path<S: AsRef<str>>(flag: &str, path: S) -> Result<S, String> {
+    if path.as_ref().is_empty() { return Err(format!("{flag} requires a nonempty path")); }
+    Ok(path)
+}
+
+fn next_path<S: AsRef<str>>(args: &mut std::iter::Peekable<impl Iterator<Item = S>>) -> Option<S> {
+    args.next_if(|arg| !arg.as_ref().starts_with('-'))
+}
+
+pub(super) fn optional_path<S: AsRef<str>>(args: &mut std::iter::Peekable<impl Iterator<Item = S>>) -> Result<Option<S>, String> {
+    next_path(args).map(|path| nonempty_path("--real", path)).transpose()
+}
+
+pub(super) fn checkout_path<S: AsRef<str>>(args: &mut std::iter::Peekable<impl Iterator<Item = S>>) -> Result<S, String> {
+    nonempty_path("--checkout", next_path(args).ok_or("--checkout requires a directory path")?)
+}
+
+#[test]
+fn cartridge_paths_do_not_swallow_options_or_accept_empty_arguments() {
+    for flag in ["-h", "--help", "--checkout"] {
+        let mut args = std::iter::once(flag).peekable();
+        assert_eq!(optional_path(&mut args), Ok(None));
+        assert_eq!(args.peek(), Some(&flag));
+        assert!(checkout_path(&mut args).is_err());
+    }
+    assert!(optional_path(&mut std::iter::once("").peekable()).is_err());
+    assert!(checkout_path(&mut std::iter::once("").peekable()).is_err());
+}
 
 #[derive(Default)]
 pub(crate) struct Options {
-    image: Option<(Kind, String)>,
+    image: Option<(Kind, PathBuf)>,
+    real: Option<Option<PathBuf>>,
+    require_pair: bool,
+    checkout: Option<PathBuf>,
     base: Option<u64>,
 }
 
 impl Options {
-    pub(crate) fn take(&mut self, flag: &str, args: &mut impl Iterator<Item = String>) -> Result<bool, String> {
+    pub(super) fn matched_cartridge_only() -> Self { Self { require_pair: true, ..Self::default() } }
+
+    pub(crate) fn take(&mut self, flag: &str, args: &mut std::iter::Peekable<impl Iterator<Item = String>>) -> Result<bool, String> {
         let kind = match flag {
-            "--pe" => Kind::Pe, "--elf" => Kind::Elf, "--real" => Kind::Real, "--n64" => Kind::N64,
+            "--pe" => Kind::Pe, "--elf" => Kind::Elf, "--n64" => Kind::N64,
+            "--checkout" => {
+                if self.checkout.replace(checkout_path(args)?.into()).is_some() { return Err("repeated --checkout".into()); }
+                return Ok(true);
+            }
+            "--real" => {
+                if self.real.replace(optional_path(args)?.map(PathBuf::from)).is_some() { return Err("repeated --real".into()); }
+                if self.image.is_some() { return Err(IMAGE_CONFLICT.into()); }
+                return Ok(true);
+            }
             "--rom" => return Err(N64_PATH.into()),
             "--base" => {
                 let base = parse_address(&value(flag, args)?).ok_or("--base expects a hexadecimal load address")?;
@@ -42,13 +112,13 @@ impl Options {
             _ => return Ok(false),
         };
         let path = value(flag, args)?;
-        if self.image.replace((kind, path)).is_some() {
-            return Err("--pe, --elf, --real and --n64 are mutually exclusive".into());
+        if self.real.is_some() || self.image.replace((kind, path.into())).is_some() {
+            return Err(IMAGE_CONFLICT.into());
         }
         Ok(true)
     }
 
-    pub(crate) fn is_set(&self) -> bool { self.image.is_some() || self.base.is_some() }
+    pub(crate) fn is_set(&self) -> bool { self.image.is_some() || self.real.is_some() || self.checkout.is_some() || self.base.is_some() }
 
     pub(super) fn base(&self) -> Option<u64> { self.base }
 
@@ -68,14 +138,27 @@ impl Options {
 
     pub(super) fn load_with_data(self, auto: bool, bind: Option<SnapshotBinding<'_>>, retain_file: bool)
         -> Result<(Option<Image>, Option<Vec<u8>>), String> {
-        let Some((kind, path_text)) = self.image else {
+        let image = if let Some(direct) = self.real {
+            Some(match RealPath::new(direct, self.checkout)? {
+                RealPath::Direct(path) if self.require_pair => (Kind::Checkout, path),
+                RealPath::Direct(path) => (Kind::Real, path),
+                RealPath::Checkout(dir) => (Kind::Checkout, gba_image::checkout(dir)?),
+            })
+        } else {
+            if self.checkout.is_some() { return Err("--checkout requires --real".into()); }
+            self.image
+        };
+        let Some((kind, path_text)) = image else {
             return if self.base.is_some() { Err("--base requires --pe or --elf".into()) } else { Ok((None, None)) };
         };
         if self.base.is_some() && !matches!(kind, Kind::Pe | Kind::Elf) { return Err("--base requires --pe or --elf".into()); }
         if auto && !matches!(kind, Kind::Pe | Kind::Elf) { return Err("--base auto requires a relocatable image".into()); }
         let path = Path::new(&path_text);
         let meta = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        if !meta.is_file() && !(matches!(kind, Kind::Real) && meta.is_dir()) {
+        if matches!(kind, Kind::Checkout) && !meta.is_dir() {
+            return Err(format!("{}: expected a matched cartridge directory", path.display()));
+        }
+        if !meta.is_file() && !(matches!(kind, Kind::Real | Kind::Checkout) && meta.is_dir()) {
             return Err(format!("{}: expected a guest image file", path.display()));
         }
         let read = || fs::read(path).map_err(|error| format!("{}: {error}", path.display()));
@@ -91,7 +174,7 @@ impl Options {
                 source = retain_file.then_some(bytes);
                 image
             }
-            Kind::Real => {
+            Kind::Real | Kind::Checkout => {
                 let (bytes, elf) = if meta.is_dir() {
                     let images = gba_image::read_images(path)?.ok_or("guest image directory lacks its cartridge ELF or ROM")?;
                     let elf = gba_image::parse_elf(&images.elf)?;
@@ -103,7 +186,7 @@ impl Options {
                 if bytes.is_empty() { return Err("empty cartridge ROM".into()); }
                 let digest = digest(&bytes);
                 if let Some(bind) = bind { bind(&digest)?; }
-                Image::Real { digest, bytes, elf, path: path_text.into() }
+                Image::Real { digest, bytes, elf, path: path_text }
             }
             Kind::N64 => {
                 let image = crate::n64::image::Image::read(path)?;
@@ -416,6 +499,15 @@ impl Image {
     }
 }
 
+pub(crate) const SELECTOR_BYTES: usize = 1024;
+
+pub(crate) fn validate_selector(target: &str) -> Result<(), String> {
+    if target.trim().is_empty() || target.len() > SELECTOR_BYTES || !target.chars().all(printable) {
+        return Err(format!("expected a printable nonempty selector up to {SELECTOR_BYTES} bytes"));
+    }
+    Ok(())
+}
+
 pub(crate) fn printable(ch: char) -> bool {
     !ch.is_control() && !matches!(ch, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
         | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
@@ -435,14 +527,14 @@ pub(crate) fn check_length(length: usize) -> Result<(), String> {
 }
 
 pub(crate) fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
-    args.next().filter(|value| !value.is_empty() && !value.starts_with("--")).ok_or_else(|| {
+    args.next().filter(|value| is_value(value)).ok_or_else(|| {
         if flag == "--n64" { N64_PATH.into() } else { format!("{flag} requires a value") }
     })
 }
 
 pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
     let (mut options, mut address, mut length, mut json) = (Options::default(), None, None, None);
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     while let Some(flag) = args.next() {
         if options.take(&flag, &mut args)? { continue; }
         match (flag.as_str(), value(&flag, &mut args)?) {

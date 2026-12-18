@@ -32,6 +32,7 @@ pub enum Comparison {
     Eq,
     Less,
     SignedLess,
+    BitSet,
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Predicate {
@@ -45,6 +46,7 @@ impl Predicate {
         let k = self.constant;
         match self.comparison {
             Comparison::Eq => x == k,
+            Comparison::BitSet => x & k != 0,
             Comparison::Less => x < k,
             Comparison::SignedLess => {
                 let sign = 1u64 << (widths[self.axis].bits() - 1);
@@ -55,7 +57,8 @@ impl Predicate {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Label {
-    pub next: u64,
+    pub next: Vec<u64>,
+    pub observed: Vec<u64>,
     pub calls: Vec<u64>,
 }
 pub enum Hypothesis {
@@ -72,12 +75,22 @@ impl Hypothesis {
     fn agrees(&self, t: &mut Terms, axes: &[Term], end: &Return) -> Result<Term, String> {
         Ok(match self {
             Self::Leaf(label) => {
-                if end.calls == label.calls && fits(label.next, t.width(end.state)) {
-                    let expected = t.bv_u64(label.next, t.width(end.state));
-                    t.eq(expected, end.state)
-                } else {
-                    t.ff()
+                if end.calls != label.calls || end.states.len() != label.next.len()
+                    || end.observed.len() != label.observed.len()
+                {
+                    return Ok(t.ff());
                 }
+                let mut same = t.tt();
+                for (&term, &value) in end.states.iter().zip(&label.next)
+                    .chain(end.observed.iter().zip(&label.observed))
+                {
+                    let width = t.width(term);
+                    if !fits(value, width) { return Ok(t.ff()); }
+                    let expected = t.bv_u64(value, width);
+                    let equal = t.eq(expected, term);
+                    same = t.and2(same, equal);
+                }
+                same
             }
             Self::Split(p, kids) => {
                 let x = *axes.get(p.axis).ok_or("invalid hypothesis axis")?;
@@ -87,6 +100,12 @@ impl Hypothesis {
                 let k = t.bv_u64(p.constant, t.width(x));
                 let cond = match p.comparison {
                     Comparison::Eq => t.eq(x, k),
+                    Comparison::BitSet => {
+                        let masked = t.bvand(x, k);
+                        let zero = t.bv_u64(0, t.width(x));
+                        let clear = t.eq(masked, zero);
+                        t.not(clear)
+                    }
                     Comparison::Less => t.bvult(x, k),
                     Comparison::SignedLess => t.bvslt(x, k),
                 };
@@ -154,6 +173,33 @@ impl ReturnAddress {
         }
     }
 
+    /// The caller's return boundary must be independent of state and inputs,
+    /// and must not also designate an admitted handler.
+    pub fn validate_reset(
+        self,
+        registers: &BTreeMap<RegId, u64>,
+        states: &[(Location, Width)],
+        inputs: &[Location],
+        context: ContextId,
+        bodies: &BTreeMap<u64, Function>,
+        tails: &BTreeMap<Address, u64>,
+    ) -> Result<(), String> {
+        let (reg, token) = match self {
+            Self::Link(reg) | Self::Interwork { reg, .. } => (reg, registers.get(&reg).copied().unwrap_or(0)),
+            Self::Stack(stack) => (stack.sp, stack.sentinel),
+        };
+        let reserved = Location::Register(reg);
+        if states.iter().any(|&(loc, _)| loc == reserved) || inputs.contains(&reserved) {
+            return Err("state or input overlaps the return register or ABI stack pointer".into());
+        }
+        let target = self.target(token, context);
+        let thumb = matches!(self, Self::Interwork { thumb, .. } if target.context == thumb);
+        if tails.contains_key(&target) || bodies.contains_key(&(target.pc | u64::from(thumb))) {
+            return Err("return token collides with admitted code".into());
+        }
+        Ok(())
+    }
+
     fn link_token(self, regs: &BTreeMap<RegId, Term>, zero: Term) -> Term {
         match self {
             Self::Link(reg) | Self::Interwork { reg, .. } => regs.get(&reg).copied().unwrap_or(zero),
@@ -195,9 +241,10 @@ pub struct Tick<'a> {
     pub tails: &'a BTreeMap<Address, u64>,
     pub result: RegId,
     pub registers: &'a BTreeMap<RegId, u64>,
-    pub state: (Location, Width),
-    pub state_validity: Option<RegId>,
-    pub initial_state: u64,
+    pub states: &'a [(Location, Width)],
+    pub observe: &'a [(Location, Width)],
+    pub validity: &'a [RegId],
+    pub initial_state: &'a [u64],
     pub endian: Endian,
     pub memory: &'a [(u64, Width, u64)],
     pub cells: &'a [Location],
@@ -210,7 +257,8 @@ pub struct Tick<'a> {
 }
 struct Return {
     guard: Term,
-    state: Term,
+    states: Vec<Term>,
+    observed: Vec<Term>,
     calls: Vec<u64>,
 }
 pub struct Oracle {
@@ -302,16 +350,25 @@ fn bytes(w: Width) -> Result<u32, String> {
     }
 }
 
+fn validate_cell(at: Location, width: Width) -> Result<(), String> {
+    match at {
+        Location::Ram(addr) => {
+            addr.checked_add(u64::from(bytes(width)? - 1)).ok_or("machine RAM cell wraps")?;
+        }
+        Location::Register(_) if !(1..=64).contains(&width.bits()) => {
+            return Err("invalid machine register cell width".into());
+        }
+        Location::Register(_) => {}
+    }
+    Ok(())
+}
+
 fn write_cell(t: &mut Terms, ram: &mut Term, regs: &mut BTreeMap<RegId, Term>, at: Location,
     data: Term, endian: Endian) -> Result<(), String>
 {
+    validate_cell(at, Width::new(t.width(data) as u16).ok_or("invalid machine cell width")?)?;
     match at {
         Location::Ram(addr) => {
-            let width = Width::new(t.width(data) as u16).ok_or("invalid RAM cell width")?;
-            let n = bytes(width)?;
-            if addr.checked_add(u64::from(n - 1)).is_none() {
-                return Err("machine RAM cell wraps".into());
-            }
             let addr = t.bv_u64(addr, 64);
             *ram = store(t, *ram, addr, data, endian);
         }
@@ -470,6 +527,13 @@ impl Oracle {
         Ok(())
     }
     pub fn encode(c: &Tick<'_>) -> Result<Self, String> {
+        if c.states.len() != c.initial_state.len() || !(1..=4).contains(&c.states.len()) || c.observe.len() > 4 {
+            return Err("invalid machine cell count".into());
+        }
+        for &(location, width) in c.observe {
+            validate_cell(location, width)?;
+        }
+        c.return_address.validate_reset(c.registers, c.states, c.cells, c.entry_context, c.bodies, c.tails)?;
         let limits = Limits::default();
         let solver = Solver::with_config(Config {
             gate_limit: limits.max_gates as u64,
@@ -538,9 +602,11 @@ impl Oracle {
             let data = t.bv_u64(v, w.bits().into());
             write_cell(t, &mut ram, &mut regs, Location::Ram(addr), data, c.endian)?;
         }
-        if !fits(c.initial_state, c.state.1.bits().into()) { return Err("invalid initial state".into()); }
-        let data = t.bv_u64(c.initial_state, c.state.1.bits().into());
-        write_cell(t, &mut ram, &mut regs, c.state.0, data, c.endian)?;
+        for (&(location, width), &initial) in c.states.iter().zip(c.initial_state) {
+            if !fits(initial, width.bits().into()) { return Err("invalid initial state".into()); }
+            let data = t.bv_u64(initial, width.bits().into());
+            write_cell(t, &mut ram, &mut regs, location, data, c.endian)?;
+        }
         for (i, &cell) in c.cells.iter().enumerate() {
             write_cell(t, &mut ram, &mut regs, cell, me.axes[i], c.endian)?;
         }
@@ -794,10 +860,11 @@ impl Oracle {
                             let same_ctx = t.eq(ctx, mode);
                             let same_pc = t.eq(dst, pc);
                             let same = t.and2(same_ctx, same_pc);
-                            let uncovered = t.not(covered);
-                            let edge = t.and2(uncovered, same);
-                            let guard = t.and2(p.guard, edge);
+                            let ambiguous = t.and2(returned, same);
+                            let unique = t.not(ambiguous);
+                            let guard = t.and2(p.guard, same);
                             covered = t.or2(covered, same);
+                            me.require(p.guard, unique, "return token collides with admitted handler")?;
                             if me.feasible(guard)? {
                                 me.check_sp(c, &p, guard, true)?;
                                 let mut next = p.clone();
@@ -817,22 +884,25 @@ impl Oracle {
                     if let Some(caller) = p.callers.pop() {
                         p.frame = caller;
                     } else {
-                        if let Some(reg) = c.state_validity {
+                        for &reg in c.validity {
                             let t = me.q.terms();
                             let bit = resize(t, *p.regs.get(&reg).unwrap_or(&zero), 1);
                             let valid = word::is_set(t, bit);
                             me.require(p.guard, valid, "undefined architectural state at tick return")?;
                         }
-                        let state = match c.state.0 {
+                        let mut read = |&(location, width): &(Location, Width)| match location {
                             Location::Ram(addr) => {
                                 let a = me.q.terms().bv_u64(addr, 64);
-                                me.load(&p, a, c.state.1, c.endian, &mut rom)?
+                                me.load(&p, a, width, c.endian, &mut rom)
                             }
-                            Location::Register(reg) => resize(me.q.terms(), *p.regs.get(&reg).unwrap_or(&zero), c.state.1.bits().into()),
+                            Location::Register(reg) => Ok(resize(me.q.terms(), *p.regs.get(&reg).unwrap_or(&zero), width.bits().into())),
                         };
+                        let states = c.states.iter().map(&mut read).collect::<Result<_, _>>()?;
+                        let observed = c.observe.iter().map(read).collect::<Result<_, _>>()?;
                         me.ends.push(Return {
                             guard: p.guard,
-                            state,
+                            states,
+                            observed,
                             calls: p.calls,
                         });
                         continue;
@@ -843,6 +913,15 @@ impl Oracle {
         }
         if me.ends.is_empty() {
             return Err("incomplete tick: no normal exit".into());
+        }
+        // Mealy outputs can depend periodically on low input bits even when
+        // no branch compares them. Thresholds alone need a leaf per value.
+        if !c.observe.is_empty() {
+            for (axis, (width, _)) in c.axes.iter().enumerate() {
+                for bit in 0..width.bits() {
+                    me.hints.insert(Predicate { axis, comparison: Comparison::BitSet, constant: 1 << bit });
+                }
+            }
         }
         Ok(me)
     }
@@ -880,7 +959,8 @@ impl Oracle {
                 Ok(Some((
                     letter,
                     Label {
-                        next: value(end.state)?,
+                        next: end.states.iter().copied().map(value).collect::<Result<_, _>>()?,
+                        observed: end.observed.iter().copied().map(value).collect::<Result<_, _>>()?,
                         calls: end.calls.clone(),
                     },
                 )))
@@ -936,6 +1016,32 @@ fn mine(t: &mut Terms, axes: &[Term], op: Binary, args: &[Term], out: &mut BTree
                 comparison,
                 constant: constant.wrapping_add(u64::from(bump)) & mask,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_observations_before_projection() {
+        for (cell, reason) in [
+            ((Location::Ram(u64::MAX), Width::B16), "wraps"),
+            ((Location::Ram(4), Width::B1), "cell width"),
+            ((Location::Register(RegId(3)), Width::new(65).expect("wide IR width")), "register cell width"),
+        ] {
+            let tick = Tick {
+                bodies: &BTreeMap::new(), entry: 10, abstract_calls: &BTreeSet::new(),
+                results: &BTreeMap::new(), return_address: ReturnAddress::Link(RegId(1)),
+                entry_context: ContextId(0), calls: &BTreeMap::new(), continuations: &BTreeMap::new(),
+                tails: &BTreeMap::new(), result: RegId(2), registers: &BTreeMap::new(),
+                states: &[(Location::Ram(16), Width::B8)], observe: &[cell], validity: &[],
+                initial_state: &[0], endian: Endian::Little, memory: &[], cells: &[],
+                initial_data: &[], axes: &[], immutable: &[], protected_code: &[],
+            };
+            let error = Oracle::encode(&tick).err().expect("invalid observation");
+            assert!(error.contains(reason), "{error}");
         }
     }
 }

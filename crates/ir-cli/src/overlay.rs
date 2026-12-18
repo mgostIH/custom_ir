@@ -73,7 +73,7 @@ pub(crate) fn update(path: &Path, image_sha1: Option<&str>) -> Result<Overlay, S
 }
 
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     let Some(command) = args.next() else { return Err(USAGE.into()); };
     if matches!(command.as_str(), "-h" | "--help") {
         return writeln!(out, "{USAGE}").map_err(|e| e.to_string());

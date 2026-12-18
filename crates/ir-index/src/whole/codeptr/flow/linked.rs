@@ -129,7 +129,7 @@ impl World<'_, '_, '_> {
 
     // Only roots supplied by the exporting body are eligible. No caller
     // enumeration, foreign table, mutable registry or inferred membership.
-    pub(super) fn stamps(&self, owner: Address, body: &Body, budget: &mut usize) -> Result<Vec<Stamp>, &'static str> {
+    pub(super) fn stamps(&self, owner: Address, body: &Body, budget: &mut usize) -> Result<Vec<Stamp>, FactoryRejection> {
         let mut stamps = BTreeSet::new();
         let mut fields = BTreeSet::new();
         for store in body.blocks.iter().flat_map(|b| &b.stores) {
@@ -137,28 +137,28 @@ impl World<'_, '_, '_> {
                 && (addr.base == Base::Entry(self.this) || matches!(addr.base, Base::Result(..))) && addr.index.stride == 0
                 && (0..=65535).contains(&addr.offset) && matches!(value.base, Base::Static(t) if self.prefixes.contains_key(&t)) {
                 fields.insert(addr.offset);
-                if fields.len() > MAX_ALTERNATIVES { return Err("field_cap"); }
+                if fields.len() > MAX_ALTERNATIVES { return Err(FactoryRejection::FieldCap); }
             }
         }
         let mut query = |exit, value: Path, reg: RegId, offset, returned| {
             if !matches!(value.base, Base::Entry(_) | Base::Result(..)) || value.index.stride != 0 { return Ok(()); }
-            let start = Demand::new(owner, At::end(exit), value).prepend(offset).ok_or("field_depth")?;
+            let start = Demand::new(owner, At::end(exit), value).prepend(offset).ok_or(FactoryRejection::Budget(BudgetKind::FieldDepth))?;
             let fuel = MAX_SITE_WORK.min(*budget);
             let mut work = Work::new(fuel);
             work.exporting = true;
             let solved = self.providers(start, &mut work);
             *budget -= fuel - work.remaining;
-            solved.ok_or_else(|| work.exhausted.and_then(|stop| stop.budget).unwrap_or("work"))?;
+            solved.ok_or_else(|| FactoryRejection::Budget(work.exhausted.and_then(|stop| stop.budget).unwrap_or(BudgetKind::Work)))?;
             for (table, proof) in work.tables {
                 let Some(writer) = proof.writer else { continue };
                 if !self.prefixes.contains_key(&table) || proof.registration.is_some() || proof.initialized
                     || proof.conditions.declared_body || proof.conditions.proved_receipt { continue; }
                 let block = &self.bodies[&writer.owner].0.blocks[writer.at.block.0 as usize];
-                let store = &block.stores[block.stores.binary_search_by_key(&writer.at.index, |s| s.index).map_err(|_| "no_store")?];
+                let store = &block.stores[block.stores.binary_search_by_key(&writer.at.index, |s| s.index).map_err(|_| FactoryRejection::NoStore)?];
                 if !store.value.is_some_and(|p| p.base == Base::Static(table)) { continue; }
                 stamps.insert(Stamp { returned, register: reg.0, offset, table, writer: writer.owner.into(), store: writer.source.into(),
                     stack_frame: proof.conditions.stack_frame, open_call_preservation: proof.conditions.open_call_preservation });
-                if stamps.len() > MAX_ALTERNATIVES { return Err("stamp_cap"); }
+                if stamps.len() > MAX_ALTERNATIVES { return Err(FactoryRejection::StampCap); }
             }
             Ok(())
         };
@@ -181,7 +181,7 @@ impl World<'_, '_, '_> {
             let Some(&(body, row)) = self.bodies.get(&entry) else { continue };
             let fresh = facts.exports.get(&entry);
             let mut reported = false;
-            let mut reject = |reason: &str| {
+            let mut reject = |reason: FactoryRejection| {
                 if std::mem::replace(&mut reported, true) { return; }
                 let point = rejection::candidate(body).or_else(|| body.blocks.iter().enumerate().find_map(|(n, b)| {
                     let store = b.stores.iter().find(|s| s.address.is_some_and(|a| a.base == Base::Entry(self.this))
@@ -199,19 +199,19 @@ impl World<'_, '_, '_> {
                 } else if let Some(callee) = block.callee { line.push_str(&format!(" callee={:#x}", callee.pc)); }
                 notes.entry(entry).or_default().push(line);
             };
-            if row.unbound_static_reads() { reject("static_only_reads"); continue; }
-            if row.unmodeled_here { reject("unmodeled"); continue; }
-            if row.proved_receipt { reject("proved_receipt"); continue; }
-            if row.effects_mode.is_some() || row.returns_mode.is_some() { reject("mode_dependent"); continue; }
+            if row.unbound_static_reads() { reject(FactoryRejection::StaticOnlyReads); continue; }
+            if row.unmodeled_here { reject(FactoryRejection::Unmodeled); continue; }
+            if row.proved_receipt { reject(FactoryRejection::ProvedReceipt); continue; }
+            if row.effects_mode.is_some() || row.returns_mode.is_some() { reject(FactoryRejection::ModeDependent); continue; }
             let installed = self.links.local.get(&entry);
-            if body.exits.is_empty() && installed.is_none() { reject("no_exit"); continue; }
+            if body.exits.is_empty() && installed.is_none() { reject(FactoryRejection::NoExit); continue; }
             let (lane, mut stamps) = if let Some(object) = fresh {
-                if !row.declared || !summary.uses_declared_contract() { reject("no_declared_contract"); continue; }
+                if !row.declared || !summary.uses_declared_contract() { reject(FactoryRejection::NoDeclaredContract); continue; }
                 (ExportLane::Fresh(&object.origin), object.stamps.iter().map(|&(s, _)| s).collect())
             } else {
                 if row.declared || summary.uses_declared_contract() {
                     if !rejection::candidate(body).is_some_and(|at| facts.rejections.contains_key(&(entry, at.block))) {
-                        reject("no_export_summary");
+                        reject(FactoryRejection::NoExportSummary);
                     }
                     continue;
                 }
@@ -250,7 +250,7 @@ impl World<'_, '_, '_> {
                 true
             });
             if stamps.is_empty() {
-                reject(if prior != 0 || self.prefixes.is_empty() { "prefix_unvalidated" } else { "no_stamp" });
+                reject(if prior != 0 || self.prefixes.is_empty() { FactoryRejection::PrefixUnvalidated } else { FactoryRejection::NoStamp });
             }
             let (extents, fresh) = match lane {
                 ExportLane::Ordinary => (if row.unmodeled || row.static_only_reads() { Vec::new() } else { body.extents.clone() }, None),

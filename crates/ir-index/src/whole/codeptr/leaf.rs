@@ -29,9 +29,6 @@ pub struct LeafVtableEntry {
     pub method_slots_truncated: bool,
 }
 
-pub(super) const REASON: &str = "receiver_corroborated_leaf_vtable";
-pub(super) const CONDITIONAL_REASON: &str = "receiver_corroborated_leaf_vtable_assuming_vptr_unchanged";
-pub(super) const MIXED_REASON: &str = "receiver_corroborated_leaf_vtable_non_excluding";
 const MAX_WORDS: usize = 1 << 18;
 pub(super) const MAX_LEAVES: usize = 4096;
 const MAX_RELAYS: usize = 32;
@@ -452,7 +449,7 @@ mod tests {
             for (i, (site, target)) in sites.iter().zip([thunk, later, later]).enumerate() {
                 if admitted && i < 2 {
                     assert_eq!(site.completeness, Completeness::Corroborated);
-                    assert_eq!(site.reason.as_deref(), Some(MIXED_REASON));
+                    assert_eq!(site.reason, Some(crate::IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding));
                     assert_eq!(site.targets, [target.into()]);
                 } else {
                     assert_eq!(site.completeness, Completeness::Open);
@@ -531,7 +528,7 @@ mod tests {
                     &known_pc, Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
                 let [site] = joined.records[&owner].as_slice() else { return Err("expected one dispatch".into()); };
                 assert_eq!(site.completeness, Completeness::Corroborated);
-                assert_eq!(site.reason.as_deref(), Some(MIXED_REASON));
+                assert_eq!(site.reason, Some(crate::IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding));
                 let mut expected = vec![thunk.into()];
                 if tables.len() == 2 && let Some(catalog) = second_slot { expected.push(catalog.into()); }
                 assert_eq!(site.targets, expected);
@@ -553,7 +550,7 @@ mod tests {
             &Evaluations::new(&BTreeMap::new(), 0), &known, &known_pc, Some(&image),
             &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
         let [site] = joined.records[&installer_pc].as_slice() else { return Err("expected pinned dispatch".into()); };
-        assert_eq!(site.reason.as_deref(), Some(REASON));
+        assert_eq!(site.reason, Some(crate::IndirectReason::ReceiverCorroboratedLeafVtable));
         assert_eq!(site.targets, [thunk.into()]);
 
         let relay_reader = collected(installer_pc, reader.facts);
@@ -564,7 +561,7 @@ mod tests {
         let items = BTreeMap::from([(at(0x90), installer(&[a])), (owner, relay), (installer_pc, relay_reader)]);
         let joined = super::super::join(None, &items, &Evaluations::new(&BTreeMap::new(), 0), &known, &known_pc,
             Some(&image), &|_| Default::default(), &BTreeMap::new(), Some(loader), None);
-        assert_eq!(joined.records[&installer_pc][0].reason.as_deref(), Some(MIXED_REASON));
+        assert_eq!(joined.records[&installer_pc][0].reason, Some(crate::IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding));
         assert_eq!(joined.records[&installer_pc][0].targets, [thunk.into()]);
         assert_eq!(joined.leaf_relays[&installer_pc], ["pe-vtable-receiver-forward: block=0 member=0x110 call=0x110"]);
         assert_eq!(joined.profile.leaf_vtable_sites, 1);
@@ -610,7 +607,7 @@ mod tests {
         let row = &capped.records[&owner][0];
         assert_eq!(row.targets, [catalog.into()]);
         assert_eq!(row.completeness, Completeness::Corroborated);
-        assert_eq!(row.reason.as_deref(), Some("receiver_scoped_readonly_dispatch_slot_incomplete_scan"));
+        assert_eq!(row.reason, Some(crate::IndirectReason::ReceiverScopedReadonlyDispatchSlotIncompleteScan));
         Ok(())
     }
 
@@ -737,7 +734,7 @@ mod tests {
             if before.is_empty() {
                 let targets = [leaf.into(), other.into()];
                 assert_eq!(first.targets, &targets[..if competing { 2 } else { 1 }]);
-                assert_eq!(first.reason.as_deref(), Some(MIXED_REASON));
+                assert_eq!(first.reason, Some(crate::IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding));
             } else {
                 assert_eq!(first.completeness, Completeness::Open);
             }
@@ -763,7 +760,7 @@ mod tests {
                     assert!(!capped.records[&owner][1].evidence.conditions.open_call_preservation);
                 }
                 assert_eq!(second.completeness, Completeness::Corroborated);
-                assert_eq!(second.reason.as_deref(), Some(CONDITIONAL_REASON));
+                assert_eq!(second.reason, Some(crate::IndirectReason::ReceiverCorroboratedLeafVtableAssumingVptrUnchanged));
                 assert!(second.evidence.conditions.open_call_preservation && second.evidence.conditions.stack_frame);
                 assert!(joined.edges[&owner].iter().any(|edge| edge.kind == EdgeKind::IndirectAbi));
             } else {

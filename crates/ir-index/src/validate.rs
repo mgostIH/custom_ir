@@ -751,8 +751,8 @@ impl FunctionSummary {
         let mut scopes = self.receiver_scopes.iter();
         for site in self.indirect_sites.iter().flatten() {
             let e = &site.evidence;
-            let target_cap = site.reason.as_deref() == Some("target_budget_capped");
-            let writer_cap = site.reason.as_deref() == Some("site_writers_cap");
+            let target_cap = site.reason == Some(IndirectReason::TargetBudgetCapped);
+            let writer_cap = site.reason == Some(IndirectReason::SiteWritersCap);
             if e.writers.len() > whole::MAX_WRITERS_PER_SITE
                 || e.writers.iter().enumerate().any(|(i,w)| e.writers[..i].iter().any(|other| {
                     w.base == other.base && w.target == other.target && (e.slot.is_some()
@@ -768,8 +768,8 @@ impl FunctionSummary {
                     || !site.targets.is_empty() || !e.writers.is_empty())
                 || !e.full_writer_inventory() && (site.completeness == Completeness::Exhaustive
                     || (site.completeness == Completeness::Open) != site.targets.is_empty())
-                || site.reason.as_deref() == Some("join_budget_capped") && !e.scan_incomplete
-                || site.reason.as_deref() == Some("receiver_scoped_readonly_dispatch_slot_complete_scan")
+                || site.reason == Some(IndirectReason::JoinBudgetCapped) && !e.scan_incomplete
+                || site.reason == Some(IndirectReason::ReceiverScopedReadonlyDispatchSlotCompleteScan)
                     && (e.scan_incomplete || e.receiver_scan != Some(ReceiverScan::Scoped))
                 || !e.full_writer_inventory() && (e.fresh.is_some() || e.installed.is_some()
                     || e.writer_accounting.is_some() || site.origin == SiteOrigin::Constant && !target_cap)
@@ -784,7 +784,7 @@ impl FunctionSummary {
             }
             if site.completeness == Completeness::Exhaustive
                 && (site.evidence.conditions.open_call_preservation || site.evidence.conditions.initial_data_section
-                    || matches!(site.reason.as_deref(),Some("guard_dispatch_register_forwarding" | "initial_data_import_thunk_mutable_callback"))) {
+                    || matches!(site.reason,Some(IndirectReason::GuardDispatchRegisterForwarding | IndirectReason::InitialDataImportThunkMutableCallback))) {
                 return Err(format!("conditional transfer marked exhaustive in {}",self.entry));
             }
             if let Some(proof) = &site.evidence.derivation
@@ -794,7 +794,7 @@ impl FunctionSummary {
                         TargetDerivation::FoldedCall => site.kind != SiteKind::ComputedCall || site.origin != SiteOrigin::Constant
                             || site.targets.len() != 1 || site.block.is_none_or(|block| !self.has_call(block, site.targets[0], site.source))
                             || site.completeness != Completeness::Exhaustive && site.evidence.boot_memory.is_none()
-                                && !(self.static_only_reads() && site.reason.as_deref() == Some("static_only_elf_reads")),
+                                && !(self.static_only_reads() && site.reason == Some(IndirectReason::StaticOnlyElfReads)),
                         TargetDerivation::Subset(targets) => !targets.is_sorted_by(|a,b| a < b)
                             || targets.iter().any(|p| site.targets.binary_search(p).is_err()),
                     }) {
@@ -861,14 +861,14 @@ impl FunctionSummary {
                 };
                 if !scoped || function.failure.is_some() || !function.declared || !evidence.conditions.declared_body
                     || site.completeness != Completeness::Corroborated || site.targets.len() != 1
-                    || site.reason.as_deref() != Some("fresh_object_declared_contract")
+                    || site.reason != Some(IndirectReason::FreshObjectDeclaredContract)
                     || !evidence.conditions.fresh_unaliased || evidence.linked_table.is_some()
                     || evidence.slot.is_none_or(|s| dispatch::slot_index(s.offset, origin.bits).is_none()
                         || !s.vptr.is_some_and(|off| origin.contains_slot(off)))
                     || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi)) {
                     return Err(format!("invalid fresh object witness in {}", function.entry));
                 }
-            } else if site.reason.as_deref() == Some("fresh_object_declared_contract") || evidence.conditions.fresh_unaliased
+            } else if site.reason == Some(IndirectReason::FreshObjectDeclaredContract) || evidence.conditions.fresh_unaliased
                 || evidence.writers.iter().any(|w| w.conditions.fresh_unaliased) {
                 return Err(format!("missing fresh object witness in {}", function.entry));
             }

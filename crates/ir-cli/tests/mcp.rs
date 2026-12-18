@@ -1,3 +1,4 @@
+use ir_index::IndirectReason;
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Write},
@@ -1451,6 +1452,33 @@ fn function_tools_accept_exactly_one_nonempty_selector_name() {
     let contract = &tools.iter().find(|t| t["name"] == "learn_machine").expect("learn tool")["inputSchema"]["properties"]["contract"];
     assert_eq!(contract["additionalProperties"], false);
     assert!(contract["properties"].get("bodies").is_none());
+    for field in ["state", "states", "observe", "inputs"] {
+        let schema = &contract["properties"][field];
+        let cell = if field == "state" { schema } else { &schema["items"] };
+        let choices = cell["oneOf"].as_array().expect("coordinate alternatives");
+        for (fields, valid) in [
+            (vec![], false), (vec!["offset"], false), (vec!["reg"], false),
+            (vec!["register","offset"], false), (vec!["address","reg","offset"], false),
+            (vec!["address"], true), (vec!["register"], true), (vec!["reg","offset"], true),
+        ] {
+            let accepted = choices.iter().filter(|choice| {
+                choice["required"].as_array().expect("required coordinates").iter()
+                    .all(|key| fields.contains(&key.as_str().expect("field name")))
+                    && fields.iter().all(|&key| choice["properties"][key] != false)
+            }).count() == 1;
+            assert_eq!(accepted, valid, "{field} {fields:?}");
+        }
+    }
+    let arities = contract["oneOf"][1]["oneOf"].as_array().expect("matching tuple lengths");
+    for states in 1..=4 {
+        for initial in 1..=4 {
+            let accepts = arities.iter().any(|a| [("states",states), ("initial",initial)].into_iter().all(|(field,n)| {
+                let bound = &a["properties"][field];
+                bound["minItems"].as_u64().expect("minimum arity") <= n && n <= bound["maxItems"].as_u64().expect("maximum arity")
+            }));
+            assert_eq!(accepts, states == initial);
+        }
+    }
     let slice = &tools.iter().find(|t| t["name"] == "slice_function").expect("slice tool")["inputSchema"]["properties"];
     for field in ["target", "selector", "seed"] {
         assert_eq!(slice[field]["pattern"], slice["target"]["pattern"], "{field}");
@@ -1748,7 +1776,7 @@ fn open_breakdown_matches_cli_scorecard_and_mcp_in_archive_and_qidx() {
         indirect_sites: Some((0..6).map(|block| IndirectRecord { block: Some(block),
             source: Some(Pc(0, entry.1 + 4 * u64::from(block))), kind: SiteKind::IndirectJump,
             origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
-            reason: Some("residual_indirect_jump".into()), targets: Vec::new(), evidence: Default::default() }).collect()),
+            reason: Some(IndirectReason::ResidualIndirectJump), targets: Vec::new(), evidence: Default::default() }).collect()),
         ..Default::default()
     }], ..Index::default() };
     index.write(File::create(&source).expect("fixture index")).expect("write index");
@@ -2583,7 +2611,10 @@ fn audit_cli_and_mcp_share_index_budgets_and_json() {
     let index_path = dir.join("synthetic.index");
     let cache_path = dir.join("synthetic.qidx");
     let (elf, index, cache) = (path_text(&elf_path), path_text(&index_path), path_text(&cache_path));
-    fs::write(elf, eval_elf::image()).expect("write fixture");
+    let mut image = eval_elf::image();
+    // A second closed conditional, independent of the first function's budget.
+    image[0x1370..0x1377].copy_from_slice(&[0x85,0xff,0x74,2,0x31,0xc0,0xc3]);
+    fs::write(elf, image).expect("write fixture");
     eval_elf::build_index(elf, index);
     cli_output(&["query", index, "--write-query-cache", cache]);
     let mut mcp = Client::start(&["--index", index, "--cache", cache, "--elf", elf]);
@@ -2626,6 +2657,32 @@ fn audit_cli_and_mcp_share_index_budgets_and_json() {
     assert_eq!(reports[2]["sat_calls"], 0);
     for report in &reports[2..] { assert_eq!(report["dead_edges"], json!([])); }
     assert_eq!(reports[3]["skipped"], json!([]));
+    assert_eq!(reports[1]["per_function_ticks"], reports[1]["max_ticks"]);
+    for (flags, fields) in [
+        (&["--per-function-ticks", "1", "--include-trap-guards"][..], json!({"per_function_ticks":1,"include_trap_guards":true})),
+        (&["--divisions-only","--per-function-ticks","1"][..], json!({"divisions_only":true,"per_function_ticks":1})),
+    ] {
+        let cli = cli_output(&[&["audit",index,"--elf",elf,"--arithmetic-anomalies","--function","opaque",
+            "--function","alias_frame","--format","json"][..],flags].concat());
+        let mut args = fields;
+        args["mode"] = json!("arithmetic_anomalies");
+        args["format"] = json!("json");
+        args["functions"] = json!(["opaque","alias_frame"]);
+        assert_tool_bytes(&mcp.tool("audit", args.clone(), false), &cli);
+        let report: Value = serde_json::from_str(&cli).expect("audit");
+        assert_eq!(report["sat_calls"], 0, "{report}");
+        assert_eq!(report["dead_edges"], json!([]));
+        assert_eq!(report["budget_exhausted"], false);
+        if args["divisions_only"] == true {
+            assert_eq!(report["visited"], 0);
+            assert_eq!(report["per_function_budget_hits"], 0);
+            assert_eq!(report["checked_branches"], 0);
+        } else {
+            assert_eq!(report["visited"], 2);
+            assert_eq!(report["per_function_budget_hits"], 2);
+            assert!(report["omitted_branches"].as_u64().expect("omitted") >= 2);
+        }
+    }
     let bounded = cli_output(&["audit", index, "--arithmetic-anomalies", "--elf", elf, "--max-functions", "1", "--format", "json"]);
     assert_tool_bytes(&mcp.tool("audit", json!({"mode":"arithmetic_anomalies", "max_functions":1, "format":"json"}), false), &bounded);
     let bounded: Value = serde_json::from_str(&bounded).expect("bounded");
@@ -2637,7 +2694,9 @@ fn audit_cli_and_mcp_share_index_budgets_and_json() {
     assert_eq!(clean["outliers"], json!([]));
     for args in [
         json!({"mode":"outlier_callers","index":index}), json!({"mode":"arithmetic_anomalies","elf":elf}),
-        json!({"mode":"arithmetic_anomalies","max_functions":65}), json!({"mode":"outlier_callers","min_majority":0.5}),
+        json!({"mode":"arithmetic_anomalies","max_functions":1025}), json!({"mode":"outlier_callers","min_majority":0.5}),
+        json!({"mode":"arithmetic_anomalies","per_function_ticks":0}), json!({"mode":"outlier_callers","divisions_only":true}),
+        json!({"mode":"arithmetic_anomalies","per_function_ticks":null}), json!({"mode":"blast_radius","include_trap_guards":true}),
         json!({"mode":"outlier_callers","max_results":null}), json!({"mode":"outlier_callers","min_callers":null}),
         json!({"mode":"outlier_callers","min_majority":null}), json!({"mode":"arithmetic_anomalies","max_functions":null}),
         json!({"mode":"arithmetic_anomalies","max_ticks":null}), json!({"mode":"arithmetic_anomalies","min_callers":null}),
@@ -2880,6 +2939,31 @@ fn audit_separates_conditional_cap_and_matched_normal_returns() {
 }
 
 #[test]
+fn audit_interrupted_divisor_queries_are_omitted() {
+    let dir = TempDir::new();
+    let (binary, archive) = (dir.join("division.elf"), dir.join("division.index"));
+    let (elf, index) = (path_text(&binary), path_text(&archive));
+    let mut bytes = eval_elf::image();
+    // No square is 5 mod 8: the solver must actually refute the divisor
+    // equation rather than returning a candidate from model propagation.
+    let code = [0x0f,0xaf,0xff,0x81,0xf7,0x6d,0x24,0x57,0x13,0x31,0xd2,0xf7,0xf7,0xc3];
+    bytes[0x1150..0x1150 + code.len()].copy_from_slice(&code);
+    fs::write(elf, bytes).expect("division fixture");
+    eval_elf::build_index(elf, index);
+    let mut mcp = Client::start(&["--index",index,"--elf",elf]);
+    let interrupted = cli_output(&["audit",index,"--arithmetic-anomalies","--elf",elf,"--function","opaque",
+        "--divisions-only","--per-function-ticks","4","--format","json"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"arithmetic_anomalies","functions":["opaque"],"format":"json",
+        "divisions_only":true,"per_function_ticks":4}), false), &interrupted);
+    let partial: Value = serde_json::from_str(&interrupted).expect("interrupted query report");
+    assert_eq!(partial["sat_calls"], 1, "{partial}");
+    assert_eq!(partial["checked_divisions"], 0, "{partial}");
+    assert!(partial["omitted_divisions"].as_u64().expect("omitted divisions") > 0, "{partial}");
+    assert_eq!(partial["div_zero_count"], 0);
+    mcp.finish();
+}
+
+#[test]
 fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     let dir = TempDir::new();
     let elf_path = dir.join("planted.elf");
@@ -2925,6 +3009,15 @@ fn audit_div0_rom_tables_and_blast_radius_cli_and_mcp_parity() {
     assert_eq!(div0["div_zeros"][0]["op"], "udiv");
     assert_eq!(div0["div_zeros"][0]["replayed"], true);
     assert_eq!(div0["div_zeros"][0]["entry_registers"]["reg7"], "0x0");
+    let divisions = cli_output(&["audit",index,"--arithmetic-anomalies","--elf",elf,"--function","opaque",
+        "--divisions-only","--max-functions","128","--format","json"]);
+    assert_tool_bytes(&mcp.tool("audit", json!({"mode":"arithmetic_anomalies","functions":["opaque"],"format":"json",
+        "divisions_only":true,"max_functions":128}), false), &divisions);
+    let divisions: Value = serde_json::from_str(&divisions).expect("division-only report");
+    assert_eq!(divisions["div_zeros"], div0["div_zeros"]);
+    assert_eq!(divisions["checked_branches"], 0);
+    assert_eq!(divisions["max_lift_attempts"], 2048);
+    assert_eq!(divisions["max_calls"], 2048);
 
     let cli_safe = cli_output(&["audit", index, "--arithmetic-anomalies", "--elf", elf,
         "--function", "alias_frame", "--format", "json"]);
@@ -3242,6 +3335,75 @@ fn inline_opt_and_eval_match_cli_before_and_after_pruning() {
                 let result: Value = serde_json::from_str(output(&tool)).expect("eval result");
                 assert_eq!(result["return_values"], json!(["0x175"]));
                 assert_eq!(result["inspected_memory"][0]["preview"]["hex"], "0501");
+            }
+        }
+    }
+    mcp.finish();
+}
+
+#[test]
+fn scaffold_and_learn_tuple_and_mealy_outputs_match_the_cli() {
+    let dir = TempDir::new();
+    let (elf, index, file) = (dir.join("machine.elf"), dir.join("machine.index"), dir.join("machine.json"));
+    let (elf, index, file) = (path_text(&elf), path_text(&index), path_text(&file));
+    let mut image = eval_elf::image();
+    // Read and update both fields, returning the input independently of state.
+    let code = [0x8b,0x07,0x89,0x07,0x0f,0xb7,0x47,8,0x83,0xf0,1,0x66,0x89,0x47,8,0x89,0xf0,0xc3];
+    image[0x1150..0x1150 + code.len()].copy_from_slice(&code);
+    fs::write(elf, image).expect("ELF fixture");
+    eval_elf::build_index(elf, index);
+    let mut snapshot = Index::read(fs::read(index).expect("archive").as_slice()).expect("validated index");
+    let pc = snapshot.functions.iter().find(|f| f.name == "opaque").expect("state handler").entry;
+    let alias = "dispatch(int, int)";
+    for name in [alias, "-h", "--named"] { snapshot.function_aliases.push((name.into(), pc)); }
+    snapshot.function_aliases.sort_unstable();
+    snapshot.write(File::create(index).expect("archive")).expect("write alias");
+    let mut mcp = Client::start(&["--index",index]);
+    let cli = cli_output(&["learn","--scaffold","--index",index,"--handler",alias,"--handler","input_dependent"]);
+    assert_tool_bytes(&mcp.tool("scaffold_machine",json!({"handlers":[alias,"input_dependent"]}),false), &cli);
+    assert_eq!(serde_json::from_str::<Value>(&cli).expect("starter")["handlers"], json!(["0x401150","0x401180"]));
+    for (flag, name, args) in [
+        ("--entry","-h",json!({"entry":"-h"})),
+        ("--handler","--named",json!({"handlers":["--named"]})),
+        ("--handlers","--named",json!({"handlers":["--named"]})),
+    ] {
+        let cli = cli_output(&["learn","--scaffold","--index",index,flag,name]);
+        assert_tool_bytes(&mcp.tool("scaffold_machine",args,false), &cli);
+    }
+    for selector in ["x\nx", "  ", &"ü".repeat(513)] {
+        let cli = binary().args(["learn","--scaffold","--index",index,"--handler",selector]).output().expect("run CLI");
+        assert!(!cli.status.success());
+        let reply = mcp.request("tools/call",json!({"name":"scaffold_machine","arguments":{"handlers":[selector]}}));
+        assert_eq!(reply["error"]["code"], -32602);
+        let reason = "printable nonempty selector up to 1024 bytes";
+        assert!(String::from_utf8_lossy(&cli.stderr).contains(reason));
+        assert!(reply["error"]["message"].as_str().expect("diagnostic").contains(reason));
+    }
+    for (flag, args) in [("--entry",json!({"entry":"opaque"})), ("--handlers",json!({"handlers":["opaque"]}))] {
+        let cli = cli_output(&["learn","--scaffold","--index",index,flag,"opaque","--format","json"]);
+        assert_tool_bytes(&mcp.tool("scaffold_machine",args,false), &cli);
+        let starter: Value = serde_json::from_str(&cli).expect("starter");
+        assert_eq!(starter["abi"], "sysv");
+        assert_eq!(starter["states"][1]["offset"], 8, "{starter}");
+        assert_eq!(starter["inputs"][0]["register"], "rsi");
+    }
+    mcp.finish();
+    let mut mcp = Client::start(&["--elf",elf]);
+    for domain in ["values","range"] {
+        let contract = json!({"initial":[0,"0x0"],"states":[{"name":"mode","reg":"rdi","offset":0,"width":32},
+            {"name":"bit","reg":"rdi","offset":8,"width":16}],"registers":{"rdi":"0x200000"},"handlers":["0x401150"],
+            "observe":[{"name":"ret","register":"rax","width":32},{"name":"copy","address":"0x200008","width":16}],
+            "inputs":[{"name":"input","register":"rsi","width":8,(domain):[0,1]}],"max_states":2});
+        fs::write(file,contract.to_string()).expect("contract");
+        let cli = cli_output(&["learn",file,"--elf",elf,"--format","json"]);
+        assert_tool_bytes(&mcp.tool("learn_machine",json!({"contract":contract,"format":"json"}),false), &cli);
+        let result: Value = serde_json::from_str(&cli).expect("result");
+        assert_eq!(result["machine"]["states"], json!([[0,0],[0,1]]));
+        let rows = result["machine"]["transitions"].as_array().expect("rows");
+        for (src, dst) in [(0,1),(1,0)] {
+            for input in 0..=1 {
+                assert!(rows.iter().any(|r| r["state"] == json!([0,src]) && r["output"]["next"] == json!([0,dst])
+                    && r["output"]["observed"] == json!([input,dst])), "{result}");
             }
         }
     }

@@ -71,9 +71,9 @@ fn confined_publications_preserve_only_disjoint_words() -> Result<(), String> {
                 row.preservation(cells, &regions, FrameContract::AbiPrivateLocals)
             }},
             |a| (a == at(1)).then_some(Source::Declared(source)), |_, _| false, |a| {
-                if a == at(2) { Ok((&registrar, function(&register).map_err(|_| "parse")?)) }
-                else if a == at(3) && cell != 0x5100 { Ok((&helper, function(&use_cell).map_err(|_| "parse")?)) }
-                else { Err("load_failed") }
+                if a == at(2) { Ok((&registrar, function(&register).map_err(|_| FactoryRejection::LoadFailed)?)) }
+                else if a == at(3) && cell != 0x5100 { Ok((&helper, function(&use_cell).map_err(|_| FactoryRejection::LoadFailed)?)) }
+                else { Err(FactoryRejection::LoadFailed) }
             });
         let read = result.reads.values().next();
         assert_eq!(read.is_some(), expected.is_some(), "{count} {action} {row:?}");
@@ -594,7 +594,7 @@ fn class_callback_requires_complete_membership_and_discloses_installation_condit
             assert!(row.targets.is_empty() && row.completeness == Completeness::Open);
         } else {
             assert_eq!(row.targets, [at(0x100).into()]);
-            assert_eq!(row.reason.as_deref(), Some("observed_mutable_callback_writers"));
+            assert_eq!(row.reason, Some(IndirectReason::ObservedMutableCallbackWriters));
             for conditions in [row.evidence.conditions, row.evidence.writers[0].conditions] {
                 assert_eq!((conditions.open_call_preservation, conditions.stack_frame), (saved, frame));
             }
@@ -674,7 +674,7 @@ fn wide_callbacks_keep_distinct_lanes_and_require_bound_store_facts() -> Result<
                 let mut record = IndirectRecord { block: Some(0), source: Some(owner.into()), kind: SiteKind::ComputedCall,
                     origin: if global { crate::SiteOrigin::Field } else { crate::SiteOrigin::Unclassified },
                     completeness: Completeness::Corroborated, location: global.then_some(0x5000 + offset),
-                    targets: vec![expected.into()], reason: Some("observed_mutable_callback_writers".into()),
+                    targets: vec![expected.into()], reason: Some(IndirectReason::ObservedMutableCallbackWriters),
                     evidence: crate::IndirectEvidence { writer_accounting: Some(accounting), writers: cell.writers.clone(), ..Default::default() } };
                 let header = ownership_header();
                 record.validate_ownership(&header)?;

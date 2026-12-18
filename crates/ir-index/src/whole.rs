@@ -17,6 +17,7 @@ mod tests;
 use ir_analysis::{discover::{Diagnostic, DiagnosticKind, Discovery, EdgeEvidence, Limits, ObservedTargetKind}, effects::{self, Effects}, extract::destination, frame::FrameContract, module::{self, AnalysisTimes, Scheme, components::callee_first}, project::{TargetKind, TargetOrigin}, specialization::{self, Key}};
 use crate::{CallEdge, EdgeKind, FunctionSummary};
 use ir_analysis::Pc;
+use crate::FlowRejection;
 use arch_common::Abi;
 use ir_core::{ast::{BlockId, Function, Term}, provenance::{Address, Provenance, Site}};
 use ir_passes::ReadOnlyImage;
@@ -467,7 +468,7 @@ struct CatalogEntry {
     code: Option<codeptr::Collected>,
     /// Local L1 slices, rebuilt during discovery even when the SCC replays.
     flow: Option<ir_analysis::codeptr::flow::Body>,
-    flow_rejection: &'static str,
+    flow_rejection: FlowRejection,
     /// Normal-return proofs for saved size lanes, not just explicit restorations.
     returning_saved: u64,
     code_discovery: codeptr::Discovered,
@@ -508,7 +509,7 @@ impl CatalogEntry {
             code_discovery: codeptr::Discovered::default(),
             bounded_returns: BTreeMap::new(),
             flow: None,
-            flow_rejection: "no_body",
+            flow_rejection: FlowRejection::NoBody,
             returning_saved: 0,
             dead: BTreeSet::new(),
             missing_register_paths: false,
@@ -521,7 +522,7 @@ impl CatalogEntry {
         }
     }
 
-    fn set_flow(&mut self, result: Result<ir_analysis::codeptr::flow::Body, &'static str>) {
+    fn set_flow(&mut self, result: Result<ir_analysis::codeptr::flow::Body, FlowRejection>) {
         self.flow = match result {
             Ok(body) => Some(body),
             Err(reason) => { self.flow_rejection = reason; None }

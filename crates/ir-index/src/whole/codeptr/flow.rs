@@ -2,6 +2,7 @@
 //! *after* ordinary target admission, never inside the semantic call graph.
 //! Every observation is conditional on the witnessed object remaining live
 //! and its fields surviving possible aliases, calls and external writers.
+use crate::IndirectReason;
 use super::{callback, leaf, join_conditions, joined_edge_kind, Collected, Joined, MAX_FUNCTION_EDGES,
     MAX_WRITERS_PER_FUNCTION, MAX_WRITERS_PER_SITE, MAX_DISPATCH_WORDS};
 use super::super::CatalogEntry;
@@ -9,8 +10,8 @@ use crate::{CallEdge, CodePtrConditions, Completeness, EdgeKind, FieldWriter, Fu
     IndirectRecord, PlaceRoot, SiteKind};
 use arch_common::Abi;
 use ir_analysis::codeptr::{IndirectSite, InitialRead, Origin, Transfer, flow::{At, Base, Block, Body, Path, Store}};
-use ir_analysis::codeptr::flow::{Blocker, SliceFailure};
-use crate::FlowLoss;
+use ir_analysis::codeptr::flow::{Blocker, FactoryRejection, SliceFailure};
+use crate::{BudgetKind, FlowLoss, FlowRejection};
 use ir_analysis::memory::{Object, Root, Span, native};
 use ir_core::{ast::{Access, BlockId, Endian, RegId, Width}, provenance::Address};
 use ir_passes::ReadOnlyImage;
@@ -115,18 +116,18 @@ impl Evidence {
         replace
     }
 
-    fn reason(self, dispatch: bool) -> &'static str {
-        if self.fresh.is_some() { return "fresh_object_declared_contract"; }
-        if self.linked.is_some() { return "linked_export_stamp_assuming_fields_unchanged"; }
-        if self.registration.is_some() && !dispatch { return "registration_flow_assuming_fields_unchanged"; }
-        if self.container.is_some() { "container_flow_assuming_elements_unchanged" }
-        else if self.parent.is_some() { "child_stamp_assuming_fields_unchanged" }
-        else if self.member.is_some() { "member_stamp_assuming_vptr_unchanged" }
-        else if self.returned.is_some() { "returned_stamp_assuming_fields_unchanged" }
-        else if !dispatch { "registration_flow_assuming_fields_unchanged" }
-        else if self.initialized && self.writer.is_none() { "initialized_flow_assuming_fields_unchanged" }
-        else if self.caller.is_some() { "caller_stamp_assuming_fields_unchanged" }
-        else { "local_stamp_assuming_fields_unchanged" }
+    fn reason(self, dispatch: bool) -> IndirectReason {
+        if self.fresh.is_some() { return IndirectReason::FreshObjectDeclaredContract; }
+        if self.linked.is_some() { return IndirectReason::LinkedExportStampAssumingFieldsUnchanged; }
+        if self.registration.is_some() && !dispatch { return IndirectReason::RegistrationFlowAssumingFieldsUnchanged; }
+        if self.container.is_some() { IndirectReason::ContainerFlowAssumingElementsUnchanged }
+        else if self.parent.is_some() { IndirectReason::ChildStampAssumingFieldsUnchanged }
+        else if self.member.is_some() { IndirectReason::MemberStampAssumingVptrUnchanged }
+        else if self.returned.is_some() { IndirectReason::ReturnedStampAssumingFieldsUnchanged }
+        else if !dispatch { IndirectReason::RegistrationFlowAssumingFieldsUnchanged }
+        else if self.initialized && self.writer.is_none() { IndirectReason::InitializedFlowAssumingFieldsUnchanged }
+        else if self.caller.is_some() { IndirectReason::CallerStampAssumingFieldsUnchanged }
+        else { IndirectReason::LocalStampAssumingFieldsUnchanged }
     }
 }
 
@@ -573,7 +574,7 @@ impl World<'_, '_, '_> {
             matches!(path.value.base, Base::Result(..)) && path.route.iter().any(|id| body.blocks[id.0 as usize].indirect_call)) {
             return work.stop(d, At::end(block), Blocker::InterveningCallClobber);
         }
-        if d.depth >= MAX_CALLS { return work.limit("call_depth", &d, At::end(block)); }
+        if d.depth >= MAX_CALLS { return work.limit(BudgetKind::CallDepth, &d, At::end(block)); }
         let mut next = d;
         next.bindings[d.depth] = Some((d.owner, block));
         next.depth += 1;
@@ -703,7 +704,7 @@ impl World<'_, '_, '_> {
         }
         if work.exporting { return Some(()); }
         if reg == self.this && d.count != 0 && d.value.index.stride == 0 && let Some(anchors) = self.members.get(&d.owner) {
-            let Some(anchors) = anchors else { return work.limit("member_tables", &d, d.at) };
+            let Some(anchors) = anchors else { return work.limit(BudgetKind::MemberTables, &d, d.at) };
             let offset = native(i128::from(d.value.offset) + i128::from(d.fields[0]), self.width);
             for &anchor in anchors {
                 work.charge(1, &d, d.at)?;
@@ -918,7 +919,7 @@ impl World<'_, '_, '_> {
                             && store.access.endian == Endian::Little);
                     if let Some(&id) = identity {
                         if !local_defs.insert(id) { continue; }
-                        if local_defs.len() > MAX_ALTERNATIVES { return work.limit("indexed_stores", &d, point); }
+                        if local_defs.len() > MAX_ALTERNATIVES { return work.limit(BudgetKind::IndexedStores, &d, point); }
                     }
                     let exact = offset == delta && d.value.index == address.index
                         && identity == body.indexed_addresses.get(&d.at);
@@ -1009,7 +1010,7 @@ impl World<'_, '_, '_> {
                 if d.value.index.stride != 0 && !d.requires_element() { return Some(()); }
                 d.fields[0] = offset;
                 if let Some(next) = d.prepend(0) { work.push(Demand { at, value: path, ..next })?; }
-                else { work.stop(d, at, SliceFailure::Budget("field_depth"))?; }
+                else { work.stop(d, at, SliceFailure::Budget(BudgetKind::FieldDepth))?; }
                 Some(())
             }
             Base::Static(base) => {
@@ -1061,7 +1062,7 @@ impl World<'_, '_, '_> {
         work.push(start)?;
         let mut seen = BTreeSet::new();
         while let Some(mut d) = work.pending.pop() {
-            if d.hops > 20 { return work.limit("forwarding_depth", &d, d.at); }
+            if d.hops > 20 { return work.limit(BudgetKind::ForwardingDepth, &d, d.at); }
             d.hops += 1;
             d.proof.include((self.premises)(d.owner));
             d.proof.include(self.bodies[&d.owner].0.frame_conditions.into());
@@ -1093,7 +1094,7 @@ impl World<'_, '_, '_> {
                     }
                     d.proof.installation = d.proof.writer.is_some_and(|writer| self.installation(writer, table));
                     work.tables.entry(table).and_modify(|proof| { proof.merge(d.proof); }).or_insert(d.proof);
-                    if work.tables.len() > MAX_ALTERNATIVES { return work.limit("providers", &d, d.at); }
+                    if work.tables.len() > MAX_ALTERNATIVES { return work.limit(BudgetKind::Providers, &d, d.at); }
                 }
                 Base::Load(at) => {
                     let &(value, access) = self.bodies[&d.owner].0.reads.get(&at)?;
@@ -1166,7 +1167,7 @@ impl Kills {
 #[derive(Clone, Copy)]
 struct Stop {
     blocker: Blocker,
-    budget: Option<&'static str>,
+    budget: Option<BudgetKind>,
     owner: Address,
     at: At,
     base: Base,
@@ -1207,14 +1208,14 @@ impl RefusalState {
         e.target_set_incomplete |= self.target_set_incomplete;
         if self.site_writer_cap != 0 {
             e.placement_witnesses_omitted = e.placement_witnesses_omitted.max(self.site_writer_cap);
-            row.reason = Some("site_writers_cap".into());
+            row.reason = Some(IndirectReason::SiteWritersCap);
         }
     }
 }
 
 struct Work {
     remaining: usize,
-    fuel_tag: &'static str,
+    fuel_tag: BudgetKind,
     pending: Vec<Demand>,
     tables: BTreeMap<u64, Evidence>,
     exhausted: Option<Stop>,
@@ -1231,7 +1232,7 @@ struct Work {
 
 impl Work {
     fn new(remaining: usize) -> Self {
-        Self { remaining, fuel_tag: "work", pending: Vec::new(), tables: BTreeMap::new(), exhausted: None, stop: None,
+        Self { remaining, fuel_tag: BudgetKind::Work, pending: Vec::new(), tables: BTreeMap::new(), exhausted: None, stop: None,
             refusals: RefusalState::default(),
             publications: 0, lookup: None, exporting: false, conditions: Default::default(),
             check_return:false, reached_return:false, installed:None }
@@ -1239,7 +1240,7 @@ impl Work {
 
     fn for_site(image_remaining: usize) -> Self {
         let mut work = Self::new(MAX_SITE_WORK.min(image_remaining));
-        if image_remaining < MAX_SITE_WORK { work.fuel_tag = "image_work"; }
+        if image_remaining < MAX_SITE_WORK { work.fuel_tag = BudgetKind::ImageWork; }
         work
     }
 
@@ -1275,7 +1276,7 @@ impl Work {
         let frontier = if limited { self.exhausted } else { self.stop };
         if let Some(stop) = frontier {
             loss.blocker = stop.blocker;
-            loss.budget = stop.budget.map(str::to_owned);
+            loss.budget = stop.budget;
             loss.owner = stop.owner.into();
             loss.point(stop.at, Some(stop.base));
             loss.field = stop.field;
@@ -1286,16 +1287,16 @@ impl Work {
             loss.point(query.start.at, Some(query.start.value.base));
             if limited {
                 loss.blocker = Blocker::BudgetExhausted;
-                loss.budget = Some(self.fuel_tag.into());
+                loss.budget = Some(self.fuel_tag);
                 loss.field = Some(query.offset);
             }
         }
         loss
     }
 
-    fn limit<T>(&mut self, reason: &'static str, d: &Demand, at: At) -> Option<T> {
-        self.refusals.target_set_incomplete |= reason == "providers";
-        self.refusals.scan_incomplete |= reason != "providers";
+    fn limit<T>(&mut self, reason: BudgetKind, d: &Demand, at: At) -> Option<T> {
+        self.refusals.target_set_incomplete |= reason == BudgetKind::Providers;
+        self.refusals.scan_incomplete |= reason != BudgetKind::Providers;
         self.exhausted.get_or_insert_with(|| Stop::new(d, at, SliceFailure::Budget(reason)));
         None
     }
@@ -1336,21 +1337,21 @@ struct Query {
     lookup: bool,
 }
 
-fn capacity_limit(edges: usize, writers: usize, leaves: usize, site_writers: usize) -> Option<&'static str> {
-    if edges > MAX_FUNCTION_EDGES { Some("edge_cap") }
-    else if writers > MAX_WRITERS_PER_FUNCTION { Some("writer_cap") }
-    else if leaves > leaf::MAX_LEAVES { Some("leaf_cap") }
-    else if site_writers > MAX_WRITERS_PER_SITE { Some("site_writers_cap") }
+fn capacity_limit(edges: usize, writers: usize, leaves: usize, site_writers: usize) -> Option<BudgetKind> {
+    if edges > MAX_FUNCTION_EDGES { Some(BudgetKind::EdgeCap) }
+    else if writers > MAX_WRITERS_PER_FUNCTION { Some(BudgetKind::WriterCap) }
+    else if leaves > leaf::MAX_LEAVES { Some(BudgetKind::LeafCap) }
+    else if site_writers > MAX_WRITERS_PER_SITE { Some(BudgetKind::SiteWritersCap) }
     else { None }
 }
 
-fn admission_limit(row: &IndirectRecord) -> Option<&'static str> {
-    match row.reason.as_deref() {
-        Some("join_budget_capped") => Some("join_work"),
-        Some("target_budget_capped") => Some("target_edge_cap"),
-        _ if row.evidence.target_set_incomplete => Some("target_edge_cap"),
-        _ if row.evidence.scan_incomplete => Some("join_work"),
-        _ if row.evidence.placement_witnesses_omitted != 0 => Some("site_writers_cap"),
+fn admission_limit(row: &IndirectRecord) -> Option<BudgetKind> {
+    match row.reason {
+        Some(IndirectReason::JoinBudgetCapped) => Some(BudgetKind::JoinWork),
+        Some(IndirectReason::TargetBudgetCapped) => Some(BudgetKind::TargetEdgeCap),
+        _ if row.evidence.target_set_incomplete => Some(BudgetKind::TargetEdgeCap),
+        _ if row.evidence.scan_incomplete => Some(BudgetKind::JoinWork),
+        _ if row.evidence.placement_witnesses_omitted != 0 => Some(BudgetKind::SiteWritersCap),
         _ => None,
     }
 }
@@ -1360,9 +1361,9 @@ fn admission_limit(row: &IndirectRecord) -> Option<&'static str> {
 // independent Phase 2 IR dataflow resolution and fresh certification, while
 // hard Phase 1 limits (`join_budget_capped`, `target_budget_capped`, target or
 // writer caps) and any limit on a Corroborated row still stop Phase 2 entry.
-fn phase_entry_blocked(row: &IndirectRecord) -> Option<&'static str> {
+fn phase_entry_blocked(row: &IndirectRecord) -> Option<BudgetKind> {
     let block = row.completeness != Completeness::Open
-        || matches!(row.reason.as_deref(), Some("join_budget_capped" | "target_budget_capped"))
+        || matches!(row.reason, Some(IndirectReason::JoinBudgetCapped | IndirectReason::TargetBudgetCapped))
         || row.evidence.target_set_incomplete
         || row.evidence.placement_witnesses_omitted != 0;
     block.then(|| admission_limit(row)).flatten()
@@ -1727,7 +1728,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     // an earlier call. Never export stores or returns from such a body.
     let bodies = catalog.iter().filter(|item| item.wire.failure.is_none())
         .filter_map(|item| Some((Address::from(item.wire.entry), (item.flow.as_ref()?, &item.wire)))).collect();
-    let rejected: BTreeMap<_, _> = catalog.iter().filter(|item| item.flow.is_none() && item.flow_rejection != "no_body")
+    let rejected: BTreeMap<_, _> = catalog.iter().filter(|item| item.flow.is_none() && item.flow_rejection != FlowRejection::NoBody)
         .map(|item| (Address::from(item.wire.entry), item.flow_rejection)).collect();
     let tables: BTreeSet<_> = collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)).collect();
     if loader.is_none() && abi.pointer_displacement.word_width(abi.pointer_width) == abi.pointer_width
@@ -1893,7 +1894,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     row.targets.sort_unstable();
                     row.evidence.writer_accounting = Some(accounting);
                     row.evidence.derivation = Some(crate::TargetDerivation::All);
-                    row.reason = Some("observed_mutable_callback_writers".into());
+                    row.reason = Some(IndirectReason::ObservedMutableCallbackWriters);
                     let paths = row.evidence.writers.iter().map(|w| {
                         cell.writers.iter().position(|old| same(old,w)).map_or_else(|| crate::ownership::Grounding {
                             cursor:Path::new(Base::Static(base)).into(),lane:0,steps:Vec::new(),
@@ -1969,12 +1970,12 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 && let Some((targets, conditions, actuals)) = world.forwarded_callback(owner, site, abi, &known, &mut remaining, &mut row.evidence) {
                 if edges + targets.len() > MAX_FUNCTION_EDGES {
                     row.evidence.target_set_incomplete = true;
-                    record(FlowLoss::limited(row, owner.into(), "edge_cap"));
+                    record(FlowLoss::limited(row, owner.into(), BudgetKind::EdgeCap));
                     break 'site;
                 }
                 let before = row.evidence.conditions.abi();
                 join_conditions(&mut row.evidence.conditions, conditions);
-                row.reason = Some("callback_forwarded_by_known_callers".into());
+                row.reason = Some(IndirectReason::CallbackForwardedByKnownCallers);
                 row.completeness = Completeness::Corroborated;
                 let kind = if row.evidence.conditions.abi() { EdgeKind::IndirectAbi } else { EdgeKind::IndirectParam };
                 edges += targets.len();
@@ -2010,12 +2011,12 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 row.evidence.scan_incomplete |= writer_cap;
                 row.evidence.target_set_incomplete |= edge_cap;
                 if edge_cap || writer_cap {
-                    record(FlowLoss::limited(row, owner.into(), if edge_cap { "edge_cap" } else { "writer_cap" }));
+                    record(FlowLoss::limited(row, owner.into(), if edge_cap { BudgetKind::EdgeCap } else { BudgetKind::WriterCap }));
                     break 'site;
                 }
                 if !observed.admit_leaves(cell,&mut leaves,leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len())) {
                     row.evidence.scan_incomplete = true;
-                    record(FlowLoss::limited(row, owner.into(), "leaf_cap"));
+                    record(FlowLoss::limited(row, owner.into(), BudgetKind::LeafCap));
                     break 'site;
                 }
                 let before = row.evidence.conditions.abi();
@@ -2026,10 +2027,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                             block: site.block.0, source, cell: row.location.expect("registry cell"), initializer,
                             writers: cell.writers.clone(),
                         });
-                        "singleton_global_assuming_no_external_runtime_registration_override"
+                        IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride
                     }
-                    crate::WriterCoverage::OpaqueOrExternal => "observed_mutable_callback_writers",
-                }.into());
+                    crate::WriterCoverage::OpaqueOrExternal => IndirectReason::ObservedMutableCallbackWriters,
+                });
                 row.evidence.writer_accounting = Some(accounting);
                 // The syntactic slot search failed. These stores write a
                 // callback field directly; they are not vptr installations.
@@ -2079,13 +2080,13 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 && let Some(target) = resolve(Address { context: owner.context, pc: value.low_u64() }) {
                 if edges >= MAX_FUNCTION_EDGES {
                     row.evidence.target_set_incomplete = true;
-                    record(FlowLoss::limited(row, owner.into(), "edge_cap"));
+                    record(FlowLoss::limited(row, owner.into(), BudgetKind::EdgeCap));
                     break 'site;
                 }
                 row.evidence.conditions.initial_data_section = true;
                 row.evidence.derivation = Some(crate::TargetDerivation::All);
                 if row.evidence.placement_witnesses_omitted == 0 {
-                    row.reason = Some("initial_data_import_thunk_mutable_callback".into());
+                    row.reason = Some(IndirectReason::InitialDataImportThunkMutableCallback);
                 }
                 row.completeness = Completeness::Corroborated;
                 row.targets.push(target.into());
@@ -2123,14 +2124,14 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                             });
                             let (blocker, budget) = reason.parts();
                             loss.blocker = blocker;
-                            loss.budget = budget.map(str::to_owned);
+                            loss.budget = budget;
                             loss.point(at, block.target.map(|t| t.base));
                         } else {
                             match rejected.get(&owner).copied() {
-                                Some("reentered") => loss.blocker = Blocker::Reentered,
-                                Some("unsupported_width") => loss.blocker = Blocker::UnsupportedWidth,
-                                Some("no_body") | None => loss.blocker = Blocker::NoBody,
-                                Some(tag) => loss = FlowLoss::limited(row, owner.into(), tag),
+                                Some(FlowRejection::Reentered) => loss.blocker = Blocker::Reentered,
+                                Some(FlowRejection::UnsupportedWidth) => loss.blocker = Blocker::UnsupportedWidth,
+                                Some(FlowRejection::NoBody) | None => loss.blocker = Blocker::NoBody,
+                                Some(FlowRejection::BlocksLimit) => loss = FlowLoss::limited(row, owner.into(), BudgetKind::BlocksLimit),
                             }
                         }
                     }
@@ -2281,11 +2282,11 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 row.evidence.slot = Some(crate::DispatchSlot { offset:query.offset,vptr:Some(load.displacement) });
                 row.evidence.installed = Some(Box::new(load));
             }
-            row.reason = Some(if row.evidence.placement_witnesses_omitted != 0 { "site_writers_cap" }
-                else if row.evidence.installed.is_some() { crate::installed::REASON }
-                else if pair.is_some() { "separated_fat_pointer" }
+            row.reason = Some(if row.evidence.placement_witnesses_omitted != 0 { IndirectReason::SiteWritersCap }
+                else if row.evidence.installed.is_some() { IndirectReason::InstalledReturnAssumingFieldsUnchanged }
+                else if pair.is_some() { IndirectReason::SeparatedFatPointer }
                 else if candidates.values().all(|(_, p, _)| p.reason(query.dispatch) == reason) { reason }
-                else { "value_flow_assuming_fields_unchanged" }.into());
+                else { IndirectReason::ValueFlowAssumingFieldsUnchanged });
             edges += candidates.len();
             for (target, (table, mut proof, end)) in candidates {
                 proof.include(original);

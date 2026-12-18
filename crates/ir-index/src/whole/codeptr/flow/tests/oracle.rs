@@ -751,7 +751,7 @@ fn callback_can_publish_a_live_frame_register() -> Result<(), String> {
         } else {
             assert_eq!(target, at(SECOND_1));
             assert!(reload.target.is_none(), "{callback}: stale reload");
-            assert!(body.stack_rejections.values().any(|r| r.reason == "exposed"));
+            assert!(body.stack_rejections.values().any(|r| r.reason == FactoryRejection::Exposed));
         }
     }
     Ok(())
@@ -799,7 +799,7 @@ fn exhausted_store_is_a_clobber_not_a_body_failure() -> Result<(), String> {
         let block = &body.blocks[0];
         let unknown = &block.stores[usize::from(clobber)];
         let site = At { block: BlockId(0), index: unknown.index };
-        assert!(matches!(unknown.address_loss, Some((SliceFailure::Budget("slice_fuel"), pos)) if pos == site));
+        assert!(matches!(unknown.address_loss, Some((SliceFailure::Budget(BudgetKind::SliceFuel), pos)) if pos == site));
         assert!(unknown.address.is_none() && unknown.local.is_none());
         assert!(!body.conditional.contains_key(&site));
         assert!(block.target.is_some() && block.stores[usize::from(!clobber)].address.is_some());

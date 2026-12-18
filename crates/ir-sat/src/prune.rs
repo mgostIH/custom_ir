@@ -153,42 +153,77 @@ impl Proofs<'_, '_> {
     }
 }
 
+/// An interruption is not a completed search that found no constant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Constancy<T> {
+    Constant(T),
+    NotEstablished,
+    Interrupted(path::Budget),
+}
+
 /// A SAT model establishes a feasible observation and supplies its candidate value;
 /// the second query must rule out every different value. Inexact paths are never used.
-fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<Option<Bits>, String> {
-    let Encode::Projected(p) = path::encode_site(scope, site, &[value], false, None)? else { return Ok(None); };
-    if !p.exact && scope.continuation_ranges.is_empty() { return Ok(None); }
+fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<Constancy<Bits>, String> {
+    use Constancy::*;
+    let p = match path::encode_site(scope, site, &[value], false, None)? {
+        Encode::Projected(p) => p,
+        Encode::Limit(limit) => return Ok(Interrupted(limit)),
+        Encode::Unsupported | Encode::Loop => return Ok(NotEstablished),
+    };
+    if !p.exact {
+        // Capped ROM reads are encoded as fresh values, not Encode::Limit.
+        // Do not mistake their loss of precision for a completed check.
+        if p.solver.terms().bool_value(p.capped) != Some(false) {
+            return Ok(Interrupted(path::Budget::TableBytes));
+        }
+        if scope.continuation_ranges.is_empty() { return Ok(NotEstablished); }
+    }
     let word = p.outputs[0];
     let mut q = Queries::from_budget(p.solver, p.query_budget);
-    let Answer::Sat(model) = q.solve(&[p.guard])? else { return Ok(None); };
+    let model = match q.solve(&[p.guard])? {
+        Answer::Sat(model) => model,
+        Answer::Unknown(path::Unknown::Budget(limit)) => return Ok(Interrupted(limit)),
+        Answer::Unsat | Answer::Unknown(_) => return Ok(NotEstablished),
+    };
     let candidate = q.bits(&model, word)?;
     let constant = crate::word::constant(q.terms(), &candidate);
     let equal = q.terms().eq(word, constant);
     let different = q.terms().not(equal);
-    Ok(matches!(q.solve(&[p.guard, different])?, Answer::Unsat).then_some(candidate))
+    Ok(match q.solve(&[p.guard, different])? {
+        Answer::Unsat => Constant(candidate),
+        Answer::Unknown(path::Unknown::Budget(limit)) => Interrupted(limit),
+        Answer::Sat(_) | Answer::Unknown(_) => NotEstablished,
+    })
 }
 
 /// Surviving condition of a reachable branch in the supplied IR. Unlike a
 /// detached rewrite plan this borrows the subject and examines only one edge.
 /// Machine clients must rule out transfers missing from the CFG separately.
 pub fn constant_branch(scope: &Scope<'_, '_>, at: BlockId) -> Result<Option<bool>, String> {
-    if scope.guarded_calls.is_some() || scope.receipt_projection {
-        return Err("branch proofs require a subject without receipt projections".into());
-    }
-    let Some(Term::BranchIf { cond, .. }) = scope.function().blocks.get(at.0 as usize).map(|b| &b.term) else {
-        return Err(format!("bb{} is not a conditional branch", at.0));
-    };
-    Ok(unique(scope, Site::Term(at), cond)?.map(|bit| bit.low_u64() != 0))
+    Ok(match excluded_branch(scope, at, scope.continuation_ranges)? {
+        Constancy::Constant(live) => Some(live),
+        Constancy::NotEstablished | Constancy::Interrupted(_) => None,
+    })
 }
 
 /// Audit-only exclusion under supplied normal-continuation postconditions.
 /// UNSAT is sound on the overapproximation, but the other edge need not be
 /// feasible. Never use these assumptions for replay or detached rewrites.
 pub fn excluded_branch(scope: &Scope<'_, '_>, at: BlockId,
-    returns: &[(BlockId,RegId,ir_analysis::value::AbsVal)]) -> Result<Option<bool>,String> {
+    returns: &[(BlockId,RegId,ir_analysis::value::AbsVal)]) -> Result<Constancy<bool>,String> {
+    if scope.guarded_calls.is_some() || scope.receipt_projection {
+        return Err("branch proofs require a subject without receipt projections".into());
+    }
+    let Some(Term::BranchIf { cond, .. }) = scope.function().blocks.get(at.0 as usize).map(|b| &b.term) else {
+        return Err(format!("bb{} is not a conditional branch", at.0));
+    };
     let mut scoped = *scope;
     scoped.continuation_ranges = returns;
-    constant_branch(&scoped,at)
+    Ok(match unique(&scoped, Site::Term(at), cond)? {
+        Constancy::Constant(bit) => Constancy::Constant(bit.low_u64() != 0),
+        Constancy::NotEstablished => Constancy::NotEstablished,
+        Constancy::Interrupted(limit) => Constancy::Interrupted(limit),
+    })
 }
 
 /// Select branch conditions first, then candidate SSA values consumed by returns
@@ -261,7 +296,7 @@ fn plan_selected<'i, 'abi>(
         match &b.term {
             Term::BranchIf { cond, .. } if remaining > 0 && matches!(cond, Operand::Value(id) if !syntactic_constants.contains(id)) => {
                 remaining -= 1;
-                if let Some(bit) = unique(scope, Site::Term(at), cond)? {
+                if let Constancy::Constant(bit) = unique(scope, Site::Term(at), cond)? {
                     proofs.branches.push((at, bit.low_u64() != 0));
                 }
             }
@@ -288,7 +323,7 @@ fn plan_selected<'i, 'abi>(
             for result in &inst.results {
                 if !candidates.contains(&result.id) { continue; }
                 let site = if i + 1 == b.insts.len() { Site::Term(at) } else { Site::Inst(at, i + 1) };
-                if let Some(value) = unique(scope, site, &Operand::Value(result.id))? {
+                if let Constancy::Constant(value) = unique(scope, site, &Operand::Value(result.id))? {
                     proofs.constants.insert(result.id, value);
                 }
                 remaining -= 1;
@@ -330,6 +365,29 @@ mod tests {
         assert_eq!(constant_branch(&scope, BlockId(2))?, None);
         let budget = path::SolverBudget::new(1, Limits::default().max_ticks);
         assert_eq!(constant_branch(&scope.with_solver_budget(&budget), BlockId(1))?, None);
+        let budget = path::SolverBudget::new(1, Limits::default().max_ticks);
+        assert_eq!(excluded_branch(&scope.with_solver_budget(&budget), BlockId(1), &[])?,
+            Constancy::Interrupted(path::Budget::Calls));
+        Ok(())
+    }
+
+    #[test]
+    fn capped_rom_branch_is_interrupted_not_a_completed_check() -> Result<(), String> {
+        let f = parse("fn @guard() -> () {
+            entry:
+                %w: bv32 = read_mem[bv32, le, align=4] 0x1000:bv32
+                %set: bv1 = eq %w, 1:bv32
+                br_if %set, yes, no
+            yes: ret
+            no: ret
+        }")?;
+        let ranges = [(0x1000, [1u8, 0, 0, 0].as_slice())];
+        let image = ReadOnlyImage::new(&ranges)?;
+        let prepared = PreparedFunction::new(Cow::Owned(f), &image, None, false)?;
+        for (max_table_cells, expected) in [(3, Constancy::Interrupted(path::Budget::TableBytes)), (4, Constancy::Constant(true))] {
+            let scope = Scope::new(&prepared, Limits { max_table_cells, ..Limits::default() });
+            assert_eq!(excluded_branch(&scope, BlockId(0), &[])?, expected);
+        }
         Ok(())
     }
 
@@ -347,7 +405,7 @@ mod tests {
         let prepared = PreparedFunction::new(Cow::Borrowed(&f),&image,None,false)?;
         let scope = Scope::new(&prepared,Limits::default());
         let result = ir_analysis::value::AbsVal::top(ir_core::ast::Width::B32).restrict_unsigned(0,7).expect("bounded");
-        assert_eq!(excluded_branch(&scope,BlockId(1),&[(BlockId(0),RegId(0),result)])?,Some(true));
+        assert_eq!(excluded_branch(&scope,BlockId(1),&[(BlockId(0),RegId(0),result)])?,Constancy::Constant(true));
         assert_eq!(constant_branch(&scope,BlockId(1))?,None);
         assert!(!matches!(crate::check::reach(&scope,BlockId(2))?,crate::check::Verdict::Witnessed(_)));
         Ok(())

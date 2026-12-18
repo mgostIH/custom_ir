@@ -39,7 +39,7 @@ fn private_reload_is_not_a_stable_definition_after_escape_or_alias() -> Result<(
                     done: ret
                 }}"))?;
                 ir_core::verify::verify(&f)?;
-                let body = flow::collect(&f, abi, FrameContract::AbiPrivateLocals, &Provenance::new(), &|_, _| None)?;
+                let body = flow::collect(&f, abi, FrameContract::AbiPrivateLocals, &Provenance::new(), &|_, _| None).map_err(|e| e.to_string())?;
                 let target = body.blocks[0].target.map(|p| (p.base, p.conditions.stack_frame));
                 assert_eq!(target, intact.then_some((Base::Entry(RegId(reg)), true)), "{f}");
             }

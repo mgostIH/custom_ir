@@ -375,14 +375,14 @@ fn returned_constructor_replaces_base_and_requires_validated_prefix() -> Result<
                     &BTreeMap::new(), Some(loader), None);
                 items.get_mut(&owner).expect("reader").facts.sites[0].origin = origin;
                 let row = &mut capped.records.get_mut(&owner).expect("open site")[0];
-                row.reason = Some("target_budget_capped".into());
+                row.reason = Some(IndirectReason::TargetBudgetCapped);
                 row.evidence.target_set_incomplete = true;
                 resolve(&catalog, &items, &mut capped, &arch_x86::WIN64, &image, None, Some(loader), &|_| Default::default(), Transport::default());
                 let row = &capped.records[&owner][0];
                 assert_eq!(capped.profile.uncorroborated, 0);
                 assert_eq!(row.completeness, Completeness::Open);
                 assert!(row.targets.is_empty());
-                assert_eq!(FlowLoss::for_site(row, &capped.losses[&owner]).expect("target cap").budget.as_deref(), Some("target_edge_cap"));
+                assert_eq!(FlowLoss::for_site(row, &capped.losses[&owner]).expect("target cap").budget, Some(BudgetKind::TargetEdgeCap));
                 assert_eq!(row.evidence.slot, Some(crate::DispatchSlot { offset: 8, vptr: None }));
             }
             items.get_mut(&owner).expect("reader").facts.sites[0].origin = None;
@@ -2299,7 +2299,7 @@ fn only_nonstatic_returns_can_assume_preservation_across_opaque_effects() -> Res
         ];
         let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
         assert_eq!(got.contains_key(&0x4000), intact, "{binding} {before} {after}");
-        if intact { assert_eq!(got[&0x4000].reason(true), "returned_stamp_assuming_fields_unchanged"); }
+        if intact { assert_eq!(got[&0x4000].reason(true), IndirectReason::ReturnedStampAssumingFieldsUnchanged); }
     }
     Ok(())
 }
@@ -2376,7 +2376,7 @@ fn check_leaf_after_call(overwrite: &str, expected: Completeness) -> Result<(), 
         assert!(row.evidence.conditions.open_call_preservation);
         assert!(row.evidence.writers[0].conditions.open_call_preservation);
         assert_eq!(joined.edges[&owner][0].kind, EdgeKind::IndirectAbi);
-        assert_eq!(row.reason.as_deref(), Some("local_stamp_assuming_fields_unchanged"));
+        assert_eq!(row.reason, Some(IndirectReason::LocalStampAssumingFieldsUnchanged));
     }
     assert_eq!(joined.leaf_vtables[&at(2)].writer.base, 0x4008);
     Ok(())
@@ -3083,7 +3083,7 @@ fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() ->
         if valid {
             assert_eq!(site.completeness, Completeness::Corroborated);
             assert_eq!(site.targets, [at(0x200).into(), at(0x300).into()]);
-            assert_eq!(site.reason.as_deref(), Some("singleton_global_assuming_no_external_runtime_registration_override"));
+            assert_eq!(site.reason, Some(IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride));
             assert!(site.evidence.conditions.stack_frame && site.evidence.conditions.open_call_preservation);
             let edges = &joined.edges[&at(0x100)];
             assert_eq!(edges[0].kind, EdgeKind::IndirectAbi);
@@ -3152,9 +3152,9 @@ fn auxiliary_phase1_scan_incomplete_does_not_block_independent_flow_proof() -> R
         call 0:bv32, %fn, done
       done: ret";
     for (body, reason, expected_corroborated) in [
-        (stamped, "no_table_stored_at_the_vptr_offset_reaches_the_slot", true),
-        (unstamped, "no_table_stored_at_the_vptr_offset_reaches_the_slot", false),
-        (stamped, "join_budget_capped", false),
+        (stamped, IndirectReason::NoTableStoredAtTheVptrOffsetReachesTheSlot, true),
+        (unstamped, IndirectReason::NoTableStoredAtTheVptrOffsetReachesTheSlot, false),
+        (stamped, IndirectReason::JoinBudgetCapped, false),
     ] {
         let catalog = [local(owner, body, &image)?, local(method, "ret", &image)?];
         let mut reader = collected();
@@ -3168,7 +3168,7 @@ fn auxiliary_phase1_scan_incomplete_does_not_block_independent_flow_proof() -> R
             &|a| items.contains_key(&a), &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
         joined.prefixes.insert(0x2000, leaf::Run::immutable(vec![owner, method]));
         let row = &mut joined.records.get_mut(&owner).expect("owner")[0];
-        row.reason = Some(reason.into());
+        row.reason = Some(reason);
         row.evidence.scan_incomplete = true;
         resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
         let row = &joined.records[&owner][0];
@@ -3182,10 +3182,10 @@ fn auxiliary_phase1_scan_incomplete_does_not_block_independent_flow_proof() -> R
             assert!(row.targets.is_empty());
             assert!(row.evidence.scan_incomplete, "{row:?}");
             let loss = FlowLoss::for_site(row, &joined.losses[&owner]).expect("loss");
-            if reason == "join_budget_capped" {
-                assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some("join_work")));
+            if reason == IndirectReason::JoinBudgetCapped {
+                assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(BudgetKind::JoinWork)));
             } else {
-                assert_ne!(loss.budget.as_deref(), Some("join_work"));
+                assert_ne!(loss.budget, Some(BudgetKind::JoinWork));
             }
         }
     }
@@ -3389,15 +3389,15 @@ fn capped_parameter_table_scan_preserves_join_refusal_through_flow_resolve() -> 
     let pre = &joined.records[&victim][0];
     assert_eq!(pre.completeness, Completeness::Open, "{pre:?}");
     assert!(pre.evidence.scan_incomplete, "{pre:?}");
-    assert_eq!(pre.reason.as_deref(), Some("join_budget_capped"), "{pre:?}");
+    assert_eq!(pre.reason, Some(IndirectReason::JoinBudgetCapped), "{pre:?}");
     assert!(joined.profile.join_limited > 0, "{:?}", joined.profile);
     resolve(&catalog, &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
     let post = &joined.records[&victim][0];
     assert_eq!(post.completeness, Completeness::Open, "{post:?}");
     assert!(post.targets.is_empty(), "{post:?}");
     assert!(post.evidence.scan_incomplete, "{post:?}");
-    assert_eq!(post.reason.as_deref(), Some("join_budget_capped"), "{post:?}");
+    assert_eq!(post.reason, Some(IndirectReason::JoinBudgetCapped), "{post:?}");
     let loss = FlowLoss::for_site(post, &joined.losses[&victim]).expect("join_work loss");
-    assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some("join_work")));
+    assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(BudgetKind::JoinWork)));
     Ok(())
 }

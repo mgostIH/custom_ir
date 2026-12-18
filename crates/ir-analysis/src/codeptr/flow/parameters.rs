@@ -71,7 +71,7 @@ impl Slice<'_, '_> {
                     if let Some(id) = copy {
                         if !pending[..count].contains(&id) {
                             let Some(next) = pending.get_mut(count) else {
-                                self.loss = Some((SliceFailure::Budget("parameter_queue"), At::end(prev)));
+                                self.loss = Some((SliceFailure::Budget(BudgetKind::ParameterQueue), At::end(prev)));
                                 return None;
                             };
                             *next = id;

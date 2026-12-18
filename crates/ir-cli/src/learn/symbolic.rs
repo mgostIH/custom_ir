@@ -70,9 +70,10 @@ fn fit(
         ]),
     ))
 }
-fn observation(label: &Label) -> tree::Observation {
+fn observation(state: State, label: &Label) -> tree::Observation {
     tree::Observation {
-        next: label.next,
+        next: state.with_cells(&label.next),
+        observed: label.observed.clone(),
         emits: label
             .calls
             .iter()
@@ -86,26 +87,28 @@ struct Guard<'a> {
     operator: &'static str,
     value: u64,
     signed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mask: Option<u64>,
 }
 #[derive(Serialize)]
 struct Row<'a> {
-    state: u64,
+    state: State,
     guard: Vec<Guard<'a>>,
     output: tree::Observation,
 }
 fn emit<'a>(
     h: &Hypothesis,
-    state: u64,
+    state: State,
     m: &'a Machine<'_>,
     path: &mut Vec<Guard<'a>>,
     rows: &mut Vec<Row<'a>>,
-) {
+    budget: &mut HistoryBudget,
+) -> Result<(), String> {
     match h {
-        Hypothesis::Leaf(label) => rows.push(Row {
-            state,
-            guard: path.clone(),
-            output: observation(label),
-        }),
+        Hypothesis::Leaf(label) => {
+            budget.charge(32 + 4 * label.calls.len() + path.iter().map(|g| 16 + g.input.len()).sum::<usize>())?;
+            rows.push(Row { state, guard: path.clone(), output: observation(state, label) });
+        }
         Hypothesis::Split(p, kids) => {
             for (side, kid) in kids.iter().enumerate() {
                 let (operator, value) = match (p.comparison, side) {
@@ -119,6 +122,7 @@ fn emit<'a>(
                     ),
                     (Comparison::Eq, 1) => ("==", p.constant),
                     (Comparison::Eq, _) => ("!=", p.constant),
+                    (Comparison::BitSet, _) => ("==", if side == 1 { p.constant } else { 0 }),
                     (_, 1) => ("<", p.constant),
                     _ => (">=", p.constant),
                 };
@@ -127,23 +131,25 @@ fn emit<'a>(
                     operator,
                     value,
                     signed: p.comparison == Comparison::SignedLess,
+                    mask: (p.comparison == Comparison::BitSet).then_some(p.constant),
                 });
-                emit(kid, state, m, path, rows);
+                emit(kid, state, m, path, rows, budget)?;
                 path.pop();
             }
         }
     }
+    Ok(())
 }
 #[derive(Serialize)]
 struct Replay {
-    state: u64,
+    state: State,
     word: Vec<Vec<u64>>,
     hypothesis: tree::Observation,
     observed: tree::Observation,
 }
 #[derive(Default, Serialize)]
 struct Learned<'a> {
-    states: Vec<u64>,
+    states: Vec<State>,
     transitions: Vec<Row<'a>>,
     replayed_counterexamples: Vec<Replay>,
     membership_queries: usize,
@@ -153,7 +159,8 @@ struct Learned<'a> {
 fn learn<'a>(m: &'a Machine<'_>) -> Result<Learned<'a>, String> {
     let c = m.contract;
     let mut out = Learned::default();
-    let mut access = BTreeMap::from([(c.initial, Vec::<Vec<u64>>::new())]);
+    let mut budget = HistoryBudget::new();
+    let mut access = BTreeMap::from([(c.initial, None::<usize>)]);
     let mut queue = VecDeque::from([c.initial]);
     let widths: Vec<_> = m.axes.iter().map(|(w, _)| *w).collect();
     let abstract_calls = m
@@ -175,9 +182,10 @@ fn learn<'a>(m: &'a Machine<'_>) -> Result<Learned<'a>, String> {
             tails: &m.setup.tails,
             result: m.result,
             registers: &m.registers,
-            state: m.state,
-            state_validity: m.state_validity,
-            initial_state: state,
+            states: &m.states,
+            observe: &m.observe,
+            validity: &m.validity,
+            initial_state: state.cells(),
             endian: m.endian(),
             memory: &m.memory,
             cells: &m.cells,
@@ -189,7 +197,8 @@ fn learn<'a>(m: &'a Machine<'_>) -> Result<Learned<'a>, String> {
         .map_err(|e| format!("state {state} handler {entry:#x}: {e}"))?;
         let mut rows: Vec<Sample> = Vec::new();
         let default = Label {
-            next: state,
+            next: state.cells().to_vec(),
+            observed: vec![0; m.observe.len()],
             calls: vec![],
         };
         loop {
@@ -201,7 +210,7 @@ fn learn<'a>(m: &'a Machine<'_>) -> Result<Learned<'a>, String> {
             )?;
             out.equivalence_queries += 1;
             let Some((letter, expected)) = oracle.distinguish(&h)? else {
-                emit(&h, state, m, &mut vec![], &mut out.transitions);
+                emit(&h, state, m, &mut vec![], &mut out.transitions, &mut budget)?;
                 break;
             };
             if letter.len() != m.axes.len()
@@ -210,33 +219,39 @@ fn learn<'a>(m: &'a Machine<'_>) -> Result<Learned<'a>, String> {
                 return Err("SAT model outside declared domain".into());
             }
             let mut actual = c.initial;
-            let mut word = access[&state].clone();
-            for l in &word {
+            let prefix = access[&state].map_or(&[][..], |i| out.replayed_counterexamples[i].word.as_slice());
+            budget.replay(prefix.len(), 1 + letter.len())?;
+            for l in prefix {
                 actual = m.step(actual, l)?.next;
                 out.membership_queries += 1;
             }
             let observed = m.step(actual, &letter)?;
             out.membership_queries += 1;
             let predicted = h.get(&letter, &widths);
-            if actual != state || observed != observation(&expected) || &expected == predicted {
+            if actual != state || observed != observation(state, &expected) || &expected == predicted {
                 return Err("symbolic counterexample did not replay from initial".into());
             }
+            budget.charge(4 * (observed.emits.len() + predicted.calls.len()))?;
+            let mut word = Vec::with_capacity(prefix.len() + 1);
+            word.extend_from_slice(prefix);
             word.push(letter.clone());
-            if !access.contains_key(&observed.next) && access.len() >= 64 {
-                return Err("reachable state budget exceeded".into());
+            if access.len() >= c.state_limit() && !access.contains_key(&observed.next) {
+                return Err(format!("reachable state cap exceeded (max_states={})", c.state_limit()));
             }
             access.entry(observed.next).or_insert_with(|| {
                 queue.push_back(observed.next);
-                word.clone()
+                Some(out.replayed_counterexamples.len())
             });
             out.replayed_counterexamples.push(Replay {
                 state,
                 word,
-                hypothesis: observation(predicted),
+                hypothesis: observation(state, predicted),
                 observed,
             });
             rows.push((letter, expected));
-            if rows.len() > 64 {
+            // A byte copied into a counter or return register can distinguish
+            // every letter. Permit that many refinements on a single byte axis.
+            if rows.len() > c.refinement_limit(&widths) {
                 return Err("incomplete equivalence: guard refinement budget exceeded".into());
             }
         }
@@ -254,10 +269,10 @@ pub(super) fn run(
     let scope = "PROVED for lifted handler IR under the declared reset machine: only state persists; unspecified RAM/registers reset to zero, admitted ROM bytes are immutable. Abstract helpers return normally, emit ordered call tags, preserve other memory/registers, and return a per-target per-tick Boolean. This is not equivalence to unrestricted firmware.";
     match format {
         "json" => {
-            serde_json::to_writer_pretty(&mut *out, &json!({
+            write_json(out, m.contract, &json!({
                 "format": "custom-ir-machine-v2", "scope": scope, "equivalence": "unsat-lifted-ir",
                 "contract": m.contract, "axis_order": m.names, "helpers": helpers, "machine": tree
-            })).map_err(|e| e.to_string())?;
+            }))?;
             writeln!(out)
         }
         "text" => {
@@ -268,11 +283,12 @@ pub(super) fn run(
             }
             for row in tree.transitions {
                 let guard = if row.guard.is_empty() { "true".into() } else {
-                    row.guard.iter().map(|g| format!("{} {} {}{}", g.input, g.operator, g.value,
-                        if g.signed { " (signed)" } else { "" })).collect::<Vec<_>>().join(" && ")
+                    row.guard.iter().map(|g| match g.mask {
+                        Some(mask) => format!("({} & {mask:#x}) {} {}", g.input, g.operator, g.value),
+                        None => format!("{} {} {}{}", g.input, g.operator, g.value, if g.signed { " (signed)" } else { "" }),
+                    }).collect::<Vec<_>>().join(" && ")
                 };
-                writeln!(out, "{} -- {guard} --> {}; emits: {}", row.state, row.output.next,
-                    row.output.emits.join(", ")).map_err(|e| e.to_string())?;
+                writeln!(out, "{} -- {guard} --> {}", row.state, row.output).map_err(|e| e.to_string())?;
             }
             Ok(())
         }

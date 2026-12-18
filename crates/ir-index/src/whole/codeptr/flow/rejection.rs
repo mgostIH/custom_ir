@@ -11,18 +11,18 @@ pub(super) fn candidate(body: &Body) -> Option<At> {
     }).or_else(|| body.direct_tails.first().copied().map(At::end))
 }
 
-pub(super) fn helper_body(item: &CatalogEntry) -> Result<&Body, &'static str> {
+pub(super) fn helper_body(item: &CatalogEntry) -> Result<&Body, FactoryRejection> {
     let row = &item.wire;
-    let body = item.flow.as_ref().ok_or(item.flow_rejection)?;
-    if row.failure.is_some() { Err("load_failure") }
-    else if row.unmodeled_here { Err("load_unmodeled") }
-    else if row.effects.host_observer { Err("load_host_observer") }
-    else if row.direct_inputs_incomplete { Err("inputs_incomplete") }
-    else if row.effects_mode.is_some() || row.returns_mode.is_some() { Err("mode_dependent") }
-    else if row.proved_receipt { Err("proved_receipt") }
-    else if row.declared_here { Err("declared_body") }
-    else if body.exits.is_empty() { Err("no_exit") }
-    else if body.blocks.len() > 512 { Err("blocks_limit") }
+    let body = item.flow.as_ref().ok_or(FactoryRejection::Body(item.flow_rejection))?;
+    if row.failure.is_some() { Err(FactoryRejection::LoadFailure) }
+    else if row.unmodeled_here { Err(FactoryRejection::LoadUnmodeled) }
+    else if row.effects.host_observer { Err(FactoryRejection::LoadHostObserver) }
+    else if row.direct_inputs_incomplete { Err(FactoryRejection::InputsIncomplete) }
+    else if row.effects_mode.is_some() || row.returns_mode.is_some() { Err(FactoryRejection::ModeDependent) }
+    else if row.proved_receipt { Err(FactoryRejection::ProvedReceipt) }
+    else if row.declared_here { Err(FactoryRejection::DeclaredBody) }
+    else if body.exits.is_empty() { Err(FactoryRejection::NoExit) }
+    else if body.blocks.len() > 512 { Err(FactoryRejection::Body(FlowRejection::BlocksLimit)) }
     else { Ok(body) }
 }
 
@@ -60,7 +60,7 @@ pub(super) fn describe(lane: &str, reject: Rejection, catalog: &[CatalogEntry], 
         if let Some(pc) = pc { let _ = write!(line, " pc={:#x}", pc.pc); }
     }
     if let Some(callee) = callee { let _ = write!(line, " callee={:#x}", callee.pc); }
-    if matches!(reason, "load_host_observer" | "constructor_host_observer")
+    if matches!(reason, FactoryRejection::LoadHostObserver | FactoryRejection::ConstructorHostObserver)
         && let Some(&i) = indices.get(&callee.unwrap_or(owner)) {
         observer(&mut line, &catalog[i], catalog, indices);
     }

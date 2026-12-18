@@ -272,7 +272,7 @@ struct SiteReport<'a> {
     location: Option<Location<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slot: Option<DispatchSlot>,
-    reason: Option<&'a str>,
+    reason: Option<ir_index::IndirectReason>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stack_frame: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -318,7 +318,7 @@ impl<'a> Site<'a> {
         let key = |site: &Self| {
             let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased, observed_vptr_stability } = site.conditions;
             (site.position, site.record.kind as u8, site.record.origin as u8, site.record.completeness as u8,
-                site.location, site.slot, site.record.reason.as_deref(),
+                site.location, site.slot, site.record.reason.as_ref().map(ir_index::IndirectReason::as_str),
                 (stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased, observed_vptr_stability))
         };
         key(self).cmp(&key(other)).then_with(|| self.targets.keys().cmp(other.targets.keys()))
@@ -330,7 +330,7 @@ impl<'a> Site<'a> {
         targets.sort_unstable_by_key(|t| t.entry);
         let CodePtrConditions { stack_frame, open_call_preservation, declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased, observed_vptr_stability } = self.conditions;
         SiteReport { source: r.source, block: r.block, kind: r.kind, origin: r.origin, completeness: r.completeness,
-            location: self.location, slot: self.slot, reason: r.reason.as_deref(), stack_frame, open_call_preservation,
+            location: self.location, slot: self.slot, reason: r.reason, stack_frame, open_call_preservation,
             declared_body, proved_receipt, linked_library, initial_data_section, fresh_unaliased, observed_vptr_stability, targets }
     }
 }

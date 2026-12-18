@@ -4,23 +4,34 @@
 //! the basis. Non-state memory is reset by contract, so row equivalence implies
 //! equivalence of arbitrary words by induction. Not a whole-program claim.
 use ir_core::ast::{Binding, Bits, Block, Function, Inst, Op, Operand, Term, ValueId, Width};
+use super::{Contract, HistoryBudget, State};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(super) struct Observation {
-    pub next: u64,
+    pub next: State,
     pub emits: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub observed: Vec<u64>,
+}
+
+impl std::fmt::Display for Observation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; emits: {}", self.next, self.emits.join(", "))?;
+        if !self.observed.is_empty() { write!(f, "; observed: {:?}", self.observed)?; }
+        Ok(())
+    }
 }
 #[derive(Serialize)]
 pub(super) struct Transition {
-    pub state: u64,
+    pub state: State,
     pub guard: BTreeMap<String, Vec<u64>>,
     pub output: Observation,
 }
 #[derive(Serialize)]
 pub(super) struct ResultTree {
-    pub states: Vec<u64>,
+    pub states: Vec<State>,
     pub transitions: Vec<Transition>,
     pub membership_queries: usize,
     pub equivalence_queries: usize,
@@ -76,22 +87,24 @@ impl Tree {
     }
     fn emit(
         &self,
-        state: u64,
+        state: State,
         axes: &[(String, Vec<u64>)],
         guard: &mut BTreeMap<String, Vec<u64>>,
         rows: &mut Vec<Transition>,
-    ) {
+        budget: &mut HistoryBudget,
+    ) -> Result<(), String> {
+        let cost = |guard: &BTreeMap<String, Vec<u64>>, o: &Observation|
+            32 + 4 * o.emits.len() + guard.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
         match self {
-            Self::Leaf(o) => rows.push(Transition {
-                state,
-                guard: guard.clone(),
-                output: o.clone(),
-            }),
+            Self::Leaf(o) => {
+                budget.charge(cost(guard, o))?;
+                rows.push(Transition { state, guard: guard.clone(), output: o.clone() });
+            }
             Self::Split(j, m, default) => {
                 let (name, domain) = &axes[*j];
                 for (&k, node) in m {
                     guard.insert(name.clone(), vec![k]);
-                    node.emit(state, axes, guard, rows);
+                    node.emit(state, axes, guard, rows, budget)?;
                 }
                 let others: Vec<_> = domain
                     .iter()
@@ -100,6 +113,7 @@ impl Tree {
                     .collect();
                 if !others.is_empty() {
                     guard.insert(name.clone(), others);
+                    budget.charge(cost(guard, default))?;
                     rows.push(Transition {
                         state,
                         guard: guard.clone(),
@@ -109,6 +123,7 @@ impl Tree {
                 guard.remove(name);
             }
         }
+        Ok(())
     }
 }
 
@@ -174,10 +189,11 @@ fn lut(entries: &[u64], width: Width) -> Function {
 }
 
 pub(super) fn learn(
-    initial: u64,
+    contract: &Contract,
     axes: &[(String, Vec<u64>)],
-    mut step: impl FnMut(u64, &[u64]) -> Result<Observation, String>,
+    mut step: impl FnMut(State, &[u64]) -> Result<Observation, String>,
 ) -> Result<ResultTree, String> {
+    let initial = contract.initial;
     let mut letters = vec![vec![]];
     for (_, values) in axes {
         if values.is_empty() || letters.len().saturating_mul(values.len()) > 1024 {
@@ -196,7 +212,8 @@ pub(super) fn learn(
     }
     let width = Width::new(letters.len().next_power_of_two().max(2).ilog2() as u16)
         .expect("positive alphabet index width");
-    let mut access = BTreeMap::from([(initial, Vec::new())]);
+    let mut budget = HistoryBudget::new();
+    let mut access = BTreeMap::from([(initial, None::<usize>)]);
     let mut pending = VecDeque::from([initial]);
     let mut result = ResultTree {
         states: vec![],
@@ -212,6 +229,7 @@ pub(super) fn learn(
         let default = Observation {
             next: state,
             emits: vec![],
+            observed: vec![0; contract.observe.as_ref().map_or(0, Vec::len)],
         };
         symbols.insert(default.clone(), 0);
         for letter in &letters {
@@ -237,15 +255,15 @@ pub(super) fn learn(
             );
             result.equivalence_queries += 1;
             let Some(ce) = ir_sat::equiv::equivalence(&reference, &hypothesis)? else {
-                tree.emit(state, axes, &mut BTreeMap::new(), &mut result.transitions);
+                tree.emit(state, axes, &mut BTreeMap::new(), &mut result.transitions, &mut budget)?;
                 break;
             };
             let letter = ce.inputs[0].low_u64() as usize;
             let expected = experiments.get(letter).ok_or("SAT returned padding")?;
-            let mut word = access[&state].clone();
-            word.push(letter);
+            let prefix = access[&state].map_or(&[][..], |i| result.replayed_counterexamples[i].as_slice());
+            budget.replay(prefix.len(), 1)?;
             let mut actual = initial;
-            for &l in &word[..word.len() - 1] {
+            for &l in prefix {
                 actual = step(actual, &letters[l])?.next;
                 result.membership_queries += 1;
             }
@@ -254,12 +272,15 @@ pub(super) fn learn(
             if actual != state || &o != expected || &o == tree.get(&letters[letter]) {
                 return Err("equivalence counterexample did not replay".into());
             }
-            if !access.contains_key(&o.next) && access.len() >= 64 {
-                return Err("reachable state budget (64) exceeded".into());
+            if access.len() >= contract.state_limit() && !access.contains_key(&o.next) {
+                return Err(format!("reachable state cap exceeded (max_states={})", contract.state_limit()));
             }
+            let mut word = Vec::with_capacity(prefix.len() + 1);
+            word.extend_from_slice(prefix);
+            word.push(letter);
             access.entry(o.next).or_insert_with(|| {
                 pending.push_back(o.next);
-                word.clone()
+                Some(result.replayed_counterexamples.len())
             });
             result.replayed_counterexamples.push(word);
             rows.push((letter, o));

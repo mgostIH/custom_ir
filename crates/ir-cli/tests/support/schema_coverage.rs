@@ -5,7 +5,7 @@ use super::{Client, TempDir, cli_output, eval_elf, json, path_text, Value};
 // File paths are bound at startup; presentation modes without an MCP tool
 // are listed separately. A fixed format is an exception on that tool only.
 const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
-    ("eval", "eval_function eval_snapshot eval_call_sites eval_ir", "elf pe real n64 base"),
+    ("eval", "eval_function eval_snapshot eval_call_sites eval_ir", "elf pe real n64 base checkout"),
     ("eval", "eval_function eval_snapshot eval_call_sites", "index write-overlay format"),
     ("eval", "eval_snapshot", "snapshot"),
     ("eval", "", "seed"),
@@ -19,14 +19,18 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     // Index construction and non-pseudo presentation have no request equivalents.
     ("inspect", "", "index-all index-out index-private-stack-values index-reusable index-exports index-sat-indirect index-seed-parameter-tables jobs link observed-vptr-stability profile-out query-index reuse-index"),
     ("inspect", "", "dossier emit-ir slice slice-only summary-only"),
-    ("query", "query_index", "elf pe real n64 base trace-base"),
+    ("query", "query_index", "elf pe real n64 base checkout trace-base"),
     ("query", "query_index query_layout query_touches", "trace"),
     ("query", "query_layout", "snapshot"),
     ("query", "query_index query_function query_call_sites query_field_accesses query_field_deps query_layout query_touches index_stats find_symbols open_breakdown",
         "cache cached-query project overlay allow-sha1-mismatch"),
     ("query", "query_call_sites", "format"),
     ("query", "", "write-query-cache batch batch-format keep-going"),
-    ("audit", "audit", "elf pe real n64 base cache"),
+    ("audit", "audit", "elf pe real n64 base checkout cache"),
+    // The contract is inline on MCP. File-backed images and legacy tables
+    // stay on the CLI; --scaffold selects a distinct, index-bound tool.
+    ("learn", "learn_machine", "elf pe real n64 base checkout project"),
+    ("learn", "scaffold_machine", "scaffold index"),
     ("check", "check_reach check_bounds check_assert check_depends_on", "elf pe real n64 base checkout project callee-summary emit-ir tactic-telemetry"),
     ("check", "check_reach check_bounds", "index"),
     // Synthesis is meaningful only on assertion, reach and bounds queries.
@@ -57,7 +61,9 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("query", "query_field_deps", "field-deps:selector offset direction effect hops format"),
     ("query", "query_layout", "layout:selector format"),
     ("query", "query_touches", "touches:landmarks hops format"),
-    ("audit", "audit", "function:functions min-callers min-majority exclude-pointers max-functions max-results max-oob-indices max-ticks site index-range format"),
+    ("audit", "audit", "function:functions min-callers min-majority exclude-pointers max-functions max-results max-oob-indices max-ticks per-function-ticks include-trap-guards divisions-only site index-range format"),
+    ("learn", "learn_machine", "assume-default-mxcsr include-initial-data format"),
+    ("learn", "scaffold_machine", "entry handlers handler:handlers format"),
     ("check", "check_reach", "reach:query emit-seed use-caller-ranges synthesize"),
     ("check", "check_bounds", "bounds:query use-caller-ranges synthesize"),
     ("check", "check_assert", "assert:query synthesize"),
@@ -71,7 +77,15 @@ const BINDINGS: &[(&str, &str, &str)] = &[
 fn recognized(cmd: &str, flag: &str) -> bool {
     let option = format!("--{flag}");
     let mut args = vec![cmd];
+    let (dir, contract);
     match cmd {
+        "learn" if matches!(flag, "index" | "handler" | "handlers" | "entry") => args.push("--scaffold"),
+        "learn" if flag != "scaffold" => {
+            dir = TempDir::new();
+            contract = dir.join("machine.json");
+            std::fs::write(&contract, r#"{"state":{"address":0,"width":8},"initial":0}"#).expect("contract");
+            args.push(path_text(&contract));
+        }
         "query" | "audit" | "opt" => args.push("probe-input"),
         "n64" if flag != "n64" => args.extend(["--n64", "probe-input"]),
         "inspect" if flag == "function" => args.extend(["--slice-to", "return"]),
@@ -164,7 +178,9 @@ fn probe_modes(covered: &BTreeMap<&str, BTreeSet<String>>) {
         --require-reachable;--synthesize;--max-steps 1;--max-blocks 1;--max-gates 1;--max-ops 1;--max-calls 1;--max-table-bytes 1;\
         --max-ticks 1;--format json";
     let audit = "--min-majority 0.9;--min-callers 4;--exclude-pointers;--max-results 1;--max-functions 1;--max-ticks 1;\
+        --per-function-ticks 1;--include-trap-guards;--divisions-only;\
         --max-oob-indices 1;--function target;--site 0x401000;--index-range 0..=1;--format json";
+    std::fs::write(dir.join("machine.json"), r#"{"state":{"address":0,"width":8},"initial":0}"#).expect("contract");
     let mut admitted: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     let mut attempted: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     for (tool, mode, probes) in [
@@ -181,6 +197,10 @@ fn probe_modes(covered: &BTreeMap<&str, BTreeSet<String>>) {
         ("check_bounds", "check --elf probe-input --symbol target --bounds bb0:rdi", check),
         ("check_assert", "check --elf probe-input --symbol target --assert bb0:rdi==0", check),
         ("check_depends_on", "check --elf probe-input --symbol target --depends-on return:rax:rdi", check),
+        ("learn_machine", "learn machine.json --elf probe-input", "--assume-default-mxcsr;--include-initial-data;--format json"),
+        ("scaffold_machine", "learn --scaffold --index probe-input --entry target", "--format json"),
+        ("scaffold_machine", "learn --scaffold --index probe-input --handlers target,other", "--format json"),
+        ("scaffold_machine", "learn --scaffold --index probe-input --handler target", "--handler other;--format json"),
         ("audit", "audit probe-input --arithmetic-anomalies", audit),
         ("audit", "audit probe-input --rom-table-targets", audit),
         ("audit", "audit probe-input --blast-radius --function target", audit),
@@ -234,7 +254,7 @@ fn every_cli_analysis_flag_has_a_live_schema_or_a_current_exception() {
         assert_eq!(tools["decompile_pseudo"][field]["type"], "boolean");
     }
     let mut modes = BTreeMap::new();
-    for command in ["eval", "inspect", "opt", "query", "audit", "check", "compare"] {
+    for command in ["eval", "inspect", "opt", "query", "audit", "learn", "check", "compare"] {
         let mut classified = BTreeSet::new();
         for &(_, tool, bindings) in BINDINGS.iter().filter(|(cmd, _, _)| *cmd == command) {
             let props = tools[tool];

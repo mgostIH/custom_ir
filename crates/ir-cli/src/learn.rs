@@ -1,4 +1,4 @@
-//! Recover the reachable projection of a reset machine onto one observable state cell.
+//! Recover a bounded reset machine's persistent tuple and post-tick outputs.
 use arch_common::ReturnAddress as AbiReturn;
 use ir_core::{
     ast::{Access, Bits, BlockId, ContextId, Endian, Function, Op, Operand, RegId, Term, Width},
@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod image;
+pub(super) mod scaffold;
 mod symbolic;
 #[cfg(test)]
 mod tests;
@@ -22,10 +23,22 @@ mod tree;
 pub(super) mod wire;
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir learn MACHINE.json [--elf PATH | --pe PATH | --real [--checkout DIR] | --n64 PATH [--project DIR]] [--format text|json]
+Usage: custom-ir learn MACHINE.json [--elf PATH | --pe PATH | --real [DIR] | --n64 PATH [--project DIR]] [--format text|json]
        [--base HEX] [--assume-default-mxcsr] [--include-initial-data]
+       custom-ir learn --scaffold --index INDEX (--entry SEL | --handlers SEL,... | --handler SEL ...) [--format json]
 
+Scaffolding suggests a starter contract from indexed accesses and calls. Review
+the chosen cells, register bases, input domains and helper assumptions before use.
+
+--real DIR selects a matched cartridge ELF and ROM (also --real --checkout DIR; omit DIR to use the configured checkout).
 Declare initial, state, inputs, optional reset memory [{address,width,value}], and registers.
+Instead of state and a scalar initial, use states (1..4 named cells) and an initial
+array in the same order. Cell zero selects the handler. max_states bounds reachable
+states (default 64 for legacy scalar contracts, 256 with states or observe, max 2048).
+Optional observe (1..4 named cells) adds post-tick values in declaration order to each
+output; these do not persist. Replay history and transition output are bounded in aggregate.
+Keep state and inputs disjoint from the return register or stack slot, and reset the
+return token to a target distinct from all handlers.
 State and inputs are cells: {address,width}, {reg,offset,width} (relative to a declared initial
 register), or {register,width} (low bits, preserving the other reset bits). Each input also has
 name and exactly one of values, inclusive range [lo,hi], or domain \"full\". Range/full selects
@@ -39,7 +52,7 @@ Use entry (an address, or symbol where available), a single dispatcher in handle
 ordered handlers list or immutable table {address,count} indexed by state. With entry, a
 handlers list or table admits destinations of indirect dispatches. Without an image, supply
 bodies {pc:IR_file}. With --n64, --project admits a declared big-endian handler table.
-Only the state cell persists; other RAM/registers reset to zero unless declared. For ELF/PE,
+Only state cells persist; other RAM/registers reset to zero unless declared. For ELF/PE,
 --include-initial-data seeds writable loader bytes before explicit resets and
 --assume-default-mxcsr uses the default x86 MXCSR control contract. assume_disjoint explicitly
 abstracts listed open helpers. private_stack enables ABI frame analysis for helper returns;
@@ -48,6 +61,8 @@ computed writes still execute when they may alias RAM state.";
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CellSpec {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     #[serde(default, deserialize_with = "wire::optional_scalar", skip_serializing_if = "Option::is_none")]
     address: Option<u64>,
     #[serde(default, deserialize_with = "wire::optional_register", skip_serializing_if = "Option::is_none")]
@@ -207,6 +222,65 @@ pub(crate) struct Table {
     pub address: u64,
     pub count: usize,
 }
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+pub(super) const MAX_CELLS: usize = 4;
+pub(super) const MAX_STATES: usize = 2048;
+
+// A basis key is copied frequently during replay. Keep even four-cell keys
+// inline, and distinguish a one-element tuple from the legacy scalar wire form.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct State {
+    values: [u64; MAX_CELLS],
+    tuple_len: usize,
+}
+
+impl State {
+    fn scalar(value: u64) -> Self {
+        let mut values = [0; MAX_CELLS];
+        values[0] = value;
+        Self { values, tuple_len: 0 }
+    }
+
+    fn cells(&self) -> &[u64] { &self.values[..self.tuple_len.max(1)] }
+
+    fn with_cells(mut self, cells: &[u64]) -> Self {
+        self.values[..self.tuple_len.max(1)].copy_from_slice(cells);
+        self
+    }
+}
+
+impl<'de> Deserialize<'de> for State {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Initial {
+            Scalar(#[serde(deserialize_with = "wire::scalar")] u64),
+            Tuple(#[serde(deserialize_with = "wire::numbers")] Vec<u64>),
+        }
+        match Initial::deserialize(d)? {
+            Initial::Scalar(value) => Ok(Self::scalar(value)),
+            Initial::Tuple(v) if (1..=MAX_CELLS).contains(&v.len()) =>
+                Ok(Self { values: [0; MAX_CELLS], tuple_len: v.len() }.with_cells(&v)),
+            Initial::Tuple(_) => Err(serde::de::Error::custom("initial must contain 1..=4 values")),
+        }
+    }
+}
+
+impl Serialize for State {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.tuple_len == 0 { self.values[0].serialize(s) } else { self.cells().serialize(s) }
+    }
+}
+
+impl std::fmt::Display for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.tuple_len == 0 { write!(f, "{}", self.values[0]) } else { write!(f, "{:?}", self.cells()) }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Contract {
@@ -214,9 +288,15 @@ pub(super) struct Contract {
     abi: Option<wire::Abi>,
     #[serde(default)]
     private_stack: bool,
-    #[serde(deserialize_with = "wire::scalar")]
-    initial: u64,
-    state: CellSpec,
+    initial: State,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    state: Option<CellSpec>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    states: Option<Vec<CellSpec>>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    observe: Option<Vec<CellSpec>>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    max_states: Option<usize>,
     #[serde(default)]
     memory: Vec<Init>,
     #[serde(default)]
@@ -249,7 +329,75 @@ pub(super) const MAX_HELPERS: usize = 128;
 pub(super) const MAX_INPUT_NAME_BYTES: usize = 128;
 const MAX_INLINE_TICK_CALLS: usize = 128;
 
+// Charge retained history and output before cloning words or expanding
+// decision trees. A state count alone does not bound the sum of word lengths.
+struct HistoryBudget(usize);
+
+impl HistoryBudget {
+    fn new() -> Self { Self(1 << 20) }
+
+    fn charge(&mut self, units: usize) -> Result<(), String> {
+        self.0 = self.0.checked_sub(units)
+            .ok_or("incomplete equivalence: aggregate replay and transition output budget exceeded")?;
+        Ok(())
+    }
+
+    fn replay(&mut self, prefix: usize, letter_units: usize) -> Result<(), String> {
+        self.charge(32 + (prefix + 1) * letter_units)
+    }
+}
+
 impl Contract {
+    fn extended(&self) -> bool {
+        self.states.is_some() || self.observe.is_some() || self.max_states.is_some()
+    }
+
+    fn state_limit(&self) -> usize { self.max_states.unwrap_or(if self.extended() { 256 } else { 64 }) }
+
+    fn refinement_limit(&self, widths: &[Width]) -> usize {
+        if self.extended() && matches!(widths, [Width::B8]) { 256 } else { 64 }
+    }
+
+    fn state_specs(&self) -> Result<&[CellSpec], String> {
+        if !(1..=MAX_STATES).contains(&self.state_limit()) {
+            return Err(format!("max_states must be in 1..={MAX_STATES}"));
+        }
+        let states = match (&self.state, &self.states) {
+            (Some(cell), None) if cell.name.is_none() && self.initial.tuple_len == 0 => std::slice::from_ref(cell),
+            (None, Some(cells)) if !cells.is_empty() && cells.len() == self.initial.tuple_len => cells,
+            _ => return Err("specify exactly one of state with scalar initial or states (1..=4 named cells) with matching initial array".into()),
+        };
+        let mut names = BTreeSet::new();
+        for cells in self.states.iter().chain(&self.observe) {
+            if !(1..=MAX_CELLS).contains(&cells.len()) { return Err("states and observe require 1..=4 cells".into()); }
+            for cell in cells {
+                let name = cell.name.as_deref().ok_or("state and observe cells require names")?;
+                if name.trim().is_empty() || name.len() > MAX_INPUT_NAME_BYTES || name.starts_with("call_ret@")
+                    || !names.insert(name) || self.inputs.iter().any(|i| i.name == name)
+                {
+                    return Err(format!("state, observe and input names must be distinct, nonempty and at most {MAX_INPUT_NAME_BYTES} bytes"));
+                }
+            }
+        }
+        Ok(states)
+    }
+
+    fn resolve_states(&self, abi: Option<wire::Abi>, regs: &BTreeMap<RegId, u64>) -> Result<Vec<(Location, Width)>, String> {
+        self.state_specs()?.iter().zip(self.initial.cells()).map(|(spec, &value)| {
+            let cell = spec.resolve(abi, regs).map_err(|e| format!("state: {e}"))?;
+            fits(value, cell.1)?;
+            // Legacy low-bit register cells can explicitly seed their upper bits.
+            if self.states.is_some() && matches!(cell.0, Location::Register(id) if regs.contains_key(&id)) {
+                return Err("overlapping state and reset register".into());
+            }
+            Ok(cell)
+        }).collect()
+    }
+
+    fn resolve_observe(&self, abi: Option<wire::Abi>, regs: &BTreeMap<RegId, u64>) -> Result<Vec<(Location, Width)>, String> {
+        self.observe.iter().flatten().map(|spec| spec.resolve(abi, regs).map_err(|e| format!("observe: {e}"))).collect()
+    }
+
     pub(super) fn inline(value: serde_json::Value, guest: Option<&crate::image_bytes::Image>) -> Result<Self, String> {
         let fields = value.as_object().ok_or("contract must be an object")?;
         if fields.contains_key("bodies") {
@@ -302,11 +450,7 @@ impl Contract {
         if self.table.is_some() && !self.handlers.is_empty() {
             return Err("image contracts use either handlers or table, not both".into());
         }
-        if self.state.register.is_none() {
-            Cell::last_byte_offset(self.state.width).map_err(|e| format!("state: {e}"))?;
-        }
-        let state_width = Width::new(self.state.width).filter(|w| w.bits() <= 64).ok_or("state width must be in 1..=64")?;
-        fits(self.initial, state_width)?;
+        self.state_specs()?;
         let mut names = BTreeSet::new();
         for input in &self.inputs {
             if input.name.is_empty() || input.name.starts_with("call_ret@") || !names.insert(&input.name) {
@@ -326,7 +470,8 @@ impl Contract {
         }
         if let Some(abi) = inferred.or(self.abi) {
             let regs = self.reset_registers(Some(abi))?;
-            self.state.resolve(Some(abi), &regs).map_err(|e| format!("state: {e}"))?;
+            self.resolve_states(Some(abi), &regs)?;
+            self.resolve_observe(Some(abi), &regs)?;
             for input in &self.inputs { input.resolve(Some(abi), &regs)?; }
         }
         Ok(())
@@ -393,12 +538,6 @@ impl Host {
         }
     }
 
-    fn get_cell(&self, (location, width): (Location, Width), endian: Endian) -> Result<u64, String> {
-        match location {
-            Location::Ram(address) => self.load(Cell { address, width: width.bits() }, endian == Endian::Big),
-            Location::Register(reg) => Ok(self.regs.get(&reg).copied().unwrap_or_default() & mask(width)),
-        }
-    }
     fn store(&mut self, c: Cell, v: u64, be: bool) -> Result<(), String> {
         c.end()?;
         if c.width < 64 && v >> c.width != 0 {
@@ -411,15 +550,6 @@ impl Host {
         }
         Ok(())
     }
-    fn load(&self, c: Cell, be: bool) -> Result<u64, String> {
-        c.end()?;
-        let mut v = 0;
-        for i in 0..c.width / 8 {
-            let n = if be { c.width / 8 - 1 - i } else { i };
-            v |= u64::from(*self.ram.get(&(c.address + u64::from(i))).unwrap_or(&0)) << (n * 8);
-        }
-        Ok(v)
-    }
 }
 struct Bus<'a> {
     host: &'a mut Host,
@@ -428,6 +558,12 @@ struct Bus<'a> {
     protected_code: &'a [(u64, usize)],
 }
 impl Bus<'_> {
+    fn get_cell(&self, (location, width): (Location, Width), endian: Endian) -> Result<u64, String> {
+        match location {
+            Location::Ram(address) => self.read(Cell { address, width: width.bits() }, endian),
+            Location::Register(reg) => Ok(self.host.regs.get(&reg).copied().unwrap_or_default() & mask(width)),
+        }
+    }
     fn read(&self, c: Cell, endian: Endian) -> Result<u64, String> {
         c.end()?;
         let mut value = 0;
@@ -499,14 +635,14 @@ impl MachineEnv for Bus<'_> {
 
 /// Classify every store, not merely the stores recognized by frame recovery.
 /// A stack reload used as a pointer is not itself a stack-relative address.
-fn classify_at(f: &Function, c: &Contract, state: (Location, Width)) -> Result<Helper, String> {
+fn classify_at(f: &Function, c: &Contract, states: &[(Location, Width)]) -> Result<Helper, String> {
     use ir_analysis::frame;
     let mut conditional = false;
     let mut frame = None;
     for (n, b) in f.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
         for inst in &b.insts {
-            if matches!(inst.op, Op::WriteReg(reg, _) if state.0 == Location::Register(reg)) {
+            if matches!(inst.op, Op::WriteReg(reg, _) if states.iter().any(|s| s.0 == Location::Register(reg))) {
                 return Ok(Helper::Execute);
             }
             if inst.op.is_pure()
@@ -519,22 +655,16 @@ fn classify_at(f: &Function, c: &Contract, state: (Location, Width)) -> Result<H
             let Op::WriteMem(access) = inst.op else {
                 return Ok(Helper::Execute);
             };
-            let Location::Ram(address) = state.0 else { continue; };
-            let state = Cell { address, width: state.1.bits() };
-            if let Operand::Imm(p) = &inst.args[0] {
-                if p.width().bits() <= 64
-                    && state.overlaps(Cell {
-                        address: p.low_u64(),
-                        width: access.width.bits(),
-                    }) == Ok(false)
-                {
-                    continue;
+            for &(location, width) in states {
+                let Location::Ram(address) = location else { continue };
+                // Even a local slot can alias state without a caller SP proof.
+                let Operand::Imm(p) = &inst.args[0] else { return Ok(Helper::Execute) };
+                let store = Cell { address: p.low_u64(), width: access.width.bits() };
+                let state = Cell { address, width: width.bits() };
+                if p.width().bits() > 64 || state.overlaps(store) != Ok(false) {
+                    return Ok(Helper::Execute);
                 }
-                return Ok(Helper::Execute);
             }
-            // A local slot is relative to the callee SP, not the reset SP.
-            // Without a caller SP proof it can alias the resolved RAM state.
-            return Ok(Helper::Execute);
         }
         match b.term {
             Term::TrapExit(ir_core::ast::TrapReason::Unimplemented) => return Ok(Helper::Execute),
@@ -566,7 +696,7 @@ fn classify_at(f: &Function, c: &Contract, state: (Location, Width)) -> Result<H
 
 #[cfg(test)]
 fn classify(f: &Function, c: &Contract) -> Result<Helper, String> {
-    classify_at(f, c, c.state.resolve(c.abi, &BTreeMap::new())?)
+    classify_at(f, c, &c.resolve_states(c.abi, &c.reset_registers(c.abi)?)?)
 }
 #[derive(Clone, Copy)]
 enum Helper {
@@ -582,8 +712,9 @@ struct Machine<'a> {
     registers: BTreeMap<RegId, u64>,
     return_address: ReturnAddress,
     result: RegId,
-    state: (Location, Width),
-    state_validity: Option<RegId>,
+    states: Vec<(Location, Width)>,
+    observe: Vec<(Location, Width)>,
+    validity: Vec<RegId>,
     cells: Vec<Location>,
     memory: Vec<(u64, Width, u64)>,
     calls: BTreeMap<(u64, BlockId), (u64, ContextId)>,
@@ -677,8 +808,8 @@ impl<'a> Machine<'a> {
         let result = c.result_register.as_ref().map(|r| r.resolve(c.abi).map(RegId)).transpose()?
             .or_else(|| abi.and_then(|a| a.results.first().copied())).ok_or("result_register or an ABI is required")?;
         let mut registers = c.reset_registers(c.abi)?;
-        let state = c.state.resolve(c.abi, &registers).map_err(|e| format!("state: {e}"))?;
-        fits(c.initial, state.1)?;
+        let states = c.resolve_states(c.abi, &registers)?;
+        let observe = c.resolve_observe(c.abi, &registers)?;
         if setup.entry.is_none() {
             setup.entry = c.entry.as_ref().map(wire::Entry::address).transpose()?;
         }
@@ -700,7 +831,7 @@ impl<'a> Machine<'a> {
             return Err("expected an admitted entry or 1..64 admitted handlers".into());
         }
         let mut cells = Vec::new();
-        let mut locations = vec![state];
+        let mut locations = Vec::new();
         let mut axes = Vec::new();
         let mut axis_names = Vec::new();
         let mut names = BTreeSet::new();
@@ -732,9 +863,6 @@ impl<'a> Machine<'a> {
             locations.push((Location::Ram(i.address), width));
         }
         if let ReturnAddress::Stack(stack) = return_address {
-            if locations.iter().any(|&(loc, _)| loc == Location::Register(stack.sp)) {
-                return Err("state or input register overlaps the ABI stack pointer".into());
-            }
             let start = *registers.entry(stack.sp).or_insert(STACK_SP);
             stack.after(start)?;
             if p.bodies.contains_key(&STACK_RETURN) || setup.targets.keys().any(|at| at.pc == STACK_RETURN)
@@ -751,7 +879,7 @@ impl<'a> Machine<'a> {
         let registers = std::mem::take(&mut setup.registers);
         let mut ram = Vec::<Cell>::new();
         let mut reg_cells = BTreeSet::new();
-        for (loc, width) in locations {
+        for (loc, width) in states.iter().copied().chain(locations) {
             let address = match loc {
                 Location::Ram(address) => address,
                 Location::Register(reg) => {
@@ -772,6 +900,8 @@ impl<'a> Machine<'a> {
             }
             ram.push(cell);
         }
+        let root = setup.entry.unwrap_or_else(|| p.handlers[0]);
+        return_address.validate_reset(&registers, &states, &cells, contexts[&root], &p.bodies, &setup.tails)?;
         let exe = p
             .bodies
             .iter()
@@ -779,7 +909,7 @@ impl<'a> Machine<'a> {
             .collect::<Result<_, String>>()?;
         let mut mode = BTreeMap::new();
         let mut calls = BTreeMap::new();
-        let result_is_state = state.0 == Location::Register(result);
+        let result_is_state = states.iter().any(|s| s.0 == Location::Register(result));
         let mut predicates = BTreeMap::new();
         let mut dims = BTreeMap::new();
         let mut pending = p.handlers.clone();
@@ -811,12 +941,12 @@ impl<'a> Machine<'a> {
                     continue;
                 };
                 let kind = if let Some(body) = p.bodies.get(&dest) {
-                    if setup.lifted || result_is_state || matches!(return_address, ReturnAddress::Stack(_)) {
+                    if setup.lifted || result_is_state || !observe.is_empty() || matches!(return_address, ReturnAddress::Stack(_)) {
                         Helper::Execute
                     } else if let Some(&known) = mode.get(&dest) {
                         known
                     } else {
-                        classify_at(body, c, state)?
+                        classify_at(body, c, &states)?
                     }
                 } else if c.assume_disjoint.contains(&dest) {
                     if result_is_state {
@@ -858,12 +988,13 @@ impl<'a> Machine<'a> {
             registers,
             result,
             return_address,
-            state,
-            state_validity: match state.0 {
+            validity: states.iter().chain(&observe).filter_map(|&(location, _)| match location {
                 Location::Register(reg) if setup.lifted && matches!(c.abi, Some(wire::Abi::Sysv | wire::Abi::Win64)) =>
                     crate::eval_status::validity(reg),
                 Location::Ram(_) | Location::Register(_) => None,
-            },
+            }).collect(),
+            states,
+            observe,
             cells,
             memory,
             calls,
@@ -877,10 +1008,10 @@ impl<'a> Machine<'a> {
         })
     }
 
-    fn entry(&self, state: u64) -> Result<u64, String> {
+    fn entry(&self, state: State) -> Result<u64, String> {
         self.setup.entry.or_else(|| match self.program.handlers.as_slice() {
             [only] if self.contract.table.is_none() => Some(*only),
-            handlers => usize::try_from(state).ok().and_then(|i| handlers.get(i)).copied(),
+            handlers => usize::try_from(state.values[0]).ok().and_then(|i| handlers.get(i)).copied(),
         }).ok_or_else(|| format!("open state {state}: outside declared table"))
     }
 
@@ -938,7 +1069,12 @@ impl<'a> Machine<'a> {
             match m.step(bus)? {
                 Step::Advanced(_) => {}
                 Step::Exit(Exit::Return(_)) => return check_sp(bus, false),
-                Step::Exit(Exit::IndirectJump(addr)) if addr == returned => return check_sp(bus, false),
+                Step::Exit(Exit::IndirectJump(addr)) if addr == returned => {
+                    if self.setup.tails.contains_key(&addr) {
+                        return Err("return token collides with admitted handler".into());
+                    }
+                    return check_sp(bus, false);
+                }
                 Step::Exit(Exit::IndirectJump(addr)) if self.setup.tails.contains_key(&addr) => {
                     check_sp(bus, true)?;
                     pc = self.setup.tails[&addr];
@@ -977,7 +1113,7 @@ impl<'a> Machine<'a> {
             }
         }
     }
-    fn step(&self, state: u64, letter: &[u64]) -> Result<tree::Observation, String> {
+    fn step(&self, state: State, letter: &[u64]) -> Result<tree::Observation, String> {
         let pc = self.entry(state)?;
         let endian = self.endian();
         let mut host = Host { regs: self.registers.clone(), ram: BTreeMap::new() };
@@ -987,7 +1123,9 @@ impl<'a> Machine<'a> {
         for ((&loc, &(width, _)), &v) in self.cells.iter().zip(&self.axes).zip(letter) {
             host.set_cell((loc, width), v, endian)?;
         }
-        host.set_cell(self.state, state, endian)?;
+        for (&cell, &value) in self.states.iter().zip(state.cells()) {
+            host.set_cell(cell, value, endian)?;
+        }
         let mut emits = Vec::new();
         let mut bus = Bus {
             host: &mut host,
@@ -1004,24 +1142,37 @@ impl<'a> Machine<'a> {
             &mut 10000,
             0,
         )?;
-        if self.state_validity.is_some_and(|id| host.regs.get(&id).copied().unwrap_or_default() & 1 == 0) {
+        if self.validity.iter().any(|id| bus.host.regs.get(id).copied().unwrap_or_default() & 1 == 0) {
             return Err("undefined architectural state at tick return".into());
         }
-        Ok(tree::Observation {
-            next: host.get_cell(self.state, endian)?,
-            emits,
-        })
+        let mut next = state;
+        for (slot, &cell) in next.values.iter_mut().zip(&self.states) {
+            *slot = bus.get_cell(cell, endian)?;
+        }
+        let observed = self.observe.iter().map(|&cell| bus.get_cell(cell, endian)).collect::<Result<_, _>>()?;
+        Ok(tree::Observation { next, observed, emits })
     }
 }
 
 pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String> {
     let (path, options) = args.split_first().ok_or(USAGE)?;
+    if path == "--scaffold" { return scaffold::run(options, out); }
     let path = Path::new(path);
     let mut c: Contract =
         serde_json::from_slice(&ir_core::io::read_file(path, 1 << 20).map_err(|e| e.to_string())?)
             .map_err(|e| format!("{}: {e}", path.display()))?;
     let (program, setup, format) = image::load(path, options, &mut c)?;
     write(out, &c, &program, setup, format)
+}
+
+// Preserve legacy formatting. Compact tuple machines can have long access
+// words even on byte-sized alphabets, especially with a payload counter.
+fn write_json(out: &mut impl Write, c: &Contract, value: &serde_json::Value) -> Result<(), String> {
+    if c.states.is_some() {
+        serde_json::to_writer(out, value)
+    } else {
+        serde_json::to_writer_pretty(out, value)
+    }.map_err(|e| e.to_string())
 }
 
 fn write(out: &mut impl Write, c: &Contract, program: &Program, setup: Setup, format: &str) -> Result<(), String> {
@@ -1044,8 +1195,26 @@ fn write(out: &mut impl Write, c: &Contract, program: &Program, setup: Setup, fo
     let Some(axes) = m.finite_axes() else {
         return symbolic::run(&m, helpers, format, out);
     };
-    let tree = tree::learn(c.initial, &axes, |s, l| m.step(s, l))?;
+    let tree = tree::learn(c, &axes, |s, l| m.step(s, l))?;
     let scope = "finite reset alphabet: only the state field persists; uninitialized RAM/registers zero; abstract helpers return normally, preserve all other memory/registers, and emit the call label; predicate returns are per-target 0/1 per tick. SAT equivalence against the enumerated ir-eval transition relation, not unrestricted firmware equivalence";
-    match format{"json"=>{serde_json::to_writer_pretty(&mut *out,&json!({"format":"custom-ir-machine-v1","scope":scope,"contract":c,"axes":axes,"helpers":helpers,"machine":tree})).map_err(|e|e.to_string())?;writeln!(out)},"text"=>{writeln!(out,"{scope}\n{} membership queries; {} SAT equivalence queries; {} replayed counterexamples",tree.membership_queries,tree.equivalence_queries,tree.replayed_counterexamples.len()).map_err(|e|e.to_string())?;
-        for (pc,kind) in helpers{writeln!(out,"helper {pc}: {kind}").map_err(|e|e.to_string())?;}for row in tree.transitions{writeln!(out,"{} -- {:?} --> {}; emits: {}",row.state,row.guard,row.output.next,row.output.emits.join(", ")).map_err(|e|e.to_string())?;}Ok(())},_=>return Err("expected --format text or json".into())}.map_err(|e:std::io::Error|e.to_string())
+    let scope = if c.states.is_some() || c.observe.is_some() {
+        "PROVED for the finite reset alphabet against enumerated ir-eval transitions, including the complete next state, ordered calls and observations. Only state cells persist. Abstract helpers preserve other memory/registers and return a per-target per-tick Boolean. Not unrestricted firmware equivalence."
+    } else { scope };
+    match format {
+        "json" => {
+            write_json(out, c, &json!({"format":"custom-ir-machine-v1","scope":scope,
+                "contract":c,"axes":axes,"helpers":helpers,"machine":tree}))?;
+            writeln!(out)
+        }
+        "text" => {
+            writeln!(out, "{scope}\n{} membership queries; {} SAT equivalence queries; {} replayed counterexamples",
+                tree.membership_queries, tree.equivalence_queries, tree.replayed_counterexamples.len()).map_err(|e|e.to_string())?;
+            for (pc, kind) in helpers { writeln!(out, "helper {pc}: {kind}").map_err(|e|e.to_string())?; }
+            for row in tree.transitions {
+                writeln!(out, "{} -- {:?} --> {}", row.state, row.guard, row.output).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+        _ => return Err("expected --format text or json".into()),
+    }.map_err(|e: std::io::Error| e.to_string())
 }

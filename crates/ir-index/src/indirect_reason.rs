@@ -1,0 +1,112 @@
+/// Resolution evidence or remaining uncertainty at an indexed indirect transfer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndirectReason {
+    CallbackForwardedByKnownCallers, CallerStampAssumingFieldsUnchanged, CandidatesNotExhaustive,
+    ChildStampAssumingFieldsUnchanged, ConflictingResolutionEvidence, ContainerFlowAssumingElementsUnchanged,
+    DiscoveryAndLinkedDispatchCandidates, FreshObjectDeclaredContract, GuardDispatchRegisterForwarding,
+    ImmutableBootRodataContract, ImmutableTableFromKnownCallersOnly, InitialDataCallbackField,
+    InitialDataCallbackTableSlot, InitialDataImportThunkMutableCallback, InitializedFlowAssumingFieldsUnchanged,
+    InstalledReturnAssumingFieldsUnchanged, JoinBudgetCapped, LinkedDispatchSlotUnavailable,
+    LinkedExportStampAssumingFieldsUnchanged, LinkedReadonlyDispatchSlot, LocalStampAssumingFieldsUnchanged,
+    MemberStampAssumingVptrUnchanged, MutableGlobalDispatchSlot, NoAdmittedArgumentTargets,
+    NoAdmittedStoredCodePointers, NoAdmittedTableTargets, NoAdmittedTarget, NoStoredTableHoldsATargetAtTheSlot,
+    NoTableStoredAtTheVptrOffsetReachesTheSlot, ObservedMutableCallbackWriters, ParameterTableContentsUnknown,
+    ReceiverCorroboratedLeafVtable, ReceiverCorroboratedLeafVtableAssumingVptrUnchanged,
+    ReceiverCorroboratedLeafVtableNonExcluding, ReceiverScopedReadonlyDispatchSlotCompleteScan,
+    ReceiverScopedReadonlyDispatchSlotIncompleteScan, ReceiverScopedReadonlyDispatchSlotNonExcluding,
+    RegistrationFlowAssumingFieldsUnchanged, ResidualIndirectJump, ReturnedStampAssumingFieldsUnchanged,
+    RuntimeHeadCallbackTableSlot, SeparatedFatPointer, ShapeScopedCallbackField, ShapeScopedCallbackTableSlot,
+    SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride, SiteWritersCap, SlotExtentNotCheckable,
+    SlotOfReadonlyTablesStoredAtTheVptrOffset, SlotOfStoredReadonlyTables, StaticOnlyElfReads,
+    TargetBudgetCapped, UnclassifiedOrigin, ValueFlowAssumingFieldsUnchanged,
+}
+
+ir_analysis::diagnostic_strings! { IndirectReason {
+    CallbackForwardedByKnownCallers => "callback_forwarded_by_known_callers",
+    CallerStampAssumingFieldsUnchanged => "caller_stamp_assuming_fields_unchanged",
+    CandidatesNotExhaustive => "candidates_not_exhaustive",
+    ChildStampAssumingFieldsUnchanged => "child_stamp_assuming_fields_unchanged",
+    ConflictingResolutionEvidence => "conflicting_resolution_evidence",
+    ContainerFlowAssumingElementsUnchanged => "container_flow_assuming_elements_unchanged",
+    DiscoveryAndLinkedDispatchCandidates => "discovery_and_linked_dispatch_candidates",
+    FreshObjectDeclaredContract => "fresh_object_declared_contract",
+    GuardDispatchRegisterForwarding => "guard_dispatch_register_forwarding",
+    ImmutableBootRodataContract => "immutable_boot_rodata_contract",
+    ImmutableTableFromKnownCallersOnly => "immutable_table_from_known_callers_only",
+    InitialDataCallbackField => "initial_data_callback_field",
+    InitialDataCallbackTableSlot => "initial_data_callback_table_slot",
+    InitialDataImportThunkMutableCallback => "initial_data_import_thunk_mutable_callback",
+    InitializedFlowAssumingFieldsUnchanged => "initialized_flow_assuming_fields_unchanged",
+    InstalledReturnAssumingFieldsUnchanged => "installed_return_assuming_fields_unchanged",
+    JoinBudgetCapped => "join_budget_capped",
+    LinkedDispatchSlotUnavailable => "linked_dispatch_slot_unavailable",
+    LinkedExportStampAssumingFieldsUnchanged => "linked_export_stamp_assuming_fields_unchanged",
+    LinkedReadonlyDispatchSlot => "linked_readonly_dispatch_slot",
+    LocalStampAssumingFieldsUnchanged => "local_stamp_assuming_fields_unchanged",
+    MemberStampAssumingVptrUnchanged => "member_stamp_assuming_vptr_unchanged",
+    MutableGlobalDispatchSlot => "mutable_global_dispatch_slot",
+    NoAdmittedArgumentTargets => "no_admitted_argument_targets",
+    NoAdmittedStoredCodePointers => "no_admitted_stored_code_pointers",
+    NoAdmittedTableTargets => "no_admitted_table_targets",
+    NoAdmittedTarget => "no_admitted_target",
+    NoStoredTableHoldsATargetAtTheSlot => "no_stored_table_holds_a_target_at_the_slot",
+    NoTableStoredAtTheVptrOffsetReachesTheSlot => "no_table_stored_at_the_vptr_offset_reaches_the_slot",
+    ObservedMutableCallbackWriters => "observed_mutable_callback_writers",
+    ParameterTableContentsUnknown => "parameter_table_contents_unknown",
+    ReceiverCorroboratedLeafVtable => "receiver_corroborated_leaf_vtable",
+    ReceiverCorroboratedLeafVtableAssumingVptrUnchanged => "receiver_corroborated_leaf_vtable_assuming_vptr_unchanged",
+    ReceiverCorroboratedLeafVtableNonExcluding => "receiver_corroborated_leaf_vtable_non_excluding",
+    ReceiverScopedReadonlyDispatchSlotCompleteScan => "receiver_scoped_readonly_dispatch_slot_complete_scan",
+    ReceiverScopedReadonlyDispatchSlotIncompleteScan => "receiver_scoped_readonly_dispatch_slot_incomplete_scan",
+    ReceiverScopedReadonlyDispatchSlotNonExcluding => "receiver_scoped_readonly_dispatch_slot_non_excluding",
+    RegistrationFlowAssumingFieldsUnchanged => "registration_flow_assuming_fields_unchanged",
+    ResidualIndirectJump => "residual_indirect_jump",
+    ReturnedStampAssumingFieldsUnchanged => "returned_stamp_assuming_fields_unchanged",
+    RuntimeHeadCallbackTableSlot => "runtime_head_callback_table_slot",
+    SeparatedFatPointer => "separated_fat_pointer",
+    ShapeScopedCallbackField => "shape_scoped_callback_field",
+    ShapeScopedCallbackTableSlot => "shape_scoped_callback_table_slot",
+    SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride => "singleton_global_assuming_no_external_runtime_registration_override",
+    SiteWritersCap => "site_writers_cap",
+    SlotExtentNotCheckable => "slot_extent_not_checkable",
+    SlotOfReadonlyTablesStoredAtTheVptrOffset => "slot_of_readonly_tables_stored_at_the_vptr_offset",
+    SlotOfStoredReadonlyTables => "slot_of_stored_readonly_tables",
+    StaticOnlyElfReads => "static_only_elf_reads",
+    TargetBudgetCapped => "target_budget_capped",
+    UnclassifiedOrigin => "unclassified_origin",
+    ValueFlowAssumingFieldsUnchanged => "value_flow_assuming_fields_unchanged",
+} }
+
+#[test]
+fn indirect_reason_wire_names() {
+    use IndirectReason::*;
+    for tag in [
+        CallbackForwardedByKnownCallers, CallerStampAssumingFieldsUnchanged, CandidatesNotExhaustive,
+        ChildStampAssumingFieldsUnchanged, ConflictingResolutionEvidence,
+        ContainerFlowAssumingElementsUnchanged, DiscoveryAndLinkedDispatchCandidates,
+        FreshObjectDeclaredContract, GuardDispatchRegisterForwarding, ImmutableBootRodataContract,
+        ImmutableTableFromKnownCallersOnly, InitialDataCallbackField, InitialDataCallbackTableSlot,
+        InitialDataImportThunkMutableCallback, InitializedFlowAssumingFieldsUnchanged,
+        InstalledReturnAssumingFieldsUnchanged, JoinBudgetCapped, LinkedDispatchSlotUnavailable,
+        LinkedExportStampAssumingFieldsUnchanged, LinkedReadonlyDispatchSlot, LocalStampAssumingFieldsUnchanged,
+        MemberStampAssumingVptrUnchanged, MutableGlobalDispatchSlot, NoAdmittedArgumentTargets,
+        NoAdmittedStoredCodePointers, NoAdmittedTableTargets, NoAdmittedTarget,
+        NoStoredTableHoldsATargetAtTheSlot, NoTableStoredAtTheVptrOffsetReachesTheSlot,
+        ObservedMutableCallbackWriters, ParameterTableContentsUnknown, ReceiverCorroboratedLeafVtable,
+        ReceiverCorroboratedLeafVtableAssumingVptrUnchanged, ReceiverCorroboratedLeafVtableNonExcluding,
+        ReceiverScopedReadonlyDispatchSlotCompleteScan, ReceiverScopedReadonlyDispatchSlotIncompleteScan,
+        ReceiverScopedReadonlyDispatchSlotNonExcluding, RegistrationFlowAssumingFieldsUnchanged,
+        ResidualIndirectJump, ReturnedStampAssumingFieldsUnchanged, RuntimeHeadCallbackTableSlot,
+        SeparatedFatPointer, ShapeScopedCallbackField, ShapeScopedCallbackTableSlot,
+        SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride, SiteWritersCap, SlotExtentNotCheckable,
+        SlotOfReadonlyTablesStoredAtTheVptrOffset, SlotOfStoredReadonlyTables, StaticOnlyElfReads,
+        TargetBudgetCapped, UnclassifiedOrigin, ValueFlowAssumingFieldsUnchanged,
+    ] {
+        let wire = format!("\"{}\"", tag.as_str());
+        assert_eq!(serde_json::to_string(&tag).expect("serialize tag"), wire);
+        assert_eq!(serde_json::from_str::<IndirectReason>(&wire).expect("deserialize tag"), tag);
+        assert!(serde_json::from_str::<IndirectReason>(&format!("{{{wire}:null}}")).is_err());
+    }
+    assert!(serde_json::from_str::<IndirectReason>(r#""unknown_tag""#).is_err());
+}

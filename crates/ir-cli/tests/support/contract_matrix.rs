@@ -1,5 +1,6 @@
 //! Build-time contracts are bound to their respective loaders. Caller ranges
 //! are a query premise: toggling them must not change or re-key the archive.
+use ir_index::IndirectReason;
 use super::*;
 use ir_index::WorkspaceSession;
 
@@ -377,7 +378,7 @@ fn hoisted_strong_import_requires_the_static_elf_premise() -> Result<()> {
             let import = index.objects.iter().find(|o| o.name == "f").expect("bound strong import");
             assert_eq!(site.targets,[Pc(0,import.base)]);
             assert_eq!(site.completeness,Completeness::Corroborated);
-            assert_eq!(site.reason.as_deref(),Some("static_only_elf_reads"));
+            assert_eq!(site.reason,Some(IndirectReason::StaticOnlyElfReads));
             assert!(site.evidence.conditions.open_call_preservation);
             assert!(row.indirect_sites.iter().flatten().all(|s| s.completeness != Completeness::Exhaustive));
             let pseudo = cli_output(&["inspect","--elf",path_text(&elf),"--index",path_text(&archive),

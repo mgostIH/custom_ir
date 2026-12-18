@@ -1,4 +1,5 @@
 //! Index-only explanation. Never re-lift a second CFG to interpret a block ID.
+use ir_index::IndirectReason;
 use super::*;
 use ir_analysis::codeptr::flow::Blocker;
 use ir_index::{Completeness, FlowLoss, display::ReturnEncoding};
@@ -93,7 +94,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             }
         }
     }
-    let registration = (row.reason.as_deref() == Some("singleton_global_assuming_no_external_runtime_registration_override"))
+    let registration = (row.reason == Some(IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride))
         .then_some("assuming no external runtime registration override");
     let bounded: Vec<_> = function.diagnostics.iter().filter(|s| s.starts_with("bounded-stack-access ")).collect();
     let freshness = row.evidence.fresh.as_ref().map(|proof| {

@@ -1,3 +1,4 @@
+use ir_index::IndirectReason;
 use super::*;
 use ir_index::{Access, DelegatedAccess, FunctionSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED};
 use ir_analysis::project::{FunctionAnnotation, ObjectAnnotation, ObjectKind, Project, StructAnnotation};
@@ -327,10 +328,10 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
             indirect_sites: Some(vec![
                 IndirectRecord { block: Some(1), source: Some(at(0x10).into()), kind: SiteKind::ComputedCall,
                     origin: SiteOrigin::Field, completeness: Completeness::Open, location: Some(0x3020),
-                    reason: Some("no_admitted_stored_code_pointers".into()), targets: Vec::new(), evidence: Default::default() },
+                    reason: Some(IndirectReason::NoAdmittedStoredCodePointers), targets: Vec::new(), evidence: Default::default() },
                 IndirectRecord { block: Some(0), source: Some(at(0x14).into()), kind: SiteKind::IndirectJump,
                     origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
-                    reason: Some("unclassified_origin".into()), targets: Vec::new(), evidence: Default::default() },
+                    reason: Some(IndirectReason::UnclassifiedOrigin), targets: Vec::new(), evidence: Default::default() },
                 IndirectRecord { block: Some(1), source: None, kind: SiteKind::IndirectJump,
                     origin: SiteOrigin::Unclassified, completeness: Completeness::Exhaustive, location: None,
                     reason: None, targets: vec![at(0x40).into()], evidence: Default::default() },

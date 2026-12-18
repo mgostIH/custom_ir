@@ -14,27 +14,28 @@ use crate::{eval_lift, eval_status as status, image_bytes::{self, Image, Options
 pub(super) mod standalone_eval;
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] [--index INDEX]
+Usage: custom-ir eval ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX] [--index INDEX]
     (--entry TARGET | --symbol TARGET) [--reg NAME=VALUE]... [--mem ADDR=HEX]...
     [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--stop-at PC] [--inspect-mem REG[:LEN]]... [--smt-concretize REG]
     [--alloc TARGET [--free TARGET]] [common options]
-  or: custom-ir eval (--pe|--elf|--real|--n64) PATH --seed FILE [--base HEX] [--entry ADDR]
+  or: custom-ir eval ((--pe|--elf|--n64) PATH | --real [PATH]) --seed FILE [--base HEX] [--entry ADDR]
     [--max-steps N] [--format text|json]   replay a check witness up to its precise L1 target
-  or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX|auto] [--index INDEX]
+  or: custom-ir eval ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX|auto] [--index INDEX]
     --snapshot FILE --snapshot-id ID [--entry TARGET] [--reg NAME=VALUE]... [--max-steps N]
-  or: custom-ir eval (--pe|--elf|--real|--n64) PATH [--base HEX] --index INDEX
+  or: custom-ir eval ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX] --index INDEX
     --eval-call-sites TARGET [--force] [--max-total-steps N] [--max-sites N] [common options]
   or: custom-ir eval --ir FILE.ir [--abi o32|aapcs|sysv|win64]
     [--arg NAME=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--inspect-mem REG[:LEN]]... [--max-steps N] [--format text|json]
-  or: custom-ir eval --ir FILE.ir (--elf|--pe|--real|--n64) PATH [--base HEX] --entry TARGET
+  or: custom-ir eval --ir FILE.ir ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX] --entry TARGET
     [--input ID=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
     [--inspect-mem REG[:LEN]]... [--assume-default-mxcsr] [--include-initial-data]
     [--max-steps N] [--format text|json]
     Replay machine L1 with image mappings, stack, call-site provenance and explicit root read_input values.
     Status checks apply to reads present in L1, not dead reads removed before export.
 
+--real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).
 For standalone IR, use name, %name or %N for SSA names or IDs, and N or pN for positions.
 Positions take precedence over bare SSA names. Registers use numeric IDs (N or rN), or
 architectural names with --abi. Only scratch buffers are mapped; they bind registers, not SSA parameters.

@@ -238,7 +238,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
                         let pc = ir_index::overlay::PcSelector::parse(&value).ok_or("expected hexadecimal entry")?;
                         set(&mut input.target, Target::Entry(pc), &flag)?;
                     }
-                    "elf" | "pe" | "base" => { input.image.take(&format!("--{field}"), &mut std::iter::once(value))?; }
+                    "elf" | "pe" | "base" => { input.image.take(&format!("--{field}"), &mut std::iter::once(value).peekable())?; }
                     _ => return Err(format!("unknown option {flag}")),
                 }
             }

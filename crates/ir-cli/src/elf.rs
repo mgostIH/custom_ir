@@ -47,6 +47,18 @@ pub(crate) fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
     if assume_default_mxcsr { view.and_default_mxcsr() } else { view }
 }
 
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct VAddr(u64);
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct FileOffset(u64);
+
+impl FileOffset {
+    fn within(self, start: Self, size: u64) -> u64 { self.0.saturating_sub(start.0).min(size) }
+}
+
 /// One loaded executable.
 pub struct Executable {
     /// SHA-1 of the file, lowercase hex.
@@ -56,13 +68,13 @@ pub struct Executable {
     pub pie: bool,
     pub entry: Address,
     /// Loaded segments: file bytes, then zeros to the memory size.
-    memory: Vec<(u64, Vec<u8>)>,
+    memory: Vec<(VAddr, Vec<u8>)>,
     data_ranges: Vec<(u64, u64)>,
     sections: Vec<(u64, u64, String)>,
     /// Decodable spans `[start, end)` and their file offsets: the
     /// file-backed part of each executable segment.
-    code: Vec<(u64, u64, u64)>,
-    executable_segments: Vec<u64>,
+    code: Vec<(VAddr, VAddr, FileOffset)>,
+    executable_segments: Vec<VAddr>,
     /// Bytes that do not change once the executable is loaded.
     readonly: Vec<(u64, u64)>,
     eval_readonly: Vec<(u64, u64)>,
@@ -112,7 +124,7 @@ const RELOCATION_TAGS: [elf::DynamicTag; 14] = [
 ];
 
 struct Relocation {
-    slot: u64,
+    slot: VAddr,
     kind: elf::RelocationType,
     symbol: Option<DynamicSymbol>,
     addend: i64,
@@ -160,10 +172,10 @@ impl Executable {
             }
             Ok(())
         };
-        let place_at = |base: u64, vaddr: u64, len: u64| -> Result<u64, String> {
+        let place_at = |base: u64, VAddr(vaddr): VAddr, len: u64| -> Result<VAddr, String> {
             let start = base.checked_add(vaddr).filter(|&a| arch_x86::canonical(a));
             match start.and_then(|s| s.checked_add(len).map(|end| (s, end))) {
-                Some((start, end)) if end == start || arch_x86::canonical(end - 1) => Ok(start),
+                Some((start, end)) if end == start || arch_x86::canonical(end - 1) => Ok(VAddr(start)),
                 _ => Err(format!("segment at {vaddr:#x} does not fit the canonical address space at base {base:#x}")),
             }
         };
@@ -175,7 +187,7 @@ impl Executable {
                     if segment.p_memsz(endian) != 0 && matches!(segment.p_type(endian),
                         elf::PT_LOAD | elf::PT_GNU_RELRO | elf::PT_DYNAMIC | elf::PT_GNU_EH_FRAME)
                     {
-                        place_at(base, segment.p_vaddr(endian), segment.p_memsz(endian))?;
+                        place_at(base, VAddr(segment.p_vaddr(endian)), segment.p_memsz(endian))?;
                     }
                 }
             }
@@ -189,11 +201,11 @@ impl Executable {
         let explicit = base.is_some();
         let base = if pie { base.or(snapshot_base).unwrap_or(DEFAULT_PIE_BASE) } else { 0 };
         if !explicit { validate_base(base)?; }
-        let place = |vaddr, len| place_at(base, vaddr, len);
-        let ph_start = header.e_phoff(endian);
-        let ph_end = ph_start.checked_add(ph.len() as u64 * u64::from(header.e_phentsize(endian)))
+        let place = |vaddr, len| place_at(base, VAddr(vaddr), len);
+        let ph_start = FileOffset(header.e_phoff(endian));
+        let ph_end = ph_start.0.checked_add(ph.len() as u64 * u64::from(header.e_phentsize(endian)))
             .ok_or("ELF program header extent overflows")?;
-        let headers = [(0, u64::from(header.e_ehsize(endian))), (ph_start, ph_end)];
+        let headers = [(FileOffset(0), FileOffset(u64::from(header.e_ehsize(endian)))), (ph_start, FileOffset(ph_end))];
         let mut memory = Vec::new();
         let mut code = Vec::new();
         let mut executable_segments = Vec::new();
@@ -212,23 +224,23 @@ impl Executable {
                     if memsz > MAX_SEGMENT || filesz > memsz {
                         return Err(format!("loadable segment at {vaddr:#x} is malformed or too large"));
                     }
-                    let start = place(vaddr, memsz)?;
+                    let VAddr(start) = place(vaddr, memsz)?;
+                    let offset = FileOffset(ph.p_offset(endian));
                     let mut data = ph.data(endian, bytes).map_err(|_| format!("segment at {vaddr:#x} is outside the file"))?.to_vec();
                     data.resize(memsz as usize, 0);
                     let flags = ph.p_flags(endian);
                     if flags.0 & elf::PF_X.0 != 0 {
                         executable_at_zero |= vaddr < 0x1000;
-                        executable_segments.push(start);
+                        executable_segments.push(VAddr(start));
                         if filesz != 0 {
-                            code.push((start, start + filesz, ph.p_offset(endian)));
+                            code.push((VAddr(start), VAddr(start + filesz), offset));
                         }
                     }
                     if flags.0 & elf::PF_X.0 == 0 {
-                        let offset = ph.p_offset(endian);
                         let mut cursor = 0;
                         for (lo, hi) in headers {
-                            let lo = lo.saturating_sub(offset).min(filesz);
-                            let hi = hi.saturating_sub(offset).min(filesz);
+                            let lo = lo.within(offset, filesz);
+                            let hi = hi.within(offset, filesz);
                             if lo == hi { continue; }
                             if cursor < lo { data_ranges.push((start + cursor, start + lo)); }
                             cursor = cursor.max(hi);
@@ -241,22 +253,23 @@ impl Executable {
                     if flags.0 & elf::PF_R.0 != 0 && flags.0 & elf::PF_W.0 == 0 {
                         readonly.push((start, start + memsz));
                     }
-                    memory.push((start, data));
+                    memory.push((VAddr(start), data));
                 }
-                elf::PT_GNU_RELRO if memsz != 0 => relro = Some((place(vaddr, memsz)?, memsz)),
-                elf::PT_DYNAMIC if memsz != 0 => dynamic = Some((place(vaddr, memsz)?, memsz)),
+                elf::PT_GNU_RELRO if memsz != 0 => relro = Some((place(vaddr, memsz)?.0, memsz)),
+                elf::PT_DYNAMIC if memsz != 0 => dynamic = Some((place(vaddr, memsz)?.0, memsz)),
                 elf::PT_INTERP => {
                     let name = ph.data(endian, bytes).map_err(|_| "ELF interpreter is outside the file")?;
                     interpreter = name.strip_suffix(&[0]).is_some_and(|s| !s.is_empty() && !s.contains(&0));
                 }
-                elf::PT_GNU_EH_FRAME if memsz != 0 => unwind_header = Some((place(vaddr, memsz)?, memsz)),
+                elf::PT_GNU_EH_FRAME if memsz != 0 => unwind_header = Some((place(vaddr, memsz)?.0, memsz)),
                 _ => {}
             }
         }
         memory.sort_unstable_by_key(|(start, _)| *start);
         code.sort_unstable_by_key(|&(start, ..)| start);
         executable_segments.sort_unstable();
-        if memory.windows(2).any(|pair| pair[0].0 + pair[0].1.len() as u64 > pair[1].0) {
+        let segment_end = |(VAddr(start), data): &(VAddr, Vec<u8>)| start + data.len() as u64;
+        if memory.windows(2).any(|pair| VAddr(segment_end(&pair[0])) > pair[1].0) {
             return Err("loadable segments overlap".into());
         }
         data_ranges.sort_unstable();
@@ -278,10 +291,10 @@ impl Executable {
             for s in file.sections() {
                 let flags = s.elf_section_header().sh_flags(endian);
                 if flags & (elf::SHF_ALLOC | elf::SHF_EXECINSTR) != elf::SHF_ALLOC || s.size() == 0 { continue; }
-                let Ok(start) = place(s.address(), s.size()) else { continue };
+                let Ok(VAddr(start)) = place(s.address(), s.size()) else { continue };
                 let end = start + s.size();
-                let i = memory.partition_point(|(at, _)| *at <= start);
-                if i != 0 && end <= memory[i - 1].0 + memory[i - 1].1.len() as u64 {
+                let i = memory.partition_point(|(at, _)| at.0 <= start);
+                if i != 0 && end <= segment_end(&memory[i - 1]) {
                     data_ranges.push((start, end));
                 }
             }
@@ -293,7 +306,7 @@ impl Executable {
             }
             data_ranges = merged;
         }
-        let end = memory.last().map_or(base, |(start, data)| start + data.len() as u64);
+        let end = memory.last().map_or(base, segment_end);
         let mut image = Self {
             digest,
             base, pie, entry: Address { context: LONG, pc: base.wrapping_add(header.e_entry(endian)) },
@@ -349,7 +362,7 @@ impl Executable {
             readonly.extend(relro);
         }
         // Static analysis models startup binding even for lazy PLT slots.
-        readonly.extend(slots.iter().filter_map(|(&slot, (_, jump_slot))| {
+        readonly.extend(slots.iter().filter_map(|(&VAddr(slot), (_, jump_slot))| {
             let end = slot.checked_add(8)?;
             if !jump_slot || (!image.static_relro && declared_relro.is_some_and(|(lo, hi)| slot < hi && lo < end)) {
                 return None;
@@ -360,7 +373,7 @@ impl Executable {
         image.import_words.retain(|&slot,_| image.readonly.partition_point(|&(lo,_)| lo <= slot)
             .checked_sub(1).is_some_and(|i| slot + 8 <= image.readonly[i].1));
         let unavailable = image.unverified_ranges.iter().copied().chain(eval_relro)
-            .chain(image.code.iter().map(|&(start, end, _)| (start, end))).collect::<Vec<_>>();
+            .chain(image.code.iter().map(|&(VAddr(start), VAddr(end), _)| (start, end))).collect::<Vec<_>>();
         image.initial_data = immutable(writable, &unavailable);
         image.relocation_spans = immutable(std::mem::take(&mut image.relocation_spans), &[]);
         image.symbols(&file)?;
@@ -390,7 +403,7 @@ impl Executable {
         if let Some((at,len)) = dynamic { image.dynamic_roots(at,len); }
         image.entry_coverage = callbacks_complete && dynamic.is_none() && !interpreter && image.code_end(image.entry.pc).is_some()
             && image.exports.values().all(Option::is_some) && image.unverified_ranges.is_empty()
-            && image.memory.iter().all(|(start,data)| {
+            && image.memory.iter().all(|(VAddr(start),data)| {
                 let end = *start + data.len() as u64;
                 image.readonly.iter().chain(&image.initial_data).any(|&(lo,hi)| lo <= *start && end <= hi)
             });
@@ -449,7 +462,7 @@ impl Executable {
     /// size or relocation type) refuses the executable.
     #[allow(clippy::type_complexity)]
     fn relocate(&mut self, dynamic: Option<(u64, u64)>, end: u64)
-        -> Result<(Vec<(u64, u64)>, BTreeMap<u64, (String, bool)>, bool, Vec<(u64, u64)>), String>
+        -> Result<(Vec<(u64, u64)>, BTreeMap<VAddr, (String, bool)>, bool, Vec<(u64, u64)>), String>
     {
         let base = self.base;
         let mut tags = BTreeMap::new();
@@ -519,7 +532,7 @@ impl Executable {
                     .ok_or("a dynamic relocation table is outside the loaded image")?;
                 let (offset, info, addend) = entry;
                 relocations.push(Relocation {
-                    slot: base.wrapping_add(offset), kind: elf::RelocationType(info as u32), symbol: symbol(info >> 32)?, addend: addend as i64,
+                    slot: VAddr(base.wrapping_add(offset)), kind: elf::RelocationType(info as u32), symbol: symbol(info >> 32)?, addend: addend as i64,
                 });
             }
         }
@@ -558,18 +571,18 @@ impl Executable {
                 elf::R_X86_64_COPY => (None, r.symbol.as_ref().map_or(8, |s| s.size.max(8))),
                 elf::R_X86_64_TLSDESC => (None, 16),
                 elf::R_X86_64_IRELATIVE | elf::R_X86_64_DTPMOD64 | elf::R_X86_64_DTPOFF64 | elf::R_X86_64_TPOFF64 => (None, 8),
-                other => return Err(format!("dynamic relocation type {:#x} at {:#x} is not modeled", other.0, r.slot)),
+                other => return Err(format!("dynamic relocation type {:#x} at {:#x} is not modeled", other.0, r.slot.0)),
             };
-            self.relocation_spans.push((r.slot, r.slot.saturating_add(extent)));
+            self.relocation_spans.push((r.slot.0, r.slot.0.saturating_add(extent)));
             // A loader binding is not a verified integer, even if a local
             // definition let static dispatch resolve its address.
             if matches!(r.kind, elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT | elf::R_X86_64_64)
                 || r.symbol.as_ref().is_some_and(|s| s.undefined) {
-                external.push((r.slot, r.slot.saturating_add(extent)));
+                external.push((r.slot.0, r.slot.0.saturating_add(extent)));
             }
             if let (Some(pc), Some(symbol), elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT) = (value, &r.symbol, r.kind) {
                 slots.insert(r.slot, (symbol.name.clone(), r.kind == elf::R_X86_64_JUMP_SLOT));
-                if symbol.undefined { self.import_words.insert(r.slot, Address { context: LONG, pc }); }
+                if symbol.undefined { self.import_words.insert(r.slot.0, Address { context: LONG, pc }); }
             }
             // The address point is two words past the ABI vtable symbol.
             // Its adjusted synthetic value may equal an adjacent import.
@@ -577,15 +590,15 @@ impl Executable {
                 && r.kind == elf::R_X86_64_64 && r.addend == 16
                 && r.symbol.as_ref().is_some_and(|s| s.undefined && abi_typeinfo_vtable(&s.name))
             {
-                self.rtti_import_vptrs.insert(r.slot, value);
+                self.rtti_import_vptrs.insert(r.slot.0, value);
             } else if !self.rtti_import_vptrs.is_empty() {
-                self.rtti_import_vptrs.remove(&r.slot);
+                self.rtti_import_vptrs.remove(&r.slot.0);
             }
             match value {
                 Some(value) if self.write(r.slot, value) => self.relocated += 1,
-                Some(_) => return Err(format!("relocation slot {:#x} is outside the loaded image", r.slot)),
+                Some(_) => return Err(format!("relocation slot {:#x} is outside the loaded image", r.slot.0)),
                 None => {
-                    holes.push((r.slot, r.slot.saturating_add(extent)));
+                    holes.push((r.slot.0, r.slot.0.saturating_add(extent)));
                     self.unresolved += 1;
                 }
             }
@@ -603,12 +616,12 @@ impl Executable {
             for entry in entries {
                 if entry & 1 == 0 {
                     let slot = base.wrapping_add(entry);
-                    self.relative(slot, &table)?;
+                    self.relative(VAddr(slot), &table)?;
                     next = Some(slot.wrapping_add(8));
                 } else {
                     let start = next.ok_or("a packed relocation bitmap precedes its first address")?;
                     for bit in (1..64).filter(|bit| entry >> bit & 1 == 1) {
-                        self.relative(start.wrapping_add((bit - 1) * 8), &table)?;
+                        self.relative(VAddr(start.wrapping_add((bit - 1) * 8)), &table)?;
                     }
                     next = Some(start.wrapping_add(63 * 8));
                 }
@@ -631,12 +644,12 @@ impl Executable {
     }
 
     /// Add the base to the link-time address the slot at `slot` holds.
-    fn relative(&mut self, slot: u64, table: &std::ops::Range<u64>) -> Result<(), String> {
+    fn relative(&mut self, VAddr(slot): VAddr, table: &std::ops::Range<u64>) -> Result<(), String> {
         if slot < table.end && table.start < slot.saturating_add(8) {
             return Err(format!("packed relocation slot {slot:#x} lies in its own table"));
         }
         let value = self.word(slot).map(|link| self.base.wrapping_add(link));
-        if !value.is_some_and(|value| self.write(slot, value)) {
+        if !value.is_some_and(|value| self.write(VAddr(slot), value)) {
             return Err(format!("packed relocation slot {slot:#x} is outside the loaded image"));
         }
         self.relocation_spans.push((slot, slot + 8));
@@ -647,19 +660,22 @@ impl Executable {
     /// Name each procedure linkage stub `NAME@plt`: a `jmp` through the
     /// RIP-relative slot of symbol NAME, with its `bnd` prefix and a leading
     /// `endbr64`, in a section the linker made for such stubs.
-    fn linkage_stubs(&mut self, file: &ElfFile64<'_, LittleEndian>, slots: &BTreeMap<u64, (String, bool)>) {
+    fn linkage_stubs(&mut self, file: &ElfFile64<'_, LittleEndian>, slots: &BTreeMap<VAddr, (String, bool)>) {
         const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
         for section in file.sections() {
             if !matches!(section.name(), Ok(".plt" | ".plt.sec" | ".plt.got")) { continue; }
-            let start = self.base.wrapping_add(section.address());
+            let Some(start) = self.base.checked_add(section.address()) else { continue };
             let Ok(bytes) = section.data() else { continue };
             for (at, window) in bytes.windows(6).enumerate() {
                 let [0xff, 0x25, d0, d1, d2, d3] = *window else { continue };
-                let end = start + at as u64 + 6;
-                let Some((name, _)) = slots.get(&end.wrapping_add_signed(i64::from(i32::from_le_bytes([d0, d1, d2, d3])))) else { continue };
+                let Some(end) = start.checked_add(at as u64).and_then(|pc| pc.checked_add(6)) else { break };
+                // Only architectural RIP-relative addressing wraps, not placement of the instruction.
+                let displacement = i32::from_le_bytes([d0, d1, d2, d3]);
+                let slot = VAddr(end.wrapping_add_signed(i64::from(displacement)));
+                let Some((name, _)) = slots.get(&slot) else { continue };
                 let mut first = at - usize::from(at > 0 && bytes[at - 1] == 0xf2);
                 if first >= 4 && bytes[first - 4..first] == ENDBR64 { first -= 4; }
-                let stub = start + first as u64;
+                let Some(stub) = start.checked_add(first as u64) else { break };
                 if self.code_end(stub).is_some() {
                     self.functions.entry(Address { context: LONG, pc: stub }).or_insert_with(|| (format!("{name}@plt"), end - stub));
                 }
@@ -667,16 +683,16 @@ impl Executable {
         }
     }
 
-    fn write(&mut self, slot: u64, value: u64) -> bool {
+    fn write(&mut self, slot: VAddr, value: u64) -> bool {
         let Some((start, data)) = self.memory.iter_mut().rev().find(|(start, _)| *start <= slot) else { return false };
-        let Some(bytes) = usize::try_from(slot - *start).ok().and_then(|at| data.get_mut(at..at.checked_add(8)?)) else { return false };
+        let Some(bytes) = usize::try_from(slot.0 - start.0).ok().and_then(|at| data.get_mut(at..at.checked_add(8)?)) else { return false };
         bytes.copy_from_slice(&value.to_le_bytes());
         true
     }
 
     /// The bytes loaded at `at` to the end of their segment.
     pub(crate) fn bytes(&self, at: u64) -> Option<&[u8]> {
-        let (start, data) = self.memory.iter().rev().find(|(start, _)| *start <= at)?;
+        let (VAddr(start), data) = self.memory.iter().rev().find(|(start, _)| start.0 <= at)?;
         data.get(usize::try_from(at - start).ok()?..).filter(|rest| !rest.is_empty())
     }
 
@@ -731,15 +747,15 @@ impl Executable {
 
     /// The loaded image's own addresses: from its first segment to the end of its last.
     pub fn image(&self) -> (u64, u64) {
-        let start = self.memory.iter().map(|(start, _)| *start).min().unwrap_or(self.base);
-        let end = self.memory.iter().map(|(start, data)| start + data.len() as u64).max().unwrap_or(start);
+        let start = self.memory.iter().map(|(start, _)| start.0).min().unwrap_or(self.base);
+        let end = self.memory.iter().map(|(VAddr(start), data)| start + data.len() as u64).max().unwrap_or(start);
         (start, end)
     }
 
     /// End of the decodable span holding `at`.
     pub fn code_end(&self, at: u64) -> Option<u64> {
-        let i = self.code.partition_point(|&(start, ..)| start <= at).checked_sub(1)?;
-        let (_, end, _) = self.code[i];
+        let i = self.code.partition_point(|&(start, ..)| start <= VAddr(at)).checked_sub(1)?;
+        let (_, VAddr(end), _) = self.code[i];
         (at < end).then_some(end)
     }
 
@@ -805,7 +821,7 @@ impl Executable {
 
     pub(crate) fn executable_bytes(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
         self.memory.iter().filter(|(start, _)| self.executable_segments.binary_search(start).is_ok())
-            .map(|(start, bytes)| (*start, bytes.as_slice()))
+            .map(|(start, bytes)| (start.0, bytes.as_slice()))
     }
 
     pub(crate) fn initial_data_spans(&self) -> Vec<(u64, &[u8])> {
@@ -844,7 +860,7 @@ impl Executable {
     }
 
     fn memory_spans(&self, spans: &[(u64, u64)]) -> Vec<(u64, &[u8])> {
-        spans.iter().flat_map(|&(start, end)| self.memory.iter().filter_map(move |(at, data)| {
+        spans.iter().flat_map(|&(start, end)| self.memory.iter().filter_map(move |(VAddr(at), data)| {
             let (low, high) = (start.max(*at), end.min(at + data.len() as u64));
             (low < high).then(|| (low, &data[(low - at) as usize..(high - at) as usize]))
         })).collect()
@@ -853,8 +869,8 @@ impl Executable {
     pub(crate) fn data_ranges(&self) -> &[(u64, u64)] { &self.data_ranges }
 
     pub(crate) fn byte_span(&self, address: u64) -> Option<crate::image_bytes::Span<'_>> {
-        let i = self.memory.partition_point(|(start, _)| *start <= address).checked_sub(1)?;
-        let (segment, bytes) = &self.memory[i];
+        let i = self.memory.partition_point(|(start, _)| *start <= VAddr(address)).checked_sub(1)?;
+        let (VAddr(segment), bytes) = &self.memory[i];
         let segment_end = *segment + bytes.len() as u64;
         let bytes = bytes.get(usize::try_from(address - *segment).ok()?..).filter(|bytes| !bytes.is_empty())?;
         let section = self.sections.iter().find(|(start, end, _)| *start <= address && address < *end);
@@ -885,7 +901,7 @@ impl Executable {
 
     /// File offset and length of each decodable span.
     pub fn mappings(&self) -> Vec<ir_report::dossier::ImageMapping> {
-        self.code.iter().map(|&(start, end, file_offset)| ir_report::dossier::ImageMapping {
+        self.code.iter().map(|&(VAddr(start), VAddr(end), FileOffset(file_offset))| ir_report::dossier::ImageMapping {
             guest: Address { context: LONG, pc: start }, file_offset, len: end - start,
         }).collect()
     }
@@ -897,7 +913,7 @@ impl Executable {
     }
 
     pub(crate) fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
-        self.code.iter().map(|&(start, end, _)| ir_analysis::project::CodeRange { context: LONG.0, start, end }).collect()
+        self.code.iter().map(|&(VAddr(start), VAddr(end), _)| ir_analysis::project::CodeRange { context: LONG.0, start, end }).collect()
     }
 
     pub(crate) fn decode_scopes(&self) -> Vec<(ir_analysis::Pc, u64, u64)> {
@@ -1125,7 +1141,7 @@ mod tests {
         for &(at, raw) in bytes { data[at as usize..at as usize + raw.len()].copy_from_slice(raw); }
         Executable {
             digest: String::new(), base: BASE, pie: true, entry: Address { context: LONG, pc: BASE },
-            memory: vec![(BASE, data)], data_ranges: vec![(BASE, BASE + 0x1000)], sections: Vec::new(),
+            memory: vec![(VAddr(BASE), data)], data_ranges: vec![(BASE, BASE + 0x1000)], sections: Vec::new(),
             code: Vec::new(), readonly: Vec::new(), functions: BTreeMap::new(),
             executable_segments: Vec::new(),
             function_aliases: BTreeSet::new(),
@@ -1361,7 +1377,7 @@ mod tests {
     #[test]
     fn readonly_spans_split_at_segment_boundaries() {
         let mut loaded = image(&[], &[]);
-        loaded.memory.push((BASE + 0x1000, vec![7; 0x100]));
+        loaded.memory.push((VAddr(BASE + 0x1000), vec![7; 0x100]));
         loaded.readonly = immutable(vec![(BASE + 0xf00, BASE + 0x1000), (BASE + 0x1000, BASE + 0x1080)], &[]);
         let pieces: Vec<_> = loaded.readonly(ReadonlyPurpose::StaticDispatch).into_iter().map(|(at, bytes)| (at, bytes.len())).collect();
         assert_eq!(pieces, [(BASE + 0xf00, 0x100), (BASE + 0x1000, 0x80)]);

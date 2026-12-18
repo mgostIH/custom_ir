@@ -44,3 +44,4 @@ cargo test --locked -p ir-cli -p ir-sat --test eval --test link --test compare
 cargo test --locked --release -p ir-cli --test mcp
 python3 -B -m unittest discover -s contracts/runtime
 python3 -B -m unittest discover -s tools -p 'test_cert_round.py'
+python3 -B -m unittest discover -s tools -p 'test_pseudo_scorecard.py'

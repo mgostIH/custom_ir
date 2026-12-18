@@ -17,6 +17,9 @@ pub use flow_loss::FlowLoss;
 mod globals;
 pub use globals::{FieldCoordinate, MatchKind};
 pub use semantic::{AdmissionCapabilities, AdmissionRejection, AdmittedNumeric, Capability, IdentityMismatch, NumericAdmission, NumericRejection, RegisterContext};
+mod indirect_reason;
+pub use indirect_reason::IndirectReason;
+pub use ir_analysis::codeptr::flow::{BudgetKind, FlowRejection};
 mod installed;
 pub use installed::{InstalledProducer, InstalledLoad, Installation, LiveCall};
 mod numeric;
@@ -711,7 +714,7 @@ pub struct IndirectRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<IndirectReason>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<Pc>,
     #[serde(default, skip_serializing_if = "IndirectEvidence::is_empty")]
@@ -757,7 +760,7 @@ impl IndirectRecord {
     pub fn writer_uses_shape_offset(&self) -> bool {
         // Immutable parameter-table candidates have no store witnesses. Any
         // writers alongside them come from the shape callback join.
-        self.reason.as_deref() == Some("shape_scoped_callback_field")
+        self.reason == Some(IndirectReason::ShapeScopedCallbackField)
             || self.evidence.writer_accounting.is_some_and(|a| matches!(a.field.base, FieldBase::Object(_) | FieldBase::Vtable(_)))
             || (self.evidence.parameter_table.is_some() && self.evidence.slot.is_none())
     }
@@ -1380,7 +1383,9 @@ pub struct FieldGuard {
 }
 
 impl Access {
-    fn direct_addr(&self) -> Option<u64> {
+    /// Physical byte address of an unstrided direct access, including
+    /// modular and word-sign-extension arithmetic from its witness.
+    pub fn direct_addr(&self) -> Option<u64> {
         if self.cell || self.stride != 0 { return None; }
         Some(globals::Form::validate(self).ok()?.coordinate(self, self.offset))
     }

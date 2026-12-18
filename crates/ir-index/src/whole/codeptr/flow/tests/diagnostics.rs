@@ -89,14 +89,14 @@ fn collection_and_admission_limits_survive_site_encoding() -> Result<(), String>
     let write = f.blocks[0].insts[0].clone();
     f.blocks[0].insts.resize(1 << 15, write);
     f.blocks[0].insts.push(read);
-    for (body, reason) in [(&large, "blocks_limit"), (&f, "slice_fuel")] {
+    for (body, reason) in [(&large, BudgetKind::BlocksLimit), (&f, BudgetKind::SliceFuel)] {
         let mut item = CatalogEntry::new(at(1), String::new());
         item.set_flow(flow::collect(body, abi, FrameContract::AbiPrivateLocals, &Provenance::new(), &|_, _| None));
         let (loss, _) = frontier(item, BlockId(0), false)?;
-        assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some(reason)));
+        assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(reason)));
     }
     let (loss, _) = frontier(CatalogEntry::new(at(1), String::new()), BlockId(0), true)?;
-    assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some("join_work")));
+    assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(BudgetKind::JoinWork)));
     let narrow = Abi { pointer_width: Width::B16, ..*abi };
     for (body, abi, reason) in [(Some(&reentered), abi, Blocker::Reentered), (Some(&f), &narrow, Blocker::UnsupportedWidth),
         (None, abi, Blocker::NoBody)] {
@@ -118,9 +118,9 @@ fn operand_depth_and_stack_search_are_distinct() -> Result<(), String> {
     }
     deep.push_str("call 0:bv32, %v129, done\ndone: ret");
     search.push_str("%target: bv64 = read_mem[bv64, le, align=1] %cell\ncall 0:bv32, %target, done\ndone: ret");
-    for (text, id, reason) in [(deep, 0, "operand_depth"), (search, 129, "stack_search")] {
+    for (text, id, reason) in [(deep, 0, BudgetKind::OperandDepth), (search, 129, BudgetKind::StackSearch)] {
         let (loss, _) = frontier(local_abi(at(1), &text, &arch_x86::WIN64)?, BlockId(id), false)?;
-        assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some(reason)));
+        assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(reason)));
     }
     Ok(())
 }
@@ -142,16 +142,16 @@ fn global_work_and_capacity_failures_never_drop_their_tags() -> Result<(), Strin
     let loss = work.failure(&row, &query, result.is_none());
     assert_eq!((loss.owner, loss.at_block, loss.instruction, loss.receiver.as_deref(), loss.field),
         (at(1).into(), Some(0), None, Some("entry:r1"), Some(query.offset)));
-    assert_eq!(FlowLoss::for_site(&row, &[loss]).expect("budget frontier").budget.as_deref(), Some("work"));
+    assert_eq!(FlowLoss::for_site(&row, &[loss]).expect("budget frontier").budget, Some(BudgetKind::Work));
     let catalog = [local(at(2), "call 0:bv32, 3:bv64, out\nout: ret", &image)?, local(at(3), "ret", &image)?];
     let prefixes = BTreeMap::new();
     let world = test_world(&catalog, &image, &prefixes);
-    for (tag, expected) in [("call_depth", At::end(BlockId(0))), ("forwarding_depth", At { block: BlockId(1), index: 3 })] {
+    for (tag, expected) in [(BudgetKind::CallDepth, At::end(BlockId(0))), (BudgetKind::ForwardingDepth, At { block: BlockId(1), index: 3 })] {
         let mut work = Work::new(MAX_SITE_WORK);
         work.stop(unrelated, At::end(BlockId(3)), Blocker::UnknownAddressStore);
         let mut demand = Demand::new(at(2), At { block: BlockId(1), index: 3 }, Path::new(Base::Result(BlockId(0), RegId(0))))
             .prepend(16).expect("first field");
-        let exhausted = if tag == "call_depth" {
+        let exhausted = if tag == BudgetKind::CallDepth {
             demand.depth = MAX_CALLS;
             world.enter_result(demand, BlockId(0), RegId(0), &mut work)
         } else {
@@ -160,17 +160,17 @@ fn global_work_and_capacity_failures_never_drop_their_tags() -> Result<(), Strin
         };
         assert!(exhausted.is_none());
         let loss = work.failure(&row, &query, true);
-        assert_eq!((loss.owner, loss.budget.as_deref(), loss.receiver.as_deref(), loss.field),
+        assert_eq!((loss.owner, loss.budget, loss.receiver.as_deref(), loss.field),
             (at(2).into(), Some(tag), Some("result:bb0:r0"), Some(16)));
         assert_eq!((loss.at_block, loss.instruction), (Some(expected.block.0), (expected.index != usize::MAX).then_some(expected.index)));
     }
     for (edges, writers, leaves, site, expected) in [
-        (MAX_FUNCTION_EDGES+1, 0, 0, 0, "edge_cap"), (0, MAX_WRITERS_PER_FUNCTION+1, 0, 0, "writer_cap"),
-        (0, 0, leaf::MAX_LEAVES+1, 0, "leaf_cap"), (0, 0, 0, MAX_WRITERS_PER_SITE+1, "site_writers_cap"),
+        (MAX_FUNCTION_EDGES+1, 0, 0, 0, BudgetKind::EdgeCap), (0, MAX_WRITERS_PER_FUNCTION+1, 0, 0, BudgetKind::WriterCap),
+        (0, 0, leaf::MAX_LEAVES+1, 0, BudgetKind::LeafCap), (0, 0, 0, MAX_WRITERS_PER_SITE+1, BudgetKind::SiteWritersCap),
     ] {
         let tag = capacity_limit(edges, writers, leaves, site).expect("limit");
         let loss = FlowLoss::limited(&row, at(1).into(), tag);
-        assert_eq!(FlowLoss::for_site(&row, &[loss]).expect("budget frontier").budget.as_deref(), Some(expected));
+        assert_eq!(FlowLoss::for_site(&row, &[loss]).expect("budget frontier").budget, Some(expected));
     }
     Ok(())
 }
@@ -199,9 +199,9 @@ fn register_and_parameter_queues_have_distinct_frontiers() -> Result<(), String>
     for i in 1..=33 { params.push_str(&format!("jump b{i}(%p{})\nb{i}(%p{i}: bv64): ", i-1)); }
     registers.push_str("%target: bv64 = read_reg[1, bv64]\ncall 0:bv32, %target, done\ndone: ret");
     params.push_str("call 0:bv32, %p33, done\ndone: ret");
-    for (program, block, tag) in [(registers,129,"register_queue"), (params,33,"parameter_queue")] {
+    for (program, block, tag) in [(registers,129,BudgetKind::RegisterQueue), (params,33,BudgetKind::ParameterQueue)] {
         let (loss, _) = frontier(local_abi(at(1), &program, &arch_x86::WIN64)?, BlockId(block), false)?;
-        assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some(tag)));
+        assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(tag)));
     }
     Ok(())
 }
@@ -214,7 +214,7 @@ fn exhausted_store_addresses_cannot_supply_fallback_aliases_or_payloads() -> Res
     let mut depth = String::from("%p0: bv64 = read_reg[1, bv64]\n");
     for i in 1..=24 { depth.push_str(&format!("%p{i}: bv64 = add %p{}, 8:bv64\n", i-1)); }
     depth.push_str("%address: bv64 = add %p24, 8:bv64");
-    for (text, id, reason) in [(queue, 129, "register_queue"), (depth, 0, "operand_depth")] {
+    for (text, id, reason) in [(queue, 129, BudgetKind::RegisterQueue), (depth, 0, BudgetKind::OperandDepth)] {
         let text = format!("{text}\nwrite_mem[bv64, le, align=1] %address, 0x4000:bv64\nret");
         let body = local_abi(at(1), &text, &arch_x86::WIN64)?.flow.expect("catalog");
         let store = &body.blocks[id].stores[0];
@@ -231,7 +231,7 @@ fn exhausted_store_path_cannot_certify_the_sibling_installation() -> Result<(), 
     let mut text = String::from("%p0: bv64 = read_reg[2, bv64]\n");
     for i in 1..=25 { text.push_str(&format!("%p{i}: bv64 = add %p{}, 8:bv64\n", i-1)); }
     text.push_str("write_mem[bv64, le, align=1] %p25, 0x3000:bv64");
-    refused_sibling(&text, "operand_depth")
+    refused_sibling(&text, BudgetKind::OperandDepth)
 }
 
 #[test]
@@ -245,10 +245,10 @@ fn indexed_store_limit_cannot_hide_a_competing_installation() -> Result<(), Stri
             %field{i}: bv64 = add %base{i}, %stride
             write_mem[bv64, le, align=1] %field{i}, 0:bv64\n", (i + 1) * 16));
     }
-    refused_sibling(&text, "indexed_stores")
+    refused_sibling(&text, BudgetKind::IndexedStores)
 }
 
-fn refused_sibling(stores: &str, budget: &str) -> Result<(), String> {
+fn refused_sibling(stores: &str, budget: BudgetKind) -> Result<(), String> {
     let (owner, method) = (at(1), at(2));
     let image = ReadOnlyImage::new(&[])?;
     let text = format!("%p: bv64 = read_reg[1, bv64]
@@ -281,7 +281,7 @@ fn refused_sibling(stores: &str, budget: &str) -> Result<(), String> {
     assert_eq!(row.virtual_word(), None);
     assert_eq!(row.evidence.slot, Some(crate::DispatchSlot { offset: 8, vptr: None }));
     let loss = FlowLoss::for_site(row, &joined.losses[&owner]).expect("refused provider");
-    assert_eq!(loss.budget.as_deref(), Some(budget));
+    assert_eq!(loss.budget, Some(budget));
     Ok(())
 }
 
@@ -304,7 +304,7 @@ fn span_probe_exhaustion_marks_the_installed_result_demand() -> Result<(), Strin
     assert_eq!(world.preserves_result(call, &demand, BlockId(1), 0, &mut Work::new(MAX_SITE_WORK)), Some(true));
     let mut work = Work::for_site(1);
     assert_eq!(world.preserves_result(call, &demand, BlockId(1), 0, &mut work), None);
-    assert_eq!(work.exhausted.and_then(|stop| stop.budget), Some("image_work"));
+    assert_eq!(work.exhausted.and_then(|stop| stop.budget), Some(BudgetKind::ImageWork));
     assert!(work.refusals.scan_incomplete && !work.refusals.target_set_incomplete);
     Ok(())
 }
@@ -360,10 +360,10 @@ fn work_frontiers_follow_callee_demands_and_distinguish_shared_fuel() -> Result<
     let query = Query { start, offset: 8, access: Access { width: Width::B64, endian: Endian::Little, align: 1 },
         dispatch: true, lookup: false };
     // Two pushes and the initial caller walk leave one unit for the callee.
-    for (mut work, tag) in [(Work::new(5), "work"), (Work::for_site(5), "image_work")] {
+    for (mut work, tag) in [(Work::new(5), BudgetKind::Work), (Work::for_site(5), BudgetKind::ImageWork)] {
         assert!(world.providers(start, &mut work).is_none());
         let loss = work.failure(&row, &query, true);
-        assert_eq!((loss.owner, loss.at_block, loss.receiver.as_deref(), loss.field, loss.budget.as_deref()),
+        assert_eq!((loss.owner, loss.at_block, loss.receiver.as_deref(), loss.field, loss.budget),
             (at(2).into(), Some(1), Some("entry:r1"), Some(16), Some(tag)));
     }
     Ok(())
@@ -380,7 +380,7 @@ fn loss_emission_keeps_the_first_sites_in_inventory_order() -> Result<(), String
     joined.records.insert(owner, (0..=cap).map(|id| IndirectRecord {
         block: Some(id as u32), source: Some(owner.into()), kind: SiteKind::ComputedCall,
         origin: crate::SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
-        reason: (id % 2 == 0).then(|| "join_budget_capped".into()), targets: Vec::new(), evidence: Default::default(),
+        reason: (id % 2 == 0).then_some(IndirectReason::JoinBudgetCapped), targets: Vec::new(), evidence: Default::default(),
     }).collect());
     resolve(&[], &items, &mut joined, &arch_x86::WIN64, &image, None, None, &|_| Default::default(), Transport::default());
     let notes = &joined.losses[&owner];
@@ -488,7 +488,7 @@ fn all_rejections_are_byte_identical_on_cold_parallel_and_reused_sccs() -> Resul
         let budget = row(0x3000);
         let site = &budget.indirect_sites.as_ref().expect("budget inventory")[0];
         let loss = FlowLoss::for_site(site, &budget.flow_losses).expect("budget loss");
-        assert_eq!((loss.blocker, loss.budget.as_deref()), (Blocker::BudgetExhausted, Some("operand_depth")));
+        assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(BudgetKind::OperandDepth)));
         assert!(has(0x4000,"factory-reject bb1 fresh escape"), "{:?}", row(0x4000).diagnostics);
         let consumer = row(0x4000);
         let unrelated = consumer.indirect_sites.iter().flatten().find(|r| r.block == Some(2)).expect("unrelated dispatch");
