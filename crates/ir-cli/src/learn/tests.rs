@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn scaffold_can_follow_its_options_and_leading_flags_are_not_paths() {
+    let error = |args: &[&str]| {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        run(&args, &mut Vec::new()).expect_err("no index or contract supplied")
+    };
+    assert_eq!(error(&["--entry", "tick", "--scaffold"]), "--scaffold requires --index");
+    assert!(error(&["--elf", "foo", "--scaffold"]).starts_with("unknown option --elf\nUsage:"));
+    assert!(error(&["--bogus", "foo"]).starts_with("unknown option --bogus\nUsage:"));
+}
+
+#[test]
+fn contract_read_error_names_the_path() {
+    // A child of a regular file cannot exist, regardless of parallel tests.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml").join("MACHINE.json");
+    let error = run(&[path.clone().into_os_string()], &mut Vec::new()).expect_err("unreadable contract");
+    assert!(error.starts_with(&format!("{}: ", path.display())), "{error}");
+}
+
 fn function(body: &str) -> Result<Function, String> {
     ir_core::text::parse(&format!("fn @tick() -> () {{\n entry:\n{body}\n}}"))
 }

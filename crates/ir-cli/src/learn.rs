@@ -1157,9 +1157,25 @@ impl<'a> Machine<'a> {
 pub(super) fn run(args: &[OsString], out: &mut impl Write) -> Result<(), String> {
     let (path, options) = args.split_first().ok_or(USAGE)?;
     if path == "--scaffold" { return scaffold::run(options, out); }
+    let mut flags = args.iter().enumerate();
+    while let Some((index, flag)) = flags.next() {
+        if flag == "--scaffold" {
+            if !path.as_encoded_bytes().starts_with(b"-") {
+                return Err(format!("--scaffold does not take a MACHINE.json path\n{USAGE}"));
+            }
+            let mut options = args.to_vec();
+            options.remove(index);
+            return scaffold::run(&options, out);
+        }
+        // Selector operands may themselves look like flags.
+        if matches!(flag.to_str(), Some("--entry" | "--handlers" | "--handler")) { flags.next(); }
+    }
+    if path.as_encoded_bytes().starts_with(b"-") {
+        return Err(format!("unknown option {}\n{USAGE}", path.to_string_lossy()));
+    }
     let path = Path::new(path);
     let mut c: Contract =
-        serde_json::from_slice(&ir_core::io::read_file(path, 1 << 20).map_err(|e| e.to_string())?)
+        serde_json::from_slice(&ir_core::io::read_file(path, 1 << 20).map_err(|e| format!("{}: {e}", path.display()))?)
             .map_err(|e| format!("{}: {e}", path.display()))?;
     let (program, setup, format) = image::load(path, options, &mut c)?;
     write(out, &c, &program, setup, format)

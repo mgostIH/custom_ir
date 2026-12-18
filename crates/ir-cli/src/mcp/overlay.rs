@@ -239,7 +239,7 @@ struct Note {
 }
 
 pub(super) fn tools() -> [Value; 3] {
-    let tool = super::tool;
+    let tool = super::schema::tool;
     let string = json!({"type": "string"});
     let provenance = json!({"type": "string", "enum": ["analyst", "agent", "evaluated-constant", "rtti", "debug-info"]});
     [
