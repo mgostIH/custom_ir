@@ -531,14 +531,17 @@ static bool snapshot(Bytes *in) {
                     int64_t off=j==steps ? final_offset : (int64_t)decode(offsets+8*j,8,false);
                     uint64_t cell, bytes=j==steps ? len : node_len>width/8 ? node_len : width/8;
                     if (!relative(addr,off,&cell)) return value_error(BAD_ADDR,addr,8);
-                    if (mode==1) {
+                    if (mode==1 && bytes<=SNAP-size) {
                         bool mapped;
                         if (!readable_node(cell,bytes,&mapped)) return false;
-                        if (!mapped) { put(&ends,2,1); put(&ends,cell,8); break; }
+                        /* A readable mapping can extend beyond its backing file.
+                         * Admit the complete node, including a final slice, or none. */
+                        if (!mapped || read_mem(cell,event,bytes)!=bytes) { put(&ends,2,1); put(&ends,cell,8); break; }
                     }
                     if (!add_span(spans,&n,cell,bytes,&size)) return false;
                     if (j==steps) { put(&ends,1,1); break; }
-                    if (!read_pointer(cell,width/8,endian,&addr)) return false;
+                    if (mode==1) addr=decode(event,width/8,endian!=0);
+                    else if (!read_pointer(cell,width/8,endian,&addr)) return false;
                 }
                 continue;
             }
@@ -618,6 +621,9 @@ static bool apply(Bytes *in) {
         Probe *p=&probes[hw[i]-1];
         if (read_mem(p->addr,p->old,p->size)!=p->size) return span_error(NO_MEMORY,p->addr,p->size);
     }
+    /* Wire registers 16 and 7 are RIP and RSP. A redirected frame owns
+     * a new return token, unlike a pause at an observer breakpoint. */
+    if ((mask>>16&1) || (mask>>7&1)) return_goal.len=0;
     session_poisoned=false;
     ++epoch; return true;
 }
@@ -822,6 +828,13 @@ static bool watch_events(Registers *r, unsigned fired, uint64_t goal, uint64_t *
     }
     return true;
 }
+/* A process-tree or image change invalidates this single-image session.
+ * Don't report an observer limitation as a completed guest fault. */
+static bool unsupported_stop(void) {
+    fprintf(stderr,"runtime adapter: unsupported process stop; observation incomplete\n");
+    session_poisoned=true; terminal=FAULT;
+    return failure(REMOTE_IO);
+}
 /* A delivery stop is not completion of the instruction being observed.
  * Return to the run loop first so any displaced breakpoint is rearmed
  * before entering a guest handler. */
@@ -837,30 +850,28 @@ static bool resume(bool step, Registers *r, unsigned *watched) {
     }
     if (!get_regs(r,0)) return false;
     last_pc=r->gp.rip;
-    if (!WIFSTOPPED(status) || (unsigned)status>>16) {
-        terminal=FAULT; terminal_code=WIFSTOPPED(status) ? WSTOPSIG(status) : SIGTRAP; return true;
-    }
+    if (!WIFSTOPPED(status) || (unsigned)status>>16) return unsupported_stop();
+    siginfo_t info;
+    if (ptrace(PTRACE_GETSIGINFO,child,0,&info)<0) return unsupported_stop();
     if (WSTOPSIG(status)!=SIGTRAP) {
-        siginfo_t info;
-        if (ptrace(PTRACE_GETSIGINFO,child,0,&info)<0) { terminal=FAULT; terminal_code=WSTOPSIG(status); }
-        else pending_signal=WSTOPSIG(status);
+        pending_signal=WSTOPSIG(status);
         return true;
     }
     long dr6=peek(PTRACE_PEEKUSER,debug_offset(6));
     if (errno || !poke(PTRACE_POKEUSER,debug_offset(6),0)) return failure(REMOTE_IO);
     *watched=(unsigned)dr6&15;
-    siginfo_t info;
-    if (ptrace(PTRACE_GETSIGINFO,child,0,&info)<0) return failure(REMOTE_IO);
     if (info.si_code==TRAP_BRKPT || info.si_code==SI_KERNEL) {
         if (!r->gp.rip || !find_point(r->gp.rip-1)) {
             /* Linux reports TRAP_BRKPT on single-step across syscall. */
             if (step && info.si_code==TRAP_BRKPT) return true;
-            terminal=FAULT; terminal_code=SIGTRAP; return true;
+            pending_signal=SIGTRAP; return true;
         }
         last_pc=--r->gp.rip;
         if (ptrace(PTRACE_SETREGS,child,0,&r->gp)<0) return failure(REMOTE_IO);
-    } else if (info.si_code!=TRAP_TRACE && info.si_code!=TRAP_HWBKPT) {
-        terminal=FAULT; terminal_code=SIGTRAP;
+    } else if (!*watched && info.si_code!=TRAP_TRACE && info.si_code!=TRAP_HWBKPT) {
+        /* Guest-generated traps (including SI_USER and SI_TKILL) belong
+         * to the guest handler, not to an observer breakpoint. */
+        pending_signal=SIGTRAP;
     }
     return true;
 }

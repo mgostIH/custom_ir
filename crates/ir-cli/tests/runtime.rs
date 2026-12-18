@@ -256,6 +256,28 @@ fn short_chain_and_adjusting_return_survive_observer_breaks() {
 }
 
 #[test]
+fn redirected_frame_does_not_inherit_the_paused_return_goal() {
+    let fixture = Fixture::new();
+    let (adapter, mut wire) = fixture.connect(&["s"]);
+    let pid = guest_pid(&adapter);
+    let at = |name| ProbeSpec { trigger: Trigger::Exec(coord(fixture.symbol(name))), mode: ProbeMode::Break, projections: vec![] };
+    let entry = wire.install(at("visit_node")).expect("entry");
+    let inside = wire.install(at("inside_node")).expect("after push");
+    wire.run(RunUntil::Trigger(entry)).expect("entry");
+    let goal = RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little });
+    assert_eq!(wire.run(goal).expect("pause").reason, StopReason::ProbeHit(inside));
+    let sp = fixture.symbol("state");
+    let destination = fixture.symbol("exit_guest");
+    wire.apply(&StateDelta {
+        regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, fixture.symbol("marker"))), (arch_x86::RSP, Bits::from_u64(Width::B64, sp))].into(),
+        mem: vec![(sp, destination.to_le_bytes().to_vec())],
+    }).expect("redirect");
+    assert_eq!(wire.run(goal).expect("new frame").reason, StopReason::Returned(coord(destination).into()));
+    drop(wire);
+    reaps(adapter, pid);
+}
+
+#[test]
 fn oversized_occurrences_do_not_leak_a_prefix() {
     let fixture = Fixture::new();
     let (adapter, mut wire) = fixture.connect(&[]);
@@ -275,10 +297,54 @@ fn oversized_occurrences_do_not_leak_a_prefix() {
 fn ordinary_guest_signal_reaches_its_handler() {
     let fixture = Fixture::new();
     let source = fixture.dir.join("handled.c");
-    fs::write(&source, "#include <signal.h>\nstatic volatile sig_atomic_t caught;\nstatic void record(int sig) { caught=sig; }\nint main(void) { signal(SIGUSR1,record); raise(SIGUSR1); return caught==SIGUSR1 ? 7 : 1; }\n").expect("guest source");
+    fs::write(&source, r#"
+#include <signal.h>
+#include <unistd.h>
+static volatile sig_atomic_t caught;
+static void record(int sig) { caught=sig; }
+int main(int argc, char **argv) {
+    if (argc>1) { fork(); return 0; }
+    signal(SIGUSR1,record); raise(SIGUSR1);
+    if (caught!=SIGUSR1) return 1;
+    signal(SIGTRAP,record); raise(SIGTRAP);
+    return caught==SIGTRAP ? 7 : 2;
+}
+"#).expect("guest source");
     check(Command::new("gcc").arg(source).arg("-o").arg(&fixture.image).output().expect("signal fixture"));
     let report = report(&mut fixture.cli("probe"));
     assert_eq!(report["stop"]["reason"]["code"], 7, "{report}");
+    let trace = fixture.dir.join("fork.json");
+    let stopped = fixture.cli("probe").arg("--trace-out").arg(&trace).args(["--", "fork"]).output().expect("process-tree stop");
+    assert!(!stopped.status.success() && !trace.exists());
+    assert!(String::from_utf8_lossy(&stopped.stderr).contains("observation incomplete"));
+}
+
+#[test]
+fn readable_prefix_ends_before_an_unbacked_file_page() {
+    let fixture = Fixture::new();
+    let source = fixture.dir.join("partial.c");
+    fs::write(&source, r#"
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/mman.h>
+__attribute__((noinline)) long visit(long **node) { return (long)node[1]; }
+int main(void) {
+    FILE *f=tmpfile();
+    long page=sysconf(_SC_PAGESIZE);
+    if (!f || ftruncate(fileno(f),page)) return 1;
+    char *data=mmap(NULL,2*page,PROT_READ|PROT_WRITE,MAP_PRIVATE,fileno(f),0);
+    if (data==MAP_FAILED) return 2;
+    long **node=(long **)data;
+    node[0]=(long *)(data+page);
+    return visit(node);
+}
+"#).expect("guest source");
+    check(Command::new("gcc").arg(source).arg("-o").arg(&fixture.image).output().expect("file mapping fixture"));
+    for depth in ["1", "3"] {
+        let result = report(fixture.cli("diff-exec").args(["--symbol", "visit", "--chase-depth", depth]));
+        assert_eq!(result["status"], "ExactMatch", "{result}");
+        assert_eq!(result["chase_ends"][0]["kind"], "Unavailable");
+    }
 }
 
 #[test]
