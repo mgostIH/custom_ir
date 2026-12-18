@@ -431,6 +431,54 @@ fn thumb_paired_call_observes_one_instruction_not_a_suffix_entry() {
 }
 
 #[test]
+fn coincident_taken_and_not_taken_targets_keep_their_control_semantics() {
+    // All three branches explicitly target the same address as their not-taken exit.
+    let x86 = ([0x75, 0].to_vec(), arch_x86::ZF, Width::B1, 0, 1);
+    let gba = (0x1aff_ffffu32.to_le_bytes().to_vec(), arch_gba::Z, Width::B1, 0, 1);
+    let mips = (vec![0x14, 0x80, 0, 1, 0, 0, 0, 0], RegId(4), Width::B64, 1, 0);
+    for (arch, (bytes, reg, width, taken_value, skipped_value)) in [(Arch::X86_64, x86), (Arch::Gba, gba), (Arch::MipsO32, mips)] {
+        let c = ImageContract { arch, ..contract() };
+        let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &bytes))]);
+        let target = TargetAddr::External { context: 0, addr: ENTRY.addr + bytes.len() as u64 };
+        for (value, boundary) in [(taken_value, Boundary::ExternalJump(target)), (skipped_value, Boundary::UnmappedCode(target))] {
+            let mut m = IrEvalMachine::new(c.clone(), &body, sparse(ENTRY, [(reg, Bits::from_u64(width, value))])).expect("native conditional branch");
+            assert_eq!(m.run(RunUntil::Exit).expect("resolved conditional").reason, StopReason::ExternalBoundary(boundary));
+        }
+    }
+}
+
+#[test]
+fn explicit_link_return_to_the_next_instruction_is_not_fallthrough() {
+    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &0xe12f_ff1eu32.to_le_bytes()))]); // BX LR
+    let addr = ENTRY.addr + 4;
+    let seed = sparse(ENTRY, [(arch_gba::LR, Bits::from_u64(Width::B32, addr))]);
+    let mut m = IrEvalMachine::new(c, &body, seed).expect("native link return");
+    let run = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR });
+    assert_eq!(m.run(run).expect("executed BX").reason, StopReason::Returned(TargetAddr::External { context: 0, addr }));
+}
+
+#[test]
+fn queue_full_preserves_breakpoint_before_the_paired_return() {
+    let c = ImageContract { arch: Arch::Gba, ..contract() };
+    let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &0xe12f_ff1eu32.to_le_bytes()))]);
+    let addr = ENTRY.addr + 64;
+    let seed = sparse(ENTRY, [(arch_gba::LR, Bits::from_u64(Width::B32, addr))]);
+    let mut m = IrEvalMachine::new(c, &body, seed).expect("native link replay");
+    let probe = m.install(ProbeSpec { trigger: Trigger::Transfer { at: ENTRY, kind: TransferKind::IndirectJump }, projections: vec![Projection::TransferTarget], mode: ProbeMode::Break }).expect("break on the return");
+    let prior = RuntimeEvent { epoch: Epoch(0), probe_id: ProbeId(1), payload: EventPayload::Hit { coord: ENTRY, regs: BTreeMap::new() } };
+    // A prior batch leaves room for the transfer, but not its accompanying stop.
+    let cost = prior.retained_bytes();
+    for _ in 1..(MAX_QUEUED_EVENT_BYTES / cost) { m.events.push(prior.clone()); }
+    let run = RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR });
+    assert!(matches!(m.run(run), Err(RuntimeError::EventQueueFull)));
+    let prior = m.drain_events().expect("drain prior observations");
+    assert!(matches!(prior.last().map(|e| &e.payload), Some(EventPayload::Transfer { .. })));
+    assert_eq!(m.run(run).expect("retry breakpoint").reason, StopReason::ProbeHit(probe));
+    assert_eq!(m.run(run).expect("return after breakpoint").reason, StopReason::Returned(TargetAddr::External { context: 0, addr }));
+}
+
+#[test]
 fn conditional_fallthrough_is_not_an_external_jump_or_link_return() {
     let c = ImageContract { arch: Arch::Gba, ..contract() };
     let body = BTreeMap::from([(ENTRY, lift(&c, ENTRY, &0x1a00_0002u32.to_le_bytes()))]); // BNE

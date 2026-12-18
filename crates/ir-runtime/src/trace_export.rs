@@ -99,7 +99,7 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String
                     TransferKind::IndirectCall => EdgeKind::IndirectCall,
                     TransferKind::IndirectJump => EdgeKind::IndirectJump,
                 }, src_context: src.context, dst_context: dst.context, vptr_rva, vptr_offset: vptr_offset.filter(|_| vptr_rva.is_some()), owner_rva, owner_context };
-                if occurrences.insert((event.epoch, *src, *dst, *kind, *vptr, *vptr_offset, *owner)) {
+                if occurrences.insert((event.epoch, edge)) {
                     let count = edges.entry(edge).or_default();
                     *count = count.checked_add(1).ok_or_else(|| RuntimeError::Trace("edge count overflow".into()))?;
                 }
@@ -128,14 +128,13 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String
                 if contract.arch == Arch::MipsO32 {
                     return Err(RuntimeError::UnexportableEvent { epoch: event.epoch, reason: TraceLoss::MipsSnapshot });
                 }
+                contract.arch.validate_regs(&state.regs)?;
+                contract.arch.validate_position(state.coord, &state.regs, Some(&contract.placement))?;
                 let mut regs = named(contract.arch, &state.regs, reg_hex)?;
                 // V2 keeps the ARM/Thumb snapshot mode in the architectural T bit.
                 if contract.arch == Arch::Gba {
                     let name = contract.arch.register_name(arch_gba::T).ok_or(RuntimeError::UnknownRegister(arch_gba::T))?;
                     let mode = state.coord.context;
-                    if mode > 1 || state.regs.get(&arch_gba::T).is_some_and(|t| t.low_u64() != u64::from(mode)) {
-                        return Err(RuntimeError::Trace("snapshot coordinate disagrees with ARM/Thumb state".into()));
-                    }
                     regs.entry(name).or_insert_with(|| format!("0x{mode:x}"));
                 }
                 Record::Snapshot { id: id.clone(), entry_rva: rva(state.coord.addr)?, regs, memory: state.mem.segments().map(|(addr, s)| Memory { addr, bytes_hex: hex(s.bytes.iter().copied(), s.bytes.len() * 2), writable: s.writable }).collect(), note: note.clone() }
@@ -235,6 +234,19 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_pc_must_match_the_rebased_coordinate() {
+        let c = ImageContract { arch: Arch::X86_64, sha1: ImageDigest([8; 20]), placement: Placement { static_base: 0x1000, runtime_base: 0x5000, mapping_spans: vec![] } };
+        let coord = Coord { context: 0, addr: 0x1010 };
+        let event = |pc| RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot {
+            id: "capture".into(), note: None,
+            state: PartialState { coord, epoch: Epoch(1), regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() },
+        } };
+        let trace = to_ir_trace_v2(&c, &[event(0x5010)]).expect("relocated snapshot");
+        assert_eq!(trace.exact(trace.snapshot_pc(&trace.snapshots["capture"])), Some(coord.into()));
+        assert!(matches!(to_ir_trace_v2(&c, &[event(coord.addr)]), Err(RuntimeError::InconsistentPosition(at)) if at == coord));
+    }
+
+    #[test]
     fn external_coordinates_and_v2_losses_are_not_silently_rebased() {
         let arch = Arch::X86_64;
         let placement = Placement { static_base: 0x1000, runtime_base: 0x5000, mapping_spans: vec![AddrSpan { start: 0x5000, len: 0x20 }] };
@@ -248,8 +260,10 @@ mod tests {
         let transfer = mk(Coord { addr: 0x1008, ..src }.into(), Some(vptr));
         assert!(matches!(to_ir_trace_v2(&contract, std::slice::from_ref(&transfer)), Err(RuntimeError::UnexportableEvent { reason: TraceLoss::ExternalVptrWithoutSample, .. })));
         let sample = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::VptrSample { site: src, receiver_addr: 0x6000, vptr, vptr_offset: None, vptr_at_load: false, owner: None } };
-        let trace = to_ir_trace_v2(&contract, &[transfer, sample]).expect("paired evidence");
+        let plain = mk(Coord { addr: 0x1008, ..src }.into(), None);
+        let trace = to_ir_trace_v2(&contract, &[plain, transfer, sample]).expect("paired evidence");
         assert_eq!(trace.vptr_samples[&src.addr][0].vptr, ir_index::trace::Vptr::External(0x1008));
+        assert_eq!(trace.edges[&src.addr].values().copied().collect::<Vec<_>>(), [1]);
         let mips = ImageContract { arch: Arch::MipsO32, ..contract };
         for context in [0, 1] {
             let state = PartialState { coord: Coord { context, ..src }, epoch: Epoch(1), regs: BTreeMap::new(), mem: MemoryMap::default() };

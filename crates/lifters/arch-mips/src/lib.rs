@@ -232,7 +232,7 @@ fn lift_control(
     {
         let (taken, skip) = b.split(c);
         b.at(skip);
-        b.exit(next);
+        b.sequential_exit(next);
         b.at(taken);
     }
     // Normal branches can share the entire slot and still split to statically linkable exits:
@@ -255,7 +255,7 @@ fn lift_control(
     {
         let (taken, skip) = b.split(c);
         b.at(skip);
-        b.exit(next);
+        b.sequential_exit(next);
         b.at(taken);
     }
     let block = b.current();
@@ -324,12 +324,12 @@ impl Vr4300 {
         } else {
             scalar(&mut b, raw);
             if b.live() {
-                b.exit(lit(Width::B64, pc.wrapping_add(4)));
+                b.sequential_exit(lit(Width::B64, pc.wrapping_add(4)));
             }
             (4, (None, None))
         };
-        let (function, provenance) = b.finish();
+        let (function, provenance, fallthrough) = b.finish();
         Ok(Lifted::new(function, provenance, len).with_direct_call(direct_call)
-            .with_computed_call(computed_call).with_explicit_jump(jump))
+            .with_computed_call(computed_call).with_explicit_jump(jump).with_fallthroughs([fallthrough, None]))
     }
 }

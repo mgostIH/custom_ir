@@ -30,7 +30,10 @@
 //! A drain page commits only after its complete frame is written; `more` asks
 //! the client for a further page (at most 1024 per drain). An unencodable head
 //! observation is discarded and reported as a framed error so later events
-//! can still be drained. Snapshot errors do not close the session.
+//! can still be drained. This implementation bounds a buffered drain to 8 MiB
+//! of retained observations and targets 4 MiB per page (one larger event can
+//! occupy its own page). A backend batch over the buffered drain budget is
+//! rejected with `EventQueueFull`. Snapshot errors do not close the session.
 //! Independent collection limits are 32 projections per probe, 128 rows per
 //! register map, 4096 segments per memory map, 16384 events per drain page,
 //! and 4096 elements for other non-byte collections. Byte blobs/strings are
@@ -510,6 +513,10 @@ pub(super) fn write_event_page(out: &mut impl Write, arch: Arch, events: &VecDeq
             if count == 0 {
                 return Err(if let ProtocolError::Oversized(len) = error { RuntimeError::FrameTooLarge(len) } else { error.into() });
             }
+            encoder.rewind(at);
+            break;
+        }
+        if count > 0 && encoder.bytes.len() > MAX_FRAME_BYTES / 4 {
             encoder.rewind(at);
             break;
         }

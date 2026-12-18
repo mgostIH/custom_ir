@@ -355,7 +355,7 @@ impl Lifter for GbaLifter {
         // All writes to PC (including loads and ALU results) set Flow::Target.
         // A standalone Thumb BL suffix also writes LR but has no direct_call.
         let jump = b.has_target() && direct_call.is_none() && !(thumb && raw as u16 & 0xf800 == 0xf800);
-        let blocks = b.finish(next);
+        let (blocks, fallthroughs) = b.finish(next);
         let function = Function {
             name: format!("{}_{pc:08x}", if thumb { "thumb" } else { "arm" }),
             params: vec![],
@@ -381,6 +381,7 @@ impl Lifter for GbaLifter {
             }
             provenance.insert(Site::Term(id), bundle.clone());
         }
-        Ok(Lifted::new(function, provenance, len as usize).with_direct_call(direct_call).with_explicit_jump(jump))
+        Ok(Lifted::new(function, provenance, len as usize).with_direct_call(direct_call)
+            .with_explicit_jump(jump).with_fallthroughs(fallthroughs))
     }
 }

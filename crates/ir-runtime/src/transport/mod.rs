@@ -15,7 +15,6 @@ pub struct TransportMachine<R, W> {
     capabilities: Capabilities,
     closed: bool,
     received: Vec<RuntimeEvent>,
-    received_bytes: usize,
 }
 
 impl<R: Read, W: Write> TransportMachine<R, W> {
@@ -32,7 +31,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         verify_contract(&contract, expected)?;
         contract.placement.validate()?;
         require(capabilities, Capability::Observe)?;
-        Ok(Self { reader, writer, contract, capabilities, closed: false, received: Vec::new(), received_bytes: 0 })
+        Ok(Self { reader, writer, contract, capabilities, closed: false, received: Vec::new() })
     }
 
     pub fn capabilities(&self) -> Capabilities { self.capabilities }
@@ -97,23 +96,26 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     }
 
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
+        // If a later page failed, hand back the earlier pages before opening
+        // another drain. Never combine observations from different batches.
+        if !self.received.is_empty() {
+            return Ok(std::mem::take(&mut self.received));
+        }
+        let mut received_bytes = 0;
         for _ in 0..protocol::MAX_DRAIN_PAGES {
             let (more, events) = self.exchange(Message::DrainEvents, 0x86, |message| {
                 if let Message::DrainEventsResponse { more, events } = message && (!more || !events.is_empty()) {
                     Some((more, events))
                 } else { None }
             })?;
-            self.received_bytes += events.iter().map(RuntimeEvent::retained_bytes).sum::<usize>();
-            if self.received_bytes > MAX_QUEUED_EVENT_BYTES {
+            received_bytes += events.iter().map(RuntimeEvent::retained_bytes).sum::<usize>();
+            if received_bytes > MAX_QUEUED_EVENT_BYTES {
                 self.closed = true;
                 self.received = Vec::new();
                 return Err(RuntimeError::EventQueueFull);
             }
             if self.received.is_empty() { self.received = events; } else { self.received.extend(events); }
-            if !more {
-                self.received_bytes = 0;
-                return Ok(std::mem::take(&mut self.received));
-            }
+            if !more { return Ok(std::mem::take(&mut self.received)); }
         }
         self.closed = true;
         self.received = Vec::new();
@@ -213,7 +215,13 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
             Message::Run(until) => machine.run(until).map(Message::RunResponse),
             Message::DrainEvents => {
                 let ready = if pending.is_empty() {
-                    machine.drain_events().map(|events| { pending = events.into(); })
+                    machine.drain_events().and_then(|events| {
+                        if events.iter().map(RuntimeEvent::retained_bytes).sum::<usize>() > MAX_QUEUED_EVENT_BYTES {
+                            return Err(RuntimeError::EventQueueFull);
+                        }
+                        pending = events.into();
+                        Ok(())
+                    })
                 } else { Ok(()) };
                 if let Err(error) = ready { Err(error) } else {
                     match protocol::write_event_page(&mut writer, arch, &pending) {

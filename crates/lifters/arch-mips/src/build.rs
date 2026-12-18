@@ -36,6 +36,7 @@ pub(crate) struct Builder {
     pub(crate) aligned_loads: bool,
     pub(crate) source: Bundle,
     pub(crate) provenance: Provenance,
+    fallthrough: Option<BlockId>,
 }
 impl Builder {
     pub(crate) fn new(source: Bundle, aligned_loads: bool) -> Self {
@@ -46,6 +47,7 @@ impl Builder {
             aligned_loads,
             source,
             provenance: Provenance::new(),
+            fallthrough: None,
         };
         b.block();
         b
@@ -95,6 +97,10 @@ impl Builder {
     }
     pub(crate) fn jump(&mut self, to: BlockId) {
         self.term(Term::Jump(Self::edge(to)))
+    }
+    pub(crate) fn sequential_exit(&mut self, next: Val) {
+        self.fallthrough = Some(self.here);
+        self.exit(next);
     }
     pub(crate) fn exit(&mut self, target: Val) {
         self.set_reg(crate::PC, target);
@@ -203,7 +209,7 @@ impl Builder {
             })
         })
     }
-    pub(crate) fn finish(self) -> (Function, Provenance) {
+    pub(crate) fn finish(self) -> (Function, Provenance, Option<BlockId>) {
         (
             Function {
                 name: "vr4300".into(),
@@ -220,6 +226,7 @@ impl Builder {
                     .collect(),
             },
             self.provenance,
+            self.fallthrough,
         )
     }
 }

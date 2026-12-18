@@ -23,12 +23,18 @@ impl Val {
         }
     }
 }
+enum Target {
+    Sequential(Val),
+    Transfer(Val),
+}
+
 pub(crate) struct Builder {
     pub(crate) assumptions: AnalysisView,
     next: u32,
     blocks: Vec<Block>,
     insts: Vec<Inst>,
-    target: Option<Val>,
+    target: Option<Target>,
+    fallthrough: Option<BlockId>,
     ea: Option<Val>,
     checked: Option<(Val, Width)>,
 }
@@ -39,7 +45,8 @@ impl Builder {
             next: 0,
             blocks: vec![],
             insts: vec![],
-            target: Some(lit(Width::B64, next_ip)),
+            target: Some(Target::Sequential(lit(Width::B64, next_ip))),
+            fallthrough: None,
             ea: None,
             checked: None,
         }
@@ -159,11 +166,17 @@ impl Builder {
             target: t.operand(),
         });
     }
-    pub(crate) fn finish(mut self) -> Vec<Block> {
-        if let Some(t) = self.target {
-            self.exit(t);
+    fn sequential_exit(&mut self, next: Val) {
+        self.fallthrough = Some(self.current_block());
+        self.exit(next);
+    }
+    pub(crate) fn finish(mut self) -> (Vec<Block>, Option<BlockId>) {
+        match self.target.take() {
+            Some(Target::Sequential(next)) => self.sequential_exit(next),
+            Some(Target::Transfer(dst)) => self.exit(dst),
+            None => {}
         }
-        self.blocks
+        (self.blocks, self.fallthrough)
     }
     pub(crate) fn relative_branch(&mut self, cond: Val, yes: u64, no: u64) {
         let n = self.blocks.len() as u32;
@@ -181,7 +194,7 @@ impl Builder {
         } else {
             self.blocks.push(Self::trap(GP));
         }
-        self.exit(lit(Width::B64, no));
+        self.sequential_exit(lit(Width::B64, no));
         self.target = None;
     }
 
@@ -261,7 +274,7 @@ impl Builder {
         if !self.assumptions.canonical_control_targets || matches!(v, Val::Imm(..)) {
             self.canonical(v, GP);
         }
-        self.target = Some(v);
+        self.target = Some(Target::Transfer(v));
     }
     pub(crate) fn gpr(&mut self, r: Register) -> Result<Val, String> {
         if !r.is_gpr() {

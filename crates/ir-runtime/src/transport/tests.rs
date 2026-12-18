@@ -300,9 +300,12 @@ fn observable_server_pages_valid_events_and_discards_an_unencodable_head() {
         state
     };
     let size = MAX_SNAPSHOT_BYTES as usize;
-    let queued = (0..5).map(|id| RuntimeEvent { epoch: Epoch(id), probe_id: ProbeId(id), payload: EventPayload::Snapshot {
-        id: id.to_string(), state: capture(id, size + usize::from(id == 0)), note: None,
-    } }).collect();
+    let malformed = RuntimeEvent { epoch: Epoch(0), probe_id: ProbeId(0), payload: EventPayload::MemAccess {
+        coord: ENTRY, addr: DATA, width: 2, kind: AccessKind::Write, old_bytes: Some(vec![1]), new_bytes: None,
+    } };
+    let queued = std::iter::once(malformed).chain((1..=2).map(|id| RuntimeEvent { epoch: Epoch(id), probe_id: ProbeId(id), payload: EventPayload::Snapshot {
+        id: id.to_string(), state: capture(id, size - 4096), note: None,
+    } })).collect();
     let mut observable = Observations { machine: m, snapshot: Some(capture(0, size + 1)), queued };
     let hello = Message::Hello { arch: ARCH, sha1: image.sha1, static_base: 0 };
     let turns = [hello, Message::Restore(CheckpointId(1)), Message::Run(RunUntil::Steps(2)), Message::Snapshot(StateQuery::default()),
@@ -317,8 +320,8 @@ fn observable_server_pages_valid_events_and_discards_an_unencodable_head() {
     assert!(matches!(reply(), Message::Error(RuntimeError::StepBudgetExceeded { requested: 2, max_steps: 1 })));
     assert!(matches!(reply(), Message::Error(RuntimeError::FrameTooLarge(_))));
     assert!(matches!(reply(), Message::RunResponse(StopReport { steps: 1, reason: StopReason::Exited(0), .. })));
-    assert!(matches!(reply(), Message::Error(RuntimeError::FrameTooLarge(n)) if n == MAX_SNAPSHOT_BYTES + 1));
-    for (ids, more) in [(&[1, 2, 3][..], true), (&[4][..], false)] {
+    assert!(matches!(reply(), Message::Error(RuntimeError::Protocol(ProtocolError::InvalidValue))));
+    for (ids, more) in [(&[1][..], true), (&[2][..], false)] {
         let Message::DrainEventsResponse { more: actual, events } = reply() else { panic!("drain page"); };
         assert_eq!(actual, more);
         let snapshots: Vec<_> = events.iter().filter_map(|event| if let EventPayload::Snapshot { state, .. } = &event.payload {
@@ -327,6 +330,42 @@ fn observable_server_pages_valid_events_and_discards_an_unencodable_head() {
         assert_eq!(snapshots, ids);
     }
     assert!(matches!(reply(), Message::DrainEventsResponse { more: false, events } if events.is_empty()));
+}
+
+#[test]
+fn near_budget_server_drain_round_trips_into_one_complete_client_result() {
+    let image = contract();
+    let map = BTreeMap::<Coord, Function>::new();
+    let seed = PartialState { coord: ENTRY, epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
+    let machine = IrEvalMachine::new(image.clone(), &map, seed.clone()).expect("machine");
+    let bytes = MAX_SNAPSHOT_BYTES as usize - 4096;
+    let queued = (1..=2).map(|id| {
+        let mut state = seed.clone();
+        let data = DATA + id * MAX_SNAPSHOT_BYTES;
+        state.mem.insert(data, vec![id as u8; bytes], false).expect("snapshot data");
+        RuntimeEvent { epoch: Epoch(id), probe_id: ProbeId(id), payload: EventPayload::Snapshot { id: id.to_string(), state, note: None } }
+    }).collect();
+    let mut observer = Observations { machine, snapshot: None, queued };
+    let turns = [Message::Hello { arch: ARCH, sha1: image.sha1, static_base: 0 }, Message::DrainEvents, Message::DrainEvents, Message::DrainEvents];
+    let input: Vec<_> = turns.iter().flat_map(encode).collect();
+    let mut output = vec![];
+    serve_observable(input.as_slice(), &mut output, &mut observer, ServerLimits::default()).expect("server");
+    let mut client = TransportMachine::connect(Cursor::new(output), vec![], &image).expect("client");
+    let events = client.drain_events().expect("aggregate both valid pages rather than discard them");
+    for (event, id) in events.iter().zip([1, 2]) {
+        let EventPayload::Snapshot { state, .. } = &event.payload else { panic!("snapshot"); };
+        let addr = DATA + id * MAX_SNAPSHOT_BYTES;
+        assert_eq!(state.mem.read_exact(addr + bytes as u64 - 1, 1), Ok(vec![id as u8]));
+    }
+    assert_eq!(events.iter().map(|e| e.epoch).collect::<Vec<_>>(), [Epoch(1), Epoch(2)]);
+    assert!(client.drain_events().expect("drain exhausted").is_empty());
+    let (_, requests) = client.into_streams();
+    let mut input = requests.as_slice();
+    assert!(matches!(read_message(&mut input, ARCH).expect("hello frame"), Some(Message::Hello { .. })));
+    for _ in 0..3 {
+        assert!(matches!(read_message(&mut input, ARCH).expect("poll"), Some(Message::DrainEvents)));
+    }
+    assert!(input.is_empty());
 }
 
 #[test]

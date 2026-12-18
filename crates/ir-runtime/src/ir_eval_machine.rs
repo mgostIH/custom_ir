@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{ComputedCall, DirectCall, Lifted};
-use ir_core::{ast::{Access, BarrierReason, Binary, Bits, Edge, Endian, Function, Op, Operand, RegId, Term, TrapReason, ValueId, Width}, provenance::{Address, Provenance, Site}};
+use ir_core::{ast::{Access, BarrierReason, Binary, Bits, BlockId, Edge, Endian, Function, Op, Operand, RegId, Term, TrapReason, ValueId, Width}, provenance::{Address, Provenance, Site}};
 use ir_eval::{Event, Executable, Exit, Machine, MachineEnv, Step};
 
 use crate::{AccessKind, AddrSpan, Arch, Boundary, CheckpointId, Coord, EventPayload, FaultKind, ImageContract, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MutableMachine, ObservableMachine, ObservedVptr, PartialState, Probe, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, X86_RFLAGS, contract::X86_FLAGS, state::{read_word, relative, word}};
@@ -21,18 +21,18 @@ pub struct IrUnit<'a> {
     pub direct_call: Option<DirectCall>,
     pub computed_call: Option<ComputedCall>,
     pub explicit_jump: bool,
-    /// Bytes consumed by a native lift, including any suffix/delay slot.
-    pub native_len: Option<usize>,
+    /// Native sequential exits; `None` for abstract IR units.
+    pub native_fallthroughs: Option<&'a [Option<BlockId>; 2]>,
 }
 
 impl<'a> From<&'a Function> for IrUnit<'a> {
     fn from(function: &'a Function) -> Self {
-        Self { function, inputs: &[], outputs: &[], provenance: None, direct_call: None, computed_call: None, explicit_jump: true, native_len: None }
+        Self { function, inputs: &[], outputs: &[], provenance: None, direct_call: None, computed_call: None, explicit_jump: true, native_fallthroughs: None }
     }
 }
 impl<'a> From<&'a Lifted> for IrUnit<'a> {
     fn from(lift: &'a Lifted) -> Self {
-        Self { function: &lift.function, inputs: &[], outputs: &[], provenance: Some(&lift.provenance), direct_call: lift.direct_call, computed_call: lift.computed_call, explicit_jump: lift.explicit_jump, native_len: Some(lift.len) }
+        Self { function: &lift.function, inputs: &[], outputs: &[], provenance: Some(&lift.provenance), direct_call: lift.direct_call, computed_call: lift.computed_call, explicit_jump: lift.explicit_jump, native_fallthroughs: Some(&lift.fallthroughs) }
     }
 }
 
@@ -84,7 +84,8 @@ struct Execution<'a> {
     callers: Vec<Caller>,
     continuations: Vec<Frame<'a>>,
     terminal: Option<StopReason>,
-    deferred: Option<StopReason>,
+    pending_probe: Option<ProbeId>,
+    pending_return: Option<TargetAddr>,
     goal: Option<Goal>,
     returns: Vec<Bits>,
 }
@@ -145,7 +146,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         if arch == Arch::Gba {
             initial.regs.entry(arch_gba::T).or_insert_with(|| Bits::from_u64(Width::B1, initial.coord.context.into()));
         }
-        Ok(Self { contract, program, state: Execution { state: initial, frame: None, pending: None, external_cursor: None, callers: vec![], continuations: vec![], terminal: None, deferred: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: BTreeMap::new(), next_probe: 1, next_checkpoint: 1, fuel: 1_000_000, validated: BTreeMap::new() })
+        Ok(Self { contract, program, state: Execution { state: initial, frame: None, pending: None, external_cursor: None, callers: vec![], continuations: vec![], terminal: None, pending_probe: None, pending_return: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: BTreeMap::new(), next_probe: 1, next_checkpoint: 1, fuel: 1_000_000, validated: BTreeMap::new() })
     }
 
     /// Bound non-step-limited runs so a cyclic program cannot hang its caller.
@@ -265,9 +266,8 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         let probe_id = if let StopReason::ProbeHit(id) = reason { id } else { ProbeId(0) };
         self.events.push(RuntimeEvent { epoch, probe_id, payload: EventPayload::Stop { coord, reason } });
         if let Err(error) = self.events.ready() {
-            if self.state.deferred.is_none() && matches!(reason, StopReason::Returned(_) | StopReason::ProbeHit(_)) {
-                self.state.deferred = Some(reason);
-            }
+            if let StopReason::ProbeHit(id) = reason { self.state.pending_probe = Some(id); }
+            if let StopReason::Returned(target) = reason { self.state.pending_return = Some(target); }
             return Err(error);
         }
         Ok(StopReport { epoch, coord, reason, steps })
@@ -302,7 +302,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
             let bundle = frame.unit.provenance.and_then(|map| map.get(&site));
             let placement = &self.contract.placement;
             let arch = self.contract.arch;
-            let native = frame.unit.native_len.is_some();
+            let native = frame.unit.native_fallthroughs.is_some();
             if let Some(bundle) = bundle {
                 for inst in bundle.iter() {
                     let span = AddrSpan::new(inst.address.pc, inst.bytes.len() as u64)?;
@@ -421,9 +421,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                     let block = match site { Site::Term(block) => block, Site::Inst(_, _) => unreachable!("only terminators transfer") };
                     let term = &frame.unit.function.blocks[block.0 as usize].term;
                     let (dst, unit) = self.destination(address);
-                    let fallthrough = address.context.0 == frame.entry.context && frame.unit.native_len.and_then(|len| {
-                        self.contract.placement.static_to_runtime(frame.entry.addr)?.checked_add(len as u64)
-                    }) == Some(address.pc);
+                    let explicit_transfer = frame.unit.native_fallthroughs.is_none_or(|exits| !exits.contains(&Some(block)));
                     let direct = frame.unit.direct_call.filter(|call| call.block == block);
                     let computed = frame.unit.computed_call.filter(|call| call.block == block);
                     let (kind, resume, is_ir_call) = match term {
@@ -434,7 +432,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                             (Some(TransferKind::IndirectCall), Some(call.resume), false)
                         } else {
                             let computed = !native || matches!(target, Operand::Value(_));
-                            ((frame.unit.explicit_jump && computed).then_some(TransferKind::IndirectJump), None, false)
+                            ((explicit_transfer && frame.unit.explicit_jump && computed).then_some(TransferKind::IndirectJump), None, false)
                         },
                         Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => unreachable!("the evaluator reports its terminator"),
                     };
@@ -445,14 +443,14 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                     }
                     let is_call = is_ir_call || resume.is_some();
                     let matched = matches!(term, Term::IndirectJump { target, .. } if !is_call
-                        && self.goal_matches(address, target, &frame, !fallthrough && (frame.unit.explicit_jump || matches!(target, Operand::Value(_)))));
+                        && self.goal_matches(address, target, &frame, explicit_transfer));
                     let mut owner = frame.owner;
                     if is_ir_call {
                         self.state.callers.push(Caller::Ir);
                         self.state.continuations.push(frame);
                     } else if let Some(resume) = resume {
                         self.state.callers.push(Caller::Native { resume, owner });
-                    } else if let Some(&Caller::Native { resume, owner: saved }) = self.state.callers.last() && resume == address {
+                    } else if explicit_transfer && let Some(&Caller::Native { resume, owner: saved }) = self.state.callers.last() && resume == address {
                         self.state.callers.pop();
                         owner = saved;
                     }
@@ -465,7 +463,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                     if matched { returned = Some(StopReason::Returned(reported)); }
                     if unit.is_none() {
                         let boundary = if is_call { Boundary::ExternalCall(dst) }
-                            else if matched || fallthrough { Boundary::UnmappedCode(reported) }
+                            else if matched || !explicit_transfer { Boundary::UnmappedCode(reported) }
                             else { Boundary::ExternalJump(dst) };
                         terminal = Some(StopReason::ExternalBoundary(boundary));
                     }
@@ -474,7 +472,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
             self.state.terminal = terminal;
             if returned.is_some() { self.state.goal = None; }
             if let Some(id) = hit {
-                self.state.deferred = returned;
+                if let Some(StopReason::Returned(target)) = returned { self.state.pending_return = Some(target); }
                 return self.stop(StopReason::ProbeHit(id), steps);
             }
             if let Some(reason) = returned.or(terminal) { return self.stop(reason, steps); }
@@ -559,7 +557,9 @@ impl<'a, P: IrProgram<'a>> ObservableMachine for IrEvalMachine<'a, P> {
     fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> {
         self.events.ready()?;
         if let RunUntil::Trigger(id) = until && !self.probes.contains_key(&id) { return Err(RuntimeError::UnknownProbe(id)); }
-        if let Some(reason) = self.state.deferred.take().or(self.state.terminal) { return self.stop(reason, 0); }
+        let pending = self.state.pending_probe.take().map(StopReason::ProbeHit)
+            .or_else(|| self.state.pending_return.take().map(StopReason::Returned));
+        if let Some(reason) = pending.or(self.state.terminal) { return self.stop(reason, 0); }
         if let RunUntil::Return(boundary) = until {
             if !self.state.goal.is_some_and(|g| g.boundary == boundary) {
                 if let Some(frame) = &mut self.state.frame { frame.slot_values.clear(); }
@@ -600,7 +600,8 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
             self.state.frame = None;
             self.state.pending = if let TargetAddr::Module(at) = target { unit.map(|unit| (unit, at)) } else { None };
             self.state.goal = None;
-            self.state.deferred = None;
+            self.state.pending_probe = None;
+            self.state.pending_return = None;
             self.state.terminal = unit.is_none().then_some(StopReason::ExternalBoundary(Boundary::UnmappedCode(target)));
         }
         Ok(())

@@ -26,6 +26,10 @@ pub struct Lifted {
     /// Either exit of a conditional jump can be a tail. A sequential
     /// instruction's implicit next PC and a call's resume cannot.
     pub explicit_jump: bool,
+    /// Exit blocks that advance sequentially, including a failed predicate.
+    /// A taken transfer can have the same destination but is not fallthrough.
+    /// Kept inline (a guarded instruction can have two sequential exits).
+    pub fallthroughs: [Option<ir_core::ast::BlockId>; 2],
     /// Number of original bytes consumed. Bytes beyond this belong to subsequent windows.
     pub len: usize,
 }
@@ -34,7 +38,12 @@ impl Lifted {
     pub fn new(function: Function, provenance: Provenance, len: usize) -> Self {
         // Abstract IR has explicit jumps. Machine lifters distinguish those
         // from the implicit advancement they also encode as IndirectJump.
-        Self { function, provenance, len, direct_call: None, original_call_target: None, computed_call: None, explicit_jump: true }
+        Self { function, provenance, len, direct_call: None, original_call_target: None, computed_call: None, explicit_jump: true, fallthroughs: [None; 2] }
+    }
+
+    pub fn with_fallthroughs(mut self, fallthroughs: [Option<ir_core::ast::BlockId>; 2]) -> Self {
+        self.fallthroughs = fallthroughs;
+        self
     }
 
     pub fn with_explicit_jump(mut self, jump: bool) -> Self {

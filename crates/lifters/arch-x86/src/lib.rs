@@ -303,15 +303,16 @@ impl Lifter for AnalysisView {
                     pc: i.next_ip(),
                 },
             });
+        let (blocks, fallthrough) = if supported {
+            b.finish()
+        } else {
+            (vec![Builder::trap(TrapReason::Unimplemented)], None)
+        };
         let function = Function {
             name: format!("x86_{:016x}", w.address.pc),
             params: vec![],
             returns: vec![],
-            blocks: if supported {
-                b.finish()
-            } else {
-                vec![Builder::trap(TrapReason::Unimplemented)]
-            },
+            blocks,
         };
         let bundle: Bundle = vec![SourceInst {
             address: w.address,
@@ -331,6 +332,7 @@ impl Lifter for AnalysisView {
         Ok(Lifted::new(function, provenance, len)
             .with_direct_call(direct_call)
             .with_computed_call(computed_call)
-            .with_explicit_jump(jump))
+            .with_explicit_jump(jump)
+            .with_fallthroughs([fallthrough, None]))
     }
 }

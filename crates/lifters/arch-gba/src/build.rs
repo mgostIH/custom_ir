@@ -45,6 +45,7 @@ pub(crate) struct Builder {
     next_id: u32,
     insts: Vec<Inst>,
     flow: Flow,
+    fallthroughs: [Option<BlockId>; 2],
     blocks: Vec<Option<Block>>,
     here: BlockId,
     body: BlockId,
@@ -60,6 +61,7 @@ impl Builder {
             next_id: 0,
             insts: vec![],
             flow: Flow::Next,
+            fallthroughs: [None; 2],
             blocks: vec![None],
             here: BlockId(0),
             body: BlockId(0),
@@ -243,16 +245,19 @@ impl Builder {
     pub(crate) fn has_target(&self) -> bool {
         matches!(self.flow, Flow::Target { .. })
     }
-    pub(crate) fn finish(mut self, next: u32) -> Vec<Block> {
+    pub(crate) fn finish(mut self, next: u32) -> (Vec<Block>, [Option<BlockId>; 2]) {
         self.finish_exit(next);
-        self.blocks
-            .into_iter()
+        let blocks = self.blocks.into_iter()
             .map(|b| b.expect("all reserved GBA blocks terminated"))
-            .collect()
+            .collect();
+        (blocks, self.fallthroughs)
     }
     fn finish_exit(&mut self, next: u32) {
         let (context, target) = match std::mem::replace(&mut self.flow, Flow::Next) {
-            Flow::Next => (word(if self.thumb { THUMB.0 } else { ARM.0 }), word(next)),
+            Flow::Next => {
+                *self.fallthroughs.iter_mut().find(|block| block.is_none()).expect("guard and body have at most two exits") = Some(self.here);
+                (word(if self.thumb { THUMB.0 } else { ARM.0 }), word(next))
+            }
             Flow::Target { context, target } => (context, target),
             Flow::Trap => {
                 self.here = self.body;
