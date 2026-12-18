@@ -13,9 +13,9 @@ pub fn simplify(f: &mut Function) -> Result<(), String> {
 /// Share dominated total expressions, and remove their now-dead producers.
 pub fn cse(f: &mut Function) -> Result<(), String> {
     let cfg = Cfg::new(f);
-    if super::cse::dominated(f, &cfg.order, &cfg.idom()) {
+    if super::cse::dominated(f, &cfg.order, &cfg.idom(), |_| {}) {
         let defs = definitions(f);
-        eliminate_dead(f, &cfg, &defs, &mut 0)?;
+        eliminate_dead(f, &cfg, &defs, &mut FreshIds::default())?;
     }
     Ok(())
 }
@@ -25,7 +25,7 @@ pub(super) fn simplify_with_reads(
     read: impl Fn(u64, Access) -> Option<Bits>,
     substituted: impl FnMut(ValueId),
 ) -> Result<(), String> {
-    simplify_tracked(f, read, substituted, None)
+    simplify_tracked(f, read, substituted, None, None)
 }
 
 pub(super) fn simplify_tracked(
@@ -33,16 +33,18 @@ pub(super) fn simplify_tracked(
     read: impl Fn(u64, Access) -> Option<Bits>,
     mut substituted: impl FnMut(ValueId),
     mut origins: Option<&mut Vec<BlockOrigin>>,
+    reserved_ids: Option<&HashSet<ValueId>>,
 ) -> Result<(), String> {
     // Branch idioms read the data result and flags of `sbb x, 0, 0` and
     // `sub x, 0` (`cmp x, #0`). Fold these late identities only once those
     // tests have been rewritten.
     let mut late_identities = false;
+    let mut fresh = FreshIds { next: 0, reserved: reserved_ids };
     loop {
         let cfg = Cfg::new(f);
-        let shared = super::cse::dominated(f, &cfg.order, &cfg.idom());
+        let shared = super::cse::dominated(f, &cfg.order, &cfg.idom(), &mut substituted);
         let mut defs = definitions(f);
-        let mut fresh = 0;
+        if reserved_ids.is_none() { fresh.next = 0; }
         // A late identity this scan exposed waits one round for the branch rewriter.
         let deferred = propagate(f, &cfg, &defs, &read, &mut substituted, late_identities)?;
         let (changed_edges, changed_tests) = rewrite_branches(f, &cfg, &mut defs, &mut fresh)?;
@@ -210,12 +212,21 @@ fn width(o: &Operand, defs: &Defs) -> Width {
     }
 }
 
-fn fresh_id(defs: &Defs, next: &mut u64) -> Result<ValueId, String> {
-    loop {
-        let id = ValueId(u32::try_from(*next).map_err(|_| "SSA identifier space exhausted")?);
-        *next += 1;
-        if !defs.contains_key(&id) {
-            return Ok(id);
+#[derive(Default)]
+struct FreshIds<'a> {
+    next: u64,
+    // Correspondence requires IDs of removed bindings never to be reissued.
+    reserved: Option<&'a HashSet<ValueId>>,
+}
+
+impl FreshIds<'_> {
+    fn allocate(&mut self, defs: &Defs) -> Result<ValueId, String> {
+        loop {
+            let id = ValueId(u32::try_from(self.next).map_err(|_| "SSA identifier space exhausted")?);
+            self.next += 1;
+            if !defs.contains_key(&id) && self.reserved.is_none_or(|ids| !ids.contains(&id)) {
+                return Ok(id);
+            }
         }
     }
 }
@@ -718,7 +729,7 @@ enum BranchUpdate {
 fn direct_branch(
     cmp: Comparison<'_>,
     defs: &Defs,
-    fresh: &mut u64,
+    fresh: &mut FreshIds<'_>,
     scratch: &mut Vec<Bits>,
 ) -> Result<BranchUpdate, String> {
     let signed = cmp.order == Order::Signed;
@@ -744,7 +755,7 @@ fn direct_branch(
             Operand::Imm(scratch.pop().expect("not has one result"))
         }
         Rhs::Not(o) => {
-            let id = fresh_id(defs, fresh)?;
+            let id = fresh.allocate(defs)?;
             setup = Some(Inst {
                 op: Op::Unary(Unary::Not),
                 args: vec![o.clone()],
@@ -764,7 +775,7 @@ fn direct_branch(
             op: Op::Binary(op),
             args,
             results: vec![Binding {
-                id: fresh_id(defs, fresh)?,
+                id: fresh.allocate(defs)?,
                 width: Width::B1,
             }],
         },
@@ -775,7 +786,7 @@ fn rewrite_branches(
     f: &mut Function,
     cfg: &Cfg,
     defs: &mut Defs,
-    fresh: &mut u64,
+    fresh: &mut FreshIds<'_>,
 ) -> Result<(bool, bool), String> {
     let mut updates = Vec::new();
     let mut scratch = Vec::new();
@@ -952,7 +963,7 @@ fn eliminate_dead(
     f: &mut Function,
     cfg: &Cfg,
     defs: &Defs,
-    fresh: &mut u64,
+    fresh: &mut FreshIds<'_>,
 ) -> Result<bool, String> {
     let live = mark_live(f, cfg, defs);
     let mut first_param = Vec::with_capacity(f.blocks.len() + 1);
@@ -1004,7 +1015,7 @@ fn eliminate_dead(
                     let carry = i.args.pop().expect("verified carry input");
                     let width = i.results[0].width;
                     let op = Op::Binary(op.binary());
-                    let partial = fresh_id(defs, fresh)?;
+                    let partial = fresh.allocate(defs)?;
                     b.insts.push(Inst {
                         op: op.clone(),
                         args: std::mem::take(&mut i.args),
@@ -1015,7 +1026,7 @@ fn eliminate_dead(
                     } else if width == Width::B1 {
                         carry
                     } else {
-                        let id = fresh_id(defs, fresh)?;
+                        let id = fresh.allocate(defs)?;
                         b.insts.push(Inst {
                             op: Op::ZExt(width),
                             args: vec![carry],

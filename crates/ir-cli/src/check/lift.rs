@@ -78,7 +78,7 @@ fn with_n64_subject<T>(
     options: &Options<'_>,
     root: crate::n64::CheckRoot,
     boot: Option<&VerifiedBoot<'_>>,
-    use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
+    use_subject: impl FnOnce(&Subject<'_, '_>, &crate::audit::DivisionAudit) -> Result<T, String>,
 ) -> Result<T, String> {
     let crate::n64::CheckRoot {
         function: f,
@@ -89,6 +89,7 @@ fn with_n64_subject<T>(
         boot_entry,
         mapping,
         admission,
+        divisions,
     } = root;
     let image = ReadOnlyImage::new(boot.map_or(&[][..], |b| &b.spans))?;
     let prepared =
@@ -117,7 +118,7 @@ fn with_n64_subject<T>(
         guarded_calls: None,
         receipts: Vec::new(),
     };
-    use_subject(&subject)
+    use_subject(&subject, &divisions)
 }
 
 impl BoundImage<'_, '_> {
@@ -203,7 +204,7 @@ impl BoundImage<'_, '_> {
         settings: BoundOptions,
         budget: &SolverBudget,
         boot: Option<&VerifiedBoot<'_>>,
-        use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
+        use_subject: impl FnOnce(&Subject<'_, '_>, &crate::audit::DivisionAudit) -> Result<T, String>,
     ) -> Result<T, String> {
         let code = entry;
         let entry = code.address();
@@ -221,7 +222,7 @@ impl BoundImage<'_, '_> {
                 self.abi(),
                 &spans,
                 (root.clone(), self.image.digest(), self.image.placement(), None),
-                (false, None),
+                (false, None, true),
                 |root, at| {
                     let mut unit = crate::eval::guard_loader_bytes(
                         self.image,
@@ -234,7 +235,6 @@ impl BoundImage<'_, '_> {
                         |_, _| Err("instruction overlaps unverified loader bytes".into()),
                     )?;
                     if let Some(unit) = &mut unit {
-                        crate::audit::mark_div_zero_guards(unit);
                         crate::eval_lift::prepare_x86(unit)?;
                     }
                     Ok(unit)
@@ -250,11 +250,11 @@ impl BoundImage<'_, '_> {
                 options.source.aligned(),
                 discovery_limits(true),
                 false,
-                boot,
+                (true, boot),
             )?;
             return with_n64_subject(&options, root, boot, use_subject);
         }
-        self.prepare_subject(&options, false, use_subject)
+        self.prepare_subject(&options, false, |subject| use_subject(subject, &Default::default()))
     }
 
     fn source<'a>(&'a self, root: BoundRoot<'a>, settings: BoundOptions) -> Result<Source<'a>, String> {
@@ -352,9 +352,9 @@ impl BoundImage<'_, '_> {
                     aligned,
                     discovery_limits(true),
                     phase,
-                    None,
+                    (false, None),
                 )?;
-                with_n64_subject(options, root, None, use_subject)
+                with_n64_subject(options, root, None, |subject, _| use_subject(subject))
             }
         }
     }

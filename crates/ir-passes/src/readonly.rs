@@ -3,7 +3,7 @@ use std::{borrow::Cow, collections::{BTreeMap, HashMap, HashSet}};
 use ir_core::{
     MemoryContract,
     ast::*,
-    provenance::{Bundle, Provenance, Site},
+    provenance::{Provenance, Site},
     verify::verify,
 };
 
@@ -164,7 +164,7 @@ pub struct ViewSources {
 
 pub(super) struct BlockOrigin {
     pub term: BlockId,
-    pub events: Vec<Option<Bundle>>,
+    pub events: Vec<Site>,
     pub writes: Vec<Option<ValueId>>,
 }
 
@@ -382,7 +382,7 @@ fn transform_with_sources(
                 }
                 keep(&inst.op)
             })
-            .map(|(index, _)| source.get(&Site::Inst(term, index)).cloned())
+            .map(|(index, _)| Site::Inst(term, index))
             .collect();
         BlockOrigin { term, events, writes: Vec::new() }
     }).collect();
@@ -399,6 +399,7 @@ fn transform_with_sources(
         |addr, access| image?.read(addr, access),
         |id| if uses.reads.remove(&id) { substituted.push(id); },
         Some(&mut origins),
+        None,
     )?;
     let affected = uses.affected(substituted);
     let mut readonly_transfers = HashSet::new();
@@ -424,9 +425,9 @@ fn transform_with_sources(
                 folded_writes.insert(Site::Inst(id,index),read);
             }
             if keep(&inst.op)
-                && let Some(bundle) = events.next().ok_or("analysis view lost an event origin")?
+                && let Some(bundle) = source.get(&events.next().ok_or("analysis view lost an event origin")?)
             {
-                provenance.insert(Site::Inst(id, index), bundle);
+                provenance.insert(Site::Inst(id, index), bundle.clone());
             } else if precise_read(&inst.op) && let Some(&bundle) = reads.get(&inst.results[0].id) {
                 provenance.insert(Site::Inst(id, index), bundle.clone());
             }

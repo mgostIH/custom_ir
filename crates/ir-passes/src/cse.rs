@@ -83,7 +83,7 @@ fn intervals(idom: &[usize]) -> Vec<(usize, usize)> {
 /// sites stay: `simplify_tracked` drops the unused duplicates. `order` is a
 /// reverse postorder of the reachable blocks (a dominator precedes every block
 /// it dominates). Returns whether any use changed.
-pub(super) fn dominated(f: &mut Function, order: &[usize], idom: &[usize]) -> bool {
+pub(super) fn dominated(f: &mut Function, order: &[usize], idom: &[usize], mut substituted: impl FnMut(ValueId)) -> bool {
     let range = intervals(idom);
     let dominates = |a: usize, b: usize| range[a].0 <= range[b].0 && range[b].0 <= range[a].1;
     let mut aliases = Aliases::new();
@@ -115,6 +115,7 @@ pub(super) fn dominated(f: &mut Function, order: &[usize], idom: &[usize]) -> bo
         if let Operand::Value(id) = arg
             && let Some(&first) = aliases.get(id)
         {
+            substituted(*id);
             *id = first;
             changed = true;
         }
@@ -151,7 +152,7 @@ mod tests {
 
     fn share(f: &mut Function) -> bool {
         let cfg = Cfg::new(f);
-        super::dominated(f, &cfg.order, &cfg.idom())
+        super::dominated(f, &cfg.order, &cfg.idom(), |_| {})
     }
 
     /// Share and replay both versions on every argument tuple.

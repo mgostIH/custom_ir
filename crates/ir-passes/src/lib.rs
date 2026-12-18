@@ -4,6 +4,8 @@
 pub use ir_core::MemoryContract;
 use ir_core::{ast::Function, verify::verify};
 pub mod cfg;
+pub mod correspondence;
+pub use correspondence::{SiteMap, SiteStatus, TransformedBody};
 mod cse;
 pub mod inline;
 pub mod promote;

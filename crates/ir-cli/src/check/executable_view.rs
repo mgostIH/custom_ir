@@ -60,9 +60,9 @@ pub(super) fn with_loaded_executable<T>(
                 Kind::Elf.target().abi(),
                 &spans,
                 (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.placement(), admission),
-                (phase, project),
+                (phase, project, false),
                 |root, at| executable::elf_decode(image, root, at, &lifter),
-                use_subject,
+                |subject, _| use_subject(subject),
             )
         }
         LoadedExecutable::Pe(image) => {
@@ -78,9 +78,9 @@ pub(super) fn with_loaded_executable<T>(
                 Kind::Pe.target().abi(),
                 &spans,
                 (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.placement(), admission),
-                (phase, project),
+                (phase, project, false),
                 |root, at| decoder.decode(root, at, purpose),
-                use_subject,
+                |subject, _| use_subject(subject),
             )
         }
     }
@@ -93,9 +93,9 @@ pub(super) fn with_executable_subject<T>(
     abi: &arch_common::Abi<'_>,
     spans: &[(u64, &[u8])],
     (label, digest, placement, admission): (String, &str, ir_index::ImagePlacement, Option<ir_index::ImageAdmission>),
-    (phase, project): (bool, Option<&Project>),
+    (phase, project, audit): (bool, Option<&Project>, bool),
     mut decode: impl FnMut(Address, Address) -> Result<Option<arch_common::Lifted>, String>,
-    use_subject: impl FnOnce(&Subject<'_, '_>) -> Result<T, String>,
+    use_subject: impl FnOnce(&Subject<'_, '_>, &crate::audit::DivisionAudit) -> Result<T, String>,
 ) -> Result<T, String> {
     if admission
         .is_some_and(|a| a.eval_readonly_sha256 != ir_index::ImageAdmission::from_ranges(&[], spans).readonly_sha256)
@@ -104,18 +104,24 @@ pub(super) fn with_executable_subject<T>(
     }
     let limits = discovery_limits(true);
     let restricted = project.filter(|project| !project.manifest.code.is_empty());
-    let decode = |root, address| {
+    let mut decode = |root, address| {
         if restricted.is_some_and(|project| !project.admits_code(address, 1)) {
             return Ok(None);
         }
         let unit = decode(root, address)?;
         Ok(unit.filter(|unit| restricted.is_none_or(|project| project.admits_code(address, unit.len as u64))))
     };
+    let mut divisions = crate::audit::DivisionAudit::default();
     let mut discovered = if phase {
-        discover::discover_scoped_phase(&[entry], abi, spans, limits, decode, None, discover::Tails::REFUSED)?
+        discover::discover_scoped_phase(&[entry], abi, spans, limits, &mut decode, None, discover::Tails::REFUSED)?
     } else {
-        discover::discover_scoped(&[entry], abi, spans, limits, decode, None, discover::Tails::REFUSED)?
+        discover::discover_scoped(&[entry], abi, spans, limits, |root, at| {
+            let mut unit = decode(root, at)?;
+            if audit && root == entry && let Some(unit) = &mut unit { divisions.collect(unit, at); }
+            Ok(unit)
+        }, None, discover::Tails::REFUSED)?
     };
+    divisions.retain_phase(entry, abi, spans, limits, &mut discovered, decode)?;
     let f = discovered.functions.remove(&entry).ok_or("no lifted root function")?;
     let provenance = discovered.provenance.remove(&entry).unwrap_or_default();
     let readonly = ReadOnlyImage::new(spans)?;
@@ -141,7 +147,7 @@ pub(super) fn with_executable_subject<T>(
         guarded_calls: None,
         receipts: Vec::new(),
     };
-    use_subject(&subject)
+    use_subject(&subject, &divisions)
 }
 
 fn project_spans<'s, 'i>(project: Option<&Project>, spans: &'s [(u64, &'i [u8])]) -> Cow<'s, [(u64, &'i [u8])]> {

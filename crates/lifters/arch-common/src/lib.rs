@@ -3,10 +3,12 @@ use ir_core::{
     ast::{BlockId, ContextId, Endian, Function, RegId, Width},
     provenance::{Address, Provenance},
 };
+pub mod annotation;
 pub mod coord;
 mod fingerprint;
 pub mod target;
 
+pub use annotation::{Annotations, MachineAnnotation};
 pub use coord::{
     AddressSpace, ByteSpan, CodeAddress, CoordError, FileOffset, ImagePlacement, LinkVa, MappedAddress,
     RuntimeVa, Rva, StaticVa, VirtualAddress, static_to_file,
@@ -24,6 +26,7 @@ pub struct Window<'a> {
 pub struct Lifted {
     pub function: Function,
     pub provenance: Provenance,
+    pub annotations: Annotations,
     pub exits: Exits,
     /// Number of original bytes consumed. Bytes beyond this belong to subsequent windows.
     pub len: usize,
@@ -33,7 +36,12 @@ impl Lifted {
     pub fn new(function: Function, provenance: Provenance, len: usize) -> Self {
         // Abstract IR has explicit jumps. Machine lifters distinguish those
         // from the implicit advancement they also encode as IndirectJump.
-        Self { function, provenance, len, exits: Exits::new(Transfer::Jump, [None; 2]) }
+        Self { function, provenance, annotations: Annotations::new(), len, exits: Exits::new(Transfer::Jump, [None; 2]) }
+    }
+
+    pub fn with_annotations(mut self, annotations: Annotations) -> Self {
+        self.annotations = annotations;
+        self
     }
 
     pub fn with_exits(mut self, exits: Exits) -> Self {

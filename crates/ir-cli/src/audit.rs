@@ -1,17 +1,16 @@
 //! Index-backed statistics, bounded SAT arithmetic/branch proofs, ROM-table target
 //! checks, and stride-preserving global write blast-radius queries.
-use std::{collections::{BTreeMap, BTreeSet}, io::Write};
+use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, io::Write};
 
-use ir_analysis::Pc;
+use arch_common::{Abi, Annotations, Lifted, MachineAnnotation};
+use ir_analysis::{Pc, discover::{Discovery, EdgeEvidence, IndirectRequest, IndirectTargets, Limits as DiscoveryLimits, Tails, discover_scoped_phase}};
 use ir_index::NumericRejection;
 use ir_core::{
-    ast::{Binary, Binding, Block, BlockId, Edge, Inst, Op, Operand, Term, ValueId, Width},
-    provenance::{Address, Site},
+    ast::{Binary, Block, BlockId, Function, Inst, Op, Operand, Term, Width},
+    provenance::{Address, Provenance, Site},
 };
 use ir_index::{WorkspaceSession, audit::{LayoutKind, OverlapProvenance, blast_radius, outlier_callers, rom_table_candidates}, overlay::PcSelector};
 
-const AUDIT_DIV0_UDIV: u32 = 0x4155_4430;
-const AUDIT_DIV0_SDIV: u32 = 0x4155_4431;
 use ir_sat::{check::{Cmp, Rhs, Scope, Verdict}, path::{Limits, SolverBudget}, prune};
 use serde::{Deserialize, Serialize};
 
@@ -723,7 +722,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, request:
         let entry = ir_index::GuestCodePc::resolve(image.abi(), ir_index::overlay::PcSelector {
             pc: address.pc, context: Some(address.context.0),
         })?;
-        let result = image.with_budget(entry, settings, &budget, boot.as_ref(), |subject| {
+        let result = image.with_budget(entry, settings, &budget, boot.as_ref(), |subject, divisions| {
             if subject.entry != Some(address) { return Err("lifted entry context does not match index".into()); }
             if !conditional_call && subject.prepared.frame().is_some() {
                 return Err("unconditional audit requires flat memory".into());
@@ -752,7 +751,7 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, request:
             };
             if let Some(open) = open { return Err(open.to_string()); }
             let div_sites = if conditional_call { Vec::new() }
-                else { ordered_divisions(body, &subject.provenance, policy.sites, &mut report) };
+                else { ordered_divisions(body, &subject.provenance, divisions, policy.sites, &mut report) };
             if request.divisions_only && div_sites.is_empty() { return Ok(()); }
             let has_returns = !premises.is_empty();
             report.return_ranges.extend(premises);
@@ -762,7 +761,18 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, request:
             let ranges = check::entry_domains(caller_ranges)?;
             let constrained = scope.with_entry_ranges(&ranges)?;
             let candidates = if request.divisions_only { Vec::new() }
-                else { ordered_branches(body, &subject.provenance, policy.sites, faults, conditional_call || !ranges.is_empty(), &mut report) };
+                else { ordered_branches(body, &subject.provenance, divisions, policy.sites, faults, conditional_call || !ranges.is_empty(), &mut report) };
+            let phase = if div_sites.iter().any(|site| !matches!(site.probe, DivisionProbe::Instruction)) {
+                let (function, _) = divisions.phase.as_ref().expect("phase for machine division checks");
+                let prepared = ir_analysis::view::PreparedFunction::new(
+                    Cow::Borrowed(function), subject.prepared.readonly(), None, subject.prepared.ordinary_ram(),
+                )?;
+                Some(prepared)
+            } else { None };
+            let phase_scopes = phase.as_ref().map(|prepared| {
+                let plain = Scope::new(prepared, policy.per_site).with_solver_budget(&budget);
+                Ok::<_, String>([plain, plain.with_entry_ranges(&ranges)?])
+            }).transpose()?;
             // A closed fallback may have no obligations after re-lifting.
             // Count the inspection but never report it as a solver check.
             report.visited += 1;
@@ -792,12 +802,25 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, request:
                 }
                 else if report.dead_edges.len() + report.div_zeros.len() < limit { report.dead_edges.push(edge); }
             }
-            for (pc, at, idx, op_name, marked_div0) in div_sites {
+            let mut witnessed_pcs = BTreeSet::new();
+            for DivisionSite { pc, at, idx, op_name, probe } in div_sites {
+                if pc.is_some_and(|pc| witnessed_pcs.contains(&pc)) { continue; }
+                let scopes = match probe {
+                    DivisionProbe::Instruction => [scope, constrained],
+                    DivisionProbe::Guard { .. } | DivisionProbe::AlwaysZero => {
+                        phase_scopes.expect("machine division sites come from the phase body")
+                    }
+                };
                 // Prefer an observed-domain witness, falling back to the full domain.
                 let Some(witness) = report.division(&budget, !ranges.is_empty(), |restricted| {
-                    let s = if restricted { &constrained } else { &scope };
-                    if marked_div0 { ir_sat::check::reach(s, at) } else { check_division_zero(s, at, idx) }
+                    let scope = &scopes[usize::from(restricted)];
+                    match &probe {
+                        DivisionProbe::Instruction => check_division_zero(scope, at, idx),
+                        DivisionProbe::Guard { divisor } => ir_sat::check::assert(scope, at, divisor, Cmp::Ne, Rhs::constant(0)),
+                        DivisionProbe::AlwaysZero => ir_sat::check::reach_site(scope, Site::Inst(at, idx)).map(|(verdict, _)| verdict),
+                    }
                 })? else { continue };
+                witnessed_pcs.extend(pc);
                 let matches_caller_ranges = caller_ranges.and_then(|c| c.matches(|r|
                     witness.registers.get(&ir_core::ast::RegId(r)).map(|v| v.low_u64())));
                 report.div_zero_count += 1;
@@ -838,47 +861,22 @@ fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_>, request:
     Ok(report)
 }
 
-fn is_zero_operand(f: &ir_core::ast::Function, op: &ir_core::ast::Operand) -> bool {
-    match op {
-        ir_core::ast::Operand::Imm(k) => k.to_le_bytes().iter().all(|&b| b == 0),
-        ir_core::ast::Operand::Value(id) => f.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
-            inst.results.iter().any(|r| r.id == *id)
-                && matches!(&inst.op, Op::Const(k) if k.to_le_bytes().iter().all(|&b| b == 0))
+fn is_zero_operand(f: &Function, op: &Operand) -> bool {
+    let literal = match op {
+        Operand::Imm(bits) => Some(bits),
+        Operand::Value(_) => definition(f, op).and_then(|i| {
+            if let Op::Const(bits) = &i.op { Some(bits) } else { None }
         }),
-    }
+    };
+    literal.is_some_and(|bits| bits.as_biguint().map_or_else(|| bits.low_u64() == 0, |n| n.bits() == 0))
 }
 
-fn zero_compared_operand<'a>(f: &'a ir_core::ast::Function, cond: &'a ir_core::ast::Operand, depth: usize)
-    -> Option<&'a ir_core::ast::Operand> {
-    if depth == 0 { return None; }
-    let ir_core::ast::Operand::Value(id) = *cond else { return None; };
-    for b in &f.blocks {
-        for inst in &b.insts {
-            if inst.results.iter().any(|r| r.id == id) {
-                return match inst.op {
-                    Op::Binary(Binary::Eq | Binary::Ne) => match inst.args.as_slice() {
-                        [a, b] if is_zero_operand(f, b) => Some(a),
-                        [a, b] if is_zero_operand(f, a) => Some(b),
-                        _ => None,
-                    },
-                    Op::Binary(Binary::Or) => inst.args.iter()
-                        .find_map(|a| zero_compared_operand(f, a, depth - 1)),
-                    Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
-                    | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
-                    | Op::LaneMap { .. } | Op::ByteSelect | Op::Fp(_) | Op::ReadReg(..)
-                    | Op::WriteReg(..) | Op::ReadMem(_) | Op::WriteMem(_) | Op::ReadInput(..)
-                    | Op::Havoc(_) | Op::Trap(_) | Op::Barrier(_) | Op::DeviceRead(..)
-                    | Op::DeviceWrite(..) => None,
-                };
-            }
-        }
-    }
-    None
+fn division_fault(op: &Op) -> bool {
+    matches!(op, Op::Trap(_) | Op::ReadInput(arch_mips::UNPREDICTABLE_HI, Width::B64))
 }
 
-fn is_zero_div_trap_block(b: &ir_core::ast::Block) -> bool {
-    matches!(b.term, Term::TrapExit(_))
-        || b.insts.iter().any(|i| matches!(i.op, Op::Trap(_) | Op::ReadInput(..)))
+fn is_zero_div_trap_block(b: &Block) -> bool {
+    matches!(b.term, Term::TrapExit(_)) || b.insts.iter().any(|i| division_fault(&i.op))
 }
 
 fn operand_matches_divisor(
@@ -899,169 +897,173 @@ fn operand_matches_divisor(
     false
 }
 
-fn zero_eq_operand<'a>(f: &'a ir_core::ast::Function, cond: &'a Operand) -> Option<&'a Operand> {
-    let Operand::Value(id) = *cond else { return None; };
-    for b in &f.blocks {
-        for inst in &b.insts {
-            if inst.results.iter().any(|r| r.id == id) {
-                return if matches!(inst.op, Op::Binary(Binary::Eq)) {
-                    match inst.args.as_slice() {
-                        [a, b] if is_zero_operand(f, b) => Some(a),
-                        [a, b] if is_zero_operand(f, a) => Some(b),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-            }
-        }
+fn zero_comparison<'a>(f: &'a Function, cond: &Operand, op: Binary) -> Option<&'a Operand> {
+    let inst = definition(f, cond)?;
+    if inst.op != Op::Binary(op) { return None; }
+    match inst.args.as_slice() {
+        [a, b] if is_zero_operand(f, b) => Some(a),
+        [a, b] if is_zero_operand(f, a) => Some(b),
+        _ => None,
     }
-    None
 }
 
-fn zero_ne_operand<'a>(f: &'a ir_core::ast::Function, cond: &'a Operand) -> Option<&'a Operand> {
-    let Operand::Value(id) = *cond else { return None; };
-    for b in &f.blocks {
-        for inst in &b.insts {
-            if inst.results.iter().any(|r| r.id == id) {
-                return if matches!(inst.op, Op::Binary(Binary::Ne)) {
-                    match inst.args.as_slice() {
-                        [a, b] if is_zero_operand(f, b) => Some(a),
-                        [a, b] if is_zero_operand(f, a) => Some(b),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-            }
-        }
-    }
-    None
+fn or_zero_eq_operand<'a>(f: &'a Function, cond: &Operand) -> impl Iterator<Item = &'a Operand> {
+    definition(f, cond).filter(|i| i.op == Op::Binary(Binary::Or))
+        .into_iter().flat_map(|i| &i.args).filter_map(|arg| zero_comparison(f, arg, Binary::Eq))
 }
 
-fn or_zero_eq_subcond(f: &ir_core::ast::Function, cond: &Operand, divisor: &Operand) -> Option<Operand> {
-    let Operand::Value(id) = *cond else { return None; };
-    for b in &f.blocks {
-        for inst in &b.insts {
-            if inst.results.iter().any(|r| r.id == id) && matches!(inst.op, Op::Binary(Binary::Or)) {
-                for arg in &inst.args {
-                    if let Some(raw) = zero_eq_operand(f, arg) && operand_matches_divisor(f, raw, divisor, 3) {
-                        return Some(arg.clone());
-                    }
-                }
-            }
-        }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GuardKind { Equal, NotEqual, Combined }
+
+impl GuardKind {
+    fn fault(self, f: &Function, at: BlockId) -> Option<(BlockId, &Operand)> {
+        let Term::BranchIf { cond, yes, no } = &f.blocks[at.0 as usize].term else { return None };
+        let (alt, raw) = match self {
+            Self::Equal => (yes.block, zero_comparison(f, cond, Binary::Eq)?),
+            Self::NotEqual => (no.block, zero_comparison(f, cond, Binary::Ne)?),
+            Self::Combined => (yes.block, or_zero_eq_operand(f, cond).next().or_else(|| zero_comparison(f, cond, Binary::Eq))?),
+        };
+        is_zero_div_trap_block(&f.blocks[alt.0 as usize]).then_some((alt, raw))
     }
-    None
 }
 
-fn marked_div0_op(b: &Block) -> Option<(usize, &'static str)> {
-    b.insts.iter().enumerate().find_map(|(i, inst)| {
-        if inst.op == Op::ReadInput(AUDIT_DIV0_UDIV, Width::B8) { Some((i, "udiv")) }
-        else if inst.op == Op::ReadInput(AUDIT_DIV0_SDIV, Width::B8) { Some((i, "sdiv")) }
-        else { None }
-    })
+struct ExtractedCheck<'a> {
+    branch: BlockId,
+    operation: Site,
+    instruction: &'a Inst,
+    signed: bool,
+    kind: GuardKind,
+    raw: &'a Operand,
 }
 
-/// Tag the exact zero-divisor guard arm in a freshly lifted instruction unit before
-/// cleanup can fold constant-zero divisions or merge them with quotient-overflow traps.
-pub(crate) fn mark_div_zero_guards(unit: &mut arch_common::Lifted) {
-    let has_div = unit.function.blocks.iter().flat_map(|b| &b.insts)
-        .any(|i| matches!(i.op, Op::Binary(Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem)));
-    if !has_div { return; }
-    let mut next_id = unit.function.params.iter()
-        .chain(unit.function.blocks.iter().flat_map(|b| b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))))
-        .map(|r| r.id.0).max().unwrap_or(0).saturating_add(1);
-
-    enum Action {
-        Prepend { alt: BlockId, tag: u32, src: Option<std::sync::Arc<[ir_core::provenance::SourceInst]>> },
-        SplitMipsSigned { pred: BlockId, alt: BlockId, zero_cond: Operand, tag: u32, src: Option<std::sync::Arc<[ir_core::provenance::SourceInst]>> },
-    }
-    let mut actions = Vec::new();
-    let mut handled_preds = BTreeSet::new();
+/// Find the exact arm while the lifted divisor and guard still have their original SSA IDs.
+fn division_checks(unit: &Lifted) -> Vec<ExtractedCheck<'_>> {
     let f = &unit.function;
+    let mut checks = Vec::new();
+    let mut handled = BTreeSet::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         let at = BlockId(bi as u32);
-        let Some((div_idx, signed, divisor)) = b.insts.iter().enumerate().find_map(|(ii, i)| {
-            if matches!(i.op, Op::Binary(Binary::UDiv | Binary::URem)) { Some((ii, false, &i.args[1])) }
-            else if matches!(i.op, Op::Binary(Binary::SDiv | Binary::SRem)) { Some((ii, true, &i.args[1])) }
-            else { None }
-        }) else { continue; };
-        let tag = if signed { AUDIT_DIV0_SDIV } else { AUDIT_DIV0_UDIV };
+        let Some((idx, instruction, signed)) = b.insts.iter().enumerate().find_map(|(i, inst)| {
+            let signed = matches!(inst.op, Op::Binary(Binary::SDiv | Binary::SRem));
+            if !signed && !matches!(inst.op, Op::Binary(Binary::UDiv | Binary::URem)) { return None; }
+            Some((i, inst, signed))
+        }) else { continue };
+        let divisor = &instruction.args[1];
         for (pi, pb) in f.blocks.iter().enumerate() {
-            let pred = BlockId(pi as u32);
-            let Term::BranchIf { cond, yes, no } = &pb.term else { continue; };
-            let src = unit.provenance.get(&Site::Inst(at, div_idx))
-                .or_else(|| unit.provenance.get(&Site::Term(pred)))
-                .or_else(|| unit.provenance.get(&Site::Term(at)))
-                .cloned();
-            if yes.block == at && is_zero_div_trap_block(&f.blocks[no.block.0 as usize])
-                && zero_ne_operand(f, cond).is_some_and(|raw| operand_matches_divisor(f, raw, divisor, 3))
-                && handled_preds.insert(pred)
-            {
-                actions.push(Action::Prepend { alt: no.block, tag, src });
+            let branch = BlockId(pi as u32);
+            let Term::BranchIf { yes, no, cond } = &pb.term else { continue };
+            if handled.contains(&branch) { continue; }
+            let candidate = if yes.block == at && is_zero_div_trap_block(&f.blocks[no.block.0 as usize]) {
+                zero_comparison(f, cond, Binary::Ne).map(|raw| (GuardKind::NotEqual, raw))
+            } else if no.block == at && is_zero_div_trap_block(&f.blocks[yes.block.0 as usize]) {
+                zero_comparison(f, cond, Binary::Eq).map(|raw| (GuardKind::Equal, raw)).or_else(|| {
+                    if !signed || !f.blocks[yes.block.0 as usize].params.is_empty() { return None; }
+                    or_zero_eq_operand(f, cond).find(|raw| operand_matches_divisor(f, raw, divisor, 3))
+                        .map(|raw| (GuardKind::Combined, raw))
+                })
+            } else { None };
+            if let Some((kind, raw)) = candidate && operand_matches_divisor(f, raw, divisor, 3) {
+                checks.push(ExtractedCheck { branch, operation: Site::Inst(at, idx), instruction, signed, kind, raw });
+                handled.insert(branch);
                 break;
             }
-            if no.block == at && is_zero_div_trap_block(&f.blocks[yes.block.0 as usize]) {
-                if zero_eq_operand(f, cond).is_some_and(|raw| operand_matches_divisor(f, raw, divisor, 3))
-                    && handled_preds.insert(pred)
-                {
-                    actions.push(Action::Prepend { alt: yes.block, tag, src });
-                    break;
-                }
-                if f.blocks[yes.block.0 as usize].params.is_empty()
-                    && let Some(zero_cond) = or_zero_eq_subcond(f, cond, divisor)
-                    && handled_preds.insert(pred)
-                {
-                    actions.push(Action::SplitMipsSigned { pred, alt: yes.block, zero_cond, tag, src });
-                    break;
-                }
+        }
+    }
+    checks
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MachineDivision {
+    signed: bool,
+    kind: GuardKind,
+    literal_zero: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DivisionAudit {
+    sites: BTreeMap<Pc, MachineDivision>,
+    phase: Option<(Function, Provenance)>,
+}
+
+impl DivisionAudit {
+    pub(crate) fn collect(&mut self, unit: &mut Lifted, address: Address) {
+        let mut annotations = Annotations::new();
+        for check in division_checks(unit) {
+            let pc = origin_pc(&unit.provenance, check.operation)
+                .or_else(|| origin_pc(&unit.provenance, Site::Term(check.branch))).unwrap_or_else(|| address.into());
+            let [dividend, divisor] = check.instruction.args.as_slice() else { unreachable!("division arity") };
+            // Immediate divisors have no SSA binding; their machine site is still audited.
+            if let Operand::Value(divisor) = *divisor {
+                annotations.entry(check.operation).or_default().push(MachineAnnotation::DivisionCheck {
+                    signed: check.signed,
+                    divisor,
+                    dividend: match *dividend { Operand::Value(id) => Some(id), Operand::Imm(_) => None },
+                    width: check.instruction.results[0].width,
+                });
             }
+            // MIPS $zero can be a literal (or a truncation of one).
+            let literal_zero = is_zero_operand(&unit.function, check.raw)
+                || matches!(definition(&unit.function, check.raw),
+                    Some(i) if matches!(i.op, Op::Trunc(_)) && is_zero_operand(&unit.function, &i.args[0]));
+            self.sites.entry(pc).or_insert(MachineDivision { signed: check.signed, kind: check.kind, literal_zero });
+        }
+        for (site, facts) in annotations {
+            unit.annotations.entry(site).or_default().extend(facts);
         }
     }
 
-    for action in actions {
-        let marker = Inst {
-            results: vec![Binding { id: ValueId(next_id), width: Width::B8 }],
-            op: Op::ReadInput(match &action { Action::Prepend { tag, .. } | Action::SplitMipsSigned { tag, .. } => *tag }, Width::B8),
-            args: Vec::new(),
-        };
-        next_id = next_id.saturating_add(1);
-        match action {
-            Action::Prepend { alt, src, .. } => {
-                let len = unit.function.blocks[alt.0 as usize].insts.len();
-                for i in (0..len).rev() {
-                    if let Some(bundle) = unit.provenance.remove(&Site::Inst(alt, i)) {
-                        unit.provenance.insert(Site::Inst(alt, i + 1), bundle);
-                    }
-                }
-                unit.function.blocks[alt.0 as usize].insts.insert(0, marker);
-                if let Some(bundle) = src { unit.provenance.insert(Site::Inst(alt, 0), bundle); }
-            }
-            Action::SplitMipsSigned { pred, alt, zero_cond, src, .. } => {
-                let mark_bb = BlockId(unit.function.blocks.len() as u32);
-                unit.function.blocks.push(Block {
-                    params: Vec::new(),
-                    insts: vec![marker],
-                    term: Term::Jump(Edge { block: alt, args: Vec::new() }),
-                });
-                if let Some(bundle) = src { unit.provenance.insert(Site::Inst(mark_bb, 0), bundle); }
-                let split_bb = BlockId(unit.function.blocks.len() as u32);
-                unit.function.blocks.push(Block {
-                    params: Vec::new(),
-                    insts: Vec::new(),
-                    term: Term::BranchIf {
-                        cond: zero_cond,
-                        yes: Edge { block: mark_bb, args: Vec::new() },
-                        no: Edge { block: alt, args: Vec::new() },
-                    },
-                });
-                if let Term::BranchIf { yes, .. } = &mut unit.function.blocks[pred.0 as usize].term {
-                    yes.block = split_bb;
-                }
+    /// Without cross-window register promotion, even a constant producer in
+    /// an earlier instruction cannot erase the divide's cause-specific test.
+    /// Restrict this view to the machine windows admitted by canonical discovery.
+    pub(crate) fn retain_phase(
+        &mut self, root: Address, abi: &Abi<'_>, readonly: &[(u64, &[u8])],
+        limits: DiscoveryLimits, canonical: &mut Discovery,
+        mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
+    ) -> Result<(), String> {
+        if self.sites.is_empty() { return Ok(()); }
+        let windows = canonical.take_admitted_windows(root);
+        let mut targets = BTreeMap::<Address, BTreeSet<Address>>::new();
+        for jump in canonical.indirect_jumps(root) {
+            if let Some(resolved) = &jump.exhaustive_targets {
+                targets.entry(jump.source.unwrap_or(jump.window)).or_default().extend(resolved);
             }
         }
+        // A folded guard can remove the computed terminator before discovery
+        // records a closed jump. Its machine edge still names the destination.
+        for edge in canonical.edges() {
+            if edge.function == root && matches!(edge.evidence,
+                EdgeEvidence::RomStatic { .. } | EdgeEvidence::SatExhaustive | EdgeEvidence::ExternallyResolved { .. })
+            {
+                targets.entry(edge.source).or_default().insert(edge.target);
+            }
+        }
+        // Seed the phase view with canonical destinations. Do not close its
+        // residuals by PC: different lifted occurrences may share that PC.
+        let mut resolver = |request: IndirectRequest<'_>| Ok(IndirectTargets {
+            targets: targets.get(&request.source).into_iter().flatten().copied().collect(),
+            ..Default::default()
+        });
+        let mut phase = discover_scoped_phase(&[root], abi, readonly, limits, |scope, at| {
+            let i = windows.partition_point(|&(start, _)| start <= at);
+            if i == 0 || windows[i - 1].0.context != at.context || at.pc > windows[i - 1].1 {
+                return Ok(None);
+            }
+            decode(scope, at)
+        }, Some(&mut resolver), Tails::REFUSED)?;
+        if let Some(function) = phase.functions.remove(&root) {
+            self.phase = Some((function, phase.provenance.remove(&root).unwrap_or_default()));
+        }
+        Ok(())
     }
+}
+
+fn origin_pc(source: &Provenance, site: Site) -> Option<Pc> {
+    source.get(&site).and_then(|b| b.last()).map(|i| Pc::from(i.address))
+}
+
+fn definition<'a>(f: &'a Function, operand: &Operand) -> Option<&'a Inst> {
+    let Operand::Value(id) = *operand else { return None };
+    f.blocks.iter().flat_map(|b| &b.insts).find(|i| i.results.iter().any(|r| r.id == id))
 }
 
 fn division_guard_pred<'a>(
@@ -1070,11 +1072,14 @@ fn division_guard_pred<'a>(
     for (bi, b) in f.blocks.iter().enumerate() {
         let pred = BlockId(bi as u32);
         let Term::BranchIf { cond, yes, no } = &b.term else { continue; };
-        let alt = if yes.block == at { no.block } else if no.block == at { yes.block } else { continue; };
-        if !is_zero_div_trap_block(&f.blocks[alt.0 as usize]) { continue; }
-        if let Some(raw_divisor) = zero_compared_operand(f, cond, 3)
-            && operand_matches_divisor(f, raw_divisor, divisor, 3)
-        {
+        let accept = |raw: &&Operand| operand_matches_divisor(f, raw, divisor, 3);
+        let raw = if yes.block == at && is_zero_div_trap_block(&f.blocks[no.block.0 as usize]) {
+            zero_comparison(f, cond, Binary::Ne).filter(accept)
+        } else if no.block == at && is_zero_div_trap_block(&f.blocks[yes.block.0 as usize]) {
+            zero_comparison(f, cond, Binary::Eq).filter(accept)
+                .or_else(|| or_zero_eq_operand(f, cond).find(accept))
+        } else { None };
+        if let Some(raw_divisor) = raw {
             return Some((pred, raw_divisor));
         }
     }
@@ -1097,22 +1102,49 @@ fn check_division_zero(
     ir_sat::check::assert_before(scope, Site::Inst(at, idx), divisor, Cmp::Ne, Rhs::constant(0))
 }
 
-fn ordered_divisions(f: &ir_core::ast::Function, source: &ir_core::provenance::Provenance,
-    cap: usize, report: &mut BranchReport) -> Vec<(Option<Pc>, BlockId, usize, &'static str, bool)> {
+enum DivisionProbe {
+    Instruction,
+    Guard { divisor: Operand },
+    AlwaysZero,
+}
+
+struct DivisionSite {
+    pc: Option<Pc>,
+    at: BlockId,
+    idx: usize,
+    op_name: &'static str,
+    probe: DivisionProbe,
+}
+
+fn ordered_divisions(f: &Function, source: &Provenance, divisions: &DivisionAudit,
+    cap: usize, report: &mut BranchReport) -> Vec<DivisionSite> {
     let mut sites = Vec::new();
-    let mut seen_pcs = BTreeSet::new();
-    // Pass 1: cause-specific zero-divisor sites preserved through cleanup.
-    for (bi, b) in f.blocks.iter().enumerate() {
-        let at = BlockId(bi as u32);
-        if let Some((idx, op_name)) = marked_div0_op(b) {
-            let pc = source.get(&Site::Inst(at, idx))
-                .or_else(|| source.get(&Site::Term(at)))
-                .and_then(|s| s.last()).map(|i| Pc::from(i.address));
-            if let Some(p) = pc && !seen_pcs.insert(p) { continue; }
-            sites.push((pc, at, idx, op_name, true));
+    let mut phase_pcs = BTreeSet::new();
+    // Prove the original predicate against an instruction-phase body. In the
+    // canonical body zero and signed overflow can fold to the same fault arm.
+    if let Some((phase, origins)) = &divisions.phase {
+        for &site in origins.keys() {
+            let Some(pc) = origin_pc(origins, site) else { continue };
+            let Some(check) = divisions.sites.get(&pc) else { continue };
+            let (at, idx, probe) = match site {
+                Site::Term(at) => {
+                    let Some((alt, raw)) = check.kind.fault(phase, at) else { continue };
+                    if !fault_from_pc(phase, origins, alt, pc) { continue; }
+                    let block = &phase.blocks[at.0 as usize];
+                    let Term::BranchIf { cond: Operand::Value(cond), .. } = block.term else { continue };
+                    let Some(idx) = block.insts.iter().position(|i| i.results.iter().any(|r| r.id == cond)) else { continue };
+                    (at, idx, DivisionProbe::Guard { divisor: raw.clone() })
+                }
+                Site::Inst(at, idx) if check.literal_zero && division_fault(&phase.blocks[at.0 as usize].insts[idx].op) =>
+                    (at, idx, DivisionProbe::AlwaysZero),
+                Site::Inst(..) => continue,
+            };
+            phase_pcs.insert(pc);
+            let op_name = if check.signed { "sdiv" } else { "udiv" };
+            sites.push(DivisionSite { pc: Some(pc), at, idx, op_name, probe });
         }
     }
-    // Pass 2: fallback for unguarded/standalone IR divisions without a marked guard arm.
+    // Fallback for unguarded/standalone IR divisions.
     for (bi, b) in f.blocks.iter().enumerate() {
         let at = BlockId(bi as u32);
         for (ii, inst) in b.insts.iter().enumerate() {
@@ -1132,11 +1164,11 @@ fn ordered_divisions(f: &ir_core::ast::Function, source: &ir_core::provenance::P
                 .or_else(|| division_guard_pred(f, at, &inst.args[1]).and_then(|(pred, _)| source.get(&Site::Term(pred))))
                 .or_else(|| source.get(&Site::Term(at)))
                 .and_then(|s| s.last()).map(|i| Pc::from(i.address));
-            if let Some(p) = pc && !seen_pcs.insert(p) { continue; }
-            sites.push((pc, at, ii, op_name, false));
+            if pc.is_some_and(|pc| phase_pcs.contains(&pc)) { continue; }
+            sites.push(DivisionSite { pc, at, idx: ii, op_name, probe: DivisionProbe::Instruction });
         }
     }
-    let key = |&(pc, at, ii, _, _): &(Option<Pc>, BlockId, usize, &'static str, bool)| (pc.is_none(), pc, at, ii);
+    let key = |site: &DivisionSite| (site.pc.is_none(), site.pc, site.at, site.idx);
     if sites.len() > cap {
         report.omitted_divisions += sites.len() - cap;
         sites.select_nth_unstable_by_key(cap, key);
@@ -1183,16 +1215,28 @@ fn memory_guard(f: &ir_core::ast::Function, source: &ir_core::provenance::Proven
     false
 }
 
-fn ordered_branches(f: &ir_core::ast::Function, source: &ir_core::provenance::Provenance,
+fn fault_from_pc(f: &Function, source: &Provenance, at: BlockId, pc: Pc) -> bool {
+    let block = &f.blocks[at.0 as usize];
+    matches!(block.term, Term::TrapExit(_)) && origin_pc(source, Site::Term(at)) == Some(pc)
+        || block.insts.iter().enumerate().any(|(i, inst)|
+            division_fault(&inst.op) && origin_pc(source, Site::Inst(at, i)) == Some(pc))
+}
+
+fn ordered_branches(f: &Function, source: &Provenance, divisions: &DivisionAudit,
     cap: usize, faults: Faults, has_conditional: bool, report: &mut BranchReport) -> Vec<(Option<Pc>, BlockId)> {
     let mut sites: Vec<_> = f.blocks.iter().enumerate().filter_map(|(i, b)| {
         let Term::BranchIf { yes, no, .. } = &b.term else { return None; };
         let yes = &f.blocks[yes.block.0 as usize];
         let no = &f.blocks[no.block.0 as usize];
-        // Marked guards are obligations in ordered_divisions, not skipped
-        // faults. Also retain possible unmarked guards of partial operators.
-        if marked_div0_op(yes).is_some() || marked_div0_op(no).is_some() { return None; }
         let at = BlockId(i as u32);
+        let pc = origin_pc(source, Site::Term(at));
+        // A zero-only guard is a division obligation, not a skipped memory
+        // fault. A combined MIPS guard can also take its arm for overflow.
+        if let Some(pc) = pc && let Some(check) = divisions.sites.get(&pc)
+            && check.kind.fault(f, at).is_some_and(|(alt, _)| fault_from_pc(f, source, alt, pc))
+        {
+            return (check.kind == GuardKind::Combined).then_some((Some(pc), at));
+        }
         if !matches!(faults, Faults::None) && memory_guard(f, source, faults, at)
             && !yes.insts.iter().chain(&no.insts).any(|i| matches!(i.op,
                 Op::Binary(Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem)))
@@ -1200,7 +1244,6 @@ fn ordered_branches(f: &ir_core::ast::Function, source: &ir_core::provenance::Pr
             report.skipped_trap_guards += 1;
             return None;
         }
-        let pc = source.get(&Site::Term(at)).and_then(|b| b.last()).map(|inst| Pc::from(inst.address));
         Some((pc, at))
     }).collect();
     // Unknown sites come after machine sites, with block ID breaking ties.
@@ -1322,7 +1365,7 @@ fn branch_allowance_prefers_machine_order_to_link_order() {
         source.insert(Site::Term(BlockId(i)), [SourceInst { address, bytes: Box::default() }].into());
     }
     let mut report = BranchReport::default();
-    let sites = ordered_branches(&f, &source, 16, Faults::Mips, true, &mut report);
+    let sites = ordered_branches(&f, &source, &DivisionAudit::default(), 16, Faults::Mips, true, &mut report);
     assert_eq!(report.omitted_branches, 2);
     assert!(report.conditional_truncated);
     assert_eq!(sites.iter().map(|(_, b)| b.0).collect::<Vec<_>>(),
@@ -1330,21 +1373,182 @@ fn branch_allowance_prefers_machine_order_to_link_order() {
 }
 
 #[test]
-fn marked_zero_divisor_is_not_a_skipped_guard() -> Result<(), String> {
-    let source = ir_core::provenance::Provenance::new();
-    let mut f = ir_core::text::parse("fn @f(%x:bv1) -> () {
-        entry: br_if %x, fault, normal
-        fault: trap_exit[4]
-        normal: ret }")?;
-    f.blocks[1].insts.push(Inst {
-        results: vec![Binding { id: ValueId(1), width: Width::B8 }],
-        op: Op::ReadInput(AUDIT_DIV0_UDIV, Width::B8),
-        args: vec![],
-    });
-    let mut report = BranchReport::default();
-    assert!(ordered_branches(&f, &source, 16, Faults::Mips, false, &mut report).is_empty());
-    assert_eq!(report.skipped_trap_guards, 0);
-    assert_eq!(ordered_divisions(&f, &source, 16, &mut report), [(None, BlockId(1), 0, "udiv", true)]);
+fn guarded_divisions_need_no_input_channels() -> Result<(), String> {
+    use ir_core::ast::{Bits, Width};
+
+    let address = Address::from(Pc(0, 0x1000));
+    for (op, guard, arms, signed, combined) in [
+        ("udiv", "%z:bv1 = eq %d, 0:bv8", "fault, normal", false, false),
+        ("sdiv", "%z:bv1 = ne %d, 0:bv8", "normal, fault", true, false),
+        ("sdiv", "%zero:bv1 = eq %d, 0:bv8\n %min:bv1 = eq %n, 128:bv8\n \
+                  %neg1:bv1 = eq %d, 255:bv8\n %ov:bv1 = and %min, %neg1\n %z:bv1 = or %zero, %ov",
+            "fault, normal", true, true),
+    ] {
+        let function = ir_core::text::parse(&format!("fn @f(%n:bv8, %d:bv8) -> (bv8) {{
+            entry: {guard}
+            br_if %z, {arms}
+            fault: trap_exit[4]
+            normal: %q:bv8 = {op} %n, %d
+            ret %q }}"))?;
+        let bundle: ir_core::provenance::Bundle = [ir_core::provenance::SourceInst {
+            address, bytes: Box::default(),
+        }].into();
+        let source = [0, 1, 2].into_iter().map(|b| (Site::Term(BlockId(b)), bundle.clone())).collect();
+        let mut unit = Lifted::new(function.clone(), source, 4);
+        let original_provenance = unit.provenance.clone();
+        let mut checks = DivisionAudit::default();
+        checks.collect(&mut unit, address);
+        assert_eq!(unit.function, function);
+        assert_eq!(unit.provenance, original_provenance);
+        assert_eq!(unit.annotations, [(Site::Inst(BlockId(2), 0), vec![MachineAnnotation::DivisionCheck {
+            signed, divisor: function.params[1].id, dividend: Some(function.params[0].id), width: Width::B8,
+        }])].into());
+        assert!(!unit.function.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::ReadInput(..))));
+        let executable = ir_eval::Executable::new(&unit.function)?;
+        for (n, d, expected) in [(12, 3, 4), (0, 0, 0), (128, 255, 0)] {
+            if n == 128 && !combined { continue; }
+            let bits = |n| Bits::from_u64(Width::B8, n);
+            let exit = executable.start(&[bits(n), bits(d)])?.run(&mut ir_eval::memory::Ram::default(), 32)?;
+            assert_eq!(exit, if n == 12 { ir_eval::Exit::Return(vec![bits(expected)]) }
+                else { ir_eval::Exit::Trap(ir_core::ast::TrapReason::Arch(4)) });
+        }
+        checks.phase = Some((function.clone(), unit.provenance.clone()));
+        let mut report = BranchReport::default();
+        assert_eq!(ordered_branches(&function, &unit.provenance, &checks, 16, Faults::Mips, false, &mut report).len(),
+            usize::from(combined));
+        assert_eq!(report.skipped_trap_guards, 0);
+        let sites = ordered_divisions(&function, &unit.provenance, &checks, 16, &mut report);
+        assert!(matches!(sites.as_slice(), [DivisionSite { probe: DivisionProbe::Guard { divisor: Operand::Value(id) }, op_name, .. }]
+            if *op_name == op && *id == function.params[1].id));
+    }
+    Ok(())
+}
+
+#[test]
+fn native_guards_preserve_only_architectural_inputs() -> Result<(), String> {
+    use arch_common::{Lifter, Window};
+    use ir_core::ast::{Bits, RegId, TrapReason, Width};
+    use ir_eval::{Event, Exit, MachineEnv, memory::Ram};
+
+    struct TrapHost(Ram);
+    impl MachineEnv for TrapHost {
+        fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+            if matches!(event, Event::Trap(arch_x86::DE)) { return Ok(None); }
+            self.0.event(event)
+        }
+    }
+
+    for (signed, modrm) in [(false, 0xf7), (true, 0xff)] {
+        let address = Address { context: arch_x86::LONG, pc: 0x1000 };
+        let mut unit = arch_x86::X86.lift(Window { address, bytes: &[0xf7, modrm] })?;
+        let original = unit.function.clone();
+        let mut checks = DivisionAudit::default();
+        checks.collect(&mut unit, address);
+        assert_eq!(unit.function, original);
+        let extracted = division_checks(&unit);
+        let [check] = extracted.as_slice() else { return Err("expected one x86 guard".into()); };
+        let [Operand::Value(dividend), Operand::Value(divisor)] = check.instruction.args.as_slice()
+            else { return Err("expected x86 SSA operands".into()); };
+        assert_eq!(unit.annotations[&check.operation], [MachineAnnotation::DivisionCheck {
+            signed, divisor: *divisor, dividend: Some(*dividend), width: Width::B64,
+        }]);
+        let inputs = |unit: &Lifted| unit.function.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| {
+            if let Op::ReadInput(channel, width) = i.op { Some((channel, width)) } else { None }
+        }).collect::<Vec<_>>();
+        assert_eq!(inputs(&unit), [(arch_x86::UNDEFINED_FLAGS, Width::B16)]);
+        let mut host = TrapHost(Ram::default());
+        host.0.regs.insert(RegId(7), Bits::from_u64(Width::B64, 0));
+        assert_eq!(ir_eval::Executable::new(&unit.function)?.start(&[])?.run(&mut host, 64)?, Exit::Trap(TrapReason::Arch(6)));
+    }
+
+    let address = Address { context: arch_mips::MIPS, pc: 0x1000 };
+    for (word, signed) in [(0x0022_001bu32, false), (0x0022_001a, true)] {
+        let mut unit = arch_mips::Vr4300.lift(Window { address, bytes: &word.to_be_bytes() })?;
+        let original = unit.function.clone();
+        let mut checks = DivisionAudit::default();
+        checks.collect(&mut unit, address);
+        let extracted = division_checks(&unit);
+        let [check] = extracted.as_slice() else { return Err("expected one MIPS guard".into()); };
+        let [Operand::Value(dividend), Operand::Value(divisor)] = check.instruction.args.as_slice()
+            else { return Err("expected MIPS SSA operands".into()); };
+        assert_eq!(unit.annotations[&check.operation], [MachineAnnotation::DivisionCheck {
+            signed, divisor: *divisor, dividend: Some(*dividend), width: Width::B32,
+        }]);
+        assert_eq!(checks.sites[&Pc::from(address)].kind, if signed { GuardKind::Combined } else { GuardKind::Equal });
+        assert_eq!(unit.function, original);
+        let mut ram = Ram::default();
+        for (reg, value) in [(1, 13), (2, 4)] {
+            ram.regs.insert(RegId(reg), Bits::from_u64(Width::B64, value));
+        }
+        let exit = ir_eval::Executable::new(&unit.function)?.start(&[])?.run(&mut ram, 64)?;
+        assert_eq!(exit, Exit::IndirectJump(Address { pc: 0x1004, ..address }));
+        assert_eq!(ram.regs[&arch_mips::LO].low_u64(), 3);
+        assert_eq!(ram.regs[&arch_mips::HI].low_u64(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn mips_signed_fault_reports_zero_but_not_overflow_after_cleanup() -> Result<(), String> {
+    use arch_common::{Lifter, Window};
+    use ir_core::ast::{RegId, Width};
+    use ir_analysis::{value::AbsVal, view::PreparedFunction};
+
+    let address = Address { context: arch_mips::MIPS, pc: 0xffff_ffff_8000_1000 };
+    // div $1,$2; jr $ra; nop
+    let bytes = [0x00, 0x22, 0x00, 0x1a, 0x03, 0xe0, 0x00, 0x08, 0, 0, 0, 0];
+    let decode = |_: Address, at: Address| {
+        let offset = at.pc.wrapping_sub(address.pc);
+        if at.context != address.context || !matches!(offset, 0 | 4) { return Ok(None); }
+        arch_mips::Vr4300.lift(Window { address: at, bytes: &bytes[offset as usize..] }).map(Some)
+    };
+    let abi = &arch_mips::O32;
+    let limits = DiscoveryLimits::default();
+    let mut checks = DivisionAudit::default();
+    let mut canonical = ir_analysis::discover::discover_scoped(&[address], abi, &[], limits, |root, at| {
+        let mut unit = decode(root, at)?;
+        if let Some(unit) = &mut unit { checks.collect(unit, at); }
+        Ok(unit)
+    }, None, Tails::REFUSED)?;
+    checks.retain_phase(address, abi, &[], limits, &mut canonical, decode)?;
+    let sites = ordered_divisions(&canonical.functions[&address], &canonical.provenance[&address], &checks, 16, &mut BranchReport::default());
+    let [DivisionSite { probe: DivisionProbe::Guard { divisor }, at, op_name: "sdiv", .. }] = sites.as_slice()
+        else { return Err("expected exactly one signed zero-divisor obligation".into()); };
+    let phase = &checks.phase.as_ref().expect("phase proof body").0;
+    let image = ir_passes::ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(phase), &image, None, false)?;
+    for (rhs, zero) in [(0x1_0000_0000, true), (u64::MAX, false)] {
+        let ranges = [
+            (RegId(1), AbsVal::constant(Width::B64, 0x8000_0000)),
+            (RegId(2), AbsVal::constant(Width::B64, rhs)),
+        ];
+        let scope = Scope::new(&prepared, Limits::default()).with_entry_ranges(&ranges)?;
+        let verdict = ir_sat::check::assert(&scope, *at, divisor, Cmp::Ne, Rhs::constant(0))?;
+        assert!(if zero { matches!(verdict, Verdict::Witnessed(_)) } else { matches!(verdict, Verdict::Proved) },
+            "{verdict:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn literal_mips_zero_tracks_the_real_fault_after_the_guard_folds() -> Result<(), String> {
+    use arch_common::{Lifter, Window};
+    let address = Address { context: arch_mips::MIPS, pc: 0xffff_ffff_8000_1000 };
+    // ddivu $1,$zero has no SSA ID for the immediate divisor.
+    let mut unit = arch_mips::Vr4300.lift(Window { address, bytes: &[0x00, 0x20, 0x00, 0x1f] })?;
+    let mut checks = DivisionAudit::default();
+    checks.collect(&mut unit, address);
+    let pass = ir_passes::TransformedBody::simplify(&unit.function, &unit.provenance)?;
+    assert!(!pass.function.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. })));
+    checks.phase = Some((pass.function, pass.provenance));
+    let (function, source) = checks.phase.as_ref().expect("phase proof body");
+    let sites = ordered_divisions(function, source, &checks, 16, &mut BranchReport::default());
+    let [DivisionSite { probe: DivisionProbe::AlwaysZero, at, idx, op_name: "udiv", .. }] = sites.as_slice()
+        else { return Err("expected the folded zero-divisor obligation".into()); };
+    let image = ir_passes::ReadOnlyImage::new(&[])?;
+    let prepared = ir_analysis::view::PreparedFunction::new(Cow::Borrowed(function), &image, None, false)?;
+    let (verdict, _) = ir_sat::check::reach_site(&Scope::new(&prepared, Limits::default()), Site::Inst(*at, *idx))?;
+    assert!(matches!(verdict, Verdict::Witnessed(_)), "{verdict:?}");
     Ok(())
 }
 
@@ -1383,7 +1587,7 @@ fn noncanonical_jump_target_is_not_a_memory_guard() -> Result<(), String> {
         address: Address::from(Pc(0, 4094)), bytes: Box::default(),
     }].into();
     for i in 0..3 { source.insert(Site::Term(BlockId(i)), bundle.clone()); }
-    assert_eq!(ordered_branches(&f, &source, 16, Faults::X86, false, &mut report).len(), 1);
+    assert_eq!(ordered_branches(&f, &source, &DivisionAudit::default(), 16, Faults::X86, false, &mut report).len(), 1);
     assert_eq!(report.skipped_trap_guards, 0);
     Ok(())
 }
@@ -1411,10 +1615,11 @@ fn only_pure_memory_fault_arms_are_filtered() -> Result<(), String> {
             {normal}
             ret }}"))?;
         let mut report = BranchReport::default();
-        assert_eq!(ordered_branches(&f, &source, 16, Faults::Mips, false, &mut report).is_empty(), skipped);
+        let divisions = DivisionAudit::default();
+        assert_eq!(ordered_branches(&f, &source, &divisions, 16, Faults::Mips, false, &mut report).is_empty(), skipped);
         assert_eq!(report.skipped_trap_guards, usize::from(skipped));
-        assert_eq!(ordered_branches(&f, &source, 16, Faults::None, false, &mut report).len(), 1);
-        assert_eq!(ordered_branches(&f, &source, 16, Faults::X86, false, &mut report).len(), 1);
+        assert_eq!(ordered_branches(&f, &source, &divisions, 16, Faults::None, false, &mut report).len(), 1);
+        assert_eq!(ordered_branches(&f, &source, &divisions, 16, Faults::X86, false, &mut report).len(), 1);
     }
     Ok(())
 }
