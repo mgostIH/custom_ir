@@ -9,7 +9,8 @@ use ir_sat::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{check::{self, BoundImage, BoundOptions, ElfRoot}, format::TextFormat, image_bytes::{self, Image}, standalone};
+use crate::{check::{self, BoundImage, BoundOptions, CheckKind, CheckQuery, CheckRequest, ElfRoot, ProofPolicy},
+    format::TextFormat, image_bytes::{self, Image}, standalone};
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir compare --left-ir FILE --right-ir FILE [OPTIONS]
@@ -144,12 +145,20 @@ fn bound(image: &Image) -> BoundImage<'_, '_> {
 fn settings() -> BoundOptions { BoundOptions { ordinary_ram: true, ..BoundOptions::default() } }
 
 impl Source {
-    fn query(self, flag: &str, query: &str) -> Result<Value, String> {
+    fn query(self, query: &CheckQuery<'_>) -> Result<Value, String> {
         let mut bytes = Vec::new();
         let settings = BoundOptions { synthesize: true, require_reachable: true, ..settings() };
+        let request = CheckRequest::new(std::slice::from_ref(query), settings, TextFormat::Json);
         match self {
-            Self::Ir(pair) => check::check_inline(&mut bytes, pair, flag, query, settings, TextFormat::Json)?,
-            Self::Machine(img, target) => bound(&img).check(&mut bytes, target.root(&img)?, (flag, query), settings, TextFormat::Json, None)?,
+            Self::Ir(pair) => {
+                let request = request.validate_inline(ProofPolicy::Local)?;
+                check::check_inline(&mut bytes, pair, request)?
+            }
+            Self::Machine(img, target) => {
+                let bound = bound(&img);
+                let request = request.validate_image(&bound, ProofPolicy::Local)?;
+                BoundImage::check(&mut bytes, target.root(&img)?, request, None)?
+            }
         };
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
@@ -253,8 +262,8 @@ fn unknown(kind: &str, reason: &str) -> Value {
 }
 
 fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, String> {
-    let mut queries = [("--assert", &o.assert), ("--bounds", &o.bounds), ("--reach", &o.reach)].into_iter()
-        .filter_map(|(flag, q)| q.as_deref().map(|v| (flag, v)));
+    let mut queries = [(CheckKind::Assert, &o.assert), (CheckKind::Bounds, &o.bounds), (CheckKind::Reach, &o.reach)].into_iter()
+        .filter_map(|(kind, query)| query.as_deref().map(|query| (kind, query)));
     let property = queries.next();
     if queries.next().is_some() || property.is_some() && (o.private_stack.is_some() || !o.registers.is_empty()
         || !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() || o.max_blocks.is_some() || o.observe.is_some()) {
@@ -266,7 +275,7 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
         _ => false,
     };
     let mut report = if !matched { unknown("contract", "subject kind, ABI or signature mismatch") }
-        else if let Some((flag, query)) = property { property_report(sources, flag, query) }
+        else if let Some((kind, expression)) = property { property_report(sources, kind, expression) }
         else { behavioral(sources, &o)? };
     report["format"] = FORMAT.into();
     report["stage"] = if property.is_some() { "property" } else { "behavior" }.into();
@@ -284,7 +293,7 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
     Ok(code)
 }
 
-fn property_report(sources: [Source; 2], flag: &str, query: &str) -> Value {
+fn property_report(sources: [Source; 2], kind: CheckKind, expression: &str) -> Value {
     let widths = match &sources {
         [Source::Ir((a, _)), Source::Ir((b, _))] => match compare::register_widths([a, b]) {
             Ok(bank) => Some(bank),
@@ -292,16 +301,40 @@ fn property_report(sources: [Source; 2], flag: &str, query: &str) -> Value {
         },
         _ => None, // Machine subjects already share one architectural ABI.
     };
-    let [l, r] = sources.map(|s| s.query(flag, query).unwrap_or_else(|e| json!({"verdict":"error","error":e})));
+    let error = |reason: &str| json!({"verdict":"error","error":reason});
+    let [l, r] = match kind.parse(None, expression) {
+        Ok(query) => sources.map(|source| source.query(&query).unwrap_or_else(|reason| error(&reason))),
+        Err(reason) => [error(&reason), error(&reason)],
+    };
+    let mut report = property_verdict(kind, &l, &r);
+    let query_name = match kind {
+        CheckKind::Reach => "--reach",
+        CheckKind::Bounds => "--bounds",
+        CheckKind::Assert => "--assert",
+        CheckKind::DependsOn | CheckKind::Sink => unreachable!("compare supports reach, bounds, and assertions"),
+    };
+    report["contract"] = json!({
+        "query":query_name, "expression":expression, "scope":"independent check verdicts only; no relational claim",
+        "host":{"model":"check_byte_ram","canonical_48":false,
+            "access":"aligned, nonwrapping byte RAM; no canonical-address check for memory or near targets",
+            "immutable_store":"immutable bytes unchanged without faulting on immutability; other bytes updated"}
+    });
+    if let Some(bank) = widths { report["contract"]["register_widths"] = json!(bank); }
+    report["left"] = l;
+    report["right"] = r;
+    report
+}
+
+fn property_verdict(kind: CheckKind, l: &Value, r: &Value) -> Value {
     let a = &l["observations"][0];
     let b = &r["observations"][0];
     let status = |side: &Value| match side["verdict"].as_str() {
         Some("holds") => Some(true), Some("refuted") => Some(false), _ => None,
     };
-    let mut report = match (status(&l), status(&r)) {
-        (Some(_), Some(_)) if flag != "--reach" && (a["site_reachability"] != "witnessed" || b["site_reachability"] != "witnessed") =>
+    match (status(l), status(r)) {
+        (Some(_), Some(_)) if !matches!(kind, CheckKind::Reach) && (a["site_reachability"] != "witnessed" || b["site_reachability"] != "witnessed") =>
             unknown("reachability", "both observation sites require concrete witnesses"),
-        (Some(true), Some(true)) if flag == "--bounds" && a["outer"] != b["outer"] => {
+        (Some(true), Some(true)) if matches!(kind, CheckKind::Bounds) && a["outer"] != b["outer"] => {
             if [a, b].iter().all(|row| row["projection_exact"] == true && row["verdict"] == "complete_bounds") {
                 json!({"verdict":"DifferentBounds"})
             } else {
@@ -313,17 +346,7 @@ fn property_report(sources: [Source; 2], flag: &str, query: &str) -> Value {
         (Some(false), Some(true)) => json!({"verdict":"LeftFailed"}),
         (Some(true), Some(false)) => json!({"verdict":"RightFailed"}),
         _ => unknown("property", "at least one independent check was inconclusive"),
-    };
-    report["contract"] = json!({
-        "query":flag, "expression":query, "scope":"independent check verdicts only; no relational claim",
-        "host":{"model":"check_byte_ram","canonical_48":false,
-            "access":"aligned, nonwrapping byte RAM; no canonical-address check for memory or near targets",
-            "immutable_store":"immutable bytes unchanged without faulting on immutability; other bytes updated"}
-    });
-    if let Some(bank) = widths { report["contract"]["register_widths"] = json!(bank); }
-    report["left"] = l;
-    report["right"] = r;
-    report
+    }
 }
 
 fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {

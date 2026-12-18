@@ -1,0 +1,302 @@
+use super::*;
+
+pub(super) fn registrations(guest: &Guest<'_, '_>, regs: &BTreeMap<RegId, Bits>) -> BTreeMap<&'static str, String> {
+    regs.iter()
+        .filter_map(|(&id, bits)| {
+            if guest.x86()
+                && status::validity(id).and_then(|shadow| regs.get(&shadow)).is_some_and(|valid| valid.low_u64() == 0)
+            {
+                return None;
+            }
+            Some((guest.reg_name(id).ok()?, bits_text(bits)))
+        })
+        .collect()
+}
+
+pub(super) fn bits_text(bits: &Bits) -> String {
+    match bits.as_biguint() {
+        None => format!("{:#x}", bits.low_u64()),
+        Some(value) => format!("{value:#x}"),
+    }
+}
+
+pub(super) fn declared_verdict(v: &Verdict) -> Value {
+    let memory = |kind, addr, size, pc: Option<Address>| json!({"kind":kind, "address":addr, "size":size, "pc":pc.map(Pc::from)});
+    match v {
+        Verdict::Returned => json!({"kind":"Returned"}),
+        Verdict::StoppedAtPc => json!({"kind":"StoppedAtPc"}),
+        Verdict::Trapped { reason, pc } => {
+            json!({"kind":"Trapped", "reason":format!("{reason:?}"), "pc":pc.map(Pc::from)})
+        }
+        Verdict::UnmodeledCall { target, pc } => {
+            json!({"kind":"UnmodeledCall", "target":Pc::from(*target), "pc":pc.map(Pc::from)})
+        }
+        Verdict::UnmodeledEvent { detail, pc } => {
+            json!({"kind":"UnmodeledEvent", "detail":detail, "pc":pc.map(Pc::from)})
+        }
+        Verdict::CallDepthLimit { depth, pc } => json!({"kind":"CallDepthLimit", "depth":depth, "pc":pc.map(Pc::from)}),
+        Verdict::StepLimit { pc } => json!({"kind":"StepLimit", "pc":pc.map(Pc::from)}),
+        Verdict::UnmappedRead { addr, size, pc } => memory("UnmappedRead", addr, size, *pc),
+        Verdict::UnmappedWrite { addr, size, pc } => memory("UnmappedWrite", addr, size, *pc),
+        Verdict::ReadOnlyWrite { addr, size, pc } => memory("ReadOnlyWrite", addr, size, *pc),
+    }
+}
+
+pub(super) fn preview(bytes: &[u8], limit: usize) -> Value {
+    let prefix = &bytes[..bytes.len().min(limit)];
+    let BytePreview { hex, utf8, utf16le } = BytePreview::new(prefix, limit);
+    let safe = |text: &str| !text.is_empty() && text.chars().all(image_bytes::printable);
+    let nul = prefix.iter().position(|&b| b == 0);
+    let utf8 = match nul {
+        Some(end) => std::str::from_utf8(&prefix[..end]).ok().filter(|s| safe(s)).map(str::to_owned),
+        None => utf8.filter(|s| safe(s)),
+    };
+    let words = prefix.as_chunks::<2>().0;
+    let utf16le = match words.iter().position(|word| *word == [0, 0]) {
+        Some(end) => char::decode_utf16(words[..end].iter().copied().map(u16::from_le_bytes))
+            .collect::<Result<String, _>>()
+            .ok()
+            .filter(|s| safe(s)),
+        None => utf16le.filter(|s| safe(s)),
+    };
+    json!({"hex":hex, "utf8":utf8, "utf16le":utf16le})
+}
+
+pub(super) fn buffers<'a>(run: &SandboxResult<'a>) -> BTreeMap<&'a str, Value> {
+    run.state
+        .buffers
+        .iter()
+        .filter_map(|(&name, buffer)| {
+            if name == FRAME_BACKING_NAME {
+                return None;
+            }
+            let bytes = run.state.memory.read_memory(buffer.addr, buffer.size.min(image_bytes::MAX_LENGTH + 1))?;
+            let truncated = bytes.len() > image_bytes::MAX_LENGTH;
+            Some((
+                name,
+                json!({"address":buffer.addr, "size":buffer.size,
+            "length":bytes.len().min(image_bytes::MAX_LENGTH), "truncated":truncated,
+            "stopped_at_uninitialized_byte": !truncated && bytes.len() < buffer.size,
+            "preview":preview(bytes, image_bytes::MAX_LENGTH)}),
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn memory(run: &SandboxResult<'_>, reg: RegId, name: &str, len: usize, addr_bits: u16) -> Value {
+    let Some(address) =
+        run.state.registers.get(&reg).filter(|bits| bits.width().bits() == addr_bits).map(Bits::low_u64)
+    else {
+        return json!({"register":name, "requested_length":len, "error":"register has no known pointer-width value"});
+    };
+    let Some(first) = run.state.memory.read_memory(address, len) else {
+        return json!({"register":name, "address":address, "requested_length":len, "error":"unmapped guest address"});
+    };
+    let mut additional = Vec::new();
+    let mut read = first.len();
+    // A mapped but empty prefix means the next byte is unknown, not zero.
+    let mut stopped_at_uninitialized_byte = first.is_empty();
+    while read < len && !stopped_at_uninitialized_byte {
+        let Some(next) = address.checked_add(read as u64).and_then(|at| run.state.memory.read_memory(at, len - read))
+        else {
+            break;
+        };
+        if next.is_empty() {
+            stopped_at_uninitialized_byte = true;
+            break;
+        }
+        if additional.is_empty() {
+            additional = Vec::with_capacity(len);
+            additional.extend_from_slice(first);
+        }
+        additional.extend_from_slice(next);
+        read += next.len();
+    }
+    let bytes = if additional.is_empty() { first } else { &additional };
+    json!({"register":name, "address":address, "requested_length":len, "length":bytes.len(),
+        "truncated":bytes.len() < len, "stopped_at_uninitialized_byte":stopped_at_uninitialized_byte,
+        "preview":preview(bytes, len)})
+}
+
+pub(super) fn contracts(guest: &Guest<'_, '_>, config: &SandboxConfig, initial_data: bool) -> Value {
+    json!({"abi":guest.abi.name, "immutable_image_bytes":IMMUTABLE,
+        "relro":matches!(guest.image, Image::Elf(image) if image.eval_relro.is_some())
+            .then_some("assumes dynamic linker enforces eager PT_GNU_RELRO"),
+        "initial_code_bytes":(initial_data && config.has_delay_slots).then_some(INITIAL_CODE),
+        "initial_data_bytes":(initial_data && guest.x86()).then_some(INITIAL),
+        "initial_data_copy_on_write":initial_data && guest.x86(),
+        "assume_default_mxcsr":config.assume_default_mxcsr,
+        "stack_bytes":if config.captured_return.is_some() { 0 } else { config.stack_size },
+        "register_home_bytes":if config.captured_return.is_some() { 0 } else { guest.abi.call_stack_home },
+        "max_call_depth":config.max_call_depth,
+        "undefined_status_is_not_observed":guest.x86(),
+        "max_lifted_functions":MAX_FUNCTIONS, "stop_at":config.stop_at.map(Pc::from),
+        "allocator":config.allocator.as_ref().map(|alloc| json!({"kind":"private-bump", "heap_base":alloc.heap_base,
+            "heap_size":alloc.heap_size, "alloc_entries":alloc.alloc_entries.iter().copied().map(Pc::from).collect::<Vec<_>>(),
+            "free_entries":alloc.free_entries.iter().copied().map(Pc::from).collect::<Vec<_>>()}))})
+}
+
+pub(crate) fn write_json(out: &mut impl Write, value: &Value) -> Result<(), String> {
+    serde_json::to_writer(&mut *out, value).map_err(|err| err.to_string())?;
+    writeln!(out).map_err(|err| err.to_string())
+}
+
+pub(crate) fn write_text(out: &mut impl Write, value: &Value) -> io::Result<()> {
+    if value["source"] == crate::standalone::SOURCE {
+        writeln!(out, "Standalone IR {}", value["function"])?;
+    } else {
+        writeln!(out, "Guest {} entry {}", value["image_sha1"], value["entry"])?;
+    }
+    writeln!(out, "Contracts: {}", value["contracts"])?;
+    if let Some(rows) = value["call_sites"].as_array() {
+        writeln!(
+            out,
+            "forced={} blocking_effects={} call_args_truncated={}",
+            value["forced"], value["blocking_effects"], value["call_args_truncated"]
+        )?;
+        writeln!(out, "Target provenance: {}", value["target_provenance"])?;
+        writeln!(out, "Caller / call PC | verdict | steps | inputs | output registers | buffers | caller provenance")?;
+        for row in rows {
+            writeln!(
+                out,
+                "{} {} / {} | {} | {} | {} | {} | {} | {} call_args_truncated={}",
+                row["caller_name"],
+                row["caller"],
+                row["call_pc"],
+                row["verdict"],
+                row["steps"],
+                row["inputs"],
+                row["output_regs"],
+                row["buffers"],
+                row["caller_provenance"],
+                row["call_args_truncated"]
+            )?;
+        }
+        writeln!(out, "Summary: {}", value["summary"])?;
+    } else {
+        writeln!(out, "{} after {} IR steps", value["verdict"], value["steps"])?;
+        for key in ["inputs", "final_regs", "return_values", "buffers", "inspected_memory", "smt_concretization"] {
+            if !value[key].is_null() {
+                writeln!(out, "{key}: {}", value[key])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn record_overlay(overlay: &mut ir_index::overlay::Overlay, result: &Value) -> Result<bool, String> {
+    use ir_index::overlay::{OverlayProvenance, SiteNote, site_key};
+
+    fn pc(value: &Value) -> Result<Pc, String> {
+        serde_json::from_value(value.clone()).map_err(|e| format!("missing evaluated site coordinate: {e}"))
+    }
+    fn previews(row: &Value) -> impl Iterator<Item = &Value> {
+        row["inspected_memory"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(row["buffers"].as_object().into_iter().flat_map(|buffers| buffers.values()))
+            .map(|observation| &observation["preview"])
+            .filter(|preview| preview["hex"].as_str().is_some_and(|hex| !hex.is_empty()))
+    }
+    fn decoded(preview: &Value) -> Option<&str> {
+        let utf8 = preview["utf8"].as_str();
+        let utf16 = preview["utf16le"].as_str();
+        match (utf8, utf16) {
+            (Some(prefix), Some(wide))
+                if wide.len() > prefix.len()
+                    && wide.starts_with(prefix)
+                    && preview["hex"].as_str().is_some_and(|hex| hex.ends_with("0000")) =>
+            {
+                Some(wide)
+            }
+            _ => utf8.or(utf16),
+        }
+    }
+
+    let mut changed = false;
+    let mut record = |row: &Value, entry: &Value, source: &Value| -> Result<(), String> {
+        if !matches!(row["verdict"]["kind"].as_str(), Some("Returned" | "StoppedAtPc")) {
+            return Ok(());
+        }
+        let mut candidates = previews(row);
+        let Some(first) = candidates.next() else {
+            return Ok(());
+        };
+        let preview =
+            if decoded(first).is_some() { first } else { candidates.find(|p| decoded(p).is_some()).unwrap_or(first) };
+        let key = site_key(pc(entry)?, pc(source)?).to_string();
+        let note = overlay.site_notes.entry(key).or_insert_with(|| SiteNote {
+            provenance: OverlayProvenance::EvaluatedConstant,
+            comment: Some("Observed in a bounded concrete evaluation; not a general claim.".into()),
+            ..Default::default()
+        });
+        note.decoded_string = decoded(preview).map(str::to_owned);
+        note.decoded_utf16le =
+            preview["utf16le"].as_str().filter(|wide| Some(*wide) != note.decoded_string.as_deref()).map(str::to_owned);
+        note.evaluated_bytes_hex = preview["hex"].as_str().map(str::to_owned);
+        note.evaluated_provenance = Some(OverlayProvenance::EvaluatedConstant);
+        changed = true;
+        Ok(())
+    };
+    if let Some(rows) = result["call_sites"].as_array() {
+        for row in rows {
+            record(row, &row["caller"], &row["call_pc"])?;
+        }
+    } else {
+        let entry = &result["entry"];
+        let source = if result["stop_pc"].is_null() { entry } else { &result["stop_pc"] };
+        record(result, entry, source)?;
+    }
+    Ok(changed)
+}
+
+pub(super) struct SingleReport<'a> {
+    pub entry: Address,
+    pub inspections: Vec<(RegDesc, usize)>,
+    pub checked: Option<Value>,
+    pub inline: bool,
+    pub captured: bool,
+    pub include_initial_data: bool,
+    pub supplied_memory: &'a [MemoryRegion],
+}
+
+pub(super) fn single_report(
+    guest: &Guest<'_, '_>,
+    cfg: &SandboxConfig,
+    run: &SandboxResult<'_>,
+    report: SingleReport<'_>,
+) -> Value {
+    let SingleReport { entry, inspections, checked, inline, captured, include_initial_data, supplied_memory } = report;
+    let inputs = json!({"registers":registrations(guest, &cfg.initial_regs), "buffers":cfg.buffers.iter().map(|(_, buffer)| {
+        json!({"name":buffer.name, "size":buffer.size, "initial":preview(&buffer.initial_bytes, image_bytes::MAX_LENGTH),
+            "initial_length":buffer.initial_bytes.len()})
+    }).collect::<Vec<_>>()});
+    let inspected: Vec<_> =
+        inspections.into_iter().map(|(reg, len)| memory(run, reg.id, reg.name, len, cfg.addr_bits)).collect();
+    let mut result = json!({"image_sha1":guest.image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
+        "verdict":guest.verdict(&run.verdict, !captured && !include_initial_data), "final_regs":registrations(guest, &run.state.registers), "buffers":buffers(run),
+        "inspected_memory":inspected, "contracts":contracts(guest, cfg, include_initial_data), "smt_concretization":checked});
+    if !captured && !supplied_memory.is_empty() {
+        result["provenance"] = json!(ANALYST_MEM);
+        result["inputs"]["memory"] = json!(
+            supplied_memory
+                .iter()
+                .map(|r| json!({
+                    "address":r.start, "size":r.bytes.len(), "writable":r.writable,
+                    "initial":preview(&r.bytes, image_bytes::MAX_LENGTH)
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    if inline {
+        result["source"] = json!("image-backed-ir");
+        result["inputs"]["read_input"] =
+            json!(cfg.inputs.iter().map(|(id, bits)| (id, bits_text(bits))).collect::<BTreeMap<_, _>>());
+    }
+    // The stopping address is reported only when execution reached it.
+    if run.verdict == Verdict::StoppedAtPc {
+        result["stop_pc"] = json!(cfg.stop_at.map(Pc::from));
+    }
+    result
+}

@@ -1,0 +1,238 @@
+use super::*;
+
+impl ValidatedSnapshot {
+    pub(crate) fn evaluate(
+        self,
+        image: &Image,
+        index: Option<&mut WorkspaceSession>,
+        trace: &ir_index::trace::Trace,
+    ) -> Result<Value, String> {
+        let Self { id, entry_override, single } = self;
+        trace.check_image(image.digest())?;
+        if let Some(index) = &index {
+            trace.check_image(&index.header().semantic_contract.sha1)?;
+        }
+        if trace.image_base != crate::trace_audit::image_base(image) || trace.module_base != trace.image_base {
+            return Err(format!(
+                "snapshot runtime base {:#x} does not match guest image base {:#x}",
+                trace.module_base,
+                crate::trace_audit::image_base(image)
+            ));
+        }
+        let capture = trace.snapshots.get(&id).ok_or_else(|| format!("unknown trace snapshot id {id:?}"))?;
+        let mut result = single_run(
+            image,
+            index,
+            single,
+            RunOptions { captured: Some((capture, entry_override)), ..Default::default() },
+        )?;
+        result["snapshot_id"] = json!(id);
+        result["provenance"] = json!(ir_index::trace::PROVENANCE);
+        Ok(result)
+    }
+}
+
+pub(super) fn check_captured_code(regions: &[MemoryRegion], pc: u64, code: &[u8], label: &str) -> Result<(), String> {
+    let end = pc.checked_add(code.len() as u64).ok_or("executable code range overflows")?;
+    let first = regions.partition_point(|r| r.start + r.bytes.len() as u64 <= pc);
+    for region in regions[first..].iter().take_while(|r| r.start < end) {
+        let start = region.start.max(pc);
+        let stop = (region.start + region.bytes.len() as u64).min(end);
+        let offset = (start - region.start) as usize;
+        let code_offset = (start - pc) as usize;
+        let len = (stop - start) as usize;
+        if region.writable || region.bytes[offset..offset + len] != code[code_offset..code_offset + len] {
+            let source = if region.name == ANALYST_MEM { "--mem" } else { "snapshot memory" };
+            return Err(format!(
+                "{source} overlaps {label}executable code at {start:#x} with writable or modified bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_image_code(image: &Image, regions: &[MemoryRegion]) -> Result<(), String> {
+    let check = |pc, bytes| check_captured_code(regions, pc, bytes, "");
+    match image {
+        Image::Elf(image) => {
+            for (pc, bytes) in image.executable_bytes() {
+                check(pc, bytes)?;
+            }
+        }
+        Image::Pe(image) => {
+            for (pc, bytes) in image.executable_bytes() {
+                check(pc, bytes)?;
+            }
+        }
+        Image::Real { bytes, .. } => check(gba_image::ROM, bytes)?,
+        // Mutable boot RAM is checked against admitted and resolved windows.
+        Image::N64 { .. } => {}
+    }
+    Ok(())
+}
+
+// The boot payload is mutable and can contain data between functions. Walk
+// only admitted roots and static transfers, including call continuations and
+// delay slots. The resolver checks dynamically discovered windows separately.
+pub(super) fn check_boot_code(
+    image: &crate::n64::image::Image,
+    entry: Address,
+    index: Option<&mut WorkspaceSession>,
+    regions: &[MemoryRegion],
+) -> Result<(), String> {
+    let payload = image.kernel_range();
+    let overlap = |start, end| {
+        let first = regions.partition_point(|r| r.start + r.bytes.len() as u64 <= start);
+        regions.get(first).filter(|r| r.start < end).map(|r| r.start.max(start))
+    };
+    if overlap(payload.start, payload.end).is_none() {
+        return Ok(());
+    }
+    let mut pending = vec![image.entry, entry];
+    if let Some(index) = index {
+        let contract = &index.header().semantic_contract;
+        for &(start, end) in &contract.code_ranges {
+            if let Some(pc) = overlap(start, end) {
+                return Err(format!("--mem overlaps N64 executable code at {pc:#x}"));
+            }
+        }
+        for &(start, end) in &contract.boot_rodata {
+            if let Some(pc) = overlap(start, end) {
+                return Err(format!("--mem overlaps immutable boot data at {pc:#x}"));
+            }
+        }
+        for row in &index.report_snapshot()?.functions {
+            pending.push(row.entry.into());
+            pending.extend(row.calls.iter().map(|edge| Address::from(edge.target)));
+            pending.extend(
+                row.indirect_sites.iter().flatten().flat_map(|site| site.targets.iter().copied().map(Address::from)),
+            );
+        }
+    }
+    let mut visited = vec![false; ((payload.end - payload.start) as usize).div_ceil(4)];
+    while let Some(at) = pending.pop() {
+        if at.context != image.entry.context || !payload.contains(&at.pc) || !at.pc.is_multiple_of(4) {
+            continue;
+        }
+        if std::mem::replace(&mut visited[((at.pc - payload.start) / 4) as usize], true) {
+            continue;
+        }
+        let unit = image.decode(at, None).ok().flatten();
+        let end = at.pc + unit.as_ref().map_or(4, |u| u.len as u64);
+        if let Some(pc) = overlap(at.pc, end) {
+            return Err(format!("--mem overlaps N64 executable code at {pc:#x}"));
+        }
+        let Some(unit) = unit else {
+            continue;
+        };
+        if let Some(call) = unit.exits.direct_call() {
+            pending.push(call.target);
+        }
+        if let Some((_, resume)) = unit.exits.call_site() {
+            pending.push(resume);
+        }
+        let (_, exits) = ir_passes::cfg::window_exits(at, &unit)?;
+        pending.extend(exits.into_iter().map(|(_, target)| target));
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_capture(
+    guest: &Guest<'_, '_>,
+    cfg: &mut SandboxConfig,
+    capture: &ir_index::trace::Snapshot,
+) -> Result<usize, String> {
+    let mut regs = BTreeSet::new();
+    for (name, value) in &capture.regs {
+        let reg = guest.register(name)?;
+        if !regs.insert(reg.id) {
+            return Err(format!("duplicate architectural capture register {}", reg.name));
+        }
+        if Some(reg.id) != cfg.pc_reg {
+            cfg.initial_regs.insert(reg.id, Bits::parse(reg.width, value)?);
+        }
+    }
+    cfg.captured_return = Some(guest.captured_pc(captured_return(cfg, capture)?)?);
+    install_capture(cfg, capture)
+}
+
+fn captured_return(cfg: &SandboxConfig, capture: &ir_index::trace::Snapshot) -> Result<u64, &'static str> {
+    let word =
+        |reg| cfg.initial_regs.get(&reg).ok_or("missing captured stack pointer or link register").map(Bits::low_u64);
+    let mut addr = word(cfg.sp_reg)?;
+    if let Some(link) = cfg.link_reg {
+        return word(link);
+    }
+    let mut bytes = [0; 8];
+    let width = usize::from(cfg.addr_bits / 8);
+    // The native return slot must come from the snapshot, not an image span.
+    for byte in &mut bytes[..width] {
+        let i = capture.memory.partition_point(|r| r.addr <= addr);
+        *byte = i
+            .checked_sub(1)
+            .and_then(|i| {
+                let region = &capture.memory[i];
+                region.bytes.get(usize::try_from(addr - region.addr).ok()?)
+            })
+            .copied()
+            .ok_or("captured return slot is unmapped")?;
+        addr = addr.checked_add(1).ok_or("captured return slot overflows")?;
+    }
+    Ok(match cfg.endian {
+        Endian::Little => u64::from_le_bytes(bytes),
+        Endian::Big => u64::from_be_bytes(bytes) >> (64 - cfg.addr_bits),
+    })
+}
+
+fn install_capture(cfg: &mut SandboxConfig, capture: &ir_index::trace::Snapshot) -> Result<usize, String> {
+    let mut image_only = Vec::new();
+    for mut image in std::mem::take(&mut cfg.regions) {
+        let base = image.start;
+        let end = base + image.bytes.len() as u64;
+        let first = capture.memory.partition_point(|r| r.addr + r.bytes.len() as u64 <= base);
+        let mut cursor = base;
+        for region in capture.memory[first..].iter().take_while(|r| r.addr < end) {
+            let start = region.addr.max(base);
+            let past = end.min(region.addr + region.bytes.len() as u64);
+            if region.writable
+                || region.bytes[(start - region.addr) as usize..(past - region.addr) as usize]
+                    != image.bytes[(start - base) as usize..(past - base) as usize]
+            {
+                return Err(format!(
+                    "snapshot memory overlaps immutable image at {start:#x} with writable or modified bytes"
+                ));
+            }
+            if cursor < start {
+                image_only.push(MemoryRegion {
+                    start: cursor,
+                    bytes: image.bytes[(cursor - base) as usize..(start - base) as usize].to_vec(),
+                    writable: image.writable,
+                    name: image.name.clone(),
+                });
+            }
+            cursor = past;
+        }
+        if cursor < end {
+            if cursor != base {
+                image.bytes.drain(..(cursor - base) as usize);
+                image.start = cursor;
+            }
+            image_only.push(image);
+        }
+    }
+    cfg.regions = image_only;
+    let first = cfg.regions.len();
+    let mut remaining = MAX_MAPPED_BYTES - cfg.regions.iter().map(|r| r.bytes.len()).sum::<usize>();
+    for region in &capture.memory {
+        remaining =
+            remaining.checked_sub(region.bytes.len()).ok_or("snapshot and image exceed the 128 MiB eval cap")?;
+        // Matching immutable bytes were removed above, not overridden.
+        cfg.regions.push(MemoryRegion {
+            start: region.addr,
+            bytes: region.bytes.clone(),
+            writable: region.writable,
+            name: "captured-memory".into(),
+        });
+    }
+    Ok(first)
+}

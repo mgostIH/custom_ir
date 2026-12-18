@@ -1,7 +1,8 @@
 //! Tool metadata and input schemas, in protocol publication order.
 use serde_json::{Value, json};
 use crate::{audit, challenge, eval, image_bytes::{self, SELECTOR_BYTES}, inspect::slice_view, learn, standalone};
-use super::{check::{MAX_CHECK_STEPS, MAX_INLINE_DEPTH}, grouped_options, has_index_metadata, option_field, overlay};
+use crate::check::{DEFAULT_REPLAY_STEPS, MAX_INLINE_DEPTH};
+use super::{grouped_options, has_index_metadata, option_field, overlay};
 use super::query::{MAX_HOPS, MAX_LANDMARKS, QUERY_OPTIONS};
 
 pub(super) fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -195,9 +196,9 @@ pub(super) fn tools(writable: bool, indexed: bool, live_runtime: bool) -> Value 
         ("check_depends_on", "Check dependence: query is BLOCK:OPERAND:INPUT."),
     ] {
         let mut check = proof_tool(name, &format!("{description} Alternatively pass inline IR instead of a function selector."),
-            json!({"ir": ir, "query": string, "block": string,
+            json!({"ir": ir, "query": string,
             "format": format, "require_reachable": boolean,
-            "max_steps": count(MAX_CHECK_STEPS),
+            "max_steps": count(DEFAULT_REPLAY_STEPS),
             "inline_depth": {"type": "integer", "minimum": 0, "maximum": MAX_INLINE_DEPTH},
             "private_stack": boolean, "ram": boolean,
             "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
@@ -210,6 +211,8 @@ pub(super) fn tools(writable: bool, indexed: bool, live_runtime: bool) -> Value 
         if name == "check_reach" {
             check["inputSchema"]["properties"]["emit_seed"] = json!({"type":"boolean",
                 "description":"Include a replayed guest witness seed inline (JSON output only)."});
+        } else {
+            check["inputSchema"]["properties"]["block"] = string.clone();
         }
         if name != "check_depends_on" {
             check["inputSchema"]["properties"]["synthesize"] = json!({"type":"boolean",

@@ -33,8 +33,6 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("learn", "scaffold_machine", "scaffold index"),
     ("check", "check_reach check_bounds check_assert check_depends_on", "elf pe real n64 base checkout project callee-summary emit-ir tactic-telemetry"),
     ("check", "check_reach check_bounds", "index"),
-    // Synthesis is meaningful only on assertion, reach and bounds queries.
-    ("check", "check_depends_on", "synthesize"),
     ("check", "", "sink"),
     ("compare", "compare_functions", "left-elf right-elf left-pe right-pe left-symbol right-symbol left-entry right-entry left-base right-base"),
 ];
@@ -246,6 +244,10 @@ fn every_cli_analysis_flag_has_a_live_schema_or_a_current_exception() {
         .map(|t| (t["name"].as_str().expect("name"), &t["inputSchema"]["properties"])).collect();
     assert_eq!(tools["index_stats"]["format"]["enum"], json!(["text","json"]));
     assert_eq!(tools["index_stats"]["format"]["default"], "text");
+    assert!(tools["check_reach"].get("block").is_none());
+    for name in ["check_bounds", "check_assert", "check_depends_on"] {
+        assert_eq!(tools[name]["block"]["type"], "string");
+    }
     let memory = &tools["eval_function"]["memory"];
     assert_eq!(memory["type"], "array");
     assert_eq!(memory["items"]["type"], "string");

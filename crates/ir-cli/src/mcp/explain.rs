@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use crate::format::TextFormat as Format;
 use crate::{challenge, check::BoundOptions, why};
-use super::check::bounded_proof_limits;
+use crate::check::{ProofPolicy, validate_limits};
 use super::{InvalidParams, ToolContext, ToolResult, invalid, parse, present_number, present_string, selector};
 
 #[derive(Deserialize)]
@@ -41,14 +41,16 @@ struct Challenge {
 impl Challenge {
     fn limits(&self) -> Result<ir_sat::path::Limits, InvalidParams> {
         let defaults = ir_sat::path::Limits::default();
-        bounded_proof_limits(ir_sat::path::Limits {
+        let limits = ir_sat::path::Limits {
             max_blocks: self.max_blocks.unwrap_or(defaults.max_blocks),
             max_ops: self.max_ops.unwrap_or(defaults.max_ops),
             max_gates: self.max_gates.unwrap_or(defaults.max_gates),
             max_calls: self.max_calls.unwrap_or(defaults.max_calls),
             max_ticks: self.max_ticks.unwrap_or(defaults.max_ticks),
             max_table_cells: self.max_table_bytes.unwrap_or(defaults.max_table_cells),
-        })
+        };
+        validate_limits(limits, ProofPolicy::Bounded).map_err(invalid)?;
+        Ok(limits)
     }
 }
 

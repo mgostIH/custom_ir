@@ -271,13 +271,6 @@ pub(super) fn project_entry(name: &str, project: Option<&Project>) -> Result<ir_
     ir_index::GuestCodePc::resolve(&O32, ir_index::overlay::PcSelector { pc: root.pc, context: Some(root.context.0) })
 }
 
-pub(crate) fn check_root(path: &std::path::Path, at: ir_index::GuestCodePc, project: Option<&std::path::Path>, aligned: bool, limits: Limits)
-    -> Result<CheckRoot, String> {
-    let image = image::Image::read(path)?;
-    let project = project.map(Project::load).transpose()?;
-    check_loaded_root(&image, at, project.as_ref(), aligned, limits, false, None)
-}
-
 pub(crate) fn check_loaded_root(
     image: &image::Image, at: ir_index::GuestCodePc, project: Option<&Project>, aligned: bool, limits: Limits, phase: bool,
     audit: Option<&crate::image_bytes::VerifiedBoot<'_>>,
@@ -1118,10 +1111,11 @@ mod tests {
         let scratch = Scratch::new()?;
         let path = scratch.0.join("oversized.n64");
         fs::File::create(&path)?.set_len(64 * 1024 * 1024 + 4)?;
-        let err = cli(&["--n64", path.to_str().ok_or("non-UTF8 scratch path")?])
-            .expect_err("oversized ROM must be rejected").to_string();
+        let path = path.to_str().ok_or("non-UTF8 scratch path")?;
+        let err = cli(&["--n64", path]).expect_err("oversized ROM must be rejected").to_string();
         assert!(err.contains("oversized.n64") && err.contains("byte limit"), "{err}");
-        let err = check_root(&path, address("80000400")?, None, false, Limits::default()).expect_err("oversized check ROM must be rejected");
+        let err = crate::check::run_to(&["--n64", path, "--entry", "80000400", "--reach", "bb0"], &mut Vec::new())
+            .expect_err("oversized check ROM must be rejected");
         assert!(err.contains("oversized.n64") && err.contains("byte limit"), "{err}");
         Ok(())
     }

@@ -1,6 +1,6 @@
 use super::*;
 
-use ir_core::{ast::{Function, Op, Width}, text::Names};
+use ir_core::{ast::{Function, Op, Width}, provenance::{Bundle, Provenance, SourceInst}, text::Names};
 use serde::de::value::{BorrowedStrDeserializer, Error as DeError};
 
 use crate::{format::TextFormat, learn::wire::Abi as GuestAbi, standalone};
@@ -71,9 +71,9 @@ pub(super) struct ImageIr<'a> {
 }
 
 pub(super) fn image_eval(image: &Image, text: &str, inputs: BTreeMap<u32, Literal>, opts: SingleOptions) -> Result<Value, String> {
-    opts.validate()?;
+    let opts = opts.validate()?;
     if inputs.len() > MAX_REGS { return Err("too many read_input bindings".into()); }
-    single_run(image, None, &opts, RunOptions { inline: Some(ImageIr { text, inputs }), ..Default::default() })
+    single_run(image, None, opts, RunOptions { inline: Some(ImageIr { text, inputs }), ..Default::default() })
 }
 
 impl ImageIr<'_> {
@@ -162,42 +162,14 @@ fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term
 }
 
 fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, entry: Address)
-    -> Result<ir_core::provenance::Provenance, String>
+    -> Result<Provenance, String>
 {
-    use ir_core::provenance::{Provenance, SourceInst};
     let mut provenance = Provenance::new();
     let spans = std::cell::LazyCell::new(|| concrete_readonly(guest.image));
     let image = std::cell::LazyCell::new(|| ir_passes::ReadOnlyImage::new(&spans));
     let tails = std::cell::LazyCell::new(|| resolved_tails(guest, entry, &spans));
-    let address = |text: &str| -> Result<Address, String> {
-        let (pc, context) = text.split_once("/ctx").ok_or("missing site context")?;
-        let at = Address { pc: u64::from_str_radix(pc, 16).map_err(|_| "invalid site PC")?,
-            context: ir_core::ast::ContextId(context.parse().map_err(|_| "invalid site context")?) };
-        if !valid_address(guest, at) { return Err("invalid site PC/context".into()); }
-        Ok(at)
-    };
     for line in text.lines() {
-        if let Some((kind, line)) = line.strip_prefix("// ").and_then(|s| s.split_once("-site bb"))
-            && matches!(kind, "mem" | "input" | "fp" | "device" | "barrier" | "trap" | "reg" | "havoc"
-                | "indirect" | "branch" | "return" | "use")
-        {
-            let (location, pc) = line.split_once(" 0x").ok_or("invalid diagnostic site metadata")?;
-            let (block, index) = location.split_once(':').map_or((location, None), |(b, n)| (b, Some(n)));
-            let block = BlockId(block.parse().map_err(|_| "invalid diagnostic site block")?);
-            let body = function.blocks.get(block.0 as usize).ok_or("missing diagnostic site block")?;
-            let site = if let Some(index) = index {
-                let index: usize = index.parse().map_err(|_| "invalid diagnostic site index")?;
-                let op = &body.insts.get(index).ok_or("missing diagnostic site instruction")?.op;
-                if crate::emit::diagnostic_kind(op) != Some(kind) {
-                    return Err("diagnostic site does not match the operation".into());
-                }
-                IrSite::Inst(block, index)
-            } else if crate::emit::diagnostic_term(&body.term) == Some(kind) {
-                IrSite::Term(block)
-            } else { return Err("invalid diagnostic terminator site".into()); };
-            // Diagnostic attribution only. No instruction bytes or transfer
-            // authority are inferred from this comment.
-            let point = SourceInst { address: address(pc)?, bytes: Box::default() };
+        if let Some((site, point)) = diagnostic_source(guest, function, line)? {
             if provenance.insert(site, [point].into()).is_some() {
                 return Err("duplicate diagnostic site".into());
             }
@@ -206,32 +178,14 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
         let Some(line) = line.strip_prefix("// call-site bb") else { continue };
         let (index, pc) = line.split_once(" 0x").ok_or("invalid call-site metadata")?;
         let block = BlockId(index.parse().map_err(|_| "invalid call-site block")?);
-        let at = address(pc)?;
+        let at = provenance_address(guest, pc)?;
         let Some(term @ Term::Call { continuation, .. }) = function.blocks.get(block.0 as usize).map(|b| &b.term)
             else { return Err("invalid call-site block".into()) };
         if provenance.contains_key(&IrSite::Term(block)) { return Err("duplicate call-site block".into()); }
         let mut unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
             |_, _| Err("call-site overlaps unverified loader bytes".into()))?.ok_or("unavailable call site")?;
         let bundle = if let Some((site, resume)) = unit.exits.call_site() {
-            let bundle = unit.provenance.get(&IrSite::Term(site)).ok_or("missing machine call provenance")?;
-            // Paired instructions already carry a multi-part bundle. A
-            // delayed transfer labels slot effects separately, so include
-            // their decoded source in the fallthrough witness as well.
-            let parts = if matches!(guest.image, Image::N64 { .. }) {
-                let [branch] = bundle.as_ref() else { return Err("invalid delayed call bundle".into()) };
-                let slot = at.pc.checked_add(4).ok_or("call-site offset overflows")?;
-                let point = unit.provenance.values().flat_map(|b| b.iter())
-                    .find(|s| s.address == Address { pc: slot, ..at }).ok_or("missing decoded delay slot")?;
-                [branch.clone(), point.clone()].into()
-            } else { bundle.clone() };
-            if resume.context != at.context || at.pc.checked_add(unit.len as u64) != Some(resume.pc)
-                || parts.iter().try_fold(at, |pc, s| {
-                    if pc != s.address || s.bytes.is_empty() { return None; }
-                    Some(Address { pc: pc.pc.checked_add(s.bytes.len() as u64)?, ..pc })
-                }) != Some(resume)
-            {
-                return Err("call-site fallthrough differs from decoded resume".into());
-            }
+            let parts = call_fallthrough(&unit, site, at, resume, matches!(guest.image, Image::N64 { .. }))?;
             // Metadata describes the taken exit even for a statically
             // false conditional link. Check its original terminator survives.
             if unit.function.blocks.len() > 1 {
@@ -264,6 +218,75 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
     Ok(provenance)
 }
 
+fn provenance_address(guest: &Guest<'_, '_>, text: &str) -> Result<Address, String> {
+    let (pc, context) = text.split_once("/ctx").ok_or("missing site context")?;
+    let at = Address {
+        pc: u64::from_str_radix(pc, 16).map_err(|_| "invalid site PC")?,
+        context: ir_core::ast::ContextId(context.parse().map_err(|_| "invalid site context")?),
+    };
+    if !valid_address(guest, at) {
+        return Err("invalid site PC/context".into());
+    }
+    Ok(at)
+}
+
+fn diagnostic_source(guest: &Guest<'_, '_>, function: &Function, line: &str)
+    -> Result<Option<(IrSite, SourceInst)>, String>
+{
+    let Some((kind, metadata)) = line.strip_prefix("// ").and_then(|s| s.split_once("-site bb")) else {
+        return Ok(None);
+    };
+    if !matches!(kind, "mem" | "input" | "fp" | "device" | "barrier" | "trap" | "reg" | "havoc" | "indirect" | "branch" | "return" | "use") {
+        return Ok(None);
+    }
+    let (location, pc) = metadata.split_once(" 0x").ok_or("invalid diagnostic site metadata")?;
+    let (block, index) = location.split_once(':').map_or((location, None), |(b, n)| (b, Some(n)));
+    let block = BlockId(block.parse().map_err(|_| "invalid diagnostic site block")?);
+    let body = function.blocks.get(block.0 as usize).ok_or("missing diagnostic site block")?;
+    let site = if let Some(index) = index {
+        let index = index.parse::<usize>().map_err(|_| "invalid diagnostic site index")?;
+        let op = &body.insts.get(index).ok_or("missing diagnostic site instruction")?.op;
+        if crate::emit::diagnostic_kind(op) != Some(kind) {
+            return Err("diagnostic site does not match the operation".into());
+        }
+        IrSite::Inst(block, index)
+    } else if crate::emit::diagnostic_term(&body.term) == Some(kind) {
+        IrSite::Term(block)
+    } else {
+        return Err("invalid diagnostic terminator site".into());
+    };
+    // These comments provide attribution, not machine bytes or transfer authority.
+    let point = SourceInst { address: provenance_address(guest, pc)?, bytes: Box::default() };
+    Ok(Some((site, point)))
+}
+
+fn call_fallthrough(unit: &Lifted, site: BlockId, at: Address, resume: Address, delay_slot: bool)
+    -> Result<Bundle, String>
+{
+    let bundle = unit.provenance.get(&IrSite::Term(site)).ok_or("missing machine call provenance")?;
+    // Delayed transfers label slot effects separately. Include the slot in
+    // the fallthrough witness, just as a paired instruction includes both parts.
+    let parts = if delay_slot {
+        let [branch] = bundle.as_ref() else { return Err("invalid delayed call bundle".into()) };
+        let slot = at.pc.checked_add(4).ok_or("call-site offset overflows")?;
+        let point = unit.provenance.values().flat_map(|b| b.iter())
+            .find(|s| s.address == Address { pc: slot, ..at }).ok_or("missing decoded delay slot")?;
+        [branch.clone(), point.clone()].into()
+    } else {
+        bundle.clone()
+    };
+    let end = parts.iter().try_fold(at, |pc, source| {
+        if pc != source.address || source.bytes.is_empty() {
+            return None;
+        }
+        Some(Address { pc: pc.pc.checked_add(source.bytes.len() as u64)?, ..pc })
+    });
+    if resume.context != at.context || at.pc.checked_add(unit.len as u64) != Some(resume.pc) || end != Some(resume) {
+        return Err("call-site fallthrough differs from decoded resume".into());
+    }
+    Ok(parts)
+}
+
 pub(super) fn parse_abi(text: &str) -> Result<GuestAbi, String> {
     GuestAbi::deserialize(BorrowedStrDeserializer::<DeError>::new(text))
         .map_err(|_| "--abi expects sysv, win64, o32 or aapcs".into())
@@ -273,7 +296,7 @@ pub(super) fn evaluate(input: &(Function, Names), abi: Option<GuestAbi>, args: &
     if args.len() > MAX_REGS { return Err(format!("at most {MAX_REGS} standalone arguments are allowed")); }
     if opts.regs.len() + opts.buffers.len() > MAX_REGS { return Err(format!("at most {MAX_REGS} combined register bindings are allowed")); }
     opts.entry = Literal::Number(0);
-    opts.validate()?;
+    let ValidatedSingle { options: opts, .. } = opts.validate()?;
     let (f, names) = input;
     const MAX_RETURNS: usize = 64;
     const MAX_RETURN_BITS: usize = 65_536;

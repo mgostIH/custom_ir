@@ -32,14 +32,13 @@ pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_
             }
         }
         "eval_function" => {
-            let request: eval::SingleOptions = parse(arguments)?;
-            request.validate().map_err(invalid)?;
+            let request = parse::<eval::SingleOptions>(arguments)?.validate().map_err(invalid)?;
             image.ok_or_else(|| "no guest image was bound at MCP startup".into())
-                .and_then(|image| eval::single(image, active.as_mut().map(|active| &mut active.session), &request))
+                .and_then(|image| request.evaluate(image, active.as_mut().map(|active| &mut active.session)))
                 .and_then(|result| eval::write_json(out, &result))
         }
         "eval_snapshot" => {
-            let request: eval::SnapshotOptions = parse(arguments)?;
+            let request = parse::<eval::SnapshotOptions>(arguments)?.validate().map_err(invalid)?;
             match (image, *trace) {
                 (Some(image), Some(trace)) => request.evaluate(image, active.as_mut().map(|a| &mut a.session), trace.trace)
                     .and_then(|result| eval::write_json(out, &result)),
@@ -47,11 +46,10 @@ pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_
             }
         }
         "eval_call_sites" => {
-            let request: eval::BatchOptions = parse(arguments)?;
-            request.validate().map_err(invalid)?;
+            let request = parse::<eval::BatchOptions>(arguments)?.validate().map_err(invalid)?;
             image.ok_or_else(|| "no guest image was bound at MCP startup".into())
                 .and_then(|image| with_active(active, |active| {
-                    let result = eval::batch(image, &mut active.session, &request)?;
+                    let result = request.evaluate(image, &mut active.session)?;
                     eval::write_json(out, &result)
                 }))
         }

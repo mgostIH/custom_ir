@@ -393,6 +393,7 @@ fn compare_inline_matches_cli_bytes_and_refuses_paths() {
         (a, "--bounds", "return:%y", "bounds", 0, "Agreement"),
         (&b, "--bounds", "return:%y", "bounds", 1, "DifferentBounds"),
         (a, "--assert", "return:%missing", "assert", 2, "Unknown"),
+        (a, "--bounds", "bb0", "bounds", 2, "Unknown"),
     ] {
         fs::write(&right, rhs).expect("right");
         for format in ["json", "text"] {
@@ -404,6 +405,14 @@ fn compare_inline_matches_cli_bytes_and_refuses_paths() {
             if format == "json" {
                 let report: Value = serde_json::from_slice(&cli.stdout).expect("comparison");
                 assert_eq!(report["verdict"], verdict, "{report}");
+                if value == "bb0" {
+                    assert_eq!(report["contract"]["query"], "--bounds", "{report}");
+                    assert_eq!(report["contract"]["expression"], "bb0", "{report}");
+                    for side in ["left", "right"] {
+                        assert_eq!(report[side]["verdict"], "error", "{report}");
+                        assert!(report[side]["error"].as_str().is_some_and(|s| s.contains("BLOCK")), "{report}");
+                    }
+                }
             }
         }
     }
@@ -805,6 +814,19 @@ fn check_tools_export_ir_and_smt_prune_in_one_session() {
     client.finish();
 
     let mut no_image = Client::start(&[]);
+    for (name, args, expected) in [
+        ("eval_snapshot", json!({"snapshot_id":"entry","max_steps":0}), "max_steps"),
+        ("eval_function", json!({"entry":"callee","memory":["2000=az"]}), "--mem bytes"),
+    ] {
+        let response = no_image.request("tools/call", json!({"name":name,"arguments":args}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(response.to_string().contains(expected), "{response}");
+    }
+    let missing = no_image.tool("eval_snapshot", json!({"snapshot_id":"entry"}), true);
+    assert!(output(&missing).contains("no trace and guest image"), "{missing}");
+    let snapshot = eval_elf::invoke(&["eval","--snapshot","missing","--snapshot-id","entry","--max-steps","0"]);
+    assert!(!snapshot.status.success(), "{snapshot:?}");
+    assert!(String::from_utf8_lossy(&snapshot.stderr).contains("max_steps must be"), "{snapshot:?}");
     let error = no_image.tool("check_reach", json!({"target":"masked_result","query":"bb0"}), true);
     assert!(output(&error).contains("no guest image was bound at MCP startup"));
     no_image.finish();
@@ -2182,10 +2204,20 @@ fn eval_function_accepts_only_bounded_inline_guest_bytes() {
     let parsed: Value = serde_json::from_str(output(&body)).expect("seeded eval");
     assert_eq!(parsed["final_regs"]["r0"], "0x2a");
     assert_eq!(parsed["inspected_memory"][0]["preview"]["hex"], "2a000000");
+    let invalid_memory = |client: &mut Client, regions, reason| {
+        let response = client.request("tools/call", json!({"name":"eval_function","arguments":request(regions)}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(response["error"]["message"].as_str().is_some_and(|message| message.contains(reason)), "{response}");
+    };
     for (regions, reason) in [
         (json!(["file.bin"]), "ADDR=HEX"), (json!(["1000="]), "nonempty"),
         (json!(["0x+10=ff"]), "hexadecimal guest address"), (json!(["1000=aa1"]), "byte pairs"),
-        (json!(["1000=zz"]), "byte pairs"), (json!(["08000100=aa"]), "executable code"),
+        (json!(["1000=zz"]), "byte pairs"),
+    ] {
+        invalid_memory(&mut client, regions, reason);
+    }
+    for (regions, reason) in [
+        (json!(["08000100=aa"]), "executable code"),
         (json!(["1000=aa","1000=aa"]), "overlapping"), (json!(["1000=aabb","0x1001=ff"]), "overlapping"),
     ] {
         let failure = client.tool("eval_function", request(regions), true);
@@ -2202,8 +2234,7 @@ fn eval_function_accepts_only_bounded_inline_guest_bytes() {
     assert_eq!(failure["error"]["code"], -32700, "{failure}");
     assert!(failure["id"].is_null());
     let full = format!("02000000={}", "00".repeat(1 << 20));
-    let failure = client.tool("eval_function", request(json!([full, "03000000=00"])), true);
-    assert!(output(&failure).contains("1 MiB"), "{failure}");
+    invalid_memory(&mut client, json!([full, "03000000=00"]), "1 MiB");
     let body = client.tool("eval_function", request(json!([full])), false);
     let parsed: Value = serde_json::from_str(output(&body)).expect("maximum mapping");
     assert_eq!(parsed["inputs"]["memory"][0]["size"], 1 << 20);
@@ -4023,6 +4054,11 @@ fn bound_object_queries_resolve_project_aliases_like_cli() {
     }
     client.finish();
     let mut client = Client::start(&["--index",path,"--project",project]);
+    let seed = client.request("tools/call", json!({
+        "name":"check_reach","arguments":{"target":"ProjectAlias","query":"bb0","emit_seed":true}
+    }));
+    assert_eq!(seed["error"]["code"], -32602, "{seed}");
+    assert!(seed.to_string().contains("project or summary overrides"), "{seed}");
     let cli = cli_output(&["query",path,"--project",project,"--list-functions","--format","json"]);
     let address = format!("{:#x}", project_only.1);
     let missing = cli_output(&["query",path,"--project",project,"--address",&address]);
@@ -4498,6 +4534,33 @@ fn invalid_queries_preserve_cli_output_and_are_marked_as_errors() {
     fs::write(&elf_path, eval_elf::image()).expect("ELF fixture");
     let elf = path_text(&elf_path);
     let mut mcp = Client::start(&["--elf", elf]);
+    for (args, expected) in [
+        (json!({"target":"masked_result","query":"bb0","max_steps":0}), "max_steps"),
+        (json!({"query":"bb0"}), "target or selector"),
+        (json!({"ir":ir,"query":"bb0","assume_aligned_loads":true}), "requires an N64 image"),
+    ] {
+        let response = mcp.request("tools/call", json!({"name":"check_bounds","arguments":args}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(response.to_string().contains(expected), "{response}");
+    }
+    let body = mcp.tool("check_reach", json!({"target":"masked_result","query":"bb0","assume_aligned_loads":true}), true);
+    let report: Value = serde_json::from_str(output(&body)).expect("structured compatibility error");
+    assert_eq!(report["verdict"], "error", "{report}");
+    assert!(report["error"].as_str().is_some_and(|reason| reason.contains("requires an N64 image")), "{report}");
+
+    for (flags, expected) in [
+        (&["--project", "missing"][..], "--project cannot be combined with --ir"),
+        (&["--max-calls", "0", "--max-calls", "1"][..], "--max-calls must be positive"),
+    ] {
+        let args = [&["--ir", path_text(&ir_path), "--reach", "bb0", "--format", "json"][..], flags].concat();
+        let cli = eval_elf::invoke(&[&["check"][..], args.as_slice()].concat());
+        assert_eq!(cli.status.code(), Some(2), "{cli:?}");
+        let report: Value = serde_json::from_slice(&cli.stdout).expect("structured argument error");
+        assert_eq!(report["arguments"], json!(args), "{report}");
+        assert!(report["error"].as_str().is_some_and(|reason| reason.contains(expected)), "{report}");
+    }
+    let zero_depth = eval_elf::invoke(&["check","--ir",path_text(&ir_path),"--reach","bb0","--inline-depth","0"]);
+    assert!(zero_depth.status.success(), "{zero_depth:?}");
     for format in ["text", "json"] {
         for (flag, tool, query, error) in [
             ("--assert", "check_assert", "bb31:%x == 0", "block 31 does not exist"),
