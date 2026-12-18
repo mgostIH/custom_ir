@@ -9,6 +9,38 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 45 freeze and live certification
+
+Frozen Rust commit on `master`: `7009c23cf84568214d1d11c85aa2282df38f2476`.
+Release `custom-ir` SHA-256:
+`8465271627f9b5fc51a8a71beb7a086ad158fcd845eecb3a67541063591946bf`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+**Schema V27** (`CURRENT_SCHEMA_VERSION = 27`) and **QIDX v10** (`IRQIDX\x0a\0`)
+strictly frozen (zero wire-format churn, **21/21 V27 indexes 100% bit-for-bit
+identical** to Round 44 `3f72459`, zero new external crates, zero new Rust `unsafe`).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round45-7009c23-evidence.tar.gz`
+(9,196,494 bytes; SHA-256
+`2b1c1e9ee6b68dd2171535c74675122a3ac72bc5d1451c49d3a6a5b807f55699`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+20 files (all 14 approved non-PE `j1` indexes — 11 baseline + `dyn_{easy,medium,hard}.index` —
+quiet-host certification logs `block_{a,b,c}.log`, `cert_b_summary.{md,json}`,
+and `sha256sums.txt`), 0 commercial PE indexes, and 0 guest binaries. See
+[PROFILE §47](PROFILE.md#47--round-45) for full measurement tables.
+
+### Implementation summary (Structural Consolidation & Typed Dynamic Execution Engine `ir-runtime`)
+
+- **Track 1 — Behavior-Preserving Structural Consolidation (`ir-index/src/whole/codeptr/join/*`, `ir-index/src/whole/{catalog,planning,worklist,analysis,build,publication}.rs`, `ir-cli/src/mcp/*`, `ir-cli/src/learn.rs`):**
+  - Refactored `codeptr.rs::join` (`1,963 → 601` LOC) into a typed `JoinContext` and cohesive resolver submodules (`arguments`, `callbacks`, `fields`, `slots`, `slots/scan`, `publication`), split `whole.rs` (`3,326 → 776` LOC) into catalog, planning, SCC worklist/replay, analysis, build, and publication modules, modularized `mcp.rs` (`1,693 → 0` LOC) into 12 domain modules under `crates/ir-cli/src/mcp/`, and fixed `learn` CLI flag handling (`--scaffold` in any flag position, single-dash and `--`-escaped contract paths, path-bearing read errors).
+  - Live result: **21/21 V27 indexes 100% bit-for-bit identical** to Round 44 `3f72459` (`j1 == j12 == R44`), `0` warm SCC reuse misses across `61,500+` SCCs, and `0` per-site soundness regressions.
+- **Track 2 — Pure Safe Rust `crates/ir-runtime/`, `IRPB\x01` Binary Transport, C11 Linux Observation Adapter & `custom-ir runtime` CLI/MCP (`crates/ir-runtime/src/*`, `tools/runtime/linux_ptrace_adapter.c`, `crates/ir-cli/src/runtime/*`, `crates/ir-cli/src/mcp/runtime.rs`, `crates/lifters/arch-common/src/lib.rs`):**
+  - Built `#![forbid(unsafe_code)]` workspace crate `crates/ir-runtime` with typed `ImageContract`/`Placement`, tagged `ObservedLocation` (module vs. external), `PartialState` interval memory (never zero-filled), monotonic `Epoch`, `Recording` aggregate carrying `(contract, events, stop, completeness)`, distinct `EventPayload::MemAccess` (exact decoded IR ops) vs. `EventPayload::WatchHit` (hardware watch traps with explicit optional `WriteDelta`), composable `ObservableMachine` / `MutableMachine` / `ReversibleMachine` traits, in-process `IrEvalMachine`, lossless `ir-trace v2` export propagating `truncated`, generic `diff_exec` / `find_divergence` / `plan_probes` engines, and versioned 12-byte-header `IRPB\x01` binary framed `TransportMachine`.
+  - Added exhaustive `Lifted::remap_blocks` in `arch-common` (fixing `eval_status::guard` fallthrough preservation by construction), self-contained C11 `tools/runtime/linux_ptrace_adapter.c` (`gcc -std=c11 -O2 -Wall -Wextra -Werror` `0` warnings; `PF_X`-only `INT3` breakpoints, stepped `CallBoundary`, `DR0..DR3`/`DR7` hardware watchpoints, preflighted fail-closed `Apply`, persistent `RunUntil::Return` + `ret $imm`, bounded null-stopping `PointerChase`, `PTRACE_O_EXITKILL` + `PR_SET_CHILD_SUBREAPER`), `custom-ir runtime {probe,diff-exec,diverge}`, and startup-bound MCP tools (`runtime_plan_probes` + opt-in `--allow-live-runtime`).
+  - Live result: **3,037 workspace tests passed** (`+91` vs. R44), `71` `ir-runtime` unit tests, `14` live native integration tests, `111` release MCP tests, `4/4` live `trace-audit` v2 (`0` discrepancies), and **10/10** live `dyn_{easy,medium,hard}.elf` scenarios passed on the frozen release binary with zero orphan processes (`dyn_easy` S1–S3, `dyn_medium` S1–S3, `dyn_hard` S1–S4 across PIE ASLR bases, reused heap slot epochs, bounded pointer chasing, and `.bss` LUT differential execution).
+
 ## Round 44 freeze and live certification
 
 Frozen Rust commit on `master`: `3f7245941eddcbb1c47bd6eb48d339f80e271d2d`.

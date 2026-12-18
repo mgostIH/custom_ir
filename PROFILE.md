@@ -4436,3 +4436,79 @@ Verified non-PE archive: `/home/dennis/.cache/custom_ir-round44-3f72459-evidence
 - **Track 2B (Multi-Cell Tuple + Mealy `learn` & `--scaffold`):** `c_sys_easy` 2-cell TLV Mealy (`mode` + `rem`, `observe: [rax:32]`) proves **`130` states / `139` transitions** (finite, `CLI == MCP` exact) and **`259` states / `516` transitions** across all 5 TLV modes `[0..4]` (symbolic `byte: 0..255`, exact 64 KiB MCP cap prefix match); `g_st_*` Mealy proves all **`5` states / `63` transitions** with `21` distinct `rax:32` outputs (`CLI == MCP` exact); index-assisted `--scaffold` auto-discovers all 4 TLV struct cells + 5 handlers (`CLI == MCP` exact).
 - **Track 3 (`tools/pseudo_scorecard.py`, 9 functions across x86-64 / ARM / MIPS):** Lines **`445 → 423` (`-4.9%`)**, Tokens **`5,055 → 4,700` (`-7.0%`)**, `SBB` **`2 → 0`**, `Sign` **`3 → 0`**, `Mask` **`2 → 0`**, Params **`31 → 16` (`-48.4%`)**, `Goto` **`44 → 42`**, and **`9/9` `--pseudo-strict` outputs SHA-256 byte-identical** to R43 (`CLI == MCP` exact).
 - **Live `trace-audit` v2 (`4/4`):** `0` discrepancies, `0` ambiguous (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open).
+
+## 47 - Round 45
+
+Frozen Rust commit: `7009c23cf84568214d1d11c85aa2282df38f2476` (`target/release/custom-ir` SHA-256 `8465271627f9b5fc51a8a71beb7a086ad158fcd845eecb3a67541063591946bf`).
+Schema V27 + QIDX v10 strictly frozen (`21/21` V27 indexes 100% bit-for-bit identical to Round 44 `3f72459`).
+Verified non-PE archive: `/home/dennis/.cache/custom_ir-round45-7009c23-evidence.tar.gz` (`9,196,494` bytes, SHA-256 `2b1c1e9ee6b68dd2171535c74675122a3ac72bc5d1451c49d3a6a5b807f55699`).
+
+### Determinism (`j1 == j12 == R44 3f72459` bit-identical across all 21 targets)
+
+| Target | `j1` s | `j12` s | Plain Bytes | Identical SHA-256 (12) | `j1 == j12 == R44` |
+| --- | ---: | ---: | ---: | --- | :---: |
+| `c_sys_easy` | 0.019 | 0.009 | 6,640 | `72a0954b90d7` | `==` |
+| `c_sys_medium` | 0.027 | 0.014 | 7,883 | `7e9e111deae0` | `==` |
+| `c_sys_hard` | 0.020 | 0.010 | 7,087 | `5fa34b0860b7` | `==` |
+| `cpp_hard` | 0.177 | 0.069 | 25,921 | `a61d77fb69cc` | `==` |
+| `abi_hard` | 0.022 | 0.012 | 7,134 | `a2fcbb6e2ddc` | `==` |
+| `obf_easy` | 0.026 | 0.018 | 6,618 | `efe16317da16` | `==` |
+| `obf_medium` | 0.044 | 0.025 | 6,436 | `76f7a2e740aa` | `==` |
+| `obf_hard` | 0.023 | 0.014 | 6,760 | `520db2873005` | `==` |
+| `rust_hard` | 26.33 | 7.62 | 335,099 | `6f9188cf64ba` | `==` |
+| `emerald` | 73.27 | 9.24 | 7,256,933 | `0c90078ed9da` | `==` |
+| `sm64-default` | 26.35 | 4.02 | 1,096,771 | `c7173ac47e2a` | `==` |
+| `zlib1.alone` | 5.39 | 1.47 | 239,584 | `a34ab71418c8` | `==` |
+| `sqlite3.alone` | 61.81 | 15.42 | 2,460,343 | `162fa5a4182a` | `==` |
+| `fmod.alone` | 189.69 | 22.30 | 5,345,662 | `fa79a8e4e6a5` | `==` |
+| `libcocos2d.alone` | 22.75 | 3.86 | 14,044,136 | `cfc2bf1c19f2` | `==` |
+| `libExtensions.alone` | 1.87 | 0.40 | 912,170 | `ac999145eb7c` | `==` |
+| `libcocos2d.linked` | 23.19 | 3.87 | 14,006,048 | `51ae5fe9d91d` | `==` |
+| `libExtensions.linked` | 4.12 | 1.76 | 608,560 | `062cffc5919d` | `==` |
+| `GeometryDash.linked` | 304.31 | 41.94 | 11,112,428 | `1d16a1aa9c1f` | `==` |
+| `libExtensions.linked+optin` | 4.10 | 1.80 | 608,687 | `e7069eeef864` | `==` |
+| `GeometryDash.linked+optin` | 298.75 | 42.16 | 11,334,937 | `e4129da4e471` | `==` |
+
+### Quiet-Host Paired R44 (`3f72459`) → R45 (`7009c23`) A/B & Cold/Warm Reuse (`--jobs 12`)
+
+| Target | R44 → R45 Cold s | R45 Warm s (Reused / Misses) | R44 → R45 Plain Bytes | `open` / `corr` / `exh` / `MR` |
+| --- | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 0.010 → 0.009 | 0.007 (22 / 0) | 6,640 → 6,640 | 2 / 1 / 2 / 27 (0 Δ) |
+| `c_sys_medium` | 0.014 → 0.014 | 0.010 (29 / 0) | 7,883 → 7,883 | 3 / 9 / 0 / 23 (0 Δ) |
+| `c_sys_hard` | 0.011 → 0.010 | 0.007 (18 / 0) | 7,087 → 7,087 | 5 / 2 / 0 / 24 (0 Δ) |
+| `cpp_hard` | 0.070 → 0.071 | 0.037 (100 / 0) | 25,921 → 25,921 | 9 / 39 / 0 / 60 (0 Δ) |
+| `abi_hard` | 0.013 → 0.012 | 0.007 (25 / 0) | 7,134 → 7,134 | 3 / 1 / 0 / 22 (0 Δ) |
+| `obf_easy` | 0.018 → 0.018 | 0.008 (22 / 0) | 6,618 → 6,618 | 2 / 2 / 0 / 19 (0 Δ) |
+| `obf_medium` | 0.025 → 0.026 | 0.009 (23 / 0) | 6,436 → 6,436 | 3 / 2 / 2 / 20 (0 Δ) |
+| `obf_hard` | 0.013 → 0.013 | 0.009 (21 / 0) | 6,760 → 6,760 | 3 / 1 / 1 / 27 (0 Δ) |
+| `rust_hard` | 7.57 → 7.57 | 0.89 (577 / 0) | 335,099 → 335,099 | 119 / 1,661 / 164 / 533 (0 Δ) |
+| `emerald` | 9.16 → 9.19 | 3.81 (15,903 / 0) | 7,256,933 → 7,256,933 | 765 / 318 / 708 / 15,282 (0 Δ) |
+| `sm64-default` | 4.01 → 4.01 | 1.04 (2,300 / 0) | 1,096,771 → 1,096,771 | 319 / 0 / 0 / 2,174 (0 Δ) |
+| `zlib1.alone` | 1.49 → 1.41 | 0.27 (185 / 0) | 239,584 → 239,584 | 60 / 2 / 94 / 242 (0 Δ) |
+| `sqlite3.alone` | 15.13 → 15.24 | 1.66 (1,470 / 0) | 2,460,343 → 2,460,343 | 737 / 1,705 / 93 / 2,181 (0 Δ) |
+| `fmod.alone` | 22.54 → 22.79 | 3.31 (3,838 / 0) | 5,345,662 → 5,345,662 | 1,475 / 442 / 442 / 3,797 (0 Δ) |
+| `libcocos2d.alone` | 3.89 → 3.85 | 3.13 (5,361 / 0) | 14,044,136 → 14,044,136 | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.alone` | 0.47 → 0.42 | 0.33 (1,071 / 0) | 912,170 → 912,170 | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `libcocos2d.linked` | 4.18 → 4.03 | 3.05 (5,361 / 0) | 14,006,048 → 14,006,048 | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.linked` | 1.84 → 1.81 | 1.77 (1,071 / 0) | 608,560 → 608,560 | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked` | 43.01 → 42.29 | 14.43 (16,119 / 0) | 11,112,428 → 11,112,428 | 24,877 / 9,559 / 61,234 / 16,060 (0 Δ) |
+| `libExtensions.linked+optin` | 1.78 → 1.80 | 1.72 (1,071 / 0) | 608,687 → 608,687 | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked+optin` | 42.31 → 42.37 | 14.36 (16,119 / 0) | 11,334,937 → 11,334,937 | 23,488 / 10,948 / 61,234 / 16,060 (0 Δ) |
+
+### Live Track 2 Verification (`dyn_{easy,medium,hard}.elf` & `trace-audit` v2)
+
+- **New non-PE `j1 == j12` index determinism:** `dyn_easy` (`1bd6ca39d52e`), `dyn_medium` (`7e2d426734f1`), `dyn_hard` (`4975813b9f66`) — `3/3` bit-identical across `--jobs 1` and `--jobs 12`.
+- **`dyn_easy.elf` (`c4ea7354`, fixed `ET_EXEC`):**
+  - **S1:** `dispatch_plugin` (`0x401471`) observed all 4 targets (`0x401380` `plug_add`, `0x401390` `plug_xor`, `0x4013a0` `plug_mix`, `0x4013c0` `plug_clamp`); exported `ir-trace v2` audited with `4` newly witnessed open, `0` discrepancies, `0` unmatched.
+  - **S2:** `g_entities[2].hp` (`g_entities+0x44`, 4B) hardware watchpoint captured exact `WriteDelta` chain `0 → 70 → 63 → 57 → 60` across `init_entities` (`0x4014aa`), `damage_direct` (`0x40150d`), `damage_aliased` (`0x40151a`), `apply_regen` (`0x401547`) plus callbacks `0x4013e0`/`0x4013f0` at `0x401514`.
+  - **S3:** `diff-exec` on `process_packet` returned `ExactMatch` (`8` regs, `4,352` bytes checked, `5,966` IR steps).
+- **`dyn_medium.elf` (`fe553119`, fixed `ET_EXEC` C++20):**
+  - **S1:** `run_scene` observed 9 virtual targets including MI secondary-base `+16` thunk `0x4024e0` (`_ZThn16_...audit_tag`) and `18` `VptrSample` records.
+  - **S2:** `diverge` (`--seq a` vs. `--seq b`) pinpointed first causal divergence at `0x402875` (`seq b` hidden write) vs. `0x4028a0` (`seq a`), both `Exited(0)`.
+  - **S3:** `tick_controller` (`0x402910`) observed `phase1_tick` (`0x4026b0`) → `phase2_tick` (`0x4026a0`) and `reduce_with_cmp` (`0x402967`) observed both `cmp_asc` (`0x4026d0`) and `cmp_abs` (`0x4026e0`), `14` total transfers, `trace-audit` `0` discrepancies.
+- **`dyn_hard.elf` (`fd56671b`, PIE `ET_DYN` Rust):**
+  - **S1:** Two ASLR runs (`0x558dfc334000` vs. `0x55bd8bad0000`) normalized to identical canonical edges across `dispatch_ops` (`0x15dc5`, `0x15dd0`) and `run_closures` (`0x15e5b`, `0x15e6a`).
+  - **S2:** Single reused heap slot (`0x563bfbed8220`) separated cleanly across monotonic epochs (`2..8` → `0x15d50` `fn_epoch_a`, `10..16` → `0x15d60` `fn_epoch_b`).
+  - **S3:** `chase_pure` returned `ExactMatch` (`4,480` bytes, `228` IR steps) at both `--chase-depth 3` (`DepthLimit`) and `--chase-depth 12` (`Unavailable` non-fatal termination), and honest `StoppedAtBoundary(MissingMemorySpan)` when capture omitted; `chase_with_syscall` returned honest `StoppedAtBoundary(ExternalJump)`.
+  - **S4:** `eval_lut_chain` with `--mem-abs _RNvCs7b1Nh6C3kea_8dyn_hard11RUNTIME_LUT:1028` returned `ExactMatch` (`5,380` bytes, `1,736` IR steps).
+- **Live `trace-audit` v2 (`4/4`) & process hygiene:** `0` discrepancies, `0` ambiguous (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open); `0` orphan adapter or guest processes.

@@ -61,11 +61,12 @@ graph LR
 | `ir-analysis` | L2 core: values, frames, effects, Retypd solver, layouts, discovery, mem2reg, L3, project contracts |
 | `ir-index` | Whole-program streaming analysis (`whole`), gzipped NDJSON index, queries, index CLI driver |
 | `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays |
+| `ir-runtime` | Pure safe Rust dynamic execution & observation engine: typed contracts/recordings/probes/events, `IrEvalMachine`, `ir-trace v2` bridge, `diff_exec`/`find_divergence`/`plan_probes`, and `IRPB\x01` binary transport |
 | `ir-sat` | SAT/SMT over the sibling `../sat_solver` (`sat-cdcl`, word-level `sat-smt`): exact equivalence and contract verification with certificates, RAM translation validation, path projections, symbolic abstraction, indirect-target resolution, `check` (reachability and assertions), offline SMT-LIB2 solving |
 | `ir-cranelift` | Native JIT/AOT from verified IR; the only `unsafe` block in the workspace |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
 | `ir-fuzz` | Seeded verified-IR generator and the five-oracle differential test |
-| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `audit`, `eval`, `overlay`, `trace-audit`, `trace-diff`, `read-bytes`, `verify`, `check`, `why`, `compare`, `mcp`, `n64`, `elf`, `pe` |
+| `ir-cli` | The `custom-ir` binary: `inspect`, `query`, `audit`, `eval`, `runtime`, `overlay`, `trace-audit`, `trace-diff`, `read-bytes`, `verify`, `check`, `why`, `compare`, `learn`, `mcp`, `n64`, `elf`, `pe` |
 | `arch-*` | Lifters: `arch-gba` (ARMv4T plus GBA bus), `arch-mips` (VR4300), `arch-x86` (x86-64 subset) |
 | `gba-image` | Verified GBA cartridge images: ARM32 ELF admission, ROM/ELF byte agreement, executable ARM/Thumb ranges, `--checkout` resolution |
 | `gba-replay` | mGBA trace replay through L0, canonical and fact-guided L1, and native code |
