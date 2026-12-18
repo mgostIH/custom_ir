@@ -4371,3 +4371,68 @@ Frozen Rust commit: `80aaf904af63dcab1bd2a0cfbd67837dbe165f01` (`target/release/
 - **Track 3 (100% 184-site `MachineReturn` byte audit):** `184/184` newly recovered `MachineReturn` PCs across x86-64, ARM/Thumb, and MIPS O32 verified against guest machine bytes; all 6 negative sentinels (`Emerald 0x82df496`, `0x8012f50`, `SM64 0x80246000`, `0x80285838`, `0x80287430`, `0x80303030`) verified unpromoted.
 - **Track 4 (`--indirect-tables` V27 & `pseudo`):** `cpp_hard` `0` omitted/incomplete/unattributed (`14` coalesced); `libcocos2d.alone` `unattributed_site_targets` `56,570 → 42,018` (`-25.7%`, `1,829` placement-omitted sites, `385` scan-incomplete, `0` target-set-incomplete); `SM64::0x80254f44` `284 → 110` lines; `CCDirector::sharedDirector` affine stack fold verified; `4/4` `--pseudo-strict` SHA-256 byte-identical vs. R42.
 - **Live `trace-audit` v2 (`4/4`):** `0` discrepancies, `0` ambiguous (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open).
+
+## 46 - Round 44
+
+Frozen Rust commit: `3f7245941eddcbb1c47bd6eb48d339f80e271d2d` (`target/release/custom-ir` SHA-256 `0203c97da837e979b45a507b46b0cb6e8e16f81fca15b5fc5f941f717eefe86f`).
+Schema V27 + QIDX v10 strictly frozen (`21/21` V27 indexes 100% bit-for-bit identical to Round 43 `80aaf90`).
+Verified non-PE archive: `/home/dennis/.cache/custom_ir-round44-3f72459-evidence.tar.gz` (`8,801,046` bytes, SHA-256 `62d61e82e18d3684475ae201d68a16cf0ea982e259039ac2e47e6900c8cab49d`).
+
+### Determinism (`j1 == j12 == R43 80aaf90` bit-identical across all 21 targets)
+
+| Target | `j1` s | `j12` s | Plain Bytes | Identical SHA-256 (12) | `j1 == j12 == R43` |
+| --- | ---: | ---: | ---: | --- | :---: |
+| `c_sys_easy` | 0.020 | 0.009 | 6,640 | `72a0954b90d7` | `==` |
+| `c_sys_medium` | 0.028 | 0.013 | 7,883 | `7e9e111deae0` | `==` |
+| `c_sys_hard` | 0.026 | 0.011 | 7,087 | `5fa34b0860b7` | `==` |
+| `cpp_hard` | 0.176 | 0.069 | 25,921 | `a61d77fb69cc` | `==` |
+| `abi_hard` | 0.024 | 0.012 | 7,134 | `a2fcbb6e2ddc` | `==` |
+| `obf_easy` | 0.032 | 0.017 | 6,618 | `efe16317da16` | `==` |
+| `obf_medium` | 0.043 | 0.024 | 6,436 | `76f7a2e740aa` | `==` |
+| `obf_hard` | 0.023 | 0.013 | 6,760 | `520db2873005` | `==` |
+| `rust_hard` | 25.53 | 7.43 | 335,099 | `6f9188cf64ba` | `==` |
+| `emerald` | 71.52 | 9.05 | 7,256,933 | `0c90078ed9da` | `==` |
+| `sm64-default` | 25.02 | 3.96 | 1,096,771 | `c7173ac47e2a` | `==` |
+| `zlib1.alone` | 5.21 | 1.46 | 239,584 | `a34ab71418c8` | `==` |
+| `sqlite3.alone` | 59.68 | 14.72 | 2,460,343 | `162fa5a4182a` | `==` |
+| `fmod.alone` | 183.08 | 22.04 | 5,345,662 | `fa79a8e4e6a5` | `==` |
+| `libcocos2d.alone` | 22.49 | 4.18 | 14,044,136 | `cfc2bf1c19f2` | `==` |
+| `libExtensions.alone` | 2.07 | 0.43 | 912,170 | `ac999145eb7c` | `==` |
+| `libcocos2d.linked` | 22.66 | 4.17 | 14,006,048 | `51ae5fe9d91d` | `==` |
+| `libExtensions.linked` | 3.88 | 1.80 | 608,560 | `062cffc5919d` | `==` |
+| `GeometryDash.linked` | 290.51 | 42.19 | 11,112,428 | `1d16a1aa9c1f` | `==` |
+| `libExtensions.linked+optin` | 3.86 | 1.80 | 608,687 | `e7069eeef864` | `==` |
+| `GeometryDash.linked+optin` | 292.44 | 41.50 | 11,334,937 | `e4129da4e471` | `==` |
+
+### Quiet-Host Paired R43 (`80aaf90`) → R44 (`3f72459`) A/B & Cold/Warm Reuse (`--jobs 12`)
+
+| Target | R43 → R44 Cold s | R44 Warm s (Reused / Misses) | R43 → R44 Plain Bytes | `open` / `corr` / `exh` / `MR` |
+| --- | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 0.010 → 0.009 | 0.007 (22 / 0) | 6,640 → 6,640 | 2 / 1 / 2 / 27 (0 Δ) |
+| `c_sys_medium` | 0.014 → 0.013 | 0.010 (29 / 0) | 7,883 → 7,883 | 3 / 9 / 0 / 23 (0 Δ) |
+| `c_sys_hard` | 0.011 → 0.010 | 0.007 (18 / 0) | 7,087 → 7,087 | 5 / 2 / 0 / 24 (0 Δ) |
+| `cpp_hard` | 0.070 → 0.070 | 0.034 (100 / 0) | 25,921 → 25,921 | 9 / 39 / 0 / 60 (0 Δ) |
+| `abi_hard` | 0.013 → 0.012 | 0.007 (25 / 0) | 7,134 → 7,134 | 3 / 1 / 0 / 22 (0 Δ) |
+| `obf_easy` | 0.018 → 0.018 | 0.009 (22 / 0) | 6,618 → 6,618 | 2 / 2 / 0 / 19 (0 Δ) |
+| `obf_medium` | 0.026 → 0.025 | 0.010 (23 / 0) | 6,436 → 6,436 | 3 / 2 / 2 / 20 (0 Δ) |
+| `obf_hard` | 0.013 → 0.013 | 0.009 (21 / 0) | 6,760 → 6,760 | 3 / 1 / 1 / 27 (0 Δ) |
+| `rust_hard` | 7.60 → 7.60 | 0.88 (577 / 0) | 335,099 → 335,099 | 119 / 1,661 / 164 / 533 (0 Δ) |
+| `emerald` | 9.06 → 9.01 | 3.73 (15,903 / 0) | 7,256,933 → 7,256,933 | 765 / 318 / 708 / 15,282 (0 Δ) |
+| `sm64-default` | 3.91 → 3.96 | 1.07 (2,300 / 0) | 1,096,771 → 1,096,771 | 319 / 0 / 0 / 2,174 (0 Δ) |
+| `zlib1.alone` | 1.44 → 1.45 | 0.25 (185 / 0) | 239,584 → 239,584 | 60 / 2 / 94 / 242 (0 Δ) |
+| `sqlite3.alone` | 15.10 → 14.79 | 1.64 (1,470 / 0) | 2,460,343 → 2,460,343 | 737 / 1,705 / 93 / 2,181 (0 Δ) |
+| `fmod.alone` | 22.14 → 22.04 | 3.49 (3,838 / 0) | 5,345,662 → 5,345,662 | 1,475 / 442 / 442 / 3,797 (0 Δ) |
+| `libcocos2d.alone` | 4.00 → 4.30 | 2.95 (5,361 / 0) | 14,044,136 → 14,044,136 | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.alone` | 0.40 → 0.40 | 0.33 (1,071 / 0) | 912,170 → 912,170 | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `libcocos2d.linked` | 3.96 → 3.86 | 3.02 (5,361 / 0) | 14,006,048 → 14,006,048 | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.linked` | 1.84 → 1.81 | 1.72 (1,071 / 0) | 608,560 → 608,560 | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked` | 41.44 → 41.54 | 14.32 (16,119 / 0) | 11,112,428 → 11,112,428 | 24,877 / 9,559 / 61,234 / 16,060 (0 Δ) |
+| `libExtensions.linked+optin` | 1.80 → 1.78 | 1.74 (1,071 / 0) | 608,687 → 608,687 | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked+optin` | 41.40 → 41.69 | 14.25 (16,119 / 0) | 11,334,937 → 11,334,937 | 23,488 / 10,948 / 61,234 / 16,060 (0 Δ) |
+
+### Live Track 2A/2B & Track 3 Verification (`audit`, `learn`, `pseudo_scorecard.py`, `trace-audit` v2)
+
+- **Track 2A (`audit --arithmetic-anomalies` R43 → R44):** `SM64` (`--max-functions 64`) `visited 10 → 64`, `budget_exhausted true → false`, `skipped_trap_guards 18`, `dead_edges 3 → 45`; `SM64` (`--max-functions 128`) `visited 128`, `budget_exhausted false`, `skipped_trap_guards 35`, `dead_edges 99`, `conditional_edges 4`; `SM64 --divisions-only` visits `39` division-bearing functions and reports **`2` division-by-zero witnesses** (`0.73s`, `CLI == MCP` exact); `Emerald` (`--max-functions 64`) `2.02s → 1.03s`, `ticks 380,886 → 46`; `GeometryDash` (`--max-functions 64`) `visited 64/64`, `budget_exhausted false` (`15` per-function budget hits cleanly isolated).
+- **Track 2B (Multi-Cell Tuple + Mealy `learn` & `--scaffold`):** `c_sys_easy` 2-cell TLV Mealy (`mode` + `rem`, `observe: [rax:32]`) proves **`130` states / `139` transitions** (finite, `CLI == MCP` exact) and **`259` states / `516` transitions** across all 5 TLV modes `[0..4]` (symbolic `byte: 0..255`, exact 64 KiB MCP cap prefix match); `g_st_*` Mealy proves all **`5` states / `63` transitions** with `21` distinct `rax:32` outputs (`CLI == MCP` exact); index-assisted `--scaffold` auto-discovers all 4 TLV struct cells + 5 handlers (`CLI == MCP` exact).
+- **Track 3 (`tools/pseudo_scorecard.py`, 9 functions across x86-64 / ARM / MIPS):** Lines **`445 → 423` (`-4.9%`)**, Tokens **`5,055 → 4,700` (`-7.0%`)**, `SBB` **`2 → 0`**, `Sign` **`3 → 0`**, `Mask` **`2 → 0`**, Params **`31 → 16` (`-48.4%`)**, `Goto` **`44 → 42`**, and **`9/9` `--pseudo-strict` outputs SHA-256 byte-identical** to R43 (`CLI == MCP` exact).
+- **Live `trace-audit` v2 (`4/4`):** `0` discrepancies, `0` ambiguous (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open).

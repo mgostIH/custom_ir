@@ -9,6 +9,41 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 44 freeze and live certification
+
+Frozen Rust commit on `master`: `3f7245941eddcbb1c47bd6eb48d339f80e271d2d`.
+Release `custom-ir` SHA-256:
+`0203c97da837e979b45a507b46b0cb6e8e16f81fca15b5fc5f941f717eefe86f`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`sat_solver.rev` pinned;
+`tools/check_solver_pin.sh` exit `0`, untouched).
+**Schema V27** (`CURRENT_SCHEMA_VERSION = 27`) and **QIDX v10** (`IRQIDX\x0a\0`)
+strictly frozen (zero wire-format churn, **21/21 V27 indexes 100% bit-for-bit
+identical** to Round 43 `80aaf90`, zero new external crates, zero new `unsafe`).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round44-3f72459-evidence.tar.gz`
+(8,801,046 bytes; SHA-256
+`62d61e82e18d3684475ae201d68a16cf0ea982e259039ac2e47e6900c8cab49d`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+17 regular files (all 11 approved non-PE `j1` indexes, quiet-host certification
+logs, `cert_b_summary.{md,json}`, and non-PE `pseudo_scorecard.{md,json}`), 0
+commercial PE indexes, and 0 guest binaries. See [PROFILE §46](PROFILE.md#46--round-44)
+for full measurement tables.
+
+### Implementation summary (Compile-Time Enum/Address Hardening, Whole-Binary `audit` & Multi-Cell `learn`, and Sound `pseudo` Cleanliness)
+
+- **Track 1 — Closed Diagnostic/Budget Enums, Typed Loader/Table Address Newtypes & Unified `--real DIR` Ergonomics (`ir-index/src/{indirect_reason,lib,validate,whole/codeptr/*,query/tables}.rs`, `ir-analysis/src/codeptr/flow/{diagnostic,fresh,call,parameters,stack}.rs`, `ir-cli/src/{audit,check,compare,diff,elf,eval,guest,image_bytes,inspect/options,learn,mcp,pe,verify}.rs`):**
+  - Replaced all stringly-typed diagnostic, rejection, budget, and table-guard tags across `ir-index`, `ir-analysis`, and `ir-cli` with closed enums (`IndirectReason`, `BudgetKind`, `FlowRejection`, `RomTableGuard`) with exact V27 wire-string parity, wrapped raw `u64` loader/table address spaces in `pe.rs`/`elf.rs`/`query/tables.rs` with typed newtypes (`Rva`, `VAddr`, `FileOffset`, `TableBase`, `SlotAddress`), and unified `--real DIR` (plus `--real --checkout DIR` / `--left-real DIR` / `--right-real DIR`) across all 8 CLI subcommands (`inspect`, `check`, `eval`, `audit`, `compare`, `diff`, `verify`, `learn`) while preserving target-neutral help text.
+  - Live result: **21/21 V27 indexes 100% bit-for-bit identical** to Round 43 `80aaf90` (`j1 == j12 == R43`), `0` warm SCC reuse misses across `61,500+` SCCs, and unified `--real DIR` verified across all 8 subcommands.
+- **Track 2 — Whole-Binary `audit` Usability, Multi-Cell Tuple & Mealy `learn`, Index-Assisted `--scaffold` & CLI↔MCP Parity (`ir-cli/src/{audit,learn,scaffold,mcp}.rs`, `ir-sat/src/{machine,prune}.rs`):**
+  - Added per-function SAT tick sub-budgets (`--per-function-ticks`, default `200,000`), alignment/fault trap-guard skipping (opt-in `--include-trap-guards`), division-bearing candidate prioritization + `--divisions-only` filter, and scaled `max_calls` in `audit --arithmetic-anomalies` so large binaries no longer stall on the first complex function.
+  - Extended `ir-sat::machine` and `custom-ir learn` with 1..4-cell state tuples (`states` / `initial` array), Mealy observable outputs (`observe`), index-assisted contract scaffolding (`learn --scaffold --index ...` and MCP `scaffold_machine`), and full CLI↔MCP parity.
+  - Live result: `SM64` (`--max-functions 128`) expands from `10 -> 128` visited functions (`0` budget exhaustion, `35` skipped trap guards, `99` dead edges, `4` conditional edges); `SM64 --divisions-only` visits `39` division-bearing functions and surfaces **`2` division-by-zero witnesses** in `0.73s` (`CLI == MCP` exact); `GeometryDash` (`--max-functions 64`) visits `64/64` functions with `budget_exhausted: false`; `c_sys_easy` 2-cell TLV Mealy learn proves **`130` states / `139` transitions** (finite) and **`259` states / `516` transitions** across all 5 TLV modes `[0..4]` (symbolic `byte: 0..255`, exact 64 KiB MCP cap prefix match); `g_st_*` Mealy learn proves all **`5` states / `63` transitions** with `21` distinct `rax:32` return codes (`CLI == MCP` exact); index-assisted `--scaffold` auto-discovers all 4 TLV struct cells + 5 handlers (`CLI == MCP` exact).
+- **Track 3 — Six Sound Presentation-Only `pseudo` Clean-View Rewrites & Automated Scorecard (`ir-report/src/pseudo/{expr,render,render/forward,render/region,calls,facts,predicate}.rs`, `tools/pseudo_scorecard.py`):**
+  - Implemented 6 sound clean-view rewrites (`sbb` branchless idiom, signed zero-comparison & shift-mask idioms, loop-invariant & constant block-parameter forwarding, guarded same-block local store→load forwarding with shared `adrift_frame_blocks` safety, and loop structuring) plus automated `tools/pseudo_scorecard.py` (`4/4` unit tests).
+  - Live result: across the 9-function cross-ISA scorecard, lines drop **`445 -> 423` (`-4.9%`)**, tokens drop **`5,055 -> 4,700` (`-7.0%`)**, `SBB` **`2 -> 0`**, `Sign` **`3 -> 0`**, `Mask` **`2 -> 0`**, block params **`31 -> 16` (`-48.4%`)**, `Goto` **`44 -> 42`**, and **`9/9` `--pseudo-strict` outputs are SHA-256 byte-identical** to Round 43 (`CLI == MCP` exact).
+
 ## Round 43 freeze and live certification
 
 Frozen Rust commit on `master`: `80aaf904af63dcab1bd2a0cfbd67837dbe165f01`
