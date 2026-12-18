@@ -1,0 +1,223 @@
+use std::{collections::BTreeMap, io::{self, Cursor}, sync::mpsc, thread};
+
+use ir_core::ast::{Access, Bits, Block, Endian, Function, Inst, Op, Operand, RegId, Term, Width};
+
+use super::*;
+use crate::{AccessKind, AddrSpan, Coord, Epoch, EventPayload, ImageDigest, IrEvalMachine, MemSpanQuery, MemoryMap, ProbeMode, Projection, StopReason, Trigger, X86_RFLAGS};
+use protocol::{HEADER_BYTES, MAGIC, MAX_FRAME_BYTES, VERSION};
+
+const ARCH: Arch = Arch::X86_64;
+const ENTRY: Coord = Coord { context: 0, addr: 0x100 };
+const DATA: u64 = 0x200;
+
+fn contract() -> ImageContract {
+    ImageContract { arch: ARCH, sha1: ImageDigest([0x42; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![AddrSpan { start: ENTRY.addr, len: 8 }] } }
+}
+
+fn encode(message: &Message) -> Vec<u8> {
+    let mut bytes = vec![];
+    write_message(&mut bytes, ARCH, message).expect("encode frame");
+    bytes
+}
+
+fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::from(MAGIC);
+    bytes.extend([VERSION, tag, 0, 0]);
+    bytes.extend((payload.len() as u32).to_le_bytes());
+    bytes.extend(payload);
+    bytes
+}
+
+fn malformed(bytes: &[u8]) -> ProtocolError {
+    let mut input = bytes;
+    let Err(RuntimeError::Protocol(error)) = read_message(&mut input, ARCH) else { panic!("expected a protocol error"); };
+    error
+}
+
+#[test]
+fn exact_header_and_x86_register_order() {
+    let regs = [RegId(0), RegId(3), RegId(1), RegId(2), RegId(6), RegId(7), RegId(5), RegId(4), RegId(8), RegId(9), RegId(10), RegId(11), RegId(12), RegId(13), RegId(14), RegId(15), RegId(16), X86_RFLAGS];
+    let message = Message::Snapshot(StateQuery { regs: regs.to_vec(), mem_spans: vec![] });
+    let bytes = encode(&message);
+    assert_eq!(bytes[..HEADER_BYTES], [b'I', b'R', b'P', b'B', 1, 2, 0, 0, 44, 0, 0, 0]);
+    assert_eq!(bytes[12..16], [18, 0, 0, 0]);
+    assert_eq!(bytes[16..52].as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect::<Vec<_>>(), (0..18).collect::<Vec<_>>());
+    let Some(Message::Snapshot(query)) = read_message(&mut bytes.as_slice(), ARCH).expect("decode") else { panic!("snapshot frame"); };
+    assert_eq!(query.regs, regs);
+    assert_eq!(protocol::wire_register(ARCH, arch_x86::CF), Ok(0x8011));
+    assert_eq!(protocol::native_register(ARCH, 0x8000), Err(ProtocolError::InvalidValue));
+}
+
+#[test]
+fn malformed_headers_and_boundaries() {
+    let good = encode(&Message::Run(RunUntil::Steps(77)));
+    for size in 1..good.len() { assert_eq!(malformed(&good[..size]), ProtocolError::Truncated, "length {size}"); }
+    let mut input = good.clone();
+    input[0] = b'X';
+    assert_eq!(malformed(&input), ProtocolError::WrongMagic);
+    input[0] = b'I';
+    input[4] = 9;
+    assert_eq!(malformed(&input), ProtocolError::WrongVersion(9));
+    input[4] = 1;
+    input[6] = 1;
+    assert_eq!(malformed(&input), ProtocolError::InvalidFlags(1));
+    input[6] = 0;
+    input[5] = 0x70;
+    assert_eq!(malformed(&input), ProtocolError::UnknownMessage(0x70));
+    input[8..12].copy_from_slice(&((MAX_FRAME_BYTES as u32) + 1).to_le_bytes());
+    assert_eq!(malformed(&input[..HEADER_BYTES]), ProtocolError::Oversized(MAX_FRAME_BYTES as u64 + 1));
+    assert!(read_message(&mut &[][..], ARCH).expect("clean EOF").is_none());
+    let mut two = good;
+    two.extend(encode(&Message::Checkpoint));
+    let mut input = two.as_slice();
+    assert!(matches!(read_message(&mut input, ARCH).expect("first"), Some(Message::Run(RunUntil::Steps(77)))));
+    assert!(matches!(read_message(&mut input, ARCH).expect("second"), Some(Message::Checkpoint)));
+}
+
+#[test]
+fn malformed_body_is_strict_without_excessive_allocation() {
+    assert_eq!(malformed(&frame(0x05, &[4])), ProtocolError::InvalidValue);
+    assert_eq!(malformed(&frame(0x08, &[0])), ProtocolError::TrailingBytes);
+    assert_eq!(malformed(&frame(0x02, &[255; 4])), ProtocolError::Truncated);
+    // Apply: two register rows with a duplicate wire ID.
+    let bad_map = [2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0];
+    assert_eq!(malformed(&frame(0x07, &bad_map)), ProtocolError::InvalidValue);
+    let bad_bits = [1, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0];
+    assert_eq!(malformed(&frame(0x07, &bad_bits)), ProtocolError::InvalidValue);
+    let bad_string = [21, 1, 0, 0, 0, 255];
+    assert_eq!(malformed(&frame(0xff, &bad_string)), ProtocolError::InvalidUtf8);
+    let oversize = Message::Apply(StateDelta { regs: BTreeMap::new(), mem: vec![(0, vec![0; MAX_FRAME_BYTES])] });
+    let mut output = vec![];
+    assert!(matches!(write_message(&mut output, ARCH, &oversize), Err(RuntimeError::Protocol(ProtocolError::Oversized(_)))));
+    assert!(output.is_empty(), "oversized encoding must not write a partial frame");
+}
+
+#[test]
+fn nested_messages_preserve_variants_and_wide_values() {
+    let mut mem = MemoryMap::default();
+    mem.insert(DATA, vec![0x42, 0, 0xff], false).expect("range");
+    mem.insert(DATA + 3, vec![1], true).expect("distinct permissions");
+    let x = Bits::from_le_bytes(Width::new(128).expect("xmm width"), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]);
+    let state = PartialState { coord: ENTRY, epoch: Epoch(20), regs: [(RegId(32), x), (X86_RFLAGS, Bits::from_u64(Width::B64, 0x202))].into(), mem };
+    let dst = Coord { addr: ENTRY.addr + 1, ..ENTRY };
+    let payloads = [
+        EventPayload::Hit { coord: ENTRY, regs: state.regs.clone() },
+        EventPayload::Transfer { src: ENTRY, dst, kind: crate::TransferKind::IndirectCall, vptr: Some(crate::ObservedVptr::Module(ENTRY.addr + 64)), vptr_offset: Some(-16), owner: Some(ENTRY) },
+        EventPayload::MemAccess { coord: ENTRY, addr: DATA, width: 2, kind: AccessKind::Write, old_bytes: Some(vec![1, 2]), new_bytes: Some(vec![3, 4]) },
+        EventPayload::CallSample { site: ENTRY, callee: dst, regs: [(RegId(3), u64::MAX)].into(), return_reg: Some(3), owner: None },
+        EventPayload::VptrSample { site: ENTRY, receiver_addr: DATA, vptr: crate::ObservedVptr::External(u64::MAX - 1), vptr_offset: None, vptr_at_load: true, owner: None },
+        EventPayload::Snapshot { id: "capture".into(), state, note: Some("observé".into()) },
+        EventPayload::Stop { coord: ENTRY, reason: StopReason::MissingMemorySpan(AddrSpan { start: DATA + 4, len: 7 }) },
+    ];
+    let expected: Vec<_> = payloads.into_iter().enumerate().map(|(i, payload)| RuntimeEvent { epoch: Epoch(15 + i as u64), probe_id: ProbeId(7), payload }).collect();
+    let bytes = encode(&Message::DrainEventsResponse(expected.clone()));
+    let Some(Message::DrainEventsResponse(events)) = read_message(&mut bytes.as_slice(), ARCH).expect("events") else { panic!("event response"); };
+    assert_eq!(events, expected);
+    let spec = ProbeSpec { trigger: Trigger::Transfer { at: ENTRY, kind: crate::TransferKind::IndirectCall }, projections: vec![Projection::TransferTarget, Projection::ReceiverVptr { reg: RegId(7), offset: -8, vptr_offset: Some(12) }, Projection::MemSlice { base: RegId(7), offset: 99, len: 64 }], mode: ProbeMode::Break };
+    let Some(Message::Install(decoded)) = read_message(&mut encode(&Message::Install(spec.clone())).as_slice(), ARCH).expect("probe") else { panic!("install request"); };
+    assert_eq!(decoded, spec);
+    let query = StateQuery { regs: vec![RegId(4)], mem_spans: vec![MemSpanQuery::PointerChase { reg: RegId(4), offsets: vec![-8, 19], width: Width::B32, endian: Endian::Big, offset: -4, len: 12 }] };
+    let Some(Message::Snapshot(decoded)) = read_message(&mut encode(&Message::Snapshot(query.clone())).as_slice(), ARCH).expect("state query") else { panic!("snapshot request"); };
+    assert_eq!(decoded, query);
+}
+
+#[test]
+fn handshake_is_fail_closed_for_digest_architecture_and_static_bias() {
+    let expected = contract();
+    let wrong = ImageContract { sha1: ImageDigest([8; 20]), ..expected.clone() };
+    let both_wrong = ImageContract { arch: Arch::Gba, ..wrong.clone() };
+    let coordinate_wrong = ImageContract { placement: Placement { static_base: 0x4000, ..expected.placement.clone() }, ..expected.clone() };
+    let hello = |contract| encode(&Message::HelloResponse { contract, capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("known capability") });
+    assert!(matches!(TransportMachine::connect(Cursor::new(hello(wrong)), Vec::new(), &expected), Err(RuntimeError::DigestMismatch { .. })));
+    assert!(matches!(TransportMachine::connect(Cursor::new(hello(both_wrong)), Vec::new(), &expected), Err(RuntimeError::ArchitectureMismatch { .. })));
+    assert!(matches!(TransportMachine::connect(Cursor::new(hello(coordinate_wrong)), Vec::new(), &expected), Err(RuntimeError::StaticPlacementMismatch { .. })));
+}
+
+#[test]
+fn unadvertised_capabilities_never_send_a_request() {
+    let bytes = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
+    let mut machine = TransportMachine::connect(Cursor::new(bytes), vec![], &contract()).expect("hello");
+    assert!(matches!(machine.checkpoint(), Err(RuntimeError::UnsupportedCapability(Capability::Reversible))));
+    assert!(matches!(machine.restore(CheckpointId(1)), Err(RuntimeError::UnsupportedCapability(Capability::Reversible))));
+    assert!(matches!(machine.apply(&StateDelta::default()), Err(RuntimeError::UnsupportedCapability(Capability::Mutate))));
+    let (_, bytes) = machine.into_streams();
+    let mut wire = bytes.as_slice();
+    assert!(matches!(read_message(&mut wire, ARCH).expect("hello"), Some(Message::Hello { arch: ARCH, .. })));
+    assert!(wire.is_empty());
+}
+
+#[test]
+fn unexpected_reply_poisons_the_session() {
+    let mut bytes = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
+    bytes.extend(encode(&Message::RemoveResponse));
+    let mut machine = TransportMachine::connect(Cursor::new(bytes), vec![], &contract()).expect("hello");
+    assert!(matches!(machine.run(RunUntil::Steps(1)), Err(RuntimeError::Protocol(ProtocolError::UnexpectedResponse))));
+    assert!(matches!(machine.run(RunUntil::Steps(1)), Err(RuntimeError::Protocol(ProtocolError::Closed))));
+}
+
+struct PipeReader { receiver: mpsc::Receiver<Vec<u8>>, chunk: Cursor<Vec<u8>> }
+impl Read for PipeReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
+        if self.chunk.position() == self.chunk.get_ref().len() as u64 {
+            let Ok(bytes) = self.receiver.recv() else { return Ok(0); };
+            self.chunk = Cursor::new(bytes);
+        }
+        self.chunk.read(out)
+    }
+}
+
+struct PipeWriter(mpsc::Sender<Vec<u8>>);
+impl Write for PipeWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() { return Ok(0); }
+        // Force short writes and fragmented reads, even inside the header.
+        let n = bytes.len().min(7);
+        self.0.send(bytes[..n].to_vec()).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+fn pipe() -> (PipeReader, PipeWriter) {
+    let (writer, receiver) = mpsc::channel();
+    (PipeReader { receiver, chunk: Cursor::new(vec![]) }, PipeWriter(writer))
+}
+
+#[test]
+fn every_machine_rpc_round_trips_against_in_process_execution() {
+    let fn_map = BTreeMap::from([(ENTRY, Function { name: "write".into(), params: vec![], returns: vec![], blocks: vec![Block {
+        params: vec![], insts: vec![Inst { op: Op::WriteMem(Access { width: Width::B8, endian: Endian::Little, align: 1 }), results: vec![], args: vec![Operand::Imm(Bits::from_u64(Width::B64, DATA)), Operand::Imm(Bits::from_u64(Width::B8, 7))] }], term: Term::Return(vec![]),
+    }] })]);
+    let mut mem = MemoryMap::default();
+    mem.insert(DATA, vec![1, 0], true).expect("data mapping");
+    let initial = PartialState { coord: ENTRY, regs: BTreeMap::new(), mem, epoch: Epoch(0) };
+    let mut server = IrEvalMachine::new(contract(), &fn_map, initial).expect("create evaluator");
+    let (server_rx, client_tx) = pipe();
+    let (client_rx, server_tx) = pipe();
+    thread::scope(|scope| {
+        let remote = scope.spawn(|| serve(server_rx, server_tx, &mut server, Capabilities::from_bits(CAP_OBSERVE | CAP_MUTATE | CAP_REVERSIBLE).expect("capabilities")));
+        let mut client = TransportMachine::connect(client_rx, client_tx, &contract()).expect("negotiate");
+        let probe = client.install(ProbeSpec { trigger: Trigger::MemAccess { span: AddrSpan { start: DATA, len: 1 }, access: AccessKind::Write }, projections: vec![Projection::WriteDelta], mode: ProbeMode::Stream }).expect("install watch");
+        let checkpoint = client.checkpoint().expect("checkpoint");
+        client.apply(&StateDelta { regs: BTreeMap::new(), mem: vec![(DATA, vec![5])] }).expect("mutate old byte");
+        let stop = client.run(RunUntil::Trigger(probe)).expect("run to write");
+        assert_eq!(stop.reason, StopReason::ProbeHit(probe));
+        let events = client.drain_events().expect("events");
+        assert!(matches!(&events[0].payload, EventPayload::MemAccess { old_bytes: Some(old), new_bytes: Some(new), .. } if old == &[5] && new == &[7]));
+        assert!(matches!(events[1].payload, EventPayload::Stop { reason: StopReason::ProbeHit(id), .. } if id == probe));
+        let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 2 })] };
+        assert_eq!(client.snapshot(&query).expect("after write").mem.read_exact(DATA, 2), Ok(vec![7, 0]));
+        client.restore(checkpoint).expect("restore");
+        let before = client.snapshot(&query).expect("restored");
+        assert_eq!(before.mem.read_exact(DATA, 2), Ok(vec![1, 0]));
+        assert!(before.epoch > stop.epoch);
+        let absent = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA + 2, len: 1 })] };
+        assert!(matches!(client.snapshot(&absent), Err(RuntimeError::MissingMemorySpan(AddrSpan { len: 1, .. }))));
+        client.remove(probe).expect("remove watch");
+        assert!(matches!(client.run(RunUntil::Trigger(probe)), Err(RuntimeError::UnknownProbe(id)) if id == probe));
+        assert_eq!(client.run(RunUntil::Exit).expect("exit").reason, StopReason::Exited(0));
+        drop(client);
+        remote.join().expect("server thread").expect("serve through EOF");
+    });
+}

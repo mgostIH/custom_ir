@@ -42,7 +42,8 @@ use validate::{LinkedWindows, valid_arithmetic, validate_boundary, validate_mark
 pub mod whole;
 
 use ir_analysis::stride::AddressArithmetic;
-use ir_analysis::{Pc, project::Annotations};
+pub use ir_analysis::Pc;
+use ir_analysis::project::Annotations;
 pub use ir_analysis::effects::{RelativePlaces, UnknownCause, UnknownCauses};
 pub use ir_analysis::memory::{GlobalFootprint, GlobalRegion, GlobalSpan};
 use ir_core::ast::Width;

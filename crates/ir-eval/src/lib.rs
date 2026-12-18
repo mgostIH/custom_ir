@@ -125,6 +125,7 @@ impl<'a> Executable<'a> {
     }
 }
 
+#[derive(Clone)]
 pub struct Machine<'a> {
     function: &'a Function,
     block: BlockId,

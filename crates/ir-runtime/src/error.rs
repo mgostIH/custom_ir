@@ -1,0 +1,87 @@
+use std::{fmt, io};
+
+use ir_core::ast::{RegId, TrapReason, Width};
+
+use crate::{AddrSpan, Arch, CheckpointId, Coord, ImageDigest, ProbeId};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Capability { Observe, Mutate, Reversible, HardwareWatchpoint }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FaultKind {
+    Syscall,
+    UnmodeledOp,
+    Trap(TrapReason),
+    MissingRegister(RegId),
+    RegisterWidth(RegId),
+    ReadOnlyMemory(AddrSpan),
+    MisalignedMemory(AddrSpan),
+    InvalidAddress,
+    ReturnAddressMismatch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryWriteError {
+    InvalidSpan(AddrSpan),
+    MissingMemorySpan(AddrSpan),
+    ReadOnlyMemory(AddrSpan),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProtocolError {
+    WrongMagic, WrongVersion(u8), UnknownMessage(u8), InvalidFlags(u16), Oversized(u64),
+    Truncated, TrailingBytes, InvalidValue, InvalidUtf8, UnexpectedResponse, Closed,
+}
+
+#[derive(Debug)]
+pub enum RuntimeError {
+    InvalidDigest,
+    ArchitectureMismatch { expected: Arch, actual: Arch },
+    DigestMismatch { expected: ImageDigest, actual: ImageDigest },
+    StaticPlacementMismatch { expected: u64, actual: u64 },
+    RuntimePlacementMismatch { expected: u64, actual: u64 },
+    InvalidSpan(AddrSpan),
+    InvalidAddress(u64),
+    MissingMemorySpan(AddrSpan),
+    ReadOnlyMemory(AddrSpan),
+    MisalignedMemory(AddrSpan),
+    ExternalBoundary(Coord),
+    MissingRegister(RegId),
+    RegisterWidth { reg: RegId, expected: Width, actual: Width },
+    UnknownRegister(RegId),
+    UnknownProbe(ProbeId),
+    UnknownCheckpoint(CheckpointId),
+    UnsupportedCapability(Capability),
+    InvalidProbe,
+    EpochExhausted,
+    IdExhausted,
+    InvalidProgram(Coord, String),
+    Trace(String),
+    Protocol(ProtocolError),
+    Io(io::Error),
+    RemoteIo,
+}
+
+impl From<MemoryWriteError> for RuntimeError {
+    fn from(error: MemoryWriteError) -> Self {
+        match error {
+            MemoryWriteError::InvalidSpan(span) => Self::InvalidSpan(span),
+            MemoryWriteError::MissingMemorySpan(span) => Self::MissingMemorySpan(span),
+            MemoryWriteError::ReadOnlyMemory(span) => Self::ReadOnlyMemory(span),
+        }
+    }
+}
+impl From<ProtocolError> for RuntimeError {
+    fn from(error: ProtocolError) -> Self { Self::Protocol(error) }
+}
+impl From<io::Error> for RuntimeError {
+    fn from(error: io::Error) -> Self { Self::Io(error) }
+}
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self:?}") }
+}
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Io(error) = self { Some(error) } else { None }
+    }
+}

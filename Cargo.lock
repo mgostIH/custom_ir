@@ -1145,6 +1145,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir-runtime"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "arch-gba",
+ "arch-mips",
+ "arch-x86",
+ "ir-core",
+ "ir-eval",
+ "ir-index",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ir-sat"
 version = "0.1.0"
 dependencies = [

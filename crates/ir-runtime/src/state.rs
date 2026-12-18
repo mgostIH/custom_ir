@@ -1,0 +1,311 @@
+use std::{borrow::Cow, collections::BTreeMap};
+
+use ir_core::ast::{Bits, Endian, RegId, Width};
+
+use crate::{AddrSpan, Coord, MemoryWriteError, RuntimeError};
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Epoch(pub u64);
+
+impl Epoch {
+    pub(crate) fn advance(&mut self) -> Result<Self, RuntimeError> {
+        self.0 = self.0.checked_add(1).ok_or(RuntimeError::EpochExhausted)?;
+        Ok(*self)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemSegment { pub bytes: Vec<u8>, pub writable: bool }
+
+/// Canonical interval map: nonempty non-overlapping segments, coalescing
+/// adjacent segments with identical permissions. Addresses are runtime values.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IntervalMap(BTreeMap<u64, MemSegment>);
+
+pub type MemoryMap = IntervalMap;
+
+impl IntervalMap {
+    pub fn segments(&self) -> impl ExactSizeIterator<Item = (u64, &MemSegment)> {
+        self.0.iter().map(|(&start, segment)| (start, segment))
+    }
+
+    /// Map new bytes and permissions, preserving both unaffected sides of every overlap.
+    pub fn insert(&mut self, addr: u64, bytes: Vec<u8>, writable: bool) -> Result<(), RuntimeError> {
+        let span = AddrSpan::new(addr, bytes.len() as u64)?;
+        let end = addr + span.len;
+        if let Some((&start, segment)) = self.0.range(..=addr).next_back()
+            && addr < segment_end(start, segment)
+        {
+            let mut segment = self.0.remove(&start).expect("located segment");
+            if end < segment_end(start, &segment) {
+                let tail = segment.bytes.split_off((end - start) as usize);
+                self.0.insert(end, MemSegment { bytes: tail, writable: segment.writable });
+            }
+            if start < addr {
+                segment.bytes.truncate((addr - start) as usize);
+                self.0.insert(start, segment);
+            }
+        }
+        while let Some((&start, _)) = self.0.range(addr..end).next() {
+            let mut segment = self.0.remove(&start).expect("located segment");
+            if end < segment_end(start, &segment) {
+                segment.bytes.drain(..(end - start) as usize);
+                self.0.insert(end, segment);
+            }
+        }
+        let right = self.0.get(&end).is_some_and(|s| s.writable == writable)
+            .then(|| self.0.remove(&end).expect("located successor"));
+        if let Some((start, segment)) = self.0.range_mut(..addr).next_back()
+            && segment_end(*start, segment) == addr && segment.writable == writable
+        {
+            segment.bytes.extend(bytes);
+            if let Some(right) = right { segment.bytes.extend(right.bytes); }
+        } else {
+            let mut bytes = bytes;
+            if let Some(right) = right { bytes.extend(right.bytes); }
+            self.0.insert(addr, MemSegment { bytes, writable });
+        }
+        Ok(())
+    }
+
+    pub fn read_exact(&self, addr: u64, len: u64) -> Result<Vec<u8>, AddrSpan> {
+        self.read_cow(addr, len).map(Cow::into_owned)
+    }
+
+    pub(crate) fn read_cow(&self, addr: u64, len: u64) -> Result<Cow<'_, [u8]>, AddrSpan> {
+        if len == 0 { return Ok(Cow::Borrowed(&[])); }
+        let end = addr.checked_add(len).ok_or(AddrSpan { start: addr, len })?;
+        if let Some((&start, segment)) = self.0.range(..=addr).next_back()
+            && end <= segment_end(start, segment)
+        {
+            return Ok(Cow::Borrowed(&segment.bytes[(addr - start) as usize..(end - start) as usize]));
+        }
+        self.check(addr, len, false).map_err(|error| match error {
+            MemoryWriteError::MissingMemorySpan(span) | MemoryWriteError::InvalidSpan(span) => span,
+            MemoryWriteError::ReadOnlyMemory(_) => unreachable!("reads ignore write permissions"),
+        })?;
+        let mut bytes = Vec::new();
+        self.visit(addr, end, |_, data, _| bytes.extend_from_slice(data));
+        Ok(Cow::Owned(bytes))
+    }
+
+    /// The entire write is checked before modifying any byte, including across permissions.
+    pub fn write_exact(&mut self, addr: u64, bytes: &[u8]) -> Result<Vec<u8>, MemoryWriteError> {
+        let end = self.check(addr, bytes.len() as u64, true)?;
+        let mut old = Vec::with_capacity(bytes.len());
+        self.write_checked(addr, end, bytes, Some(&mut old));
+        Ok(old)
+    }
+
+    pub(crate) fn write_without_delta(&mut self, addr: u64, bytes: &[u8]) -> Result<(), MemoryWriteError> {
+        let end = self.check(addr, bytes.len() as u64, true)?;
+        self.write_checked(addr, end, bytes, None);
+        Ok(())
+    }
+
+    pub(crate) fn check_write(&self, addr: u64, len: u64) -> Result<(), MemoryWriteError> {
+        self.check(addr, len, true).map(|_| ())
+    }
+
+    pub(crate) fn write_prechecked(&mut self, addr: u64, bytes: &[u8]) {
+        self.write_checked(addr, addr + bytes.len() as u64, bytes, None);
+    }
+
+    fn check(&self, addr: u64, len: u64, write: bool) -> Result<u64, MemoryWriteError> {
+        let span = AddrSpan { start: addr, len };
+        let end = span.end().ok_or(MemoryWriteError::InvalidSpan(span))?;
+        let mut pos = addr;
+        let mut read_only = None;
+        while pos < end {
+            let Some((&start, segment)) = self.0.range(..=pos).next_back().filter(|(s, segment)| pos < segment_end(**s, segment)) else {
+                let gap_end = self.0.range(pos..end).next().map_or(end, |(&next, _)| next);
+                return Err(MemoryWriteError::MissingMemorySpan(AddrSpan { start: pos, len: gap_end - pos }));
+            };
+            let next = end.min(segment_end(start, segment));
+            if write && !segment.writable && read_only.is_none() {
+                read_only = Some(AddrSpan { start: pos, len: next - pos });
+            }
+            pos = next;
+        }
+        read_only.map_or(Ok(end), |span| Err(MemoryWriteError::ReadOnlyMemory(span)))
+    }
+
+    fn visit(&self, mut pos: u64, end: u64, mut visit: impl FnMut(u64, &[u8], bool)) {
+        while pos < end {
+            let (&start, segment) = self.0.range(..=pos).next_back().expect("validated interval");
+            let next = end.min(segment_end(start, segment));
+            visit(pos, &segment.bytes[(pos - start) as usize..(next - start) as usize], segment.writable);
+            pos = next;
+        }
+    }
+
+    fn write_checked(&mut self, addr: u64, end: u64, bytes: &[u8], mut old: Option<&mut Vec<u8>>) {
+        let mut pos = addr;
+        while pos < end {
+            let (&start, segment) = self.0.range_mut(..=pos).next_back().expect("validated interval");
+            let next = end.min(segment_end(start, segment));
+            let target = &mut segment.bytes[(pos - start) as usize..(next - start) as usize];
+            if let Some(out) = &mut old { out.extend_from_slice(target); }
+            target.copy_from_slice(&bytes[(pos - addr) as usize..(next - addr) as usize]);
+            pos = next;
+        }
+    }
+
+    fn capture(&self, target: &mut Self, span: AddrSpan) -> Result<(), RuntimeError> {
+        span.validate()?;
+        let end = self.check(span.start, span.len, false)?;
+        let mut result = Ok(());
+        self.visit(span.start, end, |addr, bytes, writable| {
+            if result.is_ok() { result = target.insert(addr, bytes.to_vec(), writable); }
+        });
+        result
+    }
+}
+
+fn segment_end(start: u64, segment: &MemSegment) -> u64 { start + segment.bytes.len() as u64 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PartialState {
+    pub coord: Coord,
+    pub regs: BTreeMap<RegId, Bits>,
+    pub mem: MemoryMap,
+    pub epoch: Epoch,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StateDelta {
+    pub regs: BTreeMap<RegId, Bits>,
+    pub mem: Vec<(u64, Vec<u8>)>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StateQuery { pub regs: Vec<RegId>, pub mem_spans: Vec<MemSpanQuery> }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MemSpanQuery {
+    Absolute(AddrSpan),
+    RegRelative { reg: RegId, offset: i64, len: u32 },
+    /// From the register value, read one pointer for each signed displacement.
+    /// Capture each pointer cell and the final slice (with original permissions).
+    PointerChase { reg: RegId, offsets: Vec<i64>, width: Width, endian: Endian, offset: i64, len: u32 },
+}
+
+pub(crate) fn word(reg: RegId, value: &Bits) -> Result<u64, RuntimeError> {
+    if value.width().bits() > 64 { return Err(RuntimeError::RegisterWidth { reg, expected: Width::B64, actual: value.width() }); }
+    Ok(value.low_u64())
+}
+
+pub(crate) fn relative(base: u64, offset: i64) -> Result<u64, RuntimeError> {
+    base.checked_add_signed(offset).ok_or(RuntimeError::InvalidAddress(base))
+}
+
+pub(crate) fn read_word(mem: &MemoryMap, addr: u64, width: Width, endian: Endian) -> Result<u64, RuntimeError> {
+    if width.bits() > 64 || !width.bits().is_multiple_of(8) { return Err(RuntimeError::InvalidAddress(addr)); }
+    let span = AddrSpan::new(addr, u64::from(width.bits() / 8))?;
+    let bytes = mem.read_cow(span.start, span.len).map_err(RuntimeError::MissingMemorySpan)?;
+    Ok(match endian { Endian::Little => Bits::from_le_bytes(width, &bytes), Endian::Big => Bits::from_be_bytes(width, &bytes) }.low_u64())
+}
+
+impl PartialState {
+    pub fn select(&self, query: &StateQuery) -> Result<Self, RuntimeError> {
+        self.select_with(query, |reg| self.regs.get(&reg).cloned().ok_or(RuntimeError::MissingRegister(reg)))
+    }
+
+    pub(crate) fn select_with(&self, query: &StateQuery, read: impl Fn(RegId) -> Result<Bits, RuntimeError>) -> Result<Self, RuntimeError> {
+        let mut regs = BTreeMap::new();
+        let mut mem = MemoryMap::default();
+        let register_addr = |reg| word(reg, &read(reg)?);
+        for &reg in &query.regs {
+            if let std::collections::btree_map::Entry::Vacant(entry) = regs.entry(reg) { entry.insert(read(reg)?); }
+        }
+        for span in &query.mem_spans {
+            let span = match span {
+                MemSpanQuery::Absolute(span) => *span,
+                MemSpanQuery::RegRelative { reg, offset, len } => AddrSpan::new(relative(register_addr(*reg)?, *offset)?, u64::from(*len))?,
+                MemSpanQuery::PointerChase { reg, offsets, width, endian, offset, len } => {
+                    let mut addr = register_addr(*reg)?;
+                    for &step in offsets {
+                        let cell = relative(addr, step)?;
+                        addr = read_word(&self.mem, cell, *width, *endian)?;
+                        self.mem.capture(&mut mem, AddrSpan::new(cell, u64::from(width.bits() / 8))?)?;
+                    }
+                    AddrSpan::new(relative(addr, *offset)?, u64::from(*len))?
+                }
+            };
+            self.mem.capture(&mut mem, span)?;
+        }
+        Ok(Self { coord: self.coord, regs, mem, epoch: self.epoch })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_splits_and_coalesces_without_losing_bytes() {
+        let mut map = IntervalMap::default();
+        map.insert(10, vec![1, 2, 3, 4, 5], true).expect("initial mapping");
+        map.insert(12, vec![6, 7], false).expect("overlap");
+        assert_eq!(map.read_exact(10, 5), Ok(vec![1, 2, 6, 7, 5]));
+        assert_eq!(map.segments().map(|(a, s)| (a, s.writable)).collect::<Vec<_>>(), [(10, true), (12, false), (14, true)]);
+        map.insert(11, vec![8, 9, 10, 11], true).expect("bridge");
+        assert_eq!(map.segments().len(), 1);
+        assert_eq!(map.read_exact(10, 5), Ok(vec![1, 8, 9, 10, 11]));
+    }
+
+    #[test]
+    fn holes_and_read_only_fail_atomically() {
+        let mut map = IntervalMap::default();
+        map.insert(2, vec![5, 6], true).expect("left data");
+        map.insert(5, vec![7, 8], false).expect("right data");
+        let gap = AddrSpan { start: 4, len: 1 };
+        assert_eq!(map.read_exact(2, 5), Err(gap));
+        assert_eq!(map.write_exact(3, &[9, 9, 9]), Err(MemoryWriteError::MissingMemorySpan(gap)));
+        map.insert(4, vec![4], true).expect("bridge");
+        assert_eq!(map.write_exact(3, &[9, 9, 9]), Err(MemoryWriteError::ReadOnlyMemory(AddrSpan { start: 5, len: 1 })));
+        assert_eq!(map.read_exact(2, 5), Ok(vec![5, 6, 4, 7, 8]));
+        assert_eq!(map.write_exact(3, &[9, 8]), Ok(vec![6, 4]));
+        assert_eq!(map.read_exact(2, 5), Ok(vec![5, 9, 8, 7, 8]));
+    }
+
+    #[test]
+    fn interval_overlays_match_a_byte_model_at_all_small_offsets() {
+        for initial in 0..5u64 {
+            for length in 1..=5u64 {
+                let mut baseline = IntervalMap::default();
+                baseline.insert(initial, vec![1; length as usize], true).expect("initial");
+                for replacement in 0..8u64 {
+                    for size in 1..=4u64 {
+                        let mut map = baseline.clone();
+                        map.insert(replacement, vec![2; size as usize], false).expect("overlay");
+                        for at in 0..12u64 {
+                            let expected = if (replacement..replacement + size).contains(&at) { Some((2, false)) }
+                                else if (initial..initial + length).contains(&at) { Some((1, true)) } else { None };
+                            if let Some((byte, writable)) = expected {
+                                assert_eq!(map.read_exact(at, 1), Ok(vec![byte]));
+                                assert_eq!(map.check_write(at, 1).is_ok(), writable);
+                            } else {
+                                assert_eq!(map.read_exact(at, 1), Err(AddrSpan { start: at, len: 1 }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_query_keeps_cells_and_permissions() {
+        let reg = RegId(1);
+        let mut state = PartialState { coord: Coord { context: 0, addr: 0x100 }, regs: [(reg, Bits::from_u64(Width::B64, 0x1000))].into(), mem: MemoryMap::default(), epoch: Epoch(9) };
+        state.mem.insert(0xffc, vec![0x20, 0, 0, 0], false).expect("pointer");
+        state.mem.insert(0x20, vec![1, 2, 3], true).expect("target");
+        let query = StateQuery { regs: vec![reg], mem_spans: vec![MemSpanQuery::PointerChase { reg, offsets: vec![-4], width: Width::B32, endian: Endian::Little, offset: 1, len: 2 }] };
+        let selected = state.select(&query).expect("complete capture");
+        assert_eq!(selected.epoch, Epoch(9));
+        assert_eq!(selected.mem.read_exact(0xffc, 4), Ok(vec![0x20, 0, 0, 0]));
+        assert_eq!(selected.mem.read_exact(0x21, 2), Ok(vec![2, 3]));
+        assert!(!selected.mem.segments().last().expect("pointer cell").1.writable);
+    }
+}

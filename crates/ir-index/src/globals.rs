@@ -461,6 +461,15 @@ pub(super) fn clipped(access: &Access, regions: &[GlobalRegion], mut emit: impl 
     form.mapped(access, regions, Projection::Published, |_, part| emit(part.span().expect("bounded mapped progression")))
 }
 
+impl Access {
+    /// Visit the statically placeable byte intervals of this access, without
+    /// asserting completeness. Unbounded and loaded-pointer addresses are not
+    /// concrete intervals. Use the function footprint when completeness matters.
+    pub fn visit_absolute_spans(&self, emit: impl FnMut(GlobalSpan)) {
+        clipped(self, &[], emit);
+    }
+}
+
 pub(super) fn intersects(left: &Range<u128>, right: &Range<u128>) -> bool {
     !left.is_empty() && !right.is_empty() && left.start < right.end && right.start < left.end
 }
