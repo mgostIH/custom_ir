@@ -36,6 +36,7 @@ pub mod region;
 pub mod slice;
 pub mod solve;
 pub mod stride;
+pub mod strided;
 pub mod specialization;
 pub mod timing;
 pub mod value;
@@ -46,6 +47,10 @@ pub use literal::ImmutableLiteral;
 pub use model::{
     AccessKind, Claim, ConstantAccess, Direction, Field, Graph, Inferred, Node, Origin, Strength,
     StridedAccess, Tag, Witnesses,
+};
+pub use strided::{
+    AccessProvenance, AxisExtent, IndexArithmetic, MemoryAccessKind, MemoryObservation,
+    StridedAxis, StridedLayout,
 };
 
 /// A code address in serialized evidence: context, then program counter.
