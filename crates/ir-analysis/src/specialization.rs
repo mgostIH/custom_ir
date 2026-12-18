@@ -10,7 +10,11 @@ use crate::{
 use arch_common::Abi;
 use ir_core::{ast::*, provenance::{Address, Provenance, Site}, verify::verify};
 use ir_passes::ReadOnlyImage;
-use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque}, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 /// Total admitted keys per callee. Switch-dispatched accessors can use one
 /// exact selector per field; ranges share this budget without displacing them.
@@ -504,15 +508,43 @@ fn singleton(values: &ValueAnalysis, block: BlockId, operand: &Operand) -> Optio
     (low == high).then_some(low)
 }
 
+/// Runtime ownership only; never used to order or identify planning output.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct CatalogId(u64);
+
+impl Default for CatalogId {
+    fn default() -> Self {
+        static LAST_ID: AtomicU64 = AtomicU64::new(0);
+        let last = LAST_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("catalog IDs exhausted");
+        Self(last + 1)
+    }
+}
+
 /// What a body's calls pass in the lanes they may pass constants in (see
 /// [`Catalog::prescan`]), read before planning knows which lanes it wants.
 pub struct Prescan {
+    owner: CatalogId,
     analyzed: bool,
     keys: Vec<(usize, usize, Key)>,
 }
 
+/// Requested argument lanes in the issuing catalog's call order, produced by [`plan`].
+pub struct CallMasks {
+    owner: CatalogId,
+    masks: Vec<Mask>,
+}
+
+/// A planning ticket cannot be applied to this catalog.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrescanError {
+    CatalogMismatch,
+    UncoveredLane,
+}
+
 #[derive(Default)]
 pub struct Catalog {
+    id: CatalogId,
     branches: Mask,
     calls: Vec<Call>,
     seeds: Vec<(usize, Key)>,
@@ -630,9 +662,13 @@ impl Catalog {
         true
     }
 
-    pub fn resolve(&mut self, f: &Function, context: RegisterContext<'_, '_>, masks: &[Mask]) {
-        let sites = self.calls.iter_mut().zip(masks.iter().copied()).enumerate().map(|(i, (call, mask))| (i, call, mask));
+    pub fn resolve(&mut self, f: &Function, context: RegisterContext<'_, '_>, masks: &CallMasks) -> Result<(), PrescanError> {
+        if masks.owner != self.id {
+            return Err(PrescanError::CatalogMismatch);
+        }
+        let sites = self.calls.iter_mut().zip(masks.masks.iter().copied()).enumerate().map(|(i, (call, mask))| (i, call, mask));
         self.planned = Self::scan(f, context, sites, &mut self.seeds);
+        Ok(())
     }
 
     /// Whether planning may scan this body: some call may pass a constant the
@@ -645,31 +681,35 @@ impl Catalog {
     /// possible constants (all `plan` asks for): the key each call passes in
     /// every such lane. Reads only `self`.
     pub fn prescan(&self, f: &Function, context: RegisterContext<'_, '_>) -> Prescan {
-        let Ok(ranges) = context.analyze(f, None, None) else { return Prescan { analyzed: false, keys: Vec::new() } };
+        let Ok(ranges) = context.analyze(f, None, None) else {
+            return Prescan { owner: self.id, analyzed: false, keys: Vec::new() };
+        };
         let keys = self.calls.iter().enumerate().flat_map(|(i, call)| {
             let ranges = &ranges;
             lanes(call.possible_constants).filter_map(move |n| Key::at(ranges, call.block, context.abi.args[n]).map(|key| (i, n, key)))
         }).collect();
-        Prescan { analyzed: true, keys }
+        Prescan { owner: self.id, analyzed: true, keys }
     }
 
-    /// [`Self::resolve`] from a [`Self::prescan`] of the same body: the
-    /// requested lanes' keys, in site and lane order. False, changing
-    /// nothing, if a mask asks for a lane the prescan did not cover.
-    pub fn resolve_prescanned(&mut self, prescan: &Prescan, masks: &[Mask]) -> bool {
-        if self.calls.iter().zip(masks).any(|(call, &mask)| mask & !call.possible_constants != 0) {
-            return false;
+    /// [`Self::resolve`] from this catalog's prescan: the requested lanes'
+    /// keys, in site and lane order. Errors leave the catalog unchanged.
+    pub fn resolve_prescanned(&mut self, prescan: &Prescan, masks: &CallMasks) -> Result<(), PrescanError> {
+        if prescan.owner != self.id || masks.owner != self.id {
+            return Err(PrescanError::CatalogMismatch);
+        }
+        if self.calls.iter().zip(&masks.masks).any(|(call, &mask)| mask & !call.possible_constants != 0) {
+            return Err(PrescanError::UncoveredLane);
         }
         self.planned = prescan.analyzed;
         for &(i, n, key) in &prescan.keys {
-            if masks.get(i).is_some_and(|&mask| mask & (1 << n) != 0) {
+            if masks.masks.get(i).is_some_and(|&mask| mask & (1 << n) != 0) {
                 if !key.is_range() {
                     self.calls[i].forwarded[n] = 0;
                 }
                 self.seeds.push((i, key));
             }
         }
-        true
+        Ok(())
     }
 
     /// False if the caller may still discover a key in the region pass, either
@@ -779,7 +819,7 @@ pub fn plan(
     components: &[Vec<usize>],
     component: &[usize],
     abi: &Abi<'_>,
-    mut resolve: impl FnMut(usize, &mut Catalog, &[Mask], usize),
+    mut resolve: impl FnMut(usize, &mut Catalog, &CallMasks, usize),
 ) -> Vec<Demand> {
     let mut demands: Vec<_> = (0..catalog.len()).map(|_| Demand::default()).collect();
     let mut budget = MAX_REQUESTERS;
@@ -807,7 +847,9 @@ pub fn plan(
         if count != 0 {
             // Unplanned until `resolve` scans the body (it may be unreadable).
             item.planned = false;
-            resolve(i, item, &masks, count);
+            let request = CallMasks { owner: item.id, masks };
+            resolve(i, item, &request, count);
+            masks = request.masks;
             // Only exact constants stop forwarding entry arguments; a
             // caller's own guard can still tighten a pre-scanned interval.
             for (call, &mask) in item.calls.iter().zip(&masks) {
@@ -1435,3 +1477,67 @@ fn improves_memory(specialized: &crate::effects::Effects, generic: &crate::effec
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod prescan_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_issuing_catalog_can_resolve_a_prescan() -> Result<(), String> {
+        let f = ir_core::text::parse("fn @caller() -> () {
+          entry:
+            write_reg[0, bv32] 7:bv32
+            call 0:bv32, 4096:bv32, next
+          next:
+            ret
+        }")?;
+        let context = RegisterContext { abi: &arch_gba::AAPCS, image: None };
+        let mut issuer = Catalog::inspect(&f, context.abi);
+        let mut other = Catalog::inspect(&f, context.abi);
+        let ticket = issuer.prescan(&f, context);
+        let request = |catalog: &Catalog, mask| CallMasks { owner: catalog.id, masks: vec![mask] };
+        let other_masks = request(&other, 1);
+
+        assert_eq!(other.resolve_prescanned(&ticket, &other_masks), Err(PrescanError::CatalogMismatch));
+        assert!(other.seeds.is_empty(), "a foreign ticket must not apply its key");
+        assert_eq!(issuer.resolve_prescanned(&ticket, &request(&issuer, 2)), Err(PrescanError::UncoveredLane));
+
+        issuer.resolve_prescanned(&ticket, &request(&issuer, 1)).expect("issuing catalog accepts its own ticket");
+        other.resolve(&f, context, &other_masks).expect("same-catalog direct scan");
+        assert_eq!(issuer.seeds, other.seeds);
+        assert_eq!(issuer.seeds, [(0, Key::constant(RegId(0), Width::B32, 7))]);
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_call_masks_cannot_select_another_catalogs_call_sites() -> Result<(), String> {
+        let caller = |first, second| ir_core::text::parse(&format!("fn @caller() -> () {{
+          entry:
+            write_reg[0, bv32] 7:bv32
+            call 0:bv32, {first}:bv32, next
+          next:
+            write_reg[0, bv32] 9:bv32
+            call 0:bv32, {second}:bv32, done
+          done:
+            ret
+        }}"));
+        let context = RegisterContext { abi: &arch_gba::AAPCS, image: None };
+        let a_body = caller(4096, 8192)?;
+        let b_body = caller(8192, 4096)?;
+        let mut a = [Catalog { branches: 1, ..Catalog::default() }, Catalog::inspect(&a_body, context.abi)];
+        let mut b = Catalog::inspect(&b_body, context.abi);
+        let b_prescan = b.prescan(&b_body, context);
+        let addresses = BTreeMap::from([(Address { context: arch_gba::ARM, pc: 4096 }, 0)]);
+
+        let demands = plan(&mut a, &addresses, &[vec![0], vec![1]], &[0, 1], context.abi,
+            |_, a, a_masks, _| {
+                assert_eq!(a_masks.masks, [1, 0]);
+                assert_eq!(b.resolve_prescanned(&b_prescan, a_masks), Err(PrescanError::CatalogMismatch));
+                assert_eq!(b.resolve(&b_body, context, a_masks), Err(PrescanError::CatalogMismatch));
+                assert!(b.seeds.is_empty(), "foreign masks must not seed B's first call");
+                a.resolve(&a_body, context, a_masks).expect("same-catalog direct scan");
+            });
+        assert_eq!(demands[0].keys().collect::<Vec<_>>(), [Key::constant(RegId(0), Width::B32, 7)]);
+        Ok(())
+    }
+}

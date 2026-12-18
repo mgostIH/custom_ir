@@ -67,7 +67,7 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
         |i, hints, masks, lanes| {
             let item = &mut catalog[i];
             let Some(stored) = item.canonical.as_ref() else { return; };
-            if let Some((prescan, elapsed)) = prescans[i].take() && hints.resolve_prescanned(&prescan, masks) {
+            if let Some((prescan, elapsed)) = prescans[i].take() && hints.resolve_prescanned(&prescan, masks).is_ok() {
                 planning.scan(lanes, elapsed);
                 return;
             }
@@ -94,7 +94,7 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
             item.times.lift += elapsed;
             let Some(f) = body else { return; };
             let start = Instant::now();
-            hints.resolve(&f, guarded, masks);
+            hints.resolve(&f, guarded, masks).expect("planner supplies masks for this catalog");
             drop(f);
             let elapsed = start.elapsed();
             item.times.abstract_analysis += elapsed;

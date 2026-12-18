@@ -1046,7 +1046,7 @@ fn guarded_select_fields_are_instantiated_only_at_proved_calls() -> Result<(), B
     let addresses = leaf.keys().chain(callers.keys()).copied().zip(0..).collect();
     let mut catalog: Vec<_> = bodies.iter().map(|f| Catalog::inspect(f, &AAPCS)).collect();
     let demands = specialization::plan(&mut catalog, &addresses, &[vec![0], vec![1], vec![2], vec![3]],
-        &[0, 1, 2, 3], &AAPCS, |i, item, masks, _| item.resolve(bodies[i], context, masks));
+        &[0, 1, 2, 3], &AAPCS, |i, item, masks, _| item.resolve(bodies[i], context, masks).expect("same-catalog masks"));
 
     let mut counts = Counts::default();
     let mut times = AnalysisTimes::default();

@@ -7,6 +7,7 @@ use ir_core::{
     ast::*,
     memory::{MemoryContract, RegisterEffect},
     provenance::Site,
+    verified::VerifiedFunction,
     verify::verify,
 };
 
@@ -150,6 +151,142 @@ pub enum FrameContract {
     StrictFlatMemory,
 }
 
+/// Return analysis for a verified body under a selected ABI and memory contract.
+pub struct FrameRequest<'f> {
+    verified: &'f VerifiedFunction<'f>,
+    abi: &'f Abi<'f>,
+    contract: FrameContract,
+    context: Option<ContextId>,
+}
+
+impl<'f> FrameRequest<'f> {
+    pub fn new(verified: &'f VerifiedFunction<'f>, abi: &'f Abi<'f>, contract: FrameContract) -> Self {
+        Self { verified, abi, contract, context: None }
+    }
+
+    /// Constrain the entry mode as in [`recover_at`].
+    pub fn at_context(mut self, context: ContextId) -> Self {
+        self.context = Some(context);
+        self
+    }
+}
+
+/// A proved transfer to the ABI's entry return token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReturnEvidence {
+    pub transfer: MachineReturn,
+    pub contract: FrameContract,
+    /// Common entry-relative SP displacement across the frame's recognized normal exits.
+    pub exit_sp: Option<i64>,
+    /// Whether the entry stack return slot is independently proved intact.
+    pub entry_slot_intact: bool,
+}
+
+/// The first failed predicate reported by the existing return-token proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameRefusalReason {
+    WrongContext,
+    UnsupportedWidth,
+    StackPointerLost,
+    WrongExitSp,
+    NoWeb,
+    EscapingReturnSlot,
+    Overlap,
+    ArgumentConflict,
+    FloorAboveSlot,
+    NoEntryLinkProvenance,
+    InvalidInterworkTarget,
+    IncompleteFixedMode,
+    PointerStore,
+    PointerStoreBeforeLoad,
+    BranchCondition,
+    BranchConditionBeforeLoad,
+    CallArgument,
+    CallArgumentAboveSpill,
+    CallFrame,
+    CallTarget,
+    JumpTarget,
+    ResultEscape,
+    TrapOrBarrier,
+    OpaqueEffect,
+    StackUnknown,
+    UnknownStore,
+    NonEntryCanary,
+    UnknownBorrower,
+    BorrowerOverlap,
+    BorrowerBounds,
+    BorrowerLive,
+    BorrowerDepth,
+    /// Retain unrecognized diagnostics from the legacy public rejection table.
+    UnrecognizedRejection(&'static str),
+}
+
+impl FrameRefusalReason {
+    fn from_rejection(reason: &'static str) -> Self {
+        match reason {
+            "wrong_context" => Self::WrongContext,
+            "unsupported_width" => Self::UnsupportedWidth,
+            "sp_lost" => Self::StackPointerLost,
+            "wrong_exit_sp" => Self::WrongExitSp,
+            "no_web" => Self::NoWeb,
+            "escaping_return_slot" => Self::EscapingReturnSlot,
+            "overlap" => Self::Overlap,
+            "argument_conflict" => Self::ArgumentConflict,
+            "floor_above_slot" => Self::FloorAboveSlot,
+            "no_entry_link_provenance" => Self::NoEntryLinkProvenance,
+            "invalid_interwork_target" => Self::InvalidInterworkTarget,
+            "incomplete_fixed_mode" => Self::IncompleteFixedMode,
+            "pointer_store" => Self::PointerStore,
+            "pointer_store_before_load" => Self::PointerStoreBeforeLoad,
+            "branch_condition" => Self::BranchCondition,
+            "branch_condition_before_load" => Self::BranchConditionBeforeLoad,
+            "call_argument" => Self::CallArgument,
+            "call_argument_above_spill" => Self::CallArgumentAboveSpill,
+            "call_frame" => Self::CallFrame,
+            "call_target" => Self::CallTarget,
+            "jump_target" => Self::JumpTarget,
+            "result_escape" => Self::ResultEscape,
+            "trap_or_barrier" => Self::TrapOrBarrier,
+            "opaque_effect" => Self::OpaqueEffect,
+            "stack_unknown" => Self::StackUnknown,
+            "unknown_store" => Self::UnknownStore,
+            "non_entry_canary" => Self::NonEntryCanary,
+            "unknown_borrower" => Self::UnknownBorrower,
+            "borrower_overlap" => Self::BorrowerOverlap,
+            "borrower_bounds" => Self::BorrowerBounds,
+            "borrower_live" => Self::BorrowerLive,
+            "borrower_depth" => Self::BorrowerDepth,
+            code => Self::UnrecognizedRejection(code),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FrameFrontier {
+    /// This transfer returns only if the incoming interworking link bit matches.
+    ConditionalLinkBit(bool),
+    RegisterFlowLimit,
+    /// No machine-return classification was recorded for this block.
+    NoClassification,
+    /// Frame recovery stopped before a verdict could be produced.
+    RecoveryFailed(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReturnVerdict {
+    ProvedMachineReturn(ReturnEvidence),
+    Refused(FrameRefusalReason),
+    Open(FrameFrontier),
+}
+
+/// Recover the frame and classify the machine return at one block.
+pub fn evaluate_return(request: FrameRequest<'_>, block: BlockId) -> ReturnVerdict {
+    match recover_verified(request.verified.function(), request.abi, request.contract, request.context) {
+        Ok(frame) => frame.return_verdict(block),
+        Err(error) => ReturnVerdict::Open(FrameFrontier::RecoveryFailed(error)),
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Frame {
     pub slots: BTreeMap<(i64, Width), Slot>,
@@ -222,6 +359,26 @@ impl Frame {
     /// A return proved only if the incoming interworking link bit has this value.
     pub fn fixed_return_link_bit(&self, block: BlockId) -> Option<bool> {
         self.fixed_returns.get(&block).copied()
+    }
+
+    /// Interpret the existing machine-return proof or rejection for this block.
+    pub fn return_verdict(&self, block: BlockId) -> ReturnVerdict {
+        if let Some(&transfer) = self.machine_returns.get(&block) {
+            return ReturnVerdict::ProvedMachineReturn(ReturnEvidence {
+                transfer,
+                contract: self.contract,
+                exit_sp: self.exit_sp,
+                entry_slot_intact: self.return_slot_intact,
+            });
+        }
+        if let Some(bit) = self.fixed_return_link_bit(block) {
+            return ReturnVerdict::Open(FrameFrontier::ConditionalLinkBit(bit));
+        }
+        match self.return_rejections.get(&block).copied() {
+            Some("register_flow_limit") => ReturnVerdict::Open(FrameFrontier::RegisterFlowLimit),
+            Some(reason) => ReturnVerdict::Refused(FrameRefusalReason::from_rejection(reason)),
+            None => ReturnVerdict::Open(FrameFrontier::NoClassification),
+        }
     }
 
     /// Outgoing pointers relative to entry SP under the nominal ABI call-frame
@@ -2100,6 +2257,49 @@ pub(crate) fn is_tail_call(f: &Function, term: &Term) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_requests_report_stack_return_evidence_and_distinct_refusals() -> Result<(), String> {
+        let proved = ReturnVerdict::ProvedMachineReturn(ReturnEvidence {
+            transfer: MachineReturn { scratch: None },
+            contract: FrameContract::StrictFlatMemory,
+            exit_sp: Some(8),
+            entry_slot_intact: true,
+        });
+        for (pop, context, expected) in [
+            (8, 0, proved),
+            (0, 0, ReturnVerdict::Refused(FrameRefusalReason::WrongExitSp)),
+            (8, 1, ReturnVerdict::Refused(FrameRefusalReason::WrongContext)),
+        ] {
+            let f = ir_core::text::parse(&format!("fn @stack_return() -> () {{
+              entry:
+                %sp: bv64 = read_reg[4, bv64]
+                %target: bv64 = read_mem[bv64, le, align=8] %sp
+                %next: bv64 = add %sp, {pop}:bv64
+                write_reg[4, bv64] %next
+                indirect_jump {context}:bv32, %target
+            }}"))?;
+            let verified = VerifiedFunction::verify(&f).map_err(|error| error.to_string())?;
+            let request = FrameRequest::new(&verified, &arch_x86::SYSV, FrameContract::StrictFlatMemory);
+            assert_eq!(evaluate_return(request, BlockId(0)), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_interworking_return_remains_open() -> Result<(), String> {
+        let f = ir_core::text::parse("fn @thumb_return() -> () {
+          entry:
+            %lr: bv32 = read_reg[14, bv32]
+            %target: bv32 = and %lr, 0xfffffffe:bv32
+            indirect_jump 1:bv32, %target
+        }")?;
+        let verified = VerifiedFunction::verify(&f).map_err(|error| error.to_string())?;
+        let request = FrameRequest::new(&verified, &arch_gba::AAPCS, FrameContract::default());
+        assert_eq!(evaluate_return(request.at_context(arch_gba::THUMB), BlockId(0)),
+            ReturnVerdict::Open(FrameFrontier::ConditionalLinkBit(true)));
+        Ok(())
+    }
 
     #[test]
     fn realigned_slot_bounds_cover_each_entry_residue_without_crossing_the_partition() {

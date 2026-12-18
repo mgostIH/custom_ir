@@ -265,9 +265,9 @@ done:
     let demands = plan(&mut catalog, &addresses, &[vec![0], vec![1], vec![2]], &[0, 1, 2], &AAPCS,
         |i, item, masks, lanes| {
             analyzed.push(i);
-            assert_eq!(masks, [0, 0, 0, selector]);
+            assert_eq!(masks.masks, [0, 0, 0, selector]);
             assert_eq!(lanes, 1);
-            item.resolve(&caller, RegisterContext { abi: &AAPCS, image: None }, masks);
+            item.resolve(&caller, RegisterContext { abi: &AAPCS, image: None }, masks).expect("same-catalog masks");
         });
     assert_eq!(analyzed, [2]);
     assert!(!catalog[2].planned(), "proved callees may add post-call keys in the region pass");
@@ -398,7 +398,7 @@ entry:
     let addresses = BTreeMap::from([(GETTER, 0), (SELECTED, 1), (REFINED, 2), (UNKNOWN, 3)]);
     let mut catalogs = bodies.iter().map(|f| Catalog::inspect(f, &AAPCS)).collect::<Vec<_>>();
     let planned = plan(&mut catalogs, &addresses, &[vec![0], vec![1], vec![2], vec![3]], &[0, 1, 2, 3], &AAPCS,
-        |i, catalog, masks, _| catalog.resolve(&bodies[i], context, masks));
+        |i, catalog, masks, _| catalog.resolve(&bodies[i], context, masks).expect("same-catalog masks"));
     let discovered = Key { high: 2, ..range };
     assert_eq!(planned[0].keys().collect::<Vec<_>>(), [exact, discovered]);
     let generic = context.analyze(&bodies[0], None, None)?;
