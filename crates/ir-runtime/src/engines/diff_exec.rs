@@ -1,6 +1,6 @@
 use ir_core::{ast::{Bits, RegId}, provenance::Address};
 
-use crate::{AddrSpan, Boundary, Coord, FaultKind, ImageContract, MemSpanQuery, MemoryMap, ObservableMachine, PartialState, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, StopReport, TargetAddr, machine::resolve_return, state::word};
+use crate::{AddrSpan, Boundary, ChaseEnd, Coord, FaultKind, ImageContract, MemSpanQuery, MemoryMap, ObservableMachine, PartialState, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, StopReport, TargetAddr, machine::resolve_return, state::word};
 
 #[derive(Clone, Debug, Default)]
 pub struct DiffConfig {
@@ -37,8 +37,9 @@ pub struct MemDiff { pub addr: u64, pub live: Vec<u8>, pub ir: Vec<u8> }
 pub enum DifferentialReport {
     /// Equality over exactly these captured architectural registers and byte
     /// spans (all captured writable spans, plus explicit memory checks).
-    ExactMatch { checked_regs: Vec<RegId>, checked_spans: Vec<AddrSpan>, mem_bytes_checked: usize, live_steps: u64, ir_steps: u64 },
-    Mismatch { reg_diffs: Vec<RegDiff>, mem_diffs: Vec<MemDiff> },
+    /// `live_steps` and `ir_steps` are backend work units (see `StopReport::steps`), not comparable instruction counts.
+    ExactMatch { chase_ends: Vec<ChaseEnd>, checked_regs: Vec<RegId>, checked_spans: Vec<AddrSpan>, mem_bytes_checked: usize, live_steps: u64, ir_steps: u64 },
+    Mismatch { chase_ends: Vec<ChaseEnd>, reg_diffs: Vec<RegDiff>, mem_diffs: Vec<MemDiff> },
     StoppedAtBoundary { side: DiffSide, kind: BoundaryKind },
 }
 
@@ -95,8 +96,8 @@ fn check_stop(side: DiffSide, stop: StopReport, expected: Address, image: &Image
         }
         StopReason::MissingMemorySpan(span) => BoundaryKind::MissingMemorySpan(span),
         StopReason::ExternalBoundary(reason) => external(reason),
-        StopReason::Fault(FaultKind::Syscall) => BoundaryKind::Syscall(stop.coord),
-        StopReason::Fault(FaultKind::UnmodeledOp) => BoundaryKind::UnmodeledOp(stop.coord),
+        StopReason::Fault(FaultKind::Syscall) if let TargetAddr::Module(at) = stop.location => BoundaryKind::Syscall(at),
+        StopReason::Fault(FaultKind::UnmodeledOp) if let TargetAddr::Module(at) = stop.location => BoundaryKind::UnmodeledOp(at),
         StopReason::Fault(fault) => BoundaryKind::Fault(fault),
         StopReason::StepLimit => BoundaryKind::StepLimit,
         StopReason::Exited(code) => BoundaryKind::Exited(code),
@@ -145,7 +146,7 @@ pub fn diff_exec<M: ObservableMachine, E: ObservableMachine>(live: &mut M, make_
         if len != 0 { entry_query.mem_spans.push(MemSpanQuery::RegRelative { reg: sp, offset: -i64::from(below), len }); }
     }
     let mut initial = match live.snapshot(&entry_query) { Ok(state) => state, Err(error) => return capture_error(DiffSide::Live, error) };
-    let expected = match resolve_return(live.contract(), return_boundary, initial.coord, &initial.mem, |reg| {
+    let expected = match resolve_return(live.contract(), return_boundary, initial.module_coord()?, &initial.mem, |reg| {
         word(reg, initial.regs.get(&reg).ok_or(RuntimeError::MissingRegister(reg))?)
     }) {
         Ok((target, _)) => target,
@@ -159,6 +160,7 @@ pub fn diff_exec<M: ObservableMachine, E: ObservableMachine>(live: &mut M, make_
         for (addr, segment) in initial.mem.into_segments() { mem.insert(addr, segment.bytes, segment.writable)?; }
         initial.mem = mem;
     }
+    let chase_ends = std::mem::take(&mut initial.chase_ends);
     let mut ir = make_ir(initial)?;
     ir.contract().verify_identity(live.contract())?;
     let (a, b) = (&live.contract().placement, &ir.contract().placement);
@@ -196,6 +198,6 @@ pub fn diff_exec<M: ObservableMachine, E: ObservableMachine>(live: &mut M, make_
         }
     }
     Ok(if reg_diffs.is_empty() && mem_diffs.is_empty() {
-        DifferentialReport::ExactMatch { checked_regs: post_query.regs, checked_spans: spans, mem_bytes_checked, live_steps, ir_steps }
-    } else { DifferentialReport::Mismatch { reg_diffs, mem_diffs } })
+        DifferentialReport::ExactMatch { chase_ends, checked_regs: post_query.regs, checked_spans: spans, mem_bytes_checked, live_steps, ir_steps }
+    } else { DifferentialReport::Mismatch { chase_ends, reg_diffs, mem_diffs } })
 }

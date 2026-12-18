@@ -279,8 +279,8 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
     let mut alloc = Alloc::new(&unit.function);
     let tracking = plan_tracking(unit, &mut alloc)?;
     let mut source = mem::take(&mut unit.provenance);
-    let blocks = &mut unit.function.blocks;
-    for ordinal in 0..blocks.len() {
+    for ordinal in 0..unit.function.blocks.len() {
+        let blocks = &mut unit.function.blocks;
         let first = BlockId(ordinal as u32);
         let mut current = first;
         let instructions = mem::take(&mut blocks[ordinal].insts);
@@ -370,8 +370,7 @@ pub(super) fn guard(unit: &mut Lifted) -> Result<(), &'static str> {
         }
         blocks[current.0 as usize].term = term;
         if let Some(bundle) = term_bundle { unit.provenance.insert(Site::Term(current), bundle); }
-        if let Some(call) = &mut unit.direct_call && call.block == first { call.block = current; }
-        if let Some(call) = &mut unit.computed_call && call.block == first { call.block = current; }
+        if current != first { unit.remap_blocks(|id| if id == first { current } else { id }); }
     }
     Ok(())
 }
@@ -384,6 +383,21 @@ pub(super) fn may_be_undefined(body: &ir_core::ast::Function, reg: RegId) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_status_read_preserves_the_sequential_exit() -> Result<(), String> {
+        let body = ir_core::text::parse("fn @guarded() -> () {
+            entry:
+              %flag:bv1 = read_reg[20, bv1]
+              ret
+        }")?;
+        let mut unit = Lifted::new(body, Default::default(), 0).with_fallthroughs([Some(BlockId(0)), None]);
+        guard(&mut unit)?;
+        let exit = unit.fallthroughs[0].expect("sequential exit");
+        assert_ne!(exit, BlockId(0));
+        assert!(matches!(unit.function.blocks[exit.0 as usize].term, Term::Return(_)));
+        Ok(())
+    }
 
     #[test]
     fn maximum_ssa_id_allocates_free_lower_id_without_wrapping() -> Result<(), String> {

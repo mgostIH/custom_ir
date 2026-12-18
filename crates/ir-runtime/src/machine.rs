@@ -55,7 +55,37 @@ pub enum StopReason {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StopReport { pub coord: Coord, pub epoch: Epoch, pub reason: StopReason, pub steps: u64 }
+pub struct StopReport {
+    pub location: TargetAddr,
+    pub epoch: Epoch,
+    pub reason: StopReason,
+    /// Backend work units: IR operations, or explicit native single-steps
+    /// (including breakpoint rearming). Native continuation is not counted.
+    pub steps: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TruncationReason { EventLimit, StepLimit }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Completeness { Complete, Truncated(TruncationReason) }
+
+/// The observation prefix and its provenance travel together through export
+/// and comparison, including when a bound prevents observing the next event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Recording {
+    pub contract: ImageContract,
+    pub events: Vec<RuntimeEvent>,
+    pub stop: StopReport,
+    pub completeness: Completeness,
+}
+
+impl Recording {
+    pub fn new(contract: ImageContract, events: Vec<RuntimeEvent>, stop: StopReport, on_limit: TruncationReason) -> Self {
+        let completeness = if stop.reason == StopReason::StepLimit { Completeness::Truncated(on_limit) } else { Completeness::Complete };
+        Self { contract, events, stop, completeness }
+    }
+}
 
 pub trait ObservableMachine {
     fn contract(&self) -> &ImageContract;

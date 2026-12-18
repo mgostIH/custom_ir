@@ -99,17 +99,18 @@ fn nested_messages_preserve_variants_and_wide_values() {
     mem.insert(DATA, vec![0x42, 0, 0xff], false).expect("range");
     mem.insert(DATA + 3, vec![1], true).expect("distinct permissions");
     let x = Bits::from_le_bytes(Width::new(128).expect("xmm width"), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]);
-    let state = PartialState { coord: ENTRY, epoch: Epoch(20), regs: [(RegId(32), x), (X86_RFLAGS, Bits::from_u64(Width::B64, 0x202))].into(), mem };
+    let state = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(20), regs: [(RegId(32), x), (X86_RFLAGS, Bits::from_u64(Width::B64, 0x202))].into(), mem };
     let dst = Coord { addr: ENTRY.addr + 1, ..ENTRY }.into();
     let payloads = [
         EventPayload::Hit { coord: ENTRY, regs: state.regs.clone() },
         EventPayload::Transfer { src: ENTRY, dst, kind: crate::TransferKind::IndirectCall, vptr: Some(crate::ObservedVptr::Module(ENTRY.addr + 64)), vptr_offset: Some(-16), owner: Some(ENTRY) },
-        EventPayload::MemAccess { coord: ENTRY, addr: DATA, width: 2, kind: AccessKind::Write, old_bytes: Some(vec![1, 2]), new_bytes: Some(vec![3, 4]) },
+        EventPayload::MemAccess { coord: ENTRY, addr: DATA, width: 2, kind: crate::MemoryOp::Write, delta: Some(crate::WriteDelta { old_bytes: vec![1, 2], new_bytes: vec![3, 4] }) },
         EventPayload::CallSample { site: ENTRY, callee: dst, regs: [(RegId(3), u64::MAX), (arch_x86::CF, 1), (X86_RFLAGS, 0x203)].into(), return_reg: Some(3), owner: None },
-        EventPayload::RegCapture { coord: ENTRY, regs: state.regs.clone() },
+        EventPayload::RegCapture { location: ENTRY.into(), regs: state.regs.clone() },
         EventPayload::VptrSample { site: ENTRY, receiver_addr: DATA, vptr: crate::ObservedVptr::External(u64::MAX - 1), vptr_offset: None, vptr_at_load: true, owner: None },
         EventPayload::Snapshot { id: "capture".into(), state, note: Some("observé".into()) },
-        EventPayload::Stop { coord: ENTRY, reason: StopReason::Returned(TargetAddr::External { context: 1, addr: DATA }) },
+        EventPayload::WatchHit { stop_location: TargetAddr::External { context: 0, addr: DATA }, watched: AddrSpan { start: DATA, len: 2 }, trigger: AccessKind::ReadWrite, delta: None },
+        EventPayload::Stop { location: ENTRY.into(), reason: StopReason::Returned(TargetAddr::External { context: 1, addr: DATA }) },
     ];
     let expected: Vec<_> = payloads.into_iter().enumerate().map(|(i, payload)| RuntimeEvent { epoch: Epoch(15 + i as u64), probe_id: ProbeId(7), payload }).collect();
     let bytes = encode(&Message::DrainEventsResponse { more: false, events: expected.clone() });
@@ -118,7 +119,7 @@ fn nested_messages_preserve_variants_and_wide_values() {
     let spec = ProbeSpec { trigger: Trigger::Transfer { at: ENTRY, kind: crate::TransferKind::IndirectCall }, projections: vec![Projection::TransferTarget, Projection::ReceiverVptr { reg: RegId(7), offset: -8, vptr_offset: Some(12) }, Projection::MemSlice { base: RegId(7), offset: 99, len: 64 }], mode: ProbeMode::Break };
     let Some(Message::Install(decoded)) = read_message(&mut encode(&Message::Install(spec.clone())).as_slice(), ARCH).expect("probe") else { panic!("install request"); };
     assert_eq!(decoded, spec);
-    let query = StateQuery { regs: vec![RegId(4)], mem_spans: vec![MemSpanQuery::PointerChase { reg: RegId(4), offsets: vec![-8, 19], width: Width::B32, endian: Endian::Big, offset: -4, len: 12 }] };
+    let query = StateQuery { regs: vec![RegId(4)], mem_spans: vec![MemSpanQuery::PointerChase { reg: RegId(4), offsets: vec![-8, 19], mode: crate::ChaseMode::Required, node_len: 32, width: Width::B32, endian: Endian::Big, offset: -4, len: 12 }] };
     let Some(Message::Snapshot(decoded)) = read_message(&mut encode(&Message::Snapshot(query.clone())).as_slice(), ARCH).expect("state query") else { panic!("snapshot request"); };
     assert_eq!(decoded, query);
 }
@@ -193,7 +194,7 @@ fn every_machine_rpc_round_trips_against_in_process_execution() {
     }] })]);
     let mut mem = MemoryMap::default();
     mem.insert(DATA, vec![1, 0], true).expect("data mapping");
-    let initial = PartialState { coord: ENTRY, regs: BTreeMap::new(), mem, epoch: Epoch(0) };
+    let initial = PartialState { chase_ends: vec![], location: ENTRY.into(), regs: BTreeMap::new(), mem, epoch: Epoch(0) };
     let mut server = IrEvalMachine::new(contract(), &fn_map, initial).expect("create evaluator");
     let (server_rx, client_tx) = pipe();
     let (client_rx, server_tx) = pipe();
@@ -206,7 +207,7 @@ fn every_machine_rpc_round_trips_against_in_process_execution() {
         let stop = client.run(RunUntil::Trigger(probe)).expect("run to write");
         assert_eq!(stop.reason, StopReason::ProbeHit(probe));
         let events = client.drain_events().expect("events");
-        assert!(matches!(&events[0].payload, EventPayload::MemAccess { old_bytes: Some(old), new_bytes: Some(new), .. } if old == &[5] && new == &[7]));
+        assert!(matches!(&events[0].payload, EventPayload::MemAccess { delta: Some(crate::WriteDelta { old_bytes: old, new_bytes: new }), .. } if old == &[5] && new == &[7]));
         assert!(matches!(events[1].payload, EventPayload::Stop { reason: StopReason::ProbeHit(id), .. } if id == probe));
         let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 2 })] };
         assert_eq!(client.snapshot(&query).expect("after write").mem.read_exact(DATA, 2), Ok(vec![7, 0]));
@@ -246,7 +247,7 @@ fn decoded_caps_and_architectural_values_are_checked_at_the_wire_boundary() {
     duplicate.extend([0, 0, 0]); // Count, Count, Stream.
     assert_eq!(malformed(&frame(0x03, &duplicate)), ProtocolError::InvalidValue);
     assert_eq!(malformed(&frame(0x07, &count(MAX_REGS_PER_MAP + 1))), ProtocolError::Oversized((MAX_REGS_PER_MAP + 1) as u64));
-    let mut state = vec![0; 16]; // Coord then empty register map.
+    let mut state = vec![0; 17]; // TargetAddr then empty register map.
     state.extend(count(MAX_MEM_SEGMENTS + 1));
     assert_eq!(malformed(&frame(0x82, &state)), ProtocolError::Oversized((MAX_MEM_SEGMENTS + 1) as u64));
     let mut drain = vec![0];
@@ -262,7 +263,7 @@ fn decoded_caps_and_architectural_values_are_checked_at_the_wire_boundary() {
     flags.extend([0x11, 0x80, 1, 0, 1]); // Individual carry set.
     flags.extend(count(0));
     assert_eq!(malformed(&frame(0x07, &flags)), ProtocolError::InvalidValue);
-    let valid = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::MemAccess { coord: ENTRY, addr: DATA, width: 1, kind: AccessKind::Write, old_bytes: Some(vec![3]), new_bytes: Some(vec![8]) } };
+    let valid = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::MemAccess { coord: ENTRY, addr: DATA, width: 1, kind: crate::MemoryOp::Write, delta: Some(crate::WriteDelta { old_bytes: vec![3], new_bytes: vec![8] }) } };
     let mut record = encode(&Message::DrainEventsResponse { more: false, events: vec![valid] });
     record[HEADER_BYTES + 42] = 2;
     assert_eq!(malformed(&record), ProtocolError::InvalidValue);
@@ -292,7 +293,7 @@ impl<M: ObservableMachine> ObservableMachine for Observations<M> {
 fn observable_server_pages_valid_events_and_discards_an_unencodable_head() {
     let image = contract();
     let map = BTreeMap::from([(ENTRY, Function { name: "entry".into(), params: vec![], returns: vec![], blocks: vec![Block { params: vec![], insts: vec![], term: Term::Return(vec![]) }] })]);
-    let seed = PartialState { coord: ENTRY, epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
+    let seed = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
     let m = IrEvalMachine::new(image.clone(), &map, seed.clone()).expect("machine");
     let capture = |index: u64, len| {
         let mut state = seed.clone();
@@ -301,7 +302,7 @@ fn observable_server_pages_valid_events_and_discards_an_unencodable_head() {
     };
     let size = MAX_SNAPSHOT_BYTES as usize;
     let malformed = RuntimeEvent { epoch: Epoch(0), probe_id: ProbeId(0), payload: EventPayload::MemAccess {
-        coord: ENTRY, addr: DATA, width: 2, kind: AccessKind::Write, old_bytes: Some(vec![1]), new_bytes: None,
+        coord: ENTRY, addr: DATA, width: 2, kind: crate::MemoryOp::Write, delta: Some(crate::WriteDelta { old_bytes: vec![1], new_bytes: vec![] }),
     } };
     let queued = std::iter::once(malformed).chain((1..=2).map(|id| RuntimeEvent { epoch: Epoch(id), probe_id: ProbeId(id), payload: EventPayload::Snapshot {
         id: id.to_string(), state: capture(id, size - 4096), note: None,
@@ -336,7 +337,7 @@ fn observable_server_pages_valid_events_and_discards_an_unencodable_head() {
 fn near_budget_server_drain_round_trips_into_one_complete_client_result() {
     let image = contract();
     let map = BTreeMap::<Coord, Function>::new();
-    let seed = PartialState { coord: ENTRY, epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
+    let seed = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
     let machine = IrEvalMachine::new(image.clone(), &map, seed.clone()).expect("machine");
     let bytes = MAX_SNAPSHOT_BYTES as usize - 4096;
     let queued = (1..=2).map(|id| {
@@ -375,7 +376,7 @@ fn client_rejects_mismatched_runtime_pc_in_pie_snapshot_decoding() {
     image.placement.mapping_spans[0].start += 0x2000;
     let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
     for (pc, valid) in [(0x2000 + ENTRY.addr, true), (ENTRY.addr, false)] {
-        let state = PartialState { coord: ENTRY, epoch: Epoch(1), regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() };
+        let state = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(1), regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() };
         let mut wire = hello.clone();
         wire.extend(encode(&Message::SnapshotResponse(state.clone())));
         let mut m = TransportMachine::connect(Cursor::new(wire), vec![], &image).expect("hello");
@@ -384,12 +385,12 @@ fn client_rejects_mismatched_runtime_pc_in_pie_snapshot_decoding() {
         else { assert!(matches!(captured, Err(RuntimeError::Protocol(ProtocolError::InvalidValue)))); }
     }
 
-    let mut payload = vec![0; 12];
-    payload[0] = 1; // Thumb coordinate.
+    let mut payload = vec![0; 13];
+    payload[1] = 1; // Thumb coordinate.
     payload.extend(1u32.to_le_bytes());
     payload.extend(arch_gba::T.0.to_le_bytes());
     payload.extend([1, 0, 0]); // Width=1, T=0 (ARM).
-    payload.extend([0; 12]); // Empty memory and epoch.
+    payload.extend([0; 16]); // Empty memory, epoch, no chases.
     let bytes = frame(0x82, &payload);
     assert!(matches!(read_message(&mut bytes.as_slice(), Arch::Gba), Err(RuntimeError::Protocol(ProtocolError::InvalidValue))));
 }
@@ -411,7 +412,7 @@ fn wire_rejects_over_budget_requests_before_machine_execution() {
     projection.extend((MAX_MEM_SLICE_BYTES + 1).to_le_bytes());
     projection.push(0);
     assert_eq!(malformed(&frame(0x03, &projection)), ProtocolError::InvalidValue);
-    let mut snapshot = vec![0; 16]; // Coord then empty register map.
+    let mut snapshot = vec![0; 17]; // TargetAddr then empty register map.
     snapshot.extend(1u32.to_le_bytes());
     snapshot.extend([0; 9]); // Address and permission.
     snapshot.extend((MAX_SNAPSHOT_BYTES as u32 + 1).to_le_bytes());

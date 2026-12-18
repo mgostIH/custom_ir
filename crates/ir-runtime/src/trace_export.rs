@@ -1,6 +1,7 @@
 //! Export the evidence fields supported by the frozen ir-trace v2 schema.
 //! Epochs, probe IDs, hit register values, write bytes, and stops have no v2
 //! fields; retain the IRPB stream when these execution details are needed.
+//! Watch hits (including their post-trap locations) are not precise accesses.
 //! External destinations are not image edges and are omitted, never rebased.
 //! External vptr evidence requires a companion sample at the same occurrence.
 //! V2 cannot faithfully carry MIPS snapshot context; the exporter rejects them.
@@ -11,11 +12,12 @@ use ir_core::ast::{Bits, RegId};
 use ir_index::trace::{EdgeKind, Trace};
 use serde::Serialize;
 
-use crate::{AccessKind, AddrSpan, Arch, Coord, EventPayload, ImageContract, ObservedVptr, RuntimeError, RuntimeEvent, TargetAddr, TraceLoss, TransferKind};
+use crate::{AddrSpan, Arch, Completeness, Coord, EventPayload, ImageContract, MemoryOp, ObservedVptr, Recording, RuntimeError, TargetAddr, TraceLoss, TransferKind};
 
 #[derive(Serialize)]
 struct Document {
     trace_version: u32,
+    truncated: bool,
     image_sha1: String,
     module_base: u64,
     arch: &'static str,
@@ -66,7 +68,8 @@ fn named<V, R>(arch: Arch, regs: &BTreeMap<RegId, V>, encode: impl Fn(&V) -> R) 
     }).collect()
 }
 
-fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String, RuntimeError> {
+fn serialize(recording: &Recording) -> Result<String, RuntimeError> {
+    let Recording { contract, events, completeness, .. } = recording;
     contract.placement.validate()?;
     let rva = |addr| contract.placement.module_rva(addr).ok_or(RuntimeError::InvalidAddress(addr));
     let owner_fields = |owner: Option<Coord>| -> Result<_, RuntimeError> { Ok((owner.map(|o| rva(o.addr)).transpose()?, owner.map(|o| o.context))) };
@@ -120,31 +123,30 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String
             }
             EventPayload::MemAccess { coord, addr, width, kind, .. } => {
                 let span = AddrSpan::new(*addr, u64::from(*width))?;
-                let range = |write| Ok::<_, RuntimeError>(Record::MemRange { pc_rva: rva(coord.addr)?, min_addr: span.start, max_addr: span.start + (span.len - 1), write, context: coord.context });
-                if *kind == AccessKind::ReadWrite { records.push(range(false)?); }
-                range(kind.writes())?
+                Record::MemRange { pc_rva: rva(coord.addr)?, min_addr: span.start, max_addr: span.start + (span.len - 1), write: *kind == MemoryOp::Write, context: coord.context }
             }
             EventPayload::Snapshot { id, state, note } => {
+                let TargetAddr::Module(coord) = state.location else { continue; };
                 if contract.arch == Arch::MipsO32 {
                     return Err(RuntimeError::UnexportableEvent { epoch: event.epoch, reason: TraceLoss::MipsSnapshot });
                 }
                 contract.arch.validate_regs(&state.regs)?;
-                contract.arch.validate_position(state.coord, &state.regs, Some(&contract.placement))?;
+                contract.arch.validate_position(coord, &state.regs, Some(&contract.placement))?;
                 let mut regs = named(contract.arch, &state.regs, reg_hex)?;
                 // V2 keeps the ARM/Thumb snapshot mode in the architectural T bit.
                 if contract.arch == Arch::Gba {
                     let name = contract.arch.register_name(arch_gba::T).ok_or(RuntimeError::UnknownRegister(arch_gba::T))?;
-                    let mode = state.coord.context;
+                    let mode = coord.context;
                     regs.entry(name).or_insert_with(|| format!("0x{mode:x}"));
                 }
-                Record::Snapshot { id: id.clone(), entry_rva: rva(state.coord.addr)?, regs, memory: state.mem.segments().map(|(addr, s)| Memory { addr, bytes_hex: hex(s.bytes.iter().copied(), s.bytes.len() * 2), writable: s.writable }).collect(), note: note.clone() }
+                Record::Snapshot { id: id.clone(), entry_rva: rva(coord.addr)?, regs, memory: state.mem.segments().map(|(addr, s)| Memory { addr, bytes_hex: hex(s.bytes.iter().copied(), s.bytes.len() * 2), writable: s.writable }).collect(), note: note.clone() }
             }
-            EventPayload::RegCapture { .. } | EventPayload::Stop { .. } | EventPayload::ProjectionOmitted { .. } => continue,
+            EventPayload::WatchHit { .. } | EventPayload::RegCapture { .. } | EventPayload::Stop { .. } | EventPayload::ProjectionOmitted { .. } => continue,
         };
         records.push(record);
     }
     records.extend(edges.into_iter().map(|(edge, count)| Record::Edge { edge, count }));
-    serde_json::to_string(&Document { trace_version: 2, image_sha1: contract.sha1.to_string(), module_base: contract.placement.runtime_base, arch: contract.arch.isa(), records }).map_err(|e| RuntimeError::Trace(e.to_string()))
+    serde_json::to_string(&Document { trace_version: 2, truncated: *completeness != Completeness::Complete, image_sha1: contract.sha1.to_string(), module_base: contract.placement.runtime_base, arch: contract.arch.isa(), records }).map_err(|e| RuntimeError::Trace(e.to_string()))
 }
 
 fn parse(contract: &ImageContract, text: &str) -> Result<Trace, RuntimeError> {
@@ -152,20 +154,29 @@ fn parse(contract: &ImageContract, text: &str) -> Result<Trace, RuntimeError> {
         .and_then(|trace| trace.bind_isa(contract.arch.isa())).map_err(RuntimeError::Trace)
 }
 
-pub fn to_ir_trace_v2_json(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<String, RuntimeError> {
-    let text = serialize(contract, events)?;
-    parse(contract, &text)?;
+pub fn to_ir_trace_v2_json(recording: &Recording) -> Result<String, RuntimeError> {
+    let text = serialize(recording)?;
+    parse(&recording.contract, &text)?;
     Ok(text)
 }
 
-pub fn to_ir_trace_v2(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<Trace, RuntimeError> {
-    parse(contract, &serialize(contract, events)?)
+pub fn to_ir_trace_v2(recording: &Recording) -> Result<Trace, RuntimeError> {
+    parse(&recording.contract, &serialize(recording)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Epoch, ImageDigest, MemoryMap, PartialState, Placement, ProbeId};
+    use crate::{AccessKind, Epoch, ImageDigest, MemoryMap, PartialState, Placement, ProbeId, RuntimeEvent, StopReason, StopReport, TruncationReason};
+
+    fn recording(contract: &ImageContract, events: &[RuntimeEvent]) -> Recording {
+        let stop = StopReport { location: events[0].payload.location(), epoch: Epoch(99), reason: StopReason::Exited(0), steps: 1 };
+        Recording::new(contract.clone(), events.to_vec(), stop, TruncationReason::EventLimit)
+    }
+
+    fn export(contract: &ImageContract, events: &[RuntimeEvent]) -> Result<Trace, RuntimeError> {
+        to_ir_trace_v2(&recording(contract, events))
+    }
     use ir_core::ast::Width;
 
     fn verify(static_base: u64, runtime_base: u64) {
@@ -179,9 +190,10 @@ mod tests {
             RuntimeEvent { probe_id: ProbeId(2), ..event(2, transfer.clone()) }, event(3, transfer),
             event(4, EventPayload::CallSample { site: at(4), callee: at(8).into(), regs: [(RegId(7), 99)].into(), return_reg: Some(6), owner: Some(at(1)) }),
             event(5, EventPayload::VptrSample { site: at(4), receiver_addr: runtime_base + 32, vptr: ObservedVptr::External(0x7000_0000_0000), vptr_offset: None, vptr_at_load: true, owner: Some(at(1)) }),
-            event(6, EventPayload::MemAccess { coord: at(12), addr: runtime_base + 32, width: 2, kind: AccessKind::ReadWrite, old_bytes: None, new_bytes: None }),
-            event(7, EventPayload::Snapshot { id: "capture".into(), state: PartialState { coord: at(4), regs: [(RegId(0), Bits::from_u64(Width::B64, 42))].into(), mem, epoch: Epoch(7) }, note: Some("observed".into()) })];
-        let text = to_ir_trace_v2_json(&c, &events).expect("export");
+            event(6, EventPayload::MemAccess { coord: at(12), addr: runtime_base + 32, width: 2, kind: MemoryOp::Read, delta: None }),
+            event(6, EventPayload::MemAccess { coord: at(12), addr: runtime_base + 32, width: 2, kind: MemoryOp::Write, delta: None }),
+            event(7, EventPayload::Snapshot { id: "capture".into(), state: PartialState { chase_ends: vec![], location: at(4).into(), regs: [(RegId(0), Bits::from_u64(Width::B64, 42))].into(), mem, epoch: Epoch(7) }, note: Some("observed".into()) })];
+        let text = to_ir_trace_v2_json(&recording(&c, &events)).expect("export");
         let json: serde_json::Value = serde_json::from_str(&text).expect("document");
         assert_eq!(json["module_base"], runtime_base);
         let row = json["records"].as_array().expect("records").iter().find(|row| row["kind"] == "edge").expect("edge");
@@ -196,7 +208,22 @@ mod tests {
         assert_eq!(trace.mem_ranges[&at(12).addr].iter().map(|m| (m.min_addr, m.max_addr, m.write)).collect::<Vec<_>>(), [(runtime_base + 32, runtime_base + 33, false), (runtime_base + 32, runtime_base + 33, true)]);
         assert_eq!(trace.snapshots["capture"].memory[0].addr, runtime_base + 32);
         assert_eq!(trace.snapshots["capture"].regs["rax"], "0x2a");
-        assert_eq!(to_ir_trace_v2(&c, &events).expect("typed trace").module_base, runtime_base);
+        assert_eq!(export(&c, &events).expect("typed trace").module_base, runtime_base);
+    }
+
+    #[test]
+    fn bounded_watch_recording_has_no_decoded_operations() {
+        let contract = ImageContract { arch: Arch::X86_64, sha1: ImageDigest([7; 20]), placement: Placement { static_base: 0x1000, runtime_base: 0x5000, mapping_spans: vec![] } };
+        let location = TargetAddr::External { context: 0, addr: 0x70 };
+        let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::WatchHit {
+            stop_location: location, watched: AddrSpan { start: 0x5030, len: 8 }, trigger: AccessKind::ReadWrite, delta: None,
+        } };
+        let stop = StopReport { location, epoch: Epoch(2), reason: StopReason::StepLimit, steps: 1 };
+        let recording = Recording::new(contract, vec![event], stop, TruncationReason::EventLimit);
+        let text = to_ir_trace_v2_json(&recording).expect("export");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(doc["truncated"], true);
+        assert!(to_ir_trace_v2(&recording).expect("typed trace").mem_ranges.is_empty());
     }
 
     #[test]
@@ -210,9 +237,9 @@ mod tests {
         let edge = |vptr, off, owner| EventPayload::Transfer { src: at(4), dst: at(8).into(), kind: TransferKind::IndirectCall, vptr: Some(ObservedVptr::Module(vptr)), vptr_offset: Some(off), owner: Some(at(owner)) };
         let a = edge(24, -4, 1);
         let b = edge(28, -8, 2);
-        let trace = to_ir_trace_v2(&c, &[
+        let trace = export(&c, &[
             event(1, EventPayload::Hit { coord: at(4), regs: BTreeMap::new() }),
-            event(2, EventPayload::RegCapture { coord: at(4), regs: [(RegId(0), Bits::from_u64(Width::B64, 42))].into() }),
+            event(2, EventPayload::RegCapture { location: at(4).into(), regs: [(RegId(0), Bits::from_u64(Width::B64, 42))].into() }),
             event(2, a.clone()), event(2, a.clone()), event(2, b), event(3, a),
         ]).expect("exact projected evidence");
         assert_eq!(trace.hits_at(at(4).into()), Some(1));
@@ -227,9 +254,9 @@ mod tests {
     fn thumb_snapshot_retains_the_coordinate_when_t_was_not_queried() {
         let c = ImageContract { arch: Arch::Gba, sha1: ImageDigest([7; 20]), placement: Placement { static_base: 0x0800_0000, runtime_base: 0x0800_0000, mapping_spans: vec![] } };
         let coord = Coord { context: 1, addr: 0x0800_0020 };
-        let state = PartialState { coord, epoch: Epoch(1), regs: BTreeMap::new(), mem: MemoryMap::default() };
+        let state = PartialState { chase_ends: vec![], location: coord.into(), epoch: Epoch(1), regs: BTreeMap::new(), mem: MemoryMap::default() };
         let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot { id: "capture".into(), state, note: None } };
-        let trace = to_ir_trace_v2(&c, &[event]).expect("Thumb snapshot");
+        let trace = export(&c, &[event]).expect("Thumb snapshot");
         assert_eq!(trace.exact(trace.snapshot_pc(&trace.snapshots["capture"])), Some(coord.into()));
     }
 
@@ -239,11 +266,11 @@ mod tests {
         let coord = Coord { context: 0, addr: 0x1010 };
         let event = |pc| RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot {
             id: "capture".into(), note: None,
-            state: PartialState { coord, epoch: Epoch(1), regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() },
+            state: PartialState { chase_ends: vec![], location: coord.into(), epoch: Epoch(1), regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() },
         } };
-        let trace = to_ir_trace_v2(&c, &[event(0x5010)]).expect("relocated snapshot");
+        let trace = export(&c, &[event(0x5010)]).expect("relocated snapshot");
         assert_eq!(trace.exact(trace.snapshot_pc(&trace.snapshots["capture"])), Some(coord.into()));
-        assert!(matches!(to_ir_trace_v2(&c, &[event(coord.addr)]), Err(RuntimeError::InconsistentPosition(at)) if at == coord));
+        assert!(matches!(export(&c, &[event(coord.addr)]), Err(RuntimeError::InconsistentPosition(at)) if at == coord));
     }
 
     #[test]
@@ -253,22 +280,22 @@ mod tests {
         let contract = ImageContract { arch, sha1: ImageDigest([8; 20]), placement };
         let src = Coord { context: 0, addr: 0x1004 };
         let mk = |dst, vptr| RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Transfer { src, dst, kind: TransferKind::IndirectCall, vptr, vptr_offset: None, owner: None } };
-        let trace = to_ir_trace_v2(&contract, &[mk(TargetAddr::External { context: 0, addr: 0x1008 }, None)]).expect("external edge omitted");
+        let trace = export(&contract, &[mk(TargetAddr::External { context: 0, addr: 0x1008 }, None)]).expect("external edge omitted");
         assert!(trace.edges.is_empty());
-        assert!(matches!(to_ir_trace_v2(&contract, &[mk(Coord { addr: 0x1020, ..src }.into(), None)]), Err(RuntimeError::InvalidAddress(0x1020))));
+        assert!(matches!(export(&contract, &[mk(Coord { addr: 0x1020, ..src }.into(), None)]), Err(RuntimeError::InvalidAddress(0x1020))));
         let vptr = ObservedVptr::External(0x1008);
         let transfer = mk(Coord { addr: 0x1008, ..src }.into(), Some(vptr));
-        assert!(matches!(to_ir_trace_v2(&contract, std::slice::from_ref(&transfer)), Err(RuntimeError::UnexportableEvent { reason: TraceLoss::ExternalVptrWithoutSample, .. })));
+        assert!(matches!(export(&contract, std::slice::from_ref(&transfer)), Err(RuntimeError::UnexportableEvent { reason: TraceLoss::ExternalVptrWithoutSample, .. })));
         let sample = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::VptrSample { site: src, receiver_addr: 0x6000, vptr, vptr_offset: None, vptr_at_load: false, owner: None } };
         let plain = mk(Coord { addr: 0x1008, ..src }.into(), None);
-        let trace = to_ir_trace_v2(&contract, &[plain, transfer, sample]).expect("paired evidence");
+        let trace = export(&contract, &[plain, transfer, sample]).expect("paired evidence");
         assert_eq!(trace.vptr_samples[&src.addr][0].vptr, ir_index::trace::Vptr::External(0x1008));
         assert_eq!(trace.edges[&src.addr].values().copied().collect::<Vec<_>>(), [1]);
         let mips = ImageContract { arch: Arch::MipsO32, ..contract };
         for context in [0, 1] {
-            let state = PartialState { coord: Coord { context, ..src }, epoch: Epoch(1), regs: BTreeMap::new(), mem: MemoryMap::default() };
+            let state = PartialState { chase_ends: vec![], location: Coord { context, ..src }.into(), epoch: Epoch(1), regs: BTreeMap::new(), mem: MemoryMap::default() };
             let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Snapshot { id: "capture".into(), state, note: None } };
-            assert!(matches!(to_ir_trace_v2(&mips, &[event]), Err(RuntimeError::UnexportableEvent { reason: TraceLoss::MipsSnapshot, .. })));
+            assert!(matches!(export(&mips, &[event]), Err(RuntimeError::UnexportableEvent { reason: TraceLoss::MipsSnapshot, .. })));
         }
     }
 }

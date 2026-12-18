@@ -1,9 +1,9 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use std::{fs, io::{BufReader, BufWriter}, path::{Path, PathBuf}, process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio}, sync::atomic::{AtomicU64, Ordering}, thread, time::{Duration, Instant}};
+use std::{fs, io::{BufReader, BufWriter, Write}, path::{Path, PathBuf}, process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio}, sync::atomic::{AtomicU64, Ordering}, thread, time::{Duration, Instant}};
 
 use ir_core::ast::{Bits, Endian, RegId, Width};
-use ir_runtime::{AddrSpan, Arch, Capability, Coord, EventPayload, ImageContract, MemSpanQuery, MutableMachine, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, StateDelta, StateQuery, StopReason, TargetAddr, Trigger, X86_RFLAGS, transport::TransportMachine};
+use ir_runtime::{AccessKind, AddrSpan, Arch, Capability, Coord, EventPayload, ImageContract, MemSpanQuery, MutableMachine, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, StateDelta, StateQuery, StopReason, TargetAddr, Trigger, X86_RFLAGS, transport::TransportMachine};
 use object::{Object, ObjectSymbol};
 use serde_json::Value;
 
@@ -105,10 +105,17 @@ fn runtime_adapter_mutates_selected_state_and_reaps_the_stopped_guest() {
     let query = StateQuery { regs: vec![RegId(6), arch_x86::RIP, arch_x86::ZF, X86_RFLAGS],
         mem_spans: vec![MemSpanQuery::RegRelative { reg: RegId(7), offset: 0, len: 8 }, MemSpanQuery::Absolute(AddrSpan { start: state+4, len: 12 })] };
     let initial = wire.snapshot(&query).expect("entry state with overlapping memory projections");
-    assert_eq!(initial.coord, at);
+    assert_eq!(initial.location, at.into());
     assert_eq!(initial.regs[&RegId(6)].low_u64(), u64::from(b'a'));
     assert_eq!(initial.regs[&arch_x86::ZF].low_u64(), initial.regs[&X86_RFLAGS].low_u64() >> 6 & 1);
     assert_eq!(initial.mem.read_exact(state, 16).expect("coalesced state"), [5u64.to_le_bytes(), [0;8]].concat());
+    for bad in [1, at.addr] {
+        let error = wire.apply(&StateDelta { regs: [(RegId(6), Bits::from_u64(Width::B64, 1))].into(),
+            mem: vec![(state, vec![88]), (bad, vec![0])] }).expect_err("rejected second row");
+        if bad == 1 { assert!(matches!(error, RuntimeError::MissingMemorySpan(_))); }
+        else { assert!(matches!(error, RuntimeError::ReadOnlyMemory(_))); }
+        assert_eq!(wire.snapshot(&query).expect("state after rejection"), initial);
+    }
     wire.apply(&StateDelta { regs: [(RegId(6), Bits::from_u64(Width::B64, 3))].into(), mem: vec![(state, 8u64.to_le_bytes().to_vec())] }).expect("mutate entry inputs");
     assert_eq!(wire.run(RunUntil::Steps(1)).expect("one native instruction").steps, 1);
     let stop = wire.run(RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little })).expect("native return");
@@ -150,12 +157,17 @@ fn runtime_probe_exports_auditable_edges_and_exact_write_deltas() {
     let result = report(fixture.cli("probe").args(["--probe", "transfer:dispatch", "--watch", "state+8:8", "--trace-out"]).arg(&trace).args(["--", "b"]));
     assert_eq!(result["stop"]["reason"]["kind"], "Exited");
     let events = result["events"].as_array().expect("runtime events");
-    assert_eq!(events[0]["payload"]["old_bytes"], serde_json::json!([0,0,0,0,0,0,0,0]));
-    assert_eq!(events[0]["payload"]["new_bytes"], serde_json::json!([43,1,0,0,0,0,0,0]));
+    assert_eq!(events[0]["payload"]["kind"], "WatchHit");
+    assert_eq!(events[0]["payload"]["stop_function"], "sample");
+    assert_eq!(events[0]["payload"]["delta"]["old_bytes"], serde_json::json!([0,0,0,0,0,0,0,0]));
+    assert_eq!(events[0]["payload"]["delta"]["new_bytes"], serde_json::json!([43,1,0,0,0,0,0,0]));
     assert_eq!(events[1]["payload"]["dst"]["coord"]["addr"], fixture.symbol("xor_value"));
     let audit = check(Command::new(CLI).arg("trace-audit").arg(index).arg(trace).args(["--format", "json"]).output().expect("audit runtime trace"));
     let _parsed: Value = serde_json::from_str(&audit).expect("audit JSON");
-    let capped = report(fixture.cli("probe").args(["--probe", "exec:marker", "--max-events", "1"]));
+    let capped_trace = fixture.dir.join("bounded.json");
+    let capped = report(fixture.cli("probe").args(["--probe", "exec:marker", "--max-events", "1", "--trace-out"]).arg(&capped_trace));
+    let document: Value = serde_json::from_slice(&fs::read(capped_trace).expect("export")).expect("bounded trace");
+    assert_eq!(document["truncated"], true);
     assert_eq!(capped["complete"], false);
     assert_eq!(capped["event_count"], 1);
 }
@@ -172,6 +184,10 @@ fn runtime_diff_and_divergence_report_their_first_observable_outcome() {
     assert_eq!(divergence["divergence"]["kind"], "WriteDelta");
     let same = report(fixture.cli("diverge").args(["--probe", "transfer:dispatch", "--run-a", "a", "--run-b", "a"]));
     assert_eq!(same["status"], "NoDivergence");
+    let terminated = report(fixture.cli("diverge").args(["--probe", "exec:sample", "--run-a", "a", "--run-b", "x"]));
+    assert_eq!(terminated["divergence"]["kind"], "TerminalOutcome");
+    assert_eq!(terminated["stop_a"]["code"], 0);
+    assert_eq!(terminated["stop_b"]["code"], 1);
     let failure = fixture.cli("probe").args(["--timeout-ms", "500", "--", "z"]).output().expect("deadline-bounded run");
     assert!(!failure.status.success());
     let (pid, diagnostic) = failure.stderr.split_first_chunk::<8>().expect("guest announced its PID on stderr");
@@ -181,15 +197,145 @@ fn runtime_diff_and_divergence_report_their_first_observable_outcome() {
 }
 
 #[test]
+fn native_call_boundaries_require_calls_and_capture_before_transfer() {
+    let fixture = Fixture::new();
+    let result = report(fixture.cli("probe").args(["--probe", "call:dispatch:regs=rax,rip", "--", "b"]));
+    let sample = &result["events"][0]["payload"];
+    assert_eq!(sample["kind"], "CallSample");
+    assert_eq!(sample["regs"]["rip"], fixture.symbol("dispatch"));
+    assert_eq!(sample["regs"]["rax"], fixture.symbol("xor_value"));
+    assert_eq!(sample["callee"]["coord"]["addr"], fixture.symbol("xor_value"));
+    let (adapter, mut wire) = fixture.connect(&[]);
+    let pid = guest_pid(&adapter);
+    for trigger in [Trigger::Exec(coord(fixture.symbol("state"))), Trigger::CallBoundary(coord(fixture.symbol("marker")))] {
+        assert!(matches!(wire.install(ProbeSpec { trigger, mode: ProbeMode::Stream, projections: vec![] }), Err(RuntimeError::InvalidProbe)));
+    }
+    drop(wire);
+    reaps(adapter, pid);
+}
+
+#[test]
+fn hardware_filters_do_not_assert_exact_operations_and_slices_are_unique() {
+    let fixture = Fixture::new();
+    let (mut adapter, mut wire) = fixture.connect(&[]);
+    let span = AddrSpan { start: fixture.symbol("state"), len: 8 };
+    wire.install(ProbeSpec { trigger: Trigger::MemAccess { span, access: AccessKind::ReadWrite }, mode: ProbeMode::Stream, projections: vec![] }).expect("watch without delta");
+    wire.install(ProbeSpec { trigger: Trigger::Exec(coord(fixture.symbol("sample"))), mode: ProbeMode::Stream,
+        projections: [0, 8].map(|offset| Projection::MemSlice { base: RegId(7), offset, len: 8 }).into() }).expect("two slices");
+    let stop = wire.run(RunUntil::Exit).expect("observe");
+    let events = wire.drain_events().expect("drain");
+    assert!(events.iter().any(|e| matches!(e.payload, EventPayload::WatchHit { watched, trigger: AccessKind::ReadWrite, delta: None, .. } if watched == span)));
+    let recording = ir_runtime::Recording::new(wire.contract().clone(), events, stop, ir_runtime::TruncationReason::EventLimit);
+    let trace = ir_runtime::to_ir_trace_v2(&recording).expect("multiple distinct captures");
+    assert_eq!(trace.snapshots.len(), 2);
+    assert!(trace.mem_ranges.is_empty());
+    drop(wire);
+    assert!(adapter.wait().expect("adapter exit").success());
+}
+
+#[test]
+fn short_chain_and_adjusting_return_survive_observer_breaks() {
+    let fixture = Fixture::new();
+    let result = report(fixture.cli("diff-exec").args(["--symbol", "visit_node", "--chase-depth", "8", "--", "s"]));
+    assert_eq!(result["status"], "ExactMatch", "{result}");
+    assert_eq!(result["chase_ends"][0]["kind"], "Null");
+    let payload = report(fixture.cli("diff-exec").args(["--symbol", "sample", "--chase-depth", "8", "--", "a"]));
+    assert_eq!(payload["status"], "ExactMatch", "{payload}");
+    assert_eq!(payload["chase_ends"][0], serde_json::json!({"kind":"Unavailable", "addr":5}));
+    let (adapter, mut wire) = fixture.connect(&["s"]);
+    let pid = guest_pid(&adapter);
+    let at = |name| ProbeSpec { trigger: Trigger::Exec(coord(fixture.symbol(name))), mode: ProbeMode::Break, projections: vec![] };
+    let entry = wire.install(at("visit_node")).expect("entry");
+    let inside = wire.install(at("inside_node")).expect("after push");
+    assert_eq!(wire.run(RunUntil::Trigger(entry)).expect("entry").reason, StopReason::ProbeHit(entry));
+    let goal = RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little });
+    assert_eq!(wire.run(goal).expect("inside").reason, StopReason::ProbeHit(inside));
+    assert!(matches!(wire.run(goal).expect("ret imm").reason, StopReason::Returned(TargetAddr::Module(_))));
+    drop(wire);
+    reaps(adapter, pid);
+}
+
+#[test]
+fn oversized_occurrences_do_not_leak_a_prefix() {
+    let fixture = Fixture::new();
+    let (adapter, mut wire) = fixture.connect(&[]);
+    let pid = guest_pid(&adapter);
+    // Repeated visits eventually exhaust the queue in a multi-row occurrence.
+    wire.install(ProbeSpec { trigger: Trigger::Exec(coord(fixture.symbol("marker"))), mode: ProbeMode::Stream,
+        projections: vec![Projection::MemSlice { base: RegId(7), offset: 0, len: 8 }; 32] }).expect("large occurrence");
+    assert!(matches!(wire.run(RunUntil::Exit), Err(RuntimeError::EventQueueFull)));
+    let events = wire.drain_events().expect("committed groups");
+    assert!(!events.is_empty());
+    for group in events.chunk_by(|a, b| a.epoch == b.epoch) { assert_eq!(group.len(), 33); }
+    drop(wire);
+    reaps(adapter, pid);
+}
+
+#[test]
+fn ordinary_guest_signal_reaches_its_handler() {
+    let fixture = Fixture::new();
+    let source = fixture.dir.join("handled.c");
+    fs::write(&source, "#include <signal.h>\nstatic volatile sig_atomic_t caught;\nstatic void record(int sig) { caught=sig; }\nint main(void) { signal(SIGUSR1,record); raise(SIGUSR1); return caught==SIGUSR1 ? 7 : 1; }\n").expect("guest source");
+    check(Command::new("gcc").arg(source).arg("-o").arg(&fixture.image).output().expect("signal fixture"));
+    let report = report(&mut fixture.cli("probe"));
+    assert_eq!(report["stop"]["reason"]["code"], 7, "{report}");
+}
+
+#[test]
+fn cold_adapter_build_obeys_the_request_deadline() {
+    let fixture = Fixture::new();
+    let cache = fixture.dir.join("empty-cache");
+    // Do not pick up a prebuilt adapter adjacent to the workspace binary.
+    let isolated = fixture.dir.join("isolated");
+    fs::create_dir(&isolated).expect("isolated CLI");
+    let binary = isolated.join("custom-ir");
+    if let Err(error) = fs::hard_link(CLI, &binary) {
+        assert_eq!(error.kind(), std::io::ErrorKind::CrossesDevices);
+        fs::copy(CLI, &binary).expect("copy across filesystems");
+    }
+    let output = Command::new(binary).args(["runtime", "probe", "--elf"]).arg(&fixture.image)
+        .args(["--timeout-ms", "1"]).env_remove("CUSTOM_IR_PTRACE_ADAPTER").env("XDG_CACHE_HOME", &cache)
+        .output().expect("deadline-bounded cold build");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("deadline elapsed"));
+    let built = cache.join("custom-ir");
+    assert!(!built.exists() || fs::read_dir(built).expect("cache").next().is_none());
+}
+
+#[test]
+fn syscall_single_step_and_truncated_header_have_distinct_outcomes() {
+    let fixture = Fixture::new();
+    let (adapter, mut wire) = fixture.connect(&["z"]);
+    let pid = guest_pid(&adapter);
+    let pc = fixture.symbol("get_pid_syscall");
+    let id = wire.install(ProbeSpec { trigger: Trigger::Exec(coord(pc)), mode: ProbeMode::Break, projections: vec![] }).expect("syscall probe");
+    assert_eq!(wire.run(RunUntil::Trigger(id)).expect("reach syscall").reason, StopReason::ProbeHit(id));
+    let stop = wire.run(RunUntil::Steps(1)).expect("single step syscall");
+    assert_eq!(stop.reason, StopReason::StepLimit);
+    assert_eq!(stop.location, coord(pc + 2).into());
+    drop(wire);
+    reaps(adapter, pid);
+    let mut adapter = Command::new(&fixture.adapter).arg(&fixture.image).stdin(Stdio::piped()).spawn().expect("adapter");
+    adapter.stdin.take().expect("stdin").write_all(b"IRPB").expect("partial header");
+    assert!(!adapter.wait().expect("protocol error").success());
+}
+
+#[test]
 fn runtime_pie_uses_link_coordinates_and_relocates_named_watches() {
     let fixture = Fixture::new();
     runtime_elf::build(&fixture.image, true);
+    let (adapter, mut wire) = fixture.connect(&[]);
+    let pid = guest_pid(&adapter);
+    let state = wire.snapshot(&StateQuery { regs: vec![arch_x86::RIP], mem_spans: vec![] }).expect("initial loader stop");
+    assert_eq!(state.location, TargetAddr::External { context: 0, addr: state.regs[&arch_x86::RIP].low_u64() });
+    drop(wire);
+    reaps(adapter, pid);
     let at = fixture.symbol("xor_value");
     let data = fixture.symbol("state");
     let result = report(fixture.cli("probe").args(["--probe", "transfer:dispatch", "--watch", "state+8:8", "--", "b"]));
     let base = result["placement"]["runtime_base"].as_u64().expect("runtime base");
     assert_ne!(base, 0);
-    assert_eq!(result["events"][0]["payload"]["addr"], base+data+8);
+    assert_eq!(result["events"][0]["payload"]["watched"]["start"], base+data+8);
     assert_eq!(result["events"][1]["payload"]["dst"]["coord"]["addr"], at);
     let same = report(fixture.cli("diverge").args(["--probe", "transfer:dispatch", "--watch", "state+8:8", "--run-a", "b", "--run-b", "b"]));
     assert_eq!(same["status"], "NoDivergence", "{same}");

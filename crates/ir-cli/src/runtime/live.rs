@@ -3,10 +3,10 @@ use std::{cell::OnceCell, path::Path, time::{Duration, Instant}};
 use arch_common::{Lifted, Lifter};
 use ir_core::{ast::{Bits, Endian, Operand, RegId, Term, Width}, provenance::Address};
 use ir_index::{WorkspaceSession, overlay::parse_address};
-use ir_runtime::{AccessKind, AddrSpan, Arch, Coord, ImageContract, IrEvalMachine, IrUnit, MemSpanQuery, MemoryMap, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, TransferKind, Trigger, X86_RFLAGS, engines::{BoundaryKind, DiffConfig, DiffSide, DifferentialReport, StackWindow, diff_exec, find_divergence_with_placements}};
+use ir_runtime::{AccessKind, AddrSpan, Arch, Coord, ImageContract, IrEvalMachine, IrUnit, MemSpanQuery, MemoryMap, ObservableMachine, Placement, ProbeMode, ProbeSpec, Projection, Recording, ReturnBoundary, RunUntil, RuntimeError, StateQuery, StopReason, TransferKind, Trigger, TruncationReason, X86_RFLAGS, engines::{BoundaryKind, Comparison, DiffConfig, DiffSide, DifferentialReport, StackWindow, diff_exec, find_divergence}};
 use object::{Object, ObjectSegment, ObjectSymbol};
 
-use super::{DiffArgs, DivergeRun, LiveImage, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CHASE_DEPTH, MAX_EVENTS, MAX_PROBES, MAX_SPANS, MAX_STACK_BYTES, MAX_STEPS, MAX_TIMEOUT_MS, ObserveArgs, PlanArgs, ProbeRun, bounded, process::{self, AdapterProcess}};
+use super::{DiffArgs, DivergeRun, LiveImage, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CHASE_DEPTH, MAX_EVENTS, MAX_PROBES, MAX_SPANS, MAX_STACK_BYTES, MAX_STEPS, MAX_TIMEOUT_MS, ObserveArgs, PlanArgs, bounded, process::{self, AdapterProcess}};
 use crate::{elf, eval_status, image_bytes::{ReadonlyPurpose, validate_selector}, inspect::executable::elf_symbol};
 
 fn timeout(value: Option<u64>) -> Result<Duration, String> {
@@ -67,17 +67,20 @@ impl<'a> Image<'a> {
         Ok(Self { input, file, expected })
     }
 
-    fn normalize(&self, n: u64) -> u64 {
-        let base = self.input.elf.base;
-        n.checked_sub(base).filter(|&offset| self.expected.placement.contains_runtime_addr(offset)).unwrap_or(n)
+    fn numeric(&self, name: &str) -> Result<Option<u64>, String> {
+        if let Some(hex) = name.strip_prefix("static@") {
+            let addr = parse_address(hex).ok_or("static@ expects a hexadecimal address")?;
+            return addr.checked_sub(self.input.elf.base).map(Some).ok_or_else(|| "address precedes the analysis load base".into());
+        }
+        Ok(parse_address(name).filter(|_| name.as_bytes().first().is_some_and(u8::is_ascii_digit)))
     }
 
     fn module_addr(&self, selector: &str, index: Option<&mut WorkspaceSession>, data: bool) -> Result<u64, String> {
         validate_selector(selector)?;
         let (name, offset) = selector.rsplit_once('+').and_then(|(name, off)| displacement(off).map(|off| (name, off)))
             .unwrap_or((selector, 0));
-        let addr = if let Some(addr) = parse_address(name).filter(|_| name.as_bytes().first().is_some_and(u8::is_ascii_digit)) {
-            self.normalize(addr)
+        let addr = if let Some(addr) = self.numeric(name)? {
+            addr
         }
         else if data {
             let candidates = || self.file.symbols().chain(self.file.dynamic_symbols()).filter(ObjectSymbol::is_definition);
@@ -96,7 +99,7 @@ impl<'a> Image<'a> {
 
     fn symbol(&self, name: &str, index: Option<&mut WorkspaceSession>) -> Result<u64, String> {
         match elf_symbol(self.input.elf, name) {
-            Ok(at) => Ok(self.normalize(at.pc)),
+            Ok(at) => at.pc.checked_sub(self.input.elf.base).ok_or_else(|| "symbol precedes the analysis load base".into()),
             Err(error) => {
                 let session = index.ok_or(error)?;
                 let base = session.header().semantic_contract.placement.load_base();
@@ -132,7 +135,7 @@ fn spec(image: &Image<'_>, s: &str, index: Option<&mut WorkspaceSession>) -> Res
     let (kind, selector) = s.split_once(':').ok_or_else(|| format!("probe requires KIND:SELECTOR: {s:?}"))?;
     if kind == "watch" { return watch(image, selector, index); }
     let (selector, projection) = match kind {
-        "call" => selector.rsplit_once(":regs=").map_or((selector, None), |(s, regs)| (s, Some(regs))),
+        "call" | "exec" => selector.rsplit_once(":regs=").map_or((selector, None), |(s, regs)| (s, Some(regs))),
         "transfer" => selector.rsplit_once(":vptr=").map_or((selector, None), |(s, vp)| (s, Some(vp))),
         _ => (selector, None),
     };
@@ -144,10 +147,9 @@ fn spec(image: &Image<'_>, s: &str, index: Option<&mut WorkspaceSession>) -> Res
     let at = Coord { context: 0, addr: image.module_addr(selector, index, false)? };
     let mut projections = Vec::new();
     let trigger = match kind {
-        "exec" => Trigger::Exec(at),
-        "call" => {
+        "exec" | "call" => {
             if let Some(regs) = projection { projections.push(Projection::Regs(regs.split(',').map(reg).collect::<Result<_, _>>()?)); }
-            Trigger::CallBoundary(at)
+            if kind == "call" { Trigger::CallBoundary(at) } else { Trigger::Exec(at) }
         }
         "transfer" => {
             let pc = image.input.elf.base.checked_add(at.addr).ok_or("transfer address overflows")?;
@@ -195,7 +197,19 @@ fn observation_specs(image: &Image<'_>, mut index: Option<&mut WorkspaceSession>
         let offset = session.header().semantic_contract.placement.load_base();
         if count < MAX_PROBES {
             for mut p in super::plan(session, PlanArgs { open_only: plan_open, max_probes: Some(MAX_PROBES-count), ..PlanArgs::default() })? {
-                if let Trigger::Transfer { at, .. } = &mut p.trigger { at.addr = at.addr.checked_sub(offset).ok_or("probe plan address precedes index load base")?; }
+                if let Trigger::Transfer { at, kind } = &mut p.trigger {
+                    at.addr = at.addr.checked_sub(offset).ok_or("probe plan address precedes index load base")?;
+                    // A computed exit in a summary may be a return rather than
+                    // a native jump. Never install a jump probe on that exit.
+                    if *kind == TransferKind::IndirectJump {
+                        let elf = image.input.elf;
+                        let pc = elf.base.checked_add(at.addr).ok_or("planned address overflows")?;
+                        if let Some(unit) = elf.decode(Address { context: arch_x86::LONG, pc }, None, &arch_x86::X86)?
+                            && elf.bytes(pc).and_then(|b| b.get(..unit.len)).is_some_and(arch_x86::is_return_encoding) {
+                            continue;
+                        }
+                    }
+                }
                 specs.push(p);
             }
         }
@@ -204,7 +218,7 @@ fn observation_specs(image: &Image<'_>, mut index: Option<&mut WorkspaceSession>
     Ok((specs, cap, duration))
 }
 
-fn collect(image: &Image<'_>, adapter: &Path, specs: &[ProbeSpec], args: &[String], cap: usize, deadline: Instant) -> Result<ProbeRun, String> {
+fn collect(image: &Image<'_>, adapter: &Path, specs: &[ProbeSpec], args: &[String], cap: usize, deadline: Instant) -> Result<Recording, String> {
     let mut process = image.open(adapter, args, deadline, cap)?;
     let machine = process.machine();
     let contract = machine.contract().clone();
@@ -224,39 +238,41 @@ fn collect(image: &Image<'_>, adapter: &Path, specs: &[ProbeSpec], args: &[Strin
     };
     let events = machine.drain_events().map_err(runtime_error)?;
     if events.len() > cap { return Err(format!("adapter exceeded the {cap} event limit")); }
-    Ok(ProbeRun { contract, stop, events })
+    Ok(Recording::new(contract, events, stop, TruncationReason::EventLimit))
 }
 
 pub(crate) fn probe(input: LiveImage<'_>, index: Option<&mut WorkspaceSession>, options: ObserveArgs,
-    args: &[String], adapter: Option<&Path>) -> Result<ProbeRun, String> {
+    args: &[String], adapter: Option<&Path>) -> Result<Recording, String> {
+    let start = Instant::now();
     validate_arguments(args)?;
     let image = Image::new(input)?;
     let (specs, cap, duration) = observation_specs(&image, index, options)?;
-    let adapter = process::locate(adapter)?;
-    collect(&image, &adapter, &specs, args, cap, Instant::now()+duration)
+    let deadline = start + duration;
+    let adapter = process::locate(adapter, deadline)?;
+    collect(&image, &adapter, &specs, args, cap, deadline)
 }
 
 pub(crate) fn diverge(input: LiveImage<'_>, index: Option<&mut WorkspaceSession>, options: ObserveArgs,
     a: &[String], b: &[String], adapter: Option<&Path>) -> Result<DivergeRun, String> {
+    let start = Instant::now();
     validate_arguments(a)?;
     validate_arguments(b)?;
     let image = Image::new(input)?;
     let (specs, cap, duration) = observation_specs(&image, index, options)?;
     if specs.is_empty() { return Err("diverge requires at least one probe or a nonempty index plan".into()); }
-    let adapter = process::locate(adapter)?;
-    let deadline = Instant::now()+duration;
+    let deadline = start + duration;
+    let adapter = process::locate(adapter, deadline)?;
     let a = collect(&image, &adapter, &specs, a, cap, deadline)?;
     let b = collect(&image, &adapter, &specs, b, cap, deadline)?;
-    let divergence = find_divergence_with_placements(&a.contract.placement, &a.events, &b.contract.placement, &b.events);
-    if matches!(divergence.map(|d| d.kind), None | Some(ir_runtime::engines::DivergenceKind::MissingInA | ir_runtime::engines::DivergenceKind::MissingInB))
-        && (a.stop.reason == StopReason::StepLimit || b.stop.reason == StopReason::StepLimit)
-    {
-        return Err("event limit reached before divergence could be decided".into());
-    }
+    let divergence = match find_divergence(&a, &b) {
+        Comparison::Diverged(d) => Some(d),
+        Comparison::Equal => None,
+        Comparison::Inconclusive(reason) => return Err(format!("{reason:?} reached before divergence could be decided")),
+    };
     let (events_a, events_b) = (a.events.len(), b.events.len());
     let event_a = divergence.and_then(|d| a.events.into_iter().nth(d.index));
     let event_b = divergence.and_then(|d| b.events.into_iter().nth(d.index));
-    Ok(DivergeRun { divergence, events_a, events_b, event_a, event_b })
+    Ok(DivergeRun { divergence, events_a, events_b, event_a, event_b, stop_a: a.stop, stop_b: b.stop })
 }
 
 const PAGE: usize = 256;
@@ -286,12 +302,13 @@ impl<'a> Program<'a> {
 }
 
 pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Path>) -> Result<DifferentialReport, String> {
+    let start = Instant::now();
     let DiffArgs { symbol, entry, mem_span, mem_abs, stack_bytes, max_steps, timeout_ms, chase_depth, args } = options;
     validate_arguments(&args)?;
     let image = Image::new(input)?;
     let addr = match (symbol, entry) {
         (Some(name), None) => { validate_selector(&name)?; image.symbol(&name, None)? }
-        (None, Some(hex)) => image.normalize(parse_address(&hex).ok_or("--entry expects a hexadecimal address")?),
+        (None, Some(hex)) => image.numeric(&hex)?.ok_or("--entry expects a hexadecimal address")?,
         _ => return Err("diff-exec requires exactly one --symbol or --entry".into()),
     };
     if image.input.elf.code_end(addr.checked_add(image.input.elf.base).ok_or("entry address overflows")?).is_none() {
@@ -309,9 +326,8 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
     }
     if chase_depth.is_some() {
         let depth = bounded(chase_depth, 1, MAX_CHASE_DEPTH, "chase_depth")?;
-        for i in 0..=depth {
-            query.mem_spans.push(MemSpanQuery::PointerChase { reg: RegId(7), offsets: vec![0; i], width: Width::B64, endian: Endian::Little, offset: 0, len: 64 });
-        }
+        query.mem_spans.push(MemSpanQuery::PointerChase { reg: RegId(7), offsets: vec![0; depth], mode: ir_runtime::ChaseMode::ReadablePrefix, node_len: 64,
+            width: Width::B64, endian: Endian::Little, offset: 0, len: 64 });
     }
     let captures = mem_abs.iter().map(|s| {
         let (addr, len) = sized(s)?;
@@ -321,8 +337,8 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
         };
         Ok((addr, u64::from(len), module))
     }).collect::<Result<Vec<_>, String>>()?;
-    let adapter = process::locate(adapter)?;
-    let deadline = Instant::now()+duration;
+    let deadline = start + duration;
+    let adapter = process::locate(adapter, deadline)?;
     let mut process = image.open(&adapter, &args, deadline, MAX_EVENTS)?;
     let machine = process.machine();
     let id = machine.install(ProbeSpec { trigger: Trigger::Exec(Coord { context: 0, addr }), projections: vec![], mode: ProbeMode::Break }).map_err(runtime_error)?;

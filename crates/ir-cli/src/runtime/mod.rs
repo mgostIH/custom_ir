@@ -1,7 +1,7 @@
 use std::{io::Write, path::{Path, PathBuf}};
 
 use ir_index::WorkspaceSession;
-use ir_runtime::{Coord, ImageContract, ProbeSpec, RuntimeEvent, StopReport, engines::{Divergence, ProbePlanOptions, plan_probes}};
+use ir_runtime::{Coord, ProbeSpec, RuntimeEvent, StopReport, engines::{Divergence, ProbePlanOptions, plan_probes}};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -35,14 +35,19 @@ Usage: custom-ir runtime probe --elf PATH [--index INDEX] [--plan-open | --plan-
              [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:w|rw] ...] [--max-events N]
              [--timeout-ms N] [--adapter PATH] [--format text|json] --run-a ARGS... --run-b ARGS...
 
-Probe forms: exec:SELECTOR, transfer:SELECTOR[:call|jump|direct][:vptr=REG+OFF],
+Probe forms: exec:SELECTOR[:regs=REG,REG], transfer:SELECTOR[:call|jump|direct][:vptr=REG+OFF],
 call:SELECTOR[:regs=REG,REG], and watch:ADDR_OR_SYMBOL[+OFF]:LEN[:w|rw].
 Transfer kind is inferred from the instruction when omitted.
-ELF coordinates are link-time virtual addresses; watch addresses within the image are relocated.
+Numeric ELF coordinates are link-time virtual addresses; static@HEX explicitly includes
+an analysis load base. Watch addresses within the image are relocated. Hardware watch hits
+report the stopped PC and watched interval, not a decoded memory operation.
 Absolute memory capture uses runtime addresses or relocated ELF symbols. --chase-depth follows up to N
-64-bit links at offset zero from rdi, capturing 64 bytes at each visited node.
+64-bit candidate links at offset zero from rdi, capturing 64 bytes per readable node.
+Reports null, depth limit, or the unavailable candidate address. Uncaptured bytes
+remain missing if the lifted execution actually reads them.
 Diff compares rax, rsp, preserved general registers, and captured writable spans.
-Native runs are deadline-bound; max-steps bounds the lifted side. Probe summaries
+Native runs are deadline-bound; max-steps bounds the lifted side. Native single-steps
+include breakpoint rearming, not instructions run by continuation. Probe summaries
 report whether the event cap stopped collection before exit.";
 
 #[derive(Clone, Copy)]
@@ -120,16 +125,12 @@ pub(crate) struct DiffArgs {
     pub args: Vec<String>,
 }
 
-pub(crate) struct ProbeRun {
-    pub contract: ImageContract,
-    pub stop: StopReport,
-    pub events: Vec<RuntimeEvent>,
-}
-
 pub(crate) struct DivergeRun {
     pub divergence: Option<Divergence>,
     pub events_a: usize,
     pub events_b: usize,
+    pub stop_a: StopReport,
+    pub stop_b: StopReport,
     pub event_a: Option<RuntimeEvent>,
     pub event_b: Option<RuntimeEvent>,
 }
@@ -157,7 +158,7 @@ pub(crate) fn plan_json(plan: &[ProbeSpec], session: &WorkspaceSession) -> Value
 pub(crate) use live::{diff, diverge, probe};
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-pub(crate) fn probe(_: LiveImage<'_>, _: Option<&mut WorkspaceSession>, _: ObserveArgs, _: &[String], _: Option<&Path>) -> Result<ProbeRun, String> {
+pub(crate) fn probe(_: LiveImage<'_>, _: Option<&mut WorkspaceSession>, _: ObserveArgs, _: &[String], _: Option<&Path>) -> Result<ir_runtime::Recording, String> {
     Err("live runtime requires Linux x86-64".into())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -256,11 +257,11 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "probe" => {
             let report = probe(image, index.as_mut(), observe, &target_args, adapter.as_deref())?;
             if let Some(path) = trace_out {
-                let text = ir_runtime::to_ir_trace_v2_json(&report.contract, &report.events).map_err(|e| e.to_string())?;
+                let text = ir_runtime::to_ir_trace_v2_json(&report).map_err(|e| e.to_string())?;
                 let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).map_err(|e| format!("{path}: {e}"))?;
                 writeln!(file, "{text}").map_err(|e| e.to_string())?;
             }
-            write_probe(&report, format, out)
+            write_probe(&report, &elf, format, out)
         }
         "diff-exec" => {
             diff_args.args = target_args;

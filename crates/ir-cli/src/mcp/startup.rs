@@ -88,6 +88,11 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         if project.is_some() { source.clone() } else { source.take() }
     } else { None };
     let live = if let (Some(path), Some(bytes), Some(Image::Elf(elf))) = (&live_path, &live_source, &image) {
+        if let Some(header) = header
+            && (header.semantic_contract.sha1 != elf.digest || header.semantic_contract.isa != ir_runtime::Arch::X86_64.isa())
+        {
+            return Err("runtime index does not match the ELF image or architecture".into());
+        }
         Some(crate::runtime::LiveImage { path, bytes, elf })
     } else { None };
     let mut trace = if let Some(trace) = capture {

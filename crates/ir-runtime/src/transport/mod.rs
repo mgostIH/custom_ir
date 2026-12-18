@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, io::{Read, Write}};
 
-use crate::{Arch, Capability, CheckpointId, ImageContract, MAX_QUEUED_EVENT_BYTES, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport};
+use crate::{Arch, Capability, ChaseEnd, ChaseMode, CheckpointId, ImageContract, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport};
 
 pub mod protocol;
 pub use protocol::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities};
@@ -79,7 +79,15 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
 
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
         query.validate()?;
-        self.send(|writer, arch| protocol::write_snapshot(writer, arch, query), 0x82, |message| if let Message::SnapshotResponse(state) = message { Some(state) } else { None })
+        self.send(|writer, arch| protocol::write_snapshot(writer, arch, query), 0x82, |message| {
+            let Message::SnapshotResponse(state) = message else { return None; };
+            let mut ends = state.chase_ends.iter();
+            for span in &query.mem_spans {
+                if let MemSpanQuery::PointerChase { mode, .. } = span
+                    && matches!(ends.next()?, ChaseEnd::Unavailable(_)) && *mode == ChaseMode::Required { return None; }
+            }
+            ends.next().is_none().then_some(state)
+        })
     }
 
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> {

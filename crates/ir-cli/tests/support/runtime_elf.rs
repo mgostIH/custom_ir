@@ -12,6 +12,8 @@ _start:
     movzbl (%rax),%ebx
 1:  cmp $122,%ebx
     je publish_pid
+    cmp $115,%ebx
+    je list_path
     mov %ebx,%esi
     lea state(%rip),%rdi
     call sample
@@ -26,11 +28,32 @@ dispatch:
     mov $300,%ecx
 2:  call marker
     loop 2b
-    mov $60,%eax
     xor %edi,%edi
+    cmp $120,%ebx
+    sete %dil
+exit_guest:
+    mov $60,%eax
     syscall
 .size dispatch,.-dispatch
 .size _start,.-_start
+.type list_path,@function
+list_path:
+    lea list_node(%rip),%rdi
+    push %rbx
+    call visit_node
+    xor %edi,%edi
+    jmp exit_guest
+.size list_path,.-list_path
+.globl visit_node
+.type visit_node,@function
+visit_node:
+    push %rbp
+.globl inside_node
+inside_node:
+    mov 8(%rdi),%rax
+    pop %rbp
+    ret $8
+.size visit_node,.-visit_node
 .globl sample
 .type sample,@function
 sample:
@@ -49,6 +72,8 @@ marker:
 .type publish_pid,@function
 publish_pid:
     mov $39,%eax
+.globl get_pid_syscall
+get_pid_syscall:
     syscall
     push %rax
     mov $1,%eax
@@ -78,6 +103,9 @@ xor_value:
 .type state,@object
 state: .quad 5,0
 .size state,.-state
+.balign 8
+list_node: .quad 0,17
+.zero 48
 .section .note.GNU-stack,"",@progbits
 "#;
 

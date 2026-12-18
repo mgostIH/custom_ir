@@ -50,8 +50,8 @@ MCP startup does not admit executable summary projects on ELF, PE or N64, or
 N64 projects that declare immutable-boot-ranges.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
 runtime_plan_probes uses only a startup --index and does not run an executable.
---allow-live-runtime with --elf enables bounded native runtime observation
-of that executable on Linux x86-64. Enable it only for a trusted executable.
+--allow-live-runtime executes the startup --elf as a real Linux x86-64 OS process
+with supplied arguments. This is not a filesystem sandbox. Trust the executable and arguments.
 Trace and snapshot files are bound only at startup. trace_diff accepts inline JSON/NDJSON, never paths.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
 newlines inside strings as JSON escapes. Blank lines are ignored; lines over

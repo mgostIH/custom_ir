@@ -26,7 +26,7 @@ pub(super) fn tools(indexed: bool, live: bool) -> Vec<Value> {
         live_probe["inputSchema"]["allOf"] = json!([common]);
         list.push(live_probe);
         let mut diff = tool("runtime_diff_exec", "Compare native execution with lifted IR at the same function return.",
-            json!({"symbol":{"type":"string"},"entry":{"type":"string","description":"Canonical hexadecimal ELF address."},
+            json!({"symbol":{"type":"string"},"entry":{"type":"string","description":"Link-time hexadecimal ELF address; static@HEX includes the analysis load base."},
                 "mem_span":strings(MAX_SPANS),"mem_abs":strings(MAX_SPANS),"stack_bytes":limit(u64::from(MAX_STACK_BYTES)),
                 "max_steps":limit(MAX_STEPS),"timeout_ms":limit(MAX_TIMEOUT_MS),"chase_depth":limit(MAX_CHASE_DEPTH as u64),"args":argv}), &[]);
         diff["inputSchema"]["oneOf"] = json!([{"required":["symbol"]},{"required":["entry"]}]);
@@ -56,7 +56,7 @@ pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_
     Ok(match name {
         "runtime_probe" => {
             let (options, args) = parse::<ProbeArgs>(arguments)?.split();
-            runtime::probe(image, index, options, &args, None).and_then(|r| runtime::write_probe(&r, Format::Json, &mut context.out))
+            runtime::probe(image, index, options, &args, None).and_then(|r| runtime::write_probe(&r, image.elf, Format::Json, &mut context.out))
         }
         "runtime_diff_exec" => runtime::diff(image, parse::<DiffArgs>(arguments)?, None)
             .and_then(|r| runtime::write_diff(&r, Format::Json, &mut context.out)),

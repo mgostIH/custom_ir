@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use ir_core::ast::{Bits, RegId};
 
-use crate::{AccessKind, Coord, Epoch, PartialState, ProbeId, ProjectionFailure, StopReason, TargetAddr, TransferKind};
+use crate::{AccessKind, AddrSpan, Coord, Epoch, PartialState, ProbeId, ProjectionFailure, StopReason, TargetAddr, TransferKind};
 
 pub const MAX_QUEUED_EVENT_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_SNAPSHOT_TEXT_BYTES: usize = 64 * 1024;
@@ -26,6 +26,13 @@ impl From<ir_index::trace::Vptr> for ObservedVptr {
     }
 }
 
+/// Exact direction of a decoded operation, not a watch filter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryOp { Read, Write }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WriteDelta { pub old_bytes: Vec<u8>, pub new_bytes: Vec<u8> }
+
 /// All observations of one causal occurrence share an epoch. Events within
 /// that epoch are emitted in deterministic order; snapshots and stops delimit it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,10 +49,11 @@ impl RuntimeEvent {
         size_of::<Self>() * 2 + match &self.payload {
             EventPayload::Hit { regs, .. } | EventPayload::RegCapture { regs, .. } => regs_bytes(regs),
             EventPayload::CallSample { regs, .. } => root(regs.len()) + regs.len() * 128,
-            EventPayload::MemAccess { old_bytes, new_bytes, .. } => old_bytes.iter().chain(new_bytes).map(Vec::capacity).sum(),
+            EventPayload::MemAccess { delta, .. } | EventPayload::WatchHit { delta, .. } =>
+                delta.as_ref().map_or(0, |d| d.old_bytes.capacity() + d.new_bytes.capacity()),
             EventPayload::Snapshot { id, state, note } => {
                 let segments = state.mem.segments();
-                id.capacity() + note.as_ref().map_or(0, String::capacity) + regs_bytes(&state.regs)
+                state.chase_ends.capacity() * size_of::<crate::ChaseEnd>() + id.capacity() + note.as_ref().map_or(0, String::capacity) + regs_bytes(&state.regs)
                     + root(segments.len()) + segments.map(|(_, seg)| 128 + seg.bytes.capacity()).sum::<usize>()
             }
             EventPayload::Transfer { .. } | EventPayload::VptrSample { .. } | EventPayload::Stop { .. } | EventPayload::ProjectionOmitted { .. } => 0,
@@ -57,23 +65,28 @@ impl RuntimeEvent {
 pub enum EventPayload {
     /// An executable instruction entry, not a side projection of another trigger.
     Hit { coord: Coord, regs: BTreeMap<RegId, Bits> },
-    RegCapture { coord: Coord, regs: BTreeMap<RegId, Bits> },
+    RegCapture { location: TargetAddr, regs: BTreeMap<RegId, Bits> },
     Transfer { src: Coord, dst: TargetAddr, kind: TransferKind, vptr: Option<ObservedVptr>, vptr_offset: Option<i64>, owner: Option<Coord> },
-    MemAccess { coord: Coord, addr: u64, width: u32, kind: AccessKind, old_bytes: Option<Vec<u8>>, new_bytes: Option<Vec<u8>> },
+    MemAccess { coord: Coord, addr: u64, width: u32, kind: MemoryOp, delta: Option<WriteDelta> },
+    /// A trap at the stopped PC. The trigger describes the configured filter,
+    /// not a decoded direction, operand interval, or issuing instruction.
+    WatchHit { stop_location: TargetAddr, watched: AddrSpan, trigger: AccessKind, delta: Option<WriteDelta> },
     CallSample { site: Coord, callee: TargetAddr, regs: BTreeMap<RegId, u64>, return_reg: Option<u64>, owner: Option<Coord> },
     VptrSample { site: Coord, receiver_addr: u64, vptr: ObservedVptr, vptr_offset: Option<i64>, vptr_at_load: bool, owner: Option<Coord> },
     Snapshot { id: String, state: PartialState, note: Option<String> },
-    Stop { coord: Coord, reason: StopReason },
-    ProjectionOmitted { coord: Coord, failure: ProjectionFailure },
+    Stop { location: TargetAddr, reason: StopReason },
+    ProjectionOmitted { location: TargetAddr, failure: ProjectionFailure },
 }
 
 impl EventPayload {
-    pub fn coord(&self) -> Coord {
+    pub fn location(&self) -> TargetAddr {
         match self {
-            Self::Hit { coord, .. } | Self::RegCapture { coord, .. } | Self::MemAccess { coord, .. } | Self::Stop { coord, .. } | Self::ProjectionOmitted { coord, .. } => *coord,
-            Self::Transfer { src, .. } => *src,
-            Self::CallSample { site, .. } | Self::VptrSample { site, .. } => *site,
-            Self::Snapshot { state, .. } => state.coord,
+            Self::Hit { coord, .. } | Self::MemAccess { coord, .. } => (*coord).into(),
+            Self::Stop { location, .. } | Self::RegCapture { location, .. } | Self::ProjectionOmitted { location, .. } => *location,
+            Self::WatchHit { stop_location, .. } => *stop_location,
+            Self::Transfer { src, .. } => (*src).into(),
+            Self::CallSample { site, .. } | Self::VptrSample { site, .. } => (*site).into(),
+            Self::Snapshot { state, .. } => state.location,
         }
     }
 }

@@ -41,6 +41,16 @@ impl Lifted {
         Self { function, provenance, len, direct_call: None, original_call_target: None, computed_call: None, explicit_jump: true, fallthroughs: [None; 2] }
     }
 
+    /// Remap the exits when a transformation moves original terminators.
+    /// Keep this destructuring exhaustive: every new field needs a remapping decision.
+    pub fn remap_blocks(&mut self, map: impl Fn(ir_core::ast::BlockId) -> ir_core::ast::BlockId) {
+        let Self { function: _, provenance: _, direct_call, original_call_target: _, computed_call,
+            explicit_jump: _, fallthroughs, len: _ } = self;
+        if let Some(call) = direct_call { call.block = map(call.block); }
+        if let Some(call) = computed_call { call.block = map(call.block); }
+        for block in fallthroughs.iter_mut().flatten() { *block = map(*block); }
+    }
+
     pub fn with_fallthroughs(mut self, fallthroughs: [Option<ir_core::ast::BlockId>; 2]) -> Self {
         self.fallthroughs = fallthroughs;
         self

@@ -24,7 +24,7 @@ enum { FRAME = 16 << 20, SNAP = 4 << 20, QUEUE = 4 << 20, ROWS = 4096,
        PROBES = 4096, EVENTS = 8192, REGS = 44, STEPS = 1000000 };
 enum { HELLO=1, SNAPSHOT, INSTALL, REMOVE, RUN, DRAIN, APPLY, CHECKPOINT, RESTORE, RELEASE };
 enum { EXEC, TRANSFER, WATCH, CALL };
-enum { HIT, EDGE, ACCESS, SAMPLE, VPTR, CAPTURE, STOP_EVENT, OMITTED, REG_CAPTURE };
+enum { HIT, EDGE, ACCESS, SAMPLE, VPTR, CAPTURE, STOP_EVENT, OMITTED, REG_CAPTURE, WATCH_HIT };
 enum { LIMIT, FIRED, RETURNED, EXITED, FAULT, EXTERNAL, MISSING };
 enum { BAD_SPAN=5, BAD_ADDR, NO_MEMORY, READ_ONLY, ALIGNMENT, BOUNDARY, NO_REG,
        REG_WIDTH, UNKNOWN_REG, NO_PROBE, UNSUPPORTED=16, BAD_PROBE, BAD_EPOCH,
@@ -38,7 +38,7 @@ typedef struct {
     uint64_t id, addr, regs;
     int type, kind, mode, hw;
     unsigned size;
-    bool vptr, slot, target;
+    bool vptr, slot, target, delta;
     unsigned receiver;
     int64_t offset, vptr_offset;
     struct { unsigned reg, len; int64_t offset; } slices[32];
@@ -55,10 +55,18 @@ typedef struct {
 static unsigned char request[FRAME], response[FRAME], event[SNAP], queue[QUEUE];
 static size_t queue_len, queue_cost, event_count, event_sizes[EVENTS], event_limit=EVENTS;
 static size_t causal_len, causal_cost, causal_count;
-static bool capped;
+static bool capped, session_poisoned;
+/* The encoded ReturnBoundary is its own stable key across observer breaks. */
+static struct {
+    unsigned char key[14];
+    size_t len;
+    uint64_t addr, min_sp;
+    unsigned spreg;
+    bool check_sp;
+} return_goal;
 static Bytes out, err;
 static unsigned char error[64];
-static Span loads[ROWS];
+static struct { uint64_t start, end; bool executable; } loads[ROWS];
 static unsigned nloads, npoints, nprobes;
 static uint64_t base, epoch, next_id = 1, last_pc;
 static unsigned char digest[20];
@@ -68,6 +76,7 @@ static unsigned hw[4]; /* one-based probe array indices */
 static pid_t child;
 static int wake_fd = -1, terminal = -1, terminal_code;
 static bool peer_closed, consumed_exec;
+static int pending_signal;
 
 static uint64_t decode(const unsigned char *p, unsigned n, bool big) {
     uint64_t v = 0;
@@ -135,8 +144,11 @@ static bool module(uint64_t addr) {
     for (unsigned i=0; i<nloads; ++i) if (addr >= loads[i].start && addr < loads[i].end) return true;
     return false;
 }
-static void coord(Bytes *b, uint64_t pc) { put(b, 0, 4); put(b, module(pc) ? pc-base : pc, 8); }
-static void target(Bytes *b, uint64_t pc) { put(b, !module(pc), 1); coord(b, pc); }
+static void coord(Bytes *b, uint64_t pc) { put(b,0,4); put(b,pc-base,8); }
+static void location(Bytes *b, uint64_t pc) {
+    bool external=!module(pc);
+    put(b,external,1); put(b,0,4); put(b,external ? pc : pc-base,8);
+}
 
 /* RFC 3174: stream full blocks, then one or two padding blocks. */
 static uint32_t rol(uint32_t x, unsigned n) { return (x << n) | (x >> (32-n)); }
@@ -213,6 +225,9 @@ static bool launch(int fd, char **argv, uint64_t ph_vaddr, uint64_t ph_offset, b
     struct stat st; if (fstat(fd,&st)<0) return false;
     sigset_t mask, oldmask; sigemptyset(&mask); sigaddset(&mask,SIGCHLD); sigaddset(&mask,SIGTERM); sigaddset(&mask,SIGINT);
     if (sigprocmask(SIG_BLOCK,&mask,&oldmask)<0 || (wake_fd=signalfd(-1,&mask,SFD_CLOEXEC|SFD_NONBLOCK))<0) return false;
+#ifdef PR_SET_CHILD_SUBREAPER
+    if (prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0)<0 && errno!=EINVAL) return false;
+#endif
     pid_t parent=getpid(); child=fork();
     if (child==0) {
         if (prctl(PR_SET_PDEATHSIG,SIGKILL)<0 || getppid()!=parent) _exit(126);
@@ -266,7 +281,9 @@ static bool image(int fd, char **argv) {
         if (p.p_type==PT_PHDR) { ph=p.p_vaddr; have_ph=true; }
         if (p.p_type!=PT_LOAD || !p.p_memsz) continue;
         if (!valid_span(p.p_vaddr,p.p_memsz) || p.p_filesz>p.p_memsz) return false;
-        loads[nloads++]=(Span){p.p_vaddr,p.p_vaddr+p.p_memsz};
+        loads[nloads].start=p.p_vaddr;
+        loads[nloads].end=p.p_vaddr+p.p_memsz;
+        loads[nloads++].executable=(p.p_flags&PF_X)!=0;
         if (h.e_phoff>=p.p_offset && phlen<=p.p_filesz && h.e_phoff-p.p_offset<=p.p_filesz-phlen) {
             derived=p.p_vaddr+(h.e_phoff-p.p_offset); have_derived=true;
         }
@@ -302,7 +319,18 @@ static Breakpoint *find_point(uint64_t addr) {
     for (unsigned i=0;i<npoints;++i) if (points[i].refs && points[i].addr==addr) return &points[i];
     return NULL;
 }
+/* Internal continuations may be external; user probes must additionally
+ * pass parse_address. A data mapping is never an instruction patch site. */
+static bool executable(uint64_t addr) {
+    for (unsigned i=0;i<nloads;++i)
+        if (addr>=loads[i].start && addr<loads[i].end && !loads[i].executable) return false;
+    FILE *f=proc("maps"); if (!f) return false;
+    Map m; bool ok=false;
+    while (next_map(f,&m)) if (m.hi>addr) { ok=addr>=m.lo && m.perms[2]=='x'; break; }
+    fclose(f); return ok;
+}
 static Breakpoint *add_point(uint64_t addr) {
+    if (!executable(addr)) return NULL;
     Breakpoint *p=find_point(addr);
     if (p) { ++p->refs; return p; }
     unsigned i=0; while (i<npoints && points[i].refs) ++i;
@@ -460,7 +488,24 @@ static bool capture(Bytes *out, const Span *spans, unsigned n) {
     if (f) fclose(f);
     number_at(out,count_at,rows); return ok;
 }
+/* A candidate link is not a request to read through a permission boundary.
+ * Check map coverage before accepting the node into a speculative prefix. */
+static bool readable_node(uint64_t addr, uint64_t len, bool *mapped) {
+    *mapped=false;
+    if (!valid_span(addr,len)) return true;
+    FILE *f=proc("maps"); if (!f) return failure(REMOTE_IO);
+    Map m; uint64_t end=addr+len;
+    while (next_map(f,&m)) {
+        if (m.hi<=addr) continue;
+        if (m.lo>addr || m.perms[0]!='r') break;
+        if (m.hi>=end) { *mapped=true; break; }
+        addr=m.hi;
+    }
+    bool ok=!ferror(f); fclose(f);
+    return ok || failure(REMOTE_IO);
+}
 static bool snapshot(Bytes *in) {
+    unsigned char endings[ROWS*9]; Bytes ends={endings,0,sizeof endings,false}; unsigned chases=0;
     uint64_t regs=reg_list(in), size=0; Registers r;
     unsigned count=(unsigned)get(in,4), n=0; Span spans[ROWS];
     if (in->bad || count>ROWS) return false;
@@ -475,13 +520,27 @@ static bool snapshot(Bytes *in) {
             addr=word(&r,reg);
             if (kind==2) {
                 unsigned steps=(unsigned)get(in,4); if (steps>ROWS) return false;
-                unsigned char *offsets=take(in,steps*8); unsigned width=(unsigned)get(in,2), endian=(unsigned)get(in,1);
-                if (in->bad || !width || width>64 || width%8 || endian>1) return false;
-                for (unsigned j=0;j<steps;++j) {
-                    uint64_t cell;
-                    if (!relative(addr,(int64_t)decode(offsets+8*j,8,false),&cell)) return value_error(BAD_ADDR,addr,8);
-                    if (!add_span(spans,&n,cell,width/8,&size) || !read_pointer(cell,width/8,endian,&addr)) return false;
+                unsigned char *offsets=take(in,steps*8);
+                unsigned mode=(unsigned)get(in,1), node_len=(unsigned)get(in,4);
+                unsigned width=(unsigned)get(in,2), endian=(unsigned)get(in,1);
+                int64_t final_offset=(int64_t)get(in,8); len=get(in,4);
+                if (in->bad || mode>1 || !width || width>64 || width%8 || endian>1 || !len) return false;
+                ++chases;
+                for (unsigned j=0;;++j) {
+                    if (!addr) { put(&ends,0,1); break; }
+                    int64_t off=j==steps ? final_offset : (int64_t)decode(offsets+8*j,8,false);
+                    uint64_t cell, bytes=j==steps ? len : node_len>width/8 ? node_len : width/8;
+                    if (!relative(addr,off,&cell)) return value_error(BAD_ADDR,addr,8);
+                    if (mode==1) {
+                        bool mapped;
+                        if (!readable_node(cell,bytes,&mapped)) return false;
+                        if (!mapped) { put(&ends,2,1); put(&ends,cell,8); break; }
+                    }
+                    if (!add_span(spans,&n,cell,bytes,&size)) return false;
+                    if (j==steps) { put(&ends,1,1); break; }
+                    if (!read_pointer(cell,width/8,endian,&addr)) return false;
                 }
+                continue;
             }
             int64_t off=(int64_t)get(in,8); len=get(in,4);
             uint64_t start; if (!relative(addr,off,&start)) return value_error(BAD_ADDR,addr,8); addr=start;
@@ -489,16 +548,37 @@ static bool snapshot(Bytes *in) {
         if (in->bad || !add_span(spans,&n,addr,len,&size)) return false;
     }
     if (!complete(*in)) return false;
-    if ((regs>>16&1) && base && !module(r.gp.rip)) {
-        failure(BOUNDARY); put(&err,2,1); target(&err,r.gp.rip); return false;
-    }
     qsort(spans,n,sizeof *spans,span_order);
-    coord(&out,r.gp.rip); reg_map(&out,&r,regs,true);
+    location(&out,r.gp.rip); reg_map(&out,&r,regs,true);
     if (!capture(&out,spans,n)) return false;
-    put(&out,epoch,8); return true;
+    put(&out,epoch,8); put(&out,chases,4); raw(&out,ends.data,ends.len); return !ends.bad;
 }
 
+/* State mutation has no debugger override: establish readable, writable
+ * coverage and reject overlap with an armed instruction before committing. */
+static bool preflight(uint64_t addr, uint64_t len) {
+    if (!valid_span(addr,len)) return span_error(BAD_SPAN,addr,len);
+    for (unsigned i=0;i<npoints;++i) if (points[i].refs && points[i].addr>=addr && points[i].addr-addr<len)
+        return span_error(READ_ONLY,points[i].addr,1);
+    FILE *f=proc("maps"); if (!f) return failure(REMOTE_IO);
+    uint64_t end=addr+len; Map m; bool ok=true;
+    while (addr<end) {
+        if (!next_map(f,&m)) { ok=span_error(NO_MEMORY,addr,end-addr); break; }
+        if (m.hi<=addr) continue;
+        uint64_t limit=m.hi<end ? m.hi : end;
+        if (m.lo>addr || m.perms[0]!='r') { ok=span_error(NO_MEMORY,addr,limit-addr); break; }
+        if (m.perms[1]!='w') { ok=span_error(READ_ONLY,addr,limit-addr); break; }
+        while (addr<limit) {
+            size_t n=limit-addr>sizeof event ? sizeof event : (size_t)(limit-addr);
+            if (read_mem(addr,event,n)!=n) { ok=span_error(NO_MEMORY,addr,n); break; }
+            addr+=n;
+        }
+        if (!ok) break;
+    }
+    fclose(f); return ok;
+}
 static bool apply(Bytes *in) {
+    if (epoch==UINT64_MAX) return failure(BAD_EPOCH);
     Registers r; unsigned n=(unsigned)get(in,4); if (in->bad || n>REGS) return false;
     size_t first=in->len; uint64_t mask=0; unsigned prev=0;
     for (unsigned i=0;i<n;++i) {
@@ -511,8 +591,7 @@ static bool apply(Bytes *in) {
     Bytes mem=*in; unsigned count=(unsigned)get(in,4); if (count>ROWS) return false;
     for (unsigned i=0;i<count && !in->bad;++i) {
         uint64_t a=get(in,8); unsigned len=(unsigned)get(in,4);
-        if (len && !valid_span(a,len)) return span_error(BAD_SPAN,a,len);
-        take(in,len);
+        if (!take(in,len) || !preflight(a,len)) return false;
     }
     if (!complete(*in) || !get_regs(&r,mask)) return false;
     in->len=first;
@@ -523,13 +602,13 @@ static bool apply(Bytes *in) {
             return value_error(BAD_FLAGS,raw_reg(reg),2);
         set_reg(&r,reg,v);
     }
+    /* Any failure past this point may leave architectural state changed. */
+    session_poisoned=true;
     get(&mem,4);
     for (unsigned i=0;i<count;++i) {
         uint64_t addr=get(&mem,8); unsigned len=(unsigned)get(&mem,4); unsigned char *data=take(&mem,len);
-        for (unsigned j=0;j<npoints;++j) if (points[j].refs && points[j].addr>=addr && points[j].addr-addr<len) {
-            size_t off=(size_t)(points[j].addr-addr); points[j].byte=data[off]; data[off]=0xcc;
-        }
-        if (memory(addr,data,len,true)!=len) return span_error(NO_MEMORY,addr,len);
+        struct iovec local={data,len}, remote={(void *)(uintptr_t)addr,len};
+        if (process_vm_writev(child,&local,1,&remote,1,0)!=(ssize_t)len) return span_error(NO_MEMORY,addr,len);
     }
     if ((mask>>16&1) && r.gp.rip!=last_pc) consumed_exec=false;
     last_pc=r.gp.rip;
@@ -539,7 +618,7 @@ static bool apply(Bytes *in) {
         Probe *p=&probes[hw[i]-1];
         if (read_mem(p->addr,p->old,p->size)!=p->size) return span_error(NO_MEMORY,p->addr,p->size);
     }
-    if (epoch==UINT64_MAX) return failure(BAD_EPOCH);
+    session_poisoned=false;
     ++epoch; return true;
 }
 static uint64_t debug_offset(unsigned n) { return offsetof(struct user,u_debugreg)+(uint64_t)n*sizeof(long); }
@@ -588,13 +667,17 @@ static bool install(Bytes *in) {
             if (r>=16 || !len || len>65536) return false;
             p.slices[p.nslices].reg=r; p.slices[p.nslices].offset=off; p.slices[p.nslices++].len=len; break;
         }
-        case 5: if (p.type!=WATCH) return false; break;
+        case 5: if (p.type!=WATCH) return false; p.delta=true; break;
         default: return false;
         }
     }
     p.mode=(int)get(in,1); if (!complete(*in) || p.mode>1 || (p.type==CALL && p.regs>>28)) return false;
     if (!child || terminal>=0) return failure(REMOTE_IO);
     if (p.type==TRANSFER && transfer_kind(p.addr)!=p.kind) return failure(BAD_PROBE);
+    if (p.type==CALL) {
+        p.kind=transfer_kind(p.addr);
+        if (p.kind!=0 && p.kind!=2) return failure(BAD_PROBE);
+    }
     unsigned index=0; while (index<nprobes && probes[index].id) ++index;
     if (index==PROBES) return failure(BAD_PROBE);
     if (next_id==UINT64_MAX) return failure(BAD_ID);
@@ -624,17 +707,23 @@ static bool remove_probe(Bytes *in) {
 }
 
 static Bytes emit(const Probe *p, unsigned kind, uint64_t pc) {
-    Bytes b={event,0,sizeof event,false}; put(&b,epoch,8); put(&b,p->id,8); put(&b,kind,1); coord(&b,pc); return b;
+    Bytes b={event,0,sizeof event,false}; put(&b,epoch,8); put(&b,p->id,8); put(&b,kind,1);
+    if (kind==WATCH_HIT || kind==OMITTED || kind==REG_CAPTURE) location(&b,pc);
+    else coord(&b,pc);
+    return b;
+}
+static void rollback_occurrence(void) {
+    queue_len=causal_len; queue_cost=causal_cost; event_count=causal_count;
 }
 static bool enqueue(Bytes b) {
     if (capped) return true;
     if (event_count==event_limit && event_limit<EVENTS) {
-        queue_len=causal_len; queue_cost=causal_cost; event_count=causal_count;
+        rollback_occurrence();
         capped=true; return true;
     }
     /* Budget includes per-event and register-map storage on the Rust side. */
     size_t cost=b.len*4+768;
-    if (b.bad || event_count==EVENTS || cost>QUEUE-queue_cost) return failure(QUEUE_FULL);
+    if (b.bad || event_count==EVENTS || cost>QUEUE-queue_cost) { rollback_occurrence(); return failure(QUEUE_FULL); }
     event_sizes[event_count++]=b.len; memcpy(queue+queue_len,b.data,b.len); queue_len+=b.len; queue_cost+=cost; return true;
 }
 static bool omission(const Probe *p, uint64_t pc, unsigned kind, uint64_t addr, unsigned len) {
@@ -649,14 +738,17 @@ static bool slices(const Probe *p, Registers *r, uint64_t pc) {
         }
         /* A memory projection is a partial-state sample with no register rows. */
         Bytes b={event,0,sizeof event,false}; put(&b,epoch,8); put(&b,p->id,8); put(&b,CAPTURE,1);
-        blob(&b,"probe",5); coord(&b,pc); put(&b,0,4);
+        char id[64];
+        int chars=snprintf(id,sizeof id,"probe_%llu_%llu_%u",(unsigned long long)epoch,(unsigned long long)p->id,i);
+        if (chars<0 || (size_t)chars>=sizeof id) return failure(BAD_ID);
+        blob(&b,id,(unsigned)chars); location(&b,pc); put(&b,0,4);
         Span span={addr,addr+len};
         if (!capture(&b,&span,1)) {
             if (err.data[0]!=NO_MEMORY) return false;
             err.len=0; if (!omission(p,pc,1,addr,len)) return false;
             continue;
         }
-        put(&b,epoch,8); put(&b,0,1); if (!enqueue(b)) return false;
+        put(&b,epoch,8); put(&b,0,4); put(&b,0,1); if (!enqueue(b)) return false;
     }
     return true;
 }
@@ -673,16 +765,20 @@ static Receiver receiver(const Probe *p, Registers *r) {
 }
 static bool observe(const Probe *p, Registers *r, uint64_t pc, uint64_t dst, Receiver s) {
     bool external=s.valid && !module(s.value); uint64_t value=external ? s.value : s.value-base;
-    Bytes b=emit(p,p->type==TRANSFER ? EDGE : p->type==CALL && p->regs ? SAMPLE : HIT,pc);
-    if (p->type==TRANSFER) {
-        target(&b,dst); put(&b,p->kind,1);
+    Bytes b;
+    if (p->type==TRANSFER || (p->type==CALL && (p->target || !p->regs))) {
+        b=emit(p,EDGE,pc); location(&b,dst); put(&b,p->kind,1);
         put(&b,s.valid,1); if (s.valid) { put(&b,external,1); put(&b,value,8); }
         put(&b,s.valid && p->slot,1); if (s.valid && p->slot) put(&b,(uint64_t)p->vptr_offset,8);
         put(&b,0,1); /* no proven function owner */
-    } else if (p->type==CALL && p->regs) {
-        target(&b,pc); reg_map(&b,r,p->regs,false); put(&b,0,1); put(&b,0,1);
-    } else reg_map(&b,r,p->regs,true);
-    if (!enqueue(b)) return false;
+        if (!enqueue(b)) return false;
+    }
+    if (p->type==CALL && p->regs) {
+        b=emit(p,SAMPLE,pc); location(&b,dst); reg_map(&b,r,p->regs,false); put(&b,0,1); put(&b,0,1);
+        if (!enqueue(b)) return false;
+    } else if (p->type==EXEC) {
+        b=emit(p,HIT,pc); reg_map(&b,r,p->regs,true); if (!enqueue(b)) return false;
+    }
     if (s.valid) {
         b=emit(p,VPTR,pc); put(&b,s.receiver,8); put(&b,external,1); put(&b,value,8);
         put(&b,p->slot,1); if (p->slot) put(&b,(uint64_t)p->vptr_offset,8);
@@ -693,7 +789,7 @@ static bool observe(const Probe *p, Registers *r, uint64_t pc, uint64_t dst, Rec
     if (p->type==TRANSFER && p->regs) {
         b=emit(p,REG_CAPTURE,pc); reg_map(&b,r,p->regs,true); if (!enqueue(b)) return false;
     }
-    return p->type==TRANSFER || slices(p,r,pc);
+    return p->type!=EXEC || slices(p,r,pc);
 }
 static bool drains(size_t *n, size_t *bytes) {
     while (*n<event_count && *n<256 && *bytes+event_sizes[*n]<=SNAP) *bytes+=event_sizes[(*n)++];
@@ -711,31 +807,44 @@ static bool matches(const Probe *p, uint64_t goal) { return p->mode || p->id==go
 static bool watch_events(Registers *r, unsigned fired, uint64_t goal, uint64_t *hit) {
     for (unsigned i=0;i<4;++i) if ((fired>>i&1) && hw[i]) {
         Probe *p=&probes[hw[i]-1]; unsigned char now[8];
-        if (read_mem(p->addr,now,p->size)==p->size) {
-            Bytes b=emit(p,ACCESS,r->gp.rip); put(&b,p->addr,8); put(&b,p->size,4); put(&b,p->kind,1);
-            put(&b,1,1); blob(&b,p->old,p->size); put(&b,1,1); blob(&b,now,p->size);
-            memcpy(p->old,now,p->size); if (!enqueue(b)) return false;
-        } else if (!omission(p,r->gp.rip,1,p->addr,p->size)) return false;
+        bool captured=p->delta && read_mem(p->addr,now,p->size)==p->size;
+        Bytes b=emit(p,WATCH_HIT,r->gp.rip); put(&b,p->addr,8); put(&b,p->size,8); put(&b,p->kind,1);
+        put(&b,captured,1);
+        if (captured) { blob(&b,p->old,p->size); blob(&b,now,p->size); memcpy(p->old,now,p->size); }
+        if (!enqueue(b)) return false;
+        if (p->delta && !captured && !omission(p,r->gp.rip,1,p->addr,p->size)) return false;
         if (p->regs) {
             if (!extra_regs(r,p->regs)) return false;
             Bytes b=emit(p,REG_CAPTURE,r->gp.rip); reg_map(&b,r,p->regs,true); if (!enqueue(b)) return false;
         }
         if (!slices(p,r,r->gp.rip)) return false;
-        if (!*hit && matches(p,goal)) *hit=p->id;
+        if (p->id==goal || (!*hit && matches(p,goal))) *hit=p->id;
     }
     return true;
 }
-static bool resume(bool step, Registers *r, bool *sw, unsigned *watched) {
-    int status; *sw=false; *watched=0;
-    if (ptrace(step ? PTRACE_SINGLESTEP : PTRACE_CONT,child,0,0)<0 || !wait_child(&status)) return failure(REMOTE_IO);
+/* A delivery stop is not completion of the instruction being observed.
+ * Return to the run loop first so any displaced breakpoint is rearmed
+ * before entering a guest handler. */
+static bool resume(bool step, Registers *r, unsigned *watched) {
+    int status; *watched=0;
+    int deliver=pending_signal;
+    if (ptrace(step ? PTRACE_SINGLESTEP : PTRACE_CONT,child,0,(void *)(uintptr_t)deliver)<0) return failure(REMOTE_IO);
+    pending_signal=0;
+    if (!wait_child(&status)) return failure(REMOTE_IO);
     if (WIFEXITED(status) || WIFSIGNALED(status)) {
         child=0; terminal=WIFEXITED(status) ? EXITED : FAULT;
         terminal_code=WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status); return true;
     }
     if (!get_regs(r,0)) return false;
     last_pc=r->gp.rip;
-    if (!WIFSTOPPED(status) || WSTOPSIG(status)!=SIGTRAP || (unsigned)status>>16) {
+    if (!WIFSTOPPED(status) || (unsigned)status>>16) {
         terminal=FAULT; terminal_code=WIFSTOPPED(status) ? WSTOPSIG(status) : SIGTRAP; return true;
+    }
+    if (WSTOPSIG(status)!=SIGTRAP) {
+        siginfo_t info;
+        if (ptrace(PTRACE_GETSIGINFO,child,0,&info)<0) { terminal=FAULT; terminal_code=WSTOPSIG(status); }
+        else pending_signal=WSTOPSIG(status);
+        return true;
     }
     long dr6=peek(PTRACE_PEEKUSER,debug_offset(6));
     if (errno || !poke(PTRACE_POKEUSER,debug_offset(6),0)) return failure(REMOTE_IO);
@@ -743,8 +852,12 @@ static bool resume(bool step, Registers *r, bool *sw, unsigned *watched) {
     siginfo_t info;
     if (ptrace(PTRACE_GETSIGINFO,child,0,&info)<0) return failure(REMOTE_IO);
     if (info.si_code==TRAP_BRKPT || info.si_code==SI_KERNEL) {
-        if (!r->gp.rip || !find_point(r->gp.rip-1)) { terminal=FAULT; terminal_code=SIGTRAP; return true; }
-        last_pc=--r->gp.rip; *sw=true;
+        if (!r->gp.rip || !find_point(r->gp.rip-1)) {
+            /* Linux reports TRAP_BRKPT on single-step across syscall. */
+            if (step && info.si_code==TRAP_BRKPT) return true;
+            terminal=FAULT; terminal_code=SIGTRAP; return true;
+        }
+        last_pc=--r->gp.rip;
         if (ptrace(PTRACE_SETREGS,child,0,&r->gp)<0) return failure(REMOTE_IO);
     } else if (info.si_code!=TRAP_TRACE && info.si_code!=TRAP_HWBKPT) {
         terminal=FAULT; terminal_code=SIGTRAP;
@@ -760,6 +873,9 @@ static bool run(Bytes *in) {
         if (limit>STEPS) { value_error(STEP_BUDGET,limit,8); put(&err,STEPS,8); return false; }
     } else if (kind==1) {
         goal=get(in,8); if (!probe(goal)) return value_error(NO_PROBE,goal,8);
+    } else if (kind==2 && return_goal.len && in->cap-1==return_goal.len && !memcmp(return_goal.key,in->data+1,return_goal.len)) {
+        addr=return_goal.addr; sp=return_goal.min_sp; spreg=return_goal.spreg;
+        check_sp=return_goal.check_sp; in->len=in->cap;
     } else if (kind==2) {
         unsigned boundary=(unsigned)get(in,1);
         if (boundary==0) {
@@ -781,14 +897,25 @@ static bool run(Bytes *in) {
         else return false;
     } else if (kind!=3) return false;
     if (!complete(*in)) return false;
-    if (terminal<0 && !missing && !get_regs(&r,0)) return false;
-    if (terminal<0 && kind==2 && !missing && !(ret=add_point(addr))) return value_error(BAD_ADDR,addr,8);
+    return_goal.len=0;
+    if (terminal<0) {
+        if (!get_regs(&r,0)) return false;
+        last_pc=r.gp.rip;
+        if (kind==2 && !missing) {
+            if (in->cap-1>sizeof return_goal.key) return false;
+            ret=add_point(addr); if (!ret) return value_error(BAD_ADDR,addr,8);
+            return_goal.len=in->cap-1; memcpy(return_goal.key,in->data+1,return_goal.len);
+            return_goal.addr=addr; return_goal.spreg=spreg; return_goal.min_sp=sp; return_goal.check_sp=check_sp;
+        }
+    }
     bool ok=true; capped=false;
     while (terminal<0 && !missing && !capped && (event_limit==EVENTS || event_count<event_limit)) {
         uint64_t pc=r.gp.rip; last_pc=pc;
-        if (ret && pc==addr && (!check_sp || word(&r,spreg)==sp)) { reason=RETURNED; break; }
+        if (!pending_signal && ret && pc==addr && (!check_sp || word(&r,spreg)>=sp)) {
+            reason=RETURNED; return_goal.len=0; break;
+        }
         if (kind==0 && steps==limit) break;
-        Breakpoint *point=find_point(pc); bool sw=false; unsigned watched=0;
+        Breakpoint *point=pending_signal ? NULL : find_point(pc); unsigned watched=0;
         if (point) {
             if (!advance()) { ok=false; break; }
             uint64_t mask=0;
@@ -799,38 +926,46 @@ static bool run(Bytes *in) {
             if (!extra_regs(&r,mask)) { ok=false; break; }
             for (unsigned i=0;i<nprobes && !consumed_exec;++i) {
                 Probe *p=&probes[i];
-                if (p->id && (p->type==EXEC || p->type==CALL) && p->addr==pc) {
+                if (p->id && p->type==EXEC && p->addr==pc) {
                     if (!observe(p,&r,pc,pc,receiver(p,&r))) { ok=false; break; }
-                    if (!hit && matches(p,goal)) hit=p->id;
+                    if (p->id==goal || (!hit && matches(p,goal))) hit=p->id;
                 }
             }
+            if (!ok || capped) break;
             consumed_exec=true;
-            if (!ok || hit) break;
+            if (hit) break;
+            size_t before_len=queue_len, before_cost=queue_cost, before_count=event_count;
             Registers before=r;
             Receiver receivers[PROBES];
             for (unsigned i=0;i<nprobes;++i) {
                 Probe *p=&probes[i];
-                if (p->id && p->type==TRANSFER && p->addr==pc) {
+                if (p->id && (p->type==TRANSFER || p->type==CALL) && p->addr==pc) {
                     receivers[i]=receiver(p,&before);
                     if (!slices(p,&before,pc)) { ok=false; break; }
                 }
             }
-            if (!ok) break;
+            if (!ok || capped) { consumed_exec=false; break; }
             if (!byte_at(pc,point->byte)) { ok=failure(REMOTE_IO); break; }
-            bool resumed=resume(true,&r,&sw,&watched);
+            bool resumed=resume(true,&r,&watched);
             if (child && terminal<0 && !byte_at(pc,0xcc)) { ok=failure(REMOTE_IO); break; }
-            consumed_exec=false; ++steps;
+            consumed_exec=false;
             if (!resumed) { ok=false; break; }
+            if (pending_signal) {
+                queue_len=before_len; queue_cost=before_cost; event_count=before_count;
+                continue;
+            }
+            ++steps;
             if (terminal<0) for (unsigned i=0;i<nprobes;++i) {
                 Probe *p=&probes[i];
-                if (p->id && p->type==TRANSFER && p->addr==pc) {
+                if (p->id && (p->type==TRANSFER || p->type==CALL) && p->addr==pc) {
                     if (!observe(p,&before,pc,r.gp.rip,receivers[i])) { ok=false; break; }
-                    if (!hit && matches(p,goal)) hit=p->id;
+                    if (p->id==goal || (!hit && matches(p,goal))) hit=p->id;
                 }
             }
         } else {
             consumed_exec=false;
-            if (!resume(kind==0,&r,&sw,&watched)) { ok=false; break; }
+            if (!resume(kind==0,&r,&watched)) { ok=false; break; }
+            if (pending_signal) continue;
             if (kind==0) ++steps;
             if (!advance()) { ok=false; break; }
         }
@@ -839,12 +974,13 @@ static bool run(Bytes *in) {
     }
     if (ret && !remove_point(ret)) ok=failure(REMOTE_IO);
     if (!ok) return false;
-    if (terminal>=0) reason=(unsigned)terminal;
+    if (capped) reason=LIMIT;
+    else if (terminal>=0) reason=(unsigned)terminal;
     else if (missing) reason=MISSING;
-    else if (!capped && hit) reason=FIRED;
-    coord(&out,last_pc); put(&out,epoch,8); put(&out,reason,1);
+    else if (hit) reason=FIRED;
+    location(&out,last_pc); put(&out,epoch,8); put(&out,reason,1);
     if (reason==FIRED) put(&out,hit,8);
-    if (reason==RETURNED) target(&out,addr);
+    if (reason==RETURNED) location(&out,addr);
     if (reason==EXITED) put(&out,(unsigned)terminal_code,4);
     if (reason==FAULT) { put(&out,2,1); put(&out,4,1); put(&out,(unsigned)terminal_code,4); }
     if (reason==MISSING) { put(&out,addr,8); put(&out,sp,8); }
@@ -874,7 +1010,8 @@ int main(int argc, char **argv) {
     if (fd<0 || fstat(fd,&file)<0 || !S_ISREG(file.st_mode) || !sha_file(fd)) { fprintf(stderr,"runtime adapter: cannot read ELF\n"); return 1; }
     bool connected=false; int result=0;
     unsigned char h[12];
-    while (full_io(STDIN_FILENO,h,sizeof h,false)) {
+    while (full_io(STDIN_FILENO,h,1,false)) {
+        if (!full_io(STDIN_FILENO,h+1,sizeof h-1,false)) { result=1; break; }
         unsigned tag=h[5]; size_t len=(size_t)decode(h+8,4,false), count=0, bytes=0;
         if (memcmp(h,"IRPB\1",5) || h[6] || h[7] || len>FRAME || tag<HELLO || tag>RELEASE || (tag==HELLO)==connected ||
             !full_io(STDIN_FILENO,request,len,false)) { result=1; break; }
@@ -896,7 +1033,7 @@ int main(int argc, char **argv) {
         if (peer_closed) break;
         if (!ok && !err.len) value_error(PROTOCOL,in.bad ? 5 : 7,1);
         if (!frame(ok ? tag|0x80 : 0xff,ok ? out : err)) { result=1; break; }
-        if (!connected) { result=1; break; }
+        if (!connected || session_poisoned) { result=1; break; }
         if (ok && tag==DRAIN) commit_drain(count,bytes);
     }
     cleanup(); close(fd); if (wake_fd>=0) close(wake_fd); return result;

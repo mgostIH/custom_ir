@@ -68,14 +68,27 @@
 //!   Non-code addresses in queries, memory and watch spans are runtime values.
 //!   `TargetAddr`: `0` followed by a module `Coord`, or `1` followed by external
 //!   `context:u32,runtime_addr:u64`. Never reinterpret an external target as an RVA.
-//! - `PartialState` = coord, register map of `Bits`, memory, epoch; memory
+//! - `PartialState` = location (`TargetAddr`), register map of `Bits`, memory, epoch, vec<ChaseEnd>; memory
 //!   is `u32 count` followed by `(addr:u64,writable:bool,blob)`, strictly
 //!   ascending, nonoverlapping, nonempty, and coalesced by permission.
 //!   `StateDelta` = register map of `Bits`, vector of `(addr:u64,blob)`.
 //!   `StateQuery` = vector of `RegId`, vector of `MemSpanQuery`.
 //! - `ProbeSpec` = trigger, vector of projections, mode. `RuntimeEvent` =
-//!   epoch, probe id, event payload. `StopReport` = coord, epoch, reason,
+//!   epoch, probe id, event payload. `StopReport` = location (`TargetAddr`), epoch, reason,
 //!   steps `u64`. Memory access widths are **bytes**, not bits.
+//!
+//! - PointerChase = reg, vector of signed i64 displacements, ChaseMode, node_len:u32,
+//!   width, endian, final offset:i64, final len:u32. Stop at null; each link
+//!   captures max(node_len, pointer bytes) starting at the displaced cell.
+//!   One ChaseEnd per query reports null, depth exhaustion, or the first
+//!   unavailable runtime address (ReadablePrefix only). Required mode fails
+//!   the snapshot on any missing non-null span.
+//! - Stop, RegCapture and ProjectionOmitted carry a tagged location. MemAccess
+//!   carries a canonical instruction, runtime address, width:u32, MemoryOp
+//!   and optional WriteDelta (old blob, new blob). WatchHit instead carries
+//!   the tagged post-trap location, watched span, filter and optional delta.
+//!   Each delta blob covers exactly the indicated operation or watched span.
+//! - A failed mutation that cannot guarantee rollback ends the session.
 //!
 //! All nested union discriminants and exact payload field order are specified
 //! by the `union!` table below. `?`, `Vec`, `BTreeMap`, scalar sizes and tuples
@@ -90,7 +103,7 @@ use std::{collections::VecDeque, io::{self, Read, Write}};
 
 use ir_core::ast::{Endian, TrapReason};
 
-use crate::{AccessKind, AddrSpan, Arch, Boundary, Capability, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, MemSpanQuery, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnBoundary, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TraceLoss, TransferKind, Trigger};
+use crate::{AccessKind, AddrSpan, Arch, Boundary, Capability, ChaseEnd, ChaseMode, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, MemSpanQuery, MemoryOp, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnBoundary, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TraceLoss, TransferKind, Trigger, WriteDelta};
 
 mod codec;
 use codec::{Decoder, Encoder, Result, Wire};
@@ -201,22 +214,37 @@ structure!(CheckpointId, u64);
 structure!(ImageContract { arch, sha1, placement });
 structure!(Placement { static_base, runtime_base, mapping_spans });
 structure!(StateDelta { regs, mem });
-structure!(StopReport { coord, epoch, reason, steps });
+structure!(WriteDelta { old_bytes, new_bytes });
+structure!(StopReport { location, epoch, reason, steps });
+
+fn validate_location(arch: Arch, location: TargetAddr, regs: &std::collections::BTreeMap<ir_core::ast::RegId, ir_core::ast::Bits>, placement: Option<&Placement>) -> Result<()> {
+    match location {
+        TargetAddr::Module(coord) => arch.validate_position(coord, regs, placement).map_err(|_| ProtocolError::InvalidValue),
+        TargetAddr::External { context, addr } => {
+            if regs.get(&arch.pc_register()).is_some_and(|pc| pc.low_u64() != addr)
+                || arch == Arch::Gba && (context > 1 || regs.get(&arch_gba::T).is_some_and(|mode| mode.low_u64() != u64::from(context))) {
+                return Err(ProtocolError::InvalidValue);
+            }
+            Ok(())
+        }
+    }
+}
 
 impl Wire for PartialState {
     fn put(&self, out: &mut Encoder) -> Result<()> {
-        out.arch.validate_position(self.coord, &self.regs, None).map_err(|_| ProtocolError::InvalidValue)?;
-        self.coord.put(out)?;
+        validate_location(out.arch, self.location, &self.regs, None)?;
+        self.location.put(out)?;
         self.regs.put(out)?;
         self.mem.put(out)?;
-        self.epoch.put(out)
+        self.epoch.put(out)?;
+        self.chase_ends.put(out)
     }
 
     fn get(input: &mut Decoder<'_>) -> Result<Self> {
-        let coord = Wire::get(input)?;
+        let location = Wire::get(input)?;
         let regs = Wire::get(input)?;
-        input.arch.validate_position(coord, &regs, input.placement).map_err(|_| ProtocolError::InvalidValue)?;
-        Ok(Self { coord, regs, mem: Wire::get(input)?, epoch: Wire::get(input)? })
+        validate_location(input.arch, location, &regs, input.placement)?;
+        Ok(Self { location, regs, mem: Wire::get(input)?, epoch: Wire::get(input)?, chase_ends: Wire::get(input)? })
     }
 }
 
@@ -260,10 +288,16 @@ fn validate_payload(payload: &EventPayload) -> Result<()> {
     {
         return Err(ProtocolError::Oversized(len as u64));
     }
-    if let EventPayload::MemAccess { addr, width, kind, old_bytes, new_bytes, .. } = payload
+    let invalid_delta = |delta: &Option<WriteDelta>, len: u64, writes: bool| {
+        delta.as_ref().is_some_and(|d| !writes || d.old_bytes.len() as u64 != len || d.new_bytes.len() as u64 != len)
+    };
+    if let EventPayload::MemAccess { addr, width, kind, delta, .. } = payload
         && (*width == 0 || *width > u32::from(u16::MAX.div_ceil(8)) || addr.checked_add(u64::from(*width)).is_none()
-            || old_bytes.iter().chain(new_bytes).any(|bytes| !kind.writes() || bytes.len() != *width as usize))
-    {
+            || invalid_delta(delta, u64::from(*width), *kind == MemoryOp::Write)) {
+        return Err(ProtocolError::InvalidValue);
+    }
+    if let EventPayload::WatchHit { watched, trigger, delta, .. } = payload
+        && (watched.validate().is_err() || invalid_delta(delta, watched.len, trigger.writes())) {
         return Err(ProtocolError::InvalidValue);
     }
     Ok(())
@@ -305,11 +339,14 @@ union!(Message, ProtocolError::UnknownMessage, {
 union!(Arch, invalid, { 1 => X86_64, 2 => Gba, 3 => MipsO32 });
 union!(Endian, invalid, { 0 => Little, 1 => Big });
 union!(Capability, invalid, { 0 => Observe, 1 => Mutate, 2 => Reversible, 3 => HardwareWatchpoint });
+union!(MemoryOp, invalid, { 0 => Read, 1 => Write });
 union!(AccessKind, invalid, { 0 => Read, 1 => Write, 2 => ReadWrite });
 union!(TransferKind, invalid, { 0 => IndirectCall, 1 => IndirectJump, 2 => DirectCall });
+union!(ChaseMode, invalid, { 0 => Required, 1 => ReadablePrefix });
+union!(ChaseEnd, invalid, { 0 => Null, 1 => DepthLimit, 2 => Unavailable(addr) });
 union!(MemSpanQuery, invalid, {
     0 => Absolute(span), 1 => RegRelative { reg, offset, len },
-    2 => PointerChase { reg, offsets, width, endian, offset, len },
+    2 => PointerChase { reg, offsets, mode, node_len, width, endian, offset, len },
 });
 union!(Trigger, invalid, { 0 => Exec(coord), 1 => Transfer { at, kind }, 2 => MemAccess { span, access }, 3 => CallBoundary(coord) });
 union!(Projection, invalid, {
@@ -335,11 +372,12 @@ union!(ObservedVptr, invalid, { 0 => Module(addr), 1 => External(addr) });
 union!(EventPayload, invalid, {
     0 => Hit { coord, regs },
     1 => Transfer { src, dst, kind, vptr, vptr_offset, owner },
-    2 => MemAccess { coord, addr, width, kind, old_bytes, new_bytes },
+    2 => MemAccess { coord, addr, width, kind, delta },
     3 => CallSample { site, callee, regs, return_reg, owner },
     4 => VptrSample { site, receiver_addr, vptr, vptr_offset, vptr_at_load, owner },
-    5 => Snapshot { id, state, note }, 6 => Stop { coord, reason }, 7 => ProjectionOmitted { coord, failure },
-    8 => RegCapture { coord, regs },
+    5 => Snapshot { id, state, note }, 6 => Stop { location, reason }, 7 => ProjectionOmitted { location, failure },
+    8 => RegCapture { location, regs },
+    9 => WatchHit { stop_location, watched, trigger, delta },
 });
 union!(ProtocolError, invalid, {
     0 => WrongMagic, 1 => WrongVersion(version), 2 => UnknownMessage(tag), 3 => InvalidFlags(flags),

@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use ir_core::ast::{Bits, Endian, RegId, Width};
 
-use crate::{AddrSpan, Coord, MemoryWriteError, RuntimeError};
+use crate::{AddrSpan, Boundary, Coord, MemoryWriteError, RuntimeError, TargetAddr};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch(pub u64);
@@ -167,12 +167,12 @@ impl IntervalMap {
 
 fn segment_end(start: u64, segment: &MemSegment) -> u64 { start + segment.bytes.len() as u64 }
 
-/// A capture anchored at a canonical image coordinate. Outside the image,
-/// a stop carries the actual external cursor; a capture can still read data
-/// registers and memory, but cannot include incompatible PC or mode values.
+/// A capture anchored at a tagged image or external runtime location.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PartialState {
-    pub coord: Coord,
+    pub location: TargetAddr,
+    /// One termination per pointer-chase query, in request order.
+    pub chase_ends: Vec<ChaseEnd>,
     pub regs: BTreeMap<RegId, Bits>,
     pub mem: MemoryMap,
     pub epoch: Epoch,
@@ -197,8 +197,11 @@ impl StateQuery {
             let size = match span {
                 MemSpanQuery::Absolute(span) => { span.validate()?; span.len }
                 MemSpanQuery::RegRelative { len, .. } => u64::from(*len),
-                MemSpanQuery::PointerChase { offsets, width, len, .. } => {
-                    let cells = (offsets.len() as u64).saturating_mul(u64::from(width.bits().div_ceil(8)));
+                MemSpanQuery::PointerChase { offsets, width, len, node_len, .. } => {
+                    if *len == 0 || width.bits() > 64 || !width.bits().is_multiple_of(8) {
+                        return Err(RuntimeError::InvalidSpan(AddrSpan { start: 0, len: u64::from(*len) }));
+                    }
+                    let cells = (offsets.len() as u64).saturating_mul(u64::from(width.bits().div_ceil(8)).max(u64::from(*node_len)));
                     u64::from(*len).saturating_add(cells)
                 }
             };
@@ -209,13 +212,23 @@ impl StateQuery {
     }
 }
 
+/// Required queries fail on missing memory. Exploration retains the readable
+/// prefix, without assuming that every word at the head of a node is a link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChaseMode { Required, ReadablePrefix }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChaseEnd { Null, DepthLimit, Unavailable(u64) }
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MemSpanQuery {
     Absolute(AddrSpan),
     RegRelative { reg: RegId, offset: i64, len: u32 },
     /// From the register value, read one pointer for each signed displacement.
-    /// Capture each pointer cell and the final slice (with original permissions).
-    PointerChase { reg: RegId, offsets: Vec<i64>, width: Width, endian: Endian, offset: i64, len: u32 },
+    /// At each link capture the pointer cell and at least node_len bytes
+    /// starting there. Capture the final slice only if the endpoint is non-null.
+    /// A null link ends the traversal; a missing non-null link is never null.
+    PointerChase { reg: RegId, offsets: Vec<i64>, mode: ChaseMode, node_len: u32, width: Width, endian: Endian, offset: i64, len: u32 },
 }
 
 pub(crate) fn word(reg: RegId, value: &Bits) -> Result<u64, RuntimeError> {
@@ -235,6 +248,13 @@ pub(crate) fn read_word(mem: &MemoryMap, addr: u64, width: Width, endian: Endian
 }
 
 impl PartialState {
+    pub(crate) fn module_coord(&self) -> Result<Coord, RuntimeError> {
+        match self.location {
+            TargetAddr::Module(at) => Ok(at),
+            target @ TargetAddr::External { .. } => Err(RuntimeError::ExternalBoundary(Boundary::UnmappedCode(target))),
+        }
+    }
+
     pub fn select(&self, query: &StateQuery) -> Result<Self, RuntimeError> {
         self.select_with(query, |reg| self.regs.get(&reg).cloned().ok_or(RuntimeError::MissingRegister(reg)))
     }
@@ -243,6 +263,7 @@ impl PartialState {
         query.validate()?;
         let mut regs = BTreeMap::new();
         let mut mem = MemoryMap::default();
+        let mut chase_ends = Vec::new();
         let register_addr = |reg| word(reg, &read(reg)?);
         for &reg in &query.regs {
             if let std::collections::btree_map::Entry::Vacant(entry) = regs.entry(reg) { entry.insert(read(reg)?); }
@@ -251,19 +272,29 @@ impl PartialState {
             let span = match span {
                 MemSpanQuery::Absolute(span) => *span,
                 MemSpanQuery::RegRelative { reg, offset, len } => AddrSpan::new(relative(register_addr(*reg)?, *offset)?, u64::from(*len))?,
-                MemSpanQuery::PointerChase { reg, offsets, width, endian, offset, len } => {
+                MemSpanQuery::PointerChase { reg, offsets, mode, node_len, width, endian, offset, len } => {
                     let mut addr = register_addr(*reg)?;
-                    for &step in offsets {
-                        let cell = relative(addr, step)?;
-                        addr = read_word(&self.mem, cell, *width, *endian)?;
-                        self.mem.capture(&mut mem, AddrSpan::new(cell, u64::from(width.bits() / 8))?)?;
-                    }
-                    AddrSpan::new(relative(addr, *offset)?, u64::from(*len))?
+                    let mut steps = offsets.iter();
+                    let end = loop {
+                        if addr == 0 { break ChaseEnd::Null; }
+                        let step = steps.next();
+                        let start = relative(addr, step.copied().unwrap_or(*offset))?;
+                        let size = if step.is_some() { u64::from(width.bits() / 8).max(u64::from(*node_len)) } else { u64::from(*len) };
+                        let capture = AddrSpan::new(start, size).and_then(|span| self.mem.capture(&mut mem, span));
+                        if *mode == ChaseMode::ReadablePrefix && matches!(capture, Err(RuntimeError::MissingMemorySpan(_) | RuntimeError::InvalidSpan(_))) {
+                            break ChaseEnd::Unavailable(start);
+                        }
+                        capture?;
+                        if step.is_none() { break ChaseEnd::DepthLimit; }
+                        addr = read_word(&self.mem, start, *width, *endian)?;
+                    };
+                    chase_ends.push(end);
+                    continue;
                 }
             };
             self.mem.capture(&mut mem, span)?;
         }
-        Ok(Self { coord: self.coord, regs, mem, epoch: self.epoch })
+        Ok(Self { location: self.location, chase_ends, regs, mem, epoch: self.epoch })
     }
 }
 
@@ -325,12 +356,33 @@ mod tests {
     }
 
     #[test]
+    fn bounded_chain_stops_at_null_but_not_at_missing_non_null_data() {
+        let reg = RegId(1);
+        let mut state = PartialState { chase_ends: vec![], location: Coord { context: 0, addr: 1 }.into(), epoch: Epoch(0),
+            regs: [(reg, Bits::from_u64(Width::B64, 0x100))].into(), mem: MemoryMap::default() };
+        let mut query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::PointerChase {
+            reg, offsets: vec![0; 8], mode: ChaseMode::Required, node_len: 16, width: Width::B64, endian: Endian::Little, offset: 0, len: 16,
+        }] };
+        state.mem.insert(0x100, vec![0; 16], true).expect("node");
+        let captured = state.select(&query).expect("null terminator");
+        assert_eq!(captured.mem, state.mem);
+        assert_eq!(captured.chase_ends, [ChaseEnd::Null]);
+        state.mem.write_exact(0x100, &0x300u64.to_le_bytes()).expect("missing link");
+        assert!(matches!(state.select(&query), Err(RuntimeError::MissingMemorySpan(AddrSpan { start: 0x300, len: 16 }))));
+        let MemSpanQuery::PointerChase { mode, .. } = &mut query.mem_spans[0] else { unreachable!() };
+        *mode = ChaseMode::ReadablePrefix;
+        let prefix = state.select(&query).expect("explicitly bounded exploration");
+        assert_eq!(prefix.chase_ends, [ChaseEnd::Unavailable(0x300)]);
+        assert_eq!(prefix.mem, state.mem);
+    }
+
+    #[test]
     fn pointer_query_keeps_cells_and_permissions() {
         let reg = RegId(1);
-        let mut state = PartialState { coord: Coord { context: 0, addr: 0x100 }, regs: [(reg, Bits::from_u64(Width::B64, 0x1000))].into(), mem: MemoryMap::default(), epoch: Epoch(9) };
+        let mut state = PartialState { chase_ends: vec![], location: Coord { context: 0, addr: 0x100 }.into(), regs: [(reg, Bits::from_u64(Width::B64, 0x1000))].into(), mem: MemoryMap::default(), epoch: Epoch(9) };
         state.mem.insert(0xffc, vec![0x20, 0, 0, 0], false).expect("pointer");
         state.mem.insert(0x20, vec![1, 2, 3], true).expect("target");
-        let query = StateQuery { regs: vec![reg], mem_spans: vec![MemSpanQuery::PointerChase { reg, offsets: vec![-4], width: Width::B32, endian: Endian::Little, offset: 1, len: 2 }] };
+        let query = StateQuery { regs: vec![reg], mem_spans: vec![MemSpanQuery::PointerChase { reg, offsets: vec![-4], mode: ChaseMode::Required, node_len: 0, width: Width::B32, endian: Endian::Little, offset: 1, len: 2 }] };
         let selected = state.select(&query).expect("complete capture");
         assert_eq!(selected.epoch, Epoch(9));
         assert_eq!(selected.mem.read_exact(0xffc, 4), Ok(vec![0x20, 0, 0, 0]));

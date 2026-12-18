@@ -34,6 +34,27 @@ fn runtime_startup_opt_in_and_cli_parity() {
     runtime_elf::build(&elf, false);
     let (elf, archive) = (path_text(&elf), path_text(&archive));
     eval_elf::build_index(elf, archive);
+    let other = dir.join("other.elf");
+    runtime_elf::build(&other, true);
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["mcp", "--allow-live-runtime", "--index", archive, "--elf"]).arg(&other)
+        .stdin(Stdio::null()).output().expect("mismatched startup");
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("runtime index does not match"));
+
+    // The analysis base overlaps raw link addresses: a raw RVA must not
+    // be implicitly reduced by that base a second time.
+    let pie_bytes = fs::read(&other).expect("PIE fixture");
+    let entry = {
+        use object::{Object, ObjectSymbol};
+        object::File::parse(&*pie_bytes).expect("PIE symbols").symbols().find(|s| s.name() == Ok("sample")).expect("sample").address()
+    };
+    let mut pie = Client::start(&["--elf", path_text(&other), "--base", "0x1000", "--allow-live-runtime"]);
+    for selector in [format!("exec:{entry:#x}"), format!("exec:static@{:#x}", entry + 0x1000)] {
+        let answer = pie.tool("runtime_probe", json!({"probes":[selector]}), false);
+        let recorded: Value = serde_json::from_str(output(&answer)).expect("PIE capture");
+        assert_eq!(recorded["events"][0]["payload"]["coord"]["addr"], entry);
+    }
+    pie.finish();
 
     let mut index_only = Client::start(&["--index", archive]);
     let indexed = index_only.tool("runtime_plan_probes", json!({}), false);

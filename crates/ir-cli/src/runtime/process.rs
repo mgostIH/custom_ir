@@ -6,7 +6,7 @@ const SOURCE: &str = include_str!("../../../../tools/runtime/linux_ptrace_adapte
 const ADAPTER: &str = "linux_ptrace_adapter";
 static NEXT_BUILD: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn locate(explicit: Option<&Path>) -> Result<PathBuf, String> {
+pub(super) fn locate(explicit: Option<&Path>, deadline: Instant) -> Result<PathBuf, String> {
     if let Some(path) = explicit.map(Path::to_owned).or_else(|| env::var_os("CUSTOM_IR_PTRACE_ADAPTER").map(Into::into)) {
         return fs::canonicalize(&path).map_err(|e| format!("adapter {}: {e}", path.display()));
     }
@@ -27,6 +27,7 @@ pub(super) fn locate(explicit: Option<&Path>) -> Result<PathBuf, String> {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
     }
     let build = loop {
+        if Instant::now() >= deadline { return Err("runtime setup deadline elapsed".into()); }
         let id = NEXT_BUILD.fetch_add(1, Ordering::Relaxed);
         let path = cache.join(format!("adapter-build-{}-{id}", std::process::id()));
         match fs::DirBuilder::new().mode(0o700).create(&path) {
@@ -38,8 +39,12 @@ pub(super) fn locate(explicit: Option<&Path>) -> Result<PathBuf, String> {
     let source = build.0.join("adapter.c");
     let output = build.0.join(ADAPTER);
     fs::write(&source, SOURCE).map_err(|e| format!("adapter source: {e}"))?;
-    let result = Command::new("gcc").args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+    // Bound the entire compiler process group, including assembler/linker.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() { return Err("runtime setup deadline elapsed".into()); }
+    let result = Command::new("timeout").arg("--signal=KILL").arg(format!("{:.9}", remaining.as_secs_f64())).arg("gcc").args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(&source).arg("-o").arg(&output).output().map_err(|e| format!("building Linux adapter with gcc: {e}; use --adapter for a prebuilt adapter"))?;
+    if Instant::now() >= deadline { return Err("runtime setup deadline elapsed".into()); }
     if !result.status.success() { return Err(format!("building Linux adapter: {}", String::from_utf8_lossy(&result.stderr).trim())); }
     fs::rename(output, &binary).map_err(|e| format!("installing cached adapter: {e}"))?;
     Ok(binary)
@@ -80,6 +85,7 @@ pub(super) struct AdapterProcess { child: Child, machine: Option<Machine> }
 impl AdapterProcess {
     pub(super) fn start(adapter: &Path, image: &Path, args: &[String], deadline: Instant, max_events: usize,
         expected: &ImageContract) -> Result<Self, RuntimeError> {
+        if Instant::now() >= deadline { return Err(io::Error::new(io::ErrorKind::TimedOut, "runtime setup deadline elapsed").into()); }
         let (stream, peer) = UnixStream::pair()?;
         let stdin = Stdio::from(OwnedFd::from(peer.try_clone()?));
         let stdout = Stdio::from(OwnedFd::from(peer));
