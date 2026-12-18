@@ -1,7 +1,8 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map, hash_map::Entry};
 use std::ops::Range;
 
 use crate::ast::{Access, Binding, BlockId, Edge, FpKind, Function, Op, Operand, Term, ValueId, Width};
+use crate::verified::{DefSite, ValueDef, VerifiedFacts};
 
 /// Check an operation's operand widths and infer its ordered result widths.
 ///
@@ -262,49 +263,40 @@ fn check_widths(
     Ok(())
 }
 
-// Store incoming edges in one allocation rather than a separate vector per block.
-struct Incoming {
-    block: usize,
-    previous: Option<usize>,
-}
-
-struct Cfg {
-    first_pred: Vec<Option<usize>>,
-    incoming: Vec<Incoming>,
-    reverse_postorder: Vec<usize>,
+/// Incoming edges in compressed sparse rows, including parallel edges.
+#[derive(Debug)]
+pub(crate) struct Cfg {
+    pred_offsets: Vec<usize>,
+    incoming: Vec<BlockId>,
+    pub(crate) reverse_postorder: Vec<BlockId>,
 }
 
 impl Cfg {
-    fn predecessors(&self, block: usize) -> impl Iterator<Item = usize> + '_ {
-        std::iter::successors(self.first_pred[block], move |&edge| {
-            self.incoming[edge].previous
-        })
-        .map(move |edge| self.incoming[edge].block)
+    pub(crate) fn predecessors(&self, block: BlockId) -> impl Iterator<Item = BlockId> + '_ {
+        let block = block.0 as usize;
+        self.incoming[self.pred_offsets[block]..self.pred_offsets[block + 1]]
+            .iter()
+            .copied()
     }
 }
 
 fn cfg(function: &Function) -> Result<Cfg, String> {
     let n = function.blocks.len();
-    let mut first_pred = vec![None; n];
-    let mut incoming = Vec::with_capacity(n - 1);
+    let mut pred_offsets = vec![0; n + 1];
     let mut seen = vec![false; n];
     let mut order = Vec::with_capacity(n);
-    let mut stack = vec![(0, function.blocks[0].term.edges())];
+    let mut stack = vec![(BlockId(0), function.blocks[0].term.edges())];
     seen[0] = true;
     while let Some((from, successors)) = stack.last_mut() {
         if let Some(edge) = successors.next() {
             let to = edge.block.0 as usize;
-            let head = first_pred
+            let count = pred_offsets[..n]
                 .get_mut(to)
-                .ok_or_else(|| format!("bb{from} targets nonexistent block bb{to}"))?;
-            incoming.push(Incoming {
-                block: *from,
-                previous: *head,
-            });
-            *head = Some(incoming.len() - 1);
+                .ok_or_else(|| format!("bb{} targets nonexistent block bb{to}", from.0))?;
+            *count += 1;
             if !seen[to] {
                 seen[to] = true;
-                stack.push((to, function.blocks[to].term.edges()));
+                stack.push((edge.block, function.blocks[to].term.edges()));
             }
         } else {
             order.push(*from);
@@ -315,8 +307,26 @@ fn cfg(function: &Function) -> Result<Cfg, String> {
         return Err(format!("unreachable block bb{block}"));
     }
     order.reverse();
+
+    // Turn the counts into write cursors, then restore row starts after filling.
+    let mut edge_count = 0;
+    for offset in &mut pred_offsets {
+        let count = *offset;
+        *offset = edge_count;
+        edge_count += count;
+    }
+    let mut incoming = vec![BlockId(0); edge_count];
+    for (from, body) in function.blocks.iter().enumerate() {
+        for edge in body.term.edges() {
+            let cursor = &mut pred_offsets[edge.block.0 as usize];
+            incoming[*cursor] = BlockId(from as u32);
+            *cursor += 1;
+        }
+    }
+    pred_offsets.copy_within(..n, 1);
+    pred_offsets[0] = 0;
     Ok(Cfg {
-        first_pred,
+        pred_offsets,
         incoming,
         reverse_postorder: order,
     })
@@ -333,12 +343,12 @@ fn intersect(mut a: usize, mut b: usize, idom: &[usize], rank: &[usize]) -> usiz
     a
 }
 
-fn dominator_intervals(cfg: &Cfg) -> Vec<Range<usize>> {
+fn dominator_intervals(cfg: &Cfg) -> (Vec<Range<usize>>, Vec<usize>) {
     let order = &cfg.reverse_postorder;
     let n = order.len();
     let mut rank = vec![0; n];
     for (index, &block) in order.iter().enumerate() {
-        rank[block] = index;
+        rank[block.0 as usize] = index;
     }
 
     // Solve immediate dominators in reverse postorder. The entry stays its own
@@ -347,8 +357,12 @@ fn dominator_intervals(cfg: &Cfg) -> Vec<Range<usize>> {
     idom[0] = 0;
     loop {
         let mut changed = false;
-        for &block in &order[1..] {
-            let mut known = cfg.predecessors(block).filter(|&p| idom[p] != n);
+        for &id in &order[1..] {
+            let block = id.0 as usize;
+            let mut known = cfg
+                .predecessors(id)
+                .map(|p| p.0 as usize)
+                .filter(|&p| idom[p] != n);
             if let Some(first) = known.next() {
                 let parent = known.fold(first, |a, b| intersect(a, b, &idom, &rank));
                 changed |= idom[block] != parent;
@@ -368,8 +382,13 @@ fn dominator_intervals(cfg: &Cfg) -> Vec<Range<usize>> {
         first_child[idom[block]] = Some(block);
     }
     let mut intervals = vec![0..0; n];
+    let mut depth = rank;
+    depth[0] = 0;
     let (mut block, mut next_index) = (0, 0);
     loop {
+        if block != 0 {
+            depth[block] = depth[idom[block]] + 1;
+        }
         intervals[block].start = next_index;
         next_index += 1;
         if let Some(child) = first_child[block] {
@@ -383,31 +402,18 @@ fn dominator_intervals(cfg: &Cfg) -> Vec<Range<usize>> {
                 break;
             }
             if block == 0 {
-                return intervals;
+                return (intervals, depth);
             }
             block = idom[block];
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct Definition {
-    width: Width,
-    site: Site,
-}
-
-#[derive(Clone, Copy)]
-enum Site {
-    FunctionParam,
-    BlockParam(usize),
-    InstResult { block: usize, inst: usize },
-}
-
-fn definitions(function: &Function) -> Result<HashMap<ValueId, Definition>, String> {
+fn definitions(function: &Function) -> Result<HashMap<ValueId, ValueDef>, String> {
     let mut defs = HashMap::new();
     let mut define = |binding: &Binding, site| match defs.entry(binding.id) {
         Entry::Vacant(slot) => {
-            slot.insert(Definition {
+            slot.insert(ValueDef {
                 width: binding.width,
                 site,
             });
@@ -416,15 +422,16 @@ fn definitions(function: &Function) -> Result<HashMap<ValueId, Definition>, Stri
         Entry::Occupied(_) => Err(format!("duplicate definition of value %{}", binding.id.0)),
     };
     for param in &function.params {
-        define(param, Site::FunctionParam)?;
+        define(param, DefSite::FunctionParam)?;
     }
     for (block, body) in function.blocks.iter().enumerate() {
+        let block = BlockId(block as u32);
         for param in &body.params {
-            define(param, Site::BlockParam(block))?;
+            define(param, DefSite::BlockParam(block))?;
         }
         for (inst, statement) in body.insts.iter().enumerate() {
             for result in &statement.results {
-                define(result, Site::InstResult { block, inst })?;
+                define(result, DefSite::InstResult { block, inst })?;
             }
         }
     }
@@ -433,7 +440,7 @@ fn definitions(function: &Function) -> Result<HashMap<ValueId, Definition>, Stri
 
 fn operand_width(
     arg: &Operand,
-    defs: &HashMap<ValueId, Definition>,
+    defs: &HashMap<ValueId, ValueDef>,
     dominance: &[Range<usize>],
     block: usize,
     inst: usize,
@@ -446,18 +453,19 @@ fn operand_width(
         .get(id)
         .ok_or_else(|| format!("undefined value %{}", id.0))?;
     let def_block = match def.site {
-        Site::FunctionParam => return Ok(def.width),
-        Site::BlockParam(block) => block,
-        Site::InstResult {
+        DefSite::FunctionParam => return Ok(def.width),
+        DefSite::BlockParam(block) => block,
+        DefSite::InstResult {
             block: def_block,
             inst: def_inst,
         } => {
-            if def_block == block && def_inst >= inst {
+            if def_block.0 as usize == block && def_inst >= inst {
                 return Err(format!("value %{} used before its definition", id.0));
             }
             def_block
         }
-    };
+    }
+    .0 as usize;
     if def_block != block && !dominance[def_block].contains(&dominance[block].start) {
         return Err(format!(
             "definition of value %{} in bb{def_block} does not dominate bb{block}",
@@ -517,7 +525,7 @@ fn verify_term(
 pub fn width_at_terminator(function: &Function, operand: &Operand, block: BlockId) -> Result<Option<Width>, String> {
     let index = block.0 as usize;
     let body = function.blocks.get(index).ok_or_else(|| format!("block {} does not exist", block.0))?;
-    let dominance = dominator_intervals(&cfg(function)?);
+    let (dominance, _) = dominator_intervals(&cfg(function)?);
     let defs = definitions(function)?;
     Ok(operand_width(operand, &defs, &dominance, index, body.insts.len()).ok())
 }
@@ -530,13 +538,17 @@ pub fn width_at_inst(function: &Function, operand: &Operand, block: BlockId, ins
     if inst >= body.insts.len() {
         return Err(format!("instruction {inst} does not exist in bb{}", block.0));
     }
-    let dominance = dominator_intervals(&cfg(function)?);
+    let (dominance, _) = dominator_intervals(&cfg(function)?);
     let defs = definitions(function)?;
     Ok(operand_width(operand, &defs, &dominance, index, inst).ok())
 }
 
 /// Verify CFG reachability, SSA definitions and uses, and all operation signatures.
 pub fn verify(function: &Function) -> Result<(), String> {
+    verify_facts(function).map(|_| ())
+}
+
+pub(crate) fn verify_facts(function: &Function) -> Result<VerifiedFacts, String> {
     let entry = function
         .blocks
         .first()
@@ -544,9 +556,10 @@ pub fn verify(function: &Function) -> Result<(), String> {
     if !entry.params.is_empty() {
         return Err("entry block cannot have block parameters; use function parameters".to_owned());
     }
-    let dominance = dominator_intervals(&cfg(function)?);
+    let cfg = cfg(function)?;
+    let (dominance, dom_depth) = dominator_intervals(&cfg);
     let defs = definitions(function)?;
-    let mut reg_widths = HashMap::new();
+    let mut reg_widths = BTreeMap::new();
     for (block, body) in function.blocks.iter().enumerate() {
         for (index, inst) in body.insts.iter().enumerate() {
             let at_inst = |error| format!("bb{block} instruction {index}: {error}");
@@ -562,10 +575,10 @@ pub fn verify(function: &Function) -> Result<(), String> {
             .map_err(at_inst)?;
             if let Op::ReadReg(id, width) | Op::WriteReg(id, width) = inst.op {
                 match reg_widths.entry(id) {
-                    Entry::Vacant(slot) => {
+                    btree_map::Entry::Vacant(slot) => {
                         slot.insert(width);
                     }
-                    Entry::Occupied(slot) => {
+                    btree_map::Entry::Occupied(slot) => {
                         check_width(width, *slot.get()).map_err(|error| {
                             at_inst(format!("inconsistent width for register {}: {error}", id.0))
                         })?;
@@ -578,5 +591,5 @@ pub fn verify(function: &Function) -> Result<(), String> {
         })
         .map_err(|error| format!("bb{block} terminator: {error}"))?;
     }
-    Ok(())
+    Ok(VerifiedFacts::new(cfg, dominance, dom_depth, defs, reg_widths))
 }

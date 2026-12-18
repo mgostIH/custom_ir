@@ -8,4 +8,5 @@ pub mod provenance;
 pub mod smt;
 pub mod span;
 pub mod text;
+pub mod verified;
 pub mod verify;

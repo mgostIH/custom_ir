@@ -40,7 +40,7 @@ pub(super) fn step(
     binary: &Function,
     c: &Contract,
     block: usize,
-    values: HashMap<ValueId, Bits>,
+    mut values: HashMap<ValueId, Bits>,
     state: &Case,
     entry: &BTreeMap<RegId, Bits>,
     cuts: &[bool],
@@ -49,7 +49,16 @@ pub(super) fn step(
 ) -> Result<StepEnd, String> {
     let executable = Executable::new(binary)?;
     let block_id = BlockId(u32::try_from(block).map_err(|_| "block index out of range")?);
-    let mut machine = executable.resume(block_id, values)?;
+    let params = &binary.blocks.get(block).ok_or("resume block out of range")?.params;
+    let live_ins = executable.block_live_ins(block_id).ok_or("resume block out of range")?;
+    let bindings: Vec<_> = params
+        .iter()
+        .map(|param| param.id)
+        .chain(live_ins)
+        .filter_map(|id| values.remove(&id).map(|bits| (id, bits)))
+        .collect();
+    let prepared = executable.prepare_resume(block_id, &bindings).map_err(|error| error.to_string())?;
+    let mut machine = Executable::resume_prepared(prepared);
     let mut memory = Backing::all(c);
     Backing::reset_all(&mut memory, state);
     let mut registers = state.registers.clone();

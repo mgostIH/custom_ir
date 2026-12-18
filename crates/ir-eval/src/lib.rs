@@ -2,13 +2,16 @@
 use ir_core::{
     ast::*,
     provenance::{Address, Site},
-    verify::verify,
+    verified::{DefSite, VerifiedFunction, VerifyError},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
+use std::fmt;
 use std::ops::ControlFlow;
 
 pub mod memory;
 pub mod pure;
+#[cfg(test)]
+mod resume_tests;
 pub mod sandbox;
 mod softfloat;
 pub mod trace;
@@ -71,35 +74,122 @@ pub struct BranchDecision<'a> {
     pub edge: &'a Edge,
 }
 
-/// Validate once, then start as many independent replays as needed.
-pub struct Executable<'a> {
-    function: &'a Function,
-    bindings: usize,
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum EvalError {
+    Verify(VerifyError),
+    BlockOutOfRange {
+        block: BlockId,
+        block_count: usize,
+    },
+    MissingBlockParam {
+        block: BlockId,
+        value: ValueId,
+        expected: Width,
+    },
+    MissingLiveIn {
+        block: BlockId,
+        value: ValueId,
+        expected: Width,
+    },
+    DuplicateBinding {
+        block: BlockId,
+        value: ValueId,
+    },
+    UnexpectedBinding {
+        block: BlockId,
+        value: ValueId,
+    },
+    BindingWidthMismatch {
+        block: BlockId,
+        value: ValueId,
+        expected: Width,
+        found: Width,
+    },
 }
-impl<'a> Executable<'a> {
-    pub fn new(function: &'a Function) -> Result<Self, String> {
-        verify(function)?;
-        let bindings = function.params.len()
-            + function
-                .blocks
-                .iter()
-                .map(|b| b.params.len() + b.insts.iter().map(|i| i.results.len()).sum::<usize>())
-                .sum::<usize>();
-        Ok(Self { function, bindings })
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Verify(error) => fmt::Display::fmt(error, f),
+            Self::BlockOutOfRange { block, block_count } => {
+                write!(f, "resume block bb{} out of range ({block_count} blocks)", block.0)
+            }
+            Self::MissingBlockParam { block, value, expected } => {
+                write!(f, "missing resume parameter %{}: {expected} for bb{}", value.0, block.0)
+            }
+            Self::MissingLiveIn { block, value, expected } => {
+                write!(f, "missing resume live-in %{}: {expected} for bb{}", value.0, block.0)
+            }
+            Self::DuplicateBinding { block, value } => {
+                write!(f, "duplicate resume binding %{} for bb{}", value.0, block.0)
+            }
+            Self::UnexpectedBinding { block, value } => {
+                write!(f, "unexpected resume binding %{} for bb{}", value.0, block.0)
+            }
+            Self::BindingWidthMismatch { block, value, expected, found } => {
+                write!(f, "resume binding %{} for bb{} has width {found}, expected {expected}", value.0, block.0)
+            }
+        }
     }
-    pub fn start(&self, args: &[Bits]) -> Result<Machine<'a>, String> {
-        if self.function.params.len() != args.len() {
+}
+
+impl std::error::Error for EvalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Verify(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
+
+/// Validate once, then start as many independent replays as needed.
+#[derive(Debug)]
+pub struct Executable<'f> {
+    verified: VerifiedFunction<'f>,
+}
+
+/// Checked bindings for a particular executable and block entry.
+#[derive(Debug)]
+pub struct ResumeState<'e, 'f> {
+    exec: &'e Executable<'f>,
+    block: BlockId,
+    values: HashMap<ValueId, Bits>,
+}
+
+impl<'f> Executable<'f> {
+    pub fn compile(verified: VerifiedFunction<'f>) -> Self {
+        Self { verified }
+    }
+
+    pub fn new(function: &'f Function) -> Result<Self, String> {
+        VerifiedFunction::verify(function)
+            .map(Self::compile)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn verified(&self) -> &VerifiedFunction<'f> {
+        &self.verified
+    }
+
+    pub fn block_live_ins(&self, block: BlockId) -> Option<Vec<ValueId>> {
+        self.verified.block_live_ins(block)
+    }
+
+    pub fn start(&self, args: &[Bits]) -> Result<Machine<'f>, String> {
+        let function = self.verified.function();
+        if function.params.len() != args.len() {
             return Err("incorrect function argument count".into());
         }
-        let mut values = HashMap::with_capacity(self.bindings);
-        for (binding, val) in self.function.params.iter().zip(args) {
+        let mut values = HashMap::with_capacity(self.verified.binding_count());
+        for (binding, val) in function.params.iter().zip(args) {
             if val.width() != binding.width {
                 return Err("incorrect function argument width".into());
             }
             values.insert(binding.id, val.clone());
         }
         Ok(Machine {
-            function: self.function,
+            function,
             block: BlockId(0),
             ip: 0,
             values,
@@ -108,20 +198,64 @@ impl<'a> Executable<'a> {
         })
     }
 
-    /// A machine about to execute `block` from its first instruction with `values`
-    /// bound (the block's parameters and every value it or its successors read before
-    /// defining), as if control had just entered the block. Used to replay one step
-    /// of a loop from a recorded state.
-    pub fn resume(&self, block: BlockId, values: HashMap<ValueId, Bits>) -> Result<Machine<'a>, String> {
-        let target = self.function.blocks.get(block.0 as usize).ok_or("resume block out of range")?;
-        for param in &target.params {
-            match values.get(&param.id) {
-                Some(value) if value.width() == param.width => {}
-                Some(_) => return Err("incorrect resume parameter width".into()),
-                None => return Err("missing resume parameter".into()),
+    /// Check that the bindings are exactly the block's parameters and SSA live-ins.
+    pub fn prepare_resume<'e>(
+        &'e self,
+        block: BlockId,
+        bindings: &[(ValueId, Bits)],
+    ) -> Result<ResumeState<'e, 'f>, EvalError> {
+        let live_ins = self.block_live_ins(block).ok_or(EvalError::BlockOutOfRange {
+            block,
+            block_count: self.verified.block_count(),
+        })?;
+        let params = &self.verified.function().blocks[block.0 as usize].params;
+        let mut values = HashMap::with_capacity(bindings.len().min(params.len() + live_ins.len()));
+        for (value, bits) in bindings {
+            let value = *value;
+            let Entry::Vacant(slot) = values.entry(value) else {
+                return Err(EvalError::DuplicateBinding { block, value });
+            };
+            let def = self.verified.value_def(value).filter(|def| {
+                def.site == DefSite::BlockParam(block) || live_ins.binary_search(&value).is_ok()
+            });
+            let expected = def.ok_or(EvalError::UnexpectedBinding { block, value })?.width;
+            let found = bits.width();
+            if found != expected {
+                return Err(EvalError::BindingWidthMismatch { block, value, expected, found });
+            }
+            slot.insert(bits.clone());
+        }
+        for param in params {
+            if !values.contains_key(&param.id) {
+                return Err(EvalError::MissingBlockParam {
+                    block,
+                    value: param.id,
+                    expected: param.width,
+                });
             }
         }
-        Ok(Machine { function: self.function, block, ip: 0, values, scratch: Vec::new(), stopped: false })
+        for value in live_ins {
+            if !values.contains_key(&value) {
+                return Err(EvalError::MissingLiveIn {
+                    block,
+                    value,
+                    expected: self.verified.value_def(value).expect("verified live-in").width,
+                });
+            }
+        }
+        Ok(ResumeState { exec: self, block, values })
+    }
+
+    /// Start executing from the first instruction (or terminator) of the checked block.
+    pub fn resume_prepared(state: ResumeState<'_, 'f>) -> Machine<'f> {
+        Machine {
+            function: state.exec.verified.function(),
+            block: state.block,
+            ip: 0,
+            values: state.values,
+            scratch: Vec::new(),
+            stopped: false,
+        }
     }
 }
 
