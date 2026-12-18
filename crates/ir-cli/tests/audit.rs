@@ -5,6 +5,70 @@ use serde_json::{Value, json};
 #[allow(dead_code, reason = "only the executable fixture and its CLI runner are needed")]
 mod fixture;
 
+struct DivisionFixture(std::path::PathBuf);
+
+impl DivisionFixture {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("custom-ir-audit-{name}-{}", std::process::id()));
+        fs::create_dir(&path).expect("scratch directory");
+        Self(path)
+    }
+}
+
+fn audit_divisions(image_flag: &str, image: &str, index: &str, function: &str) -> Value {
+    let result = fixture::invoke(&["audit", index, image_flag, image, "--function", function,
+        "--arithmetic-anomalies", "--divisions-only", "--format", "json"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    serde_json::from_slice(&result.stdout).expect("division report")
+}
+
+impl Drop for DivisionFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn division_after_resolved_indirect_jump_keeps_its_zero_obligation() {
+    let dir = DivisionFixture::new("resolved-jump");
+    let (elf, index) = (dir.0.join("jump.elf"), dir.0.join("jump.index"));
+    let (elf, index) = (elf.to_str().expect("ELF path"), index.to_str().expect("index path"));
+    let mut image = fixture::image();
+    // lea rax,[rip+2]; jmp rax; xor edi,edi; div edi; ret
+    let instructions = [0x48, 0x8d, 0x05, 0x02, 0, 0, 0, 0xff, 0xe0, 0x31, 0xff, 0xf7, 0xf7, 0xc3];
+    image[0x1150..0x1150 + instructions.len()].copy_from_slice(&instructions);
+    fs::write(elf, image).expect("ELF");
+    fixture::build_index(elf, index);
+    let report = audit_divisions("--elf", elf, index, "opaque");
+    assert_eq!(report["checked_divisions"], 1, "{report}");
+    assert_eq!(report["div_zero_count"], 1, "{report}");
+    assert_eq!(report["div_zeros"][0]["pc"], json!([0, 0x40115b]));
+    assert_eq!(report["div_zeros"][0]["op"], "udiv");
+    assert_eq!(report["div_zeros"][0]["replayed"], true);
+}
+
+#[test]
+fn mips_division_with_two_occurrences_keeps_the_reachable_zero_arm() {
+    let dir = DivisionFixture::new("delay-slot");
+    let (rom, index) = (dir.0.join("delay.z64"), dir.0.join("delay.index"));
+    let (rom, index) = (rom.to_str().expect("ROM path"), index.to_str().expect("index path"));
+    let mut image = vec![0; 0x1000];
+    image[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+    image[8..12].copy_from_slice(&0x8000_1000u32.to_be_bytes());
+    // The divu is first a delay slot with $v0=1, then a direct target with $v0=0.
+    let words = [0x2402_0001u32, 0x0800_0405, 0x0082_001b, 0x03e0_0008, 0, 0x0800_0402, 0x2402_0000];
+    image.extend(words.into_iter().flat_map(u32::to_be_bytes));
+    fs::write(rom, image).expect("N64 ROM");
+    let result = fixture::invoke(&["n64", "--n64", rom, "--index-all", "--index-out", index]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let report = audit_divisions("--n64", rom, index, "0xffffffff80001000");
+    assert_eq!(report["checked_divisions"], 2, "{report}");
+    assert_eq!(report["div_zero_count"], 1, "{report}");
+    assert_eq!(report["div_zeros"][0]["pc"], json!([arch_mips::MIPS.0, "0xffffffff80001008"]));
+    assert_eq!(report["div_zeros"][0]["op"], "udiv");
+    assert_eq!(report["div_zeros"][0]["replayed"], true);
+}
+
 #[test]
 fn blast_sites_respect_context_and_distinguish_omitted_coverage() {
     let dir = std::env::temp_dir().join(format!("custom-ir-audit-{}", std::process::id()));
