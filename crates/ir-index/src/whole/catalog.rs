@@ -1,0 +1,709 @@
+//! Discover canonical bodies and admit roots in catalog order.
+use super::*;
+use ir_analysis::{discover::{Diagnostic, DiagnosticKind, EdgeEvidence, ObservedTargetKind}, project::{TargetKind, TargetOrigin}};
+use std::{collections::VecDeque, sync::atomic::AtomicBool};
+
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct Footprint {
+    pub(super) blocks: u32,
+    pub(super) ops: u32,
+    pub(super) items: usize,
+}
+
+impl Footprint {
+    pub(super) fn of(f: &Function) -> Self {
+        let blocks = u32::try_from(f.blocks.len()).unwrap_or(u32::MAX);
+        let mut ops = 0u32;
+        let mut items = f.params.len().saturating_add(f.blocks.len());
+        for b in &f.blocks {
+            ops = ops.saturating_add(b.insts.len().try_into().unwrap_or(u32::MAX));
+            items = items.saturating_add(b.params.len());
+            for edge in b.term.edges() {
+                items = items.saturating_add(edge.args.len());
+            }
+            if let Term::Return(values) = &b.term {
+                items = items.saturating_add(values.len());
+            }
+            for i in &b.insts {
+                items = items.saturating_add(1 + i.args.len() + i.results.len());
+            }
+        }
+        Self { blocks, ops, items }
+    }
+}
+
+pub(super) fn direct_calls(f: &Function) -> impl Iterator<Item = (BlockId, Address)> + '_ {
+    f.blocks.iter().enumerate().filter_map(|(n, b)| {
+        Some((BlockId(n as u32), destination(&b.term)?))
+    })
+}
+
+pub(super) struct LocatedEdge {
+    pub(super) site: Option<BlockId>,
+    // Survives even when a block limit prevents code-pointer collection.
+    pub(super) folded_call: bool,
+    pub(super) wire: CallEdge,
+}
+
+pub(super) struct CatalogEntry {
+    pub(super) wire: FunctionSummary,
+    pub(super) size: Footprint,
+    pub(super) canonical: Option<cache::Stored>,
+    pub(super) direct: Vec<(BlockId, Address)>,
+    /// Canonical call blocks eligible for computed arguments on SCC replay.
+    pub(super) computed: Vec<u32>,
+    pub(super) guarded: specialization::Catalog,
+    pub(super) edges: Vec<LocatedEdge>,
+    pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) times: Times,
+    pub(super) scc_members: usize,
+    pub(super) materialized_nodes: Option<usize>,
+    /// The pure register trampoline this function is, if it is one.
+    pub(super) trampoline: Option<ir_analysis::codeptr::Trampoline>,
+    /// Code-pointer facts from the function's region analysis.
+    pub(super) code: Option<codeptr::Collected>,
+    /// Local L1 slices, rebuilt during discovery even when the SCC replays.
+    pub(super) flow: Option<ir_analysis::codeptr::flow::Body>,
+    pub(super) flow_rejection: FlowRejection,
+    /// Normal-return proofs for saved size lanes, not just explicit restorations.
+    pub(super) returning_saved: u64,
+    pub(super) code_discovery: codeptr::Discovered,
+    pub(super) bounded_returns: ir_analysis::frame::LoanReturns,
+    /// Residual transfers proved to have no feasible target ([`Discovery::dead_transfers`]).
+    pub(super) dead: BTreeSet<BlockId>,
+    /// Discovery reported a gap not accounted for by a retained opaque terminator.
+    pub(super) missing_register_paths: bool,
+    /// Non-control constants collected from fresh discovery even on replay.
+    pub(super) data_literals: Vec<u64>,
+    /// Canonical discovery read a static-only word, possibly now folded away.
+    pub(super) static_only_reads: bool,
+    pub(super) folded_writes: BTreeMap<Site,ir_core::ast::ValueId>,
+    /// Recomputed from the canonical view, never serialized into SCC records.
+    pub(super) forwarded_tails: Vec<BlockId>,
+    /// Inclusive ranges from local discovery, before any CFG simplification.
+    pub(super) admitted_windows: Vec<(Address, u64)>,
+    /// SHA-1 of the canonical body and its provenance, where reuse needs it.
+    pub(super) content: Option<String>,
+}
+
+impl CatalogEntry {
+    pub(super) fn new(entry: Address, name: String) -> Self {
+        Self {
+            wire: FunctionSummary { entry: entry.into(), name, unknown_callers: true, ..Default::default() },
+            size: Footprint::default(),
+            canonical: None,
+            direct: Vec::new(),
+            computed: Vec::new(),
+            guarded: specialization::Catalog::default(),
+            edges: Vec::new(),
+            diagnostics: Vec::new(),
+            times: Times::default(),
+            scc_members: 0,
+            materialized_nodes: None,
+            trampoline: None,
+            code: None,
+            code_discovery: codeptr::Discovered::default(),
+            bounded_returns: BTreeMap::new(),
+            flow: None,
+            flow_rejection: FlowRejection::NoBody,
+            returning_saved: 0,
+            dead: BTreeSet::new(),
+            missing_register_paths: false,
+            data_literals: Vec::new(),
+            static_only_reads: false,
+            folded_writes: BTreeMap::new(),
+            forwarded_tails: Vec::new(),
+            admitted_windows: Vec::new(),
+            content: None,
+        }
+    }
+
+    pub(super) fn set_flow(&mut self, result: Result<ir_analysis::codeptr::flow::Body, FlowRejection>) {
+        self.flow = match result {
+            Ok(body) => Some(body),
+            Err(reason) => { self.flow_rejection = reason; None }
+        };
+    }
+
+    pub(super) fn verify_flow_exits(&mut self) {
+        let Some(body) = &mut self.flow else { return };
+        let verified = |block: &ir_analysis::codeptr::flow::Block| block.machine_exit
+            .is_none_or(|pc| self.wire.machine_return_sites.contains(&pc.into()));
+        body.exits.retain(|&id| {
+            let block = &mut body.blocks[id.0 as usize];
+            if verified(block) { return true; }
+            // A sourced jump that is not a return still transfers control.
+            block.unresolved_tail = block.callee.is_none();
+            false
+        });
+        body.results.retain(|&(id, ..)| verified(&body.blocks[id.0 as usize]));
+    }
+
+    pub(super) fn failed(&mut self, why: String) {
+        self.wire.failure = Some(why);
+        self.returning_saved = 0;
+        // A failed function certifies no register value and describes no body.
+        self.wire.returns.clear();
+        self.wire.return_range = None;
+        self.wire.call_observations.clear();
+        self.wire.field_deps.clear();
+        self.wire.field_deps_truncated = false;
+        self.wire.field_payload_incomplete = false;
+        self.wire.direct_inputs.clear();
+        self.wire.direct_inputs_incomplete = false;
+        self.wire.returns_mode = None;
+        self.wire.return_origins.clear();
+        self.wire.return_remainders.clear();
+        self.wire.remainder_uses.clear();
+        self.wire.out_writes.clear();
+        self.wire.data_refs.clear();
+        self.wire.data_refs_truncated = false;
+        self.wire.call_args_truncated = false;
+        self.wire.call_facts = Default::default();
+        self.wire.delegated_accesses.clear();
+        self.wire.param_fields.clear();
+        self.wire.method_slots.clear();
+        (self.wire.param_fields_truncated, self.wire.method_slots_truncated) = (false, false);
+        for edge in &mut self.edges { edge.wire.args.clear(); }
+        self.wire.unlisted = crate::RelativePlaces::default();
+        self.wire.effects_mode = None;
+        (self.wire.unmodeled, self.wire.unmodeled_here) = (false, false);
+        self.wire.local_unresolved = true;
+        self.wire.effects.unknown_call = true;
+        self.wire.effects.host_observer = true;
+        self.wire.effects.arch_host_observer = false;
+        self.wire.effects.unknown_read = true;
+        self.wire.effects.unknown_write = true;
+    }
+
+    fn catalog(&mut self, entry: Address, found: &Discovery, limit: usize, abi: &Abi<'_>) {
+        self.diagnostics.extend(found.diagnostics.iter().filter(|d| d.function == entry).cloned());
+        self.dead = found.dead_transfers.range((entry, BlockId(0))..=(entry, BlockId(u32::MAX))).map(|&(_, b)| b).collect();
+        let Some(f) = found.functions.get(&entry) else {
+            self.failed("no canonical function body".into());
+            return;
+        };
+        self.size = Footprint::of(f);
+        self.wire.blocks = self.size.blocks;
+        self.wire.ops = self.size.ops;
+        if f.blocks.len() > limit {
+            self.failed("canonical function exceeds block limit".into());
+            // Keep the already discovered call witnesses, but never publish liveness or types.
+        }
+        if self.wire.failure.is_none() {
+            let start = Instant::now();
+            self.guarded = specialization::Catalog::inspect(f, abi);
+            self.trampoline = ir_analysis::codeptr::Trampoline::recognize(f, abi);
+            self.code_discovery = codeptr::Discovered::new(entry, found, f);
+            self.times.abstract_analysis += start.elapsed();
+        }
+        self.direct.extend(direct_calls(f));
+        self.wire.local_unresolved |= f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none());
+        for edge in found.edges().iter().filter(|e| e.function == entry) {
+            let block = edge.analysis_site.and_then(|site| match site {
+                Site::Term(block) => Some(block),
+                Site::Inst(..) => None,
+            });
+            let term = block.and_then(|b| f.blocks.get(b.0 as usize)).map(|b| &b.term);
+            let kind = match edge.evidence {
+                EdgeEvidence::Direct if term.and_then(destination) == Some(edge.target) => EdgeKind::Direct,
+                EdgeEvidence::RomStatic { .. } if matches!(term, Some(Term::Call { .. })) => EdgeKind::StaticCall,
+                EdgeEvidence::Direct | EdgeEvidence::RomStatic { .. } => EdgeKind::StaticLocal,
+                EdgeEvidence::SatExhaustive => EdgeKind::SatLocal,
+                EdgeEvidence::ExternallyResolved { .. } => EdgeKind::ResolverLocal,
+                EdgeEvidence::Dynamic(ObservedTargetKind::SameFunction) => EdgeKind::TraceBranch,
+                EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) if matches!(term, Some(Term::Call { .. })) => EdgeKind::TraceCall,
+                EdgeEvidence::Dynamic(ObservedTargetKind::ExternalEntry) => EdgeKind::TraceEntry,
+                EdgeEvidence::ObservedReturn => EdgeKind::TraceReturn,
+                EdgeEvidence::ProjectHint { origin, kind } => match (origin, kind) {
+                    (TargetOrigin::Human, TargetKind::Call) => EdgeKind::HumanCall,
+                    (TargetOrigin::Human, TargetKind::Branch) => EdgeKind::HumanBranch,
+                    (TargetOrigin::Human, TargetKind::Entry) => EdgeKind::HumanEntry,
+                    (TargetOrigin::Observed, TargetKind::Call) => EdgeKind::TraceProjectCall,
+                    (TargetOrigin::Observed, TargetKind::Branch) => EdgeKind::TraceProjectBranch,
+                    (TargetOrigin::Observed, TargetKind::Entry) => EdgeKind::TraceProjectEntry,
+                },
+            };
+            self.edges.push(LocatedEdge {
+                site: block,
+                folded_call: kind == EdgeKind::Direct && block.is_some_and(|b|
+                    found.folded_computed_calls(entry).binary_search_by_key(&b, |c| c.0).is_ok()),
+                wire: CallEdge { target: edge.target.into(), source: edge.source.into(), kind, reads: None, location: None, args: Vec::new() },
+            });
+        }
+        // A canonical discovery provides a witnessed source for every direct call.
+        let witnessed: BTreeSet<_> = self.edges.iter()
+            .filter(|e| e.wire.kind == EdgeKind::Direct).filter_map(|e| e.site).collect();
+        for &(block, target) in &self.direct {
+            if !witnessed.contains(&block) {
+                self.wire.diagnostics.push(format!("direct call to {} lacks source provenance", address(target)));
+                self.wire.local_unresolved = true;
+            }
+        }
+    }
+}
+
+pub(super) fn diagnostic_message(d: Diagnostic) -> String {
+    let target = d.target.map(|a| format!(" -> {}", address(a))).unwrap_or_default();
+    format!("{:?} at {}{target}", d.kind, address(d.source))
+}
+
+fn informative(kind: &DiagnosticKind) -> bool {
+    matches!(kind, DiagnosticKind::MachineReturn | DiagnosticKind::ObservedGuard | DiagnosticKind::ObservedExternalEntry)
+}
+
+/// Results the discovery workers may hold ahead of the in-order catalog loop,
+/// and the encoded cache artifacts among them, at most.
+const DISCOVERY_AHEAD: usize = 512;
+const DISCOVERY_AHEAD_BYTES: usize = 256 << 20;
+
+/// One entry's discovery and the catalog record it gives, before the
+/// in-order steps (cache, admission) take it.
+struct Prefetched {
+    found: Result<Discovery, String>,
+    item: CatalogEntry,
+    /// The body's cache artifact, encoded off the in-order loop.
+    encoded: Option<cache::Encoded>,
+    elapsed: Duration,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn catalog_entry(
+    entry: Address, name: String, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+    limits: Limits, guarded: specialization::RegisterContext<'_, '_>, contract: FrameContract, guard_dispatch: Option<u64>,
+    digests: bool, encode: Option<usize>,
+) -> Prefetched {
+    let mut item = CatalogEntry::new(entry, name);
+    let start = Instant::now();
+    let mut found = load(entry);
+    let mut encoded = None;
+    if let Ok(found) = &mut found {
+        item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
+        item.static_only_reads = found.static_only_reads;
+        if let Some(writes) = found.folded_writes.remove(&entry) { item.folded_writes = writes; }
+        if item.wire.failure.is_none() {
+            item.admitted_windows = found.take_admitted_windows(entry);
+            let redirects = &mut item.wire.call_facts.redirects;
+            redirects.extend(found.take_redirected_calls(entry).into_iter().map(|call|
+                (call.source.into(), call.linked_target.into(), call.original_target.into())));
+            redirects.sort_unstable();
+            redirects.dedup();
+        }
+        if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+            if guarded.image.is_some() {
+                item.data_literals = crate::numeric::data_literals(f,guarded.abi);
+            }
+            if guarded.image.is_some() && let Some(source) = found.provenance.get(&entry) {
+                let start = Instant::now();
+                item.set_flow(ir_analysis::codeptr::flow::collect_with_dispatch(f, guarded.abi, contract, source, &|_, _| None, guard_dispatch));
+                if let Some(body) = &mut item.flow && !body.extents.is_empty()
+                    && (body.exits.is_empty() || body.blocks[0].machine_exit.is_some_and(|pc|
+                        !item.diagnostics.iter().any(|d| d.source == pc && d.kind == DiagnosticKind::MachineReturn))) {
+                    body.extents.clear();
+                }
+                item.times.abstract_analysis += start.elapsed();
+            }
+            if digests {
+                if let Some(slot) = guard_dispatch {
+                    item.forwarded_tails = ir_analysis::codeptr::forwarded_tails(f, guarded.abi, slot);
+                }
+                item.computed = f.blocks.iter().enumerate().filter_map(|(i,b)| {
+                    let block = BlockId(i as u32);
+                    (matches!(b.term,Term::Call { .. }) &&
+                        (destination(&b.term).is_none() || item.code_discovery.folded_call(block))).then_some(block.0)
+                }).collect();
+                item.content = Some(reuse::hex_sha1(format!("{f}\n{:?}\n{:?}", found.provenance.get(&entry),item.folded_writes).as_bytes()));
+            }
+            if let Some(limit) = encode {
+                encoded = Some(cache::Encoded::new(f, found.provenance.get(&entry), limit));
+            }
+        }
+    }
+    Prefetched { found, item, encoded, elapsed: start.elapsed() }
+}
+
+/// Discovery on worker threads ahead of the in-order catalog loop: the loop
+/// hands over each entry it queues, in its order, and takes each result in
+/// its own order. Workers run at most [`DISCOVERY_AHEAD`] results (and
+/// [`DISCOVERY_AHEAD_BYTES`] of artifacts, a running discovery counted at the
+/// largest artifact it may encode) ahead, except for the entry the loop
+/// waits on.
+struct Prefetcher<'a> {
+    state: Mutex<Ahead>,
+    work: std::sync::Condvar,
+    ready: std::sync::Condvar,
+    run: &'a (dyn Fn(Address) -> Prefetched + Sync),
+    /// The largest artifact one discovery may encode.
+    reserve: usize,
+}
+
+#[derive(Default)]
+struct Ahead {
+    queue: VecDeque<Address>,
+    /// Queued, running or done, and not yet taken.
+    submitted: std::collections::HashSet<Address>,
+    running: std::collections::HashSet<Address>,
+    done: std::collections::HashMap<Address, Prefetched>,
+    /// Encoded artifact bytes in `done`.
+    bytes: usize,
+    wanted: Option<Address>,
+    closed: bool,
+    panicked: bool,
+}
+
+impl<'a> Prefetcher<'a> {
+    fn new(run: &'a (dyn Fn(Address) -> Prefetched + Sync), reserve: usize) -> Self {
+        Self { state: Mutex::new(Ahead::default()), work: std::sync::Condvar::new(), ready: std::sync::Condvar::new(), run, reserve }
+    }
+
+    fn submit(&self, entries: impl IntoIterator<Item = Address>) {
+        let mut state = schedule::lock(&self.state);
+        for entry in entries {
+            if state.submitted.insert(entry) {
+                state.queue.push_back(entry);
+            }
+        }
+        self.work.notify_all();
+    }
+
+    fn take(&self, entry: Address) -> Option<Prefetched> {
+        let mut state = schedule::lock(&self.state);
+        if !state.done.contains_key(&entry) && !state.running.contains(&entry) {
+            if state.submitted.insert(entry) {
+                state.queue.push_front(entry);
+            } else if state.queue.front() != Some(&entry) && let Some(at) = state.queue.iter().position(|&a| a == entry) {
+                state.queue.remove(at);
+                state.queue.push_front(entry);
+            }
+        }
+        state.wanted = Some(entry);
+        self.work.notify_all();
+        loop {
+            if state.closed { return None; }
+            if let Some(found) = state.done.remove(&entry) {
+                state.bytes -= found.encoded.as_ref().map_or(0, cache::Encoded::bytes);
+                state.submitted.remove(&entry);
+                state.wanted = None;
+                self.work.notify_all();
+                return Some(found);
+            }
+            if state.panicked {
+                drop(state);
+                self.close();
+                panic!("a discovery worker panicked");
+            }
+            state = self.ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn worker(&self) {
+        // A panicking worker wakes the loop and the other workers.
+        struct Signal<'s, 'a>(&'s Prefetcher<'a>);
+        impl Drop for Signal<'_, '_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    schedule::lock(&self.0.state).panicked = true;
+                    self.0.ready.notify_all();
+                    self.0.work.notify_all();
+                }
+            }
+        }
+        let _signal = Signal(self);
+        let mut state = schedule::lock(&self.state);
+        loop {
+            if state.closed || state.panicked {
+                return;
+            }
+            let room = state.running.len() + state.done.len() < DISCOVERY_AHEAD
+                && state.bytes + (state.running.len() + 1) * self.reserve < DISCOVERY_AHEAD_BYTES;
+            if let Some(&entry) = state.queue.front() && (room || state.wanted == Some(entry)) {
+                state.queue.pop_front();
+                state.running.insert(entry);
+                drop(state);
+                let found = (self.run)(entry);
+                state = schedule::lock(&self.state);
+                state.running.remove(&entry);
+                state.bytes += found.encoded.as_ref().map_or(0, cache::Encoded::bytes);
+                state.done.insert(entry, found);
+                self.ready.notify_all();
+            } else {
+                state = self.work.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    fn close(&self) {
+        schedule::lock(&self.state).closed = true;
+        self.work.notify_all();
+        self.ready.notify_all();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_catalog(
+    entries: &BTreeMap<Address, String>,
+    limits: Limits,
+    load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+    parallel: Option<(&Discover<'_>, usize)>,
+    replacement: &dyn Fn(&Address) -> bool,
+    replay: Option<&crate::driver::ReplayInput>,
+    peaks: &mut memory::Tracker,
+    cache: &mut cache::Cache,
+    guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
+    contract: FrameContract,
+    guard_dispatch: Option<u64>,
+    planning: &mut Planning,
+    seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
+    digests: bool,
+) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
+    let cancelled = AtomicBool::new(false);
+    let Some((discover, jobs)) = parallel.filter(|_| !entries.is_empty()) else {
+        return catalog_loop(entries, limits, load, None, replacement, &cancelled, peaks, cache, guarded, contract, guard_dispatch, planning, seed_code, digests);
+    };
+    let encode = cache.enabled().then(|| cache.ahead_limit());
+    let run = |a: Address| catalog_entry(a, entry_name(entries, a), &mut |a| discover(a), limits, guarded, contract, guard_dispatch, digests, encode);
+    let pool = Prefetcher::new(&run, encode.unwrap_or(0));
+    std::thread::scope(|scope| {
+        struct Closing<'p, 'a>(&'p Prefetcher<'a>);
+        impl Drop for Closing<'_, '_> {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let closing = Closing(&pool);
+        let spawn = |n: usize| (0..n)
+            .take_while(|_| std::thread::Builder::new().spawn_scoped(scope, || pool.worker()).is_ok()).count();
+        // Lend a share of the discovery workers to the reader. Its calling
+        // thread counts as one job, and joins discovery after validation.
+        let mut available = jobs.min(DISCOVERY_AHEAD);
+        if let Some(input) = replay {
+            let readers = available.div_ceil(3).min(12);
+            let (pool, cancelled) = (&pool, &cancelled);
+            let read = move || {
+                if input.load(readers).is_ok() {
+                    spawn(readers - 1);
+                    pool.worker();
+                } else {
+                    cancelled.store(true, Ordering::Relaxed);
+                    pool.close();
+                }
+            };
+            if std::thread::Builder::new().spawn_scoped(scope, read).is_ok() {
+                available -= readers;
+            } else if input.load(available).is_err() {
+                return Default::default();
+            }
+        }
+        let pool = (spawn(available) != 0).then_some(closing.0);
+        catalog_loop(entries, limits, load, pool, replacement, &cancelled, peaks, cache, guarded, contract, guard_dispatch, planning, seed_code, digests)
+    })
+}
+
+fn entry_name(entries: &BTreeMap<Address, String>, a: Address) -> String {
+    entries.get(&a).cloned().unwrap_or_else(|| format!("sub_{}_{:x}", a.context.0, a.pc))
+}
+
+/// The catalog in admission order; `pool` discovers queued entries ahead.
+#[allow(clippy::too_many_arguments)]
+fn catalog_loop(
+    entries: &BTreeMap<Address, String>,
+    limits: Limits,
+    load: &mut impl FnMut(Address) -> Result<Discovery, String>,
+    pool: Option<&Prefetcher<'_>>,
+    replacement: &dyn Fn(&Address) -> bool,
+    cancelled: &AtomicBool,
+    peaks: &mut memory::Tracker,
+    cache: &mut cache::Cache,
+    guarded: ir_analysis::specialization::RegisterContext<'_, '_>,
+    contract: FrameContract,
+    guard_dispatch: Option<u64>,
+    planning: &mut Planning,
+    seed_code: Option<(FrameContract, &dyn Fn(Address) -> bool)>,
+    digests: bool,
+) -> (BTreeMap<Address, CatalogEntry>, BTreeSet<Address>, usize) {
+    let submit = |queued: &mut dyn Iterator<Item = Address>| {
+        if let Some(pool) = pool {
+            pool.submit(queued);
+        }
+    };
+    let mut loans = (contract == FrameContract::AbiPrivateLocals
+        && guarded.abi.return_address != arch_common::ReturnAddress::None)
+        .then(ir_analysis::frame::LinkLoans::default);
+    let mut admitted: BTreeSet<_> = entries.keys().take(limits.max_functions).copied().collect();
+    let mut pending: VecDeque<_> = admitted.iter().copied().collect();
+    submit(&mut pending.iter().copied());
+    let mut catalog = BTreeMap::new();
+    let mut seed_code = seed_code;
+    let mut seeds = BTreeMap::new();
+    let mut rejected_seeds = BTreeSet::new();
+    let mut seeded = 0;
+    // Admitted targets the image holds no bytes for: they take no slot of the function cap,
+    // and a callee the cap turned away meanwhile gets the slot back, in the order refused.
+    let mut external = 0;
+    let mut refused = VecDeque::new();
+    loop {
+        // Even when spawning a discovery worker failed, stop promptly and
+        // let the caller propagate the reader's original archive error.
+        if cancelled.load(Ordering::Relaxed) { return Default::default(); }
+        let Some(entry) = pending.pop_front() else {
+            let Some((frame, in_code)) = seed_code.take() else { break };
+            let free = limits.max_functions.saturating_sub(admitted.len() - external);
+            if free == 0 { break; }
+            if let Some(image) = guarded.image {
+                let trampolines = catalog.iter().filter_map(|(&a, row): (&Address, &CatalogEntry)| {
+                    Some((a, row.trampoline.clone()?))
+                }).collect();
+                let evaluations = ir_analysis::codeptr::Evaluations::new(&trampolines, codeptr::MAX_TRAMPOLINE_EVALUATIONS);
+                let mut facts = codeptr::ParameterSeeds::default();
+                for (&a, item) in &mut catalog {
+                    if cancelled.load(Ordering::Relaxed) { return Default::default(); }
+                    if item.wire.failure.is_some() || (item.direct.is_empty() && !item.wire.local_unresolved) { continue; }
+                    let start = Instant::now();
+                    let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
+                        .or_else(|| load(a).ok()?.functions.remove(&a));
+                    item.times.lift += start.elapsed();
+                    let Some(body) = body else { continue };
+                    let start = Instant::now();
+                    if let Ok(local) = ir_analysis::codeptr::catalog_parameter_facts(&body, a, guarded.abi, image, frame, &evaluations) {
+                        facts.record(a, local);
+                    }
+                    item.times.abstract_analysis += start.elapsed();
+                }
+                seeds = facts.targets(image, &evaluations, in_code, &admitted, free);
+                admitted.extend(seeds.keys().copied());
+                pending.extend(seeds.keys().copied());
+                submit(&mut seeds.keys().copied());
+            }
+            continue;
+        };
+        let prefetched = match pool {
+            Some(pool) => match pool.take(entry) {
+                Some(found) => found,
+                None => return Default::default(),
+            },
+            None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded, contract, guard_dispatch, digests, None),
+        };
+        let Prefetched { found, mut item, encoded, elapsed } = prefetched;
+        let start = Instant::now();
+        match found {
+            // A callee the image holds no bytes for (an import bound outside it, a
+            // constant that is no code address) is an external target of its
+            // callers' edges, not a function whose analysis failed.
+            Ok(found) if !entries.contains_key(&entry) && !seeds.contains_key(&entry) && !found.functions.contains_key(&entry)
+                && found.diagnostics.iter().any(|d| d.function == entry && d.source == entry && d.kind == DiagnosticKind::Unavailable) =>
+            {
+                external += 1;
+                while admitted.len() - external < limits.max_functions && let Some(callee) = refused.pop_front() {
+                    if admitted.insert(callee) {
+                        pending.push_back(callee);
+                        submit(&mut std::iter::once(callee));
+                    }
+                }
+                continue;
+            }
+            Ok(found) => {
+                if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+                    if let Some(loans) = &mut loans && item.direct.len() <= 1 && !replacement(&entry) && !found.is_declared(entry)
+                        && !found.is_proved_receipt(entry) && !item.static_only_reads
+                        && item.diagnostics.iter().all(|d| d.kind == DiagnosticKind::MachineReturn
+                            || d.kind == DiagnosticKind::FunctionLimit && d.target.is_some_and(|a| item.direct.iter().any(|&(_, t)| t == a))) {
+                        loans.record(entry,f,guarded.abi);
+                    }
+                    item.canonical = match encoded {
+                        Some(encoded) => cache.store_encoded(encoded),
+                        None => cache.store(f, found.provenance.get(&entry)),
+                    };
+                    if item.canonical.is_none() {
+                        let start = Instant::now();
+                        let lanes = item.guarded.capture_uncached(f, guarded);
+                        let elapsed = start.elapsed();
+                        item.times.abstract_analysis += elapsed;
+                        if lanes != 0 {
+                            planning.uncached += 1;
+                            planning.scan(lanes, elapsed);
+                        }
+                    }
+                }
+            }
+            Err(err) => item.failed(format!("discovery: {err}")),
+        }
+        item.times.lift += (elapsed + start.elapsed()).saturating_sub(item.times.abstract_analysis);
+        if let Some(witness) = seeds.remove(&entry) {
+            if item.wire.failure.is_some() {
+                rejected_seeds.insert(entry);
+            } else {
+                seeded += 1;
+            }
+            item.wire.diagnostics.push(format!(
+                "parameter-table candidate: caller {}, consumer {}, base {:#x}, immutable word {:#x}",
+                address(witness.caller), address(witness.consumer), witness.base, witness.word,
+            ));
+        }
+        peaks.sample("catalog",Some(entry),1);
+        // Hints and witnessed external entries can add independent roots. They
+        // never contribute a call graph edge or strengthen a caller's semantics.
+        let additional = item.edges.iter().filter(|e| e.wire.kind.independent_target())
+            .map(|e| Address::from(e.wire.target));
+        for callee in item.direct.iter().map(|&(_, target)| target).chain(additional) {
+            if admitted.len() - external >= limits.max_functions {
+                if !admitted.contains(&callee) { refused.push_back(callee); }
+            } else if admitted.insert(callee) {
+                pending.push_back(callee);
+                submit(&mut std::iter::once(callee));
+            }
+        }
+        catalog.insert(entry, item);
+    }
+    for (&entry, name) in entries.iter().skip(limits.max_functions) {
+        let mut item = CatalogEntry::new(entry, name.clone());
+        item.failed("whole-image function limit".into());
+        catalog.insert(entry, item);
+    }
+    if let Some(loans) = loans {
+        // This depends on the admitted callees, so do it after discovery
+        // and before both the diagnostic inventory and SCC replay checks.
+        for (&entry,item) in &mut catalog {
+            if item.wire.failure.is_some() || item.direct.is_empty() || item.static_only_reads
+                || !item.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect) { continue; }
+            let start = Instant::now();
+            let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
+                .or_else(|| load(entry).ok()?.functions.remove(&entry));
+            item.times.lift += start.elapsed();
+            let Some(f) = body else { continue };
+            let start = Instant::now();
+            if let Ok(returns) = loans.classify(&f,guarded.abi,entry.context) {
+                item.bounded_returns = returns.into_iter().filter(|&(block, verdict)| {
+                    if verdict.is_err() { return true; }
+                    item.code_discovery.take_return(block, |pc| {
+                        if item.edges.iter().any(|e| e.wire.source == pc) { return false; }
+                        let Some(d) = item.diagnostics.iter_mut().find(|d|
+                            d.kind == DiagnosticKind::ResidualIndirect && d.source == pc.into()) else { return false };
+                        d.kind = DiagnosticKind::MachineReturn;
+                        true
+                    }).is_some()
+                }).collect();
+            }
+            item.times.abstract_analysis += start.elapsed();
+        }
+    }
+    for item in catalog.values_mut() {
+        for d in std::mem::take(&mut item.diagnostics) {
+            // Counted in the body row; don't serialize a diagnostic string per SSE instruction.
+            if d.kind == DiagnosticKind::MxcsrControlGuard { continue; }
+            if d.kind == DiagnosticKind::FunctionLimit && d.target.is_some_and(|a| admitted.contains(&a)) {
+                // The single-root discovery could not admit it; the outer catalog did.
+                continue;
+            }
+            // A cap on admitting a named callee does not hide the local outgoing edge.
+            let known_external = d.kind == DiagnosticKind::FunctionLimit
+                && d.target.is_some_and(|target| item.direct.iter().any(|&(_, a)| a == target));
+            item.wire.local_unresolved |= !known_external && !informative(&d.kind);
+            item.missing_register_paths |= !known_external && matches!(d.kind,
+                DiagnosticKind::Unavailable | DiagnosticKind::DecodeFailed(_) | DiagnosticKind::InvalidLift(_)
+                | DiagnosticKind::UnsupportedInstruction | DiagnosticKind::InvalidTarget
+                | DiagnosticKind::FunctionLimit | DiagnosticKind::BlockLimit);
+            item.wire.diagnostics.push(diagnostic_message(d));
+        }
+    }
+    (catalog, rejected_seeds, seeded)
+}
