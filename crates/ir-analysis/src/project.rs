@@ -36,7 +36,7 @@ pub struct ReadonlySummaries<'a> {
 }
 
 use crate::{discover::{self, Discovery, IndirectResolver, Limits}, frame::FrameContract, Pc};
-use arch_common::{Abi, Lifted};
+use arch_common::{Abi, ArchitecturePolicy, Isa, Lifted, ProjectPolicy};
 use ir_core::{ast::ContextId, memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -359,10 +359,10 @@ impl Project {
         })?;
         summaries.sort_unstable_by_key(|summary| summary.entry);
         let mut declared = BTreeMap::new();
-        let declares = manifest.contracts.iter().any(|contract| contract == contracts::DECLARED_CALLEE_CONTRACTS);
+        let policy = manifest.project_policy()?;
         jsonl(&root, "facts/contracts.jsonl", |contract: CalleeContract| {
             // An unannounced file would otherwise be an assumption nothing reports.
-            if !declares {
+            if !policy.allow_declared_contracts {
                 return Err(format!("declared bodies need the {:?} contract in manifest.json", contracts::DECLARED_CALLEE_CONTRACTS));
             }
             contract.validate_for(&manifest)?;
@@ -373,7 +373,7 @@ impl Project {
             }
             Ok(())
         })?;
-        if manifest.isa == "x86" && !declared.is_empty() && manifest.load_base.is_none() {
+        if policy.architecture.requires_load_base_for_declared_contracts() && !declared.is_empty() && manifest.load_base.is_none() {
             return Err("x86 callee declarations require load_base in manifest.json; regenerate the project for this loader placement".into());
         }
         let linked_libraries = manifest.linked_libraries.iter().map(|library| {
@@ -667,6 +667,18 @@ impl Project {
 }
 
 impl Manifest {
+    pub fn architecture_policy(&self) -> Result<ArchitecturePolicy, String> {
+        self.isa.parse::<Isa>().map(ArchitecturePolicy::from)
+            .map_err(|error| format!("{error} {:?}", self.isa))
+    }
+
+    pub fn project_policy(&self) -> Result<ProjectPolicy, String> {
+        Ok(ProjectPolicy {
+            architecture: self.architecture_policy()?,
+            allow_declared_contracts: self.contracts.iter().any(|contract| contract == contracts::DECLARED_CALLEE_CONTRACTS),
+        })
+    }
+
     pub fn frame_contract(&self) -> Option<FrameContract> {
         self.contracts.iter().find_map(|contract| match contract.as_str() {
             "abi-private-locals" => Some(FrameContract::AbiPrivateLocals),
@@ -698,11 +710,13 @@ impl Manifest {
     fn validate(&mut self) -> Result<(), String> {
         if self.version != 1 { return Err(format!("unsupported project version {}", self.version)); }
         digest(&mut self.sha1)?;
-        let arch_pack = match (self.isa.as_str(), self.abi.as_str()) {
-            ("gba", "aapcs") => "arch_arm",
-            ("mips", "o32") => "arch_mips",
-            ("x86", "sysv" | "win64") => "arch_x86",
-            _ => return Err(format!("unsupported ISA/ABI {}/{}", self.isa, self.abi)),
+        let unsupported = || format!("unsupported ISA/ABI {}/{}", self.isa, self.abi);
+        let architecture = self.architecture_policy().map_err(|_| unsupported())?;
+        let arch_pack = match (architecture, self.abi.as_str()) {
+            (ArchitecturePolicy::Gba, "aapcs") => "arch_arm",
+            (ArchitecturePolicy::MipsO32, "o32") => "arch_mips",
+            (ArchitecturePolicy::X86_64, "sysv" | "win64") => "arch_x86",
+            _ => return Err(unsupported()),
         };
         unique(self.contracts.iter().map(|name| (name, name.as_str())), "contract")?;
         let has = |name| self.contracts.iter().any(|contract| contract == name);
@@ -710,8 +724,8 @@ impl Manifest {
             match contract.as_str() {
                 "abi-private-locals" | "strict-flat-memory" | "normal" | "precise-faults" | "private-stack-mem2reg"
                 | contracts::DECLARED_CALLEE_CONTRACTS => {}
-                "assume-aligned-loads" if self.isa == "gba" => {}
-                "immutable-boot-ranges" if self.isa == "mips" => {}
+                "assume-aligned-loads" if architecture == ArchitecturePolicy::Gba => {}
+                "immutable-boot-ranges" if architecture == ArchitecturePolicy::MipsO32 => {}
                 _ => return Err(format!("unknown or incompatible contract {contract:?}")),
             }
         }
@@ -856,4 +870,35 @@ fn jsonl<T: DeserializeOwned>(root: &Path, name: &str, mut load: impl FnMut(T) -
         load(record).map_err(error)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_resolves_typed_policy_without_changing_json() {
+        for (isa, abi, architecture) in [
+            ("x86", "sysv", ArchitecturePolicy::X86_64),
+            ("gba", "aapcs", ArchitecturePolicy::Gba),
+            ("mips", "o32", ArchitecturePolicy::MipsO32),
+        ] {
+            let json = serde_json::json!({
+                "version": 1, "sha1": "0000000000000000000000000000000000000000", "isa": isa, "abi": abi,
+                "contracts": [contracts::DECLARED_CALLEE_CONTRACTS], "rule_packs": [], "code": [], "memory": [],
+            });
+            let mut manifest: Manifest = serde_json::from_value(json.clone()).expect("manifest");
+            assert_eq!(manifest.architecture_policy(), Ok(architecture));
+            assert_eq!(manifest.project_policy(), Ok(ProjectPolicy { architecture, allow_declared_contracts: true }));
+            assert_eq!(serde_json::to_value(&manifest).expect("serialized manifest"), json);
+            manifest.contracts.clear();
+            assert_eq!(manifest.project_policy(), Ok(ProjectPolicy { architecture, allow_declared_contracts: false }));
+        }
+
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "version": 1, "sha1": "0000000000000000000000000000000000000000", "isa": "unknown", "abi": "sysv",
+        })).expect("legacy string can be deserialized before policy validation");
+        assert_eq!(manifest.architecture_policy(), Err("unsupported ISA \"unknown\"".into()));
+        assert_eq!(manifest.project_policy(), Err("unsupported ISA \"unknown\"".into()));
+    }
 }

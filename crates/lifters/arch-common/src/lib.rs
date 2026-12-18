@@ -3,8 +3,16 @@ use ir_core::{
     ast::{BlockId, ContextId, Endian, Function, RegId, Width},
     provenance::{Address, Provenance},
 };
+pub mod coord;
 mod fingerprint;
+pub mod target;
+
+pub use coord::{
+    AddressSpace, ByteSpan, CodeAddress, CoordError, FileOffset, ImagePlacement, LinkVa, MappedAddress,
+    RuntimeVa, Rva, StaticVa, VirtualAddress, static_to_file,
+};
 pub use fingerprint::image_sha1;
+pub use target::{ArchitecturePolicy, BinaryFormat, Isa, ProjectPolicy, TargetProfile};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Window<'a> {

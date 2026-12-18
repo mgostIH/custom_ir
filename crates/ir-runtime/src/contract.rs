@@ -1,5 +1,9 @@
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
+use arch_common::{
+    BinaryFormat, ByteSpan, CoordError, ImagePlacement, Isa, MappedAddress, RuntimeVa, Rva, StaticVa,
+    TargetProfile,
+};
 use ir_core::{ast::{Bits, ContextId, RegId, Width}, provenance::Address};
 
 use crate::RuntimeError;
@@ -13,8 +17,14 @@ pub const X86_RFLAGS: RegId = RegId(u16::MAX);
 pub const X86_FLAGS: [(RegId, u32); 7] = [(arch_x86::CF, 0), (arch_x86::PF, 2), (arch_x86::AF, 4), (arch_x86::ZF, 6), (arch_x86::SF, 7), (arch_x86::DF, 10), (arch_x86::OF, 11)];
 
 impl Arch {
-    pub const fn isa(self) -> &'static str {
-        match self { Self::X86_64 => "x86", Self::Gba => "gba", Self::MipsO32 => "mips" }
+    pub const fn isa(self) -> &'static str { self.isa_kind().as_str() }
+
+    pub const fn isa_kind(self) -> Isa {
+        match self { Self::X86_64 => Isa::X86_64, Self::Gba => Isa::Gba, Self::MipsO32 => Isa::MipsO32 }
+    }
+
+    pub const fn profile(self, format: BinaryFormat) -> Option<TargetProfile> {
+        TargetProfile::for_format(self.isa_kind(), format)
     }
 
     pub const fn register_pointer_bits(self) -> Width {
@@ -31,7 +41,7 @@ impl Arch {
         }
         if let Some(placement) = placement
             && let Some(pc) = regs.get(&self.pc_register())
-            && placement.static_to_runtime(coord.addr) != Some(pc.low_u64())
+            && placement.to_runtime(StaticVa(coord.addr)) != Some(RuntimeVa(pc.low_u64()))
         {
             return Err(RuntimeError::InconsistentPosition(coord));
         }
@@ -164,6 +174,47 @@ impl Placement {
     pub fn runtime_to_static(&self, addr: u64) -> Option<u64> { self.rva_to_static(self.runtime_to_rva(addr)?) }
     pub fn contains_runtime_addr(&self, addr: u64) -> bool { self.mapping_spans.iter().any(|span| span.contains(addr)) }
 
+    pub fn to_runtime(&self, addr: StaticVa) -> Option<RuntimeVa> {
+        self.static_to_runtime(addr.get()).map(RuntimeVa)
+    }
+
+    pub fn to_static(&self, addr: RuntimeVa) -> Option<StaticVa> {
+        self.runtime_to_static(addr.get()).map(StaticVa)
+    }
+
+    pub fn static_to_rva_coord(&self, addr: StaticVa) -> Option<Rva> {
+        Rva::try_from_u64(self.static_to_rva(addr.get())?)
+    }
+
+    pub fn rva_to_static_coord(&self, rva: Rva) -> Option<StaticVa> {
+        self.rva_to_static(u64::from(rva.get())).map(StaticVa)
+    }
+
+    /// Require every span covering `addr` to have representable ends in both spaces.
+    pub fn classify(&self, addr: RuntimeVa) -> MappedAddress {
+        let mut covered = false;
+        for &span in &self.mapping_spans {
+            // Test coverage without computing the potentially overflowing exclusive end.
+            if addr.get().checked_sub(span.start).is_some_and(|offset| offset < span.len) {
+                if self.checked_mapping_span(span).is_err() { return MappedAddress::Unmapped(addr); }
+                covered = true;
+            }
+        }
+        if covered {
+            self.to_static(addr).map_or(MappedAddress::Unmapped(addr), MappedAddress::Static)
+        } else if self.mapping_spans.is_empty() {
+            MappedAddress::Unmapped(addr)
+        } else {
+            MappedAddress::External(addr)
+        }
+    }
+
+    pub fn to_image_placement(&self) -> Result<ImagePlacement, CoordError> {
+        let spans = self.mapping_spans.iter().map(|&span| self.checked_mapping_span(span))
+            .collect::<Result<_, _>>()?;
+        Ok(ImagePlacement::new(StaticVa(self.static_base), RuntimeVa(self.runtime_base), spans))
+    }
+
     /// Empty mapping metadata supplies no membership evidence. An execution
     /// backend can separately establish module membership with its code loader.
     pub fn target(&self, address: Address) -> TargetAddr {
@@ -214,12 +265,16 @@ impl Placement {
 
     pub fn validate(&self) -> Result<(), RuntimeError> {
         for &span in &self.mapping_spans {
-            span.validate()?;
-            if self.runtime_to_static(span.start).and_then(|start| start.checked_add(span.len)).is_none() {
-                return Err(RuntimeError::InvalidSpan(span));
-            }
+            self.checked_mapping_span(span).map_err(|_| RuntimeError::InvalidSpan(span))?;
         }
         Ok(())
+    }
+
+    fn checked_mapping_span(&self, span: AddrSpan) -> Result<ByteSpan<RuntimeVa>, CoordError> {
+        let span = ByteSpan::new(RuntimeVa(span.start), span.len)?;
+        self.to_static(span.start()).and_then(|addr| addr.get().checked_add(span.len()))
+            .ok_or(CoordError::SpanOverflow)?;
+        Ok(span)
     }
 }
 
@@ -288,5 +343,127 @@ mod tests {
         assert!(!p.contains_runtime_addr(0x5600_0000_0020));
         assert!(AddrSpan::new(u64::MAX, 1).is_err());
         assert!(AddrSpan::new(8, 0).is_err());
+    }
+
+    #[test]
+    fn typed_placement_preserves_relocation_and_legacy_target_classification() {
+        let large_rva = u64::from(u32::MAX) + 1;
+        let p = Placement { static_base: 0x8000, runtime_base: 0x4000,
+            mapping_spans: vec![AddrSpan::new(0x4010, 0x10).expect("span"),
+                AddrSpan::new(0x4000 + large_rva, 1).expect("span")] };
+        p.validate().expect("valid legacy placement");
+        let image = p.to_image_placement().expect("valid placement");
+        for (addr, expected) in [(0x3fff, MappedAddress::External(RuntimeVa(0x3fff))),
+            (0x4010, MappedAddress::Static(StaticVa(0x8010))),
+            (0x401f, MappedAddress::Static(StaticVa(0x801f))),
+            (0x4020, MappedAddress::External(RuntimeVa(0x4020))),
+            (0x4000 + large_rva, MappedAddress::Static(StaticVa(0x8000 + large_rva)))] {
+            let runtime = RuntimeVa(addr);
+            let translated = p.runtime_to_static(addr).map(StaticVa);
+            assert_eq!(p.to_static(runtime), translated);
+            assert_eq!(image.to_static(runtime), translated);
+            assert_eq!(p.classify(runtime), expected);
+            assert_eq!(image.classify(runtime), expected);
+            let context = ContextId(1);
+            let legacy = match expected {
+                MappedAddress::Static(pc) => TargetAddr::Module(Coord { context: context.0, addr: pc.get() }),
+                MappedAddress::External(pc) | MappedAddress::Unmapped(pc) => {
+                    TargetAddr::External { context: context.0, addr: pc.get() }
+                }
+            };
+            assert_eq!(p.target(Address { context, pc: addr }), legacy);
+        }
+        for addr in [0x7fff, 0x8010, 0x8000 + large_rva] {
+            let pc = StaticVa(addr);
+            let translated = p.static_to_runtime(addr).map(RuntimeVa);
+            assert_eq!(p.to_runtime(pc), translated);
+            assert_eq!(image.to_runtime(pc), translated);
+        }
+        assert_eq!(p.static_to_rva_coord(StaticVa(0x8010)), Some(Rva(0x10)));
+        assert_eq!(p.rva_to_static_coord(Rva(0x10)), Some(StaticVa(0x8010)));
+        assert_eq!(p.static_to_rva(0x8000 + large_rva), Some(large_rva));
+        assert_eq!(p.static_to_rva_coord(StaticVa(0x8000 + large_rva)), None);
+    }
+
+    #[test]
+    fn typed_placement_reports_absent_or_invalid_mapping_evidence() {
+        let base = Placement { static_base: u64::MAX - 1, runtime_base: 0x4000, mapping_spans: vec![] };
+        assert_eq!(base.classify(RuntimeVa(0x4000)), MappedAddress::Unmapped(RuntimeVa(0x4000)));
+        assert_eq!(base.target(Address { context: ContextId(0), pc: 0x4000 }),
+            TargetAddr::External { context: 0, addr: 0x4000 });
+        for (span, error, expected) in [
+            (AddrSpan { start: 0x4000, len: 0 }, CoordError::EmptySpan, MappedAddress::External(RuntimeVa(0x4000))),
+            (AddrSpan { start: u64::MAX, len: 1 }, CoordError::SpanOverflow, MappedAddress::Unmapped(RuntimeVa(u64::MAX))),
+            (AddrSpan { start: 0x3fff, len: 1 }, CoordError::SpanOverflow, MappedAddress::Unmapped(RuntimeVa(0x3fff))),
+            (AddrSpan { start: 0x4000, len: 2 }, CoordError::SpanOverflow, MappedAddress::Unmapped(RuntimeVa(0x4000))),
+            (AddrSpan { start: 0x4002, len: 1 }, CoordError::SpanOverflow, MappedAddress::Unmapped(RuntimeVa(0x4002))),
+        ] {
+            let p = Placement { mapping_spans: vec![span], ..base.clone() };
+            assert!(matches!(p.validate(), Err(RuntimeError::InvalidSpan(bad)) if bad == span));
+            assert_eq!(p.to_image_placement(), Err(error));
+            assert_eq!(p.classify(RuntimeVa(span.start)), expected);
+        }
+
+        // A valid covering span must not hide an invalid overlapping one.
+        let overlap = Placement { mapping_spans: vec![
+            AddrSpan::new(0x4000, 1).expect("valid span"),
+            AddrSpan::new(0x4000, 2).expect("runtime span with overflowing static end"),
+        ], ..base };
+        assert_eq!(overlap.classify(RuntimeVa(0x4000)), MappedAddress::Unmapped(RuntimeVa(0x4000)));
+        assert_eq!(overlap.target(Address { context: ContextId(0), pc: 0x4000 }),
+            TargetAddr::Module(Coord { context: 0, addr: u64::MAX - 1 }));
+        assert_eq!(overlap.classify(RuntimeVa(0x4002)), MappedAddress::External(RuntimeVa(0x4002)));
+    }
+
+    #[test]
+    fn profiles_match_lifter_code_pointer_rules() {
+        for (arch, format, abi) in [
+            (Arch::X86_64, BinaryFormat::Elf, &arch_x86::SYSV),
+            (Arch::X86_64, BinaryFormat::Pe, &arch_x86::WIN64),
+            (Arch::Gba, BinaryFormat::GbaRom, &arch_gba::AAPCS),
+            (Arch::MipsO32, BinaryFormat::N64, &arch_mips::O32),
+        ] {
+            let profile = arch.profile(format).expect("supported target");
+            assert_eq!(profile.register_pointer_width(), arch.register_pointer_bits());
+            assert_eq!(profile.stored_pointer_bytes(), arch.stored_pointer_bytes());
+            for pc in [0, 1, 2, 3, 4, 0x7fff_fffc, 0x8000_0000, 0xffff_ffff, 0x1_0000_0000,
+                0x0000_7fff_ffff_ffff, 0x0000_8000_0000_0000, 0xffff_7fff_ffff_ffff,
+                0xffff_8000_0000_0000, 0xffff_ffff_8000_0000, u64::MAX] {
+                assert_eq!(profile.decode_code_pointer(pc).ok().map(|(context, pc)| Address { context, pc }),
+                    (abi.code_pointer)(pc), "{profile:?} {pc:#x}");
+            }
+        }
+        assert_eq!(Arch::Gba.profile(BinaryFormat::Pe), None);
+    }
+
+    #[test]
+    fn execution_and_return_tokens_are_not_abi_code_pointers() {
+        let gba = TargetProfile::gba_rom();
+        // BX LR clears bits 0 and 1 when returning to ARM; an ABI pointer
+        // with that untagged value is misaligned and must be rejected.
+        let token = 0x0800_0002;
+        assert_eq!((arch_gba::AAPCS.code_pointer)(token), None);
+        assert!(matches!(gba.decode_code_pointer(token), Err(CoordError::MisalignedPc { .. })));
+        let arm = Arch::Gba.return_address(arch_gba::THUMB.0, token);
+        assert_eq!(arm, Address { context: arch_gba::ARM, pc: 0x0800_0000 });
+        assert_eq!(gba.canonicalize_pc(arm.context, arm.pc), Ok((arm.context, arm.pc)));
+
+        let mips = TargetProfile::mips_o32_n64();
+        let fr1 = arch_mips::MIPS_FR1;
+        let pc = 0x1_8000_0000;
+        let entry = Address { context: fr1, pc };
+        let nop = arch_common::Window { address: entry, bytes: &[0; 4] };
+        let lifted = Arch::MipsO32.lifter().lift(nop).expect("FR1 instruction at a wide PC");
+        let lifted_entry = lifted.provenance.values().flat_map(|bundle| bundle.iter())
+            .map(|source| source.address).next();
+        assert_eq!(lifted_entry, Some(entry));
+        assert_eq!(mips.canonicalize_pc(fr1, pc), Ok((fr1, pc)));
+        assert_eq!(Arch::MipsO32.return_address(fr1.0, pc), entry);
+        assert!(matches!(mips.decode_code_pointer(pc), Err(CoordError::NonCanonicalAddress { .. })));
+
+        let word = 0x8000_0000;
+        let ret = Arch::MipsO32.return_address(fr1.0, word);
+        assert_eq!(ret, Address { context: fr1, pc: 0xffff_ffff_8000_0000 });
+        assert_eq!(mips.decode_code_pointer(word), Ok((arch_mips::MIPS, ret.pc)));
     }
 }
