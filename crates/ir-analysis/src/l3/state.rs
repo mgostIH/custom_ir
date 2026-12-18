@@ -175,18 +175,18 @@ fn compatible(record: &VerifiedSummary, abi: &Abi<'_>, frame: FrameContract) -> 
 }
 
 pub(crate) fn prepare(
-    functions: &BTreeMap<Address, Function>,
+    functions: module::Bodies<'_>,
     abi: &Abi<'_>,
     frame: FrameContract,
     bound: &BoundSummaries,
 ) -> Sites {
     let mut sites = BTreeMap::new();
     let mut summaries = BTreeMap::new();
-    for (&caller, f) in functions {
+    for (&caller, f) in functions.iter() {
         let mut guards = None;
         let mut widths = None;
         for (block, body) in f.blocks.iter().enumerate() {
-            let Some(target) = destination(&body.term).filter(|a| !functions.contains_key(a)) else {
+            let Some(target) = destination(&body.term).filter(|a| functions.get(a).is_none()) else {
                 continue;
             };
             let Some(bound) = bound.get(&target).filter(|b| is_stateful(&b.record)) else {

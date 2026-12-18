@@ -14,6 +14,7 @@ use ir_core::{
 use ir_passes::ReadOnlyImage;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
+pub mod body;
 pub mod codeptr;
 pub mod discover;
 pub mod effects;
@@ -38,6 +39,7 @@ pub mod specialization;
 pub mod timing;
 pub mod value;
 pub mod view;
+pub use body::{AnalyzedBody, AnalyzedModule, BodyError, BodyId, CanonicalBody, CanonicalMap};
 pub use literal::ImmutableLiteral;
 pub use model::{
     AccessKind, Claim, ConstantAccess, Direction, Field, Graph, Inferred, Node, Origin, Strength,
@@ -241,4 +243,15 @@ pub fn analyze_with_readonly(
     let image = ReadOnlyImage::new(readonly)?;
     let image = (!image.is_empty()).then_some(&image);
     module::analyze(functions, abi, max_nodes, provenance, frame_contract, image)
+}
+
+/// Analyze verified canonical bodies and retain ownership of them alongside the facts.
+pub fn analyze_module(
+    bodies: Vec<CanonicalBody>,
+    abi: &Abi<'_>,
+    max_nodes: usize,
+    frame_contract: frame::FrameContract,
+    readonly: &[(u64, &[u8])],
+) -> Result<AnalyzedModule, BodyError> {
+    AnalyzedModule::analyze(bodies, abi, max_nodes, frame_contract, readonly)
 }

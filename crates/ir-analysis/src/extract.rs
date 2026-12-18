@@ -7,6 +7,7 @@ use crate::{
         Strength::{Strong, Weak},
         *,
     },
+    module::Bodies,
     stride::{AddressArithmetic, IndexedObservation},
     value::{AbsVal, ValueAnalysis},
 };
@@ -567,7 +568,7 @@ pub(crate) fn must_reach(
 /// Recompute only the resident functions; imported interfaces are fixed callee facts.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn interfaces(
-    fs: &BTreeMap<Address, Function>,
+    fs: Bodies<'_>,
     frames: &BTreeMap<Address, Frame>,
     abi: &Abi<'_>,
     tokens: &BTreeMap<Address, CallTokens>,
@@ -577,7 +578,7 @@ pub(crate) fn interfaces(
     dead: impl Fn(Address, BlockId) -> bool,
     declared: impl Fn(Address) -> bool,
 ) -> BTreeMap<Address, Interface> {
-    known.extend(fs.keys().map(|&a| (a, Interface::default())));
+    known.extend(fs.iter().map(|(&a, _)| (a, Interface::default())));
     let fallback = fallback_interface(abi);
     for members in components {
         let members: Vec<_> = members.into_iter().collect();

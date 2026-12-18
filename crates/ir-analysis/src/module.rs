@@ -1,5 +1,6 @@
 use crate::{
     Analysis, CallInfo, Signature,
+    body::CanonicalBody,
     extract::{Interface, destination, extract, interfaces},
     frame,
     l3::{StatefulDisposition, state},
@@ -11,7 +12,7 @@ use crate::{
     timing::{KernelPhases, Timer},
 };
 use arch_common::Abi;
-use ir_core::{ast::{BlockId, Function, Op, RegId, Term, TrapReason, Width}, provenance::Address, verify::verify};
+use ir_core::{ast::{BlockId, Function, Op, RegId, Term, TrapReason, Width}, provenance::{Address, Provenance}, verify::verify};
 use ir_passes::ReadOnlyImage;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -471,15 +472,64 @@ struct Context<'a> {
     footprint_only: bool,
 }
 
+/// Borrow either legacy inputs or the already verified, provenance-bound bodies.
+#[derive(Clone, Copy)]
+pub(crate) enum Bodies<'a> {
+    Legacy(&'a BTreeMap<Address, Function>, &'a BTreeMap<Address, Provenance>),
+    Canonical(&'a BTreeMap<Address, CanonicalBody>),
+}
+
+impl<'a> Bodies<'a> {
+    pub(crate) fn iter(self) -> impl Iterator<Item = (&'a Address, &'a Function)> {
+        let (legacy, canonical) = match self {
+            Self::Legacy(fs, _) => (fs.iter(), Default::default()),
+            Self::Canonical(bodies) => (Default::default(), bodies.iter()),
+        };
+        legacy.chain(canonical.map(|(addr, body)| (addr, body.function())))
+    }
+
+    pub(crate) fn get(self, addr: &Address) -> Option<&'a Function> {
+        match self {
+            Self::Legacy(fs, _) => fs.get(addr),
+            Self::Canonical(bodies) => bodies.get(addr).map(CanonicalBody::function),
+        }
+    }
+
+    fn provenance(self, addr: &Address) -> Option<&'a Provenance> {
+        match self {
+            Self::Legacy(_, provenance) => provenance.get(addr),
+            Self::Canonical(bodies) => bodies.get(addr).map(CanonicalBody::provenance),
+        }
+    }
+}
+
+impl std::ops::Index<&Address> for Bodies<'_> {
+    type Output = Function;
+
+    fn index(&self, addr: &Address) -> &Function {
+        self.get(addr).expect("resident function")
+    }
+}
+
 pub(super) fn analyze(
     fs: &BTreeMap<Address, Function>,
     abi: &Abi<'_>,
     limit: usize,
-    provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
+    provenance: &BTreeMap<Address, Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, String> {
-    analyze_impl(fs, abi, limit, provenance, frame_contract, image, Context::default())
+    analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, frame_contract, image, Context::default())
+}
+
+pub(super) fn analyze_canonical(
+    bodies: &BTreeMap<Address, CanonicalBody>,
+    abi: &Abi<'_>,
+    limit: usize,
+    frame_contract: frame::FrameContract,
+    image: Option<&ReadOnlyImage<'_>>,
+) -> Result<Analysis, String> {
+    analyze_impl(Bodies::Canonical(bodies), abi, limit, frame_contract, image, Context::default())
 }
 
 pub(super) fn analyze_for_report(
@@ -493,7 +543,7 @@ pub(super) fn analyze_for_report(
 ) -> Result<(Analysis, AnalysisTimes), String> {
     let mut times = AnalysisTimes::default();
     let context = Context { bound, times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
-    let analysis = analyze_impl(fs, abi, limit, provenance, frame, image, context)?;
+    let analysis = analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, frame, image, context)?;
     Ok((analysis, times))
 }
 
@@ -507,7 +557,7 @@ pub fn analyze_stateful(
     bound: &BoundSummaries,
 ) -> Result<Analysis, String> {
     let context = Context { bound: Some(bound), ..Context::default() };
-    analyze_impl(fs, abi, limit, provenance, frame_contract, image, context)
+    analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, frame_contract, image, context)
 }
 
 fn stateful_scheme(
@@ -587,7 +637,7 @@ pub fn analyze_region(
         omit_local_fields: false,
         footprint_only: region.footprint_only,
     };
-    analyze_impl(fs, abi, limit, provenance, region.frame_contract, image, context)
+    analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, region.frame_contract, image, context)
 }
 
 fn supplement_return(frame: &mut frame::Frame, id: BlockId, ret: frame::MachineReturn) {
@@ -610,28 +660,29 @@ fn supplement_return(frame: &mut frame::Frame, id: BlockId, ret: frame::MachineR
 }
 
 fn analyze_impl(
-    fs: &BTreeMap<Address, Function>,
+    fs: Bodies<'_>,
     abi: &Abi<'_>,
     limit: usize,
-    provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
     Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks, omit_local_fields, footprint_only }: Context<'_>,
 ) -> Result<Analysis, String> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
-    for (a, f) in fs {
-        verify(f).map_err(|e| format!("{a:?}: {e}"))?;
+    if let Bodies::Legacy(functions, _) = fs {
+        for (a, f) in functions {
+            verify(f).map_err(|e| format!("{a:?}: {e}"))?;
+        }
     }
     let mut stateful = match bound {
         Some(bound) => state::prepare(fs, abi, frame_contract, bound),
         None => state::Sites::new(),
     };
     let mut stateful_schemes = BTreeMap::new();
-    let addresses: Vec<_> = fs.keys().copied().collect();
+    let addresses: Vec<_> = fs.iter().map(|(&addr, _)| addr).collect();
     let index: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
     let edges: Vec<Vec<_>> = fs
-        .values()
-        .map(|f| {
+        .iter()
+        .map(|(_, f)| {
             f.blocks
                 .iter()
                 .filter_map(|b| index.get(&destination(&b.term)?).copied())
@@ -670,7 +721,7 @@ fn analyze_impl(
     if guard.is_some() {
         // A missing dispatch arm remains missing even if the transfer's target
         // became a singleton. Only canonical local edges and proved returns count.
-        for (&addr, f) in fs {
+        for (&addr, f) in fs.iter() {
             for (i, block) in f.blocks.iter().enumerate() {
                 if (matches!(block.term, Term::IndirectJump { .. })
                     && !frames[&addr].machine_returns.contains_key(&BlockId(i as u32)))
@@ -684,7 +735,7 @@ fn analyze_impl(
         }
     }
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
-    let targets: BTreeSet<_> = fs.values().flat_map(|f| f.blocks.iter())
+    let targets: BTreeSet<_> = fs.iter().flat_map(|(_, f)| f.blocks.iter())
         .filter_map(|b| destination(&b.term))
         .collect();
     // Return values are unconditional callee facts, usable under a guard too.
@@ -935,7 +986,8 @@ fn analyze_impl(
                     result.return_values.insert(addr, Arc::new(crate::value::ReturnValues::from_parts(None, Vec::new(), claims, false)));
                 }
             }
-            let literals = literal::collect(f, &ranges, image, provenance.get(&addr), abi.literal_pool_address);
+            let source = fs.provenance(&addr);
+            let literals = literal::collect(f, &ranges, image, source, abi.literal_pool_address);
             let (ivs, mut indexed, arguments) = crate::stride::recover_verified(f, &ranges, abi, Some(&preserves));
             indexed.retain(|a| !literals.contains_key(&a.access.site));
             result.inductions.insert(addr, ivs);
@@ -956,7 +1008,7 @@ fn analyze_impl(
             let _type_timer = Timer::new(times.as_mut().map(|t| {
                 &mut t.functions.entry(addr).or_default().retypd
             }));
-            let local = extract(addr, f, abi, &known, frame, context, provenance.get(&addr));
+            let local = extract(addr, f, abi, &known, frame, context, source);
             result.immutable_literals.extend(
                 literals.into_iter().map(|(site, literal)| ((addr, site), literal)),
             );
@@ -1226,7 +1278,7 @@ fn analyze_impl(
                 counts.used += 1;
                 counts.uses.push((target, key));
                 if guard.is_none() {
-                    let source = provenance.get(&addr)
+                    let source = fs.provenance(&addr)
                         .and_then(|p| p.get(&ir_core::provenance::Site::Term(block)))
                         .and_then(|b| b.last()).map(|i| i.address);
                     counts.witness(addr, target, source, key);
