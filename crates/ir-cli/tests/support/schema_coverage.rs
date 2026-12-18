@@ -305,6 +305,55 @@ fn every_cli_analysis_flag_has_a_live_schema_or_a_current_exception() {
     probe_queries(&modes);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_cli_flags_are_bound_or_published_by_mode() {
+    let dir = TempDir::new();
+    let elf = dir.join("runtime.elf");
+    let index = dir.join("runtime.index");
+    std::fs::write(&elf, eval_elf::image()).expect("ELF fixture");
+    eval_elf::build_index(path_text(&elf), path_text(&index));
+    let mut client = Client::start(&["--elf", path_text(&elf), "--allow-live-runtime", "--index", path_text(&index)]);
+    let list = client.request("tools/list", json!({}));
+    client.finish();
+    let definitions = list["result"]["tools"].as_array().expect("published tools");
+    let usage = cli_output(&["help", "runtime"]);
+    let flags: BTreeSet<_> = usage.split("--").skip(1).map(|s| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next().expect("flag"))
+        .filter(|s| !s.is_empty()).collect();
+    let mut classified = BTreeSet::new();
+    for (subcommand, tool, bindings, private) in [
+        ("probe", "runtime_probe", "probe:probes watch:watches plan-open plan-all timeout-ms max-events", "elf index adapter format trace-out"),
+        ("diverge", "runtime_diverge", "probe:probes watch:watches plan-open plan-all timeout-ms max-events run-a run-b", "elf index adapter format"),
+        ("diff-exec", "runtime_diff_exec", "entry symbol mem-span mem-abs stack-bytes max-steps timeout-ms chase-depth", "elf adapter format"),
+    ] {
+        let properties = &definitions.iter().find(|t| t["name"] == tool).expect("runtime schema")["inputSchema"]["properties"];
+        let mut accepted = BTreeSet::new();
+        for binding in bindings.split_whitespace() {
+            let (flag, field) = binding.split_once(':').unwrap_or((binding, binding));
+            assert!(properties.get(field.replace('-', "_")).is_some(), "{subcommand} --{flag} missing from {tool}.{field}");
+            accepted.insert(flag);
+        }
+        for flag in private.split_whitespace() {
+            assert!(properties.get(flag.replace('-', "_")).is_none(), "{subcommand} --{flag} exposed in {tool}");
+            accepted.insert(flag);
+        }
+        for flag in flags.iter().copied().chain(["schema-unknown"]) {
+            let option = format!("--{flag}");
+            let mut args = vec!["runtime", subcommand];
+            if flag == "run-b" && subcommand == "diverge" { args.push("--run-a"); }
+            args.extend([&option, "--help"]);
+            let parsed = eval_elf::invoke(&args);
+            let error = String::from_utf8_lossy(&parsed.stderr);
+            assert_eq!(!error.contains(&format!("unknown option {option}")), accepted.contains(flag), "{subcommand} {option}: {error}");
+        }
+        classified.extend(accepted);
+    }
+    assert_eq!(flags, classified);
+    let planner = definitions.iter().find(|t| t["name"] == "runtime_plan_probes").expect("index-only plan schema");
+    assert_eq!(planner["inputSchema"]["additionalProperties"], false);
+    assert!(planner["inputSchema"]["properties"].get("elf").is_none());
+}
+
 #[test]
 fn json_diagnostic_advertises_only_working_queries() {
     let dir = TempDir::new();

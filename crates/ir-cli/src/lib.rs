@@ -31,6 +31,7 @@ mod opt;
 pub mod output;
 pub mod pe;
 mod query;
+mod runtime;
 mod scorecard;
 mod standalone;
 mod trace_audit;
@@ -57,6 +58,7 @@ Commands:
   opt      Verify and optionally optimize a standalone L1 IR function
   trace-audit  Compare runtime witnesses with recorded static indirect sites
   trace-diff   Isolate runtime witnesses across captures of the same image
+  runtime  Observe, compare, or replay a Linux x86-64 executable against lifted IR
   diff     Compare two whole-image index snapshots without lifting
   scorecard  Extract deterministic evaluation metrics from an index
   mcp      Serve index and inspection tools over stdio JSON-RPC (read-only by default)
@@ -134,6 +136,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
         Some((Some("trace-diff"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("trace-diff"), _)) => finish("trace-diff", strings(rest).and_then(|args| stdout(|out| trace_diff::run(args, out)))),
+        Some((Some("runtime"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("runtime"), _)) => finish("runtime", strings(rest).and_then(|args| stdout(|out| runtime::run(args, out)))),
         Some((Some("trace-audit"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("trace-audit"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| trace_audit::run(args, out))) {
@@ -225,6 +229,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         Some((Some("opt"), _)) => opt::USAGE,
         Some((Some("trace-audit"), _)) => trace_audit::USAGE,
         Some((Some("trace-diff"), _)) => trace_diff::USAGE,
+        Some((Some("runtime"), _)) => runtime::USAGE,
         Some((Some("diff"), _)) => diff::USAGE,
         Some((Some("scorecard"), _)) => scorecard::USAGE,
         Some((Some("mcp"), _)) => mcp::USAGE,

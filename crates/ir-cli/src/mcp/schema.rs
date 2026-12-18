@@ -46,7 +46,7 @@ fn inspection_tool(name: &str, description: &str, mut properties: Value, require
     function_tool(name, description, "target", properties, required)
 }
 
-pub(super) fn tools(writable: bool) -> Value {
+pub(super) fn tools(writable: bool, indexed: bool, live_runtime: bool) -> Value {
     let string = json!({"type": "string"});
     let format = json!({"type": "string", "enum": ["text", "json"]});
     let boolean = json!({"type": "boolean"});
@@ -218,6 +218,7 @@ pub(super) fn tools(writable: bool) -> Value {
         tools.push(check);
     }
     if writable { tools.extend(overlay::tools()); }
+    tools.extend(super::runtime::tools(indexed, live_runtime));
     for tool in &mut tools {
         let name = tool["name"].as_str().expect("tool name");
         if name == "compare_functions" {

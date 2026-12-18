@@ -1,6 +1,6 @@
 //! In-process execution over verified IR and explicitly captured memory.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, io, time::Instant};
 
 use arch_common::{ComputedCall, DirectCall, Lifted};
 use ir_core::{ast::{Access, BarrierReason, Binary, Bits, BlockId, Edge, Endian, Function, Op, Operand, RegId, Term, TrapReason, ValueId, Width}, provenance::{Address, Provenance, Site}};
@@ -78,6 +78,7 @@ struct Goal {
 #[derive(Clone)]
 struct Execution<'a> {
     state: PartialState,
+    auxiliary_regs: BTreeMap<RegId, Bits>,
     frame: Option<Frame<'a>>,
     pending: Option<(IrUnit<'a>, Coord)>,
     external_cursor: Option<TargetAddr>,
@@ -124,6 +125,7 @@ pub struct IrEvalMachine<'a, P> {
     next_probe: u64,
     next_checkpoint: u64,
     fuel: u64,
+    deadline: Option<Instant>,
     validated: BTreeMap<usize, Executable<'a>>,
 }
 
@@ -146,11 +148,24 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         if arch == Arch::Gba {
             initial.regs.entry(arch_gba::T).or_insert_with(|| Bits::from_u64(Width::B1, initial.coord.context.into()));
         }
-        Ok(Self { contract, program, state: Execution { state: initial, frame: None, pending: None, external_cursor: None, callers: vec![], continuations: vec![], terminal: None, pending_probe: None, pending_return: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: BTreeMap::new(), next_probe: 1, next_checkpoint: 1, fuel: 1_000_000, validated: BTreeMap::new() })
+        Ok(Self { contract, program, state: Execution { state: initial, auxiliary_regs: BTreeMap::new(), frame: None, pending: None, external_cursor: None, callers: vec![], continuations: vec![], terminal: None, pending_probe: None, pending_return: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: BTreeMap::new(), next_probe: 1, next_checkpoint: 1, fuel: 1_000_000, deadline: None, validated: BTreeMap::new() })
     }
 
     /// Bound non-step-limited runs so a cyclic program cannot hang its caller.
     pub fn with_fuel(mut self, fuel: u64) -> Self { self.fuel = fuel; self }
+
+    /// Share a caller's wall-clock deadline with native observation.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self { self.deadline = Some(deadline); self }
+
+    /// Seed private instrumentation registers, disjoint from architectural
+    /// registers. These survive checkpoints but never appear in guest snapshots.
+    pub fn with_auxiliary_regs(mut self, regs: BTreeMap<RegId, Bits>) -> Result<Self, RuntimeError> {
+        if let Some(&reg) = regs.keys().find(|&&reg| self.contract.arch.register_width(reg).is_some()) {
+            return Err(RuntimeError::InvalidProgram(self.state.state.coord, format!("instrumentation shadows architectural register {}", reg.0)));
+        }
+        self.state.auxiliary_regs = regs;
+        Ok(self)
+    }
 
     /// Values of the most recently completed abstract IR return.
     pub fn return_values(&self) -> &[Bits] { &self.state.returns }
@@ -276,6 +291,9 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
     fn run_steps(&mut self, until: RunUntil, fuel: u64) -> Result<StopReport, RuntimeError> {
         let mut steps = 0;
         while steps < fuel {
+            if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(RuntimeError::Io(io::Error::new(io::ErrorKind::TimedOut, "runtime replay deadline elapsed")));
+            }
             if let Some(reason) = self.state.terminal { return self.stop(reason, steps); }
             let at = self.state.state.coord;
             let mut frame = match self.state.frame.take() {
@@ -340,7 +358,10 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
             self.state.state.epoch.advance()?;
             let return_slot = self.state.goal.and_then(|goal| goal.stack.map(|(_, span, endian)| (span, endian)));
             let (step, hit) = {
-                let mut env = Env { observation: self.context(until), failure: None, return_slot, read_return_slot: false, gba_mmio: arch == Arch::Gba };
+                let obs = Observation { contract: &self.contract, state: &mut self.state.state, probes: &self.probes,
+                    events: &mut self.events, requested: if let RunUntil::Trigger(id) = until { Some(id) } else { None }, hit: None };
+                let mut env = Env { observation: obs, auxiliary_regs: &mut self.state.auxiliary_regs,
+                    failure: None, return_slot, read_return_slot: false, gba_mmio: arch == Arch::Gba };
                 let function = frame.unit.function;
                 let slots = &mut frame.slot_values;
                 let mut edge = |edge: &Edge| {
@@ -462,7 +483,15 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
                     self.state.pending = unit.map(|unit| (unit, owner));
                     if matched { returned = Some(StopReason::Returned(reported)); }
                     if unit.is_none() {
-                        let boundary = if is_call { Boundary::ExternalCall(dst) }
+                        // A native tail call leaves the current return token
+                        // at SP; an unrelated external jump has no such proof.
+                        let tail_call = arch == Arch::X86_64 && kind == Some(TransferKind::IndirectJump)
+                            && matches!(dst, TargetAddr::External { .. })
+                            && matches!(self.state.callers.last(), Some(Caller::Native { resume, .. })
+                                if read_reg(&self.state.state, arch, arch_x86::RSP).ok()
+                                    .and_then(|sp| read_word(&self.state.state.mem, sp.low_u64(), Width::B64, Endian::Little).ok())
+                                    == Some(resume.pc));
+                        let boundary = if is_call || tail_call { Boundary::ExternalCall(dst) }
                             else if matched || !explicit_transfer { Boundary::UnmappedCode(reported) }
                             else { Boundary::ExternalJump(dst) };
                         terminal = Some(StopReason::ExternalBoundary(boundary));
@@ -788,6 +817,7 @@ fn watches(probe: &Probe, span: AddrSpan, kind: AccessKind) -> bool {
 
 struct Env<'a> {
     observation: Observation<'a>,
+    auxiliary_regs: &'a mut BTreeMap<RegId, Bits>,
     failure: Option<RuntimeError>,
     return_slot: Option<(AddrSpan, Endian)>,
     read_return_slot: bool,
@@ -799,13 +829,23 @@ impl Env<'_> {
         let obs = &mut self.observation;
         match event {
             Event::ReadReg(reg, width) => {
-                let bits = read_reg(obs.state, obs.contract.arch, reg)?;
+                let bits = match self.auxiliary_regs.get(&reg) {
+                    Some(bits) => bits.clone(),
+                    None => read_reg(obs.state, obs.contract.arch, reg)?,
+                };
                 if bits.width() != width { return Err(RuntimeError::RegisterWidth { reg, expected: width, actual: bits.width() }); }
                 return Ok(Some(bits));
             }
             Event::WriteReg(reg, bits) => {
-                obs.contract.arch.validate_reg(reg, bits)?;
-                write_reg(obs.state, obs.contract.arch, reg, bits.clone());
+                if let Some(slot) = self.auxiliary_regs.get_mut(&reg) {
+                    if slot.width() != bits.width() {
+                        return Err(RuntimeError::RegisterWidth { reg, expected: slot.width(), actual: bits.width() });
+                    }
+                    *slot = bits.clone();
+                } else {
+                    obs.contract.arch.validate_reg(reg, bits)?;
+                    write_reg(obs.state, obs.contract.arch, reg, bits.clone());
+                }
             }
             Event::ReadMem(addr, access) => {
                 let span = access_span(addr, access)?;

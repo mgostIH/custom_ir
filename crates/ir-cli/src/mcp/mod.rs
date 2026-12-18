@@ -21,6 +21,7 @@ mod inspect;
 mod learn;
 mod overlay;
 mod query;
+mod runtime;
 mod schema;
 mod standalone;
 mod startup;
@@ -30,6 +31,7 @@ pub(super) use startup::run;
 pub(super) const USAGE: &str = "\
 Usage: custom-ir mcp [--index PATH [--cache PATH]] [((--pe|--elf|--n64) PATH | --real [PATH])] [--max-output-bytes N]
                      [--project PATH] [--overlay PATH [--writable-overlay]] [--trace FILE [--trace-base HEX] [--snapshot FILE]]
+                     [--allow-live-runtime]
 
 --real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).
 Serve one read-only index bound by --index. An explicit QIDX cache must match that index.
@@ -47,6 +49,9 @@ file-backed bodies are forbidden. These analysis tools accept no filesystem path
 MCP startup does not admit executable summary projects on ELF, PE or N64, or
 N64 projects that declare immutable-boot-ranges.
 Overlay tools write only with --overlay PATH and --writable-overlay at startup.
+runtime_plan_probes uses only a startup --index and does not run an executable.
+--allow-live-runtime with --elf enables bounded native runtime observation
+of that executable on Linux x86-64. Enable it only for a trusted executable.
 Trace and snapshot files are bound only at startup. trace_diff accepts inline JSON/NDJSON, never paths.
 Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
 newlines inside strings as JSON escapes. Blank lines are ignored; lines over
@@ -67,7 +72,7 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 #[allow(clippy::too_many_arguments)]
 fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project_data: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
-    trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
+    trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
 ) -> Result<(), String> {
     let mut line = Vec::new();
     loop {
@@ -83,7 +88,7 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Opt
         } else if content.len() <= MAX_LINE && content.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            respond(content, active, bound, project_data, overlay, trace, cap)
+            respond(content, active, bound, project_data, overlay, trace, live, cap)
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
@@ -185,9 +190,10 @@ impl<'de> serde::Deserialize<'de> for RequestValue {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
-    trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
+    trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
 ) -> Option<Value> {
     let RequestValue(mut request, duplicate) = match serde_json::from_slice(line) {
         Ok(request) => request,
@@ -224,8 +230,8 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
         },
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(schema::tools(overlay.writable())),
-        "tools/call" => call(params, active, bound, project, overlay, trace, cap),
+        "tools/list" => Ok(schema::tools(overlay.writable(), active.is_some(), live.is_some())),
+        "tools/call" => call(params, active, bound, project, overlay, trace, live, cap),
         _ => Err((-32601, "Method not found".into())),
     };
     Some(match result {
@@ -345,9 +351,10 @@ struct ToolContext<'a, 'guest, 'elf> {
     index_metadata: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
     project: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
-    trace: Option<ir_report::pseudo::TracePresentation<'_>>, cap: usize,
+    trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let ToolCall { name, mut arguments, .. } = parse(params)?;
     normalize_options(&name, &mut arguments)?;
@@ -372,6 +379,8 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
             inspect::run(&name, arguments, &mut context)?,
         "compare_functions" | "opt_ir" | "eval_ir" => standalone::run(&name, arguments, &mut context)?,
         "scaffold_machine" | "learn_machine" => learn::run(&name, arguments, &mut context)?,
+        "runtime_plan_probes" | "runtime_probe" | "runtime_diff_exec" | "runtime_diverge" =>
+            runtime::run(&name, arguments, &mut context, live)?,
         "annotate_symbol" | "define_struct" | "add_site_note" => {
             let image = context.bound.map(|bound| bound.image);
             context.overlay.write(&name, arguments, context.active.as_mut().map(|active| &mut active.session), image)?;

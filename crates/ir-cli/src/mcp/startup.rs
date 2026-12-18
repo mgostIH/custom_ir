@@ -15,6 +15,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut snapshot = None;
     let mut trace_base = None;
     let mut writable_overlay = false;
+    let mut allow_live_runtime = false;
     let mut image = ImageOptions::default();
     let mut auto = false;
     let mut args = args.into_iter().peekable();
@@ -26,6 +27,10 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         if image.take(&flag, &mut args)? { continue; }
         if flag == "--writable-overlay" {
             if std::mem::replace(&mut writable_overlay, true) { return Err("repeated --writable-overlay".into()); }
+            continue;
+        }
+        if flag == "--allow-live-runtime" {
+            if std::mem::replace(&mut allow_live_runtime, true) { return Err("repeated --allow-live-runtime".into()); }
             continue;
         }
         let slot = match flag.as_str() {
@@ -57,12 +62,18 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     if auto && (!image.executable() || image.base().is_some() || trace_path.is_none()) {
         return Err("--base auto requires a relocatable image and --trace, without another --base".into());
     }
+    let live_path = if allow_live_runtime {
+        if !crate::runtime::LIVE_SUPPORTED { return Err("--allow-live-runtime requires Linux x86-64".into()); }
+        let path = image.elf_path().ok_or("--allow-live-runtime requires --elf at startup")?;
+        Some(std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?)
+    } else { None };
     let mut active = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
     let header = active.as_ref().map(|a| a.session.header());
     let mut capture = None;
     // As in eval --snapshot, place an unbased PIE before interpreting
     // runtime register or memory words. Never reopen the trace per request.
-    let (image, source) = if let Some(path) = trace_path.as_deref().filter(|_| image.executable() && image.base().is_none()) {
+    let retain_image = project.is_some() || allow_live_runtime;
+    let (image, mut source) = if let Some(path) = trace_path.as_deref().filter(|_| image.executable() && image.base().is_none()) {
         image.load_with_data(auto, Some(&mut |digest| {
             let trace = match header.and_then(crate::trace_audit::index_base) {
                 Some(base) if !auto => ir_index::trace::Trace::load(Path::new(path), digest, base)?,
@@ -71,8 +82,14 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             let base = trace.image_base;
             capture = Some(trace.bind_isa("x86")?);
             Ok(base)
-        }), project.is_some())?
-    } else { image.load_for_project(project.is_some())? };
+        }), retain_image)?
+    } else { image.load_for_project(retain_image)? };
+    let live_source = if allow_live_runtime {
+        if project.is_some() { source.clone() } else { source.take() }
+    } else { None };
+    let live = if let (Some(path), Some(bytes), Some(Image::Elf(elf))) = (&live_path, &live_source, &image) {
+        Some(crate::runtime::LiveImage { path, bytes, elf })
+    } else { None };
     let mut trace = if let Some(trace) = capture {
         let image = image.as_ref().ok_or("missing executable")?;
         if let Some(header) = header { image.check_index(header)?; }
@@ -125,7 +142,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let trace = trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes });
         let mut overlay = overlay::State::open(overlay_path.as_ref().map(Into::into), project, writable_overlay, image,
             active.as_ref().map(|active| &active.session))?;
-        serve_requests(&mut input, &mut out, &mut active, bound, project_data.as_ref(), &mut overlay, trace, cap)
+        serve_requests(&mut input, &mut out, &mut active, bound, project_data.as_ref(), &mut overlay, trace, live, cap)
     };
     match image.as_ref() {
         Some(image) => guest::with_image(image, source, project, |bound| serve(Some(bound))),

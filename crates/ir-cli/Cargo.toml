@@ -21,6 +21,7 @@ ir-eval = { path = "../ir-eval" }
 ir-index = { path = "../ir-index" }
 ir-passes = { path = "../ir-passes" }
 ir-report = { path = "../ir-report" }
+ir-runtime = { path = "../ir-runtime" }
 ir-sat = { path = "../ir-sat" }
 sat-testkit = { path = "../../../sat_solver/crates/sat-testkit" }
 sat-types = { path = "../../../sat_solver/crates/sat-types" }

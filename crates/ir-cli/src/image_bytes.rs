@@ -136,6 +136,10 @@ impl Options {
 
     pub(super) fn executable(&self) -> bool { matches!(self.image, Some((Kind::Elf | Kind::Pe, _))) }
 
+    pub(super) fn elf_path(&self) -> Option<&Path> {
+        match &self.image { Some((Kind::Elf, path)) => Some(path), _ => None }
+    }
+
     pub(super) fn load_with_data(self, auto: bool, bind: Option<SnapshotBinding<'_>>, retain_file: bool)
         -> Result<(Option<Image>, Option<Vec<u8>>), String> {
         let image = if let Some(direct) = self.real {

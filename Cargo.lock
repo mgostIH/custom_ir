@@ -1024,6 +1024,7 @@ dependencies = [
  "ir-index",
  "ir-passes",
  "ir-report",
+ "ir-runtime",
  "ir-sat",
  "object 0.41.0",
  "sat-testkit",

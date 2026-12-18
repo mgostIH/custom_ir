@@ -22,6 +22,63 @@ mod guest_coordinates;
 #[path = "support/schema_coverage.rs"]
 mod schema_coverage;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/runtime_elf.rs"]
+mod runtime_elf;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_startup_opt_in_and_cli_parity() {
+    let dir = TempDir::new();
+    let (elf, archive) = (dir.join("runtime.elf"), dir.join("runtime.index"));
+    runtime_elf::build(&elf, false);
+    let (elf, archive) = (path_text(&elf), path_text(&archive));
+    eval_elf::build_index(elf, archive);
+
+    let mut index_only = Client::start(&["--index", archive]);
+    let indexed = index_only.tool("runtime_plan_probes", json!({}), false);
+    let indexed = serde_json::from_str::<Value>(output(&indexed)).expect("typed probe plan");
+    assert!(indexed["probes"].as_array().expect("probe list").iter().any(|p| p["trigger"]["kind"] == "Transfer"));
+    index_only.finish();
+
+    let mut disabled = Client::start(&["--index", archive, "--elf", elf]);
+    let list = disabled.request("tools/list", json!({}));
+    let names = list["result"]["tools"].as_array().expect("published tools");
+    assert!(names.iter().any(|t| t["name"] == "runtime_plan_probes"));
+    for name in ["runtime_probe", "runtime_diff_exec", "runtime_diverge"] {
+        assert!(!names.iter().any(|t| t["name"] == name), "{name} exposed without opt-in");
+        let denied = disabled.request("tools/call", json!({"name":name,"arguments":{}}));
+        assert_eq!(denied["error"]["code"], -32602);
+        assert!(denied["error"]["message"].as_str().expect("diagnostic").contains("--allow-live-runtime"));
+    }
+    disabled.finish();
+
+    let mut enabled = Client::start(&["--elf", elf, "--index", archive, "--allow-live-runtime"]);
+    let planned = cli_output(&["runtime","probe","--elf",elf,"--index",archive,"--plan-all","--format","json","--","b"]);
+    assert_tool_bytes(&enabled.tool("runtime_probe", json!({"plan_all":true,"args":["b"]}), false), &planned);
+    let probe = cli_output(&["runtime","probe","--elf",elf,"--probe","transfer:dispatch","--watch","state+8:8","--format","json","--","b"]);
+    assert_tool_bytes(&enabled.tool("runtime_probe", json!({"probes":["transfer:dispatch"],"watches":["state+8:8"],"args":["b"]}), false), &probe);
+    let diverge = cli_output(&["runtime","diverge","--elf",elf,"--probe","transfer:dispatch","--format","json","--run-a","a","--run-b","b"]);
+    assert_tool_bytes(&enabled.tool("runtime_diverge", json!({"probes":["transfer:dispatch"],"run_a":["a"],"run_b":["b"]}), false), &diverge);
+    let diff = cli_output(&["runtime","diff-exec","--elf",elf,"--symbol","sample","--mem-span","rdi:16","--format","json","--","a"]);
+    let replay = enabled.tool("runtime_diff_exec", json!({"symbol":"sample","mem_span":["rdi:16"],"args":["a"]}), false);
+    let canonical = |text: &str| {
+        let mut value: Value = serde_json::from_str(text).expect("differential report");
+        assert_eq!(value["status"], "ExactMatch");
+        // The freshly spawned processes have independently randomized stacks.
+        for span in value["checked_spans"].as_array_mut().expect("checked spans") {
+            if span["start"].as_u64().expect("runtime start") >= (1 << 40) { span["start"] = json!("stack"); }
+        }
+        value
+    };
+    assert_eq!(canonical(&diff), canonical(output(&replay)));
+    let denied = enabled.request("tools/call", json!({"name":"runtime_probe","arguments":{"elf":"different.elf"}}));
+    assert_eq!(denied["error"]["code"], -32602);
+    let limit = enabled.tool("runtime_probe", json!({"timeout_ms":10001}), true);
+    assert!(output(&limit).contains("timeout_ms must be in"));
+    enabled.finish();
+}
+
 #[path = "support/pe_fixture.rs"]
 #[allow(dead_code, reason = "this integration test only needs the baked PE fixture")]
 mod pe_fixture;
