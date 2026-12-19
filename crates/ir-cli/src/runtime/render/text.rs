@@ -275,6 +275,7 @@ impl Context<'_> {
                 }
             }
             EventPayload::Stop { reason, .. } => write!(out, "stop at {at}: {}", self.stop(*reason))?,
+            EventPayload::ObjectMapped { object } => write!(out, "mapped object #{} {} at {:#x}", object.id.0, object.name.as_deref().unwrap_or("<unnamed>"), object.runtime_base)?,
         }
         writeln!(out)
     }

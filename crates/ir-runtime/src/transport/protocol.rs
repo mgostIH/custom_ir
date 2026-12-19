@@ -104,7 +104,7 @@ use std::{collections::VecDeque, io::{self, Read, Write}};
 
 use ir_core::ast::{Endian, TrapReason};
 
-use crate::{AccessKind, AddrSpan, Arch, Boundary, Capability, ChaseEnd, ChaseMode, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, MemSpanQuery, MemoryOp, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnBoundary, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TraceLoss, TransferKind, Trigger, WriteDelta};
+use crate::{AccessKind, AddrSpan, Arch, Boundary, Capability, ChaseEnd, ChaseMode, CheckpointId, Coord, Epoch, EventPayload, FaultKind, ImageContract, ImageDigest, LoadedObject, MemSpanQuery, MemoryOp, ObjectId, ObjectOffset, ObservedVptr, PartialState, Placement, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ProtocolError, ReturnBoundary, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TraceLoss, TransferKind, Trigger, WriteDelta};
 
 mod codec;
 use codec::{Decoder, Encoder, Result, Wire};
@@ -142,7 +142,7 @@ impl Capabilities {
 #[derive(Debug)]
 pub enum Message {
     Hello { arch: Arch, sha1: ImageDigest, static_base: u64 },
-    HelloResponse { contract: ImageContract, capabilities: Capabilities },
+    HelloResponse { contract: ImageContract, capabilities: Capabilities, objects: Vec<LoadedObject> },
     Snapshot(StateQuery),
     SnapshotResponse(PartialState),
     Install(ProbeSpec),
@@ -324,8 +324,39 @@ impl Wire for Capabilities {
     fn get(input: &mut Decoder<'_>) -> Result<Self> { Self::from_bits(u16::get(input)?) }
 }
 
+impl Wire for ObjectId {
+    fn put(&self, out: &mut Encoder) -> Result<()> { self.0.put(out) }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> { Ok(Self(u32::get(input)?)) }
+}
+
+impl Wire for ObjectOffset {
+    fn put(&self, out: &mut Encoder) -> Result<()> { self.0.put(out) }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> { Ok(Self(u64::get(input)?)) }
+}
+
+impl Wire for LoadedObject {
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        self.id.put(out)?;
+        self.digest.put(out)?;
+        self.runtime_base.put(out)?;
+        self.spans.put(out)?;
+        self.name.put(out)
+    }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> {
+        let object = Self {
+            id: Wire::get(input)?,
+            digest: Wire::get(input)?,
+            runtime_base: Wire::get(input)?,
+            spans: Wire::get(input)?,
+            name: Wire::get(input)?,
+        };
+        object.validate().map_err(|_| ProtocolError::InvalidValue)?;
+        Ok(object)
+    }
+}
+
 union!(Message, ProtocolError::UnknownMessage, {
-    0x01 => Hello { arch, sha1, static_base }, 0x81 => HelloResponse { contract, capabilities },
+    0x01 => Hello { arch, sha1, static_base }, 0x81 => HelloResponse { contract, capabilities, objects },
     0x02 => Snapshot(query), 0x82 => SnapshotResponse(state),
     0x03 => Install(spec), 0x83 => InstallResponse(id),
     0x04 => Remove(id), 0x84 => RemoveResponse,
@@ -379,6 +410,7 @@ union!(EventPayload, invalid, {
     5 => Snapshot { id, state, note }, 6 => Stop { location, reason }, 7 => ProjectionOmitted { location, failure },
     8 => RegCapture { location, regs },
     9 => WatchHit { stop_location, watched, trigger, delta },
+    10 => ObjectMapped { object },
 });
 union!(ProtocolError, invalid, {
     0 => WrongMagic, 1 => WrongVersion(version), 2 => UnknownMessage(tag), 3 => InvalidFlags(flags),

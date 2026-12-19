@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn journal_rejects_complete_step_limited_recordings() {
         let recording = Recording {
-            contract: contract(), events: vec![], completeness: Completeness::Complete,
+            contract: contract(), objects: vec![], events: vec![], completeness: Completeness::Complete,
             stop: StopReport { location: SITE.into(), epoch: Epoch(6), reason: StopReason::StepLimit, steps: 6 },
         };
         assert!(matches!(EventJournal::from_recording(recording), Err(RuntimeError::Trace(message))

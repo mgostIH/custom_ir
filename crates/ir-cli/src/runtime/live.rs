@@ -306,6 +306,7 @@ fn collect(image: &Image<'_>, adapter: &Path, specs: &[ProbeSpec], args: &[Strin
     let mut process = image.open(adapter, args, deadline, cap)?;
     let machine = process.machine();
     let contract = machine.contract().clone();
+    let objects = machine.loaded_objects().to_vec();
     for source in specs {
         let mut p = source.clone();
         if let Trigger::MemAccess { span, .. } = &mut p.trigger
@@ -322,7 +323,7 @@ fn collect(image: &Image<'_>, adapter: &Path, specs: &[ProbeSpec], args: &[Strin
     };
     let events = machine.drain_events().map_err(runtime_error)?;
     if events.len() > cap { return Err(format!("adapter exceeded the {cap} event limit")); }
-    Ok(Recording::new(contract, events, stop, TruncationReason::EventLimit))
+    Ok(Recording::with_objects(contract, objects, events, stop, TruncationReason::EventLimit))
 }
 
 pub(crate) fn probe(input: LiveImage<'_>, index: Option<&mut WorkspaceSession>, options: ObserveArgs,
@@ -443,6 +444,7 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
     }
     machine.remove(id).map_err(runtime_error)?;
     let contract = machine.contract().clone();
+    let objects = machine.loaded_objects().to_vec();
     let spans = captures.into_iter().map(|(addr,len,module)| {
         let addr = if module { contract.placement.static_to_runtime(addr).ok_or("relocated capture overflows")? } else { addr };
         AddrSpan::new(addr,len).map_err(runtime_error)

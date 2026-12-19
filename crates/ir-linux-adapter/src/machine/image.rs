@@ -1,7 +1,7 @@
-use std::{fs::{self, File}, io::Read, os::unix::fs::MetadataExt};
+use std::{collections::BTreeMap, fs::{self, File}, io::Read, os::unix::fs::MetadataExt};
 
 use ir_core::provenance::Address;
-use ir_runtime::{AddrSpan, Arch, Coord, ImageContract, ImageDigest, Placement, RuntimeError, TargetAddr};
+use ir_runtime::{AddrSpan, Arch, Coord, ImageContract, ImageDigest, LoadedObject, ObjectId, Placement, RuntimeError, TargetAddr};
 use object::{LittleEndian as Le, elf, read::elf::{FileHeader, ProgramHeader}};
 
 use super::{Result, Tracee};
@@ -21,6 +21,7 @@ pub(super) struct Mapping {
     executable: bool,
     private: bool,
     backing: Backing,
+    pathname: Option<String>,
 }
 
 impl Mapping {
@@ -31,6 +32,8 @@ impl Mapping {
         let offset = u64::from_str_radix(fields.next()?, 16).ok()?;
         let (major, minor) = fields.next()?.split_once(':')?;
         let device = (u32::from_str_radix(major, 16).ok()?, u32::from_str_radix(minor, 16).ok()?);
+        let inode = fields.next()?.parse().ok()?;
+        let pathname = fields.next().map(str::to_owned);
         Some(Self {
             start: u64::from_str_radix(start, 16).ok()?,
             end: u64::from_str_radix(end, 16).ok()?,
@@ -38,7 +41,8 @@ impl Mapping {
             writable: *permissions.get(1)? == b'w',
             executable: *permissions.get(2)? == b'x',
             private: permissions.get(3) == Some(&b'p'),
-            backing: Backing { device, inode: fields.next()?.parse().ok()?, offset },
+            backing: Backing { device, inode, offset },
+            pathname,
         })
     }
 
@@ -61,6 +65,10 @@ impl Mapping {
 
 pub(super) struct Image {
     pub contract: ImageContract,
+    pub objects: Vec<LoadedObject>,
+    main_inode: u64,
+    seen_files: BTreeMap<((u32, u32), u64), LoadedObject>,
+    next_object_id: u32,
     non_code: Vec<AddrSpan>,
 }
 
@@ -118,7 +126,35 @@ impl Image {
             if flags & elf::PF_X != elf::PF_X { non_code.push(mapped); }
         }
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
-        Ok(Self { contract: ImageContract { arch: Arch::X86_64, sha1, placement }, non_code })
+        let (objects, seen_files, next_object_id) = scan_loaded_objects(child, inode, &BTreeMap::new(), 1)?;
+        Ok(Self {
+            contract: ImageContract { arch: Arch::X86_64, sha1, placement },
+            objects,
+            main_inode: inode,
+            seen_files,
+            next_object_id,
+            non_code,
+        })
+    }
+
+    /// Refresh file-backed executable shared objects if `addr` is not yet covered.
+    /// Returns any newly discovered objects so the caller emits `ObjectMapped` before
+    /// the event referencing `addr`.
+    pub fn refresh_for(&mut self, child: &Tracee, addr: u64) -> Vec<LoadedObject> {
+        if self.contract.placement.contains_runtime_addr(addr)
+            || ir_runtime::resolve_loaded_object(&self.objects, addr).is_some()
+        {
+            return Vec::new();
+        }
+        let Ok((added, seen, next_id)) = scan_loaded_objects(child, self.main_inode, &self.seen_files, self.next_object_id) else {
+            return Vec::new();
+        };
+        if !added.is_empty() {
+            self.objects.extend(added.iter().cloned());
+            self.seen_files = seen;
+            self.next_object_id = next_id;
+        }
+        added
     }
 
     pub fn location(&self, pc: u64) -> TargetAddr {
@@ -135,6 +171,52 @@ impl Image {
     pub fn executable(&self, pc: u64) -> bool {
         !self.non_code.iter().any(|span| span.contains(pc))
     }
+}
+
+fn scan_loaded_objects(
+    child: &Tracee,
+    main_inode: u64,
+    existing: &BTreeMap<((u32, u32), u64), LoadedObject>,
+    mut next_id: u32,
+) -> Result<(Vec<LoadedObject>, BTreeMap<((u32, u32), u64), LoadedObject>, u32)> {
+    let maps = Mapping::all(child)?;
+    let mut by_file: BTreeMap<((u32, u32), u64), (u64, Vec<AddrSpan>, Option<String>, bool)> = BTreeMap::new();
+    for map in maps {
+        let key = (map.backing.device, map.backing.inode);
+        if map.backing.inode == 0 || map.backing.inode == main_inode || existing.contains_key(&key) {
+            continue;
+        }
+        let Some(name) = map.pathname.as_deref() else { continue; };
+        if !name.starts_with('/') {
+            continue;
+        }
+        let Ok(span) = AddrSpan::new(map.start, map.end.saturating_sub(map.start)) else { continue; };
+        let entry = by_file.entry(key).or_insert_with(|| {
+            (map.start, Vec::new(), Some(name.to_owned()), false)
+        });
+        entry.0 = entry.0.min(map.start);
+        entry.1.push(span);
+        entry.3 |= map.executable;
+    }
+    let mut added = Vec::new();
+    let mut seen = existing.clone();
+    for (key, (runtime_base, mut spans, name, has_exec)) in by_file {
+        if !has_exec {
+            continue;
+        }
+        let Some(path) = name.as_deref() else { continue; };
+        let Ok(bytes) = fs::read(path) else { continue; };
+        let digest = ImageDigest(arch_common::image_sha1(&bytes));
+        spans.sort_unstable();
+        let id = ObjectId(next_id);
+        next_id = next_id.saturating_add(1);
+        let obj = LoadedObject { id, digest, runtime_base, spans, name };
+        if obj.validate().is_ok() {
+            seen.insert(key, obj.clone());
+            added.push(obj);
+        }
+    }
+    Ok((added, seen, next_id))
 }
 
 fn local_procfs(status: &str, pid: u32) -> bool {

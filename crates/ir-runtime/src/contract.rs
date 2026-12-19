@@ -104,6 +104,53 @@ impl Arch {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ImageDigest(pub [u8; 20]);
 
+/// Adapter-assigned identifier for a runtime-loaded executable object.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ObjectId(pub u32);
+
+/// Full 64-bit byte offset relative to a loaded object's runtime base.
+/// Distinct from `arch_common::coord::Rva(u32)` so 64-bit offsets never truncate.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ObjectOffset(pub u64);
+
+/// Descriptor for a dynamically loaded object (e.g., shared library or late `dlopen`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadedObject {
+    pub id: ObjectId,
+    pub digest: ImageDigest,
+    pub runtime_base: u64,
+    pub spans: Vec<AddrSpan>,
+    pub name: Option<String>,
+}
+
+impl LoadedObject {
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        if self.spans.is_empty() {
+            return Err(RuntimeError::InvalidSpan(AddrSpan { start: self.runtime_base, len: 0 }));
+        }
+        for &span in &self.spans {
+            span.validate()?;
+            if span.start < self.runtime_base {
+                return Err(RuntimeError::InvalidSpan(span));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn offset_of(&self, addr: u64) -> Option<ObjectOffset> {
+        if self.spans.iter().any(|span| span.contains(addr)) {
+            addr.checked_sub(self.runtime_base).map(ObjectOffset)
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolve a runtime virtual address against an active loaded-object table.
+pub fn resolve_loaded_object(objects: &[LoadedObject], addr: u64) -> Option<(&LoadedObject, ObjectOffset)> {
+    objects.iter().rev().find_map(|object| object.offset_of(addr).map(|offset| (object, offset)))
+}
+
 impl FromStr for ImageDigest {
     type Err = RuntimeError;
 

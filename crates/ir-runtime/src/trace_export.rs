@@ -142,7 +142,7 @@ fn serialize(contract: &ImageContract, events: &[RuntimeEvent], completeness: Co
                 }
                 Record::Snapshot { id: id.clone(), entry_rva: rva(coord.addr)?, regs, memory: state.mem.segments().map(|(addr, s)| Memory { addr, bytes_hex: hex(s.bytes.iter().copied(), s.bytes.len() * 2), writable: s.writable }).collect(), note: note.clone() }
             }
-            EventPayload::WatchHit { .. } | EventPayload::RegCapture { .. } | EventPayload::Stop { .. } | EventPayload::ProjectionOmitted { .. } => continue,
+            EventPayload::WatchHit { .. } | EventPayload::RegCapture { .. } | EventPayload::Stop { .. } | EventPayload::ProjectionOmitted { .. } | EventPayload::ObjectMapped { .. } => continue,
         };
         records.push(record);
         represented_events += 1;

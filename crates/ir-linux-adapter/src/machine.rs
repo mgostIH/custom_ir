@@ -74,7 +74,7 @@ impl LinuxPtraceMachine {
 
     fn observation(&mut self) -> (&BTreeMap<ProbeId, Installed>, Observation<'_>) {
         (&self.probes, Observation {
-            child: &self.child, image: &self.image, regs: &mut self.regs,
+            child: &self.child, image: &mut self.image, regs: &mut self.regs,
             memory: &mut self.memory, queue: &mut self.events, epoch: self.epoch,
         })
     }
@@ -102,6 +102,8 @@ impl LinuxPtraceMachine {
 
 impl ObservableMachine for LinuxPtraceMachine {
     fn contract(&self) -> &ImageContract { &self.image.contract }
+
+    fn loaded_objects(&self) -> &[ir_runtime::LoadedObject] { &self.image.objects }
 
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState> {
         self.stopped()?;

@@ -1,6 +1,6 @@
 use ir_core::{ast::{Endian, RegId, Width}, provenance::Address};
 
-use crate::{AddrSpan, Boundary, Coord, Epoch, FaultKind, ImageContract, MemoryMap, PartialState, ProbeId, ProbeSpec, RuntimeError, RuntimeEvent, StateDelta, StateQuery, TargetAddr, state::{read_word, relative}};
+use crate::{AddrSpan, Boundary, Coord, Epoch, FaultKind, ImageContract, LoadedObject, MemoryMap, PartialState, ProbeId, ProbeSpec, RuntimeError, RuntimeEvent, StateDelta, StateQuery, TargetAddr, state::{read_word, relative}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CheckpointId(pub u64);
@@ -75,6 +75,7 @@ pub enum Completeness { Complete, Truncated(TruncationReason) }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Recording {
     pub contract: ImageContract,
+    pub objects: Vec<LoadedObject>,
     pub events: Vec<RuntimeEvent>,
     pub stop: StopReport,
     pub completeness: Completeness,
@@ -82,13 +83,18 @@ pub struct Recording {
 
 impl Recording {
     pub fn new(contract: ImageContract, events: Vec<RuntimeEvent>, stop: StopReport, on_limit: TruncationReason) -> Self {
+        Self::with_objects(contract, Vec::new(), events, stop, on_limit)
+    }
+
+    pub fn with_objects(contract: ImageContract, objects: Vec<LoadedObject>, events: Vec<RuntimeEvent>, stop: StopReport, on_limit: TruncationReason) -> Self {
         let completeness = if stop.reason == StopReason::StepLimit { Completeness::Truncated(on_limit) } else { Completeness::Complete };
-        Self { contract, events, stop, completeness }
+        Self { contract, objects, events, stop, completeness }
     }
 }
 
 pub trait ObservableMachine {
     fn contract(&self) -> &ImageContract;
+    fn loaded_objects(&self) -> &[LoadedObject] { &[] }
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError>;
     fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError>;
     fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError>;

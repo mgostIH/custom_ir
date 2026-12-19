@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use ir_core::ast::{Bits, RegId};
 
-use crate::{AccessKind, AddrSpan, Coord, Epoch, PartialState, ProbeId, ProjectionFailure, StopReason, TargetAddr, TransferKind};
+use crate::{AccessKind, AddrSpan, Coord, Epoch, LoadedObject, PartialState, ProbeId, ProjectionFailure, StopReason, TargetAddr, TransferKind};
 
 pub const MAX_QUEUED_EVENT_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_SNAPSHOT_TEXT_BYTES: usize = 64 * 1024;
@@ -56,6 +56,7 @@ impl RuntimeEvent {
                 state.chase_ends.capacity() * size_of::<crate::ChaseEnd>() + id.capacity() + note.as_ref().map_or(0, String::capacity) + regs_bytes(&state.regs)
                     + root(segments.len()) + segments.map(|(_, seg)| 128 + seg.bytes.capacity()).sum::<usize>()
             }
+            EventPayload::ObjectMapped { object } => object.name.as_ref().map_or(0, String::capacity) + object.spans.capacity() * size_of::<AddrSpan>(),
             EventPayload::Transfer { .. } | EventPayload::VptrSample { .. } | EventPayload::Stop { .. } | EventPayload::ProjectionOmitted { .. } => 0,
         }
     }
@@ -76,6 +77,7 @@ pub enum EventPayload {
     Snapshot { id: String, state: PartialState, note: Option<String> },
     Stop { location: TargetAddr, reason: StopReason },
     ProjectionOmitted { location: TargetAddr, failure: ProjectionFailure },
+    ObjectMapped { object: LoadedObject },
 }
 
 impl EventPayload {
@@ -87,6 +89,7 @@ impl EventPayload {
             Self::Transfer { src, .. } => (*src).into(),
             Self::CallSample { site, .. } | Self::VptrSample { site, .. } => (*site).into(),
             Self::Snapshot { state, .. } => state.location,
+            Self::ObjectMapped { object } => TargetAddr::External { context: 0, addr: object.runtime_base },
         }
     }
 }

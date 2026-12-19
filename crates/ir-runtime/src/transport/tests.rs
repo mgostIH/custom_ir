@@ -143,7 +143,7 @@ fn handshake_is_fail_closed_for_digest_architecture_and_static_bias() {
     let wrong = ImageContract { sha1: ImageDigest([8; 20]), ..expected.clone() };
     let both_wrong = ImageContract { arch: Arch::Gba, ..wrong.clone() };
     let coordinate_wrong = ImageContract { placement: Placement { static_base: 0x4000, ..expected.placement.clone() }, ..expected.clone() };
-    let hello = |contract| encode(&Message::HelloResponse { contract, capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("known capability") });
+    let hello = |contract| encode(&Message::HelloResponse { contract, capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("known capability"), objects: Vec::new() });
     assert!(matches!(TransportMachine::connect(Cursor::new(hello(wrong)), Vec::new(), &expected), Err(RuntimeError::DigestMismatch { .. })));
     assert!(matches!(TransportMachine::connect(Cursor::new(hello(both_wrong)), Vec::new(), &expected), Err(RuntimeError::ArchitectureMismatch { .. })));
     assert!(matches!(TransportMachine::connect(Cursor::new(hello(coordinate_wrong)), Vec::new(), &expected), Err(RuntimeError::StaticPlacementMismatch { .. })));
@@ -151,7 +151,7 @@ fn handshake_is_fail_closed_for_digest_architecture_and_static_bias() {
 
 #[test]
 fn unadvertised_capabilities_never_send_a_request() {
-    let bytes = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
+    let bytes = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
     let mut machine = TransportMachine::connect(Cursor::new(bytes), vec![], &contract()).expect("hello");
     assert!(matches!(machine.checkpoint(), Err(RuntimeError::UnsupportedCapability(Capability::Reversible))));
     assert!(matches!(machine.restore(CheckpointId(1)), Err(RuntimeError::UnsupportedCapability(Capability::Reversible))));
@@ -164,7 +164,7 @@ fn unadvertised_capabilities_never_send_a_request() {
 
 #[test]
 fn unexpected_reply_poisons_the_session() {
-    let mut bytes = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
+    let mut bytes = encode(&Message::HelloResponse { contract: contract(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
     bytes.extend(encode(&Message::RemoveResponse));
     let mut machine = TransportMachine::connect(Cursor::new(bytes), vec![], &contract()).expect("hello");
     assert!(matches!(machine.run(RunUntil::Steps(1)), Err(RuntimeError::Protocol(ProtocolError::UnexpectedResponse))));
@@ -496,7 +496,7 @@ fn client_rejects_mismatched_runtime_pc_in_pie_snapshot_decoding() {
     let mut image = contract();
     image.placement.runtime_base = 0x2000;
     image.placement.mapping_spans[0].start += 0x2000;
-    let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
+    let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
     for (pc, valid) in [(0x2000 + ENTRY.addr, true), (ENTRY.addr, false)] {
         let state = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(1), regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, pc))].into(), mem: MemoryMap::default() };
         let mut wire = hello.clone();
@@ -552,7 +552,7 @@ fn page(more: bool, epochs: &[u64]) -> Message {
 #[test]
 fn drain_rejects_decreasing_epochs_within_and_between_pages() {
     let image = contract();
-    let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
+    let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
     for pages in [
         vec![page(false, &[3, 2])],
         vec![page(true, &[3]), page(true, &[2]), page(false, &[4])],
@@ -576,7 +576,7 @@ fn drain_rejects_decreasing_epochs_within_and_between_pages() {
 fn drain_discards_prefix_and_continuation_after_a_framed_page_error() {
     let image = contract();
     let turns = [
-        Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") },
+        Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() },
         page(true, &[3]), Message::Error(RuntimeError::FrameTooLarge(12)), page(false, &[2]),
         page(false, &[5]),
     ];
@@ -617,11 +617,66 @@ fn remote_branch_reclaims_checkpoint_after_bad_epoch_and_excludes_rewind_events(
 #[test]
 fn terminal_more_pages_cannot_keep_a_drain_request_running() {
     let image = contract();
-    let mut wire = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
+    let mut wire = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe"), objects: Vec::new() });
     let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::Hit { coord: ENTRY, regs: BTreeMap::new() } };
     let page = encode(&Message::DrainEventsResponse { more: true, events: vec![event] });
     for _ in 0..protocol::MAX_DRAIN_PAGES { wire.extend(&page); }
     let mut m = TransportMachine::connect(Cursor::new(wire), vec![], &image).expect("hello");
     assert!(matches!(m.drain_events(), Err(RuntimeError::DrainPageLimit)));
     assert!(matches!(m.drain_events(), Err(RuntimeError::Protocol(ProtocolError::Closed))));
+}
+
+#[test]
+fn disconnect_releases_unreleased_checkpoints_in_both_servers() {
+    struct LeaseTracker {
+        contract: ImageContract,
+        next: u64,
+        live: std::collections::BTreeSet<u64>,
+    }
+    impl ObservableMachine for LeaseTracker {
+        fn contract(&self) -> &ImageContract { &self.contract }
+        fn snapshot(&mut self, _: &StateQuery) -> Result<PartialState, RuntimeError> { Err(RuntimeError::RemoteIo) }
+        fn install(&mut self, _: ProbeSpec) -> Result<ProbeId, RuntimeError> { Err(RuntimeError::RemoteIo) }
+        fn remove(&mut self, _: ProbeId) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
+        fn run(&mut self, _: RunUntil) -> Result<StopReport, RuntimeError> { Err(RuntimeError::RemoteIo) }
+        fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> { Ok(Vec::new()) }
+    }
+    impl MutableMachine for LeaseTracker {
+        fn apply(&mut self, _: &StateDelta) -> Result<(), RuntimeError> { Ok(()) }
+    }
+    impl ReversibleMachine for LeaseTracker {
+        fn checkpoint(&mut self) -> Result<CheckpointId, RuntimeError> {
+            let id = self.next;
+            self.next += 1;
+            self.live.insert(id);
+            Ok(CheckpointId(id))
+        }
+        fn restore(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+            if self.live.contains(&id.0) { Ok(()) } else { Err(RuntimeError::UnknownCheckpoint(id)) }
+        }
+        fn release_checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+            if self.live.remove(&id.0) { Ok(()) } else { Err(RuntimeError::UnknownCheckpoint(id)) }
+        }
+    }
+
+    let c = contract();
+    let mut requests = Vec::new();
+    requests.extend(encode(&Message::Hello { arch: c.arch, sha1: c.sha1, static_base: c.placement.static_base }));
+    requests.extend(encode(&Message::Checkpoint));
+    requests.extend(encode(&Message::Checkpoint));
+    requests.extend(encode(&Message::ReleaseCheckpoint(CheckpointId(1))));
+
+    // serve_with_limits (Observe | Mutate | Reversible)
+    let mut machine = LeaseTracker { contract: c.clone(), next: 1, live: Default::default() };
+    let mut out = Vec::new();
+    let caps = Capabilities::from_bits(CAP_OBSERVE | CAP_MUTATE | CAP_REVERSIBLE).expect("caps");
+    serve_with_limits(Cursor::new(&requests), &mut out, &mut machine, caps, ServerLimits::default()).expect("eof clean");
+    assert!(machine.live.is_empty(), "serve_with_limits leaked checkpoints: {:?}", machine.live);
+
+    // serve_reversible (Observe | Reversible)
+    let mut machine = LeaseTracker { contract: c, next: 1, live: Default::default() };
+    let mut out = Vec::new();
+    let caps = Capabilities::from_bits(CAP_OBSERVE | CAP_REVERSIBLE).expect("caps");
+    serve_reversible(Cursor::new(&requests), &mut out, &mut machine, caps, ServerLimits::default()).expect("eof clean");
+    assert!(machine.live.is_empty(), "serve_reversible leaked checkpoints: {:?}", machine.live);
 }

@@ -80,7 +80,7 @@ pub(super) struct TransferSample {
 
 pub(super) struct Observation<'a> {
     pub child: &'a Tracee,
-    pub image: &'a Image,
+    pub image: &'a mut Image,
     pub regs: &'a mut Registers,
     pub memory: &'a mut Memory,
     pub queue: &'a mut EventQueue,
@@ -177,6 +177,11 @@ impl Observation<'_> {
 
     pub fn transfer(&mut self, probe: &Probe, sample: TransferSample, dst: TargetAddr) -> Result<()> {
         let TransferSample { id, site, kind, regs, receiver } = sample;
+        if let TargetAddr::External { addr, .. } = dst {
+            for object in self.image.refresh_for(self.child, addr) {
+                self.emit(id, EventPayload::ObjectMapped { object })?;
+            }
+        }
         let call = matches!(probe.trigger, Trigger::CallBoundary(_));
         if !call || regs.is_empty() || probe.projections.contains(&Projection::TransferTarget) {
             let sample = receiver.ok().flatten();

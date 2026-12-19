@@ -139,6 +139,7 @@ fn payload(arch: Arch, e: &EventPayload) -> Value {
             ProjectionFailure::CaptureTooLarge => json!({"kind":"CaptureTooLarge"}),
         }}),
         EventPayload::Stop { location, reason } => json!({"kind":"Stop","location":target(*location),"reason":stop(arch, *reason)}),
+        EventPayload::ObjectMapped { object } => json!({"kind":"ObjectMapped","id":object.id.0,"digest":object.digest.to_string(),"runtime_base":object.runtime_base,"name":object.name}),
     }
 }
 
