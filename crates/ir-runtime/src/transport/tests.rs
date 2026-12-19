@@ -49,6 +49,19 @@ fn exact_header_and_x86_register_order() {
 }
 
 #[test]
+fn checkpoint_budget_error_preserves_full_width_wire_values() {
+    let fields = [u64::MAX - 1, u64::MAX, 1 << 35, 1 << 36, 1 << 37];
+    let mut payload = vec![31];
+    payload.extend(fields.into_iter().flat_map(u64::to_le_bytes));
+    let bytes = frame(0xff, &payload);
+    let Some(message @ Message::Error(RuntimeError::CheckpointBudgetExceeded {
+        limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes,
+    })) = read_message(&mut bytes.as_slice(), ARCH).expect("decode 64-bit diagnostic values") else { panic!("budget error"); };
+    assert_eq!([limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes], fields);
+    assert_eq!(encode(&message), bytes);
+}
+
+#[test]
 fn malformed_headers_and_boundaries() {
     let good = encode(&Message::Run(RunUntil::Steps(77)));
     for size in 1..good.len() { assert_eq!(malformed(&good[..size]), ProtocolError::Truncated, "length {size}"); }
@@ -225,6 +238,103 @@ fn every_machine_rpc_round_trips_against_in_process_execution() {
         drop(client);
         remote.join().expect("server thread").expect("serve through EOF");
     });
+}
+
+struct TypedBackend<M, const MUTATE: bool, const REVERSE: bool>(M);
+
+impl<M: ObservableMachine, const MUTATE: bool, const REVERSE: bool> ObservableMachine for TypedBackend<M, MUTATE, REVERSE> {
+    fn contract(&self) -> &ImageContract { self.0.contract() }
+    fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> { self.0.snapshot(query) }
+    fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> { self.0.install(spec) }
+    fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> { self.0.remove(id) }
+    fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> { self.0.run(until) }
+    fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> { self.0.drain_events() }
+}
+
+impl<M: MutableMachine, const REVERSE: bool> MutableMachine for TypedBackend<M, true, REVERSE> {
+    fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> { self.0.apply(delta) }
+}
+
+impl<M: ReversibleMachine, const MUTATE: bool> ReversibleMachine for TypedBackend<M, MUTATE, true> {
+    fn checkpoint(&mut self) -> Result<CheckpointId, RuntimeError> { self.0.checkpoint() }
+    fn restore(&mut self, id: CheckpointId) -> Result<(), RuntimeError> { self.0.restore(id) }
+    fn release_checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> { self.0.release_checkpoint(id) }
+}
+
+#[test]
+fn server_capability_matrix_dispatches_only_supported_requests() {
+    let image = contract();
+    let map = BTreeMap::from([(ENTRY, Function { name: "write".into(), params: vec![], returns: vec![], blocks: vec![Block {
+        params: vec![], insts: vec![Inst { op: Op::WriteMem(Access { width: Width::B8, endian: Endian::Little, align: 1 }), results: vec![], args: vec![Operand::Imm(Bits::from_u64(Width::B64, DATA)), Operand::Imm(Bits::from_u64(Width::B8, 7))] }], term: Term::Return(vec![]),
+    }] })]);
+    let initial = || {
+        let mut mem = MemoryMap::default();
+        mem.insert(DATA, vec![1], true).expect("data mapping");
+        PartialState { chase_ends: vec![], location: ENTRY.into(), regs: BTreeMap::new(), mem, epoch: Epoch(0) }
+    };
+    let machine = || IrEvalMachine::new(image.clone(), &map, initial()).expect("machine")
+        .with_checkpoint_budget(crate::CheckpointBudget { max_checkpoints: 1, max_total_bytes: 4096 });
+    let id = CheckpointId(1);
+    let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 1 })] };
+    let turns = [Message::Hello { arch: ARCH, sha1: image.sha1, static_base: 0 }, Message::Checkpoint, Message::Checkpoint,
+        Message::Apply(StateDelta { regs: BTreeMap::new(), mem: vec![(DATA, vec![5])] }),
+        Message::Snapshot(query.clone()), Message::Run(RunUntil::Steps(1)), Message::Snapshot(query.clone()),
+        Message::Restore(id), Message::ReleaseCheckpoint(id), Message::Restore(id), Message::Snapshot(query)];
+    let wire: Vec<_> = turns.iter().flat_map(encode).collect();
+    let limits = ServerLimits::default();
+    for (mutate, reversible) in [(false, false), (true, false), (false, true), (true, true)] {
+        let bits = CAP_OBSERVE | (if mutate { CAP_MUTATE } else { 0 }) | (if reversible { CAP_REVERSIBLE } else { 0 });
+        let caps = Capabilities::from_bits(bits).expect("valid caps");
+        let input = wire.as_slice();
+        let mut output = vec![];
+        match (mutate, reversible) {
+            (false, false) => serve_observable(input, &mut output, &mut TypedBackend::<_, false, false>(machine()), limits),
+            (true, false) => serve_mutable(input, &mut output, &mut TypedBackend::<_, true, false>(machine()), caps),
+            (false, true) => serve_reversible(input, &mut output, &mut TypedBackend::<_, false, true>(machine()), caps, limits),
+            (true, true) => serve(input, &mut output, &mut TypedBackend::<_, true, true>(machine()), caps),
+        }.expect("serve through EOF");
+        let mut output = output.as_slice();
+        let mut reply = || read_message(&mut output, ARCH).expect("decode response").expect("response frame");
+        let no_checkpoint = |message| matches!(message, Message::Error(RuntimeError::UnsupportedCapability(Capability::Reversible)));
+        let byte = |message| {
+            let Message::SnapshotResponse(state) = message else { panic!("snapshot response"); };
+            state.mem.read_exact(DATA, 1).expect("observed data")[0]
+        };
+        assert!(matches!(reply(), Message::HelloResponse { capabilities, .. } if capabilities == caps));
+        if reversible {
+            assert!(matches!(reply(), Message::CheckpointResponse(saved) if saved == id));
+            assert!(matches!(reply(), Message::Error(RuntimeError::CheckpointBudgetExceeded {
+                limit_checkpoints: 1, limit_bytes: 4096, active_checkpoints: 1, active_bytes, requested_bytes,
+            }) if active_bytes > 0 && active_bytes == requested_bytes));
+        } else {
+            assert!(no_checkpoint(reply()));
+            assert!(no_checkpoint(reply()));
+        }
+        if mutate {
+            assert!(matches!(reply(), Message::ApplyResponse));
+        } else {
+            assert!(matches!(reply(), Message::Error(RuntimeError::UnsupportedCapability(Capability::Mutate))));
+        }
+        assert_eq!(byte(reply()), if mutate { 5 } else { 1 });
+        assert!(matches!(reply(), Message::RunResponse(StopReport { steps: 1, .. })));
+        assert_eq!(byte(reply()), 7);
+        if reversible {
+            assert!(matches!(reply(), Message::RestoreResponse));
+            assert!(matches!(reply(), Message::ReleaseCheckpointResponse));
+            assert!(matches!(reply(), Message::Error(RuntimeError::UnknownCheckpoint(saved)) if saved == id));
+        } else {
+            assert!(no_checkpoint(reply()));
+            assert!(no_checkpoint(reply()));
+            assert!(no_checkpoint(reply()));
+        }
+        assert_eq!(byte(reply()), if reversible { 1 } else { 7 });
+        assert!(output.is_empty());
+    }
+    let caps = Capabilities::from_bits(CAP_OBSERVE | CAP_MUTATE | CAP_REVERSIBLE).expect("valid caps");
+    assert!(matches!(serve_reversible(&[][..], io::sink(), &mut TypedBackend::<_, false, true>(machine()), caps, limits),
+        Err(RuntimeError::UnsupportedCapability(Capability::Mutate))));
+    assert!(matches!(serve_mutable(&[][..], io::sink(), &mut TypedBackend::<_, true, false>(machine()), caps),
+        Err(RuntimeError::UnsupportedCapability(Capability::Reversible))));
 }
 
 #[test]

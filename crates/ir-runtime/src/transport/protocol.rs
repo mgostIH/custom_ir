@@ -98,6 +98,7 @@
 //! vptrs are canonical static addresses, while external vptrs remain raw.
 //! In `WireError`, register error payloads use raw IR IDs (`u16`) so the
 //! error can identify a value that does not name a valid wire register.
+//! Checkpoint budget error counts and byte sizes are `u64`.
 
 use std::{collections::VecDeque, io::{self, Read, Write}};
 
@@ -419,6 +420,14 @@ enum WireError {
     InconsistentPosition(Coord),
     EventQueueFull,
     DrainPageLimit,
+    CheckpointBudgetExceeded {
+        limit_checkpoints: u64,
+        limit_bytes: u64,
+        active_checkpoints: u64,
+        active_bytes: u64,
+        requested_bytes: u64,
+    },
+    NonMonotonicEventEpoch { previous: Epoch, current: Epoch },
 }
 
 union!(WireError, invalid, {
@@ -432,6 +441,8 @@ union!(WireError, invalid, {
     22 => Protocol(error), 23 => RemoteIo, 24 => ContradictoryFlags(reg), 25 => UnexportableEvent { epoch, reason },
     26 => FrameTooLarge(len), 27 => StepBudgetExceeded { requested, max_steps },
     28 => InconsistentPosition(coord), 29 => EventQueueFull, 30 => DrainPageLimit,
+    31 => CheckpointBudgetExceeded { limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes },
+    32 => NonMonotonicEventEpoch { previous, current },
 });
 
 impl Wire for RuntimeError {
@@ -458,6 +469,9 @@ impl Wire for RuntimeError {
             &Self::InconsistentPosition(coord) => WireError::InconsistentPosition(coord),
             Self::EventQueueFull => WireError::EventQueueFull,
             Self::DrainPageLimit => WireError::DrainPageLimit,
+            &Self::CheckpointBudgetExceeded { limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes } =>
+                WireError::CheckpointBudgetExceeded { limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes },
+            &Self::NonMonotonicEventEpoch { previous, current } => WireError::NonMonotonicEventEpoch { previous, current },
             &Self::UnknownProbe(id) => WireError::UnknownProbe(id),
             &Self::UnknownCheckpoint(id) => WireError::UnknownCheckpoint(id),
             &Self::UnsupportedCapability(cap) => WireError::UnsupportedCapability(cap),
@@ -494,6 +508,9 @@ impl Wire for RuntimeError {
             WireError::InconsistentPosition(coord) => Self::InconsistentPosition(coord),
             WireError::EventQueueFull => Self::EventQueueFull,
             WireError::DrainPageLimit => Self::DrainPageLimit,
+            WireError::CheckpointBudgetExceeded { limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes } =>
+                Self::CheckpointBudgetExceeded { limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes },
+            WireError::NonMonotonicEventEpoch { previous, current } => Self::NonMonotonicEventEpoch { previous, current },
             WireError::UnknownProbe(id) => Self::UnknownProbe(id),
             WireError::UnknownCheckpoint(id) => Self::UnknownCheckpoint(id),
             WireError::UnsupportedCapability(cap) => Self::UnsupportedCapability(cap),

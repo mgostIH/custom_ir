@@ -6,7 +6,7 @@ use arch_common::{Exits, Lifted, Transfer};
 use ir_core::{ast::{Access, BarrierReason, Binary, Bits, BlockId, Edge, Endian, Function, Op, Operand, RegId, Term, TrapReason, ValueId, Width}, provenance::{Address, Provenance, Site}};
 use ir_eval::{Event, Executable, Exit, Machine, MachineEnv, Step};
 
-use crate::{AccessKind, AddrSpan, Arch, Boundary, CheckpointId, Coord, EventPayload, FaultKind, ImageContract, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MemoryOp, MutableMachine, ObservableMachine, ObservedVptr, PartialState, Probe, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, WriteDelta, X86_RFLAGS, contract::X86_FLAGS, state::{read_word, relative, word}};
+use crate::{AccessKind, AddrSpan, Arch, Boundary, CheckpointBudget, CheckpointId, CheckpointStore, Coord, EventPayload, FaultKind, ImageContract, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MemoryOp, MutableMachine, ObservableMachine, ObservedVptr, PartialState, Probe, ProbeId, ProbeMode, ProbeSpec, Projection, ProjectionFailure, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr, TransferKind, Trigger, WriteDelta, X86_RFLAGS, contract::X86_FLAGS, state::{read_word, relative, word}};
 
 /// One IR entry or lifted instruction bundle. Lift native instructions at their
 /// runtime address, so architectural PC-relative computations need no rewriting.
@@ -70,6 +70,30 @@ struct StepOutcome {
 }
 
 impl Frame<'_> {
+    fn heap_bytes(&self) -> usize {
+        // Machine preallocates an SSA table for all bindings. Charge the
+        // buckets, wide values, and the largest scratch group (results or edge args).
+        let mut binding_count = 0usize;
+        let mut wide_values = 0usize;
+        let mut group_bytes = |bindings: &[ir_core::ast::Binding]| {
+            binding_count = binding_count.saturating_add(bindings.len());
+            let wide = bindings.iter().fold(0usize, |bytes, binding| bytes.saturating_add(wide_retained_bytes(binding.width)));
+            wide_values = wide_values.saturating_add(wide);
+            bindings.len().saturating_mul(size_of::<Bits>()).saturating_add(wide)
+        };
+        group_bytes(&self.unit.function.params);
+        let mut scratch = 0;
+        for block in &self.unit.function.blocks {
+            scratch = scratch.max(group_bytes(&block.params));
+            for inst in &block.insts {
+                scratch = scratch.max(group_bytes(&inst.results));
+            }
+        }
+        ssa_table_bytes(binding_count).saturating_add(wide_values).saturating_add(scratch)
+            .saturating_add(tree_retained_bytes(self.instruction_sites.len()))
+            .saturating_add(tree_retained_bytes(self.slot_values.len()))
+    }
+
     fn starts_instruction(&self, arch: Arch, coord: Coord, site: Site) -> bool {
         // A delayed branch's final IR stages are attributed back to the
         // branch after its slot. They do not execute the branch a second time.
@@ -214,6 +238,56 @@ struct Execution<'a> {
     returns: Vec<Bits>,
 }
 
+// Estimates for cloned state, excluding immutable IR and observer configuration.
+impl Execution<'_> {
+    fn retained_bytes(&self) -> usize {
+        let segments = self.state.mem.segments();
+        let tree = tree_retained_bytes(segments.len());
+        let memory = segments.fold(tree, |size, (_, segment)| size.saturating_add(segment.bytes.len()));
+        let mut bytes = size_of::<Self>()
+            .saturating_add(memory)
+            .saturating_add(regs_retained_bytes(&self.state.regs))
+            .saturating_add(regs_retained_bytes(&self.auxiliary_regs))
+            .saturating_add(self.state.chase_ends.len().saturating_mul(size_of::<crate::ChaseEnd>()))
+            .saturating_add(self.callers.len().saturating_mul(size_of::<Caller>()))
+            .saturating_add(self.frame.as_ref().map_or(0, Frame::heap_bytes));
+        for frame in &self.continuations {
+            bytes = bytes.saturating_add(size_of::<Frame<'_>>()).saturating_add(frame.heap_bytes());
+        }
+        for value in &self.returns {
+            bytes = bytes.saturating_add(size_of::<Bits>() + wide_retained_bytes(value.width()));
+        }
+        bytes
+    }
+}
+
+fn ssa_table_bytes(bindings: usize) -> usize {
+    if bindings == 0 { return 0; }
+    // std HashMap allocates power-of-two bucket counts at a 7/8 load limit.
+    // Charge a control byte per bucket and one aligned trailing group (up to 16 bytes).
+    const CONTROL_GROUP: usize = 16;
+    let Some(buckets) = bindings.saturating_add(bindings.div_ceil(7)).checked_next_power_of_two() else {
+        return usize::MAX;
+    };
+    let buckets = buckets.max(4);
+    let data = buckets.saturating_mul(size_of::<(ValueId, Bits)>());
+    data.div_ceil(CONTROL_GROUP).saturating_mul(CONTROL_GROUP).saturating_add(buckets).saturating_add(CONTROL_GROUP)
+}
+
+fn tree_retained_bytes(rows: usize) -> usize {
+    // Allow for sparse nodes, including the root and their inlined rows.
+    if rows == 0 { 0 } else { rows.saturating_mul(128).saturating_add(512) }
+}
+
+fn regs_retained_bytes(regs: &BTreeMap<RegId, Bits>) -> usize {
+    regs.values().fold(tree_retained_bytes(regs.len()), |size, value| size.saturating_add(wide_retained_bytes(value.width())))
+}
+
+fn wide_retained_bytes(width: Width) -> usize {
+    let bits = width.bits();
+    if bits > 64 { usize::from(bits.div_ceil(64)) * size_of::<u64>() } else { 0 }
+}
+
 #[derive(Default)]
 struct EventQueue {
     events: Vec<RuntimeEvent>,
@@ -242,15 +316,16 @@ impl EventQueue {
     }
 }
 
+const DEFAULT_CHECKPOINT_BUDGET: CheckpointBudget = CheckpointBudget { max_checkpoints: 64, max_total_bytes: 256 * 1024 * 1024 };
+
 pub struct IrEvalMachine<'a, P> {
     contract: ImageContract,
     program: P,
     state: Execution<'a>,
     probes: BTreeMap<ProbeId, Probe>,
     events: EventQueue,
-    checkpoints: BTreeMap<u64, Execution<'a>>,
+    checkpoints: CheckpointStore<Execution<'a>>,
     next_probe: u64,
-    next_checkpoint: u64,
     fuel: u64,
     deadline: Option<Instant>,
     validated: BTreeMap<usize, Executable<'a>>,
@@ -276,7 +351,13 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
         if arch == Arch::Gba {
             initial.regs.entry(arch_gba::T).or_insert_with(|| Bits::from_u64(Width::B1, entry.context.into()));
         }
-        Ok(Self { contract, program, state: Execution { state: initial, auxiliary_regs: BTreeMap::new(), frame: None, pending: None, callers: vec![], continuations: vec![], terminal: None, pending_probe: None, pending_return: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: BTreeMap::new(), next_probe: 1, next_checkpoint: 1, fuel: 1_000_000, deadline: None, validated: BTreeMap::new() })
+        Ok(Self { contract, program, state: Execution { state: initial, auxiliary_regs: BTreeMap::new(), frame: None, pending: None, callers: vec![], continuations: vec![], terminal: None, pending_probe: None, pending_return: None, goal: None, returns: vec![] }, probes: BTreeMap::new(), events: EventQueue::default(), checkpoints: CheckpointStore::new(DEFAULT_CHECKPOINT_BUDGET), next_probe: 1, fuel: 1_000_000, deadline: None, validated: BTreeMap::new() })
+    }
+
+    /// Set admission limits for new checkpoints without invalidating existing IDs.
+    pub fn with_checkpoint_budget(mut self, budget: CheckpointBudget) -> Self {
+        self.checkpoints.set_budget(budget);
+        self
     }
 
     /// Bound non-step-limited runs so a cyclic program cannot hang its caller.
@@ -648,7 +729,8 @@ fn stop_for(error: RuntimeError) -> Result<StopReason, RuntimeError> {
             | RuntimeError::IdExhausted | RuntimeError::InvalidProgram(..) | RuntimeError::Trace(_) | RuntimeError::Protocol(_)
             | RuntimeError::Io(_) | RuntimeError::RemoteIo | RuntimeError::ContradictoryFlags(_) | RuntimeError::UnexportableEvent { .. }
             | RuntimeError::FrameTooLarge(_) | RuntimeError::StepBudgetExceeded { .. } | RuntimeError::InconsistentPosition(_)
-            | RuntimeError::EventQueueFull | RuntimeError::DrainPageLimit) => return Err(error),
+            | RuntimeError::EventQueueFull | RuntimeError::DrainPageLimit
+            | RuntimeError::CheckpointBudgetExceeded { .. } | RuntimeError::NonMonotonicEventEpoch { .. }) => return Err(error),
     })
 }
 
@@ -745,13 +827,11 @@ impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
 
 impl<'a, P: IrProgram<'a>> ReversibleMachine for IrEvalMachine<'a, P> {
     fn checkpoint(&mut self) -> Result<CheckpointId, RuntimeError> {
-        let id = next_id(&mut self.next_checkpoint)?;
-        self.checkpoints.insert(id, self.state.clone());
-        Ok(CheckpointId(id))
+        self.checkpoints.insert_with(self.state.retained_bytes(), || self.state.clone())
     }
 
     fn restore(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
-        let saved = self.checkpoints.get(&id.0).ok_or(RuntimeError::UnknownCheckpoint(id))?;
+        let saved = self.checkpoints.get(id)?;
         let epoch = self.state.state.epoch.advance()?;
         self.state.clone_from(saved);
         self.state.state.epoch = epoch;
@@ -759,7 +839,7 @@ impl<'a, P: IrProgram<'a>> ReversibleMachine for IrEvalMachine<'a, P> {
     }
 
     fn release_checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
-        self.checkpoints.remove(&id.0).map(|_| ()).ok_or(RuntimeError::UnknownCheckpoint(id))
+        self.checkpoints.remove(id).map(|_| ())
     }
 }
 

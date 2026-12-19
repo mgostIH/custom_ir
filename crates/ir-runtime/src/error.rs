@@ -2,7 +2,7 @@ use std::{fmt, io};
 
 use ir_core::ast::{RegId, TrapReason, Width};
 
-use crate::{AddrSpan, Arch, CheckpointId, Coord, ImageDigest, ProbeId, TargetAddr};
+use crate::{AddrSpan, Arch, CheckpointId, Coord, Epoch, ImageDigest, ProbeId, TargetAddr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Capability { Observe, Mutate, Reversible, HardwareWatchpoint }
@@ -61,13 +61,22 @@ pub enum RuntimeError {
     ContradictoryFlags(RegId),
     UnknownProbe(ProbeId),
     UnknownCheckpoint(CheckpointId),
+    /// Diagnostic values are host-independent, including for remote backends.
+    CheckpointBudgetExceeded {
+        limit_checkpoints: u64,
+        limit_bytes: u64,
+        active_checkpoints: u64,
+        active_bytes: u64,
+        requested_bytes: u64,
+    },
     UnsupportedCapability(Capability),
     InvalidProbe,
     EpochExhausted,
     IdExhausted,
     InvalidProgram(Coord, String),
     Trace(String),
-    UnexportableEvent { epoch: crate::Epoch, reason: TraceLoss },
+    UnexportableEvent { epoch: Epoch, reason: TraceLoss },
+    NonMonotonicEventEpoch { previous: Epoch, current: Epoch },
     FrameTooLarge(u64),
     StepBudgetExceeded { requested: u64, max_steps: u64 },
     InconsistentPosition(Coord),
@@ -94,7 +103,15 @@ impl From<io::Error> for RuntimeError {
     fn from(error: io::Error) -> Self { Self::Io(error) }
 }
 impl fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self:?}") }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::CheckpointBudgetExceeded { limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes } = self {
+            write!(f, "checkpoint budget exceeded: {active_checkpoints}/{limit_checkpoints} checkpoints, {active_bytes}/{limit_bytes} bytes active; requested {requested_bytes} bytes")
+        } else if let Self::NonMonotonicEventEpoch { previous, current } = self {
+            write!(f, "event epoch {} precedes previous epoch {}", current.0, previous.0)
+        } else {
+            write!(f, "{self:?}")
+        }
+    }
 }
 impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {

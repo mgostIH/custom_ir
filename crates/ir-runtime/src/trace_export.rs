@@ -1,6 +1,6 @@
 //! Export the evidence fields supported by the frozen ir-trace v2 schema.
 //! Epochs, probe IDs, hit register values, write bytes, and stops have no v2
-//! fields; retain the IRPB stream when these execution details are needed.
+//! fields; keep the original events in an EventJournal for lossless evidence.
 //! Watch hits (including their post-trap locations) are not precise accesses.
 //! External destinations are not image edges and are omitted, never rebased.
 //! External vptr evidence requires a companion sample at the same occurrence.
@@ -12,7 +12,7 @@ use ir_core::ast::{Bits, RegId};
 use ir_index::trace::{EdgeKind, Trace};
 use serde::Serialize;
 
-use crate::{AddrSpan, Arch, Completeness, Coord, EventPayload, ImageContract, MemoryOp, ObservedVptr, Recording, RuntimeError, TargetAddr, TraceLoss, TransferKind};
+use crate::{AddrSpan, Arch, Completeness, Coord, EventPayload, ImageContract, MemoryOp, ObservedVptr, Recording, RuntimeError, RuntimeEvent, TargetAddr, TraceLoss, TraceProjectionReport, TransferKind};
 
 #[derive(Serialize)]
 struct Document {
@@ -68,12 +68,12 @@ fn named<V, R>(arch: Arch, regs: &BTreeMap<RegId, V>, encode: impl Fn(&V) -> R) 
     }).collect()
 }
 
-fn serialize(recording: &Recording) -> Result<String, RuntimeError> {
-    let Recording { contract, events, completeness, .. } = recording;
+fn serialize(contract: &ImageContract, events: &[RuntimeEvent], completeness: Completeness) -> Result<(String, TraceProjectionReport), RuntimeError> {
     contract.placement.validate()?;
     let rva = |addr| contract.placement.module_rva(addr).ok_or(RuntimeError::InvalidAddress(addr));
     let owner_fields = |owner: Option<Coord>| -> Result<_, RuntimeError> { Ok((owner.map(|o| rva(o.addr)).transpose()?, owner.map(|o| o.context))) };
     let mut records = Vec::new();
+    let mut represented_events = 0;
     let mut occurrences = BTreeSet::new();
     let mut edges = BTreeMap::<Edge, u64>::new();
     let mut hits = BTreeSet::new();
@@ -105,6 +105,7 @@ fn serialize(recording: &Recording) -> Result<String, RuntimeError> {
                 if occurrences.insert((event.epoch, edge)) {
                     let count = edges.entry(edge).or_default();
                     *count = count.checked_add(1).ok_or_else(|| RuntimeError::Trace("edge count overflow".into()))?;
+                    represented_events += 1;
                 }
                 continue;
             }
@@ -144,9 +145,16 @@ fn serialize(recording: &Recording) -> Result<String, RuntimeError> {
             EventPayload::WatchHit { .. } | EventPayload::RegCapture { .. } | EventPayload::Stop { .. } | EventPayload::ProjectionOmitted { .. } => continue,
         };
         records.push(record);
+        represented_events += 1;
     }
     records.extend(edges.into_iter().map(|(edge, count)| Record::Edge { edge, count }));
-    serde_json::to_string(&Document { trace_version: 2, truncated: *completeness != Completeness::Complete, image_sha1: contract.sha1.to_string(), module_base: contract.placement.runtime_base, arch: contract.arch.isa(), records }).map_err(|e| RuntimeError::Trace(e.to_string()))
+    let report = TraceProjectionReport {
+        input_events: events.len(),
+        projected_records: records.len(),
+        dropped_events: events.len() - represented_events,
+    };
+    let text = serde_json::to_string(&Document { trace_version: 2, truncated: completeness != Completeness::Complete, image_sha1: contract.sha1.to_string(), module_base: contract.placement.runtime_base, arch: contract.arch.isa(), records }).map_err(|e| RuntimeError::Trace(e.to_string()))?;
+    Ok((text, report))
 }
 
 fn parse(contract: &ImageContract, text: &str) -> Result<Trace, RuntimeError> {
@@ -154,14 +162,19 @@ fn parse(contract: &ImageContract, text: &str) -> Result<Trace, RuntimeError> {
         .and_then(|trace| trace.bind_isa(contract.arch.isa())).map_err(RuntimeError::Trace)
 }
 
+pub(crate) fn json_with_report(contract: &ImageContract, events: &[RuntimeEvent], completeness: Completeness) -> Result<(String, TraceProjectionReport), RuntimeError> {
+    let result = serialize(contract, events, completeness)?;
+    parse(contract, &result.0)?;
+    Ok(result)
+}
+
 pub fn to_ir_trace_v2_json(recording: &Recording) -> Result<String, RuntimeError> {
-    let text = serialize(recording)?;
-    parse(&recording.contract, &text)?;
-    Ok(text)
+    json_with_report(&recording.contract, &recording.events, recording.completeness).map(|(text, _)| text)
 }
 
 pub fn to_ir_trace_v2(recording: &Recording) -> Result<Trace, RuntimeError> {
-    parse(&recording.contract, &serialize(recording)?)
+    let (text, _) = serialize(&recording.contract, &recording.events, recording.completeness)?;
+    parse(&recording.contract, &text)
 }
 
 #[cfg(test)]

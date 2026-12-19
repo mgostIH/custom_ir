@@ -93,6 +93,61 @@ fn checkpoints_preserve_in_flight_ssa_without_rewinding_epochs() {
 }
 
 #[test]
+fn rejected_checkpoint_preserves_execution_and_leaves_capacity_available() {
+    let body = program(vec![], Term::Return(vec![]));
+    let mut seed = initial(ENTRY);
+    let bytes = 8192;
+    seed.mem.insert(DATA, vec![0x42; bytes], true).expect("data mapping");
+    let limit = CheckpointBudget { max_checkpoints: 1, max_total_bytes: bytes };
+    let mut machine = IrEvalMachine::new(contract(), &body, seed).expect("machine").with_checkpoint_budget(limit);
+    let query = StateQuery { regs: vec![RAX], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: bytes as u64 })] };
+    let before = machine.snapshot(&query).expect("before");
+    let Err(RuntimeError::CheckpointBudgetExceeded {
+        limit_checkpoints: 1, limit_bytes, active_checkpoints: 0, active_bytes: 0, requested_bytes,
+    }) = machine.checkpoint() else { panic!("expected byte budget rejection"); };
+    assert_eq!(limit_bytes, bytes as u64);
+    assert!(requested_bytes > bytes as u64);
+    let after = machine.snapshot(&query).expect("after");
+    assert_eq!(after, PartialState { epoch: Epoch(before.epoch.0 + 1), ..before.clone() });
+
+    let mut machine = machine.with_checkpoint_budget(CheckpointBudget { max_total_bytes: requested_bytes.try_into().expect("local byte count"), ..limit });
+    let checkpoint = machine.checkpoint().expect("rejected checkpoint consumed no space");
+    assert!(matches!(machine.checkpoint(), Err(RuntimeError::CheckpointBudgetExceeded { active_checkpoints: 1, active_bytes, .. }) if active_bytes == requested_bytes));
+    machine = machine.with_checkpoint_budget(limit);
+    machine.apply(&StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, 3))].into(), mem: vec![(DATA, vec![0xff])] }).expect("mutate");
+    machine.restore(checkpoint).expect("tightening the budget preserves saved state");
+    let restored = machine.snapshot(&query).expect("restored");
+    assert_eq!(restored.mem, before.mem);
+    assert_eq!(restored.regs, before.regs);
+    machine.release_checkpoint(checkpoint).expect("release");
+    assert!(matches!(machine.checkpoint(), Err(RuntimeError::CheckpointBudgetExceeded { active_checkpoints: 0, active_bytes: 0, .. })));
+}
+
+#[test]
+fn checkpoint_byte_limit_charges_preallocated_ssa_bucket_growth() {
+    let bucket_bytes = 8192 * size_of::<(ValueId, Bits)>();
+    let budget = CheckpointBudget { max_checkpoints: 1, max_total_bytes: bucket_bytes };
+    for bindings in [3584, 3585] {
+        let insts = (0..bindings).map(|id| Inst {
+            op: Op::ReadReg(RAX, Width::B64),
+            results: vec![Binding { id: ValueId(id), width: Width::B64 }],
+            args: vec![],
+        }).collect();
+        let body = program(insts, Term::Return(vec![]));
+        let mut machine = IrEvalMachine::new(contract(), &body, initial(ENTRY)).expect("machine").with_checkpoint_budget(budget);
+        // Only one value is bound, but the live frame reserves the whole table.
+        assert_eq!(machine.run(RunUntil::Steps(1)).expect("start frame").steps, 1);
+        let result = machine.checkpoint();
+        if bindings == 3584 {
+            machine.release_checkpoint(result.expect("4096 buckets fit")).expect("release");
+        } else {
+            assert!(matches!(result, Err(RuntimeError::CheckpointBudgetExceeded { active_checkpoints: 0, requested_bytes, .. })
+                if requested_bytes >= (bucket_bytes + 8192) as u64));
+        }
+    }
+}
+
+#[test]
 fn hole_is_reported_for_a_crossing_load_and_store_before_any_write() {
     let access = Access { width: Width::B64, endian: Endian::Little, align: 1 };
     let load = Inst { op: Op::ReadMem(access), results: vec![Binding { id: ValueId(0), width: Width::B64 }], args: vec![n(Width::B64, DATA)] };

@@ -171,6 +171,15 @@ impl OptionalRequest {
     }
 }
 
+fn dispatch_reversible<M: ReversibleMachine>(machine: &mut M, request: OptionalRequest) -> Result<Message, RuntimeError> {
+    match request {
+        OptionalRequest::Apply(_) => Err(RuntimeError::UnsupportedCapability(Capability::Mutate)),
+        OptionalRequest::Checkpoint => machine.checkpoint().map(Message::CheckpointResponse),
+        OptionalRequest::Restore(id) => machine.restore(id).map(|()| Message::RestoreResponse),
+        OptionalRequest::Release(id) => machine.release_checkpoint(id).map(|()| Message::ReleaseCheckpointResponse),
+    }
+}
+
 /// Dispatch one stream to a typed machine until EOF.
 pub fn serve<R: Read, W: Write, M: MutableMachine + ReversibleMachine>(reader: R, writer: W, machine: &mut M, caps: Capabilities) -> Result<(), RuntimeError> {
     serve_with_limits(reader, writer, machine, caps, ServerLimits::default())
@@ -179,9 +188,7 @@ pub fn serve<R: Read, W: Write, M: MutableMachine + ReversibleMachine>(reader: R
 pub fn serve_with_limits<R: Read, W: Write, M: MutableMachine + ReversibleMachine>(reader: R, writer: W, machine: &mut M, caps: Capabilities, limits: ServerLimits) -> Result<(), RuntimeError> {
     serve_inner(reader, writer, machine, caps, limits, |m, request| match request {
         OptionalRequest::Apply(delta) => m.apply(&delta).map(|()| Message::ApplyResponse),
-        OptionalRequest::Checkpoint => m.checkpoint().map(Message::CheckpointResponse),
-        OptionalRequest::Restore(id) => m.restore(id).map(|()| Message::RestoreResponse),
-        OptionalRequest::Release(id) => m.release_checkpoint(id).map(|()| Message::ReleaseCheckpointResponse),
+        request @ (OptionalRequest::Checkpoint | OptionalRequest::Restore(_) | OptionalRequest::Release(_)) => dispatch_reversible(m, request),
     })
 }
 
@@ -197,6 +204,16 @@ pub fn serve_mutable<R: Read, W: Write, M: MutableMachine>(
         OptionalRequest::Checkpoint | OptionalRequest::Restore(_) | OptionalRequest::Release(_) =>
             Err(RuntimeError::UnsupportedCapability(Capability::Reversible)),
     })
+}
+
+/// Serve a reversible backend without advertising or implementing mutation.
+pub fn serve_reversible<R: Read, W: Write, M: ReversibleMachine>(
+    reader: R, writer: W, machine: &mut M, caps: Capabilities, limits: ServerLimits,
+) -> Result<(), RuntimeError> {
+    if caps.supports(Capability::Mutate) {
+        return Err(RuntimeError::UnsupportedCapability(Capability::Mutate));
+    }
+    serve_inner(reader, writer, machine, caps, limits, dispatch_reversible)
 }
 
 /// Expose an observable backend without requiring mutation or checkpoint implementations.
