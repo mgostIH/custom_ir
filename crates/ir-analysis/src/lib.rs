@@ -36,21 +36,16 @@ pub mod region;
 pub mod slice;
 pub mod solve;
 pub mod stride;
-pub mod strided;
 pub mod specialization;
 pub mod timing;
 pub mod value;
 pub mod view;
-pub use body::{AnalyzedBody, AnalyzedModule, BodyError, BodyId, CanonicalBody, CanonicalMap};
+pub use body::{AnalysisContext, AnalyzedBody, AnalyzedModule, BodyError, BodyId, BodyView, CanonicalBody, CanonicalMap};
 pub use error::{AnalysisBudget, AnalysisError};
 pub use literal::ImmutableLiteral;
 pub use model::{
     AccessKind, Claim, ConstantAccess, Direction, Field, Graph, Inferred, Node, Origin, Strength,
     StridedAccess, Tag, Witnesses,
-};
-pub use strided::{
-    AccessProvenance, AxisExtent, IndexArithmetic, MemoryAccessKind, MemoryObservation,
-    StridedAxis, StridedLayout,
 };
 
 /// A code address in serialized evidence: context, then program counter.

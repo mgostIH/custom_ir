@@ -2,15 +2,16 @@
 mod calls;
 mod cfg;
 mod facts;
-mod ir;
 mod mechanics;
 mod predicate;
 mod render;
 
-pub use ir::{
-    AddressView, EffectAvailability, EffectAvailabilityOwned, ElisionReason, Located,
-    PseudoExpr, PseudoExprKind, PseudoFunction, PseudoStmt, build_pseudo_function,
-};
+#[derive(Clone, Copy, Debug)]
+pub enum EffectAvailability<'a> {
+    Available(&'a Effects),
+    NotNeeded,
+    Unavailable(&'a str),
+}
 
 use crate::{brief::indexed, dossier::{Input, ReadonlyContract}};
 use ir_analysis::effects::{self, Effects};
@@ -193,7 +194,7 @@ impl EffectRun {
         match self {
             Self::Available(effects) => EffectAvailability::Available(&effects[&entry]),
             Self::NotNeeded => EffectAvailability::NotNeeded,
-            Self::Unavailable(error) => EffectAvailability::Unavailable(error.clone()),
+            Self::Unavailable(error) => EffectAvailability::Unavailable(error.as_str()),
         }
     }
 }
@@ -437,10 +438,6 @@ fn failed_effects_keep_call_preparation_and_report_the_error() -> Result<(), Box
         input.supplements.residual_entry = detached;
         assert!(matches!(EffectRun::compute(&input, opts.strict).at(entry),
             EffectAvailability::Unavailable(message) if message == error));
-        let function = build_pseudo_function(&input, entry, &opts);
-        assert_eq!(function.effect_availability, EffectAvailabilityOwned::Unavailable(error.to_owned()));
-        assert_eq!(function.to_json()["effect_availability"], serde_json::json!({"kind": "unavailable", "error": error}));
-        assert!(function.format_text().contains(&format!("// effects unavailable: {error}")));
         let text = render_pseudo_to_string(&input, &opts, None)?;
         assert!(text.contains(&format!("// effects unavailable: {error}")), "{text}");
         assert!(text.contains("write_reg[0, bv32] 7:bv32"), "{text}");
@@ -448,8 +445,6 @@ fn failed_effects_keep_call_preparation_and_report_the_error() -> Result<(), Box
     }
     input.abi = &arch_gba::AAPCS;
     input.supplements.residual_entry = None;
-    let function = build_pseudo_function(&input, entry, &opts);
-    assert_eq!(function.effect_availability, EffectAvailabilityOwned::Available);
-    assert!(!function.format_text().contains("effects unavailable"));
+    assert!(matches!(EffectRun::compute(&input, opts.strict).at(entry), EffectAvailability::Available(_)));
     Ok(())
 }

@@ -268,13 +268,13 @@ impl Index {
                 } else { open_breakdown::write(self, options.witnesses.cap(5), options.json, &mut out) }
             }
             "--explain-unknown" => {
-                let functions = names.indexed_functions();
+                let functions = names.callee_view();
                 let target = self.select_function(&names, required()?, functions)?;
-                let focus = functions.get(&target).ok_or_else(|| format!("no indexed body for {target}"))?;
+                let focus = functions.get(target).ok_or_else(|| format!("no indexed body for {target}"))?;
                 unknown::explain(&names, focus, options.json, &mut out)
             }
             "--indirect-sites" => {
-                let focus = arg.map(|s| self.select_function(&names, s, names.indexed_functions())).transpose()?;
+                let focus = arg.map(|s| self.select_function(&names, s, names.callee_view())).transpose()?;
                 self.indirect_sites(&names, focus, options.witnesses, options.trace, &mut out)
             }
             "--indirect-tables" => {
@@ -330,7 +330,7 @@ impl Index {
     pub(crate) fn select_entry_for_presentation(&self, value: &str, overlay: Option<&Overlay>) -> Result<Pc, String> {
         let mut names = self.query_names(None, None);
         names.sidecar = overlay;
-        self.select_function(&names, value, names.indexed_functions())
+        self.select_function(&names, value, names.callee_view())
     }
 
     fn aliases(&self) -> impl Iterator<Item = (&str, Pc)> {
@@ -353,7 +353,7 @@ impl Index {
             NameTier::Scoped => scoped.as_ref().is_some_and(|path| symbol::matches(s, path)),
             NameTier::Substring => s.contains(name),
         };
-        names.indexed_functions().values().filter(|f| hit(&f.name)).map(|f| f.entry)
+        names.callee_view().values().filter(|f| hit(&f.name)).map(|f| f.entry)
             .chain(names.function_entries().filter(|&pc| names.function(pc).is_some_and(hit)))
             .chain(names.sidecar.into_iter().flat_map(|o| &o.functions).filter_map(|(key, note)| {
                 note.name.as_deref().is_some_and(hit).then(|| overlay::parse_pc(key)).flatten()
@@ -363,10 +363,10 @@ impl Index {
             .collect()
     }
 
-    fn select_function(&self, names: &Names<'_>, value: &str, functions: &BTreeMap<Pc, &FunctionSummary>) -> Result<Pc, String> {
+    fn select_function(&self, names: &Names<'_>, value: &str, functions: CalleeView<'_, '_>) -> Result<Pc, String> {
         let imports = || self.objects.iter().filter_map(|o| Some((o.import_entry()?, o.name.as_str())));
         let addresses = |addr| {
-            functions.keys().copied()
+            functions.keys()
                 .chain(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)))
                 .chain(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()))
                 .chain(names.function_entries())
@@ -375,10 +375,10 @@ impl Index {
                 .chain(imports().map(|(pc, _)| pc))
                 .filter(|pc| pc.1 == addr).collect()
         };
-        let material = |pc| functions.contains_key(&pc) || self.presentation_symbols().any(|(_, entry)| entry == pc)
+        let material = |pc| functions.contains_key(pc) || self.presentation_symbols().any(|(_, entry)| entry == pc)
             || names.function_entries().any(|entry| entry == pc) || names.sidecar.is_some_and(|o| o.function(pc).is_some());
         select_entry(self, value, |name, tier| self.matching_functions(names, name, tier), addresses, material, |pc| {
-            FnName(names, functions.get(&pc).copied(), pc).to_string()
+            FnName(names, functions.get(pc), pc).to_string()
         })
     }
 
@@ -441,7 +441,7 @@ impl Index {
                     if omitted > 0 { writeln!(out, "  {omitted} more observed witnesses")?; }
                 }
                 for writer in site.evidence.writers.iter().take(opts.limit()) {
-                    let writer_name = FnName(names, names.indexed_functions().get(&writer.function).copied(), writer.function);
+                    let writer_name = FnName(names, names.callee_view().get(writer.function), writer.function);
                     let at = writer.source.map_or_else(|| "no_pc".to_owned(), |pc| pc.to_string());
                     // A slot witness's store put the table's address in an object; the
                     // candidate was read from the slot, not written there.
@@ -479,13 +479,13 @@ impl Index {
     }
 
     fn query_calls(&self, names: &Names<'_>, option: &str, value: &str, include_local: bool, out: &mut impl Write) -> io::Result<()> {
-        let functions = names.indexed_functions();
+        let functions = names.callee_view();
         let target = self.select_function(names, value, functions).map_err(io::Error::other)?;
         let label = |pc| {
-            let name = functions.get(&pc).map(|f| f.name.as_str());
+            let name = functions.get(pc).map(|f| f.name.as_str());
             names.target(name, pc, name.is_none() && names.linked_entry(pc))
         };
-        let focus = functions.get(&target).copied();
+        let focus = functions.get(target);
         if option == "--callers" {
             writeln!(out, "Callers of {}", label(target))?;
             let mut found = false;
@@ -501,18 +501,18 @@ impl Index {
                 }
             }
             let mut indirect: Vec<_> = functions.values()
-                .flat_map(|function| function.calls.iter().filter(|e| e.target == target && is_indirect(e)).map(move |e| (*function, e)))
+                .flat_map(|function| function.calls.iter().filter(|e| e.target == target && is_indirect(e)).map(move |e| (function, e)))
                 .collect();
             indirect.sort_unstable_by_key(|&(caller, edge)| (proved_indirect(edge), caller.entry, edge.source));
             found |= !indirect.is_empty();
             for (caller, edge) in indirect {
                 write!(out, "  {} via {}", label(caller.entry), edge_label(edge))?;
-                write_conditional_edge_abi(caller, edge, out)?;
+                write_conditional_edge_abi(&caller, edge, out)?;
                 if let Some(base) = edge.location {
                     write!(out, " from {}", names.address(base, edge.kind == EdgeKind::IndirectLinked))?;
                 }
-                writeln!(out, " at {}{}{}{}", edge.source, if edge_declared(caller, edge) { DECLARED_MARK } else { "" },
-                    if edge_proved_receipt(caller, edge) { PROVED_RECEIPT_MARK } else { "" },
+                writeln!(out, " at {}{}{}{}", edge.source, if edge_declared(&caller, edge) { DECLARED_MARK } else { "" },
+                    if edge_proved_receipt(&caller, edge) { PROVED_RECEIPT_MARK } else { "" },
                     names.site_label(caller.entry, Some(edge.source)))?;
             }
             for function in functions.values() {
@@ -564,7 +564,7 @@ impl Index {
                 let category = if call { "" } else { " (not a call)" };
                 write!(out, "{}", edge_label(edge))?;
                 write_conditional_edge_abi(focus, edge, out)?;
-                let name = functions.get(&edge.target).map(|f| f.name.as_str());
+                let name = functions.get(edge.target).map(|f| f.name.as_str());
                 write!(out, "{category} -> {} at {}", names.target(name, edge.target, edge.kind == EdgeKind::IndirectLinked), edge.source)?;
                 if call {
                     write!(out, " continuation-reads={}", Reads(names, &edge.reads))?;
@@ -576,7 +576,7 @@ impl Index {
             for site in unsourced {
                 let linked: BTreeSet<_> = crate::display::linked_targets(site, &[], names.linked_tables).collect();
                 for &target in &site.targets {
-                    let name = functions.get(&target).map(|f| f.name.as_str());
+                    let name = functions.get(target).map(|f| f.name.as_str());
                     write!(out, "  {} -> {}", UnsourcedCall(site), names.target(name, target, linked.contains(&target)))?;
                     write_unsourced_call_location(out, names, site)?;
                 }
@@ -1325,6 +1325,10 @@ impl<'a> Names<'a> {
         self.indexed.get_or_init(|| self.functions.iter().map(|f| (f.entry, f)).collect())
     }
 
+    pub(crate) fn callee_view(&self) -> CalleeView<'_, 'a> {
+        CalleeView::new(self.indexed_functions())
+    }
+
     fn function(&self, entry: Pc) -> Option<&'a str> {
         self.project.and_then(|p| p.function_name(entry.into()))
             .or_else(|| self.stored.function_entry_name(entry))
@@ -1605,8 +1609,8 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
     }
     let caller = FnName(names, Some(function), function.entry);
     if let Some(delegated) = site.via_call {
-        let functions = names.indexed_functions();
-        let label = |pc| FnName(names, functions.get(&pc).copied(), pc);
+        let functions = names.callee_view();
+        let label = |pc| FnName(names, functions.get(pc), pc);
         write!(out, " via_call caller={caller} callee={}", label(delegated.callee))?;
         write!(out, " (caller block {}; call witness={})", delegated.block, Source(a.source))?;
         let (block, op) = delegated.leaf_site;

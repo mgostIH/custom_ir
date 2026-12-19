@@ -491,7 +491,7 @@ impl Index {
         let needle = pattern.to_lowercase();
         let rtti_truncated = self.header.semantic_contract.assumptions.rtti_catalog_truncated;
         let hit = |name: &str| name.to_lowercase().contains(&needle);
-        let functions = names.indexed_functions();
+        let functions = names.callee_view();
         let mut entries = BTreeMap::new();
         let search = |name: &str| {
             let alias = super::symbol::qualified(name).map(|name| name.join("::"));
@@ -549,7 +549,7 @@ impl Index {
         });
         if json {
             let functions: Vec<_> = entries.iter().map(|(&pc, (name, alias))| {
-                let f = functions.get(&pc).copied();
+                let f = functions.get(pc);
                 let display = super::FunctionLabel(names, f.map(|f| f.name.as_str()).or(*name), pc);
                 let mut row = serde_json::json!({
                     "id": pc.to_string(), "display": display.to_string(), "entry": pc,
@@ -577,7 +577,7 @@ impl Index {
             entries.len(), objects.len() + overlay_objects.clone().count())?;
         if rtti_truncated { writeln!(out, "  {}", crate::whole::rtti::TRUNCATED_NOTE)?; }
         for (pc, (name, alias)) in entries {
-            let f = functions.get(&pc).copied();
+            let f = functions.get(pc);
             let indexed = f.map(|f| f.name.as_str());
             write!(out, "  function {}", super::FunctionLabel(names, indexed.or(name), pc))?;
             if let Some(name) = name.filter(|name| indexed.is_some() && Some(*name) != indexed) {
@@ -606,17 +606,17 @@ impl Index {
     /// The stored row of one function as one JSON object, with the schema
     /// version of the snapshot it was read from (zero: built in memory).
     pub(super) fn function_json(&self, names: &Names<'_>, target: &str, out: &mut impl Write) -> io::Result<()> {
-        let functions = names.indexed_functions();
+        let functions = names.callee_view();
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
         if let Some(overlay) = names.sidecar {
-            let f = functions.get(&entry).copied().ok_or_else(|| io::Error::other(format!("{entry}: no indexed body")))?;
+            let f = functions.get(entry).ok_or_else(|| io::Error::other(format!("{entry}: no indexed body")))?;
             let notes: Vec<_> = overlay.sites_for(entry).collect();
             let row = serde_json::json!({ "version": self.version, "function": f, "overlay": overlay.function(entry),
                 "overlay_sites": notes });
             serde_json::to_writer_pretty(&mut *out, &row).map_err(io::Error::other)?;
             return writeln!(out);
         }
-        self.render_function_json(entry, functions.get(&entry).copied(), out)
+        self.render_function_json(entry, functions.get(entry), out)
     }
 
     pub(super) fn render_function_json(&self, entry: Pc, f: Option<&FunctionSummary>, out: &mut impl Write) -> io::Result<()> {
@@ -628,13 +628,13 @@ impl Index {
 
     /// Everything the snapshot records for one function, without relifting.
     pub(super) fn describe_function(&self, names: &Names<'_>, target: &str, out: &mut impl Write) -> io::Result<()> {
-        let functions = names.indexed_functions();
+        let functions = names.callee_view();
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
-        let Some(f) = functions.get(&entry).copied() else {
+        let Some(f) = functions.get(entry) else {
             let called = self.functions.iter().any(|g| g.calls.iter().any(|edge| edge.target == entry && is_call(edge)));
             return Self::render_missing_function(names, entry, called, names.linked_entry(entry), out);
         };
-        self.render_function(names, f, |pc| functions.get(&pc).map(|f| f.name.as_str()), out)
+        self.render_function(names, f, |pc| functions.get(pc).map(|f| f.name.as_str()), out)
     }
 
     pub(super) fn render_missing_function(

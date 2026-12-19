@@ -276,7 +276,7 @@ impl<'a> Lookup<'a, '_> {
         let exact = self.index.matching_functions(self.names, value, super::NameTier::Exact);
         if exact.len() == 1 { return Ok(*exact.first().expect("unique match")); }
         if !exact.is_empty() { return Err(format!("ambiguous function {value:?}: qualify with @PC/context")); }
-        self.index.select_function(self.names, value, self.names.indexed_functions())
+        self.index.select_function(self.names, value, self.names.callee_view())
     }
 
     fn resolve(&self, name: &str) -> Result<Subject, String> {
@@ -299,7 +299,7 @@ impl<'a> Lookup<'a, '_> {
             && !self.atlas.rows.keys().chain(self.atlas.incoming.keys()).any(|pc| pc.1 == at) {
             return Ok(Subject::Object(Selector::Address(at)));
         }
-        self.index.select_function(self.names, name, self.names.indexed_functions()).map(Subject::Function)
+        self.index.select_function(self.names, name, self.names.callee_view()).map(Subject::Function)
     }
 
     fn subject(&self, value: &str, offset: Option<i128>, direction: Direction) -> Result<View, String> {

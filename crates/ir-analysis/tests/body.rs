@@ -74,9 +74,9 @@ fn rejects_invalid_ir_and_provenance_sites() -> TestResult {
 fn canonical_map_validates_both_endpoints_and_its_owner() -> TestResult {
     let function = parse(IR)?;
     let body = CanonicalBody::new(A, function.clone(), Provenance::new())?;
-    assert_eq!(body.canonical_map().get(FIRST), Some(FIRST));
-    assert_eq!(body.canonical_map().get(SECOND), Some(SECOND));
-    assert_eq!(body.canonical_map().get(ALIEN), None);
+    assert_eq!(body.canonical_value(FIRST), Some(FIRST));
+    assert_eq!(body.canonical_value(SECOND), Some(SECOND));
+    assert_eq!(body.canonical_value(ALIEN), None);
 
     for (pairs, invalid) in [
         (vec![(ALIEN, SECOND)], ALIEN),

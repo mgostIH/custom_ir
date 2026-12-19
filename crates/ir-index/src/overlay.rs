@@ -272,6 +272,14 @@ impl Key {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverlayEntry<'a> {
+    Function(&'a FunctionNote),
+    StructField(&'a StructField),
+    Global(&'a GlobalNote),
+    Param(&'a str),
+}
+
 impl Overlay {
     pub fn new(image_sha1: &str) -> Result<Self, String> {
         if !crate::is_sha1(image_sha1) { return Err("overlay image_sha1 must be 40 hexadecimal digits".into()); }
@@ -295,25 +303,60 @@ impl Overlay {
         Ok(())
     }
 
+    pub fn lookup(&self, key: &OverlayKey) -> Option<OverlayEntry<'_>> {
+        match key {
+            OverlayKey::Function(pc) => Key::lookup(&self.functions, pc_key(*pc)).map(OverlayEntry::Function),
+            OverlayKey::StructField { type_name, offset } => self
+                .structs
+                .get(type_name)?
+                .fields
+                .iter()
+                .find(|field| field.offset == *offset)
+                .map(OverlayEntry::StructField),
+            OverlayKey::Global(address) => {
+                Key::lookup(&self.globals, format_args!("{:#x}", address.get())).map(OverlayEntry::Global)
+            }
+            OverlayKey::Param { func, name } => Key::lookup(&self.functions, pc_key(*func))?
+                .param_names
+                .get(name)
+                .map(String::as_str)
+                .map(OverlayEntry::Param),
+        }
+    }
+
     pub fn function(&self, entry: Pc) -> Option<&FunctionNote> { self.function_note_for(entry) }
 
     pub fn global(&self, address: u64) -> Option<&GlobalNote> { Key::lookup(&self.globals, format_args!("{address:#x}")) }
 
     pub fn function_note_for(&self, entry: Pc) -> Option<&FunctionNote> {
-        Key::lookup(&self.functions, pc_key(entry))
+        match self.lookup(&OverlayKey::Function(entry))? {
+            OverlayEntry::Function(note) => Some(note),
+            _ => None,
+        }
     }
 
     pub fn global_note_for(&self, address: StaticVa) -> Option<&GlobalNote> {
-        self.global(address.get())
+        match self.lookup(&OverlayKey::Global(address))? {
+            OverlayEntry::Global(note) => Some(note),
+            _ => None,
+        }
     }
 
     /// The first field at this offset in canonical (offset, name) order.
     pub fn struct_field_for(&self, type_name: &str, offset: i64) -> Option<&StructField> {
-        self.structs.get(type_name)?.fields.iter().find(|field| field.offset == offset)
+        let key = OverlayKey::StructField { type_name: type_name.to_owned(), offset };
+        match self.lookup(&key)? {
+            OverlayEntry::StructField(field) => Some(field),
+            _ => None,
+        }
     }
 
     pub fn param_name_for(&self, func: Pc, name: &str) -> Option<&str> {
-        self.function_note_for(func)?.param_names.get(name).map(String::as_str)
+        let key = OverlayKey::Param { func, name: name.to_owned() };
+        match self.lookup(&key)? {
+            OverlayEntry::Param(label) => Some(label),
+            _ => None,
+        }
     }
 
     pub fn site(&self, entry: Pc, source: Pc) -> Option<&SiteNote> { Key::lookup(&self.site_notes, site_key(entry, source)) }

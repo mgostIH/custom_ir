@@ -12,7 +12,7 @@ use crate::{
     timing::{KernelPhases, Timer},
 };
 use arch_common::Abi;
-use ir_core::{ast::{BlockId, Function, Op, RegId, Term, TrapReason, Width}, provenance::{Address, Provenance}, verified::VerifiedFunction};
+use ir_core::{ast::{BlockId, Function, Op, RegId, Term, TrapReason, Width}, provenance::{Address, Provenance}};
 use ir_passes::ReadOnlyImage;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -467,34 +467,21 @@ struct Context<'a> {
     footprint_only: bool,
 }
 
-/// Borrow either legacy inputs or the already verified, provenance-bound bodies.
+/// Borrow already verified, provenance-bound canonical bodies.
 #[derive(Clone, Copy)]
-pub(crate) enum Bodies<'a> {
-    Legacy(&'a BTreeMap<Address, Function>, &'a BTreeMap<Address, Provenance>),
-    Canonical(&'a BTreeMap<Address, CanonicalBody>),
-}
+pub(crate) struct Bodies<'a>(&'a BTreeMap<Address, CanonicalBody>);
 
 impl<'a> Bodies<'a> {
     pub(crate) fn iter(self) -> impl Iterator<Item = (&'a Address, &'a Function)> {
-        let (legacy, canonical) = match self {
-            Self::Legacy(fs, _) => (fs.iter(), Default::default()),
-            Self::Canonical(bodies) => (Default::default(), bodies.iter()),
-        };
-        legacy.chain(canonical.map(|(addr, body)| (addr, body.function())))
+        self.0.iter().map(|(addr, body)| (addr, body.function()))
     }
 
     pub(crate) fn get(self, addr: &Address) -> Option<&'a Function> {
-        match self {
-            Self::Legacy(fs, _) => fs.get(addr),
-            Self::Canonical(bodies) => bodies.get(addr).map(CanonicalBody::function),
-        }
+        self.0.get(addr).map(CanonicalBody::function)
     }
 
     fn provenance(self, addr: &Address) -> Option<&'a Provenance> {
-        match self {
-            Self::Legacy(_, provenance) => provenance.get(addr),
-            Self::Canonical(bodies) => bodies.get(addr).map(CanonicalBody::provenance),
-        }
+        self.0.get(addr).map(CanonicalBody::provenance)
     }
 }
 
@@ -506,6 +493,22 @@ impl std::ops::Index<&Address> for Bodies<'_> {
     }
 }
 
+fn to_canonical_bodies(
+    fs: &BTreeMap<Address, Function>,
+    provenance: &BTreeMap<Address, Provenance>,
+) -> Result<BTreeMap<Address, CanonicalBody>, AnalysisError> {
+    let mut out = BTreeMap::new();
+    for (&addr, f) in fs {
+        let prov = provenance.get(&addr).cloned().unwrap_or_default();
+        let body = CanonicalBody::new(addr, f.clone(), prov).map_err(|err| match err {
+            crate::BodyError::Verify(v) => AnalysisError::Verification(v),
+            other => AnalysisError::Internal(other.to_string()),
+        })?;
+        out.insert(addr, body);
+    }
+    Ok(out)
+}
+
 /// Analyze raw functions, retaining verification and budget failures as typed errors.
 pub fn analyze_with_error(
     fs: &BTreeMap<Address, Function>,
@@ -515,7 +518,8 @@ pub fn analyze_with_error(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, AnalysisError> {
-    analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, frame_contract, image, Context::default())
+    let bodies = to_canonical_bodies(fs, provenance)?;
+    analyze_canonical(&bodies, abi, limit, frame_contract, image)
 }
 
 pub(super) fn analyze_canonical(
@@ -525,7 +529,7 @@ pub(super) fn analyze_canonical(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, AnalysisError> {
-    analyze_impl(Bodies::Canonical(bodies), abi, limit, frame_contract, image, Context::default())
+    analyze_impl(Bodies(bodies), abi, limit, frame_contract, image, Context::default())
 }
 
 pub(super) fn analyze_for_report(
@@ -537,9 +541,10 @@ pub(super) fn analyze_for_report(
     image: Option<&ReadOnlyImage<'_>>,
     bound: Option<&BoundSummaries>,
 ) -> Result<(Analysis, AnalysisTimes), AnalysisError> {
+    let bodies = to_canonical_bodies(fs, provenance)?;
     let mut times = AnalysisTimes::default();
     let context = Context { bound, times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
-    let analysis = analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, frame, image, context)?;
+    let analysis = analyze_impl(Bodies(&bodies), abi, limit, frame, image, context)?;
     Ok((analysis, times))
 }
 
@@ -552,8 +557,9 @@ pub fn analyze_stateful(
     image: Option<&ReadOnlyImage<'_>>,
     bound: &BoundSummaries,
 ) -> Result<Analysis, AnalysisError> {
+    let bodies = to_canonical_bodies(fs, provenance)?;
     let context = Context { bound: Some(bound), ..Context::default() };
-    analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, frame_contract, image, context)
+    analyze_impl(Bodies(&bodies), abi, limit, frame_contract, image, context)
 }
 
 fn stateful_scheme(
@@ -633,7 +639,8 @@ pub fn analyze_region(
         omit_local_fields: false,
         footprint_only: region.footprint_only,
     };
-    analyze_impl(Bodies::Legacy(fs, provenance), abi, limit, region.frame_contract, image, context)
+    let bodies = to_canonical_bodies(fs, provenance)?;
+    analyze_impl(Bodies(&bodies), abi, limit, region.frame_contract, image, context)
 }
 
 fn supplement_return(frame: &mut frame::Frame, id: BlockId, ret: frame::MachineReturn) {
@@ -664,11 +671,6 @@ fn analyze_impl(
     Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks, omit_local_fields, footprint_only }: Context<'_>,
 ) -> Result<Analysis, AnalysisError> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
-    if let Bodies::Legacy(functions, _) = fs {
-        for f in functions.values() {
-            VerifiedFunction::verify(f).map_err(AnalysisError::Verification)?;
-        }
-    }
     let mut stateful = match bound {
         Some(bound) => state::prepare(fs, abi, frame_contract, bound),
         None => state::Sites::new(),

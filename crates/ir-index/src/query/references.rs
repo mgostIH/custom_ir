@@ -217,7 +217,7 @@ impl Index {
     }
 
     pub(super) fn xrefs(&self, names: &Names<'_>, value: &str, json: bool, witnesses: super::WitnessOptions, out: &mut impl Write) -> io::Result<()> {
-        let functions = names.indexed_functions();
+        let functions = names.callee_view();
         let named = self.resolve_named_global(names, value).map_err(io::Error::other)?;
         let exact_function = !value.starts_with("0x") && !value.starts_with("0X")
             && !value.starts_with(|c: char| c.is_ascii_digit())
@@ -235,7 +235,7 @@ impl Index {
         let known_address = named.is_some() || target.is_some() || self.known_reference_address(names, addr);
         let truncated_functions = functions.values().filter(|f| f.data_refs_truncated).count();
         let call_args_truncated_functions = functions.values().filter(|f| f.call_args_truncated).count();
-        let rows = functions.values().flat_map(|&f| {
+        let rows = functions.values().flat_map(|f| {
             let arguments = known_address.then(|| arguments(f, addr)).into_iter().flatten();
             let targets = f.calls.iter().filter_map(|edge| {
                 if edge.target.1 != addr || target.is_some_and(|pc| pc != edge.target) { return None; }
@@ -313,9 +313,9 @@ impl Index {
     }
 
     pub(super) fn refs_from(&self, names: &Names<'_>, value: &str, json: bool, out: &mut impl Write) -> io::Result<()> {
-        let functions = names.indexed_functions();
+        let functions = names.callee_view();
         let pc = self.select_function(names, value, functions).map_err(io::Error::other)?;
-        let f = functions.get(&pc).ok_or_else(|| io::Error::other(format!("no indexed body for {pc}")))?;
+        let f = functions.get(pc).ok_or_else(|| io::Error::other(format!("no indexed body for {pc}")))?;
         let mut refs = BTreeMap::<u64, BTreeSet<Reference>>::new();
         for reference in accesses(f, None).chain(operands(f)) {
             refs.entry(reference.addr).or_default().insert(reference);
@@ -353,7 +353,7 @@ impl Index {
     }
 
     pub(super) fn call_sites(&self, names: &Names<'_>, value: &str, json: bool, out: &mut impl Write) -> io::Result<()> {
-        let functions = names.indexed_functions();
+        let functions = names.callee_view();
         let target = self.select_function(names, value, functions).map_err(io::Error::other)?;
         #[derive(Serialize)]
         struct Row<'a> {
@@ -365,7 +365,7 @@ impl Index {
             #[serde(skip_serializing_if = "Option::is_none")]
             overlay_site: Option<&'a crate::overlay::SiteNote>,
         }
-        let rows = functions.values().flat_map(|&f| {
+        let rows = functions.values().flat_map(|f| {
             let mut selected: Vec<_> = f.calls.iter().filter(|edge| edge.target == target && edge.kind.is_direct()).collect();
             selected.sort_unstable_by_key(|edge| (edge.source, edge.kind));
             selected.into_iter().map(move |edge| Row { caller: f.entry, caller_name: &f.name, call_pc: edge.source,
@@ -381,9 +381,9 @@ impl Index {
             }
             return write_json(out, &result);
         }
-        writeln!(out, "Known direct call sites of {}:", FnName(names, functions.get(&target).copied(), target))?;
+        writeln!(out, "Known direct call sites of {}:", FnName(names, functions.get(target), target))?;
         for row in rows {
-            write!(out, "  {} at {} [{}]", FnName(names, functions.get(&row.caller).copied(), row.caller), row.call_pc, row.kind)?;
+            write!(out, "  {} at {} [{}]", FnName(names, functions.get(row.caller), row.caller), row.call_pc, row.kind)?;
             for arg in row.args {
                 write!(out, " {}=", names.register(arg.register))?;
                 match arg.value {

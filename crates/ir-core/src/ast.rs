@@ -181,18 +181,18 @@ impl Op {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Inst {
     pub results: Vec<Binding>,
     pub op: Op,
     pub args: Vec<Operand>,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Edge {
     pub block: BlockId,
     pub args: Vec<Operand>,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Term {
     Jump(Edge),
     BranchIf {
@@ -237,13 +237,13 @@ impl Term {
     term_visitors!(edges, visit_operands);
     term_visitors!(edges_mut, visit_operands_mut, mut);
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Block {
     pub params: Vec<Binding>,
     pub insts: Vec<Inst>,
     pub term: Term,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Function {
     pub name: String,
     pub params: Vec<Binding>,

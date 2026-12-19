@@ -2,7 +2,7 @@
 //! footprint below one function and the shortest call paths between two.
 //! Nothing is relifted, and only `direct` edges between analyzed bodies are
 //! followed: every other transfer is counted as a boundary, never guessed.
-use super::{FnName, Names, lookup::{flags, write_regular_accesses}};
+use super::{CalleeView, FnName, Names, lookup::{flags, write_regular_accesses}};
 use crate::{Completeness, EdgeKind, FunctionSummary, Index, UnknownCause, display::Count, globals::Form};
 use ir_analysis::effects::CauseSet;
 use ir_analysis::Pc;
@@ -13,17 +13,14 @@ use std::{
 
 /// Default hop bound of `--call-paths`.
 pub(super) const CALL_PATH_DEPTH: usize = 8;
-type Functions<'a> = BTreeMap<Pc, &'a FunctionSummary>;
-
-/// A row whose analysis succeeded: the only kind the walks enter or leave.
-fn analyzed<'a>(functions: &Functions<'a>, pc: Pc) -> Option<&'a FunctionSummary> {
-    functions.get(&pc).copied().filter(|f| f.failure.is_none())
+fn analyzed<'a>(functions: CalleeView<'_, 'a>, pc: Pc) -> Option<&'a FunctionSummary> {
+    functions.get(pc).filter(|f| f.failure.is_none())
 }
 
 /// Proved direct calls of `f` to analyzed bodies, by callee, each with its
 /// ascending call-site PCs. `goal` is also a callee without an analyzed body:
 /// a path may end at a function nothing is known about.
-fn direct_calls(f: &FunctionSummary, functions: &Functions<'_>, goal: Option<Pc>) -> BTreeMap<Pc, BTreeSet<Pc>> {
+fn direct_calls(f: &FunctionSummary, functions: CalleeView<'_, '_>, goal: Option<Pc>) -> BTreeMap<Pc, BTreeSet<Pc>> {
     let mut calls = BTreeMap::<_, BTreeSet<_>>::new();
     for edge in &f.calls {
         let followed = edge.kind == EdgeKind::Direct && analyzed(functions, edge.target).is_some();
@@ -61,7 +58,7 @@ struct Subtree<'a> {
     cut: BTreeSet<Pc>,
 }
 
-fn subtree<'a>(root: &'a FunctionSummary, functions: &Functions<'a>, depth: Option<usize>) -> Subtree<'a> {
+fn subtree<'a>(root: &'a FunctionSummary, functions: CalleeView<'_, 'a>, depth: Option<usize>) -> Subtree<'a> {
     let mut seen = BTreeSet::from([root.entry]);
     let mut pending = VecDeque::from([(root, 0)]);
     let mut result = Subtree { order: Vec::new(), cut: BTreeSet::new() };
@@ -72,7 +69,7 @@ fn subtree<'a>(root: &'a FunctionSummary, functions: &Functions<'a>, depth: Opti
             if depth.is_some_and(|limit| at >= limit) {
                 if !seen.contains(&callee) { result.cut.insert(callee); }
             } else if seen.insert(callee) {
-                pending.push_back((functions[&callee], at + 1));
+                pending.push_back((functions.get(callee).expect("analyzed callee"), at + 1));
             }
         }
     }
@@ -86,11 +83,11 @@ impl Index {
     pub(super) fn transitive_effects(
         &self, names: &Names<'_>, target: &str, depth: Option<usize>, limit: usize, out: &mut impl Write,
     ) -> io::Result<()> {
-        let functions = names.indexed_functions();
+        let functions = names.callee_view();
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
-        let label = |pc| FnName(names, functions.get(&pc).copied(), pc);
+        let label = |pc| FnName(names, functions.get(pc), pc);
         let Some(root) = analyzed(functions, entry) else {
-            return match functions.get(&entry).and_then(|f| f.failure.as_deref()) {
+            return match functions.get(entry).and_then(|f| f.failure.as_deref()) {
                 Some(why) => writeln!(out, "Transitive effects of {}: its analysis failed ({why}); no summary and no call list is proved for it", label(entry)),
                 None => writeln!(out, "Transitive effects of {}: no indexed body", label(entry)),
             };
@@ -231,7 +228,7 @@ impl Index {
             ("read-input", |f| f.effects.read_input),
         ] {
             let sources: Vec<_> = tree.order.iter().filter(|&&(_, f, _)| {
-                has(f) && !direct_calls(f, functions, None).keys().any(|callee| has(functions[callee]))
+                has(f) && !direct_calls(f, functions, None).keys().any(|&callee| has(functions.get(callee).expect("analyzed callee")))
             }).map(|&(pc, ..)| pc).collect();
             if !sources.is_empty() {
                 write!(out, "  {name} enters in {}:", Count(sources.len(), "function"))?;
@@ -314,15 +311,15 @@ impl Index {
     pub(super) fn call_paths(
         &self, names: &Names<'_>, (from, to): (&str, &str), depth: usize, limit: usize, out: &mut impl Write,
     ) -> io::Result<()> {
-        let functions = names.indexed_functions();
+        let functions = names.callee_view();
         let start = self.select_function(names, from, functions).map_err(io::Error::other)?;
         let goal = self.select_function(names, to, functions).map_err(io::Error::other)?;
-        let label = |pc| FnName(names, functions.get(&pc).copied(), pc);
+        let label = |pc| FnName(names, functions.get(pc), pc);
         writeln!(out, "Direct-call paths from {} to {} (proved direct calls only, at most {})", label(start), label(goal), Count(depth, "call"))?;
         if analyzed(functions, start).is_none() {
             return writeln!(out, "  the source has no analyzed body: its calls are unknown");
         }
-        let calls = |pc: Pc| direct_calls(functions[&pc], functions, Some(goal));
+        let calls = |pc: Pc| direct_calls(functions.get(pc).expect("analyzed callee"), functions, Some(goal));
         // Levels of the breadth-first search from the source. The goal is
         // tested on edges, so a path back to the source itself is a cycle; a
         // goal without an analyzed body ends a path and starts none.

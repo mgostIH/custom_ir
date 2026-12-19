@@ -1,26 +1,94 @@
 //! Image identity for inspection and trace matching, not authentication.
+
+/// Incremental SHA-1 hasher for structural digests without buffering inputs.
+#[derive(Clone)]
+pub struct Sha1 {
+    state: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha1 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha1 {
+    pub const fn new() -> Self {
+        Self {
+            state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0],
+            buf: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(bytes.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&bytes[..take]);
+            self.buf_len += take;
+            bytes = &bytes[take..];
+            if self.buf_len == 64 {
+                sha1_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, tail) = bytes.as_chunks::<64>();
+        for block in blocks {
+            sha1_block(&mut self.state, block);
+        }
+        if !tail.is_empty() {
+            self.buf[..tail.len()].copy_from_slice(tail);
+            self.buf_len = tail.len();
+        }
+    }
+
+    pub fn update_u8(&mut self, value: u8) {
+        self.update(&[value]);
+    }
+
+    pub fn update_u32(&mut self, value: u32) {
+        self.update(&value.to_le_bytes());
+    }
+
+    pub fn update_u64(&mut self, value: u64) {
+        self.update(&value.to_le_bytes());
+    }
+
+    pub fn update_bytes(&mut self, bytes: &[u8]) {
+        self.update_u64(bytes.len() as u64);
+        self.update(bytes);
+    }
+
+    pub fn finish(mut self) -> [u8; 20] {
+        self.buf[self.buf_len] = 0x80;
+        if self.buf_len >= 56 {
+            self.buf[self.buf_len + 1..].fill(0);
+            sha1_block(&mut self.state, &self.buf);
+            self.buf.fill(0);
+        } else {
+            self.buf[self.buf_len + 1..56].fill(0);
+        }
+        self.buf[56..].copy_from_slice(&self.total_len.wrapping_mul(8).to_be_bytes());
+        sha1_block(&mut self.state, &self.buf);
+
+        let mut digest = [0; 20];
+        for (out, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *out = word.to_be_bytes();
+        }
+        digest
+    }
+}
+
 /// SHA-1 over exactly the supplied bytes (normalize any container byte order first).
 pub fn image_sha1(bytes: &[u8]) -> [u8; 20] {
-    let mut state = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
-    let (blocks, tail) = bytes.as_chunks::<64>();
-    for block in blocks {
-        sha1_block(&mut state, block);
-    }
-    let mut block = [0; 64];
-    block[..tail.len()].copy_from_slice(tail);
-    block[tail.len()] = 0x80;
-    if tail.len() >= 56 {
-        sha1_block(&mut state, &block);
-        block.fill(0);
-    }
-    block[56..].copy_from_slice(&(bytes.len() as u64).wrapping_mul(8).to_be_bytes());
-    sha1_block(&mut state, &block);
-
-    let mut digest = [0; 20];
-    for (out, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        *out = word.to_be_bytes();
-    }
-    digest
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    hasher.finish()
 }
 
 fn sha1_block(state: &mut [u32; 5], block: &[u8; 64]) {

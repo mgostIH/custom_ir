@@ -20,7 +20,7 @@ impl Site {
     }
 
     fn write(self, names: &Names<'_>, out: &mut impl Write) -> io::Result<()> {
-        let owner = FnName(names, names.indexed_functions().get(&self.owner).copied(), self.owner);
+        let owner = FnName(names, names.callee_view().get(self.owner), self.owner);
         let role = if self.kind == SiteKind::IndirectJump { "jump" } else { "caller" };
         write!(out, "    {role} {owner} at ")?;
         if let Some(pc) = self.source { write!(out, "{pc}")?; } else { write!(out, "no_pc")?; }
@@ -162,7 +162,7 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
     let mut edge_targets = BTreeSet::new();
     let mut placed = BTreeMap::new();
     // Visit owners, transfers and targets in canonical order before capping.
-    for &function in names.indexed_functions().values() {
+    for function in names.callee_view().values() {
         let owner = function.entry;
         located.clear();
         edge_targets.clear();
@@ -317,8 +317,8 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
 pub(super) fn write(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: usize, json: bool, out: &mut impl Write) -> io::Result<()> {
     let report = report(index, names, selector, limit);
     if json { crate::display::write_address_json(out, &report)?; return writeln!(out); }
-    let functions = names.indexed_functions();
-    let target_name = |target, linked| names.target(functions.get(&target).map(|f| f.name.as_str()), target, linked);
+    let functions = names.callee_view();
+    let target_name = |target, linked| names.target(functions.get(target).map(|f| f.name.as_str()), target, linked);
     let plural = |count| if count == 1 { "" } else { "s" };
     writeln!(out, "Indirect-call locations: {} (completeness is per site, not per location)", report.locations.len())?;
     for row in report.locations {

@@ -5,20 +5,30 @@ use crate::{FunctionSummary, Pc};
 /// A borrowed callee directory. Entries are visited in `Pc` order; neither the
 /// directory nor the summaries are copied.
 #[derive(Clone, Copy)]
-pub struct CalleeView<'i> {
-    rows: &'i BTreeMap<Pc, &'i FunctionSummary>,
+pub struct CalleeView<'i, 'a> {
+    rows: &'i BTreeMap<Pc, &'a FunctionSummary>,
 }
 
-impl<'i> CalleeView<'i> {
-    pub fn new(rows: &'i BTreeMap<Pc, &'i FunctionSummary>) -> Self { Self { rows } }
+impl<'i, 'a> CalleeView<'i, 'a> {
+    pub fn new(rows: &'i BTreeMap<Pc, &'a FunctionSummary>) -> Self { Self { rows } }
 
-    pub fn get(&self, entry: Pc) -> Option<&'i FunctionSummary> { self.rows.get(&entry).copied() }
+    pub fn get(&self, entry: Pc) -> Option<&'a FunctionSummary> { self.rows.get(&entry).copied() }
+
+    pub fn contains_key(&self, entry: Pc) -> bool { self.rows.contains_key(&entry) }
+
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = Pc> + DoubleEndedIterator + 'i {
+        self.rows.keys().copied()
+    }
+
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &'a FunctionSummary> + DoubleEndedIterator + 'i {
+        self.rows.values().copied()
+    }
 
     pub fn len(&self) -> usize { self.rows.len() }
 
     pub fn is_empty(&self) -> bool { self.rows.is_empty() }
 
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (Pc, &'i FunctionSummary)> + DoubleEndedIterator + 'i {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (Pc, &'a FunctionSummary)> + DoubleEndedIterator + 'i {
         self.rows.iter().map(|(&entry, &summary)| (entry, summary))
     }
 }

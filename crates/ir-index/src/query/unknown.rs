@@ -276,7 +276,7 @@ struct Explanation {
 /// least recorded call-site PC chosen when more than one edge makes a hop.
 fn shortest_roots(names: &Names<'_>, focus: &FunctionSummary, direction: Memory) -> (Vec<Root>, usize) {
     if !direction.imported(focus) { return (Vec::new(), 0); }
-    let rows = names.indexed_functions();
+    let rows = names.callee_view();
     let mut previous = BTreeMap::from([(focus.entry, None)]);
     let mut pending = VecDeque::from([(focus, 0)]);
     let mut edges = Vec::new();
@@ -307,7 +307,7 @@ fn shortest_roots(names: &Names<'_>, focus: &FunctionSummary, direction: Memory)
         edges.sort_unstable();
         for &(callee, site) in &edges {
             if let Entry::Vacant(slot) = previous.entry(callee)
-                && let Some(&row) = rows.get(&callee)
+                && let Some(row) = rows.get(callee)
                 && (direction.imported(row) || !direction.inherited(row).is_empty())
             {
                 slot.insert(Some(Hop { caller: caller.entry, site, callee }));
@@ -324,9 +324,9 @@ impl Detail {
     {
         let mut direct_callees = Vec::new();
         let mut omitted_direct_callees = 0;
-        let rows = names.indexed_functions();
+        let rows = names.callee_view();
         for (pc, sites) in calls {
-            let Some(&row) = rows.get(pc) else { continue; };
+            let Some(row) = rows.get(*pc) else { continue; };
             let unknown = direction.flag(row);
             let export_truncation = direction.causes(row).contains(UnknownCause::ExportTruncation);
             if !unknown && !export_truncation { continue; }
@@ -389,8 +389,8 @@ impl Detail {
         if self.omitted_direct_callees != 0 { writeln!(out, "    … {} more callees", self.omitted_direct_callees)?; }
         writeln!(out, "  Reachable unknown roots ({}; one shortest path each):",
             self.transitive_roots.len() + self.omitted_transitive_roots)?;
-        let rows = names.indexed_functions();
-        let label = |entry| FnName(names, rows.get(&entry).copied(), entry);
+        let rows = names.callee_view();
+        let label = |entry| FnName(names, rows.get(entry), entry);
         for root in &self.transitive_roots {
             let hops = if root.distance == 1 { "hop" } else { "hops" };
             writeln!(out, "    {}: {} ({} {hops})", root.function, cause_names(root.causes), root.distance)?;
@@ -418,8 +418,8 @@ fn cause_names(causes: CauseSet) -> impl fmt::Display {
 pub(super) fn explain(names: &Names<'_>, focus: &FunctionSummary, json: bool, out: &mut impl Write) -> io::Result<()> {
     let mut calls = BTreeMap::<_, BTreeSet<_>>::new();
     for edge in direct_edges(focus) { calls.entry(edge.target).or_default().insert(edge.source); }
-    let rows = names.indexed_functions();
-    let unindexed: Vec<_> = calls.iter().filter(|(pc, _)| !rows.contains_key(*pc)).collect();
+    let rows = names.callee_view();
+    let unindexed: Vec<_> = calls.iter().filter(|(pc, _)| !rows.contains_key(**pc)).collect();
     let report = Explanation {
         function: Function::new(names, focus),
         scope: REACH_SCOPE,

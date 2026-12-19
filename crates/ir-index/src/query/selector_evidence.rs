@@ -65,7 +65,7 @@ impl<'a> Breakdown<'a> {
         }
         let mut groups = Vec::new();
         for (entry, mut evidence) in associated {
-            let Some(&row) = names.indexed_functions().get(&entry) else { continue; };
+            let Some(row) = names.callee_view().get(entry) else { continue; };
             evidence.declared_contract |= row.declared_callers;
             evidence.proved_receipt |= row.proved_receipt_callers;
             for arg in &row.caller_arguments {

@@ -1,22 +1,220 @@
-//! Verified bodies and owner-scoped views of module analysis facts.
+//! Verified bodies, analysis contexts, and owner-scoped views of module analysis facts.
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt,
-    io::Write as _,
+    hash::{Hash, Hasher},
 };
 
-use arch_common::{Abi, image_sha1};
+use arch_common::{Abi, ArgBankLayout, PointerDisplacement, ReturnAddress, Sha1};
 use ir_core::{
     ast::{BlockId, Function, ValueId},
     provenance::{Address, Bundle, Provenance, Site},
     verified::{OwnedVerifiedFunction, VerifyError},
 };
-use ir_passes::ReadOnlyImage;
+use ir_passes::{MemoryContract, ReadOnlyImage};
 
 use crate::{
     Analysis, AnalysisError, CallInfo, ConstantAccess, ImmutableLiteral, Node, Signature, StridedAccess, frame,
     module, value,
 };
+
+struct Sha1Hasher(Sha1);
+
+impl Hasher for Sha1Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finish(&self) -> u64 {
+        unreachable!("use finish_digest instead")
+    }
+}
+
+/// Which IR representation an analysis consumed.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum BodyView {
+    #[default]
+    Canonical,
+    Rewritten,
+    Declared,
+    Guarded,
+    Stateful,
+}
+
+impl BodyView {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Canonical => 0,
+            Self::Rewritten => 1,
+            Self::Declared => 2,
+            Self::Guarded => 3,
+            Self::Stateful => 4,
+        }
+    }
+}
+
+/// Identity of the semantic contract under which a body was analyzed.
+/// Kept separate from [`BodyId`] so identical IR analyzed under a different ABI,
+/// frame contract, memory contract, read-only image, or view is never conflated.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct AnalysisContext {
+    digest: [u8; 20],
+}
+
+impl AnalysisContext {
+    /// Compute a context digest hashing the full read-only image contents (when present).
+    pub fn from_image(
+        abi: &Abi<'_>,
+        frame_contract: frame::FrameContract,
+        memory_contract: MemoryContract,
+        image: Option<&ReadOnlyImage<'_>>,
+        view: BodyView,
+    ) -> Self {
+        let mut h = Sha1::new();
+        hash_abi(&mut h, abi);
+        hash_contracts(&mut h, frame_contract, memory_contract, view);
+        match image {
+            None => h.update_u8(0),
+            Some(img) => {
+                h.update_u8(1);
+                h.update_u64(img.ranges().len() as u64);
+                for &(base, bytes) in img.ranges() {
+                    h.update_u64(base);
+                    h.update_bytes(bytes);
+                }
+            }
+        }
+        Self { digest: h.finish() }
+    }
+
+    /// Compute a context digest using a caller-supplied image digest to avoid
+    /// re-hashing large read-only sections on every SCC region.
+    pub fn with_image_digest(
+        abi: &Abi<'_>,
+        frame_contract: frame::FrameContract,
+        memory_contract: MemoryContract,
+        image_digest: Option<[u8; 20]>,
+        image_ranges: Option<&[(u64, &[u8])]>,
+        view: BodyView,
+    ) -> Self {
+        let mut h = Sha1::new();
+        hash_abi(&mut h, abi);
+        hash_contracts(&mut h, frame_contract, memory_contract, view);
+        match image_digest {
+            None => h.update_u8(0),
+            Some(digest) => {
+                h.update_u8(1);
+                h.update(&digest);
+            }
+        }
+        match image_ranges {
+            None => h.update_u8(0),
+            Some(ranges) => {
+                h.update_u8(1);
+                h.update_u64(ranges.len() as u64);
+                for &(base, bytes) in ranges {
+                    h.update_u64(base);
+                    h.update_u64(bytes.len() as u64);
+                }
+            }
+        }
+        Self { digest: h.finish() }
+    }
+
+    pub fn digest(&self) -> &[u8; 20] {
+        &self.digest
+    }
+}
+
+fn hash_abi(h: &mut Sha1, abi: &Abi<'_>) {
+    h.update_bytes(abi.name.as_bytes());
+    h.update_u32(u32::from(abi.stack_pointer.0));
+    match abi.program_counter {
+        None => h.update_u8(0),
+        Some(pc) => {
+            h.update_u8(1);
+            h.update_u32(u32::from(pc.0));
+        }
+    }
+    h.update_u32(u32::from(abi.stack_alignment));
+    match abi.entry_stack {
+        None => h.update_u8(0),
+        Some(c) => {
+            h.update_u8(1);
+            h.update_u32(u32::from(c.modulus));
+            h.update_u32(u32::from(c.residue));
+        }
+    }
+    hash_regs(h, abi.open_call_flags);
+    h.update_u32(u32::from(abi.call_return_stack_adjust));
+    h.update_u32(u32::from(abi.call_stack_home));
+    h.update_u32(u32::from(abi.pointer_width.bits()));
+    match abi.pointer_displacement {
+        PointerDisplacement::Native => h.update_u8(0),
+        PointerDisplacement::SignExtended(width) => {
+            h.update_u8(1);
+            h.update_u32(u32::from(width.bits()));
+        }
+    }
+    match abi.return_address {
+        ReturnAddress::None => h.update_u8(0),
+        ReturnAddress::Stack { context, endian } => {
+            h.update_u8(1);
+            h.update_u32(context.0);
+            h.update_u8(match endian {
+                ir_core::ast::Endian::Little => 0,
+                ir_core::ast::Endian::Big => 1,
+            });
+        }
+        ReturnAddress::Link { reg, contexts } => {
+            h.update_u8(2);
+            h.update_u32(u32::from(reg.0));
+            h.update_u64(contexts.len() as u64);
+            for ctx in contexts {
+                h.update_u32(ctx.0);
+            }
+        }
+        ReturnAddress::Interwork { reg } => {
+            h.update_u8(3);
+            h.update_u32(u32::from(reg.0));
+        }
+    }
+    h.update_u8(u8::from(abi.literal_pool_address.is_some()));
+    hash_regs(h, abi.args);
+    hash_regs(h, abi.results);
+    hash_regs(h, abi.fp_args);
+    hash_regs(h, abi.fp_results);
+    h.update_u8(match abi.arg_banks {
+        ArgBankLayout::Independent => 0,
+        ArgBankLayout::PositionalPaired => 1,
+        ArgBankLayout::LeadingFpPrefix => 2,
+    });
+    hash_regs(h, abi.callee_saved);
+}
+
+fn hash_regs(h: &mut Sha1, regs: &[ir_core::ast::RegId]) {
+    h.update_u64(regs.len() as u64);
+    for reg in regs {
+        h.update_u32(u32::from(reg.0));
+    }
+}
+
+fn hash_contracts(
+    h: &mut Sha1,
+    frame_contract: frame::FrameContract,
+    memory_contract: MemoryContract,
+    view: BodyView,
+) {
+    h.update_u8(match frame_contract {
+        frame::FrameContract::AbiPrivateLocals => 0,
+        frame::FrameContract::StrictFlatMemory => 1,
+    });
+    h.update_u8(match memory_contract {
+        MemoryContract::Normal => 0,
+        MemoryContract::PreciseFaults => 1,
+    });
+    h.update_u8(view.tag());
+}
 
 /// The address and content identity of a canonical IR body, provenance, and SSA map.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -26,20 +224,76 @@ pub struct BodyId {
 }
 
 impl BodyId {
-    fn with_map(
+    fn compute(
         address: Address,
-        mut bytes: Vec<u8>,
-        entries: &BTreeMap<ValueId, ValueId>,
-    ) -> Self {
-        bytes.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-        for (from, to) in entries {
-            bytes.extend_from_slice(&from.0.to_le_bytes());
-            bytes.extend_from_slice(&to.0.to_le_bytes());
+        function: &Function,
+        provenance: &Provenance,
+        explicit_map: Option<&BTreeMap<ValueId, ValueId>>,
+    ) -> ([u8; 20], Self) {
+        let mut h = Sha1::new();
+        h.update_u32(address.context.0);
+        h.update_u64(address.pc);
+        {
+            let mut hasher = Sha1Hasher(h);
+            function.hash(&mut hasher);
+            h = hasher.0;
         }
-        Self {
-            address,
-            digest: image_sha1(&bytes),
+        h.update_u64(provenance.len() as u64);
+        for (&site, bundle) in provenance {
+            match site {
+                Site::Inst(block, idx) => {
+                    h.update_u8(1);
+                    h.update_u32(block.0);
+                    h.update_u64(idx as u64);
+                }
+                Site::Term(block) => {
+                    h.update_u8(0);
+                    h.update_u32(block.0);
+                }
+            }
+            h.update_u64(bundle.len() as u64);
+            for source in &**bundle {
+                h.update_u32(source.address.context.0);
+                h.update_u64(source.address.pc);
+                h.update_bytes(&source.bytes);
+            }
         }
+        let source_digest = h.clone().finish();
+        match explicit_map {
+            None => {
+                let mut ids: Vec<ValueId> = function
+                    .params
+                    .iter()
+                    .chain(function.blocks.iter().flat_map(|b| {
+                        b.params
+                            .iter()
+                            .chain(b.insts.iter().flat_map(|i| &i.results))
+                    }))
+                    .map(|b| b.id)
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                h.update_u64(ids.len() as u64);
+                for id in ids {
+                    h.update_u32(id.0);
+                    h.update_u32(id.0);
+                }
+            }
+            Some(entries) => {
+                h.update_u64(entries.len() as u64);
+                for (from, to) in entries {
+                    h.update_u32(from.0);
+                    h.update_u32(to.0);
+                }
+            }
+        }
+        (
+            source_digest,
+            Self {
+                address,
+                digest: h.finish(),
+            },
+        )
     }
 }
 
@@ -50,6 +304,7 @@ pub enum BodyError {
     InvalidCanonicalMap { address: Address, value: ValueId },
     DuplicateBody { address: Address },
     BodyMismatch { expected: BodyId, actual: BodyId },
+    ContextMismatch { expected: AnalysisContext, actual: AnalysisContext },
     MissingBody { address: Address },
     Analysis(AnalysisError),
 }
@@ -59,20 +314,17 @@ impl fmt::Display for BodyError {
         match self {
             Self::Verify(err) => write!(out, "invalid IR: {err}"),
             Self::InvalidProvenanceSite { address, site } => {
-                write!(
-                    out,
-                    "invalid provenance site {site:?} in body at {address:?}"
-                )
+                write!(out, "invalid provenance site {site:?} in body at {address:?}")
             }
             Self::InvalidCanonicalMap { address, value } => {
-                write!(
-                    out,
-                    "undefined or duplicate canonical value {value:?} in body at {address:?}"
-                )
+                write!(out, "undefined or duplicate canonical value {value:?} in body at {address:?}")
             }
             Self::DuplicateBody { address } => write!(out, "duplicate body at {address:?}"),
             Self::BodyMismatch { expected, actual } => {
                 write!(out, "body mismatch: expected {expected:?}, got {actual:?}")
+            }
+            Self::ContextMismatch { expected, actual } => {
+                write!(out, "analysis context mismatch: expected {expected:?}, got {actual:?}")
             }
             Self::MissingBody { address } => write!(out, "missing body at {address:?}"),
             Self::Analysis(err) => write!(out, "analysis failed: {err}"),
@@ -89,18 +341,19 @@ impl std::error::Error for BodyError {
             | Self::InvalidCanonicalMap { .. }
             | Self::DuplicateBody { .. }
             | Self::BodyMismatch { .. }
+            | Self::ContextMismatch { .. }
             | Self::MissingBody { .. } => None,
         }
     }
 }
 
-/// An SSA remapping within one canonical body. Each source and each target is unique.
+/// An explicit SSA remapping within one canonical body. Each source and each target is unique.
+/// For unremapped bodies (`CanonicalBody::new`), no map is allocated on the heap.
 #[derive(Clone, Debug)]
 pub struct CanonicalMap {
     owner: BodyId,
-    // The address and pre-map content identify where these remappings are valid.
     source_digest: [u8; 20],
-    entries: BTreeMap<ValueId, ValueId>,
+    entries: Option<BTreeMap<ValueId, ValueId>>,
 }
 
 impl CanonicalMap {
@@ -132,12 +385,19 @@ impl CanonicalMap {
         Ok(Self {
             owner: body.id(),
             source_digest: body.canonical_map.source_digest,
-            entries,
+            entries: Some(entries),
         })
     }
 
+    pub fn is_identity(&self) -> bool {
+        self.entries.is_none()
+    }
+
     pub fn get(&self, value: ValueId) -> Option<ValueId> {
-        self.entries.get(&value).copied()
+        match &self.entries {
+            Some(entries) => entries.get(&value).copied(),
+            None => Some(value),
+        }
     }
 }
 
@@ -177,14 +437,7 @@ impl CanonicalBody {
     ) -> Result<Self, BodyError> {
         let verified = OwnedVerifiedFunction::verify(function).map_err(BodyError::Verify)?;
         let function = verified.function();
-        // Length-prefix the canonical IR text in place, followed by counted
-        // provenance records and, later, the sorted, counted SSA map.
-        let mut bytes = vec![0; 8];
-        write!(bytes, "{function}").expect("writing to a Vec is infallible");
-        let text_len = (bytes.len() - 8) as u64;
-        bytes[..8].copy_from_slice(&text_len.to_le_bytes());
-        bytes.extend_from_slice(&(provenance.len() as u64).to_le_bytes());
-        for (&site, bundle) in &provenance {
+        for &site in provenance.keys() {
             let (block, inst) = match site {
                 Site::Inst(block, idx) => (block, Some(idx)),
                 Site::Term(block) => (block, None),
@@ -196,41 +449,30 @@ impl CanonicalBody {
             {
                 return Err(BodyError::InvalidProvenanceSite { address, site });
             }
-            bytes.extend_from_slice(&block.0.to_le_bytes());
-            bytes.push(u8::from(inst.is_some()));
-            if let Some(idx) = inst {
-                bytes.extend_from_slice(&(idx as u64).to_le_bytes());
-            }
-            bytes.extend_from_slice(&(bundle.len() as u64).to_le_bytes());
-            for source in &**bundle {
-                bytes.extend_from_slice(&source.address.context.0.to_le_bytes());
-                bytes.extend_from_slice(&source.address.pc.to_le_bytes());
-                bytes.extend_from_slice(&(source.bytes.len() as u64).to_le_bytes());
-                bytes.extend_from_slice(&source.bytes);
-            }
         }
-        let source_digest = image_sha1(&bytes);
-        let entries = if let Some(map) = canonical_map {
-            if map.owner.address != address || map.source_digest != source_digest {
-                return Err(BodyError::BodyMismatch {
-                    expected: BodyId::with_map(address, bytes, &map.entries),
-                    actual: map.owner,
+        let (source_digest, id) = match canonical_map {
+            None => BodyId::compute(address, function, &provenance, None),
+            Some(map) => {
+                let (source_digest, computed_id) =
+                    BodyId::compute(address, function, &provenance, map.entries.as_ref());
+                if map.owner.address != address || map.source_digest != source_digest {
+                    return Err(BodyError::BodyMismatch {
+                        expected: computed_id,
+                        actual: map.owner,
+                    });
+                }
+                return Ok(Self {
+                    id: computed_id,
+                    verified,
+                    provenance,
+                    canonical_map: CanonicalMap {
+                        owner: computed_id,
+                        source_digest,
+                        entries: map.entries,
+                    },
                 });
             }
-            map.entries
-        } else {
-            function
-                .params
-                .iter()
-                .chain(function.blocks.iter().flat_map(|b| {
-                    b.params
-                        .iter()
-                        .chain(b.insts.iter().flat_map(|i| &i.results))
-                }))
-                .map(|b| (b.id, b.id))
-                .collect()
         };
-        let id = BodyId::with_map(address, bytes, &entries);
         Ok(Self {
             id,
             verified,
@@ -238,7 +480,7 @@ impl CanonicalBody {
             canonical_map: CanonicalMap {
                 owner: id,
                 source_digest,
-                entries,
+                entries: None,
             },
         })
     }
@@ -259,6 +501,10 @@ impl CanonicalBody {
         self.verified.function()
     }
 
+    pub fn into_parts(self) -> (Function, Provenance) {
+        (self.verified.into_function(), self.provenance)
+    }
+
     pub fn provenance(&self) -> &Provenance {
         &self.provenance
     }
@@ -267,20 +513,33 @@ impl CanonicalBody {
         &self.canonical_map
     }
 
+    /// Resolve a value through the canonical map, returning `None` if `value` is
+    /// not defined in this body (even for unremapped identity bodies).
+    pub fn canonical_value(&self, value: ValueId) -> Option<ValueId> {
+        self.verified.value_def(value)?;
+        self.canonical_map.get(value)
+    }
+
     pub fn lookup_provenance(&self, site: Site) -> Option<&Bundle> {
         self.provenance.get(&site)
     }
 }
 
-/// A zero-copy view of the facts produced for this module's exact canonical body.
+/// A zero-copy view of the facts produced for this module's exact canonical body
+/// and analysis context.
 pub struct AnalyzedBody<'m> {
     body: &'m CanonicalBody,
+    context: AnalysisContext,
     analysis: &'m Analysis,
 }
 
 impl<'m> AnalyzedBody<'m> {
     pub fn body(&self) -> &'m CanonicalBody {
         self.body
+    }
+
+    pub fn context(&self) -> AnalysisContext {
+        self.context
     }
 
     pub fn address(&self) -> Address {
@@ -317,9 +576,7 @@ impl<'m> AnalyzedBody<'m> {
     }
 
     pub fn immutable_literal(&self, site: Site) -> Option<&'m ImmutableLiteral> {
-        self.analysis
-            .immutable_literals
-            .get(&(self.address(), site))
+        self.analysis.immutable_literals.get(&(self.address(), site))
     }
 
     pub fn strided(&self, site: Site) -> Option<&'m StridedAccess> {
@@ -331,10 +588,7 @@ impl<'m> AnalyzedBody<'m> {
     }
 
     pub fn return_values(&self) -> Option<&'m value::ReturnValues> {
-        self.analysis
-            .return_values
-            .get(&self.address())
-            .map(AsRef::as_ref)
+        self.analysis.return_values.get(&self.address()).map(AsRef::as_ref)
     }
 
     pub fn is_unmodeled(&self) -> bool {
@@ -343,11 +597,37 @@ impl<'m> AnalyzedBody<'m> {
 
     pub fn verify_owner(&self, expected: &CanonicalBody) -> Result<(), BodyError> {
         let actual = self.body;
+        let same_map = match (&expected.canonical_map.entries, &actual.canonical_map.entries) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            (Some(explicit), None) | (None, Some(explicit)) => {
+                let mut count = 0usize;
+                let mut all_id = true;
+                for id in expected
+                    .function()
+                    .params
+                    .iter()
+                    .chain(expected.function().blocks.iter().flat_map(|b| {
+                        b.params
+                            .iter()
+                            .chain(b.insts.iter().flat_map(|i| &i.results))
+                    }))
+                    .map(|b| b.id)
+                {
+                    if explicit.get(&id) != Some(&id) {
+                        all_id = false;
+                        break;
+                    }
+                    count += 1;
+                }
+                all_id && explicit.len() == count
+            }
+        };
         if expected.id() == actual.id()
             && (std::ptr::eq(expected, actual)
                 || (expected.function() == actual.function()
                     && expected.provenance == actual.provenance
-                    && expected.canonical_map.entries == actual.canonical_map.entries))
+                    && same_map))
         {
             Ok(())
         } else {
@@ -357,11 +637,32 @@ impl<'m> AnalyzedBody<'m> {
             })
         }
     }
+
+    pub fn verify_context(&self, expected: AnalysisContext) -> Result<(), BodyError> {
+        if self.context == expected {
+            Ok(())
+        } else {
+            Err(BodyError::ContextMismatch {
+                expected,
+                actual: self.context,
+            })
+        }
+    }
+
+    pub fn verify_owner_and_context(
+        &self,
+        expected_body: &CanonicalBody,
+        expected_context: AnalysisContext,
+    ) -> Result<(), BodyError> {
+        self.verify_owner(expected_body)?;
+        self.verify_context(expected_context)
+    }
 }
 
-/// Analyzed facts and the canonical bodies they were derived from.
+/// Analyzed facts, their contract context, and the canonical bodies they were derived from.
 pub struct AnalyzedModule {
     bodies: BTreeMap<Address, CanonicalBody>,
+    context: AnalysisContext,
     analysis: Analysis,
 }
 
@@ -376,6 +677,7 @@ impl fmt::Debug for AnalyzedModule {
             }
         }
         out.debug_struct("AnalyzedModule")
+            .field("context", &self.context)
             .field("body_ids", &BodyIds(&self.bodies))
             .finish_non_exhaustive()
     }
@@ -387,6 +689,26 @@ impl AnalyzedModule {
         abi: &Abi<'_>,
         max_nodes: usize,
         frame_contract: frame::FrameContract,
+        readonly: &[(u64, &[u8])],
+    ) -> Result<Self, BodyError> {
+        Self::analyze_with_contracts(
+            bodies,
+            abi,
+            max_nodes,
+            frame_contract,
+            MemoryContract::Normal,
+            BodyView::Canonical,
+            readonly,
+        )
+    }
+
+    pub fn analyze_with_contracts(
+        bodies: Vec<CanonicalBody>,
+        abi: &Abi<'_>,
+        max_nodes: usize,
+        frame_contract: frame::FrameContract,
+        memory_contract: MemoryContract,
+        view: BodyView,
         readonly: &[(u64, &[u8])],
     ) -> Result<Self, BodyError> {
         let mut by_address = BTreeMap::new();
@@ -402,13 +724,19 @@ impl AnalyzedModule {
         let image = ReadOnlyImage::new(readonly)
             .map_err(|error| BodyError::Analysis(AnalysisError::Internal(error)))?;
         let image = (!image.is_empty()).then_some(&image);
+        let context = AnalysisContext::from_image(abi, frame_contract, memory_contract, image, view);
         let analysis =
             module::analyze_canonical(&by_address, abi, max_nodes, frame_contract, image)
                 .map_err(BodyError::Analysis)?;
         Ok(Self {
             bodies: by_address,
+            context,
             analysis,
         })
+    }
+
+    pub fn context(&self) -> AnalysisContext {
+        self.context
     }
 
     pub fn bodies(&self) -> &BTreeMap<Address, CanonicalBody> {
@@ -422,6 +750,7 @@ impl AnalyzedModule {
     pub fn analyzed_body(&self, addr: Address) -> Option<AnalyzedBody<'_>> {
         self.body(addr).map(|body| AnalyzedBody {
             body,
+            context: self.context,
             analysis: &self.analysis,
         })
     }
@@ -467,9 +796,7 @@ mod tests {
             frame::FrameContract::default(),
             &[],
         )?;
-        let analyzed = module
-            .analyzed_body(address)
-            .ok_or("missing analyzed body")?;
+        let analyzed = module.analyzed_body(address).ok_or("missing analyzed body")?;
         for mut different in [different_ir, different_provenance, different_map] {
             different.id = analyzed.id();
             assert_eq!(
@@ -477,6 +804,76 @@ mod tests {
                 Err(BodyError::BodyMismatch {
                     expected: analyzed.id(),
                     actual: analyzed.id(),
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn context_check_rejects_same_ir_under_different_contracts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let address = Address {
+            context: ContextId(0),
+            pc: 0x1000,
+        };
+        let function = parse("fn @same(%0: bv32) -> bv32 {\n bb0:\n ret %0\n}")?;
+        let body = CanonicalBody::new(address, function, Provenance::new())?;
+        let module = AnalyzedModule::analyze(
+            vec![body],
+            &arch_gba::AAPCS,
+            1_000,
+            frame::FrameContract::AbiPrivateLocals,
+            &[],
+        )?;
+        let analyzed = module.analyzed_body(address).ok_or("missing analyzed body")?;
+        let expected_body = analyzed.body();
+        let exact = AnalysisContext::from_image(
+            &arch_gba::AAPCS,
+            frame::FrameContract::AbiPrivateLocals,
+            MemoryContract::Normal,
+            None,
+            BodyView::Canonical,
+        );
+        analyzed.verify_owner_and_context(expected_body, exact)?;
+
+        let diff_frame = AnalysisContext::from_image(
+            &arch_gba::AAPCS,
+            frame::FrameContract::StrictFlatMemory,
+            MemoryContract::Normal,
+            None,
+            BodyView::Canonical,
+        );
+        let diff_mem = AnalysisContext::from_image(
+            &arch_gba::AAPCS,
+            frame::FrameContract::AbiPrivateLocals,
+            MemoryContract::PreciseFaults,
+            None,
+            BodyView::Canonical,
+        );
+        let diff_view = AnalysisContext::from_image(
+            &arch_gba::AAPCS,
+            frame::FrameContract::AbiPrivateLocals,
+            MemoryContract::Normal,
+            None,
+            BodyView::Guarded,
+        );
+        let ro_bytes = [0x11u8, 0x22, 0x33, 0x44];
+        let ro_ranges = [(0x0800_0000u64, ro_bytes.as_slice())];
+        let ro_img = ReadOnlyImage::new(&ro_ranges)?;
+        let diff_ro = AnalysisContext::from_image(
+            &arch_gba::AAPCS,
+            frame::FrameContract::AbiPrivateLocals,
+            MemoryContract::Normal,
+            Some(&ro_img),
+            BodyView::Canonical,
+        );
+        for wrong in [diff_frame, diff_mem, diff_view, diff_ro] {
+            assert_eq!(
+                analyzed.verify_owner_and_context(expected_body, wrong),
+                Err(BodyError::ContextMismatch {
+                    expected: wrong,
+                    actual: exact,
                 })
             );
         }

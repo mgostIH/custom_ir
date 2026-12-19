@@ -13,7 +13,7 @@ pub use coord::{
     AddressSpace, ByteSpan, CodeAddress, CoordError, FileOffset, ImagePlacement, LinkVa, MappedAddress,
     RuntimeVa, Rva, StaticVa, VirtualAddress, static_to_file,
 };
-pub use fingerprint::image_sha1;
+pub use fingerprint::{Sha1, image_sha1};
 pub use target::{ArchitecturePolicy, BinaryFormat, Isa, ProjectPolicy, TargetProfile};
 
 #[derive(Clone, Copy, Debug)]
