@@ -247,6 +247,44 @@ pub struct Trace {
     pub vptr_samples: BTreeMap<u64, Vec<VptrSample>>,
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum TraceBindError {
+    DigestMismatch { expected: String, actual: String },
+    BaseMismatch { expected: u64, actual: u64 },
+    IsaMismatch { expected: String, actual: String },
+}
+
+impl std::fmt::Display for TraceBindError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DigestMismatch { expected, actual } =>
+                write!(out, "trace image_sha1 mismatch: trace {actual}, active image {expected}"),
+            Self::BaseMismatch { expected, actual } =>
+                write!(out, "trace image_base mismatch: trace {actual:#x}, active image {expected:#x}"),
+            Self::IsaMismatch { expected, actual } =>
+                write!(out, "trace architecture mismatch: {actual} vs {expected}"),
+        }
+    }
+}
+
+impl std::error::Error for TraceBindError {}
+
+/// A trace checked against an index's digest, ISA and static load base.
+#[derive(Debug)]
+pub struct BoundTrace<'t> {
+    trace: &'t Trace,
+}
+
+impl<'t> BoundTrace<'t> {
+    pub fn bind(trace: &'t Trace, header: &crate::Header) -> Result<Self, TraceBindError> {
+        trace.check_identity(header)?;
+        trace.check_base(header.semantic_contract.placement.load_base())?;
+        Ok(Self { trace })
+    }
+
+    pub fn trace(&self) -> &'t Trace { self.trace }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Address { Number(u64), Hex(String) }
@@ -381,9 +419,9 @@ impl<'de> Deserialize<'de> for SampleRegs {
 #[serde(deny_unknown_fields)]
 struct MemoryRow { addr: Address, bytes_hex: String, writable: bool }
 
-fn check_digest(digest: &str, expected: &str) -> Result<(), String> {
+fn check_digest(digest: &str, expected: &str) -> Result<(), TraceBindError> {
     if !digest.eq_ignore_ascii_case(expected) {
-        return Err(format!("trace image_sha1 mismatch: trace {digest}, active image {expected}"));
+        return Err(TraceBindError::DigestMismatch { expected: expected.into(), actual: digest.into() });
     }
     Ok(())
 }
@@ -602,13 +640,39 @@ impl Trace {
     }
 
     pub fn check_image(&self, expected: &str) -> Result<(), String> {
-        check_digest(&self.image_sha1, expected)
+        check_digest(&self.image_sha1, expected).map_err(|error| error.to_string())
+    }
+
+    fn check_identity(&self, header: &crate::Header) -> Result<(), TraceBindError> {
+        let contract = &header.semantic_contract;
+        check_digest(&self.image_sha1, &contract.sha1)?;
+        if let Some(actual) = self.architecture() && actual != contract.isa {
+            return Err(TraceBindError::IsaMismatch { expected: contract.isa.clone(), actual: actual.into() });
+        }
+        Ok(())
+    }
+
+    fn check_base(&self, expected: u64) -> Result<(), TraceBindError> {
+        if self.image_base != expected {
+            return Err(TraceBindError::BaseMismatch { expected, actual: self.image_base });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_query_header(&self, header: &crate::Header) -> Result<(), TraceBindError> {
+        let contract = &header.semantic_contract;
+        // Observation-only queries retain CLI --trace-base for unplaced x86
+        // snapshots. This explicit placement does not grant a BoundTrace.
+        if contract.placement == crate::ImagePlacement::Unmapped && contract.isa == "x86" {
+            return self.check_identity(header);
+        }
+        BoundTrace::bind(self, header).map(|_| ())
     }
 
     fn new(header: Header, expected: Option<&str>, image_base: Option<u64>) -> Result<Self, String> {
         if !(1..=VERSION).contains(&header.trace_version) { return Err(format!("unsupported trace_version {}; expected 1 or {VERSION}", header.trace_version)); }
         if !crate::is_sha1(&header.image_sha1) { return Err("trace image_sha1 must be 40 hexadecimal digits".into()); }
-        if let Some(expected) = expected { check_digest(&header.image_sha1, expected)?; }
+        if let Some(expected) = expected { check_digest(&header.image_sha1, expected).map_err(|error| error.to_string())?; }
         let isa = match header.arch {
             Architecture::Unspecified => "",
             _ if header.trace_version != VERSION => return Err("trace architecture requires version 2".into()),
@@ -743,6 +807,51 @@ mod tests {
     use super::*;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn binds_static_base_not_the_runtime_base() -> Result<(), String> {
+        let capture = format!(r#"{{"trace_version":1,"image_sha1":"{SHA}","module_base":36864}}"#);
+        let trace = Trace::parse(&capture, SHA, 0x8000)?;
+        let mut header = crate::Header {
+            semantic_contract: crate::SemanticContract::new(SHA, "gba", "aapcs",
+                crate::ImagePlacement::Cartridge { load_base: 0x8000 }),
+            ..Default::default()
+        };
+        let bound = BoundTrace::bind(&trace, &header).map_err(|error| error.to_string())?;
+        assert!(std::ptr::eq(bound.trace(), &trace));
+
+        header.semantic_contract.placement = crate::ImagePlacement::Cartridge { load_base: 0x9000 };
+        assert_eq!(BoundTrace::bind(&trace, &header).expect_err("wrong static base"),
+            TraceBindError::BaseMismatch { expected: 0x9000, actual: 0x8000 });
+
+        header.semantic_contract.placement = crate::ImagePlacement::Unmapped;
+        assert_eq!(BoundTrace::bind(&trace, &header).expect_err("unmapped base must be zero"),
+            TraceBindError::BaseMismatch { expected: 0, actual: 0x8000 });
+        let zero = Trace::parse(&capture, SHA, 0)?;
+        BoundTrace::bind(&zero, &header).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn binds_matching_digest_regardless_of_hex_case_and_rejects_mismatched_isa() -> Result<(), String> {
+        let capture = format!(r#"{{"trace_version":2,"image_sha1":"{SHA}","module_base":0,"arch":"x86"}}"#);
+        let trace = Trace::parse(&capture, SHA, 0)?;
+        let mut header = crate::Header {
+            semantic_contract: crate::SemanticContract::new(SHA, "x86", "sysv", crate::ImagePlacement::Unmapped),
+            ..Default::default()
+        };
+        header.semantic_contract.sha1 = SHA.to_ascii_uppercase();
+        BoundTrace::bind(&trace, &header).map_err(|error| error.to_string())?;
+
+        header.semantic_contract.isa = "mips".into();
+        assert_eq!(BoundTrace::bind(&trace, &header).expect_err("wrong ISA"),
+            TraceBindError::IsaMismatch { expected: "mips".into(), actual: "x86".into() });
+        header.semantic_contract.isa = "x86".into();
+        header.semantic_contract.sha1 = "b".repeat(40);
+        assert_eq!(BoundTrace::bind(&trace, &header).expect_err("wrong digest"),
+            TraceBindError::DigestMismatch { expected: "b".repeat(40), actual: SHA.into() });
+        Ok(())
+    }
 
     #[test]
     fn narrow_bindings_check_raw_and_rebased_words() {

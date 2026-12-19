@@ -28,6 +28,7 @@ mod field_deps;
 pub use field_deps::{FieldDep, FieldRef, Mutation, MAX_FIELD_DEPS};
 pub mod overlay;
 mod query;
+pub use query::{CalleeView, FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryFormat, QueryRequest};
 pub mod scorecard;
 mod semantic;
 mod ownership;

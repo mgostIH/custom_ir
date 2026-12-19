@@ -1,0 +1,50 @@
+use std::collections::BTreeMap;
+
+use crate::{FunctionSummary, Pc};
+
+/// A borrowed callee directory. Entries are visited in `Pc` order; neither the
+/// directory nor the summaries are copied.
+#[derive(Clone, Copy)]
+pub struct CalleeView<'i> {
+    rows: &'i BTreeMap<Pc, &'i FunctionSummary>,
+}
+
+impl<'i> CalleeView<'i> {
+    pub fn new(rows: &'i BTreeMap<Pc, &'i FunctionSummary>) -> Self { Self { rows } }
+
+    pub fn get(&self, entry: Pc) -> Option<&'i FunctionSummary> { self.rows.get(&entry).copied() }
+
+    pub fn len(&self) -> usize { self.rows.len() }
+
+    pub fn is_empty(&self) -> bool { self.rows.is_empty() }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (Pc, &'i FunctionSummary)> + DoubleEndedIterator + 'i {
+        self.rows.iter().map(|(&entry, &summary)| (entry, summary))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returns_original_summaries_in_pc_order() {
+        let empty = BTreeMap::new();
+        assert!(CalleeView::new(&empty).is_empty());
+        let later = FunctionSummary { entry: Pc(1, 0x10), ..Default::default() };
+        let earlier = FunctionSummary { entry: Pc(0, 0x20), ..Default::default() };
+        let rows = BTreeMap::from([(later.entry, &later), (earlier.entry, &earlier)]);
+        let view = CalleeView::new(&rows);
+        assert_eq!(view.len(), 2);
+        assert!(!view.is_empty());
+        assert!(view.get(Pc(0, later.entry.1)).is_none());
+        assert!(std::ptr::eq(view.get(later.entry).expect("later row"), &later));
+        let mut rows = view.iter();
+        for expected in [&earlier, &later] {
+            let (entry, row) = rows.next().expect("row in Pc order");
+            assert_eq!(entry, expected.entry);
+            assert!(std::ptr::eq(row, expected));
+        }
+        assert!(rows.next().is_none());
+    }
+}

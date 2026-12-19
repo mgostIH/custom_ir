@@ -7,11 +7,21 @@ use std::{
     path::Path,
 };
 
+use arch_common::StaticVa;
 use ir_analysis::Pc;
 use serde::{Deserialize, Serialize};
 
 pub const OVERLAY_VERSION: u32 = 1;
 pub const MAX_OVERLAY_BYTES: usize = 16 << 20;
+
+/// Logical overlay coordinates. The v1 wire maps still use canonical strings.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum OverlayKey {
+    Function(Pc),
+    StructField { type_name: String, offset: i64 },
+    Global(StaticVa),
+    Param { func: Pc, name: String },
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,9 +295,26 @@ impl Overlay {
         Ok(())
     }
 
-    pub fn function(&self, entry: Pc) -> Option<&FunctionNote> { Key::lookup(&self.functions, pc_key(entry)) }
+    pub fn function(&self, entry: Pc) -> Option<&FunctionNote> { self.function_note_for(entry) }
 
     pub fn global(&self, address: u64) -> Option<&GlobalNote> { Key::lookup(&self.globals, format_args!("{address:#x}")) }
+
+    pub fn function_note_for(&self, entry: Pc) -> Option<&FunctionNote> {
+        Key::lookup(&self.functions, pc_key(entry))
+    }
+
+    pub fn global_note_for(&self, address: StaticVa) -> Option<&GlobalNote> {
+        self.global(address.get())
+    }
+
+    /// The first field at this offset in canonical (offset, name) order.
+    pub fn struct_field_for(&self, type_name: &str, offset: i64) -> Option<&StructField> {
+        self.structs.get(type_name)?.fields.iter().find(|field| field.offset == offset)
+    }
+
+    pub fn param_name_for(&self, func: Pc, name: &str) -> Option<&str> {
+        self.function_note_for(func)?.param_names.get(name).map(String::as_str)
+    }
 
     pub fn site(&self, entry: Pc, source: Pc) -> Option<&SiteNote> { Key::lookup(&self.site_notes, site_key(entry, source)) }
 
@@ -426,6 +453,35 @@ mod tests {
         assert!(overlay.write_atomic(&path).is_err());
         assert_eq!(fs::read(&path).expect("read retained overlay"), bytes);
         assert_eq!(fs::read_dir(dir.path()).expect("read test directory").count(), 1);
+    }
+
+    #[test]
+    fn typed_lookups_use_v1_keys_and_preserve_context() -> Result<(), String> {
+        let mut overlay: Overlay = serde_json::from_value(serde_json::json!({
+            "overlay_version": 1,
+            "image_sha1": "a".repeat(40),
+            "functions": { "0x1000/ctx7": { "name": "handle", "param_names": { "r0": "self" }, "provenance": "analyst" } },
+            "globals": { "0x2000000": { "name": "state", "provenance": "analyst" } },
+            "structs": { "State": { "provenance": "analyst", "fields": [
+                { "offset": -4, "width": 32, "name": "tag" },
+                { "offset": -4, "width": 8, "name": "flags" }
+            ] } },
+        })).map_err(|error| error.to_string())?;
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = dir.path().join("overlay.json");
+        overlay.write_atomic(&path)?;
+        let overlay = Overlay::read(&path)?;
+        assert_eq!(overlay.function_note_for(Pc(7, 0x1000)).and_then(|note| note.name.as_deref()), Some("handle"));
+        assert!(overlay.function_note_for(Pc(0, 0x1000)).is_none());
+        assert_eq!(overlay.global_note_for(StaticVa(0x2000000)).and_then(|note| note.name.as_deref()), Some("state"));
+        assert!(overlay.global_note_for(StaticVa(0x2000004)).is_none());
+        assert_eq!(overlay.struct_field_for("State", -4).map(|field| field.name.as_str()), Some("flags"));
+        assert!(overlay.struct_field_for("State", 0).is_none());
+        assert!(overlay.struct_field_for("Other", -4).is_none());
+        assert_eq!(overlay.param_name_for(Pc(7, 0x1000), "r0"), Some("self"));
+        assert!(overlay.param_name_for(Pc(7, 0x1000), "r1").is_none());
+        assert!(overlay.param_name_for(Pc(0, 0x1000), "r0").is_none());
+        Ok(())
     }
 
     #[test]

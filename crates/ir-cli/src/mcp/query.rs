@@ -2,17 +2,16 @@
 use serde::Deserialize;
 use serde_json::Value;
 use crate::format::TextFormat as Format;
-use ir_index::QueryPresentation;
+use ir_index::{QueryFormat, QueryPresentation, QueryRequest, driver::IndexOptions};
 use super::{FunctionTarget, InvalidParams, ToolContext, ToolResult, function_target, invalid, parse, present_number, present_string, selector, with_active};
 
-pub(super) const QUERY_OPTIONS: &[&str] = &[
-    "--callers", "--callees", "--indirect-sites", "--indirect-tables", "--who-touches",
-    "--global-struct", "--top-globals", "--address", "--symbol", "--call-paths",
-    "--unknown-causes", "--explain-unknown", "--transitive-effects", "--failures",
-    "--xrefs", "--refs-from", "--call-sites", "--list-functions", "--open-breakdown",
-];
-pub(super) const MAX_LANDMARKS: usize = 16;
-pub(super) const MAX_HOPS: usize = 16;
+pub(super) use ir_index::{FILTERED_QUERY_OPTIONS as QUERY_OPTIONS, MAX_QUERY_HOPS as MAX_HOPS, MAX_TOUCH_LANDMARKS as MAX_LANDMARKS};
+
+impl From<Format> for QueryFormat {
+    fn from(format: Format) -> Self {
+        match format { Format::Text => Self::Text, Format::Json => Self::Json }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,11 +119,8 @@ struct FieldDeps {
     format: Format,
 }
 
-fn object_query(name: &str, arguments: Value) -> Result<ir_index::driver::IndexOptions, InvalidParams> {
-    // Construct only the supported flag/value pairs, never accept a flag
-    // vector or project/image path from a request.
-    let mut flags = Vec::new();
-    let format = match name {
+fn object_query(name: &str, arguments: Value) -> Result<IndexOptions, InvalidParams> {
+    let request = match name {
         "index_stats" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -134,51 +130,34 @@ fn object_query(name: &str, arguments: Value) -> Result<ir_index::driver::IndexO
                 #[serde(default, deserialize_with = "present_number")]
                 top_globals: Option<usize>,
             }
-            let request: Stats = parse(arguments)?;
-            flags.push("--stats".into());
-            if let Some(n) = request.top_globals { flags.extend(["--top-globals".into(), n.to_string()]); }
-            request.format
+            let Stats { top_globals, format } = parse(arguments)?;
+            QueryRequest::Stats { top_globals, format: format.into() }
         }
         "query_field_deps" => {
             let f: FieldDeps = parse(arguments)?;
             selector(&f.selector)?;
-            flags.extend(["--field-deps".into(), f.selector]);
-            for (key,value) in [("--offset",f.offset),("--direction",f.direction),("--effect",f.effect)] {
-                if let Some(value) = value { flags.extend([key.into(),value]); }
-            }
-            if let Some(hops) = f.hops { flags.extend(["--hops".into(),hops.to_string()]); }
-            f.format
+            QueryRequest::FieldDeps { selector: f.selector, offset: f.offset, direction: f.direction,
+                effect: f.effect, hops: f.hops, format: f.format.into() }
         }
         "query_field_accesses" => {
             let f: Fields = parse(arguments)?;
             selector(&f.selector)?;
-            flags.extend(["--field-accesses".into(), f.selector]);
-            if let Some(offset) = f.offset { flags.extend(["--offset".into(), offset]); }
-            if f.writes_only { flags.push("--writes-only".into()); }
-            if f.reads_only { flags.push("--reads-only".into()); }
-            f.format
+            QueryRequest::FieldAccesses { selector: f.selector, offset: f.offset, reads_only: f.reads_only,
+                writes_only: f.writes_only, format: f.format.into() }
         }
         "query_layout" => {
             let l: Layout = parse(arguments)?;
             selector(&l.selector)?;
-            flags.extend(["--layout".into(), l.selector]);
-            l.format
+            QueryRequest::Layout { selector: l.selector, format: l.format.into() }
         }
-        _ => {
+        "query_touches" => {
             let t: Touches = parse(arguments)?;
-            if !(1..=MAX_LANDMARKS).contains(&t.landmarks.len()) || t.hops.is_some_and(|h| h > MAX_HOPS) {
-                return Err(invalid(format!("expected 1..={MAX_LANDMARKS} landmarks and at most {MAX_HOPS} hops")));
-            }
-            for value in t.landmarks {
-                selector(&value)?;
-                flags.extend(["--touches".into(), value]);
-            }
-            if let Some(hops) = t.hops { flags.extend(["--hops".into(), hops.to_string()]); }
-            t.format
+            for value in &t.landmarks { selector(value)?; }
+            QueryRequest::Touches { landmarks: t.landmarks, hops: t.hops, format: t.format.into() }
         }
+        _ => unreachable!("statically dispatched object query"),
     };
-    if format == Format::Json { flags.extend(["--format".into(), "json".into()]); }
-    ir_index::driver::IndexOptions::peel_query("bound", flags).map_err(invalid)
+    IndexOptions::try_from(request).map_err(invalid)
 }
 
 fn query_witness_limit(limit: Option<usize>, all: bool) -> Result<Option<usize>, InvalidParams> {
@@ -228,28 +207,22 @@ pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_
             if !QUERY_OPTIONS.contains(&request.option.as_str()) {
                 return Err(invalid("query option is not allowlisted"));
             }
-            if request.format == Format::Json && !ir_index::driver::IndexOptions::supports_json(&request.option, request.selector_breakdown) {
+            if request.format == Format::Json && !IndexOptions::supports_json(&request.option, request.selector_breakdown) {
                 return Err(invalid("query option does not support JSON"));
             }
             let limit = query_witness_limit(request.witness_limit, request.all_witnesses)?;
-            let mut filters = Vec::new();
-            for (enabled, flag) in [(request.include_local, "--include-local"), (request.open_only, "--open-only"),
-                (request.include_possible, "--include-possible"), (request.selector_breakdown, "--selector-breakdown"),
-                (request.reads_only, "--reads-only"), (request.writes_only, "--writes-only")]
-            {
-                if enabled { filters.push(flag.to_owned()); }
-            }
-            if let Some(depth) = request.max_depth { filters.extend(["--max-depth".into(), depth.to_string()]); }
-            if let Some(offset) = request.offset { filters.extend(["--offset".into(), offset]); }
-            if filters.is_empty() {
+            let filtered = request.include_local || request.open_only || request.include_possible || request.selector_breakdown
+                || request.reads_only || request.writes_only || request.max_depth.is_some() || request.offset.is_some();
+            if !filtered {
                 query(&request.option, request.arg.as_deref(), request.format, limit, request.by_loss)
             } else {
-                // Use the CLI's filter validation; the argument remains a single
-                // opaque selector, even for call paths and optional arguments.
-                if request.by_loss { filters.push("--by-loss".into()); }
-                if let Some(n) = limit { filters.extend(["--witness-limit".into(), n.to_string()]); }
-                if request.format == Format::Json { filters.extend(["--format".into(), "json".into()]); }
-                let options = ir_index::driver::IndexOptions::filtered_query(request.option, request.arg, filters).map_err(invalid)?;
+                let options = IndexOptions::try_from(QueryRequest::Filtered {
+                    option: request.option, arg: request.arg, include_local: request.include_local,
+                    open_only: request.open_only, include_possible: request.include_possible,
+                    selector_breakdown: request.selector_breakdown, reads_only: request.reads_only,
+                    writes_only: request.writes_only, max_depth: request.max_depth, offset: request.offset,
+                    witness_limit: limit, by_loss: request.by_loss, format: request.format.into(),
+                }).map_err(invalid)?;
                 with_active(active, |active| {
                     let hardware = crate::inspect::indexed_hardware(&active.session.header().semantic_contract.isa);
                     options.run_bound_query(&mut active.session, out, hardware, None,

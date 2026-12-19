@@ -106,7 +106,7 @@ impl WorkspaceSession {
         if witness_limit.is_some() && !supports_witness_limit(option) {
             return Err(format!("{option} does not accept a witness limit"));
         }
-        if let Some(trace) = trace { trace.check_image(&self.header().semantic_contract.sha1)?; }
+        if let Some(trace) = trace { trace.check_query_header(self.header()).map_err(|error| error.to_string())?; }
         let witnesses = WitnessOptions { limit: witness_limit, by_loss, ..Default::default() };
         self.query_with_options(option, arg, out, project, hardware, QueryOptions { json, overlay, trace, witnesses, ..Default::default() })
     }

@@ -1,5 +1,6 @@
 //! Shared index file/argument boundary for the GBA and N64 inspectors. Query mode never decodes code.
-use super::{Index, WorkspaceSession, query::{Direction, QueryOptions, WitnessOptions, supports_json}};
+use super::{Index, WorkspaceSession, query::{Direction, QueryOptions, WitnessOptions, service, supports_json}};
+use crate::query::{MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryFormat, QueryRequest};
 use crate::HardwareLookup;
 use ir_analysis::{frame::FrameContract, project::{Annotations, FunctionAnnotation, Project, ProvedBodies}};
 use crate::whole::RunProfile;
@@ -339,6 +340,78 @@ pub struct DriverTiming {
     pub canonical_us: u64,
 }
 
+impl TryFrom<QueryRequest> for IndexOptions {
+    type Error = String;
+
+    fn try_from(request: QueryRequest) -> Result<Self, Self::Error> {
+        let mut options = Self::default();
+        let mut limit_flag = None;
+        let format = match request {
+            QueryRequest::Stats { top_globals, format } => {
+                options.queries.push(("--stats".into(), None));
+                if format == QueryFormat::Json {
+                    options.stats_top_globals = top_globals;
+                } else if let Some(count) = top_globals {
+                    options.queries.push(("--top-globals".into(), Some(count.to_string())));
+                }
+                format
+            }
+            QueryRequest::FieldDeps { selector, offset, direction, effect, hops, format } => {
+                service::query_value("--field-deps", &selector)?;
+                options.witnesses.offset = offset.as_deref().map(service::query_offset).transpose()?;
+                options.dep_direction = direction.as_deref().map(service::dep_direction).transpose()?;
+                options.dep_effect = effect.as_deref().map(service::dep_effect).transpose()?;
+                options.hops = hops;
+                options.queries.push(("--field-deps".into(), Some(selector)));
+                format
+            }
+            QueryRequest::FieldAccesses { selector, offset, reads_only, writes_only, format } => {
+                service::query_value("--field-accesses", &selector)?;
+                options.witnesses.offset = offset.as_deref().map(service::query_offset).transpose()?;
+                options.witnesses.direction = service::access_direction(reads_only, writes_only)?;
+                options.queries.push(("--field-accesses".into(), Some(selector)));
+                format
+            }
+            QueryRequest::Layout { selector, format } => {
+                service::query_value("--layout", &selector)?;
+                options.queries.push(("--layout".into(), Some(selector)));
+                format
+            }
+            QueryRequest::Touches { landmarks, hops, format } => {
+                // A bound request has a tighter budget than the human CLI.
+                if !(1..=MAX_TOUCH_LANDMARKS).contains(&landmarks.len()) || hops.is_some_and(|h| h > MAX_QUERY_HOPS) {
+                    return Err(format!("expected 1..={MAX_TOUCH_LANDMARKS} landmarks and at most {MAX_QUERY_HOPS} hops"));
+                }
+                for landmark in &landmarks { service::touch_landmark(service::query_value("--touches", landmark)?)?; }
+                let mut landmarks = landmarks.into_iter();
+                options.queries.push(("--touches".into(), landmarks.next()));
+                options.landmarks = landmarks.collect();
+                options.hops = hops;
+                format
+            }
+            QueryRequest::Filtered { option, arg, include_local, open_only, include_possible, selector_breakdown,
+                reads_only, writes_only, max_depth, offset, witness_limit, by_loss, format } => {
+                service::validate_filtered_option(&option, arg.as_deref())?;
+                options.queries.push((option, arg));
+                options.include_local = include_local;
+                options.max_depth = max_depth;
+                limit_flag = witness_limit.map(|_| "--witness-limit");
+                options.witnesses = WitnessOptions {
+                    open_only, include_possible, selector_breakdown, by_loss, limit: witness_limit,
+                    direction: service::access_direction(reads_only, writes_only)?,
+                    offset: offset.as_deref().map(service::query_offset).transpose()?,
+                    ..Default::default()
+                };
+                format
+            }
+        };
+        options.json = format == QueryFormat::Json;
+        options.validate_json()?;
+        options.validate_query_filters(limit_flag)?;
+        Ok(options)
+    }
+}
+
 impl IndexOptions {
     pub fn build_options<'a>(
         &self, frame: ir_analysis::frame::FrameContract, contracts: &mut Vec<String>,
@@ -419,7 +492,7 @@ impl IndexOptions {
             let flag = arg.to_str().unwrap_or("");
             let mut value = || {
                 args.next()
-                    .filter(|v| !v.to_string_lossy().starts_with("--"))
+                    .filter(|v| service::is_query_value(&v.to_string_lossy()))
                     .ok_or_else(|| format!("{flag} requires a value"))
             };
             match flag {
@@ -479,22 +552,16 @@ impl IndexOptions {
                 }
                 "--touches" => {
                     let landmark = value()?.into_string().map_err(|_| "--touches requires UTF-8")?;
-                    if landmark.trim().is_empty() { return Err("--touches requires a nonempty landmark".into()); }
+                    service::touch_landmark(&landmark)?;
                     if result.queries.iter().any(|(q, _)| q == flag) { result.landmarks.push(landmark); }
                     else { result.queries.push((flag.into(), Some(landmark))); }
                 }
                 "--direction" => {
-                    let direction = match value()?.to_str() {
-                        Some("forward") => "forward", Some("backward") => "backward",
-                        _ => return Err("--direction expects forward or backward".into()),
-                    };
+                    let direction = service::dep_direction(value()?.to_str().unwrap_or_default())?;
                     if result.dep_direction.replace(direction).is_some() { return Err("repeated --direction".into()); }
                 }
                 "--effect" => {
-                    let effect = match value()?.to_str() {
-                        Some("decrease") => "decrease", Some("increase") => "increase", Some("zero") => "zero", Some("any") => "any",
-                        _ => return Err("--effect expects decrease, increase, zero or any".into()),
-                    };
+                    let effect = service::dep_effect(value()?.to_str().unwrap_or_default())?;
                     if result.dep_effect.replace(effect).is_some() { return Err("repeated --effect".into()); }
                 }
                 "--hops" => {
@@ -556,10 +623,11 @@ impl IndexOptions {
                     if result.witnesses.direction == direction {
                         return Err(format!("repeated {flag}"));
                     }
-                    if result.witnesses.direction != Direction::Any {
-                        return Err("--reads-only and --writes-only are mutually exclusive".into());
-                    }
-                    result.witnesses.direction = direction;
+                    let previous = result.witnesses.direction;
+                    result.witnesses.direction = service::access_direction(
+                        direction == Direction::Reads || previous == Direction::Reads,
+                        direction == Direction::Writes || previous == Direction::Writes,
+                    )?;
                 }
                 "--witness-limit" | "--limit" => {
                     let spelling = if flag == "--limit" { "--limit" } else { "--witness-limit" };
@@ -571,8 +639,7 @@ impl IndexOptions {
                         .ok_or_else(|| format!("{flag} expects a nonnegative decimal limit"))?);
                 }
                 "--offset" => {
-                    let offset = value()?.to_str().and_then(parse_offset)
-                        .ok_or("--offset expects a signed hexadecimal field offset such as +0x4")?;
+                    let offset = service::query_offset(value()?.to_str().unwrap_or_default())?;
                     if result.witnesses.offset.replace(offset).is_some() {
                         return Err(format!("repeated {flag}"));
                     }
@@ -608,9 +675,7 @@ impl IndexOptions {
                     other => return Err(format!("--format {other}: an index query prints text or json")),
                 };
                 rest.drain(at..at + 2);
-                if result.json && (result.queries.is_empty() || !result.queries.iter().all(|(flag, _)| supports_json(flag, result.witnesses))) {
-                    return Err(crate::query::json_requirement());
-                }
+                result.validate_json()?;
                 // A stats report with a ranking is one JSON document. Text keeps
                 // the original query order and the certified standalone census.
                 if result.json && result.queries.iter().any(|(q, _)| q == "--stats")
@@ -673,45 +738,57 @@ impl IndexOptions {
                 .unwrap_or_default();
             return Err(format!("index queries require --query-index FILE{hint}"));
         }
-        if result.include_local && !result.queries.iter().any(|(flag, _)| flag == "--callees") {
+        result.validate_query_filters(limit_flag)?;
+        Ok((result, rest))
+    }
+
+    fn validate_json(&self) -> Result<(), String> {
+        if self.json && (self.queries.is_empty() || !self.queries.iter().all(|(flag, _)| supports_json(flag, self.witnesses))) {
+            return Err(crate::query::json_requirement());
+        }
+        Ok(())
+    }
+
+    fn validate_query_filters(&self, limit_flag: Option<&str>) -> Result<(), String> {
+        let has = |option| self.queries.iter().any(|(flag, _)| flag == option);
+        if self.include_local && !has("--callees") {
             return Err("--include-local requires --callees".into());
         }
-        let globals = result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--who-touches" | "--global-struct"));
-        let sites = result.queries.iter().any(|(flag, _)| flag == "--indirect-sites");
-        if result.witnesses.open_only && !sites { return Err("--open-only requires --indirect-sites".into()); }
-        let reach = result.queries.iter().any(|(flag, _)| matches!(flag.as_str(), "--transitive-effects" | "--call-paths"));
-        if result.max_depth.is_some() && !reach {
+        let globals = has("--who-touches") || has("--global-struct");
+        if self.witnesses.open_only && !has("--indirect-sites") { return Err("--open-only requires --indirect-sites".into()); }
+        if self.max_depth.is_some() && !(has("--transitive-effects") || has("--call-paths")) {
             return Err("--max-depth requires --transitive-effects or --call-paths".into());
         }
-        let deps = result.queries.iter().any(|(q, _)| q == "--field-deps");
-        if !deps && (result.dep_direction.is_some() || result.dep_effect.is_some()) {
+        let deps = has("--field-deps");
+        if !deps && (self.dep_direction.is_some() || self.dep_effect.is_some()) {
             return Err("--direction and --effect require --field-deps".into());
         }
-        if deps && result.hops.is_some_and(|h| h > 16) { return Err("--field-deps supports at most 16 hops".into()); }
-        if !deps && result.hops.is_some() && !result.queries.iter().any(|(q, _)| q == "--touches") {
+        if deps && self.hops.is_some_and(|h| h > MAX_QUERY_HOPS) {
+            return Err(format!("--field-deps supports at most {MAX_QUERY_HOPS} hops"));
+        }
+        if !deps && self.hops.is_some() && !has("--touches") {
             return Err("--hops requires --touches or --field-deps".into());
         }
-        if !result.queries.iter().any(|(q, _)| q == "--open-breakdown") {
-            if result.witnesses.by_loss { return Err("--by-loss requires --open-breakdown".into()); }
+        if !has("--open-breakdown") {
+            if self.witnesses.by_loss { return Err("--by-loss requires --open-breakdown".into()); }
             if limit_flag == Some("--limit") {
-                return Err(format!("--limit requires --open-breakdown; {}", result.limit_hint()));
+                return Err(format!("--limit requires --open-breakdown; {}", self.limit_hint()));
             }
         }
-        let fields = result.queries.iter().any(|(q, _)| q == "--field-accesses");
-        if !globals && (result.witnesses.include_possible || result.witnesses.selector_breakdown
-            || !fields && (result.witnesses.direction != Direction::Any || !deps && result.witnesses.offset.is_some())) {
+        if !globals && (self.witnesses.include_possible || self.witnesses.selector_breakdown
+            || !has("--field-accesses") && (self.witnesses.direction != Direction::Any || !deps && self.witnesses.offset.is_some())) {
             return Err("witness filters require --who-touches or --global-struct; direction and offset also support --field-accesses".into());
         }
-        if result.witnesses.all && let Some(flag) = limit_flag {
+        if self.witnesses.all && let Some(flag) = limit_flag {
             return Err(format!("--all-witnesses and {flag} are mutually exclusive"));
         }
-        if let Some(flag) = limit_flag.or(result.witnesses.all.then_some("--all-witnesses"))
-            && !result.queries.iter().any(|(q, _)| crate::query::supports_witness_limit(q))
+        if let Some(flag) = limit_flag.or(self.witnesses.all.then_some("--all-witnesses"))
+            && !self.queries.iter().any(|(q, _)| crate::query::supports_witness_limit(q))
         {
             return Err(format!("{flag} requires a witness query ({}); {}",
-                crate::query::WITNESS_QUERIES.join(", "), result.limit_hint()));
+                crate::query::WITNESS_QUERIES.join(", "), self.limit_hint()));
         }
-        Ok((result, rest))
+        Ok(())
     }
 
     fn limit_hint(&self) -> &'static str {
@@ -746,14 +823,6 @@ impl IndexOptions {
         if let Some(first) = rest.first() {
             return Err(format!("unexpected argument {first:?} to index query"));
         }
-        Ok(options)
-    }
-
-    /// Attach CLI filters to an already selected, startup-bound query. Never
-    /// reinterpret the selector as options (even if it starts with `--`).
-    pub fn filtered_query(option: String, arg: Option<String>, filters: Vec<String>) -> Result<Self, String> {
-        let query = Self { queries: vec![(option, arg)], query_index: Some("bound".into()), ..Default::default() };
-        let (options, _) = query.peel_impl(filters.into_iter().map(OsString::from), false)?;
         Ok(options)
     }
 
@@ -825,7 +894,7 @@ impl IndexOptions {
         image: Option<&crate::display::ImageReader<'_>>, overlay: Option<&crate::overlay::Overlay>,
         trace: Option<&crate::trace::Trace>, project: Option<&Project>,
     ) -> Result<(), String> {
-        if let Some(trace) = trace { trace.check_image(&session.header().semantic_contract.sha1)?; }
+        if let Some(trace) = trace { trace.check_query_header(session.header()).map_err(|error| error.to_string())?; }
         if image.is_some() && !self.queries.iter().any(|(flag, _)| flag == "--global-struct") {
             return Err("guest image flags require --global-struct".into());
         }

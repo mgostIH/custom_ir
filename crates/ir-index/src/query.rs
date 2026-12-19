@@ -7,6 +7,10 @@ use ir_analysis::project::{Annotations, FieldAnnotation, ObjectKind, Project};
 use ir_core::ast::{RegId, Width};
 use std::{cell::OnceCell, cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}, fmt, io::{self, Write}, ops::Range};
 
+mod callee_view;
+pub use callee_view::CalleeView;
+pub(crate) mod service;
+pub use service::{FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryFormat, QueryRequest};
 mod lookup;
 pub(crate) mod dependencies;
 pub(crate) mod objects;
