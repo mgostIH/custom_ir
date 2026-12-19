@@ -215,25 +215,13 @@ pub(super) fn query_touches(arguments: Value, context: &mut ToolContext<'_, '_, 
 
 pub(super) fn query_index(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let request: Query = parse(arguments)?;
-    if !QUERY_OPTIONS.contains(&request.option.as_str()) {
-        return Err(invalid("query option is not allowlisted"));
-    }
-    if request.format == Format::Json && !IndexOptions::supports_json(&request.option, request.selector_breakdown) {
-        return Err(invalid("query option does not support JSON"));
-    }
     let limit = query_witness_limit(request.witness_limit, request.all_witnesses)?;
-    let filtered = request.include_local || request.open_only || request.include_possible || request.selector_breakdown
-        || request.reads_only || request.writes_only || request.max_depth.is_some() || request.offset.is_some();
-    Ok(if !filtered {
-        run_query(context, &request.option, request.arg.as_deref(), request.format, limit, request.by_loss)
-    } else {
-        let options = IndexOptions::try_from(QueryRequest::Filtered {
-            option: request.option, arg: request.arg, include_local: request.include_local,
-            open_only: request.open_only, include_possible: request.include_possible,
-            selector_breakdown: request.selector_breakdown, reads_only: request.reads_only,
-            writes_only: request.writes_only, max_depth: request.max_depth, offset: request.offset,
-            witness_limit: limit, by_loss: request.by_loss, format: request.format.into(),
-        }).map_err(invalid)?;
-        run_index_query(context, options)
-    })
+    let options = IndexOptions::try_from(QueryRequest::Filtered {
+        option: request.option, arg: request.arg, include_local: request.include_local,
+        open_only: request.open_only, include_possible: request.include_possible,
+        selector_breakdown: request.selector_breakdown, reads_only: request.reads_only,
+        writes_only: request.writes_only, max_depth: request.max_depth, offset: request.offset,
+        witness_limit: limit, by_loss: request.by_loss, format: request.format.into(),
+    }).map_err(invalid)?;
+    Ok(run_index_query(context, options))
 }

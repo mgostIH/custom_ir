@@ -48,6 +48,37 @@ fn division_after_resolved_indirect_jump_keeps_its_zero_obligation() {
 }
 
 #[test]
+fn overlapping_elf_functions_report_a_shared_division_only_once() {
+    let dir = DivisionFixture::new("overlapping-div");
+    let (elf, index) = (dir.0.join("overlap.elf"), dir.0.join("overlap.index"));
+    let (elf, index) = (elf.to_str().expect("ELF path"), index.to_str().expect("index path"));
+    let mut image = fixture::image();
+    // `opaque` jumps over the entry of `input_dependent`; both reach the same div.
+    image[0x1150..0x115a].copy_from_slice(&[0xeb, 3, 0x90, 0x66, 0x90, 0x31, 0xff, 0xf7, 0xf7, 0xc3]);
+    for sym in image[0x3600..0x3900].as_chunks_mut::<24>().0 {
+        match u64::from_le_bytes(sym[8..16].try_into().expect("st_value")) {
+            0x401150 => sym[16..24].copy_from_slice(&10u64.to_le_bytes()),
+            0x401180 => {
+                sym[8..16].copy_from_slice(&0x401153u64.to_le_bytes());
+                sym[16..24].copy_from_slice(&7u64.to_le_bytes());
+            }
+            _ => {}
+        }
+    }
+    fs::write(elf, image).expect("ELF");
+    fixture::build_index(elf, index);
+    let result = fixture::invoke(&["audit", index, "--elf", elf, "--function", "opaque", "--function", "input_dependent",
+        "--arithmetic-anomalies", "--divisions-only", "--max-results", "2", "--format", "json"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let report: Value = serde_json::from_slice(&result.stdout).expect("division report");
+    assert_eq!(report["checked_divisions"], 2, "{report}");
+    assert_eq!(report["div_zero_count"], 1, "{report}");
+    let witnesses = report["div_zeros"].as_array().expect("division witnesses");
+    assert_eq!(witnesses.len(), 1, "{report}");
+    assert_eq!(witnesses[0]["pc"], json!([0, 0x401157]));
+}
+
+#[test]
 fn mips_division_with_two_occurrences_keeps_the_reachable_zero_arm() {
     let dir = DivisionFixture::new("delay-slot");
     let (rom, index) = (dir.0.join("delay.z64"), dir.0.join("delay.index"));

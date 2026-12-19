@@ -142,7 +142,7 @@ pub(super) fn build_once(
     let exact_before = planning.exact;
     let (demands, mut cache, plan_reads) = planning::specialize(planning::Inputs {
         addresses: &addresses, directory: &graph.directory, guarded, jobs,
-    }, &mut catalog, cache, &mut planning, &mut load);
+    }, &mut catalog, cache, &mut planning, &mut load)?;
     // A folded load or branch can affect any member of a recursive group.
     // PE callers can analyze an ordinary direct call across this boundary
     // as opaque (below). A trampoline substitution is not an ordinary call;

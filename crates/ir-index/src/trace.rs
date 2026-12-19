@@ -252,6 +252,8 @@ pub enum TraceBindError {
     DigestMismatch { expected: String, actual: String },
     BaseMismatch { expected: u64, actual: u64 },
     IsaMismatch { expected: String, actual: String },
+    RvaMode,
+    InvalidTrace(String),
 }
 
 impl std::fmt::Display for TraceBindError {
@@ -263,6 +265,8 @@ impl std::fmt::Display for TraceBindError {
                 write!(out, "trace image_base mismatch: trace {actual:#x}, active image {expected:#x}"),
             Self::IsaMismatch { expected, actual } =>
                 write!(out, "trace architecture mismatch: {actual} vs {expected}"),
+            Self::RvaMode => out.write_str("RVA-mode trace cannot bind to an image's static coordinates"),
+            Self::InvalidTrace(reason) => out.write_str(reason),
         }
     }
 }
@@ -272,17 +276,40 @@ impl std::error::Error for TraceBindError {}
 /// A trace checked against an index's digest, ISA and static load base.
 #[derive(Debug)]
 pub struct BoundTrace<'t> {
-    trace: &'t Trace,
+    trace: BoundCapture<'t>,
+}
+
+#[derive(Debug)]
+enum BoundCapture<'t> {
+    Borrowed(&'t Trace),
+    Owned(Box<Trace>),
 }
 
 impl<'t> BoundTrace<'t> {
+    /// Borrow an already ISA-tagged, normalized trace.
     pub fn bind(trace: &'t Trace, header: &crate::Header) -> Result<Self, TraceBindError> {
-        trace.check_identity(header)?;
+        trace.check_static_identity(header)?;
         trace.check_base(header.semantic_contract.placement.load_base())?;
-        Ok(Self { trace })
+        trace.check_normalized()?;
+        Ok(Self { trace: BoundCapture::Borrowed(trace) })
     }
 
-    pub fn trace(&self) -> &'t Trace { self.trace }
+    pub fn trace(&self) -> &Trace {
+        match &self.trace {
+            BoundCapture::Borrowed(trace) => trace,
+            BoundCapture::Owned(trace) => trace,
+        }
+    }
+}
+
+impl BoundTrace<'static> {
+    /// Bind an ISA-tagged trace, normalizing module coordinates in place.
+    pub fn bind_owned(trace: Trace, header: &crate::Header) -> Result<Self, TraceBindError> {
+        trace.check_static_identity(header)?;
+        trace.check_base(header.semantic_contract.placement.load_base())?;
+        let trace = trace.bind_isa(&header.semantic_contract.isa).map_err(TraceBindError::InvalidTrace)?;
+        Ok(Self { trace: BoundCapture::Owned(Box::new(trace)) })
+    }
 }
 
 #[derive(Deserialize)]
@@ -426,6 +453,8 @@ fn check_digest(digest: &str, expected: &str) -> Result<(), TraceBindError> {
     Ok(())
 }
 
+fn canonical_mips(n: u64) -> u64 { n as i32 as i64 as u64 }
+
 /// A machine PC with optional execution context. A missing context is not
 /// evidence for either mode when resolving a unique indexed destination.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -440,7 +469,7 @@ impl Code {
     fn new(isa: &str, pc: u64, context: Option<u32>) -> Self {
         match isa {
             "gba" if pc & 1 != 0 => Self(pc & !1, Some(arch_gba::THUMB.0)),
-            "mips" => Self(pc as i32 as i64 as u64, context),
+            "mips" => Self(canonical_mips(pc), context),
             _ => Self(pc, context),
         }
     }
@@ -458,10 +487,12 @@ impl Trace {
             "gba" => "gba", "mips" => "mips", "x86" => "x86",
             _ => return Err(format!("unsupported trace architecture {isa}")),
         };
-        self.validate_coordinates(isa)
+        self.validate_coordinates(isa)?;
+        self.normalize_coordinates()?;
+        Ok(self)
     }
 
-    fn validate_coordinates(mut self, isa: &str) -> Result<Self, String> {
+    fn validate_coordinates(&self, isa: &str) -> Result<(), String> {
         let word = |n: u64| isa != "gba" || u32::try_from(n).is_ok();
         let coordinate = |n: u64| match isa {
             "mips" => Code::selector(isa,n).is_ok(),
@@ -472,6 +503,7 @@ impl Trace {
         let context = |c: Option<u32>| c.is_none_or(|c| c == 0 || isa != "x86" && c == 1);
         let code = |n, c| pc(n) && context(c) && !(isa == "gba" && n & 1 != 0 && c == Some(0));
         let owner = |o: Option<u64>, c: Option<u32>| o.map_or(c.is_none(), |n| code(n,c));
+        let range = |min, max| word(min) && word(max) && min <= max;
         if !coordinate(self.module_base) || !coordinate(self.image_base) || !self.hits.keys().copied().all(pc)
             || self.contextual_hits.keys().any(|&Pc(c,n)| !code(n,Some(c)))
             || self.edges.iter().any(|(&s, edges)| edges.keys().any(|e| !code(s,e.src_context)
@@ -480,39 +512,56 @@ impl Trace {
                 || !code(c.callee,c.callee_context) || !owner(c.owner,c.owner_context) || !c.return_reg.is_none_or(word) || !c.regs.values().copied().all(word)))
             || self.vptr_samples.iter().any(|(&s, samples)| samples.iter().any(|v| !code(s,v.site_context)
                 || !owner(v.owner,v.owner_context) || !word(v.receiver_addr) || !match v.vptr { Vptr::Module(p) => pc(p), Vptr::External(p) => word(p) }))
-            || self.mem_ranges.iter().any(|(&s, ranges)| ranges.iter().any(|m| !code(s,m.context) || !word(m.max_addr) || !m.stride.is_none_or(word)))
-            || self.observations.values().any(|o| !pc(o.entry) || !o.site.is_none_or(pc) || o.reg_ranges.values().any(|r| !word(r[1])))
-            || self.snapshots.values().any(|s| !pc(s.entry) || matches!(isa,"gba"|"mips") && (s.regs.values().any(|v|
-                u64::from_str_radix(&v[2..],16).map_or(true, |v| !word(v)))
-                || s.memory.iter().any(|m| !word(m.addr + (m.bytes.len() - 1) as u64)))) {
-            return Err(format!("invalid trace context or out-of-width coordinate/register for {isa}"));
+            || self.mem_ranges.iter().any(|(&s, ranges)| ranges.iter().any(|m| !code(s,m.context)
+                || !range(m.min_addr, m.max_addr) || !m.stride.is_none_or(word)))
+            || self.observations.values().any(|o| !pc(o.entry) || !o.site.is_none_or(pc)
+                || o.reg_ranges.values().any(|&[min, max]| !range(min, max)))
+            || self.layout_snapshots().any(|(_, s)| !pc(s.entry) || matches!(isa,"gba"|"mips") && (s.regs.values().any(|v|
+                v.strip_prefix("0x").and_then(|v| u64::from_str_radix(v, 16).ok()).is_none_or(|v| !word(v)))
+                || s.memory.iter().any(|m| m.bytes.len().checked_sub(1)
+                    .and_then(|last| m.addr.checked_add(last as u64)).is_none_or(|end| !word(end))))) {
+            return Err(format!("invalid trace context, range or out-of-width coordinate/register for {isa}"));
         }
-        // Normalize module data only after validating both placements. No
-        // instruction tags apply to data or to raw receiver addresses.
-        if isa == "mips" && !self.rvas {
-            let canonical = |n: u64| n as i32 as i64 as u64;
+        Ok(())
+    }
+
+    fn check_normalized(&self) -> Result<(), TraceBindError> {
+        self.validate_coordinates(self.isa).map_err(TraceBindError::InvalidTrace)?;
+        if self.isa == "mips" && !self.rvas {
+            let noncanonical = |n| canonical_mips(n) != n;
+            if self.vptr_samples.values().flatten().any(|v| matches!(v.vptr, Vptr::Module(n) if noncanonical(n)))
+                || self.edges.values().flat_map(|edges| edges.keys()).any(|e| e.vptr.is_some_and(noncanonical))
+            {
+                return Err(TraceBindError::InvalidTrace("MIPS trace requires module-data normalization".into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn normalize_coordinates(&mut self) -> Result<(), String> {
+        // No instruction tags apply to data or to raw receiver addresses.
+        if self.isa == "mips" && !self.rvas {
             for sample in self.vptr_samples.values_mut().flatten() {
-                if let Vptr::Module(n) = &mut sample.vptr { *n = canonical(*n); }
+                if let Vptr::Module(n) = &mut sample.vptr { *n = canonical_mips(*n); }
             }
             for edges in self.edges.values_mut() {
-                if !edges.keys().any(|e| e.vptr.is_some_and(|n| n != canonical(n))) { continue; }
+                if !edges.keys().any(|e| e.vptr.is_some_and(|n| n != canonical_mips(n))) { continue; }
                 for (mut e,count) in std::mem::take(edges) {
-                    e.vptr = e.vptr.map(canonical);
+                    e.vptr = e.vptr.map(canonical_mips);
                     add(edges.entry(e).or_default(),count)?;
                 }
             }
         }
-        Ok(self)
+        Ok(())
     }
 
     pub fn code(&self, pc: u64, context: Option<u32>) -> Code {
         if self.rvas && self.isa == "mips" { Code(pc, context) } else { Code::new(self.isa, pc, context) }
     }
 
-    /// An absent mode is a wildcard for candidate lookup, never evidence
-    /// that one particular execution mode ran on a multi-context ISA.
+    /// An absent mode is exact only when the capture identifies x86.
     pub fn exact(&self, code: Code) -> Option<Pc> {
-        let ctx = code.1.or_else(|| (!matches!(self.isa,"gba"|"mips")).then_some(0))?;
+        let ctx = code.1.or_else(|| (self.isa == "x86").then_some(0))?;
         Some(Pc(ctx,code.0))
     }
 
@@ -578,8 +627,8 @@ impl Trace {
     pub fn parse_rvas(text: &str) -> Result<Self, String> {
         let mut trace = Self::parse_with_binding(text, None, Some(0))?;
         trace.rvas = true;
-        let isa = trace.isa;
-        trace.validate_coordinates(isa)
+        trace.validate_coordinates(trace.isa)?;
+        Ok(trace)
     }
 
     pub fn architecture(&self) -> Option<&'static str> {
@@ -643,11 +692,12 @@ impl Trace {
         check_digest(&self.image_sha1, expected).map_err(|error| error.to_string())
     }
 
-    fn check_identity(&self, header: &crate::Header) -> Result<(), TraceBindError> {
+    fn check_static_identity(&self, header: &crate::Header) -> Result<(), TraceBindError> {
+        if self.rvas { return Err(TraceBindError::RvaMode); }
         let contract = &header.semantic_contract;
         check_digest(&self.image_sha1, &contract.sha1)?;
-        if let Some(actual) = self.architecture() && actual != contract.isa {
-            return Err(TraceBindError::IsaMismatch { expected: contract.isa.clone(), actual: actual.into() });
+        if self.architecture() != Some(contract.isa.as_str()) {
+            return Err(TraceBindError::IsaMismatch { expected: contract.isa.clone(), actual: self.isa.into() });
         }
         Ok(())
     }
@@ -664,7 +714,8 @@ impl Trace {
         // Observation-only queries retain CLI --trace-base for unplaced x86
         // snapshots. This explicit placement does not grant a BoundTrace.
         if contract.placement == crate::ImagePlacement::Unmapped && contract.isa == "x86" {
-            return self.check_identity(header);
+            self.check_static_identity(header)?;
+            return self.check_normalized();
         }
         BoundTrace::bind(self, header).map(|_| ())
     }
@@ -811,7 +862,7 @@ mod tests {
     #[test]
     fn binds_static_base_not_the_runtime_base() -> Result<(), String> {
         let capture = format!(r#"{{"trace_version":1,"image_sha1":"{SHA}","module_base":36864}}"#);
-        let trace = Trace::parse(&capture, SHA, 0x8000)?;
+        let trace = Trace::parse(&capture, SHA, 0x8000)?.bind_isa("gba")?;
         let mut header = crate::Header {
             semantic_contract: crate::SemanticContract::new(SHA, "gba", "aapcs",
                 crate::ImagePlacement::Cartridge { load_base: 0x8000 }),
@@ -827,7 +878,7 @@ mod tests {
         header.semantic_contract.placement = crate::ImagePlacement::Unmapped;
         assert_eq!(BoundTrace::bind(&trace, &header).expect_err("unmapped base must be zero"),
             TraceBindError::BaseMismatch { expected: 0, actual: 0x8000 });
-        let zero = Trace::parse(&capture, SHA, 0)?;
+        let zero = Trace::parse(&capture, SHA, 0)?.bind_isa("gba")?;
         BoundTrace::bind(&zero, &header).map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -850,6 +901,100 @@ mod tests {
         header.semantic_contract.sha1 = "b".repeat(40);
         assert_eq!(BoundTrace::bind(&trace, &header).expect_err("wrong digest"),
             TraceBindError::DigestMismatch { expected: "b".repeat(40), actual: SHA.into() });
+        Ok(())
+    }
+
+    #[test]
+    fn untyped_hits_are_ambiguous_and_index_binding_requires_an_explicit_isa() -> Result<(), String> {
+        let text = format!(r#"{{"trace_version":2,"image_sha1":"{SHA}","module_base":0,"records":[
+            {{"kind":"hit","rva":4,"count":1}}, {{"kind":"hit","rva":8,"context":0,"count":1}}
+        ]}}"#);
+        let trace = Trace::parse(&text, SHA, 0)?;
+        let header = crate::Header { semantic_contract: crate::SemanticContract::new(SHA, "gba", "aapcs",
+            crate::ImagePlacement::Cartridge { load_base: 0 }), ..Default::default() };
+        assert_eq!(trace.hits_at(Pc(0, 4)), None);
+        assert_eq!(trace.hits_at(Pc(0, 8)), Some(1));
+        let mismatch = TraceBindError::IsaMismatch { expected: "gba".into(), actual: String::new() };
+        assert_eq!(BoundTrace::bind(&trace, &header).expect_err("missing ISA on borrowed trace"), mismatch);
+        assert_eq!(BoundTrace::bind_owned(trace, &header).expect_err("missing ISA on owned trace"), mismatch);
+        assert_eq!(Trace::parse(&text, SHA, 0)?.bind_isa("x86")?.hits_at(Pc(0, 4)), Some(1));
+
+        let gba = Trace::parse(&text, SHA, 0)?.bind_isa("gba")?;
+        let bound = BoundTrace::bind_owned(gba, &header).map_err(|error| error.to_string())?;
+        let trace = bound.trace();
+        assert_eq!(trace.exact(trace.code(4, None)), None);
+        assert_eq!(trace.hits_at(Pc(0, 4)), None);
+        assert_eq!(trace.hits_at(Pc(0, 8)), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn mips_static_binding_rejects_rvas_even_at_zero_base() -> Result<(), String> {
+        let header = crate::Header { semantic_contract: crate::SemanticContract::new(SHA, "mips", "o32",
+            crate::ImagePlacement::MappedBoot { entry: 0xffff_ffff_8000_0000, memory: crate::BootMemory::Mutable }),
+            ..Default::default() };
+        for (module_base, vptr) in [(0, "0x80006000"), (0x1000, "0xffffffff7ffff000")] {
+            let text = format!(r#"{{"trace_version":2,"image_sha1":"{SHA}","module_base":{module_base},"arch":"mips","records":[
+                {{"kind":"vptr_sample","site_rva":8,"receiver_addr":4,"vptr_rva":"{vptr}"}}
+            ]}}"#);
+            let trace = Trace::parse_rvas(&text)?;
+            assert_eq!(BoundTrace::bind(&trace, &header).expect_err("borrowed RVA trace"), TraceBindError::RvaMode);
+            assert_eq!(BoundTrace::bind_owned(trace, &header).expect_err("owned RVA trace"), TraceBindError::RvaMode);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn binding_rechecks_mutated_range_endpoints_and_order() -> Result<(), String> {
+        let text = format!(r#"{{"trace_version":2,"image_sha1":"{SHA}","module_base":0,"arch":"gba","records":[
+            {{"kind":"mem_range","pc_rva":0,"min_addr":1,"max_addr":4,"write":false}},
+            {{"kind":"observation","entry_rva":0,"reg_ranges":{{"r0":[1,4]}},"non_null_regs":[]}}
+        ]}}"#);
+        let header = crate::Header { semantic_contract: crate::SemanticContract::new(SHA, "gba", "aapcs",
+            crate::ImagePlacement::Cartridge { load_base: 0 }), ..Default::default() };
+        BoundTrace::bind_owned(Trace::parse(&text, SHA, 0)?, &header).map_err(|error| error.to_string())?;
+        for (min, max) in [(1 << 32, 4), (1, 1 << 32), (3, 2)] {
+            let mut trace = Trace::parse(&text, SHA, 0)?;
+            let range = &mut trace.mem_ranges.get_mut(&0).expect("memory ranges")[0];
+            (range.min_addr, range.max_addr) = (min, max);
+            assert!(matches!(BoundTrace::bind(&trace, &header), Err(TraceBindError::InvalidTrace(_))));
+            let mut trace = Trace::parse(&text, SHA, 0)?;
+            trace.observations.get_mut(&1).expect("observation").reg_ranges.insert("r0".into(), [min, max]);
+            assert!(matches!(BoundTrace::bind_owned(trace, &header), Err(TraceBindError::InvalidTrace(_))));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn index_binding_rejects_bad_contexts_and_coordinates_even_with_an_isa_tag() -> Result<(), String> {
+        for (isa, abi) in [("gba", "aapcs"), ("mips", "o32")] {
+            let header = crate::Header { semantic_contract: crate::SemanticContract::new(SHA, isa, abi,
+                crate::ImagePlacement::Unmapped), ..Default::default() };
+            for row in [r#"{"kind":"hit","rva":4,"context":7,"count":1}"#,
+                r#"{"kind":"hit","rva":"0x100000004","count":1}"#]
+            {
+                let text = format!(r#"{{"trace_version":2,"image_sha1":"{SHA}","module_base":0,"arch":"{isa}","records":[{row}]}}"#);
+                let trace = Trace::parse(&text, SHA, 0)?;
+                assert!(matches!(BoundTrace::bind(&trace, &header), Err(TraceBindError::InvalidTrace(_))), "{isa}: {row}");
+                assert!(matches!(BoundTrace::bind_owned(trace, &header), Err(TraceBindError::InvalidTrace(_))), "{isa}: {row}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mips_index_binding_canonicalizes_module_data() -> Result<(), String> {
+        let text = format!(r#"{{"trace_version":2,"image_sha1":"{SHA}","module_base":0,"arch":"mips","records":[
+            {{"kind":"vptr_sample","site_rva":8,"receiver_addr":4,"vptr_rva":"0x80006000"}}
+        ]}}"#);
+        let trace = Trace::parse(&text, SHA, 0)?;
+        let header = crate::Header { semantic_contract: crate::SemanticContract::new(SHA, "mips", "o32",
+            crate::ImagePlacement::Unmapped), ..Default::default() };
+        assert!(matches!(BoundTrace::bind(&trace, &header), Err(TraceBindError::InvalidTrace(_))));
+        let bound = BoundTrace::bind_owned(trace, &header).map_err(|error| error.to_string())?;
+        let trace = bound.trace();
+        assert_eq!(trace.vptr_samples[&8][0].vptr, Vptr::Module(0xffff_ffff_8000_6000));
+        BoundTrace::bind(trace, &header).map_err(|error| error.to_string())?;
         Ok(())
     }
 

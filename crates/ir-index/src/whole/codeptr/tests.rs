@@ -34,6 +34,34 @@ fn persisted_facts_reject_duplicate_lookup_keys() -> Result<(), Box<dyn std::err
 }
 
 #[test]
+fn persisted_receiver_facts_require_strict_lookup_order() -> Result<(), Box<dyn std::error::Error>> {
+    let dispatch = |block| (block, codeptr::DispatchReceiver::Entry, Default::default());
+    let first = BlockId(1);
+    let next = BlockId(2);
+    let store = |block| Site::Inst(block, 0);
+    let validate = |facts| -> Result<Result<(), String>, serde_json::Error> {
+        let row = Collected { facts, discovery: Default::default(), sources: BTreeMap::new(),
+            writer_sources: BTreeMap::new(), callbacks: Default::default() };
+        let decoded: Collected = serde_json::from_slice(&serde_json::to_vec(&row)?)?;
+        Ok(decoded.validate())
+    };
+    for (a, b, valid) in [(first, next, true), (first, first, false), (next, first, false)] {
+        for (facts, expected) in [
+            (Facts { dispatch_receivers: vec![dispatch(a), dispatch(b)], ..Default::default() }, "dispatch receiver block"),
+            (Facts { receiver_table_stores: vec![(store(a), Default::default()), (store(b), Default::default())],
+                ..Default::default() }, "receiver table store site"),
+            (Facts { register_only_receivers: vec![a, b], ..Default::default() }, "register-only receiver block"),
+            (Facts { table_stores: vec![(store(a), 0x4000), (store(b), 0x5000)], ..Default::default() }, "table store site"),
+        ] {
+            let result = validate(facts)?;
+            if valid { result?; }
+            else { assert!(result.expect_err("bad persisted lookup order").ends_with(expected)); }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn forwarded_tail_table_and_spilled_import_remain_conditional() {
     let at = |pc| Address {context: ContextId(0),pc};
     let owner = at(0x100);

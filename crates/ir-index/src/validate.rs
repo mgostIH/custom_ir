@@ -724,6 +724,22 @@ impl FunctionSummary {
     }
 
     pub(super) fn validate_types(&self) -> Result<(), String> {
+        let contains_ports = |inventory: &[u16], ports: &BTreeMap<u16, PortType>| {
+            if ports.is_empty() { return true; }
+            if inventory.is_sorted() {
+                let mut registers = inventory.iter();
+                ports.keys().all(|reg| registers.find(|&r| r >= reg) == Some(reg))
+            } else {
+                let registers: BTreeSet<_> = inventory.iter().copied().collect();
+                ports.keys().all(|reg| registers.contains(reg))
+            }
+        };
+        if !contains_ports(&self.inputs, &self.input_types) {
+            return Err(format!("input type outside the input inventory in {}", self.entry));
+        }
+        if !contains_ports(&self.outputs, &self.output_types) {
+            return Err(format!("output type outside the output inventory in {}", self.entry));
+        }
         let in_bounds = |shape: ShapeRef| (shape.0 as usize) < self.shapes.len();
         for port in self.input_types.values().chain(self.output_types.values()) {
             if port.shape.is_some_and(|shape| !in_bounds(shape)) {

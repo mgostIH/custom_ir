@@ -12,7 +12,7 @@ use ir_core::{ast::*, provenance::{Address, Provenance, Site}, verify::verify};
 use ir_passes::ReadOnlyImage;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::Duration,
 };
 
@@ -542,9 +542,22 @@ pub enum PrescanError {
     UncoveredLane,
 }
 
+struct ArgumentLayout {
+    args: Box<[RegId]>,
+    pointer_width: Width,
+}
+
+impl ArgumentLayout {
+    fn matches(&self, abi: &Abi<'_>) -> bool {
+        self.args.as_ref() == abi.args && self.pointer_width == abi.pointer_width
+    }
+}
+
 #[derive(Default)]
 pub struct Catalog {
     id: CatalogId,
+    abi: Option<ArgumentLayout>,
+    body: Option<Arc<Function>>,
     branches: Mask,
     calls: Vec<Call>,
     seeds: Vec<(usize, Key)>,
@@ -556,7 +569,22 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn inspect(f: &Function, abi: &Abi<'_>) -> Self {
-        let mut out = Self::default();
+        let mut out = Self::inspect_hints(f, abi);
+        if out.may_resolve() { out.body = Some(Arc::new(f.clone())); }
+        out
+    }
+
+    /// Retain the inspected body without cloning its IR. Cache reloads can
+    /// supply an independently allocated but structurally equal body.
+    pub fn inspect_shared(f: &Arc<Function>, abi: &Abi<'_>) -> Self {
+        let mut out = Self::inspect_hints(f, abi);
+        if out.may_resolve() { out.body = Some(Arc::clone(f)); }
+        out
+    }
+
+    fn inspect_hints(f: &Function, abi: &Abi<'_>) -> Self {
+        let mut out = Self { abi: Some(ArgumentLayout { args: abi.args.into(), pointer_width: abi.pointer_width }),
+            ..Self::default() };
         if abi.args.is_empty() || f.blocks.len() > MAX_BLOCKS
             || f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > MAX_OPS
             || !f.blocks.iter().any(|b| matches!(b.term, Term::BranchIf { .. } | Term::Call { .. })
@@ -641,6 +669,11 @@ impl Catalog {
         out
     }
 
+    fn matches_body(&self, f: &Function, abi: &Abi<'_>) -> bool {
+        self.abi.as_ref().is_some_and(|layout| layout.matches(abi))
+            && self.body.as_deref() == Some(f)
+    }
+
     /// Whether the register analysis ran: only then are the sites' keys known.
     fn scan<'a>(
         f: &Function,
@@ -651,7 +684,7 @@ impl Catalog {
         let Ok(ranges) = context.analyze(f, None, None) else { return false; };
         for (i, call, mask) in sites {
             for n in lanes(mask) {
-                if let Some(key) = Key::at(&ranges, call.block, context.abi.args[n]) {
+                if let Some(&reg) = context.abi.args.get(n) && let Some(key) = Key::at(&ranges, call.block, reg) {
                     if !key.is_range() {
                         call.forwarded[n] = 0;
                     }
@@ -663,7 +696,7 @@ impl Catalog {
     }
 
     pub fn resolve(&mut self, f: &Function, context: RegisterContext<'_, '_>, masks: &CallMasks) -> Result<(), PrescanError> {
-        if masks.owner != self.id {
+        if masks.owner != self.id || !self.matches_body(f, context.abi) {
             return Err(PrescanError::CatalogMismatch);
         }
         let sites = self.calls.iter_mut().zip(masks.masks.iter().copied()).enumerate().map(|(i, (call, mask))| (i, call, mask));
@@ -680,15 +713,21 @@ impl Catalog {
     /// What [`Self::resolve`] reads from `f` for a request within each call's
     /// possible constants (all `plan` asks for): the key each call passes in
     /// every such lane. Reads only `self`.
-    pub fn prescan(&self, f: &Function, context: RegisterContext<'_, '_>) -> Prescan {
+    pub fn prescan(&self, f: &Function, context: RegisterContext<'_, '_>) -> Result<Prescan, PrescanError> {
+        if !self.matches_body(f, context.abi) {
+            return Err(PrescanError::CatalogMismatch);
+        }
         let Ok(ranges) = context.analyze(f, None, None) else {
-            return Prescan { owner: self.id, analyzed: false, keys: Vec::new() };
+            return Ok(Prescan { owner: self.id, analyzed: false, keys: Vec::new() });
         };
         let keys = self.calls.iter().enumerate().flat_map(|(i, call)| {
             let ranges = &ranges;
-            lanes(call.possible_constants).filter_map(move |n| Key::at(ranges, call.block, context.abi.args[n]).map(|key| (i, n, key)))
+            lanes(call.possible_constants).filter_map(move |n| {
+                let &reg = context.abi.args.get(n)?;
+                Key::at(ranges, call.block, reg).map(|key| (i, n, key))
+            })
         }).collect();
-        Prescan { owner: self.id, analyzed: true, keys }
+        Ok(Prescan { owner: self.id, analyzed: true, keys })
     }
 
     /// [`Self::resolve`] from this catalog's prescan: the requested lanes'
@@ -720,15 +759,17 @@ impl Catalog {
     /// There is no body to borrow later when the canonical cache is disabled
     /// or rejects this artifact. Capture seeds while the verified body is live.
     pub fn capture_uncached(&mut self, f: &Function, context: RegisterContext<'_, '_>) -> usize {
-        self.captured = true;
         let lanes = self.calls.iter().map(|call| call.possible_constants.count_ones() as usize).sum();
         if lanes != 0 {
+            if !self.matches_body(f, context.abi) { return 0; }
             let sites = self.calls.iter_mut().enumerate().map(|(i, call)| {
                 let mask = call.possible_constants;
                 (i, call, mask)
             });
             self.planned = Self::scan(f, context, sites, &mut self.seeds);
+            self.body = None;
         }
+        self.captured = true;
         lanes
     }
 
@@ -813,6 +854,12 @@ impl Demand {
     }
 }
 
+/// An inspected catalog's argument layout differs from the planner's ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlanAbiMismatch {
+    pub catalog: usize,
+}
+
 pub fn plan(
     catalog: &mut [Catalog],
     addresses: &BTreeMap<Address, usize>,
@@ -820,7 +867,10 @@ pub fn plan(
     component: &[usize],
     abi: &Abi<'_>,
     mut resolve: impl FnMut(usize, &mut Catalog, &CallMasks, usize),
-) -> Vec<Demand> {
+) -> Result<Vec<Demand>, PlanAbiMismatch> {
+    if let Some(catalog) = catalog.iter().position(|item| item.abi.as_ref().is_some_and(|layout| !layout.matches(abi))) {
+        return Err(PlanAbiMismatch { catalog });
+    }
     let mut demands: Vec<_> = (0..catalog.len()).map(|_| Demand::default()).collect();
     let mut budget = MAX_REQUESTERS;
     let order = || components.iter().enumerate().flat_map(|(id, m)| m.iter().map(move |&i| (id, i)));
@@ -849,6 +899,9 @@ pub fn plan(
             item.planned = false;
             let request = CallMasks { owner: item.id, masks };
             resolve(i, item, &request, count);
+            if item.abi.as_ref().is_some_and(|layout| !layout.matches(abi)) {
+                return Err(PlanAbiMismatch { catalog: i });
+            }
             masks = request.masks;
             // Only exact constants stop forwarding entry arguments; a
             // caller's own guard can still tighten a pre-scanned interval.
@@ -887,7 +940,7 @@ pub fn plan(
             }
         }
     }
-    demands
+    Ok(demands)
 }
 
 pub struct Slice {
@@ -1494,7 +1547,7 @@ mod prescan_tests {
         let context = RegisterContext { abi: &arch_gba::AAPCS, image: None };
         let mut issuer = Catalog::inspect(&f, context.abi);
         let mut other = Catalog::inspect(&f, context.abi);
-        let ticket = issuer.prescan(&f, context);
+        let ticket = issuer.prescan(&f, context).expect("issuing body and ABI");
         let request = |catalog: &Catalog, mask| CallMasks { owner: catalog.id, masks: vec![mask] };
         let other_masks = request(&other, 1);
 
@@ -1506,6 +1559,83 @@ mod prescan_tests {
         other.resolve(&f, context, &other_masks).expect("same-catalog direct scan");
         assert_eq!(issuer.seeds, other.seeds);
         assert_eq!(issuer.seeds, [(0, Key::constant(RegId(0), Width::B32, 7))]);
+        Ok(())
+    }
+
+    #[test]
+    fn scans_reject_mismatched_caller_bodies_and_abi_lanes() -> Result<(), String> {
+        let caller = |scratch, value| ir_core::text::parse(&format!("fn @caller() -> () {{
+            entry:
+                write_reg[8, bv64] {scratch}:bv64
+                write_reg[9, bv64] {value}:bv64
+                call 0:bv32, 4096:bv64, next
+            next:
+                ret
+        }}"));
+        let body = Arc::new(caller(17, 7)?);
+        let different = caller(17, 8)?;
+        let different_other_lane = caller(18, 7)?;
+        let sysv = RegisterContext { abi: &arch_x86::SYSV, image: None };
+        let win64 = RegisterContext { abi: &arch_x86::WIN64, image: None };
+        let mut catalog = Catalog::inspect_shared(&body, sysv.abi);
+        let masks = CallMasks { owner: catalog.id, masks: vec![1 << 5] };
+        let decoded = ir_core::text::parse(&body.to_string())?;
+        let ticket = catalog.prescan(&decoded, sysv).expect("structurally identical decoded body");
+        for (caller, context) in [(body.as_ref(), win64), (&different, sysv), (&different_other_lane, sysv)] {
+            assert!(matches!(catalog.prescan(caller, context), Err(PrescanError::CatalogMismatch)));
+            assert_eq!(catalog.resolve(caller, context, &masks), Err(PrescanError::CatalogMismatch));
+            assert_eq!(catalog.capture_uncached(caller, context), 0);
+            assert!(catalog.seeds.is_empty());
+        }
+        catalog.resolve_prescanned(&ticket, &masks).expect("original prescan is still valid");
+        assert_eq!(catalog.seeds, [(0, Key::constant(RegId(9), Width::B64, 7))]);
+        Ok(())
+    }
+
+    #[test]
+    fn planner_rejects_a_narrower_abi_before_forwarding_to_r9() -> Result<(), String> {
+        let leaf = ir_core::text::parse("fn @leaf() -> () {
+            entry:
+                %r9:bv64 = read_reg[9, bv64]
+                %match:bv1 = eq %r9, 7:bv64
+                br_if %match, yes, no
+            yes: ret
+            no: ret
+        }")?;
+        let wrapper = ir_core::text::parse("fn @wrapper() -> () {
+            entry:
+                %rdi:bv64 = read_reg[7, bv64]
+                write_reg[9, bv64] %rdi
+                call 0:bv32, 4096:bv64, next
+            next: ret
+        }")?;
+        let root = ir_core::text::parse("fn @root() -> () {
+            entry:
+                write_reg[7, bv64] 7:bv64
+                call 0:bv32, 8192:bv64, next
+            next: ret
+        }")?;
+        let sysv = &arch_x86::SYSV;
+        let narrow = Abi { args: &sysv.args[..1], ..*sysv };
+        let bodies = [leaf, wrapper, root];
+        let mut catalogs = bodies.each_ref().map(|f| Catalog::inspect(f, sysv));
+        let addresses = [4096, 8192, 12288].into_iter().enumerate()
+            .map(|(i, pc)| (Address { context: arch_x86::LONG, pc }, i)).collect();
+        let components = [vec![0], vec![1], vec![2]];
+        let component = [0, 1, 2];
+        let context = RegisterContext { abi: sysv, image: None };
+        assert_eq!(catalogs[2].capture_uncached(&bodies[2], context), 1);
+        let mut scanned = false;
+        assert!(matches!(plan(&mut catalogs, &addresses, &components, &component, &narrow,
+            |i, item, masks, _| {
+                scanned = true;
+                item.resolve(&bodies[i], context, masks).expect("scan uses the original ABI");
+            }), Err(PlanAbiMismatch { catalog: 0 })));
+        assert!(!scanned);
+        let demand = plan(&mut catalogs, &addresses, &components, &component, sysv,
+            |i, item, masks, _| item.resolve(&bodies[i], RegisterContext { abi: sysv, image: None }, masks)
+                .expect("matching ABI")).expect("matching layouts");
+        assert_eq!(demand[0].keys().collect::<Vec<_>>(), [Key::constant(RegId(9), Width::B64, 7)]);
         Ok(())
     }
 
@@ -1526,7 +1656,7 @@ mod prescan_tests {
         let b_body = caller(8192, 4096)?;
         let mut a = [Catalog { branches: 1, ..Catalog::default() }, Catalog::inspect(&a_body, context.abi)];
         let mut b = Catalog::inspect(&b_body, context.abi);
-        let b_prescan = b.prescan(&b_body, context);
+        let b_prescan = b.prescan(&b_body, context).expect("issuing body and ABI");
         let addresses = BTreeMap::from([(Address { context: arch_gba::ARM, pc: 4096 }, 0)]);
 
         let demands = plan(&mut a, &addresses, &[vec![0], vec![1]], &[0, 1], context.abi,
@@ -1536,7 +1666,7 @@ mod prescan_tests {
                 assert_eq!(b.resolve(&b_body, context, a_masks), Err(PrescanError::CatalogMismatch));
                 assert!(b.seeds.is_empty(), "foreign masks must not seed B's first call");
                 a.resolve(&a_body, context, a_masks).expect("same-catalog direct scan");
-            });
+            }).expect("matching layouts");
         assert_eq!(demands[0].keys().collect::<Vec<_>>(), [Key::constant(RegId(0), Width::B32, 7)]);
         Ok(())
     }

@@ -104,7 +104,7 @@ impl Structure {
         for (a,f,b,origins) in &s.fields {
             node(*a)?; node(*b)?;
             let row = (*a,*f,*b);
-            g.fields.insert(row);
+            if !g.fields.insert(row) { return Err("duplicate structural field".into()); }
             if !origins.is_empty() { g.field_origins.insert(row,witnesses(origins)?); }
         }
         for (n,c,origins) in &s.claims { node(*n)?; g.observe(*n, *c, &witnesses(origins)?); }
@@ -133,6 +133,25 @@ mod tests {
     use super::*;
     use crate::{AccessKind, effects::{Effects, ExportSummary}, extract::Interface, solve};
     use ir_core::{ast::{BlockId, ContextId}, provenance::{Address, Site}};
+
+    #[test]
+    fn wire_rejects_duplicate_structural_fields_even_without_origins() -> Result<(), String> {
+        let mut graph = Graph::default();
+        let base = graph.fresh();
+        let value = graph.fresh();
+        graph.field(base, Field { access: AccessKind::Load, offset: 4, width: Width::B32, big_endian: false }, value);
+        let Structure::V1(mut raw) = Structure::from_summary(&Summary { graph: graph.into(), ..Default::default() })
+            else { return Err("missing structure".into()); };
+        let mut scheme = Scheme::linked(Interface::default(), Default::default());
+        let source = "ab".repeat(20);
+        Structure::V1(raw.clone()).install(&mut scheme, &source)?;
+        let mut duplicate = raw.fields[0].clone();
+        duplicate.3.push(Origin { image: None, function: Address { context: ContextId(0), pc: 12 },
+            address: None, site: Site::Term(BlockId(0)) });
+        raw.fields.push(duplicate);
+        assert_eq!(Structure::V1(raw).install(&mut scheme, &source), Err("duplicate structural field".into()));
+        Ok(())
+    }
 
     #[test]
     fn correlated_exports_are_fresh_and_keep_foreign_evidence() -> Result<(), String> {

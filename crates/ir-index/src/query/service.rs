@@ -19,6 +19,9 @@ pub(crate) fn validate_filtered_option(option: &str, arg: Option<&str>) -> Resul
         touch_landmark(query_value(option, arg.ok_or("--touches requires a value")?)?)?;
     }
     if !FILTERED_QUERY_OPTIONS.contains(&option) { return Err("query option is not allowlisted".into()); }
+    if matches!(option, "--list-functions" | "--failures") && arg.is_some() {
+        return Err(format!("{option} takes no argument"));
+    }
     Ok(())
 }
 

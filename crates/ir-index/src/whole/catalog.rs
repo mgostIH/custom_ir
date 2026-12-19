@@ -192,7 +192,6 @@ impl CatalogEntry {
         }
         if self.wire.failure.is_none() {
             let start = Instant::now();
-            self.guarded = specialization::Catalog::inspect(f, abi);
             self.trampoline = ir_analysis::codeptr::Trampoline::recognize(f, abi);
             self.code_discovery = codeptr::Discovered::new(entry, found, f);
             self.times.abstract_analysis += start.elapsed();
@@ -261,6 +260,7 @@ const DISCOVERY_AHEAD_BYTES: usize = 256 << 20;
 /// in-order steps (cache, admission) take it.
 struct Prefetched {
     found: Result<Discovery, String>,
+    body: Option<Arc<Function>>,
     item: CatalogEntry,
     /// The body's cache artifact, encoded off the in-order loop.
     encoded: Option<cache::Encoded>,
@@ -276,6 +276,7 @@ fn catalog_entry(
     let mut item = CatalogEntry::new(entry, name);
     let start = Instant::now();
     let mut found = load(entry);
+    let mut body = None;
     let mut encoded = None;
     if let Ok(found) = &mut found {
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
@@ -317,9 +318,14 @@ fn catalog_entry(
             if let Some(limit) = encode {
                 encoded = Some(cache::Encoded::new(f, found.provenance.get(&entry), limit));
             }
+            let start = Instant::now();
+            let f = Arc::new(found.functions.remove(&entry).expect("body used to build the catalog"));
+            item.guarded = specialization::Catalog::inspect_shared(&f, guarded.abi);
+            body = Some(f);
+            item.times.abstract_analysis += start.elapsed();
         }
     }
-    Prefetched { found, item, encoded, elapsed: start.elapsed() }
+    Prefetched { found, body, item, encoded, elapsed: start.elapsed() }
 }
 
 /// Discovery on worker threads ahead of the in-order catalog loop: the loop
@@ -583,13 +589,13 @@ fn catalog_loop(
             },
             None => catalog_entry(entry, entry_name(entries, entry), load, limits, guarded, contract, guard_dispatch, digests, None),
         };
-        let Prefetched { found, mut item, encoded, elapsed } = prefetched;
+        let Prefetched { found, body, mut item, encoded, elapsed } = prefetched;
         let start = Instant::now();
         match found {
             // A callee the image holds no bytes for (an import bound outside it, a
             // constant that is no code address) is an external target of its
             // callers' edges, not a function whose analysis failed.
-            Ok(found) if !entries.contains_key(&entry) && !seeds.contains_key(&entry) && !found.functions.contains_key(&entry)
+            Ok(found) if !entries.contains_key(&entry) && !seeds.contains_key(&entry) && body.is_none() && !found.functions.contains_key(&entry)
                 && found.diagnostics.iter().any(|d| d.function == entry && d.source == entry && d.kind == DiagnosticKind::Unavailable) =>
             {
                 external += 1;
@@ -602,7 +608,7 @@ fn catalog_loop(
                 continue;
             }
             Ok(found) => {
-                if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+                if let Some(f) = body.as_deref() {
                     if let Some(loans) = &mut loans && item.direct.len() <= 1 && !replacement(&entry) && !found.is_declared(entry)
                         && !found.is_proved_receipt(entry) && !item.static_only_reads
                         && item.diagnostics.iter().all(|d| d.kind == DiagnosticKind::MachineReturn

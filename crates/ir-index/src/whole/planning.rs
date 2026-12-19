@@ -10,7 +10,7 @@ pub(super) struct Inputs<'a, 'image> {
 
 pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mut cache: cache::Cache,
     planning: &mut Planning, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
-) -> (Vec<specialization::Demand>, cache::Cache, Duration) {
+) -> Result<(Vec<specialization::Demand>, cache::Cache, Duration), String> {
     let Inputs { addresses, directory, guarded, jobs } = input;
     let abi = guarded.abi;
     let mut hints: Vec<_> = catalog.iter_mut().map(|item| std::mem::take(&mut item.guarded)).collect();
@@ -34,10 +34,10 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
                 let start = Instant::now();
                 let body = catalog[i].canonical.as_ref().and_then(|stored| cache::Cache::body_ahead(&shared, stored, &mut scratch));
                 let read = start.elapsed();
-                let scanned = body.map(|f| {
+                let scanned = body.and_then(|f| {
                     let start = Instant::now();
-                    let prescan = hints[i].prescan(&f, guarded);
-                    (prescan, start.elapsed())
+                    let prescan = hints[i].prescan(&f, guarded).ok()?;
+                    Some((prescan, start.elapsed()))
                 });
                 *schedule::lock(&done[k]) = Some((scanned, read));
             }
@@ -71,34 +71,41 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
             }
             let start = Instant::now();
             let read = cache.body(stored);
-            let body = match read {
-                Some(f) => Some(f),
-                None => {
-                    // Rediscover instead of planning without the body, so call-site demand
-                    // does not depend on a transient cache failure. The cached record stays:
-                    // the region pass retries it and rediscovers only if that read fails too.
-                    cache.profile.reloads += 1;
-                    let reloaded = reload_uncached(addresses[i], item, load);
-                    item.wire.diagnostics.push(match &reloaded {
-                        Ok(_) => "specialization planning: canonical cache read failed; planned from a rediscovered body".into(),
-                        Err(err) => format!("specialization planning: canonical cache read failed and rediscovery failed ({err}); \
-                            call sites keep generic callee summaries"),
-                    });
-                    reloaded.ok().map(|(f, _)| f)
+            let reloaded = read.is_none();
+            let body = read.or_else(|| {
+                // A transient cache failure should not erase demands. Leave the
+                // cached record alone so the region pass can retry its own read.
+                cache.profile.reloads += 1;
+                match reload_uncached(addresses[i], item, load) {
+                    Ok((f, _)) => Some(f),
+                    Err(err) => {
+                        item.wire.diagnostics.push(format!("specialization planning: canonical cache read failed and rediscovery failed ({err}); \
+                            call sites keep generic callee summaries"));
+                        None
+                    }
                 }
-            };
+            });
             let elapsed = start.elapsed();
             plan_reads += elapsed;
             item.times.lift += elapsed;
             let Some(f) = body else { return; };
             let start = Instant::now();
-            hints.resolve(&f, guarded, masks).expect("planner supplies masks for this catalog");
+            let resolved = hints.resolve(&f, guarded, masks);
             drop(f);
             let elapsed = start.elapsed();
             item.times.abstract_analysis += elapsed;
-            planning.scan(lanes, elapsed);
-        });
+            match resolved {
+                Ok(()) => {
+                    if reloaded {
+                        item.wire.diagnostics.push("specialization planning: canonical cache read failed; planned from a rediscovered body".into());
+                    }
+                    planning.scan(lanes, elapsed);
+                }
+                Err(error) => item.wire.diagnostics.push(format!(
+                    "specialization planning: body or ABI no longer matches the call catalog ({error:?}); call sites keep generic callee summaries")),
+            }
+        }).map_err(|error| format!("specialization planning: ABI mismatch at {}", address(addresses[error.catalog])))?;
     drop(hints);
 
-    (demands, cache, plan_reads)
+    Ok((demands, cache, plan_reads))
 }

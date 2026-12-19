@@ -801,11 +801,6 @@ impl IndexOptions {
         }
     }
 
-    /// Check a bound tool's format before accepting the request.
-    pub fn supports_json(option: &str, selector_breakdown: bool) -> bool {
-        supports_json(option, WitnessOptions { selector_breakdown, ..Default::default() })
-    }
-
     pub fn peel(args: impl IntoIterator<Item = String>) -> Result<(Self, Vec<String>), String> {
         let (opts, rest) = Self::peel_os(args.into_iter().map(OsString::from))?;
         Ok((

@@ -870,6 +870,7 @@ fn selector_breakdown_reports_callee_constants_without_assigning_to_sites() -> R
     };
     index.functions[0].caller_arguments.push(arg(3, vec![99]));
     index.functions[1].caller_arguments = vec![arg(1, vec![2, 5]), arg(2, vec![77])];
+    index.functions[1].inputs.push(2);
     index.functions[1].input_types.insert(2, PortType { display: "ptr".into(), is_pointer: true, ..Default::default() });
     index.functions[2].caller_arguments.push(arg(0, vec![88]));
     for option in ["--global-struct", "--who-touches"] {
@@ -1008,6 +1009,8 @@ fn typed_port_shape_references_must_stay_inside_the_row() -> Result<(), String> 
     let ty = PortType { display: "ptr -> S0-8".into(), is_pointer: true,
         shape: Some(ShapeRef(0)), offset: Some(-8), ..Default::default() };
     row.shapes = vec!["S0 { +8 bv32 R:bits32; }".into()];
+    row.inputs.push(0);
+    row.outputs.push(0);
     row.input_types.insert(0, ty.clone());
     row.output_types.insert(0, ty);
     index.functions.push(row);
@@ -1022,8 +1025,28 @@ fn typed_port_shape_references_must_stay_inside_the_row() -> Result<(), String> 
 }
 
 #[test]
+fn persisted_port_types_require_the_corresponding_inventory() -> Result<(), String> {
+    let mut index = make_index();
+    let port = PortType { display: "bits32".into(), ..Default::default() };
+    index.functions.push(FunctionSummary {
+        inputs: vec![0, 1], outputs: vec![0, 2],
+        input_types: [(0, port.clone())].into(), output_types: [(0, port)].into(),
+        ..function(Pc(0, 0x100), "typed", Vec::new())
+    });
+    let wire = String::from_utf8(wire(&index)).map_err(|error| error.to_string())?;
+    for (direction, foreign) in [("input", 2), ("output", 1)] {
+        let key = format!(r#""{direction}_types":[[0,"#);
+        let bad = wire.replacen(&key, &format!(r#""{direction}_types":[[{foreign},"#), 1);
+        assert!(Index::read(bad.as_bytes()).expect_err("port type from the opposite inventory")
+            .contains(&format!("{direction} type outside the {direction} inventory")));
+    }
+    Ok(())
+}
+
+#[test]
 fn port_types_reject_contradictory_shape_coordinates() -> Result<(), String> {
-    let mut row = FunctionSummary { shapes: vec!["S0 { +8 bv32 R:bits32; }".into()], ..Default::default() };
+    let mut row = FunctionSummary { shapes: vec!["S0 { +8 bv32 R:bits32; }".into()], inputs: vec![0], outputs: vec![0],
+        ..Default::default() };
     let conflict = PortType { display: "conflict(Pointer|Signed) -> S0".into(),
         shape: Some(ShapeRef(0)), plain_shape: true, ..Default::default() };
     row.input_types.insert(0, conflict);

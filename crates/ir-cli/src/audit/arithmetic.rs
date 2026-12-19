@@ -7,7 +7,7 @@ use ir_core::{
     ast::{Binary, Block, BlockId, Function, Inst, Op, Operand, Term, Width},
     provenance::{Address, Provenance, Site},
 };
-use ir_index::{NumericRejection, WorkspaceSession};
+use ir_index::{CallerRanges, NumericRejection, WorkspaceSession};
 use ir_sat::{check::{Cmp, Rhs, Scope, Verdict}, path::{Limits, SolverBudget}, prune};
 use serde::Serialize;
 
@@ -138,25 +138,48 @@ impl BranchReport {
         }
     }
 
-    fn division(&mut self, budget: &SolverBudget, caller_ranges: bool,
-        solve: impl Fn(bool) -> Result<Verdict, String>) -> Result<Option<ir_sat::check::Witness>, String> {
-        let mut constrained = caller_ranges;
-        while !exhausted(budget) {
-            match solve(constrained)? {
-                Verdict::Witnessed(witness) => {
-                    self.checked_divisions += 1;
-                    return Ok(Some(witness));
+    fn record_division(&mut self, seen: &mut BTreeMap<Pc, bool>, function: Pc, callers_closed: Option<bool>,
+        division: DivisionWitness<'_>, limit: usize) {
+        use std::collections::btree_map::Entry;
+        let DivisionWitness { site, witness, matches_caller_ranges } = division;
+        let caller_compatible = matches_caller_ranges == Some(true);
+        if let Some(pc) = site.pc {
+            match seen.entry(pc) {
+                Entry::Vacant(entry) => {
+                    entry.insert(caller_compatible);
+                    self.div_zero_count += 1;
                 }
-                Verdict::Unknown(ir_sat::path::Unknown::Budget(_)) => break,
-                Verdict::Unknown(_) | Verdict::Proved if constrained => constrained = false,
-                Verdict::Unknown(_) | Verdict::Proved => {
-                    self.checked_divisions += 1;
-                    return Ok(None);
+                Entry::Occupied(mut entry) if caller_compatible && !*entry.get() => {
+                    entry.insert(true);
+                    if let Some(i) = self.div_zeros.iter().position(|row| row.pc == Some(pc)) {
+                        self.div_zeros.remove(i);
+                    }
                 }
+                Entry::Occupied(_) => return,
+            }
+        } else {
+            self.div_zero_count += 1;
+        }
+        if limit == 0 { return; }
+        if self.dead_edges.len() + self.div_zeros.len() == limit {
+            if !caller_compatible { return; }
+            if self.div_zeros.last().is_some_and(|row| row.matches_caller_ranges != Some(true)) {
+                self.div_zeros.pop();
+            } else if self.dead_edges.pop().is_none() {
+                return;
             }
         }
-        self.omitted_divisions += 1;
-        Ok(None)
+        let position = if caller_compatible {
+            self.div_zeros.partition_point(|row| row.matches_caller_ranges == Some(true))
+        } else {
+            self.div_zeros.len()
+        };
+        self.div_zeros.insert(position, DivZero {
+            function, block: site.at.0, instruction: site.idx, pc: site.pc, op: site.op_name,
+            replayed: true, callers_closed, matches_caller_ranges,
+            entry_registers: witness.registers.iter().map(|(r, v)| (format!("reg{}", r.0), check::hex(v))).collect(),
+            entry_memory: witness.memory.iter().map(|(addr, &byte)| (format!("{addr:#x}"), byte)).collect(),
+        });
     }
 }
 
@@ -186,6 +209,7 @@ pub(super) fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_
         per_function_ticks, max_calls: call_limit(max_functions),
         max_lift_attempts: if request.divisions_only { 16 } else { 4 } * max_functions, ..Default::default() };
     report.charge(0, 0);
+    let mut witnessed_divisions = BTreeMap::new();
     let policy = prune::Budget::default();
     // In division-only mode do not issue speculative indirect-target SAT
     // queries while discovering bodies which may have no obligations at all.
@@ -305,46 +329,22 @@ pub(super) fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_
                 }
                 else if report.dead_edges.len() + report.div_zeros.len() < limit { report.dead_edges.push(edge); }
             }
-            let mut witnessed_pcs = BTreeSet::new();
-            for DivisionSite { pc, at, idx, op_name, probe } in div_sites {
-                if pc.is_some_and(|pc| witnessed_pcs.contains(&pc)) { continue; }
-                let scopes = match probe {
-                    DivisionProbe::Instruction => [scope, constrained],
-                    DivisionProbe::Guard { .. } | DivisionProbe::AlwaysZero => {
-                        phase_scopes.expect("machine division sites come from the phase body")
-                    }
-                };
-                // Prefer an observed-domain witness, falling back to the full domain.
-                let Some(witness) = report.division(&budget, !ranges.is_empty(), |restricted| {
-                    let scope = &scopes[usize::from(restricted)];
-                    match &probe {
-                        DivisionProbe::Instruction => check_division_zero(scope, at, idx),
-                        DivisionProbe::Guard { divisor } => ir_sat::check::assert(scope, at, divisor, Cmp::Ne, Rhs::constant(0)),
-                        DivisionProbe::AlwaysZero => ir_sat::check::reach_site(scope, Site::Inst(at, idx)).map(|(verdict, _)| verdict),
-                    }
-                })? else { continue };
-                witnessed_pcs.extend(pc);
-                let matches_caller_ranges = caller_ranges.and_then(|c| c.matches(|r|
-                    witness.registers.get(&ir_core::ast::RegId(r)).map(|v| v.low_u64())));
-                report.div_zero_count += 1;
-                if limit != 0 {
-                    let entry_registers = witness.registers.iter()
-                        .map(|(r, v)| (format!("reg{}", r.0), check::hex(v)))
-                        .collect();
-                    let entry_memory = witness.memory.iter()
-                        .map(|(addr, &byte)| (format!("{addr:#x}"), byte))
-                        .collect();
-                    report.div_zeros.push(DivZero {
-                        function: f.entry, block: at.0, instruction: idx, pc, op: op_name,
-                        replayed: true, entry_registers, entry_memory, callers_closed, matches_caller_ranges,
-                    });
-                    report.div_zeros.sort_by_key(|d| d.matches_caller_ranges != Some(true));
-                    if report.div_zeros.len() + report.dead_edges.len() > limit {
-                        if report.div_zeros.last().is_some_and(|d| d.matches_caller_ranges == Some(true)) {
-                            if report.dead_edges.pop().is_none() { report.div_zeros.pop(); }
-                        } else { report.div_zeros.pop(); }
-                    }
-                }
+            for sites in div_sites.chunk_by(|a, b| a.pc.is_some() && a.pc == b.pc) {
+                let Some(witness) =
+                    division_witness(&mut report, &budget, sites, caller_ranges, |site, restricted| {
+                        let scope = match &site.probe {
+                            DivisionProbe::Instruction => [scope, constrained][usize::from(restricted)],
+                            DivisionProbe::Guard { .. } | DivisionProbe::AlwaysZero =>
+                                phase_scopes.expect("machine division sites come from the phase body")[usize::from(restricted)],
+                        };
+                        let DivisionSite { at, idx, probe, .. } = site;
+                        match probe {
+                            DivisionProbe::Instruction => check_division_zero(&scope, *at, *idx),
+                            DivisionProbe::Guard { divisor } => ir_sat::check::assert(&scope, *at, divisor, Cmp::Ne, Rhs::constant(0)),
+                            DivisionProbe::AlwaysZero => ir_sat::check::reach_site(&scope, Site::Inst(*at, *idx)).map(|(verdict, _)| verdict),
+                        }
+                    })? else { continue };
+                report.record_division(&mut witnessed_divisions, f.entry, callers_closed, witness, limit);
             }
             Ok(())
         });
@@ -617,6 +617,52 @@ struct DivisionSite {
     idx: usize,
     op_name: &'static str,
     probe: DivisionProbe,
+}
+
+struct DivisionWitness<'a> {
+    site: &'a DivisionSite,
+    witness: ir_sat::check::Witness,
+    matches_caller_ranges: Option<bool>,
+}
+
+fn division_witness<'a>(
+    report: &mut BranchReport, budget: &SolverBudget, sites: &'a [DivisionSite], callers: Option<&CallerRanges>,
+    solve: impl Fn(&DivisionSite, bool) -> Result<Verdict, String>,
+) -> Result<Option<DivisionWitness<'a>>, String> {
+    let mut restricted = callers.is_some_and(|c| !c.registers.is_empty());
+    loop {
+        let (mut checked, mut omitted) = (0, 0);
+        let mut best = None;
+        for (i, site) in sites.iter().enumerate() {
+            if exhausted(budget) {
+                omitted += sites.len() - i;
+                break;
+            }
+            match solve(site, restricted)? {
+                Verdict::Witnessed(witness) => {
+                    checked += 1;
+                    let matches_caller_ranges = callers.and_then(|c| c.matches(|r|
+                        witness.registers.get(&ir_core::ast::RegId(r)).map(|v| v.low_u64())));
+                    let candidate = DivisionWitness { site, witness, matches_caller_ranges };
+                    if !restricted || matches_caller_ranges == Some(true) {
+                        best = Some(candidate);
+                        break;
+                    }
+                    if best.is_none() { best = Some(candidate); }
+                }
+                Verdict::Unknown(ir_sat::path::Unknown::Budget(_)) => omitted += 1,
+                Verdict::Unknown(_) | Verdict::Proved => checked += 1,
+            }
+        }
+        if best.is_some() || !restricted {
+            report.checked_divisions += checked;
+            report.omitted_divisions += omitted;
+            return Ok(best);
+        }
+        // No caller-constrained occurrence yielded a witness. Count each
+        // obligation only after its full-domain check, not in both phases.
+        restricted = false;
+    }
 }
 
 fn ordered_divisions(f: &Function, source: &Provenance, divisions: &DivisionAudit,
@@ -974,13 +1020,79 @@ fn budget_interruptions_are_not_completed_obligations() -> Result<(), String> {
     use ir_sat::path::{Budget, Unknown};
     let mut report = BranchReport::default();
     let budget = SolverBudget::new(1, 4);
-    report.division(&budget, false, |_| Ok(Verdict::Unknown(Unknown::Budget(Budget::Ticks))))?;
+    let sites = [DivisionSite { pc: None, at: BlockId(0), idx: 0, op_name: "udiv", probe: DivisionProbe::Instruction }];
+    division_witness(&mut report, &budget, &sites, None, |_, _| Ok(Verdict::Unknown(Unknown::Budget(Budget::Ticks))))?;
     report.branch(&budget, false, false, |_| Ok(prune::Constancy::Interrupted(Budget::Calls)))?;
     report.branch(&SolverBudget::new(0, 1000), true, false, |_| panic!("no calls left"))?;
     assert_eq!((report.checked_divisions, report.checked_branches), (0, 0));
     assert_eq!((report.omitted_divisions, report.omitted_branches), (1, 2));
     assert!(report.conditional_truncated);
     Ok(())
+}
+
+#[test]
+fn repeated_division_pc_prioritizes_caller_constraints_with_two_solver_calls() -> Result<(), String> {
+    use ir_analysis::{value::AbsVal, view::PreparedFunction};
+    use ir_core::ast::RegId;
+
+    let f = ir_core::text::parse("fn @repeated() -> () {
+        entry:
+            %a:bv64 = read_reg[5, bv64]
+            %first:bv64 = udiv 8:bv64, %a
+            %b:bv64 = xor %a, 1:bv64
+            %second:bv64 = udiv 8:bv64, %b
+            ret
+    }")?;
+    let image = ir_passes::ReadOnlyImage::new(&[])?;
+    let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+    let reg = RegId(5);
+    let range = AbsVal::top(Width::B64).restrict_unsigned(1, 2).expect("caller values");
+    let entry = [(reg, range)];
+    let callers = CallerRanges { callers_closed: true, sites: 1,
+        registers: vec![ir_index::RegisterFact::new(reg.0, range).expect("constant fact")] };
+    let pc = Some(Pc(0, 0x1000));
+    let sites = [1, 3].map(|idx| DivisionSite {
+        pc, at: BlockId(0), idx, op_name: "udiv", probe: DivisionProbe::Instruction,
+    });
+    let run = |budget: &SolverBudget, sites| {
+        let plain = Scope::new(&prepared, Limits::default()).with_solver_budget(budget);
+        let constrained = plain.with_entry_ranges(&entry)?;
+        division_witness(&mut BranchReport::default(), budget, sites, Some(&callers), |site, restricted|
+            check_division_zero(if restricted { &constrained } else { &plain }, site.at, site.idx))
+    };
+    let fallback_budget = SolverBudget::new(2, 100_000);
+    let first = run(&fallback_budget, &sites[..1])?.expect("first has a fallback");
+    assert_eq!(first.matches_caller_ranges, Some(false));
+    assert_eq!(fallback_budget.work().0, 2);
+
+    let budget = SolverBudget::new(2, 100_000);
+    let best = run(&budget, &sites)?.expect("later caller witness");
+    assert_eq!(budget.work().0, 2);
+    assert_eq!(best.site.idx, 3);
+    assert_eq!(best.matches_caller_ranges, Some(true));
+    assert_eq!(best.witness.registers[&reg].low_u64(), 1);
+    Ok(())
+}
+
+#[test]
+fn report_keeps_only_the_strongest_witness_per_contextual_pc() {
+    let mut report = BranchReport::default();
+    let mut seen = BTreeMap::new();
+    let site = |context| DivisionSite {
+        pc: Some(Pc(context, 0x1000)), at: BlockId(1), idx: 0, op_name: "udiv", probe: DivisionProbe::Instruction,
+    };
+    let (shared, other_context) = (site(0), site(1));
+    let witness = |site, matches_caller_ranges| DivisionWitness {
+        site, matches_caller_ranges, witness: ir_sat::check::Witness::default(),
+    };
+    let (first, later, other) = (Pc(0, 0x800), Pc(0, 0xc00), Pc(1, 0x900));
+    report.record_division(&mut seen, first, Some(false), witness(&shared, Some(false)), 2);
+    report.record_division(&mut seen, later, Some(true), witness(&shared, Some(true)), 2);
+    report.record_division(&mut seen, other, None, witness(&other_context, None), 2);
+
+    assert_eq!(report.div_zero_count, 2);
+    assert_eq!(report.div_zeros.iter().map(|row| (row.function, row.pc, row.matches_caller_ranges, row.callers_closed))
+        .collect::<Vec<_>>(), [(later, shared.pc, Some(true), Some(true)), (other, other_context.pc, None, None)]);
 }
 
 #[test]

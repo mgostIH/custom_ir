@@ -141,6 +141,29 @@ fn list_functions_matches_cli_and_uses_overlay_names_in_archive_and_qidx() {
 }
 
 #[test]
+fn invalid_query_filters_have_one_rpc_error_contract() {
+    let dir = TempDir::new();
+    let (index, cache) = (dir.join("queries.index"), dir.join("queries.qidx"));
+    symbol_index(&index, 'a', &["callee"]);
+    ir_index::WorkspaceSession::write_query_cache(&index, &cache).expect("cache");
+    let (index, cache) = (path_text(&index), path_text(&cache));
+    for args in [&["--index", index][..], &["--index", index, "--cache", cache]] {
+        let mut client = Client::start(args);
+        client.initialize("2024-11-05");
+        let run = |client: &mut Client, arguments| client.request("tools/call", json!({"name":"query_index", "arguments":arguments}));
+        let args = json!({"option":"--callees", "arg":"callee", "by_loss":true});
+        let plain = run(&mut client, args.clone());
+        let mut filtered = args;
+        filtered["include_local"] = json!(true);
+        let filtered = run(&mut client, filtered);
+        assert_eq!(plain["error"]["code"], -32602, "{plain}");
+        assert_eq!(plain["error"], filtered["error"]);
+        assert!(plain["error"]["message"].as_str().expect("error message").contains("--by-loss requires --open-breakdown"));
+        client.finish();
+    }
+}
+
+#[test]
 fn open_breakdown_by_loss_and_why_separate_native_returns_without_image_bytes() {
     let dir = TempDir::new();
     let (elf, source, cache) = (dir.join("transfer.elf"), dir.join("transfer.index"), dir.join("transfer.qidx"));
@@ -289,8 +312,10 @@ fn open_breakdown_matches_cli_scorecard_and_mcp_in_archive_and_qidx() {
         assert_eq!(error["error"]["code"], -32602);
         assert!(error["error"]["message"].as_str().expect("message").contains("mutually exclusive"), "{error}");
     }
-    let unsupported = mcp_archive.tool("query_index", json!({"option":"--list-functions","witness_limit":0}), true);
-    assert!(output(&unsupported).contains("does not accept a witness limit"), "{unsupported}");
+    let unsupported = mcp_archive.request("tools/call", json!({"name":"query_index",
+        "arguments":{"option":"--list-functions","witness_limit":0}}));
+    assert_eq!(unsupported["error"]["code"], -32602, "{unsupported}");
+    assert!(unsupported["error"]["message"].as_str().expect("message").contains("requires a witness query"), "{unsupported}");
     mcp_archive.finish();
     mcp_cache.finish();
 }

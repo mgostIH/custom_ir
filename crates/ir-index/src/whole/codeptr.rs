@@ -200,6 +200,18 @@ impl Collected {
         if !facts.tail_sites.is_sorted_by(|a, b| a.block < b.block) {
             return Err("duplicate or out-of-order tail site block".into());
         }
+        if !facts.dispatch_receivers.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err("duplicate or out-of-order dispatch receiver block".into());
+        }
+        if !facts.receiver_table_stores.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err("duplicate or out-of-order receiver table store site".into());
+        }
+        if !facts.register_only_receivers.is_sorted_by(|a, b| a < b) {
+            return Err("duplicate or out-of-order register-only receiver block".into());
+        }
+        if !facts.table_stores.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err("duplicate or out-of-order table store site".into());
+        }
         let sites = facts.sites.iter().chain(&facts.tail_sites).filter_map(|site| {
             if let Some(Origin::Table { location, .. } | Origin::Field(location)) = &site.origin { Some(location) } else { None }
         });

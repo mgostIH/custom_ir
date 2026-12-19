@@ -268,7 +268,7 @@ done:
             assert_eq!(masks.masks, [0, 0, 0, selector]);
             assert_eq!(lanes, 1);
             item.resolve(&caller, RegisterContext { abi: &AAPCS, image: None }, masks).expect("same-catalog masks");
-        });
+        }).expect("matching layouts");
     assert_eq!(analyzed, [2]);
     assert!(!catalog[2].planned(), "proved callees may add post-call keys in the region pass");
     assert_eq!(demands[0].keys().collect::<Vec<_>>(), [Key::constant(SELECTOR, Width::B32, 1)]);
@@ -278,7 +278,7 @@ done:
     let mut uncached = [&getter, &leaf, &caller].map(|f| Catalog::inspect(f, &AAPCS));
     assert_eq!(uncached[2].capture_uncached(&caller, RegisterContext { abi: &AAPCS, image: None }), 4);
     let fallback = plan(&mut uncached, &addresses, &[vec![0], vec![1], vec![2]], &[0, 1, 2], &AAPCS,
-        |_, _, _, _| panic!("uncached caller should already have its exact seeds"));
+        |_, _, _, _| panic!("uncached caller should already have its exact seeds")).expect("matching layouts");
     for (lazy, eager) in demands.iter().zip(fallback) {
         assert_eq!(lazy.interested, eager.interested);
         assert_eq!(lazy.counts, eager.counts);
@@ -398,7 +398,7 @@ entry:
     let addresses = BTreeMap::from([(GETTER, 0), (SELECTED, 1), (REFINED, 2), (UNKNOWN, 3)]);
     let mut catalogs = bodies.iter().map(|f| Catalog::inspect(f, &AAPCS)).collect::<Vec<_>>();
     let planned = plan(&mut catalogs, &addresses, &[vec![0], vec![1], vec![2], vec![3]], &[0, 1, 2, 3], &AAPCS,
-        |i, catalog, masks, _| catalog.resolve(&bodies[i], context, masks).expect("same-catalog masks"));
+        |i, catalog, masks, _| catalog.resolve(&bodies[i], context, masks).expect("same-catalog masks")).expect("matching layouts");
     let discovered = Key { high: 2, ..range };
     assert_eq!(planned[0].keys().collect::<Vec<_>>(), [exact, discovered]);
     let generic = context.analyze(&bodies[0], None, None)?;
