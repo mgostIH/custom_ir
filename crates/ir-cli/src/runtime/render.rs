@@ -47,6 +47,7 @@ fn boundary(arch: Arch, kind: BoundaryKind) -> Value {
         BoundaryKind::ExternalJump(t) => json!({"kind":"ExternalJump","target":target(t)}),
         BoundaryKind::UnmappedCode(t) => json!({"kind":"UnmappedCode","target":target(t)}),
         BoundaryKind::HostOp(at) => json!({"kind":"HostOp","coord":coord(at)}),
+        BoundaryKind::Interrupt(t) => json!({"kind":"Interrupt","target":target(t)}),
         BoundaryKind::Syscall(at) => json!({"kind":"Syscall","coord":coord(at)}),
         BoundaryKind::UnmodeledOp(at) => json!({"kind":"UnmodeledOp","coord":coord(at)}),
         BoundaryKind::Fault(f) => json!({"kind":"Fault","fault":fault(arch, f)}),
@@ -68,6 +69,7 @@ fn stop_detail(reason: StopReason) -> StopDetail {
             Boundary::ExternalJump(t) => BoundaryKind::ExternalJump(t),
             Boundary::UnmappedCode(t) => BoundaryKind::UnmappedCode(t),
             Boundary::HostOp(at) => BoundaryKind::HostOp(at),
+            Boundary::Interrupt(t) => BoundaryKind::Interrupt(t),
         },
         StopReason::Fault(f) => BoundaryKind::Fault(f),
         StopReason::MissingMemorySpan(s) => BoundaryKind::MissingMemorySpan(s),
@@ -190,7 +192,12 @@ fn chase_json(ends: &[ir_runtime::ChaseEnd]) -> Vec<Value> {
     }).collect()
 }
 
-pub(crate) fn write_diff(run: &DiffRun, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {
+pub(crate) fn write_diff_with(
+    run: &DiffRun,
+    symbol: &dyn Fn(Coord) -> Option<(String, u64)>,
+    format: Format,
+    out: &mut impl Write,
+) -> Result<(), String> {
     let arch = run.arch;
     let report = &run.report;
     if format == Format::Json {
@@ -205,7 +212,11 @@ pub(crate) fn write_diff(run: &DiffRun, elf: &Executable, format: Format, out: &
         };
         return json_line(out, &value);
     }
-    text::diff(run, elf, out).map_err(|e| e.to_string())
+    text::diff_with(run, symbol, out).map_err(|e| e.to_string())
+}
+
+pub(crate) fn write_diff(run: &DiffRun, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {
+    write_diff_with(run, &|at| function(elf, at).map(|(n, off)| (n.to_owned(), off)), format, out)
 }
 
 pub(crate) fn write_divergence(report: &DivergeRun, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {

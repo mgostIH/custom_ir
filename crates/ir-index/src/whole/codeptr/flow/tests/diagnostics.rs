@@ -507,3 +507,73 @@ fn all_rejections_are_byte_identical_on_cold_parallel_and_reused_sccs() -> Resul
     assert!(cold == warm, "replay bytes differ");
     Ok(())
 }
+
+#[test]
+fn query_rejection_distinguishes_endian_and_shape() {
+    use super::super::QueryRejection;
+    let owner = at(0x1000);
+    let site_block = BlockId(0);
+    let base_site = IndirectSite {
+        block: site_block,
+        transfer: Some(Transfer::Context(owner.context)),
+        origin: None,
+        extension: None,
+        conditions: Default::default(),
+        forwarded: false,
+    };
+    let block_with = |target| {
+        let mut b = Block::default();
+        b.target = target;
+        b
+    };
+    let empty_body = Body {
+        blocks: vec![block_with(None)],
+        ..Default::default()
+    };
+    assert_eq!(
+        Query::diagnose_from_site(owner, &empty_body, &base_site, Width::B32, |_| false).err(),
+        Some(QueryRejection::NoBlockTarget)
+    );
+
+    let non_load_body = Body {
+        blocks: vec![block_with(Some(Path::new(Base::Entry(RegId(0)))))],
+        ..Default::default()
+    };
+    assert_eq!(
+        Query::diagnose_from_site(owner, &non_load_body, &base_site, Width::B32, |_| false).err(),
+        Some(QueryRejection::TargetNotLoad)
+    );
+
+    let load_at = At { block: site_block, index: 0 };
+    let big_endian_body = Body {
+        blocks: vec![block_with(Some(Path::new(Base::Load(load_at))))],
+        reads: BTreeMap::from([(
+            load_at,
+            (
+                Path::new(Base::Entry(RegId(0))),
+                Access { width: Width::B32, endian: Endian::Big, align: 4 },
+            ),
+        )]),
+        ..Default::default()
+    };
+    assert_eq!(
+        Query::diagnose_from_site(owner, &big_endian_body, &base_site, Width::B32, |_| false).err(),
+        Some(QueryRejection::NonLittleEndian)
+    );
+
+    let bad_origin_body = Body {
+        blocks: vec![block_with(Some(Path::new(Base::Load(load_at))))],
+        reads: BTreeMap::from([(
+            load_at,
+            (
+                Path::new(Base::Entry(RegId(0))),
+                Access { width: Width::B32, endian: Endian::Little, align: 4 },
+            ),
+        )]),
+        ..Default::default()
+    };
+    assert_eq!(
+        Query::diagnose_from_site(owner, &bad_origin_body, &base_site, Width::B32, |_| false).err(),
+        Some(QueryRejection::OriginShapeMismatch)
+    );
+}

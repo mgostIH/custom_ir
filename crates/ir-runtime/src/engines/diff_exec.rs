@@ -23,7 +23,7 @@ pub enum DiffSide { Live, Ir }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BoundaryKind {
     MissingMemorySpan(AddrSpan), ExternalCall(TargetAddr), ExternalJump(TargetAddr), UnmappedCode(TargetAddr), HostOp(Coord),
-    Syscall(Coord), UnmodeledOp(Coord), Fault(FaultKind), StepLimit,
+    Interrupt(TargetAddr), Syscall(Coord), UnmodeledOp(Coord), Fault(FaultKind), StepLimit,
     Exited(i32), ProbeHit(crate::ProbeId),
 }
 
@@ -74,6 +74,7 @@ fn external(boundary: Boundary) -> BoundaryKind {
         Boundary::ExternalJump(target) => BoundaryKind::ExternalJump(target),
         Boundary::UnmappedCode(target) => BoundaryKind::UnmappedCode(target),
         Boundary::HostOp(at) => BoundaryKind::HostOp(at),
+        Boundary::Interrupt(target) => BoundaryKind::Interrupt(target),
     }
 }
 

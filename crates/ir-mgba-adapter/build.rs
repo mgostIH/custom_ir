@@ -5,8 +5,6 @@ use std::{
     process::Command,
 };
 
-const DEFAULT_MGBA_BUILD_DIR: &str = "/home/dennis/Desktop/Coding/Github/mgba/build";
-
 fn parse_flag_line(flags_make: &str, key: &str) -> Vec<String> {
     let prefix = format!("{key} =");
     let Some(line) = flags_make.lines().find(|l| l.starts_with(&prefix)) else {
@@ -19,10 +17,16 @@ fn parse_flag_line(flags_make: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
+fn default_mgba_build_dir() -> Option<PathBuf> {
+    let manifest = env::var_os("CARGO_MANIFEST_DIR")?;
+    let candidate = PathBuf::from(manifest).join("../../../Github/mgba/build");
+    candidate.is_dir().then_some(candidate)
+}
+
 fn find_mgba_build_dir() -> Option<PathBuf> {
     let dir = env::var_os("MGBA_BUILD_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_MGBA_BUILD_DIR));
+        .or_else(default_mgba_build_dir)?;
     let lib = dir.join("libmgba.so");
     let flags = dir.join("CMakeFiles/mgba.dir/flags.make");
     (lib.is_file() && flags.is_file()).then_some(dir)

@@ -3187,3 +3187,14 @@ fn conditional_dispatch_writer_never_creates_immutable_membership() {
     index.functions = vec![caller, function(target, "Candidate", vec![])];
     assert!(index.slot_inventory().is_empty());
 }
+
+#[test]
+fn ordered_map_matches_serial_at_chunk_thresholds() {
+    for len in [0usize, 1, 63, 64, 65, 127, 128, 129, 257] {
+        let serial = super::ordered_map(len, 1, |i| i.wrapping_mul(2654435761) ^ 0x5a5a);
+        for jobs in [2usize, 4, 12, 32] {
+            let parallel = super::ordered_map(len, jobs, |i| i.wrapping_mul(2654435761) ^ 0x5a5a);
+            assert_eq!(parallel, serial, "len={len} jobs={jobs}");
+        }
+    }
+}

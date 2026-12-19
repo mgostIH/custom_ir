@@ -157,7 +157,7 @@ pub(super) fn plan(arch: Arch, specs: &[ProbeSpec], index: &ir_index::Index, opt
 
 struct Context<'a> {
     arch: Arch,
-    elf: &'a Executable,
+    lookup: &'a dyn Fn(Coord) -> Option<(String, u64)>,
 }
 
 impl Context<'_> {
@@ -166,9 +166,9 @@ impl Context<'_> {
             TargetAddr::External { context, addr } => write!(f, "external {}", coord(Coord { context, addr })),
             TargetAddr::Module(at) => {
                 write!(f, "{}", coord(at))?;
-                match function(self.elf, at) {
-                    Some((name, 0)) => write!(f, " <{}>", escaped(name)),
-                    Some((name, offset)) => write!(f, " <{}+{offset:#x}>", escaped(name)),
+                match (self.lookup)(at) {
+                    Some((name, 0)) => write!(f, " <{}>", escaped(&name)),
+                    Some((name, offset)) => write!(f, " <{}+{offset:#x}>", escaped(&name)),
                     None => Ok(()),
                 }
             }
@@ -196,6 +196,7 @@ impl Context<'_> {
             BoundaryKind::ExternalJump(t) => write!(f, "external jump to {}", self.target(t)),
             BoundaryKind::UnmappedCode(t) => write!(f, "unmapped code at {}", self.target(t)),
             BoundaryKind::HostOp(at) => write!(f, "host operation at {}", self.target(at.into())),
+            BoundaryKind::Interrupt(t) => write!(f, "interrupt at {}", self.target(t)),
             BoundaryKind::Syscall(at) => write!(f, "system call at {}", self.target(at.into())),
             BoundaryKind::UnmodeledOp(at) => write!(f, "unmodeled operation at {}", self.target(at.into())),
             BoundaryKind::Fault(fault) => write!(f, "fault: {}", self.fault(fault)),
@@ -293,7 +294,8 @@ fn write_vptr(out: &mut impl Write, value: ObservedVptr, offset: Option<i64>) ->
 }
 
 pub(super) fn probe(report: &Recording, elf: &Executable, out: &mut impl Write) -> io::Result<()> {
-    let ctx = Context { arch: report.contract.arch, elf };
+    let lookup = |at| function(elf, at).map(|(n, off)| (n.to_owned(), off));
+    let ctx = Context { arch: report.contract.arch, lookup: &lookup };
     let limit = if report.completeness == Completeness::Complete { "" } else { " (event limit)" };
     writeln!(out, "{} at {:#x}: {} events{limit}; {}", report.contract.sha1,
         report.contract.placement.runtime_base, report.events.len(), ctx.stop(report.stop.reason))?;
@@ -304,8 +306,12 @@ pub(super) fn probe(report: &Recording, elf: &Executable, out: &mut impl Write) 
     Ok(())
 }
 
-pub(super) fn diff(run: &DiffRun, elf: &Executable, out: &mut impl Write) -> io::Result<()> {
-    let ctx = Context { arch: run.arch, elf };
+pub(super) fn diff_with(
+    run: &DiffRun,
+    lookup: &dyn Fn(Coord) -> Option<(String, u64)>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let ctx = Context { arch: run.arch, lookup };
     let ends = match &run.report {
         DifferentialReport::ExactMatch { chase_ends, checked_regs, checked_spans, mem_bytes_checked, live_steps, ir_steps } => {
             write!(out, "Exact match: ")?;
@@ -342,7 +348,8 @@ pub(super) fn diff(run: &DiffRun, elf: &Executable, out: &mut impl Write) -> io:
 }
 
 pub(super) fn divergence(run: &DivergeRun, elf: &Executable, out: &mut impl Write) -> io::Result<()> {
-    let ctx = Context { arch: run.arch, elf };
+    let lookup = |at| function(elf, at).map(|(n, off)| (n.to_owned(), off));
+    let ctx = Context { arch: run.arch, lookup: &lookup };
     let Some(d) = run.divergence else {
         return writeln!(out, "No divergence ({} events vs {})", run.events_a, run.events_b);
     };

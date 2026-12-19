@@ -11,6 +11,8 @@ use ir_runtime::RuntimeError;
 
 pub const MAX_WATCHES: usize = 32;
 pub const MAX_WATCH_EVENTS: usize = 256;
+pub const STEP_IRQ: u32 = 1;
+pub const STEP_SWI: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -68,7 +70,7 @@ unsafe extern "C" {
     fn mgba_shim_write_mem(shim: *mut MgbaShim, addr: u32, data: *const u8, len: usize) -> c_int;
     fn mgba_shim_set_keys(shim: *mut MgbaShim, keys: u32);
     fn mgba_shim_get_keys(shim: *const MgbaShim) -> u32;
-    fn mgba_shim_step(shim: *mut MgbaShim);
+    fn mgba_shim_step(shim: *mut MgbaShim, suppress_swi: c_int) -> u32;
     fn mgba_shim_run_frame(shim: *mut MgbaShim);
     fn mgba_shim_is_halted(shim: *const MgbaShim) -> c_int;
     fn mgba_shim_frame_counter(shim: *const MgbaShim) -> u32;
@@ -195,9 +197,9 @@ impl MgbaCore {
         unsafe { mgba_shim_get_keys(self.ptr.as_ptr()) }
     }
 
-    pub fn step(&mut self) {
+    pub fn step(&mut self, suppress_swi: bool) -> u32 {
         // SAFETY: `self.ptr` is uniquely borrowed.
-        unsafe { mgba_shim_step(self.ptr.as_ptr()) };
+        unsafe { mgba_shim_step(self.ptr.as_ptr(), c_int::from(suppress_swi)) }
     }
 
     pub fn run_frame(&mut self) {
@@ -305,7 +307,7 @@ impl MgbaCore {
     pub fn write_mem(&mut self, _addr: u32, _data: &[u8]) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn set_keys(&mut self, _keys: u32) {}
     pub fn get_keys(&self) -> u32 { 0 }
-    pub fn step(&mut self) {}
+    pub fn step(&mut self, _suppress_swi: bool) -> u32 { 0 }
     pub fn run_frame(&mut self) {}
     pub fn is_halted(&self) -> bool { false }
     pub fn frame_counter(&self) -> u32 { 0 }

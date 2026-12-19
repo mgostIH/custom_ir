@@ -439,12 +439,13 @@ impl<'t> Evaluations<'t> {
         if let Some(&known) = memo.0.get(&(at, value)) {
             return known;
         }
+        let tramp = self.trampolines.get(&at)?;
         let Some(left) = memo.1.checked_sub(1) else {
             self.shared.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return None;
         };
         memo.1 = left;
-        let target = self.trampolines.get(&at)?.target(value);
+        let target = tramp.target(value);
         memo.0.insert((at, value), target);
         target
     }

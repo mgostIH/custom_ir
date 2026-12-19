@@ -1,7 +1,7 @@
 use iced_x86::Code;
 use ir_core::ast::{Bits, Endian, TrapReason};
 use ir_runtime::{
-    AddrSpan, FaultKind, Probe, ProbeId, ProbeMode, ReturnBoundary, RunUntil, RuntimeError,
+    AddrSpan, Boundary, FaultKind, Probe, ProbeId, ProbeMode, ReturnBoundary, RunUntil, RuntimeError,
     StateDelta, StopReason, StopReport, TargetAddr, Trigger, X86_FLAGS, X86_RFLAGS,
 };
 
@@ -150,6 +150,10 @@ impl LinuxPtraceMachine {
             if let Some(reason) = self.terminal { return Ok(reason); }
             if let Some(id) = run.hit { return Ok(StopReason::ProbeHit(id)); }
             if self.events.at_limit() { return Ok(StopReason::StepLimit); }
+            if matches!(run.until, RunUntil::Return(_)) && self.pending_signal != 0 {
+                // Never deliver a signal into a guest handler during synchronous `RunUntil::Return`.
+                return Ok(StopReason::ExternalBoundary(Boundary::Interrupt(self.location())));
+            }
             if self.returned()? {
                 let loc = self.location();
                 if let ir_runtime::TargetAddr::External { addr, .. } = loc

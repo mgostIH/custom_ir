@@ -8,16 +8,16 @@ use std::path::{Path, PathBuf};
 use arch_common::image_sha1;
 use ir_core::ast::{Bits, RegId, Width};
 use ir_runtime::{
-    AccessKind, AddrSpan, Arch, CheckpointBudget, CheckpointId, CheckpointStore, Coord, Epoch,
+    AccessKind, AddrSpan, Arch, Boundary, CheckpointBudget, CheckpointId, CheckpointStore, Coord, Epoch,
     EventPayload, ImageContract, ImageDigest, MAX_QUEUED_EVENT_BYTES, MemoryOp,
     MutableMachine, ObservableMachine, PRIMARY_INPUT_PORT, PartialState, Placement,
     ProbeId, ProbeMode, ProbeSpec, ProtocolError, ReturnBoundary, ReversibleMachine, RunUntil,
     RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr,
-    Trigger, WriteDelta,
+    TransferKind, Trigger, WriteDelta,
 };
 
 use crate::decode::classify_instruction;
-use crate::ffi::{MAX_WATCH_EVENTS, MAX_WATCHES, MgbaCore, RawCpuState, RawWatchEvent, RawWatchSpec};
+use crate::ffi::{MAX_WATCH_EVENTS, MAX_WATCHES, MgbaCore, RawCpuState, RawWatchEvent, RawWatchSpec, STEP_IRQ, STEP_SWI};
 
 pub const GBA_ROM_BASE: u32 = 0x0800_0000;
 pub const GBA_EWRAM_BASE: u32 = 0x0200_0000;
@@ -657,7 +657,9 @@ impl ObservableMachine for MgbaMachine {
             }
 
             // Execute exactly one ARM7TDMI instruction (or advance halted timing).
-            self.core.step();
+            // During `RunUntil::Return`, suppress SWI/illegal handlers so inline
+            // HLE SWIs (e.g. RegisterRamReset) cannot mutate RAM before we stop.
+            let step_flags = self.core.step(return_target.is_some());
             steps += 1;
 
             let after = self.core.read_cpu();
@@ -665,11 +667,16 @@ impl ObservableMachine for MgbaMachine {
             let after_pc = after.gprs[15] & if after_thumb { !1u32 } else { !3u32 };
             let after_loc = cpu_to_target(&self.contract.placement, &after);
 
-            // Detect IRQ preemption (avoid attributing BIOS vector 0x18 as an indirect target).
-            let irq_preempted = (after.cpsr & 0x1f) == 0x12 && after_pc == 0x0000_0018 && (before.cpsr & 0x1f) != 0x12;
+            // Detect real IRQ/FIQ and SWI/exception entry directly from mGBA hooks
+            // (never inferred from post-step PC, which misses pre-step IRQs that
+            // already executed the BIOS branch and misses same-mode/inline HLE SWIs).
+            let irq_preempted = (step_flags & STEP_IRQ) != 0;
+            let exc_entered = (step_flags & STEP_SWI) != 0;
 
             let mut break_id: Option<ProbeId> = None;
 
+            // Always drain the C watch ring BEFORE returning any stop (including
+            // interrupt/exception stops) so retiring stores stay causally ordered.
             if !watch_ids.is_empty() {
                 let mut probe_buf = [RawWatchEvent::default(); MAX_WATCH_EVENTS];
                 let (n, dropped) = self.core.drain_watch_events(&mut probe_buf);
@@ -722,6 +729,24 @@ impl ObservableMachine for MgbaMachine {
                 }
             }
 
+            if return_target.is_some() && (irq_preempted || exc_entered) {
+                let epoch = self.epoch.advance()?;
+                let boundary = if irq_preempted {
+                    Boundary::Interrupt(before_loc)
+                } else {
+                    Boundary::HostOp(before_coord)
+                };
+                let reason = StopReason::ExternalBoundary(boundary);
+                // Report the current CPU location (`after_loc`) on the stop while
+                // keeping the interrupted/SWI site inside the boundary payload.
+                self.push_event(RuntimeEvent {
+                    epoch,
+                    probe_id: ProbeId(0),
+                    payload: EventPayload::Stop { location: after_loc, reason },
+                })?;
+                return Ok(StopReport { location: after_loc, epoch, reason, steps });
+            }
+
             if let Some(xfer) = decoded_transfer
                 && !irq_preempted
                 && !xfer.is_return
@@ -772,7 +797,11 @@ impl ObservableMachine for MgbaMachine {
 
             if let Some(target_coord) = return_target {
                 let cur_coord = Coord { context: u32::from(after_thumb), addr: u64::from(after_pc) };
-                let valid_return = !is_lr_return || decoded_transfer.is_some_and(|t| t.is_return);
+                // Match `ir_eval_machine`: accept any indirect jump (including Thumb
+                // `pop {r0}; bx r0` interworking returns) while rejecting fallthrough
+                // and direct calls/branches.
+                let valid_return = !is_lr_return
+                    || decoded_transfer.is_some_and(|t| t.kind == TransferKind::IndirectJump);
                 if valid_return && !irq_preempted && cur_coord == target_coord {
                     let epoch = self.epoch.advance()?;
                     let reason = StopReason::Returned(after_loc);

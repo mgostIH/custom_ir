@@ -3821,3 +3821,80 @@ fn reuse_does_not_need_live_callees_below_a_catalog_failure() -> Result<(), Stri
     assert_eq!(profile.reuse_misses, whole::ReuseMisses { body_changed: 1, unavailable: 1, ..Default::default() });
     Ok(())
 }
+
+#[test]
+fn synthetic_diamond_recursive_scc_and_failure_match_across_jobs_and_reuse() -> Result<(), String> {
+    // Real multi-component graph: diamond (MAIN -> A, B -> SHARED), recursive
+    // 2-node SCC (REC1 <-> REC2), and an oversized failed member calling SHARED.
+    let a_pc = 0x4000u64;
+    let b_pc = 0x5000u64;
+    let shared_pc = 0x6000u64;
+    let rec1_pc = 0x7000u64;
+    let rec2_pc = 0x8000u64;
+    let fail_pc = 0x9000u64;
+    let entries = BTreeMap::from([
+        named(MAIN, "main"),
+        named(a_pc, "left"),
+        named(b_pc, "right"),
+        named(shared_pc, "shared"),
+        named(rec1_pc, "rec1"),
+        named(rec2_pc, "rec2"),
+        named(fail_pc, "oversized"),
+    ]);
+    let main_ir = format!("fn @main() -> () {{\nentry:\ncall 0:bv32, {a_pc}:bv32, s1\ns1: call 0:bv32, {b_pc}:bv32, s2\ns2: call 0:bv32, {rec1_pc}:bv32, s3\ns3: call 0:bv32, {fail_pc}:bv32, done\ndone: ret\n}}");
+    let left_ir = format!("fn @left() -> () {{\nentry:\nwrite_reg[0, bv32] 11:bv32\ncall 0:bv32, {shared_pc}:bv32, done\ndone: ret\n}}");
+    let right_ir = format!("fn @right() -> () {{\nentry:\nwrite_reg[0, bv32] 22:bv32\ncall 0:bv32, {shared_pc}:bv32, done\ndone: ret\n}}");
+    let shared_ir = "fn @shared() -> () {\nentry:\n%x: bv32 = read_reg[0, bv32]\n%y: bv32 = add %x, 3:bv32\nwrite_reg[0, bv32] %y\nret\n}";
+    let rec1_ir = format!("fn @rec1() -> () {{\nentry:\n%x: bv32 = read_reg[0, bv32]\n%z: bv1 = eq %x, 0:bv32\nbr_if %z, done, more\nmore: %n: bv32 = sub %x, 1:bv32\nwrite_reg[0, bv32] %n\ncall 0:bv32, {rec2_pc}:bv32, done\ndone: ret\n}}");
+    let rec2_ir = format!("fn @rec2() -> () {{\nentry:\ncall 0:bv32, {rec1_pc}:bv32, done\ndone: ret\n}}");
+    let fail_ir = format!("fn @oversized() -> () {{\nentry:\ncall 0:bv32, {shared_pc}:bv32, s1\ns1:\n%a: bv32 = read_input[1, bv32]\n%b: bv1 = eq %a, 0:bv32\nbr_if %b, s2, no\ns2:\n%c: bv32 = read_input[2, bv32]\n%d: bv1 = eq %c, 0:bv32\nbr_if %d, s3, no\ns3:\n%e: bv32 = read_input[3, bv32]\n%f: bv1 = eq %e, 0:bv32\nbr_if %f, yes, no\nyes: write_reg[1, bv32] 1:bv32\nret\nno: write_reg[1, bv32] 2:bv32\nret\n}}");
+    let programs = [
+        (MAIN, main_ir.as_str()),
+        (a_pc, left_ir.as_str()),
+        (b_pc, right_ir.as_str()),
+        (shared_pc, shared_ir),
+        (rec1_pc, rec1_ir.as_str()),
+        (rec2_pc, rec2_ir.as_str()),
+        (fail_pc, fail_ir.as_str()),
+    ];
+    let limits = Limits { max_blocks_per_function: 5, ..Limits::default() };
+    let run = |jobs, reuse: Option<&ir_index::ReuseTable>| -> Result<(Vec<u8>, _, _), String> {
+        let (rows, profile, products) = whole::build_exporting(
+            &entries,
+            &AAPCS,
+            &[],
+            limits,
+            whole::BuildOptions { reusable: Some("r49-det"), jobs, reuse, ..Default::default() },
+            |entry| root(entry, &programs),
+        )?;
+        let mut index = cause_index(rows);
+        index.reuse = Some(ir_index::ReuseTable {
+            fingerprint: "r49-det".into(),
+            schedule: products.schedule.clone(),
+            components: products.components.clone(),
+            evicted: products.evicted,
+            evaluations_refused: products.evaluations_refused,
+            ..Default::default()
+        });
+        let mut bytes = Vec::new();
+        index.write(&mut bytes)?;
+        Ok((bytes, profile, products))
+    };
+    let (j1_bytes, _, j1_products) = run(1, None)?;
+    let j1_index = Index::read(j1_bytes.as_slice())?;
+    assert!(summary(&j1_index.functions, MAIN).failure.is_none(), "diamond parent must stay admitted");
+    assert!(summary(&j1_index.functions, fail_pc).failure.is_some(), "oversized member must fail");
+    let (j4_bytes, _, _) = run(4, None)?;
+    let (j12_bytes, _, _) = run(12, None)?;
+    assert!(j1_bytes == j4_bytes, "j1 != j4");
+    assert!(j1_bytes == j12_bytes, "j1 != j12");
+    let cold_index = Index::read(j1_bytes.as_slice())?;
+    let (warm_bytes, warm_profile, warm_products) = run(12, cold_index.reuse.as_ref())?;
+    assert!(warm_bytes == j1_bytes, "warm != cold");
+    assert_eq!(warm_profile.reused_sccs, j1_products.components.len());
+    // Only the oversized failed member is intentionally uncached and re-runs on warm replay.
+    assert_eq!(warm_profile.reanalyzed_sccs, 1);
+    assert_eq!(warm_profile.reuse_misses, whole::ReuseMisses { unavailable: 1, ..Default::default() });
+    assert_eq!(warm_products.components, j1_products.components);
+    Ok(())
+}

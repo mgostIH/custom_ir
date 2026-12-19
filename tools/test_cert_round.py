@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from cert_round import soundness
+from cert_round import b1_waves, left_jobs_for, soundness
 
 
 class SiteSoundness(unittest.TestCase):
@@ -42,3 +42,33 @@ class SiteSoundness(unittest.TestCase):
     def test_reordering_preserves_target_sets_and_siblings(self):
         result = self.compare([(1, []), (2, [[1, 200], [0, 300]])], [(2, [[0, 300], [1, 200]]), (1, [])])
         self.assertEqual((result['lost_exhaustive'], result['open_to_exhaustive']), (0, 0))
+
+
+class FastModeScheduling(unittest.TestCase):
+    def test_left_jobs_uses_j4_for_giants_unless_full_serial(self):
+        self.assertEqual(left_jobs_for('GeometryDash.linked', False), 4)
+        self.assertEqual(left_jobs_for('emerald', False), 4)
+        self.assertEqual(left_jobs_for('fmod.alone', False), 4)
+        self.assertEqual(left_jobs_for('sqlite3.alone', False), 4)
+        self.assertEqual(left_jobs_for('rust_hard', False), 1)
+        self.assertEqual(left_jobs_for('GeometryDash.linked', True), 1)
+        self.assertEqual(left_jobs_for('emerald', True), 1)
+
+    def test_b1_waves_respect_dependencies_and_parallelize_independent_targets(self):
+        targets = [
+            ('rust_hard', [], ()),
+            ('zlib1.alone', [], ()),
+            ('sqlite3.alone', [], ()),
+            ('libcocos2d.linked', [], ('zlib1.alone',)),
+            ('libExtensions.linked', [], ('libcocos2d.linked', 'sqlite3.alone')),
+        ]
+        waves = [[t[0] for t in w] for w in b1_waves(targets)]
+        self.assertEqual(waves, [
+            ['rust_hard', 'zlib1.alone', 'sqlite3.alone'],
+            ['libcocos2d.linked'],
+            ['libExtensions.linked'],
+        ])
+
+    def test_b1_waves_rejects_cycles(self):
+        with self.assertRaisesRegex(ValueError, 'cyclic B.1 dependencies'):
+            b1_waves([('a', [], ('b',)), ('b', [], ('a',))])

@@ -8,7 +8,13 @@ use crate::{AddrSpan, Arch, CheckpointId, Coord, Epoch, ImageDigest, ProbeId, Ta
 pub enum Capability { Observe, Mutate, Reversible, HardwareWatchpoint }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Boundary { ExternalCall(TargetAddr), ExternalJump(TargetAddr), UnmappedCode(TargetAddr), HostOp(Coord) }
+pub enum Boundary {
+    ExternalCall(TargetAddr),
+    ExternalJump(TargetAddr),
+    UnmappedCode(TargetAddr),
+    HostOp(Coord),
+    Interrupt(TargetAddr),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProjectionFailure { MissingRegister(RegId), MissingMemorySpan(AddrSpan), InvalidAddress(u64), CaptureTooLarge }

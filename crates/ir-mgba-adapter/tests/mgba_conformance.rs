@@ -11,10 +11,11 @@ use ir_mgba_adapter::{GBA_IWRAM_BASE, GBA_ROM_BASE, MgbaConfig, MgbaMachine, is_
 use ir_runtime::engines::{Comparison, DivergenceKind, find_branch_divergence};
 use ir_runtime::transport::TransportMachine;
 use ir_runtime::{
-    AccessKind, AddrSpan, CheckpointBudget, CheckpointId, Coord, EventPayload, ImageContract,
-    ImageDigest, MemSpanQuery, MutableMachine, PRIMARY_INPUT_PORT, Placement,
-    ProbeMode, ProbeSpec, Projection, ReversibleMachine, RunUntil, RuntimeError, StateDelta,
-    StateQuery, StopReason, TargetAddr, TransferKind, Trigger,
+    AccessKind, AddrSpan, Boundary, CheckpointBudget, CheckpointId, Coord, EventPayload,
+    ImageContract, ImageDigest, MemSpanQuery, MutableMachine, ObservableMachine,
+    PRIMARY_INPUT_PORT, Placement, ProbeMode, ProbeSpec, Projection, ReturnBoundary,
+    ReversibleMachine, RunUntil, RuntimeError, StateDelta, StateQuery, StopReason, TargetAddr,
+    TransferKind, Trigger,
 };
 
 fn build_synthetic_rom() -> Vec<u8> {
@@ -260,10 +261,129 @@ fn mgba_adapter_binary_satisfies_irpb_reversible_conformance() {
     };
     let stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
-    let mut client = TransportMachine::connect(stdout, stdin, &contract).expect("connect IRPB v3");
+    let mut client = TransportMachine::connect(stdout, stdin, &contract).expect("connect IRPB v4");
     check_gba_reversible_contract(&mut client);
     drop(client);
     let status = child.wait().expect("wait adapter");
     assert!(status.success(), "ir-mgba-adapter exited with {status}");
+    let _ = fs::remove_dir_all(rom_path.parent().unwrap());
+}
+
+fn finish_rom(mut rom: Vec<u8>) -> Vec<u8> {
+    // Fixed value required by GBA header check (0x96) and title.
+    rom[0xb2] = 0x96;
+    rom[0xa0..0xac].copy_from_slice(b"IRMGBA_R49  ");
+    let sum = rom[0xa0..0xbd].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    rom[0xbd] = 0u8.wrapping_sub(sum.wrapping_add(0x19));
+    rom
+}
+
+fn write_custom_rom(tag: &str, bytes: &[u8]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ir_mgba_test_{}_{tag}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("synthetic.gba");
+    fs::write(&path, bytes).expect("write synthetic rom");
+    path
+}
+
+#[test]
+fn thumb_pop_r0_bx_r0_counts_as_link_register_return() {
+    if !is_available() {
+        eprintln!("skipping thumb_pop_r0_bx_r0_counts_as_link_register_return: libmgba unavailable");
+        return;
+    }
+    let mut rom = vec![0u8; 0x200];
+    // Header entry @ 0x0800_0000: b 0x0800_00c0
+    rom[0x00..0x04].copy_from_slice(&0xea00_002eu32.to_le_bytes());
+    // ARM @ 0x0800_00c0: idle loop (we force-enter Thumb @ 0x0800_00d0)
+    rom[0xc0..0xc4].copy_from_slice(&0xeaff_fffeu32.to_le_bytes());
+    // Thumb @ 0x0800_00d0: push {lr}; mov r0, #0x42; pop {r0}; bx r0
+    let thumb_fn: [u16; 4] = [0xb500, 0x2042, 0xbc01, 0x4700];
+    for (i, inst) in thumb_fn.iter().enumerate() {
+        rom[0xd0 + i * 2..0xd2 + i * 2].copy_from_slice(&inst.to_le_bytes());
+    }
+    let rom_path = write_custom_rom("thumb_bx_r0", &finish_rom(rom));
+    let mut cfg = MgbaConfig::new(rom_path.clone());
+    cfg.max_steps = 100;
+    let mut machine = MgbaMachine::open(&cfg).expect("open MgbaMachine");
+
+    let sentinel_lr = 0x09ff_fff1u64;
+    let entry_pc = u64::from(GBA_ROM_BASE + 0xd0);
+    machine
+        .apply(&StateDelta {
+            regs: BTreeMap::from([
+                (arch_gba::SP, Bits::from_u64(Width::B32, 0x0300_7f00)),
+                (arch_gba::LR, Bits::from_u64(Width::B32, sentinel_lr)),
+                (arch_gba::T, Bits::from_u64(Width::B1, 1)),
+                (arch_gba::PC, Bits::from_u64(Width::B32, entry_pc)),
+            ]),
+            ..StateDelta::default()
+        })
+        .expect("force enter thumb function");
+
+    let stop = machine
+        .run(RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR }))
+        .expect("run until pop/bx return");
+    assert_eq!(
+        stop.reason,
+        StopReason::Returned(TargetAddr::External { context: 1, addr: 0x09ff_fff0 })
+    );
+    let _ = fs::remove_dir_all(rom_path.parent().unwrap());
+}
+
+#[test]
+fn hardware_irq_during_return_stops_at_interrupt_boundary() {
+    if !is_available() {
+        eprintln!("skipping hardware_irq_during_return_stops_at_interrupt_boundary: libmgba unavailable");
+        return;
+    }
+    let mut rom = vec![0u8; 0x200];
+    let put32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    // Header entry @ 0x0800_0000: b 0x0800_00c0
+    put32(&mut rom, 0x00, 0xea00_002e);
+    // ARM @ 0x0800_00c0: configure Timer 0 IRQ via real STRH/STR writes and spin.
+    // r0 = 0x0400_0100 (TM0CNT_L), r1 = 0x0400_0200 (IE/IF/IME), r2 = 0x0300_7ffc (IRQ vector)
+    put32(&mut rom, 0xc0, 0xe59f_0038); // ldr r0, [pc, #0x38] -> 0x0400_0100
+    put32(&mut rom, 0xc4, 0xe59f_1038); // ldr r1, [pc, #0x38] -> 0x0400_0200
+    put32(&mut rom, 0xc8, 0xe59f_2038); // ldr r2, [pc, #0x38] -> 0x0300_7ffc
+    put32(&mut rom, 0xcc, 0xe59f_3038); // ldr r3, [pc, #0x38] -> 0x0800_0110 (irq handler)
+    put32(&mut rom, 0xd0, 0xe582_3000); // str r3, [r2]
+    put32(&mut rom, 0xd4, 0xe3a0_3008); // mov r3, #8 (IRQ_TIMER0)
+    put32(&mut rom, 0xd8, 0xe1c1_30b0); // strh r3, [r1] (REG_IE)
+    put32(&mut rom, 0xdc, 0xe3a0_3001); // mov r3, #1
+    put32(&mut rom, 0xe0, 0xe1c1_30b8); // strh r3, [r1, #8] (REG_IME)
+    put32(&mut rom, 0xe4, 0xe3e0_3003); // mvn r3, #3 (0xfffc preload)
+    put32(&mut rom, 0xe8, 0xe1c0_30b0); // strh r3, [r0] (TM0CNT_L)
+    put32(&mut rom, 0xec, 0xe3a0_30c0); // mov r3, #0xc0 (enable + IRQ)
+    put32(&mut rom, 0xf0, 0xe1c0_30b2); // strh r3, [r0, #2] (TM0CNT_H)
+    put32(&mut rom, 0xf4, 0xeaff_fffe); // b . (spin waiting for timer IRQ)
+    // Literal pool @ 0x100
+    put32(&mut rom, 0x100, 0x0400_0100);
+    put32(&mut rom, 0x104, 0x0400_0200);
+    put32(&mut rom, 0x108, 0x0300_7ffc);
+    put32(&mut rom, 0x10c, GBA_ROM_BASE + 0x110);
+    // Dummy IRQ handler @ 0x0800_0110 (should never be executed)
+    put32(&mut rom, 0x110, 0xeaff_fffe);
+
+    let rom_path = write_custom_rom("timer_irq", &finish_rom(rom));
+    let mut cfg = MgbaConfig::new(rom_path.clone());
+    cfg.max_steps = 500;
+    let mut machine = MgbaMachine::open(&cfg).expect("open MgbaMachine");
+    machine
+        .apply(&StateDelta {
+            regs: BTreeMap::from([(arch_gba::LR, Bits::from_u64(Width::B32, 0x09ff_fff0))]),
+            ..StateDelta::default()
+        })
+        .expect("set sentinel lr");
+
+    let stop = machine
+        .run(RunUntil::Return(ReturnBoundary::LinkRegister { reg: arch_gba::LR }))
+        .expect("run until timer irq boundary");
+    assert!(
+        matches!(stop.reason, StopReason::ExternalBoundary(Boundary::Interrupt(TargetAddr::Module(_)))),
+        "expected Boundary::Interrupt, got {stop:?}"
+    );
     let _ = fs::remove_dir_all(rom_path.parent().unwrap());
 }

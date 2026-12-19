@@ -690,7 +690,7 @@ fn state_delta_inputs_round_trip_and_reject_unsorted_ports() {
     };
     let wire = encode(&Message::Apply(delta.clone()));
     assert_eq!(wire[4], protocol::VERSION);
-    assert_eq!(protocol::VERSION, 3);
+    assert_eq!(protocol::VERSION, 4);
     let decoded = protocol::read_for_contract(&mut Cursor::new(&wire), &image).expect("decode").expect("frame");
     assert!(matches!(decoded, Message::Apply(got) if got == delta));
 
@@ -709,4 +709,20 @@ fn state_delta_inputs_round_trip_and_reject_unsorted_ports() {
         protocol::read_for_contract(&mut Cursor::new(&bad), &image),
         Err(RuntimeError::Protocol(ProtocolError::InvalidValue))
     ));
+}
+
+#[test]
+fn interrupt_boundary_round_trips_in_v4() {
+    let image = contract();
+    let loc = TargetAddr::Module(ENTRY);
+    let report = StopReport {
+        location: loc,
+        epoch: Epoch(7),
+        reason: StopReason::ExternalBoundary(crate::Boundary::Interrupt(loc)),
+        steps: 12,
+    };
+    let wire = encode(&Message::RunResponse(report));
+    assert_eq!(wire[4], 4);
+    let decoded = protocol::read_for_contract(&mut Cursor::new(&wire), &image).expect("decode").expect("frame");
+    assert!(matches!(decoded, Message::RunResponse(got) if got == report));
 }

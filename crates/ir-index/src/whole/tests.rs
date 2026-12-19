@@ -182,6 +182,38 @@ fn certified_lookups_still_enforce_the_combined_replay_budget() -> Result<(), St
     Ok(())
 }
 
+#[test]
+fn trampoline_evaluation_budget_boundaries_duplicate_and_distinct() -> Result<(), String> {
+    let body = parse("fn @tramp() -> () {\nentry:\n%x: bv32 = read_reg[0, bv32]\nwrite_reg[15, bv32] %x\nindirect_jump 0:bv32, %x\n}")?;
+    let tramp = ir_analysis::codeptr::Trampoline::recognize(&body, &AAPCS)
+        .ok_or_else(|| "expected recognizable register trampoline".to_owned())?;
+    let a = Address { context: ARM, pc: 0x1000 };
+    let b = Address { context: ARM, pc: 0x1004 };
+    let trampolines = BTreeMap::from([(a, tramp.clone()), (b, tramp)]);
+    // N = 2 distinct keys: budget 1 accepts (a, 10) + its cached duplicate and refuses (b, 20) + its retry;
+    // budget 2 accepts both + duplicates with 0 refused; budget 3 still spends only 2.
+    for (budget, expected_spent, expected_refused) in [(1usize, 1usize, 2usize), (2, 2, 0), (3, 2, 0)] {
+        let evals = ir_analysis::codeptr::Evaluations::new(&trampolines, budget);
+        evals.watch();
+        let view = evals.view();
+        assert_eq!(evals.target(a, 0x2000), Some(Address { context: ARM, pc: 0x2000 }));
+        // Duplicate of `(a, 0x2000)` hits the memo and must never consume budget.
+        assert_eq!(view.target(a, 0x2000), Some(Address { context: ARM, pc: 0x2000 }));
+        let second = evals.target(b, 0x3000);
+        assert_eq!(second, (budget >= 2).then_some(Address { context: ARM, pc: 0x3000 }));
+        let second_dup = view.target(b, 0x3000);
+        assert_eq!(second_dup, second);
+        assert_eq!(evals.spent(), expected_spent, "budget={budget}");
+        assert_eq!(evals.counts(), (expected_spent, expected_refused), "budget={budget}");
+        assert_eq!(evals.watched(), 2, "budget={budget}");
+    }
+    // Absent trampoline lookup must not consume budget.
+    let evals = ir_analysis::codeptr::Evaluations::new(&trampolines, 0);
+    assert_eq!(evals.target(Address { context: ARM, pc: 0x9999 }, 1), None);
+    assert_eq!(evals.counts(), (0, 0));
+    Ok(())
+}
+
 /// Build with a default cache whose next `faults` planner reads fail.
 fn build(faults: usize, load: impl FnMut(Address) -> Result<Discovery, String>) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
     build_jobs(faults, 1, load)

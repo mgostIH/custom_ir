@@ -58,7 +58,10 @@ int mgba_shim_write_mem(MgbaShim* shim, uint32_t addr, const uint8_t* data, size
 void mgba_shim_set_keys(MgbaShim* shim, uint32_t keys);
 uint32_t mgba_shim_get_keys(const MgbaShim* shim);
 
-void mgba_shim_step(MgbaShim* shim);
+#define MGBA_STEP_IRQ 1u
+#define MGBA_STEP_SWI 2u
+
+uint32_t mgba_shim_step(MgbaShim* shim, int suppress_swi);
 void mgba_shim_run_frame(MgbaShim* shim);
 int mgba_shim_is_halted(const MgbaShim* shim);
 uint32_t mgba_shim_frame_counter(const MgbaShim* shim);

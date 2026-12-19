@@ -1330,6 +1330,7 @@ impl Work {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Query {
     start: Demand,
     offset: i64,
@@ -1421,28 +1422,165 @@ fn classify_unmapped(loss: &mut FlowLoss, origin: Option<&Origin>, kind: crate::
     }
 }
 
+/// Distinct reasons why `Query::from_site` could not form a demand for an open
+/// transfer site. Kept separate from genuine `Blocker::UnresolvedReceiver` so
+/// diagnostic censuses never conflate query-construction gaps with flow loss.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum QueryRejection {
+    WrongTransferOrExt,
+    DispatchBadOffsetOrOpenCall,
+    DispatchOriginMismatch,
+    NoBlockTarget,
+    TargetNotLoad,
+    MissingBodyRead,
+    NonZeroTargetOffset,
+    NonZeroStride,
+    WidthMismatch,
+    NonLittleEndian,
+    OriginShapeMismatch,
+    InvalidSlotOffset,
+    NoBody,
+}
+
+impl QueryRejection {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::WrongTransferOrExt => "wrong_transfer_or_ext",
+            Self::DispatchBadOffsetOrOpenCall => "dispatch_bad_offset_or_open_call",
+            Self::DispatchOriginMismatch => "dispatch_origin_mismatch",
+            Self::NoBlockTarget => "no_block_target",
+            Self::TargetNotLoad => "target_not_load",
+            Self::MissingBodyRead => "missing_body_read",
+            Self::NonZeroTargetOffset => "nonzero_target_offset",
+            Self::NonZeroStride => "nonzero_stride",
+            Self::WidthMismatch => "width_mismatch",
+            Self::NonLittleEndian => "non_little_endian",
+            Self::OriginShapeMismatch => "origin_shape_mismatch",
+            Self::InvalidSlotOffset => "invalid_slot_offset",
+            Self::NoBody => "no_body",
+        }
+    }
+}
+
+#[derive(Default)]
+struct FlowCensus {
+    path: Option<std::path::PathBuf>,
+    open_sites: usize,
+    admission_blocked: BTreeMap<String, usize>,
+    query_rejected: BTreeMap<String, usize>,
+    query_rejected_with_target_loss: BTreeMap<String, usize>,
+    budget_limited: BTreeMap<String, usize>,
+    budget_with_structural: BTreeMap<String, usize>,
+    structural_blocker: BTreeMap<String, usize>,
+    table_blocked: BTreeMap<String, usize>,
+    capacity_limited: BTreeMap<String, usize>,
+    frontiers_dropped_per_fn_cap: usize,
+    flow_corroborated: usize,
+}
+
+impl FlowCensus {
+    fn from_env() -> Self {
+        let path = std::env::var_os("IR_FLOW_CENSUS_OUT").map(std::path::PathBuf::from);
+        Self { path, ..Self::default() }
+    }
+
+    fn enabled(&self) -> bool { self.path.is_some() }
+
+    fn write(mut self) {
+        let Some(path) = self.path else { return };
+        // Multiple `resolve()` passes (e.g. primary + leaf-vtable pass on PE)
+        // share the same sidecar path; merge counts instead of overwriting.
+        if let Ok(prev_bytes) = std::fs::read(&path)
+            && let Ok(prev) = serde_json::from_slice::<serde_json::Value>(&prev_bytes)
+        {
+            fn add_str_map(dst: &mut BTreeMap<String, usize>, obj: Option<&serde_json::Map<String, serde_json::Value>>) {
+                if let Some(m) = obj {
+                    for (k, v) in m {
+                        if let Some(n) = v.as_u64() {
+                            *dst.entry(k.clone()).or_default() += n as usize;
+                        }
+                    }
+                }
+            }
+            self.open_sites += prev.get("open_sites").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+            self.frontiers_dropped_per_fn_cap += prev.get("frontiers_dropped_per_fn_cap").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+            self.flow_corroborated += prev.get("flow_corroborated").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+            add_str_map(&mut self.admission_blocked, prev.get("admission_blocked").and_then(serde_json::Value::as_object));
+            add_str_map(&mut self.query_rejected_with_target_loss, prev.get("query_rejected_with_target_loss").and_then(serde_json::Value::as_object));
+            add_str_map(&mut self.budget_limited, prev.get("budget_limited").and_then(serde_json::Value::as_object));
+            add_str_map(&mut self.budget_with_structural, prev.get("budget_with_structural").and_then(serde_json::Value::as_object));
+            add_str_map(&mut self.structural_blocker, prev.get("structural_blocker").and_then(serde_json::Value::as_object));
+            add_str_map(&mut self.capacity_limited, prev.get("capacity_limited").and_then(serde_json::Value::as_object));
+            if let Some(m) = prev.get("query_rejected").and_then(serde_json::Value::as_object) {
+                for (k, v) in m {
+                    if let Some(n) = v.as_u64() {
+                        *self.query_rejected.entry(k.clone()).or_default() += n as usize;
+                    }
+                }
+            }
+            if let Some(m) = prev.get("table_blocked").and_then(serde_json::Value::as_object) {
+                for (k, v) in m {
+                    if let Some(n) = v.as_u64() {
+                        *self.table_blocked.entry(k.clone()).or_default() += n as usize;
+                    }
+                }
+            }
+        }
+        let value = serde_json::json!({
+            "open_sites": self.open_sites,
+            "admission_blocked": self.admission_blocked,
+            "query_rejected": self.query_rejected,
+            "query_rejected_with_target_loss": self.query_rejected_with_target_loss,
+            "budget_limited": self.budget_limited,
+            "budget_with_structural": self.budget_with_structural,
+            "structural_blocker": self.structural_blocker,
+            "table_blocked": self.table_blocked,
+            "capacity_limited": self.capacity_limited,
+            "frontiers_dropped_per_fn_cap": self.frontiers_dropped_per_fn_cap,
+            "flow_corroborated": self.flow_corroborated,
+        });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+}
+
 impl Query {
-    fn from_site(owner: Address, body: &Body, site: &IndirectSite, width: Width, certified: impl Fn(At) -> bool) -> Option<Self> {
-        if site.transfer != Some(Transfer::Context(owner.context)) || site.extension.is_some() { return None; }
+    fn diagnose_from_site(
+        owner: Address,
+        body: &Body,
+        site: &IndirectSite,
+        width: Width,
+        certified: impl Fn(At) -> bool,
+    ) -> Result<Self, QueryRejection> {
+        if site.transfer != Some(Transfer::Context(owner.context)) || site.extension.is_some() {
+            return Err(QueryRejection::WrongTransferOrExt);
+        }
         if let Some(read) = body.dispatches.get(&site.block) && certified(read.table) {
             let bytes = u64::from(width.bits() / 8);
             if read.offset < 0 || read.offset as u64 / bytes >= MAX_DISPATCH_WORDS
                 || !(read.offset as u64).is_multiple_of(bytes) || read.conditions.open_call_preservation
-                || site.conditions.open_call_preservation { return None; }
+                || site.conditions.open_call_preservation {
+                return Err(QueryRejection::DispatchBadOffsetOrOpenCall);
+            }
             match &site.origin {
                 Some(Origin::Slot { offset, linked_table: None, access, .. }) if *offset == read.offset && *access == read.access => {}
                 None => {}
-                _ => return None,
+                _ => return Err(QueryRejection::DispatchOriginMismatch),
             }
             let mut start = Demand::new(owner, read.target, Path::new(Base::Load(read.table)));
             start.proof.include(site.conditions.into());
             start.proof.include(read.conditions.into());
-            return Some(Query { start, offset: read.offset, access: read.access, dispatch: true, lookup: false });
+            return Ok(Query { start, offset: read.offset, access: read.access, dispatch: true, lookup: false });
         }
-        let target = body.blocks.get(site.block.0 as usize)?.target?;
-        let Base::Load(at) = target.base else { return None };
-        let &(mut value, access) = body.reads.get(&at)?;
-        if target.offset != 0 || value.index.stride != 0 || access.width != width || access.endian != Endian::Little { return None; }
+        let target = body.blocks.get(site.block.0 as usize).and_then(|b| b.target)
+            .ok_or(QueryRejection::NoBlockTarget)?;
+        let Base::Load(at) = target.base else { return Err(QueryRejection::TargetNotLoad) };
+        let &(mut value, access) = body.reads.get(&at).ok_or(QueryRejection::MissingBodyRead)?;
+        if target.offset != 0 { return Err(QueryRejection::NonZeroTargetOffset); }
+        if value.index.stride != 0 { return Err(QueryRejection::NonZeroStride); }
+        if access.width != width { return Err(QueryRejection::WidthMismatch); }
+        if access.endian != Endian::Little { return Err(QueryRejection::NonLittleEndian); }
         let offset = value.offset;
         let dispatch = match &site.origin {
             Some(Origin::Slot { offset: expected, linked_table: None, access: read, .. })
@@ -1453,21 +1591,32 @@ impl Query {
                 .is_some_and(|(path, _)| matches!(path.base, Base::Static(_)))) => false,
             None if matches!(value.base, Base::Load(_)) => true,
             None if matches!(value.base, Base::Result(..)) => false,
-            _ => return None,
+            _ => return Err(QueryRejection::OriginShapeMismatch),
         };
         let bytes = u64::from(width.bits()/8);
-        if offset < 0 || offset as u64 / bytes >= MAX_DISPATCH_WORDS || !(offset as u64).is_multiple_of(bytes) { return None; }
+        if offset < 0 || offset as u64 / bytes >= MAX_DISPATCH_WORDS || !(offset as u64).is_multiple_of(bytes) {
+            return Err(QueryRejection::InvalidSlotOffset);
+        }
         value.offset = 0;
         let mut start = Demand::new(owner, at, value);
         start.proof.include(site.conditions.into());
         start.proof.include(target.conditions.into());
-        Some(Query { start, offset, access, dispatch, lookup: !dispatch && site.origin.is_none() })
+        Ok(Query { start, offset, access, dispatch, lookup: !dispatch && site.origin.is_none() })
+    }
+
+    fn from_site(owner: Address, body: &Body, site: &IndirectSite, width: Width, certified: impl Fn(At) -> bool) -> Option<Self> {
+        Self::diagnose_from_site(owner, body, site, width, certified).ok()
     }
 }
 
 impl World<'_, '_, '_> {
     fn query(&self, owner: Address, site: &IndirectSite, facts: &fresh::Facts) -> Option<Query> {
         Query::from_site(owner, self.bodies.get(&owner)?.0, site, self.width, |at| facts.certified(owner, at))
+    }
+
+    fn diagnose_query(&self, owner: Address, site: &IndirectSite, facts: &fresh::Facts) -> Result<Query, QueryRejection> {
+        let Some((body, _)) = self.bodies.get(&owner) else { return Err(QueryRejection::NoBody) };
+        Query::diagnose_from_site(owner, body, site, self.width, |at| facts.certified(owner, at))
     }
 
     // Structural discovery and preservation answer different questions.
@@ -1760,6 +1909,8 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     let mut leaves = BTreeMap::new();
     let mut shapes = BTreeMap::new();
     let mut remaining = MAX_IMAGE_WORK;
+    let mut census = FlowCensus::from_env();
+    let census_enabled = census.enabled();
     let inventory = TransferInventory::from_records(&joined.records, |row| row.targets.is_empty() && admitted(row)).ok();
     let profile = &mut joined.profile;
     for (&owner, rows) in &mut joined.records {
@@ -1794,6 +1945,12 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     if row.completeness == Completeness::Open && losses != 0 {
                         losses -= 1;
                         joined.losses.entry(owner).or_default().push(FlowLoss::limited(row, owner.into(), tag));
+                    } else if row.completeness == Completeness::Open && census.enabled() {
+                        census.frontiers_dropped_per_fn_cap += 1;
+                    }
+                    if row.completeness == Completeness::Open && census.enabled() {
+                        census.open_sites += 1;
+                        *census.admission_blocked.entry(tag.to_string()).or_default() += 1;
                     }
                     continue;
                 }
@@ -1801,6 +1958,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             }
             let site = site_for(item, row);
             let phase1_scan_incomplete = std::mem::replace(&mut row.evidence.scan_incomplete, false);
+            let mut dropped_for_fn = 0usize;
             'site: {
             // A shape says nothing about how a direct veneer consumes the
             // word. Only the trampoline path can certify that transfer.
@@ -1899,13 +2057,17 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     profile.edges += extra_targets;
                     profile.writer_witnesses += extra_writers;
                     profile.flow_sites += 1;
+            if census.enabled() { census.flow_corroborated += 1; }
                     profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
                 } else { refused.record(row); }
                 break 'site;
             }
             let origin = row.origin;
             let mut record = |mut loss: FlowLoss| {
-                if losses == 0 { return; }
+                if losses == 0 {
+                    if census_enabled { dropped_for_fn += 1; }
+                    return;
+                }
                 losses -= 1;
                 if let Some(id) = loss.at_block && let Some((body, _)) = world.bodies.get(&loss.owner.into())
                     && let Some(block) = body.blocks.get(id as usize) {
@@ -1962,6 +2124,10 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 && let Some((targets, conditions, actuals)) = world.forwarded_callback(owner, site, abi, &known, &mut remaining, &mut row.evidence) {
                 if edges + targets.len() > MAX_FUNCTION_EDGES {
                     row.evidence.target_set_incomplete = true;
+                    if census_enabled {
+                        census.open_sites += 1;
+                        *census.capacity_limited.entry(BudgetKind::EdgeCap.to_string()).or_default() += 1;
+                    }
                     record(FlowLoss::limited(row, owner.into(), BudgetKind::EdgeCap));
                     break 'site;
                 }
@@ -1973,6 +2139,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 edges += targets.len();
                 profile.edges += targets.len();
                 profile.flow_sites += 1;
+            if census.enabled() { census.flow_corroborated += 1; }
                 profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
                 for target in targets {
                     row.targets.push(target.into());
@@ -2003,11 +2170,20 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 row.evidence.scan_incomplete |= writer_cap;
                 row.evidence.target_set_incomplete |= edge_cap;
                 if edge_cap || writer_cap {
-                    record(FlowLoss::limited(row, owner.into(), if edge_cap { BudgetKind::EdgeCap } else { BudgetKind::WriterCap }));
+                    let cap = if edge_cap { BudgetKind::EdgeCap } else { BudgetKind::WriterCap };
+                    if census_enabled {
+                        census.open_sites += 1;
+                        *census.capacity_limited.entry(cap.to_string()).or_default() += 1;
+                    }
+                    record(FlowLoss::limited(row, owner.into(), cap));
                     break 'site;
                 }
                 if !observed.admit_leaves(cell,&mut leaves,leaf::MAX_LEAVES.saturating_sub(joined.leaf_vtables.len())) {
                     row.evidence.scan_incomplete = true;
+                    if census_enabled {
+                        census.open_sites += 1;
+                        *census.capacity_limited.entry(BudgetKind::LeafCap.to_string()).or_default() += 1;
+                    }
                     record(FlowLoss::limited(row, owner.into(), BudgetKind::LeafCap));
                     break 'site;
                 }
@@ -2050,6 +2226,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 profile.edges += cell.targets.len();
                 profile.writer_witnesses += cell.writers.len();
                 profile.flow_sites += 1;
+            if census.enabled() { census.flow_corroborated += 1; }
                 profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
                 joined.uncorroborated.remove(&(owner, site.block));
                 profile.uncorroborated = joined.uncorroborated.len();
@@ -2090,14 +2267,38 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 edges += 1;
                 profile.edges += 1;
                 profile.flow_sites += 1;
+            if census.enabled() { census.flow_corroborated += 1; }
                 profile.partial += 1;
                 profile.open -= 1;
                 break 'site;
             }
-            let query = site.and_then(|site| world.query(owner, site, &transport.facts)
-                .or_else(|| pairs::query(owner, world.bodies.get(&owner)?.0, site, pair?)));
+            let query_diag = site.map(|s| world.diagnose_query(owner, s, &transport.facts));
+            let query = match query_diag {
+                Some(Ok(q)) => Some(q),
+                _ => site.and_then(|s| pairs::query(owner, world.bodies.get(&owner)?.0, s, pair?)),
+            };
             let (Some(source), Some(site), Some(mut query)) = (row.source, site, query)
                 else {
+                    if census.enabled() {
+                        census.open_sites += 1;
+                        let reason = match query_diag {
+                            Some(Err(r)) => r.label(),
+                            None => "no_site",
+                            Some(Ok(_)) => "missing_source",
+                        };
+                        *census.query_rejected.entry(reason.to_owned()).or_default() += 1;
+                        if let Some(site) = site
+                            && let Some(block) = world.bodies.get(&owner).and_then(|b| b.0.blocks.get(site.block.0 as usize))
+                            && let Some((tl, _)) = block.target_loss
+                        {
+                            let (b, bg) = tl.parts();
+                            let k = match bg {
+                                Some(bg) => format!("{b:?}/{bg}"),
+                                None => format!("{b:?}"),
+                            };
+                            *census.query_rejected_with_target_loss.entry(k).or_default() += 1;
+                        }
+                    }
                     row.evidence.scan_incomplete |= phase1_scan_incomplete;
                     if let Some(tag) = admission_limit(row) {
                         record(FlowLoss::limited(row, owner.into(), tag));
@@ -2167,6 +2368,13 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             if !complete {
                 profile.flow_limited += 1;
                 let failure = work.failure(row, &query, true);
+                if census.enabled() {
+                    census.open_sites += 1;
+                    let bkey = failure.budget.map_or_else(|| "unknown".to_owned(), |b| b.to_string());
+                    *census.budget_limited.entry(bkey.clone()).or_default() += 1;
+                    let skey = work.stop.map_or_else(|| format!("{bkey}::none"), |s| format!("{bkey}::{:?}", s.blocker));
+                    *census.budget_with_structural.entry(skey).or_default() += 1;
+                }
                 if work.refusals.is_empty() { work.refusals.scan_incomplete = true; }
                 work.refusals.record(&mut rows[i]);
                 record(failure);
@@ -2213,6 +2421,11 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             }
             profile.flow_prefix_blocked += usize::from(short.is_some());
             if let Some((table, _)) = short.or(unadmitted) {
+                if census.enabled() {
+                    census.open_sites += 1;
+                    let label = if short.is_some() { "unvalidated_table_prefix" } else { "external_boundary" };
+                    *census.table_blocked.entry(label.to_owned()).or_default() += 1;
+                }
                 let mut loss = FlowLoss::new(row, owner.into(), if short.is_some() {
                     Blocker::UnvalidatedTablePrefix
                 } else { Blocker::ExternalBoundary });
@@ -2226,13 +2439,22 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 break 'site;
             }
             let Some((_, first, _)) = candidates.values().next() else {
-                record(work.failure(row, &query, false));
+                let failure = work.failure(row, &query, false);
+                if census.enabled() {
+                    census.open_sites += 1;
+                    *census.structural_blocker.entry(format!("{:?}", failure.blocker)).or_default() += 1;
+                }
+                record(failure);
                 break 'site;
             };
             let added = candidates.iter().filter(|(target, (_, _, end))| end.is_some() && !leaves.contains_key(*target)).count();
             if let Some(limit) = capacity_limit(edges + candidates.len(), writers + placements.len(),
                 joined.leaf_vtables.len() + leaves.len() + added, placements.len()) {
                 profile.flow_limited += 1;
+                if census.enabled() {
+                    census.open_sites += 1;
+                    *census.capacity_limited.entry(limit.to_string()).or_default() += 1;
+                }
                 let mut loss = FlowLoss::limited(row, owner.into(), limit);
                 rows[i].evidence.target_set_incomplete |= edges + candidates.len() > MAX_FUNCTION_EDGES;
                 rows[i].evidence.scan_incomplete |= writers + placements.len() > MAX_WRITERS_PER_FUNCTION
@@ -2245,11 +2467,19 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             // A complete-inventory certificate must not erase a refusal
             // already observed while resolving the same transfer.
             if (work.installed.is_some() || first.fresh.is_some()) && let Some(tag) = admission_limit(row) {
+                if census_enabled {
+                    census.open_sites += 1;
+                    *census.admission_blocked.entry(tag.to_string()).or_default() += 1;
+                }
                 record(FlowLoss::limited(row, owner.into(), tag));
                 break 'site;
             }
             if let Some(load) = &work.installed
                 && !installed::reserve_slots(load,pins,&world,&mut joined.reserved_slots) {
+                if census_enabled {
+                    census.open_sites += 1;
+                    *census.table_blocked.entry("unvalidated_table_prefix".to_owned()).or_default() += 1;
+                }
                 record(FlowLoss::new(row,owner.into(),Blocker::UnvalidatedTablePrefix));
                 break 'site;
             }
@@ -2327,6 +2557,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                     source.1, target.pc, proof.caller, proof.returned, proof.member, proof.parent, proof.container, proof.registration, proof.postcondition));
             }
             profile.flow_sites += 1;
+            if census.enabled() { census.flow_corroborated += 1; }
             profile.abi_conditional += usize::from(!before && row.evidence.conditions.abi());
             profile.partial += 1;
             profile.open -= 1;
@@ -2334,6 +2565,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             if rows[i].completeness == Completeness::Open {
                 rows[i].evidence.scan_incomplete |= phase1_scan_incomplete;
             }
+            census.frontiers_dropped_per_fn_cap += dropped_for_fn;
         }
         if order.is_some() && let Some(losses) = joined.losses.get_mut(&owner) {
             losses.sort_by_key(|loss| loss.block);
@@ -2353,6 +2585,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
         transport.facts.publish(products, abi, |table| world.prefixes.contains_key(&table), &mut joined.leaf_relays);
         world.publish(products, collected, &joined.leaf_vtables, &transport.facts, &mut joined.leaf_relays);
     }
+    census.write();
     joined.producers = world.links.local;
 }
 

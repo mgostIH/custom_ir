@@ -28,6 +28,10 @@ struct MgbaShim {
 	struct ARMCore* cpu;
 	struct ARMMemory orig_mem;
 	bool hooks_installed;
+	struct ARMInterruptHandler orig_irqh;
+	bool irqh_installed;
+	uint32_t step_flags;
+	bool suppress_swi;
 
 	MgbaWatchSpec watches[MGBA_SHIM_MAX_WATCHES];
 	size_t watch_count;
@@ -303,6 +307,84 @@ static void remove_hooks(MgbaShim* shim) {
 	shim->hooks_installed = false;
 }
 
+static void hooked_process_events(struct ARMCore* cpu) {
+	MgbaShim* shim = g_active_shim;
+	if (!shim || !shim->orig_irqh.processEvents) {
+		return;
+	}
+	enum PrivilegeMode before_mode = (enum PrivilegeMode) cpu->cpsr.priv;
+	uint32_t before_pc = (uint32_t) cpu->gprs[ARM_PC];
+	shim->orig_irqh.processEvents(cpu);
+	enum PrivilegeMode after_mode = (enum PrivilegeMode) cpu->cpsr.priv;
+	uint32_t after_pc = (uint32_t) cpu->gprs[ARM_PC];
+	if (after_mode == MODE_IRQ && after_pc == BASE_IRQ + WORD_SIZE_ARM
+		&& (before_mode != MODE_IRQ || before_pc != BASE_IRQ + WORD_SIZE_ARM)) {
+		shim->step_flags |= MGBA_STEP_IRQ;
+	} else if (after_mode == MODE_FIQ && after_pc == BASE_FIQ + WORD_SIZE_ARM
+		&& (before_mode != MODE_FIQ || before_pc != BASE_FIQ + WORD_SIZE_ARM)) {
+		shim->step_flags |= MGBA_STEP_IRQ;
+	}
+}
+
+static void hooked_swi16(struct ARMCore* cpu, int immediate) {
+	MgbaShim* shim = g_active_shim;
+	if (shim) {
+		shim->step_flags |= MGBA_STEP_SWI;
+		if (shim->suppress_swi) {
+			return;
+		}
+		if (shim->orig_irqh.swi16) {
+			shim->orig_irqh.swi16(cpu, immediate);
+		}
+	}
+}
+
+static void hooked_swi32(struct ARMCore* cpu, int immediate) {
+	MgbaShim* shim = g_active_shim;
+	if (shim) {
+		shim->step_flags |= MGBA_STEP_SWI;
+		if (shim->suppress_swi) {
+			return;
+		}
+		if (shim->orig_irqh.swi32) {
+			shim->orig_irqh.swi32(cpu, immediate);
+		}
+	}
+}
+
+static void hooked_hit_illegal(struct ARMCore* cpu, uint32_t opcode) {
+	MgbaShim* shim = g_active_shim;
+	if (shim) {
+		shim->step_flags |= MGBA_STEP_SWI;
+		if (shim->suppress_swi) {
+			return;
+		}
+		if (shim->orig_irqh.hitIllegal) {
+			shim->orig_irqh.hitIllegal(cpu, opcode);
+		}
+	}
+}
+
+static void install_irq_hooks(MgbaShim* shim) {
+	if (shim->irqh_installed) {
+		return;
+	}
+	shim->orig_irqh = shim->cpu->irqh;
+	shim->cpu->irqh.processEvents = hooked_process_events;
+	shim->cpu->irqh.swi16 = hooked_swi16;
+	shim->cpu->irqh.swi32 = hooked_swi32;
+	shim->cpu->irqh.hitIllegal = hooked_hit_illegal;
+	shim->irqh_installed = true;
+}
+
+static void remove_irq_hooks(MgbaShim* shim) {
+	if (!shim->irqh_installed) {
+		return;
+	}
+	shim->cpu->irqh = shim->orig_irqh;
+	shim->irqh_installed = false;
+}
+
 int mgba_shim_open(
 	const char* rom_path,
 	const char* save_path,
@@ -401,6 +483,7 @@ void mgba_shim_close(MgbaShim* shim) {
 		return;
 	}
 	remove_hooks(shim);
+	remove_irq_hooks(shim);
 	if (shim->core) {
 		shim->core->deinit(shim->core);
 	}
@@ -470,8 +553,34 @@ int mgba_shim_write_mem(MgbaShim* shim, uint32_t addr, const uint8_t* data, size
 	if ((uint64_t) addr + (uint64_t) len > (uint64_t) UINT32_MAX + 1u) {
 		return -1;
 	}
-	for (size_t i = 0; i < len; ++i) {
-		shim->core->rawWrite8(shim->core, addr + (uint32_t) i, -1, data[i]);
+	const struct ARMMemory* mem = shim->hooks_installed ? &shim->orig_mem : &shim->cpu->memory;
+	int dummy_cycles = 0;
+	size_t i = 0;
+	while (i < len) {
+		uint32_t cur = addr + (uint32_t) i;
+		if (cur >= 0x04000000u && cur < 0x04000400u) {
+			/* Bypass watch hooks so host `apply()` never drops writes when
+			 * `g_active_shim == NULL`, and keep aligned 16/32-bit IO writes
+			 * atomic to preserve write-one-to-clear registers like REG_IF. */
+			if ((cur & 3u) == 0 && i + 4 <= len) {
+				uint32_t val = (uint32_t) data[i]
+					| ((uint32_t) data[i + 1] << 8)
+					| ((uint32_t) data[i + 2] << 16)
+					| ((uint32_t) data[i + 3] << 24);
+				mem->store32(shim->cpu, cur, (int32_t) val, &dummy_cycles);
+				i += 4;
+			} else if ((cur & 1u) == 0 && i + 2 <= len) {
+				uint16_t val = (uint16_t) data[i] | ((uint16_t) data[i + 1] << 8);
+				mem->store16(shim->cpu, cur, (int16_t) val, &dummy_cycles);
+				i += 2;
+			} else {
+				mem->store8(shim->cpu, cur, (int8_t) data[i], &dummy_cycles);
+				i += 1;
+			}
+		} else {
+			shim->core->rawWrite8(shim->core, cur, -1, data[i]);
+			i += 1;
+		}
 	}
 	return 0;
 }
@@ -484,21 +593,25 @@ uint32_t mgba_shim_get_keys(const MgbaShim* shim) {
 	return shim->core->getKeys(shim->core) & 0x3FFu;
 }
 
-void mgba_shim_step(MgbaShim* shim) {
+uint32_t mgba_shim_step(MgbaShim* shim, int suppress_swi) {
+	install_irq_hooks(shim);
 	if (shim->watch_count > 0) {
 		install_hooks(shim);
-		g_active_shim = shim;
-		shim->core->step(shim->core);
-		g_active_shim = NULL;
-	} else {
-		shim->core->step(shim->core);
 	}
+	shim->step_flags = 0;
+	shim->suppress_swi = suppress_swi != 0;
+	g_active_shim = shim;
+	shim->core->step(shim->core);
+	g_active_shim = NULL;
+	shim->suppress_swi = false;
+	return shim->step_flags;
 }
 
 void mgba_shim_run_frame(MgbaShim* shim) {
 	if (shim->watch_count > 0) {
 		remove_hooks(shim);
 	}
+	remove_irq_hooks(shim);
 	shim->core->runFrame(shim->core);
 }
 

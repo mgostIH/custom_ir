@@ -1,4 +1,4 @@
-//! GBA runtime orchestration over the out-of-process `ir-mgba-adapter` (`IRPB v3`).
+//! GBA runtime orchestration over the out-of-process `ir-mgba-adapter` (`IRPB v4`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
@@ -11,7 +11,7 @@ use ir_core::ast::{Bits, ContextId, Operand, RegId, Term, Width};
 use ir_core::provenance::Address;
 use ir_index::WorkspaceSession;
 use ir_runtime::engines::{
-    Comparison, DiffConfig, DifferentialReport, ProbePlanOptions, StackWindow, diff_exec,
+    Comparison, DiffConfig, ProbePlanOptions, StackWindow, diff_exec,
     find_branch_divergence,
 };
 use ir_runtime::{
@@ -31,6 +31,10 @@ use super::{MAX_PROBES, ObserveArgs, bounded};
 
 const GBA_ROM_BASE: u64 = 0x0800_0000;
 const GBA_MAX_ROM_BYTES: u64 = 0x0200_0000;
+const GBA_REG_IME: u64 = 0x0400_0208;
+// Unused aligned address completely outside the 32 MiB Game Pak window and
+// all GBA mirrors so synthetic `--force-entry` calls never collide with code.
+const GBA_FORCE_ENTRY_SENTINEL_LR: u64 = 0x1000_0000;
 const DEFAULT_GBA_STEPS: u64 = 200_000;
 const DEFAULT_GBA_TIMEOUT_MS: u64 = 15_000;
 const MAX_GBA_TIMEOUT_MS: u64 = 60_000;
@@ -107,7 +111,7 @@ impl GbaTarget {
         Err(format!("data symbol {name:?} not found in ELF"))
     }
 
-    fn symbol_name(&self, at: Coord) -> Option<String> {
+    fn symbol_offset(&self, at: Coord) -> Option<(String, u64)> {
         let elf_bytes = self.elf_bytes.as_deref()?;
         let elf = gba_image::parse_elf(elf_bytes).ok()?;
         let target_pc = at.addr;
@@ -134,7 +138,13 @@ impl GbaTarget {
                 }
             }
         }
-        best.map(|(off, _, _, name)| if off == 0 { name } else { format!("{name}+{off:#x}") })
+        best.map(|(off, _, _, name)| (name, off))
+    }
+
+    fn symbol_name(&self, at: Coord) -> Option<String> {
+        self.symbol_offset(at).map(|(name, off)| {
+            if off == 0 { name } else { format!("{name}+{off:#x}") }
+        })
     }
 
     fn decode_unit(&self, at: Coord) -> Option<Lifted> {
@@ -707,7 +717,17 @@ pub(super) fn run_diff(
     }
 
     if diff_args.force_entry {
-        let mut delta = StateDelta { regs: reg_overrides, ..StateDelta::default() };
+        // Synthetic function-entry harness: mask hardware interrupts (IME = 0)
+        // so pending VBlank IRQs at frame end cannot preempt the forced call,
+        // and install a clean sentinel LR unless the caller explicitly overrode it.
+        let mut delta = StateDelta {
+            regs: reg_overrides,
+            mem: vec![(GBA_REG_IME, vec![0, 0])],
+            ..StateDelta::default()
+        };
+        delta.regs.entry(arch_gba::LR).or_insert_with(|| {
+            Bits::from_u64(Width::B32, GBA_FORCE_ENTRY_SENTINEL_LR | u64::from(entry.context))
+        });
         delta.regs.insert(arch_gba::T, Bits::from_u64(Width::B1, u64::from(entry.context)));
         delta.regs.insert(arch_gba::PC, Bits::from_u64(Width::B32, entry.addr));
         machine.apply(&delta).map_err(|e| e.to_string())?;
@@ -774,56 +794,10 @@ pub(super) fn run_diff(
     )
     .map_err(|e| e.to_string())?;
 
-    write_gba_diff(&report, entry, target, format, out)
-}
-
-fn write_gba_diff(
-    report: &DifferentialReport,
-    entry: Coord,
-    target: &GbaTarget,
-    format: Format,
-    out: &mut impl Write,
-) -> Result<(), String> {
-    let sym = target.symbol_name(entry).unwrap_or_default();
-    if format == Format::Json {
-        let val = match report {
-            DifferentialReport::ExactMatch { checked_regs, mem_bytes_checked, live_steps, ir_steps, .. } => json!({
-                "status": "ExactMatch",
-                "entry": { "context": entry.context, "addr": entry.addr, "symbol": sym },
-                "checked_regs": checked_regs.len(),
-                "mem_bytes_checked": mem_bytes_checked,
-                "live_steps": live_steps,
-                "ir_steps": ir_steps,
-            }),
-            DifferentialReport::Mismatch { reg_diffs, mem_diffs, .. } => json!({
-                "status": "Mismatch",
-                "entry": { "context": entry.context, "addr": entry.addr, "symbol": sym },
-                "reg_diffs": reg_diffs.iter().map(|d| json!({"reg": d.reg.0, "live": d.live.to_string(), "ir": d.ir.to_string()})).collect::<Vec<_>>(),
-                "mem_diffs": mem_diffs.iter().map(|d| json!({"addr": d.addr, "live": d.live, "ir": d.ir})).collect::<Vec<_>>(),
-            }),
-            DifferentialReport::StoppedAtBoundary { side, kind } => json!({
-                "status": "StoppedAtBoundary",
-                "entry": { "context": entry.context, "addr": entry.addr, "symbol": sym },
-                "side": format!("{side:?}"),
-                "boundary": format!("{kind:?}"),
-            }),
-        };
-        serde_json::to_writer(&mut *out, &val).map_err(|e| e.to_string())?;
-        return writeln!(out).map_err(|e| e.to_string());
-    }
-    match report {
-        DifferentialReport::ExactMatch { checked_regs, mem_bytes_checked, live_steps, ir_steps, .. } => {
-            writeln!(out, "Exact match on {}:{:#x} ({sym}): {} regs, {} B RAM, {} live steps / {} IR steps",
-                entry.context, entry.addr, checked_regs.len(), mem_bytes_checked, live_steps, ir_steps)
-        }
-        DifferentialReport::Mismatch { reg_diffs, mem_diffs, .. } => {
-            writeln!(out, "Mismatch on {}:{:#x} ({sym}): {} reg diffs, {} mem diffs",
-                entry.context, entry.addr, reg_diffs.len(), mem_diffs.len())
-        }
-        DifferentialReport::StoppedAtBoundary { side, kind } => {
-            writeln!(out, "StoppedAtBoundary ({side:?}) on {}:{:#x} ({sym}): {kind:?}",
-                entry.context, entry.addr)
-        }
-    }
-    .map_err(|e| e.to_string())
+    super::render::write_diff_with(
+        &super::DiffRun { arch: Arch::Gba, report },
+        &|at| target.symbol_offset(at),
+        format,
+        out,
+    )
 }
