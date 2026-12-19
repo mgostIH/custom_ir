@@ -4,28 +4,71 @@ use super::load::ElfEntry;
 use ir_sat::spec::{BinaryExit, Bus, Byte, Certificate, Contract, CutValue, MemoryWord, Output, Predicate, RegionKind, Source, WordInit};
 use serde_json::{Value, json};
 
-#[derive(Default)]
-pub(super) enum Decision {
-    Total(&'static str), Partial(&'static str), Differential, Replay, Counterexample,
+#[derive(Clone, Copy, Default)]
+pub(super) enum VerificationResult {
+    Total(CertificateKind), Partial(CertificateKind), Differential, Replay, Counterexample,
     #[default] Inconclusive,
 }
 
-pub(super) fn certificate(cert: &Certificate) -> &'static str {
-    match cert {
-        Certificate::SmtUnsat => "exact_smt_unsat", Certificate::Drat(_) => "exact_drat",
-        Certificate::Exhaustive { .. } => "exact_exhaustive", Certificate::Inductive(_) => "exact_inductive",
+#[derive(Clone, Copy)]
+pub(super) enum CertificateKind { SmtUnsat, Drat, Exhaustive, Inductive }
+
+impl From<&Certificate> for CertificateKind {
+    fn from(cert: &Certificate) -> Self {
+        match cert {
+            Certificate::SmtUnsat => Self::SmtUnsat, Certificate::Drat(_) => Self::Drat,
+            Certificate::Exhaustive { .. } => Self::Exhaustive, Certificate::Inductive(_) => Self::Inductive,
+        }
     }
 }
 
-impl Decision {
-    pub fn fields(&self) -> (&'static str, &'static str, &'static str) {
+impl CertificateKind {
+    fn key(self) -> &'static str {
         match self {
-            Self::Total(k) => ("proved_equivalent", "proved", k), Self::Partial(k) => ("proved_partial", "not_proved", k),
-            Self::Differential => ("differential_passed", "not_applicable", "differential"),
-            Self::Replay => ("replay_match", "not_applicable", "replay"),
-            Self::Counterexample => ("counterexample", "not_applicable", "counterexample"),
-            Self::Inconclusive => ("inconclusive", "not_proved", "inconclusive"),
+            Self::SmtUnsat => "exact_smt_unsat", Self::Drat => "exact_drat",
+            Self::Exhaustive => "exact_exhaustive", Self::Inductive => "exact_inductive",
         }
+    }
+}
+
+struct Rendering {
+    heading: &'static str,
+    verdict: &'static str,
+    termination: &'static str,
+    evidence_kind: &'static str,
+}
+
+impl VerificationResult {
+    fn rendering(self) -> Rendering {
+        match self {
+            Self::Total(k) => Rendering {
+                heading: "PROVED EQUIVALENT", verdict: "proved_equivalent", termination: "proved", evidence_kind: k.key(),
+            },
+            Self::Partial(k) => Rendering {
+                heading: "PROVED PARTIAL", verdict: "proved_partial", termination: "not_proved", evidence_kind: k.key(),
+            },
+            Self::Differential => Rendering {
+                heading: "DIFFERENTIAL PASSED", verdict: "differential_passed", termination: "not_applicable", evidence_kind: "differential",
+            },
+            Self::Replay => Rendering {
+                heading: "REPLAY MATCH", verdict: "replay_match", termination: "not_applicable", evidence_kind: "replay",
+            },
+            Self::Counterexample => Rendering {
+                heading: "COUNTEREXAMPLE", verdict: "counterexample", termination: "not_applicable", evidence_kind: "counterexample",
+            },
+            Self::Inconclusive => Rendering {
+                heading: "INCONCLUSIVE", verdict: "inconclusive", termination: "not_proved", evidence_kind: "inconclusive",
+            },
+        }
+    }
+
+    pub(super) fn heading(self) -> &'static str { self.rendering().heading }
+
+    pub(super) fn write_json(self, record: &mut Value) {
+        let rendering = self.rendering();
+        record["verdict"] = rendering.verdict.into();
+        record["termination"] = rendering.termination.into();
+        record["evidence_kind"] = rendering.evidence_kind.into();
     }
 }
 

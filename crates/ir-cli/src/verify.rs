@@ -45,7 +45,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         return Ok(Outcome::Success);
     };
     let mut record = options.json.then(|| evidence::header(&options));
-    let mut decision = evidence::Decision::default();
+    let mut decision = evidence::VerificationResult::default();
     let required = options.exact_total;
     let result = if record.is_some() {
         execute(options, &mut std::io::sink(), &mut record, &mut decision)
@@ -54,18 +54,15 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     };
     if let Some(mut record) = record {
         if let Err(error) = &result {
-            decision = evidence::Decision::Inconclusive;
+            decision = evidence::VerificationResult::Inconclusive;
             record["error"] = serde_json::json!(error.to_string());
         }
-        let (verdict, termination, kind) = decision.fields();
-        record["verdict"] = verdict.into();
-        record["termination"] = termination.into();
-        record["evidence_kind"] = kind.into();
+        decision.write_json(&mut record);
         serde_json::to_writer(&mut *out, &record)?;
         writeln!(out)?;
     }
     let status = result?;
-    Ok(if required && status == Outcome::Success && !matches!(decision, evidence::Decision::Total(_)) {
+    Ok(if required && status == Outcome::Success && !matches!(decision, evidence::VerificationResult::Total(_)) {
         Outcome::NotProved
     } else { status })
 }
@@ -85,7 +82,7 @@ pub(crate) fn write_error<T: AsRef<str>>(args: &[T], out: &mut impl Write, reaso
 }
 
 fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<serde_json::Value>,
-    decision: &mut evidence::Decision) -> Result<Outcome> {
+    decision: &mut evidence::VerificationResult) -> Result<Outcome> {
     if let Input::Files { guest: Guest::StackElf { elf, symbol }, spec, contract } = &options.input {
         let task = stack_return::Input { elf, symbol, spec, contract };
         return stack_return::run(task, &options, out, record, decision);
@@ -323,22 +320,22 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
             let (binary_outputs, spec_outputs) = replay(&binary, &spec, &contract, &inputs, block_budget)
                 .map_err(|error| format!("INCONCLUSIVE: {error}"))?;
             if binary_outputs == spec_outputs {
-                writeln!(out, "REPLAY MATCH: this concrete case agrees (not a proof)")?;
-                *decision = evidence::Decision::Replay;
+                *decision = evidence::VerificationResult::Replay;
+                writeln!(out, "{}: this concrete case agrees (not a proof)", decision.heading())?;
                 return Ok(Outcome::Success);
             }
             let mismatch = Counterexample { inputs, binary_outputs, spec_outputs, case: None };
-            writeln!(out, "REPLAY COUNTEREXAMPLE: concrete observations differ")?;
+            *decision = evidence::VerificationResult::Counterexample;
+            writeln!(out, "REPLAY {}: concrete observations differ", decision.heading())?;
             let witness = contract::encode_witness(&mismatch, &contract, aligned, None)?;
             if let Some(record) = record { record["witness"] = serde_json::from_slice(&witness)?; }
             out.write_all(&witness)?;
-            *decision = evidence::Decision::Counterexample;
             return Ok(Outcome::Counterexample);
         }
     };
     match result.map_err(|error| format!("INCONCLUSIVE: {error}"))? {
         Verdict::ProvedEquivalent { certificate } => {
-            let cert_kind = evidence::certificate(&certificate);
+            *decision = evidence::VerificationResult::Total((&certificate).into());
             // Total correctness only: the receipt names the sat-smt certificate kind.
             let evidence = match &certificate {
                 Certificate::SmtUnsat => Some(Verification::ExactSmtUnsat),
@@ -349,7 +346,7 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                 Certificate::Drat(_) => None,
             };
             let kind = describe(certificate, proof_dir, "", out, &mut proofs, record)?;
-            writeln!(out, "PROVED EQUIVALENT: exact UNSAT for the declared contract and selected view\nCertificate: {kind}")?;
+            writeln!(out, "{}: exact UNSAT for the declared contract and selected view\nCertificate: {kind}", decision.heading())?;
             if let Some(proofs) = proofs.take() {
                 // Last: every obligation and miter refutation is written and checked.
                 let manifest = proofs.finish(&binary, &spec, &contract, &receipts)?;
@@ -361,7 +358,6 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                 let fixed = match source.parametric(&binary, &contract, exact_limits) {
                     Ok(fixed) => fixed,
                     Err(reason) => {
-                        *decision = evidence::Decision::Total(cert_kind);
                         if let Some(record) = record { record["export_refused"] = reason.clone().into(); }
                         writeln!(out, "Summary receipt: none (exact export refused: {reason})")?;
                         return Ok(Outcome::NotProved);
@@ -381,13 +377,12 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                 }
                 writeln!(out, "{}", export::substitution(&bound))?;
             }
-            *decision = evidence::Decision::Total(cert_kind);
             Ok(Outcome::Success)
         }
         Verdict::ProvedPartial { certificate } => {
-            *decision = evidence::Decision::Partial(evidence::certificate(&certificate));
+            *decision = evidence::VerificationResult::Partial((&certificate).into());
             let kind = describe(certificate, proof_dir, "", out, &mut proofs, record)?;
-            writeln!(out, "PROVED PARTIAL: every input on which the guest completes matches the spec; termination is not proved (no measure at every cut point)\nCertificate: {kind}")?;
+            writeln!(out, "{}: every input on which the guest completes matches the spec; termination is not proved (no measure at every cut point)\nCertificate: {kind}", decision.heading())?;
             if proofs.is_some() {
                 writeln!(out, "Proof manifest: none (a certified composition publishes only proofs with termination)")?;
                 return Ok(Outcome::NotProved);
@@ -406,7 +401,8 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
         }
         Verdict::DifferentialPassed { cases, elapsed_ms } => {
             if let Some(record) = record { record["test"] = serde_json::json!({"cases":cases,"seed":seed,"elapsed_ms":elapsed_ms}); }
-            writeln!(out, "DIFFERENTIAL PASSED: {cases} cases in {elapsed_ms} ms (not a proof)")?;
+            *decision = evidence::VerificationResult::Differential;
+            writeln!(out, "{}: {cases} cases in {elapsed_ms} ms (not a proof)", decision.heading())?;
             if let Some(((source, rom), dir)) = summary.zip(options.export_summary) {
                 let evidence = Verification::CraneliftDifferential { cases, seed: seed.expect("differential test seed") };
                 let receipt = source.write(&rom, dir, evidence)?.record;
@@ -417,7 +413,6 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                     dir.display(), receipt.entry, receipt.receipt_sha1, dir.display(), receipt.spec, receipt.spec_sha1)?;
                 writeln!(out, "Projection: {}\nTest domain: {}", receipt.contract.domain, receipt.contract.test_domain)?;
             }
-            *decision = evidence::Decision::Differential;
             Ok(Outcome::Success)
         }
         Verdict::Counterexample(item) => {
@@ -427,8 +422,8 @@ fn execute(options: cli::Options<'_>, out: &mut impl Write, record: &mut Option<
                 record["witness"] = serde_json::from_slice(&witness)?;
                 record["artifacts"]["counterexample"] = serde_json::json!(options.counterexample);
             }
-            *decision = evidence::Decision::Counterexample;
-            writeln!(out, "COUNTEREXAMPLE: concrete observations differ; replay with --replay FILE and the same guest, spec, contract and view")?;
+            *decision = evidence::VerificationResult::Counterexample;
+            writeln!(out, "{}: concrete observations differ; replay with --replay FILE and the same guest, spec, contract and view", decision.heading())?;
             out.write_all(&witness)?;
             Ok(Outcome::Counterexample)
         }

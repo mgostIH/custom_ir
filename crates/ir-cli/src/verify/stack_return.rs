@@ -19,7 +19,7 @@ pub(super) struct Input<'a> {
 }
 
 pub(super) fn run(input: Input<'_>, options: &Options<'_>, out: &mut impl Write, record: &mut Option<serde_json::Value>,
-    decision: &mut evidence::Decision) -> Result<Outcome> {
+    decision: &mut evidence::VerificationResult) -> Result<Outcome> {
     let Check::Exact { limits, proof_dir } = options.check else { return Err("stack return needs an exact proof".into()); };
     let proof_log = proof_dir.map(proofs::Proofs::begin).transpose()?;
     let dir = options.export_summary.ok_or("stack return needs a receipt destination")?;
@@ -51,9 +51,9 @@ pub(super) fn run(input: Input<'_>, options: &Options<'_>, out: &mut impl Write,
     let proof = match exact(&binary, &spec, &contract, ExactLimits { drat: true, ..limits })? {
         Verdict::ProvedEquivalent { certificate: Certificate::Drat(proof) } => proof,
         Verdict::Counterexample(counterexample) => {
-            writeln!(out, "COUNTEREXAMPLE: no stack-return receipt; guest {:?}, spec {:?}",
-                counterexample.binary_outputs, counterexample.spec_outputs)?;
-            *decision = evidence::Decision::Counterexample;
+            *decision = evidence::VerificationResult::Counterexample;
+            writeln!(out, "{}: no stack-return receipt; guest {:?}, spec {:?}",
+                decision.heading(), counterexample.binary_outputs, counterexample.spec_outputs)?;
             return Ok(Outcome::Counterexample);
         }
         Verdict::ProvedEquivalent { .. } | Verdict::ProvedPartial { .. } | Verdict::InvariantFailed(_)
@@ -78,10 +78,10 @@ pub(super) fn run(input: Input<'_>, options: &Options<'_>, out: &mut impl Write,
     if let Some(record) = record {
         record["artifacts"]["receipt"] = serde_json::json!({"file":dir.join("facts/summaries.jsonl"), "entry":receipt.entry, "sha1":receipt.receipt_sha1});
     }
-    writeln!(out, "PROVED EQUIVALENT: normal stack return, intact return slot, exit SP = entry SP + {}", abi.call_return_stack_adjust)?;
+    *decision = evidence::VerificationResult::Total(evidence::CertificateKind::Drat);
+    writeln!(out, "{}: normal stack return, intact return slot, exit SP = entry SP + {}", decision.heading(), abi.call_return_stack_adjust)?;
     writeln!(out, "Certificate: DRAT refutation (independently checked)\nSummary receipt: {} entry={} sha1={}",
         dir.display(), receipt.entry, receipt.receipt_sha1)?;
-    *decision = evidence::Decision::Total("exact_drat");
     Ok(Outcome::Success)
 }
 

@@ -21,6 +21,7 @@ pub mod symabs;
 pub mod rules;
 pub mod smtlib;
 mod solver;
+pub mod theorem;
 mod word;
 
 pub use aig::{Aig, Encoded, Lit, Model, Word};
