@@ -5,6 +5,7 @@ mod frontier;
 pub mod check;
 pub mod compare;
 pub mod concolic;
+pub mod contract;
 pub mod deobf;
 pub mod dep;
 pub mod dossier;
@@ -24,4 +25,8 @@ mod word;
 
 pub use aig::{Aig, Encoded, Lit, Model, Word};
 pub use blast::blast;
+pub use contract::{
+    AccessPoint, Certificate, CheckedAnswer, InconclusiveReason, Precision, ProjectionRequest,
+    ReplayedWitness,
+};
 pub use solver::{Cdcl, SatSolver};
