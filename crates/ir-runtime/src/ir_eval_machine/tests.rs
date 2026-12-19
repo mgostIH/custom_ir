@@ -753,13 +753,40 @@ fn branch_failure_drains_observations_and_releases_the_checkpoint() {
 }
 
 #[test]
-fn branch_cleanup_failure_is_reported_and_failed_restore_keeps_the_checkpoint() {
+fn branch_cleanup_failure_is_reported_and_failed_restore_releases_the_checkpoint() {
     let bad = BTreeMap::from([(ENTRY, Function { name: "untyped".into(), params: vec![], returns: vec![], blocks: vec![] })]);
     let seed = PartialState { epoch: Epoch(u64::MAX - 1), ..initial(ENTRY) };
-    let mut m = IrEvalMachine::new(contract(), &bad, seed).expect("high epoch");
+    let mut m = IrEvalMachine::new(contract(), &bad, seed).expect("high epoch")
+        .with_checkpoint_budget(CheckpointBudget { max_checkpoints: 1, max_total_bytes: usize::MAX });
     let result = find_branch_divergence(&mut m, &StateDelta::default(), &StateDelta::default(), RunUntil::Exit);
     assert!(matches!(result, Err(RuntimeError::EpochExhausted)), "restore failure must take precedence over invalid IR");
-    m.release_checkpoint(CheckpointId(1)).expect("failed restore did not release checkpoint");
+    let id = m.checkpoint().expect("failed restore released the only checkpoint slot");
+    m.release_checkpoint(id).expect("release replacement checkpoint");
+}
+
+#[test]
+fn branch_panic_restores_and_releases_the_checkpoint_and_drains_observations() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let next = ENTRY.addr + 1;
+    let body = program(vec![write_inst(DATA, n(Width::B64, 10))], Term::IndirectJump { context: n(Width::B32, 0), target: n(Width::B64, next) });
+    let load = |at: Coord| {
+        assert!(at.addr != next, "branch execution panicked");
+        body.get(&at).map(IrUnit::from)
+    };
+    let mut m = IrEvalMachine::new(contract(), load, initial(ENTRY)).expect("machine")
+        .with_checkpoint_budget(CheckpointBudget { max_checkpoints: 1, max_total_bytes: usize::MAX });
+    m.install(watch()).expect("write observer");
+    let delta = StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, 12))].into(), mem: vec![] };
+    let panic = catch_unwind(AssertUnwindSafe(|| find_branch_divergence(&mut m, &delta, &delta, RunUntil::Exit)))
+        .expect_err("branch panic propagates");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"branch execution panicked"));
+    let state = m.snapshot(&StateQuery { regs: vec![RAX], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })] }).expect("restored state");
+    assert_eq!(state.regs[&RAX].low_u64(), 9);
+    assert_eq!(state.mem.read_exact(DATA, 8), Ok(vec![0x44; 8]));
+    assert!(m.drain_events().expect("no residual branch events").is_empty());
+    let id = m.checkpoint().expect("unwind released the only checkpoint slot");
+    m.release_checkpoint(id).expect("release replacement checkpoint");
 }
 
 struct ReturnReport<M>(M, Option<TargetAddr>);

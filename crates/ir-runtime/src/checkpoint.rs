@@ -66,37 +66,105 @@ impl<S> CheckpointStore<S> {
     pub(crate) fn set_budget(&mut self, budget: CheckpointBudget) { self.budget = budget; }
 }
 
-struct Rollback<'a, M: ReversibleMachine> {
+pub(crate) struct CheckpointGuard<'a, M: ReversibleMachine> {
     machine: &'a mut M,
     id: Option<CheckpointId>,
+    drain_on_exit: bool,
 }
 
-impl<M: ReversibleMachine> Rollback<'_, M> {
-    fn finish(&mut self) -> Result<(), RuntimeError> {
+impl<'a, M: ReversibleMachine> CheckpointGuard<'a, M> {
+    pub(crate) fn new(machine: &'a mut M) -> Result<Self, RuntimeError> {
+        let id = machine.checkpoint()?;
+        Ok(Self { machine, id: Some(id), drain_on_exit: false })
+    }
+
+    pub(crate) fn with_event_drain(mut self) -> Self {
+        self.drain_on_exit = true;
+        self
+    }
+
+    pub(crate) fn machine(&mut self) -> &mut M { self.machine }
+
+    pub(crate) fn rewind(&mut self) -> Result<(), RuntimeError> {
+        self.machine.restore(self.id.expect("active checkpoint guard"))
+    }
+
+    pub(crate) fn finish(mut self) -> Result<(), RuntimeError> { self.cleanup() }
+
+    fn cleanup(&mut self) -> Result<(), RuntimeError> {
         let Some(id) = self.id.take() else { return Ok(()); };
         let restored = catch_unwind(AssertUnwindSafe(|| self.machine.restore(id)));
         let released = catch_unwind(AssertUnwindSafe(|| self.machine.release_checkpoint(id)));
-        let panic = match (restored, released) {
-            (Ok(restored), Ok(released)) => return restored.and(released),
-            (Err(panic), released) => {
-                if let Err(secondary) = released { mem::forget(secondary); }
-                panic
+        let drained = if self.drain_on_exit {
+            catch_unwind(AssertUnwindSafe(|| self.machine.drain_events().map(drop)))
+        } else { Ok(Ok(())) };
+        let mut panic = Ok(());
+        let mut errors = [restored, released, drained].map(|outcome| match outcome {
+            Ok(result) => result.err(),
+            Err(payload) => {
+                keep_first_panic(&mut panic, Err(payload));
+                None
             }
-            (Ok(_), Err(panic)) => panic,
-        };
-        // A suppressed panic payload may itself panic on drop. Preserve the
-        // earlier panic rather than running arbitrary payload destructors.
-        if thread::panicking() {
-            mem::forget(panic);
-            Ok(())
-        } else {
-            resume_unwind(panic)
+        }).into_iter().flatten();
+        let first = errors.next();
+        for error in errors {
+            keep_first_panic(&mut panic, catch_unwind(AssertUnwindSafe(|| drop(error))));
+        }
+        match panic {
+            Ok(()) => first.map_or(Ok(()), Err),
+            Err(payload) => {
+                if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(first))) {
+                    mem::forget(secondary);
+                }
+                resume_unwind(payload);
+            }
+        }
+    }
+    pub(crate) fn finish_with<R>(self, result: R) -> Result<R, RuntimeError> {
+        let mut panic = Ok(());
+        let mut outcome = Ok(());
+        keep_first_panic(&mut panic, catch_unwind(AssertUnwindSafe(|| {
+            outcome = self.finish();
+        })));
+        match (panic, outcome) {
+            (Ok(()), Ok(())) => Ok(result),
+            (Ok(()), Err(error)) => {
+                // Dropping a failing result during normal return must not panic past cleanup's error.
+                let mut drop_panic = Ok(());
+                keep_first_panic(&mut drop_panic, catch_unwind(AssertUnwindSafe(|| drop(result))));
+                if let Err(payload) = drop_panic {
+                    if thread::panicking() { mem::forget(payload); }
+                    else { resume_unwind(payload); }
+                }
+                Err(error)
+            }
+            (Err(payload), _) => {
+                let mut first = Err(payload);
+                keep_first_panic(&mut first, catch_unwind(AssertUnwindSafe(|| drop(result))));
+                if let Err(payload) = first { resume_unwind(payload); }
+                unreachable!()
+            }
         }
     }
 }
 
-impl<M: ReversibleMachine> Drop for Rollback<'_, M> {
-    fn drop(&mut self) { let _ = self.finish(); }
+fn keep_first_panic(first: &mut thread::Result<()>, next: thread::Result<()>) {
+    if let Err(payload) = next {
+        // Suppressed panic payloads may themselves panic on drop.
+        if thread::panicking() || first.is_err() {
+            mem::forget(payload);
+        } else {
+            *first = Err(payload);
+        }
+    }
+}
+
+impl<M: ReversibleMachine> Drop for CheckpointGuard<'_, M> {
+    fn drop(&mut self) {
+        let mut panic = Ok(());
+        keep_first_panic(&mut panic, catch_unwind(AssertUnwindSafe(|| drop(self.cleanup()))));
+        if let Err(payload) = panic { resume_unwind(payload); }
+    }
 }
 
 /// Run `f` and restore and release the checkpoint, including when `f` unwinds.
@@ -106,11 +174,9 @@ impl<M: ReversibleMachine> Drop for Rollback<'_, M> {
 /// cleanup calls panic, the restore panic takes precedence. The backend defines
 /// which state a restore affects.
 pub fn with_checkpoint<M: ReversibleMachine, R>(machine: &mut M, f: impl FnOnce(&mut M) -> R) -> Result<R, RuntimeError> {
-    let id = machine.checkpoint()?;
-    let mut rollback = Rollback { machine, id: Some(id) };
-    let result = f(rollback.machine);
-    rollback.finish()?;
-    Ok(result)
+    let mut guard = CheckpointGuard::new(machine)?;
+    let result = f(guard.machine());
+    guard.finish_with(result)
 }
 
 #[cfg(test)]
@@ -190,12 +256,13 @@ mod tests {
         machine.release_checkpoint(id).expect("release last checkpoint");
     }
 
-    struct PanickingCleanup<M> {
+    struct FailingCleanup<M> {
         machine: M,
-        release_panics: bool,
+        restore: fn() -> Result<(), RuntimeError>,
+        release: fn() -> Result<(), RuntimeError>,
     }
 
-    impl<M: ObservableMachine> ObservableMachine for PanickingCleanup<M> {
+    impl<M: ObservableMachine> ObservableMachine for FailingCleanup<M> {
         fn contract(&self) -> &ImageContract { self.machine.contract() }
         fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> { self.machine.snapshot(query) }
         fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> { self.machine.install(spec) }
@@ -204,20 +271,23 @@ mod tests {
         fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> { self.machine.drain_events() }
     }
 
-    impl<M: ReversibleMachine> ReversibleMachine for PanickingCleanup<M> {
+    impl<M: ReversibleMachine> ReversibleMachine for FailingCleanup<M> {
         fn checkpoint(&mut self) -> Result<CheckpointId, RuntimeError> { self.machine.checkpoint() }
-        fn restore(&mut self, _: CheckpointId) -> Result<(), RuntimeError> { panic!("restore panicked"); }
+        fn restore(&mut self, _: CheckpointId) -> Result<(), RuntimeError> { (self.restore)() }
         fn release_checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
             self.machine.release_checkpoint(id)?;
-            assert!(!self.release_panics, "release panicked");
-            Ok(())
+            (self.release)()
         }
     }
 
     #[test]
     fn scoped_checkpoint_releases_when_restore_panics_and_preserves_first_panic() {
         for (operation_panics, release_panics) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut backend = PanickingCleanup { machine: machine(Epoch(0)), release_panics };
+            let mut backend = FailingCleanup {
+                machine: machine(Epoch(0)),
+                restore: || panic!("restore panicked"),
+                release: if release_panics { || panic!("release panicked") } else { || Ok(()) },
+            };
             let panic = catch_unwind(AssertUnwindSafe(|| with_checkpoint(&mut backend, |_| {
                 assert!(!operation_panics, "operation panicked");
             }))).expect_err("first panic propagates");
@@ -226,6 +296,35 @@ mod tests {
             let id = backend.checkpoint().expect("restore panic did not leak the only checkpoint slot");
             backend.machine.release_checkpoint(id).expect("release last checkpoint");
         }
+    }
+
+    #[test]
+    fn scoped_checkpoint_drops_panicking_cleanup_errors_without_masking_unwind() {
+        use std::{fmt, io, sync::atomic::{AtomicUsize, Ordering}};
+
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Debug)]
+        struct PanicOnDrop;
+        impl fmt::Display for PanicOnDrop {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("cleanup error") }
+        }
+        impl std::error::Error for PanicOnDrop {}
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::Relaxed);
+                panic!("error payload panicked on drop");
+            }
+        }
+
+        let fail = || Err(RuntimeError::Io(io::Error::other(PanicOnDrop)));
+        let mut backend = FailingCleanup { machine: machine(Epoch(0)), restore: fail, release: fail };
+        let panic = catch_unwind(AssertUnwindSafe(|| with_checkpoint(&mut backend, |_| panic!("operation panicked"))))
+            .expect_err("operation panic propagates");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"operation panicked"));
+        assert_eq!(DROPS.load(Ordering::Relaxed), 2);
+        let id = backend.checkpoint().expect("only checkpoint slot is free after unwind");
+        backend.machine.release_checkpoint(id).expect("release replacement checkpoint");
     }
 
     #[test]

@@ -383,6 +383,7 @@ struct Observations<M> {
     machine: M,
     snapshot: Option<PartialState>,
     queued: Vec<RuntimeEvent>,
+    observe_restore: bool,
 }
 impl<M: ObservableMachine> ObservableMachine for Observations<M> {
     fn contract(&self) -> &ImageContract { self.machine.contract() }
@@ -399,8 +400,25 @@ impl<M: ObservableMachine> ObservableMachine for Observations<M> {
     }
 }
 
+impl<M: MutableMachine> MutableMachine for Observations<M> {
+    fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> { self.machine.apply(delta) }
+}
+
+impl<M: ReversibleMachine> ReversibleMachine for Observations<M> {
+    fn checkpoint(&mut self) -> Result<CheckpointId, RuntimeError> { self.machine.checkpoint() }
+    fn restore(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+        self.machine.restore(id)?;
+        if self.observe_restore {
+            let state = self.machine.snapshot(&StateQuery::default())?;
+            self.queued.push(hit(state.epoch.0));
+        }
+        Ok(())
+    }
+    fn release_checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> { self.machine.release_checkpoint(id) }
+}
+
 #[test]
-fn observable_server_pages_valid_events_and_discards_an_unencodable_head() {
+fn observable_server_discards_tainted_batch_after_an_unencodable_head() {
     let image = contract();
     let map = BTreeMap::from([(ENTRY, Function { name: "entry".into(), params: vec![], returns: vec![], blocks: vec![Block { params: vec![], insts: vec![], term: Term::Return(vec![]) }] })]);
     let seed = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(0), regs: BTreeMap::new(), mem: MemoryMap::default() };
@@ -417,7 +435,7 @@ fn observable_server_pages_valid_events_and_discards_an_unencodable_head() {
     let queued = std::iter::once(malformed).chain((1..=2).map(|id| RuntimeEvent { epoch: Epoch(id), probe_id: ProbeId(id), payload: EventPayload::Snapshot {
         id: id.to_string(), state: capture(id, size - 4096), note: None,
     } })).collect();
-    let mut observable = Observations { machine: m, snapshot: Some(capture(0, size + 1)), queued };
+    let mut observable = Observations { machine: m, snapshot: Some(capture(0, size + 1)), queued, observe_restore: false };
     let hello = Message::Hello { arch: ARCH, sha1: image.sha1, static_base: 0 };
     let turns = [hello, Message::Restore(CheckpointId(1)), Message::Run(RunUntil::Steps(2)), Message::Snapshot(StateQuery::default()),
         Message::Run(RunUntil::Steps(1)), Message::DrainEvents, Message::DrainEvents, Message::DrainEvents, Message::DrainEvents];
@@ -432,15 +450,9 @@ fn observable_server_pages_valid_events_and_discards_an_unencodable_head() {
     assert!(matches!(reply(), Message::Error(RuntimeError::FrameTooLarge(_))));
     assert!(matches!(reply(), Message::RunResponse(StopReport { steps: 1, reason: StopReason::Exited(0), .. })));
     assert!(matches!(reply(), Message::Error(RuntimeError::Protocol(ProtocolError::InvalidValue))));
-    for (ids, more) in [(&[1][..], true), (&[2][..], false)] {
-        let Message::DrainEventsResponse { more: actual, events } = reply() else { panic!("drain page"); };
-        assert_eq!(actual, more);
-        let snapshots: Vec<_> = events.iter().filter_map(|event| if let EventPayload::Snapshot { state, .. } = &event.payload {
-            Some((state.mem.segments().next().expect("captured span").0 - DATA) / MAX_SNAPSHOT_BYTES)
-        } else { None }).collect();
-        assert_eq!(snapshots, ids);
+    for _ in 0..3 {
+        assert!(matches!(reply(), Message::DrainEventsResponse { more: false, events } if events.is_empty()));
     }
-    assert!(matches!(reply(), Message::DrainEventsResponse { more: false, events } if events.is_empty()));
 }
 
 #[test]
@@ -456,7 +468,7 @@ fn near_budget_server_drain_round_trips_into_one_complete_client_result() {
         state.mem.insert(data, vec![id as u8; bytes], false).expect("snapshot data");
         RuntimeEvent { epoch: Epoch(id), probe_id: ProbeId(id), payload: EventPayload::Snapshot { id: id.to_string(), state, note: None } }
     }).collect();
-    let mut observer = Observations { machine, snapshot: None, queued };
+    let mut observer = Observations { machine, snapshot: None, queued, observe_restore: false };
     let turns = [Message::Hello { arch: ARCH, sha1: image.sha1, static_base: 0 }, Message::DrainEvents, Message::DrainEvents, Message::DrainEvents];
     let input: Vec<_> = turns.iter().flat_map(encode).collect();
     let mut output = vec![];
@@ -527,6 +539,79 @@ fn wire_rejects_over_budget_requests_before_machine_execution() {
     snapshot.extend([0; 9]); // Address and permission.
     snapshot.extend((MAX_SNAPSHOT_BYTES as u32 + 1).to_le_bytes());
     assert_eq!(malformed(&frame(0x82, &snapshot)), ProtocolError::Oversized(MAX_SNAPSHOT_BYTES + 1));
+}
+
+fn hit(epoch: u64) -> RuntimeEvent {
+    RuntimeEvent { epoch: Epoch(epoch), probe_id: ProbeId(1), payload: EventPayload::Hit { coord: ENTRY, regs: BTreeMap::new() } }
+}
+
+fn page(more: bool, epochs: &[u64]) -> Message {
+    Message::DrainEventsResponse { more, events: epochs.iter().copied().map(hit).collect() }
+}
+
+#[test]
+fn drain_rejects_decreasing_epochs_within_and_between_pages() {
+    let image = contract();
+    let hello = encode(&Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") });
+    for pages in [
+        vec![page(false, &[3, 2])],
+        vec![page(true, &[3]), page(true, &[2]), page(false, &[4])],
+    ] {
+        let mut wire = hello.clone();
+        wire.extend(pages.iter().flat_map(encode));
+        wire.extend(encode(&page(false, &[5])));
+        let mut client = TransportMachine::connect(Cursor::new(wire), vec![], &image).expect("hello");
+        assert!(matches!(client.drain_events(), Err(RuntimeError::NonMonotonicEventEpoch { previous: Epoch(3), current: Epoch(2) })));
+        assert_eq!(client.drain_events().expect("next intact batch"), [hit(5)]);
+    }
+
+    let mut wire = hello;
+    wire.extend(encode(&page(true, &[2])));
+    wire.extend(encode(&page(false, &[2, 3])));
+    let mut client = TransportMachine::connect(Cursor::new(wire), vec![], &image).expect("hello");
+    assert_eq!(client.drain_events().expect("epochs may be equal across pages"), [hit(2), hit(2), hit(3)]);
+}
+
+#[test]
+fn drain_discards_prefix_and_continuation_after_a_framed_page_error() {
+    let image = contract();
+    let turns = [
+        Message::HelloResponse { contract: image.clone(), capabilities: Capabilities::from_bits(CAP_OBSERVE).expect("observe") },
+        page(true, &[3]), Message::Error(RuntimeError::FrameTooLarge(12)), page(false, &[2]),
+        page(false, &[5]),
+    ];
+    let wire: Vec<_> = turns.iter().flat_map(encode).collect();
+    let mut client = TransportMachine::connect(Cursor::new(wire), vec![], &image).expect("hello");
+    assert!(matches!(client.drain_events(), Err(RuntimeError::FrameTooLarge(12))));
+    assert_eq!(client.drain_events().expect("next intact batch"), [hit(5)]);
+}
+
+#[test]
+fn remote_branch_reclaims_checkpoint_after_bad_epoch_and_excludes_rewind_events() {
+    use crate::{CheckpointBudget, engines::{Comparison, find_branch_divergence}};
+
+    let image = contract();
+    let map = BTreeMap::from([(ENTRY, Function { name: "entry".into(), params: vec![], returns: vec![], blocks: vec![Block {
+        params: vec![], insts: vec![], term: Term::Return(vec![]),
+    }] })]);
+    let seed = PartialState { chase_ends: vec![], location: ENTRY.into(), epoch: Epoch(3), regs: BTreeMap::new(), mem: MemoryMap::default() };
+    let machine = IrEvalMachine::new(image.clone(), &map, seed).expect("machine")
+        .with_checkpoint_budget(CheckpointBudget { max_checkpoints: 1, max_total_bytes: 4096 });
+    let mut server = Observations { machine, snapshot: None, queued: vec![hit(3), hit(2)], observe_restore: true };
+    let (server_rx, client_tx) = pipe();
+    let (client_rx, server_tx) = pipe();
+    thread::scope(|scope| {
+        let caps = Capabilities::from_bits(CAP_OBSERVE | CAP_MUTATE | CAP_REVERSIBLE).expect("capabilities");
+        let remote = scope.spawn(move || serve(server_rx, server_tx, &mut server, caps));
+        let mut client = TransportMachine::connect(client_rx, client_tx, &image).expect("hello");
+        let delta = StateDelta::default();
+        assert!(matches!(find_branch_divergence(&mut client, &delta, &delta, RunUntil::Exit),
+            Err(RuntimeError::NonMonotonicEventEpoch { previous: Epoch(3), current: Epoch(2) })));
+        assert_eq!(find_branch_divergence(&mut client, &delta, &delta, RunUntil::Exit).expect("checkpoint slot reclaimed"), Comparison::Equal);
+        assert!(client.drain_events().expect("final restore observations discarded").is_empty());
+        drop(client);
+        remote.join().expect("server thread").expect("serve through EOF");
+    });
 }
 
 #[test]

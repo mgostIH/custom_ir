@@ -1,4 +1,5 @@
 use crate::{AddrSpan, Completeness, Epoch, EventPayload, FaultKind, MemoryMap, MutableMachine, Placement, ProjectionFailure, Recording, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StopReason, TargetAddr, TruncationReason};
+use crate::checkpoint::CheckpointGuard;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DivergenceKind { EventKind, CausalGrouping, Coord, ControlTarget, WriteDelta, RegDelta, MissingInA, MissingInB, TerminalOutcome, ImageIdentity }
@@ -147,23 +148,22 @@ fn compare_events(pa: &Placement, a: &[RuntimeEvent], pb: &Placement, b: &[Runti
 /// Run two branches from one checkpoint and restore the caller's execution
 /// state afterward. Consume pending events before branching and drain both runs.
 pub fn find_branch_divergence<M: MutableMachine + ReversibleMachine>(machine: &mut M, a: &StateDelta, b: &StateDelta, until: RunUntil) -> Result<Comparison, RuntimeError> {
-    let checkpoint = machine.checkpoint()?;
+    let mut guard = CheckpointGuard::new(machine)?.with_event_drain();
     let result = (|| {
+        let machine = guard.machine();
         machine.drain_events()?;
         machine.apply(a)?;
         let stop = machine.run(until)?;
         let a = Recording::new(machine.contract().clone(), machine.drain_events()?, stop, TruncationReason::StepLimit);
-        machine.restore(checkpoint)?;
+        guard.rewind()?;
+        let machine = guard.machine();
+        machine.drain_events()?;
         machine.apply(b)?;
         let stop = machine.run(until)?;
         let b = Recording::new(machine.contract().clone(), machine.drain_events()?, stop, TruncationReason::StepLimit);
         Ok(find_divergence(&a, &b))
     })();
-    let recovered = machine.restore(checkpoint).and_then(|()| machine.release_checkpoint(checkpoint));
-    let cleared = machine.drain_events();
-    recovered?;
-    cleared?;
-    result
+    guard.finish_with(result)?
 }
 
 #[cfg(test)]

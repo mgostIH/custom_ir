@@ -265,8 +265,8 @@ impl<'a, 'i> Scope<'a, 'i> {
         self
     }
 
-    /// Replay a detached reach witness through the same ir-eval host as the
-    /// solver. No missing register, input or RAM byte may be completed here.
+    /// Replay a detached reach witness under this scope's entry premises.
+    /// No missing register, input or RAM byte may be completed here.
     pub fn replay_reach(&self, site: Site, witness: &Witness) -> Result<(), String> {
         replay::recorded_reach(self, site, witness)
     }
@@ -607,7 +607,7 @@ fn assertion_reachability(
 ) -> Result<CheckReport, String> {
     let f = scope.function();
     if report.site_reachability == SiteReachability::Undetermined && matches!(report.verdict, Verdict::Proved) {
-        // A cheap concrete attempt is evidence of execution, never of absence.
+        // A cheap concrete attempt satisfying the entry premises can witness execution.
         let executable = Executable::new(f)?;
         if let Some(witness) = replay::sample(scope, &executable, point, replay::Outputs::default(), 0, 0) {
             report.site_reachability = SiteReachability::Witnessed;
@@ -886,6 +886,7 @@ fn first_loss(q: &Queries, model: &Model, losses: &[(Term, Loss)]) -> Option<Los
 mod tests {
     use std::borrow::Cow;
     use super::*;
+    use ir_analysis::value::AbsVal;
     use ir_core::text::parse;
 
     #[test]
@@ -910,6 +911,81 @@ mod tests {
             assert_eq!(live.reachability_witness.ok_or("no reaching input")?.params[0].low_u64(), 0);
         }
         Ok(())
+    }
+
+    #[test]
+    fn assertion_reachability_respects_entry_premises() -> Result<(), String> {
+        let f = parse("fn @subject() -> bv32 {
+            entry: %x: bv32 = read_reg[0, bv32]
+                   ret %x
+        }")?;
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let reg = RegId(0);
+        let byte = AbsVal::top(Width::B8);
+        let ranges = [
+            (reg, AbsVal::constant(Width::B32, 1)),
+            (RegId(1), byte.restrict_unsigned(2, 6).ok_or("unsigned range")?),
+            (RegId(2), byte.restrict_signed(-2, 2).ok_or("signed range")?),
+            (RegId(3), byte.restrict_known_bits(0b01, 0b10).ok_or("known bits")?),
+        ];
+        let scope = Scope::new(&prepared, Limits::default()).with_entry_ranges(&ranges)?;
+        let at = BlockId(0);
+        let x = register_at_terminator(&f, at, reg)?;
+        let clauses = [vec![(&x, Cmp::Eq, Rhs::constant(1))]];
+
+        let report = assert_formula_report(&scope, at, &clauses, CheckOptions::default())?;
+        assert_eq!(report.verdict, Verdict::Proved);
+        assert_eq!(report.site_reachability, SiteReachability::Undetermined);
+        assert!(report.reachability_witness.is_none());
+
+        let report = assert_formula_report(&scope, at, &clauses, CheckOptions { require_reachable: true })?;
+        assert_eq!(report.verdict, Verdict::Proved);
+        assert_eq!(report.site_reachability, SiteReachability::Witnessed);
+        let mut witness = report.reachability_witness.ok_or("no in-premise witness")?;
+        assert_eq!(witness.registers.get(&reg), Some(&Bits::from_u64(Width::B32, 1)));
+        scope.replay_reach(Site::Term(at), &witness)?;
+
+        for (reg, width, value) in [
+            (RegId(1), Width::B8, 7),
+            (RegId(2), Width::B8, 0x80),
+            (RegId(3), Width::B8, 3),
+            (RegId(3), Width::B8, 0),
+            (RegId(1), Width::B32, 4),
+        ] {
+            let saved = witness.registers.insert(reg, Bits::from_u64(width, value)).ok_or("missing premise register")?;
+            assert!(scope.replay_reach(Site::Term(at), &witness).is_err(), "accepted r{} = {value} at {width:?}", reg.0);
+            witness.registers.insert(reg, saved);
+        }
+        let saved = witness.registers.remove(&RegId(1)).ok_or("missing premise register")?;
+        assert!(scope.replay_reach(Site::Term(at), &witness).is_err());
+        witness.registers.insert(RegId(1), saved);
+
+        witness.registers.insert(reg, Bits::from_u64(Width::B32, 0));
+        assert!(scope.replay_reach(Site::Term(at), &witness).is_err());
+        Scope::new(&prepared, Limits::default()).replay_reach(Site::Term(at), &witness)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pre_effect_reachability_sample_uses_premise_width_before_later_read() -> Result<(), String> {
+        let f = parse("fn @subject() -> bv64 {
+            entry: %x: bv64 = read_reg[0, bv64]
+                   ret %x
+        }")?;
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
+        let reg = RegId(0);
+        let ranges = [(reg, AbsVal::constant(Width::B32, 0))];
+        let scope = Scope::new(&prepared, Limits::default()).with_entry_ranges(&ranges)?;
+        let site = Site::Inst(BlockId(0), 0);
+        let atoms = [RegisterAtom { register: reg, width: Width::B32, cmp: Cmp::Eq, constant: 0.into() }];
+        let report = assert_registers_before(&scope, site, &atoms, CheckOptions::default())?;
+        assert_eq!(report.verdict, Verdict::Proved);
+        assert_eq!(report.site_reachability, SiteReachability::Witnessed);
+        let witness = report.reachability_witness.ok_or("no sampled pre-effect witness")?;
+        assert_eq!(witness.registers.get(&reg), Some(&Bits::from_u64(Width::B32, 0)));
+        scope.replay_reach(site, &witness)
     }
 
     #[test]

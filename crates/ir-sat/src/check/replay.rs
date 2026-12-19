@@ -164,6 +164,9 @@ pub(super) fn sample(
 ) -> Option<Witness> {
     let f = scope.function();
     let mut w = Witness { params: f.params.iter().map(|p| Bits::from_u64(p.width, seed)).collect(), ..Witness::default() };
+    for &(reg, range) in scope.entry_ranges {
+        w.registers.insert(reg, Bits::from_u64(range.width(), seed));
+    }
     complete_stack(scope, &mut w);
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         if let ir_core::ast::Op::ReadReg(reg, width) = inst.op {
@@ -226,11 +229,22 @@ enum Initial<'a> {
     SampleRam(u8, &'a mut BTreeMap<u64, u8>),
 }
 
+fn check_entry_ranges(scope: &Scope<'_, '_>, witness: &Witness) -> Result<(), String> {
+    for &(reg, range) in scope.entry_ranges {
+        let value = witness.registers.get(&reg).ok_or_else(|| format!("unrecorded entry premise register {}", reg.0))?;
+        if value.width() != range.width() || !range.contains(value.low_u64()) {
+            return Err(format!("replay register {} does not satisfy its entry premise", reg.0));
+        }
+    }
+    Ok(())
+}
+
 fn observe(
     scope: &Scope<'_, '_>, executable: &Executable<'_>, point: Point, outputs: Outputs<'_>,
     (witness, private_slots): (&Witness, Vec<PrivateSlot<'_>>), initial: Initial<'_>,
     (ignore_havoc, accept): (bool, impl Fn(&[Bits]) -> bool),
 ) -> Result<Vec<Bits>, String> {
+    check_entry_ranges(scope, witness)?;
     let site = point.site();
     let avoid = matches!(point, Point::ReturnWithout(_));
     let inputs: HashMap<_, _> = witness.inputs.iter().map(|reply| (reply.site, reply)).collect();

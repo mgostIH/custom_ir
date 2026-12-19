@@ -3,6 +3,7 @@
 use std::{collections::VecDeque, io::{Read, Write}};
 
 use crate::{Arch, Capability, ChaseEnd, ChaseMode, CheckpointId, ImageContract, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport};
+use crate::journal::check_epoch;
 
 pub mod protocol;
 pub use protocol::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities};
@@ -14,7 +15,6 @@ pub struct TransportMachine<R, W> {
     contract: ImageContract,
     capabilities: Capabilities,
     closed: bool,
-    received: Vec<RuntimeEvent>,
 }
 
 impl<R: Read, W: Write> TransportMachine<R, W> {
@@ -31,7 +31,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         verify_contract(&contract, expected)?;
         contract.placement.validate()?;
         require(capabilities, Capability::Observe)?;
-        Ok(Self { reader, writer, contract, capabilities, closed: false, received: Vec::new() })
+        Ok(Self { reader, writer, contract, capabilities, closed: false })
     }
 
     pub fn capabilities(&self) -> Capabilities { self.capabilities }
@@ -104,29 +104,47 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     }
 
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
-        // If a later page failed, hand back the earlier pages before opening
-        // another drain. Never combine observations from different batches.
-        if !self.received.is_empty() {
-            return Ok(std::mem::take(&mut self.received));
-        }
+        let mut received: Vec<RuntimeEvent> = Vec::new();
         let mut received_bytes = 0;
-        for _ in 0..protocol::MAX_DRAIN_PAGES {
-            let (more, events) = self.exchange(Message::DrainEvents, 0x86, |message| {
+        let mut failure = None;
+        for page in 0..protocol::MAX_DRAIN_PAGES {
+            let response = self.exchange(Message::DrainEvents, 0x86, |message| {
                 if let Message::DrainEventsResponse { more, events } = message && (!more || !events.is_empty()) {
                     Some((more, events))
                 } else { None }
-            })?;
-            received_bytes += events.iter().map(RuntimeEvent::retained_bytes).sum::<usize>();
+            });
+            let (more, events) = match response {
+                Ok(page) => page,
+                // A framed error does not terminate an announced continuation.
+                // Discard the whole batch through its terminal page.
+                Err(error) if page != 0 && !self.closed => {
+                    if failure.is_none() {
+                        received = Vec::new();
+                        failure = Some(error);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let mut previous = received.last().map(|event| event.epoch);
+            for event in &events {
+                if failure.is_none() && let Some(last) = previous && let Err(error) = check_epoch(last, event.epoch) {
+                    failure = Some(error);
+                    received = Vec::new();
+                }
+                previous = Some(event.epoch);
+                received_bytes += event.retained_bytes();
+            }
             if received_bytes > MAX_QUEUED_EVENT_BYTES {
                 self.closed = true;
-                self.received = Vec::new();
                 return Err(RuntimeError::EventQueueFull);
             }
-            if self.received.is_empty() { self.received = events; } else { self.received.extend(events); }
-            if !more { return Ok(std::mem::take(&mut self.received)); }
+            if failure.is_none() {
+                if received.is_empty() { received = events; } else { received.extend(events); }
+            }
+            if !more { return failure.map_or(Ok(received), Err); }
         }
         self.closed = true;
-        self.received = Vec::new();
         Err(RuntimeError::DrainPageLimit)
     }
 }
@@ -266,7 +284,8 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
                     match protocol::write_event_page(&mut writer, arch, &pending) {
                         Ok(count) => { pending.drain(..count); continue; }
                         Err(error @ RuntimeError::Io(_)) => return Err(error),
-                        Err(error) => { pending.pop_front(); Err(error) }
+                        // Discard the rest of the tainted batch so the next drain cannot read its suffix.
+                        Err(error) => { pending.clear(); Err(error) }
                     }
                 }
             }
