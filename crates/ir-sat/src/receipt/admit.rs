@@ -26,6 +26,62 @@ impl Plan {
     pub fn original(&self, at: Address) -> Option<&OwnedVerifiedFunction> {
         Some(self.programs.get(&at)?.original())
     }
+    pub fn originals(&self, entry: Address) -> Result<OriginalBodies, Refusal> {
+        let (observation, domain) = self.contract(entry).ok_or(Refusal::BodyMismatch)?;
+        let mut selected = BTreeMap::new();
+        let mut pending = vec![entry];
+        while let Some(at) = pending.pop() {
+            if selected.contains_key(&at) {
+                continue;
+            }
+            let program = self.programs.get(&at).ok_or(Refusal::BodyMismatch)?;
+            let receipt = self.receipt(at).ok_or(Refusal::UnavailableProof)?;
+            let deps = match receipt {
+                Admission::Closed(c) => c.evidence().dependencies(),
+                Admission::Conditional(c) => c.evidence().dependencies(),
+            };
+            let mut links = Vec::new();
+            for dep in deps {
+                let Some(Site::Term(block)) = dep.site else {
+                    return Err(Refusal::BodyMismatch);
+                };
+                let Term::Call {
+                    context: Operand::Imm(c),
+                    target: Operand::Imm(t),
+                    ..
+                } = &program.original().function().blocks[block.0 as usize].term
+                else {
+                    return Err(Refusal::BodyMismatch);
+                };
+                let target = Address {
+                    context: ContextId(c.low_u64() as u32),
+                    pc: t.low_u64(),
+                };
+                let child = self.receipt(target).ok_or(Refusal::BodyMismatch)?;
+                if child.root() != dep.proof
+                    || child.statement().id() != dep.claim
+                    || child.statement().subject().id() != dep.subject
+                {
+                    return Err(Refusal::BodyMismatch);
+                }
+                links.push(wire::Dependency {
+                    block,
+                    subject: *dep.subject.bytes(),
+                    claim: *dep.claim.bytes(),
+                    proof: *dep.proof.bytes(),
+                });
+                pending.push(target);
+            }
+            let premises: Vec<_> = receipt.premises().iter().map(|p| p.key()).collect();
+            let (own, _) = self.contract(at).ok_or(Refusal::HostMismatch)?;
+            let subject = Subject::new(program, own, &links, &premises)?;
+            if subject.id() != receipt.statement().subject().id() {
+                return Err(Refusal::BodyMismatch);
+            }
+            selected.insert(at, (program.clone(), subject.id()));
+        }
+        OriginalBodies::admitted(entry, selected, observation.clone(), domain.clone())
+    }
     pub fn contract(&self, at: Address) -> Option<(&Observation, &wire::Domain)> {
         self.contracts.get(&at).map(|(o, d)| (o, d))
     }

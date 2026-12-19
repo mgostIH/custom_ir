@@ -1,0 +1,624 @@
+//! Execute original bodies only. Call machines already own their continuation
+//! bindings when `step` yields Call. Neither SSA nor the host is reconstructed.
+use super::*;
+use crate::spec;
+use arch_common::call::{CallBoundary, Continuation, ReturnBoundary};
+use ir_core::{
+    ast::{Access, Endian, Op, Operand, Term, TrapReason, Width},
+    verified::DefSite,
+};
+use ir_eval::{Executable as Interpreter, Exit as Transfer, Machine, Step};
+
+mod environment;
+mod paired;
+use environment::Environment;
+pub use paired::InputCoupling;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReplayLimits {
+    pub steps: u64,
+    /// Number of simultaneously active callees, excluding the root.
+    pub depth: usize,
+}
+impl Default for ReplayLimits {
+    fn default() -> Self {
+        Self {
+            steps: 100_000,
+            depth: 128,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct OriginalBodies {
+    entry: Address,
+    programs: BTreeMap<Address, Program>,
+    ids: BTreeMap<Address, Key<SubjectTag>>,
+    observation: Observation,
+    domain: wire::Domain,
+    premises: Precondition,
+}
+
+impl OriginalBodies {
+    /// No receipt is required to test a conjecture. The identity includes the
+    /// whole immutable resolver, even for computed/recursive calls.
+    pub fn new(
+        entry: Address,
+        programs: impl IntoIterator<Item = Program>,
+        observation: Observation,
+        domain: wire::Domain,
+        premises: Precondition,
+    ) -> Result<Self, Refusal> {
+        let mut selected = BTreeMap::new();
+        let mut ids = BTreeMap::new();
+        for p in programs {
+            let at = p.entry();
+            ids.insert(at, Subject::new(&p, &observation, &[], &[])?.id());
+            if selected.insert(at, p).is_some() {
+                return Err(Refusal::BodyMismatch);
+            }
+        }
+        let root = *ids.get(&entry).ok_or(Refusal::BodyMismatch)?;
+        let bound = replay_subject(root, &ids, &premises);
+        ids.insert(entry, bound);
+        let bodies = Self {
+            entry,
+            programs: selected,
+            ids,
+            observation,
+            domain,
+            premises,
+        };
+        bodies.validate()?;
+        Ok(bodies)
+    }
+
+    pub(super) fn admitted(
+        entry: Address,
+        selected: BTreeMap<Address, (Program, Key<SubjectTag>)>,
+        observation: Observation,
+        domain: wire::Domain,
+    ) -> Result<Self, Refusal> {
+        let (programs, ids) = selected
+            .into_iter()
+            .map(|(at, (p, id))| ((at, p), (at, id)))
+            .unzip();
+        // Admission already reconstructed the graph, including all proof and
+        // premise identities. Its entry predicates are the wire register ranges.
+        let bodies = Self {
+            entry,
+            programs,
+            ids,
+            observation,
+            domain,
+            premises: Precondition::default(),
+        };
+        bodies.validate()?;
+        Ok(bodies)
+    }
+
+    fn validate(&self) -> Result<(), Refusal> {
+        let root = self
+            .programs
+            .get(&self.entry)
+            .ok_or(Refusal::BodyMismatch)?;
+        let o = &self.observation;
+        o.host.validate()?;
+        if o.host.mapping != self.domain.key() {
+            return Err(Refusal::MappingMismatch);
+        }
+        if self.domain.gba != (o.host.address == AddressRule::GbaPhysical)
+            || self.domain.gba && root.machine() != MachineKind::GbaAapcs
+            || o.host.address == AddressRule::MipsSignExtended32
+                && root.machine() != MachineKind::MipsO32N64
+            || matches!(o.host.stack, StackPolicy::AbiPrivateLocals)
+            || root.machine_body().is_some() != self.domain.target.is_some()
+        {
+            return Err(Refusal::HostMismatch);
+        }
+        if o.returned.as_ref() != root.original().function().returns
+            || !o.registers.is_sorted_by(|a, b| a < b)
+            || (o.host.memory != MemoryObservation::Selected && !o.words.is_empty())
+        {
+            return Err(Refusal::UnsupportedObservation);
+        }
+        for p in self.programs.values() {
+            if p.machine() != root.machine() || p.abi() != root.abi() {
+                return Err(Refusal::AbiMismatch);
+            }
+            match (root.origin(), p.origin()) {
+                (Origin::SuppliedIr { .. }, Origin::SuppliedIr { .. }) => (),
+                (Origin::Machine(a), Origin::Machine(b)) => {
+                    if a.image != b.image {
+                        return Err(Refusal::ImageMismatch);
+                    }
+                    if root.machine_body().map(|b| b.base) != p.machine_body().map(|b| b.base) {
+                        return Err(Refusal::MappingMismatch);
+                    }
+                }
+                _ => return Err(Refusal::BodyMismatch),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn subject(&self) -> Key<SubjectTag> {
+        self.ids[&self.entry]
+    }
+    pub fn original(&self, at: Address) -> Option<&OwnedVerifiedFunction> {
+        self.programs.get(&at).map(Program::original)
+    }
+    pub fn invocation(
+        &self,
+        caller: Address,
+        block: BlockId,
+        target: Address,
+    ) -> Result<Invocation, Refusal> {
+        let p = self.programs.get(&caller).ok_or(Refusal::BodyMismatch)?;
+        let f = p.original().function();
+        let site = Site::Term(block);
+        let (boundary, source) = if let Some(machine) = p.machine_body() {
+            let call = machine.calls.get(&block).ok_or(Refusal::BodyMismatch)?;
+            (
+                call.bind(caller, f, block, target)
+                    .map_err(|_| Refusal::UnresolvedTarget)?,
+                call.source(),
+            )
+        } else {
+            let Some(Term::Call {
+                context,
+                target: dest,
+                continuation,
+            }) = f.blocks.get(block.0 as usize).map(|b| &b.term)
+            else {
+                return Err(Refusal::BodyMismatch);
+            };
+            if matches!(context, Operand::Imm(v) if v.low_u64() != u64::from(target.context.0))
+                || matches!(dest, Operand::Imm(v) if v.low_u64() != target.pc)
+            {
+                return Err(Refusal::UnresolvedTarget);
+            }
+            // Supplied IR has no resume PC. Its unambiguous coordinate is the
+            // owning function and the continuation block, never a guest token.
+            (
+                CallBoundary {
+                    target,
+                    machine_target: target,
+                    continuation: Continuation {
+                        caller,
+                        site,
+                        resume: caller,
+                        edge: continuation.block,
+                    },
+                    return_boundary: ReturnBoundary::IrReturn,
+                },
+                caller,
+            )
+        };
+        let key = SiteKey {
+            caller: self.ids[&caller],
+            site,
+            source,
+            machine_target: boundary.machine_target,
+            linked_target: target,
+            resume: boundary.continuation.resume,
+        };
+        Ok(Invocation::original(key, boundary, &self.observation))
+    }
+
+    pub fn replay(
+        &self,
+        witness: Witness,
+        point: Option<ReplayPoint>,
+        limits: ReplayLimits,
+    ) -> Result<ReplayedRun, Refusal> {
+        let run = self.execute(witness, point, limits, false)?;
+        if run.observation.point != point {
+            return Err(Refusal::UnsupportedObservation);
+        }
+        Ok(run)
+    }
+
+    /// The proposed violation is not trusted. Check the concrete value both
+    /// against the candidate model and against the actual equality assertion.
+    pub fn refute(
+        &self,
+        witness: Witness,
+        claim: &ReplayClaim,
+        modeled: &Bits,
+        limits: ReplayLimits,
+    ) -> Answer<()> {
+        let ReplayClaim::Equals {
+            point,
+            probe,
+            expected,
+        } = claim
+        else {
+            return Answer::Inconclusive(Refusal::UnsupportedObservation);
+        };
+        let first = match self.replay(witness, *point, limits) {
+            Ok(run) => run,
+            Err(e) => return Answer::Inconclusive(e),
+        };
+        if modeled.width() != expected.width()
+            || modeled == expected
+            || first.observation.value(*probe).as_ref() != Some(modeled)
+        {
+            return Answer::Inconclusive(Refusal::UnsupportedObservation);
+        }
+        Answer::Refuted(Box::new(ReplayedCounterexample {
+            claim: claim.id(self.subject()),
+            first,
+            second: None,
+            violation: Violation::Assertion,
+        }))
+    }
+
+    fn execute(
+        &self,
+        mut witness: Witness,
+        point: Option<ReplayPoint>,
+        limits: ReplayLimits,
+        shared: bool,
+    ) -> Result<ReplayedRun, Refusal> {
+        if self.subject() != witness.subject {
+            return Err(Refusal::BodyMismatch);
+        }
+        let root = &self.programs[&self.entry];
+        let mut env = Environment::new(self, &mut witness.initial, &witness.replies)?;
+        let mut token = Token::capture(
+            root,
+            root.boundary(),
+            self.domain.target.map(Into::into),
+            &env,
+        )?;
+        env.check_premises(&witness.initial)?;
+        let executables = self
+            .programs
+            .iter()
+            .map(|(&at, p)| Ok((at, Interpreter::new(p.original().function())?)))
+            .collect::<Result<BTreeMap<_, _>, Refusal>>()?;
+        let mut owner = self.entry;
+        let mut machine = executables[&owner].start(&witness.initial.params)?;
+        let mut stack = Vec::new();
+        let mut calls = BTreeMap::<Site, u64>::new();
+        let mut steps = limits.steps;
+        let mut visits = 0;
+        let mut reached = None;
+        let mut results = Vec::new();
+        let mut returned = Vec::new();
+        let mut normal_target = None;
+        let exit = loop {
+            let site = machine.site().ok_or(Refusal::OpenControl)?;
+            let at_point = point
+                .filter(|q| q.owner == owner && q.site == site)
+                .filter(|q| {
+                    let selected = visits == q.occurrence;
+                    visits += 1;
+                    selected
+                });
+            if at_point.is_some_and(|q| q.phase == Phase::Before) {
+                reached = at_point;
+                break None;
+            }
+            steps = steps
+                .checked_sub(1)
+                .ok_or(Refusal::Budget("replay steps"))?;
+            env.site = site;
+            env.trace.step(owner, site);
+            let program = &self.programs[&owner];
+            let transfer = match machine.step(&mut env) {
+                Ok(Step::Advanced(_)) => {
+                    if let Some(q) = at_point
+                        && let Site::Inst(b, i) = site
+                    {
+                        for binding in
+                            &program.original().function().blocks[b.0 as usize].insts[i].results
+                        {
+                            results.push(
+                                machine
+                                    .value(binding.id)
+                                    .ok_or(Refusal::UnsupportedObservation)?
+                                    .clone(),
+                            );
+                        }
+                        reached = Some(q);
+                        break None;
+                    }
+                    continue;
+                }
+                Ok(Step::Exit(exit)) => exit,
+                Err(_) if env.fault.is_some() => break env.fault.take().map(Exit::Fault),
+                Err(e) => return Err(Refusal::Invalid(e)),
+            };
+            match transfer {
+                Transfer::Call(target) => {
+                    if stack.len() >= limits.depth {
+                        return Err(Refusal::Budget("call depth"));
+                    }
+                    let Site::Term(block) = site else {
+                        return Err(Refusal::OpenControl);
+                    };
+                    let invocation = self.invocation(owner, block, target)?;
+                    let next = executables.get(&target).ok_or(Refusal::UnresolvedTarget)?;
+                    let boundary = invocation.boundary();
+                    let child = &self.programs[&target];
+                    let child_token = Token::capture(
+                        child,
+                        boundary.return_boundary,
+                        Some(boundary.continuation.resume),
+                        &env,
+                    )?;
+                    let occurrence = calls.entry(site).or_default();
+                    env.path.push(CallOccurrence {
+                        site: *invocation.site(),
+                        occurrence: *occurrence,
+                    });
+                    *occurrence += 1;
+                    // Call already entered the edge (including parallel assignment).
+                    stack.push((owner, machine, token, std::mem::take(&mut calls)));
+                    owner = target;
+                    machine = next.start(&[])?;
+                    token = child_token;
+                    continue;
+                }
+                Transfer::Trap(TrapReason::Unimplemented) => {
+                    return Err(Refusal::UnsupportedOperation);
+                }
+                Transfer::Trap(reason) => break Some(Exit::Trap(reason)),
+                Transfer::Return(values) => {
+                    if token.is_some() || !stack.is_empty() && !values.is_empty() {
+                        return Err(Refusal::AbiMismatch);
+                    }
+                    if stack.is_empty() {
+                        returned = values;
+                        break Some(Exit::Returned);
+                    }
+                }
+                Transfer::IndirectJump(target) => {
+                    let Some(expected) = &token else {
+                        break Some(Exit::Indirect(target));
+                    };
+                    if expected.resume != target {
+                        break Some(Exit::Indirect(target));
+                    }
+                    expected.validate(program, site, &machine, &env)?;
+                    if stack.is_empty() {
+                        normal_target = Some(target);
+                        break Some(Exit::Returned);
+                    }
+                }
+            }
+            (owner, machine, token, calls) = stack.pop().ok_or(Refusal::OpenControl)?;
+            env.path.pop();
+        };
+        let invocation = env.path.last().map_or_else(
+            || {
+                invocation_key(
+                    self.subject(),
+                    Site::Term(BlockId(0)),
+                    self.entry,
+                    self.entry,
+                )
+            },
+            |c| {
+                invocation_key(
+                    c.site.caller,
+                    c.site.site,
+                    c.site.linked_target,
+                    c.site.resume,
+                )
+            },
+        );
+        if !shared && env.cursor != witness.replies.len() {
+            return Err(Refusal::Invalid("surplus replies".into()));
+        }
+        let consumed = env.cursor;
+        let observation = env.observe(
+            exit,
+            normal_target,
+            reached,
+            returned,
+            results,
+            &witness.initial,
+        )?;
+        let trace = env.trace.finish(reached);
+        Ok(ReplayedRun {
+            witness,
+            invocation,
+            observation,
+            trace,
+            consumed,
+        })
+    }
+}
+
+struct Token {
+    resume: Address,
+    sp: u64,
+    raw: u64,
+    boundary: ReturnBoundary,
+}
+impl Token {
+    fn capture(
+        p: &Program,
+        boundary: ReturnBoundary,
+        resume: Option<Address>,
+        env: &Environment<'_>,
+    ) -> Result<Option<Self>, Refusal> {
+        let Some(body) = p.machine_body() else {
+            return if boundary == ReturnBoundary::IrReturn {
+                Ok(None)
+            } else {
+                Err(Refusal::AbiMismatch)
+            };
+        };
+        let resume = resume.ok_or(Refusal::AbiMismatch)?;
+        let sp = env.reg(body.sp)?.low_u64();
+        if sp % u64::from(body.stack.modulus) != u64::from(body.stack.residue) {
+            return Err(Refusal::AbiMismatch);
+        }
+        env.check_pointer(sp)?;
+        let raw = match boundary {
+            ReturnBoundary::StackSlot { adjust, .. } => {
+                let after = sp
+                    .checked_add(u64::from(adjust))
+                    .ok_or(Refusal::AbiMismatch)?;
+                env.check_pointer(after)?;
+                env.stack_range(sp, u64::from(adjust) + u64::from(body.home))?;
+                env.slot(sp)?
+            }
+            ReturnBoundary::Interwork { reg } | ReturnBoundary::Link { reg, .. } => {
+                env.reg(reg)?.low_u64()
+            }
+            ReturnBoundary::IrReturn => return Err(Refusal::AbiMismatch),
+        };
+        if boundary.decode(raw) != Some(resume) {
+            return Err(Refusal::AbiMismatch);
+        }
+        Ok(Some(Self {
+            resume,
+            sp,
+            raw,
+            boundary,
+        }))
+    }
+
+    fn validate(
+        &self,
+        p: &Program,
+        site: Site,
+        machine: &Machine<'_>,
+        env: &Environment<'_>,
+    ) -> Result<(), Refusal> {
+        let body = p.machine_body().ok_or(Refusal::AbiMismatch)?;
+        let sp = env.reg(body.sp)?.low_u64();
+        let Site::Term(b) = site else {
+            return Err(Refusal::OpenControl);
+        };
+        let original = p.original();
+        let f = original.function();
+        let Term::IndirectJump { context, target } = &f.blocks[b.0 as usize].term else {
+            return Err(Refusal::OpenControl);
+        };
+        let def = |operand: &Operand| {
+            let Operand::Value(id) = operand else {
+                return None;
+            };
+            let DefSite::InstResult { block, inst } = original.value_def(*id)?.site else {
+                return None;
+            };
+            Some(&f.blocks[block.0 as usize].insts[inst])
+        };
+        let valid = match self.boundary {
+            ReturnBoundary::StackSlot { adjust, .. } => {
+                body.ordinary_ret(site)
+                    && self.sp.checked_add(u64::from(adjust)) == Some(sp)
+                    && env.slot(self.sp)? == self.raw
+            }
+            ReturnBoundary::Link { reg, .. } => {
+                sp == self.sp && def(target).is_some_and(|i| i.op == Op::ReadReg(reg, Width::B64))
+            }
+            ReturnBoundary::Interwork { .. } => {
+                sp == self.sp
+                    && ir_passes::returns::interwork_token(context, target, def).is_some_and(|op| {
+                        match op {
+                            Operand::Value(id) => {
+                                machine.value(*id).is_some_and(|v| v.low_u64() == self.raw)
+                            }
+                            Operand::Imm(v) => v.low_u64() == self.raw,
+                        }
+                    })
+            }
+            ReturnBoundary::IrReturn => false,
+        };
+        if !valid {
+            return Err(Refusal::AbiMismatch);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ConcreteEvent {
+    pub key: EventKey,
+    pub request: crate::equiv::ObservationKind,
+    pub payload: Option<Bits>,
+    pub registers: BTreeMap<RegId, Bits>,
+    pub memory: Arc<BTreeMap<u64, u8>>,
+}
+#[derive(Debug, Eq, PartialEq)]
+pub struct ConcreteObservation {
+    /// Site prefixes deliberately have no finite exit.
+    pub exit: Option<Exit>,
+    pub target: Option<Address>,
+    pub point: Option<ReplayPoint>,
+    pub results: Box<[Bits]>,
+    pub registers: BTreeMap<RegId, Bits>,
+    pub returned: Box<[Bits]>,
+    pub memory: BTreeMap<u64, u8>,
+    pub events: Box<[ConcreteEvent]>,
+    pub stores: Box<[spec::Store]>,
+}
+impl ConcreteObservation {
+    pub fn value(&self, probe: Probe) -> Option<Bits> {
+        match probe {
+            Probe::Reached => self.point.map(|_| Bits::from_u64(Width::B1, 1)),
+            Probe::Register(r) => self.registers.get(&r).cloned(),
+            Probe::Byte(a) => self
+                .memory
+                .get(&a)
+                .map(|v| Bits::from_u64(Width::B8, u64::from(*v))),
+            Probe::Result(i) => self.results.get(i as usize).cloned(),
+            Probe::Returned(i) => self.returned.get(i as usize).cloned(),
+        }
+    }
+}
+#[derive(Debug)]
+pub struct ReplayedRun {
+    witness: Witness,
+    invocation: Key<InvocationTag>,
+    observation: ConcreteObservation,
+    trace: Key<ProofTag>,
+    consumed: usize,
+}
+impl ReplayedRun {
+    pub fn witness(&self) -> &Witness {
+        &self.witness
+    }
+    pub fn invocation(&self) -> Key<InvocationTag> {
+        self.invocation
+    }
+    pub fn observation(&self) -> &ConcreteObservation {
+        &self.observation
+    }
+    pub fn trace(&self) -> Key<ProofTag> {
+        self.trace
+    }
+}
+#[derive(Debug, Eq, PartialEq)]
+pub enum Violation {
+    Assertion,
+    Observations,
+    ExecutionDependence,
+    ValueDependence,
+    Contract,
+}
+#[derive(Debug)]
+pub struct ReplayedCounterexample {
+    claim: Key<ClaimTag>,
+    first: ReplayedRun,
+    second: Option<ReplayedRun>,
+    violation: Violation,
+}
+impl ReplayedCounterexample {
+    pub fn claim(&self) -> Key<ClaimTag> {
+        self.claim
+    }
+    pub fn runs(&self) -> (&ReplayedRun, Option<&ReplayedRun>) {
+        (&self.first, self.second.as_ref())
+    }
+    pub fn violation(&self) -> &Violation {
+        &self.violation
+    }
+}

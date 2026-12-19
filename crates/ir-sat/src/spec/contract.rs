@@ -182,7 +182,7 @@ impl Contract {
         Ok(())
     }
 
-    fn validate_domain(&self) -> Result<(), String> {
+    pub(crate) fn validate_domain(&self) -> Result<(), String> {
         for (&r, init) in &self.registers {
             if let WordInit::Range { width, lo, hi } = *init
                 && (width.bits() > 64 || lo > hi || hi > (u64::MAX >> (64 - width.bits()))) {

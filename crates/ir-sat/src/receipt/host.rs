@@ -15,7 +15,7 @@ impl Host for ProjectionProof {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SiteKey {
     pub caller: Key<SubjectTag>,
     pub site: Site,
@@ -33,6 +33,20 @@ pub struct Invocation {
     id: Key<InvocationTag>,
 }
 impl Invocation {
+    pub(super) fn original(
+        site: SiteKey,
+        boundary: arch_common::call::CallBoundary,
+        o: &Observation,
+    ) -> Self {
+        let id = invocation_key(site.caller, site.site, site.linked_target, site.resume);
+        Self {
+            site,
+            boundary,
+            contract: o.host.id(),
+            observation: o.id(),
+            id,
+        }
+    }
     pub fn site(&self) -> &SiteKey {
         &self.site
     }
@@ -130,30 +144,33 @@ impl Preservation {
         self.basis
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CallOccurrence {
     pub site: SiteKey,
     pub occurrence: u64,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InvocationPath(pub Box<[CallOccurrence]>);
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EventKey {
     pub invocation: InvocationPath,
     pub site: Site,
     pub ordinal: u64,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
     Input {
         source: u32,
         value: Bits,
     },
     Device {
+        port: u32,
+        payload: Option<Bits>,
         value: Option<Bits>,
         registers: BTreeMap<RegId, Bits>,
     },
     Barrier {
+        reason: ir_core::ast::BarrierReason,
         registers: BTreeMap<RegId, Bits>,
     },
     Entropy {
@@ -162,19 +179,19 @@ pub enum Reply {
         success: bool,
     },
 }
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordedReply {
     pub key: EventKey,
     pub reply: Reply,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InitialState {
     pub params: Box<[Bits]>,
     pub registers: BTreeMap<RegId, Bits>,
     pub memory: BTreeMap<u64, u8>,
     pub default_byte: Option<u8>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Witness {
     pub subject: Key<SubjectTag>,
     pub initial: InitialState,
@@ -194,61 +211,6 @@ pub struct AbstractCountermodel {
     pub claim: Key<ClaimTag>,
     pub reasons: BTreeSet<AbstractReason>,
     pub assignments: BTreeMap<u32, Bits>,
-}
-#[derive(Debug)]
-pub struct ConcreteObservation {
-    pub exit: Exit,
-    pub registers: BTreeMap<RegId, Bits>,
-    pub returned: Box<[Bits]>,
-    pub memory: BTreeMap<u64, u8>,
-    pub events: Box<[RecordedReply]>,
-}
-#[derive(Debug)]
-pub struct ReplayedRun {
-    witness: Witness,
-    invocation: Key<InvocationTag>,
-    observation: ConcreteObservation,
-    trace: Key<ProofTag>,
-}
-impl ReplayedRun {
-    pub fn witness(&self) -> &Witness {
-        &self.witness
-    }
-    pub fn invocation(&self) -> Key<InvocationTag> {
-        self.invocation
-    }
-    pub fn observation(&self) -> &ConcreteObservation {
-        &self.observation
-    }
-    pub fn trace(&self) -> Key<ProofTag> {
-        self.trace
-    }
-}
-#[derive(Debug)]
-pub enum Violation {
-    Assertion,
-    Observations,
-    ExecutionDependence,
-    ValueDependence,
-    Contract,
-}
-#[derive(Debug)]
-pub struct ReplayedCounterexample {
-    claim: Key<ClaimTag>,
-    first: ReplayedRun,
-    second: Option<ReplayedRun>,
-    violation: Violation,
-}
-impl ReplayedCounterexample {
-    pub fn claim(&self) -> Key<ClaimTag> {
-        self.claim
-    }
-    pub fn runs(&self) -> (&ReplayedRun, Option<&ReplayedRun>) {
-        (&self.first, self.second.as_ref())
-    }
-    pub fn violation(&self) -> &Violation {
-        &self.violation
-    }
 }
 #[derive(Debug)]
 pub enum Answer<P> {

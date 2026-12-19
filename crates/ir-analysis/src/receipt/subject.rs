@@ -1,14 +1,14 @@
 pub use super::encode::ir_key;
 use super::*;
 use arch_common::{
-    Abi, ArgBankLayout, CodePointerKind, Lifter, PointerDisplacement, ReturnAddress, TargetProfile,
-    Window,
+    Abi, ArgBankLayout, CodePointerKind, Lifter, PointerDisplacement, ReturnAddress,
+    StackCongruence, TargetProfile, Window, call::LiftedCall,
 };
 use ir_core::{
-    ast::Function,
+    ast::{BlockId, Function, Term},
     provenance::{Provenance, Site},
 };
-use std::num::NonZeroU64;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MachineKind {
@@ -375,8 +375,34 @@ pub fn provenance_key(p: &Provenance, sites: &[(Site, Site)]) -> Key<IrTag> {
     e.finish()
 }
 
+#[derive(Debug)]
+pub struct MachineBody {
+    pub base: u64,
+    pub stack: StackCongruence,
+    pub sp: RegId,
+    pub home: u16,
+    pub registers: BTreeMap<RegId, Width>,
+    pub calls: BTreeMap<BlockId, LiftedCall>,
+    pub provenance: Provenance,
+}
+
+impl MachineBody {
+    /// An actual ordinary near RET, not a jump to a coincidentally equal PC
+    /// and not RET imm16 (even with a zero immediate).
+    pub fn ordinary_ret(&self, site: Site) -> bool {
+        self.provenance
+            .get(&site)
+            .and_then(|b| b.first())
+            .is_some_and(|s| {
+                s.bytes.last() == Some(&0xc3)
+                    && arch_x86::is_return_encoding(&s.bytes)
+                    && !(s.bytes.len() >= 3 && s.bytes[s.bytes.len() - 3] == 0xc2)
+            })
+    }
+}
+
 /// The caller supplies live bytes and the trusted lifter, never wire IR for
-/// machine evidence. This constructor admits one complete architectural window.
+/// machine evidence.
 #[derive(Clone, Debug)]
 pub struct Program {
     origin: Origin,
@@ -385,6 +411,7 @@ pub struct Program {
     original: Arc<OwnedVerifiedFunction>,
     provenance: Key<IrTag>,
     boundary: ReturnBoundary,
+    body: Option<Arc<MachineBody>>,
 }
 impl Program {
     pub fn supplied(
@@ -402,6 +429,7 @@ impl Program {
             original,
             provenance: provenance_key(&Provenance::new(), &[]),
             boundary: ReturnBoundary::IrReturn,
+            body: None,
         })
     }
     pub fn lift(
@@ -412,24 +440,28 @@ impl Program {
         image: &[u8],
         entry: Address,
     ) -> Result<Self, String> {
-        machine
-            .profile()
-            .canonicalize_pc(entry.context, entry.pc)
-            .map_err(|_| "invalid entry")?;
-        let offset = entry
-            .pc
-            .checked_sub(base)
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or("entry outside image")?;
-        let bytes = image.get(offset..).ok_or("entry outside image")?;
-        let lifted = lifter.lift(Window {
-            address: entry,
-            bytes,
-        })?;
-        let size = NonZeroU64::new(lifted.len as u64).ok_or("empty lift")?;
-        let code = bytes.get(..lifted.len).ok_or("truncated lift")?;
-        base.checked_add(image.len() as u64 - 1)
-            .ok_or("wrapping image")?;
+        Self::linked(machine, abi, lifter, base, image, entry, &[entry])
+    }
+
+    /// Relift the selected machine windows, preserving all setup operations.
+    /// The only synthesized code is the linker's explicit call/resume edge.
+    pub fn linked(
+        machine: MachineKind,
+        abi: &Abi<'_>,
+        lifter: &impl Lifter,
+        base: u64,
+        image: &[u8],
+        entry: Address,
+        windows: &[Address],
+    ) -> Result<Self, String> {
+        use crate::view::attach_call;
+        let profile = machine.profile();
+        let home = match machine {
+            MachineKind::X86Win64Pe32Plus => 32,
+            MachineKind::MipsO32N64 => 16,
+            MachineKind::X86SysVElf64 | MachineKind::GbaAapcs => 0,
+        };
+        let stack = abi.entry_stack_congruence();
         if !matches!(
             (machine, abi.code_pointer),
             (MachineKind::GbaAapcs, CodePointerKind::GbaInterwork)
@@ -438,8 +470,66 @@ impl Program {
                     MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus,
                     CodePointerKind::X86Long
                 )
-        ) {
+        ) || abi.pointer_width != profile.register_pointer_width()
+            || abi.call_stack_home != home
+            || (stack.modulus, stack.residue)
+                != if abi.code_pointer == CodePointerKind::X86Long {
+                    (16, 8)
+                } else {
+                    (8, 0)
+                }
+        {
             return Err("machine/ABI mismatch".into());
+        }
+        image
+            .len()
+            .checked_sub(1)
+            .and_then(|n| base.checked_add(n as u64))
+            .ok_or("empty or wrapping image")?;
+        let mut units = BTreeMap::new();
+        let mut transfers = BTreeMap::new();
+        for &address in windows {
+            profile
+                .canonicalize_pc(address.context, address.pc)
+                .map_err(|_| "invalid machine PC")?;
+            let offset = address
+                .pc
+                .checked_sub(base)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("window outside image")?;
+            let bytes = image.get(offset..).ok_or("window outside image")?;
+            let mut unit = lifter.lift(Window { address, bytes })?;
+            if unit.len == 0 || unit.len > bytes.len() {
+                return Err("empty or truncated lift".into());
+            }
+            if let Some((block, _)) = unit.exits.call_site() {
+                let call = LiftedCall::capture(abi, &unit)?;
+                if call.source() != address {
+                    return Err("wrong transfer provenance".into());
+                }
+                let resume = attach_call(&mut unit, abi.pointer_width)?.ok_or("missing call")?;
+                transfers.insert((address, block), (call, resume));
+            }
+            if units.insert(address, unit).is_some() {
+                return Err("duplicate machine window".into());
+            }
+        }
+        let (function, provenance, sources) =
+            ir_passes::cfg::link_with_phase_sources(entry, &units, |_, _| true)?;
+        let mut calls = BTreeMap::new();
+        let mut used = BTreeSet::new();
+        for (i, &(source, local)) in sources.iter().enumerate() {
+            used.insert(source);
+            if let Term::Call { continuation, .. } = &function.blocks[i].term {
+                let &(call, resume) = transfers.get(&(source, local)).ok_or("unattributed call")?;
+                if sources.get(continuation.block.0 as usize) != Some(&(source, resume)) {
+                    return Err("wrong linked continuation".into());
+                }
+                calls.insert(BlockId(i as u32), call);
+            }
+        }
+        if used.len() != units.len() {
+            return Err("unreachable machine window".into());
         }
         let mut i = Encoder::new(b"image");
         i.tag(machine.tag());
@@ -450,34 +540,49 @@ impl Program {
         m.u64(base);
         m.len(image.len());
         m.address(entry);
-        m.u64(size.get());
         let mut b = Encoder::new(b"machine-body");
-        b.address(entry);
-        b.bytes(code);
+        let mut extents = Vec::with_capacity(units.len());
+        for (start, unit) in units {
+            let offset = (start.pc - base) as usize;
+            let bytes = NonZeroU64::new(unit.len as u64).ok_or("empty lift")?;
+            extents.push(Extent { start, bytes });
+            m.address(start);
+            m.u64(bytes.get());
+            b.address(start);
+            b.bytes(&image[offset..offset + unit.len]);
+        }
         let origin = Origin::Machine(MappedBody {
             image: image_id,
             mapping: m.finish(),
             entry,
-            extents: vec![Extent {
-                start: entry,
-                bytes: size,
-            }]
-            .into(),
+            extents: extents.into(),
             bytes: b.finish(),
         });
         let bank: Vec<_> = (0..=u16::MAX)
             .filter_map(|r| lifter.register(RegId(r)).map(|d| (d.id, d.width)))
             .collect();
         let original =
-            Arc::new(OwnedVerifiedFunction::verify(lifted.function).map_err(|e| e.to_string())?);
+            Arc::new(OwnedVerifiedFunction::verify(function).map_err(|e| e.to_string())?);
         Ok(Self {
             origin,
             machine,
             abi: abi_key(abi, &bank),
             original,
-            provenance: provenance_key(&lifted.provenance, &[]),
+            provenance: provenance_key(&provenance, &[]),
             boundary: ReturnBoundary::from_abi(abi, entry)?,
+            body: Some(Arc::new(MachineBody {
+                base,
+                stack,
+                sp: abi.stack_pointer,
+                home,
+                registers: bank.into_iter().collect(),
+                calls,
+                provenance,
+            })),
         })
+    }
+    pub fn machine_body(&self) -> Option<&MachineBody> {
+        self.body.as_deref()
     }
     pub fn entry(&self) -> Address {
         self.origin.entry()

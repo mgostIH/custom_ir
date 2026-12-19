@@ -131,6 +131,36 @@ fn graph() -> Vec<Request> {
         plain(ExactExhaustive),
     ]
 }
+#[test]
+fn admitted_replay_uses_the_original_nested_calls_not_the_bare_model() {
+    let requests = graph();
+    let package = Package::new(&requests);
+    let plan = admit(&package.0, &requests).expect("reopen");
+    let bodies = plan.originals(at(12)).expect("rebind admitted closure");
+    let root = plan
+        .receipt(at(12))
+        .expect("parent")
+        .statement()
+        .subject()
+        .id();
+    assert_eq!(bodies.subject(), root);
+    let witness = Witness {
+        subject: root,
+        initial: InitialState::default(),
+        replies: Box::new([]),
+    };
+    // A replacement ret would fit in one step. The three originals take five.
+    assert!(matches!(
+        bodies.replay(witness.clone(), None, ReplayLimits { steps: 4, depth: 2 }),
+        Err(Refusal::Budget(_))
+    ));
+    let run = bodies
+        .replay(witness, None, ReplayLimits { steps: 5, depth: 2 })
+        .expect("nested originals");
+    assert_eq!(run.observation().exit, Some(Exit::Returned));
+    assert_eq!(run.observation().memory[&17], 3);
+    assert!(plan.originals(at(99)).is_err());
+}
 fn induction() -> Request {
     let mut r = request(
         24,

@@ -11,6 +11,8 @@ use std::{collections::BTreeSet, marker::PhantomData, sync::Arc};
 pub mod effect;
 mod encode;
 pub mod predicate;
+mod replay;
+pub use replay::*;
 pub mod subject;
 pub mod wire;
 pub use effect::*;

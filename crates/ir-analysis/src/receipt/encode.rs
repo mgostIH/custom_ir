@@ -78,7 +78,7 @@ impl Encoder {
             Endian::Big => 1,
         })
     }
-    fn bits(&mut self, b: &Bits) {
+    pub(super) fn bits(&mut self, b: &Bits) {
         self.u16(b.width().bits());
         self.bytes(&b.to_le_bytes())
     }

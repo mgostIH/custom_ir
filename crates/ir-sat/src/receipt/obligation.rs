@@ -181,20 +181,7 @@ impl<'a> Task<'a> {
                     c.outputs.push((out, out));
                 }
             }
-            c.regions.push(spec::Region {
-                base: region.base,
-                bytes: region
-                    .bytes
-                    .iter()
-                    .map(|&(value, free)| spec::Byte { value, free })
-                    .collect(),
-                kind: match region.kind {
-                    RegionKind::Ram => spec::RegionKind::Ram,
-                    RegionKind::ObservedRam => spec::RegionKind::ObservedRam,
-                    RegionKind::ReadOnly => spec::RegionKind::ReadOnly,
-                    RegionKind::MmioWrite => spec::RegionKind::MmioWrite,
-                },
-            });
+            c.regions.push(super::region(region));
         }
         c.validate(binary, &model)?;
         let observation = Observation {

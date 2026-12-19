@@ -1,0 +1,606 @@
+//! Original-body replay: no proof producer or replacement function in the oracle.
+use ir_core::{
+    ast::{BarrierReason, Bits, BlockId, ContextId, RegId, Width},
+    provenance::{Address, Site},
+    text::parse,
+};
+use ir_sat::receipt::*;
+use std::sync::Arc;
+use wire::{Domain, Region, RegionKind};
+
+fn at(pc: u64) -> Address {
+    Address {
+        context: ContextId(0),
+        pc,
+    }
+}
+fn byte(v: u64) -> Bits {
+    Bits::from_u64(Width::B8, v)
+}
+fn domain() -> Domain {
+    Domain {
+        registers: vec![(RegId(0), Width::B8, 0, 255)],
+        regions: vec![],
+        gba: false,
+        target: None,
+    }
+}
+fn observation(d: &Domain) -> Observation {
+    Observation {
+        registers: Box::new([RegId(0)]),
+        returned: Box::new([]),
+        words: Box::new([]),
+        exits: ExitObservation::AllFinite,
+        host: HostContract {
+            address: AddressRule::Flat64,
+            immutable_write: ImmutableWrite::FaultWholeAccess,
+            fault: FaultPolicy::ObservableFirstAccess,
+            stack: StackPolicy::Flat,
+            events: EventPolicy::OrderedHost,
+            memory: MemoryObservation::PublicAtEventsAndFinal,
+            mapping: d.key(),
+            policy_version: VERSION.memory,
+        },
+    }
+}
+fn ir(pc: u64, s: &str) -> Program {
+    Program::supplied(
+        at(pc),
+        MachineKind::GbaAapcs,
+        &arch_gba::AAPCS,
+        parse(s).expect("IR"),
+    )
+    .expect("verified")
+}
+fn bodies(s: &str, children: &[(u64, &str)]) -> OriginalBodies {
+    let root = ir(0, s);
+    let d = domain();
+    let mut o = observation(&d);
+    o.returned = root.original().function().returns.clone().into();
+    OriginalBodies::new(
+        at(0),
+        std::iter::once(root).chain(children.iter().map(|&(pc, s)| ir(pc, s))),
+        o,
+        d,
+        Precondition::default(),
+    )
+    .expect("closure")
+}
+fn witness(b: &OriginalBodies, v: u64) -> Witness {
+    Witness {
+        subject: b.subject(),
+        initial: InitialState {
+            registers: [(RegId(0), byte(v))].into(),
+            ..Default::default()
+        },
+        replies: Box::new([]),
+    }
+}
+fn input(site: Site, ordinal: u64, v: u64) -> RecordedReply {
+    RecordedReply {
+        key: EventKey {
+            invocation: InvocationPath::default(),
+            site,
+            ordinal,
+        },
+        reply: Reply::Input {
+            source: 3,
+            value: byte(v),
+        },
+    }
+}
+fn run(b: &OriginalBodies, w: Witness) -> Result<ReplayedRun, Refusal> {
+    b.replay(w, None, ReplayLimits::default())
+}
+const CALLER: &str = "fn @root() -> (bv8,bv8,bv8) { entry:
+  %live:bv8 = read_reg[0,bv8]
+  call 0:bv32, 4:bv64, next(%live)
+ next(%arg:bv8):
+  %n:bv8 = add %live,%arg
+  %first:bv8 = read_mem[bv8,le,align=1] 8:bv64
+  call 0:bv32, 4:bv64, done
+ done:
+  %last:bv8 = read_reg[0,bv8]
+  ret %n,%first,%last }";
+const MIDDLE: &str = "fn @middle() -> () { entry: call 0:bv32, 8:bv64, end\n end: ret }";
+const LEAF: &str = "fn @leaf() -> () { entry:
+  %v:bv8 = read_input[3,bv8]
+  write_reg[0,bv8] %v
+  write_mem[bv8,le,align=1] 8:bv64,%v
+  ret }";
+#[test]
+fn suspended_ssa_live_ins_edge_arguments_ram_and_nested_cursor() -> Result<(), Refusal> {
+    let b = bodies(CALLER, &[(4, MIDDLE), (8, LEAF)]);
+    let mut w = witness(&b, 7);
+    let occurrence = |caller, block, target| -> Result<_, Refusal> {
+        Ok(CallOccurrence {
+            site: *b.invocation(at(caller), BlockId(block), at(target))?.site(),
+            occurrence: 0,
+        })
+    };
+    let mut tape = Vec::new();
+    for i in 0..2 {
+        let mut r = input(Site::Inst(BlockId(0), 0), i, 31 + i);
+        r.key.invocation = InvocationPath(Box::new([
+            occurrence(0, i as u32, 4)?,
+            occurrence(4, 0, 8)?,
+        ]));
+        tape.push(r);
+    }
+    w.replies = tape.into();
+    let result = run(&b, w.clone())?;
+    assert_eq!(
+        result.observation().returned.as_ref(),
+        [byte(14), byte(31), byte(32)]
+    );
+    assert_eq!(result.observation().memory[&8], 32);
+    assert_eq!(result.observation().events[1].memory[&8], 31);
+    assert_eq!(result.observation().events[0].key.ordinal, 0);
+    assert_eq!(result.observation().events[1].key.ordinal, 1);
+    for limits in [
+        ReplayLimits { steps: 7, depth: 2 },
+        ReplayLimits {
+            steps: 100,
+            depth: 1,
+        },
+    ] {
+        assert!(matches!(
+            b.replay(w.clone(), None, limits),
+            Err(Refusal::Budget(_))
+        ));
+    }
+    let mut wrong = w.clone();
+    wrong.replies[1].key.invocation = w.replies[0].key.invocation.clone();
+    assert!(run(&b, wrong).is_err());
+    w.replies[1].key.invocation.0[1].occurrence = 1;
+    assert!(run(&b, w).is_err());
+    Ok(())
+}
+
+#[test]
+fn dynamic_replies_device_request_and_barrier_bank_are_checked() -> Result<(), Refusal> {
+    let b = bodies(
+        "fn @draw() -> (bv8,bv8) { entry: jump draw(1:bv1,0:bv8)
+    draw(%again:bv1,%sum:bv8): %v:bv8 = read_input[3,bv8]
+      %next:bv8 = add %sum,%v
+      br_if %again,draw(0:bv1,%next),done
+    done: device_write[9,bv8] %v
+      barrier[fence]
+      %r:bv8 = read_reg[0,bv8]
+      ret %next,%r }",
+        &[],
+    );
+    let mut w = witness(&b, 1);
+    let draw = Site::Inst(BlockId(1), 0);
+    let mut device = input(Site::Inst(BlockId(2), 0), 2, 0);
+    device.reply = Reply::Device {
+        port: 9,
+        payload: Some(byte(7)),
+        value: None,
+        registers: [(RegId(0), byte(23))].into(),
+    };
+    let mut barrier = input(Site::Inst(BlockId(2), 1), 3, 0);
+    barrier.reply = Reply::Barrier {
+        reason: BarrierReason::Fence,
+        registers: [(RegId(0), byte(42))].into(),
+    };
+    w.replies = Box::new([input(draw, 0, 5), input(draw, 1, 7), device, barrier]);
+    let r = run(&b, w.clone())?;
+    assert_eq!(r.observation().returned.as_ref(), [byte(12), byte(42)]);
+    assert_eq!(r.observation().events[3].registers[&RegId(0)], byte(23));
+    for i in 0..10 {
+        let mut bad = w.clone();
+        match i {
+            0 => {
+                bad.replies[0].reply = Reply::Input {
+                    source: 3,
+                    value: Bits::from_u64(Width::B32, 5),
+                }
+            }
+            1 => {
+                bad.replies[0].reply = Reply::Input {
+                    source: 4,
+                    value: byte(5),
+                }
+            }
+            2 => bad.replies.swap(0, 1),
+            3 => bad.replies[0].key.site = Site::Term(BlockId(1)),
+            4 => bad.replies = bad.replies[..3].into(),
+            5 => bad.replies = [&bad.replies[..], &bad.replies[..1]].concat().into(),
+            6 => {
+                bad.replies[1].reply = Reply::Input {
+                    source: 3,
+                    value: byte(6),
+                }
+            }
+            7 => bad.replies[0].reply = bad.replies[2].reply.clone(),
+            8 => {
+                bad.replies[3].reply = Reply::Barrier {
+                    reason: BarrierReason::Fence,
+                    registers: Default::default(),
+                }
+            }
+            _ => {
+                bad.replies[3].reply = Reply::Barrier {
+                    reason: BarrierReason::Arch(1),
+                    registers: [(RegId(0), byte(42))].into(),
+                }
+            }
+        }
+        assert!(run(&b, bad).is_err(), "mutation {i}");
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_phase_entry_reachability_and_model_agreement_before_refutation() {
+    let b = bodies(
+        "fn @p() -> () { entry: %in:bv8 = read_reg[0,bv8]
+        %always:bv1 = eq %in,%in
+        br_if %always,live,cut
+        live: write_reg[0,bv8] 9:bv8
+        ret
+        cut: write_reg[0,bv8] 8:bv8
+        ret }",
+        &[],
+    );
+    let w = witness(&b, 1);
+    let point = ReplayPoint {
+        owner: at(0),
+        site: Site::Inst(BlockId(1), 0),
+        phase: Phase::After,
+        occurrence: 0,
+    };
+    let check = |p, model, expected| {
+        b.refute(
+            w.clone(),
+            &ReplayClaim::Equals {
+                point: Some(p),
+                probe: Probe::Register(RegId(0)),
+                expected: byte(expected),
+            },
+            &byte(model),
+            Default::default(),
+        )
+    };
+    let Answer::Refuted(c) = check(point, 9, 8) else {
+        panic!("missing concrete failure")
+    };
+    assert_eq!(c.runs().0.observation().exit, None);
+    assert_eq!(c.violation(), &Violation::Assertion);
+    for (p, value, expected) in [
+        (point, 7, 8),
+        (point, 9, 9),
+        (
+            ReplayPoint {
+                phase: Phase::Before,
+                ..point
+            },
+            9,
+            8,
+        ),
+        (
+            ReplayPoint {
+                site: Site::Inst(BlockId(2), 0),
+                ..point
+            },
+            8,
+            9,
+        ),
+        (
+            ReplayPoint {
+                occurrence: 1,
+                ..point
+            },
+            9,
+            8,
+        ),
+    ] {
+        assert!(matches!(check(p, value, expected), Answer::Inconclusive(_)));
+    }
+}
+
+#[test]
+fn missing_original_havoc_infinite_loop_and_stale_child_are_not_witnesses() {
+    assert!(matches!(
+        OriginalBodies::new(
+            at(0),
+            [],
+            observation(&domain()),
+            domain(),
+            Precondition::default()
+        ),
+        Err(Refusal::BodyMismatch)
+    ));
+    let b = bodies(MIDDLE, &[]);
+    assert_eq!(
+        run(&b, witness(&b, 0)).expect_err("missing callee"),
+        Refusal::UnresolvedTarget
+    );
+    let b = bodies(
+        MIDDLE,
+        &[(
+            8,
+            "fn @dead() -> () {entry: %x:bv8 = havoc[bv8]\n write_reg[0,bv8] %x\n ret }",
+        )],
+    );
+    assert!(run(&b, witness(&b, 0)).is_err());
+    let changed = bodies(MIDDLE, &[(8, "fn @other() -> () {entry: ret }")]);
+    assert_eq!(
+        run(&changed, witness(&b, 0)).expect_err("changed child"),
+        Refusal::BodyMismatch
+    );
+    let looping = bodies(
+        "fn @forever() -> () { entry: jump more\n more: jump more }",
+        &[],
+    );
+    let claim = ReplayClaim::Equals {
+        point: None,
+        probe: Probe::Register(RegId(0)),
+        expected: byte(2),
+    };
+    assert!(matches!(
+        looping.refute(
+            witness(&looping, 1),
+            &claim,
+            &byte(1),
+            ReplayLimits { steps: 4, depth: 1 }
+        ),
+        Answer::Inconclusive(Refusal::Budget(_))
+    ));
+}
+
+#[test]
+fn child_fault_and_unmatched_exit_never_enter_continuation() -> Result<(), Refusal> {
+    let caller = "fn @caller() -> () {entry: call 0:bv32, 4:bv64, next\n next: write_mem[bv8,le,align=1] 2:bv64, 99:bv8\n ret }";
+    for end in [
+        "indirect_jump 0:bv32, 7:bv64",
+        "write_mem[bv16,be,align=2] 3:bv64, 5:bv16\n ret",
+    ] {
+        let b = bodies(
+            caller,
+            &[(
+                4,
+                &format!(
+                    "fn @child() -> () {{entry: write_mem[bv8,le,align=1] 1:bv64, 11:bv8\n {end} }}"
+                ),
+            )],
+        );
+        let r = run(&b, witness(&b, 1))?;
+        assert_eq!(r.observation().memory, [(1, 11)].into());
+        if end.starts_with("indirect") {
+            assert_eq!(r.observation().exit, Some(Exit::Indirect(at(7))));
+        } else {
+            assert!(matches!(
+                r.observation().exit,
+                Some(Exit::Fault(Fault {
+                    address: 3,
+                    write: true,
+                    ..
+                }))
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn paired_value_and_returning_bypass_enforce_unselected_bits_and_inputs() {
+    let b = bodies(
+        "fn @pair() -> () {entry: %v:bv8 = read_reg[0,bv8]
+      %skip:bv1 = eq %v,0:bv8
+      br_if %skip,done,hit
+      hit: %draw:bv8 = read_input[3,bv8]
+        %out:bv8 = add %v,%draw
+        jump done
+      done: ret }",
+        &[],
+    );
+    let point = ReplayPoint {
+        owner: at(0),
+        site: Site::Inst(BlockId(1), 1),
+        phase: Phase::After,
+        occurrence: 0,
+    };
+    let claim = ReplayClaim::Independent {
+        point,
+        probe: Probe::Result(0),
+        varied: [(Dimension::Register(RegId(0)), byte(3))].into(),
+    };
+    let make = |v, draw| {
+        let mut w = witness(&b, v);
+        w.replies = Box::new([input(Site::Inst(BlockId(1), 0), 0, draw)]);
+        w
+    };
+    let pair = |a, c, coupling| b.refute_pair(&b, [a, c], &claim, coupling, Default::default());
+    for (other, expected) in [
+        (2, Violation::ValueDependence),
+        (0, Violation::ExecutionDependence),
+    ] {
+        let Answer::Refuted(c) = pair(make(1, 5), make(other, 5), InputCoupling::SharedStream)
+        else {
+            panic!("not reproduced")
+        };
+        assert_eq!(c.violation(), &expected);
+        assert!(c.runs().1.is_some());
+    }
+    for other in [make(0, 5), make(4, 5), make(1, 6), make(2, 6)] {
+        assert!(matches!(
+            pair(make(1, 5), other, InputCoupling::Exact),
+            Answer::Inconclusive(_)
+        ));
+    }
+    let mut changed = make(2, 5);
+    changed.initial.memory.insert(33, 7);
+    let mut specified = make(1, 5);
+    specified.initial.default_byte = Some(0);
+    assert!(matches!(
+        pair(specified, changed, InputCoupling::Exact),
+        Answer::Inconclusive(_)
+    ));
+    assert!(matches!(
+        pair(make(1, 5), make(0, 6), InputCoupling::SharedStream),
+        Answer::Inconclusive(_)
+    ));
+}
+
+#[test]
+fn paired_completion_shares_unselected_cells_and_rejects_free_immutable_drift() {
+    let d = Domain {
+        regions: vec![Region {
+            base: 42,
+            kind: RegionKind::ReadOnly,
+            bytes: vec![(0xa0, 15)],
+        }],
+        ..domain()
+    };
+    let p = ir(
+        0,
+        "fn @p(%x:bv8) -> () { entry:
+        %v:bv8 = read_mem[bv8,le,align=1] 42:bv64
+        %n:bv8 = read_reg[0,bv8]
+        %r:bv8 = add %v,%n
+        ret }",
+    );
+    let b =
+        OriginalBodies::new(at(0), [p], observation(&d), d, Default::default()).expect("closure");
+    let claim = ReplayClaim::Independent {
+        point: ReplayPoint {
+            owner: at(0),
+            site: Site::Inst(BlockId(0), 2),
+            phase: Phase::After,
+            occurrence: 0,
+        },
+        probe: Probe::Result(0),
+        varied: [(Dimension::Register(RegId(0)), byte(1))].into(),
+    };
+    let mut a = witness(&b, 0);
+    a.initial.memory.insert(42, 0xa7);
+    a.initial.params = Box::new([byte(9)]);
+    let mut c = witness(&b, 1);
+    let pair = |a, c| b.refute_pair(&b, [a, c], &claim, InputCoupling::Exact, Default::default());
+    let Answer::Refuted(counter) = pair(a.clone(), c.clone()) else {
+        panic!("shared completion")
+    };
+    let second = counter.runs().1.expect("paired").witness();
+    assert_eq!(second.initial.params, a.initial.params);
+    assert_eq!(second.initial.memory[&42], 0xa7);
+    c.initial.memory.insert(42, 0xa1);
+    assert!(matches!(
+        pair(a, c),
+        Answer::Inconclusive(Refusal::HostMismatch)
+    ));
+}
+
+#[test]
+fn relational_immutable_overlay_fault_identity_and_opaque_response() {
+    let make = |value| {
+        let d = Domain {
+            regions: vec![Region {
+                base: 8,
+                kind: RegionKind::ReadOnly,
+                bytes: vec![(value, 0)],
+            }],
+            ..domain()
+        };
+        OriginalBodies::new(at(0),[ir(0,"fn @side() -> () {entry: %x:bv8 = read_mem[bv8,le,align=1] 8:bv64\nwrite_reg[0,bv8] %x\nret }")],observation(&d),d,Precondition::default()).expect("overlay")
+    };
+    let (a, b) = (make(1), make(2));
+    let check = |a: &OriginalBodies, b: &OriginalBodies, w1, w2| {
+        a.refute_pair(
+            b,
+            [w1, w2],
+            &ReplayClaim::Equivalent(b.subject()),
+            InputCoupling::Exact,
+            Default::default(),
+        )
+    };
+    assert!(matches!(
+        check(&a, &b, witness(&a, 0), witness(&b, 0)),
+        Answer::Refuted(_)
+    ));
+    let fault = |p| {
+        bodies(
+            &format!(
+                "fn @side() -> () {{ entry: %x:bv16 = read_mem[bv16,le,align=2] {p}:bv64\nret }}"
+            ),
+            &[],
+        )
+    };
+    let (a, b) = (fault(1), fault(3));
+    assert!(matches!(
+        check(&a, &b, witness(&a, 0), witness(&b, 0)),
+        Answer::Refuted(_)
+    ));
+    let a = bodies("fn @device() -> () { entry: barrier[fence]\n ret }", &[]);
+    let response = |v| {
+        let mut w = witness(&a, 0);
+        let mut r = input(Site::Inst(BlockId(0), 0), 0, 0);
+        r.reply = Reply::Barrier {
+            reason: BarrierReason::Fence,
+            registers: [(RegId(0), byte(v))].into(),
+        };
+        w.replies = Box::new([r]);
+        w
+    };
+    assert!(matches!(
+        check(&a, &a, response(1), response(2)),
+        Answer::Inconclusive(_)
+    ));
+}
+
+#[test]
+fn completion_range_immutable_bits_and_entry_guard() -> Result<(), Refusal> {
+    let d = Domain {
+        registers: vec![(RegId(0), Width::B32, 0, u32::MAX.into())],
+        regions: vec![Region {
+            base: 42,
+            kind: RegionKind::ReadOnly,
+            bytes: vec![(0xa0, 15)],
+        }],
+        gba: false,
+        target: None,
+    };
+    let f = parse("fn @guard(%d:bv32) -> bv1 { entry: %ok:bv1 = ule 4:bv32,%d\nret %ok }")?;
+    let guard = Predicate::check(
+        Arc::new(ir_core::verified::OwnedVerifiedFunction::verify(f).expect("guard")),
+        Box::new([ValueSource::Register {
+            when: Moment::Entry,
+            reg: RegId(0),
+        }]),
+        Moment::Entry,
+        &[(RegId(0), Width::B32)].into(),
+        &[],
+    )?;
+    let p = ir(
+        0,
+        "fn @entry(%arg:bv8) -> () {entry: write_reg[0,bv32] 0:bv32\n ret }",
+    );
+    let b = OriginalBodies::new(
+        at(0),
+        [p],
+        observation(&d),
+        d,
+        Precondition {
+            conjuncts: Box::new([Requirement::Predicate(guard)]),
+        },
+    )?;
+    for divisor in [0, 3, 4, 25, u32::MAX] {
+        let mut w = witness(&b, 0);
+        w.initial
+            .registers
+            .insert(RegId(0), Bits::from_u64(Width::B32, divisor.into()));
+        if divisor < 4 {
+            assert_eq!(run(&b, w).expect_err("guard false"), Refusal::UnprovedGuard);
+            continue;
+        }
+        let result = run(&b, w.clone())?;
+        assert_eq!(result.witness().initial.params.as_ref(), [byte(0)]);
+        assert_eq!(result.witness().initial.memory[&42], 0xa0);
+        assert_eq!(result.observation().registers[&RegId(0)].low_u64(), 0);
+        w.initial.memory.insert(42, 0x90);
+        assert!(run(&b, w).is_err());
+    }
+    assert!(run(&b, witness(&b, 8)).is_err());
+    Ok(())
+}

@@ -1,0 +1,476 @@
+//! Multi-ISA tests live here so the replay kernel needs no extra lifter edges.
+use arch_common::{Abi, Lifter};
+use ir_analysis::Pc;
+use ir_core::{
+    ast::{Bits, ContextId, RegId, TrapReason, Width},
+    provenance::Address,
+};
+use ir_sat::receipt::*;
+use wire::{Domain, Region, RegionKind};
+
+fn at(context: ContextId, pc: u64) -> Address {
+    Address { context, pc }
+}
+fn word(v: u64) -> Bits {
+    Bits::from_u64(Width::B64, v)
+}
+fn bank(lifter: &impl Lifter) -> Vec<(RegId, Width, u64, u64)> {
+    (0..70)
+        .filter_map(|i| lifter.register(RegId(i)))
+        .map(|r| (r.id, r.width, 0, u64::MAX >> (64 - r.width.bits().min(64))))
+        .collect()
+}
+fn mapped(base: u64, n: usize) -> Region {
+    Region {
+        base,
+        bytes: vec![(0, 255); n],
+        kind: RegionKind::Ram,
+    }
+}
+fn closure(programs: Vec<Program>, d: Domain) -> Result<OriginalBodies, Refusal> {
+    let regs = d.registers.iter().map(|r| r.0).collect();
+    let words = d
+        .regions
+        .iter()
+        .filter(|r| matches!(r.kind, RegionKind::Ram | RegionKind::ObservedRam))
+        .map(|r| ByteSpan::absolute(r.base, r.bytes.len() as u64).expect("span"))
+        .collect();
+    let mips = programs[0].machine() == MachineKind::MipsO32N64;
+    let o = Observation {
+        registers: regs,
+        words,
+        returned: Box::new([]),
+        exits: ExitObservation::AllFinite,
+        host: HostContract {
+            address: if mips {
+                AddressRule::MipsSignExtended32
+            } else if d.gba {
+                AddressRule::GbaPhysical
+            } else {
+                AddressRule::Flat64
+            },
+            immutable_write: if mips {
+                ImmutableWrite::IgnoreCoveredBytes
+            } else {
+                ImmutableWrite::RejectContractViolation
+            },
+            fault: if mips {
+                FaultPolicy::NormalExecutions
+            } else {
+                FaultPolicy::RequireCompletion
+            },
+            stack: StackPolicy::Flat,
+            events: if mips {
+                EventPolicy::HiddenHost
+            } else {
+                EventPolicy::OrderedStores
+            },
+            memory: MemoryObservation::Selected,
+            mapping: d.key(),
+            policy_version: VERSION.memory,
+        },
+    };
+    OriginalBodies::new(programs[0].entry(), programs, o, d, Default::default())
+}
+fn run(b: &OriginalBodies, initial: InitialState) -> Result<ReplayedRun, Refusal> {
+    b.replay(
+        Witness {
+            subject: b.subject(),
+            initial,
+            replies: Box::new([]),
+        },
+        None,
+        Default::default(),
+    )
+}
+fn programs(
+    kind: MachineKind,
+    abi: &Abi<'_>,
+    lifter: &impl Lifter,
+    base: Address,
+    image: &[u8],
+    windows: &[&[u64]],
+) -> Result<Vec<Program>, String> {
+    windows
+        .iter()
+        .map(|offsets| {
+            let sites: Vec<_> = offsets
+                .iter()
+                .map(|&i| at(base.context, base.pc + i))
+                .collect();
+            Program::linked(kind, abi, lifter, base.pc, image, sites[0], &sites)
+        })
+        .collect()
+}
+const X86: u64 = 0x401000;
+const RESUME: u64 = X86 + 10;
+const TOP: u64 = 0x2008;
+const RET: u64 = 0x404040;
+fn x86(
+    kind: MachineKind,
+    callee: &[u8],
+    offsets: &[u64],
+    home: usize,
+) -> Result<(OriginalBodies, InitialState), Refusal> {
+    // lea rsp,[rsp-40]; call helper; lea rsp,[rsp+40]; ret
+    let mut image = vec![
+        0x48, 0x8d, 0x64, 0x24, 0xd8, 0xe8, 22, 0, 0, 0, 0x48, 0x8d, 0x64, 0x24, 40, 0xc3,
+    ];
+    image.resize(32, 0);
+    image.extend_from_slice(callee);
+    let abi = if kind == MachineKind::X86Win64Pe32Plus {
+        &arch_x86::WIN64
+    } else {
+        &arch_x86::SYSV
+    };
+    let bodies = programs(
+        kind,
+        abi,
+        &arch_x86::X86,
+        at(arch_x86::LONG, X86),
+        &image,
+        &[&[0, 5, 10, 15], offsets],
+    )?;
+    let d = Domain {
+        registers: bank(&arch_x86::X86),
+        regions: vec![mapped(TOP - 48, 56 + home)],
+        gba: false,
+        target: Some(Pc(0, RET)),
+    };
+    let b = closure(bodies, d)?;
+    let xmm = Bits::from_le_bytes(Width::new(128).expect("XMM"), &[0x96; 16]);
+    let mut s = InitialState {
+        registers: [
+            (arch_x86::RSP, word(TOP)),
+            (arch_x86::CF, Bits::from_u64(Width::B1, 1)),
+            (RegId(38), xmm),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    for (sp, pc) in [(TOP, RET), (TOP - 40, RESUME)] {
+        s.memory.extend(
+            pc.to_le_bytes()
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| (sp + i as u64, b)),
+        );
+    }
+    Ok((b, s))
+}
+#[test]
+fn x86_ordinary_ret_pops_once_keeps_flags_vector_and_real_home_bytes() -> Result<(), Refusal> {
+    for (kind, home) in [
+        (MachineKind::X86SysVElf64, 0),
+        (MachineKind::X86Win64Pe32Plus, 32),
+    ] {
+        let (b, s) = x86(kind, &[0xc6, 0x44, 0x24, 8, 0x55, 0xc3], &[32, 37], home)?;
+        let r = run(&b, s.clone())?;
+        let o = r.observation();
+        assert_eq!(o.exit, Some(Exit::Returned));
+        assert_eq!(o.target, Some(at(arch_x86::LONG, RET)));
+        assert_eq!(o.registers[&arch_x86::RSP], word(TOP + 8));
+        assert_eq!(o.memory[&(TOP - 40)], 0x55);
+        for reg in [arch_x86::CF, RegId(38)] {
+            assert_eq!(o.registers[&reg], s.registers[&reg]);
+        }
+    }
+    let (b, s) = x86(MachineKind::X86Win64Pe32Plus, &[0xc3], &[32], 0)?;
+    assert_eq!(
+        run(&b, s).expect_err("unmapped Win64 home"),
+        Refusal::MappingMismatch
+    );
+    assert!(
+        Program::lift(
+            MachineKind::X86Win64Pe32Plus,
+            &arch_x86::SYSV,
+            &arch_x86::X86,
+            X86,
+            &[0xc3],
+            at(arch_x86::LONG, X86)
+        )
+        .is_err()
+    );
+    Ok(())
+}
+#[test]
+fn x86_one_damaged_slot_byte_is_an_unmatched_exit_not_a_resume() -> Result<(), Refusal> {
+    for kind in [MachineKind::X86SysVElf64, MachineKind::X86Win64Pe32Plus] {
+        let (b, s) = x86(kind, &[0xc6, 0x04, 0x24, 11, 0xc3], &[32, 36], 32)?;
+        let r = run(&b, s)?;
+        assert_eq!(
+            r.observation().exit,
+            Some(Exit::Indirect(at(arch_x86::LONG, RESUME + 1)))
+        );
+        assert_eq!(r.observation().registers[&arch_x86::RSP], word(TOP - 40));
+        assert_eq!(r.observation().memory[&(TOP - 48)], 11);
+    }
+    Ok(())
+}
+#[test]
+fn x86_wrong_sp_matching_pc_ret_imm16_wrap_and_residue_refuse() -> Result<(), Refusal> {
+    for (code, offsets) in [
+        (&[0x48, 0x8d, 0x64, 0x24, 8, 0xc3][..], &[32, 37][..]),
+        (&[0xc2, 8, 0], &[32]),
+        (&[0xc2, 0, 0], &[32]),
+    ] {
+        let (b, s) = x86(MachineKind::X86SysVElf64, code, offsets, 0)?;
+        assert_eq!(run(&b, s).expect_err("not RET+8"), Refusal::AbiMismatch);
+    }
+    let (b, s) = x86(MachineKind::X86SysVElf64, &[0xc3], &[32], 0)?;
+    for sp in [TOP - 8, u64::MAX - 7, u64::MAX - 3] {
+        let mut bad = s.clone();
+        bad.registers.insert(arch_x86::RSP, word(sp));
+        assert_eq!(run(&b, bad).expect_err("invalid SP"), Refusal::AbiMismatch);
+    }
+    Ok(())
+}
+
+const GBA: u64 = 0x0800_0100;
+const RAM: u64 = 0x0200_0000;
+fn arm(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+fn gba(
+    programs: Vec<Program>,
+    target: Address,
+    regions: Vec<Region>,
+) -> Result<OriginalBodies, Refusal> {
+    closure(
+        programs,
+        Domain {
+            registers: bank(&arch_gba::Gba),
+            regions,
+            gba: true,
+            target: Some(target.into()),
+        },
+    )
+}
+fn gba_state(lr: u64) -> InitialState {
+    InitialState {
+        registers: [
+            (arch_gba::LR, Bits::from_u64(Width::B32, lr)),
+            (arch_gba::SP, Bits::from_u64(Width::B32, RAM + 32)),
+        ]
+        .into(),
+        ..Default::default()
+    }
+}
+#[test]
+fn gba_four_interworking_pairs_lr_mode_and_arm_mask() -> Result<(), Refusal> {
+    for (mode, code) in [
+        (arch_gba::THUMB, &[0x70, 0x47][..]),
+        (arch_gba::ARM, &[0x1e, 0xff, 0x2f, 0xe1]),
+    ] {
+        let p = Program::lift(
+            MachineKind::GbaAapcs,
+            &arch_gba::AAPCS,
+            &arch_gba::Gba,
+            GBA,
+            code,
+            at(mode, GBA),
+        )?;
+        for (low, expected) in [
+            (0, at(arch_gba::ARM, GBA)),
+            (1, at(arch_gba::THUMB, GBA)),
+            (2, at(arch_gba::ARM, GBA)),
+            (3, at(arch_gba::THUMB, GBA + 2)),
+        ] {
+            let b = gba(vec![p.clone()], expected, vec![])?;
+            let r = run(&b, gba_state(GBA + low))?;
+            assert_eq!(r.observation().target, Some(expected));
+            assert_eq!(r.observation().registers[&arch_gba::T].low_u64(), low & 1);
+            assert_eq!(
+                run(&b, gba_state(GBA + (low ^ 1))).expect_err("mode mismatch"),
+                Refusal::AbiMismatch
+            );
+        }
+        let wrong = gba(vec![p], at(arch_gba::ARM, GBA + 2), vec![])?;
+        assert!(run(&wrong, gba_state(GBA + 2)).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn gba_nested_bl_restores_lr_from_shared_stack_and_returns_thumb() -> Result<(), Refusal> {
+    // stmdb sp!,{r4,lr}; bl next; ldmia sp!,{r4,lr}; bx lr
+    let code = arm(&[
+        0xe92d4010, 0xeb000001, 0xe8bd4010, 0xe12fff1e, 0xe92d4010, 0xeb000001, 0xe8bd4010,
+        0xe12fff1e, 0xe3a0002a, 0xe12fff1e,
+    ]);
+    let ps = programs(
+        MachineKind::GbaAapcs,
+        &arch_gba::AAPCS,
+        &arch_gba::Gba,
+        at(arch_gba::ARM, GBA),
+        &code,
+        &[&[0, 4, 8, 12], &[16, 20, 24, 28], &[32, 36]],
+    )?;
+    let b = gba(ps, at(arch_gba::THUMB, GBA + 64), vec![mapped(RAM, 32)])?;
+    let r = run(&b, gba_state(GBA + 65))?;
+    let o = r.observation();
+    assert_eq!(o.exit, Some(Exit::Returned));
+    assert_eq!(o.registers[&RegId(0)].low_u64(), 42);
+    assert_eq!(o.registers[&arch_gba::SP].low_u64(), RAM + 32);
+    assert_eq!(o.registers[&arch_gba::LR].low_u64(), GBA + 65);
+    assert_eq!(o.memory[&(RAM + 28)], 65);
+    assert_eq!(o.memory[&(RAM + 20)], 8);
+    Ok(())
+}
+#[test]
+fn gba_physical_rom_read_and_ordered_ram_mmio_stores_exclude_gpio_and_eeprom() -> Result<(), Refusal>
+{
+    // ldr r0,[r1]; str r0,[r2]; str r0,[r3]; bx lr
+    let code = arm(&[0xe5910000, 0xe5820000, 0xe5830000, 0xe12fff1e]);
+    let ps = programs(
+        MachineKind::GbaAapcs,
+        &arch_gba::AAPCS,
+        &arch_gba::Gba,
+        at(arch_gba::ARM, GBA),
+        &code,
+        &[&[0, 4, 8, 12]],
+    )?;
+    for rom in [GBA + 64, 0x080000c4, 0x0d000000, 0x0e000000] {
+        let mut s = gba_state(GBA + 32);
+        for (reg, addr) in [(1, rom), (2, RAM + 1), (3, 0x04000000)] {
+            s.registers
+                .insert(RegId(reg), Bits::from_u64(Width::B32, addr));
+        }
+        let b = gba(
+            ps.clone(),
+            at(arch_gba::ARM, GBA + 32),
+            vec![
+                Region {
+                    kind: RegionKind::ObservedRam,
+                    ..mapped(RAM, 4)
+                },
+                Region {
+                    base: 0x04000000,
+                    kind: RegionKind::MmioWrite,
+                    bytes: vec![(0, 0); 4],
+                },
+                Region {
+                    base: rom,
+                    kind: RegionKind::ReadOnly,
+                    bytes: vec![(0x5a, 0); 4],
+                },
+            ],
+        )?;
+        if rom != GBA + 64 {
+            assert!(run(&b, s).is_err());
+            continue;
+        }
+        let r = run(&b, s)?;
+        assert_eq!(r.observation().memory[&RAM], 0x5a);
+        assert_eq!(
+            r.observation()
+                .stores
+                .iter()
+                .map(|v| (v.address, v.value.low_u64()))
+                .collect::<Vec<_>>(),
+            [(RAM + 1, 0x5a5a5a5a), (0x04000000, 0x5a5a5a5a)]
+        );
+        assert!(!r.observation().memory.contains_key(&0x04000000));
+    }
+    Ok(())
+}
+
+const MIPS: u64 = 0xffff_ffff_8000_1000;
+const SP: u64 = 0xffff_ffff_8033_b068;
+fn mips(
+    ctx: ContextId,
+    indirect: bool,
+    delay: u32,
+    ret_delay: u32,
+    target: ContextId,
+) -> Result<(OriginalBodies, InitialState), Refusal> {
+    let call = if indirect { 0x0320f809 } else { 0x0c000408 };
+    // Copy incoming ra to s0; call; restore ra; jr ra. Callee spills and
+    // reloads ra after clearing it. The caller observes the return slot's effect.
+    let words: [u32; 14] = [
+        0x03e08025, call, delay, 0x0200f825, 0x03e00008, 0x24820001, 0, 0, 0xafbf0000, 0x241f0000,
+        0x8fbf0000, 0xafa40004, 0x03e00008, ret_delay,
+    ];
+    let code: Vec<_> = words.into_iter().flat_map(u32::to_be_bytes).collect();
+    let ps = programs(
+        MachineKind::MipsO32N64,
+        &arch_mips::O32,
+        &arch_mips::Vr4300,
+        at(ctx, MIPS),
+        &code,
+        &[&[0, 4, 12, 16], &[32, 36, 40, 44, 48]],
+    )?;
+    let d = Domain {
+        registers: bank(&arch_mips::Vr4300),
+        regions: vec![mapped(SP, 16)],
+        gba: false,
+        target: Some(Pc(target.0, MIPS + 64)),
+    };
+    let mut s = InitialState {
+        registers: [
+            (RegId(29), word(SP)),
+            (RegId(31), word(MIPS + 64)),
+            (RegId(25), word(MIPS + 32)),
+            (RegId(4), word(0x12345678)),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    s.memory.insert(0x8033b06c, 0x12);
+    Ok((closure(ps, d)?, s))
+}
+#[test]
+fn o32_jal_jalr_capture_delay_slot_spill_and_sign_extended_address() -> Result<(), Refusal> {
+    for ctx in [arch_mips::MIPS, arch_mips::MIPS_FR1] {
+        for indirect in [false, true] {
+            let (b, s) = mips(
+                ctx,
+                indirect,
+                if indirect { 0x24190007 } else { 0x24040009 },
+                0x24840001,
+                ctx,
+            )?;
+            let mut long = s.clone();
+            long.memory.clear();
+            long.memory.insert(SP + 4, 0x12);
+            let r = run(&b, s)?;
+            assert_eq!(r.trace(), run(&b, long)?.trace());
+            let o = r.observation();
+            assert_eq!(o.exit, Some(Exit::Returned));
+            assert_eq!(o.target, Some(at(ctx, MIPS + 64)));
+            let data = if indirect { 0x12345678_u32 } else { 9 };
+            assert_eq!(o.registers[&RegId(2)].low_u64(), u64::from(data + 2));
+            if indirect {
+                assert_eq!(o.registers[&RegId(25)], word(7));
+            }
+            for (i, v) in [0x80, 0, 0x10, 12]
+                .into_iter()
+                .chain(data.to_be_bytes())
+                .enumerate()
+            {
+                assert_eq!(o.memory[&(SP + i as u64)], v);
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn o32_call_or_return_delay_trap_and_wrong_context_do_not_resume() -> Result<(), Refusal> {
+    let ctx = arch_mips::MIPS;
+    for (call, ret) in [(0x8fa40001, 0), (0, 0x8fa40001)] {
+        let (b, s) = mips(ctx, true, call, ret, ctx)?;
+        let r = run(&b, s)?;
+        assert_eq!(r.observation().exit, Some(Exit::Trap(TrapReason::Arch(4))));
+        assert_eq!(r.observation().registers[&RegId(2)], word(0));
+        assert_eq!(
+            r.observation().memory[&SP],
+            if call == 0 { 0x80 } else { 0 }
+        );
+    }
+    let (b, s) = mips(ctx, true, 0, 0, arch_mips::MIPS_FR1)?;
+    assert_eq!(
+        run(&b, s).expect_err("same pc, wrong context"),
+        Refusal::AbiMismatch
+    );
+    assert!(mips(ContextId(2), true, 0, 0, ctx).is_err());
+    Ok(())
+}

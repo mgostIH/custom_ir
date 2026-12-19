@@ -101,9 +101,11 @@ mod admit;
 mod evidence;
 mod host;
 mod obligation;
+mod replay;
 pub use admit::{Plan, admit, publish};
 pub use evidence::*;
 pub use host::*;
+pub use replay::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Refusal {
@@ -173,6 +175,23 @@ impl Request {
             loops: Vec::new(),
             premises: Vec::new(),
         })
+    }
+}
+fn region(r: &wire::Region) -> crate::spec::Region {
+    use crate::spec;
+    spec::Region {
+        base: r.base,
+        bytes: r
+            .bytes
+            .iter()
+            .map(|&(value, free)| spec::Byte { value, free })
+            .collect(),
+        kind: match r.kind {
+            wire::RegionKind::Ram => spec::RegionKind::Ram,
+            wire::RegionKind::ObservedRam => spec::RegionKind::ObservedRam,
+            wire::RegionKind::ReadOnly => spec::RegionKind::ReadOnly,
+            wire::RegionKind::MmioWrite => spec::RegionKind::MmioWrite,
+        },
     }
 }
 #[cfg(test)]

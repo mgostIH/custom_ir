@@ -108,17 +108,65 @@ impl ReturnBoundary {
     }
 }
 
-impl CallBoundary {
-    /// `captured` is the actual linked target (for JALR, before the delay slot).
-    pub fn from_lifted(
-        abi: &Abi<'_>,
+/// Saved before attaching the synthetic continuation consumes the lift's transfer.
+#[derive(Clone, Copy, Debug)]
+pub struct LiftedCall {
+    source: Address,
+    resume: Address,
+    transfer: Transfer,
+    boundary: ReturnBoundary,
+    profile: TargetProfile,
+}
+impl LiftedCall {
+    pub fn capture(abi: &Abi<'_>, lifted: &Lifted) -> Result<Self, &'static str> {
+        let (block, resume) = lifted.exits.call_site().ok_or("not a lifted call")?;
+        let source = lifted
+            .provenance
+            .get(&Site::Term(block))
+            .and_then(|b| b.first())
+            .ok_or("missing call provenance")?
+            .address;
+        let boundary = ReturnBoundary::from_abi(abi, resume)?;
+        let profile = match boundary {
+            ReturnBoundary::StackSlot { .. } => TargetProfile::x86_64_elf(),
+            ReturnBoundary::Link { .. } => TargetProfile::mips_o32_n64(),
+            ReturnBoundary::Interwork { .. } => TargetProfile::gba_rom(),
+            ReturnBoundary::IrReturn => return Err("not a machine call"),
+        };
+        if source.context != resume.context
+            || source.pc.checked_add(lifted.len as u64) != Some(resume.pc)
+            || profile.canonicalize_pc(source.context, source.pc).is_err()
+        {
+            return Err("invalid lifted resume");
+        }
+        Ok(Self {
+            source,
+            resume,
+            transfer: lifted.exits.transfer,
+            boundary,
+            profile,
+        })
+    }
+
+    pub fn source(self) -> Address {
+        self.source
+    }
+
+    /// The caller supplies the linked block corresponding to this exact local
+    /// transfer. `captured` comes from the interpreter, not a post-slot register.
+    pub fn bind(
+        self,
         caller: Address,
-        lifted: &Lifted,
         linked: &Function,
         at: BlockId,
         captured: Address,
-    ) -> Result<Self, &'static str> {
-        let (source, resume) = lifted.exits.call_site().ok_or("not a lifted call")?;
+    ) -> Result<CallBoundary, &'static str> {
+        self.profile
+            .canonicalize_pc(captured.context, captured.pc)
+            .map_err(|_| "invalid captured target")?;
+        self.profile
+            .canonicalize_pc(caller.context, caller.pc)
+            .map_err(|_| "invalid caller")?;
         let Some(Term::Call {
             context,
             target,
@@ -128,13 +176,14 @@ impl CallBoundary {
             return Err("not a linked call");
         };
         if continuation.block.0 as usize >= linked.blocks.len()
-            || !lifted.provenance.contains_key(&Site::Term(source))
+            || matches!(self.boundary, ReturnBoundary::Link { .. })
+                && captured.context != self.source.context
             || matches!(context, Operand::Imm(v) if v.low_u64() as u32 != captured.context.0)
             || matches!(target, Operand::Imm(v) if v.low_u64() != captured.pc)
         {
             return Err("call site or captured target mismatch");
         }
-        let machine_target = match lifted.exits.transfer {
+        let machine_target = match self.transfer {
             Transfer::DirectCall(call) if call.target == captured => {
                 call.original_target.unwrap_or(call.target)
             }
@@ -143,16 +192,32 @@ impl CallBoundary {
                 return Err("machine call mismatch");
             }
         };
-        Ok(Self {
+        self.profile
+            .canonicalize_pc(machine_target.context, machine_target.pc)
+            .map_err(|_| "invalid machine target")?;
+        Ok(CallBoundary {
             target: captured,
             machine_target,
             continuation: Continuation {
                 caller,
                 site: Site::Term(at),
-                resume,
+                resume: self.resume,
                 edge: continuation.block,
             },
-            return_boundary: ReturnBoundary::from_abi(abi, resume)?,
+            return_boundary: self.boundary,
         })
+    }
+}
+
+impl CallBoundary {
+    pub fn from_lifted(
+        abi: &Abi<'_>,
+        caller: Address,
+        lifted: &Lifted,
+        linked: &Function,
+        at: BlockId,
+        captured: Address,
+    ) -> Result<Self, &'static str> {
+        LiftedCall::capture(abi, lifted)?.bind(caller, linked, at, captured)
     }
 }
