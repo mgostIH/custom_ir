@@ -470,7 +470,7 @@ impl BoundSummaries {
         for (&entry, summary) in self.iter() {
             summary.record.check_executable_map(executable_map_sha1)?;
             let bound = summary.executable.as_ref().ok_or("receipt has no executable binding")?;
-            if bound.abi != abi_key || !std::ptr::fn_addr_eq(bound.code_pointer, abi.code_pointer) {
+            if bound.abi != abi_key || !crate::body::same_code_pointer(bound.code_pointer, abi.code_pointer, entry) {
                 return Err(format!("receipt {entry:?} was bound to a different proof ABI"));
             }
             let len = usize::try_from(summary.record.body_len).map_err(|error| error.to_string())?;
