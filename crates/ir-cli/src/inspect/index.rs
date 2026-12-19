@@ -548,6 +548,9 @@ pub(super) fn build(
     build.discover = concurrent.then_some(whole::Discoverer(&discover));
     let (mut functions, mut profile, mut products) = whole::build_exporting(&roots, abi, readonly, limits, build, &discover)?;
     for f in &mut functions {
+        if let Some(LoadedExecutable::Elf(elf)) = decode_admission.executable {
+            f.linkage_stub = elf.linkage_stub(f.entry.1);
+        }
         if let Some(name) = roots
             .get(&f.entry.into())
             .or_else(|| names.get(&f.entry.into()))

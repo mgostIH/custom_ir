@@ -134,8 +134,12 @@ pub(super) fn reload_uncached(
 ) -> Result<(Function, Option<Provenance>), String> {
     let mut found = load(entry).map_err(|e| format!("reloading {}: {e}", address(entry)))?;
     let Some(f) = found.functions.remove(&entry) else {
-        item.wire.diagnostics.extend(found.diagnostics.into_iter()
-            .filter(|d| d.function == entry && d.kind != DiagnosticKind::MxcsrControlGuard).map(diagnostic_message));
+        for d in found.diagnostics.into_iter().filter(|d| d.function == entry && d.kind != DiagnosticKind::MxcsrControlGuard) {
+            if d.kind == DiagnosticKind::IndirectAnalysisLimit {
+                item.wire.indirect_analysis_limits.push(d.source.into());
+            }
+            item.wire.diagnostics.push(diagnostic_message(d));
+        }
         return Err(format!("missing reloaded body at {}", address(entry)));
     };
     if found.static_only_reads != item.static_only_reads
@@ -422,6 +426,8 @@ impl Context<'_, '_, '_, '_> {
                         summary.preserved.clear();
                     }
                     summary.diagnostics.append(&mut item.wire.diagnostics);
+                    summary.indirect_analysis_limits.append(&mut item.wire.indirect_analysis_limits);
+                    summary.linkage_stub = item.wire.linkage_stub;
                     item.wire = summary;
                     let preserves_entry_vptr = |block| {
                         let Some(&target) = analysis.calls.get(&(a, block)).and_then(|call| call.target.as_ref()) else { return false };

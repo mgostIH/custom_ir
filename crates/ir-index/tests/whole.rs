@@ -552,8 +552,8 @@ fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), S
     let callee = summary(&index, CALLEE);
     assert!(!caller.local_unresolved, "{caller:?}");
     assert_eq!(caller.inputs, [1]); // the callee really takes r0, not every ABI argument
-    assert!(caller.input_types[&1].is_pointer, "{caller:?}");
-    assert!(caller.shapes.iter().any(|s| s.contains("+4")), "{caller:?}");
+    assert!(caller.input_types[&1].is_pointer(), "{caller:?}");
+    assert!(caller.shapes.iter().enumerate().any(|(i, s)| s.display(ir_index::ShapeRef(i as u32)).to_string().contains("+4")), "{caller:?}");
     assert!(caller.effects.read_input);
     assert!(!caller.effects.unknown_read, "{caller:?}");
     assert!(caller.accesses.is_empty()); // inherited type evidence is not a caller observation

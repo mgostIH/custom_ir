@@ -18,7 +18,7 @@ use super::sha256::{DigestReader, digest, digest_parts};
 use crate::query::{QueryOptions, dependencies::Graph};
 use crate::{CURRENT_SCHEMA_VERSION, FunctionSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
-const MAGIC: [u8; 8] = *b"IRQIDX\x0b\0";
+const MAGIC: [u8; 8] = *b"IRQIDX\x0c\0";
 pub(super) const PREFIX_LEN: u64 = 8 + 4 + 8 + 32 + 32;
 const ROW_ENTRY_LEN: usize = 8 + 32;
 const MAX_DIRECTORY_BYTES: usize = 256 << 20;
@@ -725,9 +725,15 @@ mod tests {
                     f.param_fields.insert(0, other);
                 }
                 9..=11 => {
-                    f.input_types.insert(0, crate::PortType { display: "ptr -> S0".into(), is_pointer: true,
-                        shape: Some(crate::ShapeRef(0)), plain_shape: true, ..Default::default() });
-                    f.shapes = vec!["S0 { +0 bv32 W:ptr; }".into()];
+                    f.input_types.insert(0, crate::PortType { scalar: crate::PortScalar::Pointer,
+                        shape: Some(crate::ShapeRef(0)), ..Default::default() });
+                    f.shapes = vec![crate::Shape {
+                        fields: vec![crate::ShapeFieldGroup::Field(crate::ShapeField {
+                            offset: 0, width: 32, reads: Vec::new(),
+                            writes: vec![crate::PortType { scalar: crate::PortScalar::Pointer, ..Default::default() }],
+                        })],
+                        ..Default::default()
+                    }];
                     f.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
                         register: 0, table: 0x5000, writer: f.entry, store: f.entry, returned: false,
                         offset: 0, stack_frame: false, open_call_preservation: false,

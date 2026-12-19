@@ -238,7 +238,7 @@ component_fields! {
         field_deps_truncated, field_payload_incomplete, inputs, direct_inputs, direct_inputs_incomplete, outputs,
         preserved, must_write_regs, input_types, output_types, machine_returns, machine_return_sites, call_facts,
         local_unresolved, failure, accesses, param_fields, param_fields_truncated, delegated_accesses, unlisted,
-        effects_mode, delegation_truncated, shapes, shape_reads, effects, unknown_causes, unknown_sites, returns, returns_mode,
+        effects_mode, delegation_truncated, shapes, indirect_analysis_limits, linkage_stub, effects, unknown_causes, unknown_sites, returns, returns_mode,
         unmodeled, unmodeled_here, mxcsr_guard_sites, return_origins, regular_accesses, return_remainders,
         remainder_uses, out_writes, linked_initializers, declared, proved_receipt, linked_library, partial_types,
         data_refs, data_refs_truncated, call_args_truncated;

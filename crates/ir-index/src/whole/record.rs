@@ -12,7 +12,7 @@ use ir_core::{
 
 use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{CauseSites, Effects, GroundedAccess, Link, MemoryRegion, Place, RegionBase, RegionEffects, RelativePlaces, SlotBase, Truncation, UnknownCause}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use ir_analysis::globals::Accesses;
-use crate::{Access, AccessIndexKind, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, PortType, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, ShapeRead, ShapeReadTarget, ShapeRef, VIA_CALL_TRUNCATED, display::DecimalArithmetic};
+use crate::{Access, AccessIndexKind, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, PortScalar, PortTransferUse, PortType, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, Shape, ShapeField, ShapeFieldGroup, ShapeRef, ShapeRegion, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
 fn pop_bx(abi: &Abi<'_>, inst: &ir_core::provenance::SourceInst, sites: &Provenance) -> bool {
@@ -451,119 +451,115 @@ impl Schemas<'_, '_> {
 
     fn ty(&mut self, node: Node) -> PortType {
         let Some(scalar) = self.layout.scalar(node) else {
-            return PortType { display: "unknown".into(), ..PortType::default() };
+            return PortType::default();
         };
-        let bits = |prefix: &str, unknown: &str| scalar.width
-            .map_or_else(|| unknown.into(), |width| format!("{prefix}{}", width.bits()));
-        let mut ty = match scalar.kind {
-            ScalarKind::Unknown => bits("bits", "unknown"),
-            ScalarKind::Integer => bits("bits", "integer"),
-            ScalarKind::Signed => bits("s", "signed"),
-            ScalarKind::Unsigned => bits("u", "unsigned"),
-            ScalarKind::Pointer => "ptr".into(),
-            ScalarKind::CodePointer => "code".into(),
-            ScalarKind::Float32 => "f32".into(),
-            ScalarKind::Float64 => "f64".into(),
-            ScalarKind::Boolean => "bool".into(),
-            ScalarKind::Conflict => {
-                let mut text = String::from("conflict(");
-                for (i, tag) in scalar.conflicts().enumerate() {
-                    if i != 0 { text.push('|'); }
-                    let _ = write!(text, "{tag:?}");
-                }
-                text.push(')');
-                text
+        let port_scalar = match scalar.kind {
+            ScalarKind::Unknown => PortScalar::Unknown,
+            ScalarKind::Integer => PortScalar::Integer,
+            ScalarKind::Signed => PortScalar::Signed,
+            ScalarKind::Unsigned => PortScalar::Unsigned,
+            ScalarKind::Pointer => PortScalar::Pointer,
+            ScalarKind::CodePointer => PortScalar::CodePointer,
+            ScalarKind::Float32 => PortScalar::Float32,
+            ScalarKind::Float64 => PortScalar::Float64,
+            ScalarKind::Boolean => PortScalar::Boolean,
+            ScalarKind::Conflict => PortScalar::Conflict(scalar.conflicts().collect()),
+        };
+        let width = match scalar.kind {
+            ScalarKind::Unknown | ScalarKind::Integer | ScalarKind::Signed | ScalarKind::Unsigned => {
+                scalar.width.map(Width::bits)
             }
+            ScalarKind::Pointer | ScalarKind::CodePointer | ScalarKind::Float32
+            | ScalarKind::Float64 | ScalarKind::Boolean | ScalarKind::Conflict => None,
         };
-        self.layout.write_transfer_uses(&mut ty, node);
-        let (shape, offset) = if let Some(view) = self.layout.interior_view(node) {
-            let shape = self.name(view.root);
-            let _ = write!(ty, " -> {shape}{:+}", view.offset);
-            (Some(shape), Some(view.offset))
-        } else if let Some(shape) = self.layout.shape(node) {
-            let shape = self.name(shape.id);
-            let _ = write!(ty, " -> {shape}");
-            (Some(shape), None)
-        } else {
-            (None, None)
-        };
-        let is_code = scalar.kind == ScalarKind::CodePointer;
+        let mut transfer_uses = Vec::new();
         let mut local_transfers = Vec::new();
+        let is_code = scalar.kind == ScalarKind::CodePointer;
+        for (origin, usage) in self.layout.transfer_uses(node) {
+            transfer_uses.push(PortTransferUse { origin: *origin, usage: usage.clone() });
+            if is_code && let Some(pc) = local_transfer_source(self.entry, origin) {
+                local_transfers.push(pc);
+            }
+        }
+        transfer_uses.sort();
+        transfer_uses.dedup();
         if is_code {
-            local_transfers.extend(self.layout.transfer_uses(node).filter_map(|(origin, _)| local_transfer_source(self.entry, origin)));
             local_transfers.sort_unstable();
             local_transfers.dedup();
         }
-        PortType { display: ty, is_pointer: scalar.kind == ScalarKind::Pointer, is_code, shape,
-            plain_shape: shape.is_some() && offset.is_none(), offset, local_transfers }
+        let (shape, offset) = if let Some(view) = self.layout.interior_view(node) {
+            (Some(self.name(view.root)), Some(view.offset))
+        } else if let Some(shape) = self.layout.shape(node) {
+            (Some(self.name(shape.id)), None)
+        } else {
+            (None, None)
+        };
+        PortType { scalar: port_scalar, width, shape, offset, local_transfers, transfer_uses }
     }
 
-    fn read(root: ShapeRef, offset: i64, stride: Option<i64>, written: bool, ty: PortType) -> Option<ShapeRead> {
-        if !ty.local_transfers.is_empty() {
-            return Some(ShapeRead { root, offset, stride, written, target: ShapeReadTarget::Transfer(ty.local_transfers) });
-        }
-        let target = ty.plain_shape_ref().filter(|_| ty.is_pointer)?;
-        Some(ShapeRead { root, offset, stride, written: false, target: ShapeReadTarget::Shape(target) })
+    fn field(&mut self, field: &LayoutField) -> Option<ShapeField> {
+        let mut reads = BTreeSet::new();
+        let mut writes = BTreeSet::new();
+        for &node in field.reads.keys() { reads.insert(self.ty(node)); }
+        for &node in field.writes.keys() { writes.insert(self.ty(node)); }
+        if reads.is_empty() && writes.is_empty() { return None; }
+        Some(ShapeField {
+            offset: field.offset,
+            width: field.width.bits(),
+            reads: reads.into_iter().collect(),
+            writes: writes.into_iter().collect(),
+        })
     }
 
-    fn field(&mut self, root: ShapeRef, text: &mut String, field: &LayoutField, reads: &mut Vec<ShapeRead>) {
-        for (dir, payloads) in [("R", &field.reads), ("W", &field.writes)] {
-            if payloads.is_empty() { continue; }
-            let mut types = BTreeSet::new();
-            for &node in payloads.keys() { types.insert(self.ty(node)); }
-            let _ = write!(text, " {:+} {} {dir}:", field.offset, field.width);
-            for (i, ty) in types.into_iter().enumerate() {
-                if i != 0 { text.push('|'); }
-                text.push_str(ty.as_str());
-                if dir == "R" {
-                    reads.extend(Self::read(root, field.offset, None, !field.writes.is_empty(), ty));
-                }
-            }
-            text.push(';');
-        }
-    }
-
-    fn finish(mut self) -> (Vec<String>, Vec<ShapeRead>) {
+    fn finish(mut self) -> Vec<Shape> {
         let mut shapes = Vec::new();
-        let mut reads = Vec::new();
         while let Some(&next) = self.pending.get(shapes.len()) {
             let shape = self.layout.shape_by_id(next).expect("referenced shape");
-            let root = self.names[&next];
-            let recursive = if shape.recursive { " recursive" } else { "" };
-            let mut text = format!("{root}{recursive} {{");
+            let mut fields = Vec::new();
             for group in &shape.fields {
                 match group {
-                    FieldGroup::Field(field) => self.field(root, &mut text, field, &mut reads),
-                    FieldGroup::Overlap { bytes, fields } => {
-                        let _ = write!(text, " overlap [{:+}..{:+}) {{", bytes.start, bytes.end);
-                        for field in fields { self.field(root, &mut text, field, &mut reads); }
-                        text.push_str(" }");
+                    FieldGroup::Field(field) => {
+                        if let Some(f) = self.field(field) {
+                            fields.push(ShapeFieldGroup::Field(f));
+                        }
+                    }
+                    FieldGroup::Overlap { bytes, fields: nested } => {
+                        let group_fields: Vec<_> = nested.iter().filter_map(|f| self.field(f)).collect();
+                        if !group_fields.is_empty() {
+                            fields.push(ShapeFieldGroup::Overlap {
+                                start: bytes.start,
+                                end: bytes.end,
+                                fields: group_fields,
+                            });
+                        }
                     }
                 }
             }
-            let mut indexed = BTreeSet::new();
+            let mut regions = BTreeSet::new();
             for &i in &shape.regions {
                 let region = &self.layout.regions()[i];
                 for access in &region.accesses {
-                    let dir = if access.field.access == AccessKind::Load { 'R' } else { 'W' };
+                    let write = access.field.access != AccessKind::Load;
                     let ty = self.ty(access.payload);
-                    let mut row = format!(" stride {:+}*{} {:+} {} {dir}:{ty} [{}]",
-                        region.key.stride, AccessIndexKind::from(region.key.index_kind).as_str(), access.field.offset,
-                        access.field.width, DecimalArithmetic(access.arithmetic));
-                    if let Some((lo, hi)) = access.index_bound {
-                        let _ = write!(row, " [{lo}..{hi}]");
-                    }
-                    row.push(';');
-                    if indexed.insert(row) && dir == 'R' {
-                        reads.extend(Self::read(root, access.field.offset, Some(region.key.stride), false, ty));
-                    }
+                    regions.insert(ShapeRegion {
+                        stride: region.key.stride,
+                        index_kind: AccessIndexKind::from(region.key.index_kind),
+                        offset: access.field.offset,
+                        width: access.field.width.bits(),
+                        write,
+                        arithmetic: access.arithmetic,
+                        index_bound: access.index_bound,
+                        ty,
+                    });
                 }
             }
-            for row in indexed { text.push_str(&row); }
-            text.push_str(" }");
-            shapes.push(text);
+            shapes.push(Shape {
+                recursive: shape.recursive,
+                fields,
+                regions: regions.into_iter().collect(),
+            });
         }
-        (shapes, reads)
+        shapes
     }
 }
 
@@ -668,10 +664,10 @@ pub(super) fn summarize(
         }
         match Layout::from_roots(analysis, &roots) {
             Ok(layout) => (layout, None),
-            Err(error) if error.starts_with("inherited layout expansion exceeds the ") && error.ends_with(" row budget") => {
-                (Layout::without_types(analysis), Some(error))
+            Err(error @ ir_analysis::layout::LayoutError::BudgetExceeded { .. }) => {
+                (Layout::without_types(analysis), Some(error.to_string()))
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.to_string()),
         }
     };
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -790,7 +786,7 @@ pub(super) fn summarize(
         inputs.sort_unstable();
         let (param_fields, param_fields_truncated) = fields::collect(f, region, entry, abi, &inputs,
             |site| payload_hint(fs, analysis, &layout, entry, site));
-        let (shapes, shape_reads) = schemas.finish();
+        let shapes = schemas.finish();
         records.insert(entry, FunctionSummary {
             entry: entry.into(),
             blocks: count(f.blocks.len()),
@@ -812,7 +808,6 @@ pub(super) fn summarize(
             machine_returns: count(frame.machine_returns.len()),
             machine_return_sites,
             shapes,
-            shape_reads,
             delegation_truncated,
             partial_types: layout_budget.is_some(),
             diagnostics,

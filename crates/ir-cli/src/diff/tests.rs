@@ -518,13 +518,21 @@ fn diff_rejects_an_old_index() {
 fn type_signature_changes_are_totaled_without_inflating_changed_functions() {
     let left = image('a', vec![function("alpha", 1, 0x10), function("beta", 1, 0x20), function("failed", 1, 0x30)]);
     let mut right = left.clone();
-    right.functions[0].shapes = vec!["S0 { +0 bv32 R }".into()];
-    let port = ir_index::PortType { display: "ptr -> S0".into(), is_pointer: true,
-        shape: Some(ir_index::ShapeRef(0)), plain_shape: true, ..Default::default() };
+    let shape_with = |offset, width, write| ir_index::Shape {
+        fields: vec![ir_index::ShapeFieldGroup::Field(ir_index::ShapeField {
+            offset, width,
+            reads: if write { Vec::new() } else { vec![ir_index::PortType::default()] },
+            writes: if write { vec![ir_index::PortType::default()] } else { Vec::new() },
+        })],
+        ..Default::default()
+    };
+    right.functions[0].shapes = vec![shape_with(0, 32, false)];
+    let port = ir_index::PortType { scalar: ir_index::PortScalar::Pointer,
+        shape: Some(ir_index::ShapeRef(0)), ..Default::default() };
     right.functions[0].input_types.insert(0, port.clone());
-    right.functions[1].shapes = vec!["S0 { +4 bv64 W }".into()];
+    right.functions[1].shapes = vec![shape_with(4, 64, true)];
     right.functions[1].output_types.insert(0, port);
-    right.functions[2].shapes = vec!["ignored".into()];
+    right.functions[2].shapes = vec![ir_index::Shape::default()];
     let mut left_with_fail = left;
     left_with_fail.functions[2].failure = Some("budget".into());
     right.functions[2].failure = Some("budget".into());

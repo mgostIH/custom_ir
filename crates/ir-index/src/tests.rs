@@ -871,7 +871,7 @@ fn selector_breakdown_reports_callee_constants_without_assigning_to_sites() -> R
     index.functions[0].caller_arguments.push(arg(3, vec![99]));
     index.functions[1].caller_arguments = vec![arg(1, vec![2, 5]), arg(2, vec![77])];
     index.functions[1].inputs.push(2);
-    index.functions[1].input_types.insert(2, PortType { display: "ptr".into(), is_pointer: true, ..Default::default() });
+    index.functions[1].input_types.insert(2, PortType { scalar: PortScalar::Pointer, ..Default::default() });
     index.functions[2].caller_arguments.push(arg(0, vec![88]));
     for option in ["--global-struct", "--who-touches"] {
         let base = query(&index, option, Some("Pointer"))?;
@@ -1006,9 +1006,15 @@ fn only_the_current_schema_reads() -> Result<(), String> {
 fn typed_port_shape_references_must_stay_inside_the_row() -> Result<(), String> {
     let mut index = make_index();
     let mut row = function(Pc(1, 0x100), "shaped", vec![]);
-    let ty = PortType { display: "ptr -> S0-8".into(), is_pointer: true,
+    let ty = PortType { scalar: PortScalar::Pointer,
         shape: Some(ShapeRef(0)), offset: Some(-8), ..Default::default() };
-    row.shapes = vec!["S0 { +8 bv32 R:bits32; }".into()];
+    row.shapes = vec![Shape {
+        fields: vec![ShapeFieldGroup::Field(ShapeField {
+            offset: 8, width: 32, writes: Vec::new(),
+            reads: vec![PortType { scalar: PortScalar::Unknown, width: Some(32), ..Default::default() }],
+        })],
+        ..Default::default()
+    }];
     row.inputs.push(0);
     row.outputs.push(0);
     row.input_types.insert(0, ty.clone());
@@ -1027,7 +1033,7 @@ fn typed_port_shape_references_must_stay_inside_the_row() -> Result<(), String> 
 #[test]
 fn persisted_port_types_require_the_corresponding_inventory() -> Result<(), String> {
     let mut index = make_index();
-    let port = PortType { display: "bits32".into(), ..Default::default() };
+    let port = PortType { scalar: PortScalar::Unknown, width: Some(32), ..Default::default() };
     index.functions.push(FunctionSummary {
         inputs: vec![0, 1], outputs: vec![0, 2],
         input_types: [(0, port.clone())].into(), output_types: [(0, port)].into(),
@@ -1045,24 +1051,28 @@ fn persisted_port_types_require_the_corresponding_inventory() -> Result<(), Stri
 
 #[test]
 fn port_types_reject_contradictory_shape_coordinates() -> Result<(), String> {
-    let mut row = FunctionSummary { shapes: vec!["S0 { +8 bv32 R:bits32; }".into()], inputs: vec![0], outputs: vec![0],
-        ..Default::default() };
-    let conflict = PortType { display: "conflict(Pointer|Signed) -> S0".into(),
-        shape: Some(ShapeRef(0)), plain_shape: true, ..Default::default() };
+    let mut row = FunctionSummary {
+        shapes: vec![Shape {
+            fields: vec![ShapeFieldGroup::Field(ShapeField {
+                offset: 8, width: 32, writes: Vec::new(),
+                reads: vec![PortType { scalar: PortScalar::Unknown, width: Some(32), ..Default::default() }],
+            })],
+            ..Default::default()
+        }],
+        inputs: vec![0], outputs: vec![0], ..Default::default()
+    };
+    let conflict = PortType { scalar: PortScalar::Conflict(vec![ir_analysis::Tag::Signed, ir_analysis::Tag::Pointer]),
+        shape: Some(ShapeRef(0)), ..Default::default() };
     row.input_types.insert(0, conflict);
     row.validate_types()?;
 
     let shape = Some(ShapeRef(0));
     for (case, ty) in [
-        ("code shape", PortType { shape, plain_shape: true, is_code: true, ..Default::default() }),
-        ("code plain marker", PortType { plain_shape: true, is_code: true, ..Default::default() }),
-        ("code interior", PortType { shape, offset: Some(8), is_code: true, ..Default::default() }),
-        ("missing root", PortType { offset: Some(8), is_pointer: true, ..Default::default() }),
+        ("code shape", PortType { shape, scalar: PortScalar::CodePointer, ..Default::default() }),
+        ("code interior", PortType { shape, offset: Some(8), scalar: PortScalar::CodePointer, ..Default::default() }),
+        ("missing root", PortType { offset: Some(8), scalar: PortScalar::Pointer, ..Default::default() }),
         ("non-pointer interior", PortType { shape, offset: Some(8), ..Default::default() }),
-        ("zero offset", PortType { shape, offset: Some(0), is_pointer: true, ..Default::default() }),
-        ("plain interior", PortType { shape, offset: Some(8), plain_shape: true, is_pointer: true, ..Default::default() }),
-        ("plain without root", PortType { plain_shape: true, ..Default::default() }),
-        ("root without plain marker", PortType { shape, ..Default::default() }),
+        ("zero offset", PortType { shape, offset: Some(0), scalar: PortScalar::Pointer, ..Default::default() }),
     ] {
         row.output_types.insert(0, ty);
         assert!(row.validate_types().expect_err(case).contains("invalid port type"), "{case}");
@@ -1725,7 +1735,7 @@ fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
         entry, name: "RegisterNames".into(), inputs: vec![4, 5, 6, 13],
         outputs: vec![2, 15, 16, 17, 18, 19, 20], preserved: vec![13],
         must_write_regs: vec![15, 17], input_types: BTreeMap::from([(13, PortType {
-            display: "ptr".into(), is_pointer: true, ..Default::default() })]),
+            scalar: PortScalar::Pointer, ..Default::default() })]),
         calls: vec![CallEdge { target: entry, kind: EdgeKind::Direct, source: entry, reads: Some(vec![2, 15]), location: None, args: Vec::new() }],
         ..FunctionSummary::default()
     });
@@ -2065,7 +2075,7 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
     }
     index.functions[0].inputs = vec![0];
     index.functions[0].input_types = BTreeMap::from([(0, PortType {
-        display: "ptr(Shape#0)".into(), is_pointer: true, ..Default::default() })]);
+        scalar: PortScalar::Pointer, ..Default::default() })]);
     index.functions[0].preserved = vec![4];
     index.functions[0].effects.unknown_write = true;
     index.functions[0].calls[0].reads = Some(vec![0]);
@@ -2084,7 +2094,7 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
     let caller = query(&cold, "--function", Some("Caller"))?;
     for line in [
         "Function Caller@0x100/ctx0 [analyzed, calls 1, unknown-write]",
-        "inputs [r0] {r0: ptr(Shape#0)}", "preserved [r4]; must-write []", "effects: unknown-write",
+        "inputs [r0] {r0: ptr}", "preserved [r4]; must-write []", "effects: unknown-write",
         "local accesses (2):", "R pointer-cell 0x500 (Pointer+0x0):bv32 +0x2 bv16 @0x104/ctx0",
         "R global 0x902 (sRelayState+0x2) bv16",
         "delegated accesses (via_call; callee sites, not local operations) (5):",
@@ -2536,7 +2546,7 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
     let mut index = make_index();
     index.functions.push(FunctionSummary {
         inputs: vec![0, 1], returns: vec![fact(0, 0, 3)], returns_mode: Some(true), unknown_callers: true,
-        input_types: BTreeMap::from([(0, PortType { display: "ptr".into(), is_pointer: true, ..Default::default() })]),
+        input_types: BTreeMap::from([(0, PortType { scalar: PortScalar::Pointer, ..Default::default() })]),
         caller_arguments: vec![
             CallerArgument {
                 register: 0, sites: 4, value: None, constants: vec![0x0300_0000], constants_truncated: false, nonconstant_sites: 3,

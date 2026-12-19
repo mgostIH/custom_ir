@@ -89,7 +89,7 @@ fn table() -> Vec<u8> { ARMS.into_iter().flat_map(u32::to_le_bytes).collect() }
 
 
 fn field(summary: &FunctionSummary, offset: usize) -> bool {
-    summary.shapes.iter().any(|shape| shape.contains(&format!("+{offset} ")))
+    summary.shapes.iter().enumerate().any(|(i, shape)| shape.display(ir_index::ShapeRef(i as u32)).to_string().contains(&format!("+{offset} ")))
 }
 
 #[test]

@@ -741,28 +741,67 @@ impl FunctionSummary {
             return Err(format!("output type outside the output inventory in {}", self.entry));
         }
         let in_bounds = |shape: ShapeRef| (shape.0 as usize) < self.shapes.len();
-        for port in self.input_types.values().chain(self.output_types.values()) {
+        let validate_port = |port: &PortType| -> Result<(), String> {
             if port.shape.is_some_and(|shape| !in_bounds(shape)) {
                 return Err(format!("out-of-bounds port shape reference in {}", self.entry));
             }
             let has_shape = port.shape.is_some();
-            if port.plain_shape != (has_shape && port.offset.is_none())
-                || port.offset.is_some_and(|offset| !has_shape || !port.is_pointer || offset == 0)
-                || port.is_code && (port.is_pointer || has_shape)
-                || !port.is_code && !port.local_transfers.is_empty()
+            if port.offset.is_some_and(|offset| !has_shape || !port.is_pointer() || offset == 0)
+                || port.is_code() && (port.is_pointer() || has_shape)
+                || !port.is_code() && !port.local_transfers.is_empty()
                 || !port.local_transfers.is_sorted_by(|a, b| a < b)
+                || !port.transfer_uses.is_sorted_by(|a, b| a < b)
             {
                 return Err(format!("invalid port type in {}", self.entry));
             }
+            if let PortScalar::Conflict(tags) = &port.scalar
+                && (tags.is_empty() || !tags.is_sorted_by(|a, b| a < b))
+            {
+                return Err(format!("invalid conflict port scalar in {}", self.entry));
+            }
+            Ok(())
+        };
+        for port in self.input_types.values().chain(self.output_types.values()) {
+            validate_port(port)?;
         }
-        if !self.shape_reads.is_sorted_by_key(|read| read.root) || self.shape_reads.iter().any(|read| {
-            !in_bounds(read.root) || read.stride == Some(0) || read.written && read.stride.is_some()
-                || match &read.target {
-                    ShapeReadTarget::Shape(target) => !in_bounds(*target) || read.written,
-                    ShapeReadTarget::Transfer(sites) => sites.is_empty() || !sites.is_sorted_by(|a, b| a < b),
+        let validate_field = |field: &ShapeField| -> Result<(), String> {
+            if field.width == 0 {
+                return Err(format!("zero-width shape field in {}", self.entry));
+            }
+            for port in field.reads.iter().chain(&field.writes) {
+                validate_port(port)?;
+            }
+            Ok(())
+        };
+        for shape in &self.shapes {
+            for group in &shape.fields {
+                match group {
+                    ShapeFieldGroup::Field(field) => validate_field(field)?,
+                    ShapeFieldGroup::Overlap { start, end, fields } => {
+                        if start >= end {
+                            return Err(format!("invalid shape overlap bounds in {}", self.entry));
+                        }
+                        for field in fields {
+                            validate_field(field)?;
+                        }
+                    }
                 }
-        }) {
-            return Err(format!("invalid shape read in {}", self.entry));
+            }
+            if !shape.regions.is_sorted_by(|a, b| a < b) {
+                return Err(format!("unsorted or duplicate shape regions in {}", self.entry));
+            }
+            for region in &shape.regions {
+                if region.stride == 0 || region.width == 0 {
+                    return Err(format!("invalid shape region geometry in {}", self.entry));
+                }
+                if let Some((lo, hi)) = region.index_bound && lo > hi {
+                    return Err(format!("invalid shape region index bound in {}", self.entry));
+                }
+                validate_port(&region.ty)?;
+            }
+        }
+        if !self.indirect_analysis_limits.is_sorted_by(|a, b| a < b) {
+            return Err(format!("unsorted or duplicate indirect analysis limits in {}", self.entry));
         }
         Ok(())
     }

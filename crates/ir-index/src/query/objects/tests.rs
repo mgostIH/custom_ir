@@ -365,9 +365,15 @@ fn vptr_is_storage_not_adjustment_and_slot_ordinals_survive() -> Result<(), Stri
     let mut ctor = function(0x200, "Ctor");
     ctor.receiver_stamps.push(Stamp { register: 0, offset: 8, writer: ctor.entry, store: pc(0x208), table: 0x7000,
         returned: false, stack_frame: false, open_call_preservation: false });
-    ctor.input_types.insert(0, crate::PortType { display: "ptr -> S0".into(), is_pointer: true,
-        shape: Some(crate::ShapeRef(0)), plain_shape: true, ..Default::default() });
-    ctor.shapes = vec!["S0 { +8 bv32 W:ptr; }".into()];
+    ctor.input_types.insert(0, crate::PortType { scalar: crate::PortScalar::Pointer,
+        shape: Some(crate::ShapeRef(0)), ..Default::default() });
+    ctor.shapes = vec![crate::Shape {
+        fields: vec![crate::ShapeFieldGroup::Field(crate::ShapeField {
+            offset: 8, width: 32, reads: Vec::new(),
+            writes: vec![crate::PortType { scalar: crate::PortScalar::Pointer, ..Default::default() }],
+        })],
+        ..Default::default()
+    }];
     let mut method = function(0x100, "Method");
     method.method_slots.push((0x7000, 3));
     method.param_fields.push(field(0, 4));

@@ -607,13 +607,13 @@ fn summary_schema_contains_only_interface_reachable_shapes() -> Result<(), Strin
     assert_eq!(a.shapes, b.shapes);
     assert_eq!(a.input_types[&0].plain_shape_ref(), Some(ShapeRef(0)));
     assert_eq!(a.output_types[&0].plain_shape_ref(), Some(ShapeRef(1)));
-    assert_eq!(a.input_types[&0].as_str(), "ptr -> S0");
-    assert_eq!(a.output_types[&0].as_str(), "ptr -> S1");
+    assert_eq!(a.input_types[&0].to_string(), "ptr -> S0");
+    assert_eq!(a.output_types[&0].to_string(), "ptr -> S1");
     assert_eq!(a.shapes.len(), 2);
-    assert!(a.shapes[0].contains("+4 bv32 R:ptr -> S1"));
-    assert!(a.shape_reads.iter().any(|read| read.root == ShapeRef(0) && read.offset == 4
-        && read.target == ShapeReadTarget::Shape(ShapeRef(1))));
-    assert!(a.shapes[1].contains("+8 bv8 R:"));
+    assert!(a.shapes[0].display(ShapeRef(0)).to_string().contains("+4 bv32 R:ptr -> S1"));
+    assert!(a.shape_reads().iter().any(|read| read.root == ShapeRef(0) && read.offset == 4
+        && read.target == crate::ShapeReadTarget::Shape(ShapeRef(1))));
+    assert!(a.shapes[1].display(ShapeRef(1)).to_string().contains("+8 bv8 R:"));
     assert!(a.accesses.is_empty(), "parameter reads and the stack slot are not globals");
     let json = serde_json::to_string(a).map_err(|e| e.to_string())?;
     for internal in ["scoped", "web#", "Shape#", "%", "Node(", "value_id"] {
@@ -644,8 +644,8 @@ fn recursive_register_pointee_uses_a_back_reference() -> Result<(), String> {
     let records = summarize(&fs, &sources, &analysis, &region, &AAPCS, true)?;
     let record = &records[&entry];
     assert_eq!(record.input_types[&0].plain_shape_ref(), Some(ShapeRef(0)));
-    assert_eq!(record.input_types[&0].as_str(), "ptr -> S0");
-    assert_eq!(record.shapes, ["S0 recursive { +0 bv32 R:ptr -> S0; }"]);
+    assert_eq!(record.input_types[&0].to_string(), "ptr -> S0");
+    assert_eq!(record.shapes[0].display(ShapeRef(0)).to_string(), "S0 recursive { +0 bv32 R:ptr -> S0; }");
     Ok(())
 }
 

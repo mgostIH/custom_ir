@@ -724,8 +724,8 @@ impl Index {
         }
         if !f.shapes.is_empty() {
             writeln!(out, "  shapes ({}):", f.shapes.len())?;
-            for shape in &f.shapes {
-                writeln!(out, "    {shape}")?;
+            for (idx, shape) in f.shapes.iter().enumerate() {
+                writeln!(out, "    {}", shape.display(crate::ShapeRef(idx as u32)))?;
             }
         }
         let marked = f.accesses.iter().filter(|access| access.guarded).count();

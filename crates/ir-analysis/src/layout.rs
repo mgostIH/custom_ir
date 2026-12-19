@@ -37,7 +37,33 @@ pub struct InteriorView {
     pub offset: i64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LayoutError {
+    BudgetExceeded { max_work: usize },
+    Other(String),
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BudgetExceeded { max_work } => {
+                write!(f, "inherited layout expansion exceeds the {max_work} row budget")
+            }
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+impl From<String> for LayoutError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+
 pub enum ScalarKind {
     Unknown,
     Integer,
@@ -268,12 +294,12 @@ impl<'a> Layout<'a> {
     /// shares a name, not alias identity or scalar claims: payload nodes, directional evidence,
     /// and bounds stay separate.
     pub fn build(analysis: &'a Analysis) -> Result<Self, String> {
-        Self::build_scoped(analysis, None)
+        Self::build_scoped(analysis, None).map_err(|error| error.to_string())
     }
 
     /// Materialize only reachable shapes for signature serialization. Retain
     /// scalar evidence; omit field witnesses and frame locals from this view.
-    pub fn from_roots(analysis: &'a Analysis, roots: &[Node]) -> Result<Self, String> {
+    pub fn from_roots(analysis: &'a Analysis, roots: &[Node]) -> Result<Self, LayoutError> {
         Self::build_scoped(analysis, Some(roots))
     }
 
@@ -286,7 +312,7 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn build_scoped(analysis: &'a Analysis, roots: Option<&[Node]>) -> Result<Self, String> {
+    fn build_scoped(analysis: &'a Analysis, roots: Option<&[Node]>) -> Result<Self, LayoutError> {
         let count = analysis.types.len();
         let check = |node: Node| {
             if node.0 < count {
@@ -1003,9 +1029,9 @@ impl<'a> ShapeInheritance<'a> {
         }
     }
 
-    fn finish(self, fields: &mut [Fields], max_work: usize, witnesses: bool) -> Result<(), String> {
+    fn finish(self, fields: &mut [Fields], max_work: usize, witnesses: bool) -> Result<(), LayoutError> {
         let mut remaining = max_work;
-        let exhausted = || format!("inherited layout expansion exceeds the {max_work} row budget");
+        let exhausted = || LayoutError::BudgetExceeded { max_work };
         for (((shape, offset), _), shared) in self.0 {
             let sketch = shared.sketch;
             // Charge the scan even if every label is shadowed. Different shape/displacement

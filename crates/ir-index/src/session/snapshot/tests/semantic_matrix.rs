@@ -1600,9 +1600,15 @@ fn stack_and_layout_callbacks_keep_their_distinct_witnesses() -> Result {
         } else {
             for row in &mut index.functions[..2] {
                 row.inputs.push(1);
-                row.input_types.insert(1,crate::PortType { display: "ptr -> S0".into(), is_pointer: true,
-                    shape: Some(crate::ShapeRef(0)), plain_shape: true, ..Default::default() });
-                row.shapes = vec!["S0 { +8 bv64 R:ptr; +16 bv64 R:ptr; +24 bv64 R:ptr; }".into()];
+                row.input_types.insert(1, crate::PortType { scalar: crate::PortScalar::Pointer,
+                    shape: Some(crate::ShapeRef(0)), ..Default::default() });
+                row.shapes = vec![crate::Shape {
+                    fields: [8, 16, 24].into_iter().map(|offset| crate::ShapeFieldGroup::Field(crate::ShapeField {
+                        offset, width: 64, writes: Vec::new(),
+                        reads: vec![crate::PortType { scalar: crate::PortScalar::Pointer, ..Default::default() }],
+                    })).collect(),
+                    ..Default::default()
+                }];
                 row.param_fields = [8,16,24].into_iter().enumerate().map(|(i,offset)| crate::ParamField {
                     site:(0,i as _),register:1,offset,width:64,write:false,source:None,type_hint:Some(crate::FieldType::Ptr),
                     guarded:false,guards:Vec::new(),arithmetic:crate::AddressArithmetic::Native }).collect();

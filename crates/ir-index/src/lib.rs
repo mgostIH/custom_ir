@@ -298,10 +298,13 @@ pub struct FunctionSummary {
     #[serde(default, skip_serializing_if = "is_false")]
     pub delegation_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shapes: Vec<String>,
-    /// Local read edges and computed-transfer uses retained from the shape graph.
+    pub shapes: Vec<Shape>,
+    /// Source PCs where discovery stopped at an indirect-analysis limit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shape_reads: Vec<ShapeRead>,
+    pub indirect_analysis_limits: Vec<Pc>,
+    /// True when the function entry lies in a linker PLT/linkage-stub section.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub linkage_stub: bool,
     /// Observed immutable table installations relative to an input shape.
     /// They need not be the last writes on every path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1110,58 +1113,263 @@ impl std::fmt::Display for ShapeRef {
     }
 }
 
-/// A register's inferred type. `display` is presentation, not evidence.
+fn is_unknown_scalar(scalar: &PortScalar) -> bool {
+    matches!(scalar, PortScalar::Unknown)
+}
+
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortScalar {
+    #[default]
+    Unknown,
+    Integer,
+    Signed,
+    Unsigned,
+    Pointer,
+    CodePointer,
+    Float32,
+    Float64,
+    Boolean,
+    Conflict(Vec<ir_analysis::Tag>),
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortTransferUse {
+    pub origin: ir_analysis::Origin,
+    pub usage: ir_analysis::model::TransferUse,
+}
+
+impl std::fmt::Display for PortTransferUse {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, " [{}", self.usage)?;
+        if let Some(image) = self.origin.image {
+            write!(out, " linked({image})")?;
+        }
+        write!(out, " @ {:#x}/ctx{}/", self.origin.function.pc, self.origin.function.context.0)?;
+        match self.origin.site {
+            ir_core::provenance::Site::Inst(b, i) => write!(out, "b{}.i{i}", b.0)?,
+            ir_core::provenance::Site::Term(b) => write!(out, "b{}.term", b.0)?,
+        }
+        if let Some(address) = self.origin.address {
+            write!(out, " (guest {:#x}/ctx{})", address.pc, address.context.0)?;
+        }
+        out.write_str("]")
+    }
+}
+
+/// A register's inferred type stored in pure structured form.
+/// `Display` and predicate methods derive from these fields without string caching.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortType {
-    pub display: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub is_pointer: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub is_code: bool,
+    #[serde(default, skip_serializing_if = "is_unknown_scalar")]
+    pub scalar: PortScalar,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<ShapeRef>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub plain_shape: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<i64>,
     /// Source PCs of computed transfers through this type in the current function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_transfers: Vec<Pc>,
+    /// Transfer-use annotations for code-pointer ports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfer_uses: Vec<PortTransferUse>,
 }
 
 impl PortType {
-    pub fn as_str(&self) -> &str { &self.display }
+    pub fn is_pointer(&self) -> bool {
+        matches!(self.scalar, PortScalar::Pointer)
+    }
+
+    pub fn is_code(&self) -> bool {
+        matches!(self.scalar, PortScalar::CodePointer)
+    }
 
     pub fn plain_shape_ref(&self) -> Option<ShapeRef> {
-        self.shape.filter(|_| self.plain_shape)
+        self.shape.filter(|_| self.offset.is_none())
     }
 }
 
 impl std::fmt::Display for PortType {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str(self.as_str())
+        let bits = |out: &mut std::fmt::Formatter<'_>, prefix: &str, unknown: &str| match self.width {
+            Some(width) => write!(out, "{prefix}{width}"),
+            None => out.write_str(unknown),
+        };
+        match &self.scalar {
+            PortScalar::Unknown => bits(out, "bits", "unknown")?,
+            PortScalar::Integer => bits(out, "bits", "integer")?,
+            PortScalar::Signed => bits(out, "s", "signed")?,
+            PortScalar::Unsigned => bits(out, "u", "unsigned")?,
+            PortScalar::Pointer => out.write_str("ptr")?,
+            PortScalar::CodePointer => out.write_str("code")?,
+            PortScalar::Float32 => out.write_str("f32")?,
+            PortScalar::Float64 => out.write_str("f64")?,
+            PortScalar::Boolean => out.write_str("bool")?,
+            PortScalar::Conflict(tags) => {
+                out.write_str("conflict(")?;
+                for (i, tag) in tags.iter().enumerate() {
+                    if i != 0 { out.write_str("|")?; }
+                    write!(out, "{tag:?}")?;
+                }
+                out.write_str(")")?;
+            }
+        }
+        for usage in &self.transfer_uses {
+            write!(out, "{usage}")?;
+        }
+        if let Some(shape) = self.shape {
+            write!(out, " -> {shape}")?;
+            if let Some(offset) = self.offset {
+                write!(out, "{offset:+}")?;
+            }
+        }
+        Ok(())
     }
 }
 
-/// A shape field read that can be followed to another shape or to a local transfer.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shape {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recursive: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<ShapeFieldGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<ShapeRegion>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeFieldGroup {
+    Field(ShapeField),
+    Overlap { start: i128, end: i128, fields: Vec<ShapeField> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShapeField {
+    pub offset: i64,
+    pub width: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<PortType>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<PortType>,
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ShapeRegion {
+    pub stride: i64,
+    pub index_kind: AccessIndexKind,
+    pub offset: i64,
+    pub width: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub write: bool,
+    #[serde(default)]
+    pub arithmetic: AddressArithmetic,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_bound: Option<(u64, u64)>,
+    pub ty: PortType,
+}
+
+impl Shape {
+    pub fn display(&self, id: ShapeRef) -> impl std::fmt::Display + '_ {
+        std::fmt::from_fn(move |out| {
+            let recursive = if self.recursive { " recursive" } else { "" };
+            write!(out, "{id}{recursive} {{")?;
+            let fmt_field = |out: &mut std::fmt::Formatter<'_>, field: &ShapeField| -> std::fmt::Result {
+                for (dir, types) in [("R", &field.reads), ("W", &field.writes)] {
+                    if types.is_empty() { continue; }
+                    write!(out, " {:+} bv{} {dir}:", field.offset, field.width)?;
+                    for (i, ty) in types.iter().enumerate() {
+                        if i != 0 { out.write_str("|")?; }
+                        write!(out, "{ty}")?;
+                    }
+                    out.write_str(";")?;
+                }
+                Ok(())
+            };
+            for group in &self.fields {
+                match group {
+                    ShapeFieldGroup::Field(field) => fmt_field(out, field)?,
+                    ShapeFieldGroup::Overlap { start, end, fields } => {
+                        write!(out, " overlap [{start:+}..{end:+}) {{")?;
+                        for field in fields { fmt_field(out, field)?; }
+                        out.write_str(" }")?;
+                    }
+                }
+            }
+            for region in &self.regions {
+                let dir = if region.write { 'W' } else { 'R' };
+                write!(out, " stride {:+}*{} {:+} bv{} {dir}:{} [{}]",
+                    region.stride, region.index_kind.as_str(), region.offset, region.width,
+                    region.ty, display::DecimalArithmetic(region.arithmetic))?;
+                if let Some((lo, hi)) = region.index_bound {
+                    write!(out, " [{lo}..{hi}]")?;
+                }
+                out.write_str(";")?;
+            }
+            out.write_str(" }")
+        })
+    }
+}
+
+/// A shape field read derived on demand from [`FunctionSummary::shapes`].
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ShapeRead {
     pub root: ShapeRef,
     pub offset: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stride: Option<i64>,
-    #[serde(default, skip_serializing_if = "is_false")]
     pub written: bool,
     pub target: ShapeReadTarget,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ShapeReadTarget {
     Shape(ShapeRef),
     Transfer(Vec<Pc>),
+}
+
+impl FunctionSummary {
+    /// Derive local read edges and computed-transfer uses from the structured shape graph.
+    pub fn shape_reads(&self) -> Vec<ShapeRead> {
+        fn push_read(out: &mut Vec<ShapeRead>, root: ShapeRef, offset: i64, stride: Option<i64>, written: bool, ty: &PortType) {
+            if !ty.local_transfers.is_empty() {
+                out.push(ShapeRead { root, offset, stride, written, target: ShapeReadTarget::Transfer(ty.local_transfers.clone()) });
+                return;
+            }
+            if let Some(target) = ty.plain_shape_ref().filter(|_| ty.is_pointer()) {
+                out.push(ShapeRead { root, offset, stride, written: false, target: ShapeReadTarget::Shape(target) });
+            }
+        }
+        let mut reads = Vec::new();
+        for (idx, shape) in self.shapes.iter().enumerate() {
+            let root = ShapeRef(idx as u32);
+            let field_reads = |out: &mut Vec<ShapeRead>, field: &ShapeField| {
+                for ty in &field.reads {
+                    push_read(out, root, field.offset, None, !field.writes.is_empty(), ty);
+                }
+            };
+            for group in &shape.fields {
+                match group {
+                    ShapeFieldGroup::Field(field) => field_reads(&mut reads, field),
+                    ShapeFieldGroup::Overlap { fields, .. } => {
+                        for field in fields { field_reads(&mut reads, field); }
+                    }
+                }
+            }
+            for region in &shape.regions {
+                if !region.write {
+                    push_read(&mut reads, root, region.offset, Some(region.stride), false, &region.ty);
+                }
+            }
+        }
+        reads
+    }
 }
 
 // Keep register IDs numeric in JSON, including inside the tagged record envelope.
@@ -1563,7 +1771,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 28;
+pub const CURRENT_SCHEMA_VERSION: u32 = 29;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {

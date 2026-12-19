@@ -181,10 +181,10 @@ mod tests {
                     site(SiteKind::IndirectJump, Completeness::Corroborated, None, None),
                     site(SiteKind::ComputedCall, Completeness::Open, None, slot),
                 ]),
-                input_types: [1, 2].map(|reg| (reg, crate::PortType { display: "bits32".into(), ..Default::default() })).into(),
-                output_types: [(1, crate::PortType { display: "bits32".into(), ..Default::default() })].into(),
+                input_types: [1, 2].map(|reg| (reg, crate::PortType { scalar: crate::PortScalar::Unknown, width: Some(32), ..Default::default() })).into(),
+                output_types: [(1, crate::PortType { scalar: crate::PortScalar::Unknown, width: Some(32), ..Default::default() })].into(),
                 return_origins: vec![ReturnOrigin { register: 0, places: vec![place(0), place(4)] }],
-                shapes: vec!["not a port".into()],
+                shapes: vec![crate::Shape::default()],
                 partial_types: true,
                 ..Default::default()
             },

@@ -354,7 +354,7 @@ pub(super) fn finalize(
         // Evidence about the known sites only: the function's own summary was
         // complete before any caller was read and is not revisited here.
         if item.wire.failure.is_none() && let Some(arguments) = caller_arguments.get(&item.wire.entry.into()) {
-            let pointer = |reg| item.wire.input_types.get(&reg).is_some_and(|ty| ty.is_pointer || ty.is_code);
+            let pointer = |reg| item.wire.input_types.get(&reg).is_some_and(|ty| ty.is_pointer() || ty.is_code());
             item.wire.caller_arguments = item.wire.inputs.iter()
                 .filter_map(|&reg| Some(arguments.get(&reg)?.finish(reg, pointer(reg)))).collect();
             item.wire.caller_arguments_incomplete = !item.wire.caller_arguments.is_empty()
@@ -395,6 +395,8 @@ pub(super) fn finalize(
         item.wire.call_facts.retain_sites(item.wire.indirect_sites.as_deref().unwrap_or_default(), &item.wire.calls);
         item.wire.diagnostics.sort();
         item.wire.diagnostics.dedup();
+        item.wire.indirect_analysis_limits.sort_unstable();
+        item.wire.indirect_analysis_limits.dedup();
         item.times.aggregation += start.elapsed();
         local_times.include(&item.times);
     }

@@ -32,7 +32,7 @@ impl ProbePlanOptions {
     pub fn transfer_sites<'a>(&'a self, index: &'a Index)
         -> impl Iterator<Item = (&'a FunctionSummary, Coord, TransferKind)>
     {
-        self.rows(index).flat_map(move |row| {
+        self.rows(index).filter(|row| !row.linkage_stub).flat_map(move |row| {
             row.indirect_sites.iter().flatten().filter_map(move |site| {
                 let included = match site.completeness {
                     Completeness::Open => self.include_open_sites,

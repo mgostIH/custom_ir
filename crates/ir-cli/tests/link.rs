@@ -683,17 +683,20 @@ fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
     let linked = read(&linked_path)?;
     // The host bodies only pass the pointer on: its shape comes from the library's scheme.
     for (name, field) in [("host_height", "+12 bv32 R"), ("host_make", "+8 bv32 W")] {
-        assert!(!alone.functions.iter().find(|f| f.name == name).expect("alone row").input_types.get(&rdi).is_some_and(|ty| ty.is_pointer));
+        assert!(!alone.functions.iter().find(|f| f.name == name).expect("alone row").input_types.get(&rdi).is_some_and(|ty| ty.is_pointer()));
         let row = row(&linked, name);
-        assert!(row.linked_library && row.input_types.get(&rdi).is_some_and(|ty| ty.is_pointer), "{name}: {row:?}");
-        assert!(row.shapes.iter().any(|shape| shape.contains(field)), "{name}: {:?}", row.shapes);
+        assert!(row.linked_library && row.input_types.get(&rdi).is_some_and(|ty| ty.is_pointer()), "{name}: {row:?}");
+        assert!(row.shapes.iter().enumerate().any(|(i, shape)| shape.display(ir_index::ShapeRef(i as u32)).to_string().contains(field)), "{name}: {:?}", row.shapes);
     }
     // The constructor's writes reach the host caller's object.
     let make = row(&linked, "host_make");
     assert!(!unknown(make), "{make:?}");
     // The dispatcher's callback slot shows through: a code pointer at +0 of the ops table at +0.
     let area = row(&linked, "host_area");
-    assert!(area.shapes.iter().any(|shape| shape.contains("+0 bv64 R:code") && shape.contains("linked(")), "{:?}", area.shapes);
+    assert!(area.shapes.iter().enumerate().any(|(i, shape)| {
+        let text = shape.display(ir_index::ShapeRef(i as u32)).to_string();
+        text.contains("+0 bv64 R:code") && text.contains("linked(")
+    }), "{:?}", area.shapes);
     Ok(())
 }
 

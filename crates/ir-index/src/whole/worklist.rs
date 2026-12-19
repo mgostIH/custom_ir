@@ -224,7 +224,10 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
             st.profile.reused_sccs += 1;
             for (member, &i) in record.members.iter().zip(&members) {
                 let item = &mut st.catalog[i];
-                item.wire = member.row.clone();
+                let mut row = member.row.clone();
+                row.indirect_analysis_limits.append(&mut item.wire.indirect_analysis_limits);
+                row.linkage_stub = item.wire.linkage_stub;
+                item.wire = row;
                 item.returning_saved = member.returning_saved;
                 for (edge,(_,saved)) in item.edges.iter_mut().zip(&member.edges) {
                     edge.wire.reads.clone_from(&saved.reads);

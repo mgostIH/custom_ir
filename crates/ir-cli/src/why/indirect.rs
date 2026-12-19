@@ -89,8 +89,8 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
                 let Some(ty) = owner.input_types.get(&stamp.register) else { continue };
                 let Some(id) = ty.shape else { continue };
                 let Some(shape) = owner.shapes.get(id.0 as usize) else { continue };
-                layouts.push(json!({"installation":stamp,"input_type":ty.as_str(),"shape_id":id,"interior_offset":ty.offset.unwrap_or(0),
-                    "shape":shape,"observed_stamps":owner.receiver_stamps}));
+                layouts.push(json!({"installation":stamp,"input_type":ty.to_string(),"shape_id":id,"interior_offset":ty.offset.unwrap_or(0),
+                    "shape":shape.display(id).to_string(),"observed_stamps":owner.receiver_stamps}));
             }
         }
     }

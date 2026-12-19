@@ -708,6 +708,9 @@ fn catalog_loop(
                 DiagnosticKind::Unavailable | DiagnosticKind::DecodeFailed(_) | DiagnosticKind::InvalidLift(_)
                 | DiagnosticKind::UnsupportedInstruction | DiagnosticKind::InvalidTarget
                 | DiagnosticKind::FunctionLimit | DiagnosticKind::BlockLimit);
+            if d.kind == DiagnosticKind::IndirectAnalysisLimit {
+                item.wire.indirect_analysis_limits.push(d.source.into());
+            }
             item.wire.diagnostics.push(diagnostic_message(d));
         }
     }

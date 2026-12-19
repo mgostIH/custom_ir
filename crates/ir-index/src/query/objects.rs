@@ -563,12 +563,12 @@ impl AccessRow<'_> {
 }
 
 #[derive(Serialize)]
-struct Shape<'a> {
+struct Shape {
     owner: Pc,
     register: u16,
     register_name: String,
-    input: &'a str,
-    shape: &'a str,
+    input: String,
+    shape: String,
 }
 
 type FieldKey = (i128, &'static str, Option<CellStorage>, u16, i64, crate::AddressArithmetic);
@@ -599,8 +599,9 @@ impl Lookup<'_, '_> {
         let shapes: Vec<_> = view.inputs.iter().filter_map(|&(owner, register)| {
             let f = self.atlas.row(self.index, owner)?;
             let input = f.input_types.get(&register)?;
-            let id = input.shape?.0 as usize;
-            Some(Shape { owner, register, register_name: self.names.register(register).to_string(), input: input.as_str(), shape: f.shapes.get(id)? })
+            let id = input.shape?;
+            let shape = f.shapes.get(id.0 as usize)?.display(id).to_string();
+            Some(Shape { owner, register, register_name: self.names.register(register).to_string(), input: input.to_string(), shape })
         }).collect();
         let mut fields = BTreeMap::new();
         for &hit in &view.fields {
@@ -619,7 +620,7 @@ impl Lookup<'_, '_> {
             struct Layout<'a> {
                 query: &'static str, selector: &'a str, scope: &'static str,
                 truncated: bool, installations: Vec<NamedInstallation<'a>>, methods: &'a BTreeSet<(u64, u16, Pc)>,
-                retypd: Vec<Shape<'a>>, fields: Vec<Field<'a>>,
+                retypd: Vec<Shape>, fields: Vec<Field<'a>>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 runtime: Option<live::Scope>,
             }

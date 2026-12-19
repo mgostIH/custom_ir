@@ -77,8 +77,8 @@ fn receiver_word_uses_abi_geometry_and_immutable_boundaries() -> Result<(), Stri
         for boundary in [None, Some(&cut)] {
             let mut item = local_abi(at(0x100), &format!("%p: bv64 = read_reg[{receiver}, bv64]\n{instruction}\nret"), abi)?;
             item.wire.inputs = vec![receiver];
-            item.wire.input_types.insert(receiver, crate::PortType { display: "ptr -> S0".into(), is_pointer: true,
-                shape: Some(crate::ShapeRef(0)), plain_shape: true, ..Default::default() });
+            item.wire.input_types.insert(receiver, crate::PortType { scalar: crate::PortScalar::Pointer,
+                shape: Some(crate::ShapeRef(0)), ..Default::default() });
             item.wire.blocks = 1;
             item.wire.ops = 2;
             let mut catalog = [item, CatalogEntry::new(at(target), "method".into())];
