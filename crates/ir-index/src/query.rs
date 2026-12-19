@@ -507,12 +507,12 @@ impl Index {
             found |= !indirect.is_empty();
             for (caller, edge) in indirect {
                 write!(out, "  {} via {}", label(caller.entry), edge_label(edge))?;
-                write_conditional_edge_abi(&caller, edge, out)?;
+                write_conditional_edge_abi(caller, edge, out)?;
                 if let Some(base) = edge.location {
                     write!(out, " from {}", names.address(base, edge.kind == EdgeKind::IndirectLinked))?;
                 }
-                writeln!(out, " at {}{}{}{}", edge.source, if edge_declared(&caller, edge) { DECLARED_MARK } else { "" },
-                    if edge_proved_receipt(&caller, edge) { PROVED_RECEIPT_MARK } else { "" },
+                writeln!(out, " at {}{}{}{}", edge.source, if edge_declared(caller, edge) { DECLARED_MARK } else { "" },
+                    if edge_proved_receipt(caller, edge) { PROVED_RECEIPT_MARK } else { "" },
                     names.site_label(caller.entry, Some(edge.source)))?;
             }
             for function in functions.values() {

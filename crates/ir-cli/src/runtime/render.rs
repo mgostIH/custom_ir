@@ -159,7 +159,7 @@ pub(super) fn write_plan(arch: Arch, specs: &[ProbeSpec], index: &ir_index::Inde
 }
 
 pub(crate) fn write_probe(report: &Recording, elf: &Executable, format: Format, out: &mut impl Write) -> Result<(), String> {
-    let Recording { contract, stop: stopped, events, completeness } = report;
+    let Recording { contract, stop: stopped, events, completeness, .. } = report;
     let complete = *completeness == Completeness::Complete;
     if format == Format::Json {
         let event_json: Vec<_> = events.iter().map(|e| {

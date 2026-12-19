@@ -113,7 +113,7 @@ use crate::event::MAX_SNAPSHOT_TEXT_BYTES;
 pub use codec::{native_register, wire_register};
 
 pub const MAGIC: [u8; 4] = *b"IRPB";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REGS_PER_MAP: usize = 128;

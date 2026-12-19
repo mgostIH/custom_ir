@@ -239,7 +239,7 @@ fn dynamic_plan_binds_plt_and_got_tail_calls_as_machine_jumps() {
         .map(|event| &event["payload"])
         .filter(|payload| payload["transfer_kind"] == "IndirectJump")
         .filter_map(|payload| payload["src"]["addr"].as_u64()).collect();
-    assert!(jumps.iter().any(|at| in_plt.contains(at)), "{result}");
+    assert!(!jumps.iter().any(|at| in_plt.contains(at)), "{result}");
     assert!(jumps.contains(&tail), "{result}");
     let manual = report(fixture.cli("probe").args(["--probe", "transfer:tail:jump"]));
     assert_eq!(manual["events"][0]["payload"]["transfer_kind"], "IndirectJump");

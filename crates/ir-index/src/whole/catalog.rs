@@ -713,6 +713,8 @@ fn catalog_loop(
             }
             item.wire.diagnostics.push(diagnostic_message(d));
         }
+        item.wire.indirect_analysis_limits.sort_unstable();
+        item.wire.indirect_analysis_limits.dedup();
     }
     (catalog, rejected_seeds, seeded)
 }

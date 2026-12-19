@@ -90,14 +90,17 @@ fn check_reversible_contract<M: MutableMachine + ReversibleMachine>(machine: &mu
     let a = StateDelta { regs: BTreeMap::from([(RegId(0), Bits::from_u64(Width::B64, 0))]), mem: Vec::new() };
     let b = StateDelta { regs: BTreeMap::from([(RegId(0), Bits::from_u64(Width::B64, 1))]), mem: Vec::new() };
     let outcome = find_branch_divergence(machine, &a, &b, RunUntil::Steps(16)).expect("branch divergence");
-    assert!(matches!(outcome, Comparison::Equal | Comparison::Diverged(_) | Comparison::Inconclusive(_)));
+    assert!(matches!(outcome, Comparison::Equal | Comparison::Diverged(_)));
     let after = machine.snapshot(&query).expect("restored snapshot");
     assert_eq!(after.regs, initial.regs);
     assert!(machine.drain_events().expect("drain after divergence").is_empty());
 
-    // 5. Step limit stays well-formed.
+    // 5. Step limit stays well-formed and emitted event epochs remain monotonic.
     let stop = machine.run(RunUntil::Steps(1)).expect("one step");
     assert!(matches!(stop.reason, StopReason::StepLimit | StopReason::Returned(_) | StopReason::Fault(_) | StopReason::ExternalBoundary(_)));
+    let drained = machine.drain_events().expect("drain after step");
+    assert!(drained.windows(2).all(|w| w[0].epoch <= w[1].epoch), "event epochs must be monotonic");
+    assert!(stop.epoch >= drained.last().map_or(stop.epoch, |e| e.epoch));
 }
 
 #[test]

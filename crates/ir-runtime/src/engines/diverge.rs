@@ -1,4 +1,4 @@
-use crate::{AddrSpan, Completeness, Epoch, EventPayload, FaultKind, ImageDigest, LoadedObject, MemoryMap, MutableMachine, ObjectOffset, ObservedVptr, Placement, ProjectionFailure, Recording, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StopReason, TargetAddr, TruncationReason, resolve_loaded_object};
+use crate::{AddrSpan, Completeness, Epoch, EventPayload, FaultKind, ImageDigest, LoadedObject, MemoryMap, MutableMachine, ObjectOffset, ObservedVptr, Placement, ProjectionFailure, Recording, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StopReason, TargetAddr, TruncationReason, insert_loaded_object, resolve_loaded_object};
 use crate::checkpoint::CheckpointGuard;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7,6 +7,8 @@ pub enum DivergenceKind { EventKind, CausalGrouping, Coord, ControlTarget, Write
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Divergence {
     pub index: usize,
+    pub raw_index_a: Option<usize>,
+    pub raw_index_b: Option<usize>,
     pub epoch_a: Option<Epoch>,
     pub epoch_b: Option<Epoch>,
     pub location: TargetAddr,
@@ -100,43 +102,70 @@ fn compare_stop(pa: &Placement, oa: &[LoadedObject], a: StopReason, pb: &Placeme
     }
 }
 
+fn normalized_addr(p: &Placement, objects: &[LoadedObject], addr: u64) -> NormAddr {
+    if p.contains_runtime_addr(addr) && let Some(rva) = p.runtime_to_rva(addr) {
+        NormAddr::Image(rva)
+    } else if let Some((obj, offset)) = resolve_loaded_object(objects, addr) {
+        NormAddr::Object { digest: obj.digest, offset }
+    } else {
+        NormAddr::Unmapped(addr)
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum NormAddr {
+    Image(u64),
+    Object { digest: ImageDigest, offset: ObjectOffset },
+    Unmapped(u64),
+}
+
 fn compare(pa: &Placement, oa: &[LoadedObject], a: &RuntimeEvent, pb: &Placement, ob: &[LoadedObject], b: &RuntimeEvent) -> Option<DivergenceKind> {
     use DivergenceKind as D;
     use EventPayload as E;
     if std::mem::discriminant(&a.payload) != std::mem::discriminant(&b.payload) { return Some(D::EventKind); }
-    if a.payload.location() != b.payload.location() { return Some(D::Coord); }
     match (&a.payload, &b.payload) {
-        (E::Hit { regs: a, .. }, E::Hit { regs: b, .. }) | (E::RegCapture { regs: a, .. }, E::RegCapture { regs: b, .. }) => (a != b).then_some(D::RegDelta),
-        (E::Transfer { dst: a, kind: ka, vptr: va, vptr_offset: oa_off, owner: wa, .. }, E::Transfer { dst: b, kind: kb, vptr: vb, vptr_offset: ob_off, owner: wb, .. }) => {
-            if ka != kb { Some(D::EventKind) }
-            else { (norm_target(oa, *a) != norm_target(ob, *b) || norm_vptr(oa, *va) != norm_vptr(ob, *vb) || oa_off != ob_off || wa != wb).then_some(D::ControlTarget) }
+        (E::Stop { reason: ra, .. }, E::Stop { reason: rb, .. }) => {
+            if let (StopReason::Returned(ta), StopReason::Returned(tb)) = (ra, rb) {
+                return (norm_target(oa, *ta) != norm_target(ob, *tb)).then_some(D::ControlTarget);
+            }
+            if a.payload.location() != b.payload.location() { return Some(D::Coord); }
+            compare_stop(pa, oa, *ra, pb, ob, *rb)
         }
-        (E::MemAccess { addr: a, width: wa, kind: ka, delta: da, .. }, E::MemAccess { addr: b, width: wb, kind: kb, delta: db, .. }) => {
-            let sa = AddrSpan { start: *a, len: u64::from(*wa) };
-            let sb = AddrSpan { start: *b, len: u64::from(*wb) };
-            if ka != kb { Some(D::EventKind) } else { (!same_span(pa, sa, pb, sb) || da != db).then_some(D::WriteDelta) }
+        _ => {
+            if a.payload.location() != b.payload.location() { return Some(D::Coord); }
+            match (&a.payload, &b.payload) {
+                (E::Hit { regs: a, .. }, E::Hit { regs: b, .. }) | (E::RegCapture { regs: a, .. }, E::RegCapture { regs: b, .. }) => (a != b).then_some(D::RegDelta),
+                (E::Transfer { dst: a, kind: ka, vptr: va, vptr_offset: oa_off, owner: wa, .. }, E::Transfer { dst: b, kind: kb, vptr: vb, vptr_offset: ob_off, owner: wb, .. }) => {
+                    if ka != kb { Some(D::EventKind) }
+                    else { (norm_target(oa, *a) != norm_target(ob, *b) || norm_vptr(oa, *va) != norm_vptr(ob, *vb) || oa_off != ob_off || wa != wb).then_some(D::ControlTarget) }
+                }
+                (E::MemAccess { addr: a, width: wa, kind: ka, delta: da, .. }, E::MemAccess { addr: b, width: wb, kind: kb, delta: db, .. }) => {
+                    let sa = AddrSpan { start: *a, len: u64::from(*wa) };
+                    let sb = AddrSpan { start: *b, len: u64::from(*wb) };
+                    if ka != kb { Some(D::EventKind) } else { (!same_span(pa, sa, pb, sb) || da != db).then_some(D::WriteDelta) }
+                }
+                (E::WatchHit { watched: sa, trigger: ka, delta: da, .. }, E::WatchHit { watched: sb, trigger: kb, delta: db, .. }) => {
+                    if ka != kb { Some(D::EventKind) } else { (!same_span(pa, *sa, pb, *sb) || da != db).then_some(D::WriteDelta) }
+                }
+                (E::CallSample { callee: a, regs: ra, return_reg: va, owner: oa_own, .. }, E::CallSample { callee: b, regs: rb, return_reg: vb, owner: ob_own, .. }) => {
+                    if norm_target(oa, *a) != norm_target(ob, *b) || oa_own != ob_own { Some(D::ControlTarget) } else { (ra != rb || va != vb).then_some(D::RegDelta) }
+                }
+                (E::VptrSample { receiver_addr: a, vptr: va, vptr_offset: oa_off, vptr_at_load: la, owner: wa, .. }, E::VptrSample { receiver_addr: b, vptr: vb, vptr_offset: ob_off, vptr_at_load: lb, owner: wb, .. }) => {
+                    (normalized_addr(pa, oa, *a) != normalized_addr(pb, ob, *b) || norm_vptr(oa, Some(*va)) != norm_vptr(ob, Some(*vb)) || oa_off != ob_off || la != lb || wa != wb).then_some(D::ControlTarget)
+                }
+                (E::Snapshot { state: a, note: na, .. }, E::Snapshot { state: b, note: nb, .. }) => {
+                    if a.regs != b.regs { Some(D::RegDelta) }
+                    else if !same_ends(pa, &a.chase_ends, pb, &b.chase_ends)
+                        || !ordered_bytes(pa, &a.mem).eq(ordered_bytes(pb, &b.mem)) { Some(D::WriteDelta) }
+                    else { (na != nb).then_some(D::EventKind) }
+                }
+                (E::ProjectionOmitted { failure: ProjectionFailure::MissingMemorySpan(a), .. }, E::ProjectionOmitted { failure: ProjectionFailure::MissingMemorySpan(b), .. }) => (!same_span(pa, *a, pb, *b)).then_some(D::EventKind),
+                (E::ProjectionOmitted { failure: ProjectionFailure::InvalidAddress(a), .. }, E::ProjectionOmitted { failure: ProjectionFailure::InvalidAddress(b), .. }) => (normalized(pa, *a) != normalized(pb, *b)).then_some(D::EventKind),
+                (E::ProjectionOmitted { failure: a, .. }, E::ProjectionOmitted { failure: b, .. }) => (a != b).then_some(D::EventKind),
+                (E::ObjectMapped { .. }, E::ObjectMapped { .. }) => None,
+                (E::Hit { .. } | E::RegCapture { .. } | E::Transfer { .. } | E::MemAccess { .. } | E::WatchHit { .. } | E::CallSample { .. } | E::VptrSample { .. } | E::Snapshot { .. } | E::Stop { .. } | E::ProjectionOmitted { .. } | E::ObjectMapped { .. }, _) => Some(D::EventKind),
+            }
         }
-        (E::WatchHit { watched: sa, trigger: ka, delta: da, .. }, E::WatchHit { watched: sb, trigger: kb, delta: db, .. }) => {
-            if ka != kb { Some(D::EventKind) } else { (!same_span(pa, *sa, pb, *sb) || da != db).then_some(D::WriteDelta) }
-        }
-        (E::CallSample { callee: a, regs: ra, return_reg: va, owner: oa_own, .. }, E::CallSample { callee: b, regs: rb, return_reg: vb, owner: ob_own, .. }) => {
-            if norm_target(oa, *a) != norm_target(ob, *b) || oa_own != ob_own { Some(D::ControlTarget) } else { (ra != rb || va != vb).then_some(D::RegDelta) }
-        }
-        (E::VptrSample { receiver_addr: a, vptr: va, vptr_offset: oa_off, vptr_at_load: la, owner: wa, .. }, E::VptrSample { receiver_addr: b, vptr: vb, vptr_offset: ob_off, vptr_at_load: lb, owner: wb, .. }) => {
-            (normalized(pa, *a) != normalized(pb, *b) || norm_vptr(oa, Some(*va)) != norm_vptr(ob, Some(*vb)) || oa_off != ob_off || la != lb || wa != wb).then_some(D::ControlTarget)
-        }
-        (E::Snapshot { state: a, note: na, .. }, E::Snapshot { state: b, note: nb, .. }) => {
-            if a.regs != b.regs { Some(D::RegDelta) }
-            else if !same_ends(pa, &a.chase_ends, pb, &b.chase_ends)
-                || !ordered_bytes(pa, &a.mem).eq(ordered_bytes(pb, &b.mem)) { Some(D::WriteDelta) }
-            else { (na != nb).then_some(D::EventKind) }
-        }
-        (E::Stop { reason: a, .. }, E::Stop { reason: b, .. }) => compare_stop(pa, oa, *a, pb, ob, *b),
-        (E::ProjectionOmitted { failure: ProjectionFailure::MissingMemorySpan(a), .. }, E::ProjectionOmitted { failure: ProjectionFailure::MissingMemorySpan(b), .. }) => (!same_span(pa, *a, pb, *b)).then_some(D::EventKind),
-        (E::ProjectionOmitted { failure: ProjectionFailure::InvalidAddress(a), .. }, E::ProjectionOmitted { failure: ProjectionFailure::InvalidAddress(b), .. }) => (normalized(pa, *a) != normalized(pb, *b)).then_some(D::EventKind),
-        (E::ProjectionOmitted { failure: a, .. }, E::ProjectionOmitted { failure: b, .. }) => (a != b).then_some(D::EventKind),
-        (E::ObjectMapped { .. }, E::ObjectMapped { .. }) => None,
-        (E::Hit { .. } | E::RegCapture { .. } | E::Transfer { .. } | E::MemAccess { .. } | E::WatchHit { .. } | E::CallSample { .. } | E::VptrSample { .. } | E::Snapshot { .. } | E::Stop { .. } | E::ProjectionOmitted { .. } | E::ObjectMapped { .. }, _) => Some(D::EventKind),
     }
 }
 
@@ -147,8 +176,18 @@ pub enum Comparison { Equal, Diverged(Divergence), Inconclusive(TruncationReason
 /// when the side missing it is complete. A later cap on the other side
 /// cannot undo an already witnessed difference.
 pub fn find_divergence(a: &Recording, b: &Recording) -> Comparison {
-    let terminal = |kind| Comparison::Diverged(Divergence { index: a.events.len().min(b.events.len()),
-        epoch_a: Some(a.stop.epoch), epoch_b: Some(b.stop.epoch), location: a.stop.location, kind });
+    let causal_count = |events: &[RuntimeEvent]| {
+        events.iter().filter(|e| !matches!(e.payload, EventPayload::ObjectMapped { .. })).count()
+    };
+    let terminal = |kind| Comparison::Diverged(Divergence {
+        index: causal_count(&a.events).min(causal_count(&b.events)),
+        raw_index_a: None,
+        raw_index_b: None,
+        epoch_a: Some(a.stop.epoch),
+        epoch_b: Some(b.stop.epoch),
+        location: a.stop.location,
+        kind,
+    });
     if a.contract.verify_identity(&b.contract).is_err() || a.contract.placement.static_base != b.contract.placement.static_base {
         return terminal(DivergenceKind::ImageIdentity);
     }
@@ -170,7 +209,7 @@ fn collect_objects(initial: &[LoadedObject], events: &[RuntimeEvent]) -> Vec<Loa
     let mut out = initial.to_vec();
     for event in events {
         if let EventPayload::ObjectMapped { object } = &event.payload {
-            out.push(object.clone());
+            let _ = insert_loaded_object(&mut out, object.clone());
         }
     }
     out
@@ -197,7 +236,17 @@ fn compare_events_with_objects(
     loop {
         while let Some(event) = a.get(ia) {
             if let EventPayload::ObjectMapped { object } = &event.payload {
-                oa.push(object.clone());
+                if insert_loaded_object(&mut oa, object.clone()).is_err() {
+                    return Some(Divergence {
+                        index,
+                        raw_index_a: Some(ia),
+                        raw_index_b: None,
+                        epoch_a: Some(event.epoch),
+                        epoch_b: None,
+                        location: event.payload.location(),
+                        kind: DivergenceKind::ImageIdentity,
+                    });
+                }
                 ia += 1;
             } else {
                 break;
@@ -205,7 +254,17 @@ fn compare_events_with_objects(
         }
         while let Some(event) = b.get(ib) {
             if let EventPayload::ObjectMapped { object } = &event.payload {
-                ob.push(object.clone());
+                if insert_loaded_object(&mut ob, object.clone()).is_err() {
+                    return Some(Divergence {
+                        index,
+                        raw_index_a: None,
+                        raw_index_b: Some(ib),
+                        epoch_a: None,
+                        epoch_b: Some(event.epoch),
+                        location: event.payload.location(),
+                        kind: DivergenceKind::ImageIdentity,
+                    });
+                }
                 ib += 1;
             } else {
                 break;
@@ -216,7 +275,15 @@ fn compare_events_with_objects(
                 let repeated = (previous.0 == Some(ea.epoch), previous.1 == Some(eb.epoch));
                 let kind = if repeated.0 == repeated.1 { compare(pa, &oa, ea, pb, &ob, eb) } else { Some(DivergenceKind::CausalGrouping) };
                 if let Some(kind) = kind {
-                    return Some(Divergence { index, epoch_a: Some(ea.epoch), epoch_b: Some(eb.epoch), location: ea.payload.location(), kind });
+                    return Some(Divergence {
+                        index,
+                        raw_index_a: Some(ia),
+                        raw_index_b: Some(ib),
+                        epoch_a: Some(ea.epoch),
+                        epoch_b: Some(eb.epoch),
+                        location: ea.payload.location(),
+                        kind,
+                    });
                 }
                 previous = (Some(ea.epoch), Some(eb.epoch));
                 ia += 1;
@@ -224,10 +291,26 @@ fn compare_events_with_objects(
                 index += 1;
             }
             (Some(ea), None) => {
-                return Some(Divergence { index, epoch_a: Some(ea.epoch), epoch_b: None, location: ea.payload.location(), kind: DivergenceKind::MissingInB });
+                return Some(Divergence {
+                    index,
+                    raw_index_a: Some(ia),
+                    raw_index_b: None,
+                    epoch_a: Some(ea.epoch),
+                    epoch_b: None,
+                    location: ea.payload.location(),
+                    kind: DivergenceKind::MissingInB,
+                });
             }
             (None, Some(eb)) => {
-                return Some(Divergence { index, epoch_a: None, epoch_b: Some(eb.epoch), location: eb.payload.location(), kind: DivergenceKind::MissingInA });
+                return Some(Divergence {
+                    index,
+                    raw_index_a: None,
+                    raw_index_b: Some(ib),
+                    epoch_a: None,
+                    epoch_b: Some(eb.epoch),
+                    location: eb.payload.location(),
+                    kind: DivergenceKind::MissingInA,
+                });
             }
             (None, None) => return None,
         }
@@ -241,15 +324,17 @@ pub fn find_branch_divergence<M: MutableMachine + ReversibleMachine>(machine: &m
     let result = (|| {
         let machine = guard.machine();
         machine.drain_events()?;
+        let initial_objects = machine.loaded_objects().to_vec();
         machine.apply(a)?;
         let stop = machine.run(until)?;
-        let a = Recording::new(machine.contract().clone(), machine.drain_events()?, stop, TruncationReason::StepLimit);
+        let a = Recording::with_objects(machine.contract().clone(), initial_objects, machine.drain_events()?, stop, TruncationReason::StepLimit);
         guard.rewind()?;
         let machine = guard.machine();
         machine.drain_events()?;
+        let objects_b = machine.loaded_objects().to_vec();
         machine.apply(b)?;
         let stop = machine.run(until)?;
-        let b = Recording::new(machine.contract().clone(), machine.drain_events()?, stop, TruncationReason::StepLimit);
+        let b = Recording::with_objects(machine.contract().clone(), objects_b, machine.drain_events()?, stop, TruncationReason::StepLimit);
         Ok(find_divergence(&a, &b))
     })();
     guard.finish_with(result)?
@@ -306,7 +391,7 @@ mod tests {
     fn comparison_reports_first_write_and_exact_epoch_pair() {
         let a = [write(1, 3), write(5, 6), write(6, 8)];
         let b = [write(10, 3), write(13, 7)];
-        assert_eq!(compare_prefix(&a, &b), Some(Divergence { index: 1, epoch_a: Some(Epoch(5)), epoch_b: Some(Epoch(13)), location: Coord { context: 0, addr: 9 }.into(), kind: DivergenceKind::WriteDelta }));
+        assert_eq!(compare_prefix(&a, &b), Some(Divergence { index: 1, raw_index_a: Some(1), raw_index_b: Some(1), epoch_a: Some(Epoch(5)), epoch_b: Some(Epoch(13)), location: Coord { context: 0, addr: 9 }.into(), kind: DivergenceKind::WriteDelta }));
         assert_eq!(compare_prefix(&b[..1], &a).expect("missing in A").kind, DivergenceKind::MissingInA);
         assert_eq!(compare_prefix(&a, &b[..1]).expect("missing in B").kind, DivergenceKind::MissingInB);
     }

@@ -104,6 +104,9 @@ impl Arch {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ImageDigest(pub [u8; 20]);
 
+/// Maximum retained loaded-object descriptors per session or recording.
+pub const MAX_LOADED_OBJECTS: usize = 4096;
+
 /// Adapter-assigned identifier for a runtime-loaded executable object.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ObjectId(pub u32);
@@ -144,6 +147,48 @@ impl LoadedObject {
             None
         }
     }
+}
+
+fn spans_overlap(a: AddrSpan, b: AddrSpan) -> bool {
+    let a_end = a.start.saturating_add(a.len);
+    let b_end = b.start.saturating_add(b.len);
+    a.start < b_end && b.start < a_end
+}
+
+/// Validate a loaded-object table: bounded count, valid geometry, unique IDs,
+/// and no overlapping spans across distinct objects.
+pub fn validate_loaded_objects(objects: &[LoadedObject]) -> Result<(), RuntimeError> {
+    if objects.len() > MAX_LOADED_OBJECTS {
+        return Err(RuntimeError::EventQueueFull);
+    }
+    let mut table = Vec::with_capacity(objects.len());
+    for object in objects {
+        let _ = insert_loaded_object(&mut table, object.clone())?;
+    }
+    Ok(())
+}
+
+/// Insert a loaded-object descriptor into a session or comparison table.
+/// Exact duplicate descriptors are ignored; conflicting IDs or overlapping
+/// spans against a different object are rejected.
+pub fn insert_loaded_object(table: &mut Vec<LoadedObject>, object: LoadedObject) -> Result<bool, RuntimeError> {
+    object.validate()?;
+    if let Some(existing) = table.iter().find(|existing| existing.id == object.id) {
+        if existing == &object {
+            return Ok(false);
+        }
+        return Err(RuntimeError::InvalidSpan(object.spans[0]));
+    }
+    if table.len() >= MAX_LOADED_OBJECTS {
+        return Err(RuntimeError::EventQueueFull);
+    }
+    if table.iter().any(|existing| {
+        existing.spans.iter().any(|&a| object.spans.iter().any(|&b| spans_overlap(a, b)))
+    }) {
+        return Err(RuntimeError::InvalidSpan(object.spans[0]));
+    }
+    table.push(object);
+    Ok(true)
 }
 
 /// Resolve a runtime virtual address against an active loaded-object table.

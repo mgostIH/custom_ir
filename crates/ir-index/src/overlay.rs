@@ -16,11 +16,11 @@ pub const MAX_OVERLAY_BYTES: usize = 16 << 20;
 
 /// Logical overlay coordinates. The v1 wire maps still use canonical strings.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum OverlayKey {
+pub enum OverlayKey<'a> {
     Function(Pc),
-    StructField { type_name: String, offset: i64 },
+    StructField { type_name: &'a str, offset: i64 },
     Global(StaticVa),
-    Param { func: Pc, name: String },
+    ParamName { func: Pc, name: &'a str },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -303,12 +303,12 @@ impl Overlay {
         Ok(())
     }
 
-    pub fn lookup(&self, key: &OverlayKey) -> Option<OverlayEntry<'_>> {
+    pub fn lookup(&self, key: &OverlayKey<'_>) -> Option<OverlayEntry<'_>> {
         match key {
             OverlayKey::Function(pc) => Key::lookup(&self.functions, pc_key(*pc)).map(OverlayEntry::Function),
             OverlayKey::StructField { type_name, offset } => self
                 .structs
-                .get(type_name)?
+                .get(*type_name)?
                 .fields
                 .iter()
                 .find(|field| field.offset == *offset)
@@ -316,9 +316,9 @@ impl Overlay {
             OverlayKey::Global(address) => {
                 Key::lookup(&self.globals, format_args!("{:#x}", address.get())).map(OverlayEntry::Global)
             }
-            OverlayKey::Param { func, name } => Key::lookup(&self.functions, pc_key(*func))?
+            OverlayKey::ParamName { func, name } => Key::lookup(&self.functions, pc_key(*func))?
                 .param_names
-                .get(name)
+                .get(*name)
                 .map(String::as_str)
                 .map(OverlayEntry::Param),
         }
@@ -326,36 +326,34 @@ impl Overlay {
 
     pub fn function(&self, entry: Pc) -> Option<&FunctionNote> { self.function_note_for(entry) }
 
-    pub fn global(&self, address: u64) -> Option<&GlobalNote> { Key::lookup(&self.globals, format_args!("{address:#x}")) }
+    pub fn global(&self, address: u64) -> Option<&GlobalNote> { self.global_note_for(StaticVa(address)) }
 
     pub fn function_note_for(&self, entry: Pc) -> Option<&FunctionNote> {
         match self.lookup(&OverlayKey::Function(entry))? {
             OverlayEntry::Function(note) => Some(note),
-            _ => None,
+            OverlayEntry::StructField(_) | OverlayEntry::Global(_) | OverlayEntry::Param(_) => None,
         }
     }
 
     pub fn global_note_for(&self, address: StaticVa) -> Option<&GlobalNote> {
         match self.lookup(&OverlayKey::Global(address))? {
             OverlayEntry::Global(note) => Some(note),
-            _ => None,
+            OverlayEntry::Function(_) | OverlayEntry::StructField(_) | OverlayEntry::Param(_) => None,
         }
     }
 
     /// The first field at this offset in canonical (offset, name) order.
     pub fn struct_field_for(&self, type_name: &str, offset: i64) -> Option<&StructField> {
-        let key = OverlayKey::StructField { type_name: type_name.to_owned(), offset };
-        match self.lookup(&key)? {
+        match self.lookup(&OverlayKey::StructField { type_name, offset })? {
             OverlayEntry::StructField(field) => Some(field),
-            _ => None,
+            OverlayEntry::Function(_) | OverlayEntry::Global(_) | OverlayEntry::Param(_) => None,
         }
     }
 
     pub fn param_name_for(&self, func: Pc, name: &str) -> Option<&str> {
-        let key = OverlayKey::Param { func, name: name.to_owned() };
-        match self.lookup(&key)? {
+        match self.lookup(&OverlayKey::ParamName { func, name })? {
             OverlayEntry::Param(label) => Some(label),
-            _ => None,
+            OverlayEntry::Function(_) | OverlayEntry::StructField(_) | OverlayEntry::Global(_) => None,
         }
     }
 

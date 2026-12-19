@@ -1053,7 +1053,22 @@ impl<'a> Listing<'a, '_, '_> {
             " {{ // @{:#x} (ctx {})",
             display_entry.pc, display_entry.context.0
         )?;
-        if !self.provenance.is_some_and(|p| p.values().flat_map(|b| b.iter()).any(|s| s.address == self.entry)) {
+        if self.input.supplements.trace.is_some()
+            && !self.provenance.is_some_and(|p| {
+                self.input.functions.get(&self.entry).is_some_and(|body| {
+                    p.iter().any(|(site, bundle)| {
+                        let in_body = match site {
+                            Site::Inst(block, index) => body
+                                .blocks
+                                .get(block.0 as usize)
+                                .is_some_and(|b| *index < b.insts.len()),
+                            Site::Term(block) => (block.0 as usize) < body.blocks.len(),
+                        };
+                        in_body && bundle.iter().any(|s| s.address == self.entry)
+                    })
+                })
+            })
+        {
             self.runtime_notes(out, self.entry)?;
         }
         if !self.opts.strict {

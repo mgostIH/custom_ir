@@ -39,7 +39,7 @@ fn exact_header_and_x86_register_order() {
     let regs = [RegId(0), RegId(3), RegId(1), RegId(2), RegId(6), RegId(7), RegId(5), RegId(4), RegId(8), RegId(9), RegId(10), RegId(11), RegId(12), RegId(13), RegId(14), RegId(15), RegId(16), X86_RFLAGS];
     let message = Message::Snapshot(StateQuery { regs: regs.to_vec(), mem_spans: vec![] });
     let bytes = encode(&message);
-    assert_eq!(bytes[..HEADER_BYTES], [b'I', b'R', b'P', b'B', 1, 2, 0, 0, 44, 0, 0, 0]);
+    assert_eq!(bytes[..HEADER_BYTES], [b'I', b'R', b'P', b'B', protocol::VERSION, 2, 0, 0, 44, 0, 0, 0]);
     assert_eq!(bytes[12..16], [18, 0, 0, 0]);
     assert_eq!(bytes[16..52].as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect::<Vec<_>>(), (0..18).collect::<Vec<_>>());
     let Some(Message::Snapshot(query)) = read_message(&mut bytes.as_slice(), ARCH).expect("decode") else { panic!("snapshot frame"); };
@@ -71,7 +71,7 @@ fn malformed_headers_and_boundaries() {
     input[0] = b'I';
     input[4] = 9;
     assert_eq!(malformed(&input), ProtocolError::WrongVersion(9));
-    input[4] = 1;
+    input[4] = protocol::VERSION;
     input[6] = 1;
     assert_eq!(malformed(&input), ProtocolError::InvalidFlags(1));
     input[6] = 0;

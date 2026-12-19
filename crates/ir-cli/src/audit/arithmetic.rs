@@ -234,7 +234,7 @@ pub(super) fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_
             if !selected.is_empty() {
                 report.skipped_count += 1;
                 if report.skipped.len() < limit {
-                    report.skipped.push((f.entry, "unavailable, open or ineligible indexed body".into()));
+                    report.skipped.push((f.entry, "prefiltered: unavailable, open or ineligible indexed body".into()));
                 }
             }
             continue;

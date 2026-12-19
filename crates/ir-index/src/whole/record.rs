@@ -463,7 +463,11 @@ impl Schemas<'_, '_> {
             ScalarKind::Float32 => PortScalar::Float32,
             ScalarKind::Float64 => PortScalar::Float64,
             ScalarKind::Boolean => PortScalar::Boolean,
-            ScalarKind::Conflict => PortScalar::Conflict(scalar.conflicts().collect()),
+            ScalarKind::Conflict => {
+                let mut tags: Vec<_> = scalar.conflicts().collect();
+                tags.sort_unstable();
+                PortScalar::Conflict(tags)
+            }
         };
         let width = match scalar.kind {
             ScalarKind::Unknown | ScalarKind::Integer | ScalarKind::Signed | ScalarKind::Unsigned => {
@@ -523,14 +527,10 @@ impl Schemas<'_, '_> {
                             fields.push(ShapeFieldGroup::Field(f));
                         }
                     }
-                    FieldGroup::Overlap { bytes, fields: nested } => {
+                    FieldGroup::Overlap { fields: nested, .. } => {
                         let group_fields: Vec<_> = nested.iter().filter_map(|f| self.field(f)).collect();
                         if !group_fields.is_empty() {
-                            fields.push(ShapeFieldGroup::Overlap {
-                                start: bytes.start,
-                                end: bytes.end,
-                                fields: group_fields,
-                            });
+                            fields.push(ShapeFieldGroup::Overlap { fields: group_fields });
                         }
                     }
                 }

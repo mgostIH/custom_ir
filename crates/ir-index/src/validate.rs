@@ -745,17 +745,31 @@ impl FunctionSummary {
             if port.shape.is_some_and(|shape| !in_bounds(shape)) {
                 return Err(format!("out-of-bounds port shape reference in {}", self.entry));
             }
+            let allows_width = matches!(
+                port.scalar,
+                PortScalar::Unknown | PortScalar::Integer | PortScalar::Signed | PortScalar::Unsigned
+            );
+            if port.width == Some(0) || (!allows_width && port.width.is_some()) {
+                return Err(format!("invalid port width in {}", self.entry));
+            }
             let has_shape = port.shape.is_some();
             if port.offset.is_some_and(|offset| !has_shape || !port.is_pointer() || offset == 0)
                 || port.is_code() && (port.is_pointer() || has_shape)
                 || !port.is_code() && !port.local_transfers.is_empty()
                 || !port.local_transfers.is_sorted_by(|a, b| a < b)
                 || !port.transfer_uses.is_sorted_by(|a, b| a < b)
+                || !port.local_transfers.iter().all(|&pc| {
+                    port.transfer_uses.iter().any(|use_row| {
+                        use_row.origin.image.is_none()
+                            && Pc::from(use_row.origin.function) == self.entry
+                            && use_row.origin.address.map(Pc::from) == Some(pc)
+                    })
+                })
             {
                 return Err(format!("invalid port type in {}", self.entry));
             }
             if let PortScalar::Conflict(tags) = &port.scalar
-                && (tags.is_empty() || !tags.is_sorted_by(|a, b| a < b))
+                && (tags.len() < 2 || !tags.is_sorted_by(|a, b| a < b))
             {
                 return Err(format!("invalid conflict port scalar in {}", self.entry));
             }
@@ -765,8 +779,11 @@ impl FunctionSummary {
             validate_port(port)?;
         }
         let validate_field = |field: &ShapeField| -> Result<(), String> {
-            if field.width == 0 {
-                return Err(format!("zero-width shape field in {}", self.entry));
+            if field.width == 0
+                || !field.reads.is_sorted_by(|a, b| a < b)
+                || !field.writes.is_sorted_by(|a, b| a < b)
+            {
+                return Err(format!("invalid shape field in {}", self.entry));
             }
             for port in field.reads.iter().chain(&field.writes) {
                 validate_port(port)?;
@@ -777,9 +794,9 @@ impl FunctionSummary {
             for group in &shape.fields {
                 match group {
                     ShapeFieldGroup::Field(field) => validate_field(field)?,
-                    ShapeFieldGroup::Overlap { start, end, fields } => {
-                        if start >= end {
-                            return Err(format!("invalid shape overlap bounds in {}", self.entry));
+                    ShapeFieldGroup::Overlap { fields } => {
+                        if fields.is_empty() {
+                            return Err(format!("empty shape overlap group in {}", self.entry));
                         }
                         for field in fields {
                             validate_field(field)?;

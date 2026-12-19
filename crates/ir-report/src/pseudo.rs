@@ -190,6 +190,7 @@ impl EffectRun {
         }
     }
 
+    #[cfg(test)]
     fn at(&self, entry: Address) -> EffectAvailability<'_> {
         match self {
             Self::Available(effects) => EffectAvailability::Available(&effects[&entry]),

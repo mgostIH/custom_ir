@@ -13,7 +13,7 @@ from itertools import chain
 from os import environ
 from pathlib import Path
 
-INDEX_VERSION = 28
+INDEX_VERSION = 29
 
 
 def unique_object(pairs):

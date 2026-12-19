@@ -226,6 +226,8 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
                 let item = &mut st.catalog[i];
                 let mut row = member.row.clone();
                 row.indirect_analysis_limits.append(&mut item.wire.indirect_analysis_limits);
+                row.indirect_analysis_limits.sort_unstable();
+                row.indirect_analysis_limits.dedup();
                 row.linkage_stub = item.wire.linkage_stub;
                 item.wire = row;
                 item.returning_saved = member.returning_saved;

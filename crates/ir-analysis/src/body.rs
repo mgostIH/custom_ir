@@ -87,40 +87,6 @@ impl AnalysisContext {
         Self { digest: h.finish() }
     }
 
-    /// Compute a context digest using a caller-supplied image digest to avoid
-    /// re-hashing large read-only sections on every SCC region.
-    pub fn with_image_digest(
-        abi: &Abi<'_>,
-        frame_contract: frame::FrameContract,
-        memory_contract: MemoryContract,
-        image_digest: Option<[u8; 20]>,
-        image_ranges: Option<&[(u64, &[u8])]>,
-        view: BodyView,
-    ) -> Self {
-        let mut h = Sha1::new();
-        hash_abi(&mut h, abi);
-        hash_contracts(&mut h, frame_contract, memory_contract, view);
-        match image_digest {
-            None => h.update_u8(0),
-            Some(digest) => {
-                h.update_u8(1);
-                h.update(&digest);
-            }
-        }
-        match image_ranges {
-            None => h.update_u8(0),
-            Some(ranges) => {
-                h.update_u8(1);
-                h.update_u64(ranges.len() as u64);
-                for &(base, bytes) in ranges {
-                    h.update_u64(base);
-                    h.update_u64(bytes.len() as u64);
-                }
-            }
-        }
-        Self { digest: h.finish() }
-    }
-
     pub fn digest(&self) -> &[u8; 20] {
         &self.digest
     }
@@ -179,7 +145,14 @@ fn hash_abi(h: &mut Sha1, abi: &Abi<'_>) {
             h.update_u32(u32::from(reg.0));
         }
     }
-    h.update_u8(u8::from(abi.literal_pool_address.is_some()));
+    h.update_u64(abi.code_pointer as usize as u64);
+    match abi.literal_pool_address {
+        None => h.update_u8(0),
+        Some(f) => {
+            h.update_u8(1);
+            h.update_u64(f as usize as u64);
+        }
+    }
     hash_regs(h, abi.args);
     hash_regs(h, abi.results);
     hash_regs(h, abi.fp_args);
@@ -597,6 +570,15 @@ impl<'m> AnalyzedBody<'m> {
 
     pub fn verify_owner(&self, expected: &CanonicalBody) -> Result<(), BodyError> {
         let actual = self.body;
+        if expected.id() != actual.id() {
+            return Err(BodyError::BodyMismatch {
+                expected: expected.id(),
+                actual: actual.id(),
+            });
+        }
+        if std::ptr::eq(expected, actual) {
+            return Ok(());
+        }
         let same_map = match (&expected.canonical_map.entries, &actual.canonical_map.entries) {
             (None, None) => true,
             (Some(a), Some(b)) => a == b,
@@ -623,11 +605,9 @@ impl<'m> AnalyzedBody<'m> {
                 all_id && explicit.len() == count
             }
         };
-        if expected.id() == actual.id()
-            && (std::ptr::eq(expected, actual)
-                || (expected.function() == actual.function()
-                    && expected.provenance == actual.provenance
-                    && same_map))
+        if expected.function() == actual.function()
+            && expected.provenance == actual.provenance
+            && same_map
         {
             Ok(())
         } else {
@@ -649,6 +629,8 @@ impl<'m> AnalyzedBody<'m> {
         }
     }
 
+    /// Verify that the view matches this owner body and analysis context.
+    /// Does not bind interprocedural peer bodies; not a cross-module reuse key.
     pub fn verify_owner_and_context(
         &self,
         expected_body: &CanonicalBody,

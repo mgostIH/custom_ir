@@ -12,7 +12,7 @@ use serde::Serialize;
 
 pub(super) mod by_loss;
 
-use crate::{Completeness, FunctionSummary, Index, IndirectRecord, OriginKind, ShapeRead, ShapeReadTarget, ShapeRef, SiteKind, SiteOrigin, UnknownCause};
+use crate::{Completeness, FunctionSummary, Index, IndirectRecord, OriginKind, ShapeRef, SiteKind, SiteOrigin, UnknownCause};
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -97,32 +97,76 @@ fn shape_path(f: &FunctionSummary, s: &IndirectRecord) -> Option<ShapePath> {
     let source = s.source?;
     let mut found = None;
     let mut budget = 128;
-    let reads = f.shape_reads();
     for (&register, ty) in &f.input_types {
         let Some(root) = ty.plain_shape_ref() else { continue };
-        walk_shape(&reads, root, source, ShapePath {
+        walk_shape(&f.shapes, root, source, ShapePath {
             register, field: 0, depth: 0, stride: None, written: false,
         }, &mut found, &mut budget).ok()?;
     }
     found
 }
 
-fn walk_shape(reads: &[ShapeRead], root: ShapeRef, source: Pc, path: ShapePath, found: &mut Option<ShapePath>,
-    budget: &mut usize) -> Result<(), ()> {
-    let start = reads.partition_point(|read| read.root < root);
-    for read in reads[start..].iter().take_while(|read| read.root == root) {
-        *budget = budget.checked_sub(1).ok_or(())?;
-        let next = ShapePath {
-            field: if path.depth == 0 { read.offset } else { path.field }, depth: path.depth + 1,
-            stride: path.stride.or(read.stride), ..path
-        };
-        match &read.target {
-            ShapeReadTarget::Transfer(sites) if sites.binary_search(&source).is_ok() => {
+fn walk_shape(
+    shapes: &[crate::Shape],
+    root: ShapeRef,
+    source: Pc,
+    path: ShapePath,
+    found: &mut Option<ShapePath>,
+    budget: &mut usize,
+) -> Result<(), ()> {
+    let Some(shape) = shapes.get(root.0 as usize) else { return Ok(()); };
+    let mut visit_read = |offset: i64, stride: Option<i64>, written: bool, ty: &crate::PortType| -> Result<(), ()> {
+        if !ty.local_transfers.is_empty() {
+            *budget = budget.checked_sub(1).ok_or(())?;
+            if ty.local_transfers.binary_search(&source).is_ok() {
                 if found.is_some() { return Err(()); }
-                *found = Some(ShapePath { written: read.written, ..next });
+                let next = ShapePath {
+                    field: if path.depth == 0 { offset } else { path.field },
+                    depth: path.depth + 1,
+                    stride: path.stride.or(stride),
+                    written,
+                    ..path
+                };
+                *found = Some(next);
             }
-            ShapeReadTarget::Shape(child) if next.depth < 3 => walk_shape(reads, *child, source, next, found, budget)?,
-            ShapeReadTarget::Shape(_) | ShapeReadTarget::Transfer(_) => {}
+            return Ok(());
+        }
+        if let Some(child) = ty.plain_shape_ref().filter(|_| ty.is_pointer()) {
+            *budget = budget.checked_sub(1).ok_or(())?;
+            let next = ShapePath {
+                field: if path.depth == 0 { offset } else { path.field },
+                depth: path.depth + 1,
+                stride: path.stride.or(stride),
+                written: false,
+                ..path
+            };
+            if next.depth < 3 {
+                walk_shape(shapes, child, source, next, found, budget)?;
+            }
+        }
+        Ok(())
+    };
+    for group in &shape.fields {
+        match group {
+            crate::ShapeFieldGroup::Field(field) => {
+                let written = !field.writes.is_empty();
+                for ty in &field.reads {
+                    visit_read(field.offset, None, written, ty)?;
+                }
+            }
+            crate::ShapeFieldGroup::Overlap { fields } => {
+                for field in fields {
+                    let written = !field.writes.is_empty();
+                    for ty in &field.reads {
+                        visit_read(field.offset, None, written, ty)?;
+                    }
+                }
+            }
+        }
+    }
+    for region in &shape.regions {
+        if !region.write {
+            visit_read(region.offset, Some(region.stride), false, &region.ty)?;
         }
     }
     Ok(())

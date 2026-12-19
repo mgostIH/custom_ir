@@ -467,21 +467,21 @@ struct Context<'a> {
     footprint_only: bool,
 }
 
-/// Borrow already verified, provenance-bound canonical bodies.
+/// Borrow already verified functions and optional provenance without cloning IR.
 #[derive(Clone, Copy)]
-pub(crate) struct Bodies<'a>(&'a BTreeMap<Address, CanonicalBody>);
+pub(crate) struct Bodies<'a>(&'a BTreeMap<Address, (&'a Function, Option<&'a Provenance>)>);
 
 impl<'a> Bodies<'a> {
     pub(crate) fn iter(self) -> impl Iterator<Item = (&'a Address, &'a Function)> {
-        self.0.iter().map(|(addr, body)| (addr, body.function()))
+        self.0.iter().map(|(addr, (f, _))| (addr, *f))
     }
 
     pub(crate) fn get(self, addr: &Address) -> Option<&'a Function> {
-        self.0.get(addr).map(CanonicalBody::function)
+        self.0.get(addr).map(|(f, _)| *f)
     }
 
     fn provenance(self, addr: &Address) -> Option<&'a Provenance> {
-        self.0.get(addr).map(CanonicalBody::provenance)
+        self.0.get(addr).and_then(|(_, p)| *p)
     }
 }
 
@@ -493,18 +493,14 @@ impl std::ops::Index<&Address> for Bodies<'_> {
     }
 }
 
-fn to_canonical_bodies(
-    fs: &BTreeMap<Address, Function>,
-    provenance: &BTreeMap<Address, Provenance>,
-) -> Result<BTreeMap<Address, CanonicalBody>, AnalysisError> {
+fn verify_borrowed_bodies<'a>(
+    fs: &'a BTreeMap<Address, Function>,
+    provenance: &'a BTreeMap<Address, Provenance>,
+) -> Result<BTreeMap<Address, (&'a Function, Option<&'a Provenance>)>, AnalysisError> {
     let mut out = BTreeMap::new();
-    for (&addr, f) in fs {
-        let prov = provenance.get(&addr).cloned().unwrap_or_default();
-        let body = CanonicalBody::new(addr, f.clone(), prov).map_err(|err| match err {
-            crate::BodyError::Verify(v) => AnalysisError::Verification(v),
-            other => AnalysisError::Internal(other.to_string()),
-        })?;
-        out.insert(addr, body);
+    for (addr, f) in fs {
+        ir_core::verified::VerifiedFunction::verify(f).map_err(AnalysisError::Verification)?;
+        out.insert(*addr, (f, provenance.get(addr)));
     }
     Ok(out)
 }
@@ -518,8 +514,8 @@ pub fn analyze_with_error(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, AnalysisError> {
-    let bodies = to_canonical_bodies(fs, provenance)?;
-    analyze_canonical(&bodies, abi, limit, frame_contract, image)
+    let bodies = verify_borrowed_bodies(fs, provenance)?;
+    analyze_impl(Bodies(&bodies), abi, limit, frame_contract, image, Context::default())
 }
 
 pub(super) fn analyze_canonical(
@@ -529,7 +525,11 @@ pub(super) fn analyze_canonical(
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
 ) -> Result<Analysis, AnalysisError> {
-    analyze_impl(Bodies(bodies), abi, limit, frame_contract, image, Context::default())
+    let refs: BTreeMap<_, _> = bodies
+        .iter()
+        .map(|(&addr, body)| (addr, (body.function(), Some(body.provenance()))))
+        .collect();
+    analyze_impl(Bodies(&refs), abi, limit, frame_contract, image, Context::default())
 }
 
 pub(super) fn analyze_for_report(
@@ -541,7 +541,7 @@ pub(super) fn analyze_for_report(
     image: Option<&ReadOnlyImage<'_>>,
     bound: Option<&BoundSummaries>,
 ) -> Result<(Analysis, AnalysisTimes), AnalysisError> {
-    let bodies = to_canonical_bodies(fs, provenance)?;
+    let bodies = verify_borrowed_bodies(fs, provenance)?;
     let mut times = AnalysisTimes::default();
     let context = Context { bound, times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
     let analysis = analyze_impl(Bodies(&bodies), abi, limit, frame, image, context)?;
@@ -557,7 +557,7 @@ pub fn analyze_stateful(
     image: Option<&ReadOnlyImage<'_>>,
     bound: &BoundSummaries,
 ) -> Result<Analysis, AnalysisError> {
-    let bodies = to_canonical_bodies(fs, provenance)?;
+    let bodies = verify_borrowed_bodies(fs, provenance)?;
     let context = Context { bound: Some(bound), ..Context::default() };
     analyze_impl(Bodies(&bodies), abi, limit, frame_contract, image, context)
 }
@@ -639,7 +639,7 @@ pub fn analyze_region(
         omit_local_fields: false,
         footprint_only: region.footprint_only,
     };
-    let bodies = to_canonical_bodies(fs, provenance)?;
+    let bodies = verify_borrowed_bodies(fs, provenance)?;
     analyze_impl(Bodies(&bodies), abi, limit, region.frame_contract, image, context)
 }
 

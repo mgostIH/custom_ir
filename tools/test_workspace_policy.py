@@ -475,6 +475,17 @@ mod outer { #[path = "inner.inc"] mod inner; }
         self.write("crates/ordinary/default.inc", "unsafe fn stray() {}\n")
         self.reject("crates/ordinary/default.inc", "unsafe token outside an audited file")
 
+    def test_raw_target_path_rejects_sibling_symlink_before_normalization(self):
+        alias = self.root / "alias"
+        alias.symlink_to("crates/ordinary")
+        self.write("crates/ordinary/build.inc", "fn main() {}\n")
+        self.write(
+            "crates/ordinary/Cargo.toml",
+            '[package]\nname = "ordinary"\nversion = "0.1.0"\nedition = "2021"\n'
+            'build = "../../alias/../crates/ordinary/build.inc"\n' + INHERITED_LINTS,
+        )
+        self.reject("crates/ordinary/../../alias", "symlink")
+
     def test_explicit_cargo_targets_scan_non_rs_entry_points(self):
         base = "crates/ordinary"
         source = f"{base}/entry.inc"
@@ -498,7 +509,7 @@ mod outer { #[path = "inner.inc"] mod inner; }
             ("../../../outside.inc", f"{base}/Cargo.toml", "source path escapes the workspace"),
             ("target/entry.inc", f"{base}/Cargo.toml", "source path enters target/"),
             ("missing.inc", f"{base}/Cargo.toml", "source path is not a file"),
-            ("symlink.inc", f"{base}/Cargo.toml", "symlink is not allowed"),
+            ("symlink.inc", f"{base}/symlink.inc", "symlink is not allowed"),
         ):
             with self.subTest(target=target):
                 self.member("ordinary", INHERITED_LINTS + f'[lib]\npath = "{target}"\n')

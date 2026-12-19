@@ -1,4 +1,4 @@
-//! QIDX v11: little-endian prefix, contiguous JSON bodies, and a checked
+//! QIDX v12: little-endian prefix, contiguous JSON bodies, and a checked
 //! directory at EOF. The directory is JSON metadata followed by fixed-size
 //! (end offset, SHA-256) entries, one per function in PC order.
 //!

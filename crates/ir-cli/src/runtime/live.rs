@@ -156,22 +156,22 @@ fn watch(image: &Image<'_>, s: &str, index: Option<&mut WorkspaceSession>) -> Re
     Ok(ProbeSpec { trigger: Trigger::MemAccess { span, access }, projections: vec![Projection::WriteDelta], mode: ProbeMode::Stream })
 }
 
+fn is_known_modifier(token: &str) -> bool {
+    matches!(token, "jump" | "direct" | "call")
+        || token.starts_with("regs=")
+        || token.starts_with("vptr=")
+}
+
 fn split_probe_modifiers(s: &str) -> (&str, Vec<&str>) {
-    let bytes = s.as_bytes();
     let mut parts = Vec::new();
-    let mut end = bytes.len();
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        if bytes[i] == b':' {
-            // Preserve C++ scope separators (::) inside the selector.
-            if i > 0 && bytes[i - 1] == b':' {
-                i -= 1;
-                continue;
-            }
-            parts.push(&s[i + 1..end]);
-            end = i;
+    let mut end = s.len();
+    while let Some(pos) = s[..end].rfind(':') {
+        let candidate = &s[pos + 1..end];
+        if !is_known_modifier(candidate) {
+            break;
         }
+        parts.push(candidate);
+        end = pos;
     }
     parts.reverse();
     (&s[..end], parts)
@@ -355,8 +355,8 @@ pub(crate) fn diverge(input: LiveImage<'_>, index: Option<&mut WorkspaceSession>
         Comparison::Inconclusive(reason) => return Err(format!("{reason:?} reached before divergence could be decided")),
     };
     let (events_a, events_b) = (a.events.len(), b.events.len());
-    let event_a = divergence.and_then(|d| a.events.into_iter().nth(d.index));
-    let event_b = divergence.and_then(|d| b.events.into_iter().nth(d.index));
+    let event_a = divergence.and_then(|d| d.raw_index_a).and_then(|i| a.events.into_iter().nth(i));
+    let event_b = divergence.and_then(|d| d.raw_index_b).and_then(|i| b.events.into_iter().nth(i));
     Ok(DivergeRun { arch: a.contract.arch, divergence, events_a, events_b, event_a, event_b, stop_a: a.stop, stop_b: b.stop })
 }
 
@@ -444,7 +444,6 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
     }
     machine.remove(id).map_err(runtime_error)?;
     let contract = machine.contract().clone();
-    let objects = machine.loaded_objects().to_vec();
     let spans = captures.into_iter().map(|(addr,len,module)| {
         let addr = if module { contract.placement.static_to_runtime(addr).ok_or("relocated capture overflows")? } else { addr };
         AddrSpan::new(addr,len).map_err(runtime_error)
@@ -480,6 +479,8 @@ mod tests {
     #[test]
     fn split_probe_modifiers_preserves_cpp_scopes_and_extracts_suffixes() {
         assert_eq!(split_probe_modifiers("Foo::bar"), ("Foo::bar", vec![]));
+        assert_eq!(split_probe_modifiers("foo:bar"), ("foo:bar", vec![]));
+        assert_eq!(split_probe_modifiers("Foo:::regs=rdi"), ("Foo::", vec!["regs=rdi"]));
         assert_eq!(split_probe_modifiers("Foo::bar:regs=rdi,rsi"), ("Foo::bar", vec!["regs=rdi,rsi"]));
         assert_eq!(split_probe_modifiers("0x401000:jump:vptr=rdi+0"), ("0x401000", vec!["jump", "vptr=rdi+0"]));
         assert_eq!(split_probe_modifiers("sym:regs=rdi"), ("sym", vec!["regs=rdi"]));

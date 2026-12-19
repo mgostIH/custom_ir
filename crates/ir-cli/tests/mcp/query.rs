@@ -487,8 +487,9 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
     let stamp = |offset, table| Stamp { register: 0, offset, table, writer: pc(0x1000),
         store: pc(0x1000 + offset as u64), returned: false, stack_frame: false, open_call_preservation: false };
     let global = |base| Access { base, width: 16, address_bits: 32, ..Default::default() };
-    let port = || ir_index::PortType { display: "ptr -> S0".into(), is_pointer: true,
-        shape: Some(ir_index::ShapeRef(0)), plain_shape: true, ..Default::default() };
+    let ptr_ty = || ir_index::PortType { scalar: ir_index::PortScalar::Pointer, ..Default::default() };
+    let port = || ir_index::PortType { scalar: ir_index::PortScalar::Pointer,
+        shape: Some(ir_index::ShapeRef(0)), ..Default::default() };
     let param = |write| ParamField { site: (1, u32::from(write)), register: 0, offset: 4, width: 32, write,
         arithmetic: Default::default(),
         source: Some(pc(if write { 0x2014 } else { 0x2010 })), type_hint: Some(FieldType::Ptr), guarded: false,
@@ -499,13 +500,32 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
             ir_index::ImagePlacement::Cartridge { load_base: 0 }), ..Default::default() },
         functions: vec![
             FunctionSummary { entry: pc(0x1000), name: "Construct".into(), blocks: 1, ops: 2, inputs: vec![0],
-                input_types: [(0, port())].into(), shapes: vec!["S0 { +0 bv32 W:ptr; +8 bv32 W:ptr; }".into()],
+                input_types: [(0, port())].into(),
+                shapes: vec![ir_index::Shape {
+                    fields: vec![
+                        ir_index::ShapeFieldGroup::Field(ir_index::ShapeField {
+                            offset: 0, width: 32, reads: vec![], writes: vec![ptr_ty()],
+                        }),
+                        ir_index::ShapeFieldGroup::Field(ir_index::ShapeField {
+                            offset: 8, width: 32, reads: vec![], writes: vec![ptr_ty()],
+                        }),
+                    ],
+                    ..Default::default()
+                }],
                 receiver_stamps: vec![stamp(0, 0x7000), stamp(8, 0x7200)], ..Default::default() },
             FunctionSummary { entry: pc(0x2000), name: "SetField".into(), blocks: 2, ops: 4, inputs: vec![0, 1],
                 method_slots: vec![(0x7000, 1)], param_fields: vec![param(false), param(true)],
                 field_deps: vec![ir_index::FieldDep { read:None, write:ir_index::FieldRef::Parameter(1),
                     effect:ir_index::Mutation::ConstWrite, amount:7 }],
-                input_types: [(0, port())].into(), shapes: vec!["S0 { +4 bv32 R:ptr; +4 bv32 W:ptr; }".into()],
+                input_types: [(0, port())].into(),
+                shapes: vec![ir_index::Shape {
+                    fields: vec![
+                        ir_index::ShapeFieldGroup::Field(ir_index::ShapeField {
+                            offset: 4, width: 32, reads: vec![ptr_ty()], writes: vec![ptr_ty()],
+                        }),
+                    ],
+                    ..Default::default()
+                }],
                 ..Default::default() },
             FunctionSummary { entry: pc(0x3000), name: "Handler".into(), blocks: 2, ops: 2,
                 direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),

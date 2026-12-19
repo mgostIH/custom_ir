@@ -520,6 +520,33 @@ pub(super) fn write(index: &Index, trace: &Trace, json: bool, out: &mut impl Wri
             if let Some(blocker) = site.get("blocker").and_then(Value::as_str) {
                 write!(out, " [{blocker}]").map_err(|e| e.to_string())?;
             }
+            if let Some(frontier) = site.get("frontier").and_then(Value::as_object) {
+                if let Some(at_block) = frontier.get("at_block").and_then(Value::as_u64) {
+                    write!(out, " at bb{at_block}").map_err(|e| e.to_string())?;
+                    if let Some(inst) = frontier.get("instruction").and_then(Value::as_u64) {
+                        write!(out, ".i{inst}").map_err(|e| e.to_string())?;
+                    }
+                }
+                if let Some(receiver) = frontier.get("receiver").and_then(Value::as_str) {
+                    write!(out, " recv={receiver}").map_err(|e| e.to_string())?;
+                }
+                if let Some(field) = frontier.get("field").and_then(Value::as_i64) {
+                    write!(out, " field={field:+}").map_err(|e| e.to_string())?;
+                }
+                if let Some(callee) = frontier.get("callee").and_then(Value::as_array)
+                    && let (Some(ctx), Some(pc)) = (callee.first().and_then(Value::as_u64), callee.get(1).and_then(Value::as_u64))
+                {
+                    write!(out, " callee=ctx{ctx}:{pc:#x}").map_err(|e| e.to_string())?;
+                }
+                if let Some(store) = frontier.get("store").and_then(Value::as_array)
+                    && let (Some(ctx), Some(pc)) = (store.first().and_then(Value::as_u64), store.get(1).and_then(Value::as_u64))
+                {
+                    write!(out, " store=ctx{ctx}:{pc:#x}").map_err(|e| e.to_string())?;
+                }
+                if let Some(budget) = frontier.get("budget").and_then(Value::as_str) {
+                    write!(out, " budget={budget}").map_err(|e| e.to_string())?;
+                }
+            }
             if let Some(premise) = site.get("missing_premise").and_then(Value::as_str) {
                 write!(out, ": {premise}").map_err(|e| e.to_string())?;
             }

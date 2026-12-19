@@ -537,6 +537,35 @@ mod tests {
     }
 
     #[test]
+    fn dependency_instantiation_substitutes_matching_goal_terms() {
+        let f_decl = Abstraction::PureFunction { name: "F".into(), domain: vec![Width::B1], codomain: Width::B1, injective: false };
+        let g_decl = Abstraction::PureFunction { name: "G".into(), domain: vec![Width::B1], codomain: Width::B1, injective: false };
+        let f = |x| TheoremExpr::ApplyPure { function: "F".into(), args: vec![x] };
+        let g = |x| TheoremExpr::ApplyPure { function: "G".into(), args: vec![x] };
+
+        let rule = ProvedLemma {
+            name: "fg_same".into(),
+            statement: lemma("fg_same", f(var("x")), g(var("x")), []).statement,
+            assumptions: BTreeSet::from([f_decl.clone(), g_decl.clone()]),
+            certificate: Certificate::SmtUnsat,
+        };
+
+        // Without the dependency, F(a) == G(a) is refutable.
+        refuted(&lemma("no_rule", f(var("a")), g(var("a")), [f_decl.clone(), g_decl.clone()]));
+
+        // With the dependency, instantiate binds x := a and proves F(a) == G(a).
+        let mut goal = lemma("with_rule", f(var("a")), g(var("a")), []);
+        goal.dependencies.push(rule.clone());
+        let proved = prove_lemma(&goal).expect("instantiation discharges matching goal");
+        assert_eq!(proved.assumptions(), &BTreeSet::from([f_decl, g_decl]));
+
+        // Instantiation does not prove the mismatched pair F(a) == G(b).
+        let mut mismatched = lemma("wrong_args", f(var("a")), g(var("b")), []);
+        mismatched.dependencies.push(rule);
+        refuted(&mismatched);
+    }
+
+    #[test]
     fn countermodel_rejects_width_mismatch_and_bad_replay() {
         let inputs = BTreeMap::from([(0, Bits::from_u64(Width::B1, 0))]);
         assert!(matches!(
@@ -606,8 +635,8 @@ mod tests {
     #[test]
     fn an_opaque_frame_is_retained_transitively() {
         let opaque = Abstraction::OpaqueTransition {
-            name: "state step".into(), read_footprint: vec![AccessPoint::Register(RegId(3))],
-            write_footprint: vec![AccessPoint::Register(RegId(7))],
+            name: "state step".into(), read_footprint: vec![AccessPoint::Register(ir_core::ast::RegId(3))],
+            write_footprint: vec![AccessPoint::Register(ir_core::ast::RegId(7))],
         };
         let base = prove_lemma(&lemma("frame premise", var("x"), var("x"), [opaque.clone()])).expect("first lemma");
         let mut middle = lemma("substitute constant", bit(0), bit(0), []);

@@ -84,6 +84,8 @@ pub struct ReplayedWitness {
 
 impl ReplayedWitness {
     #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_ir_eval(
         function: &ir_core::ast::Function,
         provenance: &ir_core::provenance::Provenance,
@@ -114,7 +116,8 @@ impl ReplayedWitness {
         Self::validate_observations(inputs, expected, observed, &result.return_values)
     }
 
-    pub(crate) fn validate_observations(
+    #[cfg(test)]
+    fn validate_observations(
         inputs: BTreeMap<RegId, Bits>,
         expected: Vec<Bits>,
         observed: Vec<Bits>,

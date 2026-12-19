@@ -137,6 +137,8 @@ pub(super) fn reload_uncached(
         for d in found.diagnostics.into_iter().filter(|d| d.function == entry && d.kind != DiagnosticKind::MxcsrControlGuard) {
             if d.kind == DiagnosticKind::IndirectAnalysisLimit {
                 item.wire.indirect_analysis_limits.push(d.source.into());
+                item.wire.indirect_analysis_limits.sort_unstable();
+                item.wire.indirect_analysis_limits.dedup();
             }
             item.wire.diagnostics.push(diagnostic_message(d));
         }
@@ -427,6 +429,8 @@ impl Context<'_, '_, '_, '_> {
                     }
                     summary.diagnostics.append(&mut item.wire.diagnostics);
                     summary.indirect_analysis_limits.append(&mut item.wire.indirect_analysis_limits);
+                    summary.indirect_analysis_limits.sort_unstable();
+                    summary.indirect_analysis_limits.dedup();
                     summary.linkage_stub = item.wire.linkage_stub;
                     item.wire = summary;
                     let preserves_entry_vptr = |block| {

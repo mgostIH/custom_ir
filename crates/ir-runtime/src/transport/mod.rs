@@ -2,7 +2,7 @@
 
 use std::{collections::{BTreeSet, VecDeque}, io::{Read, Write}};
 
-use crate::{Arch, Capability, ChaseEnd, ChaseMode, CheckpointId, EventPayload, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport};
+use crate::{Arch, Capability, ChaseEnd, ChaseMode, CheckpointId, EventPayload, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MemSpanQuery, MutableMachine, ObservableMachine, PartialState, Placement, ProbeId, ProbeSpec, ProtocolError, ReversibleMachine, RunUntil, RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReport, insert_loaded_object, validate_loaded_objects};
 use crate::journal::check_epoch;
 
 pub mod protocol;
@@ -31,9 +31,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         };
         verify_contract(&contract, expected)?;
         contract.placement.validate()?;
-        for object in &objects {
-            object.validate()?;
-        }
+        validate_loaded_objects(&objects)?;
         require(capabilities, Capability::Observe)?;
         Ok(Self { reader, writer, contract, objects, capabilities, closed: false })
     }
@@ -112,6 +110,7 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
         let mut received: Vec<RuntimeEvent> = Vec::new();
         let mut received_bytes = 0;
+        let mut staged_objects = self.objects.clone();
         let mut failure = None;
         for page in 0..protocol::MAX_DRAIN_PAGES {
             let response = self.exchange(Message::DrainEvents, 0x86, |message| {
@@ -147,15 +146,25 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
             }
             if failure.is_none() {
                 for event in &events {
-                    if let EventPayload::ObjectMapped { object } = &event.payload {
-                        if !self.objects.iter().any(|existing| existing.id == object.id && existing.runtime_base == object.runtime_base) {
-                            self.objects.push(object.clone());
-                        }
+                    if let EventPayload::ObjectMapped { object } = &event.payload
+                        && let Err(error) = insert_loaded_object(&mut staged_objects, object.clone())
+                    {
+                        failure = Some(error);
+                        received = Vec::new();
+                        break;
                     }
                 }
+            }
+            if failure.is_none() {
                 if received.is_empty() { received = events; } else { received.extend(events); }
             }
-            if !more { return failure.map_or(Ok(received), Err); }
+            if !more {
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                self.objects = staged_objects;
+                return Ok(received);
+            }
         }
         self.closed = true;
         Err(RuntimeError::DrainPageLimit)
@@ -216,10 +225,12 @@ pub fn serve<R: Read, W: Write, M: MutableMachine + ReversibleMachine>(reader: R
     serve_with_limits(reader, writer, machine, caps, ServerLimits::default())
 }
 
+type ReleaseFn<M> = fn(&mut M, CheckpointId) -> Result<(), RuntimeError>;
+
 struct SessionLeases<'a, M> {
     machine: &'a mut M,
     ids: BTreeSet<u64>,
-    release: Option<fn(&mut M, CheckpointId) -> Result<(), RuntimeError>>,
+    release: Option<ReleaseFn<M>>,
 }
 
 impl<M> Drop for SessionLeases<'_, M> {
@@ -276,7 +287,7 @@ pub fn serve_observable<R: Read, W: Write, M: ObservableMachine>(reader: R, writ
 
 fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
     mut reader: R, mut writer: W, machine: &mut M, capabilities: Capabilities, limits: ServerLimits,
-    release: Option<fn(&mut M, CheckpointId) -> Result<(), RuntimeError>>,
+    release: Option<ReleaseFn<M>>,
     mut optional: impl FnMut(&mut M, OptionalRequest) -> Result<Message, RuntimeError>,
 ) -> Result<(), RuntimeError> {
     let actual = machine.contract();
@@ -291,6 +302,10 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
         return Ok(());
     }
     let objects = machine.loaded_objects().to_vec();
+    if let Err(error) = validate_loaded_objects(&objects) {
+        write_message(&mut writer, arch, &Message::Error(error))?;
+        return Ok(());
+    }
     write_message(&mut writer, arch, &Message::HelloResponse { contract: actual.clone(), capabilities, objects })?;
     let mut leases = SessionLeases { machine, ids: BTreeSet::new(), release };
     let mut pending = VecDeque::new();
@@ -334,13 +349,29 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
                 }
                 reply
             }
-            Message::Restore(id) => dispatch(leases.machine, OptionalRequest::Restore(id)),
+            Message::Restore(id) => {
+                require(capabilities, Capability::Reversible)
+                    .and_then(|()| {
+                        if !leases.ids.contains(&id.0) {
+                            Err(RuntimeError::UnknownCheckpoint(id))
+                        } else {
+                            optional(leases.machine, OptionalRequest::Restore(id))
+                        }
+                    })
+            }
             Message::ReleaseCheckpoint(id) => {
-                let reply = dispatch(leases.machine, OptionalRequest::Release(id));
-                if reply.is_ok() {
-                    leases.ids.remove(&id.0);
-                }
-                reply
+                require(capabilities, Capability::Reversible)
+                    .and_then(|()| {
+                        if !leases.ids.contains(&id.0) {
+                            Err(RuntimeError::UnknownCheckpoint(id))
+                        } else {
+                            let reply = optional(leases.machine, OptionalRequest::Release(id));
+                            if reply.is_ok() {
+                                leases.ids.remove(&id.0);
+                            }
+                            reply
+                        }
+                    })
             }
             Message::Hello { .. } | Message::HelloResponse { .. } | Message::SnapshotResponse(_) | Message::InstallResponse(_) | Message::RemoveResponse | Message::RunResponse(_) | Message::DrainEventsResponse { .. } | Message::ApplyResponse | Message::CheckpointResponse(_) | Message::RestoreResponse | Message::ReleaseCheckpointResponse | Message::Error(_) => return Err(ProtocolError::UnexpectedResponse.into()),
         };

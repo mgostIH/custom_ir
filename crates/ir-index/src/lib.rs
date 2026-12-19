@@ -1246,7 +1246,24 @@ pub struct Shape {
 #[serde(rename_all = "snake_case")]
 pub enum ShapeFieldGroup {
     Field(ShapeField),
-    Overlap { start: i128, end: i128, fields: Vec<ShapeField> },
+    Overlap { fields: Vec<ShapeField> },
+}
+
+impl ShapeFieldGroup {
+    /// Derive the byte span covering all fields in an overlap group.
+    pub fn overlap_bounds(fields: &[ShapeField]) -> Option<(i128, i128)> {
+        let mut iter = fields.iter();
+        let first = iter.next()?;
+        let mut start = i128::from(first.offset);
+        let mut end = start + i128::from(first.width.div_ceil(8));
+        for field in iter {
+            let f_start = i128::from(field.offset);
+            let f_end = f_start + i128::from(field.width.div_ceil(8));
+            start = start.min(f_start);
+            end = end.max(f_end);
+        }
+        Some((start, end))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1296,10 +1313,12 @@ impl Shape {
             for group in &self.fields {
                 match group {
                     ShapeFieldGroup::Field(field) => fmt_field(out, field)?,
-                    ShapeFieldGroup::Overlap { start, end, fields } => {
-                        write!(out, " overlap [{start:+}..{end:+}) {{")?;
-                        for field in fields { fmt_field(out, field)?; }
-                        out.write_str(" }")?;
+                    ShapeFieldGroup::Overlap { fields } => {
+                        if let Some((start, end)) = ShapeFieldGroup::overlap_bounds(fields) {
+                            write!(out, " overlap [{start:+}..{end:+}) {{")?;
+                            for field in fields { fmt_field(out, field)?; }
+                            out.write_str(" }")?;
+                        }
                     }
                 }
             }

@@ -384,6 +384,23 @@ def walk_error(error: OSError) -> None:
     raise error
 
 
+def raw_target_paths(cargo: dict[str, object]) -> list[str]:
+    paths: list[str] = []
+    package = cargo.get("package")
+    if isinstance(package, dict) and isinstance(package.get("build"), str):
+        paths.append(package["build"])
+    lib = cargo.get("lib")
+    if isinstance(lib, dict) and isinstance(lib.get("path"), str):
+        paths.append(lib["path"])
+    for key in ("bin", "test", "example", "bench"):
+        entries = cargo.get(key)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                    paths.append(entry["path"])
+    return paths
+
+
 def check_workspace(root: Path) -> None:
     root = root.resolve()
     root_path = Path("Cargo.toml")
@@ -435,6 +452,15 @@ def check_workspace(root: Path) -> None:
                 raise ValueError(f"{path}: [lints.clippy] must match [workspace.lints.clippy]")
         elif lints.get("workspace") is not True or len(lints) != 1:
             raise ValueError(f"{path}: expected [lints] workspace = true with no overrides")
+
+        for entry in raw_target_paths(cargo):
+            raw_path = Path(entry)
+            if raw_path.is_absolute():
+                if not raw_path.resolve().is_relative_to(root):
+                    raise ValueError(f"{path}: raw target path escapes the workspace: {entry!r}")
+                reject_symlinks(root, raw_path)
+            else:
+                reject_symlinks(root, member / raw_path)
 
         for entry in cargo_targets:
             src_path = entry.get("src_path")

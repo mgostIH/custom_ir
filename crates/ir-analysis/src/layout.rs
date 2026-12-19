@@ -1156,7 +1156,7 @@ mod tests {
         observations.record(ShapeId(1), -4, &types[shadow.0], &mut fields, true);
         observations.record(ShapeId(1), -4, &types[heir.0], &mut fields, true);
         assert_eq!(observations.0.len(), 2);
-        observations.finish(&mut fields, 3, true)?;
+        observations.finish(&mut fields, 3, true).map_err(|e| e.to_string())?;
         assert!(fields[0].0[&(8, Width::B32)].reads[&payload].is_empty());
         assert_eq!(fields[1].0[&(-4, Width::B32)].reads[&payload], origin);
         Ok(())
@@ -1173,7 +1173,7 @@ mod tests {
         let mut fields = [Fields::default(), Fields::default()];
         observations.record(ShapeId(0), 0, &types[heir.0], &mut fields, true);
         observations.record(ShapeId(1), 0, &types[heir.0], &mut fields, true);
-        assert!(observations.finish(&mut fields, 3, true).expect_err("two groups need four rows").contains("row budget"));
+        assert!(observations.finish(&mut fields, 3, true).expect_err("two groups need four rows").to_string().contains("row budget"));
         assert!(fields[0].0.contains_key(&(0, Width::B32)));
         assert!(fields[1].0.is_empty());
         Ok(())

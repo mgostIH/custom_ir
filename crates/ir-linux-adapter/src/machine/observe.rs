@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, env};
 
 use ir_core::ast::{Bits, RegId};
 use ir_runtime::{
-    AddrSpan, Coord, Epoch, EventPayload, MemoryMap, ObservedVptr, PartialState, Probe, ProbeId,
+    AddrSpan, Coord, Epoch, EventPayload, LoadedObject, MemoryMap, ObservedVptr, PartialState, Probe, ProbeId,
     Projection, ProjectionFailure, RuntimeError, RuntimeEvent, TargetAddr, TransferKind, Trigger,
 };
 
@@ -123,12 +123,29 @@ impl Observation<'_> {
         Ok(None)
     }
 
-    fn emit_receiver(&mut self, id: ProbeId, site: Coord, sample: ReceiverSample) -> Result<()> {
+    fn emit_receiver(&mut self, id: ProbeId, site: Coord, sample: ReceiverSample, staged: &[LoadedObject]) -> Result<()> {
         match sample {
             Ok(None) => Ok(()),
-            Ok(Some(s)) => self.emit(id, EventPayload::VptrSample {
-                site, receiver_addr: s.addr, vptr: s.vptr, vptr_offset: s.offset, vptr_at_load: false, owner: None,
-            }),
+            Ok(Some(s)) => {
+                let mut refresh = None;
+                if let ObservedVptr::External(addr) = s.vptr
+                    && ir_runtime::resolve_loaded_object(staged, addr).is_none()
+                {
+                    refresh = self.image.discover_for(self.child, addr);
+                    if let Some(pending) = &refresh {
+                        for object in &pending.added {
+                            self.emit(id, EventPayload::ObjectMapped { object: object.clone() })?;
+                        }
+                    }
+                }
+                self.emit(id, EventPayload::VptrSample {
+                    site, receiver_addr: s.addr, vptr: s.vptr, vptr_offset: s.offset, vptr_at_load: false, owner: None,
+                })?;
+                if let Some(pending) = refresh {
+                    self.image.commit_refresh(pending);
+                }
+                Ok(())
+            }
             Err(failure) => self.emit(id, EventPayload::ProjectionOmitted { location: site.into(), failure }),
         }
     }
@@ -166,7 +183,7 @@ impl Observation<'_> {
         let regs = self.regs(probe)?;
         self.emit(probe.id, EventPayload::Hit { coord, regs })?;
         let receiver = self.receiver(probe);
-        self.emit_receiver(probe.id, coord, receiver)?;
+        self.emit_receiver(probe.id, coord, receiver, &[])?;
         self.slices(probe, coord.into())
     }
 
@@ -177,9 +194,13 @@ impl Observation<'_> {
 
     pub fn transfer(&mut self, probe: &Probe, sample: TransferSample, dst: TargetAddr) -> Result<()> {
         let TransferSample { id, site, kind, regs, receiver } = sample;
-        if let TargetAddr::External { addr, .. } = dst {
-            for object in self.image.refresh_for(self.child, addr) {
-                self.emit(id, EventPayload::ObjectMapped { object })?;
+        let refresh = match dst {
+            TargetAddr::External { addr, .. } => self.image.discover_for(self.child, addr),
+            TargetAddr::Module(_) => None,
+        };
+        if let Some(pending) = &refresh {
+            for object in &pending.added {
+                self.emit(id, EventPayload::ObjectMapped { object: object.clone() })?;
             }
         }
         let call = matches!(probe.trigger, Trigger::CallBoundary(_));
@@ -194,10 +215,20 @@ impl Observation<'_> {
             let regs = regs.into_iter().map(|(id, bits)| (id, bits.low_u64())).collect();
             self.emit(id, EventPayload::CallSample { site, callee: dst, regs, return_reg: None, owner: None })?;
         } else if !regs.is_empty() {
-            self.emit_receiver(id, site, receiver)?;
-            return self.emit(id, EventPayload::RegCapture { location: site.into(), regs });
+            let staged = refresh.as_ref().map_or(&[][..], |r| r.added.as_slice());
+            self.emit_receiver(id, site, receiver, staged)?;
+            self.emit(id, EventPayload::RegCapture { location: site.into(), regs })?;
+            if let Some(pending) = refresh {
+                self.image.commit_refresh(pending);
+            }
+            return Ok(());
         }
-        self.emit_receiver(id, site, receiver)
+        let staged = refresh.as_ref().map_or(&[][..], |r| r.added.as_slice());
+        self.emit_receiver(id, site, receiver, staged)?;
+        if let Some(pending) = refresh {
+            self.image.commit_refresh(pending);
+        }
+        Ok(())
     }
 
     pub fn watch(&mut self, probe: &Probe, hit: Hit, location: TargetAddr) -> Result<()> {

@@ -150,7 +150,15 @@ impl LinuxPtraceMachine {
             if let Some(reason) = self.terminal { return Ok(reason); }
             if let Some(id) = run.hit { return Ok(StopReason::ProbeHit(id)); }
             if self.events.at_limit() { return Ok(StopReason::StepLimit); }
-            if self.returned()? { return Ok(StopReason::Returned(self.location())); }
+            if self.returned()? {
+                let loc = self.location();
+                if let ir_runtime::TargetAddr::External { addr, .. } = loc
+                    && let Some(refresh) = self.image.discover_for(&self.child, addr)
+                {
+                    self.image.commit_refresh(refresh);
+                }
+                return Ok(StopReason::Returned(loc));
+            }
             if run.until == RunUntil::Steps(run.steps) { return Ok(StopReason::StepLimit); }
 
             let pc = self.regs.gp.rip;
