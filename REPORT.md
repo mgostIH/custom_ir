@@ -9,6 +9,43 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 47 freeze and live certification
+
+Frozen Rust commit on `master`: `74e923f021d9dd1ce3415cb7158969b61b675618`
+(`36a3595` Track 4, `b992b40` Track 2, `27e3e80` Schema V29/QIDX v12, `647d328`
+Track 3, `6e3169b` verified `sol-max` review fixes + IRPB v2, `5ced103`
+behavioral ABI callback probes replacing CGU-fragile `fn_addr_eq`, `74e923f`
+live-mapped-bytes verification for Btrfs/overlayfs DSO discovery).
+Release `target/release/custom-ir` SHA-256:
+`8e8d4c2ccc9574334b1164ec5f41015845ef075b08784cddff0fd86cdf188c46`.
+Release `target/release/ir-linux-adapter` SHA-256:
+`dbfe29012b229e6977fbac6045c8bd0471246114630de8457b51a7c93a00b266`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`,
+untouched).
+**Schema V29** (`CURRENT_SCHEMA_VERSION = 29`), **QIDX v12** (`IRQIDX\x0c\0`),
+and **IRPB v2** (`VERSION = 2`) clean cutover with zero V28/v11/v1 shims, zero
+new external crates (`Cargo.lock` untouched), and audited `unsafe_code` strictly
+unchanged (`ir-cranelift` and `ir-linux-adapter`).
+Net delta vs. R46 (`2ae01ee..74e923f`): `85 files changed, 3390 insertions(+), 1722 deletions(-)` (`+1,668` net LOC; Track 2 alone was `-295` net LOC).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round47-74e923f-evidence.tar.gz`
+(9,163,355 bytes; SHA-256
+`311f935060e7b975cee6b2aeb767435610062ef8140b9d44ae1c0bf2cdf09dff`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+19 files (14 non-PE `j1` V29 indexes — 11 baseline + `dyn_{easy,medium,hard}.index` —
+`cert_b_summary.{md,json}`, `dyn_medium{,.stripped}.trace.json`, and
+`sha256sums.txt`; `0` PE files, ROMs, or ELF binaries).
+
+Summary of Round 47 outcomes (`2ae01ee..74e923f`):
+- **Track 4 (`36a3595` + `6e3169b`):** always render `observed-trace` as `Observed` (never `Corroborated` in `--pseudo-strict`) and suppress entry header note only when an in-range body site holds the entry; separate `skipped_count` from capped `skipped` in `audit`; readable hex `Open frontier:` lines with nested frontier details (`at_block`/`instruction`, `receiver`, `field`, `callee`/`store`, `budget`); recognized-suffix `split_probe_modifiers` preserving `::` and literal selectors like `exec:foo:bar`; split `BlockOrigin` (`entry`/`term`) in `merge_jumps`/`correspondence`; `cargo metadata`-backed `tools/check_workspace_policy.py` with raw manifest target symlink checks (`40/40` tests); sealed `ReplayedWitness` (private `validate_observations`), `TheoremCountermodel`, and genuine instantiation test in `ir-sat`.
+- **Track 2 (`b992b40` + `6e3169b` + `5ced103`):** streaming `Sha1` in `arch-common`; `Hash`-based `BodyId`/`AnalysisContext` with behavioral callback probes (replacing CGU-fragile `fn_addr_eq` in `receipts.rs` and `body.rs`, fixing release-only `emerald_receipt` `2/3` failure); deleted dead `pseudo/ir.rs`, unused `strided.rs`, and `Bodies::Legacy`; restored zero-clone borrowed `Bodies` in `module.rs` using `VerifiedFunction::verify`; borrowed `OverlayKey<'a>` and `CalleeView<'i, 'a>`.
+- **Track 1 (`27e3e80` + `6e3169b`):** Schema V29 + QIDX v12 — pure structured `PortType`/`PortScalar`/`Shape`/`ShapeFieldGroup`/`ShapeRegion` (deleted duplicated `display`/`is_pointer`/`is_code`/`plain_shape` and redundant `Overlap.{start,end}`, deriving bounds from `fields`); canonical `Tag` ordering for `PortScalar::Conflict`; strict `validate.rs` checks (`width == 0`, fixed widths, singleton conflict, `local_transfers` vs `transfer_uses`, sorted `reads`/`writes`); `indirect_analysis_limits: Vec<Pc>` canonicalized at source; `LayoutError::BudgetExceeded`; `FunctionSummary.linkage_stub` skipping `.plt`/`.plt.sec`/`.plt.got` stubs in `runtime/plan.rs`; zero-allocation `&f.shapes` walk in `open_breakdown.rs`.
+- **Track 3 (`647d328` + `6e3169b` + `74e923f`):** `ObjectId`/`ObjectOffset`/`LoadedObject` + `EventPayload::ObjectMapped` + IRPB v2 `HelloResponse.objects`; `validate_loaded_objects`/`insert_loaded_object` enforcing bounded count, unique IDs, and non-overlapping spans; atomic multi-page `drain_events` and rollback-safe `discover_for`/`commit_refresh` on Linux; Btrfs/overlayfs-safe `/proc/<pid>/maps` parser (whitespace/octal escapes/deleted flag, inode + live-mapped-bytes check, streaming bounded SHA-1, ELF `PT_LOAD` bias, active object retirement); raw witness indices (`raw_index_a`/`raw_index_b`) and completed ASLR normalization (`Stop::Returned`, `VptrSample.receiver_addr`, `find_branch_divergence`); capability-ordered session-scoped lease checks (`Restore`/`ReleaseCheckpoint`) + shared `SessionLeases` guard; shared `reversible_conformance.rs` suite run against `IrEvalMachine` and `TransportMachine`.
+- **Quiet-host certification & live checks:** Clippy `--all-targets -- -D warnings` `0` warnings; `check_workspace_policy.py` PASS (`40/40`); `ir-cli --test mcp` release `113/113`; `ir-lean -- --ignored` `17/17`; `arch-x86 native_differential -- --ignored` `1/1`; `ir-fuzz` release `46/46`; 3-seed `codeptr`/`slot_join` `224/224 × 3`; `emerald_receipt` release `3/3`; `x86_benchmarks` `3/3`; `real_emerald_regions` `1/1`; `damage_alignment` `1/1`; `ir-runtime --lib` `96/96`; `ir-sat --lib` `76/76`; `ir-cli --test runtime` `25/25`; `ir-linux-adapter` `3/3`; Python suites (`trace` `17`, `runtime` `10`, `cert_round` `4`, `pseudo_scorecard` `7`) all OK. `cert_round.py --jobs 12` (`5ced103` vs rebuilt R46 `2ae01ee`): `21/21` baseline + `4/4` `dyn_*` `j1 == j12` and `cold == warm` (`0` misses), `0` soundness deltas, `4/4` `trace-audit` v2 (`0` discrepancies). Live RE checks: `dyn_medium` normal + stripped `probe --plan-all` + `trace-audit` (`unmatched_site=0`, `discrepancies=0`, hex `Open frontier:`), `dyn_medium diverge --plan-open` (`No divergence`, 14 vs 14) and `--plan-all` (`No divergence`, 56 vs 56 across ASLR `libgcc_s`/`libc.so.6`/`libm.so.6`/`libstdc++.so.6`), `diff-exec` `Exact match` on `dyn_easy`/`dyn_medium`/`dyn_hard`, `tick_controller --pseudo-strict` labeled `Observed (observed-trace)` (attached to the first `@0x402910` inst), `audit --divisions-only --max-results 10` (`rust_hard` `skipped: 30 (showing 10)`, `emerald` `skipped: 154 (showing 10)`). See [PROFILE §49](PROFILE.md#49--round-47) for full tables.
+- **Note / honest limits:** `pub const Abi` still duplicates private callback symbols across CGUs in release, so behavioral probes (`body.rs`/`receipts.rs`) are used instead of `fn_addr_eq`. `dyn_medium` still emits two `ObjectMapped` entries per DSO when segments split under `infer_load_bias` before `existing` covers them (non-overlapping across distinct IDs, worth simplifying in R48 alongside a schedule-permutation test in `whole::worklist` and a `HashMap`/`Instant` policy lint on worker modules).
+
 ## Round 46 freeze and live certification
 
 Frozen Rust commit on `master`: `2ae01ee9151835a429ef834680fb902f99d2d348`
