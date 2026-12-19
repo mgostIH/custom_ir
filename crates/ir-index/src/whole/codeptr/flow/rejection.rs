@@ -1,7 +1,26 @@
-//! Diagnostic-only projection of an attempted factory or constructor proof.
+//! Phase 2 admission and diagnostics for rejected factory or constructor proofs.
 use super::*;
+use super::super::pipeline::ResolverResult;
 use ir_analysis::codeptr::flow::fresh::Rejection;
 use std::fmt::Write;
+
+// An auxiliary Phase 1 scan cap leaves an Open site with no targets. An
+// independent Phase 2 resolution can still run there, unlike after a hard
+// cap or on a Corroborated row with any cap.
+pub(super) fn flow_admission(row: &IndirectRecord) -> ResolverResult<(), BudgetKind> {
+    if row.completeness == Completeness::Exhaustive {
+        return ResolverResult::Inapplicable;
+    }
+    let enforce_limit = row.completeness != Completeness::Open
+        || matches!(row.reason, Some(IndirectReason::JoinBudgetCapped | IndirectReason::TargetBudgetCapped))
+        || row.evidence.target_set_incomplete
+        || row.evidence.placement_witnesses_omitted != 0;
+    if enforce_limit && let Some(reason) = admission_limit(row) {
+        ResolverResult::Blocked(reason)
+    } else {
+        ResolverResult::Resolved(())
+    }
+}
 
 pub(super) fn candidate(body: &Body) -> Option<At> {
     body.exits.iter().find_map(|&exit| {

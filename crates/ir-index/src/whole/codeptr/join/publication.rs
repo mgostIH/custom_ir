@@ -1,9 +1,11 @@
 use super::*;
+use super::super::pipeline::PublicationBudget;
 
-#[derive(Default)]
 struct Allowance {
-    written: usize,
-    reserved: usize,
+    targets: PublicationBudget,
+    // Pending exhaustive proofs take priority over provisional evidence.
+    // These can exceed the limit and do not hold actual reservations.
+    pending_proofs: usize,
     written_writers: usize,
 }
 
@@ -26,7 +28,7 @@ impl FunctionPublication<'_> {
     ) {
         let Self { profile, uncorroborated, tables, locations, edges, targets_seen, boot_memory, no_targets, .. } = self;
         let (boot_memory, no_targets) = (*boot_memory, &**no_targets);
-        let Allowance { written, reserved, written_writers } = &mut self.allowance;
+        let Allowance { targets: budget, pending_proofs, written_writers } = &mut self.allowance;
         let tail_sites: BTreeMap<BlockId, &IndirectSite> = item.facts.tail_sites.iter().map(|s| (s.block, s)).collect();
         for jump in &item.discovery.jumps {
             let mut row = IndirectRecord {
@@ -100,7 +102,7 @@ impl FunctionPublication<'_> {
                             SlotEvidence { cap, row: &mut row, initial_only: &mut initial_only, abi_only: &mut abi_only }, |targets, leaf| {
                                 let count = jump.targets.len() + targets.iter().filter(|a| !jump.targets.contains(a)).count()
                                     + usize::from(!targets.contains(&leaf) && !jump.targets.contains(&leaf));
-                                count <= MAX_FUNCTION_EDGES.saturating_sub(*written).saturating_sub(*reserved)
+                                count <= budget.remaining().saturating_sub(*pending_proofs)
                             });
                         conditional |= abi;
                         if budget_empty {
@@ -148,7 +150,11 @@ impl FunctionPublication<'_> {
                     local.len()
                 };
                 let count = jump.targets.len() + added;
-                if reserve_with_pending(written, *reserved, count, profile, &mut row) {
+                if publish_targets(budget, *pending_proofs, count, profile, &mut row, |targets| {
+                    targets.reserve_exact(count);
+                    targets.extend(jump.targets.iter().chain(new_targets()).copied().map(Pc::from));
+                    targets.sort_unstable();
+                }) {
                     *written_writers += row.evidence.writers.len();
                     if count != 0 {
                         if count != 1 && row.evidence.linked_table.take().is_some() {
@@ -159,9 +165,6 @@ impl FunctionPublication<'_> {
                             row.reason = Some(IndirectReason::ReceiverCorroboratedLeafVtableNonExcluding);
                         }
                         row.completeness = Completeness::Corroborated;
-                        row.targets.reserve_exact(count);
-                        row.targets.extend(jump.targets.iter().chain(new_targets()).copied().map(Pc::from));
-                        row.targets.sort_unstable();
                         certify(&mut row, |p| local.contains(&p) || jump.static_targets.contains(&p));
                         if let (Some(kind), Some(source)) = (kind, row.source) && !local.is_empty() {
                             profile.edges += local.len();
@@ -180,13 +183,14 @@ impl FunctionPublication<'_> {
                 rows.push(row);
                 continue;
             }
-            if jump.closed { *reserved = reserved.saturating_sub(jump.targets.len()); }
+            if jump.closed { *pending_proofs = pending_proofs.saturating_sub(jump.targets.len()); }
             // A folded terminator already has a canonical direct fact. Its
             // companion computed row must retain the matching proof even
             // when a closed jump alone could consume the entire allowance.
-            let pending = if jump.closed { item.discovery.folded_calls.len() } else { *reserved };
-            if reserve_with_pending(written, pending, jump.targets.len(), profile, &mut row) {
-                row.targets.extend(jump.targets.iter().copied().map(Pc::from));
+            let pending = if jump.closed { item.discovery.folded_calls.len() } else { *pending_proofs };
+            if publish_targets(budget, pending, jump.targets.len(), profile, &mut row, |targets| {
+                targets.extend(jump.targets.iter().copied().map(Pc::from));
+            }) {
                 certify(&mut row, |p| jump.static_targets.contains(&p));
                 if jump.closed {
                     row.completeness = Completeness::Exhaustive;
@@ -203,7 +207,7 @@ impl FunctionPublication<'_> {
 
     fn folded_calls(&mut self, item: &Collected, rows: &mut Vec<IndirectRecord>) {
         let profile = &mut *self.profile;
-        let Allowance { written, reserved, .. } = &mut self.allowance;
+        let Allowance { targets: budget, pending_proofs, .. } = &mut self.allowance;
         for &(block, target) in &item.discovery.folded_calls {
             let source = item.sources.get(&block).copied();
             profile.sites += 1;
@@ -212,9 +216,8 @@ impl FunctionPublication<'_> {
             let mut row = IndirectRecord { block: Some(block.0), source, kind: SiteKind::ComputedCall,
                 origin: SiteOrigin::Constant, completeness: Completeness::Open, location: None, targets: Vec::new(), reason: None,
                 evidence: IndirectEvidence::default() };
-            *reserved = reserved.saturating_sub(1);
-            if reserve_targets(written, 1, profile, &mut row) {
-                row.targets.push(Pc::from(target));
+            *pending_proofs = pending_proofs.saturating_sub(1);
+            if publish_targets(budget, 0, 1, profile, &mut row, |targets| targets.push(target.into())) {
                 row.completeness = Completeness::Exhaustive;
                 row.evidence.derivation = Some(crate::TargetDerivation::FoldedCall);
             }
@@ -228,10 +231,10 @@ impl FunctionPublication<'_> {
         let Self { profile, uncorroborated, tables, locations, edges, targets_seen, boot_memory, no_targets, no_discovery, .. } = self;
         let (boot_memory, no_targets) = (*boot_memory, &**no_targets);
         let no_discovery = &**no_discovery;
-        let Allowance { written, reserved, written_writers } = &mut self.allowance;
+        let Allowance { targets: budget, pending_proofs, written_writers } = &mut self.allowance;
         for site in &item.facts.sites {
             let proof = proof_size(item, site);
-            *reserved = reserved.saturating_sub(proof);
+            *pending_proofs = pending_proofs.saturating_sub(proof);
             profile.sites += 1;
             let origin = match &site.origin {
                 Some(Origin::Constant(_)) => SiteOrigin::Constant,
@@ -258,9 +261,10 @@ impl FunctionPublication<'_> {
                     location: None, targets: Vec::new(), reason: None,
                     evidence: IndirectEvidence { conditions: (context.premises)(function), ..Default::default() } };
                 profile.unsourced += usize::from(row.source.is_none());
-                if reserve_with_pending(written, 0, proved.len(), profile, &mut row) {
+                if publish_targets(budget, 0, proved.len(), profile, &mut row, |targets| {
+                    targets.extend(proved.keys().copied().map(Pc::from));
+                }) {
                     row.completeness = Completeness::Exhaustive;
-                    row.targets.extend(proved.keys().copied().map(Pc::from));
                     row.evidence.derivation = Some(crate::TargetDerivation::All);
                 }
                 rows.push(row);
@@ -359,7 +363,7 @@ impl FunctionPublication<'_> {
                             SlotEvidence { cap, row, initial_only: &mut initial_only, abi_only: &mut abi_only }, |targets, leaf| {
                                 let count = discovered.len() + targets.iter().filter(|a| !discovered.contains_key(a)).count()
                                     + usize::from(!targets.contains(&leaf) && !discovered.contains_key(&leaf));
-                                count <= MAX_FUNCTION_EDGES.saturating_sub(*written).saturating_sub(*reserved)
+                                count <= budget.remaining().saturating_sub(*pending_proofs)
                             })
                     };
                     conditional |= abi;
@@ -409,8 +413,12 @@ impl FunctionPublication<'_> {
                 | IndirectReason::ReceiverScopedReadonlyDispatchSlotNonExcluding))
                 && count == discovered.len() && discovered.values().all(|&proved| proved);
             let exhaustive = discovery_complete || local_complete && !row.evidence.conditions.initial_data_section;
-            let pending = if exhaustive { 0 } else { *reserved };
-            if !reserve_with_pending(written, pending, count, profile, row) {
+            let pending = if exhaustive { 0 } else { *pending_proofs };
+            if !publish_targets(budget, pending, count, profile, row, |targets| {
+                targets.reserve_exact(count);
+                targets.extend(local.iter().chain(discovered.keys().filter(|&t| !local.contains(t))).copied().map(Pc::from));
+                targets.sort_unstable();
+            }) {
                 row.evidence.writers.clear();
                 row.evidence.linked_table = None;
                 continue;
@@ -442,9 +450,6 @@ impl FunctionPublication<'_> {
                 row.completeness = Completeness::Corroborated;
                 row.reason.get_or_insert(IndirectReason::CandidatesNotExhaustive);
             }
-            row.targets.reserve_exact(count);
-            row.targets.extend(local.iter().chain(discovered.keys().filter(|&t| !local.contains(t))).copied().map(Pc::from));
-            row.targets.sort_unstable();
             let computed = row.kind == SiteKind::ComputedCall;
             certify(row, |p| local.contains(&p) || computed && item.discovery.static_calls.contains(&(site.block, p)));
             // Discovery edges already exist in the legacy call graph. Without a
@@ -480,7 +485,7 @@ pub(super) fn publish(mut context: JoinContext<'_, '_, '_>, boot_memory: Option<
     let no_targets = BTreeSet::new();
     let no_discovery = BTreeMap::new();
     for (&function, item) in collected {
-        let reserved = item.discovery.jumps.iter().filter(|jump| jump.closed).map(|jump| jump.targets.len())
+        let pending_proofs = item.discovery.jumps.iter().filter(|jump| jump.closed).map(|jump| jump.targets.len())
             .chain(item.facts.sites.iter().map(|site| proof_size(item, site)))
             .fold(item.discovery.folded_calls.len(), usize::saturating_add);
         let rows = records.entry(function).or_insert_with(Vec::new);
@@ -492,7 +497,7 @@ pub(super) fn publish(mut context: JoinContext<'_, '_, '_>, boot_memory: Option<
             edges: &mut edges,
             targets_seen: &mut targets_seen,
             boot_memory, no_targets: &no_targets, no_discovery: &no_discovery,
-            allowance: Allowance { reserved, ..Default::default() },
+            allowance: Allowance { targets: PublicationBudget::new(MAX_FUNCTION_EDGES), pending_proofs, written_writers: 0 },
         };
         publish.jumps(&mut context, function, item, rows);
         publish.folded_calls(item, rows);
@@ -584,23 +589,17 @@ fn publish_proof(row: &mut IndirectRecord, proof: ir_analysis::discover::Transfe
     }
 }
 
-fn reserve_targets(written: &mut usize, count: usize, profile: &mut IndirectProfile, row: &mut IndirectRecord) -> bool {
-    if count > MAX_FUNCTION_EDGES - *written {
-        profile.truncated += 1;
-        row.evidence.target_set_incomplete = true;
-        row.reason = Some(IndirectReason::TargetBudgetCapped);
-        return false;
+fn publish_targets(budget: &mut PublicationBudget, pending: usize, count: usize, profile: &mut IndirectProfile,
+    row: &mut IndirectRecord, publish: impl FnOnce(&mut Vec<Pc>),
+) -> bool {
+    if count <= budget.remaining().saturating_sub(pending)
+        && budget.stage_and_publish(count, || Ok::<_, std::convert::Infallible>(publish),
+            |apply| apply(&mut row.targets)).is_ok()
+    {
+        return true;
     }
-    *written += count;
-    true
-}
-
-fn reserve_with_pending(written: &mut usize, pending: usize, count: usize, profile: &mut IndirectProfile, row: &mut IndirectRecord) -> bool {
-    if count > (MAX_FUNCTION_EDGES - *written).saturating_sub(pending) {
-        profile.truncated += 1;
-        row.evidence.target_set_incomplete = true;
-        row.reason = Some(IndirectReason::TargetBudgetCapped);
-        return false;
-    }
-    reserve_targets(written, count, profile, row)
+    profile.truncated += 1;
+    row.evidence.target_set_incomplete = true;
+    row.reason = Some(IndirectReason::TargetBudgetCapped);
+    false
 }

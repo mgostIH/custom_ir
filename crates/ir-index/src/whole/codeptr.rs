@@ -41,6 +41,7 @@ use crate::{CallEdge, CodePtrConditions, Completeness, DispatchSlot, EdgeKind, F
 mod callback;
 pub(super) mod flow;
 pub(super) mod leaf;
+mod pipeline;
 mod receiver;
 pub(super) use receiver::{call_preserves_entry_vptr, record_scopes};
 

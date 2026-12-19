@@ -5,6 +5,7 @@
 use crate::IndirectReason;
 use super::{callback, leaf, join_conditions, joined_edge_kind, Collected, Joined, MAX_FUNCTION_EDGES,
     MAX_WRITERS_PER_FUNCTION, MAX_WRITERS_PER_SITE, MAX_DISPATCH_WORDS};
+use super::pipeline::{CandidateEvidence, CandidateSet, FlowPurpose, ResolverResult, TransferInventory};
 use super::super::CatalogEntry;
 use crate::{CallEdge, CodePtrConditions, Completeness, EdgeKind, FieldWriter, FunctionSummary,
     IndirectRecord, PlaceRoot, SiteKind};
@@ -1356,21 +1357,8 @@ fn admission_limit(row: &IndirectRecord) -> Option<BudgetKind> {
     }
 }
 
-// An auxiliary Phase 1 scan cap (`callback_index` shape bucket or `leaf_runs`
-// relay/membership cap) leaves an Open site with zero Phase 1 targets; allow
-// independent Phase 2 IR dataflow resolution and fresh certification, while
-// hard Phase 1 limits (`join_budget_capped`, `target_budget_capped`, target or
-// writer caps) and any limit on a Corroborated row still stop Phase 2 entry.
-fn phase_entry_blocked(row: &IndirectRecord) -> Option<BudgetKind> {
-    let block = row.completeness != Completeness::Open
-        || matches!(row.reason, Some(IndirectReason::JoinBudgetCapped | IndirectReason::TargetBudgetCapped))
-        || row.evidence.target_set_incomplete
-        || row.evidence.placement_witnesses_omitted != 0;
-    block.then(|| admission_limit(row)).flatten()
-}
-
 fn admitted(row: &IndirectRecord) -> bool {
-    row.completeness != Completeness::Exhaustive && phase_entry_blocked(row).is_none()
+    rejection::flow_admission(row).is_resolved()
 }
 
 fn site_for<'a>(item: &'a Collected, row: &IndirectRecord) -> Option<&'a IndirectSite> {
@@ -1772,6 +1760,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
     let mut leaves = BTreeMap::new();
     let mut shapes = BTreeMap::new();
     let mut remaining = MAX_IMAGE_WORK;
+    let inventory = TransferInventory::from_records(&joined.records, |row| row.targets.is_empty() && admitted(row)).ok();
     let profile = &mut joined.profile;
     for (&owner, rows) in &mut joined.records {
         let Some(item) = collected.get(&owner) else { continue };
@@ -1791,22 +1780,26 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
         for n in 0..rows.len() {
             let i = order.as_ref().map_or(n,|o| o[n]);
             let row = &mut rows[i];
-            if row.completeness == Completeness::Exhaustive { continue; }
-            if let Some(tag) = phase_entry_blocked(row) {
-                // A join refusal precludes providers, not classification of
-                // an otherwise unclassified double load. Keep it visible
-                // even if the diagnostic inventory is already full.
-                if row.completeness == Completeness::Open && row.evidence.slot.is_none()
-                    && let Some(site) = site_for(item, row)
-                    && let Some(query) = world.query(owner, site, &transport.facts) && query.dispatch {
-                    row.evidence.slot = Some(crate::DispatchSlot { offset: query.offset, vptr: None });
+            match rejection::flow_admission(row) {
+                ResolverResult::Inapplicable => continue,
+                ResolverResult::Blocked(tag) => {
+                    // A join refusal precludes providers, not classification of
+                    // an otherwise unclassified double load. Keep it visible
+                    // even if the diagnostic inventory is already full.
+                    if row.completeness == Completeness::Open && row.evidence.slot.is_none()
+                        && let Some(site) = site_for(item, row)
+                        && let Some(query) = world.query(owner, site, &transport.facts) && query.dispatch {
+                        row.evidence.slot = Some(crate::DispatchSlot { offset: query.offset, vptr: None });
+                    }
+                    if row.completeness == Completeness::Open && losses != 0 {
+                        losses -= 1;
+                        joined.losses.entry(owner).or_default().push(FlowLoss::limited(row, owner.into(), tag));
+                    }
+                    continue;
                 }
-                if row.completeness == Completeness::Open && losses != 0 {
-                    losses -= 1;
-                    joined.losses.entry(owner).or_default().push(FlowLoss::limited(row, owner.into(), tag));
-                }
-                continue;
+                ResolverResult::Resolved(()) => {}
             }
+            let site = site_for(item, row);
             let phase1_scan_incomplete = std::mem::replace(&mut row.evidence.scan_incomplete, false);
             'site: {
             // A shape says nothing about how a direct veneer consumes the
@@ -1817,7 +1810,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 && row.evidence.writers.iter().all(|w| w.parameter.is_none())
                 && !row.evidence.writers.is_empty() && row.targets.len() <= MAX_ALTERNATIVES
                 && row.evidence.writers.iter().all(|w| w.base == row.evidence.writers[0].base)
-                && let Some(site) = site_for(item,row)
+                && let Some(site) = site
                 && let Some(reader) = item.callbacks.shape(site.block,None,row.evidence.writers[0].base as i64)
                 && let Some(sources) = row.evidence.writers.iter().map(|w| {
                     let s = collected.get(&w.function.into())?.callbacks.shape(BlockId(w.block),Some(w.instruction),w.base as i64)?;
@@ -1830,7 +1823,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 proofs.insert(i,(crate::ownership::CallbackBasis::Shape { reader,writers:sources },Vec::new()));
             }
             let pair = || {
-                let site = site_for(item, row)?;
+                let site = site?;
                 if site.transfer != Some(Transfer::Context(owner.context)) || site.extension.is_some() { return None; }
                 pairs::pair(world.bodies.get(&owner)?.0, site.block, abi)
             };
@@ -1850,7 +1843,7 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 // neither producer can close the mutable registry by itself.
                 if transport.all_image_roots && row.origin == crate::SiteOrigin::Field && row.evidence.writer_accounting.is_none()
                     && let Some(source) = row.source
-                    && let Some(site) = site_for(item, row)
+                    && let Some(site) = site
                     && let Some((cell, accounting, conditions, crate::ownership::CallbackBasis::Grounded { reader,writers:paths }))
                         = observed.lookup(&world, owner, site, &mut refused)
                     && let crate::FieldBase::GlobalBase(base) = accounting.field.base
@@ -1910,7 +1903,6 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 } else { refused.record(row); }
                 break 'site;
             }
-            let site = site_for(item, row);
             let origin = row.origin;
             let mut record = |mut loss: FlowLoss| {
                 if losses == 0 { return; }
@@ -2262,6 +2254,25 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
                 break 'site;
             }
             let row = &mut rows[i];
+            let transfer = inventory.as_ref().and_then(|inventory| inventory.lookup(owner, row.block?));
+            let source = transfer.map_or(source, |site| site.source);
+            let targets = candidates.keys().copied().map(super::Pc::from);
+            row.targets = if let Some(transfer) = transfer {
+                let purpose = if work.installed.is_some() { FlowPurpose::InstalledReturn }
+                    else if first.fresh.is_some() { FlowPurpose::FreshWriter }
+                    else if query.dispatch { FlowPurpose::TableDispatch }
+                    else if query.lookup { FlowPurpose::Callback }
+                    else { match row.kind {
+                        SiteKind::ComputedCall | SiteKind::TrampolineCall => FlowPurpose::IndirectCall,
+                        SiteKind::IndirectJump => FlowPurpose::IndirectJump,
+                    } };
+                let mut batch = CandidateSet::new(transfer.id, purpose, candidates.len());
+                batch.append(CandidateEvidence { purpose, site: transfer.id, target: targets })
+                    .expect("targets belong to their publication batch");
+                batch.into_targets()
+            } else {
+                targets.collect()
+            };
             let original = row.evidence.conditions;
             let before = original.abi();
             joined.uncorroborated.remove(&(owner, site.block));
@@ -2291,7 +2302,6 @@ pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<A
             for (target, (table, mut proof, end)) in candidates {
                 proof.include(original);
                 join_conditions(&mut row.evidence.conditions, proof.conditions);
-                row.targets.push(target.into());
                 let slot = table.checked_add_signed(query.offset).expect("validated dispatch slot");
                 if let Some(at) = proof.fresh {
                     let object = transport.facts.witness(owner, at);
