@@ -104,8 +104,7 @@ pub(super) fn build_once(
     let indices: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
     let trampolines: BTreeMap<Address, ir_analysis::codeptr::Trampoline> = addresses.iter().zip(&catalog)
         .filter_map(|(&a, item)| Some((a, item.trampoline.clone()?))).collect();
-    let known_entry = |a: Address| indices.contains_key(&a) && !rejected_seeds.contains(&a);
-    let entry_pcs: BTreeSet<u64> = indices.keys().filter(|a| !rejected_seeds.contains(*a)).map(|a| a.pc).collect();
+    let entry_pcs: BTreeSet<u64> = addresses.iter().filter(|a| !rejected_seeds.contains(*a)).map(|a| a.pc).collect();
     let known_entry_pc = |pc: u64| entry_pcs.contains(&pc);
     let dead_transfers: BTreeSet<(Address, BlockId)> = addresses.iter().zip(&catalog)
         .flat_map(|(&a, item)| item.dead.iter().map(move |&b| (a, b))).collect();
@@ -132,39 +131,39 @@ pub(super) fn build_once(
         item.times.lift += start.elapsed();
         let Some(body) = body else { continue };
         let start = Instant::now();
-        let known = |target: Address| known_entry(target) && target != a;
+        let known = |target: Address| target != a && indices.contains_key(&target) && !rejected_seeds.contains(&target);
         if let Ok(sites) = ir_analysis::codeptr::catalog_trampoline_targets(&body, a, abi, numeric_image, frame_contract, &evaluations, &known) {
             through[i] = sites;
         }
         item.times.abstract_analysis += start.elapsed();
     }
-    let graph = worklist::Graph::build(&catalog, &indices, &through, exports);
-    let (edges, components, component, component_callees) =
-        (&graph.edges, &graph.components, &graph.component, &graph.component_callees);
+    let mut graph = worklist::Graph::build(&catalog, indices, &through, exports)?;
+    let (edges, component_callees) = (&graph.edges, &graph.component_callees);
     let exact_before = planning.exact;
     let (demands, mut cache, plan_reads) = planning::specialize(planning::Inputs {
-        addresses: &addresses, indices: &indices, components, component, guarded, jobs,
+        addresses: &addresses, directory: &graph.directory, guarded, jobs,
     }, &mut catalog, cache, &mut planning, &mut load);
     // A folded load or branch can affect any member of a recursive group.
     // PE callers can analyze an ordinary direct call across this boundary
     // as opaque (below). A trampoline substitution is not an ordinary call;
     // retain the dependency there, and in the unbound ELF dispatch model.
-    let mut static_only = Vec::new();
     if numeric.is_some() {
-        static_only.reserve_exact(components.len());
+        let components = graph.directory.components();
+        let mut static_only = Vec::with_capacity(components.len());
         for (members, callees) in components.iter().zip(component_callees) {
             let tainted = members.iter().any(|&i| catalog[i].static_only_reads)
                 || (pe_loader.is_none() || members.iter().any(|&i| !through[i].is_empty()))
                     && callees.iter().any(|&callee| static_only[callee]);
             static_only.push(tainted);
         }
+        graph.directory.set_static_only(static_only)?;
     }
-    let numeric_safe = |id: usize| !static_only.get(id).copied().unwrap_or(false);
     // Narrow only callers with a concrete request and a verified leaf.
     // This pass, like the rest of the flow catalog, also runs on SCC replay.
     let mut extents = BTreeMap::new();
-    for ((&entry, item), &id) in addresses.iter().zip(&catalog).zip(component) {
-        if !numeric_safe(id) { continue; }
+    for (i, (&entry, item)) in addresses.iter().zip(&catalog).enumerate() {
+        let id = graph.directory.component_of(i).expect("catalog function has a component");
+        if !graph.directory.is_numeric_safe(id) { continue; }
         if let Some(body) = &item.flow {
             for &e in &body.extents { extents.insert((entry, ir_core::ast::RegId(e.register)), e); }
         }
@@ -197,45 +196,51 @@ pub(super) fn build_once(
         .is_some_and(|(summary, _)| summary.uses_declared_contract());
     let declares = declared.is_some_and(|bodies| !bodies.is_empty())
         || linked.is_some_and(|bound| bound.values().any(|(summary, _)| summary.uses_declared_contract()));
-    let mut declared_dependencies = Vec::new();
     if declares {
-        declared_dependencies.reserve_exact(components.len());
+        let components = graph.directory.components();
+        let mut declared_dependencies = Vec::with_capacity(components.len());
         for (members, callees) in components.iter().zip(component_callees) {
             let depends = callees.iter().any(|&callee| declared_dependencies[callee])
                 || members.iter().any(|&i| is_declared(addresses[i])
                     || catalog[i].direct.iter().any(|(_, target)| linked_declares(target)));
             declared_dependencies.push(depends);
         }
+        graph.directory.set_declared_dependencies(declared_dependencies)?;
     }
-    let depends_on_declarations = |entry| indices.get(&entry)
-        .and_then(|&i| declared_dependencies.get(component[i])).copied().unwrap_or(false);
+    let directory = &graph.directory;
+    let indices = directory.indices();
+    let known_entry = |a: Address| directory.function_index(a).is_some() && !rejected_seeds.contains(&a);
+    let depends_on_declarations = |entry| directory.component_of_addr(entry)
+        .is_some_and(|id| directory.is_declared_dependency(id));
     let digests = worklist::replay::digests(worklist::replay::DigestContext {
-        fingerprint, options, abi, limits, catalog: &catalog, addresses: &addresses, indices: &indices,
+        fingerprint, options, abi, limits, catalog: &catalog, addresses: &addresses,
         graph: &graph, through: &through, demands: &demands, bounded_returns: &bounded_returns,
         rejected_seeds: &rejected_seeds, trampolines: &trampolines, linked_tables, image, initial_data,
-        numeric: numeric.as_ref(), static_only: &static_only, catalog_coverage, track_sizes,
+        numeric: numeric.as_ref(), catalog_coverage, track_sizes,
     })?;
     // Failure removes unsourced canonical calls. Only retained machine
     // edges can witness a boundary in a failed row, including on replay.
     let failed_boundary = |item: &CatalogEntry| item.edges.iter().any(|e| e.wire.kind.is_direct()
-        && indices.get(&e.wire.target.into()).is_some_and(|&j| !numeric_safe(component[j])));
-    for (members, &tainted) in components.iter().zip(&static_only) {
-        if tainted {
-            let marker = if pe_loader.is_some() { crate::BOUND_DISPATCH_READS } else { crate::STATIC_ONLY_READS };
-            for &i in members { catalog[i].wire.diagnostics.push(marker.into()); }
-        } else if pe_loader.is_some() {
-            for &i in members {
-                if edges[i].iter().any(|&j| !numeric_safe(component[j]))
-                    && (catalog[i].wire.failure.is_none() || failed_boundary(&catalog[i])) {
-                    catalog[i].wire.diagnostics.push(crate::OPAQUE_STATIC_CALLS.into());
+        && directory.component_of_addr(e.wire.target.into()).is_some_and(|id| !directory.is_numeric_safe(id)));
+    if directory.has_static_only() {
+        for (i, members) in directory.components().iter().enumerate() {
+            if !directory.is_numeric_safe(directory.component_id(i)) {
+                let marker = if pe_loader.is_some() { crate::BOUND_DISPATCH_READS } else { crate::STATIC_ONLY_READS };
+                for &i in members { catalog[i].wire.diagnostics.push(marker.into()); }
+            } else if pe_loader.is_some() {
+                for &i in members {
+                    if edges[i].iter().any(|&j| !directory.is_numeric_safe(directory.component_of(j).expect("callee has a component")))
+                        && (catalog[i].wire.failure.is_none() || failed_boundary(&catalog[i])) {
+                        catalog[i].wire.diagnostics.push(crate::OPAQUE_STATIC_CALLS.into());
+                    }
                 }
             }
         }
     }
     let worklist::replay::PreparedReplay { schedule, call_sites, plan, replayed_lookups, replaying,
         same_build, declined } = worklist::replay::prepare(worklist::replay::ReplayContext {
-            options, abi, catalog: &catalog, graph: &graph, addresses: &addresses, indices: &indices,
-            fingerprint, digests: &digests, numeric_safe: &numeric_safe, failed_boundary: &failed_boundary, allow_replay,
+            options, abi, catalog: &catalog, graph: &graph, addresses: &addresses,
+            fingerprint, digests: &digests, failed_boundary: &failed_boundary, allow_replay,
         }, reuse);
     let shared = Times {
         aggregation: start.elapsed().saturating_sub(plan_reads + (planning.exact - exact_before)),
@@ -250,24 +255,23 @@ pub(super) fn build_once(
         specialization_plan_exact_us: us(planning.exact),
         ..Default::default()
     };
-    let analysis = analysis::Context { options, guarded, image, initial_data, addresses: &addresses, indices: &indices,
+    let analysis = analysis::Context { options, guarded, image, initial_data, addresses: &addresses, indices,
         through: &through, demands: &demands, call_sites: &call_sites, arg_registers: &arg_registers, bounded_returns: &bounded_returns,
         known_entry: &known_entry, known_entry_pc: &known_entry_pc, data_address: &data_address, dead: &dead,
         depends_on_declarations: &depends_on_declarations, collect_data_refs, track_sizes, auditing: audit.is_some() };
     let needed = graph.needed;
-    let worklist = worklist::Plan { edges, components, component,
-        component_callees, needed, digests: &digests, replay: &plan, fingerprint, linked_tables,
-        static_only: &static_only, failed_boundary: &failed_boundary };
+    let worklist = worklist::Plan { edges, directory, component_callees, needed, digests: &digests,
+        replay: &plan, fingerprint, linked_tables, failed_boundary: &failed_boundary };
     let worklist::Output { mut catalog, mut published, cached_exports, records, mut profile, shared, specialization,
         peaks, cache, mut caller_use, caller_arguments, audited } = worklist::run(&analysis, worklist,
             worklist::Inputs { catalog, cache, peaks, profile, shared }, &evaluations, &mut load)?;
     profile.reuse_fallback = declined;
-    publication::exports(publication::ExportContext { indices: &indices, component, static_only: &static_only,
+    publication::exports(publication::ExportContext { directory,
         abi, options, reuse, schedule, same_build, replaying }, &catalog, &mut published, cached_exports, records, products.as_deref_mut());
     publication::profile(&mut profile, published, specialization, peaks, cache);
     let mut joined = publication::evidence(publication::EvidenceContext { options, abi, image, initial_data,
-        addresses: &addresses, indices: &indices, components, component, edges,
-        static_only: &static_only, linked_tables, catalog_coverage, known_entry: &known_entry, known_entry_pc: &known_entry_pc,
+        addresses: &addresses, directory, edges,
+        linked_tables, catalog_coverage, known_entry: &known_entry, known_entry_pc: &known_entry_pc,
         evaluations: &evaluations }, &mut catalog, products.as_deref_mut(), &mut load)?;
     // Trampoline evaluations share one budget. A replayed component's lookups
     // were spent before; this build spends them at the join, if at all. Without
@@ -293,7 +297,7 @@ pub(super) fn build_once(
         products.leaf_vtables = std::mem::take(&mut joined.leaf_vtables);
     }
 
-    publication::record_indirect(joined, abi, &mut catalog, &indices, &mut caller_use, &mut profile, seeded);
+    publication::record_indirect(joined, abi, &mut catalog, indices, &mut caller_use, &mut profile, seeded);
     // Static-only words cannot witness an exhaustive inventory of pointers.
     let complete = numeric.is_none() && all_image_roots == Some(true) && rejected_seeds.is_empty() && seeded == 0
         && catalog.iter().all(|f| !f.admitted_windows.is_empty());
@@ -312,7 +316,7 @@ pub(super) fn build_once(
             }
         }
     }
-    let (mut rows, profile) = publication::finalize(catalog, &indices, &caller_use, &caller_arguments, &shared, profile);
+    let (mut rows, profile) = publication::finalize(catalog, indices, &caller_use, &caller_arguments, &shared, profile);
     crate::numeric::join(&mut rows, abi, entries, exports, complete, (numeric_image.unwrap_or(&immutable), initial_data), exposed);
     Ok((rows, profile))
 }

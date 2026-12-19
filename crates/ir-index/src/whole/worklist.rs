@@ -1,6 +1,7 @@
 //! Callee-first worklist, residency, and deterministic component merges.
 use super::*;
 use analysis::{Attempt, Members, Resident, reload};
+use authority::ComponentDirectory;
 use ir_analysis::module::components::callee_first;
 
 pub(super) mod replay;
@@ -48,16 +49,15 @@ pub(super) type Digests = Vec<(reuse::InputDigests, String)>;
 
 pub(super) struct Graph {
     pub(super) edges: Vec<Vec<usize>>,
-    pub(super) components: Vec<Vec<usize>>,
-    pub(super) component: Vec<usize>,
+    pub(super) directory: ComponentDirectory,
     pub(super) needed: Vec<usize>,
     pub(super) component_callees: Vec<BTreeSet<usize>>,
 }
 
 impl Graph {
-    pub(super) fn build(catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>, through: &[TrampolineSites],
+    pub(super) fn build(catalog: &[CatalogEntry], indices: BTreeMap<Address, usize>, through: &[TrampolineSites],
         exports: Option<&BTreeSet<Address>>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let edges: Vec<Vec<usize>> = catalog.iter().zip(through).map(|(item, through)| {
             let mut targets: Vec<_> = item.direct.iter().map(|(_, a)| a)
                 .chain(through.iter().flat_map(|(_, targets)| targets))
@@ -66,18 +66,13 @@ impl Graph {
             targets.dedup();
             targets
         }).collect();
-        let components = callee_first(&edges);
-        let mut component = vec![0; catalog.len()];
-        for (id, members) in components.iter().enumerate() {
-            for &i in members {
-                component[i] = id;
-            }
-        }
+        let directory = ComponentDirectory::new(callee_first(&edges), catalog.len(), indices)?;
+        let component = |i| directory.component_of(i).expect("catalog function has a component");
         let mut needed = vec![0usize; catalog.len()];
         for (i, callees) in edges.iter().enumerate() {
             if catalog[i].wire.failure.is_none() {
                 for &j in callees {
-                    if component[i] != component[j] {
+                    if component(i) != component(j) {
                         needed[j] += 1;
                     }
                 }
@@ -85,13 +80,13 @@ impl Graph {
         }
         // An exported function's summary outlives its callers in this image.
         for export in exports.into_iter().flatten() {
-            if let Some(&i) = indices.get(export) { needed[i] += 1; }
+            if let Some(i) = directory.function_index(*export) { needed[i] += 1; }
         }
         // Content digests of the components, callees first (see `reuse`).
-        let component_callees: Vec<BTreeSet<usize>> = components.iter().enumerate().map(|(id, members)| {
-            members.iter().flat_map(|&i| &edges[i]).map(|&j| component[j]).filter(|&c| c != id).collect()
+        let component_callees = directory.components().iter().enumerate().map(|(id, members)| {
+            members.iter().flat_map(|&i| &edges[i]).map(|&j| component(j).index()).filter(|&c| c != id).collect()
         }).collect();
-        Self { edges, components, component, needed, component_callees }
+        Ok(Self { edges, directory, needed, component_callees })
     }
 }
 
@@ -120,35 +115,34 @@ pub(super) struct Inputs {
 
 pub(super) struct Plan<'a> {
     pub(super) edges: &'a [Vec<usize>],
-    pub(super) components: &'a [Vec<usize>],
-    pub(super) component: &'a [usize],
+    pub(super) directory: &'a ComponentDirectory,
     pub(super) component_callees: &'a [BTreeSet<usize>],
     pub(super) needed: Vec<usize>,
     pub(super) digests: &'a Digests,
     pub(super) replay: &'a [Result<&'a SccRecord, reuse::Miss>],
     pub(super) fingerprint: Option<&'a str>,
     pub(super) linked_tables: &'a BTreeMap<u64, crate::DispatchTable>,
-    pub(super) static_only: &'a [bool],
     pub(super) failed_boundary: &'a (dyn Fn(&CatalogEntry) -> bool + Sync),
 }
 
 pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, input: Inputs,
     evaluations: &ir_analysis::codeptr::Evaluations<'_>, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<Output, String> {
-    let Plan { edges, components, component, component_callees, needed, digests, replay: plan, fingerprint,
-        linked_tables, static_only, failed_boundary } = plan;
+    let Plan { edges, directory, component_callees, needed, digests, replay: plan, fingerprint,
+        linked_tables, failed_boundary } = plan;
+    let components = directory.components();
+    let component = |i| directory.component_of(i).expect("catalog function has a component");
     let Inputs { catalog, cache, peaks, mut profile, mut shared } = input;
-    let analysis::Context { addresses, indices, options, guarded, auditing, .. } = *analysis;
+    let analysis::Context { addresses, options, guarded, auditing, .. } = *analysis;
     let BuildOptions { jobs, linked, exports, frame_contract, linked_sources, .. } = options;
     let abi = guarded.abi;
     let linked_source = |entry: Address| linked_sources.and_then(|sources| sources.get(&entry)).map(String::as_str);
-    let numeric_safe = |id: usize| !static_only.get(id).copied().unwrap_or(false);
     let mut records: Vec<SccRecord> = Vec::new();
     let mut cached_exports = BTreeMap::<Address, Option<effects::ExportSummary>>::new();
     let mut published = Published::default();
     // Calls bound to another image's exports take the summaries its index exports.
     for (&at, (summary, placement)) in linked.into_iter().flatten() {
-        if indices.contains_key(&at) {
+        if directory.function_index(at).is_some() {
             return Err(format!("linked import {at:?} is also a function of this image"));
         }
         if frame_contract == FrameContract::StrictFlatMemory {
@@ -205,7 +199,8 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
     // One component, analyzed from its members' bodies and the summaries its
     // callees published (or replayed from an earlier build's record).
     let task = |id: usize, reloader: &schedule::Reloader, permits: &schedule::Permits<'_>| -> Result<ComponentOutput, String> {
-        let numeric_safe = numeric_safe(id);
+        let component_id = directory.component_id(id);
+        let numeric_safe = directory.is_numeric_safe(component_id);
         let mut catalog = Members::take(&slots, &components[id]);
         let mut members = components[id].clone();
         members.retain(|&i| catalog[i].wire.failure.is_none());
@@ -258,8 +253,8 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
                 // effects and all specialized footprint variants. Omission
                 // uses the ordinary ABI-only unknown-call transfer, never a
                 // summary inferred from the static view (even for replay).
-                .filter(|a| !own.contains(a) && (!numeric_safe || static_only.is_empty()
-                    || indices.get(a).is_none_or(|&i| !static_only[component[i]])))
+                .filter(|a| !own.contains(a) && (!numeric_safe || !directory.has_static_only()
+                    || directory.component_of_addr(*a).is_none_or(|callee| directory.is_numeric_safe(callee))))
                 .collect();
             fn published_for<V>(map: &BTreeMap<Address, Arc<V>>, wanted: &BTreeSet<Address>) -> Vec<(Address, Arc<V>)> {
                 wanted.iter().filter_map(|a| Some((*a, Arc::clone(map.get(a)?)))).collect()
@@ -356,7 +351,7 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
                         retried alone with calls to other members of the cycle treated as unknown calls", members.len());
                     for &i in &members {
                         st.catalog[i].wire.diagnostics.push(note.clone());
-                        for &j in edges[i].iter().filter(|&&j| component[j] == id) {
+                        for &j in edges[i].iter().filter(|&&j| component(j) == component_id) {
                             st.scc_uses.entry(addresses[j]).or_default().incomplete = true;
                         }
                     }
@@ -430,7 +425,7 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
         // A callee's summaries go once its last caller here has finished.
         for &i in &members {
             for &j in &edges[i] {
-                if component[j] != id && needed[j].fetch_sub(1, Ordering::AcqRel) == 1 {
+                if component(j) != component_id && needed[j].fetch_sub(1, Ordering::AcqRel) == 1 {
                     let mut p = schedule::lock(&published);
                     if let Some(scheme) = p.schemes.remove(&addresses[j]) {
                         p.held -= scheme.variant_nodes();

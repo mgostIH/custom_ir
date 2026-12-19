@@ -1,11 +1,9 @@
 //! Callee demands determined before resident type and effect analysis.
-use super::*;
+use super::{authority::ComponentDirectory, *};
 
 pub(super) struct Inputs<'a, 'image> {
     pub(super) addresses: &'a [Address],
-    pub(super) indices: &'a BTreeMap<Address, usize>,
-    pub(super) components: &'a [Vec<usize>],
-    pub(super) component: &'a [usize],
+    pub(super) directory: &'a ComponentDirectory,
     pub(super) guarded: specialization::RegisterContext<'a, 'image>,
     pub(super) jobs: usize,
 }
@@ -13,7 +11,7 @@ pub(super) struct Inputs<'a, 'image> {
 pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mut cache: cache::Cache,
     planning: &mut Planning, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
 ) -> (Vec<specialization::Demand>, cache::Cache, Duration) {
-    let Inputs { addresses, indices, components, component, guarded, jobs } = input;
+    let Inputs { addresses, directory, guarded, jobs } = input;
     let abi = guarded.abi;
     let mut hints: Vec<_> = catalog.iter_mut().map(|item| std::mem::take(&mut item.guarded)).collect();
     let mut plan_reads = Duration::ZERO;
@@ -63,7 +61,7 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
             prescans[i] = scanned;
         }
     }
-    let demands = specialization::plan(&mut hints, indices, components, component, abi,
+    let demands = specialization::plan(&mut hints, directory.indices(), directory.components(), &directory.component_indices(), abi,
         |i, hints, masks, lanes| {
             let item = &mut catalog[i];
             let Some(stored) = item.canonical.as_ref() else { return; };

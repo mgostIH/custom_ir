@@ -2,6 +2,7 @@
 //! per worker. Components run callee-first (see `schedule`): each reads only what its
 //! callees published, so `--jobs` changes neither rows nor records.
 mod analysis;
+mod authority;
 mod build;
 mod cache;
 mod catalog;

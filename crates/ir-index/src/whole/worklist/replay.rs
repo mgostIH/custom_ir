@@ -8,7 +8,6 @@ pub(in crate::whole) struct DigestContext<'a, 'options, 'bytes> {
     pub(in crate::whole) limits: Limits,
     pub(in crate::whole) catalog: &'a [CatalogEntry],
     pub(in crate::whole) addresses: &'a [Address],
-    pub(in crate::whole) indices: &'a BTreeMap<Address, usize>,
     pub(in crate::whole) graph: &'a Graph,
     pub(in crate::whole) through: &'a [TrampolineSites],
     pub(in crate::whole) demands: &'a [specialization::Demand],
@@ -19,16 +18,16 @@ pub(in crate::whole) struct DigestContext<'a, 'options, 'bytes> {
     pub(in crate::whole) image: Option<&'a ReadOnlyImage<'bytes>>,
     pub(in crate::whole) initial_data: Option<&'a ReadOnlyImage<'bytes>>,
     pub(in crate::whole) numeric: Option<&'a ReadOnlyImage<'bytes>>,
-    pub(in crate::whole) static_only: &'a [bool],
     pub(in crate::whole) catalog_coverage: bool,
     pub(in crate::whole) track_sizes: bool,
 }
 
 pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Digests, String> {
-    let DigestContext { fingerprint, options, abi, limits, catalog, addresses, indices, graph, through, demands,
-        bounded_returns, rejected_seeds, trampolines, linked_tables, image, initial_data, numeric, static_only,
+    let DigestContext { fingerprint, options, abi, limits, catalog, addresses, graph, through, demands,
+        bounded_returns, rejected_seeds, trampolines, linked_tables, image, initial_data, numeric,
         catalog_coverage, track_sizes } = context;
-    let Graph { edges, components, component, needed, component_callees } = graph;
+    let Graph { edges, directory, needed, component_callees } = graph;
+    let components = directory.components();
     let BuildOptions { frame_contract, private_stack_values, max_region_nodes, declared, proved, declared_allocators,
         proved_return_bounds, linked, linked_sources, delegation, all_image_roots, leaf_vtables, layout_loader,
         elf_imports, guard_dispatch, data_ranges, object_bases, exports, .. } = options;
@@ -74,7 +73,8 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
             // Hash its full canonical payload once, not once per reference.
             let mut imports = BTreeMap::new();
             for (id, members) in components.iter().enumerate() {
-                let _ = writeln!(evidence, "{global_evidence} {:?}", static_only.get(id));
+                let component_id = directory.component_id(id);
+                let _ = writeln!(evidence, "{global_evidence} {:?}", directory.static_only(component_id));
                 sorted.clear();
                 sorted.extend(members.iter().copied());
                 sorted.sort_unstable();
@@ -106,7 +106,7 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
                         if let Some(bound) = proved_return_bounds.and_then(|bounds| bounds.get(&target)) {
                             let _ = writeln!(declaration, "return bound {target:?} {bound:?}");
                         }
-                        if indices.contains_key(&target) { continue; }
+                        if directory.function_index(target).is_some() { continue; }
                         let _ = match linked.and_then(|bound| bound.get(&target)) {
                             Some((summary, places)) => {
                                 let hash = imports.entry(target).or_insert_with(|| {
@@ -122,7 +122,8 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
                     let _ = writeln!(callee, "callee {}", digests[dependency].1);
                 }
                 // The variants its callees built stay resident while it is analyzed.
-                let callees: BTreeSet<usize> = sorted.iter().flat_map(|&i| &edges[i]).copied().filter(|&j| component[j] != id).collect();
+                let callees: BTreeSet<usize> = sorted.iter().flat_map(|&i| &edges[i]).copied()
+                    .filter(|&j| directory.component_of(j).expect("callee has a component") != component_id).collect();
                 for j in callees {
                     let resident: Vec<Key> = demands[j].keys().collect();
                     if !resident.is_empty() {
@@ -157,10 +158,8 @@ pub(in crate::whole) struct ReplayContext<'a> {
     pub(in crate::whole) catalog: &'a [CatalogEntry],
     pub(in crate::whole) graph: &'a Graph,
     pub(in crate::whole) addresses: &'a [Address],
-    pub(in crate::whole) indices: &'a BTreeMap<Address, usize>,
     pub(in crate::whole) fingerprint: Option<&'a str>,
     pub(in crate::whole) digests: &'a Digests,
-    pub(in crate::whole) numeric_safe: &'a (dyn Fn(usize) -> bool + Sync),
     pub(in crate::whole) failed_boundary: &'a (dyn Fn(&CatalogEntry) -> bool + Sync),
     pub(in crate::whole) allow_replay: bool,
 }
@@ -176,9 +175,9 @@ pub(in crate::whole) struct PreparedReplay<'a> {
 }
 
 pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'r crate::ReuseTable>) -> PreparedReplay<'r> {
-    let ReplayContext { options, abi, catalog, graph, addresses, indices, fingerprint, digests,
-        numeric_safe, failed_boundary, allow_replay } = context;
-    let Graph { edges, components, component, .. } = graph;
+    let ReplayContext { options, abi, catalog, graph, addresses, fingerprint, digests, failed_boundary, allow_replay } = context;
+    let Graph { edges, directory, .. } = graph;
+    let components = directory.components();
     let BuildOptions { jobs, frame_contract, .. } = options;
     // Every component's digest in analysis order, failed ones too: two
     // builds with the same schedule analyze the same inputs in the same order.
@@ -218,7 +217,8 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
                     return Err(Miss::Unavailable);
                 }
                 let record = record.compare(inputs, digest)?;
-                if record.members.iter().zip(&ordered).any(|(m, &i)| m.row.static_only_reads() == numeric_safe(id)
+                let numeric_safe = directory.is_numeric_safe(directory.component_id(id));
+                if record.members.iter().zip(&ordered).any(|(m, &i)| m.row.static_only_reads() == numeric_safe
                     || m.row.opaque_static_calls() != (catalog[i].wire.opaque_static_calls()
                         && (m.row.failure.is_none() || failed_boundary(&catalog[i])))) {
                     return Err(Miss::GlobalEvidence);
@@ -257,7 +257,7 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
                     for d in &member.row.delegated_accesses {
                         let mut owner = member.row.entry;
                         for &(target,block,source) in std::iter::once(&(d.callee,d.block,d.access.source)).chain(&d.tail) {
-                            let Some(&j) = indices.get(&owner.into()) else { return Err(Miss::Unavailable) };
+                            let Some(j) = directory.function_index(owner.into()) else { return Err(Miss::Unavailable) };
                             if !catalog[j].direct.contains(&(BlockId(block),target.into()))
                                 || source.is_some() && call_sites.get(&(owner,block,target)) != Some(&source) {
                                 return Err(Miss::Unavailable);
@@ -276,8 +276,9 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
         if plan[id].is_ok() { continue; }
         for &i in members.iter().filter(|&&i| catalog[i].wire.failure.is_none()) {
             for &j in &edges[i] {
-                if component[j] != id && plan[component[j]].is_ok() {
-                    plan[component[j]] = Err(Miss::Unavailable);
+                let callee = directory.component_of(j).expect("callee has a component").index();
+                if callee != id && plan[callee].is_ok() {
+                    plan[callee] = Err(Miss::Unavailable);
                 }
             }
         }

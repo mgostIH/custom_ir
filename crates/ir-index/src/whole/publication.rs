@@ -1,10 +1,8 @@
 //! Whole-image artifacts published after the component worklist drains.
-use super::*;
+use super::{authority::ComponentDirectory, *};
 
 pub(super) struct ExportContext<'a> {
-    pub(super) indices: &'a BTreeMap<Address, usize>,
-    pub(super) component: &'a [usize],
-    pub(super) static_only: &'a [bool],
+    pub(super) directory: &'a ComponentDirectory,
     pub(super) abi: &'a Abi<'a>,
     pub(super) options: BuildOptions<'a>,
     pub(super) reuse: Option<&'a crate::ReuseTable>,
@@ -16,15 +14,14 @@ pub(super) struct ExportContext<'a> {
 pub(super) fn exports(context: ExportContext<'_>, catalog: &[CatalogEntry], published: &mut worklist::Published,
     mut cached_exports: BTreeMap<Address, Option<effects::ExportSummary>>, mut records: Vec<SccRecord>, products: Option<&mut Products>,
 ) {
-    let ExportContext { indices, component, static_only, abi, options, reuse, schedule, same_build, replaying } = context;
+    let ExportContext { directory, abi, options, reuse, schedule, same_build, replaying } = context;
     let BuildOptions { jobs, exports, .. } = options;
-    let numeric_safe = |id: usize| !static_only.get(id).copied().unwrap_or(false);
     let mut export_summaries = BTreeMap::new();
     for export in exports.into_iter().flatten() {
         // A branch folded using distinct synthetic bindings can leave a
         // perfectly ordinary scalar outside every relocation window. No
         // part of that scheme is an unconditional cross-image interface.
-        if indices.get(export).is_some_and(|&i| !numeric_safe(component[i])) { continue; }
+        if directory.component_of_addr(*export).is_some_and(|id| !directory.is_numeric_safe(id)) { continue; }
         let scheme = published.schemes.remove(export);
         let mut summary = published.imports.get(export).filter(|e| !e.proved_receipt).zip(scheme.as_deref())
             .and_then(|(effects, scheme)| {
@@ -57,10 +54,12 @@ pub(super) fn exports(context: ExportContext<'_>, catalog: &[CatalogEntry], publ
     if let Some(products) = products {
         products.exports = export_summaries.into_iter().filter_map(|(export, summary)| Some((export, summary?))).collect();
         // Keep the binding, but no facts derived from a possibly pruned CFG.
-        if !static_only.is_empty() {
+        if directory.has_static_only() {
             for &export in exports.into_iter().flatten() {
-                if indices.get(&export).is_some_and(|&i| !numeric_safe(component[i])
-                    && catalog[i].wire.failure.is_none() && !catalog[i].wire.proved_receipt && !catalog[i].wire.declared) {
+                let Some(i) = directory.function_index(export) else { continue };
+                let id = directory.component_of(i).expect("catalog export has a component");
+                if !directory.is_numeric_safe(id)
+                    && catalog[i].wire.failure.is_none() && !catalog[i].wire.proved_receipt && !catalog[i].wire.declared {
                     products.exports.insert(export, effects::ExportSummary::dispatch_only(abi));
                 }
             }
@@ -101,11 +100,8 @@ pub(super) struct EvidenceContext<'a, 'options, 'image, 'data, 'evaluations> {
     pub(super) image: Option<&'a ReadOnlyImage<'image>>,
     pub(super) initial_data: Option<&'a ReadOnlyImage<'data>>,
     pub(super) addresses: &'a [Address],
-    pub(super) indices: &'a BTreeMap<Address, usize>,
-    pub(super) components: &'a [Vec<usize>],
-    pub(super) component: &'a [usize],
+    pub(super) directory: &'a ComponentDirectory,
     pub(super) edges: &'a [Vec<usize>],
-    pub(super) static_only: &'a [bool],
     pub(super) linked_tables: &'a BTreeMap<u64, crate::DispatchTable>,
     pub(super) catalog_coverage: bool,
     pub(super) known_entry: &'a dyn Fn(Address) -> bool,
@@ -116,13 +112,13 @@ pub(super) struct EvidenceContext<'a, 'options, 'image, 'data, 'evaluations> {
 pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &mut [CatalogEntry],
     mut products: Option<&mut Products>, load: &mut impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<codeptr::Joined, String> {
-    let EvidenceContext { options, abi, image, initial_data, addresses, indices, components, component, edges,
-        static_only, linked_tables, catalog_coverage, known_entry, known_entry_pc, evaluations } = context;
+    let EvidenceContext { options, abi, image, initial_data, addresses, directory, edges,
+        linked_tables, catalog_coverage, known_entry, known_entry_pc, evaluations } = context;
+    let (indices, components) = (directory.indices(), directory.components());
     let BuildOptions { boot_memory, pe_loader, memory_regions, leaf_vtables, layout_loader, linked, linked_sources,
         linked_entries, linked_methods, observed_vptr_stability, initial_thunk, dispatch_data, exports, declared, proved, .. } = options;
     let declared_body = |entry: &Address| declared.is_some_and(|bodies| bodies.contains_key(entry));
     let proved_body = |entry: &Address| !declared_body(entry) && proved.is_some_and(|bodies| bodies.contains_key(entry));
-    let numeric_safe = |id: usize| !static_only.get(id).copied().unwrap_or(false);
     let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
         .filter_map(|(&a, item)| {
             item.verify_flow_exits();
@@ -152,8 +148,8 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
     };
     let mut joined = codeptr::join(boot_memory, &collected, evaluations, known_entry, known_entry_pc, image,
         &|a| premises(catalog, a), linked_tables, leaf_vtables, initial_data);
-    if pe_loader.is_none() && !static_only.is_empty() {
-        joined.restrict_static_only(|a| !numeric_safe(component[indices[&a]]));
+    if pe_loader.is_none() && directory.has_static_only() {
+        joined.restrict_static_only(|a| !directory.is_numeric_safe(directory.component_of_addr(a).expect("join owner has a component")));
     }
     // Close global footprints before ownership decisions, after freezing
     // reusable rows. Corroboration never removes an open boundary.
