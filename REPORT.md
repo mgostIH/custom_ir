@@ -9,6 +9,39 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 46 freeze and live certification
+
+Frozen Rust commit on `master`: `2ae01ee9151835a429ef834680fb902f99d2d348`
+(Phases 0–16 `ca9f4c2..e6f60f7` plus post-review hardening Fix Passes A `b00b531`
+and B `2ae01ee`).
+Release `target/release/custom-ir` SHA-256:
+`57fc30cb5c19bbd1a1d16f0c690a0581f30e4d875bfe81fe1556b4ae470ef32c`.
+Release `target/release/ir-linux-adapter` SHA-256:
+`6029c642f11345fdc852c6293269b3b0f5e3a2e342db07428c54abf27b82e4df`.
+Sibling `../sat_solver` commit on `main`:
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`,
+untouched).
+**Schema V28** (`CURRENT_SCHEMA_VERSION = 28`) and **QIDX v11** (`IRQIDX\x0b\0`)
+clean cutover with zero V27/v10 shims, zero new external crates (`Cargo.lock`
+untouched), and audited `unsafe_code` strictly confined to
+`crates/ir-cranelift/src/lib.rs` (1 `unsafe {` block) and
+`crates/ir-linux-adapter/src/sys.rs` (17 `unsafe {` blocks + 1 `unsafe fn`).
+
+Verified non-PE evidence archive:
+`/home/dennis/.cache/custom_ir-round46-2ae01ee-evidence.tar.gz`
+(9,350,961 bytes; SHA-256
+`58041d36a6729f8b8d1d00934b9335a952e8dfbcd4c71f3aca5877daf7bad2ff`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+37 files (14 non-PE `j1` V28 indexes — 11 baseline + `dyn_{easy,medium,hard}.index` —
+quiet-host certification logs, `cert_b_summary.{md,json}`, `dyn_summary.json`,
+and `sha256sums.txt`; `0` PE files, ROMs, or ELF binaries).
+
+Summary of Round 46 outcomes (`91d38af..2ae01ee`):
+- **Phases 0–16 + Fix Passes A/B:** `tools/check_workspace_policy.py` & `fast_gate.sh`; `VerifiedFunction<'f>`/`ResumeState<'e, 'f>`; typed coordinates & `TargetProfile`; non-executable `MachineAnnotation::DivisionCheck` + `SiteMap` (deleted `AUDIT_DIV0_*`/`mark_div_zero_guards`); `BodyId`/`AnalyzedBody`; typed `AnalysisBudget`/`AnalysisError` (deleted English-string budget checks); `ReturnVerdict` & owner-bound `Prescan`/`CallMasks` (exact `Arc<Function>` + ABI layout binding); `StridedLayout`; Schema V28 + QIDX v11 (`collect_unique_map`, deleted `rsplit_once(" -> S")` and `arithmetic == "native"`); `ComponentDirectory` (removed `whole/` fail-open `unwrap_or(false)`); typed `codeptr` pipeline & stage-then-commit `PublicationBudget`; unified `QueryRequest`, `BoundTrace` (explicit ISA + non-RVA + endpoint validation), `OverlayKey`, and `CalleeView`; `EffectAvailability` & structured `PseudoIR`; `BoundTarget`/`ExecutionTarget`; single-source MCP registry (`mcp/registry.rs`), modular `audit/`, and modular `tests/mcp/`; `ProjectionRequest`/`CheckedAnswer`/`ReplayedWitness`; SMT-backed `ProvedLemma`/`Abstraction` & unified `VerificationResult`; `serve_reversible`, budgeted `CheckpointStore`, unwind-safe `CheckpointGuard::finish_with`, and completeness-preserving `EventJournal` + epoch-monotonic `drain_events`.
+- **Quiet-host gates (`2ae01ee`):** Clippy `--all-targets -- -D warnings` `0` warnings; `fast_gate.sh` PASS (`113/113` MCP); workspace tests `3,202 passed, 0 failed, 34 ignored` (193 test binaries, `7` compile-fail doctests); `ir-lean -- --ignored` `17/17`; `arch-x86 native_differential -- --ignored` `1/1`; `ir-fuzz` release `46/46`; 3-seed `codeptr`/`slot_join` `223/223` (`0x1`, `0x5eed2121`, `0xdee95eed`); `emerald_receipt` `3/3`; `x86_benchmarks` `3/3`; `real_emerald_regions` `1/1`; `damage_alignment` `1/1`; Python suites (`trace` `17`, `runtime` `10`, `cert_round` `4`, `pseudo_scorecard` `7`) all OK.
+- **Corpus certification (`e6f60f7` vs rebuilt R45 `7009c23`, plus 6/6 byte-identical V28 parity on `2ae01ee`):** `21/21` baseline + `3/3` `dyn_*` `j1 == j12` byte-identical, `24/24` cold == warm SCC replay (`0` misses), `21/21` exact per-site soundness parity vs R45 (`0` lost `Exhaustive`, `0` `Open -> Exhaustive`, `0` lost return PCs, `0` lost `MachineReturn`), `4/4` live `trace-audit` v2 (`0` ambiguous, `0` discrepancies), `dyn_{easy,medium,hard}` live `probe --plan-all` + `trace-audit` clean, `ExactMatch` on `dyn_easy::process_packet` and `dyn_hard::chase_pure --chase-depth 12`, MCP `runtime_plan_probes` matches CLI `runtime plan`.
+- **Deferred to Round 47:** migrate remaining production callers onto `body.rs`, `strided.rs`, `pseudo/ir.rs`, `correspondence.rs`, `OverlayKey`, and `CalleeView` (and delete parallel old paths); adapter-supplied loaded-object table `(object_digest, rva)` for cross-run ASLR `diverge`; keep `ReplayedWitness` minting `pub(crate)` inside `ir-sat` over pure `ir-eval` replay; full GBA save-states + session-scoped checkpoint leases + shared `ReversibleMachine` conformance test; trim `tools/check_workspace_policy.py` via `cargo metadata`; measure V28 field sizes (`sqlite3.alone` +16.1%); clear last 2 string budget checks (`layout.rs:1008`, `query/open_breakdown.rs:200-205`); `correspondence.rs` `entry_origin` vs `term_origin` and cross-function overlapping-PC division witness deferral.
+
 ## Round 45 freeze and live certification
 
 Frozen Rust commit on `master`: `7009c23cf84568214d1d11c85aa2282df38f2476`.

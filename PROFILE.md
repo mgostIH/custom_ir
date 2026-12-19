@@ -4512,3 +4512,37 @@ Verified non-PE archive: `/home/dennis/.cache/custom_ir-round45-7009c23-evidence
   - **S3:** `chase_pure` returned `ExactMatch` (`4,480` bytes, `228` IR steps) at both `--chase-depth 3` (`DepthLimit`) and `--chase-depth 12` (`Unavailable` non-fatal termination), and honest `StoppedAtBoundary(MissingMemorySpan)` when capture omitted; `chase_with_syscall` returned honest `StoppedAtBoundary(ExternalJump)`.
   - **S4:** `eval_lut_chain` with `--mem-abs _RNvCs7b1Nh6C3kea_8dyn_hard11RUNTIME_LUT:1028` returned `ExactMatch` (`5,380` bytes, `1,736` IR steps).
 - **Live `trace-audit` v2 (`4/4`) & process hygiene:** `0` discrepancies, `0` ambiguous (`c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly witnessed open, `rust_hard` 239 corroborated + 2 newly witnessed open); `0` orphan adapter or guest processes.
+
+## 48 — Round 46
+
+Frozen Rust commit: `2ae01ee9151835a429ef834680fb902f99d2d348` (`e6f60f7` certified against rebuilt R45 `7009c23`, then Fix Passes A `b00b531` and B `2ae01ee` verified with `6/6` byte-identical V28 parity: `c_sys_easy`, `rust_hard`, `dyn_easy`, `dyn_medium`, `dyn_hard`, `emerald`). Mode: full, `jobs = 12`, Schema V28 + QIDX v11, SM64 roots: `2300`.
+
+| Target | R45 → R46 j12 s | Warm s (Reused / Misses) | Baseline B → Candidate B | Open / Corroborated / Exhaustive / MachineReturn (Δ) |
+| --- | ---: | ---: | ---: | ---: |
+| `c_sys_easy` | 0.010 → 0.009 | 0.007 (22 / 0) | 6,640 → 6,708 | 2 / 1 / 2 / 27 (0 Δ) |
+| `c_sys_medium` | 0.014 → 0.013 | 0.010 (29 / 0) | 7,883 → 8,068 | 3 / 9 / 0 / 23 (0 Δ) |
+| `c_sys_hard` | 0.011 → 0.011 | 0.007 (18 / 0) | 7,087 → 7,148 | 5 / 2 / 0 / 24 (0 Δ) |
+| `cpp_hard` | 0.070 → 0.068 | 0.038 (100 / 0) | 25,921 → 26,640 | 9 / 39 / 0 / 60 (0 Δ) |
+| `abi_hard` | 0.012 → 0.013 | 0.007 (25 / 0) | 7,134 → 7,196 | 3 / 1 / 0 / 22 (0 Δ) |
+| `obf_easy` | 0.019 → 0.019 | 0.008 (22 / 0) | 6,618 → 6,681 | 2 / 2 / 0 / 19 (0 Δ) |
+| `obf_medium` | 0.025 → 0.023 | 0.009 (23 / 0) | 6,436 → 6,501 | 3 / 2 / 2 / 20 (0 Δ) |
+| `obf_hard` | 0.013 → 0.013 | 0.009 (21 / 0) | 6,760 → 6,884 | 3 / 1 / 1 / 27 (0 Δ) |
+| `rust_hard` | 7.39 → 7.18 | 0.83 (577 / 0) | 335,099 → 348,954 | 119 / 1,661 / 164 / 533 (0 Δ) |
+| `emerald` | 9.11 → 8.77 | 3.67 (15,903 / 0) | 7,256,933 → 7,341,750 | 765 / 318 / 708 / 15,282 (0 Δ) |
+| `sm64-default` | 4.00 → 3.97 | 1.09 (2,300 / 0) | 1,096,771 → 1,121,173 | 319 / 0 / 0 / 2,174 (0 Δ) |
+| `zlib1.alone` | 1.47 → 1.42 | 0.24 (185 / 0) | 239,584 → 243,762 | 60 / 2 / 94 / 242 (0 Δ) |
+| `sqlite3.alone` | 15.47 → 15.26 | 1.67 (1,470 / 0) | 2,460,343 → 2,857,017 | 737 / 1,705 / 93 / 2,181 (0 Δ) |
+| `fmod.alone` | 22.12 → 21.80 | 3.24 (3,838 / 0) | 5,345,662 → 5,435,171 | 1,475 / 442 / 442 / 3,797 (0 Δ) |
+| `libcocos2d.alone` | 3.69 → 3.69 | 2.93 (5,361 / 0) | 14,044,136 → 14,128,152 | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.alone` | 0.40 → 0.39 | 0.32 (1,071 / 0) | 912,170 → 923,386 | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `libcocos2d.linked` | 3.83 → 3.83 | 2.93 (5,361 / 0) | 14,006,048 → 14,092,472 | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.linked` | 1.76 → 1.74 | 1.72 (1,071 / 0) | 608,560 → 622,878 | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked` | 41.06 → 41.22 | 14.10 (16,119 / 0) | 11,112,428 → 11,524,088 | 24,877 / 9,559 / 61,234 / 16,060 (0 Δ) |
+| `libExtensions.linked+optin` | 1.75 → 1.76 | 1.70 (1,071 / 0) | 608,687 → 622,958 | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked+optin` | 41.33 → 41.02 | 14.15 (16,119 / 0) | 11,334,937 → 11,751,909 | 23,488 / 10,948 / 61,234 / 16,060 (0 Δ) |
+| `dyn_easy` | j1 0.041 / j12 0.019 | 0.010 (30 / 0) | 8,409 (V28) | `j1 == j12` (`473d43e81928`) |
+| `dyn_medium` | j1 0.040 / j12 0.020 | 0.013 (51 / 0) | 10,926 (V28) | `j1 == j12` (`8ad69b371f25`) |
+| `dyn_hard` | j1 24.36 / j12 7.28 | 0.80 (543 / 0) | 322,361 (V28) | `j1 == j12` (`efcfa12e4f7b`) |
+
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Live `ir-linux-adapter`:** `dyn_easy` (`probe` 9 events, `trace-audit` ok, `diff-exec process_packet` `ExactMatch` 4,352 B / 5,966 steps, MCP `runtime_plan_probes` matches CLI), `dyn_medium` (`probe` 69 events, `trace-audit` ok; `diverge --seq a --seq b` stops at `epoch 2` on raw ASLR `External` libc target — tracked for R47 object-table design), `dyn_hard` (`probe` 62 events, `trace-audit` ok, `diff-exec chase_pure --chase-depth 12` `ExactMatch` 4,480 B / 228 steps).
