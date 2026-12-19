@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, ffi::OsString, fs::{self, File}, io::Read, os::unix::{ffi::OsStringExt, fs::MetadataExt}, path::PathBuf};
+use std::{collections::BTreeMap, ffi::OsString, fs::{self, File}, io::{Read, Seek, SeekFrom}, os::unix::{ffi::OsStringExt, fs::MetadataExt}, path::PathBuf};
 
 use ir_core::provenance::Address;
 use ir_runtime::{AddrSpan, Arch, Coord, ImageContract, ImageDigest, LoadedObject, ObjectId, Placement, RuntimeError, TargetAddr};
@@ -194,7 +194,7 @@ impl Image {
             if flags & elf::PF_X != elf::PF_X { non_code.push(mapped); }
         }
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
-        let refresh = scan_loaded_objects(child, main_file, &BTreeMap::new(), 1)?;
+        let refresh = scan_loaded_objects(child, main_file.1, &placement.mapping_spans, &BTreeMap::new(), 1)?;
         let objects: Vec<_> = refresh.next_active.values().cloned().collect();
         Ok(Self {
             contract: ImageContract { arch: Arch::X86_64, sha1, placement },
@@ -215,7 +215,13 @@ impl Image {
         {
             return None;
         }
-        let refresh = scan_loaded_objects(child, self.main_file, &self.active, self.next_object_id).ok()?;
+        let refresh = scan_loaded_objects(
+            child,
+            self.main_file.1,
+            &self.contract.placement.mapping_spans,
+            &self.active,
+            self.next_object_id,
+        ).ok()?;
         if refresh.added.is_empty() && refresh.next_active.len() == self.active.len() {
             return None;
         }
@@ -246,12 +252,39 @@ impl Image {
 
 type LoadSegment = (u64, u64, u64);
 
-fn read_elf_and_digest(path: &PathBuf, expected: FileId) -> Option<(ImageDigest, Vec<LoadSegment>)> {
+fn verify_live_mapping(child: &Tracee, file: &mut File, map: &Mapping) -> bool {
+    if !map.readable {
+        return true;
+    }
+    let len = (map.end.saturating_sub(map.start)).min(64) as usize;
+    if len == 0 {
+        return false;
+    }
+    let mut disk = vec![0u8; len];
+    if file.seek(SeekFrom::Start(map.backing.offset)).is_err() || file.read_exact(&mut disk).is_err() {
+        return false;
+    }
+    let mut live = vec![0u8; len];
+    child.read(map.start, &mut live) == len && live == disk
+}
+
+fn read_elf_and_digest(
+    child: &Tracee,
+    path: &PathBuf,
+    expected: FileId,
+    verify_map: &Mapping,
+) -> Option<(ImageDigest, Vec<LoadSegment>)> {
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || (dev_major_minor(meta.dev()), meta.ino()) != expected || meta.len() > MAX_OBJECT_BYTES {
+    if !meta.is_file() || meta.ino() != expected.1 || meta.len() > MAX_OBJECT_BYTES {
         return None;
     }
+    // Btrfs and overlayfs can report a different st_dev than /proc/<pid>/maps.
+    // Match inode and verify live mapped bytes against the file directly.
+    if !verify_live_mapping(child, &mut file, verify_map) {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
     let mut hasher = arch_common::Sha1::new();
     let mut prefix = Vec::with_capacity(MAX_ELF_HEADER_BYTES.min(meta.len() as usize));
     let mut buf = [0u8; 64 * 1024];
@@ -303,7 +336,8 @@ fn infer_load_bias(maps: &[&Mapping], loads: &[(u64, u64, u64)]) -> Option<u64> 
 
 fn scan_loaded_objects(
     child: &Tracee,
-    main_file: FileId,
+    main_inode: u64,
+    main_spans: &[AddrSpan],
     existing: &BTreeMap<ObjectKey, LoadedObject>,
     mut next_id: u32,
 ) -> Result<ObjectRefresh> {
@@ -311,7 +345,8 @@ fn scan_loaded_objects(
     let mut groups: BTreeMap<FileId, Vec<&Mapping>> = BTreeMap::new();
     for map in &maps {
         let file_id = (map.backing.device, map.backing.inode);
-        if map.backing.inode == 0 || file_id == main_file || map.deleted {
+        let in_main = map.backing.inode == main_inode && main_spans.iter().any(|s| s.contains(map.start));
+        if map.backing.inode == 0 || in_main || map.deleted {
             continue;
         }
         let Some(path) = map.pathname.as_deref() else { continue; };
@@ -342,7 +377,7 @@ fn scan_loaded_objects(
                     by_bias.entry(existing_obj.runtime_base).or_default().push(map);
                     continue;
                 }
-                let Some((digest, file_loads)) = read_elf_and_digest(path, file_id) else {
+                let Some((digest, file_loads)) = read_elf_and_digest(child, path, file_id, map) else {
                     break;
                 };
                 parsed_digest = Some(digest);
@@ -364,14 +399,15 @@ fn scan_loaded_objects(
                 continue;
             }
             spans.sort_unstable();
-            if let Some(prev) = existing.get(&key) && prev.spans == spans {
+            if let Some(prev) = existing.get(&key) {
                 next_active.insert(key, prev.clone());
                 continue;
             }
             let digest = match parsed_digest {
                 Some(d) => d,
                 None => {
-                    let Some((d, _)) = read_elf_and_digest(path, file_id) else { continue; };
+                    let Some(first_map) = instance_maps.first() else { continue; };
+                    let Some((d, _)) = read_elf_and_digest(child, path, file_id, first_map) else { continue; };
                     parsed_digest = Some(d);
                     d
                 }
@@ -413,7 +449,7 @@ fn load_bias(child: &Tracee, inode: u64, offset: u64, phdr: u64, table: &[u8]) -
 
 #[cfg(test)]
 mod tests {
-    use super::local_procfs;
+    use super::{Mapping, local_procfs};
 
     #[test]
     fn procfs_must_number_processes_in_the_local_namespace() {
@@ -421,5 +457,18 @@ mod tests {
         assert!(!local_procfs("NSpid:\t17\t42\n", 42));
         assert!(!local_procfs("NSpid:\t17\n", 42));
         assert!(!local_procfs("Pid:\t42\n", 42));
+    }
+
+    #[test]
+    fn maps_parser_preserves_spaces_escapes_and_deleted_flag() {
+        let line = b"7f000000-7f001000 r-xp 00001000 00:26 42 /opt/my\\040dir/libfoo.so (deleted)";
+        let map = Mapping::parse(line).expect("parse maps line");
+        assert_eq!(map.start, 0x7f00_0000);
+        assert_eq!(map.end, 0x7f00_1000);
+        assert!(map.executable && map.readable && map.private);
+        assert!(map.deleted);
+        assert_eq!(map.backing.inode, 42);
+        assert_eq!(map.backing.offset, 0x1000);
+        assert_eq!(map.pathname.as_deref(), Some(std::path::Path::new("/opt/my dir/libfoo.so")));
     }
 }
