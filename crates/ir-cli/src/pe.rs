@@ -14,7 +14,7 @@
 //! code exports also seed roots. Forwarders and data exports do not admit code.
 use std::{collections::{BTreeMap, BTreeSet}, sync::Mutex};
 
-use arch_common::{Lifted, Lifter, Window, image_sha1};
+use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, Lifter, RuntimeVa, StaticVa, TargetProfile, Window, image_sha1};
 use arch_x86::LONG;
 use crate::image_bytes::ReadonlyPurpose;
 use ir_core::provenance::Address;
@@ -602,7 +602,25 @@ impl Executable {
         }).collect()
     }
 
-    pub(crate) fn placement(&self) -> ir_index::ImagePlacement {
+    pub const fn profile(&self) -> TargetProfile { TargetProfile::x86_64_pe() }
+
+    /// The analysis mapping before any runtime relocation is known.
+    pub fn placement(&self) -> ImagePlacement {
+        let spans = self.sections.iter().map(|section|
+            ByteSpan::new(RuntimeVa(at(self.base, section.start).pc), section.bytes.len() as u64)
+                .expect("validated section extent")).collect();
+        ImagePlacement::new(StaticVa(self.base), RuntimeVa(self.base), spans)
+    }
+
+    /// Locate the original file byte, excluding zero fill and file alignment padding.
+    pub fn file_offset_of(&self, addr: StaticVa) -> Option<FileOffset> {
+        let rva = va_to_rva(self.base, VAddr(addr.get()))?;
+        let section = self.section(rva)?;
+        let offset = rva - section.start;
+        (offset < section.backed).then(|| FileOffset(u64::from(section.offset) + u64::from(offset)))
+    }
+
+    pub(crate) fn index_placement(&self) -> ir_index::ImagePlacement {
         ir_index::ImagePlacement::Pe32Plus {
             load_base: self.base, loader: ir_index::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
         }
@@ -1201,6 +1219,26 @@ mod tests {
         assert_eq!(va_to_rva(base, VAddr(last.0 + 1)), None);
         assert_eq!(va_to_rva(base, VAddr(base - 1)), None);
         assert_eq!(rva_to_va(u64::MAX, Rva(1)), None);
+    }
+
+    #[test]
+    fn target_coordinates_exclude_pe_zero_fill_gaps_and_rva_overflow() -> Result<(), String> {
+        let mut pe = pe_fixture::PeBuilder::new(false);
+        pe.entry = ENTRY_RVA;
+        pe.section(".text", ENTRY_RVA, 0x300, pe_fixture::CODE, vec![0xc3]);
+        let raw = pe.build();
+        let loaded = Executable::load(&raw, None)?;
+        let base = loaded.base;
+        let entry = base + u64::from(ENTRY_RVA);
+        assert_eq!(loaded.placement().static_to_rva(StaticVa(entry)), Some(arch_common::Rva(ENTRY_RVA)));
+        assert_eq!(loaded.file_offset_of(StaticVa(base)), Some(FileOffset(0)));
+        assert_eq!(loaded.file_offset_of(StaticVa(entry)), Some(FileOffset(file_offset(&raw, ENTRY_RVA) as u64)));
+        assert_eq!(loaded.file_offset_of(StaticVa(entry - 1)), None);
+        assert_eq!(loaded.file_offset_of(StaticVa(entry + 0x200)), None);
+        assert_eq!(loaded.placement().classify(RuntimeVa(entry + 0x300)), arch_common::MappedAddress::External(RuntimeVa(entry + 0x300)));
+        assert_eq!(loaded.file_offset_of(StaticVa(base - 1)), None);
+        assert_eq!(loaded.file_offset_of(StaticVa(base + (1 << 32))), None);
+        Ok(())
     }
 
     fn error(bytes: &[u8], base: Option<u64>) -> String {

@@ -136,6 +136,49 @@ fn runtime_startup_opt_in_and_cli_parity() {
     enabled.finish();
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_startup_accepts_independently_placed_pie_index() {
+    use object::{Object, ObjectSymbol};
+
+    let dir = TempDir::new();
+    let (elf, archive) = (dir.join("fixture-pie"), dir.join("placed.index"));
+    runtime_elf::build(&elf, true);
+    let (elf, archive) = (path_text(&elf), path_text(&archive));
+    let build = eval_elf::invoke(&["inspect", "--elf", elf, "--base", "0x1000", "--index-all", "--index-out", archive]);
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+
+    let raw = fs::read(elf).expect("PIE fixture");
+    let file = object::File::parse(&*raw).expect("PIE symbols");
+    let dispatch = file.symbols().find(|symbol| symbol.name() == Ok("dispatch")).expect("dispatch symbol").address();
+    let mut mcp = Client::start(&["--elf", elf, "--index", archive, "--allow-live-runtime"]);
+    let answer = mcp.tool("runtime_probe", json!({"plan_all":true, "args":["b"]}), false);
+    let recording: Value = serde_json::from_str(output(&answer)).expect("PIE capture");
+    assert!(recording["events"].as_array().expect("events").iter().any(|event| {
+        let payload = &event["payload"];
+        payload["kind"] == "Transfer" && payload["src"]["addr"] == dispatch
+    }), "{recording}");
+    mcp.finish();
+
+    let placed = Index::read(BufReader::new(File::open(archive).expect("placed index"))).expect("read index");
+    for (name, sha1, isa) in [
+        ("wrong-digest.index", "0".repeat(40), "x86"),
+        ("wrong-isa.index", placed.header.semantic_contract.sha1.clone(), "mips"),
+    ] {
+        // Keep only the header: x86-specific machine facts would invalidate
+        // the wrong-ISA archive before it reached live target binding.
+        let mut wrong = Index { header: placed.header.clone(), ..Index::default() };
+        wrong.header.semantic_contract.sha1 = sha1;
+        wrong.header.semantic_contract.isa = isa.into();
+        let path = dir.join(name);
+        wrong.write(File::create(&path).expect("mismatched index")).expect("write index");
+        let rejected = eval_elf::invoke(&["mcp", "--elf", elf, "--index", path_text(&path), "--allow-live-runtime"]);
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success() && stderr.contains("runtime index does not match the ELF image or architecture"),
+            "{name}: {stderr}");
+    }
+}
+
 #[path = "support/pe_fixture.rs"]
 #[allow(dead_code, reason = "this integration test only needs the baked PE fixture")]
 mod pe_fixture;

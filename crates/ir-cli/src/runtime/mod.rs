@@ -4,7 +4,7 @@ use ir_index::WorkspaceSession;
 use ir_runtime::{Arch, Coord, RuntimeEvent, StopReport, engines::{DifferentialReport, Divergence, ProbePlanOptions, plan_probes}};
 use serde::Deserialize;
 
-use crate::{elf, format::Format};
+use crate::{elf, format::Format, target::{BoundTarget, ExecutionPermission, ExecutionTarget}};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live;
@@ -54,7 +54,11 @@ include breakpoint rearming, not instructions run by continuation. Probe summari
 report whether the event cap stopped collection before exit.";
 
 #[derive(Clone, Copy)]
-pub(crate) struct LiveImage<'a> { pub path: &'a Path, pub bytes: &'a [u8], pub elf: &'a elf::Executable }
+pub(crate) struct LiveImage<'a> {
+    pub path: &'a Path,
+    pub elf: &'a elf::Executable,
+    pub target: ExecutionTarget<'a>,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -294,7 +298,10 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     if !std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() { return Err("--elf requires a regular file".into()); }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let elf = elf::Executable::load(&bytes, None)?;
-    let image = LiveImage { path, bytes: &bytes, elf: &elf };
+    // Selecting a live runtime subcommand is the explicit CLI opt-in.
+    let target = BoundTarget::bind_precomputed(elf.profile(), elf.placement(), elf.digest.clone(), &bytes, None)
+        .map_err(|e| e.to_string())?;
+    let image = LiveImage { path, elf: &elf, target: target.for_execution(ExecutionPermission::opt_in()) };
     let mut index = index.map(WorkspaceSession::open).transpose()?;
     let format = format.unwrap_or(Format::Text);
     match command.as_str() {

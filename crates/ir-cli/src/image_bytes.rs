@@ -2,6 +2,9 @@
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
 use ir_index::{GuestDataAddr, Header, display::ImagePreview};
+use arch_common::{StaticVa, TargetProfile};
+
+use crate::target::{BoundTarget, index_static_base};
 
 pub(crate) const DEFAULT_LENGTH: usize = 64;
 pub(crate) const MAX_LENGTH: usize = 4096;
@@ -293,8 +296,8 @@ impl Image {
     pub(crate) fn placement(&self) -> ir_index::ImagePlacement {
         use ir_index::{BootMemory, ImagePlacement};
         match self {
-            Self::Pe(image) => image.placement(),
-            Self::Elf(image) => image.placement(),
+            Self::Pe(image) => image.index_placement(),
+            Self::Elf(image) => image.index_placement(),
             Self::Real { .. } => ImagePlacement::Cartridge { load_base: gba_image::ROM },
             Self::N64 { image, .. } => ImagePlacement::MappedBoot { entry: image.entry.pc, memory: BootMemory::Mutable },
         }
@@ -309,13 +312,20 @@ impl Image {
         }
     }
 
-    pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
-        Self::check_identity(header,self.digest(),self.target_identity(),self.placement())
+    fn profile(&self) -> TargetProfile {
+        match self {
+            Self::Pe(image) => image.profile(),
+            Self::Elf(image) => image.profile(),
+            Self::Real { .. } => TargetProfile::gba_rom(),
+            Self::N64 { image, .. } => image.profile(),
+        }
     }
 
-    pub(crate) fn check_identity(header:&Header,digest:&str,target:(&str,&str),placement:ir_index::ImagePlacement) -> Result<(),String> {
+    pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
+        let placement = self.placement();
         let contract = &header.semantic_contract;
-        if ir_index::AdmissionCapabilities(contract).identity(digest, target.0, target.1).is_err()
+        if BoundTarget::check_index(self.profile(), self.digest(), index_static_base(placement), header).is_err()
+            || self.target_identity().1 != contract.abi
             || !placement.same_mapping(contract.placement)
         {
             return Err("guest image digest, target or load placement does not match the index".into());
@@ -335,8 +345,7 @@ impl Image {
             }
             Self::N64 { image, .. } => {
                 let range = image.kernel_range();
-                if !range.contains(&address) { return None; }
-                let start = crate::n64::image::BOOT_START + (address - range.start) as usize;
+                let start = image.file_offset_of(StaticVa(address))?.get() as usize;
                 return Some((address, Span { name: "boot payload", start: range.start, end: range.end,
                     bytes: &image.normalized[start..start + (range.end - address) as usize] }));
             }

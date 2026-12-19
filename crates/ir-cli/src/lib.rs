@@ -34,6 +34,7 @@ mod query;
 mod runtime;
 mod scorecard;
 mod standalone;
+pub mod target;
 mod trace_audit;
 mod trace_diff;
 pub mod verify;

@@ -7,7 +7,7 @@ use ir_runtime::{AccessKind, AddrSpan, Arch, Coord, ImageContract, IrEvalMachine
 use object::{Object, ObjectSegment, ObjectSymbol};
 
 use super::{DiffArgs, DiffRun, DivergeRun, LiveImage, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CHASE_DEPTH, MAX_EVENTS, MAX_PROBES, MAX_SPANS, MAX_STACK_BYTES, MAX_STEPS, MAX_TIMEOUT_MS, ObserveArgs, ProbePlanOptions, bounded, process::{self, AdapterProcess}};
-use crate::{elf, eval_status, image_bytes::{ReadonlyPurpose, validate_selector}, inspect::executable::elf_symbol};
+use crate::{elf, eval_status, image_bytes::{ReadonlyPurpose, validate_selector}, inspect::executable::elf_symbol, target::BoundTarget};
 
 fn timeout(value: Option<u64>) -> Result<Duration, String> {
     bounded(value, 5000, MAX_TIMEOUT_MS, "timeout_ms").map(Duration::from_millis)
@@ -59,8 +59,9 @@ struct Image<'a> {
 
 impl<'a> Image<'a> {
     fn new(input: LiveImage<'a>) -> Result<Self, String> {
-        let file = object::File::parse(input.bytes).map_err(|e| e.to_string())?;
-        let sha1 = input.elf.digest.parse().map_err(runtime_error)?;
+        let target = input.target.as_analysis();
+        let file = object::File::parse(target.bytes()).map_err(|e| e.to_string())?;
+        let sha1 = target.digest().parse().map_err(runtime_error)?;
         let mapping_spans = file.segments().filter(|s| s.size() != 0).map(|s| AddrSpan::new(s.address(), s.size()))
             .collect::<Result<Vec<_>, _>>().map_err(runtime_error)?;
         let expected = ImageContract { arch: Arch::X86_64, sha1, placement: Placement { static_base: 0, runtime_base: 0, mapping_spans } };
@@ -232,10 +233,10 @@ fn observation_specs(image: &Image<'_>, mut index: Option<&mut WorkspaceSession>
     let count = probes.len().saturating_add(watches.len());
     if count > MAX_PROBES { return Err(format!("at most {MAX_PROBES} explicit probes")); }
     if let Some(session) = index.as_ref() {
-        let contract = &session.header().semantic_contract;
-        if contract.sha1 != image.input.elf.digest || contract.isa != Arch::X86_64.isa() {
-            return Err("runtime index does not match the ELF image or architecture".into());
-        }
+        let target = image.input.target.as_analysis();
+        // Observation plans normalize each index PC against that index's base.
+        BoundTarget::check_index(target.profile(), target.digest(), None, session.header())
+            .map_err(|_| "runtime index does not match the ELF image or architecture")?;
     }
     let mut specs = Vec::new();
     for input in probes { specs.push(spec(image, &input, index.as_deref_mut())?); }
@@ -397,7 +398,9 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
         let addr = if module { contract.placement.static_to_runtime(addr).ok_or("relocated capture overflows")? } else { addr };
         AddrSpan::new(addr,len).map_err(runtime_error)
     }).collect::<Result<Vec<_>, String>>()?;
-    let rebased = image.input.elf.pie.then(|| elf::Executable::load(image.input.bytes, Some(contract.placement.runtime_base))).transpose()?;
+    let rebased = image.input.elf.pie.then(|| {
+        elf::Executable::load(image.input.target.as_analysis().bytes(), Some(contract.placement.runtime_base))
+    }).transpose()?;
     let elf = rebased.as_ref().unwrap_or(image.input.elf);
     if let Some((start, end)) = elf.eval_relro {
         query.mem_spans.push(MemSpanQuery::Absolute(AddrSpan { start, len: end-start }));

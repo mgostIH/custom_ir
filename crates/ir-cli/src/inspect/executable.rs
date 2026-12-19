@@ -408,7 +408,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let ranges = image.decode_ranges();
             let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
             run_loaded(out, options, Loaded {
-                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
+                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.index_placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
                 decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, numeric_readonly: numeric.as_deref(), executable: Some(executable), ..Default::default() },
                 entry_coverage:image.entry_coverage,
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
@@ -478,7 +478,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let ranges = image.decode_ranges();
             let scopes = image.decode_scopes();
             run_loaded(out, options, Loaded {
-                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
+                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.index_placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
                 decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, guard_dispatch: image.guard_dispatch,
                     numeric_readonly: numeric.as_deref(), executable: Some(executable),
                     initial_thunk: Some(ir_index::whole::InitialThunk(&|stub| decoder.bound_thunk(None, stub))) },

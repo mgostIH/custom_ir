@@ -1,4 +1,4 @@
-use arch_common::{Lifted, Window};
+use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, RuntimeVa, StaticVa, TargetProfile, Window, static_to_file};
 use arch_mips::{MIPS, Vr4300};
 use ir_core::provenance::Address;
 use std::{fmt, ops::Range, path::Path};
@@ -128,14 +128,28 @@ impl Image {
         self.kernel.clone()
     }
 
+    pub const fn profile(&self) -> TargetProfile { TargetProfile::mips_o32_n64() }
+
+    pub fn placement(&self) -> ImagePlacement {
+        let start = RuntimeVa(self.kernel.start);
+        let span = ByteSpan::new(start, self.kernel.end - self.kernel.start).expect("validated boot payload");
+        ImagePlacement::new(StaticVa(start.get()), start, vec![span])
+    }
+
+    /// Locate a byte in the normalized ROM, not the surrounding unmapped IPL3 or tail.
+    pub fn file_offset_of(&self, addr: StaticVa) -> Option<FileOffset> {
+        let span = ByteSpan::new(StaticVa(self.kernel.start), self.kernel.end - self.kernel.start).ok()?;
+        static_to_file(span, FileOffset(BOOT_START as u64), addr)
+    }
+
     pub fn decode(&self, address: Address, ceiling: Option<u64>) -> Result<Option<Lifted>, String> {
         self.decode_with_contract(address, ceiling, false)
     }
 
     pub(super) fn decode_with_contract(&self, address: Address, ceiling: Option<u64>, aligned: bool) -> Result<Option<Lifted>, String> {
-        if address.context != MIPS || !self.kernel.contains(&address.pc) {
+        let Some(start) = (address.context == MIPS).then(|| self.file_offset_of(StaticVa(address.pc))).flatten() else {
             return Ok(None);
-        }
+        };
         if !address.pc.is_multiple_of(4) {
             return Err(format!(
                 "misaligned N64 instruction at {:#018x}",
@@ -144,7 +158,7 @@ impl Image {
         }
         // Both span and offset are bounded by BOOT_LIMIT. Never supply a delay slot
         // beyond the mapped span, even if the ROM file contains further bytes.
-        let start = BOOT_START + (address.pc - self.kernel.start) as usize;
+        let start = start.get() as usize;
         let end = self.kernel.end.min(ceiling.unwrap_or(u64::MAX));
         let remaining = end.saturating_sub(address.pc) as usize;
         if remaining < 4 {
@@ -155,6 +169,29 @@ impl Image {
             .lift_with_load_contract(Window { address, bytes }, aligned)
             .map(Some)
             .map_err(|error| format!("{:#018x}: {error}", address.pc))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arch_common::{MappedAddress, Rva};
+
+    #[test]
+    fn target_coordinates_stop_at_the_mapped_boot_limit() -> Result<(), String> {
+        let mut rom = vec![0; BOOT_LIMIT + 4];
+        rom[..4].copy_from_slice(&0x8037_1240_u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&0x8000_0400_u32.to_be_bytes());
+        let image = Image::parse(rom)?;
+        let range = image.kernel_range();
+        let placement = image.placement();
+        assert_eq!(placement.static_to_rva(StaticVa(range.start)), Some(Rva(0)));
+        assert_eq!(image.file_offset_of(StaticVa(range.start - 1)), None);
+        assert_eq!(image.file_offset_of(StaticVa(range.start)), Some(FileOffset(BOOT_START as u64)));
+        assert_eq!(image.file_offset_of(StaticVa(range.end - 1)), Some(FileOffset(BOOT_LIMIT as u64 - 1)));
+        assert_eq!(image.file_offset_of(StaticVa(range.end)), None);
+        assert_eq!(placement.classify(RuntimeVa(range.end)), MappedAddress::External(RuntimeVa(range.end)));
+        Ok(())
     }
 }
 

@@ -15,7 +15,7 @@
 //! are named after the symbol of the slot they jump through.
 use std::collections::{BTreeMap, BTreeSet};
 
-use arch_common::{Lifted, Lifter, Window, image_sha1};
+use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, Lifter, RuntimeVa, StaticVa, TargetProfile, Window, image_sha1, static_to_file};
 use arch_x86::LONG;
 use crate::image_bytes::ReadonlyPurpose;
 use ir_core::provenance::Address;
@@ -51,14 +51,6 @@ pub(crate) fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct VAddr(u64);
 
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-struct FileOffset(u64);
-
-impl FileOffset {
-    fn within(self, start: Self, size: u64) -> u64 { self.0.saturating_sub(start.0).min(size) }
-}
-
 /// One loaded executable.
 pub struct Executable {
     /// SHA-1 of the file, lowercase hex.
@@ -69,6 +61,7 @@ pub struct Executable {
     pub entry: Address,
     /// Loaded segments: file bytes, then zeros to the memory size.
     memory: Vec<(VAddr, Vec<u8>)>,
+    file_backed: Vec<(ByteSpan<StaticVa>, FileOffset)>,
     data_ranges: Vec<(u64, u64)>,
     sections: Vec<(u64, u64, String)>,
     /// Decodable spans `[start, end)` and their file offsets: the
@@ -207,6 +200,7 @@ impl Executable {
             .ok_or("ELF program header extent overflows")?;
         let headers = [(FileOffset(0), FileOffset(u64::from(header.e_ehsize(endian)))), (ph_start, FileOffset(ph_end))];
         let mut memory = Vec::new();
+        let mut file_backed = Vec::new();
         let mut code = Vec::new();
         let mut executable_segments = Vec::new();
         let mut data_ranges = Vec::new();
@@ -228,6 +222,9 @@ impl Executable {
                     let offset = FileOffset(ph.p_offset(endian));
                     let mut data = ph.data(endian, bytes).map_err(|_| format!("segment at {vaddr:#x} is outside the file"))?.to_vec();
                     data.resize(memsz as usize, 0);
+                    if filesz != 0 {
+                        file_backed.push((ByteSpan::new(StaticVa(start), filesz).expect("validated segment extent"), offset));
+                    }
                     let flags = ph.p_flags(endian);
                     if flags.0 & elf::PF_X.0 != 0 {
                         executable_at_zero |= vaddr < 0x1000;
@@ -238,9 +235,10 @@ impl Executable {
                     }
                     if flags.0 & elf::PF_X.0 == 0 {
                         let mut cursor = 0;
+                        let within = |bound: FileOffset| bound.get().saturating_sub(offset.get()).min(filesz);
                         for (lo, hi) in headers {
-                            let lo = lo.within(offset, filesz);
-                            let hi = hi.within(offset, filesz);
+                            let lo = within(lo);
+                            let hi = within(hi);
                             if lo == hi { continue; }
                             if cursor < lo { data_ranges.push((start + cursor, start + lo)); }
                             cursor = cursor.max(hi);
@@ -266,6 +264,7 @@ impl Executable {
             }
         }
         memory.sort_unstable_by_key(|(start, _)| *start);
+        file_backed.sort_unstable_by_key(|(span, _)| span.start());
         code.sort_unstable_by_key(|&(start, ..)| start);
         executable_segments.sort_unstable();
         let segment_end = |(VAddr(start), data): &(VAddr, Vec<u8>)| start + data.len() as u64;
@@ -310,7 +309,7 @@ impl Executable {
         let mut image = Self {
             digest,
             base, pie, entry: Address { context: LONG, pc: base.wrapping_add(header.e_entry(endian)) },
-            memory, data_ranges, sections, code, readonly: Vec::new(), functions: BTreeMap::new(), unwind: BTreeMap::new(),
+            memory, file_backed, data_ranges, sections, code, readonly: Vec::new(), functions: BTreeMap::new(), unwind: BTreeMap::new(),
             executable_segments,
             function_aliases: BTreeSet::new(),
             constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
@@ -921,7 +920,23 @@ impl Executable {
             .filter_map(|entry| Some((entry.into(), entry.pc, entry.pc.saturating_add(self.extent(entry)?)))).collect()
     }
 
-    pub(crate) fn placement(&self) -> ir_index::ImagePlacement {
+    pub const fn profile(&self) -> TargetProfile { TargetProfile::x86_64_elf() }
+
+    /// The analysis mapping before any runtime relocation is known.
+    pub fn placement(&self) -> ImagePlacement {
+        let spans = self.memory.iter().map(|(start, bytes)|
+            ByteSpan::new(RuntimeVa(start.0), bytes.len() as u64).expect("validated segment extent")).collect();
+        ImagePlacement::new(StaticVa(self.base), RuntimeVa(self.base), spans)
+    }
+
+    /// Locate the original file byte, excluding zero fill and unmapped gaps.
+    pub fn file_offset_of(&self, addr: StaticVa) -> Option<FileOffset> {
+        let i = self.file_backed.partition_point(|(span, _)| span.start() <= addr);
+        let &(span, offset) = self.file_backed.get(i.checked_sub(1)?)?;
+        static_to_file(span, offset, addr)
+    }
+
+    pub(crate) fn index_placement(&self) -> ir_index::ImagePlacement {
         use ir_index::{ElfPlacement, ImagePlacement, PltGotModel, RelroModel};
         ImagePlacement::Elf64 {
             mode: if self.pie { ElfPlacement::PositionIndependent } else { ElfPlacement::Fixed },
@@ -1141,7 +1156,7 @@ mod tests {
         for &(at, raw) in bytes { data[at as usize..at as usize + raw.len()].copy_from_slice(raw); }
         Executable {
             digest: String::new(), base: BASE, pie: true, entry: Address { context: LONG, pc: BASE },
-            memory: vec![(VAddr(BASE), data)], data_ranges: vec![(BASE, BASE + 0x1000)], sections: Vec::new(),
+            memory: vec![(VAddr(BASE), data)], file_backed: Vec::new(), data_ranges: vec![(BASE, BASE + 0x1000)], sections: Vec::new(),
             code: Vec::new(), readonly: Vec::new(), functions: BTreeMap::new(),
             executable_segments: Vec::new(),
             function_aliases: BTreeSet::new(),
@@ -1218,6 +1233,18 @@ mod tests {
             bytes[at as usize..at as usize + 8].copy_from_slice(&word.to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn target_coordinates_exclude_elf_zero_fill_and_unmapped_bytes_from_file() -> Result<(), String> {
+        let loaded = Executable::load(&relro_elf(false, &[]), Some(BASE))?;
+        assert_eq!(loaded.placement().static_to_rva(StaticVa(BASE)), Some(arch_common::Rva(0)));
+        assert_eq!(loaded.file_offset_of(StaticVa(BASE - 1)), None);
+        assert_eq!(loaded.file_offset_of(StaticVa(BASE + 0xfff)), Some(FileOffset(0xfff)));
+        assert_eq!(loaded.file_offset_of(StaticVa(BASE + 0x1000)), None);
+        assert_eq!(loaded.placement().classify(RuntimeVa(BASE + 0x10ff)), arch_common::MappedAddress::Static(StaticVa(BASE + 0x10ff)));
+        assert_eq!(loaded.placement().classify(RuntimeVa(BASE + 0x1100)), arch_common::MappedAddress::External(RuntimeVa(BASE + 0x1100)));
+        Ok(())
     }
 
     #[test]

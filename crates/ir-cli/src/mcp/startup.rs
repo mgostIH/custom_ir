@@ -1,7 +1,7 @@
 //! Resolve all filesystem-backed resources before accepting requests.
 use std::{io::{BufRead, Write}, path::Path};
 use ir_analysis::project::{Project, ProvedBodies};
-use crate::{guest, image_bytes::{Image, Options as ImageOptions}};
+use crate::{guest, image_bytes::{Image, Options as ImageOptions}, target::{BoundTarget, ExecutionPermission}};
 use super::{Active, BoundImage, USAGE, overlay, serve_requests};
 
 const MAX_OUTPUT: usize = 4 << 20;
@@ -87,14 +87,25 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let live_source = if allow_live_runtime {
         if project.is_some() { source.clone() } else { source.take() }
     } else { None };
-    let live = if let (Some(path), Some(bytes), Some(Image::Elf(elf))) = (&live_path, &live_source, &image) {
-        if let Some(header) = header
-            && (header.semantic_contract.sha1 != elf.digest || header.semantic_contract.isa != ir_runtime::Arch::X86_64.isa())
-        {
-            return Err("runtime index does not match the ELF image or architecture".into());
+    let live_target = match (&live_source, &image) {
+        (Some(bytes), Some(Image::Elf(elf))) => {
+            // Live probes normalize against the index's own base; trace attachment
+            // checks its placement separately. Keep the session free for requests.
+            if let Some(header) = header {
+                BoundTarget::check_index(elf.profile(), &elf.digest, None, header)
+                    .map_err(|_| "runtime index does not match the ELF image or architecture")?;
+            }
+            Some(BoundTarget::bind_precomputed(elf.profile(), elf.placement(), elf.digest.clone(), bytes, None)
+                .map_err(|e| e.to_string())?)
         }
-        Some(crate::runtime::LiveImage { path, bytes, elf })
-    } else { None };
+        _ => None,
+    };
+    let live = match (&live_path, &live_target, &image) {
+        (Some(path), Some(target), Some(Image::Elf(elf))) => Some(crate::runtime::LiveImage {
+            path, elf, target: target.for_execution(ExecutionPermission::opt_in()),
+        }),
+        _ => None,
+    };
     let mut trace = if let Some(trace) = capture {
         let image = image.as_ref().ok_or("missing executable")?;
         if let Some(header) = header { image.check_index(header)?; }

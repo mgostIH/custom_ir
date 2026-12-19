@@ -46,7 +46,7 @@ pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_
         let session = &mut context.active.as_mut().ok_or_else(|| invalid("runtime_plan_probes requires --index at startup"))?.session;
         return Ok(runtime::write_plan(session, args, Format::Json, &mut context.out));
     }
-    let image = live.ok_or_else(|| invalid("live runtime requires --elf and --allow-live-runtime at startup"))?;
+    let image = live.ok_or_else(|| invalid(crate::target::TargetBindError::LiveRuntimeRequired.to_string()))?;
     let index = context.active.as_mut().map(|active| &mut active.session);
     Ok(match name {
         "runtime_probe" => {
