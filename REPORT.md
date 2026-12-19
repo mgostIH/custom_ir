@@ -9,6 +9,46 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 48 freeze and live certification
+
+Frozen Rust commit on `master`: `1562ba835387f3dc84e9668235d3d720d7708efe`
+(`"Round 48: ir-mgba-adapter, IRPB v3 inputs, closed Abi enums, Linux image.rs & determinism fixes"`).
+Release binaries built from `1562ba8`:
+- `target/release/custom-ir`: `7d728c821bc0cabdd52a23b0932fd8d367dd7db8950f58ae3e34b53ee4b0cd0b`
+- `target/release/ir-linux-adapter`: `b7393b8029e2aec45b58a2484ebba19292384b12f9127be3db8115c9aab980f5`
+- `target/release/ir-mgba-adapter`: `4a252dd5e8f6d56f8286eb1d354542211779081c7cdb30ea867f35363981cd1d`
+
+Sibling `../sat_solver` pin (`sat_solver.rev`):
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`,
+untouched). **Schema V29** (`CURRENT_SCHEMA_VERSION = 29`) and **QIDX v12**
+(`IRQIDX\x0c\0`) stayed strictly frozen; **IRPB** bumped cleanly to **v3**
+(`VERSION = 3`). Zero new external Cargo crates (`Cargo.lock` only added the
+local `ir-mgba-adapter` package stanza). Audited `unsafe_code`: `forbid` in
+ordinary crates; `deny` in `ir-cranelift`, `ir-linux-adapter`, and
+`ir-mgba-adapter` (`#[allow(unsafe_code)]` confined to their isolated FFI/OS
+modules).
+Net delta vs. R47 docs freeze (`38d9503..1562ba8`): `65 files changed, 4472 insertions(+), 309 deletions(-)` (`+4,163` net LOC; vs. R47 code commit `74e923f..1562ba8`: `68 files changed, 4548 insertions(+), 312 deletions(-)`).
+
+Verified non-PE/non-ROM evidence archive:
+`/home/dennis/.cache/custom_ir-round48-1562ba8-evidence.tar.gz`
+(9,281,885 bytes; SHA-256
+`dc92594df757359a7887ec557c717b7bce2edba7e8fe05722f8e59ef68597c4b`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+27 files (15 non-PE `j1` V29 indexes — 11 baseline + `dyn_{easy,medium,hard,medium.stripped}.index` —
+`cert_b_summary.{md,json}`, `emerald_rel_callbacks.trace.json`, all 8
+certification `.log`/`.txt` files under `logs/`, and `sha256sums.txt`; `0` PE
+files, ROMs, or ELF binaries).
+
+Summary of Round 48 outcomes (`38d9503..1562ba8`):
+- **Track 1 — R47 warts closed:** fixed Linux `image.rs` glibc shared-page `.text`/RELRO `PT_LOAD` bias ranking (`p_flags` + exact/raw checks), `verification_candidates` fallback across readable non-writable mappings, `dlclose` eviction (`file_maps_match_existing`), and monotonic span-expansion `ObjectMapped` publishing (`ReconcileState` + `ir-runtime::contract::insert_loaded_object`); replaced `Abi` raw `fn` pointers with closed `CodePointerKind`/`LiteralPoolKind` enums (removing `CODE_POINTER_PROBES` and CGU-fragile probe helpers); restored `O(log n)` `BinaryHeap<Reverse<usize>>` for production `QueueOrder::Ascending` in `whole/schedule.rs` (keeping `Descending`/`Seeded` `#[cfg(test)]` only) with `schedule_permutation_produces_identical_merged_output`; registered `ir-mgba-adapter` and added `check_determinism_policy` in `tools/check_workspace_policy.py` with strict `is_cfg_test_attr`, `r#` stripping, exact atomic-type checks, and `.inc` scanning (`43/43` policy tests). Optional `pseudo/render.rs` cleanup was skipped to keep churn minimal.
+- **Track 2 — `ir-runtime` deterministic inputs & IRPB v3:** added `PRIMARY_INPUT_PORT` and `StateDelta.inputs: BTreeMap<u32, u64>`, `RuntimeError::UnsupportedInputPort(u32)` (`WireError` tag `33`), `VERSION = 3` codec enforcing strictly ascending unique port IDs and `MAX_ELEMENTS`, and pre-mutation rejection in `ir_eval_machine.rs` and `ir-linux-adapter/src/machine.rs` (`state_delta_inputs_round_trip_and_reject_unsorted_ports`).
+- **Track 3 — Reversible mGBA backend (`crates/ir-mgba-adapter/`):** pure-std `build.rs` reading `flags.make` (strips `-flto`, degrades to runtime `Unavailable` if `MGBA_BUILD_DIR` is missing), silent C shim (`mgba_shim.{h,c}`) with `IDLE_LOOP_IGNORE`, `loadROM`/`loadSave`/`mCoreLoadStateNamed`, `ThumbWritePC`/`ARMWritePC`, `rawRead8`/`rawWrite8` overflow checks, `load8/16/32/loadMultiple` + `store8/16/32/storeMultiple` watch hooks, `mgba_shim_is_halted`, cartridge savedata clone/restore, and `free(core)` on failed `init`; safe Rust `MgbaMachine` (`ObservableMachine`/`MutableMachine`/`ReversibleMachine`) with 8-byte-aligned `Vec<u64>` savestates + savedata inside `GbaCheckpoint`, `EventQueueFull` on watch overflow, exact-span `WatchHit` vs. sub-span `MemAccess`, `T`-before-`PC` force-entry alignment, live `key_schedule`, halted-tick probe suppression, ARM/Thumb `BL` `DirectCall` decoding, narrowed stack `LDR`/`LDM` returns, `valid_return` gating for `LinkRegister`, and direct + `IRPB v3` stdio conformance tests.
+- **Track 4 — CLI wiring (`crates/ir-cli/src/runtime/{gba,mod,process}.rs`) & `schema_coverage.rs`:** wired `--rom`/`--real`/`--save`/`--state`/`--boot-frames`/`--keys`/`--keys-a`/`--keys-b`/`--force-entry`/`--arm`/`--thumb`/`--reg`/`--max-steps` into `runtime {probe,diverge,diff-exec}`, gated `process`/`gba` on `#[cfg(unix)]`, `create_new(true)` on `--trace-out`, 4-byte Thumb `BL` pair lifting, separate code/data symbol resolution (skipping `.gcc2_compiled.`), distinct `"status": "Inconclusive"` JSON on truncated `diverge`, and classified new CLI-only flags as `private` in `schema_coverage.rs`.
+- **Blind `sol-max` reviews (`openai-codex/gpt-6.2-sol`, `thinking="max"`):** `0` P0s across both; `r48-rev-core-linux` (2 P1, 6 P2, 2 minor notes) and `r48-rev-mgba-ffi` (5 P1, 11 P2, 1 minor note) — all verified defects fixed before freezing `1562ba8`.
+- **Quiet-host certification & live checks:** Clippy `--locked --workspace --all-targets -- -D warnings` `0` errors / `0` workspace warnings; `check_workspace_policy.py` PASS (`43/43`); workspace tests **`3,210 passed, 0 failed, 34 ignored`** (`logs/workspace_tests.log`); `ir-lean -- --ignored` `17/17`; `arch-x86 native_differential -- --ignored` `1/1` (`3.19s`); `ir-fuzz` release `46/46` (`2` z3-ignored, `9.55s`); 3-seed `codeptr`/`slot_join` `224/224 × 3`; `emerald_receipt` debug `3/3` (`26.13s`) and release `3/3` (`4.12s`); `x86_benchmarks -- --ignored` `3/3` (`0.32s`, re-run with `IR_BENCHMARKS_DIR` in `logs/ignored_tests_part2.log` after missing-env failure in `part1`); `real_emerald_regions -- --ignored` `1/1` (`0.35s`); `damage_alignment -- --ignored` `1/1` (`1.24s`); `ir-cli --test mcp` release `113/113` (`0.56s`); Python suites (`contracts/runtime` `10/10`, `test_cert_round.py` `4/4`, `test_pseudo_scorecard.py` `7/7`, `tools/trace` `17/17`). `cert_round.py --jobs 12` (`1562ba8` vs rebuilt R47 `74e923f`, `logs/cert_round.log`): `21/21` baseline + `4/4` `dyn_*` (`logs/dyn_cert.log`) `j1 == j12`, `cold == warm` (`0` misses), **exact same V29 bytes as R47 on all 25 targets**, `0` soundness deltas, `4/4` `trace-audit` v2 (`0` ambiguous, `0` discrepancies).
+- **Live RE checks (`logs/live_re.log`):** Linux `dyn_medium` emitted **`4` `ObjectMapped` entries** (down from `7`, one per DSO: `libgcc_s`, `libc.so.6`, `libm.so.6`, `libstdc++.so.6`), `diverge` neg (`No divergence (53 events vs 53)`) and pos (`--seed 1` vs `--seed 2`: `Divergence at event 1 (0x40276c <_Z9run_scenej+0x5c>): control target` — `OscNode::step` vs `ClampNode::step`), `diff-exec` `Exact match` on `dyn_easy::process_packet` (`4352 B` / `5966` IR), `dyn_medium::_Z12as_auditableP4Node` (`4384 B` / `204` IR), and `dyn_hard::chase_pure --chase-depth 12` (`4480 B` / `228` IR). Emerald release: `probe` (`18` events, `500000` steps) + `trace-audit` witnessing `VBlankCB_MainMenu`, `CB2_MainMenu`, and `Task_HandleMainMenuInput` (`newly_witnessed_open=3 ambiguous=0 unmatched_site=0 discrepancies=0`); single-checkpoint `gMain` watch `diverge` neg (`No divergence within 300000 steps`) and pos (`None` vs `Start`: `Divergence [WriteDelta] at event #4 (1:0x80005fa (ReadKeys+0x16)) ep_a=Some(6) ep_b=Some(74)`); `diff-exec` `Random` **`Exact match on 1:0x806f5cc (Random): 20 regs, 328 B RAM, 13 live steps / 306 IR steps`**. See [PROFILE §50](PROFILE.md#50--round-48) for full tables.
+- **Honest limits / future follow-ups:** Emerald `diff-exec ReadKeys` stopped with `StoppedAtBoundary (Live) on 1:0x80005e4 (ReadKeys): StepLimit` after adding `is_lr_return` gating (previously it exited earlier on a bare `LR` PC match and hit `HostOp` on the IR side). In `cert_round.py`, B.1 runs single-threaded `j1` indexes sequentially; parallelizing independent B.1 `j1` targets (keeping B.2 timings isolated) would cut certification wall time substantially.
+
 ## Round 47 freeze and live certification
 
 Frozen Rust commit on `master`: `74e923f021d9dd1ce3415cb7158969b61b675618`

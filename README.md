@@ -44,6 +44,7 @@ graph LR
   index --> runtime[ir-runtime]
   runtime --> cli
   runtime --> adapter[ir-linux-adapter]
+  runtime --> mgba[ir-mgba-adapter]
   sat --> cli
   image --> cli
   replay --> cli
@@ -65,8 +66,9 @@ graph LR
 | `ir-analysis` | L2 core: values, frames, effects, Retypd solver, layouts, discovery, mem2reg, L3, project contracts |
 | `ir-index` | Whole-program streaming analysis (`whole`), gzipped NDJSON index, queries, index CLI driver |
 | `ir-report` | Text briefs, NDJSON dossiers, slice focus, project overlays |
-| `ir-runtime` | Pure safe Rust dynamic execution & observation engine: typed contracts/recordings/probes/events, `IrEvalMachine`, `ir-trace v2` bridge, `diff_exec`/`find_divergence`/`plan_probes`, and `IRPB\x01` binary transport |
+| `ir-runtime` | Pure safe Rust dynamic execution & observation engine: typed contracts/recordings/probes/events, `IrEvalMachine`, `ir-trace v2` bridge, `diff_exec`/`find_divergence`/`plan_probes`, and `IRPB\x03` binary transport |
 | `ir-linux-adapter` | Linux x86-64 live observation and mutation of a launched child; the `ptrace` and OS boundary is isolated in `sys.rs` |
+| `ir-mgba-adapter` | Reversible GBA (ARM7TDMI) live observation, watchpoints, key schedules, and savestate/savedata checkpoints over mGBA; the C FFI boundary is isolated in `ffi.rs` and `c/mgba_shim.{h,c}` |
 | `ir-sat` | SAT/SMT over the sibling `../sat_solver` (`sat-cdcl`, word-level `sat-smt`): exact equivalence and contract verification with certificates, RAM translation validation, path projections, symbolic abstraction, indirect-target resolution, `check` (reachability and assertions), offline SMT-LIB2 solving |
 | `ir-cranelift` | Native JIT/AOT from verified IR; isolates the native invocation boundary |
 | `ir-lean` | Lean 4 export: syntax, operational semantics, rule proofs, analysis certificates |
@@ -100,7 +102,9 @@ cargo run --release -p ir-cli --bin custom-ir -- check \
 ```
 
 For live Linux x86-64 `runtime` commands, build the CLI and its sibling with
-`cargo build --locked --release -p ir-cli -p ir-linux-adapter`. To select a
+`cargo build --locked --release -p ir-cli -p ir-linux-adapter`. For live GBA
+`runtime` commands (`--rom` / `--real`), also build `-p ir-mgba-adapter` with
+`MGBA_BUILD_DIR` pointing at an mGBA CMake build directory. To select a
 different adapter, use `--adapter PATH` or `CUSTOM_IR_PTRACE_ADAPTER` (in
 that order). Live commands execute the supplied ELF, not a sandboxed copy.
 
