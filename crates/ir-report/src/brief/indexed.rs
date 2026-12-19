@@ -8,7 +8,7 @@ use ir_core::{ast::{RegId, Term, Width}, provenance::{Address, Site}};
 use super::{Addr, list, regs};
 use crate::dossier::Input;
 use ir_index::{Access, CallEdge, FunctionSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED, display::{ObjectLabels, Offset, object_address}};
-use ir_analysis::{Pc, project::ObjectKind};
+use ir_analysis::{Pc, project::ObjectKind, stride::AddressArithmetic};
 
 type SiteTarget = (Pc, Pc, ir_index::SiteKind, Option<u32>, Pc);
 
@@ -431,9 +431,9 @@ fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabe
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum Location<'a> {
+enum Location {
     Global(u64, u16),
-    Formula { base: u64, offset: i64, stride: i64, width: u16, address_bits: u16, arithmetic: &'a str, bounds: Option<(u64, u64)> },
+    Formula { base: u64, offset: i64, stride: i64, width: u16, address_bits: u16, arithmetic: AddressArithmetic, bounds: Option<(u64, u64)> },
     PointerCell(u64, u16, u16),
 }
 
@@ -448,12 +448,12 @@ fn write_accesses(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabel
             Location::PointerCell(a.base, a.cell_width.unwrap_or(a.address_bits), a.address_bits)
         } else {
             globals[direction] += 1;
-            if a.stride == 0 && a.arithmetic == "native" {
+            if a.stride == 0 && a.arithmetic == AddressArithmetic::Native {
                 let address = a.base.wrapping_add_signed(a.offset) & (u64::MAX >> (64 - a.address_bits));
                 Location::Global(address, a.width)
             } else {
                 Location::Formula { base: a.base, offset: a.offset, stride: a.stride, width: a.width,
-                    address_bits: a.address_bits, arithmetic: &a.arithmetic, bounds: a.bounds }
+                    address_bits: a.address_bits, arithmetic: a.arithmetic, bounds: a.bounds }
             }
         };
         counts.entry(location).or_default()[direction] += 1;
@@ -467,7 +467,8 @@ fn write_accesses(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabel
                 write_labels(out, input, objects, address, ObjectKind::Global, Width::new(width))?;
             }
             Location::Formula { base, offset, stride, width, address_bits, arithmetic, bounds } => {
-                write!(out, "        global formula {arithmetic}({base:#x}{}{stride:+}*index):bv{address_bits} access=bv{width}", Offset(i128::from(offset)))?;
+                write!(out, "        global formula {}({base:#x}{}{stride:+}*index):bv{address_bits} access=bv{width}",
+                    ir_index::display::DecimalArithmetic(arithmetic), Offset(i128::from(offset)))?;
                 if let Some((lo, hi)) = bounds { write!(out, " index={lo}..={hi}")?; }
                 write!(out, " (formula base)")?;
                 write_labels(out, input, objects, base, ObjectKind::Global, None)?;

@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn trampoline_caller_is_skipped_and_computed_site_does_not_invent_a_receiver() {
         let site = |n, kind, completeness| IndirectRecord { block: None, source: Some(Pc(0, n)), kind, origin: SiteOrigin::Field, completeness, location: None, reason: None, targets: vec![], evidence: IndirectEvidence { slot: Some(DispatchSlot { offset: 4, vptr: Some(-8) }), ..Default::default() } };
-        let field = ir_index::Access { base: 380, offset: 2, width: 32, address_bits: 64, arithmetic: "native".into(), write: true, ..Default::default() };
+        let field = ir_index::Access { base: 380, offset: 2, width: 32, address_bits: 64, write: true, ..Default::default() };
         let function = FunctionSummary { entry: Pc(0, 100), indirect_sites: Some(vec![site(104, SiteKind::TrampolineCall, Completeness::Corroborated), site(102, SiteKind::ComputedCall, Completeness::Open)]), direct_globals: ir_index::GlobalFootprint { reads: vec![], writes: vec![GlobalSpan::StridedRange { base: 400, stride: 8, count_bound: 3, width: 2 }] }, accesses: vec![field], ..Default::default() };
         let index = Index { header: Header { semantic_contract: SemanticContract::new(&"00".repeat(20), "x86", "sysv", ImagePlacement::Unmapped), ..Default::default() }, functions: vec![function], ..Default::default() };
         let placement = Placement { static_base: 0, runtime_base: 1000, mapping_spans: vec![AddrSpan { start: 1400, len: 20 }] };

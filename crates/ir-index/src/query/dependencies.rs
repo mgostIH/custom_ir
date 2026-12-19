@@ -219,7 +219,7 @@ mod tests {
             let last = i == MAX_WITNESSES / 1024;
             FunctionSummary { entry: Pc(0, 0x1000 + i as u64 * 4),
                 accesses: vec![crate::Access { base: 0x6000, stride: 88, width: 16, address_bits: 32, write: true,
-                    arithmetic: "native".into(), field_offset: last.then_some(40), site: Some((0, 0)), ..Default::default() }],
+                    field_offset: last.then_some(40), site: Some((0, 0)), ..Default::default() }],
                 field_deps: vec![dep; if last { 1 } else { 1024 }], ..Default::default() }
         }).collect();
         let (selectors, ordinals) = Selectors::build(&index);
@@ -241,7 +241,7 @@ mod tests {
         let mut index = crate::tests::delegation_fixture();
         let bridge = 0x3ffe;
         let access = |base, write| crate::Access { base, cell: base == bridge, width: 8, address_bits: 32, write,
-            arithmetic: "native".into(), site: Some((0, u32::from(write))), ..Default::default() };
+            site: Some((0, u32::from(write))), ..Default::default() };
         index.functions = [(0x100, bridge), (bridge, 0x200)].into_iter().map(|(from, to)| FunctionSummary {
             entry: Pc(0, from), accesses: vec![access(from, false), access(to, true)],
             field_deps: vec![crate::FieldDep { read: Some(FieldRef::Global(0)), write: FieldRef::Global(1),
@@ -297,7 +297,7 @@ mod tests {
         let mut index = crate::tests::delegation_fixture();
         index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40),"mips",arch_mips::O32.name,Default::default());
         let access = |cell:bool, base, write| crate::Access { base, cell, cell_width:cell.then_some(32), address_bits:64,
-            width:32, write, arithmetic:"native".into(), site:Some((0,u32::from(write))), ..Default::default() };
+            width:32, write, site:Some((0,u32::from(write))), ..Default::default() };
         let dep = |read| crate::FieldDep { write:FieldRef::Global(0), read, effect:Mutation::Computed, amount:0 };
         let cell = 0x4000;
         index.functions = vec![
@@ -309,7 +309,9 @@ mod tests {
             let a = &mut index.functions[1].accesses[0];
             a.stride = if kind == 1 { 8 } else { 0 };
             a.bounds = (kind == 1).then_some((1,3));
-            a.arithmetic = if kind == 2 { "sext_word:32:0" } else { "native" }.into();
+            if kind == 2 {
+                a.arithmetic = AddressArithmetic::SignExtended { word: ir_core::ast::Width::B32, outer_offset: 0 };
+            }
             let mut out = Vec::new();
             index.query_with_options("--field-deps",Some("0x6000"),&mut out,None,None,
                 QueryOptions { json:true,hops:Some(2),..Default::default() })?;

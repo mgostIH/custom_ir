@@ -34,7 +34,7 @@ fn raw_mips_global_dependencies_match_without_competing_functions() -> Result<()
         functions: vec![FunctionSummary {
             name: "writer".into(), entry: Pc(0, 0x1000), blocks: 1, ops: 1,
             accesses: vec![crate::Access { base: 0x8000_0100, width: 32, write: true, address_bits: 64,
-                arithmetic: "native".into(), site: Some((0,0)), ..Default::default() }],
+                site: Some((0,0)), ..Default::default() }],
             field_deps: vec![crate::FieldDep { write: crate::FieldRef::Global(0), read: None,
                 effect: crate::Mutation::Zero, amount: 0 }],
             direct_globals: crate::GlobalFootprint::unknown(),
@@ -286,14 +286,14 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     reject("source SHA-256 mismatch");
     fs::write(&source, &bytes).expect("restore source");
     let mut previous_format = valid.clone();
-    assert_eq!(&previous_format[..8], b"IRQIDX\x0a\0");
-    previous_format[6] = 9;
+    assert_eq!(&previous_format[..8], b"IRQIDX\x0b\0");
+    previous_format[..8].copy_from_slice(b"IRQIDX\x0a\0");
     fs::write(&cache, previous_format).expect("write previous cache format");
-    reject("not a supported query cache");
+    reject("not a supported query cache: format 10 (expected 11)");
     let mut wrong_schema = valid.clone();
-    wrong_schema[8..12].copy_from_slice(&24u32.to_le_bytes());
+    wrong_schema[8..12].copy_from_slice(&27u32.to_le_bytes());
     fs::write(&cache, wrong_schema).expect("write wrong schema");
-    reject("unsupported index version");
+    reject("unsupported index version 27 (expected 28)");
     fs::write(&cache, &valid[..valid.len() - 1]).expect("truncate cache");
     reject("directory SHA-256 mismatch");
     let mut wrong_dir = valid.clone();
@@ -321,6 +321,25 @@ fn archive_replacement_and_cache_corruption_fail_closed_at_the_read_boundary() {
     let (error, output) = result(|out| stale_session.query("--callees", Some("entry"), out));
     assert!(error.expect_err("source mutated before lazy full load").contains("source SHA-256 mismatch"));
     assert!(output.is_empty());
+}
+
+#[test]
+fn v27_archive_is_rejected_by_index_and_workspace_readers() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("old.ndjson.gz");
+    let cache = dir.path().join("cache.qidx");
+    let mut json = Vec::new();
+    fixture().write(&mut json)?;
+    let v27 = std::str::from_utf8(&json)?.replacen("\"version\":28", "\"version\":27", 1);
+    let mut gzip = GzBuilder::new().write(fs::File::create(&source)?, Compression::fast());
+    std::io::Write::write_all(&mut gzip, v27.as_bytes())?;
+    gzip.finish()?;
+    let expected = "unsupported index version 27 (expected 28)";
+    assert_eq!(Index::read(v27.as_bytes()).expect_err("V27 JSON"), expected);
+    assert_eq!(Index::read(std::io::BufReader::new(fs::File::open(&source)?)).expect_err("V27 archive"), expected);
+    assert!(WorkspaceSession::open(&source).err().expect("V27 session").contains(expected));
+    assert!(WorkspaceSession::write_query_cache(&source, &cache).expect_err("V27 source").contains(expected));
+    Ok(())
 }
 
 #[test]

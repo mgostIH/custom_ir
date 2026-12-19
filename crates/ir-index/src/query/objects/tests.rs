@@ -19,7 +19,7 @@ fn field(register: u16, offset: i64) -> ParamField {
 }
 
 fn global(base: u64, offset: i64) -> Access {
-    Access { base, offset, width: 32, address_bits: 32, arithmetic: "native".into(), write: true, ..Default::default() }
+    Access { base, offset, width: 32, address_bits: 32, write: true, ..Default::default() }
 }
 
 fn edge(source: u64, target: u64, args: Vec<CallSiteArg>) -> CallEdge {
@@ -181,7 +181,8 @@ fn strided_storage_never_displays_unwitnessed_element_zero() -> Result<(),String
 #[test]
 fn global_fields_preserve_word_arithmetic_and_respect_cell_regions() -> Result<(), String> {
     let mut f = function(0x100, "Writer");
-    f.accesses.push(Access { address_bits: 64, arithmetic: "sext_word:32:4".into(), ..global(0x4000, 0) });
+    f.accesses.push(Access { address_bits: 64, arithmetic: crate::AddressArithmetic::SignExtended {
+        word: ir_core::ast::Width::B32, outer_offset: 4 }, ..global(0x4000, 0) });
     f.accesses.push(Access { cell: true, ..global(0x450, 8) });
     let mut idx = index(vec![f]);
     let arithmetic = crate::AddressArithmetic::SignExtended { word: ir_core::ast::Width::B32, outer_offset: 4 };
@@ -364,7 +365,9 @@ fn vptr_is_storage_not_adjustment_and_slot_ordinals_survive() -> Result<(), Stri
     let mut ctor = function(0x200, "Ctor");
     ctor.receiver_stamps.push(Stamp { register: 0, offset: 8, writer: ctor.entry, store: pc(0x208), table: 0x7000,
         returned: false, stack_frame: false, open_call_preservation: false });
-    ctor.input_types.insert(0, "ptr -> S0".into());
+    ctor.input_types.insert(0, crate::PortType { display: "ptr -> S0".into(), is_pointer: true,
+        shape: Some(crate::ShapeRef(0)), plain_shape: true, ..Default::default() });
+    ctor.shapes = vec!["S0 { +8 bv32 W:ptr; }".into()];
     let mut method = function(0x100, "Method");
     method.method_slots.push((0x7000, 3));
     method.param_fields.push(field(0, 4));

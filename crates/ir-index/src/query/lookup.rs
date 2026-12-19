@@ -75,7 +75,7 @@ fn write_access(out: &mut impl Write, names: &Names<'_>, access: &Access) -> io:
 /// Direction, coordinate and address form of one access, without its witness.
 fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> io::Result<()> {
     let direction = if access.write { "W" } else { "R" };
-    let direct = !access.cell && access.stride == 0 && access.arithmetic == "native";
+    let direct = !access.cell && access.stride == 0 && crate::native(&access.arithmetic);
     if direct {
         let address = access.base.wrapping_add_signed(access.offset) & (u64::MAX >> (64 - access.address_bits));
         write!(out, "    {direction} global {}", names.object_at(address))?;
@@ -99,8 +99,8 @@ fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> i
             write!(out, " index {lo}..={hi}")?;
         }
     }
-    if access.arithmetic != "native" {
-        write!(out, " {}", Arithmetic(&access.arithmetic))?;
+    if !crate::native(&access.arithmetic) {
+        write!(out, " {}", Arithmetic(access.arithmetic))?;
     }
     if access.cell_width.is_some_and(|width| width != access.address_bits) {
         write!(out, " (address arithmetic bv{})", access.address_bits)?;
@@ -669,7 +669,7 @@ impl Index {
         if let Some(failure) = &f.failure {
             writeln!(out, "  failure: {failure}")?;
         }
-        let mut render_ports = |label: &str, regs: &[u16], types: &BTreeMap<u16, String>, keep: &dyn Fn(u16) -> bool| -> io::Result<()> {
+        let mut render_ports = |label: &str, regs: &[u16], types: &BTreeMap<u16, crate::PortType>, keep: &dyn Fn(u16) -> bool| -> io::Result<()> {
             let list = fmt::from_fn(|out| {
                 let mut separator = "";
                 for reg in regs.iter().copied().filter(|&reg| keep(reg)) {
@@ -745,7 +745,7 @@ impl Index {
             let via = fmt::from_fn(|out| write!(out, " via {} leaf {}",
                 super::FunctionLabel(names, name_at(d.callee), d.callee),
                 super::FunctionLabel(names, name_at(d.leaf), d.leaf)));
-            if a.cell && a.stride == 0 && a.arithmetic == "native" {
+            if a.cell && a.stride == 0 && crate::native(&a.arithmetic) {
                 write!(out, "    {} pointer-cell {:#x}:bv{} field {} bv{}{via}",
                     if a.write { "W" } else { "R" }, a.base, a.cell_width.unwrap_or(a.address_bits),
                     Offset(i128::from(a.offset)), a.width)?;

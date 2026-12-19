@@ -186,19 +186,24 @@ struct Touch<'a> {
     bounds: Option<(u64, u64)>,
     field_offset: Option<i64>,
     cell_width: Option<u16>,
-    index_kind: Option<&'a str>,
+    index_kind: Option<ir_index::AccessIndexKind>,
     address_bits: u16,
-    arithmetic: &'a str,
+    #[serde(serialize_with = "serialize_arithmetic")]
+    arithmetic: ir_analysis::stride::AddressArithmetic,
     #[serde(skip_serializing_if = "Option::is_none")]
     places: Option<u8>,
+}
+
+fn serialize_arithmetic<S: serde::Serializer>(arithmetic: &ir_analysis::stride::AddressArithmetic, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(&ir_index::display::DecimalArithmetic(*arithmetic))
 }
 
 fn touches<'a>(f: &'a FunctionSummary, objects: &Objects<'a>) -> BTreeSet<Touch<'a>> {
     let touch = |a: &'a Access, via_call: bool| Touch {
         location: locate(objects, a.base), via_call, cell: a.cell, write: a.write, width: a.width,
         offset: a.offset, stride: a.stride, bounds: a.bounds, field_offset: a.field_offset,
-        cell_width: a.cell_width, index_kind: a.index_kind.as_deref(), address_bits: a.address_bits,
-        arithmetic: &a.arithmetic,
+        cell_width: a.cell_width, index_kind: a.index_kind, address_bits: a.address_bits,
+        arithmetic: a.arithmetic,
         places: (!via_call && a.places != 0).then_some(a.places),
     };
     f.accesses.iter().map(|a| touch(a, false))
@@ -217,12 +222,12 @@ impl fmt::Display for Touch<'_> {
         }
         if self.stride != 0 { write!(out, " stride={}", self.stride)?; }
         if let Some((lo, hi)) = self.bounds { write!(out, " index={lo}..={hi}")?; }
-        if let Some(kind) = self.index_kind { write!(out, " index-kind={kind}")?; }
+        if let Some(kind) = self.index_kind { write!(out, " index-kind={}", kind.as_str())?; }
         if let Some(field) = self.field_offset { write!(out, " field={field:+}")?; }
         if let Some(width) = self.cell_width { write!(out, " cell=bv{width}")?; }
         if let Some(places) = self.places { write!(out, " places={places}")?; }
         if self.via_call { write!(out, " via call")?; }
-        write!(out, " [{} bv{}]", self.arithmetic, self.address_bits)
+        write!(out, " [{} bv{}]", ir_index::display::DecimalArithmetic(self.arithmetic), self.address_bits)
     }
 }
 

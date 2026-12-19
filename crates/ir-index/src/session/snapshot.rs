@@ -1,4 +1,4 @@
-//! QIDX v10: little-endian prefix, contiguous JSON bodies, and a checked
+//! QIDX v11: little-endian prefix, contiguous JSON bodies, and a checked
 //! directory at EOF. The directory is JSON metadata followed by fixed-size
 //! (end offset, SHA-256) entries, one per function in PC order.
 //!
@@ -18,7 +18,7 @@ use super::sha256::{DigestReader, digest, digest_parts};
 use crate::query::{QueryOptions, dependencies::Graph};
 use crate::{CURRENT_SCHEMA_VERSION, FunctionSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
-const MAGIC: [u8; 8] = *b"IRQIDX\x0a\0";
+const MAGIC: [u8; 8] = *b"IRQIDX\x0b\0";
 pub(super) const PREFIX_LEN: u64 = 8 + 4 + 8 + 32 + 32;
 const ROW_ENTRY_LEN: usize = 8 + 32;
 const MAX_DIRECTORY_BYTES: usize = 256 << 20;
@@ -75,7 +75,7 @@ impl Snapshot {
             if magic[..6] == MAGIC[..6] && magic[7] == 0 {
                 return Err(invalid(format!("not a supported query cache: format {} (expected {})", magic[6], MAGIC[6])));
             }
-            return Err(invalid("not a supported query cache"));
+            return Err(invalid("not a supported query cache: magic mismatch"));
         }
         let version = u32::from_le_bytes(read_array(&mut cache)?);
         crate::check_schema_version(version).map_err(invalid)?;
@@ -521,7 +521,7 @@ mod tests {
             caller_arguments:vec![crate::CallerArgument { register:0,sites:1,value:Some(fact),constants:vec![7],
                 origins:Vec::new(),origins_truncated:false,constants_truncated:false,nonconstant_sites:0 }],
             direct_globals:crate::GlobalFootprint::unknown(),transitive_globals:crate::GlobalFootprint::unknown(),
-            accesses:vec![crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,arithmetic:"native".into(),..Default::default() }],
+            accesses:vec![crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,..Default::default() }],
             field_deps:vec![FieldDep { write:FieldRef::Global(0),read:None,effect:Mutation::ConstWrite,amount:7 }],..Default::default() };
         let mut caller = FunctionSummary { name:"caller".into(),entry:ir_analysis::Pc(0,0x1800),blocks:1,
             transitive_globals:crate::GlobalFootprint::unknown(),
@@ -603,7 +603,7 @@ mod tests {
         let mut index = crate::tests::delegation_fixture();
         let f = &mut index.functions[0];
         f.accesses.push(crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,
-            arithmetic:"native".into(),..Default::default() });
+            ..Default::default() });
         f.blocks = f.blocks.max(1);
         f.ops = f.ops.max(1);
         f.direct_globals = crate::GlobalFootprint::unknown();
@@ -725,7 +725,9 @@ mod tests {
                     f.param_fields.insert(0, other);
                 }
                 9..=11 => {
-                    f.input_types.insert(0, "ptr -> S0".into());
+                    f.input_types.insert(0, crate::PortType { display: "ptr -> S0".into(), is_pointer: true,
+                        shape: Some(crate::ShapeRef(0)), plain_shape: true, ..Default::default() });
+                    f.shapes = vec!["S0 { +0 bv32 W:ptr; }".into()];
                     f.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
                         register: 0, table: 0x5000, writer: f.entry, store: f.entry, returned: false,
                         offset: 0, stack_frame: false, open_call_preservation: false,
@@ -889,7 +891,7 @@ mod tests {
                 let witness = crate::ownership::CheckedUses { step, publications: escape.publications.clone(),
                     slots: escape.slots_preserved.clone() };
                 evidence.fresh.as_mut().expect("origin").fresh_except_escaped_to = Some(Box::new(escape));
-                let access = crate::Access { base: 0x2800, width:64, address_bits:64, arithmetic:"native".into(),
+                let access = crate::Access { base: 0x2800, width:64, address_bits:64,
                     write:true, source:Some(publication.store), site: Some((1,2)), ..Default::default() };
                 let span = crate::GlobalSpan::ExactRange { start:0x2800, end:0x2808 };
                 let writes = crate::GlobalFootprint { writes:vec![span], reads:vec![] };
@@ -1246,7 +1248,7 @@ mod tests {
             FunctionSummary { entry: target, name: "target".into(), blocks: 1, ..Default::default() },
             FunctionSummary { entry: other, name: "other".into(), blocks: 1, ops: 2, direct_globals: writes.clone(),
                 transitive_globals: writes, accesses: vec![crate::Access { base: 0x5000, width: 64, address_bits: 64,
-                    arithmetic: "native".into(), write: true, source: Some(other), ..Default::default() }], ..Default::default() },
+                    write: true, source: Some(other), ..Default::default() }], ..Default::default() },
         ];
         index.functions[0].registry_catalog = crate::ownership::catalog_digest(index.functions.iter()).map(Box::new);
         let mut archive = Vec::new();
@@ -1300,7 +1302,7 @@ mod tests {
             row.transitive_globals = Default::default();
             row.delegated_accesses.clear();
         }
-        index.functions[0].accesses = vec![crate::Access { base: 10, address_bits: 32, width: 32, arithmetic: "native".into(), ..Default::default() }];
+        index.functions[0].accesses = vec![crate::Access { base: 10, address_bits: 32, width: 32, ..Default::default() }];
         index.functions[0].direct_globals = crate::GlobalFootprint { reads: vec![span], writes: vec![] };
         index.functions[0].transitive_globals = index.functions[0].direct_globals.clone();
         let mut archive = Vec::new();
@@ -1313,7 +1315,7 @@ mod tests {
                 9..=11 => {
                     let load = ir_analysis::Pc(0, 0x104);
                     row.accesses = vec![crate::Access { source: Some(load), stride: 4, bounds: Some((0, 2)),
-                        index_kind: Some("value".into()), local_guard_upper: Some(2), ..row.accesses[0].clone() }];
+                        index_kind: Some(crate::AccessIndexKind::Value), local_guard_upper: Some(2), ..row.accesses[0].clone() }];
                     row.indirect_sites = Some(vec![crate::IndirectRecord { source: Some(ir_analysis::Pc(0, 0x118)),
                         block: None, kind: crate::SiteKind::IndirectJump, origin: crate::SiteOrigin::Table, location: Some(10),
                         completeness: crate::Completeness::Open, reason: None, targets: vec![], evidence: crate::IndirectEvidence {
@@ -1326,7 +1328,7 @@ mod tests {
                 8 => {
                     let mut via = crate::tests::delegation_fixture().functions[0].delegated_accesses.remove(0);
                     via.access = crate::Access { source: via.access.source, stride: 4, bounds: Some((0, 2)),
-                        index_kind: Some("value".into()), local_guard_upper: Some(2), ..row.accesses[0].clone() };
+                        index_kind: Some(crate::AccessIndexKind::Value), local_guard_upper: Some(2), ..row.accesses[0].clone() };
                     row.delegated_accesses.push(via);
                     row.transitive_globals = crate::GlobalFootprint::unknown();
                 }
@@ -1402,7 +1404,7 @@ mod tests {
                 row.ops = 1;
                 row.transitive_globals.reads.push(crate::GlobalSpan::UnknownGlobal);
                 row.delegated_accesses.push(crate::DelegatedAccess {
-                    access: crate::Access { width: 8, address_bits: 64, arithmetic: "native".into(), ..Default::default() },
+                    access: crate::Access { width: 8, address_bits: 64, ..Default::default() },
                     block: 0, callee: row.entry, leaf: row.entry, leaf_site: (0, 0), leaf_source: None,
                     leaf_field: None, tail: Vec::new(),
                 });

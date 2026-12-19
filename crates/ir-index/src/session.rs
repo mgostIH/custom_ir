@@ -146,7 +146,7 @@ impl WorkspaceSession {
             project.check_image(&header.semantic_contract.sha1, &header.semantic_contract.isa, &header.semantic_contract.abi)?;
             project.check_placement(header.semantic_contract.placement.load_base())?;
         }
-        // QIDX v10 certifies the exact text census, not a structured report.
+        // QIDX certifies the exact text census, not a structured report.
         if option == "--stats" && !options.json {
             if arg.is_some() { return Err("--stats takes no argument".into()); }
             let stats = match &mut self.backing {

@@ -71,7 +71,7 @@ impl<'a> Breakdown<'a> {
             for arg in &row.caller_arguments {
                 // Keep possible scalar selectors: ABI argument registers (where
                 // the index names its ABI) not known to hold addresses.
-                if arg.constants.is_empty() || row.input_types.get(&arg.register).is_some_and(|ty| ty.starts_with("ptr") || ty.starts_with("code"))
+                if arg.constants.is_empty() || row.input_types.get(&arg.register).is_some_and(|ty| ty.is_pointer || ty.is_code)
                     || names.abi.is_some_and(|abi| !abi.args.contains(&RegId(arg.register)))
                 {
                     continue;

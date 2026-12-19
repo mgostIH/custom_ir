@@ -530,7 +530,8 @@ impl Program {
             }
             if entry == at(CTOR) {
                 item.wire.inputs.push(abi.args[0].0);
-                item.wire.input_types.insert(abi.args[0].0, "ptr -> S0".into());
+                item.wire.input_types.insert(abi.args[0].0, crate::PortType { display: "ptr -> S0".into(), is_pointer: true,
+                    shape: Some(crate::ShapeRef(0)), plain_shape: true, ..Default::default() });
                 item.wire.blocks = 1;
                 item.wire.ops = f.blocks[0].insts.len() as u32;
             }

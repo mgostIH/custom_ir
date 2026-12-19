@@ -393,7 +393,7 @@ fn evidence(index: &mut Index) -> &mut IndirectEvidence {
 
 fn store(row: &mut FunctionSummary, base: u64) {
     row.accesses.push(Access { base, write: true, source: Some(row.entry), address_bits: 64, width: 64,
-        arithmetic: "native".into(), ..Default::default() });
+        ..Default::default() });
     row.direct_globals.writes.push(GlobalSpan::ExactRange { start: base, end: base + 8 });
     row.transitive_globals.clone_from(&row.direct_globals);
 }
@@ -1600,7 +1600,9 @@ fn stack_and_layout_callbacks_keep_their_distinct_witnesses() -> Result {
         } else {
             for row in &mut index.functions[..2] {
                 row.inputs.push(1);
-                row.input_types.insert(1,"ptr -> S0".into());
+                row.input_types.insert(1,crate::PortType { display: "ptr -> S0".into(), is_pointer: true,
+                    shape: Some(crate::ShapeRef(0)), plain_shape: true, ..Default::default() });
+                row.shapes = vec!["S0 { +8 bv64 R:ptr; +16 bv64 R:ptr; +24 bv64 R:ptr; }".into()];
                 row.param_fields = [8,16,24].into_iter().enumerate().map(|(i,offset)| crate::ParamField {
                     site:(0,i as _),register:1,offset,width:64,write:false,source:None,type_hint:Some(crate::FieldType::Ptr),
                     guarded:false,guards:Vec::new(),arithmetic:crate::AddressArithmetic::Native }).collect();
@@ -1678,7 +1680,7 @@ fn numeric() -> Index {
         origins: vec![], origins_truncated: false, constants_truncated: false, nonconstant_sites: 0 });
     for i in 0..2 {
         row.accesses.push(Access { site: Some((0,i)), width: 32, address_bits: 32, base: 0x2000, write: true,
-            arithmetic: "native".into(), ..Default::default() });
+            ..Default::default() });
         row.field_deps.push(FieldDep { write: FieldRef::Global(i), read: None, effect: Mutation::ConstWrite, amount: 7 });
     }
     row.direct_globals.writes.push(GlobalSpan::ExactRange { start: 0x2000, end: 0x2004 });

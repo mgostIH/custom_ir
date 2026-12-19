@@ -495,7 +495,7 @@ mod tests {
             isa: "mips".into(), abi: arch_mips::O32.name.into(), ..Default::default()
         }, ..Default::default() }, functions: vec![FunctionSummary {
             entry: Pc(0, 0x1000), accesses: vec![crate::Access {
-                base: 0x100, stride: 4, width: 32, address_bits: 64, arithmetic: "native".into(), ..Default::default()
+                base: 0x100, stride: 4, width: 32, address_bits: 64, ..Default::default()
             }], data_refs: vec![DataRef { addr: signed, source: Some(Pc(0, 0x1004)) }], ..Default::default()
         }], ..Default::default() };
         let canonical = xrefs(&index, "ffffffff80000100");
@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn non_strided_references_retain_place_multiplicity_and_guards() {
         let f = FunctionSummary { entry: Pc(0, 0x1000), name: "reader".into(), accesses: vec![crate::Access {
-            base: 0x2000, width: 32, address_bits: 32, arithmetic: "native".into(), source: Some(Pc(0, 0x1004)),
+                base: 0x2000, width: 32, address_bits: 32, source: Some(Pc(0, 0x1004)),
             places: 2, guarded: true, ..Default::default()
         }], ..Default::default() };
         let index = Index { functions: vec![f], ..Default::default() };
@@ -671,7 +671,7 @@ mod tests {
     #[test]
     fn xrefs_keep_exact_and_bound_only_unbounded_overlaps_in_both_formats() -> Result<(), String> {
         let access = |pc, bounds| crate::Access {
-            base: 0x2000, width: 32, address_bits: 32, arithmetic: "native".into(),
+            base: 0x2000, width: 32, address_bits: 32,
             source: Some(Pc(0, pc)), stride: 4, bounds, ..Default::default()
         };
         let early = FunctionSummary { entry: Pc(0, 0x1000), name: "noise".into(),

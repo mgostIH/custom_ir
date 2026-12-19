@@ -384,9 +384,9 @@ impl FunctionSummary {
         self.accesses.iter().any(|a| a.write && a.width == p.bits && a.stride == 0 && a.source == Some(p.store)
             && a.site == Some((p.block, p.instruction as u32)) && u32::try_from(p.instruction).is_ok()
             && match p.buffer_offset {
-                None => !a.cell && a.base.checked_add_signed(a.offset) == Some(p.cell),
+                None => a.direct_addr() == Some(p.cell),
                 Some(offset) => a.cell && a.base == p.cell && a.cell_width == Some(p.bits)
-                    && a.offset == i64::from(offset) && a.arithmetic == "native" && !a.guarded && a.places <= 1,
+                    && a.offset == i64::from(offset) && crate::native(&a.arithmetic) && !a.guarded && a.places <= 1,
             })
     }
 

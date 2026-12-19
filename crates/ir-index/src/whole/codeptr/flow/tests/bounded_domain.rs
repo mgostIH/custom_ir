@@ -152,7 +152,7 @@ fn overflow_in_one_direction_preserves_the_other() {
         let mut acc = GlobalFootprint::default();
         for i in 0..=GlobalFootprint::LIMIT {
             let item = footprint(vec![Access { base: 4 * i as u64, write, width: 8, address_bits: 32,
-                arithmetic: "native".into(), ..Default::default() }]);
+                ..Default::default() }]);
             acc = acc.join(&item);
             assert_eq!(acc.is_incomplete_or_open(), i == GlobalFootprint::LIMIT);
             assert_eq!(acc.may_read(4096..4097), !write && acc.is_incomplete_or_open());
@@ -172,10 +172,12 @@ fn modular_write_footprint_matches_concrete_readers_or_abstains() -> Result<(), 
             256 | 257 => (0, 257, GlobalFootprint::LIMIT + case - 256),
             _ => (rng.next() & 255, (rng.next() % 63) as i64 - 32, 2 + rng.next() as usize % 15),
         };
-        let access = |base| Access { base, width: 8, address_bits: 8, arithmetic: "native".into(), ..Default::default() };
+        let access = |base| Access { base, width: 8, address_bits: 8, ..Default::default() };
         let sext = case < 256 && case & 2 != 0;
-        let arithmetic = if sext { "sext_word:6:120" } else { "native" };
-        let write = Access { stride, arithmetic: arithmetic.into(), bounds: (stride != 0).then_some((0, count as u64 - 1)),
+        let arithmetic = if sext { crate::AddressArithmetic::SignExtended {
+            word: ir_core::ast::Width::new(6).expect("six-bit word"), outer_offset: 120,
+        } } else { crate::AddressArithmetic::Native };
+        let write = Access { stride, arithmetic, bounds: (stride != 0).then_some((0, count as u64 - 1)),
             write: true, ..access(base) };
         let address = |i| {
             let raw = base as i64 + stride * i as i64;
@@ -234,7 +236,7 @@ fn field_payload_cap_counts_distinct_dependencies() -> Result<(), String> {
         f.blocks[0].insts.truncate(count+1);
         let ranges = ir_analysis::value::analyze(&f)?;
         let accesses = (0..=count).map(|i| Access { base: if i == 0 { 128 } else { 255 + i as u64 },
-            width: 8, address_bits: 32, arithmetic: "native".into(), write: i != 0, site: Some((0, i as u32)), ..Default::default() }).collect();
+            width: 8, address_bits: 32, write: i != 0, site: Some((0, i as u32)), ..Default::default() }).collect();
         let mut row = FunctionSummary { accesses, blocks: 1, ops: (count + 1) as u32, ..Default::default() };
         crate::field_deps::collect(&mut row, &f, &ranges);
         row.validate_dependencies()?;

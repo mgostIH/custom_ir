@@ -8,12 +8,11 @@ use crate::IndirectReason;
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
 
 use ir_analysis::Pc;
-use crate::compact::diagnostics::parse_pc;
 use serde::Serialize;
 
 pub(super) mod by_loss;
 
-use crate::{Completeness, FunctionSummary, Index, IndirectRecord, OriginKind, SiteKind, SiteOrigin, UnknownCause};
+use crate::{Completeness, FunctionSummary, Index, IndirectRecord, OriginKind, ShapeRead, ShapeReadTarget, ShapeRef, SiteKind, SiteOrigin, UnknownCause};
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -91,80 +90,38 @@ struct ShapePath {
     written: bool,
 }
 
-fn shape_id(ty: &str) -> Option<usize> {
-    let (_, id) = ty.rsplit_once(" -> S")?;
-    // Indexed fields append arithmetic and optional inclusive bounds after
-    // the shape ID. An interior view (`S1+8`) is not a plain shape edge.
-    id.split_whitespace().next()?.parse().ok()
-}
-
-#[derive(Clone, Copy)]
-struct TransferSite {
-    owner: Pc,
-    source: Pc,
-}
-
-impl TransferSite {
-    fn matches(self, ty: &str) -> bool {
-        ty.split(" [observed ").skip(1).any(|witness| {
-            let Some((witness, _)) = witness.split_once(']') else { return false };
-            let Some((description, location)) = witness.rsplit_once(" @ ") else { return false };
-            // `layout::write_site` marks every imported origin. Its owner
-            // and guest addresses stay in the exporting image's coordinates.
-            if description.contains(" linked(") { return false; }
-            let Some((owner, site)) = location.split_once("/b") else { return false };
-            let Some((_, guest)) = site.split_once(" (guest ") else { return false };
-            parse_pc(owner) == Some(self.owner) && guest.strip_suffix(')').and_then(parse_pc) == Some(self.source)
-        })
-    }
-}
-
-/// Retypd's V20 shape projection retains the tagged transfer use at some
+/// Retypd's shape projection retains the tagged transfer use at some
 /// precise read types. Walk only local read fields, bounded to three loads;
 /// `S<n>` identifiers are row-local and are never compared across functions.
 fn shape_path(f: &FunctionSummary, s: &IndirectRecord) -> Option<ShapePath> {
-    let site = TransferSite { owner: f.entry, source: s.source? };
+    let source = s.source?;
     let mut found = None;
     let mut budget = 128;
     for (&register, ty) in &f.input_types {
-        let Some(root) = shape_id(ty) else { continue };
-        walk_shape(&f.shapes, root, site, ShapePath {
+        let Some(root) = ty.plain_shape_ref() else { continue };
+        walk_shape(&f.shape_reads, root, source, ShapePath {
             register, field: 0, depth: 0, stride: None, written: false,
         }, &mut found, &mut budget).ok()?;
     }
     found
 }
 
-fn walk_shape(shapes: &[String], root: usize, site: TransferSite, path: ShapePath, found: &mut Option<ShapePath>,
+fn walk_shape(reads: &[ShapeRead], root: ShapeRef, source: Pc, path: ShapePath, found: &mut Option<ShapePath>,
     budget: &mut usize) -> Result<(), ()> {
-    let Some((_, fields)) = shapes.get(root).and_then(|row| row.split_once(" {")) else { return Ok(()) };
-    for field in fields.split(';') {
+    let start = reads.partition_point(|read| read.root < root);
+    for read in reads[start..].iter().take_while(|read| read.root == root) {
         *budget = budget.checked_sub(1).ok_or(())?;
-        let field = field.trim_start_matches([' ', '}']);
-        let Some((offset_width, ty)) = field.split_once(" R:") else { continue };
-        let mut words = offset_width.split_whitespace().rev();
-        let Some(width) = words.next() else { continue };
-        let Some(offset) = words.next().and_then(|s| s.parse::<i64>().ok()) else { continue };
-        let indexed = words.next().and_then(|s| s.split_once('*')).and_then(|(step, _)| step.parse::<i64>().ok());
         let next = ShapePath {
-            field: if path.depth == 0 { offset } else { path.field }, depth: path.depth + 1,
-            stride: path.stride.or(indexed), ..path
+            field: if path.depth == 0 { read.offset } else { path.field }, depth: path.depth + 1,
+            stride: path.stride.or(read.stride), ..path
         };
-        for alternative in ty.split('|') {
-            if alternative.starts_with("code") && site.matches(alternative) {
+        match &read.target {
+            ShapeReadTarget::Transfer(sites) if sites.binary_search(&source).is_ok() => {
                 if found.is_some() { return Err(()); }
-                // Same offset and width identify the same bytes only for fixed
-                // fields. A strided write need not touch its template offset.
-                let written = indexed.is_none() && fields.split(';').any(|other| other.split_once(" W:").is_some_and(|(prefix, _)| {
-                    let fixed = prefix.rsplit_once('{').map_or(prefix, |(_, field)| field);
-                    let mut words = fixed.trim_start_matches([' ', '}']).split_whitespace().rev();
-                    words.next() == Some(width) && words.next().and_then(|s| s.parse::<i64>().ok()) == Some(offset)
-                        && words.next().is_none()
-                }));
-                *found = Some(ShapePath { written, ..next });
-            } else if next.depth < 3 && alternative.starts_with("ptr") && let Some(child) = shape_id(alternative) {
-                walk_shape(shapes, child, site, next, found, budget)?;
+                *found = Some(ShapePath { written: read.written, ..next });
             }
+            ShapeReadTarget::Shape(child) if next.depth < 3 => walk_shape(reads, *child, source, next, found, budget)?,
+            ShapeReadTarget::Shape(_) | ShapeReadTarget::Transfer(_) => {}
         }
     }
     Ok(())
@@ -214,8 +171,8 @@ impl Facts {
         if s.origin != SiteOrigin::Param { return None; }
         // A bare Param can be any live-in register, including a non-ABI
         // input. Only a unique local code witness can recover the register.
-        let transfer = TransferSite { owner: f.entry, source: s.source? };
-        let mut coded = f.input_types.iter().filter(|(_, ty)| ty.starts_with("code") && transfer.matches(ty));
+        let source = s.source?;
+        let mut coded = f.input_types.iter().filter(|(_, ty)| ty.is_code && ty.local_transfers.binary_search(&source).is_ok());
         let (&r, _) = coded.next()?;
         coded.next().is_none().then_some(r)
     }
@@ -409,7 +366,7 @@ pub(super) fn write(index: &Index, limit: usize, json: bool, out: &mut impl Writ
 mod tests {
     use super::*;
     use crate::{Access, CallArgValue, CallEdge, CallSiteArg, CallerArgument, CauseSite, DispatchSlot, EdgeKind,
-        FieldWriter, Header, IndirectEvidence, OutWrite, ParameterTable, PlaceCell, PlaceRoot, RegularAccess,
+        FieldWriter, Header, IndirectEvidence, OutWrite, ParameterTable, PlaceCell, PlaceRoot, PortType, RegularAccess,
         ReturnPlace, SemanticContract, UnknownSites, scorecard::Scorecard};
 
     fn site(origin: SiteOrigin) -> IndirectRecord {
@@ -437,13 +394,19 @@ mod tests {
         row
     }
 
-    fn dispatch_owner(s: IndirectRecord, root: &str, witness: &str) -> FunctionSummary {
-        FunctionSummary { entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, "ptr -> S0".into())]),
-            shapes: vec![format!("S0 {{ {root}; }}"), format!("S1 {{ +16 bv64 R:code {witness}; }}")],
+    const LOCAL_TRANSFER: Pc = Pc(0, 0x1030);
+
+    fn dispatch_owner(s: IndirectRecord, offset: i64, stride: Option<i64>) -> FunctionSummary {
+        let port = PortType { display: "ptr -> S0".into(), is_pointer: true,
+            shape: Some(ShapeRef(0)), plain_shape: true, ..Default::default() };
+        FunctionSummary { entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, port)]),
+            shape_reads: vec![
+                ShapeRead { root: ShapeRef(0), offset, stride, written: false, target: ShapeReadTarget::Shape(ShapeRef(1)) },
+                ShapeRead { root: ShapeRef(1), offset: 16, stride: None, written: false,
+                    target: ShapeReadTarget::Transfer(vec![LOCAL_TRANSFER]) },
+            ],
             indirect_sites: Some(vec![s]), ..Default::default() }
     }
-
-    const LOCAL_TRANSFER: &str = "[observed call abi prepared=() read-after=() @ 0x1000/ctx0/b0.term (guest 0x1030/ctx0)]";
 
     #[test]
     fn loss_keys_do_not_coalesce_owners_receivers_or_exact_budget_tags() -> io::Result<()> {
@@ -510,7 +473,7 @@ mod tests {
     fn linked_initializer_register_does_not_name_the_saved_entry_object() {
         let mut s = dispatch(0);
         s.block = Some(2);
-        let mut owner = dispatch_owner(s, "+0 bv64 R:ptr -> S1", LOCAL_TRANSFER);
+        let mut owner = dispatch_owner(s, 0, None);
         // The function keeps entry r1, but passes a different object in r1.
         owner.calls.push(CallEdge { kind: EdgeKind::DirectExternal,
             ..call(0x7000, 0x1010, vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x8000 } }]) });
@@ -534,7 +497,8 @@ mod tests {
         let mut forwarded = site(SiteOrigin::Param);
         forwarded.evidence.parameter_table = Some(table(1, 1, 0));
         let index = Index { functions: vec![
-            FunctionSummary { entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, format!("code {LOCAL_TRANSFER}"))]),
+            FunctionSummary { entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, PortType {
+                display: "code".into(), is_code: true, local_transfers: vec![LOCAL_TRANSFER], ..Default::default() })]),
                 calls: vec![
                     // This call can be on a different branch; PC order is not dominance.
                     call(0x2000, 0x1010, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: -1, arithmetic: Default::default() } }]),
@@ -568,27 +532,30 @@ mod tests {
     }
 
     #[test]
-    fn indexed_shape_rejects_foreign_image_owner_and_source_coordinates() {
-        for location in [
-            " linked(aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) @ 0x1000/ctx0/b0.term (guest 0x1030/ctx0)",
-            " @ 0x2000/ctx0/b0.term (guest 0x1030/ctx0)",
-            " @ 0x1000/ctx1/b0.term (guest 0x1030/ctx0)",
-            " @ 0x1000/ctx0/b0.term (guest 0x1030/ctx1)",
-        ] {
-            let owner = dispatch_owner(dispatch(0), "stride +8*value +0 bv64 R:ptr -> S1 [native]",
-                &format!("[observed call abi prepared=() read-after=(){location}]"));
-            let index = Index { functions: vec![owner], ..Default::default() };
-            let result = report(&index, 5);
-            assert_eq!(result.buckets[Bucket::Container as usize].count, 0, "{location}");
-            assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1, "{location}");
-        }
+    fn indexed_shape_ignores_display_only_links_and_interior_roots() {
+        let mut owner = dispatch_owner(dispatch(0), 0, Some(8));
+        // The text still looks like a plain reference to S0.
+        let port = owner.input_types.get_mut(&1).expect("receiver port");
+        port.plain_shape = false;
+        port.offset = Some(-8);
+        let mut index = Index { functions: vec![owner], ..Default::default() };
+        let result = report(&index, 5);
+        assert_eq!(result.buckets[Bucket::Container as usize].count, 0);
+        assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1);
+
+        // A genuine plain reference works even when the display has no shape suffix.
+        let port = index.functions[0].input_types.get_mut(&1).expect("receiver port");
+        port.plain_shape = true;
+        port.offset = None;
+        port.display = "opaque display".into();
+        assert_eq!(report(&index, 5).buckets[Bucket::Container as usize].count, 1);
     }
 
     #[test]
     fn read_type_union_walks_the_strided_first_shape() {
-        let mut owner = dispatch_owner(dispatch(0), "+0 bv64 R:ptr -> S1|ptr -> S2", LOCAL_TRANSFER);
-        owner.shapes[1] = format!("S1 {{ stride +8*value +16 bv64 R:code {LOCAL_TRANSFER}; }}");
-        owner.shapes.push("S2 { +16 bv64 R:data; }".into());
+        let mut owner = dispatch_owner(dispatch(0), 0, None);
+        owner.shape_reads[1].stride = Some(8);
+        owner.shape_reads.insert(1, ShapeRead { target: ShapeReadTarget::Shape(ShapeRef(2)), ..owner.shape_reads[0].clone() });
         let index = Index { functions: vec![owner], ..Default::default() };
         let result = report(&index, 5);
         let bucket = &result.buckets[Bucket::Container as usize];
@@ -599,7 +566,7 @@ mod tests {
 
     #[test]
     fn secondary_vtable_is_not_a_mutable_callback_without_a_write() {
-        let owner = dispatch_owner(dispatch(24), "+24 bv64 R:ptr -> S1", LOCAL_TRANSFER);
+        let owner = dispatch_owner(dispatch(24), 24, None);
         let index = Index { functions: vec![owner], ..Default::default() };
         let result = report(&index, 5);
         assert_eq!(result.buckets[Bucket::Mutable as usize].count, 0);
@@ -618,7 +585,7 @@ mod tests {
                     step: 0, word: 0, bits: 64, loaded_bits: 0, repeated: true }), inner: Vec::new(), bounds: None,
             } }], ..Default::default() };
         let writer = FunctionSummary { entry: Pc(0, 0x2000), accesses: vec![Access {
-            base: 0x4000, width: 64, address_bits: 64, arithmetic: "native".into(), write: true, ..Default::default()
+            base: 0x4000, width: 64, address_bits: 64, write: true, ..Default::default()
         }], ..Default::default() };
         let index = Index { functions: vec![owner, writer], ..Default::default() };
         let result = report(&index, 5);
@@ -691,14 +658,14 @@ mod tests {
 
     #[test]
     fn strided_write_template_does_not_match_fixed_dispatch_cell() {
-        let mut owner = dispatch_owner(dispatch(0), "+0 bv64 R:ptr -> S1", LOCAL_TRANSFER);
-        let shape = |write| format!("S1 {{ +16 bv64 R:code {LOCAL_TRANSFER}; {write}; }}");
-        owner.shapes[1] = shape("stride +8*value +16 bv64 W:code [native] [1..3]");
+        let mut owner = dispatch_owner(dispatch(0), 0, None);
+        owner.shapes = vec!["S0 { +0 bv64 R:ptr -> S1; }".into(),
+            "S1 { +16 bv64 R:code; stride +8*value +16 bv64 W:code [native] [1..3]; }".into()];
         let mut index = Index { functions: vec![owner], ..Default::default() };
         let result = report(&index, 5);
         assert_eq!(result.buckets[Bucket::Mutable as usize].count, 0);
         assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1);
-        index.functions[0].shapes[1] = shape("+16 bv64 W:code");
+        index.functions[0].shape_reads[1].written = true;
         let result = report(&index, 5);
         assert_eq!(result.buckets[Bucket::Mutable as usize].examples[0].evidence.signal, "callback_field_in_site_shape");
     }
@@ -750,7 +717,7 @@ mod tests {
         index.functions[1].caller_arguments.push(argument(1));
         index.functions[7].local_unresolved = true;
         index.functions.push(FunctionSummary { entry: Pc(0, 0x3000), accesses: vec![Access {
-            base: 0x8000, width: 64, address_bits: 64, arithmetic: "native".into(), write: true, ..Default::default()
+            base: 0x8000, width: 64, address_bits: 64, write: true, ..Default::default()
         }], calls: vec![CallEdge { kind: EdgeKind::HumanCall, target: Pc(2, 0x1060), source: Pc(0, 0x3020),
             reads: None, location: None, args: Vec::new() }], unmodeled: true, unmodeled_here: true, ..Default::default() });
         let mut partial = site(SiteOrigin::Field);
@@ -773,15 +740,12 @@ mod tests {
         indexed.source = Some(Pc(0, 0x1030));
         let mut adjacent = indexed.clone();
         adjacent.source = Some(Pc(0, 0x1040));
-        let row = FunctionSummary {
-            entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, "ptr -> S0".into())]),
-            shapes: vec!["S0 { stride -8*value +16 bv64 R:ptr -> S1 [native] [0..3]; }".into(),
-                format!("S1 {{ +0 bv64 R:code {LOCAL_TRANSFER}; }}")],
-            indirect_sites: Some(vec![indexed, adjacent]), delegation_truncated: true,
-            diagnostics: vec!["via_call evidence truncated: cap".into(),
-                "type analysis is partial: callee type constraints were withheld or reduced for a budget".into()],
-            ..Default::default()
-        };
+        let mut row = dispatch_owner(indexed, 16, Some(-8));
+        row.shape_reads[1].offset = 0;
+        row.indirect_sites.as_mut().expect("inventory").push(adjacent);
+        row.delegation_truncated = true;
+        row.diagnostics = vec!["via_call evidence truncated: cap".into(),
+            "type analysis is partial: callee type constraints were withheld or reduced for a budget".into()];
         let index = Index { functions: vec![row], ..Default::default() };
         let report = report(&index, 5);
         assert_eq!(report.buckets[2].examples[0].site_pc, Some(Pc(0, 0x1030)));

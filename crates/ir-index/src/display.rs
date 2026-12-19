@@ -169,18 +169,28 @@ impl fmt::Display for Count<'_> {
     }
 }
 
-/// An access's address arithmetic as the index spells it, with the
-/// displacement added outside a sign-extended word as a signed hex offset
-/// like every other displacement (the stored form keeps it decimal).
-pub struct Arithmetic<'a>(pub &'a str);
+/// Address arithmetic with a signed hexadecimal displacement outside the word.
+pub struct Arithmetic(pub crate::AddressArithmetic);
 
-impl fmt::Display for Arithmetic<'_> {
+impl fmt::Display for Arithmetic {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let parsed = self.0.strip_prefix("sext_word:").and_then(|form| form.split_once(':'))
-            .and_then(|(word, outer)| Some((word, outer.parse::<i64>().ok()?)));
-        match parsed {
-            Some((word, outer)) => write!(out, "sext_word:{word}:{}", Offset(i128::from(outer))),
-            None => out.write_str(self.0),
+        match self.0 {
+            crate::AddressArithmetic::Native => out.write_str("native"),
+            crate::AddressArithmetic::SignExtended { word, outer_offset } =>
+                write!(out, "sext_word:{}:{}", word.bits(), Offset(i128::from(outer_offset))),
+        }
+    }
+}
+
+/// Address arithmetic with a decimal displacement outside the word.
+pub struct DecimalArithmetic(pub crate::AddressArithmetic);
+
+impl fmt::Display for DecimalArithmetic {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            crate::AddressArithmetic::Native => out.write_str("native"),
+            crate::AddressArithmetic::SignExtended { word, outer_offset } =>
+                write!(out, "sext_word:{}:{outer_offset}", word.bits()),
         }
     }
 }

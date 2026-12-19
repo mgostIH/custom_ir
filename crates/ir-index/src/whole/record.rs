@@ -12,7 +12,7 @@ use ir_core::{
 
 use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{CauseSites, Effects, GroundedAccess, Link, MemoryRegion, Place, RegionBase, RegionEffects, RelativePlaces, SlotBase, Truncation, UnknownCause}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use ir_analysis::globals::Accesses;
-use crate::{Access, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, VIA_CALL_TRUNCATED};
+use crate::{Access, AccessIndexKind, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, PortType, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, ShapeRead, ShapeReadTarget, ShapeRef, VIA_CALL_TRUNCATED, display::DecimalArithmetic};
 use ir_analysis::Pc;
 
 fn pop_bx(abi: &Abi<'_>, inst: &ir_core::provenance::SourceInst, sites: &Provenance) -> bool {
@@ -211,22 +211,6 @@ fn signed_offset(bits: u16, value: u64) -> i64 {
     ((value << shift) as i64) >> shift
 }
 
-fn arithmetic(form: AddressArithmetic) -> String {
-    match form {
-        AddressArithmetic::Native => "native".into(),
-        AddressArithmetic::SignExtended { word, outer_offset } => {
-            format!("sext_word:{}:{outer_offset}", word.bits())
-        }
-    }
-}
-
-fn index_kind(kind: IndexKind) -> &'static str {
-    match kind {
-        IndexKind::Value => "value",
-        IndexKind::Iteration => "iteration",
-    }
-}
-
 fn sites<P>(accesses: &Accesses<P>) -> impl Iterator<Item = ((Address, Site), bool, &P)> {
     accesses.reads.iter().map(|(&at, access)| (at, false, access))
         .chain(accesses.writes.iter().map(|(&at, access)| (at, true, access)))
@@ -247,12 +231,12 @@ fn indexed_access(
         stride: obs.stride,
         width: obs.field.width.bits(),
         address_bits,
-        arithmetic: arithmetic(obs.arithmetic),
+        arithmetic: obs.arithmetic,
         bounds: obs.count_bound,
         local_guard_upper: None,
         index_register: None,
         site: None,
-        index_kind: Some(index_kind(obs.index_kind).into()),
+        index_kind: Some(obs.index_kind.into()),
         write: obs.field.access == AccessKind::Store,
         cell: cell_width.is_some(),
         cell_width,
@@ -272,7 +256,7 @@ fn region_geometry(region: &MemoryRegion, anchor: Option<u64>, width: Width, wri
         stride: region.stride.map_or(0, |stride| stride.step),
         width: width.bits(),
         address_bits: region.address_width.bits(),
-        arithmetic: arithmetic(region.arithmetic),
+        arithmetic: region.arithmetic,
         bounds: region.stride.and_then(|stride| stride.index_bounds),
         write,
         ..Access::default()
@@ -342,7 +326,7 @@ fn record_globals(
                     offset: signed_offset(address_bits, address.wrapping_sub(base)),
                     width: width.bits(),
                     address_bits,
-                    arithmetic: arithmetic(AddressArithmetic::Native),
+                    arithmetic: AddressArithmetic::Native,
                     write,
                     ..Access::default()
                 });
@@ -375,7 +359,7 @@ fn record_globals(
                     offset,
                     width: width.bits(),
                     address_bits: width_at(fs, analysis, at),
-                    arithmetic: arithmetic(AddressArithmetic::Native),
+                    arithmetic: AddressArithmetic::Native,
                     write,
                     cell: true,
                     cell_width,
@@ -442,25 +426,33 @@ fn payload_hint(
     }
 }
 
+fn local_transfer_source(entry: Address, origin: &ir_analysis::Origin) -> Option<Pc> {
+    if origin.image.is_some() || origin.function != entry { return None; }
+    origin.address.map(Pc::from)
+}
+
 // Export only the part of the shape graph reached from the ABI register
 // interface. The local numbering is assigned by walk order, not by SSA/node ID.
 struct Schemas<'a, 'b> {
     layout: &'a Layout<'b>,
-    names: BTreeMap<ShapeId, usize>,
+    entry: Address,
+    names: BTreeMap<ShapeId, ShapeRef>,
     pending: Vec<ShapeId>,
 }
 
 impl Schemas<'_, '_> {
-    fn name(&mut self, shape: ShapeId) -> usize {
+    fn name(&mut self, shape: ShapeId) -> ShapeRef {
         *self.names.entry(shape).or_insert_with(|| {
-            let id = self.pending.len();
+            let id = ShapeRef(u32::try_from(self.pending.len()).expect("bounded layout shape count"));
             self.pending.push(shape);
             id
         })
     }
 
-    fn ty(&mut self, node: Node) -> String {
-        let Some(scalar) = self.layout.scalar(node) else { return "unknown".into() };
+    fn ty(&mut self, node: Node) -> PortType {
+        let Some(scalar) = self.layout.scalar(node) else {
+            return PortType { display: "unknown".into(), ..PortType::default() };
+        };
         let bits = |prefix: &str, unknown: &str| scalar.width
             .map_or_else(|| unknown.into(), |width| format!("{prefix}{}", width.bits()));
         let mut ty = match scalar.kind {
@@ -484,15 +476,37 @@ impl Schemas<'_, '_> {
             }
         };
         self.layout.write_transfer_uses(&mut ty, node);
-        if let Some(view) = self.layout.interior_view(node) {
-            let _ = write!(ty, " -> S{}{:+}", self.name(view.root), view.offset);
+        let (shape, offset) = if let Some(view) = self.layout.interior_view(node) {
+            let shape = self.name(view.root);
+            let _ = write!(ty, " -> {shape}{:+}", view.offset);
+            (Some(shape), Some(view.offset))
         } else if let Some(shape) = self.layout.shape(node) {
-            let _ = write!(ty, " -> S{}", self.name(shape.id));
+            let shape = self.name(shape.id);
+            let _ = write!(ty, " -> {shape}");
+            (Some(shape), None)
+        } else {
+            (None, None)
+        };
+        let is_code = scalar.kind == ScalarKind::CodePointer;
+        let mut local_transfers = Vec::new();
+        if is_code {
+            local_transfers.extend(self.layout.transfer_uses(node).filter_map(|(origin, _)| local_transfer_source(self.entry, origin)));
+            local_transfers.sort_unstable();
+            local_transfers.dedup();
         }
-        ty
+        PortType { display: ty, is_pointer: scalar.kind == ScalarKind::Pointer, is_code, shape,
+            plain_shape: shape.is_some() && offset.is_none(), offset, local_transfers }
     }
 
-    fn field(&mut self, text: &mut String, field: &LayoutField) {
+    fn read(root: ShapeRef, offset: i64, stride: Option<i64>, written: bool, ty: PortType) -> Option<ShapeRead> {
+        if !ty.local_transfers.is_empty() {
+            return Some(ShapeRead { root, offset, stride, written, target: ShapeReadTarget::Transfer(ty.local_transfers) });
+        }
+        let target = ty.plain_shape_ref().filter(|_| ty.is_pointer)?;
+        Some(ShapeRead { root, offset, stride, written: false, target: ShapeReadTarget::Shape(target) })
+    }
+
+    fn field(&mut self, root: ShapeRef, text: &mut String, field: &LayoutField, reads: &mut Vec<ShapeRead>) {
         for (dir, payloads) in [("R", &field.reads), ("W", &field.writes)] {
             if payloads.is_empty() { continue; }
             let mut types = BTreeSet::new();
@@ -500,24 +514,29 @@ impl Schemas<'_, '_> {
             let _ = write!(text, " {:+} {} {dir}:", field.offset, field.width);
             for (i, ty) in types.into_iter().enumerate() {
                 if i != 0 { text.push('|'); }
-                text.push_str(&ty);
+                text.push_str(ty.as_str());
+                if dir == "R" {
+                    reads.extend(Self::read(root, field.offset, None, !field.writes.is_empty(), ty));
+                }
             }
             text.push(';');
         }
     }
 
-    fn finish(mut self) -> Vec<String> {
+    fn finish(mut self) -> (Vec<String>, Vec<ShapeRead>) {
         let mut shapes = Vec::new();
+        let mut reads = Vec::new();
         while let Some(&next) = self.pending.get(shapes.len()) {
             let shape = self.layout.shape_by_id(next).expect("referenced shape");
+            let root = self.names[&next];
             let recursive = if shape.recursive { " recursive" } else { "" };
-            let mut text = format!("S{}{recursive} {{", shapes.len());
+            let mut text = format!("{root}{recursive} {{");
             for group in &shape.fields {
                 match group {
-                    FieldGroup::Field(field) => self.field(&mut text, field),
+                    FieldGroup::Field(field) => self.field(root, &mut text, field, &mut reads),
                     FieldGroup::Overlap { bytes, fields } => {
                         let _ = write!(text, " overlap [{:+}..{:+}) {{", bytes.start, bytes.end);
-                        for field in fields { self.field(&mut text, field); }
+                        for field in fields { self.field(root, &mut text, field, &mut reads); }
                         text.push_str(" }");
                     }
                 }
@@ -527,21 +546,24 @@ impl Schemas<'_, '_> {
                 let region = &self.layout.regions()[i];
                 for access in &region.accesses {
                     let dir = if access.field.access == AccessKind::Load { 'R' } else { 'W' };
-                    let mut row = format!(" stride {:+}*{} {:+} {} {dir}:{} [{}]",
-                        region.key.stride, index_kind(region.key.index_kind), access.field.offset,
-                        access.field.width, self.ty(access.payload), arithmetic(access.arithmetic));
+                    let ty = self.ty(access.payload);
+                    let mut row = format!(" stride {:+}*{} {:+} {} {dir}:{ty} [{}]",
+                        region.key.stride, AccessIndexKind::from(region.key.index_kind).as_str(), access.field.offset,
+                        access.field.width, DecimalArithmetic(access.arithmetic));
                     if let Some((lo, hi)) = access.index_bound {
                         let _ = write!(row, " [{lo}..{hi}]");
                     }
                     row.push(';');
-                    indexed.insert(row);
+                    if indexed.insert(row) && dir == 'R' {
+                        reads.extend(Self::read(root, access.field.offset, Some(region.key.stride), false, ty));
+                    }
                 }
             }
             for row in indexed { text.push_str(&row); }
             text.push_str(" }");
             shapes.push(text);
         }
-        shapes
+        (shapes, reads)
     }
 }
 
@@ -659,7 +681,7 @@ pub(super) fn summarize(
         let sig = &analysis.signatures[&entry];
         let frame = &analysis.frames[&entry];
         let local = &region.effects[&entry];
-        let mut schemas = Schemas { layout: &layout, names: BTreeMap::new(), pending: Vec::new() };
+        let mut schemas = Schemas { layout: &layout, entry, names: BTreeMap::new(), pending: Vec::new() };
         let typed = !analysis.types.is_empty() && layout_budget.is_none();
         let input_types = sig.inputs.iter().filter(|_| typed).map(|(r, &node)| (r.0, schemas.ty(node))).collect();
         let output_types = sig.outputs.iter().filter(|_| typed).map(|(r, &port)| {
@@ -768,6 +790,7 @@ pub(super) fn summarize(
         inputs.sort_unstable();
         let (param_fields, param_fields_truncated) = fields::collect(f, region, entry, abi, &inputs,
             |site| payload_hint(fs, analysis, &layout, entry, site));
+        let (shapes, shape_reads) = schemas.finish();
         records.insert(entry, FunctionSummary {
             entry: entry.into(),
             blocks: count(f.blocks.len()),
@@ -788,7 +811,8 @@ pub(super) fn summarize(
             must_write_regs: local.must_write_regs.iter().map(|r| r.0).collect(),
             machine_returns: count(frame.machine_returns.len()),
             machine_return_sites,
-            shapes: schemas.finish(),
+            shapes,
+            shape_reads,
             delegation_truncated,
             partial_types: layout_budget.is_some(),
             diagnostics,

@@ -190,9 +190,15 @@ impl Collected {
             .chain(self.discovery.folded_calls.iter().map(|(b,_)| b.0)).collect()
     }
 
-    /// Every location names at least one cell of one to eight bytes.
+    /// Validate persisted facts before the joins project them into lookup maps.
     pub(super) fn validate(&self) -> Result<(), String> {
         let facts = &self.facts;
+        if !facts.table_store_offsets.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err("duplicate or out-of-order table store offset site".into());
+        }
+        if !facts.tail_sites.is_sorted_by(|a, b| a.block < b.block) {
+            return Err("duplicate or out-of-order tail site block".into());
+        }
         let sites = facts.sites.iter().chain(&facts.tail_sites).filter_map(|site| {
             if let Some(Origin::Table { location, .. } | Origin::Field(location)) = &site.origin { Some(location) } else { None }
         });

@@ -358,7 +358,7 @@ pub(super) fn finalize(
         // Evidence about the known sites only: the function's own summary was
         // complete before any caller was read and is not revisited here.
         if item.wire.failure.is_none() && let Some(arguments) = caller_arguments.get(&item.wire.entry.into()) {
-            let pointer = |reg| item.wire.input_types.get(&reg).is_some_and(|ty| ty.starts_with("ptr") || ty.starts_with("code"));
+            let pointer = |reg| item.wire.input_types.get(&reg).is_some_and(|ty| ty.is_pointer || ty.is_code);
             item.wire.caller_arguments = item.wire.inputs.iter()
                 .filter_map(|&reg| Some(arguments.get(&reg)?.finish(reg, pointer(reg)))).collect();
             item.wire.caller_arguments_incomplete = !item.wire.caller_arguments.is_empty()

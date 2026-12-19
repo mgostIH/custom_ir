@@ -599,9 +599,8 @@ impl Lookup<'_, '_> {
         let shapes: Vec<_> = view.inputs.iter().filter_map(|&(owner, register)| {
             let f = self.atlas.row(self.index, owner)?;
             let input = f.input_types.get(&register)?;
-            let suffix = input.rsplit_once(" -> S")?.1;
-            let id = suffix.split(['+', '-']).next()?.parse::<usize>().ok()?;
-            Some(Shape { owner, register, register_name: self.names.register(register).to_string(), input, shape: f.shapes.get(id)? })
+            let id = input.shape?.0 as usize;
+            Some(Shape { owner, register, register_name: self.names.register(register).to_string(), input: input.as_str(), shape: f.shapes.get(id)? })
         }).collect();
         let mut fields = BTreeMap::new();
         for &hit in &view.fields {

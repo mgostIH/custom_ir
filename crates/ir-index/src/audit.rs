@@ -835,7 +835,7 @@ mod tests {
     }
 
     fn scalar(base: u64, write: bool) -> Access {
-        Access { base, write, width: 8, address_bits: 64, arithmetic: "native".into(), ..Default::default() }
+        Access { base, write, width: 8, address_bits: 64, ..Default::default() }
     }
 
     #[test]
@@ -973,7 +973,7 @@ mod tests {
     #[test]
     fn oversized_bounded_pair_discards_staged_hits_without_claiming_unbounded() -> Result<(), String> {
         let write = Access { base: 100, stride: 8, bounds: Some((0, 4096)), write: true, width: 8,
-            arithmetic: "native".into(), address_bits: 32, ..Default::default() };
+            address_bits: 32, ..Default::default() };
         let index = Index { objects: vec![crate::ObjectName { base: 99, size: 2, ..Default::default() },
             crate::ObjectName { base: 100, size: 4, ..Default::default() }],
             functions: vec![FunctionSummary { entry: Pc(0, 1), accesses: vec![write], ..Default::default() }], ..Default::default() };
@@ -1012,7 +1012,7 @@ mod tests {
             let sizes = [(0x100, 16), (0x10c, 28)];
             index.objects = sizes.map(|(base, size)| crate::ObjectName { base, size, ..Default::default() }).into();
             let make = |base, stride, n, width| Access { base, stride, bounds: (stride != 0).then_some((0,n)), width,
-                arithmetic: "native".into(), address_bits: 32, ..Default::default() };
+                address_bits: 32, ..Default::default() };
             let mut writer = FunctionSummary { entry: owner, ..Default::default() };
             let mut writes = Vec::new();
             for i in 0..5 {
@@ -1142,8 +1142,8 @@ mod tests {
 
     #[test]
     fn guards_require_the_pointer_producing_instruction_and_valid_wire_geometry() {
-        let read = Access { base: 0x2000, width: 64, address_bits: 64, arithmetic: "native".into(),
-            stride: 8, index_kind: Some("value".into()), bounds: Some((0, 3)), source: Some(Pc(0, 12)),
+        let read = Access { base: 0x2000, width: 64, address_bits: 64,
+            stride: 8, index_kind: Some(crate::AccessIndexKind::Value), bounds: Some((0, 3)), source: Some(Pc(0, 12)),
             local_guard_upper: Some(3), ..Default::default() };
         let mut idx = Index::default();
         idx.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), "x86", arch_x86::SYSV.name, Default::default());
@@ -1222,7 +1222,7 @@ mod tests {
         let mut index = Index::default();
         index.header.semantic_contract.memory_regions = crate::GlobalRegion::gba().to_vec();
         let access = |base, stride, bounds, write| Access { base, stride, bounds, write, width: 32,
-            address_bits: 32, arithmetic: "native".into(), ..Default::default() };
+            address_bits: 32, ..Default::default() };
         index.functions = vec![
             FunctionSummary { entry: Pc(0, 1), accesses: vec![access(0x0300_0010, 0, None, true)], ..Default::default() },
             FunctionSummary { entry: Pc(0, 2), accesses: vec![
@@ -1286,7 +1286,7 @@ mod tests {
         let writer_fn = Pc(1, 0x1000);
         let reader_fn = Pc(1, 0x2000);
         let make_access = |base, offset, stride, width, bounds, write, source| Access {
-            base, offset, stride, width, address_bits: 32, arithmetic: "native".into(),
+            base, offset, stride, width, address_bits: 32,
             bounds, write, cell: false, source: Some(source), ..Default::default()
         };
         let index = Index {
@@ -1443,7 +1443,7 @@ mod tests {
                     entry: Pc(0, 0x1000), name: "nonzero_lo".into(),
                     accesses: vec![Access {
                         base: 0x402000, offset: 0, stride: 8, width: 64, address_bits: 64,
-                        arithmetic: "native".into(), bounds: Some((1, 2)), write: false, cell: false,
+                        bounds: Some((1, 2)), write: false, cell: false,
                         source: Some(Pc(0, 0x1010)), field_offset: None, cell_width: None,
                         ..Default::default()
                     }],
@@ -1459,7 +1459,7 @@ mod tests {
                     entry: Pc(0, 0x2000), name: "unrelated_array".into(),
                     accesses: vec![Access {
                         base: 0x403000, offset: 0, stride: 8, width: 64, address_bits: 64,
-                        arithmetic: "native".into(), bounds: Some((0, 3)), write: false, cell: false,
+                        bounds: Some((0, 3)), write: false, cell: false,
                         source: Some(Pc(0, 0x2010)), field_offset: None, cell_width: None,
                         ..Default::default()
                     }],

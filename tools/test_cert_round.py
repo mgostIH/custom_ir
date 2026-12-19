@@ -11,7 +11,7 @@ class SiteSoundness(unittest.TestCase):
     @staticmethod
     def archive(path, sites):
         rows = [
-            {'kind': 'header', 'version': 27, 'header': {'semantic_contract': {'sha1': 'ab' * 20}}},
+            {'kind': 'header', 'version': 28, 'header': {'semantic_contract': {'sha1': 'ab' * 20}}},
             {'kind': 'function', 'data': {'entry': [0, 100], 'indirect_sites': [
                 {'kind': 'computed_call', 'source': [0, 104], 'block': block,
                  'completeness': 'exhaustive' if targets else 'open', 'targets': targets}

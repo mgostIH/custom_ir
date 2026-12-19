@@ -171,7 +171,7 @@ pub(super) mod delegations {
                     Access { base, offset, stride, width, address_bits, arithmetic, bounds, write, source,
                         local_guard_upper: None, index_register: None, site: None, cell: false, field_offset: None,
                         cell_width: None, index_kind: None, places: 0, guarded: false, type_hint: None }
-                        if arithmetic == "native" =>
+                        if crate::native(arithmetic) =>
                             Geometry::N(*base, *offset, *stride, *width, *address_bits, *bounds, *write, *source),
                     other => Geometry::A(other),
                 };
@@ -200,7 +200,7 @@ pub(super) mod delegations {
                 let access = match geometry {
                     Geometry::N(base, offset, stride, width, address_bits, bounds, write, source) =>
                         Access { base, offset, stride, width, address_bits, bounds, write, source,
-                            arithmetic: "native".into(), ..Default::default() },
+                            ..Default::default() },
                     Geometry::A(access) => *access,
                 };
                 rows.push(DelegatedAccess { access, block, callee, leaf, leaf_site, leaf_source, leaf_field, tail: tail.clone() });

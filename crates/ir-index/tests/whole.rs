@@ -552,7 +552,7 @@ fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), S
     let callee = summary(&index, CALLEE);
     assert!(!caller.local_unresolved, "{caller:?}");
     assert_eq!(caller.inputs, [1]); // the callee really takes r0, not every ABI argument
-    assert!(caller.input_types[&1].starts_with("ptr"), "{caller:?}");
+    assert!(caller.input_types[&1].is_pointer, "{caller:?}");
     assert!(caller.shapes.iter().any(|s| s.contains("+4")), "{caller:?}");
     assert!(caller.effects.read_input);
     assert!(!caller.effects.unknown_read, "{caller:?}");
@@ -1144,7 +1144,8 @@ fn native_reads_and_writes_are_delegated_without_changing_local_counts() -> Resu
     let witnesses = caller.delegated_accesses.iter().map(|w| {
         assert_eq!((w.callee, w.leaf), (at(CALLEE).into(), at(CALLEE).into()));
         assert_eq!((w.access.base, w.access.offset, w.access.address_bits), (CELL, i64::from(i32::MIN), 32));
-        assert!(w.access.cell && w.access.cell_width == Some(32) && w.access.arithmetic == "native");
+        assert!(w.access.cell && w.access.cell_width == Some(32)
+            && w.access.arithmetic == ir_analysis::stride::AddressArithmetic::Native);
         (w.block, w.leaf_site, w.access.write, w.access.width)
     }).collect::<BTreeSet<_>>();
     let blocks = witnesses.iter().map(|w| w.0).collect::<BTreeSet<_>>();
@@ -1881,10 +1882,10 @@ fn a_selected_call_target_does_not_type_its_condition_as_code() -> Result<(), St
     let (functions, _) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
     for pc in [CHOOSE, PACKED] {
         let types = &summary(&functions, pc).input_types;
-        assert!(types.values().all(|t| !t.contains("code")), "{types:?}");
+        assert!(types.values().all(|t| !t.is_code), "{types:?}");
     }
     let types = &summary(&functions, ALIGNED).input_types;
-    assert!(types.get(&0).is_some_and(|t| t.contains("code")), "{types:?}");
+    assert!(types.get(&0).is_some_and(|t| t.is_code), "{types:?}");
     Ok(())
 }
 
@@ -1918,7 +1919,7 @@ fn a_dead_transfer_does_not_type_its_target_as_code() -> Result<(), String> {
             Ok(found)
         })?;
         assert_eq!(profile.sat_dead_transfers, usize::from(marked));
-        Ok(summary(&functions, DEAD).input_types.get(&0).cloned().unwrap_or_default())
+        Ok(summary(&functions, DEAD).input_types.get(&0).map(|ty| ty.as_str().to_owned()).unwrap_or_default())
     };
     let unmarked = input(false)?;
     let marked = input(true)?;

@@ -56,9 +56,9 @@ fn dispatch(start: u64, base: u64, targets: Vec<Pc>) -> FunctionSummary {
     function.inputs = vec![2, 0];
     function.outputs = vec![0];
     function.preserved = vec![3];
-    let plain = Access { base, width: 32, address_bits: 32, arithmetic: "native".into(), source: Some(Pc(1, start + 2)), ..Default::default() };
+    let plain = Access { base, width: 32, address_bits: 32, source: Some(Pc(1, start + 2)), ..Default::default() };
     let cell = Access { cell: true, offset: 12, field_offset: Some(12), cell_width: Some(32), ..plain.clone() };
-    let indexed = Access { stride: 8, bounds: Some((0, 3)), index_kind: Some("value".into()), ..cell.clone() };
+    let indexed = Access { stride: 8, bounds: Some((0, 3)), index_kind: Some(ir_index::AccessIndexKind::Value), ..cell.clone() };
     function.accesses = vec![plain, cell, indexed];
     function.indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: Some(Pc(1, start + 4)), kind: SiteKind::TrampolineCall,
@@ -519,9 +519,11 @@ fn type_signature_changes_are_totaled_without_inflating_changed_functions() {
     let left = image('a', vec![function("alpha", 1, 0x10), function("beta", 1, 0x20), function("failed", 1, 0x30)]);
     let mut right = left.clone();
     right.functions[0].shapes = vec!["S0 { +0 bv32 R }".into()];
-    right.functions[0].input_types.insert(0, "ptr -> S0".into());
+    let port = ir_index::PortType { display: "ptr -> S0".into(), is_pointer: true,
+        shape: Some(ir_index::ShapeRef(0)), plain_shape: true, ..Default::default() };
+    right.functions[0].input_types.insert(0, port.clone());
     right.functions[1].shapes = vec!["S0 { +4 bv64 W }".into()];
-    right.functions[1].output_types.insert(0, "ptr -> S0".into());
+    right.functions[1].output_types.insert(0, port);
     right.functions[2].shapes = vec!["ignored".into()];
     let mut left_with_fail = left;
     left_with_fail.functions[2].failure = Some("budget".into());

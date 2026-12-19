@@ -356,7 +356,7 @@ pub fn append_partition(primary: &mut Vec<FunctionSummary>, mut leaves: Vec<Func
                     args.entry(reg).or_default().observe(value.and_then(crate::RegisterFact::domain), None);
                 }
                 row.caller_arguments = row.inputs.iter().filter_map(|&reg| {
-                    let pointer = row.input_types.get(&reg).is_some_and(|ty| ty.starts_with("ptr") || ty.starts_with("code"));
+                    let pointer = row.input_types.get(&reg).is_some_and(|ty| ty.is_pointer || ty.is_code);
                     Some(args.get(&reg)?.finish(reg, pointer))
                 }).collect();
             }

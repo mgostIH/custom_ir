@@ -38,7 +38,7 @@ fn witnesses(index: &Index, option: &str, arg: &str, filters: WitnessOptions) ->
 }
 
 fn access(base: u64, offset: i64, width: u16, write: bool, source: Option<Pc>) -> Access {
-    Access { base, offset, width, address_bits: 32, arithmetic: "native".into(), write, source, ..Access::default() }
+    Access { base, offset, width, address_bits: 32, write, source, ..Access::default() }
 }
 
 fn function(entry: Pc, name: &str, accesses: Vec<Access>) -> FunctionSummary {
@@ -353,7 +353,7 @@ fn cold_snapshot_merges_site_fields_and_keeps_real_witnesses() -> Result<(), Str
         cell: true, cell_width: Some(32), ..access(0x3020, offset, 16, write, source)
     };
     let table = |offset, width, write, source| Access {
-        stride: 8, index_kind: Some("value".into()), bounds: Some((0, 3)), ..access(0x8040, offset, width, write, source)
+        stride: 8, index_kind: Some(AccessIndexKind::Value), bounds: Some((0, 3)), ..access(0x8040, offset, width, write, source)
     };
     index.objects = vec![object(0x8040, 32, "gRows"), object(0x3020, 4, "gPointer"), object(0x3020, 4, "gPointerAlias")];
     index.functions = vec![
@@ -549,7 +549,8 @@ fn signed_and_wrapping_addresses_preserve_access_certainty() -> Result<(), Strin
     index.header.semantic_contract.isa = "mips".into();
     index.header.semantic_contract.abi = "o32".into();
     let finite = Access {
-        stride: -8, address_bits: 64, arithmetic: "sext_word:32:2".into(), bounds: Some((0, 2)),
+        stride: -8, address_bits: 64, arithmetic: AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 2 },
+        bounds: Some((0, 2)),
         ..access(0xffff_ffff_8000_2010, 0, 16, false, Some(Pc(0, 0xffff_ffff_8000_1004)))
     };
     let wrapped = Access {
@@ -600,7 +601,8 @@ fn malformed_records_and_invalid_geometry_are_rejected() {
         ("\"address_bits\":32", "\"address_bits\":65", "invalid address or access width"),
         ("\"base\":2048", "\"base\":4294967296", "base outside"),
         ("\"bounds\":[0,2]", "\"bounds\":[4,2]", "invalid index bounds"),
-        ("\"arithmetic\":\"native\"", "\"arithmetic\":\"sext_word:99:2\"", "invalid address arithmetic"),
+        ("\"arithmetic\":\"Native\"", "\"arithmetic\":{\"SignExtended\":{\"word\":32,\"outer_offset\":2}}", "invalid address arithmetic"),
+        ("\"arithmetic\":\"Native\"", "\"arithmetic\":\"native\"", "unknown variant"),
         ("\"size\":1", "\"size\":2", "invalid object label or extent"),
         ("\"width\":16", "\"width\":16,\"unexpected\":2", "unknown field"),
     ] {
@@ -868,7 +870,7 @@ fn selector_breakdown_reports_callee_constants_without_assigning_to_sites() -> R
     };
     index.functions[0].caller_arguments.push(arg(3, vec![99]));
     index.functions[1].caller_arguments = vec![arg(1, vec![2, 5]), arg(2, vec![77])];
-    index.functions[1].input_types.insert(2, "ptr".into());
+    index.functions[1].input_types.insert(2, PortType { display: "ptr".into(), is_pointer: true, ..Default::default() });
     index.functions[2].caller_arguments.push(arg(0, vec![88]));
     for option in ["--global-struct", "--who-touches"] {
         let base = query(&index, option, Some("Pointer"))?;
@@ -996,6 +998,52 @@ fn only_the_current_schema_reads() -> Result<(), String> {
     let read = Index::read(current.as_slice())?;
     assert_eq!(read.version, CURRENT_SCHEMA_VERSION);
     assert_eq!(wire(&read), current);
+    Ok(())
+}
+
+#[test]
+fn typed_port_shape_references_must_stay_inside_the_row() -> Result<(), String> {
+    let mut index = make_index();
+    let mut row = function(Pc(1, 0x100), "shaped", vec![]);
+    let ty = PortType { display: "ptr -> S0-8".into(), is_pointer: true,
+        shape: Some(ShapeRef(0)), offset: Some(-8), ..Default::default() };
+    row.shapes = vec!["S0 { +8 bv32 R:bits32; }".into()];
+    row.input_types.insert(0, ty.clone());
+    row.output_types.insert(0, ty);
+    index.functions.push(row);
+    let valid = String::from_utf8(wire(&index)).map_err(|error| error.to_string())?;
+    assert_eq!(Index::read(valid.as_bytes())?.functions[0].input_types[&0].offset, Some(-8));
+    for field in ["input_types", "output_types"] {
+        let start = valid.find(&format!("\"{field}\"")).expect("typed port in record");
+        let bad = format!("{}{}", &valid[..start], valid[start..].replacen("\"shape\":0", "\"shape\":1", 1));
+        assert!(Index::read(bad.as_bytes()).expect_err("out-of-bounds shape").contains("out-of-bounds port shape reference"));
+    }
+    Ok(())
+}
+
+#[test]
+fn port_types_reject_contradictory_shape_coordinates() -> Result<(), String> {
+    let mut row = FunctionSummary { shapes: vec!["S0 { +8 bv32 R:bits32; }".into()], ..Default::default() };
+    let conflict = PortType { display: "conflict(Pointer|Signed) -> S0".into(),
+        shape: Some(ShapeRef(0)), plain_shape: true, ..Default::default() };
+    row.input_types.insert(0, conflict);
+    row.validate_types()?;
+
+    let shape = Some(ShapeRef(0));
+    for (case, ty) in [
+        ("code shape", PortType { shape, plain_shape: true, is_code: true, ..Default::default() }),
+        ("code plain marker", PortType { plain_shape: true, is_code: true, ..Default::default() }),
+        ("code interior", PortType { shape, offset: Some(8), is_code: true, ..Default::default() }),
+        ("missing root", PortType { offset: Some(8), is_pointer: true, ..Default::default() }),
+        ("non-pointer interior", PortType { shape, offset: Some(8), ..Default::default() }),
+        ("zero offset", PortType { shape, offset: Some(0), is_pointer: true, ..Default::default() }),
+        ("plain interior", PortType { shape, offset: Some(8), plain_shape: true, is_pointer: true, ..Default::default() }),
+        ("plain without root", PortType { plain_shape: true, ..Default::default() }),
+        ("root without plain marker", PortType { shape, ..Default::default() }),
+    ] {
+        row.output_types.insert(0, ty);
+        assert!(row.validate_types().expect_err(case).contains("invalid port type"), "{case}");
+    }
     Ok(())
 }
 
@@ -1653,7 +1701,8 @@ fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
     index.functions.push(FunctionSummary {
         entry, name: "RegisterNames".into(), inputs: vec![4, 5, 6, 13],
         outputs: vec![2, 15, 16, 17, 18, 19, 20], preserved: vec![13],
-        must_write_regs: vec![15, 17], input_types: BTreeMap::from([(13, "ptr".into())]),
+        must_write_regs: vec![15, 17], input_types: BTreeMap::from([(13, PortType {
+            display: "ptr".into(), is_pointer: true, ..Default::default() })]),
         calls: vec![CallEdge { target: entry, kind: EdgeKind::Direct, source: entry, reads: Some(vec![2, 15]), location: None, args: Vec::new() }],
         ..FunctionSummary::default()
     });
@@ -1801,7 +1850,7 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     // Two fields with three delegated witnesses each, in witness order.
     let witness = |offset: i64, leaf: u32| DelegatedAccess {
         access: Access {
-            base: 0x0300_5d8c, offset, width: 8, address_bits: 32, arithmetic: "native".into(),
+            base: 0x0300_5d8c, offset, width: 8, address_bits: 32,
             cell: true, cell_width: Some(32), ..Access::default()
         },
         block: 0,
@@ -1992,7 +2041,8 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
         index.functions.push(FunctionSummary { failure: Some(budget.into()), ..function(Pc(0, pc), name, Vec::new()) });
     }
     index.functions[0].inputs = vec![0];
-    index.functions[0].input_types = BTreeMap::from([(0, "ptr(Shape#0)".into())]);
+    index.functions[0].input_types = BTreeMap::from([(0, PortType {
+        display: "ptr(Shape#0)".into(), is_pointer: true, ..Default::default() })]);
     index.functions[0].preserved = vec![4];
     index.functions[0].effects.unknown_write = true;
     index.functions[0].calls[0].reads = Some(vec![0]);
@@ -2233,11 +2283,11 @@ fn xrefs_and_refs_from_preserve_strided_accesses_and_warn_about_truncation() -> 
     let mut row = function(Pc(0, 0x100), "tables", Vec::new());
     row.accesses = vec![
         Access { base: 0x4000, offset: 2, stride: 8, width: 16, address_bits: 32, bounds: Some((1, 3)),
-            arithmetic: "native".into(), source: Some(Pc(0, 0x104)), ..Default::default() },
+            source: Some(Pc(0, 0x104)), ..Default::default() },
         Access { base: 0x5000, offset: 4, stride: -8, width: 8, address_bits: 32,
-            arithmetic: "native".into(), source: Some(Pc(0, 0x108)), ..Default::default() },
+            source: Some(Pc(0, 0x108)), ..Default::default() },
         Access { base: 0xffff_fffe, stride: 4, width: 8, address_bits: 32, bounds: Some((0, 3)),
-            arithmetic: "native".into(), ..Default::default() },
+            ..Default::default() },
     ];
     row.data_refs_truncated = true;
     index.functions.push(row);
@@ -2463,7 +2513,7 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
     let mut index = make_index();
     index.functions.push(FunctionSummary {
         inputs: vec![0, 1], returns: vec![fact(0, 0, 3)], returns_mode: Some(true), unknown_callers: true,
-        input_types: BTreeMap::from([(0, "ptr".into())]),
+        input_types: BTreeMap::from([(0, PortType { display: "ptr".into(), is_pointer: true, ..Default::default() })]),
         caller_arguments: vec![
             CallerArgument {
                 register: 0, sites: 4, value: None, constants: vec![0x0300_0000], constants_truncated: false, nonconstant_sites: 3,
@@ -3020,6 +3070,21 @@ fn out_writes_require_a_valid_postcondition() -> Result<(), String> {
     index.functions[0].effects.unknown_write = true;
     assert!(index.write(Vec::new()).expect_err("open write footprint").contains("requires a closed write footprint"));
     Ok(())
+}
+
+#[test]
+fn direct_publications_bind_the_sign_extended_write_address() {
+    let store = Pc(0, 0x104);
+    let publication = ir_analysis::memory::Publication {
+        cell: 0x2000, buffer_offset: None, writer: Pc(0, 0x100), block: 0, instruction: 1, bits: 64, store,
+    };
+    let row = FunctionSummary { entry: publication.writer, accesses: vec![Access {
+        base: 0x2000, width: 64, address_bits: 64, write: true, source: Some(store), site: Some((0, 1)),
+        arithmetic: AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 8 },
+        ..Default::default()
+    }], ..Default::default() };
+    assert!(!row.binds_publication(&publication), "the base is not the physical address");
+    assert!(row.binds_publication(&ir_analysis::memory::Publication { cell: 0x2008, ..publication }));
 }
 
 #[test]

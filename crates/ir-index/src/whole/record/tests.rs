@@ -97,7 +97,7 @@ fn global_witnesses_stay_with_the_memory_operation_across_calls() -> Result<(), 
         (8192, 14, 8, 16, Some(32)));
     let table_read = access_at(first, 0x1018);
     assert_eq!((table_read.base, table_read.stride, table_read.bounds), (16384, 8, Some((0, 3))));
-    assert_eq!(table_read.index_kind.as_deref(), Some("value"));
+    assert_eq!(table_read.index_kind, Some(AccessIndexKind::Value));
     let table_write = access_at(second, 0x110c);
     assert_eq!((table_write.base, table_write.stride, table_write.address_bits), (16384, 8, 32));
     assert!(first.accesses.iter().any(|acc| acc.base == 20486 && acc.source.is_none()));
@@ -536,11 +536,27 @@ fn sign_extension_and_logical_field_are_independent_wire_facts() -> Result<(), S
     let [table] = record.accesses.as_slice() else { panic!("expected one table access") };
     assert_eq!((table.base, table.offset, table.field_offset, table.stride, table.address_bits),
         (0xffff_ffff_8000_1234, 0, Some(4), 4, 64));
-    assert_eq!(table.arithmetic, "sext_word:32:4");
+    assert_eq!(table.arithmetic, AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 4 });
     assert_eq!(table.bounds, Some((0, 2)));
     assert_eq!(record.machine_returns, 1);
     assert_eq!(record.machine_return_sites, [Pc::from(ret)]);
     Ok(())
+}
+
+#[test]
+fn type_ports_export_only_transfer_sources_from_the_current_image_and_owner() {
+    let owner = at(0x1000);
+    let source = at(0x1030);
+    let origin = ir_analysis::Origin { image: None, function: owner, site: Site::Term(BlockId(0)), address: Some(source) };
+    assert_eq!(local_transfer_source(owner, &origin), Some(source.into()));
+    for other in [
+        ir_analysis::Origin { image: Some("a".repeat(40).parse().expect("image digest")), ..origin },
+        ir_analysis::Origin { function: at(0x2000), ..origin },
+        ir_analysis::Origin { function: Address { context: arch_gba::THUMB, ..owner }, ..origin },
+        ir_analysis::Origin { address: None, ..origin },
+    ] {
+        assert_eq!(local_transfer_source(owner, &other), None);
+    }
 }
 
 #[test]
@@ -589,10 +605,14 @@ fn summary_schema_contains_only_interface_reachable_shapes() -> Result<(), Strin
     assert_eq!(a.input_types, b.input_types);
     assert_eq!(a.output_types, b.output_types);
     assert_eq!(a.shapes, b.shapes);
-    assert_eq!(a.input_types[&0], "ptr -> S0");
-    assert_eq!(a.output_types[&0], "ptr -> S1");
+    assert_eq!(a.input_types[&0].plain_shape_ref(), Some(ShapeRef(0)));
+    assert_eq!(a.output_types[&0].plain_shape_ref(), Some(ShapeRef(1)));
+    assert_eq!(a.input_types[&0].as_str(), "ptr -> S0");
+    assert_eq!(a.output_types[&0].as_str(), "ptr -> S1");
     assert_eq!(a.shapes.len(), 2);
     assert!(a.shapes[0].contains("+4 bv32 R:ptr -> S1"));
+    assert!(a.shape_reads.iter().any(|read| read.root == ShapeRef(0) && read.offset == 4
+        && read.target == ShapeReadTarget::Shape(ShapeRef(1))));
     assert!(a.shapes[1].contains("+8 bv8 R:"));
     assert!(a.accesses.is_empty(), "parameter reads and the stack slot are not globals");
     let json = serde_json::to_string(a).map_err(|e| e.to_string())?;
@@ -623,7 +643,8 @@ fn recursive_register_pointee_uses_a_back_reference() -> Result<(), String> {
     let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &sources, Default::default())?;
     let records = summarize(&fs, &sources, &analysis, &region, &AAPCS, true)?;
     let record = &records[&entry];
-    assert_eq!(record.input_types[&0], "ptr -> S0");
+    assert_eq!(record.input_types[&0].plain_shape_ref(), Some(ShapeRef(0)));
+    assert_eq!(record.input_types[&0].as_str(), "ptr -> S0");
     assert_eq!(record.shapes, ["S0 recursive { +0 bv32 R:ptr -> S0; }"]);
     Ok(())
 }

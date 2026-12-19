@@ -31,7 +31,7 @@ fn indexed_effect_labels_follow_matched_extents_and_keep_distinct_aliases() -> T
     project.annotations.structs = vec![StructAnnotation { base: BASE, kind: ObjectKind::Global, name: "ProjectLayout".into() }];
 
     let direct = |base, offset| Access {
-        base, offset, width: 16, address_bits: 32, arithmetic: "native".into(), ..Access::default()
+        base, offset, width: 16, address_bits: 32, ..Access::default()
     };
     let cell = |base| Access { cell: true, cell_width: Some(32), write: true, ..direct(base, 8) };
     let object = |base, size, name: &str| ObjectName { base, size, name: name.into(), provenance: Some(ir_index::ObjectProvenance::Elf) };
@@ -205,7 +205,7 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
     }, None)?;
     let analysis = ir_analysis::analyze_with_provenance(&found.functions, &AAPCS, &found.provenance)?;
     let cell = |offset, write| Access {
-        base: CELL, offset, width: 32, address_bits: 32, arithmetic: "native".into(), write, cell: true,
+        base: CELL, offset, width: 32, address_bits: 32, write, cell: true,
         cell_width: Some(32), ..Access::default()
     };
     let delegated = |offset, write, op| DelegatedAccess {

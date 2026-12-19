@@ -440,7 +440,7 @@ impl FunctionSummary {
     pub(super) fn eligible_receiver(&self, receiver: u16) -> bool {
         self.failure.is_none() && !self.unmodeled_here && self.blocks != 0 && self.ops != 0
             && self.inputs.contains(&receiver)
-            && self.input_types.get(&receiver).is_some_and(|ty| ty.contains(" -> S"))
+            && self.input_types.get(&receiver).is_some_and(|ty| ty.shape.is_some())
     }
 
     // A conditional writer is not evidence that the underlying word was
@@ -701,7 +701,7 @@ impl FunctionSummary {
                 return Err(format!("access in {}: inconsistent source context",self.entry));
             }
             if let Some(reg) = access.index_register && (access.write || access.cell || access.stride <= 0
-                || access.index_kind.as_deref() != Some("value") || access.site.is_none() || !matches!(access.width,32 | 64)
+                || access.index_kind != Some(AccessIndexKind::Value) || access.site.is_none() || !matches!(access.width,32 | 64)
                 || model.is_none_or(|(l,_)| l.register(ir_core::ast::RegId(reg)).is_none())) {
                 return Err(format!("invalid table entry-register provenance in {}",self.entry));
             }
@@ -723,8 +723,37 @@ impl FunctionSummary {
         Ok(())
     }
 
+    pub(super) fn validate_types(&self) -> Result<(), String> {
+        let in_bounds = |shape: ShapeRef| (shape.0 as usize) < self.shapes.len();
+        for port in self.input_types.values().chain(self.output_types.values()) {
+            if port.shape.is_some_and(|shape| !in_bounds(shape)) {
+                return Err(format!("out-of-bounds port shape reference in {}", self.entry));
+            }
+            let has_shape = port.shape.is_some();
+            if port.plain_shape != (has_shape && port.offset.is_none())
+                || port.offset.is_some_and(|offset| !has_shape || !port.is_pointer || offset == 0)
+                || port.is_code && (port.is_pointer || has_shape)
+                || !port.is_code && !port.local_transfers.is_empty()
+                || !port.local_transfers.is_sorted_by(|a, b| a < b)
+            {
+                return Err(format!("invalid port type in {}", self.entry));
+            }
+        }
+        if !self.shape_reads.is_sorted_by_key(|read| read.root) || self.shape_reads.iter().any(|read| {
+            !in_bounds(read.root) || read.stride == Some(0) || read.written && read.stride.is_some()
+                || match &read.target {
+                    ShapeReadTarget::Shape(target) => !in_bounds(*target) || read.written,
+                    ShapeReadTarget::Transfer(sites) => sites.is_empty() || !sites.is_sorted_by(|a, b| a < b),
+                }
+        }) {
+            return Err(format!("invalid shape read in {}", self.entry));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
+        function.validate_types()?;
         function.validate_refs()?;
         if !flow_loss::valid_inventory(self) {
             return Err(format!("invalid value-flow frontier in {}", self.entry));

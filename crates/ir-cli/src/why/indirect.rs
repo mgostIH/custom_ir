@@ -87,9 +87,9 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
                 if Some(stamp.store) != writer.source || slot.vptr != Some(stamp.offset)
                     || stamp.table.checked_add_signed(slot.offset) != Some(writer.base) { continue; }
                 let Some(ty) = owner.input_types.get(&stamp.register) else { continue };
-                let Some((id, displacement)) = shape_view(ty) else { continue };
-                let Some(shape) = owner.shapes.get(id) else { continue };
-                layouts.push(json!({"installation":stamp,"input_type":ty,"shape_id":id,"interior_offset":displacement,
+                let Some(id) = ty.shape else { continue };
+                let Some(shape) = owner.shapes.get(id.0 as usize) else { continue };
+                layouts.push(json!({"installation":stamp,"input_type":ty.as_str(),"shape_id":id,"interior_offset":ty.offset.unwrap_or(0),
                     "shape":shape,"observed_stamps":owner.receiver_stamps}));
             }
         }
@@ -151,19 +151,4 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     }
     let linked_targets = ir_index::display::linked_targets(row, &function.calls, &snapshot.linked_dispatch).collect();
     Ok(Report { body: report, encoding, linked_targets, shape_offsets: row.writer_uses_shape_offset() })
-}
-
-fn shape_view(ty: &str) -> Option<(usize, i64)> {
-    let (_, suffix) = ty.rsplit_once(" -> S")?;
-    let (id, offset) = suffix.split_at(suffix.find(['+', '-']).unwrap_or(suffix.len()));
-    Some((id.parse().ok()?, if offset.is_empty() { 0 } else { offset.parse().ok()? }))
-}
-
-#[test]
-fn interior_receiver_keeps_root_and_signed_displacement() {
-    assert_eq!(shape_view("ptr -> S0+8"), Some((0, 8)));
-    assert_eq!(shape_view("ptr -> S3+16"), Some((3, 16)));
-    assert_eq!(shape_view("ptr -> S12-8"), Some((12, -8)));
-    assert_eq!(shape_view("ptr -> S42"), Some((42, 0)));
-    assert_eq!(shape_view("ptr -> S0+"), None);
 }

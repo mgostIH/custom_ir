@@ -530,7 +530,7 @@ fn static_fields_keep_pointee_geometry_and_parameter_word_arithmetic() {
         arch_mips::O32.name,Default::default()), ..Default::default() };
     let f = FunctionSummary {
         accesses:vec![Access { cell:true,cell_width:Some(32),address_bits:64,width:32,base:0x2000,stride:8,
-            bounds:Some((1,3)),arithmetic:"native".into(),site:Some((0,0)),..Default::default() }],
+            bounds:Some((1,3)),site:Some((0,0)),..Default::default() }],
         param_fields:vec![ParamField { site:(0,1),register:4,offset:0,width:32,write:true,source:None,
             guarded:false,guards:vec![],type_hint:None,arithmetic:AddressArithmetic::SignExtended {
                 word:ir_core::ast::Width::B32,outer_offset:0 } }],

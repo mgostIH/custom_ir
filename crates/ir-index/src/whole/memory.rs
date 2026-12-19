@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn closure_keeps_banks_stride_holes_and_both_recursive_directions() {
         let access = |base, stride, bounds, write| Access { base, width: 16, address_bits: 32,
-            arithmetic: "native".into(), stride, bounds, write, ..Default::default() };
+            stride, bounds, write, ..Default::default() };
         let regions = GlobalRegion::gba();
         let mut rows = vec![FunctionSummary::default(); 4];
         rows[0].accesses.push(access(0x0200_0000, 8, Some((1, 3)), false));

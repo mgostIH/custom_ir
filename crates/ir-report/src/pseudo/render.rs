@@ -1700,14 +1700,13 @@ impl<'a> Listing<'a, '_, '_> {
                 .summary(self.entry)?
                 .input_types
                 .get(&reg.0)
-                .map(String::as_str)
         });
         if let Some(reg) = reg
             && let Some(overlay) = self.overlay
         {
             let name = self.reg(reg);
             let explicit = self.param_label(&name, true);
-            let hint = explicit.or(indexed_type).unwrap_or(&name);
+            let hint = explicit.or(indexed_type.map(ir_index::PortType::as_str)).unwrap_or(&name);
             if let Some((field, ty)) = overlay.struct_field(hint, offset) {
                 return Some(FieldLabel {
                     name: field.into(),
@@ -1731,7 +1730,7 @@ impl<'a> Listing<'a, '_, '_> {
                     && t.fields().any(|(f, _)| f.offset == offset)
                     && (offset != 0 || t.fields().any(|(f, _)| f.offset != 0))
             });
-        if inferred || indexed_type.is_some_and(|ty| ty.starts_with("ptr") && ty.contains(" -> S"))
+        if inferred || indexed_type.is_some_and(|ty| ty.is_pointer && ty.shape.is_some())
         {
             return Some(FieldLabel {
                 name: field_name("field", offset).into(),

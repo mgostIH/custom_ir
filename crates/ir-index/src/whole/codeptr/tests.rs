@@ -11,6 +11,29 @@ fn join(
 }
 
 #[test]
+fn persisted_facts_reject_duplicate_lookup_keys() -> Result<(), Box<dyn std::error::Error>> {
+    let block = BlockId(1);
+    let store = Site::Inst(block, 0);
+    let tail = IndirectSite { block, forwarded: false, transfer: None, extension: None,
+        conditions: Default::default(), origin: None };
+    let one = Facts { table_store_offsets: vec![(store, 0)], tail_sites: vec![tail.clone()], ..Default::default() };
+    let round_trip = |facts| -> Result<Collected, serde_json::Error> {
+        let row = Collected { facts, discovery: Default::default(), sources: BTreeMap::new(),
+            writer_sources: BTreeMap::new(), callbacks: Default::default() };
+        serde_json::from_slice(&serde_json::to_vec(&row)?)
+    };
+    round_trip(one.clone())?.validate()?;
+    for (facts, expected) in [
+        (Facts { table_store_offsets: vec![(store, 0), (store, 8)], ..one.clone() }, "table store offset site"),
+        (Facts { tail_sites: vec![tail.clone(), IndirectSite { forwarded: true, ..tail }], ..one }, "tail site block"),
+    ] {
+        let error = round_trip(facts)?.validate().expect_err("duplicate persisted lookup key");
+        assert!(error.contains("duplicate") && error.contains(expected), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn forwarded_tail_table_and_spilled_import_remain_conditional() {
     let at = |pc| Address {context: ContextId(0),pc};
     let owner = at(0x100);

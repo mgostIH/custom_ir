@@ -683,9 +683,9 @@ fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
     let linked = read(&linked_path)?;
     // The host bodies only pass the pointer on: its shape comes from the library's scheme.
     for (name, field) in [("host_height", "+12 bv32 R"), ("host_make", "+8 bv32 W")] {
-        assert!(!alone.functions.iter().find(|f| f.name == name).expect("alone row").input_types.get(&rdi).is_some_and(|ty| ty.starts_with("ptr")));
+        assert!(!alone.functions.iter().find(|f| f.name == name).expect("alone row").input_types.get(&rdi).is_some_and(|ty| ty.is_pointer));
         let row = row(&linked, name);
-        assert!(row.linked_library && row.input_types.get(&rdi).is_some_and(|ty| ty.starts_with("ptr")), "{name}: {row:?}");
+        assert!(row.linked_library && row.input_types.get(&rdi).is_some_and(|ty| ty.is_pointer), "{name}: {row:?}");
         assert!(row.shapes.iter().any(|shape| shape.contains(field)), "{name}: {:?}", row.shapes);
     }
     // The constructor's writes reach the host caller's object.

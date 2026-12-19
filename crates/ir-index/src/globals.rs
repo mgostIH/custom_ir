@@ -1,4 +1,4 @@
-use super::{Access, DelegatedAccess, FunctionSummary, GlobalRegion, GlobalSpan, Index, ObjectName};
+use super::{Access, AccessIndexKind, AddressArithmetic, DelegatedAccess, FunctionSummary, GlobalRegion, GlobalSpan, Index, ObjectName};
 use ir_analysis::solve::Disjoint;
 use std::{collections::BTreeMap, ops::Range};
 
@@ -28,28 +28,24 @@ impl Form {
         if access.bounds.is_some_and(|(lo, hi)| lo > hi || access.stride == 0) {
             return Err("invalid index bounds");
         }
-        if access.index_kind.as_deref().is_some_and(|kind| !matches!(kind, "value" | "iteration") || access.stride == 0) {
+        if access.index_kind.is_some() && access.stride == 0 {
             return Err("invalid index kind");
         }
         if let Some(upper) = access.local_guard_upper
             && (access.write || access.cell || access.stride <= 0 || !matches!(access.width, 32 | 64)
-                || access.index_kind.as_deref() != Some("value") || access.source.is_none()
+                || access.index_kind != Some(AccessIndexKind::Value) || access.source.is_none()
                 || access.bounds.is_none_or(|(_, hi)| hi > upper) || upper == u64::MAX) {
             return Err("invalid local index guard evidence");
         }
         if access.cell_width.is_some_and(|width| !access.cell || width == 0) {
             return Err("invalid pointer-cell width");
         }
-        if access.arithmetic == "native" {
-            return Ok(Self::Native);
+        match access.arithmetic {
+            AddressArithmetic::Native => Ok(Self::Native),
+            AddressArithmetic::SignExtended { word, outer_offset } if word.bits() < access.address_bits =>
+                Ok(Self::SignExtended { word: word.bits(), outer: outer_offset }),
+            AddressArithmetic::SignExtended { .. } => Err("invalid address arithmetic"),
         }
-        if let Some((word, outer)) = access.arithmetic.strip_prefix("sext_word:").and_then(|expr| expr.split_once(':'))
-            && let (Ok(word), Ok(outer)) = (word.parse::<u16>(), outer.parse::<i64>())
-            && (1..access.address_bits).contains(&word)
-        {
-            return Ok(Self::SignExtended { word, outer });
-        }
-        Err("invalid address arithmetic")
     }
 
     pub(super) fn coordinate(self, access: &Access, offset: i64) -> u64 {
@@ -682,7 +678,7 @@ impl<'a> Layout<'a> {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Projection { Published, Query }
 
-/// The exact --stats census is signed by V26 and cached in QIDX v10.
+/// The exact --stats census is signed by the archive and cached in QIDX.
 pub(super) fn census_layouts(index: &Index) -> Result<Vec<Layout<'_>>, String> {
     build(index, Projection::Published).map(|p| p.0)
 }
@@ -892,7 +888,7 @@ mod tests {
             for stride in [0, 16, -16] {
                 for offset in [-0x1001, -1, 0, 1] {
                     let a = Access { base, cell: true, offset, stride, width: 16, address_bits: 64,
-                        bounds: (stride != 0).then_some((0, 2)), arithmetic: "native".into(), ..Default::default() };
+                        bounds: (stride != 0).then_some((0, 2)), ..Default::default() };
                     let c = FieldCoordinate::new(&a).expect("native displacement");
                     for delta in -33..=33 {
                         let expected = if delta == 0 { Some(MatchKind::Structural) }
@@ -909,7 +905,8 @@ mod tests {
     #[test]
     fn recorded_word_field_already_contains_outer_adjustment() -> Result<(), String> {
         let a = Access { base: 0x7fff_fffc, stride: 8, offset: 4, field_offset: Some(12), width: 16,
-            address_bits: 64, arithmetic: "sext_word:32:8".into(), ..Default::default() };
+            address_bits: 64, arithmetic: AddressArithmetic::SignExtended { word: ir_core::ast::Width::B32, outer_offset: 8 },
+            ..Default::default() };
         let expected = 0xffff_ffff_8000_0008u64;
         let c = FieldCoordinate::new(&a)?;
         assert_eq!(c.classify(expected.wrapping_sub(a.base) as i64)?, Some(MatchKind::Structural));
@@ -936,7 +933,9 @@ mod tests {
                 let outer = if word == bits { 0 } else { next() as i64 };
                 let bias = (next() % 17) as i64 - 8;
                 let stride = [1, -3, 4, -8, 88, i64::MIN, next() as i64 | 1][case % 7];
-                let arithmetic = if word == bits { "native".into() } else { format!("sext_word:{word}:{outer}") };
+                let arithmetic = if word == bits { AddressArithmetic::Native } else {
+                    AddressArithmetic::SignExtended { word: ir_core::ast::Width::new(word).expect("valid word"), outer_offset: outer }
+                };
                 let start = |k: u64| {
                     let raw = base.wrapping_add_signed(bias).wrapping_add(k.wrapping_mul(stride as u64));
                     let signed = ((raw << (64 - word)) as i64 >> (64 - word)) as u64;
@@ -947,7 +946,7 @@ mod tests {
                 for bounds in [Some((lo, hi)), None] {
                     let access = Access { base, offset: bias, stride, bounds, width: 24, address_bits: bits,
                         field_offset: (case % 3 != 0).then_some(bias.wrapping_add(outer)),
-                        arithmetic: arithmetic.clone(), ..Default::default() };
+                        arithmetic, ..Default::default() };
                     let coordinate = FieldCoordinate::new(&access).expect("valid coordinate");
                     // Exhaust all starts and all query points for small words.
                     // On wide words use an independent gcd/residue test.

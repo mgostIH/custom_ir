@@ -249,9 +249,9 @@ mod tests {
                 arithmetic: ir_analysis::stride::AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 4 },
                 source: None, type_hint: None, guarded: false, guards: vec![],
             }],
-            accesses: vec![serde_json::from_value(json!({
-                "base":0x7fff_fffcu64,"offset":4,"width":32,"address_bits":64,"arithmetic":"sext_word:32:4"
-            })).expect("sign-extended indexed access")],
+            accesses: vec![ir_index::Access { base: 0x7fff_fffc, offset: 4, width: 32, address_bits: 64,
+                arithmetic: ir_analysis::stride::AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 4 },
+                ..Default::default() }],
             ..Default::default()
         };
         let places = accesses(&f, abi.frame()).collect::<Vec<_>>();

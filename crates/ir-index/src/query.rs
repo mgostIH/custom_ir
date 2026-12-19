@@ -1585,7 +1585,8 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
         Coordinate::Table { zero, .. } => write!(out, " at {:#x}{} (zero-index {zero:#x})", a.base, Offset(i128::from(a.offset)))?,
     }
     if a.stride != 0 {
-        write!(out, "{:+}*i [{}; bv{}; {} index", a.stride, Arithmetic(&a.arithmetic), a.address_bits, a.index_kind.as_deref().unwrap_or("unknown kind"))?;
+        write!(out, "{:+}*i [{}; bv{}; {} index", a.stride, Arithmetic(a.arithmetic), a.address_bits,
+            a.index_kind.map_or("unknown kind", crate::AccessIndexKind::as_str))?;
         if let Some((lo, hi)) = a.bounds {
             write!(out, " [{lo}..{hi}]")?;
         } else {

@@ -20,6 +20,20 @@ use serde::{Deserialize, Serialize};
 use super::{CallerUse, codeptr::Collected};
 use crate::{CallEdge, FunctionSummary};
 
+fn collect_unique_map<K: Ord, V, E: serde::de::Error>(
+    pairs: impl IntoIterator<Item = Result<(K, V), E>>,
+) -> Result<BTreeMap<K, V>, E> {
+    let mut map = BTreeMap::new();
+    for pair in pairs {
+        let (key, value) = pair?;
+        match map.entry(key) {
+            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(value); }
+            std::collections::btree_map::Entry::Occupied(_) => return Err(E::custom("duplicate key in persisted map")),
+        }
+    }
+    Ok(map)
+}
+
 /// A map as a list of pairs, for keys JSON cannot name.
 pub(super) mod pairs {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -30,7 +44,7 @@ pub(super) mod pairs {
     }
 
     pub fn deserialize<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<K, V>, D::Error> {
-        Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
+        super::collect_unique_map(Vec::<(K, V)>::deserialize(d)?.into_iter().map(Ok))
     }
 }
 
@@ -47,7 +61,38 @@ pub(super) mod nested_pairs {
 
     pub fn deserialize<'de, K, J, V, D>(d: D) -> Result<BTreeMap<K, BTreeMap<J, V>>, D::Error>
     where K: Deserialize<'de> + Ord, J: Deserialize<'de> + Ord, V: Deserialize<'de>, D: Deserializer<'de> {
-        Ok(Vec::<(K, Vec<(J, V)>)>::deserialize(d)?.into_iter().map(|(key, inner)| (key, inner.into_iter().collect())).collect())
+        super::collect_unique_map(Vec::<(K, Vec<(J, V)>)>::deserialize(d)?.into_iter().map(|(key, inner)| {
+            Ok((key, super::collect_unique_map(inner.into_iter().map(Ok))?))
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Deserialize)]
+    struct PersistedMaps {
+        #[serde(default, with = "pairs")]
+        flat: BTreeMap<u16, u16>,
+        #[serde(default, with = "nested_pairs")]
+        nested: BTreeMap<u16, BTreeMap<u16, u16>>,
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_at_every_persisted_map_level() {
+        let valid: PersistedMaps = serde_json::from_str(r#"{"flat":[[1,2]],"nested":[[1,[[1,2]]],[2,[[1,3]]]]}"#)
+            .expect("unique keys within each map");
+        assert_eq!(valid.flat[&1], 2);
+        assert_eq!(valid.nested[&2][&1], 3);
+        for wire in [
+            r#"{"flat":[[1,2],[1,3]]}"#,
+            r#"{"nested":[[1,[[2,3]]],[1,[[4,5]]]]}"#,
+            r#"{"nested":[[1,[[2,3],[2,4]]]]}"#,
+        ] {
+            let error = serde_json::from_str::<PersistedMaps>(wire).expect_err("duplicate key");
+            assert!(error.is_data() && error.to_string().contains("duplicate key"), "{error}");
+        }
     }
 }
 
@@ -193,7 +238,7 @@ component_fields! {
         field_deps_truncated, field_payload_incomplete, inputs, direct_inputs, direct_inputs_incomplete, outputs,
         preserved, must_write_regs, input_types, output_types, machine_returns, machine_return_sites, call_facts,
         local_unresolved, failure, accesses, param_fields, param_fields_truncated, delegated_accesses, unlisted,
-        effects_mode, delegation_truncated, shapes, effects, unknown_causes, unknown_sites, returns, returns_mode,
+        effects_mode, delegation_truncated, shapes, shape_reads, effects, unknown_causes, unknown_sites, returns, returns_mode,
         unmodeled, unmodeled_here, mxcsr_guard_sites, return_origins, regular_accesses, return_remainders,
         remainder_uses, out_writes, linked_initializers, declared, proved_receipt, linked_library, partial_types,
         data_refs, data_refs_truncated, call_args_truncated;
@@ -267,6 +312,7 @@ impl SccRecord {
             if !member.row.component_row() {
                 return Err(format!("post-join fields in component {}", self.digest));
             }
+            member.row.validate_types()?;
             member.row.validate_accesses(model)?;
             member.row.validate_values()?;
             member.row.validate_numeric(model)?;

@@ -1864,7 +1864,7 @@ use ir_analysis::Pc;
     callee.effects.unknown_write = true;
     callee.transitive_globals = ir_index::GlobalFootprint::unknown();
     callee.direct_globals = ir_index::GlobalFootprint::unknown();
-    let global = Access { base: 0x0400_012e, offset: 2, width: 16, address_bits: 32, arithmetic: "native".into(), ..Access::default() };
+    let global = Access { base: 0x0400_012e, offset: 2, width: 16, address_bits: 32, ..Access::default() };
     let cell = Access { base: 0x0200_0004, offset: 8, write: true, cell: true, cell_width: Some(32),
         ..global.clone() };
     callee.accesses = vec![global.clone(), cell.clone(), Access { write: true, ..global }, Access { write: false, ..cell }];

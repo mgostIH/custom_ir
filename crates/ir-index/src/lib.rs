@@ -241,9 +241,9 @@ pub struct FunctionSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub must_write_regs: Vec<u16>,
     #[serde(default, with = "ports", skip_serializing_if = "BTreeMap::is_empty")]
-    pub input_types: BTreeMap<u16, String>,
+    pub input_types: BTreeMap<u16, PortType>,
     #[serde(default, with = "ports", skip_serializing_if = "BTreeMap::is_empty")]
-    pub output_types: BTreeMap<u16, String>,
+    pub output_types: BTreeMap<u16, PortType>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub machine_returns: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -298,6 +298,9 @@ pub struct FunctionSummary {
     pub delegation_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<String>,
+    /// Local read edges and computed-transfer uses retained from the shape graph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape_reads: Vec<ShapeRead>,
     /// Observed immutable table installations relative to an input shape.
     /// They need not be the last writes on every path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1095,18 +1098,84 @@ pub struct FieldWriter {
     pub conditions: CodePtrConditions,
 }
 
+/// A row-local index into `FunctionSummary::shapes`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ShapeRef(pub u32);
+
+impl std::fmt::Display for ShapeRef {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "S{}", self.0)
+    }
+}
+
+/// A register's inferred type. `display` is presentation, not evidence.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortType {
+    pub display: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_pointer: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_code: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<ShapeRef>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub plain_shape: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
+    /// Source PCs of computed transfers through this type in the current function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_transfers: Vec<Pc>,
+}
+
+impl PortType {
+    pub fn as_str(&self) -> &str { &self.display }
+
+    pub fn plain_shape_ref(&self) -> Option<ShapeRef> {
+        self.shape.filter(|_| self.plain_shape)
+    }
+}
+
+impl std::fmt::Display for PortType {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.as_str())
+    }
+}
+
+/// A shape field read that can be followed to another shape or to a local transfer.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShapeRead {
+    pub root: ShapeRef,
+    pub offset: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stride: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub written: bool,
+    pub target: ShapeReadTarget,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeReadTarget {
+    Shape(ShapeRef),
+    Transfer(Vec<Pc>),
+}
+
 // Keep register IDs numeric in JSON, including inside the tagged record envelope.
 // JSON object keys would silently turn them into strings in serde's buffered variant.
 mod ports {
+    use super::PortType;
     use std::{collections::BTreeMap, fmt};
     use serde::{Deserializer, Serializer, de::{Error, SeqAccess, Visitor}};
-    pub fn serialize<S: Serializer>(ports: &BTreeMap<u16,String>, s: S) -> Result<S::Ok,S::Error> {
+    pub fn serialize<S: Serializer>(ports: &BTreeMap<u16, PortType>, s: S) -> Result<S::Ok,S::Error> {
         s.collect_seq(ports)
     }
-    pub fn deserialize<'de,D: Deserializer<'de>>(d:D) -> Result<BTreeMap<u16,String>,D::Error> {
+    pub fn deserialize<'de,D: Deserializer<'de>>(d:D) -> Result<BTreeMap<u16, PortType>,D::Error> {
         struct Ports;
         impl<'de> Visitor<'de> for Ports {
-            type Value=BTreeMap<u16,String>;
+            type Value=BTreeMap<u16, PortType>;
             fn expecting(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {f.write_str("a list of register/type pairs")}
             fn visit_seq<A:SeqAccess<'de>>(self,mut seq:A)->Result<Self::Value,A::Error> {
                 let mut ports=BTreeMap::new();
@@ -1128,7 +1197,7 @@ const OPAQUE_STATIC_CALLS: &str = "load-bound callees analyzed as opaque ABI cal
 
 fn static_marker(d: &str) -> bool { matches!(d, STATIC_ONLY_READS | BOUND_DISPATCH_READS) }
 
-/// QIDX v10 projects these claims from source records, not the cache.
+/// QIDX projects these claims from source records, not the cache.
 /// Each opaque boundary must be witnessed by a restricted callee.
 #[derive(Default)]
 struct SplitMarkers {
@@ -1302,8 +1371,7 @@ pub struct Access {
     pub width: u16,
     /// Width of the address arithmetic, independent of a pointer cell's storage width.
     pub address_bits: u16,
-    /// `native` or `sext_word:<bits>:<outer-offset>`; the latter's numbers are decimal.
-    pub arithmetic: String,
+    pub arithmetic: AddressArithmetic,
     /// Inclusive index bounds, not an allocation extent or a claim that every index occurs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<(u64, u64)>,
@@ -1329,7 +1397,7 @@ pub struct Access {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_width: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_kind: Option<String>,
+    pub index_kind: Option<AccessIndexKind>,
     /// Nonzero where the effect analysis placed this local operation and
     /// the site tables did not: its address is at one of this many places,
     /// this one among them (with one, here). Through a returned pointer, a
@@ -1344,6 +1412,28 @@ pub struct Access {
     /// Retypd payload hint at this observed site, not a declaration of storage type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_hint: Option<FieldType>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessIndexKind {
+    Value,
+    Iteration,
+}
+
+impl AccessIndexKind {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Value => "value", Self::Iteration => "iteration" }
+    }
+}
+
+impl From<ir_analysis::stride::IndexKind> for AccessIndexKind {
+    fn from(kind: ir_analysis::stride::IndexKind) -> Self {
+        match kind {
+            ir_analysis::stride::IndexKind::Value => Self::Value,
+            ir_analysis::stride::IndexKind::Iteration => Self::Iteration,
+        }
+    }
 }
 
 const MAX_PARAM_FIELDS: usize = 1024;
@@ -1472,7 +1562,7 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// The only supported snapshot wire version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 27;
+pub const CURRENT_SCHEMA_VERSION: u32 = 28;
 
 fn check_schema_version(version: u32) -> Result<(), String> {
     if version != CURRENT_SCHEMA_VERSION {
