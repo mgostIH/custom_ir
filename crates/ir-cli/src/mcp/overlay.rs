@@ -1,19 +1,27 @@
 //! Overlay transactions can only publish to the path chosen at server startup.
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, io::Write, path::PathBuf};
 
 use ir_analysis::Pc;
 use ir_index::{WorkspaceSession, overlay::{
     FunctionNote, GlobalNote, Overlay, OverlayProvenance, SiteNote, StructDef, StructField, parse_address, parse_pc, pc_key, site_key,
 }};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{InvalidParams, invalid, parse};
+use super::{InvalidParams, ToolContext, ToolResult, invalid, parse};
 use crate::image_bytes::Image;
 
 pub(super) struct State {
     pub value: Option<Overlay>,
     output: Option<PathBuf>,
+}
+
+pub(super) enum Edit { Annotate, Define, Note }
+
+pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let image = context.bound.map(|bound| bound.image);
+    context.overlay.write(edit, arguments, context.active.as_mut().map(|active| &mut active.session), image)?;
+    Ok(writeln!(context.out, "overlay updated").map_err(|e| e.to_string()))
 }
 
 impl State {
@@ -48,17 +56,17 @@ impl State {
 
     pub fn writable(&self) -> bool { self.output.is_some() }
 
-    pub fn write(&mut self, tool: &str, arguments: Value, index: Option<&mut WorkspaceSession>, image: Option<&Image>) -> Result<(), InvalidParams> {
+    fn write(&mut self, edit: Edit, arguments: Value, index: Option<&mut WorkspaceSession>, image: Option<&Image>) -> Result<(), InvalidParams> {
         let abi = image.map(Image::abi).or_else(|| index.as_ref()?.header().guest_abi());
-        let path = self.output.as_deref().ok_or_else(|| invalid("unknown tool"))?;
+        let path = self.output.as_deref().expect("writable overlay required by registry");
         let overlay = self.value.as_mut().expect("writable overlay loaded at startup");
         if let Some(index) = &index { overlay.check_image(&index.header().semantic_contract.sha1, false).map_err(invalid)?; }
         if let Some(image) = image { overlay.check_image(image.digest(), false).map_err(invalid)?; }
         // Requests may omit optional fields, but null is never accepted,
         // including inside field geometry and parameter-name maps.
         if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
-        let change = match tool {
-            "annotate_symbol" => {
+        let change = match edit {
+            Edit::Annotate => {
                 let Annotate { kind, target, name, comment, param_names, param_types, provenance } = parse(arguments)?;
                 if name.is_none() && comment.is_none() && param_names.is_none() && param_types.is_none() {
                     return Err(invalid("annotate_symbol needs a name, comment, or parameter metadata"));
@@ -93,11 +101,11 @@ impl State {
                     }
                 }
             }
-            "define_struct" => {
+            Edit::Define => {
                 let Define { name, size, fields, provenance } = parse(arguments)?;
                 Change::Struct(name, Some(StructDef { size, fields, provenance: provenance.unwrap_or(OverlayProvenance::Agent) }))
             }
-            "add_site_note" => {
+            Edit::Note => {
                 let Note { function: owner, pc, comment, decoded_string, evaluated_bytes_hex, provenance } = parse(arguments)?;
                 if comment.is_none() && decoded_string.is_none() && evaluated_bytes_hex.is_none() {
                     return Err(invalid("add_site_note needs a comment, decoded string, or evaluated bytes"));
@@ -125,7 +133,6 @@ impl State {
                 if evaluated_bytes_hex.is_some() { note.evaluated_bytes_hex = evaluated_bytes_hex; }
                 Change::Site(site_key(entry, source).to_string(), Some(note))
             }
-            _ => return Err(invalid("unknown tool")),
         };
         let undo = change.apply(overlay);
         if let Err(error) = overlay.write_atomic(path) {
@@ -236,26 +243,4 @@ struct Note {
     decoded_string: Option<String>,
     evaluated_bytes_hex: Option<String>,
     provenance: Option<OverlayProvenance>,
-}
-
-pub(super) fn tools() -> [Value; 3] {
-    let tool = super::schema::tool;
-    let string = json!({"type": "string"});
-    let provenance = json!({"type": "string", "enum": ["analyst", "agent", "evaluated-constant", "rtti", "debug-info"]});
-    [
-        tool("annotate_symbol", "Record a presentation-only function or global label in the startup-bound overlay.",
-            json!({"kind": {"type": "string", "enum": ["function", "global"]}, "target": string,
-                "name": string, "comment": string, "param_names": {"type": "object", "additionalProperties": string},
-                "param_types": {"type": "object", "additionalProperties": string},
-                "provenance": provenance}), &["kind", "target"]),
-        tool("define_struct", "Record presentation-only structure fields; offsets and sizes are in bytes, widths in bits.",
-            json!({"name": string, "size": {"type": "integer", "minimum": 1}, "fields": {"type": "array", "items": {
-                "type": "object", "additionalProperties": false, "required": ["offset", "width", "name"],
-                "properties": {"offset": {"type": "integer"}, "width": {"type": "integer", "minimum": 8, "maximum": 65528, "multipleOf": 8},
-                    "name": string, "type_hint": string, "comment": string}
-            }}, "provenance": provenance}), &["name", "fields"]),
-        tool("add_site_note", "Record an observation at an instruction in the startup-bound overlay.",
-            json!({"function": string, "pc": string, "comment": string, "decoded_string": string,
-                "evaluated_bytes_hex": string, "provenance": provenance}), &["function", "pc"]),
-    ]
 }

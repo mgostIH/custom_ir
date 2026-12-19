@@ -27,28 +27,26 @@ struct OptIr {
     validate: bool,
 }
 
+pub(super) fn compare_functions(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let ToolContext { out, .. } = context;
+    let request: crate::compare::Inline = parse(arguments)?;
+    request.write(out).map_err(invalid)?;
+    Ok(Ok(()))
+}
 
-pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let ToolContext { bound, out, query_error, .. } = context;
+pub(super) fn opt_ir(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let ToolContext { out, query_error, .. } = context;
+    let OptIr { ir, format, specialize, simplify, cse, saturate, probe, smt_prune, validate } = parse(arguments)?;
+    let (function, _) = standalone::inline(&ir).map_err(invalid)?;
+    Ok(opt::optimize(function, opt::Passes { specialize, simplify, cse, saturate, probe, smt_prune }, validate)
+        .and_then(|optimized| write_optimization(optimized, out, format, query_error)))
+}
+
+pub(super) fn eval_ir(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let ToolContext { bound, out, .. } = context;
     let image = bound.map(|bound| bound.image);
-    Ok(match name {
-        "compare_functions" => {
-            let request: crate::compare::Inline = parse(arguments)?;
-            request.write(out).map_err(invalid)?;
-            Ok(())
-        }
-        "opt_ir" => {
-            let OptIr { ir, format, specialize, simplify, cse, saturate, probe, smt_prune, validate } = parse(arguments)?;
-            let (function, _) = standalone::inline(&ir).map_err(invalid)?;
-            opt::optimize(function, opt::Passes { specialize, simplify, cse, saturate, probe, smt_prune }, validate)
-                .and_then(|optimized| write_optimization(optimized, out, format, query_error))
-        }
-        "eval_ir" => {
-            let request: eval::standalone_eval::IrRequest = parse(arguments)?;
-            let (report, format) = request.run(image).map_err(invalid)?;
-            if format == Format::Json { eval::write_json(out, &report) }
-            else { eval::write_text(out, &report).map_err(|e| e.to_string()) }
-        }
-        _ => unreachable!("statically dispatched tool"),
-    })
+    let request: eval::standalone_eval::IrRequest = parse(arguments)?;
+    let (report, format) = request.run(image).map_err(invalid)?;
+    Ok(if format == Format::Json { eval::write_json(out, &report) }
+    else { eval::write_text(out, &report).map_err(|e| e.to_string()) })
 }

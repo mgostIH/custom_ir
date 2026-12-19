@@ -1,11 +1,12 @@
-//! Tool metadata and input schemas, in protocol publication order.
+//! MCP input schemas and shared option/metadata decoration.
 use serde_json::{Value, json};
 use crate::{audit, challenge, eval, image_bytes::{self, SELECTOR_BYTES}, inspect::slice_view, learn, standalone};
 use crate::check::{DEFAULT_REPLAY_STEPS, MAX_INLINE_DEPTH};
-use super::{grouped_options, has_index_metadata, option_field, overlay};
+use crate::{check::CheckKind, runtime::{MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CHASE_DEPTH, MAX_EVENTS, MAX_PROBES, MAX_SPANS, MAX_STACK_BYTES, MAX_STEPS, MAX_TIMEOUT_MS}};
+use super::{option_field, registry::{self, Metadata, Options, StartupCapabilities}};
 use super::query::{MAX_HOPS, MAX_LANDMARKS, QUERY_OPTIONS};
 
-pub(super) fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"name": name, "description": description, "inputSchema": {
         "type": "object", "properties": properties, "required": required, "additionalProperties": false
     }})
@@ -23,22 +24,17 @@ fn function_tool(name: &str, description: &str, primary: &str, properties: Value
         "description": format!("Printable function selector, at most {SELECTOR_BYTES} UTF-8 bytes.")});
     schema["properties"][alias] = schema["properties"][primary].clone();
     schema["oneOf"] = json!([{"required": [primary]}, {"required": [alias]}]);
-    if name == "explain_why" {
-        schema["oneOf"].as_array_mut().expect("selector alternatives").push(json!({"required":["site"],
-            "properties":{"kind":{"enum":["indirect_site","indirect-site"]},"site":{"pattern":"^0[xX][0-9a-fA-F]+(?:/ctx[0-9]+)?$"}},
-            "not":{"anyOf":[{"required":["target"]},{"required":["selector"]}]}}));
-    }
     definition
 }
 
-fn inspection_tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
+fn inspection_tool(name: &str, description: &str, mut properties: Value, required: &[&str], has_view: bool) -> Value {
     properties["max_functions"] = json!({"type":"integer","minimum":1,
         "maximum":ir_analysis::discover::Limits::default().max_functions});
     properties["root_only"] = json!({"type":"boolean","default":true});
     properties["assume_default_mxcsr"] = json!({"type":"boolean"});
     properties["assume_aligned_loads"] = json!({"type":"boolean",
         "description":"Assume natural load alignment (GBA and N64 only)."});
-    if name != "specialize_function" {
+    if has_view {
         properties["view"] = json!({"type":"string","enum":["canonical","guided","clean"],
             "description":"Defaults to canonical unless mem2reg selects clean."});
         properties["mem2reg"] = json!({"type":"boolean",
@@ -47,212 +43,337 @@ fn inspection_tool(name: &str, description: &str, mut properties: Value, require
     function_tool(name, description, "target", properties, required)
 }
 
-pub(super) fn tools(writable: bool, indexed: bool, live_runtime: bool) -> Value {
-    let string = json!({"type": "string"});
-    let format = json!({"type": "string", "enum": ["text", "json"]});
-    let boolean = json!({"type": "boolean"});
-    let count = |max| json!({"type": "integer", "minimum": 1, "maximum": max});
-    let literal = json!({"anyOf": [string, {"type": "integer", "minimum": 0}]});
-    let mut entry = literal.clone();
-    entry["description"] = json!("Function symbol name or guest entry address (integer or hexadecimal string).");
-    let memory = json!({"type":"array","maxItems":eval::MAX_MEMORY_REGIONS,"uniqueItems":true,
+pub(super) fn tools(startup: &StartupCapabilities) -> Value {
+    let tools = registry::specs().iter().filter(|spec| spec.visible(startup)).map(|spec| {
+        let mut tool = (spec.schema)();
+        decorate(&mut tool, spec.options, spec.metadata);
+        tool
+    }).collect();
+    Value::Object([("tools".into(), Value::Array(tools))].into_iter().collect())
+}
+
+fn decorate(tool: &mut Value, options: Options, metadata: Metadata) {
+    if options == Options::Comparison {
+        let props = &mut tool["inputSchema"]["properties"];
+        let options = props["options"]["properties"].as_object().expect("comparison options").clone();
+        props.as_object_mut().expect("properties").extend(options);
+    } else if options == Options::Grouped {
+        let props = &mut tool["inputSchema"]["properties"];
+        let mut options = props.as_object().expect("properties").clone();
+        options.retain(|key, _| option_field(key));
+        props["options"] = json!({"type":"object","additionalProperties":false,"properties":options,
+            "description":"Pass options here or at top level; do not repeat a field."});
+    }
+    if let Some(options) = tool["inputSchema"]["properties"]["options"]["properties"].as_object() {
+        let uses_caller_ranges = options.contains_key("use_caller_ranges");
+        let exclusions: Vec<_> = options.keys().filter(|key| tool["inputSchema"]["properties"].get(*key).is_some())
+            .map(|key| json!({"not":{"required":["options",key],"properties":{"options":{"required":[key]}}}})).collect();
+        if !exclusions.is_empty() { tool["inputSchema"]["allOf"] = Value::Array(exclusions); }
+        if uses_caller_ranges {
+            tool["inputSchema"]["allOf"].as_array_mut().expect("grouped check options").push(json!({
+                "if":{"required":["ir"]},
+                "then":{"properties":{"use_caller_ranges":{"const":false},
+                    "options":{"properties":{"use_caller_ranges":{"const":false}}}}}
+            }));
+        }
+    }
+    if metadata != Metadata::None {
+        tool["inputSchema"]["properties"]["include_contracts"] = json!({"type": "boolean",
+            "description": "Include the full contract prose when index metadata applies."});
+    }
+}
+
+fn string() -> Value { json!({"type": "string"}) }
+
+fn text_format() -> Value { json!({"type": "string", "enum": ["text", "json"]}) }
+
+fn boolean() -> Value { json!({"type": "boolean"}) }
+
+fn count(max: impl serde::Serialize) -> Value { json!({"type": "integer", "minimum": 1, "maximum": max}) }
+
+fn literal() -> Value { json!({"anyOf": [string(), {"type": "integer", "minimum": 0}]}) }
+
+fn entry() -> Value {
+    let mut schema = literal();
+    schema["description"] = json!("Function symbol name or guest entry address (integer or hexadecimal string).");
+    schema
+}
+
+fn memory() -> Value {
+    json!({"type":"array","maxItems":eval::MAX_MEMORY_REGIONS,"uniqueItems":true,
         "items":{"type":"string","pattern":"^(?:0[xX])?[0-9a-fA-F]+=(?:[0-9a-fA-F]{2})+$"},
         "description":"Writable ADDR=HEX regions as in --mem. Hexadecimal guest addresses and nonempty byte pairs only; \
-            1 MiB total. No paths, gaps in an address span, overlaps, or shadowing executable code or existing mappings."});
-    let regs = json!({"type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal});
-    let buffers = json!({"type": "object", "maxProperties": eval::MAX_BUFFERS, "additionalProperties": {
-        "anyOf": [count(eval::MAX_BUFFER), {"type": "string", "maxLength": eval::MAX_BUFFER * 2}]}});
-    let inspections = json!({"type": "array", "items": string, "maxItems": eval::MAX_INSPECTIONS});
-    let ir_format = json!({"type": "string", "enum": ["ir", "pseudo", "ir-json"]});
-    let ir = json!({"type": "string", "minLength": 1, "maxLength": standalone::MAX_INLINE_IR_BYTES,
-        "description": "Verified L1 IR text, at most 262144 UTF-8 bytes."});
-    let mut comparison_ir = ir.clone();
+            1 MiB total. No paths, gaps in an address span, overlaps, or shadowing executable code or existing mappings."})
+}
+
+fn regs() -> Value {
+    json!({"type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal()})
+}
+
+fn buffers() -> Value {
+    json!({"type": "object", "maxProperties": eval::MAX_BUFFERS, "additionalProperties": {
+        "anyOf": [count(eval::MAX_BUFFER), {"type": "string", "maxLength": eval::MAX_BUFFER * 2}]}})
+}
+
+fn inspections() -> Value { json!({"type": "array", "items": string(), "maxItems": eval::MAX_INSPECTIONS}) }
+
+fn ir_format() -> Value { json!({"type": "string", "enum": ["ir", "pseudo", "ir-json"]}) }
+
+fn inline_ir() -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": standalone::MAX_INLINE_IR_BYTES,
+        "description": "Verified L1 IR text, at most 262144 UTF-8 bytes."})
+}
+
+fn witness_limit() -> Value {
+    json!({"type": "integer", "minimum": 0, "description": "Cap witnesses; 0 suppresses examples."})
+}
+
+fn all_witnesses() -> Value {
+    json!({"type": "boolean", "description": "Show all witnesses; incompatible with witness_limit when true."})
+}
+
+fn subject() -> Value { json!({"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK}) }
+
+pub(super) fn compare_functions(name: &str) -> Value {
+    let mut comparison_ir = inline_ir();
     comparison_ir["description"] = json!(format!(
         "Verified inline L1 IR, at most {} UTF-8 bytes, {} blocks and {} instructions per function; \
          at most {} bits per value and {} lanes per lane_map result.",
         standalone::MAX_INLINE_IR_BYTES, crate::compare::MAX_INLINE_BLOCKS, crate::compare::MAX_INLINE_INSTS,
         standalone::MAX_INLINE_WIDTH, standalone::MAX_INLINE_LANES));
-    let witness_limit = json!({"type": "integer", "minimum": 0, "description": "Cap witnesses; 0 suppresses examples."});
-    let all_witnesses = json!({"type": "boolean", "description": "Show all witnesses; incompatible with witness_limit when true."});
-    let subject = json!({"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK});
-    let mut tools = vec![
-        tool("compare_functions", "Compare two inline L1 functions. Independent check query or cumulative return/events/ram observations; no paths.",
-            json!({"left_ir":comparison_ir,"right_ir":comparison_ir,"options":{"type":"object","additionalProperties":false,"properties":{
-                "format":format,"observe":{"enum":["return","events","ram"]},
-                "registers":{"type":"array","items":string,"maxItems":64},
-                "zero_extend":{"type":"array","items":string,"maxItems":64,"description":"regN:bits entry zero-extension premises"},
-                "private_stack":{"type":"string","description":"regN:frame_bytes:alignment"},
-                "left_table":{"type":"string","description":"hex_address:hex_bytes"},
-                "right_table":{"type":"string","description":"hex_address:hex_bytes"},
-                "assert":string,"bounds":string,"reach":string,"max_blocks":count(256)
-            }}}), &["left_ir","right_ir"]),
-        tool("index_stats", "Report index statistics and full index metadata.",
-            json!({"format":{"type":"string","enum":["text","json"],"default":"text"},
-                "top_globals":{"type":"integer","minimum":0,"description":"Include the N highest-ranked global objects."}}), &[]),
-        tool("trace_audit", "Compare startup-bound runtime witnesses with the active static index.", json!({"format":format}), &[]),
-        tool("trace_diff", "Subtract inline traces (JSON documents or NDJSON strings). Joins the startup index when present. No paths.",
-            crate::trace_diff::schema(&format), &["include"]),
-        tool("audit", "Caller statistics, dead-branch & div0 SAT proofs, ROM-table target checks, or write blast-radius by layout with per-write coverage. Only completed writes contribute overlaps. Provenance lists all applicable inside/outside-extent facts. Incomplete coverage cannot prove disjointness. No paths.",
-            json!({"mode":{"enum":["outlier_callers","arithmetic_anomalies","rom_table_targets","blast_radius"]},"format":format,
-                "min_callers":{"type":"integer","minimum":2},"min_majority":{"type":"number","exclusiveMinimum":0.5,"maximum":1},
-                "exclude_pointers":{"type":"boolean"},
-                "functions":{"type":"array","maxItems":audit::MAX_FUNCTIONS,
-                    "items":{"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK}},
-                "max_functions":count(audit::MAX_FUNCTIONS),"max_results":count(audit::MAX_RESULTS),
-                "per_function_ticks":{"type":"integer","minimum":1,"description":"Clamped to max_ticks; defaults to 250000 on sweeps and the full allowance on targeted audits."},
-                "include_trap_guards":boolean,"divisions_only":boolean,
-                "max_ticks":{"type":"integer","minimum":1,"maximum":ir_sat::path::Limits::default().max_ticks},
-                "max_oob_indices":count(audit::MAX_OOB_INDICES),
-                "site":{"type":"string","maxLength":64,"pattern":NON_BLANK,"description":"Hex PC[/ctxN] or CTX:PC; defaults to the function context."},
-                "index_range":{"type":"string","maxLength":64,"pattern":NON_BLANK}}), &["mode"]),
-        tool("find_symbols", "Search raw and demangled function names and object names.",
-            json!({"pattern": string, "json": {"type": "boolean"}}), &["pattern"]),
-        function_tool("query_function", "Report a function's recorded signature, effects, accesses, returns and shapes.",
-            "selector", json!({"format": format}), &[]),
-        tool("query_index", "Run a read-only index query; --call-paths takes FROM and TO separated by a newline. \
-            Filter callees with include_local, indirect sites with open_only, and call paths or transitive effects with max_depth. \
-            Global queries accept include_possible, selector_breakdown, reads_only or writes_only, and offset.",
-            json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string, "format": format,
-                "include_local":boolean,"open_only":boolean,"max_depth":{"type":"integer","minimum":0},
-                "include_possible":boolean,"selector_breakdown":boolean,"reads_only":boolean,"writes_only":boolean,
-                "offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
-                "by_loss": boolean, "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &["option"]),
-        tool("query_field_deps", "Follow observed read-to-write payload dependencies. Offset queries separate possible_unbounded modular matches from exact or bounded starts.",
-            json!({"selector":subject,"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
-                "direction":{"enum":["backward","forward"]},"effect":{"enum":["decrease","increase","zero","any"]},
-                "hops":{"type":"integer","minimum":0,"maximum":MAX_HOPS},"format":format}), &["selector"]),
-        tool("query_field_accesses", "Observed direct sites and constant-routed callers of a global, table or function input.",
-            json!({"selector":subject,"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
-                "writes_only":boolean,"reads_only":boolean,"format":format}), &["selector"]),
-        tool("query_layout", "Static fields and shapes, plus observed-runtime overlays from startup --trace and optional --snapshot.",
-            json!({"selector":subject,"format":format}), &["selector"]),
-        tool("query_touches", "Intersect direct-call neighborhoods of globals, ranges, entries and fields. Filters by the startup trace when bound.",
-            json!({"landmarks":{"type":"array","minItems":1,"maxItems":MAX_LANDMARKS,"items":subject},
-                "hops":{"type":"integer","minimum":0,"maximum":MAX_HOPS},"format":format}), &["landmarks"]),
-        tool("open_breakdown", "Partition open indirect sites by evidence or loss. CLI parity applies to untruncated output; all_witnesses still observes the server output cap (default 64 KiB).",
-            json!({"format": format, "by_loss": boolean, "witness_limit": witness_limit, "all_witnesses": all_witnesses}), &[]),
-        tool("index_scorecard", "Report deterministic index evaluation metrics as JSON.", json!({}), &[]),
-        function_tool("query_call_sites", "Report paired arguments at known direct call sites of an indexed target.",
-            "target", json!({}), &[]),
-        tool("read_image_bytes", "Read initial bytes from the guest image bound at startup; never reads a request-supplied path.",
-            json!({"address": {"anyOf": [string, {"type": "integer", "minimum": 0}]},
-                "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH}}), &["address", "length"]),
-        tool("eval_function", "Evaluate a function in the guest image bound at startup.",
-            json!({"entry": entry, "regs": regs, "buffers": buffers, "memory": memory, "alloc": literal, "free": literal,
-                "max_steps": count(eval::MAX_STEPS), "assume_default_mxcsr": boolean, "stop_at": literal,
-                "inspect_mem": inspections, "smt_concretize": string, "include_initial_data": boolean}), &["entry"]),
-        tool("eval_snapshot", "Evaluate a captured invocation by ID from the trace bound at startup. Optional entry must match the captured PC.",
-            json!({"snapshot_id": string, "entry":entry, "assume_default_mxcsr":boolean,
-                "regs": {"type": "object", "additionalProperties": literal},
-                "max_steps": count(eval::MAX_STEPS), "stop_at": literal,
-                "inspect_mem": {"type": "array", "items": string, "maxItems": eval::MAX_INSPECTIONS}}), &["snapshot_id"]),
-        function_tool("eval_call_sites", "Evaluate paired direct call-site inputs from the active index in its matching startup-bound image.",
-            "target", json!({"force": boolean, "max_steps": count(eval::MAX_STEPS),
-                "max_total_steps": count(eval::MAX_TOTAL_STEPS), "max_sites": count(eval::MAX_SITES),
-                "assume_default_mxcsr": boolean, "include_initial_data": boolean}), &[]),
-        inspection_tool("decompile_pseudo", "Render a function from the startup-bound guest image and active index/overlay.",
-            json!({"strict": boolean, "verbose": boolean, "smt_prune": boolean}), &[]),
-        inspection_tool("export_ir", "Export structured L1 JSON from the startup-bound guest image and optional matching index.",
-            json!({}), &[]),
-        inspection_tool("slice_function", "Compute a directional slice from the startup-bound guest image.",
-            json!({"direction": {"type": "string", "enum": ["backward", "forward"]},
-                "seed": {"type": "string", "pattern": NON_BLANK,
-                    "description": format!("Printable slice selector, at most {SELECTOR_BYTES} UTF-8 bytes: {}", slice_view::SELECTORS)},
-                "format": format, "strict_flat_memory": boolean, "full_memory": boolean}), &["direction", "seed"]),
-        inspection_tool("specialize_function", "Specialize one canonical L1 root from the startup-bound image.",
-            json!({"regs": {"type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal},
-                "format": ir_format, "include_initial_data": boolean, "verbose": boolean, "strict": boolean,
-                "closed_image": boolean, "inline_leaves": boolean, "saturate": boolean, "probe": boolean, "smt_prune": boolean}), &[]),
-        tool("opt_ir", "Optimize verified inline L1 IR without an image or disk access.",
-            json!({"ir": ir, "specialize": boolean, "simplify": boolean, "cse": boolean, "saturate": boolean, "probe": boolean, "smt_prune": boolean, "validate": boolean,
-                "format": ir_format}), &["ir"]),
-        tool("eval_ir", "Evaluate inline L1 in scratch memory, or with entry in the startup-bound guest image sandbox.",
-            json!({"ir": ir, "abi": abi_schema(), "args": regs, "regs": regs, "buffers": buffers,
-                "entry": literal, "inputs": regs, "include_initial_data": boolean, "assume_default_mxcsr": boolean,
-                "inspect_mem": inspections, "max_steps": count(eval::MAX_STEPS), "format": format}), &["ir"]),
-        scaffold_tool(),
-        tool("learn_machine", "Learn a reset machine from the startup-bound image and a bounded inline contract; no bodies or paths.",
-            json!({"contract": learn_schema(&literal, &regs), "assume_default_mxcsr": boolean,
-                "include_initial_data": boolean, "format": format}), &["contract"]),
-        proof_tool("challenge_observation", "Check an observation at an exact instruction phase in the startup image.",
-            json!({
-                "observation": observation_schema(),
-                "require_reachable": boolean, "format": format, "ram": boolean, "private_stack": boolean,
-                "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
-            }), &["observation"]),
-        function_tool("explain_why", "Explain a decision in the startup image or an indirect site in the startup index. A unique indirect_site 0xPC needs no selector. For bbN and all other queries:",
-            "target", json!({
-                "kind": {"type": "string", "enum": ["guarded_return", "guarded-return", "l3_projection", "l3-projection",
-                    "smt_proof", "smt-proof", "smt-prune", "indirect_site", "indirect-site"]},
-                "site": string, "value": string, "format": format, "ram": boolean, "private_stack": boolean,
-                "synthesize": boolean, "verify": boolean,
-                "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
-            }), &["kind"]),
-    ];
-    for (name, description) in [
-        ("check_reach", "Check reachability: query is bbN, return, or 0xPC."),
-        ("check_bounds", "Check bounds and known bits: query is BLOCK:OPERAND. return:REG joins every return."),
-        ("check_assert", "Prove or refute a bit-vector formula: query is BLOCK:FORMULA."),
-        ("check_depends_on", "Check dependence: query is BLOCK:OPERAND:INPUT."),
-    ] {
-        let mut check = proof_tool(name, &format!("{description} Alternatively pass inline IR instead of a function selector."),
-            json!({"ir": ir, "query": string,
-            "format": format, "require_reachable": boolean,
-            "max_steps": count(DEFAULT_REPLAY_STEPS),
-            "inline_depth": {"type": "integer", "minimum": 0, "maximum": MAX_INLINE_DEPTH},
-            "private_stack": boolean, "ram": boolean,
-            "assume_aligned_loads": boolean, "assume_default_mxcsr": boolean,
-        }), &["query"]);
-        check["inputSchema"]["oneOf"].as_array_mut().expect("functional selectors").push(json!({"required":["ir"]}));
-        if matches!(name,"check_reach" | "check_bounds") {
-            check["inputSchema"]["properties"]["use_caller_ranges"] = json!({"type":"boolean",
-                "description":"Condition the result on observed argument ranges from the startup index."});
-        }
-        if name == "check_reach" {
-            check["inputSchema"]["properties"]["emit_seed"] = json!({"type":"boolean",
-                "description":"Include a replayed guest witness seed inline (JSON output only)."});
-        } else {
-            check["inputSchema"]["properties"]["block"] = string.clone();
-        }
-        if name != "check_depends_on" {
-            check["inputSchema"]["properties"]["synthesize"] = json!({"type":"boolean",
-                "description":"Refine residual loop queries and return tactic outcomes inline; no output path."});
-        }
-        tools.push(check);
+    tool(name, "Compare two inline L1 functions. Independent check query or cumulative return/events/ram observations; no paths.",
+        json!({"left_ir":comparison_ir,"right_ir":comparison_ir,"options":{"type":"object","additionalProperties":false,"properties":{
+            "format":text_format(),"observe":{"enum":["return","events","ram"]},
+            "registers":{"type":"array","items":string(),"maxItems":64},
+            "zero_extend":{"type":"array","items":string(),"maxItems":64,"description":"regN:bits entry zero-extension premises"},
+            "private_stack":{"type":"string","description":"regN:frame_bytes:alignment"},
+            "left_table":{"type":"string","description":"hex_address:hex_bytes"},
+            "right_table":{"type":"string","description":"hex_address:hex_bytes"},
+            "assert":string(),"bounds":string(),"reach":string(),"max_blocks":count(256)
+        }}}), &["left_ir","right_ir"])
+}
+
+pub(super) fn index_stats(name: &str) -> Value {
+    tool(name, "Report index statistics and full index metadata.",
+        json!({"format":{"type":"string","enum":["text","json"],"default":"text"},
+            "top_globals":{"type":"integer","minimum":0,"description":"Include the N highest-ranked global objects."}}), &[])
+}
+
+pub(super) fn trace_audit(name: &str) -> Value {
+    tool(name, "Compare startup-bound runtime witnesses with the active static index.", json!({"format":text_format()}), &[])
+}
+
+pub(super) fn trace_diff(name: &str) -> Value {
+    tool(name, "Subtract inline traces (JSON documents or NDJSON strings). Joins the startup index when present. No paths.",
+        crate::trace_diff::schema(&text_format()), &["include"])
+}
+
+pub(super) fn audit(name: &str) -> Value {
+    tool(name, "Caller statistics, dead-branch & div0 SAT proofs, ROM-table target checks, or write blast-radius by layout with per-write coverage. Only completed writes contribute overlaps. Provenance lists all applicable inside/outside-extent facts. Incomplete coverage cannot prove disjointness. No paths.",
+        json!({"mode":{"enum":["outlier_callers","arithmetic_anomalies","rom_table_targets","blast_radius"]},"format":text_format(),
+            "min_callers":{"type":"integer","minimum":2},"min_majority":{"type":"number","exclusiveMinimum":0.5,"maximum":1},
+            "exclude_pointers":{"type":"boolean"},
+            "functions":{"type":"array","maxItems":audit::MAX_FUNCTIONS,
+                "items":{"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK}},
+            "max_functions":count(audit::MAX_FUNCTIONS),"max_results":count(audit::MAX_RESULTS),
+            "per_function_ticks":{"type":"integer","minimum":1,"description":"Clamped to max_ticks; defaults to 250000 on sweeps and the full allowance on targeted audits."},
+            "include_trap_guards":boolean(),"divisions_only":boolean(),
+            "max_ticks":{"type":"integer","minimum":1,"maximum":ir_sat::path::Limits::default().max_ticks},
+            "max_oob_indices":count(audit::MAX_OOB_INDICES),
+            "site":{"type":"string","maxLength":64,"pattern":NON_BLANK,"description":"Hex PC[/ctxN] or CTX:PC; defaults to the function context."},
+            "index_range":{"type":"string","maxLength":64,"pattern":NON_BLANK}}), &["mode"])
+}
+
+pub(super) fn find_symbols(name: &str) -> Value {
+    tool(name, "Search raw and demangled function names and object names.",
+        json!({"pattern": string(), "json": {"type": "boolean"}}), &["pattern"])
+}
+
+pub(super) fn query_function(name: &str) -> Value {
+    function_tool(name, "Report a function's recorded signature, effects, accesses, returns and shapes.",
+        "selector", json!({"format": text_format()}), &[])
+}
+
+pub(super) fn query_index(name: &str) -> Value {
+    tool(name, "Run a read-only index query; --call-paths takes FROM and TO separated by a newline. \
+        Filter callees with include_local, indirect sites with open_only, and call paths or transitive effects with max_depth. \
+        Global queries accept include_possible, selector_breakdown, reads_only or writes_only, and offset.",
+        json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string(), "format": text_format(),
+            "include_local":boolean(),"open_only":boolean(),"max_depth":{"type":"integer","minimum":0},
+            "include_possible":boolean(),"selector_breakdown":boolean(),"reads_only":boolean(),"writes_only":boolean(),
+            "offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
+            "by_loss": boolean(), "witness_limit": witness_limit(), "all_witnesses": all_witnesses()}), &["option"])
+}
+
+pub(super) fn query_field_deps(name: &str) -> Value {
+    tool(name, "Follow observed read-to-write payload dependencies. Offset queries separate possible_unbounded modular matches from exact or bounded starts.",
+        json!({"selector":subject(),"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
+            "direction":{"enum":["backward","forward"]},"effect":{"enum":["decrease","increase","zero","any"]},
+            "hops":{"type":"integer","minimum":0,"maximum":MAX_HOPS},"format":text_format()}), &["selector"])
+}
+
+pub(super) fn query_field_accesses(name: &str) -> Value {
+    tool(name, "Observed direct sites and constant-routed callers of a global, table or function input.",
+        json!({"selector":subject(),"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
+            "writes_only":boolean(),"reads_only":boolean(),"format":text_format()}), &["selector"])
+}
+
+pub(super) fn query_layout(name: &str) -> Value {
+    tool(name, "Static fields and shapes, plus observed-runtime overlays from startup --trace and optional --snapshot.",
+        json!({"selector":subject(),"format":text_format()}), &["selector"])
+}
+
+pub(super) fn query_touches(name: &str) -> Value {
+    tool(name, "Intersect direct-call neighborhoods of globals, ranges, entries and fields. Filters by the startup trace when bound.",
+        json!({"landmarks":{"type":"array","minItems":1,"maxItems":MAX_LANDMARKS,"items":subject()},
+            "hops":{"type":"integer","minimum":0,"maximum":MAX_HOPS},"format":text_format()}), &["landmarks"])
+}
+
+pub(super) fn open_breakdown(name: &str) -> Value {
+    tool(name, "Partition open indirect sites by evidence or loss. CLI parity applies to untruncated output; all_witnesses still observes the server output cap (default 64 KiB).",
+        json!({"format": text_format(), "by_loss": boolean(), "witness_limit": witness_limit(), "all_witnesses": all_witnesses()}), &[])
+}
+
+pub(super) fn index_scorecard(name: &str) -> Value {
+    tool(name, "Report deterministic index evaluation metrics as JSON.", json!({}), &[])
+}
+
+pub(super) fn query_call_sites(name: &str) -> Value {
+    function_tool(name, "Report paired arguments at known direct call sites of an indexed target.",
+        "target", json!({}), &[])
+}
+
+pub(super) fn read_image_bytes(name: &str) -> Value {
+    tool(name, "Read initial bytes from the guest image bound at startup; never reads a request-supplied path.",
+        json!({"address": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
+            "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH}}), &["address", "length"])
+}
+
+pub(super) fn eval_function(name: &str) -> Value {
+    tool(name, "Evaluate a function in the guest image bound at startup.",
+        json!({"entry": entry(), "regs": regs(), "buffers": buffers(), "memory": memory(), "alloc": literal(), "free": literal(),
+            "max_steps": count(eval::MAX_STEPS), "assume_default_mxcsr": boolean(), "stop_at": literal(),
+            "inspect_mem": inspections(), "smt_concretize": string(), "include_initial_data": boolean()}), &["entry"])
+}
+
+pub(super) fn eval_snapshot(name: &str) -> Value {
+    tool(name, "Evaluate a captured invocation by ID from the trace bound at startup. Optional entry must match the captured PC.",
+        json!({"snapshot_id": string(), "entry":entry(), "assume_default_mxcsr":boolean(),
+            "regs": {"type": "object", "additionalProperties": literal()},
+            "max_steps": count(eval::MAX_STEPS), "stop_at": literal(),
+            "inspect_mem": {"type": "array", "items": string(), "maxItems": eval::MAX_INSPECTIONS}}), &["snapshot_id"])
+}
+
+pub(super) fn eval_call_sites(name: &str) -> Value {
+    function_tool(name, "Evaluate paired direct call-site inputs from the active index in its matching startup-bound image.",
+        "target", json!({"force": boolean(), "max_steps": count(eval::MAX_STEPS),
+            "max_total_steps": count(eval::MAX_TOTAL_STEPS), "max_sites": count(eval::MAX_SITES),
+            "assume_default_mxcsr": boolean(), "include_initial_data": boolean()}), &[])
+}
+
+pub(super) fn decompile_pseudo(name: &str) -> Value {
+    inspection_tool(name, "Render a function from the startup-bound guest image and active index/overlay.",
+        json!({"strict": boolean(), "verbose": boolean(), "smt_prune": boolean()}), &[], true)
+}
+
+pub(super) fn export_ir(name: &str) -> Value {
+    inspection_tool(name, "Export structured L1 JSON from the startup-bound guest image and optional matching index.",
+        json!({}), &[], true)
+}
+
+pub(super) fn slice_function(name: &str) -> Value {
+    inspection_tool(name, "Compute a directional slice from the startup-bound guest image.",
+        json!({"direction": {"type": "string", "enum": ["backward", "forward"]},
+            "seed": {"type": "string", "pattern": NON_BLANK,
+                "description": format!("Printable slice selector, at most {SELECTOR_BYTES} UTF-8 bytes: {}", slice_view::SELECTORS)},
+            "format": text_format(), "strict_flat_memory": boolean(), "full_memory": boolean()}), &["direction", "seed"], true)
+}
+
+pub(super) fn specialize_function(name: &str) -> Value {
+    inspection_tool(name, "Specialize one canonical L1 root from the startup-bound image.",
+        json!({"regs": {"type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal()},
+            "format": ir_format(), "include_initial_data": boolean(), "verbose": boolean(), "strict": boolean(),
+            "closed_image": boolean(), "inline_leaves": boolean(), "saturate": boolean(), "probe": boolean(), "smt_prune": boolean()}), &[], false)
+}
+
+pub(super) fn opt_ir(name: &str) -> Value {
+    tool(name, "Optimize verified inline L1 IR without an image or disk access.",
+        json!({"ir": inline_ir(), "specialize": boolean(), "simplify": boolean(), "cse": boolean(), "saturate": boolean(), "probe": boolean(), "smt_prune": boolean(), "validate": boolean(),
+            "format": ir_format()}), &["ir"])
+}
+
+pub(super) fn eval_ir(name: &str) -> Value {
+    tool(name, "Evaluate inline L1 in scratch memory, or with entry in the startup-bound guest image sandbox.",
+        json!({"ir": inline_ir(), "abi": abi_schema(), "args": regs(), "regs": regs(), "buffers": buffers(),
+            "entry": literal(), "inputs": regs(), "include_initial_data": boolean(), "assume_default_mxcsr": boolean(),
+            "inspect_mem": inspections(), "max_steps": count(eval::MAX_STEPS), "format": text_format()}), &["ir"])
+}
+
+pub(super) fn learn_machine(name: &str) -> Value {
+    tool(name, "Learn a reset machine from the startup-bound image and a bounded inline contract; no bodies or paths.",
+        json!({"contract": learn_schema(&literal(), &regs()), "assume_default_mxcsr": boolean(),
+            "include_initial_data": boolean(), "format": text_format()}), &["contract"])
+}
+
+pub(super) fn challenge_observation(name: &str) -> Value {
+    proof_tool(name, "Check an observation at an exact instruction phase in the startup image.",
+        json!({
+            "observation": observation_schema(),
+            "require_reachable": boolean(), "format": text_format(), "ram": boolean(), "private_stack": boolean(),
+            "assume_aligned_loads": boolean(), "assume_default_mxcsr": boolean(),
+        }), &["observation"])
+}
+
+pub(super) fn explain_why(name: &str) -> Value {
+    let mut definition = function_tool(name, "Explain a decision in the startup image or an indirect site in the startup index. A unique indirect_site 0xPC needs no selector. For bbN and all other queries:",
+        "target", json!({
+            "kind": {"type": "string", "enum": ["guarded_return", "guarded-return", "l3_projection", "l3-projection",
+                "smt_proof", "smt-proof", "smt-prune", "indirect_site", "indirect-site"]},
+            "site": string(), "value": string(), "format": text_format(), "ram": boolean(), "private_stack": boolean(),
+            "synthesize": boolean(), "verify": boolean(),
+            "assume_aligned_loads": boolean(), "assume_default_mxcsr": boolean(),
+        }), &["kind"]);
+    definition["inputSchema"]["oneOf"].as_array_mut().expect("selector alternatives").push(json!({"required":["site"],
+        "properties":{"kind":{"enum":["indirect_site","indirect-site"]},"site":{"pattern":"^0[xX][0-9a-fA-F]+(?:/ctx[0-9]+)?$"}},
+        "not":{"anyOf":[{"required":["target"]},{"required":["selector"]}]}}));
+    definition
+}
+
+pub(super) fn check_tool(name: &str, kind: CheckKind, description: &str) -> Value {
+    let mut check = proof_tool(name, &format!("{description} Alternatively pass inline IR instead of a function selector."),
+        json!({"ir": inline_ir(), "query": string(),
+        "format": text_format(), "require_reachable": boolean(),
+        "max_steps": count(DEFAULT_REPLAY_STEPS),
+        "inline_depth": {"type": "integer", "minimum": 0, "maximum": MAX_INLINE_DEPTH},
+        "private_stack": boolean(), "ram": boolean(),
+        "assume_aligned_loads": boolean(), "assume_default_mxcsr": boolean(),
+    }), &["query"]);
+    check["inputSchema"]["oneOf"].as_array_mut().expect("functional selectors").push(json!({"required":["ir"]}));
+    if matches!(kind, CheckKind::Reach | CheckKind::Bounds) {
+        check["inputSchema"]["properties"]["use_caller_ranges"] = json!({"type":"boolean",
+            "description":"Condition the result on observed argument ranges from the startup index."});
     }
-    if writable { tools.extend(overlay::tools()); }
-    tools.extend(super::runtime::tools(indexed, live_runtime));
-    for tool in &mut tools {
-        let name = tool["name"].as_str().expect("tool name");
-        if name == "compare_functions" {
-            let props = &mut tool["inputSchema"]["properties"];
-            let options = props["options"]["properties"].as_object().expect("comparison options").clone();
-            props.as_object_mut().expect("properties").extend(options);
-        } else if grouped_options(name) {
-            let props = &mut tool["inputSchema"]["properties"];
-            let mut options = props.as_object().expect("properties").clone();
-            options.retain(|key, _| option_field(key));
-            props["options"] = json!({"type":"object","additionalProperties":false,"properties":options,
-                "description":"Pass options here or at top level; do not repeat a field."});
-        }
-        if let Some(options) = tool["inputSchema"]["properties"]["options"]["properties"].as_object() {
-            let exclusions: Vec<_> = options.keys().filter(|key| tool["inputSchema"]["properties"].get(*key).is_some())
-                .map(|key| json!({"not":{"required":["options",key],"properties":{"options":{"required":[key]}}}})).collect();
-            if !exclusions.is_empty() { tool["inputSchema"]["allOf"] = Value::Array(exclusions); }
-            if matches!(tool["name"].as_str(),Some("check_reach" | "check_bounds")) {
-                tool["inputSchema"]["allOf"].as_array_mut().expect("grouped check options").push(json!({
-                    "if":{"required":["ir"]},
-                    "then":{"properties":{"use_caller_ranges":{"const":false},
-                        "options":{"properties":{"use_caller_ranges":{"const":false}}}}}
-                }));
-            }
-        }
-        if has_index_metadata(tool["name"].as_str().expect("tool name")) {
-            tool["inputSchema"]["properties"]["include_contracts"] = json!({"type": "boolean",
-                "description": "Include the full contract prose when index metadata applies."});
-        }
+    if matches!(kind, CheckKind::Reach) {
+        check["inputSchema"]["properties"]["emit_seed"] = json!({"type":"boolean",
+            "description":"Include a replayed guest witness seed inline (JSON output only)."});
+    } else {
+        check["inputSchema"]["properties"]["block"] = string();
     }
-    json!({"tools": tools})
+    if !matches!(kind, CheckKind::DependsOn) {
+        check["inputSchema"]["properties"]["synthesize"] = json!({"type":"boolean",
+            "description":"Refine residual loop queries and return tactic outcomes inline; no output path."});
+    }
+    check
+}
+
+pub(super) fn scaffold_machine(name: &str) -> Value {
+    let selector = subject();
+    let mut definition = tool(name,
+        "Suggest a JSON machine contract from the active index. Review candidate cells, reset bases, inputs and helper assumptions before use. No paths.",
+        json!({"entry":selector,"handlers":{"type":"array","minItems":1,"maxItems":learn::MAX_HANDLERS,"items":selector},
+            "format":{"const":"json"}}), &[]);
+    definition["inputSchema"]["oneOf"] = json!([{"required":["entry"]},{"required":["handlers"]}]);
+    definition
 }
 
 fn proof_tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
@@ -283,16 +404,6 @@ fn observation_schema() -> Value {
 }
 
 fn abi_schema() -> Value { json!({"type": "string", "enum": ["sysv", "win64", "o32", "aapcs"]}) }
-
-fn scaffold_tool() -> Value {
-    let selector = json!({"type":"string","maxLength":SELECTOR_BYTES,"pattern":NON_BLANK});
-    let mut definition = tool("scaffold_machine",
-        "Suggest a JSON machine contract from the active index. Review candidate cells, reset bases, inputs and helper assumptions before use. No paths.",
-        json!({"entry":selector,"handlers":{"type":"array","minItems":1,"maxItems":learn::MAX_HANDLERS,"items":selector},
-            "format":{"const":"json"}}), &[]);
-    definition["inputSchema"]["oneOf"] = json!([{"required":["entry"]},{"required":["handlers"]}]);
-    definition
-}
 
 fn learn_schema(literal: &Value, regs: &Value) -> Value {
     let object = |properties, required: &[&str]| json!({"type": "object", "additionalProperties": false, "properties": properties, "required": required});
@@ -342,4 +453,80 @@ fn learn_schema(literal: &Value, regs: &Value) -> Value {
         {"required":["states"],"not":{"required":["state"]},"oneOf":arities}
     ]);
     schema
+}
+
+fn provenance() -> Value {
+    json!({"type": "string", "enum": ["analyst", "agent", "evaluated-constant", "rtti", "debug-info"]})
+}
+
+pub(super) fn annotate_symbol(name: &str) -> Value {
+    tool(name, "Record a presentation-only function or global label in the startup-bound overlay.",
+        json!({"kind": {"type": "string", "enum": ["function", "global"]}, "target": string(),
+            "name": string(), "comment": string(), "param_names": {"type": "object", "additionalProperties": string()},
+            "param_types": {"type": "object", "additionalProperties": string()},
+            "provenance": provenance()}), &["kind", "target"])
+}
+
+pub(super) fn define_struct(name: &str) -> Value {
+    tool(name, "Record presentation-only structure fields; offsets and sizes are in bytes, widths in bits.",
+        json!({"name": string(), "size": {"type": "integer", "minimum": 1}, "fields": {"type": "array", "items": {
+            "type": "object", "additionalProperties": false, "required": ["offset", "width", "name"],
+            "properties": {"offset": {"type": "integer"}, "width": {"type": "integer", "minimum": 8, "maximum": 65528, "multipleOf": 8},
+                "name": string(), "type_hint": string(), "comment": string()}
+        }}, "provenance": provenance()}), &["name", "fields"])
+}
+
+pub(super) fn add_site_note(name: &str) -> Value {
+    tool(name, "Record an observation at an instruction in the startup-bound overlay.",
+        json!({"function": string(), "pc": string(), "comment": string(), "decoded_string": string(),
+            "evaluated_bytes_hex": string(), "provenance": provenance()}), &["function", "pc"])
+}
+
+fn strings(max: usize) -> Value { json!({"type":"array","maxItems":max,"items":{"type":"string"}}) }
+
+fn runtime_args() -> Value {
+    json!({"type":"array","maxItems":MAX_ARGUMENTS,"items":{"type":"string"},
+        "description":format!("Arguments for the startup executable, each at most {MAX_ARGUMENT_BYTES} UTF-8 bytes.")})
+}
+
+fn observation_properties() -> Value {
+    json!({"plan_open":{"type":"boolean"},"plan_all":{"type":"boolean"},
+        "probes":strings(MAX_PROBES),"watches":strings(MAX_PROBES),"max_events":count(MAX_EVENTS),"timeout_ms":count(MAX_TIMEOUT_MS)})
+}
+
+fn plan_exclusion() -> Value {
+    json!([{"not":{"required":["plan_open","plan_all"],"properties":{"plan_open":{"const":true},"plan_all":{"const":true}}}}])
+}
+
+pub(super) fn runtime_plan_probes(name: &str) -> Value {
+    tool(name, "Plan deterministic observations from the startup index, without running a process.",
+        json!({"target":{"type":"string"},"open_only":{"type":"boolean"},"include_global_writes":{"type":"boolean"},
+            "max_probes":count(MAX_PROBES)}), &[])
+}
+
+pub(super) fn runtime_probe(name: &str) -> Value {
+    let mut probe = observation_properties();
+    probe["args"] = runtime_args();
+    let mut definition = tool(name, "Collect typed runtime observations on the startup ELF.", probe, &[]);
+    definition["inputSchema"]["allOf"] = plan_exclusion();
+    definition
+}
+
+pub(super) fn runtime_diff_exec(name: &str) -> Value {
+    let mut definition = tool(name, "Compare native execution with lifted IR at the same function return.",
+        json!({"symbol":{"type":"string"},"entry":{"type":"string","description":"Link-time hexadecimal ELF address; static@HEX includes the analysis load base."},
+            "mem_span":strings(MAX_SPANS),"mem_abs":strings(MAX_SPANS),"stack_bytes":count(MAX_STACK_BYTES),
+            "max_steps":count(MAX_STEPS),"timeout_ms":count(MAX_TIMEOUT_MS),"chase_depth":count(MAX_CHASE_DEPTH),"args":runtime_args()}), &[]);
+    definition["inputSchema"]["oneOf"] = json!([{"required":["symbol"]},{"required":["entry"]}]);
+    definition
+}
+
+pub(super) fn runtime_diverge(name: &str) -> Value {
+    let mut observe = observation_properties();
+    let args = runtime_args();
+    observe["run_a"] = args.clone();
+    observe["run_b"] = args;
+    let mut definition = tool(name, "Compare native observations from two argument lists on the startup ELF.", observe, &["run_a", "run_b"]);
+    definition["inputSchema"]["allOf"] = plan_exclusion();
+    definition
 }

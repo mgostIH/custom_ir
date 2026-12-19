@@ -80,54 +80,50 @@ struct Why {
     verify: bool,
 }
 
+pub(super) fn challenge_observation(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let ToolContext { bound, trace, overlay, out, spec, .. } = context;
+    let request: Challenge = parse(arguments)?;
+    let limits = request.limits()?;
+    let Challenge { target, observation, require_reachable, format, ram, private_stack,
+        assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr, .. } = request;
+    selector(&target)?;
+    let request = challenge::Request { observation, require_reachable };
+    request.validate().map_err(invalid)?;
+    let settings = BoundOptions { limits, private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
+    let evidence = challenge::Evidence { trace: trace.map(|t| t.trace), overlay: overlay.value.as_ref() };
+    Ok(spec.target(*bound).map_err(str::to_owned)
+        .and_then(|bound| challenge::bound(bound, target.as_str().into(), request, evidence, settings))
+        .and_then(|report| report.write(out, format == Format::Json).map(|_| ())))
+}
 
-pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let ToolContext { active, bound, trace, overlay, out, .. } = context;
-    Ok(match name {
-        "challenge_observation" => {
-            let request: Challenge = parse(arguments)?;
-            let limits = request.limits()?;
-            let Challenge { target, observation, require_reachable, format, ram, private_stack,
-                assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr, .. } = request;
-            selector(&target)?;
-            let request = challenge::Request { observation, require_reachable };
-            request.validate().map_err(invalid)?;
-            let settings = BoundOptions { limits, private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
-            let evidence = challenge::Evidence { trace: trace.map(|t| t.trace), overlay: overlay.value.as_ref() };
-            bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
-                .and_then(|bound| challenge::bound(bound, target.as_str().into(), request, evidence, settings))
-                .and_then(|report| report.write(out, format == Format::Json).map(|_| ()))
-        }
-        "explain_why" => {
-            let Why { target, kind, site, value, format, ram, private_stack, synthesize, verify,
-                assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr } = parse(arguments)?;
-            if let Some(target) = &target {
-                selector(target)?;
-                why::validate_target(target).map_err(invalid)?;
-            }
-            if let Some(site) = &site { selector(site)?; }
-            if let Some(value) = &value { selector(value)?; }
-            let request = why::Request { kind: why::Kind::parse(&kind).map_err(invalid)?,
-                site: site.as_deref(), value: value.as_deref(), verify };
-            if verify && trace.is_none() { return Err(invalid("verify requires a startup trace")); }
-            if synthesize && request.value.is_none() { return Err(invalid("synthesis requires SMT bounds")); }
-            request.validate().map_err(invalid)?;
-            if target.is_none() && !(matches!(request.kind, why::Kind::IndirectSite)
-                && request.site.and_then(why::pc_selector).is_some()) {
-                return Err(invalid("a function selector is required except for an indirect site PC"));
-            }
-            let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, synthesize, ..BoundOptions::default() };
-            let report = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
-                active.as_mut().ok_or_else(|| "indirect-site requires a startup index".to_owned())
-                    .and_then(|active| why::indirect::report(&mut active.session, target.as_deref(),
-                        request.site.expect("validated site"), trace.map(|t| t.trace), verify))
-            } else {
-                bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
-                    .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), target.as_deref().map(Into::into), request, settings,
-                        trace.map(|t| t.trace)))
-            };
-            report.and_then(|report| why::write(out, report, format, active.as_ref().map(|a| &a.session)))
-        }
-        _ => unreachable!("statically dispatched tool"),
-    })
+pub(super) fn explain_why(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let ToolContext { active, bound, trace, out, .. } = context;
+    let Why { target, kind, site, value, format, ram, private_stack, synthesize, verify,
+        assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr } = parse(arguments)?;
+    if let Some(target) = &target {
+        selector(target)?;
+        why::validate_target(target).map_err(invalid)?;
+    }
+    if let Some(site) = &site { selector(site)?; }
+    if let Some(value) = &value { selector(value)?; }
+    let request = why::Request { kind: why::Kind::parse(&kind).map_err(invalid)?,
+        site: site.as_deref(), value: value.as_deref(), verify };
+    if verify && trace.is_none() { return Err(invalid("verify requires a startup trace")); }
+    if synthesize && request.value.is_none() { return Err(invalid("synthesis requires SMT bounds")); }
+    request.validate().map_err(invalid)?;
+    if target.is_none() && !(matches!(request.kind, why::Kind::IndirectSite)
+        && request.site.and_then(why::pc_selector).is_some()) {
+        return Err(invalid("a function selector is required except for an indirect site PC"));
+    }
+    let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, synthesize, ..BoundOptions::default() };
+    let report = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
+        active.as_mut().ok_or_else(|| "indirect-site requires a startup index".to_owned())
+            .and_then(|active| why::indirect::report(&mut active.session, target.as_deref(),
+                request.site.expect("validated site"), trace.map(|t| t.trace), verify))
+    } else {
+        bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
+            .and_then(|bound| why::bound(bound, active.as_mut().map(|a| &mut a.session), target.as_deref().map(Into::into), request, settings,
+                trace.map(|t| t.trace)))
+    };
+    Ok(report.and_then(|report| why::write(out, report, format, active.as_ref().map(|a| &a.session))))
 }

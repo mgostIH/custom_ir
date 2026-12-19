@@ -102,14 +102,7 @@ fn wire_fields(kind: CheckKind, arguments: &Value) -> Result<(), InvalidParams> 
     Ok(())
 }
 
-pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let kind = match name {
-        "check_reach" => CheckKind::Reach,
-        "check_bounds" => CheckKind::Bounds,
-        "check_assert" => CheckKind::Assert,
-        "check_depends_on" => CheckKind::DependsOn,
-        _ => unreachable!("statically dispatched tool"),
-    };
+pub(super) fn run(kind: CheckKind, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     wire_fields(kind, &arguments)?;
     let mut wire: Check = parse(arguments)?;
     selector(&wire.query)?;

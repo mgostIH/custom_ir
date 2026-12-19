@@ -1,0 +1,422 @@
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::path::Path;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::process::{Command, Stdio};
+
+use ir_index::Index;
+use serde_json::{Value, json};
+
+use super::eval_elf;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use super::runtime_elf;
+use super::helpers::{Client, TempDir, assert_tool_bytes, cli_output, output, path_text};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn assert_runtime_plans(elf: &str, archive: &str) {
+    use object::{Object, ObjectSymbol};
+
+    let bytes = fs::read(elf).expect("fixture ELF");
+    let file = object::File::parse(&*bytes).expect("ELF symbols");
+    let symbol = |name| file.symbols().find(|s| s.name() == Ok(name)).expect("fixture symbol").address();
+    let dispatch = symbol("dispatch");
+    let mut client = Client::start(&["--index", archive]);
+    let default_plan = client.tool("runtime_plan_probes", json!({}), false);
+    assert_tool_bytes(&default_plan, &cli_output(&["runtime", "plan", "--index", archive, "--format", "json"]));
+
+    let filtered = cli_output(&["runtime", "plan", "--index", archive, "--target", "dispatch",
+        "--open-only", "--max-probes", "1", "--format", "json"]);
+    let options = json!({"target":"dispatch","open_only":true,"max_probes":1});
+    assert_tool_bytes(&client.tool("runtime_plan_probes", options, false), &filtered);
+    let plan: Value = serde_json::from_str(&filtered).expect("filtered plan");
+    assert_eq!(plan["probes"], json!([{
+        "trigger":{"kind":"Transfer","coord":{"context":0,"addr":dispatch},"transfer_kind":"IndirectCall"},
+        "projections":[{"kind":"TransferTarget"}],
+        "mode":"Stream"
+    }]));
+    let text = cli_output(&["runtime", "plan", "--index", archive, "--target", "dispatch",
+        "--open-only", "--format", "text"]);
+    assert!(text.contains(&format!("indirect call at {dispatch:#x} in dispatch — target (stream)")), "{text}");
+
+    let writes = cli_output(&["runtime", "plan", "--index", archive, "--include-global-writes", "--format", "json"]);
+    assert_tool_bytes(&client.tool("runtime_plan_probes", json!({"include_global_writes":true}), false), &writes);
+    let plan: Value = serde_json::from_str(&writes).expect("global plan");
+    let watch = json!({
+        "trigger":{"kind":"MemAccess","span":{"start":symbol("state"),"len":8},"access":"Write"},
+        "projections":[{"kind":"WriteDelta"}],
+        "mode":"Stream"
+    });
+    let default: Value = serde_json::from_str(output(&default_plan)).expect("default plan");
+    assert!(!default["probes"].as_array().expect("default probes").contains(&watch));
+    assert!(plan["probes"].as_array().expect("probes with writes").contains(&watch), "{plan}");
+    client.finish();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_startup_opt_in_and_cli_parity() {
+    let dir = TempDir::new();
+    let (elf, archive) = (dir.join("runtime.elf"), dir.join("runtime.index"));
+    runtime_elf::build(&elf, false);
+    let (elf, archive) = (path_text(&elf), path_text(&archive));
+    eval_elf::build_index(elf, archive);
+    let other = dir.join("other.elf");
+    runtime_elf::build(&other, true);
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["mcp", "--allow-live-runtime", "--index", archive, "--elf"]).arg(&other)
+        .stdin(Stdio::null()).output().expect("mismatched startup");
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("runtime index does not match"));
+
+    // The analysis base overlaps raw link addresses: a raw RVA must not
+    // be implicitly reduced by that base a second time.
+    let pie_bytes = fs::read(&other).expect("PIE fixture");
+    let entry = {
+        use object::{Object, ObjectSymbol};
+        object::File::parse(&*pie_bytes).expect("PIE symbols").symbols().find(|s| s.name() == Ok("sample")).expect("sample").address()
+    };
+    let mut pie = Client::start(&["--elf", path_text(&other), "--base", "0x1000", "--allow-live-runtime"]);
+    for selector in [format!("exec:{entry:#x}"), format!("exec:static@{:#x}", entry + 0x1000)] {
+        let answer = pie.tool("runtime_probe", json!({"probes":[selector]}), false);
+        let recorded: Value = serde_json::from_str(output(&answer)).expect("PIE capture");
+        assert_eq!(recorded["events"][0]["payload"]["coord"]["addr"], entry);
+    }
+    pie.finish();
+
+    assert_runtime_plans(elf, archive);
+
+    let mut disabled = Client::start(&["--index", archive, "--elf", elf]);
+    let list = disabled.request("tools/list", json!({}));
+    let names = list["result"]["tools"].as_array().expect("published tools");
+    assert!(names.iter().any(|t| t["name"] == "runtime_plan_probes"));
+    for name in ["runtime_probe", "runtime_diff_exec", "runtime_diverge"] {
+        assert!(!names.iter().any(|t| t["name"] == name), "{name} exposed without opt-in");
+        let denied = disabled.request("tools/call", json!({"name":name,"arguments":{}}));
+        assert_eq!(denied["error"]["code"], -32602);
+        assert!(denied["error"]["message"].as_str().expect("diagnostic").contains("--allow-live-runtime"));
+    }
+    disabled.finish();
+
+    let mut enabled = Client::start(&["--elf", elf, "--index", archive, "--allow-live-runtime"]);
+    let planned = cli_output(&["runtime","probe","--elf",elf,"--index",archive,"--plan-all","--format","json","--","b"]);
+    assert_tool_bytes(&enabled.tool("runtime_probe", json!({"plan_all":true,"args":["b"]}), false), &planned);
+    let probe = cli_output(&["runtime","probe","--elf",elf,"--probe","transfer:dispatch","--watch","state+8:8","--format","json","--","b"]);
+    assert_tool_bytes(&enabled.tool("runtime_probe", json!({"probes":["transfer:dispatch"],"watches":["state+8:8"],"args":["b"]}), false), &probe);
+    let diverge = cli_output(&["runtime","diverge","--elf",elf,"--probe","transfer:dispatch","--format","json","--run-a","a","--run-b","b"]);
+    assert_tool_bytes(&enabled.tool("runtime_diverge", json!({"probes":["transfer:dispatch"],"run_a":["a"],"run_b":["b"]}), false), &diverge);
+    let diff = cli_output(&["runtime","diff-exec","--elf",elf,"--symbol","sample","--mem-span","rdi:16","--format","json","--","a"]);
+    let replay = enabled.tool("runtime_diff_exec", json!({"symbol":"sample","mem_span":["rdi:16"],"args":["a"]}), false);
+    let canonical = |text: &str| {
+        let mut value: Value = serde_json::from_str(text).expect("differential report");
+        assert_eq!(value["status"], "ExactMatch");
+        // The freshly spawned processes have independently randomized stacks.
+        for span in value["checked_spans"].as_array_mut().expect("checked spans") {
+            if span["start"].as_u64().expect("runtime start") >= (1 << 40) { span["start"] = json!("stack"); }
+        }
+        value
+    };
+    assert_eq!(canonical(&diff), canonical(output(&replay)));
+    let denied = enabled.request("tools/call", json!({"name":"runtime_probe","arguments":{"elf":"different.elf"}}));
+    assert_eq!(denied["error"]["code"], -32602);
+    let limit = enabled.tool("runtime_probe", json!({"timeout_ms":10001}), true);
+    assert!(output(&limit).contains("timeout_ms must be in"));
+    enabled.finish();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_startup_accepts_independently_placed_pie_index() {
+    use object::{Object, ObjectSymbol};
+
+    let dir = TempDir::new();
+    let (elf, archive) = (dir.join("fixture-pie"), dir.join("placed.index"));
+    runtime_elf::build(&elf, true);
+    let (elf, archive) = (path_text(&elf), path_text(&archive));
+    let build = eval_elf::invoke(&["inspect", "--elf", elf, "--base", "0x1000", "--index-all", "--index-out", archive]);
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+
+    let raw = fs::read(elf).expect("PIE fixture");
+    let file = object::File::parse(&*raw).expect("PIE symbols");
+    let dispatch = file.symbols().find(|symbol| symbol.name() == Ok("dispatch")).expect("dispatch symbol").address();
+    let mut mcp = Client::start(&["--elf", elf, "--index", archive, "--allow-live-runtime"]);
+    let answer = mcp.tool("runtime_probe", json!({"plan_all":true, "args":["b"]}), false);
+    let recording: Value = serde_json::from_str(output(&answer)).expect("PIE capture");
+    assert!(recording["events"].as_array().expect("events").iter().any(|event| {
+        let payload = &event["payload"];
+        payload["kind"] == "Transfer" && payload["src"]["addr"] == dispatch
+    }), "{recording}");
+    mcp.finish();
+
+    let placed = Index::read(BufReader::new(File::open(archive).expect("placed index"))).expect("read index");
+    for (name, sha1, isa) in [
+        ("wrong-digest.index", "0".repeat(40), "x86"),
+        ("wrong-isa.index", placed.header.semantic_contract.sha1.clone(), "mips"),
+    ] {
+        // Keep only the header: x86-specific machine facts would invalidate
+        // the wrong-ISA archive before it reached live target binding.
+        let mut wrong = Index { header: placed.header.clone(), ..Index::default() };
+        wrong.header.semantic_contract.sha1 = sha1;
+        wrong.header.semantic_contract.isa = isa.into();
+        let path = dir.join(name);
+        wrong.write(File::create(&path).expect("mismatched index")).expect("write index");
+        let rejected = eval_elf::invoke(&["mcp", "--elf", elf, "--index", path_text(&path), "--allow-live-runtime"]);
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success() && stderr.contains("runtime index does not match the ELF image or architecture"),
+            "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn overlay_tools_are_opt_in_image_bound_and_reflect_updates_live() {
+    let dir = TempDir::new();
+    let elf = dir.join("presentation.elf");
+    let archive = dir.join("presentation.index");
+    let sidecar = dir.join("overlay.json");
+    let (elf, archive, sidecar) = (path_text(&elf), path_text(&archive), path_text(&sidecar));
+    fs::write(elf, eval_elf::image()).expect("write fixture");
+    eval_elf::build_index(elf, archive);
+    let bytes = fs::read(archive).expect("index bytes");
+    let annotate = json!({"kind":"function","target":"decrypt","name":"decoded_name","param_names":{"rdi":"encoded"}});
+    let writes = ["annotate_symbol", "define_struct", "add_site_note"];
+    let mut unbound = Client::start(&["--index", archive]);
+    let listed = unbound.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    assert!(tools.iter().any(|tool| tool["name"] == "decompile_pseudo"));
+    for name in writes {
+        assert!(!tools.iter().any(|tool| tool["name"] == name));
+        assert_eq!(unbound.request("tools/call", json!({"name":name,"arguments":annotate}))["error"]["code"], -32602);
+    }
+    let hidden = unbound.tool("decompile_pseudo", json!({"target":"decrypt"}), true);
+    assert!(output(&hidden).contains("no guest image was bound at MCP startup"));
+    unbound.finish();
+    let no_overlay = eval_elf::invoke(&["mcp", "--elf", elf, "--writable-overlay"]);
+    assert!(!no_overlay.status.success());
+
+    let mut client = Client::start(&["--elf", elf, "--index", archive, "--overlay", sidecar, "--writable-overlay"]);
+    for name in writes {
+        let listed = client.request("tools/list", json!({}));
+        assert!(listed["result"]["tools"].as_array().expect("tools").iter().any(|tool| tool["name"] == name));
+    }
+    let before = client.tool("decompile_pseudo", json!({"target":"decrypt"}), false);
+    assert!(output(&before).contains("fn decrypt("));
+    fs::remove_file(elf).expect("remove original image after startup");
+    client.tool("annotate_symbol", annotate.clone(), false);
+    client.tool("define_struct", json!({"name":"Example","size":8,
+        "fields":[{"offset":4,"width":32,"name":"payload"},{"offset":0,"width":32,"name":"kind"}]}), false);
+    client.tool("add_site_note", json!({"function":"decoded_name","pc":"0x4010c0","decoded_string":"café"}), false);
+    assert!(output(&client.tool("find_symbols", json!({"pattern":"decoded_name"}), false)).contains("decrypt"));
+    let listing = client.tool("decompile_pseudo", json!({"target":"decoded_name","strict":true}), false);
+    for needle in ["fn decoded_name(", "encoded", "café", "struct Example", "payload"] {
+        assert!(output(&listing).contains(needle), "{listing}");
+    }
+    client.tool("annotate_symbol", json!({"kind":"function","target":"read_frame","name":"decrypt_suffix"}), false);
+    let exact = client.tool("decompile_pseudo", json!({"target":"decrypt"}), false);
+    assert!(output(&exact).contains("fn decoded_name("), "{exact}");
+    client.tool("annotate_symbol", json!({"kind":"function","target":"read_frame","name":"decrypt"}), false);
+    let ambiguous = client.tool("decompile_pseudo", json!({"target":"decrypt"}), true);
+    assert!(output(&ambiguous).contains("ambiguous function"), "{ambiguous}");
+    client.tool("add_site_note", json!({"function":"decoded_name","pc":"0x4010c0","decoded_string":"café\u{1b}[2J\u{7}\u{85}*/"}), false);
+    let safe = client.tool("decompile_pseudo", json!({"target":"decoded_name"}), false);
+    assert!(!output(&safe).contains(['\u{1b}', '\u{7}', '\u{85}']), "{safe}");
+    assert!(output(&safe).contains(r"café\u{1b}[2J\u{7}\u{85}* /"), "{safe}");
+    client.tool("annotate_symbol", json!({"kind":"function","target":"read_frame","name":"0x4010c0","param_types":{"rdi":"Example"}}), false);
+    let numeric = client.tool("decompile_pseudo", json!({"target":"0x4010c0"}), false);
+    assert!(output(&numeric).contains("fn decoded_name("), "{numeric}");
+    let field = client.tool("decompile_pseudo", json!({"target":"read_frame"}), false);
+    assert!(output(&field).contains("->kind"), "{field}");
+    client.tool("annotate_symbol", json!({"kind":"function","target":"read_frame","name":"f() { injected(); } */"}), false);
+    let quoted = client.tool("decompile_pseudo", json!({"target":"read_frame"}), false);
+    assert!(output(&quoted).contains("fn \"f() { injected(); } * /\"("), "{quoted}");
+    let accepted = fs::read(sidecar).expect("published overlay");
+    let note = json!({"function":"decoded_name","pc":"0x4010c0","comment":null});
+    for (name, arguments) in [
+        ("annotate_symbol", json!({"kind":"global","target":"0x403000","name":"x","path":sidecar})),
+        ("define_struct", json!({"name":"Example","fields":[{"offset":0,"width":32,"name":"x","comment":null}]})),
+        ("add_site_note", note),
+        ("decompile_pseudo", json!({"target":"decoded_name","elf":elf})),
+        ("decompile_pseudo", json!({"target":"decoded_name","strict":null})),
+    ] {
+        assert_eq!(client.request("tools/call", json!({"name":name,"arguments":arguments}))["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read(sidecar).expect("unchanged overlay"), accepted);
+    assert_eq!(fs::read(archive).expect("unchanged index"), bytes);
+    client.finish();
+
+    let mut readonly = Client::start(&["--index", archive, "--overlay", sidecar]);
+    assert!(output(&readonly.tool("find_symbols", json!({"pattern":"decoded_name"}), false)).contains("[overlay:agent]"));
+    assert_eq!(readonly.request("tools/call", json!({"name":"annotate_symbol","arguments":annotate}))["error"]["code"], -32602);
+    readonly.finish();
+}
+
+#[test]
+fn mcp_new_overlay_rejects_reopening_at_another_load_base() {
+    let dir = TempDir::new();
+    let elf = dir.join("fixture.elf");
+    let overlay = dir.join("overlay.json");
+    let mut image = eval_elf::image();
+    image[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    fs::write(&elf, image).expect("write PIE fixture");
+    let (elf, overlay) = (path_text(&elf), path_text(&overlay));
+    let mut client = Client::start(&["--elf", elf, "--base", "0x100000", "--overlay", overlay, "--writable-overlay"]);
+    client.tool("annotate_symbol", json!({"kind":"global","target":"0x503000","name":"data"}), false);
+    client.finish();
+
+    for (base, success) in [("0x100000", true), ("0x200000", false)] {
+        let reopen = eval_elf::invoke(&["mcp", "--elf", elf, "--base", base, "--overlay", overlay, "--writable-overlay"]);
+        let stderr = String::from_utf8_lossy(&reopen.stderr);
+        assert_eq!(reopen.status.success(), success, "{stderr}");
+        if !success { assert!(stderr.contains("overlay image_base mismatch"), "{stderr}"); }
+    }
+}
+
+#[test]
+fn mcp_new_index_only_overlay_rejects_reopening_at_another_load_base() {
+    let dir = TempDir::new();
+    let index = dir.join("original.index");
+    let rebased = dir.join("rebased.index");
+    let overlay = dir.join("overlay.json");
+    for (path, base) in [(&index, "0x100000"), (&rebased, "0x200000")] {
+        let snapshot = ir_index::Index {
+            header: ir_index::Header {
+                semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "x86", "win64", ir_index::ImagePlacement::Pe32Plus {
+                    load_base: u64::from_str_radix(base.trim_start_matches("0x"), 16).expect("fixture base"),
+                    loader: ir_index::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+                }),
+                contracts: vec![format!("Windows x86-64 PE32+ at base {base}: fixture")],
+            },
+            ..Default::default()
+        };
+        snapshot.write(fs::File::create(path).expect("index")).expect("write index");
+    }
+    let overlay = path_text(&overlay);
+    let mut client = Client::start(&["--index", path_text(&index), "--overlay", overlay, "--writable-overlay"]);
+    client.tool("annotate_symbol", json!({"kind":"global","target":"0x101000","name":"data"}), false);
+    client.finish();
+
+    for (index, success) in [(&index, true), (&rebased, false)] {
+        let reopen = eval_elf::invoke(&["mcp", "--index", path_text(index), "--overlay", overlay, "--writable-overlay"]);
+        let stderr = String::from_utf8_lossy(&reopen.stderr);
+        assert_eq!(reopen.status.success(), success, "{stderr}");
+        if !success { assert!(stderr.contains("overlay image_base mismatch"), "{stderr}"); }
+    }
+}
+
+#[test]
+fn evaluated_annotations_round_trip_without_becoming_proof_premises() {
+    use ir_index::overlay::{HypothesisEntry, HypothesisStatus, Overlay, OverlayProvenance};
+
+    let dir = TempDir::new();
+    let elf = dir.join("round-trip.elf");
+    let archive = dir.join("round-trip.index");
+    let sidecar = dir.join("overlay.json");
+    let hypotheses = dir.join("hypotheses.json");
+    let (elf, archive, sidecar) = (path_text(&elf), path_text(&archive), path_text(&sidecar));
+    fs::write(elf, eval_elf::image()).expect("write fixture");
+    eval_elf::build_index(elf, archive);
+    let run = |args: &[&str]| {
+        let output = eval_elf::invoke(args);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).expect("CLI UTF-8 output")
+    };
+    run(&["overlay", "init", "--output", sidecar, "--elf", elf]);
+    run(&["eval", "--elf", elf, "--entry", "decrypt", "--reg", "rdi=0x402000", "--reg", "rsi=6",
+        "--reg", "rdx=0x5a", "--buf", "rcx=6", "--write-overlay", sidecar]);
+    run(&["eval", "--elf", elf, "--index", archive, "--eval-call-sites", "decrypt", "--max-sites", "2",
+        "--write-overlay", sidecar]);
+    let result = run(&["query", archive, "--overlay", sidecar, "--function", "decrypt"]);
+    assert!(result.contains("[overlay:evaluated-constant]") && result.contains("Alpha"), "{result}");
+    assert!(run(&["query", archive, "--overlay", sidecar, "--call-sites", "decrypt"]).contains("second!"));
+    let listing = run(&["inspect", "--elf", elf, "--symbol", "decrypt", "--overlay", sidecar, "--format", "pseudo"]);
+    assert!(listing.contains("fn decrypt(") && listing.contains("Alpha"), "{listing}");
+    let brief = run(&["inspect", "--elf", elf, "--symbol", "decrypt", "--overlay", sidecar, "--format", "brief"]);
+    assert!(brief.contains("[overlay:evaluated-constant]") && brief.contains("Alpha"));
+
+    let c_header = dir.join("layout.h");
+    fs::write(&c_header, "struct Face { unsigned tag; uint8_t bytes[12]; };\n")
+        .expect("write synthetic header");
+    run(&["overlay", "import-c", "--header", path_text(&c_header), "--overlay", sidecar]);
+    let layout = run(&["query", archive, "--overlay", sidecar, "--global-struct", "Face"]);
+    assert!(layout.contains("struct Face [overlay:analyst]") && layout.contains("bv96 bytes"));
+    assert!(!run(&["query", archive, "--overlay", sidecar, "--global-struct", "0xface"]).contains("struct Face"));
+
+    let other = dir.join("other.json");
+    Overlay::new(&"0".repeat(40)).expect("other digest").write_atomic(&other).expect("other overlay");
+    let wrong = eval_elf::invoke(&["query", archive, "--overlay", path_text(&other), "--function", "decrypt"]);
+    assert!(!wrong.status.success() && String::from_utf8_lossy(&wrong.stderr).contains("image_sha1 mismatch"));
+    assert!(run(&["query", archive, "--overlay", path_text(&other), "--allow-sha1-mismatch", "--function", "decrypt"])
+        .contains("Function decrypt"));
+
+    let plain = run(&["inspect", "--elf", elf, "--symbol", "first_caller", "--root-only", "--index", archive,
+        "--format", "pseudo", "--pseudo-strict"]);
+    assert!(plain.contains("fn first_caller(") && plain.contains("indexed callees") && !plain.contains("fn decrypt("), "{plain}");
+    assert!(plain.contains("Image contract:") && plain.contains("frame=AbiPrivateLocals")
+        && plain.contains("recorded effect flags") && plain.contains("must-write before read"));
+    assert_eq!(plain, run(&["inspect", "--elf", elf, "--symbol", "first_caller", "--root-only", "--query-index", archive,
+        "--format", "pseudo", "--pseudo-strict"]));
+    let formatted = run(&["inspect", "--elf", elf, "--symbol", "first_caller", "--root-only", "--index", archive, "--format", "pseudo"]);
+    assert_ne!(formatted, plain, "--pseudo-strict must retain L1 statements the default listing rewrites");
+
+    let overlay = Overlay::read(Path::new(sidecar)).expect("evaluated overlay");
+    let mut overlay = Overlay::new(&overlay.image_sha1).expect("image digest");
+    overlay.hypotheses.push(HypothesisEntry {
+        id: "fake-effects".into(), entry: "0x401000".into(), kind: "effects".into(),
+        entry_mode_unknown: false,
+        claim: json!({"unknown_call":false,"must_return":true}), status: HypothesisStatus::DeclaredContract,
+        provenance: OverlayProvenance::Analyst, notes: None,
+    });
+    overlay.write_atomic(&hypotheses).expect("publish hypotheses");
+    assert_eq!(plain, run(&["inspect", "--elf", elf, "--symbol", "first_caller", "--root-only", "--index", archive,
+        "--format", "pseudo", "--pseudo-strict", "--overlay", path_text(&hypotheses)]));
+}
+
+#[test]
+fn n64_mcp_writes_sign_extended_function_global_and_site_keys() {
+    let dir = TempDir::new();
+    let rom = dir.join("boot.z64");
+    let path = dir.join("overlay.json");
+    let mut image = vec![0; 0x1008];
+    for (offset, word) in [(0, 0x8037_1240u32), (8, 0x8000_4200), (0x1000, 0x03e0_0008)] {
+        image[offset..offset+4].copy_from_slice(&word.to_be_bytes());
+    }
+    fs::write(&rom, image).expect("N64 fixture");
+    let mut client = Client::start(&["--n64", path_text(&rom), "--overlay", path_text(&path), "--writable-overlay"]);
+    let bad = client.request("tools/call", json!({"name":"annotate_symbol","arguments":{
+        "kind":"function","target":"0x80004200/ctx2","name":"bootstrap"}}));
+    assert_eq!(bad["error"]["code"], -32602);
+    client.tool("annotate_symbol", json!({"kind":"function","target":"0x80004200/ctx0","name":"bootstrap"}), false);
+    client.tool("annotate_symbol", json!({"kind":"global","target":"0x80004204","name":"constant"}), false);
+    client.tool("add_site_note", json!({"function":"bootstrap","pc":"0x80004204/ctx0","comment":"delay slot"}), false);
+    client.finish();
+    let overlay = ir_index::overlay::Overlay::read(&path).expect("published overlay");
+    assert_eq!(overlay.functions["0xffffffff80004200"].name.as_deref(), Some("bootstrap"));
+    assert_eq!(overlay.globals["0xffffffff80004204"].name.as_deref(), Some("constant"));
+    assert_eq!(overlay.site_notes["0xffffffff80004200@0xffffffff80004204"].comment.as_deref(), Some("delay slot"));
+}
+
+#[test]
+fn mips_numeric_annotations_use_indexed_contexts_and_reject_ambiguity() {
+    use ir_index::{FunctionSummary, Header, Index};
+    use ir_analysis::Pc;
+    let dir = TempDir::new();
+    let index = dir.join("context.index");
+    let path = dir.join("overlay.json");
+    let snapshot = Index {
+        header: Header { semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "mips", "o32", Default::default()),
+            ..Default::default() },
+        functions: [(1, 0xffff_ffff_8000_4200), (0, 0xffff_ffff_8000_4210), (1, 0xffff_ffff_8000_4210)]
+            .into_iter().map(|(ctx, addr)| FunctionSummary { entry: Pc(ctx, addr), ..Default::default() }).collect(),
+        ..Default::default()
+    };
+    snapshot.write(fs::File::create(&index).expect("index")).expect("write index");
+    let mut client = Client::start(&["--index", path_text(&index), "--overlay", path_text(&path), "--writable-overlay"]);
+    client.tool("annotate_symbol", json!({"kind":"function","target":"0x80004200","name":"unique_context"}), false);
+    client.tool("add_site_note", json!({"function":"unique_context","pc":"0x80004204","comment":"inherited"}), false);
+    client.tool("add_site_note", json!({"function":"unique_context","pc":"0x80004208/ctx2","comment":"explicit"}), false);
+    let ambiguous = client.request("tools/call", json!({"name":"annotate_symbol","arguments":{
+        "kind":"function","target":"0x80004210","name":"ambiguous_context"}}));
+    assert!(ambiguous["error"]["message"].as_str().is_some_and(|text| text.contains("ambiguous")), "{ambiguous}");
+    client.finish();
+    let overlay = ir_index::overlay::Overlay::read(&path).expect("published overlay");
+    assert_eq!(overlay.functions["0xffffffff80004200/ctx1"].name.as_deref(), Some("unique_context"));
+    assert_eq!(overlay.site_notes["0xffffffff80004200/ctx1@0xffffffff80004204/ctx1"].comment.as_deref(), Some("inherited"));
+    assert_eq!(overlay.site_notes["0xffffffff80004200/ctx1@0xffffffff80004208/ctx2"].comment.as_deref(), Some("explicit"));
+}

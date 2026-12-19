@@ -63,7 +63,10 @@ struct Specialize {
 }
 
 
-fn inspect_options(name: &str, mut arguments: Value) -> Result<(String, InspectOptions), InvalidParams> {
+#[derive(Clone, Copy)]
+pub(super) enum Kind { Decompile, Export, Slice, Specialize }
+
+fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectOptions), InvalidParams> {
     fn take<T: DeserializeOwned>(args: &mut serde_json::Map<String, Value>, key: &str) -> Result<Option<T>, InvalidParams> {
         args.remove(key).map(serde_json::from_value).transpose().map_err(|e| invalid(format!("{key}: {e}")))
     }
@@ -72,12 +75,12 @@ fn inspect_options(name: &str, mut arguments: Value) -> Result<(String, InspectO
     let root_only = take::<bool>(args, "root_only")?;
     let assume_default_mxcsr = take(args, "assume_default_mxcsr")?.unwrap_or(false);
     let assume_aligned_loads = take(args, "assume_aligned_loads")?.unwrap_or(false);
-    let (view, mem2reg) = if name == "specialize_function" { (None, false) } else {
+    let (view, mem2reg) = if matches!(kind, Kind::Specialize) { (None, false) } else {
         let view = take::<String>(args, "view")?;
         (view.as_deref().map(View::parse).transpose().map_err(invalid)?, take(args, "mem2reg")?.unwrap_or(false))
     };
-    let (target, mut options) = match name {
-        "decompile_pseudo" => {
+    let (target, mut options) = match kind {
+        Kind::Decompile => {
             let Decompile { target, strict, verbose, smt_prune } = parse(arguments)?;
             if strict && smt_prune { return Err(invalid("smt_prune cannot be combined with strict")); }
             let mut options = InspectOptions::bound(InspectFormat::Pseudo, assume_default_mxcsr, assume_aligned_loads);
@@ -86,11 +89,11 @@ fn inspect_options(name: &str, mut arguments: Value) -> Result<(String, InspectO
             options.smt_prune = smt_prune;
             (target, options)
         }
-        "export_ir" => {
+        Kind::Export => {
             let FunctionTarget { target } = parse(arguments)?;
             (target, InspectOptions::bound(InspectFormat::IrJson, assume_default_mxcsr, assume_aligned_loads))
         }
-        "slice_function" => {
+        Kind::Slice => {
             let Slice { target, direction, seed, format, strict_flat_memory, full_memory } = parse(arguments)?;
             selector(&seed)?;
             if mem2reg && (strict_flat_memory || full_memory) {
@@ -104,7 +107,7 @@ fn inspect_options(name: &str, mut arguments: Value) -> Result<(String, InspectO
             options.direction_slice = Some(query);
             (target, options)
         }
-        "specialize_function" => {
+        Kind::Specialize => {
             let Specialize { target, regs, format, include_initial_data, verbose, strict, closed_image,
                 inline_leaves, saturate, probe, smt_prune } = parse(arguments)?;
             if strict && (!matches!(format, IrFormat::Pseudo) || smt_prune) {
@@ -132,7 +135,6 @@ fn inspect_options(name: &str, mut arguments: Value) -> Result<(String, InspectO
             }
             (target, options)
         }
-        _ => unreachable!("statically dispatched inspection tool"),
     };
     if let Some(max) = max_functions {
         if !(1..=options.limits.max_functions).contains(&max) {
@@ -146,36 +148,29 @@ fn inspect_options(name: &str, mut arguments: Value) -> Result<(String, InspectO
     Ok((function_target(target)?, options))
 }
 
-
-pub(super) fn run(name: &str, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let ToolContext { active, bound, project, overlay, trace, out, .. } = context;
-    let image = bound.map(|bound| bound.image);
-    Ok(match name {
-        "decompile_pseudo" | "export_ir" | "slice_function" | "specialize_function" => {
-            let (target, options) = inspect_options(name, arguments)?;
-            image.ok_or_else(|| "no guest image was bound at MCP startup".into()).and_then(|image| {
-                let proved = project.map(|(_, proved)| proved.as_ref()).transpose().map_err(Clone::clone)?;
-                let mut resources = inspection::Resources {
-                    index: None, project: project.map(|(project, _)| *project), proved,
-                    overlay: overlay.value.as_ref(), trace: *trace,
-                };
-                let mut session = None;
-                if let Some(active) = active {
-                    image.check_index(active.session.header())?;
-                    if !options.directional_or_specialized() {
-                        if active.callees.is_none() {
-                            let snapshot = active.session.report_snapshot()?;
-                            let header = &snapshot.header;
-                            active.callees = Some(ir_report::brief::CalleeIndex::from_snapshot(
-                                snapshot, image.digest(), &header.semantic_contract.isa, &header.semantic_contract.abi)?);
-                        }
-                        resources.index = active.callees.as_ref();
-                    }
-                    session = Some(&mut active.session);
+pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let ToolContext { active, bound, project, overlay, trace, out, spec, .. } = context;
+    let (target, options) = inspect_options(kind, arguments)?;
+    Ok(spec.target(bound.map(|bound| bound.image)).map_err(str::to_owned).and_then(|image| {
+        let proved = project.map(|(_, proved)| proved.as_ref()).transpose().map_err(Clone::clone)?;
+        let mut resources = inspection::Resources {
+            index: None, project: project.map(|(project, _)| *project), proved,
+            overlay: overlay.value.as_ref(), trace: *trace,
+        };
+        let mut session = None;
+        if let Some(active) = active {
+            image.check_index(active.session.header())?;
+            if !options.directional_or_specialized() {
+                if active.callees.is_none() {
+                    let snapshot = active.session.report_snapshot()?;
+                    let header = &snapshot.header;
+                    active.callees = Some(ir_report::brief::CalleeIndex::from_snapshot(
+                        snapshot, image.digest(), &header.semantic_contract.isa, &header.semantic_contract.abi)?);
                 }
-                inspection::render(out, image, session, &target, options, resources)
-            })
+                resources.index = active.callees.as_ref();
+            }
+            session = Some(&mut active.session);
         }
-        _ => unreachable!("statically dispatched tool"),
-    })
+        inspection::render(out, image, session, &target, options, resources)
+    }))
 }

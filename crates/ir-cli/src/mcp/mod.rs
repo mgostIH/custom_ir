@@ -12,6 +12,8 @@ use crate::format::IrFormat;
 use crate::image_bytes;
 use crate::opt;
 
+use registry::{Metadata, Options, StartupCapabilities, ToolSpec};
+
 
 mod audit;
 mod check;
@@ -21,6 +23,7 @@ mod inspect;
 mod learn;
 mod overlay;
 mod query;
+mod registry;
 mod runtime;
 mod schema;
 mod standalone;
@@ -230,7 +233,9 @@ fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'
         },
         "ping" | "tools/list" if !params.is_object() => Err(invalid("params must be an object")),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(schema::tools(overlay.writable(), active.is_some(), live.is_some())),
+        "tools/list" => Ok(schema::tools(&StartupCapabilities {
+            indexed: active.is_some(), targeted: bound.is_some(), writable: overlay.writable(), live: live.is_some(),
+        })),
         "tools/call" => call(params, active, bound, project, overlay, trace, live, cap),
         _ => Err((-32601, "Method not found".into())),
     };
@@ -292,15 +297,6 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T, InvalidParams> {
     serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
 }
 
-fn has_index_metadata(name: &str) -> bool {
-    !matches!(name, "read_image_bytes" | "opt_ir" | "eval_ir" | "learn_machine" | "compare_functions")
-}
-
-fn grouped_options(name: &str) -> bool {
-    matches!(name, "check_assert" | "check_reach" | "check_bounds" | "check_depends_on" | "challenge_observation"
-        | "explain_why" | "decompile_pseudo" | "export_ir" | "specialize_function" | "slice_function" | "opt_ir" | "eval_ir")
-}
-
 fn option_field(key: &str) -> bool {
     !matches!(key, "target" | "selector" | "ir" | "query" | "kind" | "site" | "value" | "observation"
         | "direction" | "seed" | "include_contracts" | "options")
@@ -308,9 +304,9 @@ fn option_field(key: &str) -> bool {
 
 // Keep subjects/selectors outside options. The original deny_unknown_fields
 // deserializers still validate every option and enforce the same sandbox caps.
-fn normalize_options(name: &str, arguments: &mut Value) -> Result<(), InvalidParams> {
+fn normalize_options(options: Options, arguments: &mut Value) -> Result<(), InvalidParams> {
     let Some(args) = arguments.as_object_mut() else { return Ok(()); };
-    if name == "compare_functions" {
+    if options == Options::Comparison {
         let mut options = match args.remove("options") {
             None => serde_json::Map::new(),
             Some(Value::Object(fields)) => fields,
@@ -324,7 +320,7 @@ fn normalize_options(name: &str, arguments: &mut Value) -> Result<(), InvalidPar
             if options.insert(key, value).is_some() { return Err(invalid("duplicate comparison option")); }
         }
         args.insert("options".into(), Value::Object(options));
-    } else if grouped_options(name) && let Some(options) = args.remove("options") {
+    } else if options == Options::Grouped && let Some(options) = args.remove("options") {
         let Value::Object(fields) = options else { return Err(invalid("options must be an object")); };
         for (key, value) in fields {
             if !option_field(&key) || args.insert(key, value).is_some() {
@@ -340,11 +336,13 @@ fn normalize_options(name: &str, arguments: &mut Value) -> Result<(), InvalidPar
 type ToolResult = Result<Result<(), String>, InvalidParams>;
 
 struct ToolContext<'a, 'guest, 'elf> {
+    spec: &'static ToolSpec,
     active: &'a mut Option<Active>,
     bound: Option<&'a BoundImage<'guest, 'elf>>,
     project: Option<&'a (&'a Project, Result<ProvedBodies, String>)>,
     overlay: &'a mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'a>>,
+    live: Option<crate::runtime::LiveImage<'a>>,
     cap: usize,
     out: Bounded,
     query_error: bool,
@@ -357,37 +355,17 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let ToolCall { name, mut arguments, .. } = parse(params)?;
-    normalize_options(&name, &mut arguments)?;
-    let index_metadata = has_index_metadata(&name);
+    let spec = registry::specs().iter().find(|spec| spec.name == name);
+    normalize_options(spec.map_or(Options::Flat, |spec| spec.options), &mut arguments)?;
+    let index_metadata = spec.is_none_or(|spec| spec.metadata != Metadata::None);
     let include_contracts = index_metadata && arguments.as_object_mut()
         .and_then(|args| args.remove("include_contracts"))
         .map(|value| value.as_bool().ok_or_else(|| invalid("include_contracts must be a boolean")))
         .transpose()?.unwrap_or(false);
-    let mut context = ToolContext { active, bound, project, overlay, trace, cap, out: Bounded::new(cap),
+    let spec = spec.ok_or_else(|| invalid("unknown tool"))?;
+    let mut context = ToolContext { spec, active, bound, project, overlay, trace, live, cap, out: Bounded::new(cap),
         query_error: false, index_metadata };
-    let result = match name.as_str() {
-        "trace_diff" | "trace_audit" | "audit" => audit::run(&name, arguments, &mut context)?,
-        "find_symbols" | "query_function" | "query_call_sites" | "index_stats" | "query_field_accesses"
-        | "query_field_deps" | "query_layout" | "query_touches" | "open_breakdown" | "query_index" | "index_scorecard" =>
-            query::run(&name, arguments, &mut context)?,
-        "read_image_bytes" | "eval_function" | "eval_snapshot" | "eval_call_sites" =>
-            evaluate::run(&name, arguments, &mut context)?,
-        "check_reach" | "check_bounds" | "check_assert" | "check_depends_on" =>
-            check::run(&name, arguments, &mut context)?,
-        "challenge_observation" | "explain_why" => explain::run(&name, arguments, &mut context)?,
-        "decompile_pseudo" | "export_ir" | "slice_function" | "specialize_function" =>
-            inspect::run(&name, arguments, &mut context)?,
-        "compare_functions" | "opt_ir" | "eval_ir" => standalone::run(&name, arguments, &mut context)?,
-        "scaffold_machine" | "learn_machine" => learn::run(&name, arguments, &mut context)?,
-        "runtime_plan_probes" | "runtime_probe" | "runtime_diff_exec" | "runtime_diverge" =>
-            runtime::run(&name, arguments, &mut context, live)?,
-        "annotate_symbol" | "define_struct" | "add_site_note" => {
-            let image = context.bound.map(|bound| bound.image);
-            context.overlay.write(&name, arguments, context.active.as_mut().map(|active| &mut active.session), image)?;
-            writeln!(context.out, "overlay updated").map_err(|e| e.to_string())
-        }
-        _ => return Err(invalid("unknown tool")),
-    };
+    let result = spec.invoke(arguments, &mut context)?;
     let ToolContext { active, mut out, query_error, index_metadata, .. } = context;
     let is_error = query_error || result.is_err();
     if let Err(message) = result {
@@ -395,7 +373,7 @@ fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_
         out.extend(message.as_bytes());
     }
     let metadata = active.as_ref().filter(|_| index_metadata).map(|active|
-        active.metadata(include_contracts || name == "index_stats"));
+        active.metadata(include_contracts || spec.metadata == Metadata::Full));
     let output = out.text();
     let text = serde_json::to_string(&ToolOutput {
         metadata, output, truncated: output.len() < out.original_bytes, original_bytes: out.original_bytes,
@@ -408,10 +386,6 @@ pub(super) fn write_optimization(optimized: opt::OptOutput, out: &mut impl Write
     // A refutation already wrote its witness. Returning Err would discard it.
     *is_error = matches!(optimized.write(out, format)?, opt::Outcome::Refuted(_));
     Ok(())
-}
-
-fn with_active(active: &mut Option<Active>, f: impl FnOnce(&mut Active) -> Result<(), String>) -> Result<(), String> {
-    f(active.as_mut().ok_or("no active index; use --index at startup")?)
 }
 
 #[derive(Serialize)]
