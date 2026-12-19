@@ -4619,3 +4619,50 @@ Frozen Rust commit: `1562ba835387f3dc84e9668235d3d720d7708efe` (`cert_round.py` 
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Live Linux (`ir-linux-adapter`):** `dyn_medium` emitted `4` `ObjectMapped` entries (down from `7`); `diverge` neg (`No divergence`, 53 vs 53) and pos (`--seed 1` vs `--seed 2`: `0x40276c` `OscNode::step` vs `ClampNode::step`); `diff-exec` `Exact match` on `dyn_easy::process_packet`, `dyn_medium::_Z12as_auditableP4Node`, and `dyn_hard::chase_pure --chase-depth 12`.
 - **Live GBA (`ir-mgba-adapter` on Emerald):** `probe` (`18` events, `500000` steps) + `trace-audit` (`newly_witnessed_open=3`, `ambiguous=0`, `unmatched_site=0`, `discrepancies=0`); single-checkpoint `gMain` watch `diverge` neg (`No divergence within 300000 steps`) and pos (`None` vs `Start`: `Divergence [WriteDelta] at event #4 (1:0x80005fa (ReadKeys+0x16)) ep_a=Some(6) ep_b=Some(74)`); `diff-exec` `Random` `Exact match` (`20 regs, 328 B RAM, 13 live steps / 306 IR steps`); `ReadKeys` `StoppedAtBoundary (Live): StepLimit`.
+
+## 51 — Round 49
+
+Frozen Rust commit: `364a40f03f8bc3e122f2ccee7132102438b444bc` (both `cert_round.py` fast and `--full-serial` run vs rebuilt R48 `1562ba8`). Mode: full, `jobs = 12`, Schema V29 + QIDX v12 + IRPB v4, SM64 roots: `2300`.
+
+### Fast vs full-serial `cert_round.py`
+
+| Mode | B.1 mode | B.1 wall s | Total wall s | Speedup vs full-serial |
+| --- | --- | ---: | ---: | ---: |
+| Default fast | `j4==j12` giants, parallel waves | `369.811` | `957` (`15m56s`) | **`3.51×` B.1 / `1.96×` total** |
+| `--full-serial` | `j1==j12` all, serial | `1298.232` | `1880` (`31m20s`) | `1.00×` |
+
+### Full-serial B.1 / B.2 certification (`364a40f` vs R48 `1562ba8`)
+
+| Target | R48 → R49 j12 s (B.2) | Full-serial `j1` → `j12` s (B.1) | Warm s (Reused / Misses) | Bytes (SHA-256) | Open / Corroborated / Exhaustive / MachineReturn (Δ) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 0.010 → 0.009 | 0.021 → 0.010 | 0.007 (22 / 0) | 6,670 (`686bb210af24`) | 2 / 1 / 2 / 27 (0 Δ) |
+| `c_sys_medium` | 0.013 → 0.014 | 0.029 → 0.014 | 0.010 (29 / 0) | 8,002 (`f29fab6708eb`) | 3 / 9 / 0 / 23 (0 Δ) |
+| `c_sys_hard` | 0.011 → 0.010 | 0.022 → 0.011 | 0.007 (18 / 0) | 7,127 (`5e2f8d0cc6ca`) | 5 / 2 / 0 / 24 (0 Δ) |
+| `cpp_hard` | 0.069 → 0.068 | 0.194 → 0.078 | 0.039 (100 / 0) | 26,491 (`6e03971ea387`) | 9 / 39 / 0 / 60 (0 Δ) |
+| `abi_hard` | 0.013 → 0.012 | 0.025 → 0.014 | 0.007 (25 / 0) | 7,159 (`2e8b0b9ef476`) | 3 / 1 / 0 / 22 (0 Δ) |
+| `obf_easy` | 0.018 → 0.018 | 0.027 → 0.021 | 0.008 (22 / 0) | 6,652 (`e167bfad9832`) | 2 / 2 / 0 / 19 (0 Δ) |
+| `obf_medium` | 0.024 → 0.024 | 0.046 → 0.028 | 0.009 (23 / 0) | 6,470 (`93581f232f1a`) | 3 / 2 / 2 / 20 (0 Δ) |
+| `obf_hard` | 0.013 → 0.013 | 0.026 → 0.014 | 0.009 (21 / 0) | 6,825 (`614fda79d44d`) | 3 / 1 / 1 / 27 (0 Δ) |
+| `rust_hard` | 7.67 → 7.73 | 30.38 → 10.81 | 0.84 (577 / 0) | 351,151 (`1bb941df3149`) | 119 / 1,661 / 164 / 533 (0 Δ) |
+| `emerald` | 10.00 → 9.85 | 80.50 → 9.73 | 4.14 (15,903 / 0) | 7,312,083 (`87c67e6cfa00`) | 765 / 318 / 708 / 15,282 (0 Δ) |
+| `sm64-default` | 4.77 → 4.34 | 27.32 → 4.20 | 1.19 (2,300 / 0) | 1,101,725 (`ccc5ad35be8d`) | 319 / 0 / 0 / 2,174 (0 Δ) |
+| `zlib1.alone` | 1.59 → 1.67 | 5.86 → 1.45 | 0.29 (185 / 0) | 264,922 (`c19105a60959`) | 60 / 2 / 94 / 242 (0 Δ) |
+| `sqlite3.alone` | 15.88 → 15.88 | 67.51 → 15.69 | 1.80 (1,470 / 0) | 2,694,087 (`77c794076b19`) | 737 / 1,705 / 93 / 2,181 (0 Δ) |
+| `fmod.alone` | 24.71 → 23.72 | 200.41 → 23.54 | 3.47 (3,838 / 0) | 5,449,032 (`e0553903efdd`) | 1,475 / 442 / 442 / 3,797 (0 Δ) |
+| `libcocos2d.alone` | 4.15 → 4.19 | 24.01 → 4.11 | 3.14 (5,361 / 0) | 14,142,683 (`07d5a897eb4b`) | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.alone` | 0.43 → 0.43 | 1.90 → 0.42 | 0.35 (1,071 / 0) | 920,062 (`aa76b8fece8a`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `libcocos2d.linked` | 4.23 → 4.52 | 24.40 → 4.17 | 3.14 (5,361 / 0) | 14,105,874 (`c6d63b642166`) | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.linked` | 1.94 → 1.92 | 4.49 → 1.88 | 1.89 (1,071 / 0) | 625,085 (`942d8029c0d8`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked` | 45.73 → 45.52 | 332.34 → 44.20 | 14.71 (16,119 / 0) | 11,424,598 (`05e7b425ede2`) | 24,877 / 9,559 / 61,234 / 16,060 (0 Δ) |
+| `libExtensions.linked+optin` | 1.91 → 1.91 | 4.42 → 1.94 | 1.87 (1,071 / 0) | 625,225 (`8aa195ebb10a`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked+optin` | 47.56 → 45.03 | 326.31 → 45.35 | 14.67 (16,119 / 0) | 11,645,935 (`efabe69b36eb`) | 23,488 / 10,948 / 61,234 / 16,060 (0 Δ) |
+| `dyn_easy` | V29 `j1 == j12` | `cold == warm` (misses=0) | — | 8,332 (`2e6ddc2e4e40`) | Exact R48 bytes |
+| `dyn_medium` | V29 `j1 == j12` | `cold == warm` (misses=0) | — | 10,823 (`aa3304f5fbbf`) | Exact R48 bytes |
+| `dyn_hard` | V29 `j1 == j12` | `cold == warm` (misses=0) | — | 324,917 (`f7d399f2c116`) | Exact R48 bytes |
+| `dyn_medium.stripped` | V29 `j1 == j12` | `cold == warm` (misses=0) | — | 10,151 (`75df57275209`) | Exact R48 bytes |
+
+- **Exact parity:** All `21/21` baseline targets matched identically between `cert_fast`, `cert_full`, and rebuilt R48 `1562ba8`, plus `4/4` `dyn_*` matched R48; `0` warm misses, `0` soundness deltas (`Lost exhaustive = 0`, `Open → exhaustive = 0`, `Lost return PCs = 0`, `Lost returns = 0`).
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Live Linux (`ir-linux-adapter`):** `dyn_medium` `4` `ObjectMapped` entries, `trace-audit` (`matched_corroborated=16`, `newly_witnessed_open=5`, `ambiguous=0`, `unmatched_site=0`, `discrepancies=0`), `diverge` neg (`No divergence (53 events vs 53)`) and pos (`0x40276c` `OscNode::step` vs `ClampNode::step`), `diff-exec` `Exact match` on `dyn_easy::process_packet`, `dyn_medium::_Z12as_auditableP4Node --mem-span rdi+0:32`, and `dyn_hard::chase_pure --chase-depth 12`.
+- **Live GBA (`ir-mgba-adapter` on Emerald):** `--force-entry` `Random` (boot 200 & 199, `328 B`, `13` live / `306` IR steps) and `SeedRng` (boot 200, `--reg r0=0x1234`, `332 B`, `8` live / `56` IR steps) all `Exact match`; natural `Random` `Exact match` and `ReadKeys` stopped cleanly at `HostOp` (`1:0x80005e8 <ReadKeys+0x4>`); `probe` + `trace-audit` (`newly_witnessed_open=3`, `ambiguous=0`, `unmatched_site=0`, `discrepancies=0`); single-checkpoint `gMain` watch `diverge` neg (`No divergence within 600000 steps`) and pos (`Divergence [WriteDelta] at event #20 (1:0x80005fa (ReadKeys+0x16)) ep_a=Some(22) ep_b=Some(54)`).
+- **Causal census & budget-rescue ablation:** Full tables in [`docs/r49_open_census.md`](docs/r49_open_census.md) (`316` net rescued across `27,208` open sites = `1.16%`, `0` newly exhaustive; `no_block_target` = `5,133` on `GeometryDash.linked`).

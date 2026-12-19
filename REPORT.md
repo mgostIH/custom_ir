@@ -9,6 +9,47 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 49 freeze and live certification
+
+Frozen Rust commit on `master`: `364a40f03f8bc3e122f2ccee7132102438b444bc`
+(`"Round 49: Boundary::Interrupt & IRPB v4, mGBA irqh hooks, open-site causal census, determinism tests & fast cert"`).
+Release binaries built from `364a40f`:
+- `target/release/custom-ir`: `c32edd86f0d37e79a4f850780b57f2e15c440155523137cc9022ab6beb350069`
+- `target/release/ir-linux-adapter`: `21b3c26559ce3f2718c9e7b1c3e8f3c18ed8db791cee44f157b643f47dc4f418`
+- `target/release/ir-mgba-adapter`: `73562bcd92ac8894695137ddd4acc38b8915ccf1cf36ca8d1181c7d874710078`
+
+Sibling `../sat_solver` pin (`sat_solver.rev`):
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`,
+untouched). **Schema V29** (`CURRENT_SCHEMA_VERSION = 29`) and **QIDX v12**
+(`IRQIDX\x0c\0`) stayed strictly frozen (byte-identical to R48 `1562ba8` on all
+25 certified targets); **IRPB** bumped cleanly to **v4** (`VERSION = 4`, zero
+legacy shims, `README.md` updated to `IRPB\x04`). Zero new external Cargo
+crates (`--locked` throughout). Audited `unsafe_code`: `forbid` root; localized
+`#[allow(unsafe_code)]` strictly in `ir-cranelift/src/lib.rs`,
+`ir-linux-adapter/src/sys.rs`, and `ir-mgba-adapter/src/ffi.rs`.
+Net delta vs. R48 docs freeze (`101841d..364a40f`): `25 files changed, 1154 insertions(+), 141 deletions(-)` (`+1,013` net LOC).
+
+Verified non-PE/non-ROM evidence archive:
+`/home/dennis/.cache/custom_ir-round49-364a40f-evidence.tar.gz`
+(9,318,237 bytes; SHA-256
+`c3ee12317fc5912ed05e750f49623b9327edee6d572942e8115ab6ff08f70b9b`).
+Fresh extraction passed `sha256sum -c sha256sums.txt` (exit 0):
+37 files (15 non-PE `j1` V29 indexes — 11 baseline + `dyn_{easy,medium,hard,medium.stripped}.index` —
+`cert_fast_summary.{md,json}`, `cert_full_summary.{md,json}`,
+`merged_census.{md,json}`, `ablation_summary.json`,
+`emerald_rel_callbacks.trace.json`, `dyn_medium.trace.json`, all 12
+certification `.log`/`.txt` files under `logs/`, and `sha256sums.txt`; `0` PE
+files, ROMs, or ELF binaries).
+
+Summary of Round 49 outcomes (`101841d..364a40f`):
+- **Track 1 — Runtime boundary unification, mGBA `irqh` hooks, GBA `diff-exec` & renderer:** added `Boundary::Interrupt(TargetAddr)` (`ir-runtime/src/error.rs`), `BoundaryKind::Interrupt(TargetAddr)` (`diff_exec.rs`), and IRPB v4 tag `4` (`transport/protocol.rs`, `interrupt_boundary_round_trips_in_v4`); stopped Linux `RunUntil::Return` at `Boundary::Interrupt` on pending signal without invoking guest handlers (`ordinary_guest_signal_reaches_its_handler` still passes); hooked `cpu->irqh.{processEvents,swi16,swi32,hitIllegal}` in `mgba_shim.{h,c}` (`MGBA_STEP_IRQ`/`MGBA_STEP_SWI`, `suppress_swi`), routed IO writes in `mgba_shim_write_mem` through `orig_mem` with aligned `store32`/`store16`/`store8` (never dropped under watch hooks, preserving `REG_IF` write-1-to-clear atomicity), drained the C watch ring before interrupt stops, reported `after_loc` on `Stop.location`, widened `LinkRegister` return checks to accept `TransferKind::IndirectJump` (Thumb `pop {r0}; bx r0`), and replaced the hardcoded mGBA build path in `build.rs` with `CARGO_MANIFEST_DIR/../../../Github/mgba/build` (`MGBA_BUILD_DIR` override); wired `--force-entry` to clear `IME` (`0x0400_0208`) and default sentinel `LR = 0x1000_0000 | entry.context`; deleted duplicated `write_gba_diff` in favor of shared `render::write_diff_with`; added `thumb_pop_r0_bx_r0_counts_as_link_register_return` and `hardware_irq_during_return_stops_at_interrupt_boundary` (`6/6` `mgba_conformance`).
+- **Track 2 — Open-site causal census & budget-rescue ablations ([`docs/r49_open_census.md`](docs/r49_open_census.md), `tools/r49_open_census.py`):** added `QueryRejection` + `Query::diagnose_from_site` and opt-in multi-pass `FlowCensus` (`IR_FLOW_CENSUS_OUT`) in `flow.rs` with zero V29 delta (`Flow open == Open` on all 6 little-endian corpora, `0` per-fn cap drops). Uncovered `no_block_target` = `5,133` on `GeometryDash.linked` (`20.6%` of open sites). Controlled one-cap-at-a-time ablations in a detached R48 worktree (`101841d`) proved relaxing all 5 major caps by 2×–8× rescued only **`316` net sites out of `27,208` (`1.16%`)** and **`0` newly exhaustive** (`register_queue_8x`: `+304` net GD, `+1/-1` sqlite3; `site_work_8x`: `+12` GD; `member_tables_4x`, `operand_depth_4x`, `field_depth_2x`: `0` everywhere; `big_endian_query_only` on `sm64-default`: `0`). Clear Round 50 direction: do not tune budgets; focus on compositional callee non-clobber / vptr-preservation summaries and return-slot non-aliasing proofs (`pointer_store_before_load`, SM64 `unknown_borrower`).
+- **Track 3 — Determinism audit, tests & fast `cert_round.py`:** audited all 6 `std::thread::scope` sites (clean). Caught and fixed a real bug in `crates/ir-analysis/src/codeptr.rs` (`Evaluations::target` now checks `self.trampolines.get(&at)?` before debiting budget). Added `trampoline_evaluation_budget_boundaries_duplicate_and_distinct`, `ordered_map_matches_serial_at_chunk_thresholds`, and `synthetic_diamond_recursive_scc_and_failure_match_across_jobs_and_reuse` (`MAIN` admitted under `max_blocks_per_function: 5`, oversized 6-block member fails, `j1 == j4 == j12 == warm`, `reanalyzed_sccs == 1`, `unavailable == 1`). Added default fast mode to `tools/cert_round.py` (dependency-ordered parallel B.1 waves, `j4==j12` on giants, strictly serial B.2 timings) plus `--full-serial` (`test_cert_round.py` `7/7`).
+- **Blind `sol-max` review (`openai-codex/gpt-6.2-sol`, `thinking="max"`):** `0` P0s; all `12` verified P1/P2 findings and `3` minor notes fixed before freezing `364a40f`.
+- **Quiet-host certification & live checks:** `check_solver_pin.sh` exit `0`; `check_workspace_policy.py` PASS (`43/43`); `clippy --locked --workspace --all-targets -- -D warnings` `0` errors / `0` workspace warnings; `fast_gate.sh` PASS; workspace tests **`3,217 passed, 0 failed, 34 ignored`** (`+7` vs R48, `logs/workspace_tests.log`); `ir-lean -- --ignored` `17/17` (`0` escapes); `arch-x86 native_differential -- --ignored` `1/1` (`3.32s`); `ir-fuzz` release (`256`, `0xdee95eed`) `46/46` (`2` z3-ignored, `9.37s`); 3-seed `codeptr`/`slot_join` `225/225 × 3` (`0.45s` each); `emerald_receipt` debug `3/3` (`25.07s`) and release `3/3` (`4.01s`); `x86_benchmarks` `3/3` (`0.31s`); `real_emerald_regions` `1/1` (`0.34s`); `damage_alignment` `1/1` (`1.23s`); `ir-cli --test mcp` release `113/113` (`0.54s`); Python suites (`contracts/runtime` `10/10`, `test_cert_round.py` `7/7`, `test_pseudo_scorecard.py` `7/7`, `test_workspace_policy.py` `43/43`, `tools/trace` `17/17`). Both `cert_round.py` **fast** (`957s`, B.1 wall `369.811s`, `logs/cert_round_fast.log`) and **`--full-serial`** (`1880s`, B.1 wall `1298.232s`, `logs/cert_round_full.log`) passed `21/21` baseline targets, plus `4/4` `dyn_*` (`logs/dyn_cert.log`): `j1 == j4 == j12`, `cold == warm` (`0` misses), **exact same V29 bytes & SHA-256 as R48 `1562ba8` on all 25 targets**, `0` soundness deltas, `4/4` `trace-audit` v2 (`0` ambiguous, `0` discrepancies).
+- **Live RE checks (`logs/live_re.log`):** Linux `dyn_medium` emitted `4` `ObjectMapped` entries, `trace-audit` (`matched_corroborated=16 newly_witnessed_open=5 ambiguous=0 unmatched_site=0 discrepancies=0`), `diverge` neg (`No divergence (53 events vs 53)`) and pos (`0x40276c` `OscNode::step` vs `ClampNode::step`), `diff-exec` `Exact match` on `dyn_easy::process_packet`, `dyn_medium::_Z12as_auditableP4Node --mem-span rdi+0:32`, and `dyn_hard::chase_pure --chase-depth 12`. Emerald release: `--force-entry` `Random` (boot 200 & 199, `328 B`, `13` live / `306` IR steps) and `SeedRng` (boot 200, `--reg r0=0x1234`, `332 B`, `8` live / `56` IR steps) all `Exact match`; natural `Random` `Exact match` and `ReadKeys` stopped cleanly at `HostOp` (`1:0x80005e8 <ReadKeys+0x4>`); `probe` + `trace-audit` (`newly_witnessed_open=3 ambiguous=0 unmatched_site=0 discrepancies=0`); single-checkpoint `gMain` watch `diverge` neg (`No divergence within 600000 steps`) and pos (`Divergence [WriteDelta] at event #20 (1:0x80005fa (ReadKeys+0x16)) ep_a=Some(22) ep_b=Some(54)`). See [PROFILE §51](PROFILE.md#51--round-49) for full tables.
+- **Note / honest limits:** Big-endian N64 flow support (`sm64-default`) requires lifting ~30 downstream `Endian::Little` guards across `flow.rs`, `pairs.rs`, `registry.rs`, `writers.rs`, `heap.rs`, and `installed.rs`, not just `flow.rs:1445`. Routine future rounds can use the `15m56s` default `cert_round.py` fast mode (`3.51×` faster B.1 than `--full-serial`'s `1298.232s`).
+
 ## Round 48 freeze and live certification
 
 Frozen Rust commit on `master`: `1562ba835387f3dc84e9668235d3d720d7708efe`
