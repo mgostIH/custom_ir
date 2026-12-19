@@ -70,7 +70,7 @@ impl CallbackStore {
 /// Bind closed readers to the complete, finalized inventory, including
 /// stores and global facts on bodies that did not contribute a target.
 pub(crate) fn catalog_digest<'a>(rows: impl Iterator<Item = &'a FunctionSummary>) -> Option<[u8; 32]> {
-    let mut sha = crate::session::sha256::Sha256::new();
+    let mut sha = arch_common::sha256::Sha256::new();
     for row in rows {
         if row.failure.is_some() || row.unmodeled_here || row.effects_mode.is_some()
             || row.declared || row.proved_receipt || row.effects.arch_host_observer { return None; }
@@ -111,7 +111,7 @@ impl crate::IndirectRecord {
     pub(crate) fn confined_load(&self, owner: Pc) -> Option<[u8; 32]> {
         let origin = self.evidence.fresh.as_ref()?;
         origin.fresh_except_escaped_to.as_ref()?;
-        let mut sha = crate::session::sha256::Sha256::new();
+        let mut sha = arch_common::sha256::Sha256::new();
         serde_json::to_writer(&mut sha, &(owner, self.block, self.source, self.fresh_writer(),
             &self.evidence.linked_exports, self.evidence.slot, origin)).expect("serializable confinement facts");
         Some(sha.finish())

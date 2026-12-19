@@ -14,7 +14,7 @@ use std::{
 use ir_analysis::project::Annotations;
 use serde::{Deserialize, Serialize};
 
-use super::sha256::{DigestReader, digest, digest_parts};
+use arch_common::sha256::{DigestReader, digest, digest_parts};
 use crate::query::{QueryOptions, dependencies::Graph};
 use crate::{CURRENT_SCHEMA_VERSION, FunctionSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 

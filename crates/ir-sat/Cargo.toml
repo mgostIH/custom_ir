@@ -14,10 +14,10 @@ num-bigint = "0.4"
 sat-cdcl = { path = "../../../sat_solver/crates/sat-cdcl" }
 sat-types = { path = "../../../sat_solver/crates/sat-types" }
 sat-smt = { path = "../../../sat_solver/crates/sat-smt" }
+sat-testkit = { path = "../../../sat_solver/crates/sat-testkit" }
 
 [dev-dependencies]
 arch-gba = { path = "../lifters/arch-gba" }
-sat-testkit = { path = "../../../sat_solver/crates/sat-testkit" }
 
 [lints]
 workspace = true

@@ -1911,7 +1911,7 @@ fn is_sha1(text: &str) -> bool {
 impl ExportTable {
     /// Identity of the exported semantics, independent of the archive's presentation prose.
     pub fn fingerprint(&self) -> Result<String, String> {
-        let mut digest = session::sha256::Sha256::new();
+        let mut digest = arch_common::sha256::Sha256::new();
         serde_json::to_writer(&mut digest, self).map_err(|error| error.to_string())?;
         Ok(digest.finish().iter().map(|byte| format!("{byte:02x}")).collect())
     }

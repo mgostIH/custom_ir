@@ -32,6 +32,7 @@ pub mod model;
 pub mod module;
 mod partition;
 pub mod project;
+pub mod receipt;
 pub mod region;
 pub mod slice;
 pub mod solve;

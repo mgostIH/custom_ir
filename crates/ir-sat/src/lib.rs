@@ -14,6 +14,7 @@ pub mod machine;
 pub mod path;
 pub mod probe;
 pub mod prune;
+pub mod receipt;
 pub mod resolve;
 pub mod sink;
 pub mod spec;

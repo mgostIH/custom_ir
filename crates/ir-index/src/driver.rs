@@ -456,7 +456,7 @@ impl IndexOptions {
         #[cfg(not(unix))]
         let file = ();
         let semantic = &header.semantic_contract;
-        let mut digest = crate::session::sha256::Sha256::new();
+        let mut digest = arch_common::sha256::Sha256::new();
         use std::io::Write as _;
         writeln!(digest, "{} {} {modified:?} {file:?}", exe.display(), meta.len()).map_err(|error| error.to_string())?;
         serde_json::to_writer(&mut digest, &(

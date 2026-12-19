@@ -121,7 +121,7 @@ fn cache_binds_typed_semantics_not_header_prose() -> Result<(), Box<dyn std::err
         changed.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
         changed.extend_from_slice(&metadata);
         changed.extend_from_slice(&bytes[metadata_end..]);
-        let digest = sha256::digest_parts([&bytes[20..52], &changed[offset..]]);
+        let digest = arch_common::sha256::digest_parts([&bytes[20..52], &changed[offset..]]);
         changed[52..84].copy_from_slice(&digest);
         fs::write(&cache, changed)?;
         Ok(())

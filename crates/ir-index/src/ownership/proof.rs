@@ -6,7 +6,7 @@ pub use coordinates::*;
 use crate::{CodePtrConditions, IndirectRecord};
 
 fn seal(value: impl Serialize) -> [u8;32] {
-    let mut sha = crate::session::sha256::Sha256::new();
+    let mut sha = arch_common::sha256::Sha256::new();
     serde_json::to_writer(&mut sha, &value).expect("serializable ownership proof");
     sha.finish()
 }

@@ -402,7 +402,7 @@ impl ImageAdmission {
 
     /// Also records root-specific decode windows as (owner, start, end).
     pub fn from_scoped_ranges(code: &[CodeRange], scopes: &[(Pc, u64, u64)], readonly: &[(u64, &[u8])]) -> Self {
-        use crate::session::sha256::Sha256;
+        use arch_common::sha256::Sha256;
         use std::{borrow::Cow, io::Write as _};
         let code = if code.is_sorted() { Cow::Borrowed(code) } else {
             let mut sorted = code.to_vec();

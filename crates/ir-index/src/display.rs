@@ -141,7 +141,7 @@ impl<'a> From<&'a Header> for HeaderMetadata<'a> {
 
 /// Fingerprint the ordered contract prose as a compact JSON array.
 pub fn contracts_sha256(header: &Header) -> Result<String, serde_json::Error> {
-    let mut digest = crate::session::sha256::Sha256::new();
+    let mut digest = arch_common::sha256::Sha256::new();
     serde_json::to_writer(&mut digest, &header.contracts)?;
     use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);

@@ -4,6 +4,8 @@ use ir_core::{
     provenance::{Address, Provenance},
 };
 pub mod annotation;
+pub mod call;
+pub mod sha256;
 pub mod coord;
 mod fingerprint;
 pub mod target;

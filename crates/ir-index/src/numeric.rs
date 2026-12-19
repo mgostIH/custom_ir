@@ -27,7 +27,7 @@ pub struct EntryWitness {
 }
 
 fn catalog_digest(rows: &[FunctionSummary]) -> [u8;32] {
-    let mut hash = crate::session::sha256::Sha256::new();
+    let mut hash = arch_common::sha256::Sha256::new();
     for row in rows {
         let w = row.entry_witness.expect("complete witness inventory");
         serde_json::to_writer(&mut hash,&(row.entry,w.root,w.escaped,row.entry_coverage,

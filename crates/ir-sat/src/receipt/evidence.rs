@@ -1,0 +1,227 @@
+//! Issuance is private to the rechecking kernel. None of these types is a
+//! transport record; persistence always goes through `wire` and `admit`.
+use super::*;
+use std::{marker::PhantomData, num::NonZeroU64};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum ExactMethod {
+    ExactSatDrat,
+    ExactSmtUnsat,
+    ExactExhaustive,
+    ExactInductive,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceKind {
+    Exact(ExactMethod),
+    DeclaredPremise,
+    EmpiricalSample,
+}
+#[derive(Debug)]
+pub enum Closed {}
+#[derive(Debug)]
+pub enum Conditional {}
+#[derive(Debug)]
+pub enum Sampled {}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct PremiseId(pub(super) Key<EnvironmentTag>);
+impl PremiseId {
+    pub fn key(self) -> Key<EnvironmentTag> {
+        self.0
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObligationId(Key<ProofTag>);
+impl ObligationId {
+    pub fn key(self) -> Key<ProofTag> {
+        self.0
+    }
+}
+pub use wire::{EvidenceRecord, ObligationKind};
+#[derive(Debug)]
+pub struct ObligationRef {
+    pub id: ObligationId,
+    pub kind: ObligationKind,
+    pub source: Option<BlockId>,
+    pub destination: Option<BlockId>,
+    pub case: Option<u32>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Dependency {
+    pub subject: Key<SubjectTag>,
+    pub claim: Key<ClaimTag>,
+    pub proof: Key<ProofTag>,
+    pub site: Option<Site>,
+}
+#[derive(Debug)]
+pub struct Evidence<T> {
+    root: Key<ProofTag>,
+    method: ExactMethod,
+    obligations: Box<[ObligationRef]>,
+    dependencies: Box<[Dependency]>,
+    premises: BTreeSet<PremiseId>,
+    trust: PhantomData<T>,
+}
+impl<T> Evidence<T> {
+    pub fn root(&self) -> Key<ProofTag> {
+        self.root
+    }
+    pub fn method(&self) -> ExactMethod {
+        self.method
+    }
+    pub fn obligations(&self) -> &[ObligationRef] {
+        &self.obligations
+    }
+    pub fn dependencies(&self) -> &[Dependency] {
+        &self.dependencies
+    }
+    pub fn premises(&self) -> &BTreeSet<PremiseId> {
+        &self.premises
+    }
+}
+#[derive(Debug)]
+pub struct Checked<K, T> {
+    statement: Arc<Statement<K>>,
+    evidence: Arc<Evidence<T>>,
+}
+impl<K, T> Checked<K, T> {
+    pub fn statement(&self) -> &Statement<K> {
+        &self.statement
+    }
+    pub fn evidence(&self) -> &Evidence<T> {
+        &self.evidence
+    }
+}
+#[derive(Debug)]
+pub struct Declared {
+    statement: Arc<Statement<Axiom>>,
+    premise: PremiseId,
+}
+impl Declared {
+    pub fn statement(&self) -> &Statement<Axiom> {
+        &self.statement
+    }
+    pub fn premise(&self) -> PremiseId {
+        self.premise
+    }
+    pub(super) fn check(subject: Subject, axiom: Axiom) -> Result<Self, Refusal> {
+        match &axiom {
+            Axiom::Pure(p) if p.results.is_empty() => return Err(Refusal::UnsupportedOperation),
+            Axiom::External(t) => t.effects.validate(false)?,
+            Axiom::Pure(_) | Axiom::Entropy(_) => {}
+        }
+        let premise = PremiseId(premise_key(&axiom));
+        Ok(Self {
+            statement: Arc::new(Statement::environment(
+                subject,
+                Precondition::default(),
+                axiom,
+            )),
+            premise,
+        })
+    }
+}
+#[derive(Debug)]
+pub struct Sample {
+    subject: Key<SubjectTag>,
+    claim: Key<ClaimTag>,
+    seed: u64,
+    cases: NonZeroU64,
+    corpus: Key<ProofTag>,
+}
+impl Sample {
+    pub fn subject(&self) -> Key<SubjectTag> {
+        self.subject
+    }
+    pub fn claim(&self) -> Key<ClaimTag> {
+        self.claim
+    }
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+    pub fn cases(&self) -> NonZeroU64 {
+        self.cases
+    }
+    pub fn corpus(&self) -> Key<ProofTag> {
+        self.corpus
+    }
+}
+#[derive(Debug)]
+pub enum Admission {
+    Closed(Checked<Executable, Closed>),
+    Conditional(Checked<Executable, Conditional>),
+}
+impl Admission {
+    pub fn statement(&self) -> &Statement<Executable> {
+        match self {
+            Self::Closed(c) => c.statement(),
+            Self::Conditional(c) => c.statement(),
+        }
+    }
+    pub fn root(&self) -> Key<ProofTag> {
+        match self {
+            Self::Closed(c) => c.evidence.root,
+            Self::Conditional(c) => c.evidence.root,
+        }
+    }
+    pub fn premises(&self) -> &BTreeSet<PremiseId> {
+        match self {
+            Self::Closed(c) => &c.evidence.premises,
+            Self::Conditional(c) => &c.evidence.premises,
+        }
+    }
+    pub fn method(&self) -> ExactMethod {
+        match self {
+            Self::Closed(c) => c.evidence.method,
+            Self::Conditional(c) => c.evidence.method,
+        }
+    }
+}
+
+pub(super) fn issue(
+    statement: Statement<Executable>,
+    proof: &wire::ProofRecord,
+    method: ExactMethod,
+    dependencies: Vec<Dependency>,
+    premises: BTreeSet<PremiseId>,
+) -> Result<Admission, Refusal> {
+    // The case in the typed API is an ordinal; wire split values are u64.
+    let mut cases = BTreeMap::new();
+    let obligations = proof
+        .obligations
+        .iter()
+        .map(|o| {
+            let case = o.case.map(|value| {
+                let next = cases.len() as u32;
+                *cases.entry((o.source, value)).or_insert(next)
+            });
+            ObligationRef {
+                id: ObligationId(o.id(statement.id())),
+                kind: o.kind.clone(),
+                source: o.source,
+                destination: o.destination,
+                case,
+            }
+        })
+        .collect();
+    let statement = Arc::new(statement);
+    macro_rules! checked {
+        () => {
+            Checked {
+                statement,
+                evidence: Arc::new(Evidence {
+                    root: proof.key(),
+                    method,
+                    obligations,
+                    dependencies: dependencies.into(),
+                    premises,
+                    trust: PhantomData,
+                }),
+            }
+        };
+    }
+    Ok(if premises.is_empty() {
+        Admission::Closed(checked!())
+    } else {
+        Admission::Conditional(checked!())
+    })
+}
