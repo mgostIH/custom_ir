@@ -242,6 +242,31 @@ impl<T: RegisterValue> Wire for BTreeMap<RegId, T> {
     }
 }
 
+impl Wire for BTreeMap<u32, u64> {
+    fn put(&self, out: &mut Encoder) -> Result<()> {
+        if self.len() > Self::MAX_ELEMENTS { return Err(ProtocolError::Oversized(self.len() as u64)); }
+        out.charge(self.len().saturating_mul(size_of::<(u32, u64)>() * 2))?;
+        (self.len() as u32).put(out)?;
+        for (&port, &value) in self {
+            port.put(out)?;
+            value.put(out)?;
+        }
+        Ok(())
+    }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> {
+        let count = input.count(Self::MAX_ELEMENTS, size_of::<(u32, u64)>() * 2)?;
+        let mut last = None;
+        let mut map = BTreeMap::new();
+        for _ in 0..count {
+            let port = u32::get(input)?;
+            if last.is_some_and(|last| last >= port) { return Err(ProtocolError::InvalidValue); }
+            last = Some(port);
+            map.insert(port, u64::get(input)?);
+        }
+        Ok(map)
+    }
+}
+
 const X86: [RegId; 18] = [RegId(0), RegId(3), RegId(1), RegId(2), RegId(6), RegId(7), RegId(5), RegId(4), RegId(8), RegId(9), RegId(10), RegId(11), RegId(12), RegId(13), RegId(14), RegId(15), arch_x86::RIP, X86_RFLAGS];
 
 pub fn wire_register(arch: Arch, reg: RegId) -> Result<u16> {

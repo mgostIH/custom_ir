@@ -100,7 +100,7 @@ fn malformed_body_is_strict_without_excessive_allocation() {
     assert_eq!(malformed(&frame(0x07, &bad_bits)), ProtocolError::InvalidValue);
     let bad_string = [21, 1, 0, 0, 0, 255];
     assert_eq!(malformed(&frame(0xff, &bad_string)), ProtocolError::InvalidUtf8);
-    let oversize = Message::Apply(StateDelta { regs: BTreeMap::new(), mem: vec![(0, vec![0; MAX_FRAME_BYTES])] });
+    let oversize = Message::Apply(StateDelta { mem: vec![(0, vec![0; MAX_FRAME_BYTES])], ..StateDelta::default() });
     let mut output = vec![];
     assert!(matches!(write_message(&mut output, ARCH, &oversize), Err(RuntimeError::Protocol(ProtocolError::Oversized(_)))));
     assert!(output.is_empty(), "oversized encoding must not write a partial frame");
@@ -216,7 +216,7 @@ fn every_machine_rpc_round_trips_against_in_process_execution() {
         let mut client = TransportMachine::connect(client_rx, client_tx, &contract()).expect("negotiate");
         let probe = client.install(ProbeSpec { trigger: Trigger::MemAccess { span: AddrSpan { start: DATA, len: 1 }, access: AccessKind::Write }, projections: vec![Projection::WriteDelta], mode: ProbeMode::Stream }).expect("install watch");
         let checkpoint = client.checkpoint().expect("checkpoint");
-        client.apply(&StateDelta { regs: BTreeMap::new(), mem: vec![(DATA, vec![5])] }).expect("mutate old byte");
+        client.apply(&StateDelta { mem: vec![(DATA, vec![5])], ..StateDelta::default() }).expect("mutate old byte");
         let stop = client.run(RunUntil::Trigger(probe)).expect("run to write");
         assert_eq!(stop.reason, StopReason::ProbeHit(probe));
         let events = client.drain_events().expect("events");
@@ -277,7 +277,7 @@ fn server_capability_matrix_dispatches_only_supported_requests() {
     let id = CheckpointId(1);
     let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 1 })] };
     let turns = [Message::Hello { arch: ARCH, sha1: image.sha1, static_base: 0 }, Message::Checkpoint, Message::Checkpoint,
-        Message::Apply(StateDelta { regs: BTreeMap::new(), mem: vec![(DATA, vec![5])] }),
+        Message::Apply(StateDelta { mem: vec![(DATA, vec![5])], ..StateDelta::default() }),
         Message::Snapshot(query.clone()), Message::Run(RunUntil::Steps(1)), Message::Snapshot(query.clone()),
         Message::Restore(id), Message::ReleaseCheckpoint(id), Message::Restore(id), Message::Snapshot(query)];
     let wire: Vec<_> = turns.iter().flat_map(encode).collect();
@@ -679,4 +679,34 @@ fn disconnect_releases_unreleased_checkpoints_in_both_servers() {
     let caps = Capabilities::from_bits(CAP_OBSERVE | CAP_REVERSIBLE).expect("caps");
     serve_reversible(Cursor::new(&requests), &mut out, &mut machine, caps, ServerLimits::default()).expect("eof clean");
     assert!(machine.live.is_empty(), "serve_reversible leaked checkpoints: {:?}", machine.live);
+}
+
+#[test]
+fn state_delta_inputs_round_trip_and_reject_unsorted_ports() {
+    let image = contract();
+    let delta = StateDelta {
+        inputs: BTreeMap::from([(0u32, 0x03feu64), (2u32, 0x1234_5678_9abc_def0u64)]),
+        ..StateDelta::default()
+    };
+    let wire = encode(&Message::Apply(delta.clone()));
+    assert_eq!(wire[4], protocol::VERSION);
+    assert_eq!(protocol::VERSION, 3);
+    let decoded = protocol::read_for_contract(&mut Cursor::new(&wire), &image).expect("decode").expect("frame");
+    assert!(matches!(decoded, Message::Apply(got) if got == delta));
+
+    // Reject UnsupportedInputPort round-trip.
+    let err_wire = encode(&Message::Error(RuntimeError::UnsupportedInputPort(7)));
+    let decoded_err = protocol::read_for_contract(&mut Cursor::new(&err_wire), &image).expect("decode err").expect("frame");
+    assert!(matches!(decoded_err, Message::Error(RuntimeError::UnsupportedInputPort(7))));
+
+    // Flip port order in raw wire payload (port 2 before port 0) -> InvalidValue.
+    let mut bad = wire.clone();
+    // body: tag(0) is in header[5]; regs len(4), mem len(4), inputs len(4), then (port:4, val:8) pairs.
+    let base = protocol::HEADER_BYTES + 12;
+    bad[base..base + 4].copy_from_slice(&2u32.to_le_bytes());
+    bad[base + 12..base + 16].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        protocol::read_for_contract(&mut Cursor::new(&bad), &image),
+        Err(RuntimeError::Protocol(ProtocolError::InvalidValue))
+    ));
 }

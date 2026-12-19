@@ -1,16 +1,16 @@
-//! # IRPB v1 wire format
+//! # IRPB v3 wire format
 //!
 //! One ordered request/response at a time, with `Hello` first. All numbers are
 //! fixed-width little-endian, signed numbers use two's complement, and there
 //! is no alignment padding. Header offsets: `0..4` ASCII `IRPB`, `4` version
-//! `1`, `5` message tag, `6..8` flags (`u16`, zero in v1), `8..12` body size
+//! `3`, `5` message tag, `6..8` flags (`u16`, zero in v3), `8..12` body size
 //! (`u32`, at most 16 MiB), then exactly that many body bytes. The message tag
 //! is not repeated in the body. `Error` ends the exchange, not the session;
 //! malformed framing closes the stream. Unknown tags/flags are rejected.
 //!
 //! ```text
 //! tag  request body                      tag  response body
-//! 01   Hello: arch, sha1, static:u64      81   HelloResponse: image, capabilities:u16
+//! 01   Hello: arch, sha1, static:u64      81   HelloResponse: image, capabilities:u16, vec<LoadedObject>
 //! 02   Snapshot: StateQuery              82   SnapshotResponse: PartialState
 //! 03   Install: ProbeSpec                83   InstallResponse: ProbeId
 //! 04   Remove: ProbeId                   84   RemoveResponse: empty
@@ -71,7 +71,7 @@
 //! - `PartialState` = location (`TargetAddr`), register map of `Bits`, memory, epoch, vec<ChaseEnd>; memory
 //!   is `u32 count` followed by `(addr:u64,writable:bool,blob)`, strictly
 //!   ascending, nonoverlapping, nonempty, and coalesced by permission.
-//!   `StateDelta` = register map of `Bits`, vector of `(addr:u64,blob)`.
+//!   `StateDelta` = register map of `Bits`, vector of `(addr:u64,blob)`, `u32 count` + `(port:u32,value:u64)` (ascending port IDs).
 //!   `StateQuery` = vector of `RegId`, vector of `MemSpanQuery`.
 //! - `ProbeSpec` = trigger, vector of projections, mode. `RuntimeEvent` =
 //!   epoch, probe id, event payload. `StopReport` = location (`TargetAddr`), epoch, reason,
@@ -113,7 +113,7 @@ use crate::event::MAX_SNAPSHOT_TEXT_BYTES;
 pub use codec::{native_register, wire_register};
 
 pub const MAGIC: [u8; 4] = *b"IRPB";
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REGS_PER_MAP: usize = 128;
@@ -214,7 +214,7 @@ structure!(ProbeId, u64);
 structure!(CheckpointId, u64);
 structure!(ImageContract { arch, sha1, placement });
 structure!(Placement { static_base, runtime_base, mapping_spans });
-structure!(StateDelta { regs, mem });
+structure!(StateDelta { regs, mem, inputs });
 structure!(WriteDelta { old_bytes, new_bytes });
 structure!(StopReport { location, epoch, reason, steps });
 
@@ -438,6 +438,7 @@ enum WireError {
     UnknownProbe(ProbeId),
     UnknownCheckpoint(CheckpointId),
     UnsupportedCapability(Capability),
+    UnsupportedInputPort(u32),
     InvalidProbe,
     EpochExhausted,
     IdExhausted,
@@ -475,6 +476,7 @@ union!(WireError, invalid, {
     28 => InconsistentPosition(coord), 29 => EventQueueFull, 30 => DrainPageLimit,
     31 => CheckpointBudgetExceeded { limit_checkpoints, limit_bytes, active_checkpoints, active_bytes, requested_bytes },
     32 => NonMonotonicEventEpoch { previous, current },
+    33 => UnsupportedInputPort(port),
 });
 
 impl Wire for RuntimeError {
@@ -507,6 +509,7 @@ impl Wire for RuntimeError {
             &Self::UnknownProbe(id) => WireError::UnknownProbe(id),
             &Self::UnknownCheckpoint(id) => WireError::UnknownCheckpoint(id),
             &Self::UnsupportedCapability(cap) => WireError::UnsupportedCapability(cap),
+            &Self::UnsupportedInputPort(port) => WireError::UnsupportedInputPort(port),
             Self::InvalidProbe => WireError::InvalidProbe,
             Self::EpochExhausted => WireError::EpochExhausted,
             Self::IdExhausted => WireError::IdExhausted,
@@ -546,6 +549,7 @@ impl Wire for RuntimeError {
             WireError::UnknownProbe(id) => Self::UnknownProbe(id),
             WireError::UnknownCheckpoint(id) => Self::UnknownCheckpoint(id),
             WireError::UnsupportedCapability(cap) => Self::UnsupportedCapability(cap),
+            WireError::UnsupportedInputPort(port) => Self::UnsupportedInputPort(port),
             WireError::InvalidProbe => Self::InvalidProbe,
             WireError::EpochExhausted => Self::EpochExhausted,
             WireError::IdExhausted => Self::IdExhausted,

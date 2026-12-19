@@ -1,0 +1,597 @@
+/*
+ * Minimal C bridge isolating mGBA's compile-flag-sensitive internal struct
+ * layouts (struct mCore, struct GBA, struct ARMCore) from safe Rust.
+ * All protocol framing, reversibility leases, probe logic, and ARM/Thumb
+ * decoding live in safe Rust.
+ */
+#include "mgba_shim.h"
+
+#include <mgba/core/core.h>
+#include <mgba/core/log.h>
+#include <mgba/core/serialize.h>
+#include <mgba/gba/core.h>
+#include <mgba/internal/arm/arm.h>
+#include <mgba/internal/arm/isa-inlines.h>
+#include <mgba/internal/arm/macros.h>
+#include <mgba/internal/gba/gba.h>
+#include <mgba-util/vfs.h>
+
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct MgbaShim {
+	struct mCore* core;
+	struct GBA* gba;
+	struct ARMCore* cpu;
+	struct ARMMemory orig_mem;
+	bool hooks_installed;
+
+	MgbaWatchSpec watches[MGBA_SHIM_MAX_WATCHES];
+	size_t watch_count;
+
+	MgbaWatchEvent events[MGBA_SHIM_MAX_WATCH_EVENTS];
+	size_t event_count;
+	uint32_t dropped;
+};
+
+static _Thread_local MgbaShim* g_active_shim = NULL;
+
+static void silent_log(
+	struct mLogger* logger,
+	int category,
+	enum mLogLevel level,
+	const char* format,
+	va_list args
+) {
+	(void) logger;
+	(void) category;
+	(void) level;
+	(void) format;
+	(void) args;
+}
+
+static struct mLogger g_silent_logger = { .log = silent_log, .filter = NULL };
+
+static void set_err(char* err, size_t err_cap, const char* fmt, ...) {
+	if (!err || err_cap == 0) {
+		return;
+	}
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(err, err_cap, fmt, args);
+	va_end(args);
+}
+
+static bool spans_intersect(uint32_t a_start, uint32_t a_len, uint32_t b_start, uint32_t b_len) {
+	uint64_t a_end = (uint64_t) a_start + (uint64_t) a_len;
+	uint64_t b_end = (uint64_t) b_start + (uint64_t) b_len;
+	return (uint64_t) a_start < b_end && (uint64_t) b_start < a_end;
+}
+
+static void record_watch_event(
+	MgbaShim* shim,
+	uint32_t addr,
+	uint32_t width,
+	bool is_write,
+	const uint8_t old_bytes[4],
+	const uint8_t new_bytes[4]
+) {
+	for (size_t i = 0; i < shim->watch_count; ++i) {
+		const MgbaWatchSpec* w = &shim->watches[i];
+		if (!spans_intersect(addr, width, w->start, w->len)) {
+			continue;
+		}
+		if (is_write && w->access == 0) {
+			continue;
+		}
+		if (!is_write && w->access == 1) {
+			continue;
+		}
+		if (shim->event_count >= MGBA_SHIM_MAX_WATCH_EVENTS) {
+			shim->dropped += 1;
+			continue;
+		}
+		MgbaWatchEvent* ev = &shim->events[shim->event_count++];
+		memset(ev, 0, sizeof(*ev));
+		ev->watch_index = (uint32_t) i;
+		ev->addr = addr;
+		ev->width = width;
+		ev->is_write = is_write ? 1 : 0;
+		memcpy(ev->old_bytes, old_bytes, width);
+		memcpy(ev->new_bytes, new_bytes, width);
+	}
+}
+
+static void read_le_bytes(struct mCore* core, uint32_t addr, uint32_t width, uint8_t out[4]) {
+	memset(out, 0, 4);
+	for (uint32_t i = 0; i < width; ++i) {
+		out[i] = (uint8_t) core->rawRead8(core, addr + i, -1);
+	}
+}
+
+static void hooked_store8(struct ARMCore* cpu, uint32_t addr, int8_t value, int* cycles) {
+	MgbaShim* shim = g_active_shim;
+	if (!shim || shim->watch_count == 0) {
+		if (shim) {
+			shim->orig_mem.store8(cpu, addr, value, cycles);
+		}
+		return;
+	}
+	uint8_t old_b[4] = { 0 };
+	uint8_t new_b[4] = { (uint8_t) value, 0, 0, 0 };
+	read_le_bytes(shim->core, addr, 1, old_b);
+	shim->orig_mem.store8(cpu, addr, value, cycles);
+	read_le_bytes(shim->core, addr, 1, new_b);
+	record_watch_event(shim, addr, 1, true, old_b, new_b);
+}
+
+static void hooked_store16(struct ARMCore* cpu, uint32_t addr, int16_t value, int* cycles) {
+	MgbaShim* shim = g_active_shim;
+	uint32_t aligned = addr & ~1u;
+	if (!shim || shim->watch_count == 0) {
+		if (shim) {
+			shim->orig_mem.store16(cpu, addr, value, cycles);
+		}
+		return;
+	}
+	uint8_t old_b[4] = { 0 };
+	uint8_t new_b[4] = { 0 };
+	read_le_bytes(shim->core, aligned, 2, old_b);
+	shim->orig_mem.store16(cpu, addr, value, cycles);
+	read_le_bytes(shim->core, aligned, 2, new_b);
+	record_watch_event(shim, aligned, 2, true, old_b, new_b);
+}
+
+static void hooked_store32(struct ARMCore* cpu, uint32_t addr, int32_t value, int* cycles) {
+	MgbaShim* shim = g_active_shim;
+	uint32_t aligned = addr & ~3u;
+	if (!shim || shim->watch_count == 0) {
+		if (shim) {
+			shim->orig_mem.store32(cpu, addr, value, cycles);
+		}
+		return;
+	}
+	uint8_t old_b[4] = { 0 };
+	uint8_t new_b[4] = { 0 };
+	read_le_bytes(shim->core, aligned, 4, old_b);
+	shim->orig_mem.store32(cpu, addr, value, cycles);
+	read_le_bytes(shim->core, aligned, 4, new_b);
+	record_watch_event(shim, aligned, 4, true, old_b, new_b);
+}
+
+static uint32_t hooked_store_multiple(
+	struct ARMCore* cpu,
+	uint32_t base_addr,
+	int mask,
+	enum LSMDirection dir,
+	int* cycles
+) {
+	MgbaShim* shim = g_active_shim;
+	if (!shim || shim->watch_count == 0) {
+		return shim ? shim->orig_mem.storeMultiple(cpu, base_addr, mask, dir, cycles) : base_addr;
+	}
+	/* Compute effective ascending slot addresses matching ARM7TDMI LDM/STM. */
+	uint32_t count = 0;
+	for (int r = 0; r < 16; ++r) {
+		if (mask & (1 << r)) {
+			count += 1;
+		}
+	}
+	uint32_t aligned_base = base_addr & ~3u;
+	uint32_t start = aligned_base;
+	switch (dir) {
+	case LSM_IA: start = aligned_base; break;
+	case LSM_IB: start = aligned_base + 4u; break;
+	case LSM_DA: start = aligned_base - count * 4u + 4u; break;
+	case LSM_DB: start = aligned_base - count * 4u; break;
+	}
+	uint8_t old_words[16][4];
+	memset(old_words, 0, sizeof(old_words));
+	for (uint32_t i = 0; i < count; ++i) {
+		read_le_bytes(shim->core, start + i * 4u, 4, old_words[i]);
+	}
+	uint32_t ret = shim->orig_mem.storeMultiple(cpu, base_addr, mask, dir, cycles);
+	for (uint32_t i = 0; i < count; ++i) {
+		uint8_t new_b[4] = { 0 };
+		uint32_t a = start + i * 4u;
+		read_le_bytes(shim->core, a, 4, new_b);
+		record_watch_event(shim, a, 4, true, old_words[i], new_b);
+	}
+	return ret;
+}
+
+static uint32_t hooked_load8(struct ARMCore* cpu, uint32_t addr, int* cycles) {
+	MgbaShim* shim = g_active_shim;
+	uint32_t val = shim->orig_mem.load8(cpu, addr, cycles);
+	if (shim->watch_count > 0) {
+		uint8_t b[4] = { (uint8_t) val, 0, 0, 0 };
+		record_watch_event(shim, addr, 1, false, b, b);
+	}
+	return val;
+}
+
+static uint32_t hooked_load16(struct ARMCore* cpu, uint32_t addr, int* cycles) {
+	MgbaShim* shim = g_active_shim;
+	uint32_t val = shim->orig_mem.load16(cpu, addr, cycles);
+	if (shim->watch_count > 0) {
+		uint32_t aligned = addr & ~1u;
+		uint8_t b[4] = { 0 };
+		read_le_bytes(shim->core, aligned, 2, b);
+		record_watch_event(shim, aligned, 2, false, b, b);
+	}
+	return val;
+}
+
+static uint32_t hooked_load32(struct ARMCore* cpu, uint32_t addr, int* cycles) {
+	MgbaShim* shim = g_active_shim;
+	uint32_t val = shim->orig_mem.load32(cpu, addr, cycles);
+	if (shim->watch_count > 0) {
+		uint32_t aligned = addr & ~3u;
+		uint8_t b[4] = { 0 };
+		read_le_bytes(shim->core, aligned, 4, b);
+		record_watch_event(shim, aligned, 4, false, b, b);
+	}
+	return val;
+}
+
+static uint32_t hooked_load_multiple(
+	struct ARMCore* cpu,
+	uint32_t base_addr,
+	int mask,
+	enum LSMDirection dir,
+	int* cycles
+) {
+	MgbaShim* shim = g_active_shim;
+	uint32_t ret = shim->orig_mem.loadMultiple(cpu, base_addr, mask, dir, cycles);
+	if (!shim || shim->watch_count == 0) {
+		return ret;
+	}
+	uint32_t count = 0;
+	for (int r = 0; r < 16; ++r) {
+		if (mask & (1 << r)) {
+			count += 1;
+		}
+	}
+	uint32_t aligned_base = base_addr & ~3u;
+	uint32_t start = aligned_base;
+	switch (dir) {
+	case LSM_IA: start = aligned_base; break;
+	case LSM_IB: start = aligned_base + 4u; break;
+	case LSM_DA: start = aligned_base - count * 4u + 4u; break;
+	case LSM_DB: start = aligned_base - count * 4u; break;
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		uint8_t b[4] = { 0 };
+		uint32_t a = start + i * 4u;
+		read_le_bytes(shim->core, a, 4, b);
+		record_watch_event(shim, a, 4, false, b, b);
+	}
+	return ret;
+}
+
+static void install_hooks(MgbaShim* shim) {
+	if (shim->hooks_installed) {
+		return;
+	}
+	shim->orig_mem = shim->cpu->memory;
+	shim->cpu->memory.store8 = hooked_store8;
+	shim->cpu->memory.store16 = hooked_store16;
+	shim->cpu->memory.store32 = hooked_store32;
+	shim->cpu->memory.storeMultiple = hooked_store_multiple;
+	shim->cpu->memory.load8 = hooked_load8;
+	shim->cpu->memory.load16 = hooked_load16;
+	shim->cpu->memory.load32 = hooked_load32;
+	shim->cpu->memory.loadMultiple = hooked_load_multiple;
+	shim->hooks_installed = true;
+}
+
+static void remove_hooks(MgbaShim* shim) {
+	if (!shim->hooks_installed) {
+		return;
+	}
+	shim->cpu->memory.store8 = shim->orig_mem.store8;
+	shim->cpu->memory.store16 = shim->orig_mem.store16;
+	shim->cpu->memory.store32 = shim->orig_mem.store32;
+	shim->cpu->memory.storeMultiple = shim->orig_mem.storeMultiple;
+	shim->cpu->memory.load8 = shim->orig_mem.load8;
+	shim->cpu->memory.load16 = shim->orig_mem.load16;
+	shim->cpu->memory.load32 = shim->orig_mem.load32;
+	shim->cpu->memory.loadMultiple = shim->orig_mem.loadMultiple;
+	shim->hooks_installed = false;
+}
+
+int mgba_shim_open(
+	const char* rom_path,
+	const char* save_path,
+	const char* state_path,
+	int skip_bios,
+	MgbaShim** out,
+	char* err,
+	size_t err_cap
+) {
+	if (!rom_path || !out) {
+		set_err(err, err_cap, "missing rom path or out pointer");
+		return -1;
+	}
+	*out = NULL;
+	mLogSetDefaultLogger(&g_silent_logger);
+
+	MgbaShim* shim = calloc(1, sizeof(*shim));
+	if (!shim) {
+		set_err(err, err_cap, "out of memory");
+		return -1;
+	}
+
+	struct mCore* core = mCoreCreate(mPLATFORM_GBA);
+	if (!core) {
+		free(shim);
+		set_err(err, err_cap, "mCoreCreate(mPLATFORM_GBA) failed");
+		return -1;
+	}
+	if (!core->init(core)) {
+		/* _GBACoreInit may fail before initializing core->cpu / core->board; do not call deinit. */
+		free(core);
+		free(shim);
+		set_err(err, err_cap, "mCore init failed");
+		return -1;
+	}
+	mCoreInitConfig(core, NULL);
+	core->opts.skipBios = skip_bios ? true : false;
+	core->opts.audioBuffers = 0;
+	core->loadConfig(core, &core->config);
+
+	struct VFile* rom_vf = VFileOpen(rom_path, O_RDONLY);
+	if (!rom_vf) {
+		core->deinit(core);
+		free(shim);
+		set_err(err, err_cap, "failed to open ROM: %s", rom_path);
+		return -1;
+	}
+	if (!core->loadROM(core, rom_vf)) {
+		rom_vf->close(rom_vf);
+		core->deinit(core);
+		free(shim);
+		set_err(err, err_cap, "mCore loadROM rejected: %s", rom_path);
+		return -1;
+	}
+
+	if (save_path && save_path[0] != '\0') {
+		if (!mCoreLoadSaveFile(core, save_path, false)) {
+			core->deinit(core);
+			free(shim);
+			set_err(err, err_cap, "failed to load save file: %s", save_path);
+			return -1;
+		}
+	}
+
+	shim->core = core;
+	shim->gba = (struct GBA*) core->board;
+	shim->cpu = (struct ARMCore*) core->cpu;
+	/* Never skip instructions during deterministic stepping or watchpoints. */
+	shim->gba->idleOptimization = IDLE_LOOP_IGNORE;
+	core->reset(core);
+
+	if (state_path && state_path[0] != '\0') {
+		struct VFile* state_vf = VFileOpen(state_path, O_RDONLY);
+		if (!state_vf) {
+			core->deinit(core);
+			free(shim);
+			set_err(err, err_cap, "failed to open state file: %s", state_path);
+			return -1;
+		}
+		bool ok = mCoreLoadStateNamed(core, state_vf, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
+		state_vf->close(state_vf);
+		if (!ok) {
+			core->deinit(core);
+			free(shim);
+			set_err(err, err_cap, "mCoreLoadStateNamed failed: %s", state_path);
+			return -1;
+		}
+	}
+
+	*out = shim;
+	return 0;
+}
+
+void mgba_shim_close(MgbaShim* shim) {
+	if (!shim) {
+		return;
+	}
+	remove_hooks(shim);
+	if (shim->core) {
+		shim->core->deinit(shim->core);
+	}
+	free(shim);
+}
+
+void mgba_shim_read_cpu(const MgbaShim* shim, MgbaCpuState* out) {
+	const struct ARMCore* cpu = shim->cpu;
+	for (int i = 0; i < ARM_PC; ++i) {
+		out->gprs[i] = (uint32_t) cpu->gprs[i];
+	}
+	uint32_t width = cpu->executionMode == MODE_THUMB ? WORD_SIZE_THUMB : WORD_SIZE_ARM;
+	out->gprs[ARM_PC] = (uint32_t) cpu->gprs[ARM_PC] - width;
+	out->cpsr = (uint32_t) cpu->cpsr.packed;
+	out->spsr = (uint32_t) cpu->spsr.packed;
+	out->thumb = cpu->executionMode == MODE_THUMB ? 1u : 0u;
+}
+
+int mgba_shim_write_cpu(MgbaShim* shim, const MgbaCpuState* in) {
+	struct ARMCore* cpu = shim->cpu;
+	bool want_thumb = in->thumb != 0;
+	uint32_t new_pc = in->gprs[ARM_PC] & (want_thumb ? ~1u : ~3u);
+	uint32_t new_cpsr = in->cpsr & 0xF00000FFu;
+	if (want_thumb) {
+		new_cpsr |= 0x20u;
+	} else {
+		new_cpsr &= ~0x20u;
+	}
+	for (int i = 0; i < ARM_PC; ++i) {
+		cpu->gprs[i] = (int32_t) in->gprs[i];
+	}
+	cpu->cpsr.packed = (int32_t) new_cpsr;
+	if (cpu->irqh.readCPSR) {
+		cpu->irqh.readCPSR(cpu);
+	}
+	cpu->executionMode = want_thumb ? MODE_THUMB : MODE_ARM;
+	cpu->gprs[ARM_PC] = (int32_t) new_pc;
+	if (want_thumb) {
+		ThumbWritePC(cpu);
+	} else {
+		ARMWritePC(cpu);
+	}
+	return 0;
+}
+
+size_t mgba_shim_rom_size(const MgbaShim* shim) {
+	return shim->core->romSize(shim->core);
+}
+
+int mgba_shim_read_mem(const MgbaShim* shim, uint32_t addr, uint8_t* out, size_t len) {
+	if (!out && len > 0) {
+		return -1;
+	}
+	if ((uint64_t) addr + (uint64_t) len > (uint64_t) UINT32_MAX + 1u) {
+		return -1;
+	}
+	for (size_t i = 0; i < len; ++i) {
+		out[i] = (uint8_t) shim->core->rawRead8(shim->core, addr + (uint32_t) i, -1);
+	}
+	return 0;
+}
+
+int mgba_shim_write_mem(MgbaShim* shim, uint32_t addr, const uint8_t* data, size_t len) {
+	if (!data && len > 0) {
+		return -1;
+	}
+	if ((uint64_t) addr + (uint64_t) len > (uint64_t) UINT32_MAX + 1u) {
+		return -1;
+	}
+	for (size_t i = 0; i < len; ++i) {
+		shim->core->rawWrite8(shim->core, addr + (uint32_t) i, -1, data[i]);
+	}
+	return 0;
+}
+
+void mgba_shim_set_keys(MgbaShim* shim, uint32_t keys) {
+	shim->core->setKeys(shim->core, keys & 0x3FFu);
+}
+
+uint32_t mgba_shim_get_keys(const MgbaShim* shim) {
+	return shim->core->getKeys(shim->core) & 0x3FFu;
+}
+
+void mgba_shim_step(MgbaShim* shim) {
+	if (shim->watch_count > 0) {
+		install_hooks(shim);
+		g_active_shim = shim;
+		shim->core->step(shim->core);
+		g_active_shim = NULL;
+	} else {
+		shim->core->step(shim->core);
+	}
+}
+
+void mgba_shim_run_frame(MgbaShim* shim) {
+	if (shim->watch_count > 0) {
+		remove_hooks(shim);
+	}
+	shim->core->runFrame(shim->core);
+}
+
+int mgba_shim_is_halted(const MgbaShim* shim) {
+	return shim->cpu->halted != 0 ? 1 : 0;
+}
+
+uint32_t mgba_shim_frame_counter(const MgbaShim* shim) {
+	return shim->core->frameCounter(shim->core);
+}
+
+size_t mgba_shim_state_size(const MgbaShim* shim) {
+	return shim->core->stateSize(shim->core);
+}
+
+int mgba_shim_save_state(MgbaShim* shim, void* out, size_t len) {
+	if (!out || len < shim->core->stateSize(shim->core)) {
+		return -1;
+	}
+	return shim->core->saveState(shim->core, out) ? 0 : -1;
+}
+
+int mgba_shim_load_state(MgbaShim* shim, const void* data, size_t len) {
+	if (!data || len < shim->core->stateSize(shim->core)) {
+		return -1;
+	}
+	bool ok = shim->core->loadState(shim->core, data);
+	/* Keep idle loop optimization disabled after restoring any state. */
+	shim->gba->idleOptimization = IDLE_LOOP_IGNORE;
+	return ok ? 0 : -1;
+}
+
+size_t mgba_shim_savedata_clone(MgbaShim* shim, uint8_t** out) {
+	if (!out) {
+		return 0;
+	}
+	*out = NULL;
+	if (!shim->core->savedataClone) {
+		return 0;
+	}
+	void* buf = NULL;
+	size_t n = shim->core->savedataClone(shim->core, &buf);
+	if (n > 0 && buf) {
+		*out = (uint8_t*) buf;
+		return n;
+	}
+	if (buf) {
+		free(buf);
+	}
+	return 0;
+}
+
+void mgba_shim_free_savedata(uint8_t* ptr) {
+	free(ptr);
+}
+
+int mgba_shim_savedata_restore(MgbaShim* shim, const uint8_t* data, size_t len) {
+	if (len == 0) {
+		return 0;
+	}
+	if (!data || !shim->core->savedataRestore) {
+		return -1;
+	}
+	return shim->core->savedataRestore(shim->core, data, len, false) ? 0 : -1;
+}
+
+void mgba_shim_set_watches(MgbaShim* shim, const MgbaWatchSpec* specs, size_t count) {
+	if (count > MGBA_SHIM_MAX_WATCHES) {
+		count = MGBA_SHIM_MAX_WATCHES;
+	}
+	shim->watch_count = count;
+	if (count > 0 && specs) {
+		memcpy(shim->watches, specs, count * sizeof(MgbaWatchSpec));
+		install_hooks(shim);
+	} else {
+		remove_hooks(shim);
+	}
+}
+
+size_t mgba_shim_drain_watch_events(
+	MgbaShim* shim,
+	MgbaWatchEvent* out,
+	size_t cap,
+	uint32_t* dropped
+) {
+	size_t n = shim->event_count < cap ? shim->event_count : cap;
+	if (n > 0 && out) {
+		memcpy(out, shim->events, n * sizeof(MgbaWatchEvent));
+	}
+	if (dropped) {
+		*dropped = shim->dropped;
+	}
+	shim->event_count = 0;
+	shim->dropped = 0;
+	return n;
+}

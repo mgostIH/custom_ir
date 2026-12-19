@@ -1,6 +1,6 @@
 //! A lifter consumes one architectural instruction or ordered instruction bundle.
 use ir_core::{
-    ast::{BlockId, ContextId, Endian, Function, RegId, Width},
+    ast::{Access, BlockId, ContextId, Endian, Function, RegId, Width},
     provenance::{Address, Provenance},
 };
 pub mod annotation;
@@ -184,13 +184,66 @@ pub enum ReturnAddress<'a> {
 
 /// Target-specific recognition of a PC-relative literal load. Used only to classify
 /// immutable reads for display; not a promise that the addressed bytes are immutable.
-pub type LiteralPoolAddress = fn(&ir_core::provenance::SourceInst, ir_core::ast::Access) -> Option<u64>;
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum LiteralPoolKind {
+    /// ARMv4T / GBA PC-relative 32-bit little-endian literal-pool load.
+    GbaPcRelativeWord,
+}
+
+impl LiteralPoolKind {
+    pub fn resolve(self, source: &ir_core::provenance::SourceInst, access: Access) -> Option<u64> {
+        match self {
+            Self::GbaPcRelativeWord => {
+                if access.width != Width::B32 || access.endian != Endian::Little {
+                    return None;
+                }
+                let pc = u32::try_from(source.address.pc).ok()?;
+                let addr = match (source.address.context, &*source.bytes) {
+                    (ContextId(1), &[lo, hi]) if pc & 1 == 0 && hi & 0xf8 == 0x48 =>
+                        (pc.wrapping_add(4) & !3).wrapping_add(u32::from(lo) << 2),
+                    (ContextId(0), &[a, b, c, d]) if pc & 3 == 0 => {
+                        let ins = u32::from_le_bytes([a, b, c, d]);
+                        // LDR Rd,[PC, +/-imm12]: immediate, pre-indexed word, no writeback.
+                        if ins >> 28 == 15 || ins & 0x0f7f_0000 != 0x051f_0000 { return None; }
+                        let base = pc.wrapping_add(8);
+                        let offset = ins & 0xfff;
+                        if ins & (1 << 23) == 0 { base.wrapping_sub(offset) } else { base.wrapping_add(offset) }
+                    }
+                    _ => return None,
+                };
+                Some(u64::from(addr))
+            }
+        }
+    }
+}
 
 /// Decodes a code-pointer value, as stored in memory or passed in a register, into
 /// the entry a call through it reaches (a GBA Thumb pointer's low bit selects the
 /// Thumb context), or `None` if no call through this ABI can use the value as is
 /// (misaligned for every mode). Says nothing about whether code exists there.
-pub type CodePointer = fn(u64) -> Option<Address>;
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CodePointerKind {
+    None,
+    /// Any canonical 64-bit x86-64 long-mode address (byte-aligned, context 0).
+    X86Long,
+    /// ARMv4T / GBA interworking pointer: bit 0 selects Thumb (halfword-aligned, context 1),
+    /// else word-aligned ARM (context 0). Values above u32::MAX are rejected.
+    GbaInterwork,
+    /// MIPS O32 word-aligned 32-bit pointer, sign-extended into 64-bit registers (context 0).
+    MipsO32,
+}
+
+impl CodePointerKind {
+    pub fn decode(self, value: u64) -> Option<Address> {
+        let profile = match self {
+            Self::None => return None,
+            Self::X86Long => TargetProfile::x86_64_elf(),
+            Self::GbaInterwork => TargetProfile::gba_rom(),
+            Self::MipsO32 => TargetProfile::mips_o32_n64(),
+        };
+        profile.decode_code_pointer(value).ok().map(|(context, pc)| Address { context, pc })
+    }
+}
 
 /// How the integer and FP/vector registers are assigned to scalar parameters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -245,8 +298,8 @@ pub struct Abi<'a> {
     pub pointer_width: Width,
     pub pointer_displacement: PointerDisplacement,
     pub return_address: ReturnAddress<'a>,
-    pub literal_pool_address: Option<LiteralPoolAddress>,
-    pub code_pointer: CodePointer,
+    pub literal_pool_address: Option<LiteralPoolKind>,
+    pub code_pointer: CodePointerKind,
     /// Integer/pointer parameter registers, in ABI order.
     pub args: &'a [RegId],
     /// Integer/pointer return registers, in ABI order.

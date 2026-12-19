@@ -70,6 +70,7 @@ pub enum RuntimeError {
         requested_bytes: u64,
     },
     UnsupportedCapability(Capability),
+    UnsupportedInputPort(u32),
     InvalidProbe,
     EpochExhausted,
     IdExhausted,

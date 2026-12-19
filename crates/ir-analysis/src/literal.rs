@@ -47,7 +47,7 @@ pub(crate) fn collect(
     ranges: &ValueAnalysis,
     image: Option<&ReadOnlyImage<'_>>,
     provenance: Option<&Provenance>,
-    pool_address: Option<arch_common::LiteralPoolAddress>,
+    pool_address: Option<arch_common::LiteralPoolKind>,
 ) -> BTreeMap<Site, ImmutableLiteral> {
     let mut literals = BTreeMap::new();
     let Some(image) = image else { return literals };
@@ -68,7 +68,7 @@ pub(crate) fn collect(
                 _ => None,
             });
             let local_pool = source.zip(pool_address)
-                .is_some_and(|(source, decode)| decode(source, access) == Some(address));
+                .is_some_and(|(source, kind)| kind.resolve(source, access) == Some(address));
             let pc = source.map(|source| source.address);
             literals.insert(site, ImmutableLiteral { address, access, value, pc, local_pool });
         }

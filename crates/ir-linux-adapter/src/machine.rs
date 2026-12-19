@@ -174,6 +174,9 @@ impl ObservableMachine for LinuxPtraceMachine {
 
 impl MutableMachine for LinuxPtraceMachine {
     fn apply(&mut self, delta: &StateDelta) -> Result<()> {
+        if let Some((&port, _)) = delta.inputs.iter().next() {
+            return Err(RuntimeError::UnsupportedInputPort(port));
+        }
         self.stopped()?;
         self.memory.preflight(&self.child, delta)?;
         let staged = self.regs.stage(&self.child, delta)?;

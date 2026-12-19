@@ -730,7 +730,8 @@ fn stop_for(error: RuntimeError) -> Result<StopReason, RuntimeError> {
             | RuntimeError::Io(_) | RuntimeError::RemoteIo | RuntimeError::ContradictoryFlags(_) | RuntimeError::UnexportableEvent { .. }
             | RuntimeError::FrameTooLarge(_) | RuntimeError::StepBudgetExceeded { .. } | RuntimeError::InconsistentPosition(_)
             | RuntimeError::EventQueueFull | RuntimeError::DrainPageLimit
-            | RuntimeError::CheckpointBudgetExceeded { .. } | RuntimeError::NonMonotonicEventEpoch { .. }) => return Err(error),
+            | RuntimeError::CheckpointBudgetExceeded { .. } | RuntimeError::NonMonotonicEventEpoch { .. }
+            | RuntimeError::UnsupportedInputPort(_)) => return Err(error),
     })
 }
 
@@ -798,6 +799,9 @@ impl<'a, P: IrProgram<'a>> ObservableMachine for IrEvalMachine<'a, P> {
 
 impl<'a, P: IrProgram<'a>> MutableMachine for IrEvalMachine<'a, P> {
     fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> {
+        if let Some((&port, _)) = delta.inputs.iter().next() {
+            return Err(RuntimeError::UnsupportedInputPort(port));
+        }
         let arch = self.contract.arch;
         arch.validate_regs(&delta.regs)?;
         let state = &mut self.state.state;

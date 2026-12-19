@@ -51,7 +51,7 @@ const ABI: Abi<'static> = Abi {
         endian: Endian::Little,
     },
     literal_pool_address: None,
-    code_pointer: |pc| Some(address(pc)),
+    code_pointer: arch_common::CodePointerKind::X86Long,
     args: &[RegId(1), RegId(2)],
     results: &[RegId(0)],
     fp_args: &[],

@@ -203,7 +203,7 @@ impl Context<'_, '_, '_, '_> {
         let max_region_nodes = max_region_nodes.unwrap_or(MAX_REGION_NODES);
         let is_declared = |entry| declared.is_some_and(|bodies| bodies.contains_key(&entry));
         let is_proved = |entry| !is_declared(entry) && proved.is_some_and(|bodies| bodies.contains_key(&entry));
-        let code_value = |value| (abi.code_pointer)(value).is_some_and(known_entry);
+        let code_value = |value| abi.code_pointer.decode(value).is_some_and(known_entry);
         let Attempt {
             catalog, imports, exports, effect_exports, footprint_exports, profile, shared, specialization,
             scc_uses, passed, audited, scc_nodes, scc_lookups, evaluations,

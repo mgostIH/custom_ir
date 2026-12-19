@@ -48,7 +48,7 @@ impl Registry {
         let context = catalog.first()?.wire.entry.0;
         let target = |pc| {
             let addr = Address::from(crate::Pc(context, pc));
-            ((abi.code_pointer)(pc) == Some(addr) && world.bodies.contains_key(&addr)).then_some(addr)
+            (abi.code_pointer.decode(pc) == Some(addr) && world.bodies.contains_key(&addr)).then_some(addr)
         };
         // Every transfer must either have an admitted body, be a return,
         // or read one of these very cells. Check their write sets together.

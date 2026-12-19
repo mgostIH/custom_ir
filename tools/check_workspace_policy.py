@@ -11,12 +11,34 @@ from collections.abc import Iterator
 from pathlib import Path
 
 
-AUDITED_CRATES = {"ir-cranelift", "ir-linux-adapter"}
+AUDITED_CRATES = {"ir-cranelift", "ir-linux-adapter", "ir-mgba-adapter"}
 CLIPPY = {"unwrap_used": "warn", "wildcard_enum_match_arm": "deny"}
 CRANELIFT = Path("crates/ir-cranelift/src/lib.rs")
 ADAPTER_MAIN = Path("crates/ir-linux-adapter/src/main.rs")
 ADAPTER_SYS = Path("crates/ir-linux-adapter/src/sys.rs")
+MGBA_LIB = Path("crates/ir-mgba-adapter/src/lib.rs")
+MGBA_MAIN = Path("crates/ir-mgba-adapter/src/main.rs")
+MGBA_FFI = Path("crates/ir-mgba-adapter/src/ffi.rs")
 CARGO_TARGET_DIRS = {Path(path) for path in ("src/bin", "tests", "benches", "examples")}
+WHOLE_DIR = Path("crates/ir-index/src/whole")
+# Explicit allowlist for coordinator/metrics/cache files inside `whole/`.
+NONDET_ALLOWED_FULL = {
+    WHOLE_DIR / "catalog.rs",   # prefetch thread coordinator
+    WHOLE_DIR / "cache.rs",     # reuse bundle cache lookup
+    WHOLE_DIR / "schedule.rs",  # worker thread pool
+}
+NONDET_ALLOWED_TIMING_AND_ATOMICS = {
+    WHOLE_DIR / "worklist.rs",    # coordinator refcounts + worker queue
+    WHOLE_DIR / "planning.rs",    # parallel planning queue + timing
+    WHOLE_DIR / "analysis.rs",    # refcount decrement + timing
+    WHOLE_DIR / "build.rs",       # phase timing
+    WHOLE_DIR / "publication.rs", # publication timing
+    WHOLE_DIR / "memory.rs",      # residency timing
+}
+NONDET_HASH_TYPES = re.compile(r"\b(?:HashMap|HashSet)\b")
+NONDET_CLOCK_ATOMIC = re.compile(
+    r"\b(?:Instant|SystemTime|AtomicBool|AtomicU8|AtomicU16|AtomicU32|AtomicU64|AtomicUsize|AtomicI8|AtomicI16|AtomicI32|AtomicI64|AtomicIsize|AtomicPtr)\b"
+)
 
 # Recognize literals before identifiers, and characters before lifetimes.
 RUST_TOKEN = re.compile(r"""
@@ -229,7 +251,7 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
     root_dirs = (path.parent,)
     inline_root = path.parent if root_module else path.with_suffix("")
     has_deny = exception_used = False
-    unsafe_allowed = path in (CRANELIFT, ADAPTER_SYS)
+    unsafe_allowed = path in (CRANELIFT, ADAPTER_SYS, MGBA_FFI)
     audited = len(path.parts) >= 2 and path.parts[0] == "crates" and path.parts[1] in AUDITED_CRATES
     for i, token in enumerate(tokens):
         if token == "unsafe" and not unsafe_allowed:
@@ -260,6 +282,7 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
             item = tokens[end:end + 3]
             audited_item = not depth and not inner and (
                 path == ADAPTER_MAIN and item == ["mod", "sys", ";"]
+                or path == MGBA_LIB and item == ["mod", "ffi", ";"]
                 or path == CRANELIFT and item[:2] == ["fn", "invoke"] and item[2:] in (["("], ["<"])
             )
             for index, original in run:
@@ -305,7 +328,7 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
             if token == "}" and modules and modules[-1][0] == depth:
                 modules.pop()
 
-    if path == ADAPTER_MAIN and not has_deny:
+    if path in (ADAPTER_MAIN, MGBA_LIB, MGBA_MAIN) and not has_deny:
         raise ValueError(f"{path}: expected #![deny(unsafe_code)] among leading inner attributes")
 
 
@@ -401,6 +424,127 @@ def raw_target_paths(cargo: dict[str, object]) -> list[str]:
     return paths
 
 
+def is_cfg_test_attr(attr_tokens: list[str]) -> bool:
+    """True only for `#[cfg(test)]` or `#[cfg(all(..., test, ...))]` (never doc/cfg_attr)."""
+    if len(attr_tokens) < 4 or attr_tokens[0].removeprefix("r#") != "cfg" or attr_tokens[1] != "(":
+        return False
+    inner = attr_tokens[2:-1]
+    if [t.removeprefix("r#") for t in inner] == ["test"]:
+        return True
+    if len(inner) >= 4 and inner[0].removeprefix("r#") == "all" and inner[1] == "(" and inner[-1] == ")":
+        depth = 0
+        part: list[str] = []
+        for tok in inner[2:-1]:
+            if tok == "," and depth == 0:
+                if [t.removeprefix("r#") for t in part] == ["test"]:
+                    return True
+                part = []
+            else:
+                depth += (tok == "(") - (tok == ")")
+                part.append(tok)
+        return [t.removeprefix("r#") for t in part] == ["test"]
+    return False
+
+
+def strip_cfg_test_items(text: str) -> list[str]:
+    """Return non-test significant tokens from `text`, skipping top-level/nested `#[cfg(test)]` items."""
+    tokens = [tok for tok, _ in rust_tokens(text)]
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i] == "#" and i + 1 < len(tokens) and tokens[i + 1] == "[":
+            depth = 0
+            j = i + 1
+            while j < len(tokens):
+                if tokens[j] == "[":
+                    depth += 1
+                elif tokens[j] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            attr_tokens = tokens[i + 2 : j]
+            if is_cfg_test_attr(attr_tokens):
+                # Only skip real Rust items (`mod`, `fn`, `struct`, `enum`, `impl`, `use`, `const`, `static`, `type`, `trait`).
+                k = j + 1
+                while k < len(tokens) and tokens[k] == "#" and k + 1 < len(tokens) and tokens[k + 1] == "[":
+                    d = 0
+                    k += 1
+                    while k < len(tokens):
+                        if tokens[k] == "[":
+                            d += 1
+                        elif tokens[k] == "]":
+                            d -= 1
+                            if d == 0:
+                                k += 1
+                                break
+                        k += 1
+                # Skip optional visibility (`pub`, `pub(...)`) and qualifiers (`async`, `const`, `unsafe`).
+                if k < len(tokens) and tokens[k] == "pub":
+                    k += 1
+                    if k < len(tokens) and tokens[k] == "(":
+                        d = 0
+                        while k < len(tokens):
+                            d += (tokens[k] == "(") - (tokens[k] == ")")
+                            k += 1
+                            if d == 0:
+                                break
+                while k < len(tokens) and tokens[k] in ("const", "async", "unsafe"):
+                    k += 1
+                if k < len(tokens) and tokens[k].removeprefix("r#") in (
+                    "mod", "fn", "struct", "enum", "impl", "use", "const", "static", "type", "trait"
+                ):
+                    while k < len(tokens) and tokens[k] not in ("{", ";"):
+                        k += 1
+                    if k < len(tokens) and tokens[k] == "{":
+                        brace_depth = 0
+                        end_idx = k
+                        while end_idx < len(tokens):
+                            if tokens[end_idx] == "{":
+                                brace_depth += 1
+                            elif tokens[end_idx] == "}":
+                                brace_depth -= 1
+                                if brace_depth == 0:
+                                    i = end_idx + 1
+                                    break
+                            end_idx += 1
+                        else:
+                            i = len(tokens)
+                        continue
+                    if k < len(tokens):
+                        i = k + 1
+                        continue
+        out.append(tokens[i])
+        i += 1
+    return out
+
+
+def check_determinism_policy(root: Path, extra_paths: set[Path] | None = None) -> None:
+    whole = root / WHOLE_DIR
+    if not whole.is_dir():
+        return
+    candidates = {p for p in whole.rglob("*.rs")}
+    if extra_paths:
+        for p in extra_paths:
+            if p.is_relative_to(whole):
+                candidates.add(p)
+    for path in sorted(candidates):
+        rel = path.relative_to(root)
+        if rel.name == "tests.rs" or "tests" in rel.parts:
+            continue
+        if rel in NONDET_ALLOWED_FULL:
+            continue
+        tokens = strip_cfg_test_items(path.read_text(encoding="utf-8-sig"))
+        for raw_tok in tokens:
+            tok = raw_tok.removeprefix("r#")
+            if not IDENTIFIER.fullmatch(tok):
+                continue
+            if NONDET_HASH_TYPES.fullmatch(tok):
+                raise ValueError(f"{rel}: non-deterministic collection {tok} is forbidden in pure whole-program analysis modules")
+            if rel not in NONDET_ALLOWED_TIMING_AND_ATOMICS and NONDET_CLOCK_ATOMIC.fullmatch(tok):
+                raise ValueError(f"{rel}: non-deterministic primitive {tok} is forbidden in pure whole-program analysis modules")
+
+
 def check_workspace(root: Path) -> None:
     root = root.resolve()
     root_path = Path("Cargo.toml")
@@ -485,6 +629,8 @@ def check_workspace(root: Path) -> None:
                     source = folder / filename
                     if (source, True) not in scanned:
                         scan(source, entries_are_roots or filename == "build.rs" and folder == member)
+
+    check_determinism_policy(root, {source for source, _ in scanned})
 
 
 if __name__ == "__main__":

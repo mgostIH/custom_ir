@@ -215,7 +215,8 @@ fn exposures<'a>(f: &'a FunctionSummary, abi: &Abi<'_>) -> impl Iterator<Item=Pc
         .chain(f.field_deps.iter().filter(|d| d.effect == crate::Mutation::ConstWrite).map(|d| d.amount))
         .chain(f.returns.iter().filter(|r| r.unsigned.0 == r.unsigned.1).map(|r| r.unsigned.0));
     // Control targets already carry the decoded execution context.
-    values.filter_map(abi.code_pointer).map(Pc::from)
+    let code_pointer = abi.code_pointer;
+    values.filter_map(move |v| code_pointer.decode(v)).map(Pc::from)
         .chain(f.calls.iter().filter(|e| !e.kind.is_direct()).map(|e| e.target))
         .chain(f.indirect_sites.iter().flatten().flat_map(|s| s.targets.iter().copied()))
         .chain(f.entry_witness.filter(|w| w.escaped).map(|_| f.entry))
@@ -486,7 +487,7 @@ pub(crate) fn join(rows: &mut [FunctionSummary], abi: &Abi<'_>, roots: &BTreeMap
         && roots.keys().all(|root| rows.binary_search_by_key(&Pc::from(*root),|f| f.entry).is_ok()) {
         let addresses: BTreeSet<_> = rows.iter().map(|f| f.entry).collect();
         pointer_words(rom,data,abi.pointer_displacement.word_width(abi.pointer_width).bits(),|v| {
-            if let Some(pc) = (abi.code_pointer)(v).map(Pc::from).filter(|pc| addresses.contains(pc)) { exposed.insert(pc); }
+            if let Some(pc) = abi.code_pointer.decode(v).map(Pc::from).filter(|pc| addresses.contains(pc)) { exposed.insert(pc); }
         });
         exposed.extend(exports.into_iter().flatten().copied().map(Pc::from));
         for f in rows.iter_mut() {

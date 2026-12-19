@@ -316,7 +316,7 @@ fn private_spills_require_an_abi_valid_entry_stack() -> Result<(), String> {
             pointer_displacement: displacement,
             return_address: arch_common::ReturnAddress::None,
             literal_pool_address: None,
-            code_pointer: |_| None,
+            code_pointer: arch_common::CodePointerKind::None,
             args: &[],
             results: &[],
             fp_args: &[],

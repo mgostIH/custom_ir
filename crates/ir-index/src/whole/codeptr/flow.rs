@@ -1576,7 +1576,7 @@ fn immutable_prefix(table: u64, access: Access, abi: &Abi<'_>, image: &ReadOnlyI
         let at = table.checked_add(step * slot as u64)?;
         if u128::from(at) + u128::from(step) > limit { return None; }
         let raw = image.read(at,access)?.low_u64();
-        let target = (abi.code_pointer)(raw)?;
+        let target = abi.code_pointer.decode(raw)?;
         (admit(at,target) && (access.width != abi.pointer_width || target.pc == raw)).then_some(target)
     }).collect()
 }

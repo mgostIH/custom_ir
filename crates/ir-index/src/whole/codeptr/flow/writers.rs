@@ -491,7 +491,7 @@ impl Observed {
                     if let Some(value) = store.value { join_conditions(&mut conditions, value.conditions.into()); }
                     {
                         let mut add = |lane:u64, raw: u64, origin, destination: Path, supplied: Option<(Actual,Binding)>, conditions| {
-                            let Some(target) = (abi.code_pointer)(raw) else { return };
+                            let Some(target) = abi.code_pointer.decode(raw) else { return };
                             let copy = match &supplied {
                                 Some((_,Binding::TableCopy(copy))) => Some(copy),
                                 _ => None,
@@ -806,7 +806,7 @@ impl World<'_, '_, '_> {
                 let payload = match actual.base {
                     Base::Entry(r) if abi.args.contains(&r) => { pending.push((caller, r)); Payload::Formal(r.0) }
                     Base::Static(value) => {
-                        if let Some(target) = (abi.code_pointer)(value)
+                        if let Some(target) = abi.code_pointer.decode(value)
                             && target.context == owner.context && known(target) {
                             found.insert(target);
                             if found.len() > MAX_ALTERNATIVES {

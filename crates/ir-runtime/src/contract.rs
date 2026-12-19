@@ -169,13 +169,29 @@ pub fn validate_loaded_objects(objects: &[LoadedObject]) -> Result<(), RuntimeEr
 }
 
 /// Insert a loaded-object descriptor into a session or comparison table.
-/// Exact duplicate descriptors are ignored; conflicting IDs or overlapping
-/// spans against a different object are rejected.
+/// Exact duplicate descriptors are ignored; monotonic span expansion for the
+/// same `(id, digest, runtime_base, name)` updates the entry when it does not
+/// overlap any other object. Conflicting IDs or overlaps are rejected.
 pub fn insert_loaded_object(table: &mut Vec<LoadedObject>, object: LoadedObject) -> Result<bool, RuntimeError> {
     object.validate()?;
-    if let Some(existing) = table.iter().find(|existing| existing.id == object.id) {
+    if let Some(pos) = table.iter().position(|existing| existing.id == object.id) {
+        let existing = &table[pos];
         if existing == &object {
             return Ok(false);
+        }
+        let same_identity = existing.digest == object.digest
+            && existing.runtime_base == object.runtime_base
+            && existing.name == object.name;
+        let covers_existing = existing.spans.iter().all(|&old| {
+            let old_end = old.start.saturating_add(old.len);
+            object.spans.iter().any(|&new| new.start <= old.start && old_end <= new.start.saturating_add(new.len))
+        });
+        let overlaps_other = table.iter().enumerate().any(|(i, other)| {
+            i != pos && other.spans.iter().any(|&a| object.spans.iter().any(|&b| spans_overlap(a, b)))
+        });
+        if same_identity && covers_existing && !overlaps_other {
+            table[pos] = object;
+            return Ok(true);
         }
         return Err(RuntimeError::InvalidSpan(object.spans[0]));
     }
@@ -522,7 +538,7 @@ mod tests {
                 0x0000_7fff_ffff_ffff, 0x0000_8000_0000_0000, 0xffff_7fff_ffff_ffff,
                 0xffff_8000_0000_0000, 0xffff_ffff_8000_0000, u64::MAX] {
                 assert_eq!(profile.decode_code_pointer(pc).ok().map(|(context, pc)| Address { context, pc }),
-                    (abi.code_pointer)(pc), "{profile:?} {pc:#x}");
+                    abi.code_pointer.decode(pc), "{profile:?} {pc:#x}");
             }
         }
         assert_eq!(Arch::Gba.profile(BinaryFormat::Pe), None);
@@ -534,7 +550,7 @@ mod tests {
         // BX LR clears bits 0 and 1 when returning to ARM; an ABI pointer
         // with that untagged value is misaligned and must be rejected.
         let token = 0x0800_0002;
-        assert_eq!((arch_gba::AAPCS.code_pointer)(token), None);
+        assert_eq!(arch_gba::AAPCS.code_pointer.decode(token), None);
         assert!(matches!(gba.decode_code_pointer(token), Err(CoordError::MisalignedPc { .. })));
         let arm = Arch::Gba.return_address(arch_gba::THUMB.0, token);
         assert_eq!(arm, Address { context: arch_gba::ARM, pc: 0x0800_0000 });

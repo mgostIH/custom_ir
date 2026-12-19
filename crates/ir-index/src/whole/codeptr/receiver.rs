@@ -125,7 +125,7 @@ pub(in crate::whole) fn record_scopes(catalog: &mut [crate::whole::CatalogEntry]
                 if !site.receiver_stores_bound(|pc| Some(&catalog[*indices.get(&pc.into())?].wire)) { return None; }
                 let words = site.evidence.writers.iter().map(|w| {
                     let raw = image.read(w.base,access)?.low_u64();
-                    Some((w.base,(abi.code_pointer)(raw)?.into()))
+                    Some((w.base, abi.code_pointer.decode(raw)?.into()))
                 }).collect::<Option<Vec<_>>>()?;
                 let proof = crate::ReceiverScope { block,source,kind:site.kind,scan:site.evidence.receiver_scan?,
                     slot,installation,words };

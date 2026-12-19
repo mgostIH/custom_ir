@@ -683,7 +683,7 @@ fn collect_impl<const SITES_ONLY: bool>(
     // Raw candidates: the value itself (as a zero-extending consumer sees it) or its ABI
     // decoding names an entry PC in some context; each consumer validates its own decoding.
     let code = |value: u64| (cx.entry_pc)(value)
-        || (cx.abi.code_pointer)(value).is_some_and(|a| (cx.entry)(a) || (cx.entry_pc)(a.pc));
+        || cx.abi.code_pointer.decode(value).is_some_and(|a| (cx.entry)(a) || (cx.entry_pc)(a.pc));
     let mut facts = Facts::default();
     let classify = |site: &mut IndirectSite, start, trampoline: Option<(RegId, Width)>,
         decode: &dyn Fn(u64) -> Option<Address>, dispatch, facts: &mut Facts| {

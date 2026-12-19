@@ -49,7 +49,7 @@ impl GuestCodePc {
             if pointer & 1 != 0 { return Err(format!("conflicting instruction context at {selector}")); }
             if ctx == arch_gba::THUMB.0 { pointer |= 1; }
         }
-        let at = (abi.code_pointer)(pointer).ok_or_else(|| format!("invalid or misaligned guest code pointer {selector}"))?;
+        let at = abi.code_pointer.decode(pointer).ok_or_else(|| format!("invalid or misaligned guest code pointer {selector}"))?;
         if selector.context.is_some_and(|ctx| ctx != at.context.0) {
             return Err(format!("invalid instruction context at {selector} for {}", abi.name));
         }

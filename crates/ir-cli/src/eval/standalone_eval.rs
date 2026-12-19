@@ -110,7 +110,7 @@ impl ImageIr<'_> {
 
 fn valid_address(guest: &Guest<'_, '_>, at: Address) -> bool {
     let pointer = if matches!(guest.image, Image::Real { .. }) { interwork_return(at) } else { Some(at.pc) };
-    pointer.and_then(guest.abi.code_pointer) == Some(at)
+    pointer.and_then(|v| guest.abi.code_pointer.decode(v)) == Some(at)
 }
 
 // A jump through a register may be constant only in its predecessor's

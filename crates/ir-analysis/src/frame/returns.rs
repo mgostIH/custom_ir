@@ -254,8 +254,8 @@ fn fixed_token<'a>(
 ) -> Option<(bool, &'a Operand)> {
     let mode = ContextId(flow.imm(mode, Width::B32)? as u32);
     if abi.pointer_width != Width::B32 || context.is_some_and(|entry| entry != mode) { return None; }
-    let thumb = (abi.code_pointer)(1).is_some_and(|addr| addr.context == mode);
-    if !thumb && !(abi.code_pointer)(0).is_some_and(|addr| addr.context == mode) { return None; }
+    let thumb = abi.code_pointer.decode(1).is_some_and(|addr| addr.context == mode);
+    if !thumb && !abi.code_pointer.decode(0).is_some_and(|addr| addr.context == mode) { return None; }
     let and = flow.inst(target)?;
     let [a, b] = and.args.as_slice() else { return None };
     if and.op != Op::Binary(Binary::And) { return None; }

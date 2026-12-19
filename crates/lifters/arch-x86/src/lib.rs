@@ -148,7 +148,7 @@ pub const SYSV: arch_common::Abi<'static> = arch_common::Abi {
     pointer_displacement: arch_common::PointerDisplacement::Native,
     return_address: arch_common::ReturnAddress::Stack { context: LONG, endian: Endian::Little },
     literal_pool_address: None,
-    code_pointer: long_mode_code_pointer,
+    code_pointer: arch_common::CodePointerKind::X86Long,
     args: &[RegId(7), RegId(6), RegId(2), RegId(1), RegId(8), RegId(9)],
     results: &[RegId(0), RegId(2)],
     fp_args: &[RegId(32), RegId(33), RegId(34), RegId(35), RegId(36), RegId(37), RegId(38), RegId(39)],
@@ -202,10 +202,6 @@ pub const WIN64: arch_common::Abi<'static> = arch_common::Abi {
     ..SYSV
 };
 
-/// A long-mode code pointer: any canonical 64-bit address (instructions are byte-aligned).
-fn long_mode_code_pointer(value: u64) -> Option<ir_core::provenance::Address> {
-    canonical(value).then_some(ir_core::provenance::Address { context: LONG, pc: value })
-}
 /// Full long-mode physical register bank used by receipt body models.
 pub fn registers() -> impl Iterator<Item = (RegId, Width)> {
     (0..=47).map(RegId).filter_map(|reg| Some((reg, X86.register(reg)?.width)))

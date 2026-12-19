@@ -5,19 +5,23 @@ use ir_runtime::{ImageContract, RuntimeError, transport::TransportMachine};
 const ADAPTER: &str = "ir-linux-adapter";
 
 pub(super) fn locate(explicit: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit.map(Path::to_owned).or_else(|| env::var_os("CUSTOM_IR_PTRACE_ADAPTER").map(Into::into)) {
+    locate_named(ADAPTER, "CUSTOM_IR_PTRACE_ADAPTER", explicit)
+}
+
+pub(super) fn locate_named(binary_name: &str, env_var: &str, explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit.map(Path::to_owned).or_else(|| env::var_os(env_var).map(Into::into)) {
         return fs::canonicalize(&path).map_err(|e| format!("adapter {}: {e}", path.display()));
     }
     let exe = env::current_exe().map_err(|e| format!("locating current executable: {e}"))?;
     if let Some(dir) = exe.parent() {
-        let sibling = dir.join(ADAPTER);
+        let sibling = dir.join(binary_name);
         if sibling.is_file() { return Ok(sibling); }
         if dir.ends_with("deps") && let Some(profile) = dir.parent() {
-            let binary = profile.join(ADAPTER);
+            let binary = profile.join(binary_name);
             if binary.is_file() { return Ok(binary); }
         }
     }
-    Err(format!("{ADAPTER} not found next to {}; build it with `cargo build --locked -p {ADAPTER}` or pass --adapter PATH", exe.display()))
+    Err(format!("{binary_name} not found next to {}; build it with `cargo build --locked -p {binary_name}` or pass --adapter PATH", exe.display()))
 }
 
 // A socket pair implements the same stdio byte stream as pipes but lets safe
@@ -55,14 +59,19 @@ pub(super) struct AdapterProcess { child: Child, machine: Option<Machine> }
 impl AdapterProcess {
     pub(super) fn start(adapter: &Path, image: &Path, args: &[String], deadline: Instant, max_events: usize,
         expected: &ImageContract) -> Result<Self, RuntimeError> {
+        let mut cmd = Command::new(adapter);
+        cmd.arg(image).args(args).env("IRPB_EVENT_LIMIT", max_events.to_string());
+        Self::start_command(cmd, deadline, expected)
+    }
+
+    pub(super) fn start_command(mut cmd: Command, deadline: Instant, expected: &ImageContract) -> Result<Self, RuntimeError> {
         if Instant::now() >= deadline { return Err(io::Error::new(io::ErrorKind::TimedOut, "runtime setup deadline elapsed").into()); }
         let (stream, peer) = UnixStream::pair()?;
         let stdin = Stdio::from(OwnedFd::from(peer.try_clone()?));
         let stdout = Stdio::from(OwnedFd::from(peer));
         let reader = BufReader::new(DeadlineIo { stream: stream.try_clone()?, deadline });
         let writer = BufWriter::new(DeadlineIo { stream, deadline });
-        let child = Command::new(adapter).arg(image).args(args).stdin(stdin).stdout(stdout)
-            .stderr(Stdio::inherit()).env("IRPB_EVENT_LIMIT", max_events.to_string()).spawn()?;
+        let child = cmd.stdin(stdin).stdout(stdout).stderr(Stdio::inherit()).spawn()?;
         let mut process = Self { child, machine: None };
         process.machine = Some(TransportMachine::connect(reader, writer, expected)?);
         Ok(process)

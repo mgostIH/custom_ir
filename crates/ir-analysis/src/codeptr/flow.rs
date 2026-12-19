@@ -1019,7 +1019,7 @@ pub fn collect_with_dispatch(f: &Function, abi: &Abi<'_>, contract: FrameContrac
                 && access.width == abi.pointer_width && access.endian == Endian::Little
                 && let Some(offset) = Stack::argument_offset(abi, cell, sp)
                 && let Operand::Imm(bits) = &inst.args[1] && bits.width() == abi.pointer_width && bits.low_u64() != 0
-                && let Some(target) = (abi.code_pointer)(bits.low_u64())
+                && let Some(target) = abi.code_pointer.decode(bits.low_u64())
                 && let Some([source]) = sources.get(&site).map(AsRef::as_ref)
                 && let Some(stack) = &stack && b.insts.len() - index <= 256
                 && b.insts[index + 1..].iter().all(|later| {

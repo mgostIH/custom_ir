@@ -79,7 +79,7 @@ fn checkpoints_preserve_in_flight_ssa_without_rewinding_epochs() {
     m.install(watch()).expect("watch");
     assert_eq!(m.run(RunUntil::Steps(1)).expect("capture SSA").reason, StopReason::StepLimit);
     let checkpoint = m.checkpoint().expect("checkpoint in middle of a block");
-    let delta = StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, 3))].into(), mem: vec![] };
+    let delta = StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, 3))].into(), ..StateDelta::default() };
     m.apply(&delta).expect("mutate architectural register after lifting read");
     let first = m.run(RunUntil::Exit).expect("complete");
     let state = m.snapshot(&StateQuery { regs: vec![RAX], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })] }).expect("written state");
@@ -114,7 +114,7 @@ fn rejected_checkpoint_preserves_execution_and_leaves_capacity_available() {
     let checkpoint = machine.checkpoint().expect("rejected checkpoint consumed no space");
     assert!(matches!(machine.checkpoint(), Err(RuntimeError::CheckpointBudgetExceeded { active_checkpoints: 1, active_bytes, .. }) if active_bytes == requested_bytes));
     machine = machine.with_checkpoint_budget(limit);
-    machine.apply(&StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, 3))].into(), mem: vec![(DATA, vec![0xff])] }).expect("mutate");
+    machine.apply(&StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, 3))].into(), mem: vec![(DATA, vec![0xff])], ..StateDelta::default() }).expect("mutate");
     machine.restore(checkpoint).expect("tightening the budget preserves saved state");
     let restored = machine.snapshot(&query).expect("restored");
     assert_eq!(restored.mem, before.mem);
@@ -246,7 +246,7 @@ fn changing_rip_selects_a_new_unit_without_running_the_old_body() {
     let mut p = program(vec![write_inst(DATA, n(Width::B64, 1))], Term::Return(vec![]));
     p.insert(after, Function { name: "redirect".into(), params: vec![], returns: vec![], blocks: vec![Block { params: vec![], insts: vec![write_inst(DATA, n(Width::B64, 2))], term: Term::Return(vec![]) }] });
     let mut m = IrEvalMachine::new(contract(), &p, initial(ENTRY)).expect("machine");
-    m.apply(&StateDelta { regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, after.addr))].into(), mem: vec![] }).expect("redirect");
+    m.apply(&StateDelta { regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, after.addr))].into(), ..StateDelta::default() }).expect("redirect");
     assert_eq!(m.run(RunUntil::Exit).expect("redirected exit").location, after.into());
     let query = StateQuery { regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan { start: DATA, len: 8 })] };
     assert_eq!(m.snapshot(&query).expect("written value").mem.read_exact(DATA, 8), Ok(2u64.to_le_bytes().to_vec()));
@@ -274,7 +274,7 @@ fn branches_and_diff_detect_a_changed_write_without_losing_entry_capture() {
     let b = program(vec![write_inst(DATA, n(Width::B64, 11))], Term::Return(vec![]));
     let mut live = IrEvalMachine::new(c.clone(), &a, initial(ENTRY)).expect("live");
     live.install(watch()).expect("probe writes");
-    let delta = |n| StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, n))].into(), mem: vec![] };
+    let delta = |n| StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, n))].into(), ..StateDelta::default() };
     let crate::engines::Comparison::Diverged(divergence) = find_branch_divergence(&mut live, &delta(1), &delta(2), RunUntil::Exit).expect("branch replay") else { panic!("different write"); };
     assert_eq!((divergence.index, divergence.kind), (0, DivergenceKind::WriteDelta));
     assert!(matches!(live.restore(CheckpointId(1)), Err(RuntimeError::UnknownCheckpoint(CheckpointId(1)))));
@@ -467,7 +467,7 @@ fn applying_pc_and_mode_selects_gba_and_mips_contexts() {
         let mut m = IrEvalMachine::new(c, &body, sparse(at, [])).expect("machine");
         let mut regs = BTreeMap::from([(arch.pc_register(), Bits::from_u64(arch.register_pointer_bits(), target.addr))]);
         if arch == Arch::Gba { regs.insert(arch_gba::T, Bits::from_u64(Width::B1, 1)); }
-        m.apply(&StateDelta { regs, mem: vec![] }).expect("redirect");
+        m.apply(&StateDelta { regs, ..StateDelta::default() }).expect("redirect");
         assert_eq!(m.snapshot(&StateQuery::default()).expect("position").location, target.into());
         assert_eq!(m.run(RunUntil::Exit).expect("target entry").reason, StopReason::Exited(0));
     }
@@ -481,7 +481,7 @@ fn invalid_flags_and_vector_call_sample_are_rejected_before_execution() {
     assert!(matches!(IrEvalMachine::new(contract(), &body, sparse(ENTRY, regs.clone())), Err(RuntimeError::ContradictoryFlags(r)) if r == flag));
     assert!(matches!(IrEvalMachine::new(contract(), &body, sparse(ENTRY, [(flag, Bits::from_u64(Width::B8, 1))])), Err(RuntimeError::RegisterWidth { reg, .. }) if reg == flag));
     let mut m = IrEvalMachine::new(contract(), &body, sparse(ENTRY, [regs[0].clone()])).expect("machine");
-    assert!(matches!(m.apply(&StateDelta { regs: regs.into(), mem: vec![] }), Err(RuntimeError::ContradictoryFlags(r)) if r == flag));
+    assert!(matches!(m.apply(&StateDelta { regs: regs.into(), ..StateDelta::default() }), Err(RuntimeError::ContradictoryFlags(r)) if r == flag));
     let bad = ProbeSpec { trigger: Trigger::CallBoundary(ENTRY), projections: vec![Projection::Regs(vec![RegId(32)])], mode: ProbeMode::Break };
     assert!(matches!(m.install(bad), Err(RuntimeError::InvalidProbe)));
     let s = m.snapshot(&StateQuery { regs: vec![flag, X86_RFLAGS], mem_spans: vec![] }).expect("unchanged flags");
@@ -777,7 +777,7 @@ fn branch_panic_restores_and_releases_the_checkpoint_and_drains_observations() {
     let mut m = IrEvalMachine::new(contract(), load, initial(ENTRY)).expect("machine")
         .with_checkpoint_budget(CheckpointBudget { max_checkpoints: 1, max_total_bytes: usize::MAX });
     m.install(watch()).expect("write observer");
-    let delta = StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, 12))].into(), mem: vec![] };
+    let delta = StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, 12))].into(), ..StateDelta::default() };
     let panic = catch_unwind(AssertUnwindSafe(|| find_branch_divergence(&mut m, &delta, &delta, RunUntil::Exit)))
         .expect_err("branch panic propagates");
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"branch execution panicked"));

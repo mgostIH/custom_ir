@@ -161,7 +161,7 @@ pub(super) fn indexed_link_mode(input: &Input<'_>, block: &ir_core::ast::Block, 
     })?;
     let (Op::WriteReg(_, width), [Operand::Imm(value)]) = (&write.op, write.args.as_slice()) else { return None; };
     if *width != input.abi.pointer_width { return None; }
-    (input.abi.code_pointer)(value.low_u64()).map(|_| value.low_u64() & 1 != 0)
+    input.abi.code_pointer.decode(value.low_u64()).map(|_| value.low_u64() & 1 != 0)
 }
 
 fn indexed_host_observer(row: &FunctionSummary, link_mode: Option<bool>, matching_policy: bool) -> bool {
@@ -1387,7 +1387,7 @@ mod tests {
             pointer_displacement: arch_common::PointerDisplacement::Native,
             return_address: arch_common::ReturnAddress::None,
             literal_pool_address: None,
-            code_pointer: |_| None,
+            code_pointer: arch_common::CodePointerKind::None,
             args: &args,
             results: &[],
             fp_args: &fp_args,

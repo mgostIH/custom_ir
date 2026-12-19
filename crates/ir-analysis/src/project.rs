@@ -522,7 +522,7 @@ impl Project {
                     admitted.private_stack.insert(entry, below_sp);
                 }
                 if let Some(claim) = summary.record.scoped_bound(Some(true)) {
-                    if (abi.code_pointer)(1).is_none_or(|a| a.context != entry.context) {
+                    if abi.code_pointer.decode(1).is_none_or(|a| a.context != entry.context) {
                         return Err("guarded receipt requires the proof's same-mode entry".into());
                     }
                     admitted.return_bounds.insert(entry, std::sync::Arc::new(crate::value::ReturnValues::from_parts(

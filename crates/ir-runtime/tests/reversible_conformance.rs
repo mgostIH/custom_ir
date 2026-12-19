@@ -69,7 +69,7 @@ fn check_reversible_contract<M: MutableMachine + ReversibleMachine>(machine: &mu
     machine
         .apply(&StateDelta {
             regs: BTreeMap::from([(RegId(3), Bits::from_u64(Width::B64, 0xdead))]),
-            mem: Vec::new(),
+            ..StateDelta::default()
         })
         .expect("mutate rbx");
     assert_eq!(machine.snapshot(&query).expect("after mutate").regs[&RegId(3)], Bits::from_u64(Width::B64, 0xdead));
@@ -87,8 +87,8 @@ fn check_reversible_contract<M: MutableMachine + ReversibleMachine>(machine: &mu
     machine.release_checkpoint(cp_only).expect("release single slot");
 
     // 4. Branch divergence restores state and preserves monotonic epochs.
-    let a = StateDelta { regs: BTreeMap::from([(RegId(0), Bits::from_u64(Width::B64, 0))]), mem: Vec::new() };
-    let b = StateDelta { regs: BTreeMap::from([(RegId(0), Bits::from_u64(Width::B64, 1))]), mem: Vec::new() };
+    let a = StateDelta { regs: BTreeMap::from([(RegId(0), Bits::from_u64(Width::B64, 0))]), ..StateDelta::default() };
+    let b = StateDelta { regs: BTreeMap::from([(RegId(0), Bits::from_u64(Width::B64, 1))]), ..StateDelta::default() };
     let outcome = find_branch_divergence(machine, &a, &b, RunUntil::Steps(16)).expect("branch divergence");
     assert!(matches!(outcome, Comparison::Equal | Comparison::Diverged(_)));
     let after = machine.snapshot(&query).expect("restored snapshot");

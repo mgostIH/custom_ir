@@ -62,7 +62,7 @@ fn frame_ready_tail_sites(input: &Input<'_>, entry: Address, body: &Function, fr
         abi: input.abi,
         image: None,
         entry: &known,
-        entry_pc: &|pc| (input.abi.code_pointer)(pc).is_some_and(known),
+        entry_pc: &|pc| input.abi.code_pointer.decode(pc).is_some_and(known),
         trampolines: &codeptr::Evaluations::new(&Default::default(), 0),
         frame: Some(frame),
         closed_writes: &input.analysis.closed_writes,

@@ -1,6 +1,6 @@
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
-use arch_common::{Abi, CodePointer, PointerDisplacement, ReturnAddress, image_sha1};
+use arch_common::{Abi, CodePointerKind, PointerDisplacement, ReturnAddress, image_sha1};
 use ir_core::{ast::{Access, Binary, Binding, Bits, Block, BlockId, Edge, Endian, Function, Inst, Op, Operand, RegId, Term, ValueId, Width}, provenance::Address};
 use serde::{Deserialize, Serialize};
 
@@ -176,7 +176,7 @@ pub struct BoundSummary {
 struct BoundExecutable {
     offset: usize,
     abi: Vec<u8>,
-    code_pointer: CodePointer,
+    code_pointer: CodePointerKind,
 }
 
 fn executable_abi(abi: &Abi<'_>) -> Result<Vec<u8>, String> {
@@ -283,7 +283,7 @@ impl BoundSummary {
         // link token to one. Model that return mode, not a fully general BX.
         let fixed_link = match abi.return_address {
             arch_common::ReturnAddress::Interwork { reg } => {
-                if abi.pointer_width != Width::B32 || (abi.code_pointer)(1).is_none_or(|a| a.context != entry.context) {
+                if abi.pointer_width != Width::B32 || abi.code_pointer.decode(1).is_none_or(|a| a.context != entry.context) {
                     return Err("interworking receipt requires the proof's same-mode Thumb entry".into());
                 }
                 Some(reg)
@@ -422,7 +422,7 @@ impl BoundSummaries {
             let continuation = source.address.pc.checked_add(source.bytes.len() as u64).ok_or("call link overflow")?;
             let body = entry.pc..entry.pc.saturating_add(record.body_len);
             if source.address.context != entry.context
-                || (abi.code_pointer)(1).is_none_or(|a| a.context != entry.context)
+                || abi.code_pointer.decode(1).is_none_or(|a| a.context != entry.context)
                 || body.contains(&source.address.pc)
                 || body.contains(&continuation)
             {
@@ -470,7 +470,7 @@ impl BoundSummaries {
         for (&entry, summary) in self.iter() {
             summary.record.check_executable_map(executable_map_sha1)?;
             let bound = summary.executable.as_ref().ok_or("receipt has no executable binding")?;
-            if bound.abi != abi_key || !crate::body::same_code_pointer(bound.code_pointer, abi.code_pointer, entry) {
+            if bound.abi != abi_key || bound.code_pointer != abi.code_pointer {
                 return Err(format!("receipt {entry:?} was bound to a different proof ABI"));
             }
             let len = usize::try_from(summary.record.body_len).map_err(|error| error.to_string())?;

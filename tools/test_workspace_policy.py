@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools.check_workspace_policy import check_workspace
+from tools.check_workspace_policy import check_determinism_policy, check_workspace
 
 
 ROOT_LINTS = """
@@ -572,3 +572,50 @@ class FastGatePolicy(unittest.TestCase):
             with self.subTest(bypass=bypass):
                 with self.assertRaises(AssertionError):
                     self.assert_policy_prelude(f"{strict}\n{bypass}\ncargo test\n")
+
+
+class DeterminismPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def write(self, rel: str, content: str) -> None:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def test_pure_whole_module_rejects_hashmap_and_atomics(self):
+        self.write("crates/ir-index/src/whole/pure.rs", "use std::collections::BTreeMap;\nfn ok() -> BTreeMap<u32, u32> { BTreeMap::new() }\n")
+        check_determinism_policy(self.root)
+
+        self.write("crates/ir-index/src/whole/pure.rs", "use std::collections::HashMap;\nfn bad() -> HashMap<u32, u32> { HashMap::new() }\n")
+        with self.assertRaisesRegex(ValueError, "HashMap"):
+            check_determinism_policy(self.root)
+
+        self.write("crates/ir-index/src/whole/pure.rs", "use std::sync::atomic::AtomicUsize;\nfn bad() { let _ = AtomicUsize::new(0); }\n")
+        with self.assertRaisesRegex(ValueError, "AtomicUsize"):
+            check_determinism_policy(self.root)
+
+    def test_cfg_test_and_allowlisted_coordinators_pass(self):
+        self.write(
+            "crates/ir-index/src/whole/pure.rs",
+            "pub struct AtomicInstruction;\n#[cfg(test)]\nmod tests { use std::collections::HashSet; fn t() { let _ = HashSet::<u32>::new(); } }\n#[cfg(all(test, unix))]\nfn unix_test() { let _ = std::time::Instant::now(); }\n",
+        )
+        self.write("crates/ir-index/src/whole/worklist.rs", "use std::sync::atomic::AtomicUsize;\nfn ok() { let _ = AtomicUsize::new(0); }\n")
+        self.write("crates/ir-index/src/whole/catalog.rs", "use std::collections::HashMap;\nfn ok() { let _ = HashMap::<u32, u32>::new(); }\n")
+        check_determinism_policy(self.root)
+
+    def test_doc_cfg_test_and_raw_ident_and_inc_are_still_checked(self):
+        self.write(
+            "crates/ir-index/src/whole/pure.rs",
+            '#[doc = "cfg(test)"]\nfn prod() { let _ = std::collections::r#HashMap::<u32, u32>::new(); }\n',
+        )
+        with self.assertRaisesRegex(ValueError, "HashMap"):
+            check_determinism_policy(self.root)
+
+        self.write("crates/ir-index/src/whole/pure.rs", "fn ok() {}\n")
+        inc = self.root / "crates/ir-index/src/whole/helper.inc"
+        inc.write_text("use std::collections::HashSet;\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "HashSet"):
+            check_determinism_policy(self.root, extra_paths={inc})

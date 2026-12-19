@@ -1,0 +1,18 @@
+[package]
+name = "ir-mgba-adapter"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+arch-common = { path = "../lifters/arch-common" }
+arch-gba = { path = "../lifters/arch-gba" }
+ir-core = { path = "../ir-core" }
+ir-runtime = { path = "../ir-runtime" }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"
+wildcard_enum_match_arm = "deny"

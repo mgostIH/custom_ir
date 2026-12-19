@@ -145,8 +145,16 @@ fn hash_abi(h: &mut Sha1, abi: &Abi<'_>) {
             h.update_u32(u32::from(reg.0));
         }
     }
-    hash_code_pointer(h, abi.code_pointer);
-    hash_literal_pool(h, abi.literal_pool_address);
+    h.update_u8(match abi.code_pointer {
+        arch_common::CodePointerKind::None => 0,
+        arch_common::CodePointerKind::X86Long => 1,
+        arch_common::CodePointerKind::GbaInterwork => 2,
+        arch_common::CodePointerKind::MipsO32 => 3,
+    });
+    h.update_u8(match abi.literal_pool_address {
+        None => 0,
+        Some(arch_common::LiteralPoolKind::GbaPcRelativeWord) => 1,
+    });
     hash_regs(h, abi.args);
     hash_regs(h, abi.results);
     hash_regs(h, abi.fp_args);
@@ -157,79 +165,6 @@ fn hash_abi(h: &mut Sha1, abi: &Abi<'_>) {
         ArgBankLayout::LeadingFpPrefix => 2,
     });
     hash_regs(h, abi.callee_saved);
-}
-
-pub(crate) const CODE_POINTER_PROBES: [u64; 14] = [
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    0xffff_fffe,
-    0xffff_ffff,
-    0x1_0000_0000,
-    0x1_0000_0001,
-    0x0000_7fff_ffff_ffff,
-    0x0000_8000_0000_0000,
-    0xffff_8000_0000_0000,
-    u64::MAX,
-];
-
-/// Compare `code_pointer` callbacks behaviorally rather than by raw pointer
-/// address, which `rustc` may duplicate across codegen units in release builds.
-pub(crate) fn same_code_pointer(
-    a: arch_common::CodePointer,
-    b: arch_common::CodePointer,
-    entry: Address,
-) -> bool {
-    CODE_POINTER_PROBES
-        .into_iter()
-        .chain([entry.pc, entry.pc | 1, entry.pc & !3])
-        .all(|probe| a(probe) == b(probe))
-}
-
-fn hash_code_pointer(h: &mut Sha1, f: arch_common::CodePointer) {
-    for probe in CODE_POINTER_PROBES {
-        match f(probe) {
-            None => h.update_u8(0),
-            Some(addr) => {
-                h.update_u8(1);
-                h.update_u32(addr.context.0);
-                h.update_u64(addr.pc);
-            }
-        }
-    }
-}
-
-fn hash_literal_pool(h: &mut Sha1, f: Option<arch_common::LiteralPoolAddress>) {
-    let Some(f) = f else {
-        h.update_u8(0);
-        return;
-    };
-    h.update_u8(1);
-    let thumb = ir_core::provenance::SourceInst {
-        address: Address { context: ir_core::ast::ContextId(1), pc: 0x0800_0000 },
-        bytes: Box::from([0x00u8, 0x48]),
-    };
-    let arm = ir_core::provenance::SourceInst {
-        address: Address { context: ir_core::ast::ContextId(0), pc: 0x0800_0000 },
-        bytes: Box::from([0x00u8, 0x00, 0x9f, 0xe5]),
-    };
-    let access = ir_core::ast::Access {
-        width: ir_core::ast::Width::B32,
-        endian: ir_core::ast::Endian::Little,
-        align: 1,
-    };
-    for probe in [&thumb, &arm] {
-        match f(probe, access) {
-            None => h.update_u8(0),
-            Some(addr) => {
-                h.update_u8(1);
-                h.update_u64(addr);
-            }
-        }
-    }
 }
 
 fn hash_regs(h: &mut Sha1, regs: &[ir_core::ast::RegId]) {

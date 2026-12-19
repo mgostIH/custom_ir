@@ -135,7 +135,7 @@ impl CallbackCheck {
             || self.actuals.iter().any(|a| !param(a.formal) || lookup(a.caller).is_none_or(|r|
                 !r.bound_call(a.block, a.source, a.callee, a.tail) || r.callback_actuals.binary_search(a).is_err())
                 || matches!(a.payload, Payload::Formal(r) if !param(r))) { return false; }
-        let decode = |raw| (abi.code_pointer)(raw).map(Pc::from);
+        let decode = |raw| abi.code_pointer.decode(raw).map(Pc::from);
         match self.basis {
             CallbackBasis::Forwarded(reg) => {
                 if site.kind == crate::SiteKind::TrampolineCall { return false; }

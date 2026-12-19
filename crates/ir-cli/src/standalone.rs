@@ -15,7 +15,7 @@ pub(super) const ABI: Abi<'static> = Abi {
     stack_alignment: 1, call_return_stack_adjust: 0, call_stack_home: 0,
     entry_stack: None, open_call_flags: &[],
     pointer_width: Width::B64, pointer_displacement: PointerDisplacement::Native,
-    return_address: ReturnAddress::None, literal_pool_address: None, code_pointer: |_| None,
+    return_address: ReturnAddress::None, literal_pool_address: None, code_pointer: arch_common::CodePointerKind::None,
     args: &[], results: &[], fp_args: &[], fp_results: &[],
     arg_banks: ArgBankLayout::Independent, callee_saved: &[],
 };

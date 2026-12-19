@@ -178,10 +178,17 @@ pub struct PartialState {
     pub epoch: Epoch,
 }
 
+/// Generic hardware input-port identity (e.g. port 0 = primary button/keypad bitmask).
+/// Adapters define port semantics and active-level polarity without leaking console
+/// details into `ir-runtime`.
+pub const PRIMARY_INPUT_PORT: u32 = 0;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StateDelta {
     pub regs: BTreeMap<RegId, Bits>,
     pub mem: Vec<(u64, Vec<u8>)>,
+    /// Optional deterministic hardware input state keyed by port ID.
+    pub inputs: BTreeMap<u32, u64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

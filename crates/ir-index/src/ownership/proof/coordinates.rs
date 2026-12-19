@@ -38,7 +38,7 @@ impl TableCopy {
             && self.base.is_multiple_of(bytes) && self.width.bits().is_multiple_of(pointer.bits())
             && extent(src, self.read_align) && src.is_multiple_of(size) && extent(self.destination, self.write_align)
             && self.lane < size && self.lane.is_multiple_of(bytes) && fits(self.word)
-            && (abi.code_pointer)(self.word).is_some()
+            && abi.code_pointer.decode(self.word).is_some()
     }
 }
 
@@ -128,7 +128,7 @@ impl Binding {
             Self::Veneer { call,source,alignment } => !call.tail && bound(call) && alignment.is_power_of_two()
                 && (source == call.source || matches!(abi.return_address,arch_common::ReturnAddress::Interwork { .. })
                     && source.0 == arch_gba::THUMB.0 && source.0 == call.source.0 && source.1.checked_add(2) == Some(call.source.1)),
-            Self::Decode { word,target,.. } => (abi.code_pointer)(word).map(Pc::from) == Some(target),
+            Self::Decode { word,target,.. } => abi.code_pointer.decode(word).map(Pc::from) == Some(target),
             Self::Class { register,table,.. } => table != 0 && abi.args.first() == Some(&RegId(register)),
             Self::Field { block,instruction,cursor,lane,.. } => block < row.blocks && instruction.is_none_or(|i| i < row.ops as usize)
                 && cursor.valid(row) && {
@@ -316,7 +316,7 @@ impl CallbackCheck {
             self.actuals.iter().any(|a| a.callee == w.function && Some(a.formal) == w.parameter
                 && (a.caller,a.block,a.source,a.callee,a.tail) == (call.caller,call.block,call.source,call.callee,call.tail)
                 && matches!(a.payload, Payload::Constant(v) if base.is_none_or(|b| b == v)
-                    && (abi.code_pointer)(word.unwrap_or(v)).map(Pc::from) == Some(w.target)))
+                    && abi.code_pointer.decode(word.unwrap_or(v)).map(Pc::from) == Some(w.target)))
         };
         match &self.basis {
             CallbackBasis::Forwarded(_) => false,

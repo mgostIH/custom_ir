@@ -1079,7 +1079,7 @@ fn interwork_result_escape_does_not_restore_an_unrelated_pop() -> Result<(), Str
         let frame = recover(&f, abi)?;
         for token in [0x8004, 0x8123, 0xafc1] {
             let (block, pc, mode) = execute_link(&f, abi, token, None)?;
-            let target = (abi.code_pointer)(token).expect("entry");
+            let target = abi.code_pointer.decode(token).expect("entry");
             assert_eq!((pc, mode) == (target.pc, target.context), saved);
             assert_eq!(frame.machine_returns.contains_key(&block), saved);
             if !saved {
@@ -1127,7 +1127,7 @@ fn frame_record_sp_restore_is_not_a_general_alias() -> Result<(), String> {
             let (exit, pc, mode) = execute_link(&f, abi, token, None)?;
             assert_eq!(recover(&f, abi)?.machine_returns.contains_key(&exit), valid);
             assert!(recover_with_contract(&f, abi, FrameContract::StrictFlatMemory)?.machine_returns.is_empty());
-            let actual = (abi.code_pointer)(token).expect("valid link");
+            let actual = abi.code_pointer.decode(token).expect("valid link");
             if valid { assert_eq!((pc, mode), (actual.pc, actual.context)); }
             if damage.starts_with('%') {
                 assert_ne!(pc, actual.pc);

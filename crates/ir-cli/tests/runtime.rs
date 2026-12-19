@@ -134,12 +134,12 @@ fn runtime_adapter_mutates_selected_state_and_reaps_the_stopped_guest() {
     assert_eq!(initial.mem.read_exact(state, 16).expect("coalesced state"), [5u64.to_le_bytes(), [0;8]].concat());
     for bad in [1, at.addr] {
         let error = wire.apply(&StateDelta { regs: [(RegId(6), Bits::from_u64(Width::B64, 1))].into(),
-            mem: vec![(state, vec![88]), (bad, vec![0])] }).expect_err("rejected second row");
+            mem: vec![(state, vec![88]), (bad, vec![0])], ..StateDelta::default() }).expect_err("rejected second row");
         if bad == 1 { assert!(matches!(error, RuntimeError::MissingMemorySpan(_))); }
         else { assert!(matches!(error, RuntimeError::ReadOnlyMemory(_))); }
         assert_eq!(wire.snapshot(&query).expect("state after rejection"), initial);
     }
-    wire.apply(&StateDelta { regs: [(RegId(6), Bits::from_u64(Width::B64, 3))].into(), mem: vec![(state, 8u64.to_le_bytes().to_vec())] }).expect("mutate entry inputs");
+    wire.apply(&StateDelta { regs: [(RegId(6), Bits::from_u64(Width::B64, 3))].into(), mem: vec![(state, 8u64.to_le_bytes().to_vec())], ..StateDelta::default() }).expect("mutate entry inputs");
     assert_eq!(wire.run(RunUntil::Steps(1)).expect("one native instruction").steps, 1);
     let stop = wire.run(RunUntil::Return(ReturnBoundary::StackSlot { sp: arch_x86::RSP, offset: 0, width: Width::B64, endian: Endian::Little })).expect("native return");
     assert!(matches!(stop.reason, StopReason::Returned(TargetAddr::Module(_))));
@@ -441,6 +441,7 @@ fn redirected_frame_does_not_inherit_the_paused_return_goal() {
     wire.apply(&StateDelta {
         regs: [(arch_x86::RIP, Bits::from_u64(Width::B64, fixture.symbol("marker"))), (arch_x86::RSP, Bits::from_u64(Width::B64, sp))].into(),
         mem: vec![(sp, destination.to_le_bytes().to_vec())],
+        ..StateDelta::default()
     }).expect("redirect");
     assert_eq!(wire.run(goal).expect("new frame").reason, StopReason::Returned(coord(destination).into()));
     drop(wire);
@@ -494,7 +495,7 @@ fn immutable_flags_and_reserved_mxcsr_bits_fail_before_any_write() {
     for (reg, mask) in [(X86_RFLAGS, 1 << 9), (X86_RFLAGS, 1 << 21), (X86_RFLAGS, 2), (arch_x86::MXCSR, 1 << 16)] {
         let original = &before.regs[&reg];
         let value = Bits::from_u64(original.width(), original.low_u64() ^ mask);
-        let error = wire.apply(&StateDelta { regs: [(reg, value)].into(), mem: vec![(addr, vec![88])] })
+        let error = wire.apply(&StateDelta { regs: [(reg, value)].into(), mem: vec![(addr, vec![88])], ..StateDelta::default() })
             .expect_err("kernel-masked flags");
         assert!(matches!(error, RuntimeError::Protocol(ir_runtime::ProtocolError::InvalidValue)), "{error}");
         assert_eq!(wire.snapshot(&query).expect("state after rejection"), before);

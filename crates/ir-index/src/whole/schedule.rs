@@ -31,13 +31,93 @@ impl Reloader {
 }
 
 struct State {
-    ready: BinaryHeap<Reverse<usize>>,
+    ready: ReadyQueue,
     remaining: Vec<usize>,
     finished: usize,
     next_merge: usize,
     active: usize,
     limit: usize,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum QueueOrder {
+    Ascending,
+    #[cfg(test)]
+    Descending,
+    #[cfg(test)]
+    Seeded(u64),
+}
+
+enum ReadyQueue {
+    /// Logarithmic min-heap for deterministic production dispatch.
+    Asc(BinaryHeap<Reverse<usize>>),
+    #[cfg(test)]
+    Desc(BinaryHeap<usize>),
+    #[cfg(test)]
+    Seeded { items: Vec<usize>, seed: u64 },
+}
+
+impl ReadyQueue {
+    fn new(order: QueueOrder, initial: impl Iterator<Item = usize>) -> Self {
+        match order {
+            QueueOrder::Ascending => Self::Asc(initial.map(Reverse).collect()),
+            #[cfg(test)]
+            QueueOrder::Descending => Self::Desc(initial.collect()),
+            #[cfg(test)]
+            QueueOrder::Seeded(seed) => Self::Seeded { items: initial.collect(), seed },
+        }
+    }
+
+    fn push(&mut self, id: usize) {
+        match self {
+            Self::Asc(heap) => heap.push(Reverse(id)),
+            #[cfg(test)]
+            Self::Desc(heap) => heap.push(id),
+            #[cfg(test)]
+            Self::Seeded { items, .. } => items.push(id),
+        }
+    }
+
+    fn peek(&self) -> Option<usize> {
+        match self {
+            Self::Asc(heap) => heap.peek().map(|&Reverse(id)| id),
+            #[cfg(test)]
+            Self::Desc(heap) => heap.peek().copied(),
+            #[cfg(test)]
+            Self::Seeded { items, seed } => {
+                if items.is_empty() {
+                    return None;
+                }
+                let mut x = seed.wrapping_add(items.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                x ^= x >> 30;
+                x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                x ^= x >> 27;
+                Some(items[(x as usize) % items.len()])
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        match self {
+            Self::Asc(heap) => heap.pop().map(|Reverse(id)| id),
+            #[cfg(test)]
+            Self::Desc(heap) => heap.pop(),
+            #[cfg(test)]
+            Self::Seeded { items, seed } => {
+                if items.is_empty() {
+                    return None;
+                }
+                let mut x = seed.wrapping_add(items.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                x ^= x >> 30;
+                x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                x ^= x >> 27;
+                let idx = (x as usize) % items.len();
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                Some(items.swap_remove(idx))
+            }
+        }
+    }
 }
 
 /// Shared worker-capacity pool for sub-tasks (such as side-by-side SCC-fallback
@@ -126,14 +206,16 @@ pub(super) fn run<T: Send>(
 ) -> Result<(), String> {
     let limit = jobs.clamp(1, callees.len().max(1));
     let window = limit.saturating_mul(128).max(MIN_DISPATCH_WINDOW);
-    run_with_window(jobs, window, callees, byte_offsets, task, merge, load)
+    run_with_window(jobs, window, callees, byte_offsets, QueueOrder::Ascending, task, merge, load)
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal scheduler entry parameterized by test queue order")]
 fn run_with_window<T: Send>(
     jobs: usize,
     window: usize,
     callees: &[BTreeSet<usize>],
     byte_offsets: Option<&[usize]>,
+    order: QueueOrder,
     task: &(dyn Fn(usize, &Reloader, &Permits<'_>) -> Result<T, String> + Sync),
     merge: &mut (dyn FnMut(T) + Send),
     load: &mut dyn FnMut(Address) -> Result<Discovery, String>,
@@ -152,7 +234,7 @@ fn run_with_window<T: Send>(
         }
     }
     let state = Mutex::new(State {
-        ready: (0..n).filter(|&id| callees[id].is_empty()).map(Reverse).collect(),
+        ready: ReadyQueue::new(order, (0..n).filter(|&id| callees[id].is_empty())),
         remaining: callees.iter().map(BTreeSet::len).collect(),
         finished: 0,
         next_merge: 0,
@@ -179,7 +261,7 @@ fn run_with_window<T: Send>(
                                 return;
                             }
                             if s.active < s.limit
-                                && let Some(&Reverse(id)) = s.ready.peek()
+                                && let Some(id) = s.ready.peek()
                                 && (!topological || match byte_offsets {
                                     // Let the first `limit` IDs progress even if one of
                                     // those components alone exceeds the estimate budget.
@@ -188,7 +270,7 @@ fn run_with_window<T: Send>(
                                     None => id < s.next_merge.saturating_add(window),
                                 })
                             {
-                                s.ready.pop();
+                                let _ = s.ready.pop();
                                 s.active += 1;
                                 break id;
                             }
@@ -225,7 +307,7 @@ fn run_with_window<T: Send>(
                         for &user in &users[id] {
                             s.remaining[user] -= 1;
                             if s.remaining[user] == 0 {
-                                s.ready.push(Reverse(user));
+                                s.ready.push(user);
                             }
                         }
                     }
@@ -335,7 +417,7 @@ mod tests {
             Ok(id)
         };
         let mut merged = Vec::with_capacity(n);
-        super::run_with_window(jobs, window, &callees, None, &task, &mut |id| {
+        super::run_with_window(jobs, window, &callees, None, super::QueueOrder::Ascending, &task, &mut |id| {
             let waiting = unmerged.fetch_sub(1, Ordering::AcqRel);
             peak_unmerged.fetch_max(waiting, Ordering::AcqRel);
             merged.push(id);
@@ -367,6 +449,76 @@ mod tests {
         run(2, &callees, Some(&offsets), &task, &mut |id| merged.push(id),
             &mut |_| Err("none".into()))?;
         assert_eq!(merged, (0..n).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_permutation_produces_identical_merged_output() -> Result<(), String> {
+        use std::collections::BTreeMap;
+        // 24-component diamond/fan-in/fan-out DAG (strictly topological: callee < id).
+        let n = 24usize;
+        let mut callees = vec![BTreeSet::new(); n];
+        for (id, set) in callees.iter_mut().enumerate().take(14).skip(6) {
+            set.insert(id % 6);
+            set.insert((id + 2) % 6);
+        }
+        for (id, set) in callees.iter_mut().enumerate().take(20).skip(14) {
+            set.insert(6 + (id % 8));
+            set.insert(6 + ((id + 3) % 8));
+            set.insert(id % 3);
+        }
+        for (id, set) in callees.iter_mut().enumerate().take(n).skip(20) {
+            set.insert(14 + (id % 6));
+            set.insert(14 + ((id + 1) % 6));
+            set.insert(6 + (id % 4));
+        }
+
+        let mut baseline = None;
+        let mut asc_order = None;
+        let mut desc_order = None;
+        for order in [
+            super::QueueOrder::Ascending,
+            super::QueueOrder::Descending,
+            super::QueueOrder::Seeded(0x1),
+            super::QueueOrder::Seeded(0x5eed_2121),
+            super::QueueOrder::Seeded(0xdee9_5eed),
+        ] {
+            for jobs in [1, 4] {
+                let published = Mutex::new(BTreeMap::<usize, u64>::new());
+                let dispatch = Mutex::new(Vec::<usize>::new());
+                let task = |id: usize, _: &super::Reloader, _: &super::Permits<'_>| {
+                    super::lock(&dispatch).push(id);
+                    let mut hash = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xcbf2_9ce4_8422_2325;
+                    let p = super::lock(&published);
+                    for &callee in &callees[id] {
+                        let Some(&val) = p.get(&callee) else {
+                            return Err(format!("component {id} ran before callee {callee} published"));
+                        };
+                        hash = hash.rotate_left(7) ^ val;
+                    }
+                    drop(p);
+                    super::lock(&published).insert(id, hash);
+                    Ok((id, hash))
+                };
+                let mut merged = Vec::new();
+                let window = if matches!(order, super::QueueOrder::Ascending) { 8 } else { n };
+                super::run_with_window(jobs, window, &callees, None, order, &task, &mut |row| merged.push(row),
+                    &mut |_| Err("none".into()))?;
+                if jobs == 1 {
+                    let seq = super::lock(&dispatch).clone();
+                    match order {
+                        super::QueueOrder::Ascending => asc_order = Some(seq),
+                        super::QueueOrder::Descending => desc_order = Some(seq),
+                        super::QueueOrder::Seeded(_) => {}
+                    }
+                }
+                match &baseline {
+                    None => baseline = Some(merged),
+                    Some(expected) => assert_eq!(&merged, expected),
+                }
+            }
+        }
+        assert_ne!(asc_order, desc_order, "permutation test must exercise distinct dispatch orders");
         Ok(())
     }
 }

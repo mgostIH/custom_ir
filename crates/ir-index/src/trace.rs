@@ -83,7 +83,7 @@ impl CallFacts {
                 })) { return Err(error()); }
         if !self.redirects.is_sorted_by(|a,b| a.0 < b.0)
             || self.redirects.iter().any(|&(s,t,m)| t == m || !direct.contains(&(s,t))
-                || (abi.code_pointer)(m.1).is_none_or(|a| Pc::from(a) != m)) { return Err(error()); }
+                || abi.code_pointer.decode(m.1).is_none_or(|a| Pc::from(a) != m)) { return Err(error()); }
         Ok(())
     }
 }

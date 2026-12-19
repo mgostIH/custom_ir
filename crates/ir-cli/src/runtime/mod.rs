@@ -6,9 +6,11 @@ use serde::Deserialize;
 
 use crate::{elf, format::Format, target::{BoundTarget, ExecutionPermission, ExecutionTarget}};
 
+#[cfg(unix)]
+mod gba;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(unix)]
 mod process;
 mod render;
 
@@ -35,6 +37,15 @@ Usage: custom-ir runtime plan --index INDEX [--target SEL] [--open-only] [--incl
        custom-ir runtime diverge --elf PATH [--index INDEX] [--plan-open | --plan-all]
              [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:w|rw] ...] [--max-events N]
              [--timeout-ms N] [--adapter PATH] [--format text|json] --run-a ARGS... --run-b ARGS...
+       custom-ir runtime probe (--rom FILE | --real DIR) [--index INDEX] [--plan-open | --plan-all]
+             [--probe SPEC ...] [--watch ADDR:LEN[:w|rw] ...] [--boot-frames N] [--keys SPEC]
+             [--state FILE] [--save FILE] [--max-steps N] [--trace-out FILE] [--adapter PATH] [--format text|json]
+       custom-ir runtime diverge (--rom FILE | --real DIR) [--index INDEX] [--plan-open | --plan-all]
+             [--probe SPEC ...] [--watch ADDR:LEN[:w|rw] ...] [--boot-frames N] [--keys SPEC]
+             [--state FILE] [--save FILE] [--max-steps N] --keys-a MASK --keys-b MASK [--adapter PATH] [--format text|json]
+       custom-ir runtime diff-exec (--rom FILE | --real DIR) (--symbol NAME | --entry HEX [--arm | --thumb])
+             [--boot-frames N] [--keys SPEC] [--state FILE] [--save FILE] [--force-entry]
+             [--reg REG=VAL ...] [--mem-span REG+OFF:LEN ...] [--mem-abs ADDR:LEN ...] [--max-steps N] [--adapter PATH] [--format text|json]
 
 Probe forms: exec:SELECTOR[:regs=REG,REG], transfer:SELECTOR[:call|jump|direct][:vptr=REG+OFF],
 call:SELECTOR[:regs=REG,REG], and watch:ADDR_OR_SYMBOL[+OFF]:LEN[:w|rw].
@@ -244,12 +255,26 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut observe = ObserveArgs::default();
     let mut diff_args = DiffArgs::default();
     let mut path = None;
+    let mut rom_path: Option<PathBuf> = None;
+    let mut real_dir: Option<PathBuf> = None;
+    let mut save_path: Option<PathBuf> = None;
+    let mut state_path: Option<PathBuf> = None;
+    let mut boot_frames: u32 = 0;
+    let mut keys_spec: Option<String> = None;
+    let mut keys_a: Option<String> = None;
+    let mut keys_b: Option<String> = None;
+    let mut force_arm = false;
+    let mut force_thumb = false;
+    let mut force_entry = false;
+    let mut reg_overrides: Vec<String> = Vec::new();
     let mut adapter: Option<PathBuf> = None;
     let mut index = None;
     let mut format = None;
     let mut trace_out = None;
     let mut target_args = vec![];
     let mut second_args = None;
+    let mut gba_max_steps: Option<u64> = None;
+    let mut gba_timeout_ms: Option<u64> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--" if command != "diverge" => {
@@ -268,11 +293,23 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 observe.plan_all = flag == "--plan-all";
                 continue;
             }
+            "--arm" if !observing => { force_arm = true; continue; }
+            "--thumb" if !observing => { force_thumb = true; continue; }
+            "--force-entry" if !observing => { force_entry = true; continue; }
             _ => {}
         }
         let mut value = || args.next_if(|s| crate::image_bytes::is_value(s)).ok_or_else(|| format!("{flag} requires a value"));
         match flag.as_str() {
             "--elf" => one(&mut path, value()?, &flag)?,
+            "--rom" => one(&mut rom_path, value()?.into(), &flag)?,
+            "--real" => one(&mut real_dir, value()?.into(), &flag)?,
+            "--save" => one(&mut save_path, value()?.into(), &flag)?,
+            "--state" => one(&mut state_path, value()?.into(), &flag)?,
+            "--boot-frames" => boot_frames = count(&value()?, &flag)?,
+            "--keys" => one(&mut keys_spec, value()?, &flag)?,
+            "--keys-a" if command == "diverge" => one(&mut keys_a, value()?, &flag)?,
+            "--keys-b" if command == "diverge" => one(&mut keys_b, value()?, &flag)?,
+            "--reg" if !observing => reg_overrides.push(value()?),
             "--adapter" => one(&mut adapter, value()?.into(), &flag)?,
             "--format" => one(&mut format, output_format(&value()?)?, &flag)?,
             "--index" if observing => one(&mut index, value()?, &flag)?,
@@ -280,19 +317,80 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--watch" if observing => observe.watches.push(value()?),
             "--trace-out" if command == "probe" => one(&mut trace_out, value()?, &flag)?,
             "--max-events" if observing => one(&mut observe.max_events, count(&value()?, &flag)?, &flag)?,
-            "--timeout-ms" if observing => one(&mut observe.timeout_ms, count(&value()?, &flag)?, &flag)?,
-            "--timeout-ms" => one(&mut diff_args.timeout_ms, count(&value()?, &flag)?, &flag)?,
+            "--timeout-ms" if observing => {
+                let v: u64 = count(&value()?, &flag)?;
+                gba_timeout_ms = Some(v);
+                one(&mut observe.timeout_ms, v, &flag)?;
+            }
+            "--timeout-ms" => {
+                let v: u64 = count(&value()?, &flag)?;
+                gba_timeout_ms = Some(v);
+                one(&mut diff_args.timeout_ms, v, &flag)?;
+            }
+            "--max-steps" => {
+                let v: u64 = count(&value()?, &flag)?;
+                gba_max_steps = Some(v);
+                if !observing {
+                    one(&mut diff_args.max_steps, v, &flag)?;
+                }
+            }
             "--symbol" if !observing => one(&mut diff_args.symbol, value()?, &flag)?,
             "--entry" if !observing => one(&mut diff_args.entry, value()?, &flag)?,
             "--mem-span" if !observing => diff_args.mem_span.push(value()?),
             "--mem-abs" if !observing => diff_args.mem_abs.push(value()?),
             "--stack-bytes" if !observing => one(&mut diff_args.stack_bytes, count(&value()?, &flag)?, &flag)?,
-            "--max-steps" if !observing => one(&mut diff_args.max_steps, count(&value()?, &flag)?, &flag)?,
             "--chase-depth" if !observing => one(&mut diff_args.chase_depth, count(&value()?, &flag)?, &flag)?,
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
-    let path = Path::new(path.as_deref().ok_or("runtime requires --elf")?);
+    if rom_path.is_some() || real_dir.is_some() {
+        #[cfg(not(unix))]
+        return Err("GBA runtime requires a Unix host".into());
+        #[cfg(unix)]
+        {
+            if path.is_some() {
+                return Err("pass either --elf or --rom/--real, not both".into());
+            }
+            let target = gba::GbaTarget::load(rom_path.as_deref(), real_dir.as_deref())?;
+            let session_args = gba::GbaSessionArgs {
+                save: save_path,
+                state: state_path,
+                boot_frames,
+                keys: keys_spec,
+                max_steps: gba_max_steps,
+                timeout_ms: gba_timeout_ms,
+                adapter,
+            };
+            let mut index = index.map(WorkspaceSession::open).transpose()?;
+            let format = format.unwrap_or(Format::Text);
+            return match command.as_str() {
+                "probe" => gba::run_probe(&target, &session_args, index.as_mut(), observe, trace_out.as_deref(), format, out),
+                "diverge" => {
+                    let ka = keys_a.ok_or("GBA diverge requires --keys-a MASK")?;
+                    let kb = keys_b.ok_or("GBA diverge requires --keys-b MASK")?;
+                    gba::run_diverge(&target, &session_args, index.as_mut(), observe, &ka, &kb, format, out)
+                }
+                "diff-exec" => gba::run_diff(
+                    &target,
+                    &session_args,
+                    gba::GbaDiffArgs {
+                        symbol: diff_args.symbol,
+                        entry: diff_args.entry,
+                        force_arm,
+                        force_thumb,
+                        force_entry,
+                        mem_span: diff_args.mem_span,
+                        mem_abs: diff_args.mem_abs,
+                        regs: reg_overrides,
+                    },
+                    format,
+                    out,
+                ),
+                _ => Err(format!("unknown runtime command {command}")),
+            };
+        }
+    }
+    let path = Path::new(path.as_deref().ok_or("runtime requires --elf, --rom, or --real")?);
     if command == "diverge" && second_args.is_none() { return Err("diverge requires --run-a and --run-b".into()); }
     if !LIVE_SUPPORTED { return Err("live runtime requires Linux x86-64".into()); }
     if !std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() { return Err("--elf requires a regular file".into()); }

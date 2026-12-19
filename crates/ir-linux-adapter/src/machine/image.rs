@@ -127,6 +127,7 @@ pub(super) struct ObjectRefresh {
     pub added: Vec<LoadedObject>,
     next_active: BTreeMap<ObjectKey, LoadedObject>,
     next_id: u32,
+    changed: bool,
 }
 
 pub(super) struct Image {
@@ -222,7 +223,7 @@ impl Image {
             &self.active,
             self.next_object_id,
         ).ok()?;
-        if refresh.added.is_empty() && refresh.next_active.len() == self.active.len() {
+        if refresh.added.is_empty() && !refresh.changed && refresh.next_active.len() == self.active.len() {
             return None;
         }
         Some(refresh)
@@ -250,11 +251,38 @@ impl Image {
     }
 }
 
-type LoadSegment = (u64, u64, u64);
+const PAGE_SIZE: u64 = 4096;
+
+type LoadSegment = (u64, u64, u64, object::elf::ProgramFlags);
+
+fn is_verifiable_map(map: &Mapping) -> bool {
+    map.readable && !map.writable && map.end > map.start
+}
+
+/// Return all readable, non-writable mappings ordered best-first for live byte
+/// verification: file offset 0 (ELF header), then executable `.text`, then
+/// largest span. Never choose an unreadable guard gap or writable segment.
+fn verification_candidates<'a>(maps: &'a [&'a Mapping]) -> Vec<&'a Mapping> {
+    let mut cands: Vec<&'a Mapping> = maps.iter().copied().filter(|m| is_verifiable_map(m)).collect();
+    cands.sort_by_key(|m| {
+        (
+            std::cmp::Reverse(m.backing.offset == 0),
+            std::cmp::Reverse(m.executable),
+            std::cmp::Reverse(m.end.saturating_sub(m.start)),
+            m.start,
+        )
+    });
+    cands
+}
+
+#[cfg(test)]
+fn select_verification_map<'a>(maps: &'a [&'a Mapping]) -> Option<&'a Mapping> {
+    verification_candidates(maps).into_iter().next()
+}
 
 fn verify_live_mapping(child: &Tracee, file: &mut File, map: &Mapping) -> bool {
-    if !map.readable {
-        return true;
+    if !is_verifiable_map(map) {
+        return false;
     }
     let len = (map.end.saturating_sub(map.start)).min(64) as usize;
     if len == 0 {
@@ -272,16 +300,20 @@ fn read_elf_and_digest(
     child: &Tracee,
     path: &PathBuf,
     expected: FileId,
-    verify_map: &Mapping,
+    candidate_maps: &[&Mapping],
 ) -> Option<(ImageDigest, Vec<LoadSegment>)> {
+    let candidates = verification_candidates(candidate_maps);
+    if candidates.is_empty() {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.ino() != expected.1 || meta.len() > MAX_OBJECT_BYTES {
         return None;
     }
     // Btrfs and overlayfs can report a different st_dev than /proc/<pid>/maps.
-    // Match inode and verify live mapped bytes against the file directly.
-    if !verify_live_mapping(child, &mut file, verify_map) {
+    // Match inode and verify live bytes against any readable, non-writable mapping.
+    if !candidates.iter().any(|&map| verify_live_mapping(child, &mut file, map)) {
         return None;
     }
     file.seek(SeekFrom::Start(0)).ok()?;
@@ -310,28 +342,164 @@ fn read_elf_and_digest(
     {
         for p in phdrs {
             if p.p_type(Le) == elf::PT_LOAD && p.p_memsz(Le) != 0 {
-                loads.push((p.p_offset(Le), p.p_vaddr(Le), p.p_filesz(Le)));
+                loads.push((p.p_offset(Le), p.p_vaddr(Le), p.p_filesz(Le), p.p_flags(Le)));
             }
         }
     }
     Some((ImageDigest(hasher.finish()), loads))
 }
 
-fn infer_load_bias(maps: &[&Mapping], loads: &[(u64, u64, u64)]) -> Option<u64> {
-    for map in maps {
-        for &(p_offset, p_vaddr, p_filesz) in loads {
-            let p_end = p_offset.checked_add(p_filesz)?;
-            if map.backing.offset >= p_offset && map.backing.offset < p_end {
-                let delta = map.backing.offset - p_offset;
-                let vaddr = p_vaddr.checked_add(delta)?;
-                if let Some(bias) = map.start.checked_sub(vaddr) {
-                    return Some(bias);
-                }
-            }
+fn infer_load_bias_for_map(map: &Mapping, loads: &[LoadSegment], page_size: u64) -> Option<u64> {
+    if !page_size.is_power_of_two() || page_size == 0 {
+        return loads.is_empty().then(|| map.start.checked_sub(map.backing.offset)).flatten();
+    }
+    let mask = page_size - 1;
+    // Pick the best matching PT_LOAD for this mapping's page-aligned file offset.
+    // Note: when two consecutive PT_LOADs share a file page (e.g., .text ends at
+    // 0x1ef92d and RELRO/data begins at 0x1efb78 with p_vaddr=0x1f0b78), matching
+    // `aligned_off == map.backing.offset` and `PF_X == map.executable` selects the
+    // right segment instead of producing a bias shifted by one page.
+    let mut best: Option<((bool, bool, bool, bool), u64)> = None;
+    for &(p_offset, p_vaddr, p_filesz, p_flags) in loads {
+        if p_filesz == 0 || (p_offset & mask) != (p_vaddr & mask) {
+            continue;
+        }
+        let aligned_off = p_offset & !mask;
+        let aligned_vaddr = p_vaddr & !mask;
+        let Some(aligned_end) = p_offset.checked_add(p_filesz).and_then(|e| e.checked_add(mask)).map(|e| e & !mask) else {
+            continue;
+        };
+        if map.backing.offset < aligned_off || map.backing.offset >= aligned_end {
+            continue;
+        }
+        let delta = map.backing.offset - aligned_off;
+        let Some(vaddr) = aligned_vaddr.checked_add(delta) else { continue };
+        let Some(bias) = map.start.checked_sub(vaddr) else { continue };
+        let seg_exec = p_flags & elf::PF_X == elf::PF_X;
+        let seg_write = p_flags & elf::PF_W == elf::PF_W;
+        let exact_start = map.backing.offset == aligned_off;
+        let exact_in_raw = map.backing.offset >= p_offset && map.backing.offset < p_offset.saturating_add(p_filesz);
+        let score = (seg_exec == map.executable, seg_write == map.writable, exact_in_raw, exact_start);
+        if best.is_none_or(|(prev, _)| score > prev) {
+            best = Some((score, bias));
         }
     }
-    let first = maps.iter().min_by_key(|m| m.start)?;
-    first.start.checked_sub(first.backing.offset)
+    if let Some((_, bias)) = best {
+        return Some(bias);
+    }
+    // Only fall back when the ELF header exposed no PT_LOAD entries at all.
+    if loads.is_empty() {
+        map.start.checked_sub(map.backing.offset)
+    } else {
+        None
+    }
+}
+
+fn coalesce_spans(spans: &mut Vec<AddrSpan>) {
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let prev = spans[write];
+        let next = spans[read];
+        let prev_end = prev.start.saturating_add(prev.len);
+        let next_end = next.start.saturating_add(next.len);
+        if next.start <= prev_end {
+            spans[write].len = prev_end.max(next_end).saturating_sub(prev.start);
+        } else {
+            write += 1;
+            spans[write] = next;
+        }
+    }
+    spans.truncate(write + 1);
+}
+
+struct ReconcileState<'a> {
+    existing: &'a BTreeMap<ObjectKey, LoadedObject>,
+    next_active: BTreeMap<ObjectKey, LoadedObject>,
+    added: Vec<LoadedObject>,
+    next_id: u32,
+    changed: bool,
+}
+
+fn reconcile_file_objects(
+    file_id: FileId,
+    path: &std::path::Path,
+    digest: ImageDigest,
+    by_bias: BTreeMap<u64, Vec<&Mapping>>,
+    state: &mut ReconcileState<'_>,
+) {
+    for (runtime_base, instance_maps) in by_bias {
+        let key = (file_id, runtime_base);
+        let mut spans = Vec::new();
+        for m in &instance_maps {
+            if m.start >= runtime_base
+                && let Ok(span) = AddrSpan::new(m.start, m.end.saturating_sub(m.start))
+            {
+                spans.push(span);
+            }
+        }
+        if spans.is_empty() {
+            continue;
+        }
+        coalesce_spans(&mut spans);
+        if let Some(prev) = state.existing.get(&key) {
+            if prev.spans == spans {
+                state.next_active.insert(key, prev.clone());
+            } else {
+                let mut updated = prev.clone();
+                let expanded = prev.spans.iter().all(|&old| {
+                    let old_end = old.start.saturating_add(old.len);
+                    spans.iter().any(|&new| new.start <= old.start && old_end <= new.start.saturating_add(new.len))
+                });
+                updated.spans = spans;
+                if updated.validate().is_ok() {
+                    state.next_active.insert(key, updated.clone());
+                    state.changed = true;
+                    // Publish monotonic span expansion so clients stay synchronized
+                    // via the existing `ObjectMapped` event (checked by insert_loaded_object).
+                    if expanded {
+                        state.added.push(updated);
+                    }
+                } else {
+                    state.next_active.insert(key, prev.clone());
+                }
+            }
+            continue;
+        }
+        let name = Some(path.to_string_lossy().into_owned());
+        let id = ObjectId(state.next_id);
+        state.next_id = state.next_id.saturating_add(1);
+        let obj = LoadedObject { id, digest, runtime_base, spans, name };
+        if obj.validate().is_ok() {
+            state.next_active.insert(key, obj.clone());
+            state.added.push(obj);
+        }
+    }
+}
+
+fn file_maps_match_existing(
+    file_id: FileId,
+    file_maps: &[&Mapping],
+    existing: &BTreeMap<ObjectKey, LoadedObject>,
+) -> bool {
+    let entries: Vec<_> = existing.iter().filter(|((fid, _), _)| *fid == file_id).collect();
+    if entries.is_empty() {
+        return false;
+    }
+    let mut current_spans: Vec<AddrSpan> = file_maps
+        .iter()
+        .filter_map(|m| AddrSpan::new(m.start, m.end.saturating_sub(m.start)).ok())
+        .collect();
+    coalesce_spans(&mut current_spans);
+    let mut existing_spans: Vec<AddrSpan> = entries
+        .iter()
+        .flat_map(|(_, obj)| obj.spans.iter().copied())
+        .collect();
+    coalesce_spans(&mut existing_spans);
+    current_spans == existing_spans
 }
 
 fn scan_loaded_objects(
@@ -339,7 +507,7 @@ fn scan_loaded_objects(
     main_inode: u64,
     main_spans: &[AddrSpan],
     existing: &BTreeMap<ObjectKey, LoadedObject>,
-    mut next_id: u32,
+    next_id: u32,
 ) -> Result<ObjectRefresh> {
     let maps = Mapping::all(child)?;
     let mut groups: BTreeMap<FileId, Vec<&Mapping>> = BTreeMap::new();
@@ -349,6 +517,11 @@ fn scan_loaded_objects(
         if map.backing.inode == 0 || in_main || map.deleted {
             continue;
         }
+        // Ignore PROT_NONE guard gaps completely: they are neither verifiable
+        // nor accessible code/data spans.
+        if !map.readable && !map.writable && !map.executable {
+            continue;
+        }
         let Some(path) = map.pathname.as_deref() else { continue; };
         if !path.is_absolute() {
             continue;
@@ -356,73 +529,41 @@ fn scan_loaded_objects(
         groups.entry(file_id).or_default().push(map);
     }
 
-    let mut next_active = BTreeMap::new();
-    let mut added = Vec::new();
+    let mut state = ReconcileState {
+        existing,
+        next_active: BTreeMap::new(),
+        added: Vec::new(),
+        next_id,
+        changed: false,
+    };
     for (file_id, file_maps) in groups {
         if !file_maps.iter().any(|m| m.executable) {
             continue;
         }
+        if file_maps_match_existing(file_id, &file_maps, state.existing) {
+            for (k, obj) in state.existing.iter().filter(|((fid, _), _)| *fid == file_id) {
+                state.next_active.insert(*k, obj.clone());
+            }
+            continue;
+        }
         let Some(path) = file_maps.first().and_then(|m| m.pathname.as_ref()) else { continue; };
-        // Partition contiguous/related loads of the same file by inferred load bias.
+        let Some((digest, loads)) = read_elf_and_digest(child, path, file_id, &file_maps) else {
+            continue;
+        };
         let mut by_bias: BTreeMap<u64, Vec<&Mapping>> = BTreeMap::new();
-        let mut parsed_digest = None;
-        let mut loads = Vec::new();
         for &map in &file_maps {
-            if parsed_digest.is_none() {
-                // Only inspect the file on disk when no existing active entry already matches.
-                let fast_key = (file_id, map.start.saturating_sub(map.backing.offset));
-                if let Some(existing_obj) = existing.get(&fast_key)
-                    && existing_obj.spans.iter().any(|s| s.start == map.start && s.len == map.end.saturating_sub(map.start))
-                {
-                    by_bias.entry(existing_obj.runtime_base).or_default().push(map);
-                    continue;
-                }
-                let Some((digest, file_loads)) = read_elf_and_digest(child, path, file_id, map) else {
-                    break;
-                };
-                parsed_digest = Some(digest);
-                loads = file_loads;
-            }
-            let Some(bias) = infer_load_bias(&[map], &loads) else { continue; };
-            by_bias.entry(bias).or_default().push(map);
-        }
-
-        for (runtime_base, instance_maps) in by_bias {
-            let key = (file_id, runtime_base);
-            let mut spans = Vec::new();
-            for m in &instance_maps {
-                if m.start >= runtime_base && let Ok(span) = AddrSpan::new(m.start, m.end.saturating_sub(m.start)) {
-                    spans.push(span);
-                }
-            }
-            if spans.is_empty() {
-                continue;
-            }
-            spans.sort_unstable();
-            if let Some(prev) = existing.get(&key) {
-                next_active.insert(key, prev.clone());
-                continue;
-            }
-            let digest = match parsed_digest {
-                Some(d) => d,
-                None => {
-                    let Some(first_map) = instance_maps.first() else { continue; };
-                    let Some((d, _)) = read_elf_and_digest(child, path, file_id, first_map) else { continue; };
-                    parsed_digest = Some(d);
-                    d
-                }
-            };
-            let name = Some(path.to_string_lossy().into_owned());
-            let id = ObjectId(next_id);
-            next_id = next_id.saturating_add(1);
-            let obj = LoadedObject { id, digest, runtime_base, spans, name };
-            if obj.validate().is_ok() {
-                next_active.insert(key, obj.clone());
-                added.push(obj);
+            if let Some(bias) = infer_load_bias_for_map(map, &loads, PAGE_SIZE) {
+                by_bias.entry(bias).or_default().push(map);
             }
         }
+        reconcile_file_objects(file_id, path, digest, by_bias, &mut state);
     }
-    Ok(ObjectRefresh { added, next_active, next_id })
+    Ok(ObjectRefresh {
+        added: state.added,
+        next_active: state.next_active,
+        next_id: state.next_id,
+        changed: state.changed,
+    })
 }
 
 fn local_procfs(status: &str, pid: u32) -> bool {
@@ -448,8 +589,14 @@ fn load_bias(child: &Tracee, inode: u64, offset: u64, phdr: u64, table: &[u8]) -
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit test fixture assertions")]
 mod tests {
-    use super::{Mapping, local_procfs};
+    use super::{
+        Mapping, PAGE_SIZE, ReconcileState, coalesce_spans, infer_load_bias_for_map, local_procfs,
+        reconcile_file_objects, select_verification_map,
+    };
+    use ir_runtime::{AddrSpan, ImageDigest};
+    use std::{collections::BTreeMap, path::Path};
 
     #[test]
     fn procfs_must_number_processes_in_the_local_namespace() {
@@ -470,5 +617,106 @@ mod tests {
         assert_eq!(map.backing.inode, 42);
         assert_eq!(map.backing.offset, 0x1000);
         assert_eq!(map.pathname.as_deref(), Some(std::path::Path::new("/opt/my dir/libfoo.so")));
+    }
+
+    #[test]
+    fn verification_map_rejects_guard_and_writable_segments() {
+        let guard = Mapping::parse(b"7f000000-7f001000 ---p 00000000 00:26 42 /usr/lib/libfoo.so").unwrap();
+        let data = Mapping::parse(b"7f003000-7f004000 rw-p 00002000 00:26 42 /usr/lib/libfoo.so").unwrap();
+        assert_eq!(select_verification_map(&[&guard, &data]).map(|m| m.start), None);
+
+        let text = Mapping::parse(b"7f001000-7f003000 r-xp 00001000 00:26 42 /usr/lib/libfoo.so").unwrap();
+        assert_eq!(select_verification_map(&[&guard, &data, &text]).map(|m| m.start), Some(0x7f00_1000));
+
+        let hdr = Mapping::parse(b"7f000000-7f001000 r--p 00000000 00:26 42 /usr/lib/libfoo.so").unwrap();
+        assert_eq!(select_verification_map(&[&guard, &data, &text, &hdr]).map(|m| m.start), Some(0x7f00_0000));
+    }
+
+    #[test]
+    fn load_bias_matches_page_shifted_multi_segment_dso() {
+        use object::elf::{PF_R, PF_W, PF_X};
+        let base = 0x7ffb_47ae_6000u64;
+        // Real glibc layout where .text ends at 0x1ef92d and RELRO/data begins
+        // inside the SAME file page at 0x1efb78 with p_vaddr=0x1f0b78.
+        let loads = [
+            (0x000000, 0x000000, 0x079780, PF_R),
+            (0x07a000, 0x07a000, 0x17592d, PF_R | PF_X),
+            (0x1efb78, 0x1f0b78, 0x004b10, PF_R | PF_W),
+        ];
+        let hdr = Mapping::parse(b"7ffb47ae6000-7ffb47b60000 r--p 00000000 00:26 9 /usr/lib/libc.so.6").unwrap();
+        let text = Mapping::parse(b"7ffb47b60000-7ffb47cd6000 r-xp 0007a000 00:26 9 /usr/lib/libc.so.6").unwrap();
+        let relro = Mapping::parse(b"7ffb47cd6000-7ffb47cda000 r--p 001ef000 00:26 9 /usr/lib/libc.so.6").unwrap();
+        let data = Mapping::parse(b"7ffb47cda000-7ffb47cdb000 rw-p 001f3000 00:26 9 /usr/lib/libc.so.6").unwrap();
+        let outside = Mapping::parse(b"7ffb47cdb000-7ffb47cdc000 rw-p 001f5000 00:26 9 /usr/lib/libc.so.6").unwrap();
+        for m in [&hdr, &text, &relro, &data] {
+            assert_eq!(infer_load_bias_for_map(m, &loads, PAGE_SIZE), Some(base));
+        }
+        // Outside all PT_LOAD file-backed ranges must NOT fabricate a shifted bias.
+        assert_eq!(infer_load_bias_for_map(&outside, &loads, PAGE_SIZE), None);
+    }
+
+    #[test]
+    fn reconcile_keeps_id_stable_and_updates_changed_spans() {
+        let file_id = ((0, 0x26), 99);
+        let path = Path::new("/usr/lib/libfoo.so");
+        let digest = ImageDigest([7; 20]);
+        let m1 = Mapping::parse(b"7f000000-7f001000 r--p 00000000 00:26 99 /usr/lib/libfoo.so").unwrap();
+        let m2 = Mapping::parse(b"7f001000-7f002000 r-xp 00001000 00:26 99 /usr/lib/libfoo.so").unwrap();
+        let m3 = Mapping::parse(b"7f003000-7f004000 r--p 00003000 00:26 99 /usr/lib/libfoo.so").unwrap();
+
+        let empty = BTreeMap::new();
+        let mut state = ReconcileState { existing: &empty, next_active: BTreeMap::new(), added: Vec::new(), next_id: 1, changed: false };
+        let mut by_bias = BTreeMap::new();
+        by_bias.insert(0x7f00_0000, vec![&m1, &m2]);
+        reconcile_file_objects(file_id, path, digest, by_bias, &mut state);
+        let added = state.added;
+        let active = state.next_active;
+        let next_id = state.next_id;
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].spans, vec![AddrSpan::new(0x7f00_0000, 0x2000).unwrap()]);
+
+        // Same coalesced coverage after split -> stable ID, no change, no duplicate event.
+        let mut state2 = ReconcileState { existing: &active, next_active: BTreeMap::new(), added: Vec::new(), next_id, changed: false };
+        let mut by_bias2 = BTreeMap::new();
+        by_bias2.insert(0x7f00_0000, vec![&m1, &m2]);
+        reconcile_file_objects(file_id, path, digest, by_bias2, &mut state2);
+        assert!(state2.added.is_empty());
+        assert!(!state2.changed);
+        assert_eq!(state2.next_active.values().next().unwrap().id, added[0].id);
+
+        // Additional mapped span -> updates active spans and publishes monotonic expansion without duplicating ObjectId.
+        let mut state3 = ReconcileState { existing: &active, next_active: BTreeMap::new(), added: Vec::new(), next_id, changed: false };
+        let mut by_bias3 = BTreeMap::new();
+        by_bias3.insert(0x7f00_0000, vec![&m1, &m2, &m3]);
+        reconcile_file_objects(file_id, path, digest, by_bias3, &mut state3);
+        assert_eq!(state3.added.len(), 1);
+        assert_eq!(state3.added[0].id, added[0].id);
+        assert!(state3.changed);
+        let updated = state3.next_active.values().next().unwrap();
+        assert_eq!(updated.id, added[0].id);
+        assert_eq!(
+            updated.spans,
+            vec![
+                AddrSpan::new(0x7f00_0000, 0x2000).unwrap(),
+                AddrSpan::new(0x7f00_3000, 0x1000).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_merges_adjacent_and_overlapping_spans() {
+        let mut spans = vec![
+            AddrSpan::new(0x3000, 0x1000).unwrap(),
+            AddrSpan::new(0x1000, 0x1000).unwrap(),
+            AddrSpan::new(0x1800, 0x1000).unwrap(),
+        ];
+        coalesce_spans(&mut spans);
+        assert_eq!(
+            spans,
+            vec![
+                AddrSpan::new(0x1000, 0x1800).unwrap(),
+                AddrSpan::new(0x3000, 0x1000).unwrap(),
+            ]
+        );
     }
 }

@@ -235,7 +235,7 @@ mod tests {
     }
 
     fn change(machine: &mut impl MutableMachine) {
-        machine.apply(&StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, 99))].into(), mem: vec![] }).expect("mutate");
+        machine.apply(&StateDelta { regs: [(RAX, Bits::from_u64(Width::B64, 99))].into(), ..StateDelta::default() }).expect("mutate");
     }
 
     #[test]

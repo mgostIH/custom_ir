@@ -1131,6 +1131,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir-mgba-adapter"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "arch-gba",
+ "ir-core",
+ "ir-runtime",
+]
+
+[[package]]
 name = "ir-passes"
 version = "0.1.0"
 dependencies = [

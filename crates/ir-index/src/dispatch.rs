@@ -125,7 +125,7 @@ pub(crate) fn export(
             let address = base.checked_add(i as u64 * step)?;
             if address.checked_add(step)? > end { return None; }
             let raw = image.read(address, access)?.low_u64();
-            (abi.code_pointer)(raw).filter(|&target| target.pc == raw && entries(target)).map(Pc::from)
+            abi.code_pointer.decode(raw).filter(|&target| target.pc == raw && entries(target)).map(Pc::from)
         }).collect();
         if !targets.is_empty() { tables.insert(base, (DispatchTable { base, bits, big_endian, targets }, false)); }
     }

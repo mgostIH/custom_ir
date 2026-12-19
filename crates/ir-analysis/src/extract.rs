@@ -127,7 +127,7 @@ impl CallTokens {
                 || matches!(i.op, Op::WriteReg(reg, _) if reg == lr))
                 .and_then(|i| match (&i.op, i.args.as_slice()) {
                     (Op::WriteReg(_, width), [Operand::Imm(value)]) if *width == abi.pointer_width => {
-                        (abi.code_pointer)(value.low_u64()).map(|_| value.low_u64() & 1 != 0)
+                        abi.code_pointer.decode(value.low_u64()).map(|_| value.low_u64() & 1 != 0)
                     }
                     _ => None,
                 });

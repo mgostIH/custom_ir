@@ -1,0 +1,876 @@
+//! Safe-Rust `ObservableMachine` + `MutableMachine` + `ReversibleMachine`
+//! implementation backed by `MgbaCore`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use arch_common::image_sha1;
+use ir_core::ast::{Bits, RegId, Width};
+use ir_runtime::{
+    AccessKind, AddrSpan, Arch, CheckpointBudget, CheckpointId, CheckpointStore, Coord, Epoch,
+    EventPayload, ImageContract, ImageDigest, MAX_QUEUED_EVENT_BYTES, MemoryOp,
+    MutableMachine, ObservableMachine, PRIMARY_INPUT_PORT, PartialState, Placement,
+    ProbeId, ProbeMode, ProbeSpec, ProtocolError, ReturnBoundary, ReversibleMachine, RunUntil,
+    RuntimeError, RuntimeEvent, StateDelta, StateQuery, StopReason, StopReport, TargetAddr,
+    Trigger, WriteDelta,
+};
+
+use crate::decode::classify_instruction;
+use crate::ffi::{MAX_WATCH_EVENTS, MAX_WATCHES, MgbaCore, RawCpuState, RawWatchEvent, RawWatchSpec};
+
+pub const GBA_ROM_BASE: u32 = 0x0800_0000;
+pub const GBA_EWRAM_BASE: u32 = 0x0200_0000;
+pub const GBA_EWRAM_SIZE: u32 = 0x0004_0000;
+pub const GBA_IWRAM_BASE: u32 = 0x0300_0000;
+pub const GBA_IWRAM_SIZE: u32 = 0x0000_8000;
+pub const GBA_IO_BASE: u32 = 0x0400_0000;
+pub const GBA_IO_SIZE: u32 = 0x0000_0400;
+pub const GBA_PAL_BASE: u32 = 0x0500_0000;
+pub const GBA_PAL_SIZE: u32 = 0x0000_0400;
+pub const GBA_VRAM_BASE: u32 = 0x0600_0000;
+pub const GBA_VRAM_SIZE: u32 = 0x0001_8000;
+pub const GBA_OAM_BASE: u32 = 0x0700_0000;
+pub const GBA_OAM_SIZE: u32 = 0x0000_0400;
+pub const GBA_BIOS_BASE: u32 = 0x0000_0000;
+pub const GBA_BIOS_SIZE: u32 = 0x0000_4000;
+pub const GBA_KEY_MASK: u64 = 0x03ff;
+
+const DEFAULT_MAX_STEPS: u64 = 2_000_000;
+
+#[derive(Clone, Debug)]
+pub struct KeyEvent {
+    pub start_frame: u32,
+    pub end_frame: u32,
+    pub keys: u32,
+}
+
+/// Parse a GBA key mask like `A+Start`, `B`, `None`, or `0x0009`.
+pub fn parse_key_mask(text: &str) -> Result<u32, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+        return Ok(0);
+    }
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        let val = u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex key mask `{trimmed}`"))?;
+        if val & !0x3ff != 0 {
+            return Err(format!("GBA key mask out of range (max 0x3ff): `{trimmed}`"));
+        }
+        return Ok(val);
+    }
+    let mut mask = 0u32;
+    for part in trimmed.split(['+', '|']) {
+        let name = part.trim().to_ascii_lowercase();
+        let bit = match name.as_str() {
+            "" | "none" => 0,
+            "a" => 1 << 0,
+            "b" => 1 << 1,
+            "select" | "sel" => 1 << 2,
+            "start" => 1 << 3,
+            "right" => 1 << 4,
+            "left" => 1 << 5,
+            "up" => 1 << 6,
+            "down" => 1 << 7,
+            "r" => 1 << 8,
+            "l" => 1 << 9,
+            _ => return Err(format!("unknown GBA key `{part}`")),
+        };
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
+/// Parse a frame key schedule like `60:Start,120-125:A,200:Start+A` or bare `A+Start` (all frames).
+pub fn parse_key_schedule(spec: &str) -> Result<Vec<KeyEvent>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut events = Vec::new();
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((frame_part, key_part)) = entry.split_once(':') {
+            let keys = parse_key_mask(key_part)?;
+            let (start_frame, end_frame) = if let Some((lo, hi)) = frame_part.split_once('-') {
+                let s = lo.trim().parse::<u32>().map_err(|_| format!("invalid start frame `{lo}`"))?;
+                let e = hi.trim().parse::<u32>().map_err(|_| format!("invalid end frame `{hi}`"))?;
+                if e < s {
+                    return Err(format!("key schedule range {s}-{e} is inverted"));
+                }
+                (s, e)
+            } else {
+                let f = frame_part.trim().parse::<u32>().map_err(|_| format!("invalid frame `{frame_part}`"))?;
+                (f, f)
+            };
+            events.push(KeyEvent { start_frame, end_frame, keys });
+        } else {
+            let keys = parse_key_mask(entry)?;
+            events.push(KeyEvent { start_frame: 0, end_frame: u32::MAX, keys });
+        }
+    }
+    Ok(events)
+}
+
+pub fn keys_at_frame(schedule: &[KeyEvent], frame: u32) -> u32 {
+    let mut mask = 0u32;
+    for ev in schedule {
+        if (ev.start_frame..=ev.end_frame).contains(&frame) {
+            mask |= ev.keys;
+        }
+    }
+    mask & 0x3ff
+}
+
+#[derive(Clone, Debug)]
+pub struct MgbaConfig {
+    pub rom_path: PathBuf,
+    pub save_path: Option<PathBuf>,
+    pub state_path: Option<PathBuf>,
+    pub skip_bios: bool,
+    pub boot_frames: u32,
+    pub key_schedule: Vec<KeyEvent>,
+    pub checkpoint_budget: CheckpointBudget,
+    pub max_steps: u64,
+}
+
+impl MgbaConfig {
+    pub fn new(rom_path: PathBuf) -> Self {
+        Self {
+            rom_path,
+            save_path: None,
+            state_path: None,
+            skip_bios: true,
+            boot_frames: 0,
+            key_schedule: Vec::new(),
+            checkpoint_budget: CheckpointBudget {
+                max_checkpoints: 32,
+                max_total_bytes: 64 * 1024 * 1024,
+            },
+            max_steps: DEFAULT_MAX_STEPS,
+        }
+    }
+}
+
+struct InstalledProbe {
+    id: ProbeId,
+    spec: ProbeSpec,
+}
+
+struct GbaCheckpoint {
+    snapshot: Vec<u64>,
+    snapshot_size: usize,
+    savedata: Vec<u8>,
+    keys: u32,
+    keys_overridden: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GbaRegion {
+    start: u32,
+    len: u32,
+    writable: bool,
+}
+
+pub struct MgbaMachine {
+    core: MgbaCore,
+    contract: ImageContract,
+    rom_size: u32,
+    epoch: Epoch,
+    next_probe_id: u64,
+    probes: Vec<InstalledProbe>,
+    events: Vec<RuntimeEvent>,
+    event_bytes: usize,
+    checkpoints: CheckpointStore<GbaCheckpoint>,
+    key_schedule: Vec<KeyEvent>,
+    keys_overridden: bool,
+    max_steps: u64,
+}
+
+fn gba_region_for(rom_size: u32, addr: u64, len: u64) -> Result<GbaRegion, RuntimeError> {
+    let span = AddrSpan::new(addr, len)?;
+    if len == 0 {
+        return Ok(GbaRegion { start: 0, len: 0, writable: false });
+    }
+    let end = addr.checked_add(len).ok_or(RuntimeError::InvalidSpan(span))?;
+    if end > u64::from(u32::MAX) + 1 {
+        return Err(RuntimeError::MissingMemorySpan(span));
+    }
+    let regions = [
+        GbaRegion { start: GBA_BIOS_BASE, len: GBA_BIOS_SIZE, writable: false },
+        GbaRegion { start: GBA_EWRAM_BASE, len: GBA_EWRAM_SIZE, writable: true },
+        GbaRegion { start: GBA_IWRAM_BASE, len: GBA_IWRAM_SIZE, writable: true },
+        GbaRegion { start: GBA_IO_BASE, len: GBA_IO_SIZE, writable: true },
+        GbaRegion { start: GBA_PAL_BASE, len: GBA_PAL_SIZE, writable: true },
+        GbaRegion { start: GBA_VRAM_BASE, len: GBA_VRAM_SIZE, writable: true },
+        GbaRegion { start: GBA_OAM_BASE, len: GBA_OAM_SIZE, writable: true },
+        GbaRegion { start: GBA_ROM_BASE, len: rom_size, writable: false },
+    ];
+    for r in regions {
+        let r_start = u64::from(r.start);
+        let r_end = r_start + u64::from(r.len);
+        if addr >= r_start && end <= r_end {
+            return Ok(r);
+        }
+    }
+    Err(RuntimeError::MissingMemorySpan(span))
+}
+
+fn cpu_to_target(placement: &Placement, cpu: &RawCpuState) -> TargetAddr {
+    let context = u32::from(cpu.thumb != 0);
+    let align_mask = if cpu.thumb != 0 { !1u32 } else { !3u32 };
+    let pc = u64::from(cpu.gprs[15] & align_mask);
+    if placement.contains_runtime_addr(pc) {
+        TargetAddr::Module(Coord { context, addr: pc })
+    } else {
+        TargetAddr::External { context, addr: pc }
+    }
+}
+
+fn read_reg_from_cpu(cpu: &RawCpuState, reg: RegId) -> Result<Bits, RuntimeError> {
+    let val = match reg.0 {
+        0..=14 => cpu.gprs[reg.0 as usize],
+        15 => {
+            let align_mask = if cpu.thumb != 0 { !1u32 } else { !3u32 };
+            cpu.gprs[15] & align_mask
+        }
+        16 => (cpu.cpsr >> 31) & 1, // N
+        17 => (cpu.cpsr >> 30) & 1, // Z
+        18 => (cpu.cpsr >> 29) & 1, // C
+        19 => (cpu.cpsr >> 28) & 1, // V
+        20 => u32::from(cpu.thumb != 0), // T
+        _ => return Err(RuntimeError::UnknownRegister(reg)),
+    };
+    let width = if (16..=20).contains(&reg.0) { Width::B1 } else { Width::B32 };
+    Ok(Bits::from_u64(width, u64::from(val)))
+}
+
+fn apply_reg_to_cpu(cpu: &mut RawCpuState, reg: RegId, value: &Bits) -> Result<(), RuntimeError> {
+    let expected = if (16..=20).contains(&reg.0) { Width::B1 } else { Width::B32 };
+    if value.width() != expected {
+        return Err(RuntimeError::RegisterWidth { reg, expected, actual: value.width() });
+    }
+    let v = value.low_u64() as u32;
+    match reg.0 {
+        0..=14 => cpu.gprs[reg.0 as usize] = v,
+        15 => {
+            let align_mask = if cpu.thumb != 0 { !1u32 } else { !3u32 };
+            cpu.gprs[15] = v & align_mask;
+        }
+        16 => cpu.cpsr = (cpu.cpsr & !(1 << 31)) | ((v & 1) << 31),
+        17 => cpu.cpsr = (cpu.cpsr & !(1 << 30)) | ((v & 1) << 30),
+        18 => cpu.cpsr = (cpu.cpsr & !(1 << 29)) | ((v & 1) << 29),
+        19 => cpu.cpsr = (cpu.cpsr & !(1 << 28)) | ((v & 1) << 28),
+        20 => {
+            let t = v & 1;
+            cpu.thumb = t;
+            cpu.cpsr = (cpu.cpsr & !(1 << 5)) | (t << 5);
+        }
+        _ => return Err(RuntimeError::UnknownRegister(reg)),
+    }
+    Ok(())
+}
+
+impl MgbaMachine {
+    pub fn open(config: &MgbaConfig) -> Result<Self, RuntimeError> {
+        let rom_bytes = fs::read(&config.rom_path)?;
+        if rom_bytes.is_empty() {
+            return Err(RuntimeError::Trace("ROM file is empty".into()));
+        }
+        let digest = ImageDigest(image_sha1(&rom_bytes));
+        let mut core = MgbaCore::open(
+            &config.rom_path,
+            config.save_path.as_deref(),
+            config.state_path.as_deref(),
+            config.skip_bios,
+        )?;
+        let raw_size = core.rom_size();
+        let rom_size = u32::try_from(raw_size.max(rom_bytes.len()))
+            .map_err(|_| RuntimeError::Trace("ROM exceeds 4 GiB".into()))?
+            .min(0x0200_0000);
+        let placement = Placement {
+            static_base: u64::from(GBA_ROM_BASE),
+            runtime_base: u64::from(GBA_ROM_BASE),
+            mapping_spans: vec![AddrSpan::new(u64::from(GBA_ROM_BASE), u64::from(rom_size))?],
+        };
+        let contract = ImageContract {
+            arch: Arch::Gba,
+            sha1: digest,
+            placement,
+        };
+
+        for _ in 0..config.boot_frames {
+            let f = core.frame_counter();
+            let keys = keys_at_frame(&config.key_schedule, f);
+            core.set_keys(keys);
+            core.run_frame();
+        }
+        // Leave the keys configured for the current frame active after fast-forward.
+        if !config.key_schedule.is_empty() {
+            let keys = keys_at_frame(&config.key_schedule, core.frame_counter());
+            core.set_keys(keys);
+        }
+
+        Ok(Self {
+            core,
+            contract,
+            rom_size,
+            epoch: Epoch(0),
+            next_probe_id: 1,
+            probes: Vec::new(),
+            events: Vec::new(),
+            event_bytes: 0,
+            checkpoints: CheckpointStore::new(config.checkpoint_budget),
+            key_schedule: config.key_schedule.clone(),
+            keys_overridden: false,
+            max_steps: config.max_steps,
+        })
+    }
+
+    pub fn rom_path_digest(rom_path: &Path) -> Result<ImageDigest, RuntimeError> {
+        let bytes = fs::read(rom_path)?;
+        Ok(ImageDigest(image_sha1(&bytes)))
+    }
+
+    pub fn frame_counter(&self) -> u32 {
+        self.core.frame_counter()
+    }
+
+    pub fn run_frames(&mut self, frames: u32, schedule: &[KeyEvent]) {
+        for _ in 0..frames {
+            let f = self.core.frame_counter();
+            self.core.set_keys(keys_at_frame(schedule, f));
+            self.core.run_frame();
+        }
+    }
+
+    pub fn set_keys(&mut self, keys: u32) {
+        self.core.set_keys(keys & 0x3ff);
+    }
+
+    pub fn get_keys(&self) -> u32 {
+        self.core.get_keys() & 0x3ff
+    }
+
+    fn read_checked(&self, addr: u64, len: u64) -> Result<Vec<u8>, AddrSpan> {
+        let span = AddrSpan::new(addr, len).map_err(|_| AddrSpan { start: addr, len })?;
+        if gba_region_for(self.rom_size, addr, len).is_err() {
+            return Err(span);
+        }
+        let mut buf = vec![0u8; len as usize];
+        self.core.read_mem(addr as u32, &mut buf).map_err(|_| span)?;
+        Ok(buf)
+    }
+
+    fn read_opcode_and_next(&self, pc: u32, thumb: bool) -> (u32, Option<u16>) {
+        if thumb {
+            let mut b = [0u8; 4];
+            if self.core.read_mem(pc & !1, &mut b).is_ok() {
+                (u32::from(u16::from_le_bytes([b[0], b[1]])), Some(u16::from_le_bytes([b[2], b[3]])))
+            } else {
+                let mut b2 = [0u8; 2];
+                let op = if self.core.read_mem(pc & !1, &mut b2).is_ok() {
+                    u32::from(u16::from_le_bytes(b2))
+                } else {
+                    0
+                };
+                (op, None)
+            }
+        } else {
+            let mut b = [0u8; 4];
+            let op = if self.core.read_mem(pc & !3, &mut b).is_ok() {
+                u32::from_le_bytes(b)
+            } else {
+                0
+            };
+            (op, None)
+        }
+    }
+
+    fn sync_watches(&mut self) {
+        let mut specs = Vec::new();
+        for p in &self.probes {
+            if let Trigger::MemAccess { span, access } = p.spec.trigger
+                && let Ok(start) = u32::try_from(span.start)
+                && let Ok(len) = u32::try_from(span.len)
+            {
+                let access_byte = match access {
+                    AccessKind::Read => 0,
+                    AccessKind::Write => 1,
+                    AccessKind::ReadWrite => 2,
+                };
+                specs.push(RawWatchSpec { start, len, access: access_byte, pad: [0; 3] });
+            }
+        }
+        self.core.set_watches(&specs);
+    }
+
+    fn watch_probe_ids(&self) -> Vec<ProbeId> {
+        self.probes
+            .iter()
+            .filter(|p| matches!(p.spec.trigger, Trigger::MemAccess { .. }))
+            .map(|p| p.id)
+            .collect()
+    }
+
+    fn push_event(&mut self, event: RuntimeEvent) -> Result<(), RuntimeError> {
+        let charge = size_of::<RuntimeEvent>().saturating_add(match &event.payload {
+            EventPayload::Hit { regs, .. } | EventPayload::RegCapture { regs, .. } => regs.len() * 48,
+            EventPayload::WatchHit { delta: Some(d), .. } => d.old_bytes.len() + d.new_bytes.len(),
+            EventPayload::Transfer { .. }
+            | EventPayload::MemAccess { .. }
+            | EventPayload::WatchHit { delta: None, .. }
+            | EventPayload::CallSample { .. }
+            | EventPayload::VptrSample { .. }
+            | EventPayload::Snapshot { .. }
+            | EventPayload::Stop { .. }
+            | EventPayload::ProjectionOmitted { .. }
+            | EventPayload::ObjectMapped { .. } => 0,
+        });
+        let next = self.event_bytes.checked_add(charge).ok_or(RuntimeError::EventQueueFull)?;
+        if next > MAX_QUEUED_EVENT_BYTES {
+            return Err(RuntimeError::EventQueueFull);
+        }
+        self.event_bytes = next;
+        self.events.push(event);
+        Ok(())
+    }
+
+    fn emit_probe_projections(
+        &mut self,
+        probe: &ProbeSpec,
+        probe_id: ProbeId,
+        epoch: Epoch,
+        location: TargetAddr,
+        cpu: &RawCpuState,
+        target: Option<TargetAddr>,
+    ) -> Result<(), RuntimeError> {
+        use ir_runtime::Projection;
+        for proj in &probe.projections {
+            match proj {
+                Projection::Count => {
+                    let coord = match location {
+                        TargetAddr::Module(c) => c,
+                        TargetAddr::External { context, addr } => Coord { context, addr },
+                    };
+                    self.push_event(RuntimeEvent {
+                        epoch,
+                        probe_id,
+                        payload: EventPayload::Hit { coord, regs: BTreeMap::new() },
+                    })?;
+                }
+                Projection::Regs(regs) => {
+                    let mut captured = BTreeMap::new();
+                    for &reg in regs {
+                        if let Ok(val) = read_reg_from_cpu(cpu, reg) {
+                            captured.insert(reg, val);
+                        }
+                    }
+                    self.push_event(RuntimeEvent {
+                        epoch,
+                        probe_id,
+                        payload: EventPayload::RegCapture { location, regs: captured },
+                    })?;
+                }
+                Projection::TransferTarget => {
+                    let _ = target;
+                }
+                Projection::ReceiverVptr { .. } | Projection::MemSlice { .. } | Projection::WriteDelta => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn snapshot_with_cpu(&self, query: &StateQuery, cpu: &RawCpuState) -> Result<PartialState, RuntimeError> {
+        let location = cpu_to_target(&self.contract.placement, cpu);
+        let rom_size = self.rom_size;
+        let core = &self.core;
+        query.capture_with(
+            location,
+            self.epoch,
+            |reg| read_reg_from_cpu(cpu, reg),
+            |mem, span| {
+                let region = gba_region_for(rom_size, span.start, span.len)?;
+                let mut buf = vec![0u8; span.len as usize];
+                core.read_mem(span.start as u32, &mut buf)?;
+                mem.insert(span.start, buf, region.writable)
+            },
+        )
+    }
+}
+
+impl ObservableMachine for MgbaMachine {
+    fn contract(&self) -> &ImageContract {
+        &self.contract
+    }
+
+    fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
+        query.validate()?;
+        let cpu = self.core.read_cpu();
+        self.snapshot_with_cpu(query, &cpu)
+    }
+
+    fn install(&mut self, spec: ProbeSpec) -> Result<ProbeId, RuntimeError> {
+        spec.validate_for_arch(Arch::Gba)?;
+        if let Trigger::MemAccess { span, .. } = spec.trigger {
+            let existing_watches = self.probes.iter().filter(|p| matches!(p.spec.trigger, Trigger::MemAccess { .. })).count();
+            if existing_watches >= MAX_WATCHES {
+                return Err(RuntimeError::InvalidProbe);
+            }
+            let start = u32::try_from(span.start).map_err(|_| RuntimeError::InvalidSpan(span))?;
+            let len = u32::try_from(span.len).map_err(|_| RuntimeError::InvalidSpan(span))?;
+            if u64::from(start).checked_add(u64::from(len)).is_none_or(|end| end > u64::from(u32::MAX) + 1) {
+                return Err(RuntimeError::InvalidSpan(span));
+            }
+        }
+        let id = ProbeId(self.next_probe_id);
+        self.next_probe_id = self.next_probe_id.checked_add(1).ok_or(RuntimeError::IdExhausted)?;
+        self.probes.push(InstalledProbe { id, spec });
+        if self.probes.last().is_some_and(|p| matches!(p.spec.trigger, Trigger::MemAccess { .. })) {
+            self.sync_watches();
+        }
+        Ok(id)
+    }
+
+    fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> {
+        let pos = self.probes.iter().position(|p| p.id == id).ok_or(RuntimeError::UnknownProbe(id))?;
+        let was_watch = matches!(self.probes[pos].spec.trigger, Trigger::MemAccess { .. });
+        self.probes.remove(pos);
+        if was_watch {
+            self.sync_watches();
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, until: RunUntil) -> Result<StopReport, RuntimeError> {
+        let limit = match until {
+            RunUntil::Steps(n) => {
+                if n > self.max_steps {
+                    return Err(RuntimeError::StepBudgetExceeded { requested: n, max_steps: self.max_steps });
+                }
+                n
+            }
+            RunUntil::Trigger(_) | RunUntil::Return(_) | RunUntil::Exit => self.max_steps,
+        };
+
+        let init_cpu = self.core.read_cpu();
+        let return_target: Option<Coord> = match until {
+            RunUntil::Return(ReturnBoundary::LinkRegister { reg }) => {
+                let raw_lr = read_reg_from_cpu(&init_cpu, reg)?.low_u64() as u32;
+                let ctx = u32::from(raw_lr & 1 != 0);
+                let pc = u64::from(raw_lr & if ctx == 1 { !1u32 } else { !3u32 });
+                Some(Coord { context: ctx, addr: pc })
+            }
+            RunUntil::Return(ReturnBoundary::Address(at)) => Some(at),
+            RunUntil::Return(ReturnBoundary::StackSlot { sp, offset, width, endian }) => {
+                let base = read_reg_from_cpu(&init_cpu, sp)?.low_u64();
+                let slot_addr = base.checked_add_signed(offset).ok_or(RuntimeError::InvalidAddress(base))?;
+                let bytes = self.read_checked(slot_addr, u64::from(width.bits() / 8))
+                    .map_err(RuntimeError::MissingMemorySpan)?;
+                let mut word = [0u8; 8];
+                let n = bytes.len().min(8);
+                word[..n].copy_from_slice(&bytes[..n]);
+                let raw = match endian {
+                    ir_core::ast::Endian::Little => u64::from_le_bytes(word),
+                    ir_core::ast::Endian::Big => u64::from_be_bytes(word),
+                } as u32;
+                let ctx = u32::from(raw & 1 != 0);
+                let pc = u64::from(raw & if ctx == 1 { !1u32 } else { !3u32 });
+                Some(Coord { context: ctx, addr: pc })
+            }
+            RunUntil::Steps(_) | RunUntil::Trigger(_) | RunUntil::Exit => None,
+        };
+
+        let is_lr_return = matches!(until, RunUntil::Return(ReturnBoundary::LinkRegister { .. }));
+        let watch_ids = self.watch_probe_ids();
+        let mut last_frame = self.core.frame_counter();
+        let mut steps = 0u64;
+        loop {
+            if steps >= limit {
+                let cpu = self.core.read_cpu();
+                let location = cpu_to_target(&self.contract.placement, &cpu);
+                let reason = StopReason::StepLimit;
+                let epoch = self.epoch;
+                return Ok(StopReport { location, epoch, reason, steps });
+            }
+
+            if !self.keys_overridden && !self.key_schedule.is_empty() {
+                let frame = self.core.frame_counter();
+                if frame != last_frame {
+                    last_frame = frame;
+                    self.core.set_keys(keys_at_frame(&self.key_schedule, frame));
+                }
+            }
+
+            let before_halted = self.core.is_halted();
+            let before = self.core.read_cpu();
+            let before_thumb = before.thumb != 0;
+            let before_pc = before.gprs[15] & if before_thumb { !1u32 } else { !3u32 };
+            let before_coord = Coord { context: u32::from(before_thumb), addr: u64::from(before_pc) };
+            let before_loc = cpu_to_target(&self.contract.placement, &before);
+            let (opcode, next_half) = self.read_opcode_and_next(before_pc, before_thumb);
+            let decoded_transfer = if before_halted {
+                None
+            } else {
+                classify_instruction(before_thumb, opcode, next_half, before.cpsr)
+            };
+
+            // Exec / CallBoundary probes trigger before executing `before_pc` (never on halted ticks).
+            let exec_matches: Vec<(ProbeId, ProbeSpec)> = if before_halted {
+                Vec::new()
+            } else {
+                self.probes
+                    .iter()
+                    .filter(|p| matches!(p.spec.trigger, Trigger::Exec(at) | Trigger::CallBoundary(at) if at == before_coord))
+                    .map(|p| (p.id, p.spec.clone()))
+                    .collect()
+            };
+            if !exec_matches.is_empty() {
+                let epoch = self.epoch.advance()?;
+                let mut stop_id = None;
+                for (id, spec) in exec_matches {
+                    if spec.projections.is_empty() {
+                        self.push_event(RuntimeEvent {
+                            epoch,
+                            probe_id: id,
+                            payload: EventPayload::Hit { coord: before_coord, regs: BTreeMap::new() },
+                        })?;
+                    } else {
+                        self.emit_probe_projections(&spec, id, epoch, before_loc, &before, None)?;
+                    }
+                    if (spec.mode == ProbeMode::Break && stop_id.is_none())
+                        || matches!(until, RunUntil::Trigger(tid) if tid == id)
+                    {
+                        stop_id = Some(id);
+                    }
+                }
+                if let Some(hit_id) = stop_id {
+                    self.push_event(RuntimeEvent {
+                        epoch,
+                        probe_id: hit_id,
+                        payload: EventPayload::Stop { location: before_loc, reason: StopReason::ProbeHit(hit_id) },
+                    })?;
+                    return Ok(StopReport { location: before_loc, epoch, reason: StopReason::ProbeHit(hit_id), steps });
+                }
+            }
+
+            // Execute exactly one ARM7TDMI instruction (or advance halted timing).
+            self.core.step();
+            steps += 1;
+
+            let after = self.core.read_cpu();
+            let after_thumb = after.thumb != 0;
+            let after_pc = after.gprs[15] & if after_thumb { !1u32 } else { !3u32 };
+            let after_loc = cpu_to_target(&self.contract.placement, &after);
+
+            // Detect IRQ preemption (avoid attributing BIOS vector 0x18 as an indirect target).
+            let irq_preempted = (after.cpsr & 0x1f) == 0x12 && after_pc == 0x0000_0018 && (before.cpsr & 0x1f) != 0x12;
+
+            let mut break_id: Option<ProbeId> = None;
+
+            if !watch_ids.is_empty() {
+                let mut probe_buf = [RawWatchEvent::default(); MAX_WATCH_EVENTS];
+                let (n, dropped) = self.core.drain_watch_events(&mut probe_buf);
+                if dropped > 0 {
+                    return Err(RuntimeError::EventQueueFull);
+                }
+                if n > 0 {
+                    let epoch = self.epoch.advance()?;
+                    for ev in &probe_buf[..n] {
+                        let Some(&probe_id) = watch_ids.get(ev.watch_index as usize) else { continue };
+                        let Some(probe) = self.probes.iter().find(|p| p.id == probe_id) else { continue };
+                        let Trigger::MemAccess { span: watched, access: filter_access } = probe.spec.trigger else { continue };
+                        let mode = probe.spec.mode;
+                        let width = (ev.width as usize).min(4);
+                        let exact_span = u64::from(ev.addr) == watched.start && watched.len == width as u64;
+                        let store_delta = (ev.is_write != 0).then(|| WriteDelta {
+                            old_bytes: ev.old_bytes[..width].to_vec(),
+                            new_bytes: ev.new_bytes[..width].to_vec(),
+                        });
+                        if exact_span {
+                            self.push_event(RuntimeEvent {
+                                epoch,
+                                probe_id,
+                                payload: EventPayload::WatchHit {
+                                    stop_location: after_loc,
+                                    watched,
+                                    trigger: filter_access,
+                                    delta: store_delta.filter(|_| filter_access.writes()),
+                                },
+                            })?;
+                        } else {
+                            self.push_event(RuntimeEvent {
+                                epoch,
+                                probe_id,
+                                payload: EventPayload::MemAccess {
+                                    coord: before_coord,
+                                    addr: u64::from(ev.addr),
+                                    width: width as u32,
+                                    kind: if ev.is_write != 0 { MemoryOp::Write } else { MemoryOp::Read },
+                                    delta: store_delta,
+                                },
+                            })?;
+                        }
+                        if (mode == ProbeMode::Break || matches!(until, RunUntil::Trigger(tid) if tid == probe_id))
+                            && break_id.is_none()
+                        {
+                            break_id = Some(probe_id);
+                        }
+                    }
+                }
+            }
+
+            if let Some(xfer) = decoded_transfer
+                && !irq_preempted
+                && !xfer.is_return
+            {
+                let matching: Vec<(ProbeId, ProbeSpec)> = self
+                    .probes
+                    .iter()
+                    .filter(|p| {
+                        matches!(p.spec.trigger, Trigger::Transfer { at, kind }
+                            if at == before_coord && kind == xfer.kind)
+                    })
+                    .map(|p| (p.id, p.spec.clone()))
+                    .collect();
+                if !matching.is_empty() {
+                    let epoch = self.epoch.advance()?;
+                    for (id, spec) in matching {
+                        self.push_event(RuntimeEvent {
+                            epoch,
+                            probe_id: id,
+                            payload: EventPayload::Transfer {
+                                src: before_coord,
+                                dst: after_loc,
+                                kind: xfer.kind,
+                                vptr: None,
+                                vptr_offset: None,
+                                owner: None,
+                            },
+                        })?;
+                        self.emit_probe_projections(&spec, id, epoch, after_loc, &after, Some(after_loc))?;
+                        if (spec.mode == ProbeMode::Break || matches!(until, RunUntil::Trigger(tid) if tid == id))
+                            && break_id.is_none()
+                        {
+                            break_id = Some(id);
+                        }
+                    }
+                }
+            }
+
+            if let Some(hit_id) = break_id {
+                let epoch = self.epoch;
+                self.push_event(RuntimeEvent {
+                    epoch,
+                    probe_id: hit_id,
+                    payload: EventPayload::Stop { location: after_loc, reason: StopReason::ProbeHit(hit_id) },
+                })?;
+                return Ok(StopReport { location: after_loc, epoch, reason: StopReason::ProbeHit(hit_id), steps });
+            }
+
+            if let Some(target_coord) = return_target {
+                let cur_coord = Coord { context: u32::from(after_thumb), addr: u64::from(after_pc) };
+                let valid_return = !is_lr_return || decoded_transfer.is_some_and(|t| t.is_return);
+                if valid_return && !irq_preempted && cur_coord == target_coord {
+                    let epoch = self.epoch.advance()?;
+                    let reason = StopReason::Returned(after_loc);
+                    self.push_event(RuntimeEvent {
+                        epoch,
+                        probe_id: ProbeId(0),
+                        payload: EventPayload::Stop { location: after_loc, reason },
+                    })?;
+                    return Ok(StopReport { location: after_loc, epoch, reason, steps });
+                }
+            }
+        }
+    }
+
+    fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
+        self.event_bytes = 0;
+        Ok(std::mem::take(&mut self.events))
+    }
+}
+
+impl MutableMachine for MgbaMachine {
+    fn apply(&mut self, delta: &StateDelta) -> Result<(), RuntimeError> {
+        // Validate input ports before mutating anything.
+        let mut next_keys = None;
+        for (&port, &val) in &delta.inputs {
+            if port != PRIMARY_INPUT_PORT {
+                return Err(RuntimeError::UnsupportedInputPort(port));
+            }
+            if val & !GBA_KEY_MASK != 0 {
+                return Err(RuntimeError::Protocol(ProtocolError::InvalidValue));
+            }
+            next_keys = Some(val as u32);
+        }
+        // Validate memory writes before mutating anything.
+        for (addr, bytes) in &delta.mem {
+            let span = AddrSpan::new(*addr, bytes.len() as u64)?;
+            let region = gba_region_for(self.rom_size, *addr, bytes.len() as u64)?;
+            if !region.writable {
+                return Err(RuntimeError::ReadOnlyMemory(span));
+            }
+        }
+        // Apply `T` mode before `PC` so a forced Thumb PC aligns to 2 bytes, not 4.
+        let mut cpu = self.core.read_cpu();
+        if let Some(t_val) = delta.regs.get(&arch_gba::T) {
+            apply_reg_to_cpu(&mut cpu, arch_gba::T, t_val)?;
+        }
+        for (&reg, val) in &delta.regs {
+            if reg != arch_gba::T {
+                apply_reg_to_cpu(&mut cpu, reg, val)?;
+            }
+        }
+
+        self.epoch.advance()?;
+        if !delta.regs.is_empty() {
+            self.core.write_cpu(&cpu)?;
+        }
+        for (addr, bytes) in &delta.mem {
+            self.core.write_mem(*addr as u32, bytes)?;
+        }
+        if let Some(keys) = next_keys {
+            self.keys_overridden = true;
+            self.core.set_keys(keys);
+        }
+        Ok(())
+    }
+}
+
+impl ReversibleMachine for MgbaMachine {
+    fn checkpoint(&mut self) -> Result<CheckpointId, RuntimeError> {
+        let (snapshot, snapshot_size) = self.core.save_state_aligned()?;
+        let savedata = self.core.savedata_clone();
+        let bytes = snapshot_size.saturating_add(savedata.len());
+        let cp = GbaCheckpoint {
+            snapshot,
+            snapshot_size,
+            savedata,
+            keys: self.core.get_keys(),
+            keys_overridden: self.keys_overridden,
+        };
+        self.checkpoints.insert(cp, bytes)
+    }
+
+    fn restore(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+        let cp = self.checkpoints.get(id)?;
+        // Restore full hardware/CPU/RAM/VRAM/OAM/IO/savedata state WITHOUT rewinding
+        // the observer's monotonic causal `Epoch` or installed probe table.
+        self.core.load_state_aligned(&cp.snapshot, cp.snapshot_size)?;
+        self.core.savedata_restore(&cp.savedata)?;
+        self.core.set_keys(cp.keys);
+        self.keys_overridden = cp.keys_overridden;
+        // Re-sync watchpoints and clear any stale watch events from abandoned branch.
+        self.sync_watches();
+        let mut discard = [RawWatchEvent::default(); MAX_WATCH_EVENTS];
+        let _ = self.core.drain_watch_events(&mut discard);
+        Ok(())
+    }
+
+    fn release_checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+        self.checkpoints.remove(id).map(|_| ())
+    }
+}

@@ -312,7 +312,7 @@ pub(super) fn build_once(
                 }
             }
             for v in &item.data_literals {
-                if let Some(entry) = (abi.code_pointer)(*v).filter(|a| known_entry(*a)) { exposed.insert(entry.into()); }
+                if let Some(entry) = abi.code_pointer.decode(*v).filter(|a| known_entry(*a)) { exposed.insert(entry.into()); }
             }
         }
     }
