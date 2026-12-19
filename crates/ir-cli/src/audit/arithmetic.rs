@@ -69,6 +69,7 @@ pub(super) struct BranchReport {
     pub(super) max_lift_attempts: usize,
     pub(super) lift_limit_reached: bool,
     pub(super) prefiltered: usize,
+    pub(super) skipped_count: usize,
     pub(super) skipped: Vec<(Pc, String)>,
     pub(super) max_ticks: u64,
     pub(super) per_function_ticks: u64,
@@ -230,8 +231,11 @@ pub(super) fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_
                 && (request.divisions_only || numeric.and_then(|token| token.returns(by_entry.get(&c.target)?)).is_none()))
             || matches!(&image.image, Image::Elf(elf) if elf.linkage_stub(f.entry.1)) {
             report.prefiltered += 1;
-            if !selected.is_empty() && report.skipped.len() < limit {
-                report.skipped.push((f.entry, "unavailable, open or ineligible indexed body".into()));
+            if !selected.is_empty() {
+                report.skipped_count += 1;
+                if report.skipped.len() < limit {
+                    report.skipped.push((f.entry, "unavailable, open or ineligible indexed body".into()));
+                }
             }
             continue;
         }
@@ -359,7 +363,10 @@ pub(super) fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_
         {
             report.per_function_budget_hits += 1;
         }
-        if let Err(why) = result && report.skipped.len() < limit { report.skipped.push((f.entry, why)); }
+        if let Err(why) = result {
+            report.skipped_count += 1;
+            if report.skipped.len() < limit { report.skipped.push((f.entry, why)); }
+        }
     }
     Ok(report)
 }

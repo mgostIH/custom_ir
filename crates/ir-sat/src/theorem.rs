@@ -4,10 +4,10 @@
 
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashMap}};
 
-use ir_core::ast::{Bits, RegId, Width};
+use ir_core::ast::{Bits, Width};
 use sat_smt::{FunId, Model, Reason, SolveResult, Solver, Sort, Term, UnsatCert};
 
-use crate::{AccessPoint, Certificate, CheckedAnswer, InconclusiveReason, word};
+use crate::{AccessPoint, Certificate, InconclusiveReason, word};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ChannelId(pub u32);
@@ -77,11 +77,70 @@ impl ProvedLemma {
     pub fn assumptions(&self) -> &BTreeSet<Abstraction> { &self.assumptions }
 }
 
+/// A finite-model counterexample for a theorem query. Unlike
+/// [`crate::ReplayedWitness`], keys are query-local node indices (`u16`) rather
+/// than architectural registers, and replay checks the finite UF/entropy model
+/// rather than executing lifted IR.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TheoremCountermodel {
+    inputs: BTreeMap<u16, Bits>,
+    expected: Bits,
+    observed: Bits,
+}
+
+impl TheoremCountermodel {
+    pub fn inputs(&self) -> &BTreeMap<u16, Bits> { &self.inputs }
+    pub fn expected(&self) -> &Bits { &self.expected }
+    pub fn observed(&self) -> &Bits { &self.observed }
+
+    fn verify_and_build(
+        inputs: BTreeMap<u16, Bits>,
+        expected: Bits,
+        observed: Bits,
+        replay: impl FnOnce(&BTreeMap<u16, Bits>) -> Result<(Bits, Bits), String>,
+    ) -> Result<Self, InconclusiveReason> {
+        if expected.width() != observed.width() {
+            return Err(InconclusiveReason::WitnessReplayFailed(
+                "theorem countermodel width mismatch".into(),
+            ));
+        }
+        let (replayed_expected, replayed_observed) = replay(&inputs)
+            .map_err(InconclusiveReason::WitnessReplayFailed)?;
+        if replayed_expected.width() != expected.width() || replayed_observed.width() != observed.width() {
+            return Err(InconclusiveReason::WitnessReplayFailed(
+                "theorem replay width mismatch".into(),
+            ));
+        }
+        if replayed_expected != expected {
+            return Err(InconclusiveReason::WitnessReplayFailed(
+                "replay disagrees with the solver's left observation".into(),
+            ));
+        }
+        if replayed_observed != observed {
+            return Err(InconclusiveReason::WitnessReplayFailed(
+                "replay disagrees with the solver observations".into(),
+            ));
+        }
+        if replayed_expected == replayed_observed {
+            return Err(InconclusiveReason::WitnessReplayFailed(
+                "replay matches the expected observations".into(),
+            ));
+        }
+        Ok(Self { inputs, expected, observed })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TheoremFailure {
+    Countermodel(TheoremCountermodel),
+    Inconclusive(InconclusiveReason),
+}
+
 /// Check a lemma and instantiate its dependencies at matching goal subterms.
-/// Witness register IDs are local to the query: in lowering order, shared inputs
-/// and application results occupy their expression slots; constants and equality
-/// nodes do not appear in the witness inputs.
-pub fn prove_lemma(lemma: &Lemma) -> Result<ProvedLemma, CheckedAnswer> {
+/// Countermodel input keys are local query node indices: in lowering order,
+/// shared inputs and application results occupy their expression slots;
+/// constants and equality nodes do not appear in the countermodel inputs.
+pub fn prove_lemma(lemma: &Lemma) -> Result<ProvedLemma, TheoremFailure> {
     let mut assumptions = lemma.statement.assumptions.clone();
     for dependency in &lemma.dependencies {
         assumptions.extend(dependency.assumptions.iter().cloned());
@@ -103,15 +162,15 @@ pub fn prove_lemma(lemma: &Lemma) -> Result<ProvedLemma, CheckedAnswer> {
         },
         SolveResult::Sat(model) => return Err(proof.counterexample(goal, &model)),
         SolveResult::Unknown(Reason::TickLimit | Reason::RefinementLimit | Reason::GateLimit | Reason::TermLimit) => {
-            return Err(CheckedAnswer::Inconclusive(InconclusiveReason::SolverBudget));
+            return Err(TheoremFailure::Inconclusive(InconclusiveReason::SolverBudget));
         }
         SolveResult::Unknown(Reason::Incomplete(reason) | Reason::Internal(reason)) => return Err(unsupported(reason)),
     };
     Ok(ProvedLemma { name: lemma.name.clone(), statement: lemma.statement.clone(), certificate, assumptions })
 }
 
-fn unsupported(reason: impl Into<String>) -> CheckedAnswer {
-    CheckedAnswer::Inconclusive(InconclusiveReason::UnsupportedOp(reason.into()))
+fn unsupported(reason: impl Into<String>) -> TheoremFailure {
+    TheoremFailure::Inconclusive(InconclusiveReason::UnsupportedOp(reason.into()))
 }
 
 fn sort(width: Width) -> Sort { Sort::BitVec(u32::from(width.bits())) }
@@ -155,7 +214,7 @@ struct Encoding<'a> {
 }
 
 impl<'a> Encoding<'a> {
-    fn new(assumptions: &'a BTreeSet<Abstraction>) -> Result<Self, CheckedAnswer> {
+    fn new(assumptions: &'a BTreeSet<Abstraction>) -> Result<Self, TheoremFailure> {
         let mut solver = Solver::new();
         let mut functions = BTreeMap::new();
         let mut entropy = BTreeMap::new();
@@ -204,13 +263,13 @@ impl<'a> Encoding<'a> {
 
     fn node(&self, id: Id) -> &Node<'a> { &self.nodes[usize::from(id)] }
 
-    fn push(&mut self, term: Term, eval: Eval<'a>) -> Result<Id, CheckedAnswer> {
-        let id = Id::try_from(self.nodes.len()).map_err(|_| CheckedAnswer::Inconclusive(InconclusiveReason::SolverBudget))?;
+    fn push(&mut self, term: Term, eval: Eval<'a>) -> Result<Id, TheoremFailure> {
+        let id = Id::try_from(self.nodes.len()).map_err(|_| TheoremFailure::Inconclusive(InconclusiveReason::SolverBudget))?;
         self.nodes.push(Node { term, eval });
         Ok(id)
     }
 
-    fn input(&mut self, key: Input<'a>, width: Width) -> Result<Id, CheckedAnswer> {
+    fn input(&mut self, key: Input<'a>, width: Width) -> Result<Id, TheoremFailure> {
         if let Some(&known) = self.inputs.get(&key) { return Ok(known); }
         let term = self.fresh(width);
         let node = self.push(term, Eval::Input)?;
@@ -222,7 +281,7 @@ impl<'a> Encoding<'a> {
         self.solver.declare_bv(&self.nodes.len().to_string(), width.bits().into())
     }
 
-    fn entropy_key(&self, source: &'a str, step: u32) -> Result<(Input<'a>, Width), CheckedAnswer> {
+    fn entropy_key(&self, source: &'a str, step: u32) -> Result<(Input<'a>, Width), TheoremFailure> {
         let &(width, coupling) = self.entropy.get(source).ok_or_else(|| unsupported(format!("undeclared entropy source {source}")))?;
         let key = match coupling {
             EntropyCoupling::Independent => Input::Independent(source, step),
@@ -231,11 +290,11 @@ impl<'a> Encoding<'a> {
         Ok((key, width))
     }
 
-    fn lower_subject(&mut self, subject: &'a TheoremSubject, bindings: &Bindings<'a>) -> Result<[Id; 2], CheckedAnswer> {
+    fn lower_subject(&mut self, subject: &'a TheoremSubject, bindings: &Bindings<'a>) -> Result<[Id; 2], TheoremFailure> {
         Ok([self.lower(&subject.lhs, bindings)?, self.lower(&subject.rhs, bindings)?])
     }
 
-    fn lower(&mut self, expr: &'a TheoremExpr, bindings: &Bindings<'a>) -> Result<Id, CheckedAnswer> {
+    fn lower(&mut self, expr: &'a TheoremExpr, bindings: &Bindings<'a>) -> Result<Id, TheoremFailure> {
         match expr {
             TheoremExpr::Var(name, width) => match bindings.get(&(name, *width)) {
                 Some(&id) => Ok(id),
@@ -264,13 +323,13 @@ impl<'a> Encoding<'a> {
         }
     }
 
-    fn equal(&mut self, [a, b]: [Id; 2]) -> Result<Term, CheckedAnswer> {
+    fn equal(&mut self, [a, b]: [Id; 2]) -> Result<Term, TheoremFailure> {
         let (a, b) = (self.node(a).term, self.node(b).term);
         if self.solver.sort(a) != self.solver.sort(b) { return Err(unsupported("equality operands have different widths")); }
         Ok(self.solver.eq(a, b))
     }
 
-    fn apply(&mut self, name: &'a str, args: Vec<Id>) -> Result<Id, CheckedAnswer> {
+    fn apply(&mut self, name: &'a str, args: Vec<Id>) -> Result<Id, TheoremFailure> {
         let f = self.functions.get(name).ok_or_else(|| unsupported(format!("undeclared pure function {name}")))?;
         if args.len() != f.domain.len() || args.iter().zip(f.domain).any(|(&id, &w)| self.solver.sort(self.node(id).term) != sort(w)) {
             return Err(unsupported(format!("incorrect argument sorts for {name}")));
@@ -291,7 +350,7 @@ impl<'a> Encoding<'a> {
         Ok(id)
     }
 
-    fn instantiate(&mut self, subject: &'a TheoremSubject, goal_nodes: usize) -> Result<(), CheckedAnswer> {
+    fn instantiate(&mut self, subject: &'a TheoremSubject, goal_nodes: usize) -> Result<(), TheoremFailure> {
         // Match only the original goal (not generated instances), so recursive
         // equalities cannot trigger unbounded expansion. Entropy is never bound.
         let mut instances = BTreeSet::new();
@@ -333,7 +392,7 @@ impl<'a> Encoding<'a> {
         }
     }
 
-    fn counterexample(&self, [lhs, rhs]: [Id; 2], model: &Model) -> CheckedAnswer {
+    fn counterexample(&self, [lhs, rhs]: [Id; 2], model: &Model) -> TheoremFailure {
         let decode = |term| {
             let value = model.eval_bv(&self.solver, term).ok_or("non-bitvector model value")?;
             word::bits_of(&value)
@@ -342,27 +401,29 @@ impl<'a> Encoding<'a> {
             let mut inputs = BTreeMap::new();
             for (id, node) in self.nodes.iter().enumerate() {
                 if matches!(node.eval, Eval::Input | Eval::Apply { .. }) {
-                    inputs.insert(RegId(id as Id), decode(node.term)?);
+                    inputs.insert(id as Id, decode(node.term)?);
                 }
             }
             Ok((inputs, decode(self.node(lhs).term)?, decode(self.node(rhs).term)?))
         };
         let (inputs, expected, observed) = match candidate() {
             Ok(values) => values,
-            Err(reason) => return CheckedAnswer::Inconclusive(InconclusiveReason::WitnessReplayFailed(reason)),
+            Err(reason) => return TheoremFailure::Inconclusive(InconclusiveReason::WitnessReplayFailed(reason)),
         };
-        CheckedAnswer::from_candidate_witness(inputs, vec![expected.clone()], vec![observed], |inputs| {
+        match TheoremCountermodel::verify_and_build(inputs, expected, observed, |inputs| {
             let values = self.replay(inputs)?;
-            if values[usize::from(lhs)].as_ref() != &expected { return Err("replay disagrees with the solver's left observation".into()); }
-            Ok(vec![values.into_iter().nth(usize::from(rhs)).expect("lowered right observation").into_owned()])
-        })
+            Ok((values[usize::from(lhs)].clone().into_owned(), values[usize::from(rhs)].clone().into_owned()))
+        }) {
+            Ok(model) => TheoremFailure::Countermodel(model),
+            Err(reason) => TheoremFailure::Inconclusive(reason),
+        }
     }
 
-    fn replay<'b>(&'b self, inputs: &'b BTreeMap<RegId, Bits>) -> Result<Vec<Cow<'b, Bits>>, String> {
+    fn replay<'b>(&'b self, inputs: &'b BTreeMap<u16, Bits>) -> Result<Vec<Cow<'b, Bits>>, String> {
         let mut values = Vec::with_capacity(self.nodes.len());
         for (id, node) in self.nodes.iter().enumerate() {
             values.push(match node.eval {
-                Eval::Input | Eval::Apply { .. } => Cow::Borrowed(inputs.get(&RegId(id as Id)).ok_or("missing theorem input")?),
+                Eval::Input | Eval::Apply { .. } => Cow::Borrowed(inputs.get(&(id as Id)).ok_or("missing theorem input")?),
                 Eval::Const(bits) => Cow::Borrowed(bits),
                 Eval::Eq([a, b]) => Cow::Owned(Bits::from_u64(Width::B1, u64::from(values[usize::from(a)] == values[usize::from(b)]))),
             });
@@ -398,7 +459,6 @@ impl<'a> Encoding<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ReplayedWitness;
 
     fn lemma(name: &str, lhs: TheoremExpr, rhs: TheoremExpr, assumptions: impl IntoIterator<Item = Abstraction>) -> Lemma {
         Lemma {
@@ -422,32 +482,89 @@ mod tests {
 
     fn eq(a: TheoremExpr, b: TheoremExpr) -> TheoremExpr { TheoremExpr::Eq(Box::new(a), Box::new(b)) }
 
-    fn refuted(lemma: &Lemma) -> ReplayedWitness {
+    fn refuted(lemma: &Lemma) -> TheoremCountermodel {
         let answer = prove_lemma(lemma).expect_err("not equivalent");
-        let CheckedAnswer::Counterexample(witness) = answer else { panic!("expected a replayed counterexample: {answer:?}") };
+        let TheoremFailure::Countermodel(witness) = answer else { panic!("expected a theorem countermodel: {answer:?}") };
         assert_ne!(witness.expected(), witness.observed());
         witness
     }
 
     #[test]
-    fn composes_a_hash_lemma_under_substitution() {
-        let hash = hash(false);
-        let first = prove_lemma(&lemma("reflexivity", h(var("x")), h(var("x")), [hash.clone()])).expect("pure reflexivity");
-        let y = h(var("y"));
-        let mut second = lemma("nested", h(eq(y.clone(), y)), h(bit(1)), []);
-        second.dependencies.push(first);
-        let second = prove_lemma(&second).expect("instantiate the dependency at H(y)");
-        assert_eq!(second.name(), "nested");
-        assert!(second.statement().assumptions.is_empty());
-        assert_eq!(second.assumptions(), &BTreeSet::from([hash]));
+    fn dependency_discharges_injectivity_goal_and_rejects_mismatch() {
+        let inj_goal = lemma(
+            "eq_under_injective_h",
+            eq(h(var("a")), h(var("b"))),
+            eq(var("a"), var("b")),
+            [],
+        );
+        // Without the dependency (or with non-injective H), the goal cannot be proved.
+        assert!(matches!(
+            prove_lemma(&inj_goal),
+            Err(TheoremFailure::Inconclusive(InconclusiveReason::UnsupportedOp(_)))
+        ));
+        refuted(&lemma(
+            "non_injective_fails",
+            eq(h(var("a")), h(var("b"))),
+            eq(var("a"), var("b")),
+            [hash(false)],
+        ));
+
+        let inj_lemma = prove_lemma(&lemma(
+            "h_injective",
+            eq(h(var("x")), h(var("y"))),
+            eq(var("x"), var("y")),
+            [hash(true)],
+        ))
+        .expect("injectivity premise proves the lemma");
+        let mut composed = inj_goal;
+        composed.dependencies.push(inj_lemma.clone());
+        let proved = prove_lemma(&composed).expect("dependency discharges the goal");
+        assert!(proved.statement().assumptions.is_empty());
+        assert_eq!(proved.assumptions(), &BTreeSet::from([hash(true)]));
+
+        // Instantiating an unrelated dependency does not make a false goal hold.
+        let mut unrelated = lemma("still_false", h(var("a")), h(var("b")), []);
+        unrelated.dependencies.push(inj_lemma.clone());
+        refuted(&unrelated);
+
+        // Incompatible assumptions between goal and dependency are rejected.
+        let mut conflicting = lemma("conflict", eq(h(var("a")), h(var("b"))), eq(var("a"), var("b")), [hash(false)]);
+        conflicting.dependencies.push(inj_lemma);
+        assert!(matches!(
+            prove_lemma(&conflicting),
+            Err(TheoremFailure::Inconclusive(InconclusiveReason::UnsupportedOp(_)))
+        ));
+    }
+
+    #[test]
+    fn countermodel_rejects_width_mismatch_and_bad_replay() {
+        let inputs = BTreeMap::from([(0, Bits::from_u64(Width::B1, 0))]);
+        assert!(matches!(
+            TheoremCountermodel::verify_and_build(
+                inputs.clone(),
+                Bits::from_u64(Width::B8, 1),
+                Bits::from_u64(Width::B1, 0),
+                |_| Ok((Bits::from_u64(Width::B8, 1), Bits::from_u64(Width::B1, 0))),
+            ),
+            Err(InconclusiveReason::WitnessReplayFailed(_))
+        ));
+        assert!(matches!(
+            TheoremCountermodel::verify_and_build(
+                inputs,
+                Bits::from_u64(Width::B1, 1),
+                Bits::from_u64(Width::B1, 0),
+                |_| Ok((Bits::from_u64(Width::B1, 1), Bits::from_u64(Width::B1, 1))),
+            ),
+            Err(InconclusiveReason::WitnessReplayFailed(_))
+        ));
     }
 
     #[test]
     fn distinct_pure_arguments_can_have_distinct_results() {
         for injective in [false, true] {
             let witness = refuted(&lemma("false equality", h(bit(0)), h(bit(1)), [hash(injective)]));
-            assert_eq!(witness.inputs()[&RegId(1)], witness.expected()[0]);
-            assert_eq!(witness.inputs()[&RegId(3)], witness.observed()[0]);
+            assert_eq!(&witness.inputs()[&1], witness.expected());
+            assert_eq!(&witness.inputs()[&3], witness.observed());
         }
     }
 
@@ -471,8 +588,8 @@ mod tests {
     fn independent_samples_replay_two_different_draws() {
         let witness = refuted(&lemma("independent", sample("rng", 0), sample("rng", 1),
             [entropy("rng", EntropyCoupling::Independent)]));
-        assert_eq!(witness.inputs()[&RegId(0)], witness.expected()[0]);
-        assert_eq!(witness.inputs()[&RegId(1)], witness.observed()[0]);
+        assert_eq!(&witness.inputs()[&0], witness.expected());
+        assert_eq!(&witness.inputs()[&1], witness.observed());
     }
 
     #[test]
@@ -503,7 +620,7 @@ mod tests {
     #[test]
     fn rejects_missing_or_inconsistent_abstractions() {
         let invalid = |lemma| {
-            assert!(matches!(prove_lemma(&lemma), Err(CheckedAnswer::Inconclusive(InconclusiveReason::UnsupportedOp(_)))));
+            assert!(matches!(prove_lemma(&lemma), Err(TheoremFailure::Inconclusive(InconclusiveReason::UnsupportedOp(_)))));
         };
         invalid(lemma("no inferred pure function", h(var("x")), h(var("x")), []));
         invalid(lemma("impossible injection", bit(0), bit(1), [Abstraction::PureFunction {

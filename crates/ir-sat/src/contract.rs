@@ -61,8 +61,9 @@ pub enum InconclusiveReason {
     BoundedIncomplete,
 }
 
-/// A counterexample confirmed by concrete replay. Use
-/// [`CheckedAnswer::from_candidate_witness`] to check a solver candidate.
+/// A counterexample confirmed by concrete `ir-eval` replay of executable IR.
+/// Construction is restricted to this crate so external callers cannot forge
+/// a replay witness with an arbitrary closure.
 ///
 /// ```compile_fail
 /// use ir_sat::ReplayedWitness;
@@ -82,19 +83,61 @@ pub struct ReplayedWitness {
 }
 
 impl ReplayedWitness {
-    fn verify_and_build(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_ir_eval(
+        function: &ir_core::ast::Function,
+        provenance: &ir_core::provenance::Provenance,
+        entry: ir_core::provenance::Address,
+        config: &ir_eval::sandbox::SandboxConfig,
+        resolver: &mut impl ir_eval::sandbox::CalleeResolver,
+        inputs: BTreeMap<RegId, Bits>,
+        required_prepared: &BTreeMap<RegId, Bits>,
+        expected: Vec<Bits>,
+        observed: Vec<Bits>,
+    ) -> Result<Self, InconclusiveReason> {
+        let result = ir_eval::sandbox::evaluate_with_registers(
+            function,
+            provenance,
+            entry,
+            config,
+            resolver,
+            &inputs,
+            required_prepared,
+        )
+        .map_err(InconclusiveReason::WitnessReplayFailed)?;
+        if result.verdict != ir_eval::sandbox::Verdict::Returned {
+            return Err(InconclusiveReason::WitnessReplayFailed(format!(
+                "replay did not return cleanly: {:?}",
+                result.verdict
+            )));
+        }
+        Self::validate_observations(inputs, expected, observed, &result.return_values)
+    }
+
+    pub(crate) fn validate_observations(
         inputs: BTreeMap<RegId, Bits>,
         expected: Vec<Bits>,
         observed: Vec<Bits>,
-        replay: impl FnOnce(&BTreeMap<RegId, Bits>) -> Result<Vec<Bits>, String>,
+        replayed: &[Bits],
     ) -> Result<Self, InconclusiveReason> {
-        let replayed = replay(&inputs).map_err(InconclusiveReason::WitnessReplayFailed)?;
-        if replayed != observed {
+        if expected.is_empty() || expected.len() != observed.len() || replayed.len() != expected.len() {
+            return Err(InconclusiveReason::WitnessReplayFailed(
+                "replay observation arity mismatch".into(),
+            ));
+        }
+        for ((exp, obs), rep) in expected.iter().zip(&observed).zip(replayed) {
+            if exp.width() != obs.width() || exp.width() != rep.width() {
+                return Err(InconclusiveReason::WitnessReplayFailed(
+                    "replay observation width mismatch".into(),
+                ));
+            }
+        }
+        if replayed != observed.as_slice() {
             return Err(InconclusiveReason::WitnessReplayFailed(
                 "replay disagrees with the solver observations".into(),
             ));
         }
-        if replayed == expected {
+        if replayed == expected.as_slice() {
             return Err(InconclusiveReason::WitnessReplayFailed(
                 "replay matches the expected observations".into(),
             ));
@@ -126,22 +169,6 @@ pub enum CheckedAnswer {
     Inconclusive(InconclusiveReason),
 }
 
-impl CheckedAnswer {
-    /// Run the caller's concrete verifier on the candidate inputs. The replay
-    /// must return values in the same order as `expected` and `observed`.
-    pub fn from_candidate_witness(
-        inputs: BTreeMap<RegId, Bits>,
-        expected: Vec<Bits>,
-        observed: Vec<Bits>,
-        replay: impl FnOnce(&BTreeMap<RegId, Bits>) -> Result<Vec<Bits>, String>,
-    ) -> Self {
-        match ReplayedWitness::verify_and_build(inputs, expected, observed, replay) {
-            Ok(witness) => Self::Counterexample(witness),
-            Err(reason) => Self::Inconclusive(reason),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,74 +179,88 @@ mod tests {
         Bits::from_u64(Width::B8, value)
     }
 
-    fn replay_increment(inputs: &BTreeMap<RegId, Bits>) -> Result<Vec<Bits>, String> {
-        let input = inputs.get(&INPUT).ok_or("missing input register")?;
-        Ok(vec![byte(input.low_u64() + 1)])
-    }
-
     #[test]
-    fn candidate_replays_to_a_counterexample() {
-        let answer = CheckedAnswer::from_candidate_witness(
-            BTreeMap::from([(INPUT, byte(255))]),
+    fn ir_eval_replay_mints_witness_and_rejects_mismatches() {
+        let function = ir_core::text::parse(
+            "fn @inc() -> (bv8) {
+                entry: %x:bv8 = read_reg[0, bv8]
+                %y:bv8 = add %x, 1:bv8
+                ret %y
+            }",
+        )
+        .expect("parse fixture");
+        let provenance = ir_core::provenance::Provenance::new();
+        let entry = ir_core::provenance::Address {
+            context: ir_core::ast::ContextId(0),
+            pc: 0x1000,
+        };
+        let config = ir_eval::sandbox::SandboxConfig {
+            addr_bits: 32,
+            endian: ir_core::ast::Endian::Little,
+            sp_reg: RegId(1),
+            stack_size: 0x100,
+            max_steps: 64,
+            ..Default::default()
+        };
+        let mut resolver = ir_eval::sandbox::NoCallees;
+        let inputs = BTreeMap::from([(INPUT, byte(255))]);
+        let witness = ReplayedWitness::from_ir_eval(
+            &function,
+            &provenance,
+            entry,
+            &config,
+            &mut resolver,
+            inputs.clone(),
+            &BTreeMap::new(),
             vec![byte(1)],
             vec![byte(0)],
-            replay_increment,
-        );
-        let CheckedAnswer::Counterexample(witness) = answer else {
-            panic!("expected a replayed counterexample, got {answer:?}");
-        };
+        )
+        .expect("replay confirms counterexample");
         assert_eq!(witness.inputs()[&INPUT], byte(255));
         assert_eq!(witness.expected(), &[byte(1)]);
         assert_eq!(witness.observed(), &[byte(0)]);
-    }
 
-    #[test]
-    fn replay_rejects_stale_solver_observations() {
-        let inputs = BTreeMap::from([(INPUT, byte(255))]);
-        let expected = vec![byte(1)];
-        let observed = vec![byte(2)];
-        let Err(reason @ InconclusiveReason::WitnessReplayFailed(_)) =
-            ReplayedWitness::verify_and_build(
-                inputs.clone(),
-                expected.clone(),
-                observed.clone(),
-                replay_increment,
-            )
-        else {
-            panic!("stale solver observations must fail witness replay");
-        };
-        assert_eq!(
-            CheckedAnswer::from_candidate_witness(inputs, expected, observed, replay_increment),
-            CheckedAnswer::Inconclusive(reason),
-        );
-    }
-
-    #[test]
-    fn replay_rejects_agreement_with_expected_observations() {
         assert!(matches!(
-            ReplayedWitness::verify_and_build(
-                BTreeMap::from([(INPUT, byte(255))]),
-                vec![byte(0)],
-                vec![byte(0)],
-                replay_increment,
-            ),
-            Err(InconclusiveReason::WitnessReplayFailed(_)),
-        ));
-    }
-
-    #[test]
-    fn replay_errors_refuse_the_witness() {
-        assert_eq!(
-            ReplayedWitness::verify_and_build(
-                BTreeMap::new(),
+            ReplayedWitness::from_ir_eval(
+                &function,
+                &provenance,
+                entry,
+                &config,
+                &mut resolver,
+                inputs.clone(),
+                &BTreeMap::new(),
                 vec![byte(1)],
-                vec![byte(0)],
-                replay_increment,
+                vec![byte(2)],
             ),
-            Err(InconclusiveReason::WitnessReplayFailed(
-                "missing input register".into(),
-            )),
-        );
+            Err(InconclusiveReason::WitnessReplayFailed(_))
+        ));
+        assert!(matches!(
+            ReplayedWitness::from_ir_eval(
+                &function,
+                &provenance,
+                entry,
+                &config,
+                &mut resolver,
+                inputs.clone(),
+                &BTreeMap::new(),
+                vec![byte(0)],
+                vec![byte(0)],
+            ),
+            Err(InconclusiveReason::WitnessReplayFailed(_))
+        ));
+        assert!(matches!(
+            ReplayedWitness::validate_observations(
+                inputs.clone(),
+                vec![Bits::from_u64(Width::B16, 1)],
+                vec![byte(0)],
+                &[byte(0)],
+            ),
+            Err(InconclusiveReason::WitnessReplayFailed(_))
+        ));
+        assert!(matches!(
+            ReplayedWitness::validate_observations(inputs, Vec::new(), Vec::new(), &[]),
+            Err(InconclusiveReason::WitnessReplayFailed(_))
+        ));
     }
 
     #[test]

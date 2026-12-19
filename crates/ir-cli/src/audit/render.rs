@@ -30,8 +30,8 @@ pub(super) fn outliers(out: &mut impl Write, format: TextFormat, report: CallerR
 
 pub(super) fn arithmetic(out: &mut impl Write, format: TextFormat, report: BranchReport) -> Result<(), String> {
     if format == TextFormat::Json { return json(out, Mode::ArithmeticAnomalies, &report); }
-    writeln!(out, "Functions: {}/{}; skipped: {}; branches checked: {}; divisions checked: {}; SAT calls: {}; ticks: {}/{}; dead edges: {} (showing {}); div-zero: {} (showing {})",
-        report.visited, report.selected, report.skipped.len(), report.checked_branches, report.checked_divisions,
+    writeln!(out, "Functions: {}/{}; skipped: {} (showing {}); branches checked: {}; divisions checked: {}; SAT calls: {}; ticks: {}/{}; dead edges: {} (showing {}); div-zero: {} (showing {})",
+        report.visited, report.selected, report.skipped_count, report.skipped.len(), report.checked_branches, report.checked_divisions,
         report.sat_calls, report.ticks, report.max_ticks, report.dead_edge_count, report.dead_edges.len(),
         report.div_zero_count, report.div_zeros.len()).map_err(|e| e.to_string())?;
     writeln!(out, "max_calls: {}; budget_exhausted: {}; calls_exhausted: {}; ticks_exhausted: {}",

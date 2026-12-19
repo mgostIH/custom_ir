@@ -163,6 +163,7 @@ pub struct ViewSources {
 }
 
 pub(super) struct BlockOrigin {
+    pub entry: BlockId,
     pub term: BlockId,
     pub events: Vec<Site>,
     pub writes: Vec<Option<ValueId>>,
@@ -384,7 +385,7 @@ fn transform_with_sources(
             })
             .map(|(index, _)| Site::Inst(term, index))
             .collect();
-        BlockOrigin { term, events, writes: Vec::new() }
+        BlockOrigin { entry: term, term, events, writes: Vec::new() }
     }).collect();
     transform(f)?;
     let mut uses = image.map_or_else(TransferUses::default, |_| TransferUses::capture(f));

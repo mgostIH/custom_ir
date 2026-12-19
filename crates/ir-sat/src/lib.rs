@@ -30,4 +30,5 @@ pub use contract::{
     AccessPoint, Certificate, CheckedAnswer, InconclusiveReason, Precision, ProjectionRequest,
     ReplayedWitness,
 };
+pub use theorem::{TheoremCountermodel, TheoremFailure};
 pub use solver::{Cdcl, SatSolver};

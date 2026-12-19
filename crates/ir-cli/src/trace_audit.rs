@@ -504,7 +504,27 @@ pub(super) fn write(index: &Index, trace: &Trace, json: bool, out: &mut impl Wri
             for reason in row.reasons { write!(out, ": {reason}").map_err(|e| e.to_string())?; }
             writeln!(out).map_err(|e| e.to_string())?;
         }
-        for site in open_sites { writeln!(out, "Open frontier: {site}").map_err(|e| e.to_string())?; }
+        for site in open_sites {
+            write!(out, "Open frontier:").map_err(|e| e.to_string())?;
+            if let Some(source) = site.get("source").and_then(Value::as_u64) {
+                write!(out, " {source:#x}").map_err(|e| e.to_string())?;
+            }
+            if let Some(owner) = site.get("owner").and_then(Value::as_array)
+                && let (Some(ctx), Some(pc)) = (owner.first().and_then(Value::as_u64), owner.get(1).and_then(Value::as_u64))
+            {
+                write!(out, " in ctx{ctx}:{pc:#x}").map_err(|e| e.to_string())?;
+            }
+            if let Some(block) = site.get("block").and_then(Value::as_u64) {
+                write!(out, " bb{block}").map_err(|e| e.to_string())?;
+            }
+            if let Some(blocker) = site.get("blocker").and_then(Value::as_str) {
+                write!(out, " [{blocker}]").map_err(|e| e.to_string())?;
+            }
+            if let Some(premise) = site.get("missing_premise").and_then(Value::as_str) {
+                write!(out, ": {premise}").map_err(|e| e.to_string())?;
+            }
+            writeln!(out).map_err(|e| e.to_string())?;
+        }
         writeln!(out, "matched_closed={} matched_corroborated={} newly_witnessed_open={} ambiguous={} unmatched_site={} discrepancies={}",
             counts.matched_closed, counts.matched_corroborated, counts.newly_witnessed_open, counts.ambiguous, counts.unmatched_site, counts.discrepancies).map_err(|e| e.to_string())?;
     }

@@ -77,7 +77,7 @@ impl TransformedBody {
                     events.push(site);
                 }
             }
-            BlockOrigin { term, events, writes: Vec::new() }
+            BlockOrigin { entry: term, term, events, writes: Vec::new() }
         }).collect();
         let reserved = input.params.iter().chain(input.blocks.iter().flat_map(|b| {
             b.params.iter().chain(b.insts.iter().flat_map(|i| &i.results))
@@ -97,7 +97,7 @@ impl TransformedBody {
             sites.record(origin, if unchanged { SiteStatus::Preserved(to) } else { SiteStatus::Rewritten(to) });
             if let Some(bundle) = source.get(&origin) { provenance.insert(to, bundle.clone()); }
         };
-        let new_to_old: Vec<_> = origins.iter().map(|origin| origin.term).collect();
+        let new_to_old: Vec<_> = origins.iter().map(|origin| origin.entry).collect();
         for (i, (block, origin)) in function.blocks.iter().zip(origins).enumerate() {
             let at = BlockId(i as u32);
             let unchanged = same_terminator(&input.blocks[origin.term.0 as usize].term, &block.term, &new_to_old);
@@ -167,6 +167,21 @@ mod tests {
         assert_eq!(transformed.sites.get(b), Some(Folded));
         assert_eq!(transformed.function.blocks[0].term,
             Term::Return(vec![ir_core::ast::Operand::Value(input.blocks[0].insts[0].results[0].id)]));
+        Ok(())
+    }
+
+    #[test]
+    fn merging_head_and_tail_preserves_predecessor_branch_origin() -> Result<(), String> {
+        let input = ir_core::text::parse("fn @f(%c:bv1) -> (bv8) {
+            entry: br_if %c, head, other
+            head: jump tail
+            tail: ret 1:bv8
+            other: ret 2:bv8 }")?;
+        let transformed = TransformedBody::simplify(&input, &Provenance::new())?;
+        assert_eq!(transformed.sites.get(Site::Term(BlockId(0))), Some(Preserved(Site::Term(BlockId(0)))));
+        assert_eq!(transformed.sites.get(Site::Term(BlockId(1))), Some(Elided));
+        assert_eq!(transformed.sites.get(Site::Term(BlockId(2))), Some(Preserved(Site::Term(BlockId(1)))));
+        assert_eq!(transformed.sites.get(Site::Term(BlockId(3))), Some(Preserved(Site::Term(BlockId(2)))));
         Ok(())
     }
 

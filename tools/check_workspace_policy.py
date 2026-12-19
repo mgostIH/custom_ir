@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Enforce the workspace's unsafe-code boundaries without building Rust targets."""
 
+import json
 import os
 import re
+import subprocess
 import sys
 import tomllib
 from collections.abc import Iterator
@@ -330,75 +332,33 @@ def reject_symlinks(root: Path, path: Path) -> None:
             raise ValueError(f"{part.relative_to(root)}: symlink is not allowed in a workspace source path")
 
 
-def workspace_members(root: Path, manifest: dict, workspace: dict):
-    root_path = Path("Cargo.toml")
-
-    def patterns(key: str) -> list[str]:
-        values = workspace.get(key, [])
-        if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
-            raise ValueError(f"Cargo.toml: workspace.{key} must be an array of strings")
-        return values
-
-    def member_path(path: Path) -> Path:
-        member = path.resolve()
-        if not member.is_relative_to(root):
-            raise ValueError(f"Cargo.toml: workspace member escapes the workspace: {path}")
-        reject_symlinks(root, path)
-        return member
-
-    excluded = tuple(Path(os.path.abspath(root / entry)) for entry in patterns("exclude"))
-
-    def is_excluded(member: Path) -> bool:
-        member = Path(os.path.abspath(member))
-        return any(member.is_relative_to(prefix) for prefix in excluded)
-
-    explicit = {root} if "package" in manifest else set()
-    pending = set()
-    for pattern in patterns("members"):
-        if any(char in pattern for char in "*?["):
-            matches = [path for path in root.glob(pattern) if path.is_dir()]
-            if not matches:
-                raise ValueError(f"Cargo.toml: workspace member glob {pattern!r} matches no directories")
-            pending.update(member_path(path) for path in matches if not is_excluded(path))
-        else:
-            explicit.add(member_path(root / pattern))
-
-    pending.update(explicit)
-    seen = set()
-    inherited = table(workspace, "dependencies", root_path)
-    while pending:
-        member = min(pending)
-        pending.remove(member)
-        if member in seen:
-            continue
-        seen.add(member)
-        path = (member / "Cargo.toml").relative_to(root)
-        if not (root / path).is_file():
-            raise ValueError(f"{path}: workspace member has no Cargo.toml")
-        reject_symlinks(root, root / path)
-        cargo = manifest if member == root else read_manifest(root / path)
-        yield member, cargo
-
-        # Cargo also makes in-tree path dependencies workspace members by default.
-        targets = table(cargo, "target", path)
-        for scope in (cargo, *(table(targets, key, path) for key in targets)):
-            for kind in ("dependencies", "build-dependencies", "dev-dependencies",
-                         "build_dependencies", "dev_dependencies"):
-                for name, dep in table(scope, kind, path).items():
-                    if not isinstance(dep, dict):
-                        continue
-                    base = member
-                    if dep.get("workspace") is True:
-                        dep = inherited.get(name)
-                        base = root
-                    if isinstance(dep, dict) and "path" in dep:
-                        if not isinstance(dep["path"], str):
-                            raise ValueError(f"{path}: dependency {name} path must be a string")
-                        candidate = base / dep["path"]
-                        resolved = candidate.resolve()
-                        if (resolved.is_relative_to(root) and resolved not in seen
-                                and (resolved in explicit or not is_excluded(candidate))):
-                            pending.add(member_path(candidate))
+def cargo_metadata_members(root: Path):
+    root_manifest = root / "Cargo.toml"
+    result = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--offline", "--manifest-path", str(root_manifest)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        raise ValueError(f"Cargo.toml: cargo metadata failed: {detail}")
+    try:
+        metadata = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Cargo.toml: invalid cargo metadata JSON: {error}") from error
+    packages = metadata.get("packages")
+    if not isinstance(packages, list):
+        raise ValueError("Cargo.toml: cargo metadata missing packages list")
+    for package in packages:
+        manifest_path = Path(package["manifest_path"])
+        resolved = manifest_path.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"Cargo.toml: workspace member escapes the workspace: {manifest_path}")
+        reject_symlinks(root, manifest_path)
+        member = resolved.parent
+        cargo = read_manifest(resolved)
+        yield member, cargo, package.get("targets", [])
 
 
 def source_file(root: Path, base: Path, name: str | Path, targets: set[Path], at: str, *,
@@ -441,8 +401,8 @@ def check_workspace(root: Path) -> None:
         if clippy.get(lint) != level:
             raise ValueError(f'Cargo.toml: expected [workspace.lints.clippy] {lint} = "{level}"')
 
-    members = list(workspace_members(root, manifest, workspace))
-    targets = {root / "target", *(member / "target" for member, _ in members)}
+    members = list(cargo_metadata_members(root))
+    targets = {root / "target", *(member / "target" for member, _, _ in members)}
     scanned = set()
 
     def scan(path: Path, root_module: bool) -> None:
@@ -461,7 +421,7 @@ def check_workspace(root: Path) -> None:
                 if kind != "dir":
                     pending.append((target, kind == "mod"))
 
-    for member, cargo in members:
+    for member, cargo, cargo_targets in members:
         path = (member / "Cargo.toml").relative_to(root)
         lints = table(cargo, "lints", path)
         package = table(cargo, "package", path)
@@ -476,31 +436,15 @@ def check_workspace(root: Path) -> None:
         elif lints.get("workspace") is not True or len(lints) != 1:
             raise ValueError(f"{path}: expected [lints] workspace = true with no overrides")
 
-        def scan_target(value: str, field: str) -> None:
-            if not isinstance(value, str):
-                raise ValueError(f"{path}: {field} must be a source path")
-            source = source_file(root, member, value, targets, f"{path}: {field}")
+        for entry in cargo_targets:
+            src_path = entry.get("src_path")
+            if not isinstance(src_path, str):
+                raise ValueError(f"{path}: target src_path must be a source path")
+            kind = "/".join(entry.get("kind", ["target"]))
+            source = source_file(root, member, src_path, targets, f"{path}: {kind}.src_path")
             if not source.is_relative_to(member):
-                raise ValueError(f"{path}: {field} must stay inside the member")
+                raise ValueError(f"{path}: {kind}.src_path must stay inside the member")
             scan(source, True)
-
-        build = package.get("build", False)
-        if build is True:
-            if (member / "build.rs").exists():
-                scan_target("build.rs", "package.build")
-        elif build is not False:
-            scan_target(build, "package.build")
-
-        lib = table(cargo, "lib", path)
-        if "path" in lib:
-            scan_target(lib["path"], "lib.path")
-        for kind in ("bin", "test", "example", "bench"):
-            entries = cargo.get(kind, [])
-            if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
-                raise ValueError(f"{path}: {kind} must be an array of TOML tables")
-            for entry in entries:
-                if "path" in entry:
-                    scan_target(entry["path"], f"{kind}.path")
 
         for folder, dirs, files in os.walk(member, onerror=walk_error):
             folder = Path(folder)

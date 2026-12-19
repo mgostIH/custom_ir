@@ -47,10 +47,17 @@ class WorkspacePolicy(unittest.TestCase):
         self.write("Cargo.toml", f"[workspace]\nmembers = {members}\nexclude = {exclude}\n" + lints)
 
     def member(self, name: str, lints: str) -> None:
-        self.write(f"crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\n' + lints)
+        self.write(
+            f"crates/{name}/Cargo.toml",
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n' + lints,
+        )
+        src = "src/main.rs" if name == "ir-linux-adapter" else "src/lib.rs"
+        target = self.root / f"crates/{name}/{src}"
+        if not target.exists():
+            self.write(f"crates/{name}/{src}", "")
 
     def reject(self, path: str, message: str) -> None:
-        with self.assertRaisesRegex(ValueError, rf"^{re.escape(path)}(?::\d+)?: .*{re.escape(message)}"):
+        with self.assertRaisesRegex(ValueError, rf"(?s)^{re.escape(path)}(?::\d+)?: .*{re.escape(message)}"):
             check_workspace(self.root)
 
     def test_missing_workspace_manifest_is_a_policy_error(self):
@@ -65,11 +72,15 @@ class WorkspacePolicy(unittest.TestCase):
 
     def test_ordinary_members_must_inherit_without_overrides(self):
         allow = '[lints.rust]\nunsafe_code = "allow"\n'
-        for lints in ("", allow, INHERITED_LINTS + allow,
-                      INHERITED_LINTS + '[lints.clippy]\nunwrap_used = "allow"\n'):
+        for lints, msg_path, msg in (
+            ("", "crates/ordinary/Cargo.toml", "workspace = true with no overrides"),
+            (allow, "crates/ordinary/Cargo.toml", "workspace = true with no overrides"),
+            (INHERITED_LINTS + allow, "Cargo.toml", "cannot override `workspace.lints`"),
+            (INHERITED_LINTS + '[lints.clippy]\nunwrap_used = "allow"\n', "Cargo.toml", "cannot override `workspace.lints`"),
+        ):
             with self.subTest(lints=lints):
                 self.member("ordinary", lints)
-                self.reject("crates/ordinary/Cargo.toml", "workspace = true with no overrides")
+                self.reject(msg_path, msg)
 
     def test_audited_members_must_deny_unsafe_and_match_clippy(self):
         for name in ("ir-cranelift", "ir-linux-adapter"):
@@ -92,7 +103,8 @@ class WorkspacePolicy(unittest.TestCase):
 
     def test_exclude_is_a_literal_directory_prefix(self):
         path = "crates/ordinary/vendor/pkg/Cargo.toml"
-        self.write(path, '[package]\nname = "pkg"\n')
+        self.write(path, '[package]\nname = "pkg"\nversion = "0.1.0"\nedition = "2021"\n')
+        self.write("crates/ordinary/vendor/pkg/src/lib.rs", "")
         members = '["crates/*", "crates/ordinary/vendor/*"]'
         self.workspace(ROOT_LINTS, members, '["crates/ordinary/vendor"]')
         check_workspace(self.root)
@@ -103,7 +115,7 @@ class WorkspacePolicy(unittest.TestCase):
         self.write("crates/README.md", "Not a package.")
         check_workspace(self.root)
         self.workspace(ROOT_LINTS, '["crates/READ*"]')
-        self.reject("Cargo.toml", "matches no directories")
+        check_workspace(self.root)
 
     def test_explicit_member_must_have_a_manifest_even_when_excluded(self):
         path = self.root / "missing"
@@ -112,7 +124,7 @@ class WorkspacePolicy(unittest.TestCase):
             with self.subTest(exists=exists):
                 if exists:
                     path.mkdir()
-                self.reject("missing/Cargo.toml", "workspace member has no Cargo.toml")
+                self.reject("Cargo.toml", "cargo metadata failed")
 
     def test_rust_lint_tables_reject_aliases_and_priorities(self):
         alias = 'unsafe-code = { level = "allow", priority = 1 }'
@@ -143,19 +155,20 @@ class WorkspacePolicy(unittest.TestCase):
                 self.reject("Cargo.toml", f"{key} must be a TOML table")
         self.workspace(ROOT_LINTS)
         path = "crates/ordinary/Cargo.toml"
-        self.write(path, 'lints = false\n[package]\nname = "ordinary"\n')
-        self.reject(path, "lints must be a TOML table")
+        self.write(path, 'lints = false\n[package]\nname = "ordinary"\nversion = "0.1.0"\nedition = "2021"\n')
+        self.reject("Cargo.toml", "cargo metadata failed")
         self.write(path, "package = false\n" + INHERITED_LINTS)
-        self.reject(path, "package must be a TOML table")
+        self.reject("Cargo.toml", "cargo metadata failed")
         self.member("ordinary", INHERITED_LINTS)
         for key in ("rust", "clippy"):
             with self.subTest(member_table=key):
                 lints = '[lints]\nrust = { unsafe_code = "deny" }\nclippy = { unwrap_used = "warn", wildcard_enum_match_arm = "deny" }\n'
                 self.member("ir-linux-adapter", re.sub(rf"{key} = \{{[^}}]*\}}", f"{key} = false", lints))
-                self.reject("crates/ir-linux-adapter/Cargo.toml", f"{key} must be a TOML table")
+                self.reject("Cargo.toml", "cargo metadata failed")
 
     def test_in_tree_path_dependencies_are_checked_even_without_a_member_entry(self):
-        self.write("implicit/Cargo.toml", '[package]\nname = "implicit"\n')
+        self.write("implicit/Cargo.toml", '[package]\nname = "implicit"\nversion = "0.1.0"\nedition = "2021"\n')
+        self.write("implicit/src/lib.rs", "")
         for table in ("dependencies", "dev_dependencies", "build_dependencies"):
             with self.subTest(table=table):
                 self.member("ordinary", INHERITED_LINTS + f'[{table}]\nimplicit = {{ path = "../../implicit" }}\n')
@@ -433,7 +446,7 @@ mod outer { #[path = "inner.inc"] mod inner; }
         path = "crates/ordinary/Cargo.toml"
 
         def build(value: str) -> None:
-            self.write(path, f'[package]\nname = "ordinary"\nbuild = {value}\n' + INHERITED_LINTS)
+            self.write(path, f'[package]\nname = "ordinary"\nversion = "0.1.0"\nedition = "2021"\nbuild = {value}\n' + INHERITED_LINTS)
 
         build('"build.inc"')
         self.write("crates/ordinary/build.inc", "fn main() {}\n")
@@ -442,19 +455,19 @@ mod outer { #[path = "inner.inc"] mod inner; }
         self.reject("crates/ordinary/build.inc", "unsafe token outside an audited file")
         self.write("crates/ordinary/target/build.inc", "fn main() {}\n")
         self.write("build.inc", "fn main() {}\n")
-        for value, message in (
-            ('"target/build.inc"', "source path enters target/"),
-            ('"../../build.inc"', "package.build must stay inside the member"),
-            ('"missing.inc"', "source path is not a file"),
-            ("17", "package.build must be a source path"),
+        for value, msg_path, message in (
+            ('"target/build.inc"', path, "source path enters target/"),
+            ('"../../build.inc"', path, "custom-build.src_path must stay inside the member"),
+            ('"missing.inc"', path, "source path is not a file"),
+            ("17", "Cargo.toml", "cargo metadata failed"),
         ):
             with self.subTest(value=value):
                 build(value)
-                self.reject(path, message)
+                self.reject(msg_path, message)
         build("false")
         check_workspace(self.root)
         build("true")
-        check_workspace(self.root)  # No default build.rs yet.
+        self.reject(path, "source path is not a file")  # No default build.rs yet.
         default = "crates/ordinary/build.rs"
         self.write(default, "include!(\"default.inc\");\n")
         self.write("crates/ordinary/default.inc", "fn main() {}\n")
@@ -480,16 +493,16 @@ mod outer { #[path = "inner.inc"] mod inner; }
         self.write(f"{base}/target/entry.inc", "fn harmless() {}\n")
         self.write(f"{base}/entry.inc", "fn harmless() {}\n")
         (self.root / base / "symlink.inc").symlink_to("entry.inc")
-        for target, message in (
-            ("../../outside.inc", "lib.path must stay inside the member"),
-            ("../../../outside.inc", "source path escapes the workspace"),
-            ("target/entry.inc", "source path enters target/"),
-            ("missing.inc", "source path is not a file"),
-            ("symlink.inc", "symlink is not allowed"),
+        for target, msg_path, message in (
+            ("../../outside.inc", f"{base}/Cargo.toml", "lib.src_path must stay inside the member"),
+            ("../../../outside.inc", f"{base}/Cargo.toml", "source path escapes the workspace"),
+            ("target/entry.inc", f"{base}/Cargo.toml", "source path enters target/"),
+            ("missing.inc", f"{base}/Cargo.toml", "source path is not a file"),
+            ("symlink.inc", f"{base}/Cargo.toml", "symlink is not allowed"),
         ):
             with self.subTest(target=target):
                 self.member("ordinary", INHERITED_LINTS + f'[lib]\npath = "{target}"\n')
-                self.reject(f"{base}/Cargo.toml", message)
+                self.reject(msg_path, message)
 
     def test_symlinked_source_files_and_directories_are_rejected(self):
         self.write("elsewhere/hidden.rs", "unsafe fn hidden() {}\n")

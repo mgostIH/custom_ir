@@ -1053,7 +1053,9 @@ impl<'a> Listing<'a, '_, '_> {
             " {{ // @{:#x} (ctx {})",
             display_entry.pc, display_entry.context.0
         )?;
-        self.runtime_notes(out, self.entry)?;
+        if !self.provenance.is_some_and(|p| p.values().flat_map(|b| b.iter()).any(|s| s.address == self.entry)) {
+            self.runtime_notes(out, self.entry)?;
+        }
         if !self.opts.strict {
             write!(out, "; witnessed {} register inputs; {}arity unproved", self.input.abi_name,
                 if open { "open entry, " } else { "" })?;
@@ -2013,7 +2015,7 @@ impl<'a> Listing<'a, '_, '_> {
         if observed.peek().is_some() {
             for (edge, count) in observed.by_ref().take(8) {
                 let dst = trace.code(edge.dst,edge.dst_context);
-                let label = if self.opts.strict { "Corroborated" } else { "Observed" };
+                let label = "Observed";
                 write!(out, " /* {label} ({}) -> {:#x}", ir_index::trace::PROVENANCE, dst.0)?;
                 if let Some(ctx) = dst.1 { write!(out,"/ctx{ctx}")?; }
                 write!(out," hit {count}×")?;

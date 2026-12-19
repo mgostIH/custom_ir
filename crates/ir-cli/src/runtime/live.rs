@@ -156,24 +156,73 @@ fn watch(image: &Image<'_>, s: &str, index: Option<&mut WorkspaceSession>) -> Re
     Ok(ProbeSpec { trigger: Trigger::MemAccess { span, access }, projections: vec![Projection::WriteDelta], mode: ProbeMode::Stream })
 }
 
+fn split_probe_modifiers(s: &str) -> (&str, Vec<&str>) {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut end = bytes.len();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b':' {
+            // Preserve C++ scope separators (::) inside the selector.
+            if i > 0 && bytes[i - 1] == b':' {
+                i -= 1;
+                continue;
+            }
+            parts.push(&s[i + 1..end]);
+            end = i;
+        }
+    }
+    parts.reverse();
+    (&s[..end], parts)
+}
+
 fn spec(image: &Image<'_>, s: &str, index: Option<&mut WorkspaceSession>) -> Result<ProbeSpec, String> {
-    let (kind, selector) = s.split_once(':').ok_or_else(|| format!("probe requires KIND:SELECTOR: {s:?}"))?;
-    if kind == "watch" { return watch(image, selector, index); }
-    let (selector, projection) = match kind {
-        "call" | "exec" => selector.rsplit_once(":regs=").map_or((selector, None), |(s, regs)| (s, Some(regs))),
-        "transfer" => selector.rsplit_once(":vptr=").map_or((selector, None), |(s, vp)| (s, Some(vp))),
-        _ => (selector, None),
-    };
-    let (selector, transfer_kind) = if kind == "transfer" {
-        [(":jump", TransferKind::IndirectJump), (":direct", TransferKind::DirectCall), (":call", TransferKind::IndirectCall)]
-            .into_iter().find_map(|(suffix, k)| selector.strip_suffix(suffix).map(|s| (s, Some(k))))
-            .unwrap_or((selector, None))
-    } else { (selector, None) };
+    let (kind, rest) = s.split_once(':').ok_or_else(|| format!("probe requires KIND:SELECTOR: {s:?}"))?;
+    if kind == "watch" { return watch(image, rest, index); }
+    let (selector, modifiers) = split_probe_modifiers(rest);
+    if selector.is_empty() { return Err(format!("probe requires a non-empty selector: {s:?}")); }
+    let mut regs_spec = None;
+    let mut vptr_spec = None;
+    let mut transfer_kind = None;
+    for modifier in modifiers {
+        match kind {
+            "exec" | "call" => {
+                if let Some(regs) = modifier.strip_prefix("regs=") {
+                    if regs_spec.replace(regs).is_some() {
+                        return Err(format!("duplicate :regs= modifier on probe {s:?}"));
+                    }
+                } else {
+                    return Err(format!("unsupported modifier ':{modifier}' on {kind}: probe {s:?}"));
+                }
+            }
+            "transfer" => {
+                let parsed_kind = match modifier {
+                    "jump" => Some(TransferKind::IndirectJump),
+                    "direct" => Some(TransferKind::DirectCall),
+                    "call" => Some(TransferKind::IndirectCall),
+                    _ => None,
+                };
+                if let Some(k) = parsed_kind {
+                    if transfer_kind.replace(k).is_some() {
+                        return Err(format!("duplicate transfer kind modifier ':{modifier}' on probe {s:?}"));
+                    }
+                } else if let Some(vp) = modifier.strip_prefix("vptr=") {
+                    if vptr_spec.replace(vp).is_some() {
+                        return Err(format!("duplicate :vptr= modifier on probe {s:?}"));
+                    }
+                } else {
+                    return Err(format!("unsupported modifier ':{modifier}' on transfer: probe {s:?}"));
+                }
+            }
+            _ => return Err(format!("unknown probe kind {kind:?}")),
+        }
+    }
     let at = Coord { context: 0, addr: image.module_addr(selector, index, false)? };
     let mut projections = Vec::new();
     let trigger = match kind {
         "exec" | "call" => {
-            if let Some(regs) = projection { projections.push(Projection::Regs(regs.split(',').map(reg).collect::<Result<_, _>>()?)); }
+            if let Some(regs) = regs_spec { projections.push(Projection::Regs(regs.split(',').map(reg).collect::<Result<_, _>>()?)); }
             if kind == "call" {
                 if !matches!(image.machine_transfer(at)?, Some(TransferKind::DirectCall | TransferKind::IndirectCall)) {
                     return Err(format!("call: requires a call instruction site; {:#x} is not a call. Use exec: for a function entry", at.addr));
@@ -190,7 +239,7 @@ fn spec(image: &Image<'_>, s: &str, index: Option<&mut WorkspaceSession>) -> Res
                 return Err(format!("transfer at {:#x} is {actual:?}, not {:?}", at.addr, transfer_kind.expect("requested kind")));
             }
             let mut spec = ProbeSpec::transfer(at, actual);
-            if let Some(expr) = projection {
+            if let Some(expr) = vptr_spec {
                 let (reg, offset) = reg_relative(expr)?;
                 spec.projections.push(Projection::ReceiverVptr { reg, offset, vptr_offset: Some(0) });
             }
@@ -420,4 +469,17 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
         .with_auxiliary_regs(flags)?.with_fuel(fuel).with_deadline(deadline)),
         ReturnBoundary::StackSlot { sp, offset: 0, width: Width::B64, endian: Endian::Little }, &config).map_err(runtime_error)?;
     Ok(DiffRun { arch, report })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_probe_modifiers;
+
+    #[test]
+    fn split_probe_modifiers_preserves_cpp_scopes_and_extracts_suffixes() {
+        assert_eq!(split_probe_modifiers("Foo::bar"), ("Foo::bar", vec![]));
+        assert_eq!(split_probe_modifiers("Foo::bar:regs=rdi,rsi"), ("Foo::bar", vec!["regs=rdi,rsi"]));
+        assert_eq!(split_probe_modifiers("0x401000:jump:vptr=rdi+0"), ("0x401000", vec!["jump", "vptr=rdi+0"]));
+        assert_eq!(split_probe_modifiers("sym:regs=rdi"), ("sym", vec!["regs=rdi"]));
+    }
 }
