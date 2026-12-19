@@ -2,12 +2,19 @@
 mod calls;
 mod cfg;
 mod facts;
+mod ir;
 mod mechanics;
 mod predicate;
 mod render;
 
+pub use ir::{
+    AddressView, EffectAvailability, EffectAvailabilityOwned, ElisionReason, Located,
+    PseudoExpr, PseudoExprKind, PseudoFunction, PseudoStmt, build_pseudo_function,
+};
+
 use crate::{brief::indexed, dossier::{Input, ReadonlyContract}};
-use ir_core::{ast::{Bits, BlockId, Term, ValueId}, provenance::Address};
+use ir_analysis::effects::{self, Effects};
+use ir_core::{ast::{Bits, BlockId, Function, Op, Term, TrapReason, ValueId}, provenance::Address};
 use ir_passes::ReadOnlyImage;
 use std::{collections::BTreeMap, io::{self, Write}};
 
@@ -159,6 +166,55 @@ fn image_contract(out: &mut impl Write, input: &Input<'_>, opts: &PseudoOptions)
     writeln!(out, "; assumes 48-bit canonical dynamic data spans and near control targets{mxcsr}")
 }
 
+enum EffectRun {
+    Available(BTreeMap<Address, Effects>),
+    NotNeeded,
+    Unavailable(String),
+}
+
+impl EffectRun {
+    fn compute(input: &Input<'_>, strict: bool) -> Self {
+        let needed = input.functions.values().flat_map(|f| &f.blocks).any(|b| {
+            matches!(b.term, Term::Call { .. }) || !strict && matches!(b.term, Term::IndirectJump { .. })
+        });
+        if !needed { return Self::NotNeeded; }
+        let summarized = if let Some((detached, _)) = input.supplements.residual_entry {
+            effects::summarize_detached(input.functions, input.analysis, input.abi, input.memory, detached)
+        } else {
+            effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory)
+        };
+        match summarized {
+            Ok(effects) => Self::Available(effects),
+            Err(error) => Self::Unavailable(error),
+        }
+    }
+
+    fn at(&self, entry: Address) -> EffectAvailability<'_> {
+        match self {
+            Self::Available(effects) => EffectAvailability::Available(&effects[&entry]),
+            Self::NotNeeded => EffectAvailability::NotNeeded,
+            Self::Unavailable(error) => EffectAvailability::Unavailable(error.clone()),
+        }
+    }
+}
+
+fn locally_unmodeled(body: &Function) -> bool {
+    body.blocks.iter().any(|block| {
+        matches!(block.term, Term::TrapExit(TrapReason::Unimplemented))
+            || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(TrapReason::Unimplemented)))
+    })
+}
+
+fn effects_diagnostic(error: &str) -> impl std::fmt::Display + '_ {
+    struct Diagnostic<'a>(&'a str);
+    impl std::fmt::Display for Diagnostic<'_> {
+        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(out, "// effects unavailable: {}", render::note_text(self.0))
+        }
+    }
+    Diagnostic(error)
+}
+
 /// Render the selected functions (all supplied functions unless report roots were set).
 pub fn render_pseudo(
     out: &mut impl Write,
@@ -168,10 +224,19 @@ pub fn render_pseudo(
 ) -> io::Result<()> {
     indexed::validate(input)?;
     indexed::validate_pseudo_placement(input)?;
+    let effect_run = EffectRun::compute(input, opts.strict);
     writeln!(out, "// {} / {}; view={:?}; frame={:?}; memory={:?}", input.isa, input.abi_name,
         input.view, input.frame, input.memory)?;
     let detailed = opts.strict || opts.verbose;
     image_contract(out, input, opts)?;
+    let fallback;
+    let opts = if let EffectRun::Unavailable(error) = &effect_run {
+        writeln!(out, "{}; retaining L1 effects verbatim.", effects_diagnostic(error))?;
+        fallback = PseudoOptions { strict: true, infix: opts.strict && opts.infix, proofs: None, ..*opts };
+        &fallback
+    } else {
+        opts
+    };
     if !opts.strict {
         let returns = if input.abi.open_call_flags.is_empty() { "Proved returns" } else { "ABI-dead flags, proved returns" };
         write!(out, "// {returns} and terminating trap register snapshots may be elided.")?;
@@ -200,23 +265,20 @@ pub fn render_pseudo(
     indexed::write_contracts(&mut notes, input, opts.verbose)?;
     if let Some(summary) = input.supplements.summary { summary.write_text(&mut notes, input.analysis)?; }
     let image = ReadOnlyImage::new(input.image.readonly).map_err(io::Error::other)?;
-    let effects = if input.functions.values().any(|f| {
-        f.blocks
-            .iter()
-            .any(|b| matches!(b.term, ir_core::ast::Term::Call { .. })
-                || !opts.strict && matches!(b.term, ir_core::ast::Term::IndirectJump { .. }))
-    }) {
-        let summarized = if let Some((detached, _)) = input.supplements.residual_entry {
-            ir_analysis::effects::summarize_detached(input.functions, input.analysis, input.abi, input.memory, detached)
-        } else {
-            ir_analysis::effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory)
-        };
-        summarized.unwrap_or_default()
-    } else {
-        Default::default()
+    // No effects-dependent facts are computed when the summary failed.
+    // The strict listing only uses the map for optional modeled-callee notes.
+    let none = BTreeMap::new();
+    let effects = match &effect_run {
+        EffectRun::Available(effects) => effects,
+        EffectRun::NotNeeded | EffectRun::Unavailable(_) => &none,
     };
-    let flag_reads = if opts.strict { Default::default() } else { facts::CallFlagReads::new(input, &effects) };
-    let caller_registers = if opts.strict { Default::default() } else { flag_reads.register_returns(input, &effects) };
+    let (flag_reads, caller_registers) = if opts.strict {
+        (facts::CallFlagReads::default(), BTreeMap::new())
+    } else {
+        let reads = facts::CallFlagReads::new(input, effects);
+        let registers = reads.register_returns(input, effects);
+        (reads, registers)
+    };
     let selected = |entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(&entry));
     for diagnostic in input.discovery.diagnostics.iter().filter(|d| selected(d.function)
         && (detailed || !matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn | ir_analysis::discover::DiagnosticKind::MxcsrControlGuard))) {
@@ -273,11 +335,7 @@ pub fn render_pseudo(
                 }
                 for target in targets.into_iter().take(limit) { indexed::write_target(&mut notes, input, target)?; }
             }
-            let unmodeled = !opts.strict && body.blocks.iter().any(|block| {
-                matches!(block.term, ir_core::ast::Term::TrapExit(ir_core::ast::TrapReason::Unimplemented))
-                    || block.insts.iter().any(|inst| matches!(inst.op, ir_core::ast::Op::Trap(ir_core::ast::TrapReason::Unimplemented)))
-            });
-            let function_options = if unmodeled {
+            let function_options = if !opts.strict && locally_unmodeled(body) {
                 writeln!(out, "// Local unmodeled instruction: retaining L1 effects verbatim.")?;
                 PseudoOptions { strict: true, infix: false, proofs: None, ..*opts }
             } else {
@@ -291,7 +349,7 @@ pub fn render_pseudo(
                 &function_options,
                 overlay,
                 &image,
-                &effects,
+                effects,
                 &register_names,
                 facts::FlagObservations {
                     callers: flag_reads.flags_at_return(entry),
@@ -339,5 +397,59 @@ fn rendered_line_comments_escape_control_characters() -> io::Result<()> {
     write!(comments, "diagnostic: ")?;
     writeln!(comments, "café\u{1b}[2J\u{7}\u{85}\r\nnext\tline")?;
     assert_eq!(bytes, "// diagnostic: café\\u{1b}[2J\\u{7}\\u{85}\\r\n// next\\tline\n".as_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn failed_effects_keep_call_preparation_and_report_the_error() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::dossier::{Image, Supplements};
+    use ir_analysis::{discover::{Discovery, Limits}, frame::FrameContract, view::IrView};
+    use ir_core::{ast::{ContextId, Width}, memory::MemoryContract, text::parse};
+
+    let entry = Address { pc: 0x1000, context: ContextId(0) };
+    let body = parse("fn @caller() -> () {
+      bb0:
+        write_reg[0, bv32] 7:bv32
+        call 0:bv32, 0x2000:bv32, bb1
+      bb1:
+        ret
+    }")?;
+    let functions = BTreeMap::from([(entry, body)]);
+    let provenance = BTreeMap::new();
+    let frame = FrameContract::AbiPrivateLocals;
+    let analysis = ir_analysis::analyze_with_options(&functions, &arch_gba::AAPCS, 100_000, &provenance, frame)?;
+    // Effect analysis explicitly rejects wide pointers before inspecting the body.
+    let abi = arch_common::Abi { pointer_width: Width::try_from(128)?, ..arch_gba::AAPCS };
+    let discovery = Discovery::default();
+    let mut input = Input {
+        module: "fixture", isa: "gba", abi_name: abi.name, abi: &abi,
+        image: Image { readonly_contract: ReadonlyContract::Supplied, placement: ir_index::ImagePlacement::Unmapped,
+            origin: "fixture", digest: None, mappings: &[], readonly: &[] },
+        discovery: &discovery, view: IrView::Canonical, functions: &functions, provenance: &provenance,
+        analysis: &analysis, memory: MemoryContract::Normal, frame, limits: Limits::default(),
+        supplements: Supplements::default(),
+    };
+
+    let opts = PseudoOptions::default();
+    let error = "effect summary pointer width exceeds 64 bits";
+    for detached in [None, Some((entry, Address { pc: 0x3000, ..entry }))] {
+        input.supplements.residual_entry = detached;
+        assert!(matches!(EffectRun::compute(&input, opts.strict).at(entry),
+            EffectAvailability::Unavailable(message) if message == error));
+        let function = build_pseudo_function(&input, entry, &opts);
+        assert_eq!(function.effect_availability, EffectAvailabilityOwned::Unavailable(error.to_owned()));
+        assert_eq!(function.to_json()["effect_availability"], serde_json::json!({"kind": "unavailable", "error": error}));
+        assert!(function.format_text().contains(&format!("// effects unavailable: {error}")));
+        let text = render_pseudo_to_string(&input, &opts, None)?;
+        assert!(text.contains(&format!("// effects unavailable: {error}")), "{text}");
+        assert!(text.contains("write_reg[0, bv32] 7:bv32"), "{text}");
+        assert!(!text.contains("continuation-live may-writes"), "{text}");
+    }
+    input.abi = &arch_gba::AAPCS;
+    input.supplements.residual_entry = None;
+    let function = build_pseudo_function(&input, entry, &opts);
+    assert_eq!(function.effect_availability, EffectAvailabilityOwned::Available);
+    assert!(!function.format_text().contains("effects unavailable"));
     Ok(())
 }
