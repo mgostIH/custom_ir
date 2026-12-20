@@ -936,7 +936,10 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
     let eq = ir_sat::spec::axioms::compare_with_axioms(&caller, &caller, &contract, Some(Arc::clone(&plan)), Default::default())?;
     match eq {
         AxiomVerdict::ProvedConditional { premises, .. } => assert!(premises.contains(&pure_id)),
-        other => return Err(format!("expected ProvedConditional, got {other:?}")),
+        other @ (AxiomVerdict::ReplayedCounterexample(_)
+        | AxiomVerdict::AbstractCountermodel { .. }) => {
+            return Err(format!("expected ProvedConditional, got {other:?}"));
+        }
     }
 
     // Independent entropy: two draws from the same caller on left vs right must NOT prove equal!
@@ -974,7 +977,10 @@ fn x86_pure_and_entropy_site_axioms_enforce_conditional_and_abstract() -> Result
         AxiomVerdict::AbstractCountermodel { reasons, .. } => {
             assert!(reasons.contains(&ir_sat::receipt::AbstractReason::Entropy));
         }
-        other => return Err(format!("expected AbstractCountermodel(Entropy), got {other:?}")),
+        other @ (AxiomVerdict::ProvedConditional { .. }
+        | AxiomVerdict::ReplayedCounterexample(_)) => {
+            return Err(format!("expected AbstractCountermodel(Entropy), got {other:?}"));
+        }
     }
     Ok(())
 }

@@ -985,7 +985,7 @@ pub(crate) fn load_site_axioms(
                 pcs.dedup();
                 Some((declared_site, pcs))
             }
-            _ => None,
+            AxiomSpec::Pure { .. } | AxiomSpec::Entropy { .. } | AxiomSpec::External { .. } => None,
         };
         if let Axiom::Entropy(e) = &ax
             && e.status != EntropyStatus::AlwaysValue

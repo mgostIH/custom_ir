@@ -42,7 +42,10 @@ pub fn stack_obligation(
                 .iter()
                 .filter_map(|arg| match arg {
                     ValueSource::Register { when: Moment::Entry, reg } => Some(*reg),
-                    _ => None,
+                    ValueSource::Register { when: Moment::Exit, .. }
+                    | ValueSource::Bytes { .. }
+                    | ValueSource::Parameter(_)
+                    | ValueSource::Constant(_) => None,
                 })
                 .collect()
         })
@@ -56,7 +59,7 @@ pub fn stack_obligation(
             WordInit::Range { width, lo: _, hi } if guarded_regs.contains(&reg) => {
                 *width == width_of(reg)? && width.bits() <= 64 && *hi == max_hi(*width)
             }
-            _ => false,
+            WordInit::Fixed(_) | WordInit::Range { .. } => false,
         };
         if !ok {
             return Err(format!(

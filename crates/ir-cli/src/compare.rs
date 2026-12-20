@@ -588,8 +588,9 @@ fn compare_with_axioms_cli(
         BinaryExit, Bus, Byte, Contract as SpecContract, ExactLimits, Output, Region, RegionKind, WordInit,
         axioms::{AxiomVerdict, compare_with_axioms},
     };
+    type LoadedAxiomSide = (ir_sat::receipt::Program, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<Value>);
     let [left_src, right_src] = sources;
-    let load_side = |src: Source, ax_path: Option<&str>| -> Result<(ir_sat::receipt::Program, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<Value>), String> {
+    let load_side = |src: Source, ax_path: Option<&str>| -> Result<LoadedAxiomSide, String> {
         let Source::Machine(img, target, _, raw_opt) = src else {
             return Err("--axioms in compare requires x86-64 ELF64 sides".into());
         };

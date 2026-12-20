@@ -371,7 +371,7 @@ pub(super) fn apply(s: &mut Terms, function: &Function, args: &[Term]) -> Result
 /// Where a segment starts: the entry, or a cut point's fresh state.
 enum Start {
     Entry,
-    Cut { header: usize, state: State, measure: Option<Term> },
+    Cut { header: usize, state: Box<State>, measure: Option<Term> },
 }
 
 struct Prover<'a> {
@@ -580,7 +580,7 @@ impl Prover<'_> {
         let (cuts, uncut) = (self.plan.cuts.clone(), self.plan.uncut.clone());
         let (exits, arrivals) =
             self.engine.explore(self.binary, header, state.clone(), &self.entry, Side::Binary, self.limits, &cuts, &uncut)?;
-        let start = Start::Cut { header, state, measure };
+        let start = Start::Cut { header, state: Box::new(state), measure };
         let Start::Cut { state: start_state, .. } = &start else { unreachable!("a cut start") };
         let cases: Vec<Option<(Term, u64)>> = match &annotation.split {
             None => vec![None],

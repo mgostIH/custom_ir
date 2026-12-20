@@ -864,6 +864,8 @@ struct Engine<'a> {
     aux_counter: usize,
 }
 
+type DispatchReturn = (Option<(RegId, Term, i64)>, Address);
+
 impl<'a> Engine<'a> {
     fn new(s: Solver, contract: &'a Contract, watch: Option<Watch>, open: bool) -> Self {
         Self {
@@ -1056,7 +1058,7 @@ impl<'a> Engine<'a> {
         cuts: &[bool],
         uncut: &std::collections::BTreeSet<(usize, usize)>,
         invocation: Option<Invocation<'_>>,
-        dispatch_return: Option<(Option<(RegId, Term, i64)>, Address)>,
+        dispatch_return: Option<DispatchReturn>,
         owner_override: Option<Address>,
         depths: Depths,
         remaining: &mut usize,
