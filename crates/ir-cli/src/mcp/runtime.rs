@@ -54,6 +54,9 @@ fn emit_json(result: Result<Value, String>, context: &mut ToolContext<'_, '_, '_
 
 pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let linux = live(&arguments, context)?;
+    if context.cap < 256 {
+        return Err(invalid("runtime_session_start requires --max-output-bytes >= 256 so session_id cannot be truncated"));
+    }
     let req: runtime::session::StartRequest = parse(arguments)?;
     let res = context.sessions.start(Some(linux), None, req);
     emit_json(res, context)
@@ -68,8 +71,7 @@ pub(super) fn runtime_session_inspect(arguments: Value, context: &mut ToolContex
 
 pub(super) fn runtime_session_control(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let _ = live(&arguments, context)?;
-    let req: runtime::session::ControlRequest = parse(arguments)?;
-    let res = context.sessions.control(req);
+    let res = context.sessions.control_json(arguments);
     emit_json(res, context)
 }
 
@@ -82,12 +84,11 @@ pub(super) fn runtime_session_diff_exec(arguments: Value, context: &mut ToolCont
     let Some(session_id) = obj.remove("session_id").and_then(|v| v.as_u64()) else {
         return Err(invalid("runtime_session_diff_exec requires session_id"));
     };
-    if context.sessions.active_count() == 0 {
-        return Err(invalid("no active runtime session"));
+    if let Err(err) = context.sessions.ensure_live(session_id) {
+        return Ok(Err(err));
     }
     let args: DiffArgs = parse(Value::Object(obj))?;
     Ok(runtime::diff(image, args, None).and_then(|r| {
-        let _ = session_id;
         runtime::write_diff(&r, image.elf, Format::Json, &mut context.out)
     }))
 }
@@ -101,13 +102,12 @@ pub(super) fn runtime_session_diverge(arguments: Value, context: &mut ToolContex
     let Some(session_id) = obj.remove("session_id").and_then(|v| v.as_u64()) else {
         return Err(invalid("runtime_session_diverge requires session_id"));
     };
-    if context.sessions.active_count() == 0 {
-        return Err(invalid("no active runtime session"));
+    if let Err(err) = context.sessions.ensure_live(session_id) {
+        return Ok(Err(err));
     }
     let index = context.active.as_mut().map(|active| &mut active.session);
     let (options, a, b) = parse::<DivergeArgs>(Value::Object(obj))?.split();
     Ok(runtime::diverge(image, index, options, &a, &b, None).and_then(|r| {
-        let _ = session_id;
         runtime::write_divergence(&r, image.elf, Format::Json, &mut context.out)
     }))
 }

@@ -556,8 +556,8 @@ pub(super) fn proof_compare(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_start(name: &str) -> Value {
-    tool(name, "Start a persistent interactive runtime session (Linux ELF or GBA ROM) over IRPB v4 with bounded resources and guaranteed Drop reaping.",
-        json!({"backend":{"type":"string","enum":["linux","gba"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0},"savestate":string(),"timeout_ms":count(MAX_TIMEOUT_MS),"adapter":string()}),
+    tool(name, "Start a persistent interactive runtime session over IRPB v4 using the startup-bound executable and default colocated adapter.",
+        json!({"backend":{"type":"string","enum":["linux","gba"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0},"timeout_ms":count(MAX_TIMEOUT_MS)}),
         &[])
 }
 
@@ -568,8 +568,8 @@ pub(super) fn runtime_session_inspect(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_control(name: &str) -> Value {
-    tool(name, "Control a live runtime session: install/remove probes or watches, step, continue to PC/return/exit, checkpoint/restore/release, or set GBA keys.",
-        json!({"session_id":{"type":"integer","minimum":1},"action":{"type":"string","enum":["install_probe","install_watch","remove_probe","step","continue_to_pc","continue_to_return","continue_to_exit","checkpoint","restore","release_checkpoint","set_keys"]},"addr":string(),"context":{"type":"integer"},"regs":strings(32),"mode":{"type":"string"},"len":{"type":"integer"},"access":{"type":"string"},"probe_id":{"type":"integer"},"steps":count(MAX_STEPS),"sentinel_lr":string(),"checkpoint_id":{"type":"integer"},"mask":string()}),
+    tool(name, "Control a live runtime session: install/remove exec, transfer, or watch probes; step; continue to PC/return/exit; checkpoint/restore/release; or set GBA keys.",
+        json!({"session_id":{"type":"integer","minimum":1},"action":{"type":"string","enum":["install_probe","install_transfer_probe","install_watch","remove_probe","step","continue_to_pc","continue_to_return","continue_to_exit","checkpoint","restore","release_checkpoint","set_keys"]},"addr":string(),"context":{"type":"integer"},"kind":{"type":"string","enum":["indirect_call","indirect_jump","direct_call"]},"regs":strings(64),"mode":{"type":"string"},"len":{"type":"integer"},"access":{"type":"string"},"probe_id":{"type":"integer"},"steps":count(MAX_STEPS),"sentinel_lr":string(),"checkpoint_id":{"type":"integer"},"mask":string()}),
         &["session_id", "action"])
 }
 

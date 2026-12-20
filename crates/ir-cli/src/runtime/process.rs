@@ -78,6 +78,32 @@ impl AdapterProcess {
     }
 
     pub(super) fn machine(&mut self) -> &mut Machine { self.machine.as_mut().expect("connected adapter") }
+
+    pub(super) fn set_deadline(&mut self, deadline: Instant) {
+        if let Some(machine) = self.machine.as_mut() {
+            let (reader, writer) = machine.streams_mut();
+            reader.get_mut().deadline = deadline;
+            writer.get_mut().deadline = deadline;
+        }
+    }
+
+    pub(super) fn close_and_reap(mut self) -> bool {
+        if let Some(machine) = self.machine.take() {
+            let (reader, writer) = machine.into_streams();
+            let _ = writer.get_ref().stream.shutdown(Shutdown::Write);
+            drop((writer, reader));
+        }
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) => thread::sleep(Duration::from_millis(2)),
+                Err(_) => return false,
+            }
+        }
+        let _ = self.child.kill();
+        self.child.wait().is_ok()
+    }
 }
 impl Drop for AdapterProcess {
     fn drop(&mut self) {

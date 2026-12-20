@@ -60,7 +60,7 @@ impl Arch {
         match self { Self::X86_64 => arch_x86::RIP, Self::Gba => arch_gba::PC, Self::MipsO32 => arch_mips::PC }
     }
 
-    pub(crate) fn register_width(self, reg: RegId) -> Option<Width> {
+    pub fn register_width(self, reg: RegId) -> Option<Width> {
         if self == Self::X86_64 && reg == X86_RFLAGS { Some(Width::B64) } else { self.lifter().register(reg).map(|r| r.width) }
     }
 

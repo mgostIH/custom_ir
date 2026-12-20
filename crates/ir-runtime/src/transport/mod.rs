@@ -39,6 +39,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
     pub fn capabilities(&self) -> Capabilities { self.capabilities }
 
     pub fn into_streams(self) -> (R, W) { (self.reader, self.writer) }
+    pub fn streams_mut(&mut self) -> (&mut R, &mut W) { (&mut self.reader, &mut self.writer) }
 
     fn exchange<T>(&mut self, request: Message, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
         self.send(|writer, arch| write_message(writer, arch, &request), tag, response)

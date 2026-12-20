@@ -1,9 +1,11 @@
 //! Persistent interactive runtime sessions for MCP (Linux `ir-linux-adapter`
 //! and GBA `ir-mgba-adapter`) over unchanged `IRPB v4`.
 //!
-//! Every session owns its `AdapterProcess`, whose `Drop` performs graceful
-//! shutdown, bounded wait, `kill()`, and `wait()` — guaranteeing zero orphan
-//! child processes on close, error, timeout, or MCP server shutdown.
+//! Every session owns its `AdapterProcess` (`Option<AdapterProcess>`). On close,
+//! terminal exit/fault, fatal transport error, or `SessionManager` drop, the
+//! child process is immediately shut down, killed if needed, and reaped.
+//! Historical observations (`witnessed_targets`, `last_snapshot`) are retained
+//! until explicit `close` so `extract_observations` stays available.
 //!
 //! Extracted dynamic facts are routed exclusively through `crate::proof::run_propose`
 //! and are always stamped `UntrustedProposal` (`can_claim_closed: false`).
@@ -18,23 +20,25 @@ use ir_core::ast::RegId;
 use ir_runtime::{
     AccessKind, AddrSpan, Arch, CheckpointId, Coord, EventPayload, ImageContract, MemSpanQuery,
     MutableMachine, ObservableMachine, PRIMARY_INPUT_PORT, Placement, ProbeId, ProbeMode,
-    ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, StateDelta, StateQuery,
-    StopReason, TargetAddr, Trigger,
+    ProbeSpec, Projection, ReturnBoundary, ReversibleMachine, RunUntil, RuntimeError, StateDelta,
+    StateQuery, StopReason, TargetAddr, TransferKind, Trigger,
 };
 use object::{Object, ObjectSegment};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_EVENTS, MAX_STEPS, MAX_TIMEOUT_MS, bounded,
+    MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_EVENTS, MAX_PROBES, MAX_STEPS, MAX_TIMEOUT_MS, bounded,
     process::{AdapterProcess, locate, locate_named},
 };
 use crate::runtime::LiveImage;
 
 pub(crate) const MAX_SESSIONS: usize = 4;
 const MAX_MEM_READ_BYTES: u32 = 65_536;
+const MAX_REGS_PER_OP: usize = 64;
 const GBA_ROM_BASE: u64 = 0x0800_0000;
 const GBA_MAX_ROM_BYTES: u64 = 0x0200_0000;
+const DEFAULT_LINUX_OP_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_GBA_TIMEOUT_MS: u64 = 15_000;
 const MAX_GBA_TIMEOUT_MS: u64 = 60_000;
 const MAX_GBA_BOOT_FRAMES: u32 = 30_000;
@@ -57,6 +61,12 @@ fn hex_bytes(bytes: &[u8]) -> String {
     s
 }
 
+/// Distinguish fatal transport/protocol errors (must reap process) from
+/// recoverable remote errors (leave the framed session usable).
+fn is_fatal_transport_error(err: &RuntimeError) -> bool {
+    matches!(err, RuntimeError::Io(_) | RuntimeError::Protocol(_))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Backend {
     Linux,
@@ -74,12 +84,14 @@ impl Backend {
 
 struct LiveSession {
     backend: Backend,
-    process: AdapterProcess,
-    poisoned: bool,
+    process: Option<AdapterProcess>,
+    op_timeout: Duration,
+    terminal_reason: Option<String>,
     last_location: Option<Value>,
     last_epoch: u64,
     last_snapshot: Option<Value>,
-    witnessed_targets: BTreeMap<u64, BTreeSet<u64>>,
+    /// Keyed by `(source_context, source_pc)` -> set of `(target_is_module, target_context, target_pc)`.
+    witnessed_targets: BTreeMap<(u32, u64), BTreeSet<(bool, u32, u64)>>,
     probes: BTreeSet<u64>,
     checkpoints: BTreeSet<u64>,
 }
@@ -99,19 +111,29 @@ fn target_addr_json(loc: TargetAddr) -> Value {
     }
 }
 
-fn target_pc(loc: TargetAddr) -> u64 {
+fn target_key(loc: TargetAddr) -> (bool, u32, u64) {
     match loc {
-        TargetAddr::Module(c) => c.addr,
-        TargetAddr::External { addr, .. } => addr,
+        TargetAddr::Module(c) => (true, c.context, c.addr),
+        TargetAddr::External { context, addr } => (false, context, addr),
     }
 }
 
-    impl LiveSession {
-    fn ensure_live(&self, id: u64) -> Result<(), String> {
-        if self.poisoned {
-            return Err(format!("runtime session {id} is poisoned or exited; close it and start a new session"));
-        }
-        Ok(())
+impl LiveSession {
+    fn machine(&mut self, id: u64) -> Result<&mut AdapterProcess, String> {
+        let Some(proc) = self.process.as_mut() else {
+            let reason = self.terminal_reason.as_deref().unwrap_or("exited or poisoned");
+            return Err(format!("runtime session {id} is no longer live ({reason}); close it or extract observations"));
+        };
+        proc.set_deadline(Instant::now() + self.op_timeout);
+        Ok(proc)
+    }
+
+    fn terminate(&mut self, reason: String) {
+        self.terminal_reason = Some(reason);
+        // Drop process immediately so child is reaped without waiting for close.
+        self.process.take();
+        self.probes.clear();
+        self.checkpoints.clear();
     }
 
     fn record_events(&mut self, events: &[ir_runtime::RuntimeEvent]) -> Vec<Value> {
@@ -120,28 +142,30 @@ fn target_pc(loc: TargetAddr) -> u64 {
             match &ev.payload {
                 EventPayload::Transfer { src, dst, kind, .. } => {
                     self.witnessed_targets
-                        .entry(src.addr)
+                        .entry((src.context, src.addr))
                         .or_default()
-                        .insert(target_pc(*dst));
+                        .insert(target_key(*dst));
                     out.push(json!({
                         "epoch": ev.epoch.0,
                         "probe_id": ev.probe_id.0,
                         "kind": "transfer",
                         "transfer_kind": format!("{kind:?}"),
                         "from": format!("{:#x}", src.addr),
+                        "from_context": src.context,
                         "to": target_addr_json(*dst),
                     }));
                 }
                 EventPayload::CallSample { site, callee, .. } => {
                     self.witnessed_targets
-                        .entry(site.addr)
+                        .entry((site.context, site.addr))
                         .or_default()
-                        .insert(target_pc(*callee));
+                        .insert(target_key(*callee));
                     out.push(json!({
                         "epoch": ev.epoch.0,
                         "probe_id": ev.probe_id.0,
                         "kind": "call_sample",
                         "site": format!("{:#x}", site.addr),
+                        "site_context": site.context,
                         "callee": target_addr_json(*callee),
                     }));
                 }
@@ -155,6 +179,7 @@ fn target_pc(loc: TargetAddr) -> u64 {
                         "probe_id": ev.probe_id.0,
                         "kind": "hit",
                         "pc": format!("{:#x}", coord.addr),
+                        "context": coord.context,
                         "regs": r,
                     }));
                 }
@@ -185,10 +210,15 @@ fn target_pc(loc: TargetAddr) -> u64 {
     fn witnessed_json(&self) -> Vec<Value> {
         self.witnessed_targets
             .iter()
-            .map(|(site, targets)| {
+            .map(|((ctx, site), targets)| {
                 json!({
                     "site": format!("{site:#x}"),
-                    "targets": targets.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
+                    "context": ctx,
+                    "targets": targets.iter().map(|(is_mod, tctx, t)| json!({
+                        "kind": if *is_mod { "module" } else { "external" },
+                        "context": tctx,
+                        "pc": format!("{t:#x}"),
+                    })).collect::<Vec<_>>(),
                     "provenance": "Observed",
                 })
             })
@@ -209,8 +239,13 @@ impl SessionManager {
         Self::default()
     }
 
-    pub(crate) fn active_count(&self) -> usize {
-        self.sessions.len()
+    pub(crate) fn ensure_live(&self, id: u64) -> Result<(), String> {
+        let session = self.sessions.get(&id).ok_or_else(|| format!("unknown runtime session {id}"))?;
+        if session.process.is_none() {
+            let reason = session.terminal_reason.as_deref().unwrap_or("exited or poisoned");
+            return Err(format!("runtime session {id} is no longer live ({reason})"));
+        }
+        Ok(())
     }
 
     pub(crate) fn start(
@@ -230,8 +265,14 @@ impl SessionManager {
             None => return Err("runtime_session_start requires --elf or --rom/--real with --allow-live-runtime at startup".into()),
             Some(other) => return Err(format!("unknown runtime session backend {other:?}; expected linux or gba")),
         };
-        let process = match backend {
+        let (process, op_timeout) = match backend {
             Backend::Linux => {
+                if request.max_steps.is_some() {
+                    return Err("max_steps does not apply to Linux runtime sessions; use step/continue limits".into());
+                }
+                if request.boot_frames.is_some() {
+                    return Err("boot_frames applies only to GBA runtime sessions".into());
+                }
                 let image = linux.ok_or("Linux session requires --elf and --allow-live-runtime at startup")?;
                 if request.args.len() > MAX_ARGUMENTS
                     || request.args.iter().any(|a| a.len() > MAX_ARGUMENT_BYTES || a.contains('\0'))
@@ -239,12 +280,14 @@ impl SessionManager {
                     return Err(format!("expected at most {MAX_ARGUMENTS} args of {MAX_ARGUMENT_BYTES} bytes without NUL"));
                 }
                 let max_events = bounded(request.max_events.map(|n| n as u64), 1024, MAX_EVENTS as u64, "max_events")? as usize;
-                let timeout_ms = bounded(request.timeout_ms, 5000, MAX_TIMEOUT_MS, "timeout_ms")?;
-                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-                let adapter = locate(request.adapter.as_deref().map(Path::new))?;
+                let timeout_ms = bounded(request.timeout_ms, DEFAULT_LINUX_OP_TIMEOUT_MS, MAX_TIMEOUT_MS, "timeout_ms")?;
+                let op_timeout = Duration::from_millis(timeout_ms);
+                let deadline = Instant::now() + op_timeout;
+                // Security boundary: always use the system/colocated adapter, never request-supplied executables.
+                let adapter = locate(None)?;
                 let bytes = image.target.as_analysis().bytes();
                 let file = object::File::parse(bytes).map_err(|e| e.to_string())?;
-                let sha1 = image.target.as_analysis().digest().parse().map_err(|e: ir_runtime::RuntimeError| e.to_string())?;
+                let sha1 = image.target.as_analysis().digest().parse().map_err(|e: RuntimeError| e.to_string())?;
                 let spans = file
                     .segments()
                     .filter(|s| s.size() != 0)
@@ -256,23 +299,30 @@ impl SessionManager {
                     sha1,
                     placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: spans },
                 };
-                AdapterProcess::start(&adapter, image.path, &request.args, deadline, max_events, &expected)
-                    .map_err(|e| e.to_string())?
+                let proc = AdapterProcess::start(&adapter, image.path, &request.args, deadline, max_events, &expected)
+                    .map_err(|e| e.to_string())?;
+                (proc, op_timeout)
             }
             Backend::Gba => {
+                if !request.args.is_empty() {
+                    return Err("args apply only to Linux runtime sessions".into());
+                }
+                if request.max_events.is_some() {
+                    return Err("max_events does not apply to GBA runtime sessions".into());
+                }
                 let rom_path = gba_rom.ok_or("GBA session requires --rom or --real with --allow-live-runtime at startup")?;
-                let rom_bytes = std::fs::read(rom_path).map_err(|e| format!("{}: {e}", rom_path.display()))?;
+                let rom_bytes = ir_core::io::read_file(rom_path, GBA_MAX_ROM_BYTES as usize)
+                    .map_err(|e| format!("{}: {e}", rom_path.display()))?;
                 if rom_bytes.is_empty() {
                     return Err("ROM file is empty".into());
                 }
-                let rom_len = (rom_bytes.len() as u64).min(GBA_MAX_ROM_BYTES);
                 let expected = ImageContract {
                     arch: Arch::Gba,
                     sha1: ir_runtime::ImageDigest(arch_common::image_sha1(&rom_bytes)),
                     placement: Placement {
                         static_base: GBA_ROM_BASE,
                         runtime_base: GBA_ROM_BASE,
-                        mapping_spans: vec![AddrSpan::new(GBA_ROM_BASE, rom_len).map_err(|e| e.to_string())?],
+                        mapping_spans: vec![AddrSpan::new(GBA_ROM_BASE, rom_bytes.len() as u64).map_err(|e| e.to_string())?],
                     },
                 };
                 let max_steps = request.max_steps.unwrap_or(200_000);
@@ -284,18 +334,17 @@ impl SessionManager {
                     return Err(format!("boot_frames must be <= {MAX_GBA_BOOT_FRAMES}"));
                 }
                 let timeout_ms = bounded(request.timeout_ms, DEFAULT_GBA_TIMEOUT_MS, MAX_GBA_TIMEOUT_MS, "timeout_ms")?;
-                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-                let adapter = locate_named("ir-mgba-adapter", "CUSTOM_IR_MGBA_ADAPTER", request.adapter.as_deref().map(Path::new))?;
+                let op_timeout = Duration::from_millis(timeout_ms);
+                let deadline = Instant::now() + op_timeout;
+                let adapter = locate_named("ir-mgba-adapter", "CUSTOM_IR_MGBA_ADAPTER", None)?;
                 let mut cmd = Command::new(&adapter);
                 cmd.arg("--rom").arg(rom_path);
-                if let Some(state) = &request.savestate {
-                    cmd.arg("--state").arg(state);
-                }
                 if boot_frames > 0 {
                     cmd.arg("--boot-frames").arg(boot_frames.to_string());
                 }
                 cmd.arg("--max-steps").arg(max_steps.to_string());
-                AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?
+                let proc = AdapterProcess::start_command(cmd, deadline, &expected).map_err(|e| e.to_string())?;
+                (proc, op_timeout)
             }
         };
         let mut process = process;
@@ -318,8 +367,9 @@ impl SessionManager {
             id,
             LiveSession {
                 backend,
-                process,
-                poisoned: false,
+                process: Some(process),
+                op_timeout,
+                terminal_reason: None,
                 last_location: None,
                 last_epoch: 0,
                 last_snapshot: None,
@@ -341,14 +391,13 @@ impl SessionManager {
 
     pub(crate) fn inspect(&mut self, request: InspectRequest) -> Result<Value, String> {
         let id = request.session_id;
-        let session = self.sessions.get_mut(&id).ok_or_else(|| format!("unknown runtime session {id}"))?;
-        session.ensure_live(id)?;
-        let arch = session.process.machine().contract().arch;
-        let mut regs = Vec::new();
-        for name in &request.registers {
-            let r = parse_reg(arch, name)?;
-            regs.push(r);
+        if request.registers.len() > MAX_REGS_PER_OP {
+            return Err(format!("at most {MAX_REGS_PER_OP} registers per inspect"));
         }
+        let session = self.sessions.get_mut(&id).ok_or_else(|| format!("unknown runtime session {id}"))?;
+        let proc = session.machine(id)?;
+        let arch = proc.machine().contract().arch;
+        let regs = request.registers.iter().map(|name| parse_reg(arch, name)).collect::<Result<Vec<_>, _>>()?;
         let mut mem_spans = Vec::new();
         for spec in &request.memory {
             let (addr_s, len_s) = spec
@@ -364,11 +413,13 @@ impl SessionManager {
             ));
         }
         let query = StateQuery { regs, mem_spans };
-        let snap = match session.process.machine().snapshot(&query) {
+        let snap = match proc.machine().snapshot(&query) {
             Ok(s) => s,
             Err(e) => {
-                session.poisoned = true;
-                return Err(format!("session {id} snapshot failed (marked poisoned): {e}"));
+                if is_fatal_transport_error(&e) {
+                    session.terminate(format!("transport error during snapshot: {e}"));
+                }
+                return Err(format!("session {id} snapshot failed: {e}"));
             }
         };
         let regs_json: BTreeMap<String, String> = snap
@@ -391,8 +442,13 @@ impl SessionManager {
         let loc_json = target_addr_json(snap.location);
         session.last_location = Some(loc_json.clone());
         session.last_epoch = snap.epoch.0;
-        let snap_value = json!({"registers": regs_json, "memory": mem_json});
-        session.last_snapshot = Some(snap_value.clone());
+        session.last_snapshot = Some(json!({
+            "location": loc_json,
+            "epoch": snap.epoch.0,
+            "registers": regs_json,
+            "memory": mem_json,
+            "provenance": "Observed",
+        }));
         let mut out = json!({
             "session_id": id,
             "backend": session.backend.as_str(),
@@ -404,8 +460,8 @@ impl SessionManager {
             "provenance": "Observed",
         });
         if request.include_objects {
-            out["objects"] = session
-                .process
+            let proc = session.machine(id)?;
+            out["objects"] = proc
                 .machine()
                 .loaded_objects()
                 .iter()
@@ -420,25 +476,50 @@ impl SessionManager {
                 .into();
         }
         if request.include_events {
-            let drained = session.process.machine().drain_events().unwrap_or_default();
+            let drained = match session.machine(id)?.machine().drain_events() {
+                Ok(ev) => ev,
+                Err(e) => {
+                    if is_fatal_transport_error(&e) {
+                        session.terminate(format!("transport error during drain_events: {e}"));
+                    }
+                    return Err(format!("session {id} drain_events failed: {e}"));
+                }
+            };
             out["events"] = session.record_events(&drained).into();
         }
         Ok(out)
     }
 
-    pub(crate) fn control(&mut self, request: ControlRequest) -> Result<Value, String> {
-        let id = request.session_id;
+    /// Parses `session_id` separately from the tagged `ControlAction` so
+    /// `serde(deny_unknown_fields)` works cleanly without `serde(flatten)`.
+    pub(crate) fn control_json(&mut self, value: Value) -> Result<Value, String> {
+        let mut obj = match value {
+            Value::Object(map) => map,
+            _ => return Err("expected JSON object".into()),
+        };
+        let session_id = obj
+            .remove("session_id")
+            .and_then(|v| v.as_u64())
+            .ok_or("runtime_session_control requires integer session_id")?;
+        let action: ControlAction =
+            serde_json::from_value(Value::Object(obj)).map_err(|e| e.to_string())?;
+        self.control(session_id, action)
+    }
+
+    pub(crate) fn control(&mut self, id: u64, action: ControlAction) -> Result<Value, String> {
         let session = self.sessions.get_mut(&id).ok_or_else(|| format!("unknown runtime session {id}"))?;
-        session.ensure_live(id)?;
-        let arch = session.process.machine().contract().arch;
-        match request.action {
+        let arch = session.machine(id)?.machine().contract().arch;
+        match action {
             ControlAction::InstallProbe { addr, context, regs, mode } => {
+                if session.probes.len() >= MAX_PROBES {
+                    return Err(format!("maximum active probes ({MAX_PROBES}) reached"));
+                }
+                if regs.len() > MAX_REGS_PER_OP {
+                    return Err(format!("at most {MAX_REGS_PER_OP} registers per probe"));
+                }
                 let pc = parse_u64(&addr, "probe addr")?;
                 let ctx = context.unwrap_or_else(|| default_context(arch));
-                let reg_ids = regs
-                    .iter()
-                    .map(|name| parse_reg(arch, name))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let reg_ids = regs.iter().map(|name| parse_reg(arch, name)).collect::<Result<Vec<_>, _>>()?;
                 let probe_mode = match mode.as_deref().unwrap_or("stream") {
                     "stream" | "record" => ProbeMode::Stream,
                     "break" | "stop" => ProbeMode::Break,
@@ -454,14 +535,47 @@ impl SessionManager {
                     projections,
                     mode: probe_mode,
                 };
-                let pid = session.process.machine().install(spec).map_err(|e| {
-                    session.poisoned = true;
-                    format!("session {id} install probe failed: {e}")
-                })?;
+                let pid = match session.machine(id)?.machine().install(spec) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if is_fatal_transport_error(&e) {
+                            session.terminate(format!("transport error installing probe: {e}"));
+                        }
+                        return Err(format!("session {id} install probe failed: {e}"));
+                    }
+                };
                 session.probes.insert(pid.0);
-                Ok(json!({"session_id": id, "action": "install_probe", "probe_id": pid.0, "pc": format!("{pc:#x}")}))
+                Ok(json!({"session_id": id, "action": "install_probe", "probe_id": pid.0, "pc": format!("{pc:#x}"), "context": ctx}))
+            }
+            ControlAction::InstallTransferProbe { addr, context, kind } => {
+                if session.probes.len() >= MAX_PROBES {
+                    return Err(format!("maximum active probes ({MAX_PROBES}) reached"));
+                }
+                let pc = parse_u64(&addr, "transfer probe addr")?;
+                let ctx = context.unwrap_or_else(|| default_context(arch));
+                let transfer_kind = match kind.as_deref().unwrap_or("indirect_call") {
+                    "indirect_call" => TransferKind::IndirectCall,
+                    "indirect_jump" => TransferKind::IndirectJump,
+                    "direct_call" => TransferKind::DirectCall,
+                    other => return Err(format!("unknown transfer kind {other:?}; expected indirect_call, indirect_jump, or direct_call")),
+                };
+                let spec = ProbeSpec::transfer(Coord { context: ctx, addr: pc }, transfer_kind);
+                let pid = match session.machine(id)?.machine().install(spec) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if is_fatal_transport_error(&e) {
+                            session.terminate(format!("transport error installing transfer probe: {e}"));
+                        }
+                        return Err(format!("session {id} install transfer probe failed: {e}"));
+                    }
+                };
+                session.probes.insert(pid.0);
+                Ok(json!({"session_id": id, "action": "install_transfer_probe", "probe_id": pid.0, "pc": format!("{pc:#x}"), "context": ctx, "transfer_kind": format!("{transfer_kind:?}")}))
             }
             ControlAction::InstallWatch { addr, len, access } => {
+                if session.probes.len() >= MAX_PROBES {
+                    return Err(format!("maximum active probes ({MAX_PROBES}) reached"));
+                }
                 let start = parse_u64(&addr, "watch addr")?;
                 if len == 0 || len > MAX_MEM_READ_BYTES {
                     return Err(format!("watch len must be in 1..={MAX_MEM_READ_BYTES}"));
@@ -479,15 +593,25 @@ impl SessionManager {
                     projections: vec![Projection::WriteDelta],
                     mode: ProbeMode::Break,
                 };
-                let pid = session.process.machine().install(spec).map_err(|e| {
-                    session.poisoned = true;
-                    format!("session {id} install watch failed: {e}")
-                })?;
+                let pid = match session.machine(id)?.machine().install(spec) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if is_fatal_transport_error(&e) {
+                            session.terminate(format!("transport error installing watch: {e}"));
+                        }
+                        return Err(format!("session {id} install watch failed: {e}"));
+                    }
+                };
                 session.probes.insert(pid.0);
                 Ok(json!({"session_id": id, "action": "install_watch", "probe_id": pid.0, "addr": format!("{start:#x}"), "len": len}))
             }
             ControlAction::RemoveProbe { probe_id } => {
-                session.process.machine().remove(ProbeId(probe_id)).map_err(|e| format!("remove probe {probe_id}: {e}"))?;
+                if let Err(e) = session.machine(id)?.machine().remove(ProbeId(probe_id)) {
+                    if is_fatal_transport_error(&e) {
+                        session.terminate(format!("transport error removing probe: {e}"));
+                    }
+                    return Err(format!("remove probe {probe_id}: {e}"));
+                }
                 session.probes.remove(&probe_id);
                 Ok(json!({"session_id": id, "action": "remove_probe", "probe_id": probe_id, "removed": true}))
             }
@@ -506,24 +630,38 @@ impl SessionManager {
                     projections: Vec::new(),
                     mode: ProbeMode::Break,
                 };
-                let pid = session.process.machine().install(spec).map_err(|e| {
-                    session.poisoned = true;
-                    format!("session {id} install temp breakpoint failed: {e}")
-                })?;
+                let pid = match session.machine(id)?.machine().install(spec) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if is_fatal_transport_error(&e) {
+                            session.terminate(format!("transport error installing temp breakpoint: {e}"));
+                        }
+                        return Err(format!("session {id} install temp breakpoint failed: {e}"));
+                    }
+                };
                 let res = run_and_report(id, session, RunUntil::Trigger(pid));
-                if !session.poisoned {
-                    let _ = session.process.machine().remove(pid);
+                if session.process.is_some()
+                    && let Err(e) = session.machine(id)?.machine().remove(pid)
+                {
+                    session.terminate(format!("failed to remove temp breakpoint {pid:?}: {e}"));
+                    return Err(format!("session {id} cleanup failed (terminated): {e}"));
                 }
                 res
             }
             ControlAction::ContinueToReturn { sentinel_lr } => {
                 let boundary = match (arch, sentinel_lr) {
                     (Arch::Gba, Some(lr_s)) => {
-                        let pc = parse_u64(&lr_s, "sentinel_lr")?;
-                        ReturnBoundary::Address(Coord { context: default_context(arch), addr: pc })
+                        let raw = parse_u64(&lr_s, "sentinel_lr")?;
+                        let is_thumb = (raw & 1) != 0;
+                        let ctx = if is_thumb { arch_gba::THUMB.0 } else { arch_gba::ARM.0 };
+                        let pc = raw & if is_thumb { !1 } else { !3 };
+                        ReturnBoundary::Address(Coord { context: ctx, addr: pc })
                     }
                     (Arch::Gba, None) => ReturnBoundary::LinkRegister { reg: arch_gba::LR },
-                    (Arch::X86_64, _) => ReturnBoundary::StackSlot {
+                    (Arch::X86_64, Some(_)) => {
+                        return Err("sentinel_lr applies only to GBA sessions; x86-64 uses the entry stack return slot".into());
+                    }
+                    (Arch::X86_64, None) => ReturnBoundary::StackSlot {
                         sp: RegId(4),
                         offset: 0,
                         width: ir_core::ast::Width::B64,
@@ -535,16 +673,34 @@ impl SessionManager {
             }
             ControlAction::ContinueToExit => run_and_report(id, session, RunUntil::Exit),
             ControlAction::Checkpoint => {
-                let ck = session.process.machine().checkpoint().map_err(|e| format!("checkpoint failed: {e}"))?;
+                let ck = match session.machine(id)?.machine().checkpoint() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if is_fatal_transport_error(&e) {
+                            session.terminate(format!("transport error checkpointing: {e}"));
+                        }
+                        return Err(format!("checkpoint failed: {e}"));
+                    }
+                };
                 session.checkpoints.insert(ck.0);
                 Ok(json!({"session_id": id, "action": "checkpoint", "checkpoint_id": ck.0}))
             }
             ControlAction::Restore { checkpoint_id } => {
-                session.process.machine().restore(CheckpointId(checkpoint_id)).map_err(|e| format!("restore failed: {e}"))?;
+                if let Err(e) = session.machine(id)?.machine().restore(CheckpointId(checkpoint_id)) {
+                    if is_fatal_transport_error(&e) {
+                        session.terminate(format!("transport error restoring: {e}"));
+                    }
+                    return Err(format!("restore failed: {e}"));
+                }
                 Ok(json!({"session_id": id, "action": "restore", "checkpoint_id": checkpoint_id, "restored": true}))
             }
             ControlAction::ReleaseCheckpoint { checkpoint_id } => {
-                session.process.machine().release_checkpoint(CheckpointId(checkpoint_id)).map_err(|e| format!("release failed: {e}"))?;
+                if let Err(e) = session.machine(id)?.machine().release_checkpoint(CheckpointId(checkpoint_id)) {
+                    if is_fatal_transport_error(&e) {
+                        session.terminate(format!("transport error releasing checkpoint: {e}"));
+                    }
+                    return Err(format!("release failed: {e}"));
+                }
                 session.checkpoints.remove(&checkpoint_id);
                 Ok(json!({"session_id": id, "action": "release_checkpoint", "checkpoint_id": checkpoint_id, "released": true}))
             }
@@ -558,32 +714,42 @@ impl SessionManager {
                 }
                 let mut delta = StateDelta::default();
                 delta.inputs.insert(PRIMARY_INPUT_PORT, val);
-                session.process.machine().apply(&delta).map_err(|e| format!("set_keys failed: {e}"))?;
+                if let Err(e) = session.machine(id)?.machine().apply(&delta) {
+                    if is_fatal_transport_error(&e) {
+                        session.terminate(format!("transport error setting keys: {e}"));
+                    }
+                    return Err(format!("set_keys failed: {e}"));
+                }
                 Ok(json!({"session_id": id, "action": "set_keys", "mask": format!("{val:#x}")}))
             }
         }
     }
 
     pub(crate) fn close(&mut self, session_id: u64) -> Result<Value, String> {
-        let Some(session) = self.sessions.remove(&session_id) else {
+        let Some(mut session) = self.sessions.remove(&session_id) else {
             return Err(format!("unknown runtime session {session_id}"));
         };
-        // Explicit drop triggers AdapterProcess::drop (shutdown -> wait -> kill -> wait).
-        drop(session);
-        Ok(json!({"session_id": session_id, "closed": true, "reaped": true}))
+        let reaped = session.process.take().is_none_or(AdapterProcess::close_and_reap);
+        Ok(json!({"session_id": session_id, "closed": true, "reaped": reaped}))
     }
 
     /// Bridge witnessed dynamic facts directly into an *untrusted* Track 1 proposal.
     /// Never promotes `Observed` facts to `Closed`.
     pub(crate) fn extract_observations(&self, session_id: u64, label: Option<String>) -> Result<Value, String> {
         let session = self.sessions.get(&session_id).ok_or_else(|| format!("unknown runtime session {session_id}"))?;
-        let observed_targets: Vec<crate::proof::ObservedSite> = session
-            .witnessed_targets
-            .iter()
+        let mut grouped = BTreeMap::<u64, BTreeSet<u64>>::new();
+        for (&(_, site), targets) in &session.witnessed_targets {
+            let entry = grouped.entry(site).or_default();
+            for &(_, _, t) in targets {
+                entry.insert(t);
+            }
+        }
+        let observed_targets: Vec<crate::proof::ObservedSite> = grouped
+            .into_iter()
             .filter(|(_, ts)| !ts.is_empty())
             .map(|(site, ts)| crate::proof::ObservedSite {
                 site: format!("{site:#x}"),
-                targets: ts.iter().map(|t| format!("{t:#x}")).collect(),
+                targets: ts.into_iter().map(|t| format!("{t:#x}")).collect(),
             })
             .collect();
         crate::proof::run_propose(crate::proof::ProposeRequest {
@@ -598,28 +764,37 @@ impl SessionManager {
 }
 
 fn run_and_report(id: u64, session: &mut LiveSession, until: RunUntil) -> Result<Value, String> {
-    let report = match session.process.machine().run(until) {
+    let report = match session.machine(id)?.machine().run(until) {
         Ok(r) => r,
         Err(e) => {
-            session.poisoned = true;
-            return Err(format!("session {id} run failed (marked poisoned): {e}"));
+            if is_fatal_transport_error(&e) {
+                session.terminate(format!("transport error during run: {e}"));
+            }
+            return Err(format!("session {id} run failed: {e}"));
         }
     };
-    if matches!(report.reason, StopReason::Exited(_) | StopReason::Fault(_)) {
-        session.poisoned = true;
-    }
-    let drained = session.process.machine().drain_events().unwrap_or_default();
+    let drained = match session.machine(id)?.machine().drain_events() {
+        Ok(ev) => ev,
+        Err(e) => {
+            session.terminate(format!("drain_events failed after run: {e}"));
+            return Err(format!("session {id} drain_events failed (terminated): {e}"));
+        }
+    };
     let events = session.record_events(&drained);
     let loc = target_addr_json(report.location);
     session.last_location = Some(loc.clone());
     session.last_epoch = report.epoch.0;
+    let terminal = matches!(report.reason, StopReason::Exited(_) | StopReason::Fault(_));
+    if terminal {
+        session.terminate(format!("{:?}", report.reason));
+    }
     Ok(json!({
         "session_id": id,
         "stop_reason": format!("{:?}", report.reason),
         "location": loc,
         "epoch": report.epoch.0,
         "steps": report.steps,
-        "poisoned": session.poisoned,
+        "terminated": terminal,
         "events_drained": events.len(),
         "events": events,
         "witnessed_targets": session.witnessed_json(),
@@ -640,7 +815,11 @@ fn parse_reg(arch: Arch, name: &str) -> Result<RegId, String> {
         && let Ok(id) = num.parse::<u16>()
         && !(arch == Arch::X86_64 && matches!(name, "r8" | "r9" | "r10" | "r11" | "r12" | "r13" | "r14" | "r15"))
     {
-        return Ok(RegId(id));
+        let reg = RegId(id);
+        if arch.register_width(reg).is_some() {
+            return Ok(reg);
+        }
+        return Err(format!("register ID {id} is not valid for {arch:?}"));
     }
     match arch {
         Arch::X86_64 => {
@@ -674,11 +853,7 @@ pub(crate) struct StartRequest {
     #[serde(default)]
     pub boot_frames: Option<u32>,
     #[serde(default)]
-    pub savestate: Option<String>,
-    #[serde(default)]
     pub timeout_ms: Option<u64>,
-    #[serde(default)]
-    pub adapter: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -707,6 +882,13 @@ pub(crate) enum ControlAction {
         #[serde(default)]
         mode: Option<String>,
     },
+    InstallTransferProbe {
+        addr: String,
+        #[serde(default)]
+        context: Option<u32>,
+        #[serde(default)]
+        kind: Option<String>,
+    },
     InstallWatch {
         addr: String,
         len: u32,
@@ -730,14 +912,6 @@ pub(crate) enum ControlAction {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ControlRequest {
-    pub session_id: u64,
-    #[serde(flatten)]
-    pub action: ControlAction,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct CloseRequest {
     pub session_id: u64,
 }
@@ -755,9 +929,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn control_json_accepts_all_tagged_actions_and_rejects_unknown_fields() {
+        let mut mgr = SessionManager::new();
+        // Should reach session lookup (not serde failure!) for valid action JSON.
+        let err = mgr
+            .control_json(json!({"session_id": 42, "action": "step", "steps": 5}))
+            .unwrap_err();
+        assert!(err.contains("unknown runtime session 42"), "{err}");
+
+        let err_tp = mgr
+            .control_json(json!({"session_id": 42, "action": "install_transfer_probe", "addr": "0x401695", "kind": "indirect_call"}))
+            .unwrap_err();
+        assert!(err_tp.contains("unknown runtime session 42"), "{err_tp}");
+
+        // Unknown field must still be rejected by deny_unknown_fields.
+        let bad = mgr
+            .control_json(json!({"session_id": 42, "action": "step", "bogus": true}))
+            .unwrap_err();
+        assert!(bad.contains("unknown field"), "{bad}");
+    }
+
+    #[test]
     fn unknown_and_closed_sessions_fail_cleanly() {
         let mut mgr = SessionManager::new();
-        assert_eq!(mgr.active_count(), 0);
+        assert!(mgr.ensure_live(99).is_err());
         assert!(mgr.inspect(InspectRequest {
             session_id: 99,
             registers: vec![],
@@ -777,12 +972,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_reg_handles_x86_and_gba_names() {
+    fn parse_reg_validates_isa_register_ids() {
         assert_eq!(parse_reg(Arch::X86_64, "rdi").unwrap(), RegId(7));
         assert_eq!(parse_reg(Arch::X86_64, "r8").unwrap(), RegId(8));
         assert_eq!(parse_reg(Arch::X86_64, "rflags").unwrap(), ir_runtime::X86_RFLAGS);
         assert_eq!(parse_reg(Arch::Gba, "r0").unwrap(), RegId(0));
         assert_eq!(parse_reg(Arch::Gba, "lr").unwrap(), arch_gba::LR);
+        assert!(parse_reg(Arch::X86_64, "reg999").is_err());
+        assert!(parse_reg(Arch::Gba, "reg999").is_err());
         assert!(parse_reg(Arch::X86_64, "no_such_reg").is_err());
     }
 }

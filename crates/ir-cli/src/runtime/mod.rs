@@ -15,6 +15,30 @@ mod process;
 mod render;
 #[cfg(unix)]
 pub(crate) mod session;
+#[cfg(not(unix))]
+pub(crate) mod session {
+    use serde::Deserialize;
+    use serde_json::Value;
+    #[derive(Default)]
+    pub(crate) struct SessionManager;
+    #[derive(Default, Deserialize)]
+    pub(crate) struct StartRequest;
+    #[derive(Deserialize)]
+    pub(crate) struct InspectRequest;
+    #[derive(Deserialize)]
+    pub(crate) struct CloseRequest { pub session_id: u64 }
+    #[derive(Deserialize)]
+    pub(crate) struct ExtractRequest { pub session_id: u64, pub label: Option<String> }
+    impl SessionManager {
+        pub(crate) fn new() -> Self { Self }
+        pub(crate) fn ensure_live(&self, _id: u64) -> Result<(), String> { Err("persistent runtime sessions require Unix".into()) }
+        pub(crate) fn start(&mut self, _l: Option<crate::runtime::LiveImage<'_>>, _g: Option<&std::path::Path>, _r: StartRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
+        pub(crate) fn inspect(&mut self, _r: InspectRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
+        pub(crate) fn control_json(&mut self, _v: Value) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
+        pub(crate) fn close(&mut self, _id: u64) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
+        pub(crate) fn extract_observations(&self, _id: u64, _l: Option<String>) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
+    }
+}
 
 pub(crate) const LIVE_SUPPORTED: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 pub(crate) const MAX_TIMEOUT_MS: u64 = 10_000;
