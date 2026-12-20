@@ -61,7 +61,7 @@ fn help_documents_live_and_cold_query_modes_and_selector_syntax() -> Result<(), 
         .filter(|s| s.starts_with("--")).collect();
     for option in [
         "--help", "--", "--fixture", "--hardware", "--real", "--rom", "--arm", "--thumb",
-        "--format", "--dossier", "--verbose", "--emit-ir", "--view", "--mem2reg", "--use-summaries",
+        "--format", "--dossier", "--verbose", "--emit-ir", "--view", "--mem2reg",
         "--symbol", "--entry", "--max-functions", "--assume-aligned-loads", "--slice", "--slice-only",
         "--assume-default-mxcsr",
         "--index", "--project", "--index-all", "--index-out", "--index-private-stack-values",
@@ -130,7 +130,6 @@ fn option_diagnostics_are_specific() {
         (&["--fixture", "thumb", "--symbol", "entry"], "select roots only"),
         (&["--hardware", "trace", "--entry", "8000100"], "trace entry roots"),
         (&["--hardware", "trace", "--view", "canonical", "--mem2reg"], "requires --view clean"),
-        (&["--hardware", "trace", "--use-summaries"], "requires --project"),
         (&["--hardware", "trace", "--index-all", "--index-out", "unused"], "does not build an index"),
         (&["--rom", "missing.gba", "--entry", "8000100"], "explicit"),
         (&["--rom", "missing.gba", "--symbol", "entry"], "no symbol table"),
@@ -219,72 +218,7 @@ fn x86_inspect_reports_realigned_locals_without_an_unresolved_return() -> Result
 }
 
 #[test]
-fn an_unused_guarded_receipt_does_not_remove_library_exports() -> Result<(), Box<dyn std::error::Error>> {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    use arch_gba::{AAPCS, THUMB};
-    use ir_analysis::{discover::{Discovery, Limits}, frame::FrameContract, project::*};
-    use ir_core::provenance::Address;
-    use ir_index::whole::{self, BuildOptions};
-
-    let dir = TestDir::new();
-    let root = &dir.0;
-    fs::create_dir_all(root.join("facts/specs"))?;
-    let entry = |pc| Address { context: THUMB, pc };
-    let (caller, callee) = (entry(0x0800_0100), entry(0x0800_0200));
-    let bytes = [0x00, 0x20, 0x70, 0x47];
-    let spec = "fn @bound(%d: bv32) -> bv32 { entry: ret 1:bv32 }";
-    let bound = VerifiedSummary::seal_with_readonly(callee.into(), &bytes, &bytes, "specs/bound.ir".into(), spec,
-        SummaryContract {
-            domain: "guarded result".into(), test_domain: "fixture".into(),
-            parameters: vec![RegisterBinding { register: 1, width: 32 }],
-            results: vec![RegisterBinding { register: 0, width: 32 }],
-            preserved: vec![], clobbers: vec![],
-            preconditions: vec![ValuePrecondition { register: 1, width: 32,
-                constraint: ValueConstraint::UnsignedRange { min: 4, max: u32::MAX.into() } }],
-            stack: SummaryStack::None, bus: SummaryBus::Gba,
-        }, Verification::ExactSmtUnsat,
-        SummaryFootprint { register_reads: vec![1], register_writes: vec![0], ..Default::default() }, &AAPCS, &ir_passes::ReadOnlyImage::new(&[])?)?;
-    let receipt = VerifiedSummary::seal_guarded(bound, GuardedReturnBound { result: 0, divisor: 1, min: 4 })?.record;
-    fs::write(root.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
-        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": AAPCS.name
-    }))?)?;
-    fs::write(root.join("facts/specs/bound.ir"), spec)?;
-    fs::write(root.join("facts/summaries.jsonl"), serde_json::to_vec(&receipt)?)?;
-    let project = Project::load(root)?;
-    let proved = project.proved_bodies(&bytes, "gba", AAPCS.name, &AAPCS, FrameContract::AbiPrivateLocals,
-        [], &[], |_, _| Ok(&bytes))?;
-    let entries = BTreeMap::from([(caller, "caller".into()), (callee, "callee".into())]);
-    let exports = BTreeSet::from([caller, callee]);
-    let leaf = ir_core::text::parse("fn @callee() -> () { entry:\n write_reg[0, bv32] 0:bv32\n ret }")?;
-    for divisor in [0, 4] {
-        let body = ir_core::text::parse(&format!("fn @caller() -> () {{
-            entry:
-                write_reg[14, bv32] 1:bv32
-                write_reg[1, bv32] {divisor}:bv32
-                call 1:bv32, {}:bv32, done
-            done: ret
-        }}", callee.pc))?;
-        let options = BuildOptions { exports: Some(&exports), proved_return_bounds: Some(&proved.return_bounds), ..Default::default() };
-        let (rows, _, products) = whole::build_exporting(&entries, &AAPCS, &[], Limits::default(), options, |addr| {
-            let mut found = Discovery::default();
-            found.functions.insert(addr, if addr == caller { body.clone() } else { leaf.clone() });
-            Ok(found)
-        })?;
-        let row = rows.iter().find(|row| row.entry == caller.into()).ok_or("missing caller")?;
-        assert_eq!(row.remainder_uses.len(), usize::from(divisor == 4));
-        assert_eq!(row.proved_receipt, divisor == 4);
-        assert_eq!(products.exports.contains_key(&caller), divisor == 0);
-        assert!(products.exports.contains_key(&callee));
-    }
-    Ok(())
-}
-
-#[test]
 fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits() -> Result<(), Box<dyn std::error::Error>> {
-    use ir_analysis::{discover::{Limits, discover}, frame::FrameContract, project::{Project, Verification}, view::{self, IrView}};
-    use ir_core::ast::{Bits, RegId, Width};
-    use ir_sat::spec::{BinaryExit, Byte, Contract, ExactLimits, Output, Region, RegionKind, Source, Verdict, WordInit, exact};
     use serde_json::json;
 
     let dir = TestDir::new();
@@ -402,107 +336,27 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
         fs::read_dir(receipts.join("artifacts"))?.filter_map(Result::ok).map(|e|e.path())
             .find(|p| p.extension().is_some_and(|s|s==ext)).ok_or_else(||"missing proof".into())
     };
-    let cnf_bytes=fs::read(artifact("cnf")?)?;
+    let dimacs = fs::read(artifact("cnf")?)?;
     let proof_file=artifact("drat")?;
     let proof_bytes=fs::read(&proof_file)?;
-    fs::write(&proof_file, b"0\n0\n")?;
-    assert!(receipt::admit(&receipts,&requests).is_err(),"damaged stack proof admitted");
-
-    // The remaining legacy fixture exercises inspect and index only.
-    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, VerifiedSummary};
-    let receipts = dir.0.join("project");
-    let digest=|data:&[u8]| arch_common::image_sha1(data).iter().map(|b|format!("{b:02x}")).collect::<String>();
-    let (cnf_sha1,drat_sha1)=(digest(&cnf_bytes),digest(&proof_bytes));
-    let text=fs::read_to_string(spec)?;
-    let legacy=VerifiedSummary::seal_stack_return(leaf.into(),&raw,code,"specs/leaf.ir".into(),&text,SummaryContract {
-        domain:"scalar ABI".into(),test_domain:"fixture".into(),parameters:vec![RegisterBinding {register:7,width:64}],
-        results:vec![RegisterBinding {register:0,width:64}],preserved:abi.callee_saved.iter().filter(|&&r| r!=abi.stack_pointer).map(|r|r.0).chain([2]).collect(),
-        clobbers:vec![],preconditions:vec![],stack:SummaryStack::AbiPrivate{below_sp:8},bus:SummaryBus::OrdinaryMemory,
-    },Verification::ExactSatDrat {cnf_sha1:cnf_sha1.clone(),drat_sha1:drat_sha1.clone()},
-        SummaryFootprint {register_reads:vec![7],register_writes:vec![0],..Default::default()},abi)?.record;
-    fs::create_dir_all(receipts.join("facts/specs"))?;
-    fs::create_dir_all(receipts.join("facts/proofs"))?;
-    fs::write(receipts.join("manifest.json"),json!({"version":1,"sha1":legacy.image_sha1,"isa":"x86","abi":"sysv"}).to_string())?;
-    fs::write(receipts.join("facts/specs/leaf.ir"),text)?;
-    fs::write(receipts.join(format!("facts/proofs/{cnf_sha1}.cnf")),cnf_bytes)?;
-    fs::write(receipts.join(format!("facts/proofs/{drat_sha1}.drat")),proof_bytes)?;
-    fs::write(receipts.join("facts/summaries.jsonl"),serde_json::to_string(&legacy)?)?;
-    let project_path = receipts.to_str().ok_or("non-UTF8 receipt path")?;
-    let live = String::from_utf8(run(&["--elf", elf_path, "--symbol", "receipt_caller", "--project", project_path,
-        "--use-summaries", "--format", "brief"])?)?;
-    assert!(live.contains("specs/leaf.ir: 1 scalar inlines; 0 stateful interfaces; 0 retained call sites")
-        && live.contains("exact_sat_drat"), "{live}");
-    let startup = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["mcp", "--elf", elf_path, "--project", project_path]).output()?;
-    assert!(!startup.status.success() && startup.stdout.is_empty(), "{startup:?}");
-    assert!(String::from_utf8_lossy(&startup.stderr).contains("legacy summary receipts cannot authorize checks"), "{startup:?}");
-    let index = dir.0.join("proved.index");
-    let index_path = index.to_str().ok_or("non-UTF8 index path")?;
-    run(&["--elf", elf_path, "--project", project_path, "--index-all", "--index-out", index_path, "--jobs", "1"])?;
-    let serial = fs::read(&index)?;
-    for jobs in ["4", "8", "12"] {
-        let parallel = dir.0.join(format!("proved-{jobs}.index"));
-        run(&["--elf", elf_path, "--project", project_path, "--index-all",
-            "--index-out", parallel.to_str().ok_or("non-UTF8 index path")?, "--jobs", jobs])?;
-        assert_eq!(serial, fs::read(parallel)?, "jobs={jobs}");
-    }
-    let index = ir_index::Index::read(serial.as_slice())?;
-    assert!(index.functions.iter().any(|row| row.name == "receipt_leaf" && row.proved_receipt_here));
-    let caller = index.functions.iter().find(|row| row.name == "receipt_caller").ok_or("missing caller row")?;
-    assert!(caller.proved_receipt && caller.machine_returns != 0, "{caller:?}");
-
-    let project = Project::load(&receipts)?;
-    let [receipt] = project.summaries.as_slice() else { return Err("missing sealed stack return".into()); };
-    assert_eq!(receipt.stack_return_adjust(), Some(8));
-    let Verification::ExactSatDrat { cnf_sha1, drat_sha1 } = &receipt.verification else { return Err("missing DRAT".into()); };
-    let proof_path = receipts.join(format!("facts/proofs/{drat_sha1}.drat"));
-    let drat = fs::read_to_string(&proof_path)?;
-    let dimacs = fs::read(receipts.join(format!("facts/proofs/{cnf_sha1}.cnf")))?;
+    let drat = std::str::from_utf8(&proof_bytes)?;
     let cnf = sat_types::dimacs::parse_dimacs(&dimacs, sat_types::dimacs::ParseOptions { relaxed: false })
         .map_err(|error| format!("{error:?}"))?.cnf;
-    sat_testkit::rup::check_drat(&cnf, &drat)?;
-    let bound = project.bind_summaries(&raw, "x86", "sysv", abi, |at, len| {
-        mappings.iter().find_map(|m| {
-            let delta = at.pc.checked_sub(m.guest.pc)?;
-            if delta.checked_add(len)? > m.len { return None; }
-            let start = usize::try_from(m.file_offset + delta).ok()?;
-            raw.get(start..start.checked_add(usize::try_from(len).ok()?)?)
-        }).ok_or_else(|| "missing code bytes".into())
-    })?;
-    let lift = arch_x86::assume_canonical_memory_and_control_targets();
-    let entry = image.entry;
-    let end = entry.pc + image.extent(entry).ok_or("missing fixture caller extent")?;
-    let found = discover(&[entry], abi, &[], Limits { max_functions: 1, ..Limits::default() }, |at| {
-        if at.pc < entry.pc { return Ok(None); }
-        image.decode(at, Some(end), &lift)
-    }, None)?;
-    let caller = view::prepare_module(&found, abi, FrameContract::AbiPrivateLocals, IrView::Canonical, Some(&bound), Default::default())?;
-    assert_eq!(caller.summary.as_ref().ok_or("omitted L3")?.applied.len(), 1);
-    let caller = &caller.functions[&entry];
-    let expected = ir_core::text::parse("fn @caller(%x: bv64) -> (bv64, bv64) {
-        entry: %double: bv64 = add %x, %x
-        %res: bv64 = add %double, 5:bv64
-        ret %res, 0x1008:bv64
-    }")?;
-    let mut stack = vec![Byte::ANY; 0x28];
-    let token = 0x42_0000u64;
-    for (byte, value) in stack[0x20..].iter_mut().zip(token.to_le_bytes()) { *byte = Byte::fixed(value); }
-    let observations = Contract {
-        registers: [
-            (RegId(7), WordInit::Range { width: Width::B64, lo: 0, hi: u64::MAX }),
-            (arch_x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, 0x1000))),
-        ].into(),
-        regions: vec![Region { base: 0xfe0, bytes: stack, kind: RegionKind::Ram }],
-        spec_args: vec![Source::Register(RegId(7))],
-        outputs: vec![(Output::Register(RegId(0)), Output::Return(0)), (Output::Register(arch_x86::RSP), Output::Return(1))],
-        binary_exit: BinaryExit::Indirect(ir_core::provenance::Address { context: arch_x86::LONG, pc: token }),
-        ..Contract::default()
-    };
-    let verdict = exact(caller, &expected, &observations, ExactLimits { drat: true, ..Default::default() })?;
-    assert!(matches!(verdict, Verdict::ProvedEquivalent { certificate: ir_sat::spec::Certificate::Drat(_) }), "{verdict:?}");
-    println!("L3 caller: exact lifted return to entry token; saved local contributes to rax; exit rsp=entry rsp+8");
-    fs::write(proof_path, drat.strip_suffix("0\n").ok_or("missing empty clause")?)?;
-    assert!(Project::load(&receipts).expect_err("mutant proof was admitted").contains("proof SHA-1 mismatch"));
+    sat_testkit::rup::check_drat(&cnf, drat)?;
+    let manifest = json!({"version":1,"sha1":rom_digest(&raw),"isa":"x86","abi":"sysv",
+        "receipt_package":{"format":"custom-ir-receipts-v3","path":"receipts"}});
+    fs::write(dir.0.join("manifest.json"),manifest.to_string())?;
+    let explain = || custom_ir(&["why","--elf",elf_path,"--symbol","receipt_caller",
+        "--project",dir.path(),"--guarded-return","--format","json"]);
+    assert_eq!(serde_json::from_slice::<Value>(&explain()?)?,explanation);
+    let index = dir.0.join("assisted.index");
+    let error = run(&["--elf",elf_path,"--project",dir.path(),"--index-all","--index-out",index.to_str().ok_or("index")?])
+        .expect_err("receipt overlay cannot be persisted in V29");
+    assert!(error.contains("Schema V29"), "{error}");
+    assert!(!index.exists());
+    fs::write(&proof_file,b"0\n0\n")?;
+    assert!(receipt::admit(&receipts,&requests).is_err(),"damaged stack proof admitted");
+    assert!(explain().is_err(),"v1 reference bypassed damaged proof");
     Ok(())
 }
 
@@ -671,7 +525,7 @@ fn embedded_fixture_uses_selected_output_contract_and_focus() -> Result<(), Stri
 #[test]
 fn declared_fixture_root_replaces_lifted_effects_in_all_reports() -> Result<(), String> {
     let dir = TestDir::new();
-    let manifest = |contracts: &[&str]| inspect::fixture::visit(Some("thumb"), |fixture, _| {
+    let manifest = |contracts: &[&str]| inspect::fixture::visit(Some("thumb"), |fixture| {
         fs::write(dir.0.join("manifest.json"), serde_json::json!({
             "version": 1, "sha1": fixture.image().digest, "isa": "gba", "abi": "aapcs",
             "contracts": contracts,
@@ -690,7 +544,7 @@ fn declared_fixture_root_replaces_lifted_effects_in_all_reports() -> Result<(), 
     fs::create_dir(dir.0.join("facts")).map_err(|e| e.to_string())?;
     let evidence = "fixture declares one byte written and a zero return";
     let mut entry = ir_analysis::Pc::default();
-    inspect::fixture::visit(Some("thumb"), |fixture, _| {
+    inspect::fixture::visit(Some("thumb"), |fixture| {
         entry = fixture.roots[0].into();
         let declared = serde_json::json!({
             "address": entry, "evidence": evidence, "reads": [], "writes": [0], "must_write": [0],
@@ -750,7 +604,7 @@ fn live_inspection_refuses_declarations_the_abi_return_cannot_model() -> Result<
     let dir = TestDir::new();
     fs::create_dir(dir.0.join("facts")).map_err(|e| e.to_string())?;
     let mut entry = ir_analysis::Pc::default();
-    inspect::fixture::visit(Some("x86"), |fixture, _| {
+    inspect::fixture::visit(Some("x86"), |fixture| {
         entry = fixture.roots[0].into();
         fs::write(dir.0.join("manifest.json"), serde_json::json!({
             "version": 1, "sha1": fixture.image().digest, "isa": "x86", "abi": "sysv",
@@ -810,15 +664,11 @@ fn n64_declared_callee_is_live_or_indexed_according_to_discovery_limit() -> Resu
     Ok(())
 }
 
-/// An exact MIPS receipt is refused, live and indexed: export checks a proof
-/// parametric in its entry link only for the interworking ABI, and this one
-/// was proved under one fixed `$ra`.
 #[test]
-fn n64_exact_receipt_under_a_fixed_link_is_refused() -> Result<(), String> {
+fn n64_local_exact_result_cannot_authorize_a_legacy_receipt() -> Result<(), String> {
     use arch_mips::{MIPS, O32};
-    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
     use ir_core::{ast::{Bits, RegId, Width}, provenance::Address, text::parse};
-    use ir_sat::spec::{BinaryExit, Certificate, Contract, ExactLimits, Output, Verdict, WordInit, exact};
+    use ir_sat::spec::{BinaryExit, Contract, ExactLimits, Output, Verdict, WordInit, exact};
 
     let dir = TestDir::new();
     let mut rom = vec![0u8; 0x1008];
@@ -841,28 +691,11 @@ fn n64_exact_receipt_under_a_fixed_link_is_refused() -> Result<(), String> {
         ..Default::default()
     };
     let verdict = exact(&guest.function, &spec, &c, ExactLimits::default())?;
-    let Verdict::ProvedEquivalent { certificate } = verdict else {
-        return Err(format!("expected exact fixture proof, got {verdict:?}"));
-    };
-    let verification = match certificate {
-        Certificate::SmtUnsat => Verification::ExactSmtUnsat,
-        Certificate::Exhaustive { domain_size } => {
-            Verification::ExactExhaustive { domain_size: u64::try_from(domain_size).map_err(|e| e.to_string())? }
-        }
-        Certificate::Drat(_) | Certificate::Inductive(_) => return Err("unexpected fixture proof method".into()),
-    };
-    let receipt = VerifiedSummary::seal(image.entry.into(), &image.normalized, &image.normalized[0x1000..],
-        "specs/constant.ir".into(), spec_text, SummaryContract {
-            domain: "constant-return fixture".into(), test_domain: "exact result and preservation with an external link".into(),
-            parameters: vec![], results: vec![RegisterBinding { register: 2, width: 64 }],
-            preserved: preserved.into_iter().map(|reg| reg.0).collect(), clobbers: vec![], preconditions: vec![],
-            stack: SummaryStack::None, bus: SummaryBus::OrdinaryMemory,
-        }, verification, SummaryFootprint { register_reads: vec![31], register_writes: vec![2], ..Default::default() }, &O32)?;
-    fs::create_dir_all(dir.0.join("facts/specs")).map_err(|e| e.to_string())?;
+    assert!(matches!(verdict, Verdict::ProvedEquivalent { .. }), "{verdict:?}");
+    fs::create_dir(dir.0.join("facts")).map_err(|e| e.to_string())?;
     let save = |path: &str, bytes: &[u8]| fs::write(dir.0.join(path), bytes).map_err(|e| e.to_string());
-    save("manifest.json", serde_json::json!({"version": 1, "sha1": receipt.image_sha1, "isa": "mips", "abi": "o32"}).to_string().as_bytes())?;
-    save("facts/specs/constant.ir", spec_text.as_bytes())?;
-    save("facts/summaries.jsonl", &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?)?;
+    save("manifest.json",json!({"version":1,"sha1":rom_digest(&image.normalized),"isa":"mips","abi":"o32"}).to_string().as_bytes())?;
+    save("facts/summaries.jsonl", br#"{"verification":"exact_smt_unsat"}"#)?;
     save("image.z64", &image.normalized)?;
     let rom_path = dir.0.join("image.z64");
     let index = dir.0.join("image.index");
@@ -870,7 +703,7 @@ fn n64_exact_receipt_under_a_fixed_link_is_refused() -> Result<(), String> {
     let base = ["n64", "--n64", rom_path.to_str().ok_or("non-UTF8 ROM path")?, "--project", dir.path()];
     for extra in [&["--format", "dossier"][..], &["--index-all", "--index-out", index_path]] {
         let refused = custom_ir(&[base.as_slice(), extra].concat()).expect_err("a fixed-link MIPS receipt was admitted");
-        assert!(refused.contains("only an interworking-ABI proof is checked parametric"), "{refused}");
+        assert!(refused.contains("legacy summary receipts"), "{refused}");
     }
     assert!(!index.exists(), "a refused admission wrote an index");
     Ok(())
@@ -1312,41 +1145,6 @@ fn root_only_pseudo_does_not_assume_preservation_through_an_incompatible_wrapper
 }
 
 #[test]
-fn root_only_pseudo_does_not_assume_preservation_for_a_receipt_replacement() -> Result<(), Box<dyn std::error::Error>> {
-    use arch_gba::AAPCS;
-    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
-
-    let dir = TestDir::new();
-    let (rom, index) = preservation_fixture(&dir)?;
-    let index = index.to_str().ok_or("non-UTF8 index path")?;
-    let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
-    let receipt = VerifiedSummary::seal(ir_analysis::Pc(arch_gba::THUMB.0, u64::from(PRESERVATION_LEAF)),
-        &rom, &rom[0x130..], "specs/constant.ir".into(), spec, SummaryContract {
-            domain: "constant result".into(), test_domain: "fixture".into(), parameters: vec![],
-            results: vec![RegisterBinding { register: 0, width: 32 }],
-            preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
-            clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
-        }, Verification::ExactSmtUnsat,
-        SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?
-        .with_executable_map(cartridge_fixture_fingerprint(&dir.0, &rom)?)?;
-    fs::create_dir_all(dir.0.join("facts/specs"))?;
-    fs::write(dir.0.join("manifest.json"), serde_json::json!({
-        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": "aapcs",
-    }).to_string())?;
-    fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
-    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_string(&receipt)?)?;
-    for (root, callee) in [("direct_caller", "leaf"), ("wrapped_caller", "wrapper")] {
-        let base = ["--real", dir.path(), "--symbol", root, "--format", "pseudo", "--index", index, "--root-only"];
-        let native = String::from_utf8(run(&base)?)?;
-        assert!(pseudo_call_line(&native, callee)?.contains("ABI preservation assumed"), "{native}");
-        let text = String::from_utf8(run(&[&base[..], &["--project", dir.path()]].concat())?)?;
-        let call = pseudo_call_line(&text, callee)?;
-        assert!(call_writes_r4(call) && !call.contains("ABI preservation assumed"), "{text}");
-    }
-    Ok(())
-}
-
-#[test]
 fn indexed_thumb_return_control_is_not_a_displayed_argument() -> Result<(), String> {
     let dir = TestDir::new();
     let (file, index, _) = raw_thumb_call_index(&dir, &[0x70, 0x47])?; // bx lr
@@ -1490,14 +1288,6 @@ fn write_cartridge_fixture(dir: &Path, text_bytes: &[u8], symbols: &[(&str, u32,
     rom
 }
 
-fn cartridge_fixture_fingerprint(dir: &Path, rom: &[u8]) -> Result<String, String> {
-    let bytes = fs::read(dir.join("pokeemerald.elf")).map_err(|e| e.to_string())?;
-    let elf = gba_image::parse_elf(&bytes)?;
-    let cartridge = gba_image::ExecutableRom::new(&elf, rom)?;
-    let map = ir_analysis::view::ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
-    Ok(map.fingerprint())
-}
-
 #[test]
 fn check_project_preserves_non_abi_return_register_writes() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TestDir::new();
@@ -1581,13 +1371,13 @@ fn check_project_observes_volatile_outputs_of_an_original_application() -> Resul
         let predicate = format!("bb{branch}:r2 == r5");
         let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode)
             .args(["--assert", "return:r2 == 9", "--assert", "return:r0 == 9", "--assert", &predicate]).output()?;
-        assert_eq!(out.status.code(), Some(2), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         let result: Value = serde_json::from_slice(&out.stdout)?;
         assert_eq!(result["receipt_applications"][0]["entry"], serde_json::to_value(entry)?, "{result}");
         assert_eq!(result["observations"][0]["verdict"], "refuted", "{result}");
         assert_eq!(result["observations"][0]["witness"]["values"], json!(["0x5"]), "{result}");
-        assert_eq!(result["observations"][1]["verdict"], "unknown", "{result}");
-        assert_eq!(result["observations"][1]["lifted_cfg_verdict"], "proved", "{result}");
+        assert_eq!(result["receipt_applications"][0]["proof_scope"], "closed_cfg", "{result}");
+        assert_eq!(result["observations"][1]["verdict"], "proved", "{result}");
         let branch = &result["observations"][2];
         assert_eq!(branch["verdict"], "refuted", "{result}");
         let witness = &branch["witness"];
@@ -1598,9 +1388,9 @@ fn check_project_observes_volatile_outputs_of_an_original_application() -> Resul
 
         let out = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(base).args(mode)
             .args(["--assert", "return:r3 == 7"]).output()?;
-        assert_eq!(out.status.code(), Some(2), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         let result: Value = serde_json::from_slice(&out.stdout)?;
-        assert_eq!(result["observations"][0]["verdict"], "unknown", "{result}");
+        assert_eq!(result["observations"][0]["verdict"], "proved", "{result}");
     }
     let request = |name, query| serde_json::json!({"jsonrpc":"2.0","id":name,"method":"tools/call",
         "params":{"name":name,"arguments":{"target":"arbitrary_root","query":query}}});
@@ -1633,47 +1423,31 @@ fn check_project_observes_volatile_outputs_of_an_original_application() -> Resul
     assert!(child.wait()?.success());
     let [bounds, assertion, dependence] = checks.as_slice() else { return Err("expected three MCP check results".into()); };
     assert_eq!(bounds["receipt_applications"][0]["entry"], serde_json::to_value(entry)?);
-    assert_eq!(bounds["observations"][0]["verdict"], "unknown", "{bounds}");
-    assert_eq!(bounds["observations"][0]["lifted_cfg_verdict"], "complete_bounds", "{bounds}");
-    assert_eq!(bounds["observations"][0]["lifted_cfg_outer"]["unsigned"], json!([9,9]));
+    assert_eq!(bounds["observations"][0]["verdict"], "complete_bounds", "{bounds}");
+    assert_eq!(bounds["observations"][0]["outer"]["unsigned"], json!([9,9]));
     assert_eq!(assertion["observations"][0]["replayed"], true, "{assertion}");
     assert_eq!(assertion["observations"][0]["witness"]["values"], json!(["0x5"]));
-    assert_eq!(dependence["observations"][0]["verdict"], "unknown", "{dependence}");
-    assert_eq!(dependence["observations"][0]["lifted_cfg_verdict"], "independent", "{dependence}");
+    assert_eq!(dependence["observations"][0]["verdict"], "independent", "{dependence}");
     Ok(())
 }
 
 #[test]
 fn legacy_summaries_do_not_authorize_guest_checks_even_when_shadowed() -> Result<(), Box<dyn std::error::Error>> {
-    use arch_gba::AAPCS;
-    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
-
     let dir = TestDir::new();
     let caller = [0x00, 0xf0, 0x04, 0xf8, 0xfe, 0xe7, 0xc0, 0x46]; // bl LOAD; b .; nop
     let rom = cartridge_fixture_with_code(&dir.0, &caller, &[0x05, 0x20, 0x70, 0x47]); // movs r0,#5; bx lr
-    let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
     let entry = ir_analysis::Pc(1, u64::from(LOAD));
-    let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
-    let seal = |body: &[u8]| VerifiedSummary::seal(entry, &rom, body, "specs/constant.ir".into(), spec, SummaryContract {
-        domain: "constant result".into(), test_domain: "fixture".into(), parameters: vec![],
-        results: vec![RegisterBinding { register: 0, width: 32 }],
-        preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
-        clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
-    }, Verification::ExactSmtUnsat, SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?
-        .with_executable_map(fingerprint.clone());
-    let receipt = seal(&rom[0x10c..0x110])?;
-    fs::create_dir_all(dir.0.join("facts/specs"))?;
+    fs::create_dir_all(dir.0.join("facts"))?;
     fs::write(dir.0.join("manifest.json"), serde_json::json!({
-        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": "aapcs",
+        "version": 1, "sha1": rom_digest(&rom), "isa": "gba", "abi": "aapcs",
         "contracts": ["declared-callee-contracts"],
     }).to_string())?;
     fs::write(dir.0.join("facts/contracts.jsonl"), serde_json::json!({
         "address": entry, "evidence": "separate human declaration", "reads": [], "writes": [],
         "memory_reads": "none", "memory_writes": "none",
     }).to_string())?;
-    fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
     let receipts = dir.0.join("facts/summaries.jsonl");
-    fs::write(&receipts, serde_json::to_string(&receipt)?)?;
+    fs::write(&receipts, json!({"entry":entry,"verification":"exact_smt_unsat"}).to_string())?;
     let check_args = ["check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
         "--project", dir.path(), "--reach", "bb0", "--format", "json"];
     let err = custom_ir(&check_args).expect_err("legacy check package");
@@ -1993,7 +1767,7 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
         if mismatched { cartridge_fixture_with_code(&dir.0,&caller,&[0x09,0x20,0x70,0x47]); }
         let result = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
             .args(["check","--real",dir.path(),"--project",&project,"--symbol","arbitrary_root","--bounds","return:r0","--format","json"]).output()?;
-        assert_eq!(result.status.code(),Some(2),"{result:?}");
+        assert_eq!(result.status.code(),Some(if mismatched { 2 } else { 0 }),"{result:?}");
         let report:Value = serde_json::from_slice(&result.stdout)?;
         if mismatched {
             assert!(report["error"].as_str().is_some_and(|e|e.contains("ImageMismatch")),"{report}");
@@ -2001,11 +1775,11 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
             continue;
         }
         assert_eq!(report["view"],"original_l1");
-        assert_eq!(report["observations"][0]["evidence_kind"],"inconclusive_open_cfg");
+        assert_eq!(report["observations"][0]["evidence_kind"],"bounded_proof", "{report}");
         let call = &report["receipt_applications"][0];
         if divisor == Some(25) {
             assert_eq!(call["discharge"],"proved");
-            assert_eq!(report["observations"][0]["lifted_cfg_outer"]["unsigned"],json!([0,48]));
+            assert_eq!(report["observations"][0]["outer"]["unsigned"],json!([0,48]));
         } else {
             assert_eq!(call["discharge"],"residual_required");
             assert_eq!(call["complement"],"original_body");
@@ -2016,10 +1790,9 @@ fn check_uses_a_scoped_receipt_only_under_its_guard_and_checks_target_bytes() ->
 
 
 #[test]
-fn summary_guard_unreachable_only_in_the_lifted_cfg_is_not_discharged() -> Result<(), Box<dyn std::error::Error>> {
+fn closed_control_does_not_discharge_a_false_guard() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TestDir::new();
-    // The local path proves (x*x & 3) <= 1, but a substituted callee
-    // does not rule out re-entry with a different argument.
+    // (x*x & 3) <= 1 excludes the guard even with re-entry ruled out.
     let caller = [
         0x74, 0x46, 0x01, 0x00, 0x41, 0x43, // mov r4,lr; movs r1,r0; muls r1,r0
         0x03, 0x22, 0x11, 0x40,             // movs r2,#3; ands r1,r2
@@ -2030,7 +1803,7 @@ fn summary_guard_unreachable_only_in_the_lifted_cfg_is_not_discharged() -> Resul
     let report:Value = serde_json::from_slice(&custom_ir(&["why","--real",dir.path(),"--symbol","arbitrary_root","--project",&project,"--guarded-return","--format","json"])?)?;
     let guard = &report["observations"][0];
     assert_eq!(guard["discharge"],"residual_required", "{guard}");
-    assert_eq!(guard["proof_scope"],"lifted_cfg_only");
+    assert_eq!(guard["proof_scope"],"closed_cfg");
     assert_eq!(guard["complement"],"original_body");
     Ok(())
 }
@@ -2051,133 +1824,6 @@ fn guarded_stack_forwarding_is_an_explicit_index_contract() -> Result<(), String
 }
 
 #[test]
-fn offline_project_receipt_replays_its_thumb_machine_return() -> Result<(),String> {
-    use arch_common::{Lifter, Window};
-    use arch_gba::{AAPCS,Gba,THUMB,LR,SP};
-    use ir_analysis::project::{Project,Verification};
-    use ir_core::{ast::{Bits,Width},provenance::Address};
-    use ir_sat::spec::{BinaryExit, Contract, DifferentialOptions, Verdict, WordInit, differential};
-    let path=Path::new(concat!(env!("CARGO_MANIFEST_DIR"),"/../ir-analysis/tests/fixtures/project"));
-    let bytes=fs::read(path.join("image.gba")).map_err(|e|e.to_string())?;
-    let project=Project::load(path)?;
-    let summaries=project.bind_summaries(&bytes,"gba","aapcs",&AAPCS,|at,len| {
-        if !project.admits_code(at,len) {return Err("not admitted".into());}
-        gba_image::rom_bytes(&bytes,at.pc,len as usize)
-    })?;
-    let (&at,bound)=summaries.iter().next().ok_or("missing fixture summary")?;
-    let code=gba_image::rom_bytes(&bytes,at.pc,bound.record.body_len as usize)?;
-    let binary=Gba.lift(Window {address:at,bytes:code})?.function;
-    let ret=Address {context:THUMB,pc:0x0800_ff00};
-    let c=Contract {
-        registers:[(LR,WordInit::Fixed(Bits::from_u64(Width::B32,ret.pc|1))),
-            (SP,WordInit::Fixed(Bits::from_u64(Width::B32,0x0300_7f00)))].into(),
-        preserved:vec![SP],binary_exit:BinaryExit::Indirect(ret),..Contract::default()
-    };
-    let Verification::CraneliftDifferential {cases,seed}=bound.record.verification else {return Err("expected differential fixture evidence".into());};
-    assert!(matches!(differential(&binary,&bound.spec,&c,DifferentialOptions {cases,seed,block_budget:8})?,
-        Verdict::DifferentialPassed {cases:n,..} if n==cases));
-    Ok(())
-}
-
-#[test]
-fn live_project_brief_counts_actual_inline_and_retained_call_sites() -> Result<(), String> {
-    use arch_gba::AAPCS;
-    use ir_analysis::project::{RegisterBinding, ValueConstraint, ValuePrecondition, VerifiedSummary};
-
-    let dir = TestDir::new();
-    let mut rom = vec![0; 0x122];
-    rom[0x100..0x106].copy_from_slice(&[0x00, 0xf0, 0x0e, 0xf8, 0xfe, 0xe7]); // bl helper; b .
-    rom[0x110..0x116].copy_from_slice(&[0x00, 0xf0, 0x06, 0xf8, 0x00, 0x47]); // bl helper; bx r0
-    rom[0x120..].copy_from_slice(&[0x70, 0x47]); // helper: bx lr
-    let spec = include_str!("../../ir-analysis/tests/fixtures/project/facts/specs/fixture.ir");
-    let receipt: VerifiedSummary = serde_json::from_str(include_str!(
-        "../../ir-analysis/tests/fixtures/project/facts/summaries.jsonl"
-    )).map_err(|e| e.to_string())?;
-    // The test callee is exactly bx lr: it preserves all callee-saved
-    // registers without producing any modeled result.
-    let mut contract = receipt.contract;
-    contract.preserved.extend(AAPCS.callee_saved.iter().map(|reg| reg.0));
-    contract.preserved.sort_unstable();
-    contract.preserved.dedup();
-    let receipt = VerifiedSummary::seal(
-        ir_analysis::Pc(1, 0x0800_0120), &rom, &rom[0x120..], receipt.spec, spec,
-        contract, receipt.verification, receipt.footprint, &AAPCS,
-    )?;
-    let manifest = serde_json::json!({
-        "version": 1, "sha1": receipt.image_sha1, "isa": "gba", "abi": "aapcs",
-        "contracts": ["abi-private-locals", "normal"],
-        "code": [{"context": 1, "start": 0x0800_0100, "end": 0x0800_0122}],
-    });
-    fs::create_dir_all(dir.0.join("facts/specs")).map_err(|e| e.to_string())?;
-    let save = |path, text: &str| fs::write(dir.0.join(path), text).map_err(|e| e.to_string());
-    save("manifest.json", &manifest.to_string())?;
-    save("facts/specs/fixture.ir", spec)?;
-    save("facts/summaries.jsonl", &serde_json::to_string(&receipt).map_err(|e| e.to_string())?)?;
-    save("facts/annotations.jsonl", &serde_json::json!({
-        "type": "fn", "address": [1, 0x0800_0120], "name": "fixture_helper",
-    }).to_string())?;
-    let image = dir.0.join("projection.gba");
-    fs::write(&image, &rom).map_err(|e| e.to_string())?;
-    let rom_path = image.to_str().ok_or("non-UTF8 ROM")?;
-    let index = dir.0.join("projection.index");
-    let index_path = index.to_str().ok_or("non-UTF8 index")?;
-    run(&["--rom", rom_path, "--entry", "08000100", "--entry", "08000110", "--thumb",
-        "--project", dir.path(), "--index-all", "--index-out", index_path])?;
-    let base = ["--rom", rom_path, "--entry", "08000100", "--thumb", "--project", dir.path(),
-        "--use-summaries", "--format", "brief", "--index", index_path, "--max-functions"];
-    let brief = |more: &[&str]| String::from_utf8(run(&[&base[..], more].concat())?).map_err(|e| e.to_string());
-    let mixed = brief(&["2", "--entry", "08000110"])?;
-    let target = |text: &str| text.lines().find(|line| line.starts_with("  target 0x8000120/1"))
-        .map(str::to_owned).ok_or_else(|| format!("missing discovery target: {text}"));
-    let description = target(&mixed)?;
-    for evidence in ["\"fixture_helper\" [project]", "body unavailable", "1 inlined", "1 retained"] {
-        assert!(description.contains(evidence), "{description}");
-    }
-    let indexed = "    indexed callee 0x8000120/1";
-    assert!(mixed.lines().any(|line| line.starts_with(indexed)), "{mixed}");
-
-    let fully_inlined = brief(&["1"])?;
-    let description = target(&fully_inlined)?;
-    assert!(description.contains("1 inlined") && description.contains("0 retained"), "{description}");
-    assert!(!fully_inlined.lines().any(|line| line.starts_with(indexed)), "{fully_inlined}");
-
-    let guarded_spec = "fn @fixture(%value: bv32) -> () {\nentry:\n    ret\n}\n";
-    let mut contract = receipt.contract;
-    contract.parameters.push(RegisterBinding { register: 0, width: 32 });
-    contract.preconditions.push(ValuePrecondition { register: 0, width: 32, constraint: ValueConstraint::NonZero });
-    let mut footprint = receipt.footprint;
-    footprint.register_reads.push(0);
-    let guarded = VerifiedSummary::seal(
-        receipt.entry, &rom, &rom[0x120..], receipt.spec, guarded_spec,
-        contract, receipt.verification, footprint, &AAPCS,
-    )?;
-    save("facts/specs/fixture.ir", guarded_spec)?;
-    save("facts/summaries.jsonl", &serde_json::to_string(&guarded).map_err(|e| e.to_string())?)?;
-    let guarded = brief(&["1"])?;
-    let description = target(&guarded)?;
-    for evidence in ["1 inlined", "1 retained", "guard fallback"] {
-        assert!(description.contains(evidence), "{description}");
-    }
-    assert!(guarded.lines().any(|line| line.starts_with(indexed)), "{guarded}");
-
-    // A matched byte receipt no longer describes the selected body once the
-    // project declares a replacement, and an older index is still report-only.
-    let mut manifest = manifest;
-    manifest["contracts"].as_array_mut().ok_or("missing contracts")?.push("declared-callee-contracts".into());
-    save("manifest.json", &manifest.to_string())?;
-    save("facts/contracts.jsonl", &serde_json::json!({
-        "address": receipt.entry, "evidence": "overrides the byte receipt",
-        "reads": [], "writes": [], "memory_reads": "none",
-        "memory_writes": {"ranges": [{"start": 0x0200_3f00, "end": 0x0200_3f01}]},
-    }).to_string())?;
-    let declared = brief(&["2"])?;
-    assert!(declared.contains("declared-contract via callee 0x8000120/ctx1: overrides the byte receipt")
-        && declared.contains("0x2003f00"), "{declared}");
-    assert!(target(&declared)?.contains("0 inlined, 1 retained") && !declared.contains(indexed), "{declared}");
-    Ok(())
-}
-
-#[test]
 fn raw_project_exposes_annotations_not_invented_accesses() -> Result<(),String> {
     let project = concat!(env!("CARGO_MANIFEST_DIR"),"/../ir-analysis/tests/fixtures/project");
     let image = format!("{project}/image.gba");
@@ -2187,9 +1833,9 @@ fn raw_project_exposes_annotations_not_invented_accesses() -> Result<(),String> 
     run(&["--rom",&image,"--project",project,"--index-all","--index-out",path])?;
     let layout=String::from_utf8(run(&["--query-index",path,"--global-struct","02000000"])?)
         .map_err(|e| e.to_string())?;
-    let l3 = rows(&run(&["--rom",&image,"--project",project,"--use-summaries","--format","dossier"])?);
-    assert_eq!(l3[0]["analyzed_ir"], "l3_conditional_projection");
-    assert_eq!(l3[0]["base_ir"], "canonical_discovery_l1");
+    let report = rows(&run(&["--rom",&image,"--project",project,"--format","dossier"])?);
+    assert_eq!(report[0]["analyzed_ir"], "canonical_discovery_l1");
+    assert_eq!(report[0]["l3_projection_contract"], Value::Null);
     for label in ["fixture_state","counter"] {assert!(layout.contains(label),"{layout}");}
     let span=String::from_utf8(run(&["--query-index",path,"--who-touches","02000001..02000004"])?)
         .map_err(|e|e.to_string())?;
@@ -2374,19 +2020,16 @@ fn hardware_project_restricts_both_static_reports_but_not_capture_correlation() 
 }
 
 #[test]
-fn hardware_forwards_matched_index_and_byte_bound_summaries_to_both_views() -> Result<(), String> {
-    use arch_gba::{AAPCS, THUMB};
+fn hardware_forwards_matched_index_to_both_views() -> Result<(), String> {
     use ir_index::Index;
-use ir_analysis::{Pc, project::VerifiedSummary};
 
     let dir = TestDir::new();
     // Both halfwords are bx lr; the first returns and the ELF extent is four bytes.
     let rom = cartridge_fixture_with_callee(&dir.0, [0x70, 0x47, 0x70, 0x47]);
-    let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
     let digest = rom_digest(&rom);
     let trace = dir.0.join("caller.trace");
     // Only the caller is sampled. Neither static report may pull in the
-    // unsampled callee body; indexed facts and the byte-bound receipt are separate.
+    // unsampled callee body; indexed facts are descriptive only.
     let regs = "0 0 0 0 0 0 0 0 0 0 0 0 0";
     fs::write(&trace, format!("\
 mgba-trace 1 gba-le\n\
@@ -2424,48 +2067,6 @@ end\n")).map_err(|e| e.to_string())?;
         let error = inspect::run_to(brief_args.iter().copied().map(str::to_owned), &mut out)
             .expect_err("mismatched hardware index was accepted");
         assert!(out.is_empty() && error.contains(field), "{field}: {error}");
-    }
-
-    let spec = include_str!("../../ir-analysis/tests/fixtures/project/facts/specs/fixture.ir");
-    let template: VerifiedSummary = serde_json::from_str(include_str!(
-        "../../ir-analysis/tests/fixtures/project/facts/summaries.jsonl"
-    )).map_err(|e| e.to_string())?;
-    let mut contract = template.contract.clone();
-    contract.preserved.extend(AAPCS.callee_saved.iter().map(|reg| reg.0));
-    contract.preserved.sort_unstable();
-    contract.preserved.dedup();
-    let seal = |bytes| VerifiedSummary::seal(Pc(THUMB.0, u64::from(LOAD)), &rom, bytes, template.spec.clone(), spec,
-        contract.clone(), template.verification.clone(), template.footprint.clone(), &AAPCS)?
-        .with_executable_map(fingerprint.clone());
-    let manifest = serde_json::json!({
-        "version": 1, "sha1": digest, "isa": "gba", "abi": "aapcs",
-        "contracts": ["abi-private-locals", "normal"],
-        "code": [{"context": THUMB.0, "start": ROOT, "end": LOAD + 4}],
-    });
-    fs::create_dir_all(dir.0.join("facts/specs")).map_err(|e| e.to_string())?;
-    let save = |path, text: &str| fs::write(dir.0.join(path), text).map_err(|e| e.to_string());
-    save("manifest.json", &manifest.to_string())?;
-    save("facts/specs/fixture.ir", spec)?;
-    let save_receipt = |receipt: &VerifiedSummary| {
-        save("facts/summaries.jsonl", &serde_json::to_string(receipt).map_err(|e| e.to_string())?)
-    };
-    let receipt = seal(&rom[0x10c..])?;
-    save_receipt(&receipt)?;
-    let project_args = [hardware.as_slice(), &["--project", dir.path(), "--use-summaries", "--format", "dossier"]].concat();
-    let dossier = rows(&run(&project_args)?);
-    let headers: Vec<_> = dossier.iter().filter(|record| record["kind"] == "header").collect();
-    assert_eq!(headers.len(), 2);
-    for (header, aligned) in headers.into_iter().zip([false, true]) {
-        assert_eq!(header["contracts"]["aligned_dynamic_loads_assumed"], aligned);
-        assert_eq!(header["discovery_counts"]["functions"], 1);
-        assert_eq!(header["analyzed_ir"], "l3_conditional_projection");
-        assert_eq!(header["l3_callees"][0]["receipt"]["body_sha1"], receipt.body_sha1);
-        assert!(header["l3_projection_contract"].is_string());
-    }
-    for (wrong_body, diagnostic) in [(&rom[0x100..0x104], "summary target SHA-1 mismatch"),
-        (&rom[0x10c..0x10e], "summary extent does not match executable ELF function")] {
-        save_receipt(&seal(wrong_body)?)?;
-        assert!(run(&project_args).expect_err("invalid summary project").contains(diagnostic), "{diagnostic}");
     }
     Ok(())
 }
@@ -2605,29 +2206,21 @@ fn check_solver_calls_are_shared_with_indirect_discovery() -> Result<(), Box<dyn
 }
 
 #[test]
-fn bound_cartridge_reports_use_proved_receipts_and_neutral_identity() -> Result<(), Box<dyn std::error::Error>> {
+fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Result<(), Box<dyn std::error::Error>> {
     use std::{io::Write, process::Stdio};
-    use arch_gba::AAPCS;
-    use ir_analysis::project::{RegisterBinding, SummaryBus, SummaryContract, SummaryFootprint, SummaryStack, Verification, VerifiedSummary};
     use serde_json::json;
 
     let dir = TestDir::new();
     let rom = cartridge_fixture_with_callee(&dir.0, [0x05, 0x20, 0x70, 0x47]); // movs r0,#5; bx lr
-    let fingerprint = cartridge_fixture_fingerprint(&dir.0, &rom)?;
     let spec = "fn @constant() -> bv32 { entry: ret 5:bv32 }";
-    let receipt = VerifiedSummary::seal(ir_analysis::Pc(1, u64::from(LOAD)), &rom, &rom[0x10c..0x110],
-        "specs/constant.ir".into(), spec, SummaryContract {
-            domain: "constant result".into(), test_domain: "fixture".into(), parameters: vec![],
-            results: vec![RegisterBinding { register: 0, width: 32 }],
-            preserved: AAPCS.callee_saved.iter().map(|reg| reg.0).collect(),
-            clobbers: vec![16, 17], preconditions: vec![], stack: SummaryStack::None, bus: SummaryBus::Gba,
-        }, Verification::ExactSmtUnsat,
-        SummaryFootprint { register_writes: vec![0, 16, 17], ..Default::default() }, &AAPCS)?
-        .with_executable_map(fingerprint.clone())?;
-    fs::create_dir_all(dir.0.join("facts/specs"))?;
-    fs::write(dir.0.join("manifest.json"), json!({"version":1,"sha1":receipt.image_sha1,"isa":"gba","abi":"aapcs"}).to_string())?;
-    fs::write(dir.0.join("facts/specs/constant.ir"), spec)?;
-    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_string(&receipt)?)?;
+    export_helper(&dir,spec,None,false)?;
+    let mut manifest = json!({"version":1,"sha1":rom_digest(&rom),"isa":"gba","abi":"aapcs",
+        "receipt_package":{"format":"custom-ir-receipts-v3","path":"proof"}});
+    let file = dir.0.join("manifest.json");
+    fs::write(&file,manifest.to_string())?;
+    let why = || custom_ir(&["why","--real",dir.path(),"--symbol","arbitrary_root","--project",dir.path(),"--l3-projection","--format","json"]);
+    let report: Value = serde_json::from_slice(&why()?)?;
+    assert_eq!(report["observations"][0]["receipt"]["trust"],"Closed","{report}");
     let base = ["--real", dir.path(), "--symbol", "odd_load", "--project", dir.path()];
     let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["mcp","--real",dir.path(),"--project",dir.path()])
@@ -2654,47 +2247,17 @@ fn bound_cartridge_reports_use_proved_receipts_and_neutral_identity() -> Result<
         let result = &records[i]["result"];
         let payload: Value = serde_json::from_str(result["content"][0]["text"].as_str().ok_or("tool text")?)?;
         let output = payload["output"].as_str().ok_or("tool output")?;
-        if i < 2 {
-            assert_eq!(result["isError"], false, "{output}");
-            assert_eq!(output.as_bytes(), run(&[&base[..], flags].concat())?);
-            assert!(output.contains("proved-receipt") || output.contains("\"proved_receipt\":"), "{output}");
-            if i == 1 {
-                let report: Value = serde_json::from_str(output)?;
-                assert_eq!(report["module"], "GBA cartridge ELF");
-                assert!(report["functions"][0]["proved_receipt"].is_string(), "{report}");
-                assert!(!output.to_ascii_lowercase().contains("emerald"), "{output}");
-            }
-        } else {
-            let failure = run(&[&base[..], flags].concat()).expect_err("receipt is not a lifted body");
-            assert_eq!(result["isError"], true, "{output}");
-            assert!(output.contains("receipt replacement") && failure.contains(output), "{failure}: {output}");
+        assert_eq!(result["isError"], false, "{output}");
+        assert_eq!(output.as_bytes(), run(&[&base[..], flags].concat())?);
+        if i == 1 {
+            let report: Value = serde_json::from_str(output)?;
+            assert_eq!(report["module"], "GBA cartridge ELF");
+            assert_eq!(report["functions"][0]["proved_receipt"], Value::Null);
+            assert!(!output.to_ascii_lowercase().contains("emerald"), "{output}");
         }
     }
-    let mut footprint = receipt.footprint;
-    footprint.memory_writes.push(ir_analysis::project::ByteRange { start: 0x0200_0000, end: 0x0200_0004 });
-    let receipt = VerifiedSummary::seal(ir_analysis::Pc(1, u64::from(LOAD)), &rom, &rom[0x10c..0x110],
-        "specs/constant.ir".into(), spec, receipt.contract, Verification::ExactSmtUnsat, footprint, &AAPCS)?
-        .with_executable_map(fingerprint)?;
-    fs::write(dir.0.join("facts/summaries.jsonl"), serde_json::to_string(&receipt)?)?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["mcp","--real",dir.path(),"--project",dir.path()])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    {
-        let mut input = child.stdin.take().ok_or("MCP stdin")?;
-        for (i, (name, args)) in [
-            ("check_reach", json!({"target":"odd_load","query":"bb0"})),
-            ("export_ir", json!({"target":"odd_load"})),
-        ].into_iter().enumerate() {
-            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":i,"method":"tools/call",
-                "params":{"name":name,"arguments":args}}))?;
-        }
-    }
-    let result = child.wait_with_output()?;
-    assert!(result.status.success(), "{result:?}");
-    let records = rows(&result.stdout);
-    assert_eq!(records[0]["result"]["isError"], false, "{}", records[0]);
-    assert_eq!(records[1]["result"]["isError"], true, "{}", records[1]);
-    let failure = records[1]["result"]["content"][0]["text"].as_str().ok_or("inspection error")?;
-    assert!(failure.contains("nonprivate memory or observable effects"), "{failure}");
+    manifest["code"] = json!([{"context":1,"start":ROOT,"end":ROOT+8}]);
+    fs::write(&file,manifest.to_string())?;
+    assert!(why().expect_err("callee outside project code").contains("MappingMismatch"));
     Ok(())
 }

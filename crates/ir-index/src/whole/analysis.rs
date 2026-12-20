@@ -197,12 +197,11 @@ impl Context<'_, '_, '_, '_> {
         let AttemptContext { schemes, footprint_variants, reloader, peaks, cache, needed, numeric_safe } = *context;
         let abi = guarded.abi;
         let numeric_image = guarded.image;
-        let BuildOptions { frame_contract, private_stack_values, max_region_nodes, declared, proved,
-            proved_return_bounds, declared_allocators, delegation, elf_imports, guard_dispatch, leaf_vtables, layout_loader, ..
+        let BuildOptions { frame_contract, private_stack_values, max_region_nodes, declared,
+            declared_allocators, delegation, elf_imports, guard_dispatch, leaf_vtables, layout_loader, ..
         } = options;
         let max_region_nodes = max_region_nodes.unwrap_or(MAX_REGION_NODES);
         let is_declared = |entry| declared.is_some_and(|bodies| bodies.contains_key(&entry));
-        let is_proved = |entry| !is_declared(entry) && proved.is_some_and(|bodies| bodies.contains_key(&entry));
         let code_value = |value| abi.code_pointer.decode(value).is_some_and(known_entry);
         let Attempt {
             catalog, imports, exports, effect_exports, footprint_exports, profile, shared, specialization,
@@ -210,7 +209,7 @@ impl Context<'_, '_, '_, '_> {
         } = st;
         let code_facts = ir_analysis::extract::CodeFacts {
             value: &code_value, dead, declared_body: &is_declared, depends_on_declarations,
-            return_bounds: proved_return_bounds, bounded_returns: Some(bounded_returns),
+            bounded_returns: Some(bounded_returns),
         };
         let reloaded;
         let resident = match resident {
@@ -276,7 +275,6 @@ impl Context<'_, '_, '_, '_> {
                     let a = addresses[i];
                     catalog[i].dead.iter().map(move |&b| (a, b))
                 }).collect(),
-                proved_receipts: members.iter().map(|&i| addresses[i]).filter(|a| is_proved(*a)).collect(),
                 allocators: fs.keys().filter(|a| is_declared(**a)).filter_map(|&a| {
                     Some((a, *declared_allocators?.get(&a)?))
                 }).collect(),
@@ -371,7 +369,7 @@ impl Context<'_, '_, '_, '_> {
                     }).collect();
                     // Site facts survive the SCC cache before the whole-image
                     // join supplies targets. Never propagate these into caller joins.
-                    if numeric_safe && !effect.linked && !is_declared(a) && !is_proved(a) {
+                    if numeric_safe && !effect.linked && !is_declared(a) {
                         for (i, body) in fs[&a].blocks.iter().enumerate() {
                             if !matches!(body.term, Term::Call { .. }) { continue; }
                             let block = BlockId(i as u32);
@@ -385,7 +383,7 @@ impl Context<'_, '_, '_, '_> {
                             if !args.is_empty() { summary.call_facts.computed.push((block.0, args)); }
                         }
                     }
-                    if collect_data_refs && !is_declared(a) && !is_proved(a) {
+                    if collect_data_refs && !is_declared(a) {
                         let mut accessed: Vec<_> = summary.accesses.iter()
                             .filter_map(|access| Some((access.direct_addr()?, access.source))).collect();
                         accessed.sort_unstable();

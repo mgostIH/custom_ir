@@ -282,7 +282,6 @@ pub struct Discovery {
     edges: BTreeSet<DiscoveredEdge>,
     /// Entries admitted as a declared body, never decoded.
     declared: BTreeSet<Address>,
-    proved_receipts: BTreeSet<Address>,
 }
 
 impl Discovery {
@@ -327,20 +326,6 @@ impl Discovery {
     /// in place of what the image holds there.
     pub fn is_declared(&self, entry: Address) -> bool {
         self.declared.contains(&entry)
-    }
-
-    /// Mark already admitted replacements originating from exact proof receipts.
-    /// An entry not replaced in this discovery is unchanged.
-    pub fn mark_proved_receipts(&mut self, entries: impl IntoIterator<Item = Address>) {
-        for entry in entries {
-            if self.declared.remove(&entry) {
-                self.proved_receipts.insert(entry);
-            }
-        }
-    }
-
-    pub fn is_proved_receipt(&self, entry: Address) -> bool {
-        self.proved_receipts.contains(&entry)
     }
 }
 

@@ -29,20 +29,17 @@ pub(super) fn write(
         let declared_bodies: Vec<_> = input.declared_dependencies(function, effects).map(|(entry, evidence)| {
             json!({"entry": address(entry), "evidence": evidence})
         }).collect();
-        let proved_receipts: Vec<_> = input.proved_receipt_dependencies(function, effects).map(|(entry, digest)| {
-            json!({"entry": address(entry), "sha1": digest})
-        }).collect();
         write_row(out, &json!({
             "kind": "function",
             "function": address(function),
             "name": project_name.or_else(|| input.supplements.names.and_then(|names| names.get(&function)).map(String::as_str)),
-            "analyzed_ir": super::analyzed_ir(input),
+            "analyzed_ir": input.view.name(),
             "declared_contract": !declared_bodies.is_empty(),
             "declared_here": input.discovery.is_declared(function),
             "declared_bodies": declared_bodies,
-            "proved_receipt": !proved_receipts.is_empty(),
-            "proved_receipt_here": input.discovery.is_proved_receipt(function),
-            "proved_receipts": proved_receipts,
+            "proved_receipt": false,
+            "proved_receipt_here": false,
+            "proved_receipts": [],
             "blocks": body.blocks.len(),
             "signature": signature.map(|signature| present_signature(layout, signature)),
             "l1_ops": {

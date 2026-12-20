@@ -192,12 +192,9 @@ pub(super) fn analyze_metered(
     let n = f.blocks.len();
     let mut remainder_calls = Vec::new();
     let ended = (0..n).map(|block| {
-        let [body, guarded] = assumptions.returned_at(f, block);
-        let has_claims = |summary: &&super::ReturnValues| !summary.remainders.is_empty();
-        let body_claims = body.filter(has_claims);
-        let guarded_claims = guarded.filter(has_claims);
-        if body_claims.is_some() || guarded_claims.is_some() {
-            remainder_calls.push((block, body_claims, guarded_claims));
+        let body = assumptions.returned_at(f, block);
+        if let Some(summary) = body.filter(|summary| !summary.remainders.is_empty()) {
+            remainder_calls.push((block, summary));
         }
         body.is_some_and(super::ReturnValues::never)
     }).collect();
@@ -289,22 +286,12 @@ pub(super) fn analyze_metered(
             state.relations.clear();
         }
     }
-    for (block, body, guarded) in remainder_calls {
+    for (block, body) in remainder_calls {
         if analysis.ended[block] { continue; }
         let Some(state) = analysis.exits[block].as_ref() else { continue };
         let begin = analysis.remainder_uses.len();
-        // The wire records at most one claim per result. Prefer a discharged
-        // guarded claim so its receipt dependency cannot be lost.
-        for claim in guarded.into_iter().flat_map(|summary| summary.remainder_claims()) {
+        for claim in body.remainder_claims() {
             if let Some((_, divisor_value)) = analysis.remainder_at_call(state, claim) {
-                analysis.remainder_uses.push(RemainderUse { block: BlockId(block as u32), divisor_value, claim: claim.clone() });
-            }
-        }
-        let guarded_end = analysis.remainder_uses.len();
-        for claim in body.into_iter().flat_map(|summary| summary.remainder_claims()) {
-            if !analysis.remainder_uses[begin..guarded_end].iter().any(|site| site.claim.register == claim.register)
-                && let Some((_, divisor_value)) = analysis.remainder_at_call(state, claim)
-            {
                 analysis.remainder_uses.push(RemainderUse { block: BlockId(block as u32), divisor_value, claim: claim.clone() });
             }
         }

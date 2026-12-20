@@ -9,6 +9,21 @@ use std::sync::Arc;
 pub(crate) struct Session<'a> {
     plan: Arc<Plan>,
     raw: Option<&'a [u8]>,
+    project: Option<&'a Project>,
+}
+
+// A v1 reference may narrow, never enlarge, the original executable mapping.
+fn admit_program(program: Program, project: Option<&Project>) -> Result<Program, Refusal> {
+    if let Some(project) = project {
+        let ir_analysis::receipt::Origin::Machine(body) = program.origin() else { return Err(Refusal::BodyMismatch) };
+        if project.contracts.contains_key(&body.entry) {
+            return Err(Refusal::Invalid("a declared body shadows this receipt subject".into()));
+        }
+        if !project.manifest.code.is_empty() && body.extents.iter().any(|e| !project.admits_code(e.start, e.bytes.get())) {
+            return Err(Refusal::MappingMismatch);
+        }
+    }
+    Ok(program)
 }
 
 fn program(image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&[u8]>, entry: Address, mxcsr: bool) -> Result<Program,Refusal> {
@@ -44,13 +59,17 @@ fn program(image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&[u8
 }
 
 impl<'a> Session<'a> {
-    pub(crate) fn load(dir: &Path, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&'a [u8]>) -> Result<Self,Refusal> {
-        let plan = receipt::session(dir, |entry| program(image,cart,raw,entry,false))?;
-        Ok(Self { plan: Arc::new(plan), raw })
+    pub(crate) fn load(dir: &Path, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&'a [u8]>,
+        project: Option<&'a Project>) -> Result<Self,Refusal> {
+        if project.is_some_and(|p| p.manifest.frame_contract() == Some(FrameContract::StrictFlatMemory)) {
+            return Err(Refusal::Invalid("checked guest applications require the ABI-private frame contract".into()));
+        }
+        let plan = receipt::session(dir, |entry| admit_program(program(image,cart,raw,entry,false)?, project))?;
+        Ok(Self { plan: Arc::new(plan), raw, project })
     }
 
     pub(crate) fn ram(&self, image: &Image, entry: Address) -> Result<(receipt::RamPlan,Value),Refusal> {
-        let root = program(image,None,self.raw,entry,false)?;
+        let root = admit_program(program(image,None,self.raw,entry,false)?, self.project)?;
         let calls = self.plan.ram_calls(&root)?;
         if calls.decisions().next().is_none() { return Err(Refusal::UnresolvedTarget); }
         let applications = calls.decisions().map(|d| {
@@ -64,7 +83,7 @@ impl<'a> Session<'a> {
 
     pub(super) fn bind(&self, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, subject: &mut Subject<'_, '_>, mxcsr: bool, aligned: bool) -> Result<(),Refusal> {
         let entry = subject.entry.ok_or(Refusal::BodyMismatch)?;
-        let root = program(image,cart,self.raw,entry,mxcsr)?;
+        let root = admit_program(program(image,cart,self.raw,entry,mxcsr)?, self.project)?;
         let body = root.machine_body().ok_or(Refusal::BodyMismatch)?;
         let abi = match root.machine() {
             MachineKind::GbaAapcs => &AAPCS,

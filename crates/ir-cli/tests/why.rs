@@ -162,9 +162,9 @@ fn why_reports_the_checked_v3_binding_and_keeps_declarations_separate() {
     fs::write(old.join("manifest.json"), json!({"version":1,"isa":"gba","abi":"aapcs","sha1":digest}).to_string()).expect("manifest");
     let project=old;
     let args = ["--real", "--checkout", path(&scratch.0), "--symbol", "caller", "--project", path(&project)];
-    let live = cli(&[&["inspect"][..], args.as_slice(), &["--use-summaries", "--format", "dossier"]].concat());
+    let live = cli(&[&["inspect"][..], args.as_slice(), &["--format", "dossier"]].concat());
     let header: Value = serde_json::from_slice(live.split(|&byte| byte == b'\n').next().expect("header")).expect("dossier header");
-    let live = &header["l3_auxiliary_inputs"];
+    assert_eq!(header["l3_auxiliary_inputs"], Value::Null);
     let report = why(&[args.as_slice(), &["--kind", "l3-projection"]].concat());
     let source = report["observations"][0]["pc"].as_str().expect("live observation PC");
     let at = u64::from_str_radix(source.strip_prefix("0x").expect("hex prefix"), 16).expect("source PC");
@@ -176,19 +176,14 @@ fn why_reports_the_checked_v3_binding_and_keeps_declarations_separate() {
     assert_eq!(tagged["observations"][0]["pc"], source);
     let projections = report["projections"].as_array().expect("projections");
     let strict = projections.iter().find(|row| row["projection"] == "no_private_stack").expect("strict projection");
-    assert_eq!(strict["support"]["scanned"], 0, "{report}");
-    let private = &projections.iter().find(|row| row["projection"] == "abi_private").expect("private projection")["support"];
-    assert_eq!(private["scanned"], 0, "no v3 plan or declared bodies: {report}");
-    assert_eq!(private["scanned"], live["scanned"]);
-    assert_eq!(private["diagnostic"], live["diagnostic"]);
-    for key in ["max_functions", "max_blocks_per_function", "max_indirect_targets"] {
-        assert_eq!(private["limits"][key], live[key], "{key}");
+    let private = projections.iter().find(|row| row["projection"] == "abi_private").expect("private projection");
+    for projection in [strict, private] {
+        let support = &projection["support"];
+        assert!(support["scanned"].as_u64().is_some_and(|count| count > 0), "{report}");
+        assert!(support["diagnostic"].is_null(), "{report}");
+        assert!(support["direct"][0]["register_ids"].is_array(), "{report}");
+        assert!(support["limits"]["max_functions"].is_number(), "{report}");
     }
-    let reg_sets = |value: &Value, key: &str| value.as_array().expect("support sets").iter()
-        .map(|row| row[key].clone()).collect::<Vec<_>>();
-    let actual = reg_sets(&private["direct"], "register_ids");
-    assert!(actual.is_empty(), "{report}");
-    assert_eq!(actual, reg_sets(&live["read_sets"], "regs"));
     use ir_analysis::project::contracts::{CalleeContract, DeclaredMemory, DECLARED_CALLEE_CONTRACTS};
     let manifest = project.join("manifest.json");
     let mut settings: Value = serde_json::from_slice(&fs::read(&manifest).expect("manifest")).expect("project settings");
@@ -200,15 +195,15 @@ fn why_reports_the_checked_v3_binding_and_keeps_declarations_separate() {
         reads: vec![], writes: vec![0], must_write: vec![], memory_reads: DeclaredMemory::Unknown,
         memory_writes: DeclaredMemory::Unknown, returns: vec![], noreturn: false, allocator: None,
     }).expect("declaration")).expect("write declaration");
-    let live = cli(&[&["inspect"][..], args.as_slice(), &["--use-summaries", "--format", "dossier"]].concat());
+    let live = cli(&[&["inspect"][..], args.as_slice(), &["--format", "dossier"]].concat());
     let header: Value = serde_json::from_slice(live.split(|&byte| byte == b'\n').next().expect("header")).expect("dossier header");
     let report = why(&[args.as_slice(), &["--kind", "l3-projection"]].concat());
     let rows = report["observations"].as_array().expect("calls");
     let helper_calls: Vec<_> = rows.iter().filter(|row| row["callee"] == "helper").collect();
     assert_eq!(helper_calls.len(), 2, "{report}");
     assert!(helper_calls.iter().all(|row| row["decision"] == "refused" && row["receipt"].is_null()), "{report}");
-    let native = header["l3_callees"].as_array().expect("native L3 callees");
-    assert!(native.iter().all(|row| row["receipt"].is_null()), "{header}");
+    assert_eq!(header["l3_callees"], Value::Null);
+    assert!(helper_calls.iter().all(|row| row["continuation_observation"]["register_ids"].is_array()), "{report}");
 }
 
 #[test]

@@ -152,9 +152,8 @@ pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_
     let ToolContext { active, bound, project, overlay, trace, out, spec, .. } = context;
     let (target, options) = inspect_options(kind, arguments)?;
     Ok(spec.target(bound.map(|bound| bound.image)).map_err(str::to_owned).and_then(|image| {
-        let proved = project.map(|(_, proved)| proved.as_ref()).transpose().map_err(Clone::clone)?;
         let mut resources = inspection::Resources {
-            index: None, project: project.map(|(project, _)| *project), proved,
+            index: None, project: *project,
             overlay: overlay.value.as_ref(), trace: *trace,
         };
         let mut session = None;

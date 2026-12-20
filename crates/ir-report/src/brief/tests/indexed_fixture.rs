@@ -532,7 +532,7 @@ fn check_call_attachments(fallthrough: bool, veneer_offset: u64) -> TestResult {
     }], ..Default::default() };
     let index = CalleeIndex::from_snapshot(&index, &sha1, "gba", "aapcs")?;
     for view in [IrView::Canonical, IrView::FactGuided] {
-        let prepared = ir_analysis::view::prepare_module(&discovery, &AAPCS, FrameContract::AbiPrivateLocals, view, None, Default::default())?;
+        let prepared = ir_analysis::view::prepare_module(&discovery, &AAPCS, FrameContract::AbiPrivateLocals, view)?;
         if view == IrView::FactGuided {
             assert!(prepared.functions[&ENTRY].blocks.iter().any(|b| destination(&b.term) == Some(at(0x40))));
         }

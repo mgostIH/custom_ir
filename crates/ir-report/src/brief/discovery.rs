@@ -57,9 +57,6 @@ struct Target<'a> {
     sites: BTreeMap<(Address, Address), Vec<Evidence<'a>>>,
     direct: bool,
     entry_requested: bool,
-    inlined: usize,
-    retained: usize,
-    guarded: usize,
 }
 
 impl<'a> Target<'a> {
@@ -111,21 +108,6 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             target.record(diag.function, diag.source, Evidence::Diagnostic(&diag.kind));
         }
     }
-    if let Some(log) = input.supplements.summary {
-        // Discovery describes the canonical guest. Only decisions from the live
-        // projection can say whether its call sites are inlined or retained.
-        for (_, site) in &log.applied {
-            if let Some(target) = targets.get_mut(&site.callee) {
-                target.inlined += 1;
-                target.guarded += usize::from(site.guarded);
-            }
-        }
-        for (_, site) in &log.retained {
-            if let Some(target) = site.callee.and_then(|callee| targets.get_mut(&callee)) {
-                target.retained += 1;
-            }
-        }
-    }
     if targets.is_empty() && diagnostics.is_empty() { return Ok(()); }
 
     writeln!(out, "\nDiscovery (observed = individual witnesses; exhaustiveness applies only to the resolver round; \
@@ -135,14 +117,6 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         write!(out, "  target ")?;
         named(out, input, address)?;
         if unavailable { write!(out, " (body unavailable)")?; }
-        if target.inlined != 0 || target.retained != 0 {
-            write!(out, " (L3: {} inlined, {} retained", target.inlined, target.retained)?;
-            if target.guarded != 0 {
-                let suffix = if target.guarded == 1 { "" } else { "s" };
-                write!(out, ", including {} guard fallback{suffix}", target.guarded)?;
-            }
-            write!(out, ")")?;
-        }
         write!(out, ": ")?;
         // Render coincident call/diagnostic witnesses together, but retain
         // different evidence at different sites, including non-call transfers.
@@ -162,7 +136,7 @@ pub(super) fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             Ok(())
         })?;
         writeln!(out)?;
-        if unavailable && target.direct && (target.inlined == 0 || target.retained != 0) {
+        if unavailable && target.direct {
             indexed::write_target(out, input, address)?;
         }
     }

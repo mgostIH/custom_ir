@@ -89,8 +89,10 @@ pub(crate) fn write_brief(
     let manifest = &project.manifest;
     writeln!(out, "\nProject {} / {} SHA-1 {}; declared contracts={:?}; rule packs={:?}",
         manifest.isa, manifest.abi, manifest.sha1, manifest.contracts, manifest.rule_packs)?;
-    writeln!(out, "  {} code ranges, {} memory ranges; {} summary specifications (verification not replayed)",
-        manifest.code.len(), manifest.memory.len(), project.summaries.len())?;
+    writeln!(out, "  {} code ranges, {} memory ranges", manifest.code.len(), manifest.memory.len())?;
+    if project.receipt_package.is_some() {
+        writeln!(out, "  v3 receipt package referenced (not used by inspection)")?;
+    }
     let shown = |address: &Address| related.is_none_or(|related| related.contains(address));
     let mut elsewhere = [0usize; 3];
     for (&entry, name) in &project.entries {
@@ -171,8 +173,8 @@ pub(crate) fn write_dossier(out: &mut impl Write, project: &Project, globals: &G
             "direction": ann.direction, "conflicts": evidence,
         }))?;
     }
-    for summary in &project.summaries {
-        write_row(out, &json!({"kind": "project_summary", "verified": false, "metadata": summary}))?;
+    if let Some(package) = &project.manifest.receipt_package {
+        write_row(out, &json!({"kind": "project_receipt_package", "verified": false, "reference": package}))?;
     }
     Ok(())
 }

@@ -84,8 +84,6 @@ pub struct Signature {
 pub struct CallInfo {
     pub target: Option<Address>,
     pub signature: Signature,
-    /// Matched stateful L3 contract, or the reason this site kept the unknown-callee boundary.
-    pub stateful: Option<l3::StatefulCall>,
     /// Mode bit established by the actual architectural link write at this site.
     pub return_token_bit: Option<bool>,
     /// Proved displacement of SP between this call and its continuation.

@@ -45,10 +45,8 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
             "assume_aligned_loads":input.supplements.assume_aligned_loads,
             "assume_default_mxcsr":input.supplements.assume_default_mxcsr == ir_index::MxcsrAssumption::DefaultControlsAtOpSites,
             "declared":input.supplements.declared_contracts,
-            "proved_receipt":input.supplements.proved_receipt_contracts,
-            "summary_projection":input.supplements.summary.map(|log|json!({
-                "contract":log.contract(), "scalar_applications":log.applied.len()
-            })),
+            "proved_receipt":[],
+            "summary_projection":null,
         },
     });
     if let Some(premises) = specialization {
@@ -91,13 +89,13 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
         let indexed = input.supplements.index.and_then(|index| index.summary(entry));
         let indexed_sites = indexed.and_then(|row| row.indirect_sites.as_ref());
         // Indexed block IDs belong to the snapshot's discovery, not this view.
-        let machine_body = !input.discovery.is_declared(entry) && !input.discovery.is_proved_receipt(entry);
+        let machine_body = !input.discovery.is_declared(entry);
         let mut sites_by_source: Vec<_> = indexed_sites.filter(|_| machine_body).into_iter().flatten().enumerate()
             .filter_map(|(n, site)| Some((site.source?, n, site))).collect();
         sites_by_source.sort_unstable_by_key(|&(pc, n, _)| (pc, n));
         let jumps = input.discovery.indirect_jumps(entry);
         let folded = input.discovery.folded_computed_calls(entry);
-        let canonical_sites = input.view == IrView::Canonical && input.supplements.summary.is_none();
+        let canonical_sites = input.view == IrView::Canonical;
         // Discovery retains the original sites even when a switch became
         // branches or a register call folded to an immediate.
         let jump_sites: BTreeSet<_> = jumps.iter().map(|jump| (jump.window, jump.site)).collect();
@@ -156,7 +154,7 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
             "parameters":f.params.iter().map(|p|binding(p, None)).collect::<Vec<_>>(),
             "return_width_bits":f.returns.iter().map(|w|w.bits()).collect::<Vec<_>>(),
             "declared_contract":input.supplements.declared_evidence(input.discovery, entry),
-            "proved_receipt":input.supplements.proved_receipt_evidence(input.discovery, entry),
+            "proved_receipt":null,
             "live_indirect_edges":live_indirect_edges,
             "live_indirect_jumps":jumps.iter().map(|jump|json!({
                 "source":jump.source.map(address),"window":address(jump.window),"window_site":jump.site,

@@ -19,7 +19,7 @@ mod index;
 pub(crate) mod l3_audit;
 pub(crate) mod options;
 mod real;
-pub(crate) use real::{cartridge_admission, cartridge_map, check_cartridge_executable_map};
+pub(crate) use real::{cartridge_admission, cartridge_map};
 mod report;
 mod rom;
 pub(crate) mod slice_view;
@@ -119,10 +119,6 @@ impl<'a> Inspection<'a> {
     fn project(self, options: &'a Options) -> Option<&'a Project> {
         self.resources.and_then(|r| r.project).or(options.project.as_ref())
     }
-
-    fn proved(self, options: &'a Options) -> &'a ir_analysis::project::ProvedBodies {
-        self.resources.and_then(|r| r.proved).unwrap_or(&options.proved)
-    }
 }
 
 fn load_index(options: &Options, target: Target, digest: Option<&str>) -> Result<Option<CalleeIndex>, String> {
@@ -140,31 +136,19 @@ struct Declarations {
     bodies: BTreeMap<Address, Function>,
     contracts: Vec<String>,
     identities: Vec<ir_index::EntryIdentity>,
-    proved_contracts: Vec<String>,
 }
 
 impl Declarations {
-    fn new(project: Option<&Project>, abi: &Abi<'_>, target: Target, proved: &ir_analysis::project::ProvedBodies) -> Result<Self, String> {
+    fn new(project: Option<&Project>, abi: &Abi<'_>, target: Target) -> Result<Self, String> {
         let mut contracts = Vec::new();
-        let mut bodies = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
+        let bodies = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
         if !bodies.is_empty() {
-            // Live substitution still uses the scalar L3 boundary, which cannot
-            // model a machine return that advances the stack pointer.
+            // Declarations use IR returns and cannot model a machine stack pop.
             ir_analysis::frame::bare_return(abi).map_err(|error| format!("declared bodies: {error}"))?;
         }
         let identities = ir_index::driver::declaration_identities(&bodies, &ir_index::driver::declared_allocators(project));
-        for (&entry, body) in &proved.bodies {
-            bodies.entry(entry).or_insert_with(|| body.clone());
-        }
-        let mut proved_contracts = Vec::new();
-        ir_index::driver::proved_receipt_contracts(proved, &mut proved_contracts);
-        Ok(Self { bodies, contracts, identities, proved_contracts })
+        Ok(Self { bodies, contracts, identities })
     }
-}
-
-/// Byte-bound receipts do not describe the body used at a declared entry.
-pub(crate) fn keep_unshadowed_summaries(project: &mut Project) {
-    project.summaries.retain(|summary| !project.contracts.contains_key(&summary.entry.into()));
 }
 
 fn inspect(
@@ -234,9 +218,8 @@ fn inspect_static_with_audit(
         tails_enabled = slice_view::generic_reason(slice_view::non_ram(project, matches!(target, Target::Gba)),
             frame, query.memory()).is_none();
     }
-    let proved = module.proved(options);
     let declared = options.declared.get_or_init(|| Declarations::new(
-        project.filter(|_| options.export_ir.is_none()), abi, target, proved))
+        project.filter(|_| options.export_ir.is_none()), abi, target))
         .as_ref().map_err(Clone::clone)?;
     let indexed_roots = options.root_only && module.index.is_some() || options.directional_or_specialized();
     let limits = root_limits(options.limits, roots, indexed_roots);
@@ -269,7 +252,6 @@ fn inspect_static_with_audit(
         discover_scoped(roots, abi, image.readonly, limits, &mut discover_decode, resolver, tails)?
     };
     discovered.diagnostics.retain(|d| !lift.status_guard(d));
-    discovered.mark_proved_receipts(proved.bodies.keys().copied());
     report_discovery(out, options, module, &discovered, declared, decode, aligned)
 }
 
@@ -349,8 +331,8 @@ fn report_discovery(
                 selected = ir_analysis::view::prepare(function, source, abi, frame, view)?;
                 (&selected.0, &selected.1)
             };
-            if discovered.is_declared(entry) || discovered.is_proved_receipt(entry) {
-                return Err("directional slicing requires a lifted L1 body, not a declared or receipt replacement".into());
+            if discovered.is_declared(entry) {
+                return Err("directional slicing requires a lifted L1 body, not a declared replacement".into());
             }
             return slice_view::run(slice_view::Body {
                 entry, name: names.get(&entry).unwrap_or(&function.name), function, source, discovery: discovered,
@@ -397,26 +379,16 @@ fn report_discovery(
             strict: options.pseudo_strict, smt_prune: options.smt_prune,
         }, &mut resolve);
     }
-    let bound = options.bound.as_ref();
-    let support = if options.root_only && callee_index.is_some() { Default::default() } else {
-        ir_analysis::view::support_inputs(discovered, abi, frame, bound, |entries, limits|
-            l3_audit::support_discovery(entries, abi, image.readonly, limits, &mut decode, &declared.bodies, project))
-    };
-    let mut prepared = prepare_module(discovered,abi,frame,view,bound,support)?;
+    let mut prepared = prepare_module(discovered, abi, frame, view)?;
     if let Some(path) = &options.export_ir {
         let [root] = roots else { return Err("--export-ir requires exactly one root".into()); };
         return crate::emit::export(path, *root, &prepared);
     }
     let proofs = options.smt_prune.then(|| smt_prune::prepare(&mut prepared, abi, view, frame, image.readonly,
-        options.root_only.then_some(roots), smt_prune::Premises {
-            declared: !declared.contracts.is_empty() || discovered.functions.keys().any(|&entry| discovered.is_declared(entry)),
-            proved_receipts: !declared.proved_contracts.is_empty(),
-            empirical_receipts: project.is_some_and(|project|
-                project.summaries.iter().any(|receipt| !receipt.verification.is_exact())),
-        })).transpose()?;
+        options.root_only.then_some(roots), !declared.contracts.is_empty()
+            || discovered.functions.keys().any(|&entry| discovered.is_declared(entry)))).transpose()?;
     let supplements = Supplements { names: Some(names), project,
-        index: callee_index, summary:prepared.summary.as_ref(), declared_contracts: &declared.contracts,
-        proved_receipt_contracts: &declared.proved_contracts, proved_receipts: Some(&module.proved(options).receipts),
+        index: callee_index, declared_contracts: &declared.contracts,
         assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
         register_admission: callee_index.filter(|_| options.format == Format::Pseudo)
             .and(module.decode_admission).and_then(|admission| admission.register_admission(module.image.readonly, project)),
@@ -622,7 +594,6 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
     }
     let project = index.project.as_deref().map(ir_analysis::project::Project::load).transpose()?;
     let (source, mut options) = options::parse(rest.into_iter(), Options { index, project, overlay, trace_path, ..Default::default() })?;
-    if options.use_summaries && let Some(project) = &mut options.project { keep_unshadowed_summaries(project); }
     if matches!(source, Source::Hardware { .. }) && options.index.index_out.is_some() {
         return Err("--hardware does not build an index; use --real or --rom with --index-all/--index-out".into());
     }
@@ -641,7 +612,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                 write!(out, "{{\"ir_json_version\":{},\"fixtures\":[", ir_report::ir_json::VERSION).map_err(|e| e.to_string())?;
             }
             let mut first = true;
-            fixture::visit(mode.as_deref(), |fixture, bytes| {
+            fixture::visit(mode.as_deref(), |fixture| {
                 if multi_json && !std::mem::replace(&mut first, false) {
                     out.write_all(b",").map_err(|e| e.to_string())?;
                 }
@@ -654,14 +625,6 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
                 } else {
                     fixture.lifter
                 };
-                if options.use_summaries {
-                    let p=options.project.as_ref().ok_or("--use-summaries requires --project")?;
-                    let (isa,name)=fixture.target.identity();
-                    options.bound=Some(p.bind_summaries(bytes,isa,name,fixture.abi,|at,len| {
-                        fixture.code_window(at).and_then(|b|b.get(..usize::try_from(len).ok()?))
-                            .ok_or_else(|| format!("summary outside admitted fixture code at {at:?}"))
-                    })?);
-                }
                 let image = fixture.image();
                 let ranges = fixture.decode_ranges();
                 let admission = DecodeAdmission::ranges(&ranges);

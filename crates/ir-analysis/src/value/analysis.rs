@@ -457,7 +457,7 @@ impl ValueAnalysis {
         // Only a proved unchanged register version crosses a call, including SP.
         // A register the callee may write instead takes the value proved at
         // every return of that callee, when it exports one.
-        let [returned, guarded] = after_call.map_or([None; 2], |(term, policy)| policy.summaries(term));
+        let returned = after_call.and_then(|(term, policy)| policy.returns?.at(term));
         let preserved = |reg| after_call
             .is_none_or(|(term, policy)| policy.preserves.is_some_and(|proof| proof(term, reg)));
         // The carried divisor must still denote the same dynamic SSA value.
@@ -469,16 +469,14 @@ impl ValueAnalysis {
         };
         let edge_reg = |reg: RegId| {
             let body_bound = returned.and_then(|values| self.remainder_at_call(state, values.remainder_claim(reg)?));
-            let guarded_bound = guarded.and_then(|values| self.remainder_at_call(state, values.remainder_claim(reg)?));
             let mut exported = returned.and_then(|values| values.get(reg));
             let mut below = None;
             let mut bound_width = None;
-            for (range, alias) in [body_bound, guarded_bound].into_iter().flatten() {
-                if exported.is_none_or(|value| value.width() == range.width()) {
-                    exported = Some(exported.map_or(range, |value| value.intersect(range).unwrap_or(value)));
-                    below = alias.and_then(project_bound).or(below);
-                    bound_width = Some(range.width());
-                }
+            if let Some((range, alias)) = body_bound
+                && exported.is_none_or(|value| value.width() == range.width()) {
+                exported = Some(exported.map_or(range, |value| value.intersect(range).unwrap_or(value)));
+                below = alias.and_then(project_bound);
+                bound_width = Some(range.width());
             }
             if !preserved(reg) {
                 let value = exported?;
@@ -606,7 +604,7 @@ impl ValueAnalysis {
                 values: first,
                 registers: registers.keys().copied()
                     .chain(returned.into_iter().flat_map(|values| values.iter().map(|(reg, _)| reg)))
-                    .chain([returned, guarded].into_iter().flatten().flat_map(|values| values.remainder_claims().map(|claim| RegId(claim.register))))
+                    .chain(returned.into_iter().flat_map(|values| values.remainder_claims().map(|claim| RegId(claim.register))))
                     .filter_map(|reg| Some((reg, edge_reg(reg)?))).collect(),
                 relations: next_relations(work),
                 preserves_entry_sp: *preserves_entry_sp,

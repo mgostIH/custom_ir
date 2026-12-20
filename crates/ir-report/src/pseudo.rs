@@ -24,7 +24,6 @@ use std::{collections::BTreeMap, io::{self, Write}};
 pub struct FunctionProofs {
     pub constants: BTreeMap<ValueId, Bits>,
     pub branches: Vec<String>,
-    pub receipt_premises: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,14 +257,12 @@ pub fn render_pseudo(
     let mut notes = Comments { out, start: true };
     if detailed {
         input.supplements.write_declared_contracts(&mut notes, "Contract: ")?;
-        input.supplements.write_proved_receipt_contracts(&mut notes, "Contract: ")?;
         input.write_mxcsr_guards(&mut notes)?;
-    } else if !input.supplements.declared_contracts.is_empty() || !input.supplements.proved_receipt_contracts.is_empty() {
-        writeln!(notes, "Live body assumptions: {} declared contract(s), {} proved-receipt contract(s); --verbose for details",
-            input.supplements.declared_contracts.len(), input.supplements.proved_receipt_contracts.len())?;
+    } else if !input.supplements.declared_contracts.is_empty() {
+        writeln!(notes, "Live body assumptions: {} declared contract(s); --verbose for details",
+            input.supplements.declared_contracts.len())?;
     }
     indexed::write_contracts(&mut notes, input, opts.verbose)?;
-    if let Some(summary) = input.supplements.summary { summary.write_text(&mut notes, input.analysis)?; }
     let image = ReadOnlyImage::new(input.image.readonly).map_err(io::Error::other)?;
     // No effects-dependent facts are computed when the summary failed.
     // The strict listing only uses the map for optional modeled-callee notes.
@@ -295,10 +292,6 @@ pub fn render_pseudo(
             if input.discovery.is_declared(entry) {
                 let evidence = input.supplements.declared_evidence(input.discovery, entry).unwrap_or("project declaration");
                 writeln!(out, "// declared-contract at {entry:?}: {}", render::note_text(evidence))?;
-            }
-            if input.discovery.is_proved_receipt(entry) {
-                let digest = input.supplements.proved_receipt_evidence(input.discovery, entry).unwrap_or("validated receipt");
-                writeln!(out, "// proved-receipt at {entry:?}: {}", render::note_text(digest))?;
             }
             if let Some(index) = input.supplements.index {
                 let targets: std::collections::BTreeSet<_> = input.discovery.edges().iter()

@@ -41,7 +41,7 @@ pub enum IdentityMismatch { Digest, Isa, Abi }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionRejection {
     Placement, ImageAdmission, Mxcsr, Alignment, PrivateValues,
-    Memory, Frame, View, Summary, Declarations, Receipts, Replaced, NoObserver,
+    Memory, Frame, View, Declarations, Receipts, Replaced, NoObserver,
 }
 
 pub type Capability = Result<(), AdmissionRejection>;
@@ -115,7 +115,6 @@ pub struct RegisterContext<'a> {
     pub placement: ImagePlacement,
     pub admission: Option<ImageAdmission>,
     pub view: ir_analysis::view::IrView,
-    pub summary: bool,
     pub aligned: bool,
     pub mxcsr: MxcsrAssumption,
     pub memory: MemoryContract,
@@ -123,7 +122,6 @@ pub struct RegisterContext<'a> {
     pub frame: FrameContract,
     pub declared: &'a [EntryIdentity],
     pub declaration_count: Option<usize>,
-    pub receipts: Option<&'a std::collections::BTreeMap<ir_core::provenance::Address, String>>,
 }
 
 impl AdmissionCapabilities<'_> {
@@ -199,7 +197,6 @@ impl AdmissionCapabilities<'_> {
         if live.view != ir_analysis::view::IrView::Canonical || c.view != SnapshotView::Canonical {
             return Err(AdmissionRejection::View);
         }
-        if live.summary { return Err(AdmissionRejection::Summary); }
         self.executable(live.placement, live.mxcsr)?;
         if live.admission != Some(c.admission) { return Err(AdmissionRejection::ImageAdmission); }
         if live.aligned || c.assumptions.assume_aligned_loads { return Err(AdmissionRejection::Alignment); }
@@ -211,8 +208,7 @@ impl AdmissionCapabilities<'_> {
         if c.declared != live.declared || live.declaration_count.is_some_and(|n| n != c.declared.len()) {
             return Err(AdmissionRejection::Declarations);
         }
-        if c.proved.len() != live.receipts.map_or(0, std::collections::BTreeMap::len)
-            || c.proved.iter().any(|id| live.receipts.and_then(|r| r.get(&id.entry.into())) != Some(&id.sha1)) {
+        if !c.proved.is_empty() {
             return Err(AdmissionRejection::Receipts);
         }
         Ok(())
@@ -584,9 +580,9 @@ fn admission_separates_numeric_and_register_authority_from_observation() {
     contract.assumptions.frame = FrameContract::AbiPrivateLocals;
     let live = || RegisterContext {
         placement: contract.placement, admission: Some(contract.admission), view: ir_analysis::view::IrView::Canonical,
-        aligned: false, summary: false, mxcsr: MxcsrAssumption::Checked, memory: MemoryContract::Normal,
+        aligned: false, mxcsr: MxcsrAssumption::Checked, memory: MemoryContract::Normal,
         frame: FrameContract::AbiPrivateLocals, bus: MemoryBusPolicy::PlainRam,
-        declared: &[], declaration_count: None, receipts: None,
+        declared: &[], declaration_count: None,
     };
     let caps = AdmissionCapabilities(&contract);
     assert_eq!(caps.identity(&"A".repeat(40), "gba", "aapcs"), Ok(()));

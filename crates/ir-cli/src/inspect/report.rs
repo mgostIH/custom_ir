@@ -928,8 +928,6 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
     if let Some(notice) = input.supplements.type_notice { writeln!(out, "  Notice: {notice}").map_err(|e| e.to_string())?; }
     input.write_mxcsr_guards(out).map_err(|e| e.to_string())?;
     input.supplements.write_declared_contracts(out, "  Contract: ").map_err(|e| e.to_string())?;
-    input.supplements.write_proved_receipt_contracts(out, "  Contract: ").map_err(|e| e.to_string())?;
-    if let Some(log)=input.supplements.summary {log.write_text(out,input.analysis).map_err(|e|e.to_string())?;}
     if let Some(contract) = match input.view {
         IrView::FactGuided => Some("core rules and definition facts from unconstrained entry"),
         IrView::Clean { .. } => Some("core, compiler-idiom and ISA rules with definition facts"),
@@ -964,7 +962,7 @@ pub(super) fn show_text(out: &mut impl Write, input: &Input<'_>, target: Target)
         },
         input,
         target,
-        input.view == IrView::Canonical && input.supplements.summary.is_none(),
+        input.view == IrView::Canonical,
     )
 }
 
@@ -995,7 +993,6 @@ fn show_module(
             body.blocks.len()
         ).map_err(io_err)?;
         input.write_declared_dependencies(out, function, &effects[&function]).map_err(io_err)?;
-        input.write_proved_receipt_dependencies(out, function, &effects[&function]).map_err(io_err)?;
         if compare_saturation {
             writeln!(out, "  {}", ir_analysis::value::compare_saturation(body)?).map_err(io_err)?;
             let packed = ir_analysis::value::optimize_with_rule_packs(body.clone(), target.rule_packs())?;

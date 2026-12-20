@@ -86,8 +86,6 @@ pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     let d = input.discovery;
     let a = input.analysis;
     input.supplements.write_declared_contracts(out, "  Contract: ")?;
-    input.supplements.write_proved_receipt_contracts(out, "  Contract: ")?;
-    if let Some(log)=input.supplements.summary {log.write_text(out,a)?;}
     match input.view {
         IrView::FactGuided => {
             writeln!(out, "Fact-guided L1: core rules and definition facts from unconstrained entry; discovery sites are canonical L1")?;
@@ -119,8 +117,7 @@ pub(super) fn show(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
                 .join(", ")
         )?;
         input.write_declared_dependencies(out, entry, e)?;
-        input.write_proved_receipt_dependencies(out, entry, e)?;
-        if input.view == IrView::Canonical && input.supplements.summary.is_none() {
+        if input.view == IrView::Canonical {
             writeln!(out, "  {}", ir_analysis::value::compare_saturation(f).map_err(io::Error::other)?)?;
             let packed = ir_analysis::value::optimize_with_rule_packs(f.clone(),
                 ir_passes::saturate::RulePacks::for_mips()).map_err(io::Error::other)?;

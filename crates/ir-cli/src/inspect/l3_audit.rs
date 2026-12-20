@@ -4,11 +4,11 @@ use arch_common::{Abi, Lifted};
 use ir_analysis::{
     discover::{DiagnosticKind, Discovery, Limits, ResolverStop, Tails, discover_scoped, discover_with_declared},
     frame::FrameContract,
-    l3::{Application, RetainedCall},
-    project::{BoundSummaries, Project},
+    l3::{self, ContinuationObservation},
+    project::Project,
     view::{self, IrView, SupportInputs},
 };
-use ir_core::{ast::Function, provenance::{Address, Provenance}};
+use ir_core::{ast::{BlockId, Function}, provenance::{Address, Provenance}};
 use ir_sat::{path::SolverBudget, resolve::PathSatResolver};
 
 pub(crate) struct Audit<'a> {
@@ -20,8 +20,7 @@ pub(crate) struct Explanation {
     pub entry: Address,
     pub function: Function,
     pub source: Provenance,
-    pub eligible: Vec<Application>,
-    pub retained: Vec<RetainedCall>,
+    pub continuations: BTreeMap<BlockId, ContinuationObservation>,
     pub support: SupportInputs,
     pub immutable_image_reads: bool,
     pub discovery_limited: bool,
@@ -69,7 +68,6 @@ impl Audit<'_> {
         // admitted windows, declarations, and solver allowance.
         limits.max_functions = limits.max_functions.min(32);
         limits.max_blocks_per_function = limits.max_blocks_per_function.min(512);
-        let bound = BoundSummaries::default();
         let mut explain = |frame| {
             let mut decode = |root, at| {
                 if !cache { return lift(frame, root, at); }
@@ -87,10 +85,10 @@ impl Audit<'_> {
                 discover_scoped(&[entry], abi, readonly, limits, &mut decode, resolver, tails)?
             };
             let support_project = project.filter(|_| restrict_support);
-            let support = view::support_inputs(&d, abi, frame, None, |entries, limits| {
+            let support = view::support_inputs(&d, abi, frame, |entries, limits| {
                 support_discovery(entries, abi, readonly, limits, &mut decode, bodies, support_project)
             });
-            explain_view(&d, &source, frame, &bound, support)
+            explain_view(&d, &source, frame, support)
         };
         let strict = explain(FrameContract::StrictFlatMemory)?;
         let private = explain(FrameContract::AbiPrivateLocals)?;
@@ -111,23 +109,22 @@ pub(super) fn support_discovery(entries: &[Address], abi: &Abi<'_>, readonly: &[
     }, None, bodies)
 }
 
-fn explain_view(d: &Discovery, spec: &Source<'_>, frame: FrameContract, bound: &BoundSummaries,
+fn explain_view(d: &Discovery, spec: &Source<'_>, frame: FrameContract,
     support: SupportInputs,
 ) -> Result<Explanation, String> {
     let Source { entry, abi, view, readonly, .. } = *spec;
     let canonical = d.functions.get(&entry).ok_or("no lifted root function")?;
-    let ((function, source), (eligible, retained)) = if d.is_declared(entry) {
-        ((canonical.clone(), Provenance::new()), (Vec::new(), Vec::new()))
+    let (function, source) = if d.is_declared(entry) {
+        (canonical.clone(), Provenance::new())
     } else {
         let source = d.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
-        let (body, source) = view::prepare(canonical, source, abi, frame, view)?;
-        let calls = support.explain(&body, &source, abi, bound, frame)?;
-        ((body, source), calls)
+        view::prepare(canonical, source, abi, frame, view)?
     };
+    let continuations = l3::continuations(&function, abi, frame, &support.inputs)?;
     let discovery_limited = d.diagnostics.iter().any(|row| matches!(row.kind,
         DiagnosticKind::BlockLimit | DiagnosticKind::FunctionLimit | DiagnosticKind::IndirectLimit
         | DiagnosticKind::IndirectAnalysisLimit | DiagnosticKind::ResolverStopped(ResolverStop::BudgetExhausted | ResolverStop::TargetLimit)));
-    Ok(Explanation { entry, function, source, eligible, retained, support, immutable_image_reads: !readonly.is_empty(), discovery_limited })
+    Ok(Explanation { entry, function, source, continuations, support, immutable_image_reads: !readonly.is_empty(), discovery_limited })
 }
 
 #[cfg(test)]

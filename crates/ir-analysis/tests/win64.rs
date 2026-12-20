@@ -71,8 +71,7 @@ fn positional_fp_parameters_and_results_follow_lifted_uses() -> Result<(), Strin
         assert_eq!(signature.inputs.keys().copied().collect::<Vec<_>>(), inputs, "{code}");
         assert_eq!(signature.outputs.keys().copied().collect::<Vec<_>>(), outputs, "{code}");
         let mut projected = body;
-        ir_analysis::l3::substitute_with_projection(&mut projected, &Provenance::new(), &WIN64,
-            &Default::default(), ir_analysis::l3::Projection::AbiPrivate)?;
+        ir_analysis::l3::cleanup_private(&mut projected, &mut Provenance::new(), &WIN64, &Default::default())?;
         for &reg in outputs {
             assert!(projected.blocks.iter().flat_map(|b| &b.insts)
                 .any(|i| matches!(i.op, Op::WriteReg(r, _) if r == reg)), "{projected}");

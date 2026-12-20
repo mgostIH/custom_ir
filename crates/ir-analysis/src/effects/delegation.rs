@@ -300,7 +300,7 @@ impl Delegation<'_, '_> {
             Callee::Resident(callee) if self.eligible[callee] && !seen[callee]
                 && self.effects[&self.addresses[callee]].mode_matches(call.token) => Some(Node::Resident(callee)),
             Callee::Imported(addr, key) if self.imports.of(addr, key).mode_matches(call.token) => Some(Node::Imported(addr, key)),
-            Callee::Resident(_) | Callee::Imported(..) | Callee::Stateful(_) => None,
+            Callee::Resident(_) | Callee::Imported(..) => None,
         }
     }
 
@@ -379,7 +379,7 @@ impl Delegation<'_, '_> {
 
     /// Forwarding from `call`'s callee to the first callee, as [`Call::parameter`]
     /// followed by `projection`; `None` if no register survives.
-    fn compose(&mut self, projection: &Projection, call: &Call<'_>) -> Result<Option<Forwarding>, String> {
+    fn compose(&mut self, projection: &Projection, call: &Call) -> Result<Option<Forwarding>, String> {
         self.budget.spend(1 + call.regs.len())?;
         let mut next: Vec<_> = call.regs.iter().filter_map(|(&reg, &loc)| {
             let RegionBase::Register(from) = loc.base else { return None };

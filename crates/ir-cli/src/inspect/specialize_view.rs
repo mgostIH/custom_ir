@@ -87,8 +87,8 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
 ) -> Result<(), String> {
     let Context { entry, module, image, initial_data, target: (isa, abi_name), lifter, abi, discovery,
         names, reg_names, frame, limits, aligned_loads, assume_default_mxcsr, verbose, strict, smt_prune } = context;
-    if discovery.is_declared(entry) || discovery.is_proved_receipt(entry) {
-        return Err("--specialize requires a lifted L1 body, not a declared or receipt replacement".into());
+    if discovery.is_declared(entry) {
+        return Err("--specialize requires a lifted L1 body, not a declared replacement".into());
     }
     let f = discovery.functions.get(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
     let source = discovery.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
@@ -215,9 +215,9 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     functions.insert(render_entry, residual.function);
     provenance.insert(render_entry, residual.provenance);
     let report_roots = [render_entry];
-    let mut module_view = PreparedModule { functions: Cow::Owned(functions), provenance: Cow::Owned(provenance), summary: None };
+    let mut module_view = PreparedModule { functions: Cow::Owned(functions), provenance: Cow::Owned(provenance) };
     let proofs = smt_prune.then(|| super::smt_prune::prepare(&mut module_view, abi, IrView::Canonical,
-        FrameContract::StrictFlatMemory, &[], Some(&report_roots), Default::default())).transpose()?;
+        FrameContract::StrictFlatMemory, &[], Some(&report_roots), false)).transpose()?;
     let functions = module_view.functions.as_ref();
     let provenance = module_view.provenance.as_ref();
     // Do not feed entry-only bytes or the original CFG's computed-transfer

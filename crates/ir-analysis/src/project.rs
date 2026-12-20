@@ -6,33 +6,15 @@
 //! image admission before using the facts. Only under its
 //! `declared-callee-contracts` contract does a project say what code does:
 //! the bodies of [`contracts`], which whatever is analyzed against them marks.
-//! Exact receipts are a separate source of body models checked against image
-//! identity and projection scope, not declared bodies.
+//! An optional package reference identifies untrusted v3 inputs. Only the
+//! receipt checker can issue evidence after rechecking against the image.
 pub mod contracts;
-mod receipts;
-pub(crate) use receipts::{is_backed_by, sha1};
 pub use contracts::{Allocation, CalleeContract};
 
-pub use receipts::{
-    BoundSummaries, BoundSummary, ByteRange, GuardedReturnBound, RegisterBinding, RelativeRange, SummaryBus,
-    SummaryContract, SummaryFootprint, SummaryStack, ValueConstraint, ValuePrecondition,
-    Verification, VerifiedSummary,
-};
-
-/// Body substitutions and guarded postconditions tied to exact receipts, not declarations.
-#[derive(Default)]
-pub struct ProvedBodies {
-    pub bodies: BTreeMap<Address, ir_core::ast::Function>,
-    pub return_bounds: BTreeMap<Address, std::sync::Arc<crate::value::ReturnValues>>,
-    pub receipts: BTreeMap<Address, String>,
-    /// Nonempty projected-out intervals, in bytes below each entry's SP.
-    pub private_stack: BTreeMap<Address, u64>,
-}
-
-/// Receipt binding and the exact address ranges admitted by the same project.
-pub struct ReadonlySummaries<'a> {
-    pub bound: BoundSummaries,
-    pub ranges: std::borrow::Cow<'a, [(u64, &'a [u8])]>,
+pub(crate) fn is_backed_by(image: &[u8], body: &[u8]) -> bool {
+    let image = image.as_ptr_range();
+    let body = body.as_ptr_range();
+    !body.is_empty() && image.start.addr() <= body.start.addr() && body.end.addr() <= image.end.addr()
 }
 
 use crate::{discover::{self, Discovery, IndirectResolver, Limits}, frame::FrameContract, Pc};
@@ -45,9 +27,7 @@ use std::{
 };
 
 const MAX_PROJECT_TEXT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PROOF_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FACT_FILE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_PROJECT_SPEC_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +51,16 @@ pub struct Manifest {
     /// with `--link NAME=INDEX`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_libraries: Vec<LinkedLibrarySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_package: Option<ReceiptPackage>,
+}
+
+/// Project-relative directory, not an assertion about the referenced proofs.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, tag = "format")]
+pub enum ReceiptPackage {
+    #[serde(rename = "custom-ir-receipts-v3")]
+    V3 { path: String },
 }
 
 /// A library a project links: its name (a PE DLL name) and its index, by a
@@ -113,6 +103,19 @@ pub struct MemoryRange {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetOrigin { Human, Observed }
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByteRange { pub start: u64, pub end: u64 }
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelativeRange {
+    pub register: u16,
+    /// Half-open byte offsets relative to the entry value of an ABI parameter.
+    pub start: i64,
+    pub end: i64,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -252,15 +255,13 @@ pub struct Project {
     pub entries: BTreeMap<Address, String>,
     pub targets: Vec<TargetHint>,
     pub annotations: Annotations,
-    pub summaries: Vec<VerifiedSummary>,
-    /// Source text snapshots indexed by their facts-relative `specs/*.ir` path.
-    pub specs: BTreeMap<String, String>,
+    /// Resolved under the same no-links policy as other project files.
+    pub receipt_package: Option<PathBuf>,
     /// Declared function bodies, by address; empty unless the manifest
     /// declares [`contracts::DECLARED_CALLEE_CONTRACTS`].
     pub contracts: BTreeMap<Address, CalleeContract>,
     /// The manifest's linked libraries: names and the paths of their indexes.
     pub linked_libraries: Vec<(String, PathBuf)>,
-    proof_artifacts: BTreeSet<String>,
 }
 
 impl Project {
@@ -325,39 +326,18 @@ impl Project {
         annotations.structs.sort_unstable_by_key(|ann| (ann.base, ann.kind));
         annotations.fields.sort_unstable_by_key(|ann| (ann.base, ann.kind, ann.offset));
 
-        let mut summaries = Vec::new();
-        let mut specs = BTreeMap::new();
-        // Specs remain resident for subsequent receipt substitutions.
-        let mut remaining_spec_bytes = MAX_PROJECT_SPEC_BYTES;
-        let mut summary_entries = BTreeSet::new();
-        let mut proof_artifacts = BTreeSet::new();
-        jsonl(&root, "facts/summaries.jsonl", |summary: VerifiedSummary| {
-            summary.validate_for(&manifest)?;
-            if !summary_entries.insert(summary.entry) { return Err("duplicate summary entry".into()); }
-            if !specs.contains_key(&summary.spec) {
-                let path = project_file(&root, &format!("facts/{}", summary.spec), false)?.expect("required spec file");
-                let bytes = read(&path, remaining_spec_bytes.min(MAX_PROJECT_TEXT_BYTES))?;
-                remaining_spec_bytes -= bytes.len();
-                let text = String::from_utf8(bytes)
-                    .map_err(|error| format!("{}: invalid UTF-8: {error}", path.display()))?;
-                specs.insert(summary.spec.clone(), text);
+        if project_file(&root, "facts/summaries.jsonl", true)?.is_some() {
+            return Err("legacy summary receipts are not supported; publish a v3 proof package".into());
+        }
+        let receipt_package = if let Some(ReceiptPackage::V3 { path }) = &manifest.receipt_package {
+            use crate::receipt::wire;
+            let file = project_file(&root, &format!("{path}/manifest.json"), false)?.expect("required package manifest");
+            let package: wire::Manifest = wire::decode(&read(&file, wire::MAX_RECORD)?)?;
+            if package.format != wire::PACKAGE || package.encoding != wire::ENCODING {
+                return Err("unsupported receipt package format or encoding".into());
             }
-            summary.parse_spec(&specs[&summary.spec])?;
-            if let Some(artifacts) = summary.proof_artifacts() {
-                for (digest, extension) in artifacts {
-                    let name = proof_path(digest, extension);
-                    if !proof_artifacts.contains(&name) {
-                        let path = project_file(&root, &name, false)?.expect("required proof artifact");
-                        let bytes = read(&path, MAX_PROOF_BYTES)?;
-                        if receipts::sha1(&bytes) != digest { return Err(format!("summary proof SHA-1 mismatch: {name}")); }
-                        proof_artifacts.insert(name);
-                    }
-                }
-            }
-            summaries.push(summary);
-            Ok(())
-        })?;
-        summaries.sort_unstable_by_key(|summary| summary.entry);
+            Some(root.join(path))
+        } else { None };
         let mut declared = BTreeMap::new();
         let policy = manifest.project_policy()?;
         jsonl(&root, "facts/contracts.jsonl", |contract: CalleeContract| {
@@ -380,7 +360,7 @@ impl Project {
             let index = project_file(&root, &library.index, false)?.expect("required project file");
             Ok((library.name.clone(), index))
         }).collect::<Result<_, String>>()?;
-        Ok(Self { manifest, entries, targets, annotations, summaries, specs, contracts: declared, linked_libraries, proof_artifacts })
+        Ok(Self { manifest, entries, targets, annotations, receipt_package, contracts: declared, linked_libraries })
     }
 
     /// The body each declared function is analyzed as under `abi`, on a
@@ -411,131 +391,6 @@ impl Project {
             return Err(format!("project loader placement mismatch: expected {expected:#x}, got {load_base:#x}"));
         }
         Ok(())
-    }
-
-    /// Require the full-map seal before using receipts with a matched executable.
-    /// Legacy records can be read but must be re-exported before admission here.
-    pub fn check_executable_map(&self, fingerprint: &str) -> Result<(), String> {
-        self.summaries.iter().try_for_each(|summary| summary.check_executable_map(fingerprint))
-    }
-
-    /// Check every receipt against the actual canonical image and resolve it
-    /// into a read-only, owned spec. The trusted caller must independently map
-    /// the exact entry/context and body extent, returning a slice of `image`
-    /// (not copied, reconstructed, or inferred from discovered instructions).
-    /// Stack-return receipts replay the strict frame judgment at this boundary;
-    /// the scalar proof artifacts were hash-checked on load, not replayed here.
-    pub fn bind_summaries<'a>(
-        &self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
-        fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
-    ) -> Result<BoundSummaries, String> {
-        self.bind_summaries_with_readonly(image, isa, abi_name, abi, &[], fetch).map(|view| view.bound)
-    }
-
-    /// Additionally admit absolute reads only if their full ranges are mapped
-    /// as immutable in the caller's view of this exact image. Address mapping
-    /// is supplied by the same trusted loader as `fetch`; no mutable RAM,
-    /// relative reads, writes or other effects are discharged here.
-    pub fn bind_summaries_with_readonly<'a>(&self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
-        readonly: &'a [(u64, &'a [u8])], fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
-    ) -> Result<ReadonlySummaries<'a>, String> {
-        self.bind_summary_view(image, isa, abi_name, abi, readonly, fetch, |_| true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn bind_summary_view<'a>(&self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>,
-        readonly: &'a [(u64, &'a [u8])], mut fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
-        include: impl Fn(Address) -> bool,
-    ) -> Result<ReadonlySummaries<'a>, String> {
-        if readonly.iter().any(|(_, span)| !receipts::is_backed_by(image, span)) { return Err("immutable range is not backed by the bound image".into()); }
-        let ranges = if self.manifest.memory.is_empty() { std::borrow::Cow::Borrowed(readonly) }
-            else { std::borrow::Cow::Owned(self.readonly(readonly)) };
-        let readonly = ir_passes::ReadOnlyImage::new(&ranges)?;
-        self.check_image(&receipts::sha1(image), isa, abi_name)?;
-        let mut bound = BoundSummaries::default();
-        for summary in &self.summaries {
-            if !include(summary.entry.into()) { continue; }
-            let result = (|| {
-                let address = summary.validate_for(&self.manifest)?;
-                summary.validate_abi(abi)?;
-                if let Some(artifacts) = summary.proof_artifacts() {
-                    for (digest, extension) in artifacts {
-                        if !self.proof_artifacts.contains(&proof_path(digest, extension)) {
-                            return Err("summary proof artifact was not validated on load".into());
-                        }
-                    }
-                }
-                let text = self.specs.get(&summary.spec).ok_or("missing loaded summary spec")?;
-                let spec = summary.parse_spec(text)?;
-                let bytes = fetch(address, summary.body_len)?;
-                summary.check_body(image, bytes)?;
-                // Exact image identity does not make Flat proof addresses agree
-                // with the GBA bus, even for accesses to an erased private frame.
-                let bus = if isa == "gba" { SummaryBus::Gba } else { SummaryBus::OrdinaryMemory };
-                let mut entry = if summary.contract.bus != bus {
-                    BoundSummary::without_image(summary.clone(), spec)
-                } else {
-                    BoundSummary::with_image(summary.clone(), spec, image, &readonly)
-                };
-                entry.replay_stack_return(address, bytes, abi)?;
-                if bound.0.insert(address, entry).is_some() { return Err("duplicate summary entry".into()); }
-                Ok(())
-            })();
-            result.map_err(|error: String| format!("summary {}: {error}", summary.entry))?;
-        }
-        Ok(ReadonlySummaries { bound, ranges })
-    }
-
-    /// Admit total scalar receipts under this exact image and target. A declared
-    /// body at the same entry wins: its receipt does not describe that body.
-    /// The caller records `receipts` and `private_stack` as distinct evidence.
-    /// `registers` must describe the full physical register bank of this target.
-    #[allow(clippy::too_many_arguments)]
-    pub fn proved_bodies<'a>(
-        &self, image: &'a [u8], isa: &str, abi_name: &str, abi: &Abi<'_>, frame: FrameContract,
-        registers: impl IntoIterator<Item = (ir_core::ast::RegId, ir_core::ast::Width)>,
-        readonly: &'a [(u64, &'a [u8])], fetch: impl FnMut(Address, u64) -> Result<&'a [u8], String>,
-    ) -> Result<ProvedBodies, String> {
-        let view = self.bind_summary_view(image, isa, abi_name, abi, readonly, fetch, |entry| !self.contracts.contains_key(&entry))?;
-        view.bound.check_proof_image(image, &ir_passes::ReadOnlyImage::new(&view.ranges)?)?;
-        let mut admitted = ProvedBodies::default();
-        if view.bound.is_empty() { return Ok(admitted); }
-        let registers: BTreeMap<_, _> = registers.into_iter().collect();
-        for (&entry, summary) in view.bound.iter() {
-            let result = (|| {
-                if !summary.record.verification.is_exact() { return Err("requires exact verification".into()); }
-                summary.record.check_call_return(abi)?;
-                if summary.record.stack_return_adjust().is_none()
-                    && !matches!(abi.return_address, arch_common::ReturnAddress::Interwork { .. })
-                {
-                    return Err("proved receipts: only an interworking-ABI proof is checked parametric without a stack-return receipt".into());
-                }
-                if summary.record.guarded_return.is_none() && !summary.record.contract.preconditions.is_empty() {
-                    return Err("requires empty preconditions for a body substitution".into());
-                }
-                crate::l3::validate_scalar_projection(summary)?;
-                if let SummaryStack::AbiPrivate { below_sp } = summary.record.contract.stack {
-                    if frame != FrameContract::AbiPrivateLocals {
-                        return Err("private stack requires the AbiPrivateLocals frame contract".into());
-                    }
-                    admitted.private_stack.insert(entry, below_sp);
-                }
-                if let Some(claim) = summary.record.scoped_bound(Some(true)) {
-                    if abi.code_pointer.decode(1).is_none_or(|a| a.context != entry.context) {
-                        return Err("guarded receipt requires the proof's same-mode entry".into());
-                    }
-                    admitted.return_bounds.insert(entry, std::sync::Arc::new(crate::value::ReturnValues::from_parts(
-                        claim.scoped.scope.link_mode, Vec::new(), vec![claim], false,
-                    )));
-                } else {
-                    admitted.bodies.insert(entry, summary.model_body(entry, abi, &registers)?);
-                }
-                admitted.receipts.insert(entry, summary.record.receipt_sha1.clone());
-                Ok(())
-            })();
-            result.map_err(|error: String| format!("proved receipt {}: {error}", Pc::from(entry)))?;
-        }
-        Ok(admitted)
     }
 
     /// Check for explicit range approval, including the complete decode window.
@@ -801,10 +656,6 @@ fn digest(text: &mut str) -> Result<(), String> {
     }
     text.make_ascii_lowercase();
     Ok(())
-}
-
-fn proof_path(digest: &str, extension: &str) -> String {
-    format!("facts/proofs/{digest}.{extension}")
 }
 
 fn label(text: &str) -> Result<(), String> {

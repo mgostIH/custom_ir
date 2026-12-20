@@ -25,12 +25,11 @@ use ir_core::provenance::{Address, Provenance, Site};
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 #[derive(Clone, Copy)]
-pub(super) enum Callee<'a> {
+pub(super) enum Callee {
     Resident(usize),
     /// A callee summarized in an earlier region, with the key whose entry
     /// precondition the call site proves, if any.
     Imported(Address, Option<Key>),
-    Stateful(&'a Effects),
 }
 
 /// Immutable generic summaries held by a component and all of its callers.
@@ -89,7 +88,7 @@ pub fn proved_variant(variants: &Variants, callee: Address, ranges: &ValueAnalys
 pub(super) struct Call<'a> {
     pub(super) block: BlockId,
     pub(super) target: Address,
-    pub(super) callee: Callee<'a>,
+    pub(super) callee: Callee,
     /// Registers that hold one exact location at the call.
     pub(super) regs: FxHashMap<RegId, Location>,
     /// The caller's [`State::overwritten`] at the call.
@@ -109,7 +108,7 @@ pub(super) struct Call<'a> {
     pub(super) observation_only: bool,
     /// For a trampoline call with proved targets, each target and its summary:
     /// imported in place of `callee`'s memory effects and flags.
-    pub(super) through: Vec<(Address, Callee<'a>)>,
+    pub(super) through: Vec<(Address, Callee)>,
 }
 
 impl Call<'_> {
@@ -417,11 +416,7 @@ pub(super) fn local<'a, 'r>(
                 effects.direct_callees.insert(target);
                 effects.linked |= imports.and_then(|m| m.generic.get(&target)).is_some_and(|e| e.linked);
                 if matches!(body.term, Term::Call { .. })
-                    && let Some(callee) = summarized(target, false).or_else(|| {
-                        let record = analysis.calls.get(&(key, block))?.stateful.as_ref()?;
-                        if record.callee != target { return None; }
-                        record.effects().map(Callee::Stateful)
-                    })
+                    && let Some(callee) = summarized(target, false)
                 {
                     calls.push(Call {
                         block, target, callee, regs: FxHashMap::default(), elements: FxHashMap::default(),
@@ -710,25 +705,12 @@ pub(super) fn local<'a, 'r>(
                 if let Some(target) = target {
                     effects.direct_callees.insert(target);
                 }
-                let mut missing = UnknownCause::UnknownCall;
+                let missing = UnknownCause::UnknownCall;
                 let through = through();
                 for &(target, _) in &through {
                     effects.transitive_callees.insert(target);
                 }
-                let callee = target.and_then(|target| {
-                    let callee = if let Some(callee) = summarized(target, false) {
-                        callee
-                    } else {
-                        let record = analysis.calls.get(&(key, block))?.stateful.as_ref()?;
-                        if record.callee != target { return None }
-                        let Some(receipt) = record.effects() else {
-                            missing = UnknownCause::StatefulReceipt;
-                            return None;
-                        };
-                        Callee::Stateful(receipt)
-                    };
-                    Some((target, callee))
-                });
+                let callee = target.and_then(|target| Some((target, summarized(target, false)?)));
                 if let Some((target, callee)) = callee {
                     let inputs = &analysis.calls[&(key, block)].signature.inputs;
                     state.regs.retain(|reg, _| *reg == abi.stack_pointer || inputs.contains_key(reg));

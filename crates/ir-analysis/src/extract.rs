@@ -1,7 +1,6 @@
 use crate::{
     ImmutableLiteral, Signature,
     frame::Frame,
-    l3::{StatefulCall, state::Sites},
     model::{
         Direction::{Produces, Requires},
         Strength::{Strong, Weak},
@@ -45,7 +44,6 @@ pub(crate) struct ExtractContext<'a> {
     pub ranges: &'a ValueAnalysis,
     pub immutable_literals: &'a BTreeMap<Site, ImmutableLiteral>,
     pub call_tokens: &'a CallTokens,
-    pub stateful: Option<&'a BTreeMap<BlockId, StatefulCall>>,
     pub canonical_blocks: Option<&'a [BlockId]>,
     pub canonical_insts: Option<&'a [Vec<usize>]>,
     /// Code-pointer facts of an index's catalog; `None` marks no constant as code.
@@ -65,8 +63,6 @@ pub struct CodeFacts<'a> {
     pub declared_body: &'a dyn Fn(Address) -> bool,
     /// Analysis of this body may rely on a declared callee, directly or below.
     pub depends_on_declarations: &'a dyn Fn(Address) -> bool,
-    /// Validated local postconditions; never a source of machine structure.
-    pub return_bounds: Option<&'a BTreeMap<Address, std::sync::Arc<crate::value::ReturnValues>>>,
 }
 
 type Regs = BTreeSet<RegId>;
@@ -265,25 +261,23 @@ fn unmodeled(block: &Block) -> bool {
 
 struct Calls<'a> {
     known: &'a BTreeMap<Address, Interface>,
-    stateful: Option<&'a BTreeMap<BlockId, StatefulCall>>,
     tokens: &'a CallTokens,
     fallback: &'a Interface,
 }
 
 impl<'a> Calls<'a> {
-    fn interface(&self, block: BlockId, term: &Term) -> &'a Interface {
+    fn interface(&self, term: &Term) -> &'a Interface {
         destination(term)
             .and_then(|a| self.known.get(&a))
-            .or_else(|| self.stateful?.get(&block)?.interface())
             .unwrap_or(self.fallback)
     }
 
-    fn writes(&self, block: BlockId, term: &Term) -> Option<&'a Regs> {
-        self.interface(block, term).writes(self.tokens.bit(term))
+    fn writes(&self, term: &Term) -> Option<&'a Regs> {
+        self.interface(term).writes(self.tokens.bit(term))
     }
 
-    fn advances_stack(&self, block: BlockId, term: &Term, abi: &Abi<'_>) -> bool {
-        self.interface(block, term).advances_stack(self.tokens.bit(term), abi)
+    fn advances_stack(&self, term: &Term, abi: &Abi<'_>) -> bool {
+        self.interface(term).advances_stack(self.tokens.bit(term), abi)
     }
 }
 fn liveness(
@@ -305,8 +299,7 @@ fn liveness(
                 }
             }
             if matches!(b.term, Term::Call { .. }) {
-                let id = BlockId(n as u32);
-                let callee = calls.interface(id, &b.term);
+                let callee = calls.interface(&b.term);
                 if callee.declared_noreturn { live.clear(); }
                 let bit = calls.tokens.bit(&b.term);
                 live.retain(|&r, _| callee.preserves(bit, r) || callee.forwards(abi, r));
@@ -375,7 +368,7 @@ fn returned(
             }
         }
         if matches!(b.term, Term::Call { .. }) {
-            let callee = calls.interface(block, &b.term);
+            let callee = calls.interface(&b.term);
             if callee.declared_noreturn { continue; }
             let bit = calls.tokens.bit(&b.term);
             if definite.is_some() {
@@ -490,8 +483,8 @@ impl ReturnPaths {
     fn permits_restores(&self, f: &Function, calls: &Calls<'_>, abi: &Abi<'_>) -> bool {
         !self.opaque && self.calls.iter().all(|&block| {
             let term = &f.blocks[block.0 as usize].term;
-            let advances = calls.advances_stack(block, term, abi);
-            (abi.call_return_stack_adjust == 0 || advances) && calls.writes(block, term)
+            let advances = calls.advances_stack(term, abi);
+            (abi.call_return_stack_adjust == 0 || advances) && calls.writes(term)
                 .is_some_and(|writes| !writes.iter().any(|&r| preserved(abi, r) && !(r == abi.stack_pointer && advances)))
         })
     }
@@ -574,7 +567,6 @@ pub(crate) fn interfaces(
     tokens: &BTreeMap<Address, CallTokens>,
     components: impl IntoIterator<Item = impl IntoIterator<Item = Address>>,
     mut known: BTreeMap<Address, Interface>,
-    stateful: &Sites,
     dead: impl Fn(Address, BlockId) -> bool,
     declared: impl Fn(Address) -> bool,
 ) -> BTreeMap<Address, Interface> {
@@ -611,7 +603,7 @@ pub(crate) fn interfaces(
         let rechecked = if !recursive {
             let a = members[0];
             let f = &fs[&a];
-            let calls = Calls { known: &known, stateful: stateful.get(&a), tokens: &tokens[&a], fallback: &fallback };
+            let calls = Calls { known: &known, tokens: &tokens[&a], fallback: &fallback };
             // A stable callee graph allows us to recheck a wrapper without the
             // ABI defaults, including saves held in immutable pre-call SSA.
             if !paths[0].calls.is_empty()
@@ -642,8 +634,8 @@ pub(crate) fn interfaces(
             let empty = Regs::new();
             for (&a, paths) in members.iter().zip(&paths) {
                 let f = &fs[&a];
-                let calls = Calls { known: &known, stateful: stateful.get(&a), tokens: &tokens[&a], fallback: &fallback };
-                let children = paths.calls.iter().map(|&b| calls.writes(b, &f.blocks[b.0 as usize].term));
+                let calls = Calls { known: &known, tokens: &tokens[&a], fallback: &fallback };
+                let children = paths.calls.iter().map(|&b| calls.writes(&f.blocks[b.0 as usize].term));
                 let restores = paths.permits_restores(f, &calls, abi);
                 let restoration = if let Some(frame) = &rechecked { &frame.preserved_registers }
                     else if restores { &frames[&a].preserved_registers } else { &empty };
@@ -651,8 +643,8 @@ pub(crate) fn interfaces(
                 // unmodeled instruction may itself be what returns. The write
                 // sets below stay those of the modeled paths, which liveness
                 // needs; `preserves` is what refuses to prove anything kept.
-                let unmodeled = f.blocks.iter().enumerate().any(|(n, block)| unmodeled(block)
-                    || matches!(block.term, Term::Call { .. }) && calls.interface(BlockId(n as u32), &block.term).unmodeled);
+                let unmodeled = f.blocks.iter().any(|block| unmodeled(block)
+                    || matches!(block.term, Term::Call { .. }) && calls.interface(&block.term).unmodeled);
                 let closed = !paths.opaque && (!paths.machine_return || restores || rechecked.is_some())
                     && children.clone().all(|writes| writes.is_some());
                 let opaque = !closed || paths.fixed.is_some();
@@ -695,7 +687,7 @@ pub(crate) fn interfaces(
         }
         let empty = Regs::new();
         let restored: Vec<_> = members.iter().zip(&paths).map(|(&a, paths)| {
-            let calls = Calls { known: &known, stateful: stateful.get(&a), tokens: &tokens[&a], fallback: &fallback };
+            let calls = Calls { known: &known, tokens: &tokens[&a], fallback: &fallback };
             if let Some(frame) = &rechecked { &frame.preserved_registers }
             else if paths.permits_restores(&fs[&a], &calls, abi) { &frames[&a].preserved_registers } else { &empty }
         }).collect();
@@ -706,7 +698,7 @@ pub(crate) fn interfaces(
         let mut track_definite = true;
         if recursive {
             let registers = members.iter().zip(&reg_uses).flat_map(|(a, uses)| {
-                let calls = Calls { known: &known, stateful: stateful.get(a), tokens: &tokens[a], fallback: &fallback };
+                let calls = Calls { known: &known, tokens: &tokens[a], fallback: &fallback };
                 fs[a].blocks.iter().enumerate().flat_map(move |(n, b)| {
                     let writes = b.insts.iter().enumerate().filter_map(move |(j, i)| {
                         let Op::WriteReg(r, _) = i.op else { return None };
@@ -714,7 +706,7 @@ pub(crate) fn interfaces(
                             && uses.write(Site::Inst(BlockId(n as u32), j)) == u128::MAX).then_some(r)
                     });
                     let kills = if matches!(b.term, Term::Call { .. }) {
-                        Some(&calls.interface(BlockId(n as u32), &b.term).definite)
+                        Some(&calls.interface(&b.term).definite)
                     } else {
                         None
                     };
@@ -735,7 +727,7 @@ pub(crate) fn interfaces(
             let mut changed = false;
             for ((&a, restored), uses) in members.iter().zip(&restored).zip(&reg_uses) {
                 let f = &fs[&a];
-                let calls = Calls { known: &known, stateful: stateful.get(&a), tokens: &tokens[&a], fallback: &fallback };
+                let calls = Calls { known: &known, tokens: &tokens[&a], fallback: &fallback };
                 let definite = if track_definite {
                     returned(f, abi, &calls, &frames[&a], restored, Some(uses))
                 } else {
@@ -754,7 +746,7 @@ pub(crate) fn interfaces(
         loop {
             let mut changed = false;
             for ((&a, reg_uses), restored) in members.iter().zip(&reg_uses).zip(&restored) {
-                let calls = Calls { known: &known, stateful: stateful.get(&a), tokens: &tokens[&a], fallback: &fallback };
+                let calls = Calls { known: &known, tokens: &tokens[&a], fallback: &fallback };
                 let outputs = returned(&fs[&a], abi, &calls, &frames[&a], restored, None);
                 let mut live = liveness(&fs[&a], &Regs::new(), &calls, abi, &frames[&a], Some(reg_uses));
                 let inputs = std::mem::take(&mut live[0]).into_keys()
@@ -1292,7 +1284,7 @@ pub(crate) fn extract(
     abi: &Abi<'_>,
     known: &BTreeMap<Address, Interface>,
     frame: &Frame,
-    ExtractContext { indexed, ranges, immutable_literals, call_tokens, stateful, canonical_blocks, canonical_insts, code }: ExtractContext<'_>,
+    ExtractContext { indexed, ranges, immutable_literals, call_tokens, canonical_blocks, canonical_insts, code }: ExtractContext<'_>,
     provenance: Option<&Provenance>,
 ) -> Local {
     let mut x = Extract {
@@ -1339,7 +1331,7 @@ pub(crate) fn extract(
         .or_insert(abi.pointer_width);
     let interface = &known[&key];
     let fallback = fallback_interface(abi);
-    let call_interfaces = Calls { known, stateful, tokens: call_tokens, fallback: &fallback };
+    let call_interfaces = Calls { known, tokens: call_tokens, fallback: &fallback };
     let mut live = liveness(f, &interface.outputs, &call_interfaces, abi, frame, None);
     if canonical_blocks.is_some() {
         live[0].extend(interface.inputs.iter().map(|&r| (r, u128::MAX)));
@@ -1421,7 +1413,7 @@ pub(crate) fn extract(
                     let usage = transfer_use(abi, bb, Some(&f.blocks[continuation.block.0 as usize]));
                     for &o in origins.iter() { x.g.transfer_sites.entry(o).or_default().insert(usage.clone()); }
                 }
-                let footprint = call_interfaces.interface(block, &bb.term);
+                let footprint = call_interfaces.interface(&bb.term);
                 let mode = call_tokens.bit(&bb.term);
                 let mut sig = Signature::default();
                 for &r in &footprint.inputs {
@@ -1682,7 +1674,6 @@ mod tests {
                 ranges: &crate::value::analyze_verified(&sliced.function)?,
                 immutable_literals: &BTreeMap::new(),
                 call_tokens: &CallTokens::default(),
-                stateful: None,
                 canonical_blocks: Some(&sliced.canonical_blocks),
                 canonical_insts: None,
                 code: None,

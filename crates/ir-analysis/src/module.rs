@@ -3,10 +3,8 @@ use crate::{
     body::CanonicalBody,
     extract::{Interface, destination, extract, interfaces},
     frame,
-    l3::{StatefulDisposition, state},
     literal,
     model::{Affine, Field, Graph, Inferred, Node, SketchFields},
-    project::{BoundSummaries, BoundSummary},
     solve,
     specialization::{Counts, Key},
     timing::{KernelPhases, Timer},
@@ -124,17 +122,11 @@ fn merge_transfers(target: &mut crate::model::TransferSites, source: &crate::mod
 struct KnownReturns<'a> {
     values: &'a BTreeMap<Address, Arc<crate::value::ReturnValues>>,
     tokens: &'a crate::extract::CallTokens,
-    receipt_bounds: Option<&'a BTreeMap<Address, Arc<crate::value::ReturnValues>>>,
 }
 
 impl crate::value::Returns for KnownReturns<'_> {
     fn at(&self, term: &Term) -> Option<&crate::value::ReturnValues> {
         self.values.get(&destination(term)?).filter(|values| values.applies(self.tokens.bit(term))).map(Arc::as_ref)
-    }
-
-    fn guarded_at(&self, term: &Term) -> Option<&crate::value::ReturnValues> {
-        self.receipt_bounds?.get(&destination(term)?)
-            .filter(|claim| claim.applies(self.tokens.bit(term))).map(Arc::as_ref)
     }
 }
 
@@ -449,7 +441,6 @@ fn without(g: &Graph, omitted: &[(usize, usize)]) -> Graph {
 #[derive(Default)]
 struct Context<'a> {
     imports: Option<&'a BTreeMap<Address, Scheme>>,
-    bound: Option<&'a BoundSummaries>,
     exports: Option<(&'a BTreeSet<Address>, &'a mut BTreeMap<Address, Scheme>)>,
     times: Option<&'a mut AnalysisTimes>,
     guard: Option<Guard<'a>>,
@@ -539,67 +530,12 @@ pub(super) fn analyze_for_report(
     provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
     frame: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-    bound: Option<&BoundSummaries>,
 ) -> Result<(Analysis, AnalysisTimes), AnalysisError> {
     let bodies = verify_borrowed_bodies(fs, provenance)?;
     let mut times = AnalysisTimes::default();
-    let context = Context { bound, times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
+    let context = Context { times: Some(&mut times), fallbacks: true, omit_local_fields: true, ..Context::default() };
     let analysis = analyze_impl(Bodies(&bodies), abi, limit, frame, image, context)?;
     Ok((analysis, times))
-}
-
-pub fn analyze_stateful(
-    fs: &BTreeMap<Address, Function>,
-    abi: &Abi<'_>,
-    limit: usize,
-    provenance: &BTreeMap<Address, ir_core::provenance::Provenance>,
-    frame_contract: frame::FrameContract,
-    image: Option<&ReadOnlyImage<'_>>,
-    bound: &BoundSummaries,
-) -> Result<Analysis, AnalysisError> {
-    let bodies = verify_borrowed_bodies(fs, provenance)?;
-    let context = Context { bound: Some(bound), ..Context::default() };
-    analyze_impl(Bodies(&bodies), abi, limit, frame_contract, image, context)
-}
-
-fn stateful_scheme(
-    target: Address,
-    bound: &BoundSummary,
-    abi: &Abi<'_>,
-    limit: usize,
-) -> Result<summary::Summary, AnalysisError> {
-    let contract = &bound.record.contract;
-    let spec = &bound.spec;
-    let ranges = crate::value::analyze_verified_with_image(spec, None).map_err(AnalysisError::Internal)?;
-    let (_, indexed, _) = crate::stride::recover_verified(spec, &ranges, abi, None);
-    let context = crate::extract::ExtractContext {
-        indexed,
-        ranges: &ranges,
-        immutable_literals: &BTreeMap::new(),
-        call_tokens: &crate::extract::CallTokens::default(),
-        stateful: None,
-        canonical_blocks: None,
-        canonical_insts: None,
-        code: None,
-    };
-    let known = BTreeMap::from([(target, Interface::default())]);
-    let mut local = extract(target, spec, abi, &known, &frame::Frame::default(), context, None);
-    if local.graph.count > limit {
-        return Err(AnalysisBudget::StatefulSpecNode.into());
-    }
-    // The specification's SSA sites are not evidence of guest instruction sites.
-    for evidence in local.graph.tag_origins.values_mut().chain(local.graph.field_origins.values_mut()) {
-        *evidence = Default::default();
-    }
-    let interface = Signature {
-        inputs: contract.parameters.iter().zip(local.signature.params)
-            .map(|(binding, node)| (ir_core::ast::RegId(binding.register), node)).collect(),
-        outputs: contract.results.iter().zip(local.signature.returns)
-            .map(|(binding, node)| (ir_core::ast::RegId(binding.register), node)).collect(),
-        ..Signature::default()
-    };
-    let solved = solve::saturate(&local.graph)?;
-    summary::project(&local.graph, &solved, &interface, |n| local.widths.get(&n).copied(), limit)
 }
 
 pub struct Region<'a> {
@@ -630,7 +566,6 @@ pub fn analyze_region(
     let context = Context {
         imports: Some(region.imports),
         exports: Some((region.wanted, region.exports)),
-        bound: None,
         times: Some(region.times),
         guard: region.guard,
         counts: Some(region.counts),
@@ -668,14 +603,9 @@ fn analyze_impl(
     limit: usize,
     frame_contract: frame::FrameContract,
     image: Option<&ReadOnlyImage<'_>>,
-    Context { imports, bound, mut exports, mut times, guard, mut counts, code, fallbacks, omit_local_fields, footprint_only }: Context<'_>,
+    Context { imports, mut exports, mut times, guard, mut counts, code, fallbacks, omit_local_fields, footprint_only }: Context<'_>,
 ) -> Result<Analysis, AnalysisError> {
     let graph_timer = Timer::new(times.as_mut().map(|t| &mut t.shared.retypd));
-    let mut stateful = match bound {
-        Some(bound) => state::prepare(fs, abi, frame_contract, bound),
-        None => state::Sites::new(),
-    };
-    let mut stateful_schemes = BTreeMap::new();
     let addresses: Vec<_> = fs.iter().map(|(&addr, _)| addr).collect();
     let index: BTreeMap<_, _> = addresses.iter().copied().zip(0..).collect();
     let edges: Vec<Vec<_>> = fs
@@ -759,7 +689,6 @@ fn analyze_impl(
             .iter()
             .map(|members| members.iter().map(|&i| addresses[i])),
         imported_interfaces,
-        &stateful,
         dead,
         |addr| code.is_some_and(|facts| (facts.declared_body)(addr)),
     );
@@ -864,7 +793,7 @@ fn analyze_impl(
                     let frame = &result.frames[&addr];
                     let preserves = |term: &Term, reg| destination(term).and_then(|a| known.get(&a))
                         .is_some_and(|callee| callee.preserves(tokens[&addr].bit(term), reg));
-                    let returns = KnownReturns { values:&result.return_values,tokens:&tokens[&addr],receipt_bounds:None };
+                    let returns = KnownReturns { values:&result.return_values,tokens:&tokens[&addr] };
                     let calls = value::CallFacts { preserves:Some(&preserves),returns:Some(&returns) };
                     let next = value::analyze_frame_registers(f,image,abi,None,frame,calls,value::SpillFacts::Origins)
                         .map(|ranges| value::return_values(f,&ranges,frame,abi,mode,value::RemainderBasis {
@@ -905,7 +834,7 @@ fn analyze_impl(
             let preserves = |term: &Term, reg| destination(term).and_then(|a| known.get(&a))
                 .is_some_and(|callee| callee.preserves(tokens[&addr].bit(term), reg));
             let returns = KnownReturns {
-                values: &result.return_values, tokens: &tokens[&addr], receipt_bounds: code.and_then(|c| c.return_bounds),
+                values: &result.return_values, tokens: &tokens[&addr],
             };
             let calls = crate::value::CallFacts { preserves: Some(&preserves), returns: Some(&returns) };
             let ranges = if let Some(g) = guard {
@@ -997,7 +926,6 @@ fn analyze_impl(
                 ranges: &ranges,
                 immutable_literals: &literals,
                 call_tokens: &tokens[&addr],
-                stateful: stateful.get(&addr),
                 canonical_blocks: guard.map(|g| g.canonical_blocks),
                 canonical_insts: guard.and_then(|g| g.canonical_insts),
                 code,
@@ -1086,7 +1014,6 @@ fn analyze_impl(
             let offset = local_offsets[i];
             for (&block, call) in calls {
                 let site = remap_signature(&call.signature, |n| rebase(n, offset));
-                let stateful_call = stateful.get_mut(&addr).and_then(|sites| sites.remove(&block));
                 if footprint_only {
                     // The call keeps its interface; nothing is typed.
                 } else if let Some(&j) = call.target.as_ref().and_then(|a| index.get(a)) {
@@ -1150,40 +1077,12 @@ fn analyze_impl(
                             Err(error) => return Err(error),
                         }
                     }
-                } else if let Some(record) = stateful_call.as_ref()
-                    .filter(|record| matches!(record.disposition, StatefulDisposition::Applied))
-                {
-                    use std::collections::btree_map::Entry;
-                    let scheme = match stateful_schemes.entry(record.callee) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            let callee = bound.and_then(|m| m.get(&record.callee))
-                                .ok_or_else(|| AnalysisError::Internal("missing bound stateful spec".into()))?;
-                            entry.insert(stateful_scheme(record.callee, callee, abi, limit)?)
-                        }
-                    };
-                    let fresh = scheme.graph.append_to(&mut region, remaining)?;
-                    connect(&mut region, &site, &scheme.signature, fresh);
-                    result.widths.extend(scheme.widths.iter()
-                        .map(|(&n, &w)| (rebase(n, base + fresh), w)));
-                    instances.push(Instance { start: fresh, nodes: scheme.graph.count, reduced: scheme.reduced, proved_receipt: false });
-                    for (actuals, formals) in [
-                        (&site.inputs, &scheme.signature.inputs),
-                        (&site.outputs, &scheme.signature.outputs),
-                    ] {
-                        for (&reg, &formal) in formals {
-                            if let Some((&actual, &width)) = actuals.get(&reg).zip(scheme.widths.get(&formal)) {
-                                result.widths.entry(rebase(actual, base)).or_insert(width);
-                            }
-                        }
-                    }
                 }
                 result.calls.insert(
                     (addr, block),
                     CallInfo {
                         target: call.target,
                         signature: remap_signature(&site, |n| rebase(n, base)),
-                        stateful: stateful_call,
                         return_token_bit: call.return_token_bit,
                         return_stack_delta: call.target.and_then(|target| known.get(&target))
                             .filter(|callee| !callee.unmodeled && (!callee.opaque
@@ -1425,91 +1324,6 @@ mod tests {
         let partial = omit_fields(&mut graph, error, true)?;
         assert!(graph.fields.is_empty());
         assert_eq!(partial.types.len(), 4);
-        Ok(())
-    }
-
-    #[test]
-    fn body_return_survives_an_undischarged_receipt() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::effects::{self, DelegationLimits, Effects, Transfers};
-        use crate::value::*;
-        let callee = Address { context: arch_gba::THUMB, pc: 8192 };
-        let values = BTreeMap::from([(callee, Arc::new(ReturnValues::from_parts(
-            None, vec![(RegId(0), AbsVal::constant(Width::B32, 0))], vec![], false,
-        )))]);
-        let receipt_bounds = BTreeMap::from([(callee, Arc::new(ReturnValues::from_parts(
-            Some(true), vec![], vec![RemainderClaim { register: 0, divisor: 1, scoped: ScopedRemainder {
-                bits: 32, scope: RemainderScope { exits: RemainderExit::NormalReturn, link_mode: Some(true) },
-                basis: RemainderBasis { trust: RemainderTrust::ProvedReceipt, evidence: RemainderEvidence::Exact,
-                    transport: RemainderTransport::Local, depends_on_declarations: false },
-                obligations: RemainderObligations::EntryDivisorAtLeast { min: 4 },
-            } }], false,
-        )))]);
-        for divisor in [0, 4] {
-            let f = ir_core::text::parse(&format!("fn @caller() -> bv32 {{
-                entry:
-                    write_reg[14, bv32] 1:bv32
-                    write_reg[1, bv32] {divisor}:bv32
-                    call 1:bv32, 8192:bv32, done
-                done:
-                    %result: bv32 = read_reg[0, bv32]
-                    ret %result
-            }}"))?;
-            let tokens = crate::extract::CallTokens::collect(&f, &arch_gba::AAPCS);
-            let returns = KnownReturns { values: &values, tokens: &tokens, receipt_bounds: Some(&receipt_bounds) };
-            let ranges = analyze_registers(&f, None, None, CallFacts { returns: Some(&returns), preserves: None })?;
-            assert_eq!(ranges.register(BlockId(1), RegId(0)).and_then(AbsVal::unsigned), Some((0, 0)));
-            assert_eq!(ranges.remainder_uses().len(), usize::from(divisor == 4));
-        }
-
-        let caller = Address { pc: 4096, ..callee };
-        let fs = BTreeMap::from([(caller, ir_core::text::parse("fn @guarded() -> () {
-            entry:
-                write_reg[14, bv32] 1:bv32
-                call 1:bv32, 8192:bv32, done
-            done: ret
-        }")?)]);
-        let abi = &arch_gba::AAPCS;
-        let sources = BTreeMap::new();
-        let code = crate::extract::CodeFacts {
-            value: &|_| false, dead: &|_, _| false, declared_body: &|_| false,
-            depends_on_declarations: &|_| false, return_bounds: Some(&receipt_bounds), bounded_returns: None,
-        };
-        let interface = Interface::default();
-        let mut scheme = Scheme::linked(interface.clone(), Default::default());
-        scheme.returns = values[&callee].clone();
-        let imports = BTreeMap::from([(callee, scheme)]);
-        let leaf_effect = Arc::new(Effects { can_return: true, ..Default::default() });
-        for divisor in [0, 4] {
-            let guard = Guard {
-                key: Key::constant(RegId(1), Width::B32, divisor),
-                canonical_blocks: &[BlockId(0), BlockId(1)],
-                canonical_insts: None,
-                interface: &interface, private_stack_values: false,
-            };
-            let analysis = analyze_region(&fs, abi, 1000, &sources, None, Region {
-                imports: &imports, wanted: &BTreeSet::new(), exports: &mut BTreeMap::new(),
-                times: &mut AnalysisTimes::default(), frame_contract: frame::FrameContract::default(),
-                guard: Some(guard), counts: &mut Counts::default(), code: Some(&code), footprint_only: true,
-            })?;
-            assert_eq!(analysis.ranges[&caller].remainder_uses().len(), usize::from(divisor == 4));
-            let variant = effects::summarize_variant(&fs, &analysis, abi,
-                &BTreeMap::from([(callee, leaf_effect.clone())]), None, &sources, DelegationLimits::default())?;
-            assert_eq!(variant.proved_receipt, divisor == 4);
-
-            let outer = Address { pc: 2048, ..caller };
-            let bodies = BTreeMap::from([(outer, ir_core::text::parse("fn @outer() -> () {
-                entry: call 1:bv32, 4096:bv32, done
-                done: ret
-            }")?)]);
-            let analysis = analyze_region(&bodies, abi, 1000, &sources, None, Region {
-                imports: &BTreeMap::new(), wanted: &BTreeSet::new(), exports: &mut BTreeMap::new(),
-                times: &mut AnalysisTimes::default(), frame_contract: frame::FrameContract::default(),
-                guard: None, counts: &mut Counts::default(), code: None, footprint_only: false,
-            })?;
-            let outer_effects = effects::summarize_region(&bodies, &analysis, abi,
-                &BTreeMap::from([(caller, Arc::new(variant))]), &Transfers::default(), &sources, DelegationLimits::default())?;
-            assert_eq!(outer_effects.effects[&outer].proved_receipt, divisor == 4);
-        }
         Ok(())
     }
 

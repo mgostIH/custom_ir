@@ -131,7 +131,7 @@ fn run_query(context: &mut ToolContext<'_, '_, '_>, option: &str, arg: Option<&s
     spec.with_index(active, |active| active.session.query_with_presentation(option, arg, &mut *out, QueryPresentation {
         hardware: crate::inspect::indexed_hardware(&active.session.header().semantic_contract.isa),
         json: format == Format::Json, overlay: overlay.value.as_ref(), trace: trace.map(|t| t.trace), witness_limit, by_loss,
-        project: project.map(|(loaded, _)| *loaded),
+        project: *project,
     }))
 }
 
@@ -140,10 +140,9 @@ fn run_index_query(context: &mut ToolContext<'_, '_, '_>, options: IndexOptions)
     spec.with_index(active, |active| {
         let hardware = crate::inspect::indexed_hardware(&active.session.header().semantic_contract.isa);
         options.run_bound_query(&mut active.session, out, hardware, None,
-            overlay.value.as_ref(), trace.map(|t| t.trace), project.map(|(loaded, _)| *loaded))
+            overlay.value.as_ref(), trace.map(|t| t.trace), *project)
     })
 }
-
 pub(super) fn index_stats(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]

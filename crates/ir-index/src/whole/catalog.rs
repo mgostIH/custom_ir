@@ -610,7 +610,7 @@ fn catalog_loop(
             Ok(found) => {
                 if let Some(f) = body.as_deref() {
                     if let Some(loans) = &mut loans && item.direct.len() <= 1 && !replacement(&entry) && !found.is_declared(entry)
-                        && !found.is_proved_receipt(entry) && !item.static_only_reads
+                        && !item.static_only_reads
                         && item.diagnostics.iter().all(|d| d.kind == DiagnosticKind::MachineReturn
                             || d.kind == DiagnosticKind::FunctionLimit && d.target.is_some_and(|a| item.direct.iter().any(|&(_, t)| t == a))) {
                         loans.record(entry,f,guarded.abi);

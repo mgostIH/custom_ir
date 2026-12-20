@@ -16,17 +16,17 @@ use ir_cli::inspect::fixture;
 
 #[test]
 fn arm() -> Result<(), String> {
-    fixture::visit(Some("arm"), |f, _| inspect(f))
+    fixture::visit(Some("arm"), inspect)
 }
 
 #[test]
 fn thumb() -> Result<(), String> {
-    fixture::visit(Some("thumb"), |f, _| inspect(f))
+    fixture::visit(Some("thumb"), inspect)
 }
 
 #[test]
 fn x86() -> Result<(), String> {
-    fixture::visit(Some("x86"), |f, _| inspect(f))
+    fixture::visit(Some("x86"), inspect)
 }
 
 fn inspect(fixture: fixture::Fixture<'_>) -> Result<(), String> {

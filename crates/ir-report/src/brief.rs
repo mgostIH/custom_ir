@@ -44,8 +44,6 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     if omitted != 0 {
         writeln!(out, "  Contract: {omitted} more declared bodies of the project, neither analyzed nor called here (all with --verbose)")?;
     }
-    input.supplements.write_proved_receipt_contracts(out, "  Contract: ")?;
-    if let Some(log)=input.supplements.summary { log.write_text(out,input.analysis)?; }
     indexed::write_contracts(out, input, verbose)?;
     discovery::write(out, input)?;
     if input.supplements.report_roots.is_none() {
@@ -65,7 +63,6 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
         writeln!(out)?;
         ir::header(out, input, function, body)?;
         input.write_declared_dependencies(out, function, &effects[&function])?;
-        input.write_proved_receipt_dependencies(out, function, &effects[&function])?;
         function_summary(out, input, &layout, function, &effects[&function])?;
         if input.supplements.report_roots.is_some() {
             let unsupported = input.discovery.diagnostics.iter().filter(|d| d.function == function
@@ -140,9 +137,6 @@ pub(crate) fn write_ir_with_layout(
 fn write_declared_body(out: &mut impl Write, input: &Input<'_>, function: Address) -> io::Result<()> {
     if let Some(evidence) = input.supplements.declared_evidence(input.discovery, function) {
         writeln!(out, "  declared-contract {}: {evidence}", ir_analysis::Pc::from(function))?;
-    }
-    if let Some(digest) = input.supplements.proved_receipt_evidence(input.discovery, function) {
-        writeln!(out, "  proved-receipt {}: SHA-1 {digest}", ir_analysis::Pc::from(function))?;
     }
     Ok(())
 }
@@ -237,8 +231,7 @@ fn header(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<
         FrameContract::AbiPrivateLocals => "conforming calls/unrelated stores cannot clobber proved private allocated bytes outside call home; no unmodeled call-accessible stack storage; conforming callees do not clobber prologue return-address/callee-saved spills through an unrelated lower-local pointer",
         FrameContract::StrictFlatMemory => "no private frame isolation; native-width affine recovery only",
     };
-    let prefix=if input.supplements.summary.is_some() { "L3 projected from " } else { "" };
-    writeln!(out, "Brief {:?} — {prefix}{view}; {} analyzed / {} discovered functions", input.module,
+    writeln!(out, "Brief {:?} — {view}; {} analyzed / {} discovered functions", input.module,
         input.functions.len(), input.discovery.functions.len())?;
     if !verbose {
         write!(out, "ABI {:?}; memory={memory}; frame={}; assume-aligned-loads={}",

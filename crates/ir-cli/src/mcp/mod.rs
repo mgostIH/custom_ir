@@ -1,7 +1,7 @@
 //! Newline-delimited MCP stdio transport over startup-bound resources.
 use std::{fs, io::{self, BufRead, Write}};
 
-use ir_analysis::project::{Project, ProvedBodies};
+use ir_analysis::project::Project;
 use ir_index::{Header, WorkspaceSession, display::contracts_sha256};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -73,7 +73,7 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 
 #[allow(clippy::too_many_arguments)]
 fn serve_requests(mut input: impl BufRead, mut out: impl Write, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
-    project_data: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
+    project_data: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
 ) -> Result<(), String> {
     let mut line = Vec::new();
@@ -194,7 +194,7 @@ impl<'de> serde::Deserialize<'de> for RequestValue {
 
 #[allow(clippy::too_many_arguments)]
 fn respond(line: &[u8], active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
-    project: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
+    project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
 ) -> Option<Value> {
     let RequestValue(mut request, duplicate) = match serde_json::from_slice(line) {
@@ -338,7 +338,7 @@ struct ToolContext<'a, 'guest, 'elf> {
     spec: &'static ToolSpec,
     active: &'a mut Option<Active>,
     bound: Option<&'a BoundImage<'guest, 'elf>>,
-    project: Option<&'a (&'a Project, Result<ProvedBodies, String>)>,
+    project: Option<&'a Project>,
     overlay: &'a mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'a>>,
     live: Option<crate::runtime::LiveImage<'a>>,
@@ -350,7 +350,7 @@ struct ToolContext<'a, 'guest, 'elf> {
 
 #[allow(clippy::too_many_arguments)]
 fn call(params: Value, active: &mut Option<Active>, bound: Option<&BoundImage<'_, '_>>,
-    project: Option<&(&Project, Result<ProvedBodies, String>)>, overlay: &mut overlay::State,
+    project: Option<&Project>, overlay: &mut overlay::State,
     trace: Option<ir_report::pseudo::TracePresentation<'_>>, live: Option<crate::runtime::LiveImage<'_>>, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let ToolCall { name, mut arguments, .. } = parse(params)?;

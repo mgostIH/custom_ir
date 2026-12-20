@@ -2,8 +2,7 @@ use crate::{
     Analysis,
     discover::{Discovery, IndirectResolver, Limits, discover_for_check},
     frame::{self, Frame, FrameContract},
-    l3::{self, Application, RetainedCall, StatefulDisposition},
-    project::BoundSummaries,
+    l3,
     value::{self, ValueAnalysis},
     view::IrView,
 };
@@ -16,45 +15,18 @@ use ir_passes::ReadOnlyImage;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
 };
-
-/// The exact decisions for this presentation, never a modification of discovery edges.
-pub struct SummaryLog<'a> {
-    pub bound: &'a BoundSummaries,
-    pub applied: Vec<(Address, Application)>,
-    pub retained: Vec<(Address, RetainedCall)>,
-    pub frame: FrameContract,
-    pub support: SupportInputs,
-}
 
 /// Auxiliary bodies witness incoming argument-register reads; they do not
 /// become reported roots, substituted callees or evidence of termination.
 #[derive(Default)]
 pub struct SupportInputs {
-    inputs: l3::CalleeInputs,
+    pub inputs: l3::CalleeInputs,
     /// The bounds the auxiliary scan ran under (absent if none ran).
     pub limits: Option<Limits>,
     pub scanned: usize,
     pub direct: Vec<(Address, Vec<u16>)>,
     pub diagnostic: Option<String>,
-}
-
-impl SupportInputs {
-    /// Explain before substitution and cleanup, using the same support evidence as L3.
-    pub fn explain(
-        &self, body: &Function, source: &Provenance, abi: &Abi<'_>, bound: &BoundSummaries,
-        frame: FrameContract,
-    ) -> Result<(Vec<Application>, Vec<RetainedCall>), String> {
-        l3::explain_calls(body, source, abi, bound, l3_projection(frame), &self.inputs)
-    }
-}
-
-fn l3_projection(frame: FrameContract) -> l3::Projection {
-    match frame {
-        FrameContract::AbiPrivateLocals => l3::Projection::AbiPrivate,
-        FrameContract::StrictFlatMemory => l3::Projection::NoPrivateStack,
-    }
 }
 
 /// Bounds for the auxiliary argument-read scan. A switch-table callee must
@@ -70,49 +42,18 @@ pub fn support_inputs(
     d: &Discovery,
     abi: &Abi<'_>,
     frame: FrameContract,
-    bound: Option<&BoundSummaries>,
     scan: impl FnOnce(&[Address], Limits) -> Result<Discovery, String>,
 ) -> SupportInputs {
-    support_inputs_with_outputs(d, abi, frame, bound, &[], scan)
-}
-
-fn support_inputs_with_outputs(
-    d: &Discovery,
-    abi: &Abi<'_>,
-    frame: FrameContract,
-    bound: Option<&BoundSummaries>,
-    registers: &[RegDesc],
-    scan: impl FnOnce(&[Address], Limits) -> Result<Discovery, String>,
-) -> SupportInputs {
-    let Some(bound) = bound.filter(|b| !b.is_empty() && (frame == FrameContract::AbiPrivateLocals || !registers.is_empty()))
-    else {
-        return SupportInputs::default();
-    };
-    let mut roots = BTreeSet::new();
-    let mut receipted = BTreeSet::new();
-    for f in d.functions.values() {
-        let calls = || {
-            f.blocks
-                .iter()
-                .filter_map(|b| crate::extract::destination(&b.term))
-        };
-        if calls().any(|at| bound.get(&at).is_some()) {
-            for at in calls() {
-                // A receipt can still execute the actual body on guard failure
-                // or when scalar substitution was refused.
-                if bound.get(&at).is_some() { receipted.insert(at); } else { roots.insert(at); }
-            }
-        }
-    }
-    // Prioritize unreceipted direct callees in the bounded support scan.
-    let roots: Vec<_> = roots.into_iter().chain(receipted).collect();
+    let roots: BTreeSet<_> = d.functions.values().flat_map(|f| &f.blocks)
+        .filter_map(|b| crate::extract::destination(&b.term)).collect();
+    let roots: Vec<_> = roots.into_iter().take(SUPPORT_LIMITS.max_functions).collect();
     if roots.is_empty() {
         return SupportInputs::default();
     }
     let result = scan(&roots, SUPPORT_LIMITS)
     .and_then(|d| {
         let scanned = d.functions.len();
-        let inputs = l3::CalleeInputs::recover_with_outputs(&d, abi, frame, (!registers.is_empty()).then_some(bound))?;
+        let inputs = l3::CalleeInputs::recover_for_frame(&d, abi, frame)?;
         let direct = roots
             .iter()
             .filter_map(|at| Some((*at, inputs.get(at)?.iter().map(|r| r.0).collect())))
@@ -125,13 +66,11 @@ fn support_inputs_with_outputs(
             diagnostic: None,
         })
     });
-    let mut support = result.unwrap_or_else(|e| SupportInputs {
+    result.unwrap_or_else(|e| SupportInputs {
         limits: Some(SUPPORT_LIMITS),
         diagnostic: Some(e),
         ..SupportInputs::default()
-    });
-    support.inputs.output_widths.extend(registers.iter().map(|reg| (reg.id, reg.width)));
-    support
+    })
 }
 
 /// An immutable proof subject. Its facts and optional frame can only be derived
@@ -199,8 +138,7 @@ impl<'i> ExecutableMap<'i> {
         Ok(Self { image, spans, scopes: Vec::new() })
     }
 
-    /// Per-root extents constrain discovery, not the underlying executable
-    /// byte map used for validating separately bound receipt bodies.
+    /// Per-root extents constrain discovery without changing the underlying executable map.
     pub fn with_scopes(mut self, scopes: Vec<(crate::Pc,u64,u64)>) -> Self {
         self.scopes = scopes;
         self
@@ -213,23 +151,6 @@ impl<'i> ExecutableMap<'i> {
         let (_,start,end) = self.scopes[i];
         if !(start..end).contains(&at.pc) { return Ok(None); }
         Ok(self.decode(at, lifter)?.filter(|unit| unit.len as u64 <= end - at.pc))
-    }
-
-    /// Stable identity of all executable bytes' addresses, modes, backing
-    /// offsets and decode alignments. The receipt binds image contents separately.
-    pub fn fingerprint(&self) -> String {
-        let tag = b"ir-analysis-executable-map-v1";
-        let mut bytes = Vec::with_capacity(tag.len() + self.spans.len() * 29);
-        bytes.extend_from_slice(tag);
-        for &(span, alignment) in &self.spans {
-            let offset = span.bytes.as_ptr().addr() - self.image.as_ptr().addr();
-            bytes.extend_from_slice(&span.address.context.0.to_le_bytes());
-            bytes.extend_from_slice(&span.address.pc.to_le_bytes());
-            bytes.extend_from_slice(&(offset as u64).to_le_bytes());
-            bytes.extend_from_slice(&(span.bytes.len() as u64).to_le_bytes());
-            bytes.push(alignment);
-        }
-        crate::project::sha1(&bytes)
     }
 
     fn window(&self, address: Address) -> Option<&'i [u8]> {
@@ -245,8 +166,7 @@ impl<'i> ExecutableMap<'i> {
     }
 }
 
-/// Canonical IR for proof use. All discovery and receipt checks use one executable
-/// mapping, lifter, and ABI.
+/// Canonical IR for proof use, discovered under one executable mapping, lifter and ABI.
 pub struct CheckDiscovery<'a, 'i> {
     body: Discovery,
     image: &'a ReadOnlyImage<'i>,
@@ -297,7 +217,7 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
         }
         let source = self.body.provenance.get(&entry).cloned().ok_or("missing proof provenance")?;
         let proof = if frame == FrameContract::AbiPrivateLocals {
-            prepare_module(&self.body, self.abi, frame, IrView::Canonical, None, SupportInputs::default())?
+            prepare_module(&self.body, self.abi, frame, IrView::Canonical)?
                 .into_check_function(entry, self.abi, limit, self.image)?
         } else {
             let function = self.body.functions.get(&entry).ok_or("missing proof function")?;
@@ -310,7 +230,6 @@ impl<'a, 'i> CheckDiscovery<'a, 'i> {
 pub struct PreparedModule<'a> {
     pub functions: Cow<'a, BTreeMap<Address, Function>>,
     pub provenance: Cow<'a, BTreeMap<Address, Provenance>>,
-    pub summary: Option<SummaryLog<'a>>,
 }
 
 pub fn prepare_module<'a>(
@@ -318,28 +237,18 @@ pub fn prepare_module<'a>(
     abi: &Abi<'_>,
     frame: FrameContract,
     view: IrView,
-    bound: Option<&'a BoundSummaries>,
-    support: SupportInputs,
 ) -> Result<PreparedModule<'a>, String> {
-    if view == IrView::Canonical && bound.is_none() {
+    if view == IrView::Canonical {
         if let Some(entry) = d.functions.keys().find(|e| !d.provenance.contains_key(e)) {
             return Err(format!("missing provenance for {entry:?}"));
         }
         return Ok(PreparedModule {
             functions: Cow::Borrowed(&d.functions),
             provenance: Cow::Borrowed(&d.provenance),
-            summary: None,
         });
     }
     let mut functions = BTreeMap::new();
     let mut provenance = BTreeMap::new();
-    let mut summary = bound.map(|bound| SummaryLog {
-        bound,
-        applied: Vec::new(),
-        retained: Vec::new(),
-        frame,
-        support,
-    });
     for (&entry, canonical) in &d.functions {
         // A declared body is the project's statement, every read in it on
         // purpose: no view rewrites it, and no receipt stands in for it.
@@ -350,28 +259,15 @@ pub fn prepare_module<'a>(
         }
         let canonical_source = d.provenance.get(&entry)
             .ok_or_else(|| format!("missing provenance for {entry:?}"))?;
-        let (mut body, mut source) =
+        let (body, source) =
             super::prepare(canonical, canonical_source, abi, frame, view)
                 .map_err(|e| format!("prepare {view:?} at {entry:?}: {e}"))?;
-        if let Some(log) = &mut summary {
-            let projection = l3_projection(frame);
-            let decisions = l3::substitute_observing_writes(
-                &mut body, &source, abi, log.bound, projection, &log.support.inputs, false,
-            )
-            .map_err(|e| format!("summary projection at {entry:?}: {e}"))?;
-            source = decisions.provenance;
-            log.applied
-                .extend(decisions.applied.into_iter().map(|a| (entry, a)));
-            log.retained
-                .extend(decisions.retained.into_iter().map(|r| (entry, r)));
-        }
         functions.insert(entry, body);
         provenance.insert(entry, source);
     }
     Ok(PreparedModule {
         functions: Cow::Owned(functions),
         provenance: Cow::Owned(provenance),
-        summary,
     })
 }
 
@@ -392,9 +288,8 @@ impl<'m> PreparedModule<'m> {
         &self, abi: &Abi<'_>, limit: usize, frame: FrameContract, readonly: &[(u64, &[u8])],
     ) -> Result<(Analysis, crate::module::AnalysisTimes), String> {
         let image = ReadOnlyImage::new(readonly)?;
-        let bound = self.summary.as_ref().map(|log| log.bound);
         crate::module::analyze_for_report(&self.functions, abi, limit, &self.provenance, frame,
-            (bound.is_some() || !image.is_empty()).then_some(&image), bound)
+            (!image.is_empty()).then_some(&image))
             .map_err(|error| error.to_string())
     }
 
@@ -405,27 +300,15 @@ impl<'m> PreparedModule<'m> {
         frame: FrameContract,
         image: &ReadOnlyImage<'_>,
     ) -> Result<Analysis, String> {
-        if let Some(log) = &self.summary {
-            l3::analyze(
-                &self.functions,
-                abi,
-                limit,
-                &self.provenance,
-                frame,
-                Some(image),
-                log.bound,
-            )
-        } else {
-            crate::module::analyze_with_error(
-                &self.functions,
-                abi,
-                limit,
-                &self.provenance,
-                frame,
-                (!image.is_empty()).then_some(image),
-            )
-            .map_err(|error| error.to_string())
-        }
+        crate::module::analyze_with_error(
+            &self.functions,
+            abi,
+            limit,
+            &self.provenance,
+            frame,
+            (!image.is_empty()).then_some(image),
+        )
+        .map_err(|error| error.to_string())
     }
 
     /// Analyze the exact selected body in its prepared module, with the
@@ -448,100 +331,6 @@ impl<'m> PreparedModule<'m> {
     }
 }
 
-impl SummaryLog<'_> {
-    pub fn contract(&self) -> &'static str {
-        match self.frame {
-            FrameContract::AbiPrivateLocals => l3::ABI_PRIVATE_PROJECTION_CONTRACT,
-            FrameContract::StrictFlatMemory => l3::ABI_REGISTER_PROJECTION_CONTRACT,
-        }
-    }
-
-    /// Count local inlines, admitted stateful call interfaces, and remaining executable calls separately.
-    pub fn counts(&self, analysis: &Analysis) -> BTreeMap<Address, (usize, usize, usize)> {
-        let mut counts = BTreeMap::<Address, (usize, usize, usize)>::new();
-        for (_, a) in &self.applied {
-            counts.entry(a.callee).or_default().0 += 1;
-        }
-        for (_, r) in &self.retained {
-            if let Some(at) = r.callee
-                && self.bound.get(&at).is_some()
-            {
-                counts.entry(at).or_default().2 += 1;
-            }
-        }
-        for (_, call) in analysis.stateful_calls() {
-            if matches!(call.disposition, StatefulDisposition::Applied) {
-                counts.entry(call.callee).or_default().1 += 1;
-            }
-        }
-        counts
-    }
-
-    pub fn write_text(&self, out: &mut impl Write, analysis: &Analysis) -> io::Result<()> {
-        writeln!(
-            out,
-            "L3 conditional summary projection; canonical executable unchanged. {}",
-            self.contract()
-        )?;
-        writeln!(
-            out,
-            "  Image/target/spec/receipt hashes checked, not authenticated. Verification was recorded for the tested domain; differential is not a proof of the projection."
-        )?;
-        if self.support.scanned != 0 {
-            let limits = self.support.limits.unwrap_or(SUPPORT_LIMITS);
-            writeln!(
-                out,
-                "  Auxiliary static argument-read analysis: {} canonical bodies, limit {} functions / {} blocks / {} targets; no additional call substitution",
-                self.support.scanned, limits.max_functions, limits.max_blocks_per_function, limits.max_indirect_targets
-            )?;
-            for (at, args) in &self.support.direct {
-                writeln!(
-                    out,
-                    "    {:#x}/ctx{} may read incoming ABI argument registers {:?} before replacement",
-                    at.pc, at.context.0, args
-                )?;
-            }
-        } else if let Some(reason) = &self.support.diagnostic {
-            writeln!(
-                out,
-                "  Auxiliary argument-read analysis unavailable: {reason}"
-            )?;
-        }
-        for (addr, (scalar, stateful, retained)) in self.counts(analysis) {
-            let Some(s) = self.bound.get(&addr) else {
-                continue;
-            };
-            let r = &s.record;
-            writeln!(
-                out,
-                "  {:#x}/ctx{} {}: {scalar} scalar inlines; {stateful} stateful interfaces; {retained} retained call sites; {}",
-                addr.pc,
-                addr.context.0,
-                r.spec,
-                serde_json::to_string(&r.verification).map_err(io::Error::other)?
-            )?;
-            writeln!(
-                out,
-                "    contract: {}; verified domain: {}",
-                r.contract.domain, r.contract.test_domain
-            )?;
-        }
-        let mut reasons = BTreeMap::new();
-        for (_, r) in &self.retained {
-            *reasons.entry(r.reason.as_str()).or_insert(0usize) += 1;
-        }
-        for (_, call) in analysis.stateful_calls() {
-            if let StatefulDisposition::Retained { reason } = &call.disposition {
-                *reasons.entry(reason.as_str()).or_insert(0usize) += 1;
-            }
-        }
-        for (why, n) in reasons {
-            writeln!(out, "  retained ({n}): {why}")?;
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,8 +341,7 @@ mod tests {
         let entry = Address { context: arch_gba::THUMB, pc: 0x1000 };
         d.functions.insert(entry, ir_core::text::parse("fn @leaf() -> () { entry: ret }")?);
         for view in [IrView::Canonical, IrView::FactGuided] {
-            let err = prepare_module(&d, &arch_gba::AAPCS, FrameContract::default(), view, None,
-                SupportInputs::default()).err().ok_or("accepted missing provenance")?;
+            let err = prepare_module(&d, &arch_gba::AAPCS, FrameContract::default(), view).err().ok_or("accepted missing provenance")?;
             assert_eq!(err, format!("missing provenance for {entry:?}"));
         }
         Ok(())

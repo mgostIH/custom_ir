@@ -90,14 +90,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     if bytes.len() as u64 > ROM_END - ROM {
         return Err("ROM exceeds the primary Game Pak window".into());
     }
-    let digest=if options.use_summaries {
-        let project = options.project.as_ref().ok_or("--use-summaries requires --project")?;
-        options.bound = Some(project.bind_summaries(&bytes,"gba","aapcs",&AAPCS,|entry,len| {
-            if entry.pc < HEADER_END || !project.admits_code(entry,len) {return Err(format!("summary lacks a mapped raw ROM code range: {entry:?}"));}
-            gba_image::rom_bytes(&bytes,entry.pc,usize::try_from(len).map_err(|e|e.to_string())?)
-        })?);
-        project.manifest.sha1.clone()
-    } else {hex_digest(image_sha1(&bytes))};
+    let digest = hex_digest(image_sha1(&bytes));
     let mut decoder = Decoder { bytes: &bytes, mode, admitted: BTreeSet::new(), project:options.project.as_ref() };
     let mut names = BTreeMap::new();
     let mut roots = Vec::new();

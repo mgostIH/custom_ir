@@ -362,7 +362,7 @@ fn render(f: Function, format: Format, proofs: FunctionProofs, report: &OptRepor
     let entry = standalone::ENTRY;
     let module = PreparedModule {
         functions: Cow::Owned(BTreeMap::from([(entry, f)])),
-        provenance: Cow::Owned(BTreeMap::new()), summary: None,
+        provenance: Cow::Owned(BTreeMap::new()),
     };
     let abi = &standalone::ABI;
     let frame = FrameContract::StrictFlatMemory;

@@ -312,19 +312,14 @@ fn publish_declared(code: &Module, abi: &Abi<'_>, private_stack_values: bool, de
     let width = abi.pointer_width;
     let declared = declared.map(|contract| Ok::<_, String>((Address::from(contract.address), contract.model(width, &|_| Some(width))?)))
         .transpose()?.into_iter().collect::<BTreeMap<_, _>>();
-    publish_replacements(code, abi, private_stack_values, Some(&declared), None)
-}
-
-fn publish_replacements(code: &Module, abi: &Abi<'_>, private_stack_values: bool, declared: Option<&Module>, proved: Option<&Module>)
-    -> Result<Published, String> {
     let entries: BTreeMap<_, _> = code.keys().map(|&entry| (entry, format!("f{:x}", entry.pc))).collect();
     let limits = Limits { max_functions: 1, ..Limits::default() };
-    let declared = declared.filter(|bodies| !bodies.is_empty());
-    let proved = proved.filter(|bodies| !bodies.is_empty());
+    let declared = (!declared.is_empty()).then_some(&declared);
     let host = parse("fn @host() -> () {\nentry:\n    trap_exit[unimplemented]\n}")?;
-    let lifted = |a: Address| if declared.is_some_and(|bodies| bodies.contains_key(&a))
-        || proved.is_some_and(|bodies| bodies.contains_key(&a)) { Some(host.clone()) } else { code.get(&a).cloned() };
-    let options = whole::BuildOptions { private_stack_values, declared, proved, ..Default::default() };
+    let lifted = |a: Address| if declared.is_some_and(|bodies| bodies.contains_key(&a)) {
+        Some(host.clone())
+    } else { code.get(&a).cloned() };
+    let options = whole::BuildOptions { private_stack_values, declared, ..Default::default() };
     let mut effects = BTreeMap::new();
     let (mut functions, profile) = whole::build_audited(&entries, abi, &[], Limits::default(), options,
         &mut |function, summary: &Effects| { effects.insert(function, summary.clone()); },
@@ -336,11 +331,6 @@ fn publish_replacements(code: &Module, abi: &Abi<'_>, private_stack_values: bool
     if declared.is_some() {
         contracts.push(whole::DECLARED_BODY_CONTRACT.to_owned());
     }
-    if let Some(bodies) = proved {
-        contracts.push(whole::PROVED_RECEIPT_CONTRACT.to_owned());
-        // The receipt evidence each proved body's row names in the header.
-        contracts.extend(bodies.keys().map(|&entry| format!("{}{}: SHA-1 {}", whole::PROVED_RECEIPT_PREFIX, Pc::from(entry), "cd".repeat(20))));
-    }
     let isa = match abi.name {
         "aapcs" => "gba",
         "o32" => "mips",
@@ -350,9 +340,6 @@ fn publish_replacements(code: &Module, abi: &Abi<'_>, private_stack_values: bool
     semantic_contract.assumptions.private_stack_values = private_stack_values;
     if let Some(bodies) = declared {
         semantic_contract.declared = ir_index::driver::declaration_identities(bodies, &BTreeMap::new());
-    }
-    if let Some(bodies) = proved {
-        semantic_contract.proved = bodies.keys().map(|&entry| ir_index::EntryIdentity { entry: entry.into(), sha1: "cd".repeat(20) }).collect();
     }
     let header = Header { semantic_contract, contracts };
     let index = Index { header, functions, ..Index::default() };
@@ -2509,10 +2496,9 @@ fn declared_contract_controls() -> Result<(), String> {
     Ok(())
 }
 
-/// Reuse the runner against a scalar receipt model rather than decoded host IR.
-/// A mutated executable host exceeds the bound of its proved result.
+/// A mutation of the original executable host exceeds the published result bound.
 #[test]
-fn proved_receipt_controls() -> Result<(), String> {
+fn host_result_controls() -> Result<(), String> {
     const HOST: &str = "fn @host() -> () {
 entry:
     %k: bv32 = read_reg[1, bv32]
@@ -2521,12 +2507,8 @@ entry:
     ret
 }";
     let original = control(HOST, CONTROL_MID)?;
-    let models = BTreeMap::from([(at(LEAF_A), parse(HOST)?)]);
-    let rows = publish_replacements(&original, &AAPCS, false, None, Some(&models))?;
-    assert!(rows[&at(LEAF_A)].proved_receipt_here && rows[&at(MID)].proved_receipt && rows[&at(TOP)].proved_receipt);
-    assert!(rows[&at(LEAF_A)].proved_receipt_callers);
-    assert!(!rows[&at(LEAF_B)].proved_receipt && rows.rows.values().all(|row| !row.declared));
-    assert!(rows.effects[&at(TOP)].proved_receipt);
+    let rows = publish(&original, &AAPCS)?;
+    assert!(rows.rows.values().all(|row| !row.proved_receipt && !row.declared));
     assert_eq!(violation_of((&facts(&original, &AAPCS)?, Some(&rows)), &original), None);
 
     let mutant = control(&HOST.replace("and %k, 3:bv32", "and %k, 7:bv32"), CONTROL_MID)?;

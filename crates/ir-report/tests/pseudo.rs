@@ -5989,7 +5989,6 @@ done:
 }");
     let proofs = BTreeMap::from([(ENTRY, ir_report::pseudo::FunctionProofs {
         constants: BTreeMap::from([(ValueId(0), Bits::from_u64(Width::B32, 0))]),
-        receipt_premises: "range /* signed */\nfinite".into(),
         branches: Vec::new(),
     })]);
     let options = PseudoOptions { proofs: Some(&proofs), verbose: true, ..Default::default() };
@@ -5997,7 +5996,7 @@ done:
     let site = text.lines().find(|line| line.contains("captured context=")).unwrap();
     assert_eq!(site.matches("/*").count(), 1, "{text}");
     assert_eq!(site.matches("*/").count(), 1, "{text}");
-    assert!(site.contains(r"(proved by sat-smt under range / * signed * /\nfinite), target="), "{text}");
+    assert!(site.contains("(proved by sat-smt), target="), "{text}");
 }
 
 #[test]

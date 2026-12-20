@@ -15,7 +15,6 @@ pub enum AnalysisBudget {
     SummaryWork,
     SummaryNode,
     TypeConstraintNode,
-    StatefulSpecNode,
 }
 
 impl AnalysisBudget {
@@ -49,7 +48,6 @@ impl fmt::Display for AnalysisBudget {
             Self::SummaryWork => out.write_str("type summary projection exceeds analysis work budget"),
             Self::SummaryNode => out.write_str("type summary exceeds analysis node budget"),
             Self::TypeConstraintNode => out.write_str("type constraints exceed analysis node budget"),
-            Self::StatefulSpecNode => out.write_str("stateful spec exceeds analysis node budget"),
         }
     }
 }
@@ -105,7 +103,6 @@ mod tests {
             (SummaryWork, (false, true, true), false, "type summary projection exceeds analysis work budget"),
             (SummaryNode, (false, true, true), false, "type summary exceeds analysis node budget"),
             (TypeConstraintNode, (false, false, true), false, "type constraints exceed analysis node budget"),
-            (StatefulSpecNode, (false, false, false), false, "stateful spec exceeds analysis node budget"),
         ] {
             assert_eq!((budget.is_field_budget(), budget.is_summary_budget(), budget.is_region_type_budget()), tiers, "{budget:?}");
             assert_eq!(budget.is_affine_projection_budget(), affine, "{budget:?}");

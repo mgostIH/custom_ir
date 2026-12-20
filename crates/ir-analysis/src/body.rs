@@ -38,7 +38,6 @@ pub enum BodyView {
     Rewritten,
     Declared,
     Guarded,
-    Stateful,
 }
 
 impl BodyView {
@@ -48,7 +47,6 @@ impl BodyView {
             Self::Rewritten => 1,
             Self::Declared => 2,
             Self::Guarded => 3,
-            Self::Stateful => 4,
         }
     }
 }

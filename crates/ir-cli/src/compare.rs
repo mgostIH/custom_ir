@@ -162,7 +162,7 @@ impl Source {
                 check::check_inline(&mut bytes, pair, request)?
             }
             Self::Machine(img, target, package) => {
-                let session = package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,None,Some(raw)))
+                let session = package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,None,Some(raw),None))
                     .transpose().map_err(|why|why.to_string())?;
                 let mut bound = bound(&img);
                 bound.receipts = session.as_ref();
@@ -187,7 +187,7 @@ impl Source {
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
                     if let Some((dir,raw)) = package {
                         let entry = subject.entry.ok_or("missing machine entry")?;
-                        let (calls,applications) = match check::Session::load(Path::new(&dir),&img,None,Some(&raw))
+                        let (calls,applications) = match check::Session::load(Path::new(&dir),&img,None,Some(&raw),None)
                             .and_then(|session| session.ram(&img,entry)) {
                             Ok(value) => value,
                             Err(reason) => return Ok(unknown("receipt", &format!("{which}: {reason}"))),

@@ -97,7 +97,6 @@ fn transfer(
             + from.register_outputs.len()
             + from.memory_reads.len()
             + from.memory_writes.len()
-            + from.stateful_callees.len()
             + if keep_origins {
                 from.transitive_callees.len() + from.immutable_reads.len()
             } else {
@@ -110,7 +109,6 @@ fn transfer(
         into.nested_clobbers.len(),
         into.transitive_callees.len(),
         into.immutable_reads.len(),
-        into.stateful_callees.len(),
     );
     if legacy_register_inputs {
         into.register_inputs.extend(
@@ -123,7 +121,6 @@ fn transfer(
             into.nested_saved_clobber = true;
         }
     }
-    into.stateful_callees.extend(&from.stateful_callees);
     if keep_origins {
         into.transitive_callees.extend(&from.transitive_callees);
         into.immutable_reads.extend(&from.immutable_reads);
@@ -135,15 +132,13 @@ fn transfer(
             into.nested_clobbers.len(),
             into.transitive_callees.len(),
             into.immutable_reads.len(),
-            into.stateful_callees.len(),
         );
     let (indirect, unknown_read, unknown_write) = from.coverage_for(call.token);
     changed |= add_flag(&mut into.unresolved_indirect, indirect);
     changed |= add_flag(&mut into.device_read, from.device_read);
     changed |= add_flag(&mut into.device_write, from.device_write);
     changed |= add_flag(&mut into.trap, from.trap);
-    changed |= add_flag(&mut into.host_observer, from.host_observer_for(call.token)
-        || matches!(call.callee, Callee::Stateful(_)));
+    changed |= add_flag(&mut into.host_observer, from.host_observer_for(call.token));
     changed |= add_flag(&mut into.arch_host_observer, from.arch_host_observer_for(call.token));
     changed |= add_flag(&mut into.barrier, from.barrier);
     changed |= add_flag(&mut into.trap_resumes, from.trap_resumes);
@@ -159,9 +154,6 @@ fn transfer(
     changed |= add_flag(&mut into.may_retire, from.may_retire);
     if !from.mode_matches(call.token) {
         arose.both(UnknownCause::LinkMode);
-    } else if matches!(call.callee, Callee::Stateful(_)) {
-        if unknown_read { arose.read.insert(UnknownCause::StatefulReceipt); }
-        if unknown_write { arose.write.insert(UnknownCause::StatefulReceipt); }
     }
     changed |= add_flag(&mut into.guarded, from.guarded);
     changed |= add_flag(&mut into.range_specialized, from.range_specialized);
@@ -208,11 +200,10 @@ fn transfer_through(
     policy: TransferPolicy,
     budget: &mut Budget,
 ) -> Result<bool, String> {
-    let summary = |effects: &[Effects], callee: &Callee<'_>| -> Result<Effects, String> {
+    let summary = |effects: &[Effects], callee: &Callee| -> Result<Effects, String> {
         Ok(match *callee {
             Callee::Resident(i) => effects[i].clone(),
             Callee::Imported(addr, key) => imports.and_then(|m| m.get(addr, key)).ok_or("missing callee effects")?.clone(),
-            Callee::Stateful(from) => from.clone(),
         })
     };
     let trampoline = summary(effects, &call.callee)?;
@@ -246,7 +237,7 @@ fn transfer_through(
         let from = summary(effects, callee)?;
         let merge = match *callee {
             Callee::Resident(i) => component[caller] != component[i],
-            Callee::Imported(..) | Callee::Stateful(_) => true,
+            Callee::Imported(..) => true,
         };
         changed |= transfer(&mut effects[caller], &from, &entered, kept, limits, merge, policy, budget)?;
     }
@@ -403,10 +394,7 @@ fn summarize_bodies<'a>(
         let resident = |target: Address| done[indices[&target]].as_ref().map(|(e, _)| e);
         let walked = local((key, f), analysis, abi, &indices, imports, &resident, sources, &mut budget, transfers, memory, may_project)?;
         let mut walked = walked;
-        walked.0.proved_receipt = transfers.proved_receipts.contains(&key);
-        // A guarded receipt leaves the body in place. Record reliance on its
-        // bound, whether discharged here or inherited through instantiated types.
-        walked.0.proved_receipt |= analysis.receipt_types.contains(&key)
+        walked.0.proved_receipt = analysis.receipt_types.contains(&key)
             || analysis.ranges[&key].remainder_uses().iter()
                 .any(|site| site.claim.scoped.basis.trust == crate::value::RemainderTrust::ProvedReceipt);
         done[n] = Some(walked);
@@ -420,7 +408,6 @@ fn summarize_bodies<'a>(
                 let e = imports.expect("imported call").of(a, key);
                 (registers::Target::Imported(e), !e.inputs_closed_for(token), e.mode_matches(token))
             }
-            Callee::Stateful(e) => (registers::Target::Footprint(e), true, true),
         };
         registers::CallTarget { target, open, mode_matches }
     };
@@ -441,7 +428,7 @@ fn summarize_bodies<'a>(
                             registers::Target::Resident(_) => transfers.incomplete.contains(&call.target)
                                 && !transfers.register_cfg_complete.contains(&call.target),
                             registers::Target::Imported(_) => false,
-                            registers::Target::Footprint(_) | registers::Target::Unknown => true,
+                            registers::Target::Unknown => true,
                         };
                         let unknown = call.through.is_empty().then_some(registers::DispatchTarget {
                             address: None, call: registers::CallTarget::unconditioned(registers::Target::Unknown),
@@ -480,7 +467,7 @@ fn summarize_bodies<'a>(
         .map(|sites| sites.iter().flat_map(|site| std::iter::once(&site.callee).chain(site.through.iter().map(|(_, callee)| callee)))
             .filter_map(|callee| match callee {
                 Callee::Resident(i) => Some(*i),
-                Callee::Imported(..) | Callee::Stateful(_) => None,
+                Callee::Imported(..) => None,
             }).collect())
         .collect();
     let components = callee_first(&edges);
@@ -514,7 +501,6 @@ fn summarize_bodies<'a>(
                             let e = match *callee {
                                 Callee::Resident(i) => &effects[i],
                                 Callee::Imported(addr, key) => imports.expect("imported call").of(addr, key),
-                                Callee::Stateful(e) => e,
                             };
                             e.arch_host_observer_for(call.token)
                         });
@@ -528,12 +514,6 @@ fn summarize_bodies<'a>(
                     }
                     Callee::Imported(addr, key) => {
                         let from = imports.and_then(|m| m.get(addr, key)).ok_or("missing callee effects")?;
-                        changed |= transfer(
-                            &mut effects[caller], from, call, kept,
-                            limits[caller], true, policy, &mut budget,
-                        )?;
-                    }
-                    Callee::Stateful(from) => {
                         changed |= transfer(
                             &mut effects[caller], from, call, kept,
                             limits[caller], true, policy, &mut budget,

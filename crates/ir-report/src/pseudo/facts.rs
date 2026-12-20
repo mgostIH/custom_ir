@@ -868,7 +868,7 @@ fn candidate_call_targets(input: &Input<'_>) -> CallTargets {
         let provenance = input.provenance.get(&entry);
         // Snapshot machine sites do not describe replacement bodies.
         let snapshot = input.supplements.index.filter(|_| {
-            !input.discovery.is_declared(entry) && !input.discovery.is_proved_receipt(entry)
+            !input.discovery.is_declared(entry)
         });
         let row = snapshot.and_then(|idx| idx.summary(entry));
         let sites = row.and_then(|row| row.indirect_sites.as_deref()).unwrap_or_default();
@@ -1572,7 +1572,7 @@ pub(super) fn x86_flag_input_elisions(input: &Input<'_>) -> bool {
 /// namespace to substituted contract bodies.
 pub(super) fn undefined_flags(input: &Input<'_>, entry: Address, op: &Op) -> bool {
     x86_flag_input_elisions(input)
-        && !input.discovery.is_declared(entry) && !input.discovery.is_proved_receipt(entry)
+        && !input.discovery.is_declared(entry)
         && matches!(op, Op::ReadInput(0, Width::B16))
 }
 
@@ -1739,7 +1739,7 @@ pub(super) fn mxcsr_status<'a>(
     tails: &[bool], omitted: &[bool], observes_return: bool,
 ) -> (HashMap<ValueId, &'a Operand>, bool) {
     let mut aliases = HashMap::new();
-    if !abi_elisions(input) || input.discovery.is_declared(entry) || input.discovery.is_proved_receipt(entry) {
+    if !abi_elisions(input) || input.discovery.is_declared(entry) {
         return (aliases, false);
     }
     let reg = body.blocks.iter().flat_map(|b| &b.insts).find_map(|inst| {

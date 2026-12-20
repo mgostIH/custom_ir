@@ -60,8 +60,7 @@ fn o32_fp_cells_are_argument_and_return_lanes() -> Result<(), String> {
         let sig = &a.signatures[&ENTRY];
         assert_eq!(sig.inputs.keys().copied().filter(|&r| O32.is_arg_register(r)).collect::<Vec<_>>(), inputs);
         assert_eq!(sig.outputs.keys().copied().filter(|&r| O32.is_result_register(r)).collect::<Vec<_>>(), [result]);
-        ir_analysis::l3::substitute_with_projection(&mut body, &Provenance::new(), &O32,
-            &Default::default(), ir_analysis::l3::Projection::AbiPrivate)?;
+        ir_analysis::l3::cleanup_private(&mut body, &mut Provenance::new(), &O32, &Default::default())?;
         assert!(body.blocks.iter().flat_map(|b| &b.insts)
             .any(|i| matches!(i.op, Op::WriteReg(r, _) if r == result)), "{body}");
     }

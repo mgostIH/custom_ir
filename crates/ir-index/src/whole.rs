@@ -521,11 +521,6 @@ pub struct BuildOptions<'a> {
     pub declared: Option<&'a BTreeMap<Address, Function>>,
     /// Validated allocator operations of the declared bodies, if any.
     pub declared_allocators: Option<&'a BTreeMap<Address, ir_analysis::project::contracts::Allocation>>,
-    /// Bodies admitted from exact proof receipts. Declared bodies take precedence.
-    /// The caller records their evidence via [`PROVED_RECEIPT_CONTRACT`].
-    pub proved: Option<&'a BTreeMap<Address, Function>>,
-    /// Scoped return claims that don't replace machine bodies.
-    pub proved_return_bounds: Option<&'a BTreeMap<Address, std::sync::Arc<ir_analysis::value::ReturnValues>>>,
     /// Functions of other images at the addresses this one's imports are
     /// bound to: the summary each one's index exports, and where that
     /// image's own addresses go. Rows calling one directly or below are

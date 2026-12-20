@@ -123,8 +123,6 @@ pub struct Transfers {
     /// Residual indirect terminators proved to have no feasible target
     /// ([`crate::discover::Discovery::dead_transfers`]); they are not unresolved.
     pub dead: BTreeSet<(Address, BlockId)>,
-    /// Resident bodies replaced by image-bound exact receipts.
-    pub proved_receipts: BTreeSet<Address>,
     /// Allocator premises on resident declared bodies, never inferred from names.
     pub allocators: BTreeMap<Address, crate::project::contracts::Allocation>,
     /// Proved targets of trampoline calls, by calling function and block
@@ -453,9 +451,6 @@ pub struct Effects {
     pub direct_callees: BTreeSet<Address>,
     /// All statically identified destinations reachable through calls, including direct ones.
     pub transitive_callees: BTreeSet<Address>,
-    /// External callees whose effects were included under a bound summary
-    /// projection; these are not resident-body observations.
-    pub stateful_callees: BTreeSet<Address>,
     pub unresolved_indirect: bool,
     pub device_read: bool,
     pub device_write: bool,
@@ -683,7 +678,7 @@ impl Effects {
             normal_return_only, declared_noreturn,
             allocator, may_retire, fresh_results,
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
-            unknown_memory_read, unknown_memory_write, register_observer, stateful_callees,
+            unknown_memory_read, unknown_memory_write, register_observer,
             mut unknown_causes,
             parameter_accesses, parameter_accesses_truncated, guarded, range_specialized, declared, proved_receipt, linked, return_origins,
             mut out_writes, ..
@@ -713,7 +708,7 @@ impl Effects {
             device_read, device_write, trap, trap_resumes, barrier, read_input, unknown_call,
             unknown_memory_read: unknown_memory_read || cut_reads,
             unknown_memory_write: unknown_memory_write || cut_writes,
-            register_observer, stateful_callees,
+            register_observer,
             unknown_causes,
             guarded, range_specialized, declared, proved_receipt, linked, return_origins,
             out_writes,

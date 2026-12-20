@@ -2,7 +2,7 @@
 use super::{Index, WorkspaceSession, query::{Direction, QueryOptions, WitnessOptions, service, supports_json}};
 use crate::query::{MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryFormat, QueryRequest};
 use crate::HardwareLookup;
-use ir_analysis::{frame::FrameContract, project::{Annotations, FunctionAnnotation, Project, ProvedBodies}};
+use ir_analysis::project::{Annotations, FunctionAnnotation, Project};
 use crate::whole::RunProfile;
 use flate2::{Compression, write::GzEncoder};
 use serde::Serialize;
@@ -208,42 +208,12 @@ pub fn declaration_identities(
     }).collect()
 }
 
-pub fn receipt_identities(proved: &ProvedBodies) -> Vec<crate::EntryIdentity> {
-    proved.receipts.iter().map(|(&entry, sha1)| crate::EntryIdentity { entry: entry.into(), sha1: sha1.clone() }).collect()
-}
-
-/// Bind exact receipts through the target loader's independently admitted
-/// image, executable extents and immutable mappings. A rejected receipt is an
-/// error, not a silently omitted body.
-#[allow(clippy::too_many_arguments)]
-pub fn proved_bodies<'a>(
-    project: Option<&Project>, image: &'a [u8], identity: (&str, &str), abi: &arch_common::Abi<'_>, frame: FrameContract,
-    registers: impl IntoIterator<Item = (ir_core::ast::RegId, ir_core::ast::Width)>,
-    readonly: &'a [(u64, &'a [u8])],
-    fetch: impl FnMut(ir_core::provenance::Address, u64) -> Result<&'a [u8], String>,
-) -> Result<ProvedBodies, String> {
-    let Some(project) = project.filter(|p| !p.summaries.is_empty()) else { return Ok(ProvedBodies::default()) };
-    project.proved_bodies(image, identity.0, identity.1, abi, frame, registers, readonly, fetch)
-}
-
-/// Store receipt evidence independently from all declarations.
-pub fn proved_receipt_contracts(proved: &ProvedBodies, contracts: &mut Vec<String>) {
-    if proved.receipts.is_empty() { return; }
-    contracts.push(crate::whole::PROVED_RECEIPT_CONTRACT.to_owned());
-    if !proved.return_bounds.is_empty() {
-        contracts.push("Guarded proved receipts leave the lifted body in place; only a normal-return value bound is used after caller-side discharge, under the receipt's normal-memory, ABI, and frame assumptions".into());
-    }
-    contracts.extend(proved.receipts.iter().map(|(&entry, digest)| {
-        let stack = proved.private_stack.get(&entry).map_or_else(String::new, |bytes| {
-            format!("; frame=AbiPrivateLocals ({bytes} bytes below entry SP)")
-        });
-        format!("{}{}: SHA-1 {digest}{stack}", crate::whole::PROVED_RECEIPT_PREFIX, ir_analysis::Pc::from(entry))
-    }));
-}
-
 /// Fails, before an index build, where `header` with the project's
 /// annotations could not be written.
 pub fn header_preflight(header: &super::Header, project: Option<&Project>) -> Result<(), String> {
+    if project.is_some_and(|p| p.receipt_package.is_some()) {
+        return Err("Schema V29 cannot persist receipt-assisted analysis; use an original-body project for indexing".into());
+    }
     Index::header_fits(header, &annotations(project), 0)
 }
 
@@ -705,7 +675,7 @@ impl IndexOptions {
                     | "--index-sat-indirect" | "--index-seed-parameter-tables" | "--link" | "--max-functions"
                     | "--assume-aligned-loads" | "--assume-default-mxcsr" | "--immutable-boot-payload"
                     | "--mem2reg" | "--pseudo-strict" | "--root-only" | "--slice" | "--slice-from" | "--slice-only" | "--slice-to"
-                    | "--smt-prune" | "--specialize" | "--summary-only" | "--use-summaries" | "--verbose" | "--view"
+                    | "--smt-prune" | "--specialize" | "--summary-only" | "--verbose" | "--view"
                     | "--overlay" | "--trace" | "--allow-sha1-mismatch")
                 {
                     return Err(format!("an index query reads a stored snapshot and takes no lifting, indexing or display option ({other})"));

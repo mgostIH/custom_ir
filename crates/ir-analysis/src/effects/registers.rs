@@ -14,7 +14,6 @@ const MAX_WORK: usize = 2_000_000;
 pub(crate) enum Target<'a> {
     Resident(usize),
     Imported(&'a Effects),
-    Footprint(&'a Effects),
     Unknown,
 }
 
@@ -39,7 +38,7 @@ impl<'a> CallTarget<'a> {
                 inputs_open: self.open,
                 direct_inputs_incomplete: e.direct_inputs_incomplete,
             },
-            Target::Footprint(_) | Target::Unknown => Control {
+            Target::Unknown => Control {
                 can_return: true,
                 opaque: true,
                 inputs_open: true,
@@ -89,7 +88,7 @@ impl DispatchPrefix<'_> {
     fn entry(self, graph: &Graph<'_>) -> Option<usize> {
         match self.target {
             Target::Resident(body) => Some(graph.entries[body]),
-            Target::Imported(_) | Target::Footprint(_) | Target::Unknown => None,
+            Target::Imported(_) | Target::Unknown => None,
         }
     }
 
@@ -99,7 +98,7 @@ impl DispatchPrefix<'_> {
         let incomplete = match self.target {
             Target::Resident(body) => control[graph.entries[body]].direct_inputs_incomplete,
             Target::Imported(e) => e.direct_inputs_incomplete,
-            Target::Footprint(_) | Target::Unknown => true,
+            Target::Unknown => true,
         };
         let open = self.open || incomplete;
         Control {
@@ -509,7 +508,7 @@ impl<'a> Graph<'a> {
     }
 
     fn track_target(&mut self, target: Target<'a>) {
-        if let Target::Imported(e) | Target::Footprint(e) = target {
+        if let Target::Imported(e) = target {
             self.bank.extend(&e.register_inputs);
             self.bank.extend(&e.raw_register_inputs);
             self.bank.extend(&e.direct_inputs);
@@ -610,7 +609,7 @@ impl<'a> Graph<'a> {
                 prefix.into_iter().chain(self.targets(end).map(|(_, target)| target.target))
             }).filter_map(|target| match target {
                 Target::Resident(callee) => Some(callee),
-                Target::Imported(_) | Target::Footprint(_) | Target::Unknown => None,
+                Target::Imported(_) | Target::Unknown => None,
             }).collect()
         }).collect();
         let components = callee_first(&edges);
@@ -747,7 +746,7 @@ impl<'a> Graph<'a> {
                 let writes = match prefix.target {
                     Target::Resident(body) => summaries[body].dispatch_writes.as_deref(),
                     Target::Imported(e) => e.dispatch_writes.as_deref(),
-                    Target::Footprint(_) | Target::Unknown => None,
+                    Target::Unknown => None,
                 };
                 let Some(writes) = writes else { continue; };
                 for (pass, target) in dispatch_pass[site.clone()].iter_mut().zip(&self.dispatch_targets[site.clone()]) {
@@ -814,7 +813,6 @@ impl<'a> Graph<'a> {
                              if safe { all & !mask(&e.must_write_regs, slab) } else { all },
                              if opaque_reads || safe { 0 } else { all & !mask(&e.opaque_overwritten_regs, slab) })
                         }
-                        Target::Footprint(e) => (all, mask(&e.register_inputs, slab), all, opaque_bank),
                         Target::Unknown => {
                             let reads = if opaque_reads { all } else { 0 };
                             (reads, reads, all, opaque_bank)

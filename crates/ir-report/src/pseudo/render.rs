@@ -1272,8 +1272,7 @@ impl<'a> Listing<'a, '_, '_> {
             Operand::Value(id) => {
                 if let Some(proofs) = self.proofs() && let Some(bits) = proofs.constants.get(id) {
                     self.literal(out, bits, address)?;
-                    if proofs.receipt_premises.is_empty() { return write!(out, " /* proved by sat-smt */"); }
-                    return write!(out, " /* proved by sat-smt under {} */", note_text(&proofs.receipt_premises));
+                    return write!(out, " /* proved by sat-smt */");
                 }
                 if self.folded.contains_key(id) {
                     let def = self.values.def(arg).expect("a folded SSA definition");
@@ -1291,16 +1290,7 @@ impl<'a> Listing<'a, '_, '_> {
         if let Operand::Value(id) = arg && let Some(proofs) = self.proofs()
             && let Some(bits) = proofs.constants.get(id)
         {
-            write!(out, "{bits}:{} (proved by sat-smt", bits.width())?;
-            if !proofs.receipt_premises.is_empty() {
-                let premises = note_text(&proofs.receipt_premises);
-                write!(out, " under ")?;
-                for (i, part) in premises.split("/*").enumerate() {
-                    if i != 0 { out.write_all(b"/ *")?; }
-                    out.write_all(part.as_bytes())?;
-                }
-            }
-            return write!(out, ")");
+            return write!(out, "{bits}:{} (proved by sat-smt)", bits.width());
         }
         if value(arg).is_some_and(|id| self.folded.contains_key(&id)) {
             let mut rendered = Vec::new();

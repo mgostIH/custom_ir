@@ -117,9 +117,9 @@ impl CalleeIndex {
         let s = &input.supplements;
         ir_index::AdmissionCapabilities(self.contract()).register_transfer(ir_index::RegisterContext {
             view: input.view, placement: input.image.placement, admission: s.register_admission,
-            summary: s.summary.is_some(), aligned: s.assume_aligned_loads, mxcsr: s.assume_default_mxcsr,
+            aligned: s.assume_aligned_loads, mxcsr: s.assume_default_mxcsr,
             memory: input.memory, bus: s.memory_bus, frame: input.frame, declared: s.register_declarations,
-            declaration_count: s.project.map(|project| project.contracts.len()), receipts: s.proved_receipts,
+            declaration_count: s.project.map(|project| project.contracts.len()),
         }).is_ok()
     }
 
@@ -219,7 +219,7 @@ pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Addres
         writeln!(out, "  Indexed range-specialized-effects (snapshot evidence only): {}", ir_index::RANGE_SPECIALIZED_SCOPE)?;
     }
     // Machine sites cannot describe a live replacement body.
-    if input.discovery.is_declared(owner) || input.discovery.is_proved_receipt(owner) { return Ok(()); }
+    if input.discovery.is_declared(owner) { return Ok(()); }
     let Some(sites) = summary.and_then(|summary| summary.indirect_sites.as_deref())
         .filter(|sites| !sites.is_empty()) else { return Ok(()); };
     let mut live = BTreeMap::<(Address, bool), BTreeSet<_>>::new();
@@ -311,10 +311,6 @@ pub(super) fn write_root_callees(out: &mut impl Write, input: &Input<'_>, owner:
     let targets: std::collections::BTreeSet<_> = input.discovery.edges().iter().filter(|edge| {
         edge.function == owner && edge.evidence == ir_analysis::discover::EdgeEvidence::Direct
             && !input.functions.contains_key(&edge.target)
-            && input.supplements.summary.is_none_or(|log| {
-                !log.applied.iter().any(|(function, call)| *function == owner && call.callee == edge.target)
-                    || log.retained.iter().any(|(function, call)| *function == owner && call.callee == Some(edge.target))
-            })
     }).map(|edge| edge.target).collect();
     const LIMIT: usize = 3;
     for &target in targets.iter().take(LIMIT) { write_target(out, input, target)?; }

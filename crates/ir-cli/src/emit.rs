@@ -7,7 +7,6 @@ use std::{io::Write, path::Path};
 pub(crate) fn functions(out: &mut impl Write, prepared: &PreparedModule<'_>, discovery: &ir_analysis::discover::Discovery,
     supplements: &Supplements<'_>) -> Result<(), String> {
     supplements.write_declared_contracts(out, "// Contract: ").map_err(|e| e.to_string())?;
-    supplements.write_proved_receipt_contracts(out, "// Contract: ").map_err(|e| e.to_string())?;
     for d in &discovery.diagnostics {
         writeln!(out, "// {:?} at {:#x}/ctx{} (owner {:#x})", d.kind, d.source.pc, d.source.context.0, d.function.pc).map_err(|e| e.to_string())?;
     }
@@ -16,9 +15,6 @@ pub(crate) fn functions(out: &mut impl Write, prepared: &PreparedModule<'_>, dis
         if let Some(name) = supplements.names.and_then(|m| m.get(address)) { write!(out, " {name:?}").map_err(|e| e.to_string())?; }
         if let Some(evidence) = supplements.declared_evidence(discovery, *address) {
             write!(out, " declared-contract: {evidence}").map_err(|e| e.to_string())?;
-        }
-        if let Some(digest) = supplements.proved_receipt_evidence(discovery, *address) {
-            write!(out, " proved-receipt: SHA-1 {digest}").map_err(|e| e.to_string())?;
         }
         writeln!(out,"\n{body}").map_err(|e| e.to_string())?;
     }
@@ -32,11 +28,11 @@ pub(crate) fn without_analysis(out: &mut impl Write, prepared: &PreparedModule<'
     if format == crate::format::Format::Dossier {
         let mut row = |v| ir_report::dossier::write_row(out,&v).map_err(|e|e.to_string());
         row(serde_json::json!({"kind":"analysis_unavailable","reason":reason,
-            "declared_callee_bodies":supplements.declared_contracts, "proved_receipt_bodies":supplements.proved_receipt_contracts}))?;
+            "declared_callee_bodies":supplements.declared_contracts, "proved_receipt_bodies":[]}))?;
         for (at,f) in prepared.functions.iter() {
             row(serde_json::json!({"kind":"raw_ir","entry":format!("{:#x}",at.pc),"context":at.context.0,"ir":f.to_string(),
                 "declared_contract_evidence":supplements.declared_evidence(discovery, *at),
-                "proved_receipt_sha1":supplements.proved_receipt_evidence(discovery, *at)}))?;
+                "proved_receipt_sha1":null}))?;
         }
         Ok(())
     } else {

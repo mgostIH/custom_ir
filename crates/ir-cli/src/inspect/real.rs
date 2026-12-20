@@ -23,28 +23,6 @@ use super::{Inspection, options::Options, target::{Target, hex_digest}};
 pub(super) const QUERY_LABEL: &str = "GBA cartridge ELF";
 pub(super) const QUERY_ORIGIN: &str = "GBA cartridge ROM; reachable code restricted to allocated executable ELF sections and ARM/Thumb mappings; data mappings and cartridge header not executable; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
 
-pub(crate) fn check_cartridge_executable_map(
-    project: &ir_analysis::project::Project, cartridge: &ExecutableRom<'_, '_>,
-) -> Result<(), String> {
-    if project.summaries.is_empty() { return Ok(()); }
-    let code = ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
-    project.check_executable_map(&code.fingerprint())
-}
-
-pub(super) fn bind_summaries(
-    project: &ir_analysis::project::Project, rom: &[u8], cartridge: &ExecutableRom<'_, '_>,
-) -> Result<ir_analysis::project::BoundSummaries, String> {
-    check_cartridge_executable_map(project, cartridge)?;
-    let catalog = cartridge.function_catalog();
-    let (isa, abi) = Target::Gba.identity();
-    project.bind_summaries_with_readonly(rom, isa, abi, &AAPCS, cartridge.readonly(), |entry, len| {
-        if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
-            return Err(format!("summary extent does not match executable ELF function {entry:?}"));
-        }
-        rom_bytes(rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
-    }).map(|view| view.bound)
-}
-
 /// Cartridge file-to-address identity for the modes the ELF admits.
 pub(super) fn cartridge_mappings(cartridge: &ExecutableRom<'_, '_>) -> Vec<ImageMapping> {
     cartridge.code_contexts().into_iter().map(|context| ImageMapping {
@@ -89,26 +67,6 @@ fn runtime_data(flags: object::SectionFlags, file_backed: bool) -> bool {
         && (file_backed || sh_flags & object::elf::SHF_WRITE == object::elf::SHF_WRITE)
 }
 
-pub(crate) fn prove_cartridge_bodies(
-    project: &ir_analysis::project::Project, rom: &[u8], cartridge: &ExecutableRom<'_, '_>,
-    catalog: &BTreeMap<Address, (String, u64)>,
-) -> Result<ir_analysis::project::ProvedBodies, String> {
-    check_cartridge_executable_map(project, cartridge)?;
-    let frame = super::index::project_contract(project, FrameContract::AbiPrivateLocals)?;
-    let registers = (0..=arch_gba::T.0).map(ir_core::ast::RegId)
-        .filter_map(|reg| Some((reg, Target::Gba.register_width(reg)?)));
-    ir_index::driver::proved_bodies(Some(project), rom, Target::Gba.identity(), &AAPCS, frame,
-        registers, cartridge.readonly(), |entry, len| {
-            if catalog.get(&entry).is_none_or(|(_, size)| *size != len || len == 0) {
-                return Err(format!("receipt extent does not match executable ELF function {entry:?}"));
-            }
-            if !project.manifest.code.is_empty() && !project.admits_code(entry, len) {
-                return Err(format!("receipt extent excluded by project code ranges at {entry:?}"));
-            }
-            rom_bytes(rom, entry.pc, usize::try_from(len).map_err(|error| error.to_string())?)
-        })
-}
-
 pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
@@ -117,18 +75,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, out: &mut impl Write) -> Re
     let elf = parse_elf(&elf_bytes)?;
     let cartridge = ExecutableRom::new(&elf, &rom)?;
     let catalog = cartridge.function_catalog();
-    let receipt_project = options.project.as_ref().filter(|p| options.export_ir.is_none()
-        && !options.use_summaries && !p.summaries.is_empty());
-    if let Some(project) = receipt_project {
-        options.proved = prove_cartridge_bodies(project, &rom, &cartridge, &catalog)?;
-    }
-    let digest = if options.use_summaries {
-        let project=options.project.as_ref().ok_or("--use-summaries requires --project")?;
-        options.bound = Some(bind_summaries(project, &rom, &cartridge)?);
-        project.manifest.sha1.clone()
-    } else if let Some(project) = receipt_project {
-        project.manifest.sha1.clone()
-    } else { hex_digest(image_sha1(&rom)) };
+    let digest = hex_digest(image_sha1(&rom));
     let callee_index = super::load_index(options, Target::Gba, Some(&digest))?;
     {
         let project_entries = options.project.as_ref().filter(|_| options.export_ir.is_none()

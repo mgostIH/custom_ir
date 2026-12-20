@@ -141,12 +141,12 @@ fn only_machine_borrowers_supply_link_returns_before_interface_extraction() -> R
     },None);
     let entries = BTreeMap::from([(owner,"owner".into()),(callee,"borrow".into())]);
     for jobs in [1,2] {
-        for (declared,proved) in [(None,None),(Some(&replacements),None),(None,Some(&replacements))] {
-            let options = BuildOptions { declared,proved,jobs,discover:Some(Discoverer(&load)),..Default::default() };
+        for declared in [None, Some(&replacements)] {
+            let options = BuildOptions { declared,jobs,discover:Some(Discoverer(&load)),..Default::default() };
             let (rows,_) = build_with_options(&entries,abi,&[],Limits::default(),options,load)?;
             let row = &rows[0];
             assert!(row.failure.is_none(),"{:?}",row.failure);
-            if declared.is_none() && proved.is_none() {
+            if declared.is_none() {
                 assert_eq!(row.machine_returns,1,"{:?}",row.diagnostics);
                 assert!(row.returns.iter().any(|r| r.register == 2 && r.unsigned == (41,41)),"{:?}",row.returns);
             } else {

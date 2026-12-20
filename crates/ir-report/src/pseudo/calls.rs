@@ -87,9 +87,8 @@ impl SnapshotArgs {
 }
 
 pub(super) fn locally_replaced(input: &Input<'_>, entry: Address) -> bool {
-    input.discovery.is_declared(entry) || input.discovery.is_proved_receipt(entry)
+    input.discovery.is_declared(entry)
         || input.supplements.project.is_some_and(|project| project.contracts.contains_key(&entry))
-        || input.supplements.proved_receipts.is_some_and(|receipts| receipts.contains_key(&entry))
 }
 
 fn displayed_input(abi: &Abi<'_>, reg: RegId) -> bool {
@@ -201,7 +200,7 @@ pub(super) fn indirect_records<'a>(input: &'a Input<'_>, entry: Address, block: 
         // requires a matching, unchanged canonical block.
         matches && (!records_at(input, entry, block).any(|s| s.kind == r.kind && !std::ptr::eq(s, *r))
             || r.block == Some(block.0) && input.view == ir_analysis::view::IrView::Canonical
-                && input.supplements.summary.is_none() && input.discovery.functions.get(&entry)
+                && input.discovery.functions.get(&entry)
                     .is_none_or(|f| f.blocks.len() == input.functions[&entry].blocks.len()))
     })
 }
@@ -231,7 +230,7 @@ fn indexed_call_matches(input: &Input<'_>, entry: Address, block: BlockId, tramp
     }
 
     let discovery = input.discovery;
-    let canonical_view = input.view == ir_analysis::view::IrView::Canonical && input.supplements.summary.is_none();
+    let canonical_view = input.view == ir_analysis::view::IrView::Canonical;
     let (canonical, sources) = match discovery.functions.get(&entry).zip(discovery.provenance.get(&entry)) {
         Some(pair) => pair,
         None if canonical_view => (live, provenance),
@@ -982,8 +981,7 @@ impl Listing<'_, '_, '_> {
             .and_then(|b| b.first())
             .map(|s| s.address);
         let index = self.input.supplements.index;
-        let row = (!self.input.discovery.is_declared(self.entry)
-            && !self.input.discovery.is_proved_receipt(self.entry))
+        let row = (!self.input.discovery.is_declared(self.entry))
         .then(|| index?.summary(self.entry))
         .flatten();
         let records = || self.indirect_records(n);

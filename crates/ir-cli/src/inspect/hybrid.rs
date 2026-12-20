@@ -13,7 +13,7 @@ use arch_gba::{
     trace::{Boundary, Bus, Step, Trace},
 };
 use gba_replay::{Stats, verify};
-use gba_image::{ExecutableRom, Images, ROM, ROM_END, parse_elf, read_images, rom_bytes, verified_rom};
+use gba_image::{Images, ROM, ROM_END, parse_elf, read_images, rom_bytes, verified_rom};
 use ir_analysis::{AccessKind, discover::{
         DiagnosticKind, Discovery, EdgeEvidence, ObservedTargetKind, ObservedTargets,
         discover_with_observed,
@@ -31,7 +31,7 @@ use super::{
     Format,
     options::{Options, View},
     target::{Target, hex_digest},
-    real::{self, Program},
+    real::Program,
     report::{Module, ir_site, operand, pc, preview, reg, rows},
 };
 
@@ -558,12 +558,7 @@ pub(super) fn run(
     let Images { elf: elf_bytes, rom } = read_images(dir)?
         .ok_or_else(|| format!("missing GBA cartridge ELF or ROM in {}", dir.display()))?;
     let elf = parse_elf(&elf_bytes)?;
-    let cartridge = options.use_summaries.then(|| ExecutableRom::new(&elf, &rom)).transpose()?;
-    let validated;
-    let readonly = if let Some(cartridge) = &cartridge { cartridge.readonly() } else {
-        validated = verified_rom(&elf, &rom)?;
-        &validated
-    };
+    let readonly = &verified_rom(&elf, &rom)?;
     let digest_bytes = image_sha1(&rom);
     let digest = hex_digest(digest_bytes);
     let callee_index = load_index(options, Target::Gba, Some(&digest))?;
@@ -578,9 +573,6 @@ pub(super) fn run(
         let project_frame = super::index::project_contract(project, frame)?;
         if matches!(options.view, View::Clean { private_stack: true }) && project_frame != FrameContract::AbiPrivateLocals {
             return Err("private-stack mem2reg requires AbiPrivateLocals; project requires strict flat memory".into());
-        }
-        if let Some(cartridge) = &cartridge {
-            options.bound = Some(real::bind_summaries(project, &rom, cartridge)?);
         }
     }
     let mut captures = paths.into_iter().map(|path| Capture::load(path, &rom, digest_bytes, readonly))
@@ -602,7 +594,7 @@ pub(super) fn run(
                 i + 1, data.path.display(), data.trace.version, data.trace.frame, data.trace.keys,
                 data.rom_steps, data.trace.steps.len() - data.rom_steps, data.replay).map_err(io_err)?;
         }
-        writeln!(out, "Replay does not validate aligned loads, promoted stack accesses or summary substitutions.").map_err(io_err)?;
+        writeln!(out, "Replay does not validate aligned loads or promoted stack accesses.").map_err(io_err)?;
         if options.format == Format::Text {
             let no_root = captures.iter().filter(|data| data.root.is_none()).count();
             writeln!(out, "{} trace-entry roots; {no_root} captures without a mapped start; decoding restricted to {} sampled ELF function extents and their executable mappings", roots.len(), program.names.len()).map_err(io_err)?;

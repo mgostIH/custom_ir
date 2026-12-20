@@ -66,15 +66,10 @@ pub struct Supplements<'a> {
     pub project: Option<&'a ir_analysis::project::Project>,
     /// Index-format contracts for the declarations enabled in this live view, not from `index`.
     pub declared_contracts: &'a [String],
-    /// Live receipt admission, distinct from project declarations and snapshot evidence.
-    pub proved_receipt_contracts: &'a [String],
-    pub proved_receipts: Option<&'a BTreeMap<Address, String>>,
     /// Matched snapshot for report-only callee evidence in brief output.
     pub index: Option<&'a crate::brief::CalleeIndex>,
     /// Runtime observations for pseudo comments only.
     pub trace: Option<crate::pseudo::TracePresentation<'a>>,
-    /// Explicit L3 analysis projection. Receipt evidence is not an implicit runtime replacement.
-    pub summary: Option<&'a ir_analysis::view::SummaryLog<'a>>,
     pub saturation: Option<&'a BTreeMap<Address, SaturationCounts>>,
     pub sat: &'a [SatSample],
     pub focus: &'a [Focus<'a>],
@@ -114,18 +109,6 @@ impl Supplements<'_> {
     pub fn declared_evidence(&self, discovery: &Discovery, entry: Address) -> Option<&str> {
         if !discovery.is_declared(entry) { return None; }
         self.project?.contracts.get(&entry).map(|contract| contract.evidence.as_str())
-    }
-
-    pub fn proved_receipt_evidence(&self, discovery: &Discovery, entry: Address) -> Option<&str> {
-        if !discovery.is_proved_receipt(entry) { return None; }
-        self.proved_receipts?.get(&entry).map(String::as_str)
-    }
-
-    pub fn write_proved_receipt_contracts(&self, out: &mut impl Write, prefix: &str) -> io::Result<()> {
-        for line in self.proved_receipt_contracts {
-            writeln!(out, "{prefix}{line}")?;
-        }
-        Ok(())
     }
 
     /// Write exactly the live declaration contract lines, not assumptions from a snapshot.
@@ -218,23 +201,6 @@ impl Input<'_> {
         }
         Ok(())
     }
-
-    pub(crate) fn proved_receipt_dependencies<'a>(&'a self, entry: Address, effects: &'a effects::Effects)
-        -> impl Iterator<Item = (Address, &'a str)> + 'a {
-        self.supplements.proved_receipts.filter(|receipts| !receipts.is_empty()).into_iter()
-            .flat_map(move |_| std::iter::once(entry)
-                .chain(effects.transitive_callees.iter().copied().filter(move |&callee| callee != entry)))
-            .filter_map(|at| self.supplements.proved_receipt_evidence(self.discovery, at).map(|digest| (at, digest)))
-    }
-
-    pub fn write_proved_receipt_dependencies(&self, out: &mut impl Write, entry: Address, effects: &effects::Effects)
-        -> io::Result<()> {
-        for (at, digest) in self.proved_receipt_dependencies(entry, effects) {
-            let via = if at == entry { "" } else { " via callee" };
-            writeln!(out, "  proved-receipt{via} {}: SHA-1 {digest}", ir_analysis::Pc::from(at))?;
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -271,7 +237,6 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         .map_err(io::Error::other)?;
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     write_header(out, input)?;
-    if let Some(log) = input.supplements.summary { write_summary_sites(out,input,log)?; }
     function::write(out, input, &layout, &effects)?;
     if input.supplements.emit_ir {
         let mut bytes = Vec::new();
@@ -298,31 +263,6 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     Ok(())
 }
 
-fn analyzed_ir(input:&Input<'_>) -> &'static str {
-    if input.supplements.summary.is_some() { "l3_conditional_projection" } else { input.view.name() }
-}
-
-fn write_summary_sites(out:&mut impl Write, input:&Input<'_>, log:&ir_analysis::view::SummaryLog<'_>) -> io::Result<()> {
-    for (caller,a) in &log.applied {
-        write_row(out,&json!({"kind":"summary_inline","caller":address(*caller),"callee":address(a.callee),
-            "base_view_site":site(a.site),"witness":a.pc.map(address),"guarded_original_fallback":a.guarded,
-            "evidence":a.mode.to_string(),"projection":a.projection.contract(),"justification":a.reason}))?;
-    }
-    for (caller,r) in &log.retained {
-        write_row(out,&json!({"kind":"retained_call","caller":address(*caller),"callee":r.callee.map(address),
-            "base_view_site":site(r.site),"witness":r.pc.map(address),"reason":r.reason}))?;
-    }
-    for (&(caller,block),call) in input.analysis.stateful_calls() {
-        use ir_analysis::l3::StatefulDisposition;
-        let (mode,reason)=match &call.disposition {StatefulDisposition::Applied=>("conditional_interface",None),
-            StatefulDisposition::Retained {reason}=>("unknown_boundary",Some(reason))};
-        write_row(out,&json!({"kind":"summary_stateful","caller":address(caller),"callee":address(call.callee),
-            "site":analyzed_site(input,caller,Site::Term(block)),"status":mode,"reason":reason,
-            "verification":call.verification(),"contract":call.contract()}))?;
-    }
-    Ok(())
-}
-
 fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
     let abi = input.abi;
     let mut mappings: Vec<_> = input.image.mappings.iter().collect();
@@ -334,22 +274,12 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
         "format": FORMAT,
         "module": input.module,
         "isa": input.isa,
-        "analyzed_ir": analyzed_ir(input),
+        "analyzed_ir": input.view.name(),
         "base_ir": input.view.name(),
         "type_analysis_notice": input.supplements.type_notice,
-        "l3_auxiliary_inputs": input.supplements.summary.map(|log|json!({
-            "scope":"static incoming ABI argument reads only; not an exhaustive callee/body or substitution proof",
-            "max_functions":log.support.limits.map(|l|l.max_functions),
-            "max_blocks_per_function":log.support.limits.map(|l|l.max_blocks_per_function),
-            "max_indirect_targets":log.support.limits.map(|l|l.max_indirect_targets),
-            "scanned":log.support.scanned,"diagnostic":log.support.diagnostic,
-            "read_sets":log.support.direct.iter().map(|(at,regs)|json!({"target":address(*at),"regs":regs})).collect::<Vec<_>>(),
-        })),
-        "l3_projection_contract": input.supplements.summary.map(|log| log.contract()),
-        "l3_callees": input.supplements.summary.map(|log| log.counts(input.analysis).iter().map(|(at,(inlined,modeled,retained))| {
-            let record=log.bound.get(at).map(|s|&s.record);
-            json!({"callee":address(*at),"receipt":record,"scalar_inlines":inlined,"modeled_stateful_interfaces":modeled,"retained_sites":retained})
-        }).collect::<Vec<_>>()),
+        "l3_auxiliary_inputs": null,
+        "l3_projection_contract": null,
+        "l3_callees": null,
         "rule_packs": match input.view {
             IrView::Canonical => Vec::new(),
             IrView::FactGuided | IrView::Unconditional => vec!["core"],
@@ -385,7 +315,7 @@ fn write_header(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
             "private_stack_mem2reg": matches!(input.view, IrView::Clean { private_stack: true, .. })
                 .then_some(ir_analysis::view::PRIVATE_STACK_CONTRACT),
             "declared_callee_bodies": input.supplements.declared_contracts,
-            "proved_receipt_bodies": input.supplements.proved_receipt_contracts,
+            "proved_receipt_bodies": [],
             "frame": frame_contract(input.frame),
             "frame_isolation": match input.frame {
                 FrameContract::AbiPrivateLocals => "ABI-conforming calls and unrelated ordinary stores cannot alias proved private allocated locals outside the call home area; no unmodeled call-accessible stack storage; conforming callees do not clobber the caller's prologue return-address or callee-saved spill slots through an unrelated lower-local pointer",

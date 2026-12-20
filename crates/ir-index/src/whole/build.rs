@@ -16,7 +16,7 @@ pub(super) fn build_once(
     overlay: Option<&mut codeptr::flow::preservation::Pass<'_>>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
-    let BuildOptions { frame_contract, private_stack_values, sample_memory, declared, declared_allocators, proved,
+    let BuildOptions { frame_contract, private_stack_values, sample_memory, declared, declared_allocators,
         linked, linked_sources, linked_tables, numeric_readonly, pe_loader, initial_data, guard_dispatch, all_image_roots,
         unrestricted_catalog, data_ranges, object_bases, exports, reusable, reuse, replay_input, jobs, discover, .. } = options;
     if replay_input.is_some() && (reuse.is_some() || reusable.is_none()) {
@@ -37,9 +37,8 @@ pub(super) fn build_once(
     let fingerprint = reusable.or(reuse.map(|table| table.fingerprint.as_str()));
     let declared_body = |entry: &Address| declared.and_then(|bodies| bodies.get(entry));
     let track_sizes = declared_allocators.is_some_and(|ops| ops.values().any(|op| op.exclusive()));
-    let proved_body = |entry: &Address| proved.filter(|_| declared_body(entry).is_none()).and_then(|bodies| bodies.get(entry));
     // Replacement entries are never lifted and have no machine provenance.
-    let mut load = |entry: Address| match declared_body(&entry).or_else(|| proved_body(&entry)) {
+    let mut load = |entry: Address| match declared_body(&entry) {
         Some(body) => {
             let mut found = Discovery::default();
             found.functions.insert(entry, body.clone());
@@ -47,7 +46,7 @@ pub(super) fn build_once(
         }
         None => load(entry),
     };
-    let replaced = discover.map(|Discoverer(discover)| move |entry: Address| match declared_body(&entry).or_else(|| proved_body(&entry)) {
+    let replaced = discover.map(|Discoverer(discover)| move |entry: Address| match declared_body(&entry) {
         Some(body) => {
             let mut found = Discovery::default();
             found.functions.insert(entry, body.clone());
@@ -93,7 +92,7 @@ pub(super) fn build_once(
     if parallel.is_none() && let Some(input) = replay_input {
         input.load(jobs)?;
     }
-    let replacement = |a: &Address| declared_body(a).is_some() || proved_body(a).is_some();
+    let replacement = |a: &Address| declared_body(a).is_some();
     let (catalog, rejected_seeds, seeded) = collect_catalog(entries, limits, &mut load, parallel, &replacement, replay_input,
         &mut peaks, &mut cache, guarded, frame_contract, guard_dispatch, &mut planning, seed_code, fingerprint.is_some());
     let reuse = replay_input.map(|input| input.load(jobs)).transpose()?.or(reuse);

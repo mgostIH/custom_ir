@@ -117,9 +117,8 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
         linked_tables, catalog_coverage, known_entry, known_entry_pc, evaluations } = context;
     let (indices, components) = (directory.indices(), directory.components());
     let BuildOptions { boot_memory, pe_loader, memory_regions, leaf_vtables, layout_loader, linked, linked_sources,
-        linked_entries, linked_methods, observed_vptr_stability, initial_thunk, dispatch_data, exports, declared, proved, .. } = options;
+        linked_entries, linked_methods, observed_vptr_stability, initial_thunk, dispatch_data, exports, declared, .. } = options;
     let declared_body = |entry: &Address| declared.is_some_and(|bodies| bodies.contains_key(entry));
-    let proved_body = |entry: &Address| !declared_body(entry) && proved.is_some_and(|bodies| bodies.contains_key(entry));
     let collected: BTreeMap<Address, codeptr::Collected> = addresses.iter().zip(catalog.iter_mut())
         .filter_map(|(&a, item)| {
             item.verify_flow_exits();
@@ -136,13 +135,12 @@ pub(super) fn evidence(context: EvidenceContext<'_, '_, '_, '_, '_>, catalog: &m
     // replay is done, before evaluating any proof eligibility predicate.
     for (address,item) in addresses.iter().zip(catalog.iter_mut()) {
         if declared_body(address) { (item.wire.declared,item.wire.declared_here) = (true,true); }
-        if proved_body(address) { (item.wire.proved_receipt,item.wire.proved_receipt_here) = (true,true); }
     }
     let premises = |catalog: &[CatalogEntry], a: Address| {
         let row = indices.get(&a).map(|&i| &catalog[i].wire);
         crate::CodePtrConditions {
             declared_body: declared_body(&a) || row.is_some_and(|row| row.declared),
-            proved_receipt: proved_body(&a) || row.is_some_and(|row| row.proved_receipt),
+            proved_receipt: row.is_some_and(|row| row.proved_receipt),
             linked_library: row.is_some_and(|row| row.linked_library),
             ..Default::default()
         }

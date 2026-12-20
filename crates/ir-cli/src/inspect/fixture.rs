@@ -26,7 +26,7 @@ macro_rules! corpus {
 }
 
 pub fn visit(
-    mode: Option<&str>, mut inspect: impl FnMut(Fixture<'_>, &[u8]) -> Result<(), String>,
+    mode: Option<&str>, mut inspect: impl FnMut(Fixture<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let modes = ["arm", "thumb", "x86"];
     let x86 = assume_canonical_memory_and_control_targets();
@@ -108,7 +108,7 @@ fn load(
     lifter: &dyn Lifter,
     hex: &str,
     manifest: &str,
-    inspect: &mut impl FnMut(Fixture<'_>, &[u8]) -> Result<(), String>,
+    inspect: &mut impl FnMut(Fixture<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let image = hex
         .split_ascii_whitespace()
@@ -165,7 +165,7 @@ fn load(
     inspect(Fixture {
         mode, target, context, lifter, names, roots, code, readonly, mappings, digest,
         abi: target.abi(),
-    }, &image)
+    })
 }
 
 fn parse_pc(text: &str) -> Option<u64> {

@@ -4,7 +4,7 @@
 use arch_common::Lifted;
 use arch_mips::{MIPS, O32};
 use ir_report::{brief, dossier::Image, dossier::ImageMapping, dossier::Input, dossier::query_focus};
-use ir_analysis::{view::IrView, discover::{Discovery, Limits, discover, discover_with_declared}, frame::FrameContract, project::{CodeRange, Project}, view::prepare_module};
+use ir_analysis::{view::IrView, discover::{Discovery, Limits, discover}, frame::FrameContract, project::{CodeRange, Project}, view::prepare_module};
 use ir_index::{AnalysisAssumptions, BootMemory, Header, ImageAdmission, ImagePlacement, Index, SemanticContract, driver::{self, DriverTiming, IndexOptions}, whole};
 use ir_core::{memory::MemoryContract, provenance::Address};
 use ir_passes::saturate::RulePacks;
@@ -26,7 +26,7 @@ pub(crate) mod learning;
 mod report;
 
 pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-json | --dossier] [--emit-ir] \
-                     [--view canonical|guided|clean] [--mem2reg] [--use-summaries --project DIR] \
+                     [--view canonical|guided|clean] [--mem2reg] [--project DIR] \
                      [PATH | --n64 PATH | --fixture] [--entry HEX[/ctx0]] [--max-functions N]\n\
                      --help, -h: print usage.\n\
                      --mem2reg implies clean and excludes --pseudo-strict; the default L1 view is canonical.\n\
@@ -43,7 +43,6 @@ pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|dossier|ir-js
                      --immutable-boot-rodata START..END: assume this half-open boot address span immutable (hex; repeatable).\n\
                      --project DIR: contract immutable-boot-ranges admits only listed immutable memory intervals from the ROM boot mapping.\n\
                      The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).\n\
-                     Exact project receipts replace analyzed bodies separately (labeled proved-receipt).\n\
                      --index-seed-parameter-tables: seed independent code candidates from consumed immutable tables; requires --index-all, --n64 and a project with code and immutable-boot-ranges.\n\
                      --assume-aligned-loads: omit load alignment traps under a natural alignment precondition.\n\
                      --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
@@ -69,8 +68,6 @@ struct Scan<'a> {
     project: Option<&'a Project>,
     rom: Option<&'a image::Image>,
     frame: FrameContract,
-    bound: Option<&'a ir_analysis::project::BoundSummaries>,
-    proved: &'a ir_analysis::project::ProvedBodies,
     index: Option<&'a brief::CalleeIndex>,
     overlay: Option<&'a ir_index::overlay::Overlay>,
     trace: Option<ir_report::pseudo::TracePresentation<'a>>,
@@ -148,8 +145,7 @@ pub(crate) fn inspect_bound(
         admission: ImageAdmission::from_ranges(code, &[]),
         project: resources.project, rom: Some(rom),
         frame,
-        bound: None,
-        proved: &Default::default(), index: resources.index, overlay: resources.overlay, trace: resources.trace,
+        index: resources.index, overlay: resources.overlay, trace: resources.trace,
     }, |at| {
         let Some(end) = code_end(code, at) else { return Ok(None) };
         rom.decode_with_contract(at, Some(end), aligned)
@@ -347,14 +343,9 @@ fn inspect(
         return Err("standalone IR export cannot encode a declared body assumption".into());
     }
     let mut declared_contracts = Vec::new();
-    let mut bodies = driver::declared_bodies(scan.project.filter(|_| output.export_ir.is_none()), &O32,
+    let bodies = driver::declared_bodies(scan.project.filter(|_| output.export_ir.is_none()), &O32,
         &register_width, &mut declared_contracts)?;
     let register_declarations = driver::declaration_identities(&bodies, &driver::declared_allocators(scan.project));
-    for (&entry, body) in &scan.proved.bodies {
-        bodies.entry(entry).or_insert_with(|| body.clone());
-    }
-    let mut proved_receipt_contracts = Vec::new();
-    driver::proved_receipt_contracts(scan.proved, &mut proved_receipt_contracts);
     let non_ram = slice_view::non_ram(scan.project, true);
     let frame = if let Some(query) = &output.direction_slice {
         query.frame(scan.frame, scan.project, matches!(output.view, IrView::Clean { private_stack: true, .. }))
@@ -377,7 +368,7 @@ fn inspect(
         if executable && let Some(unit) = &mut unit { crate::eval_lift::preserve_uses(unit, &widths)?; }
         Ok(unit)
     };
-    let mut d = if let Some(project) = scan.project {
+    let d = if let Some(project) = scan.project {
         if output.specialize.enabled() {
             project.discover_with_declared_precise(roots, &O32, scan.image.readonly, limits, &mut scoped, None, &bodies, tails)?
         } else {
@@ -388,14 +379,13 @@ fn inspect(
     } else if indexed_roots {
         ir_analysis::discover::discover_scoped(roots, &O32, scan.image.readonly, limits, &mut scoped, None, tails)?
     } else { scan.discover(roots, limits, &mut decode)? };
-    d.mark_proved_receipts(scan.proved.receipts.keys().copied());
     let view = output.view;
     if transform {
         let function = d.functions.get(&entry).ok_or("no lifted root function")?;
         let names = scan.project.map(|p| &p.entries);
         if let Some(query) = &output.direction_slice {
-            if d.is_declared(entry) || d.is_proved_receipt(entry) {
-                return Err("directional slicing requires a lifted L1 body, not a declared or receipt replacement".into());
+            if d.is_declared(entry) {
+                return Err("directional slicing requires a lifted L1 body, not a declared replacement".into());
             }
             let source = d.provenance.get(&entry).ok_or("lifted root has no provenance map")?;
             let selected;
@@ -418,27 +408,19 @@ fn inspect(
             strict: output.strict, smt_prune: output.smt_prune,
         }, &mut |_, _| None)?);
     }
-    let support=if indexed_roots { Default::default() } else { ir_analysis::view::support_inputs(&d,&O32,frame,scan.bound,
-        |entries,limits|discover_with_declared(entries,&O32,scan.image.readonly,limits,|_, at| decode(at),None,&bodies)) };
-    let mut prepared=prepare_module(&d,&O32,frame,view,scan.bound,support)?;
+    let mut prepared = prepare_module(&d, &O32, frame, view)?;
     if let Some(path) = &output.export_ir {
         return Ok(crate::emit::export(path, entry, &prepared)?);
     }
     let proofs = output.smt_prune.then(|| crate::inspect::smt_prune::prepare(&mut prepared, &O32, view, frame,
-        scan.image.readonly, output.root_only.then_some(roots), crate::inspect::smt_prune::Premises {
-            declared: !declared_contracts.is_empty() || d.functions.keys().any(|&entry| d.is_declared(entry)),
-            proved_receipts: !proved_receipt_contracts.is_empty(),
-            empirical_receipts: scan.project.is_some_and(|project|
-                project.summaries.iter().any(|receipt| !receipt.verification.is_exact())),
-        })).transpose()?;
+        scan.image.readonly, output.root_only.then_some(roots), !declared_contracts.is_empty()
+            || d.functions.keys().any(|&entry| d.is_declared(entry)))).transpose()?;
     let supplements = ir_report::dossier::Supplements {
         names: scan.project.map(|p| &p.entries), project: scan.project, declared_contracts: &declared_contracts,
-        proved_receipt_contracts: &proved_receipt_contracts, proved_receipts: Some(&scan.proved.receipts),
         index: scan.index, assume_aligned_loads: output.aligned, emit_ir: output.emit_ir,
         register_admission: Some(scan.admission),
         register_declarations: &register_declarations,
         report_roots: output.root_only.then_some(roots),
-        summary: prepared.summary.as_ref(),
         trace: scan.trace,
         ..Default::default()
     };
@@ -547,7 +529,6 @@ pub fn run(
     let mut summary_only = false;
     let mut view = None;
     let mut mem2reg = false;
-    let mut use_summaries=false;
     let mut entry = None;
     let mut max_functions = None;
     while let Some(a) = args.next() {
@@ -614,7 +595,6 @@ pub fn run(
                     .ok_or("--view needs canonical, guided or clean")?);
             }
             Some("--mem2reg") => mem2reg = true,
-            Some("--use-summaries") => use_summaries=true,
             Some("--entry") => {
                 entry = Some(address(value().as_deref().and_then(|v| v.to_str()).ok_or("--entry needs a hex PC")?)?.address())
             }
@@ -659,7 +639,7 @@ pub fn run(
     let special = output.specialize.enabled();
     let transform = directional || special;
     crate::inspect::options::validate_analysis_formats(output.format, directional, &output.specialize, index.index_out.is_some(), strict)?;
-    if transform && (output.export_ir.is_some() || !output.slices.is_empty() || directional && smt_prune || use_summaries
+    if transform && (output.export_ir.is_some() || !output.slices.is_empty() || directional && smt_prune
         || trace_path.is_some() || overlay.path.is_some() || overlay.allow_mismatch || directional && (verbose || emit_ir)
         || special && (index_file.is_some() || output.view != IrView::Canonical))
     {
@@ -689,7 +669,7 @@ pub fn run(
     if output.export_ir.is_some() && output.view != IrView::Canonical {
         return Err("--export-ir requires --view canonical; standalone IR cannot encode view assumptions".into());
     }
-    if (aligned || immutable || use_summaries) && output.export_ir.is_some() { return Err("standalone IR export cannot encode conditional load, summary or immutable-payload assumptions".into()); }
+    if (aligned || immutable) && output.export_ir.is_some() { return Err("standalone IR export cannot encode conditional load or immutable-payload assumptions".into()); }
     if output.export_ir.is_some() && (output.format != Format::Text || emit_ir || index.index_out.is_some()) {
         return Err("--export-ir requires a separate text inspection".into());
     }
@@ -708,9 +688,6 @@ pub fn run(
     }
     if !output.slices.is_empty() && output.format != Format::Brief {
         return Err("--slice is supported only with --format brief".into());
-    }
-    if use_summaries && (index.project.is_none() || index.index_out.is_some()) {
-        return Err("--use-summaries requires --project and an inspection, not canonical indexing".into());
     }
     let load_started = index.profile_out.as_ref().map(|_| Instant::now());
     let boot = if fixture {
@@ -782,7 +759,6 @@ pub fn run(
             writeln!(err, "Ignoring project target {:#x}/ctx{} -> {:#x}/ctx{} outside admitted executable code",
                 hint.source.pc, hint.source.context.0, hint.target.pc, hint.target.context.0)?;
         }
-        if use_summaries { crate::inspect::keep_unshadowed_summaries(project); }
     }
     let project = project.as_ref();
     let frame = project.and_then(|p| p.manifest.frame_contract()).unwrap_or_default();
@@ -850,21 +826,6 @@ pub fn run(
         readonly: effective_readonly,
     };
     let admission = ImageAdmission::from_ranges(code, effective_readonly);
-    let bytes = match &boot { Boot::Fixture(bytes) => bytes.as_slice(), Boot::Rom(rom) => rom.normalized.as_slice() };
-    let fetch = |addr: Address, len: u64| {
-        let end = code_end(code, addr).ok_or("summary entry is not in mapped executable N64 code")?;
-        if len > end - addr.pc || !len.is_multiple_of(4) { return Err("N64 summary exceeds mapped code span".into()); }
-        let offset = addr.pc.checked_sub(mapping.guest.pc).and_then(|n| mapping.file_offset.checked_add(n))
-            .and_then(|n| usize::try_from(n).ok()).ok_or("N64 summary mapping overflow")?;
-        bytes.get(offset..).and_then(|b| b.get(..usize::try_from(len).ok()?)).ok_or_else(|| "N64 summary bytes unavailable".into())
-    };
-    let bound = if use_summaries {
-        Some(project.ok_or("summary projection requires a project")?.bind_summaries(bytes, "mips", "o32", &O32, fetch)?)
-    } else { None };
-    let registers = (0..=arch_mips::FCSR.0).map(ir_core::ast::RegId)
-        .filter_map(|reg| Some((reg, register_width(reg)?)));
-    let proved = driver::proved_bodies(project.filter(|_| !use_summaries && output.export_ir.is_none()),
-        bytes, ("mips", "o32"), &O32, frame, registers, image.readonly, fetch)?;
     let matched = index_file.map(|path| -> Result<_, Box<dyn Error>> {
         Ok(brief::CalleeIndex::read(std::io::BufReader::new(fs::File::open(path)?),
             image.digest.ok_or("index requires image digest")?, "mips", "o32")?)
@@ -877,7 +838,7 @@ pub fn run(
     let trace = trace_path.as_deref().map(|path| ir_index::trace::Trace::load(path, image.digest.ok_or("--trace requires image digest")?, 0)?
         .bind_isa("mips")).transpose()?;
     let classes = BTreeMap::new();
-    let scan = Scan { image, admission, project, rom, frame, bound: bound.as_ref(), proved: &proved,
+    let scan = Scan { image, admission, project, rom, frame,
         index: matched.as_ref(), overlay: overlay.as_ref(),
         trace: trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes }) };
     let mut roots = vec![root];
@@ -951,7 +912,6 @@ pub fn run(
         if start < end { data_ranges.push((start, end)); }
         build.data_ranges = &data_ranges;
         let declared = driver::declared_bodies(project, &O32, &register_width, &mut contracts)?;
-        driver::proved_receipt_contracts(&proved, &mut contracts);
         let mut semantic = SemanticContract::new(digest.as_deref().ok_or("missing index image digest")?, "mips", "o32", placement);
         semantic.admission = admission;
         semantic.memory_regions = vec![ir_index::GlobalRegion { start: mapping.guest.pc, end }];
@@ -963,7 +923,6 @@ pub fn run(
         };
         let allocators = driver::declared_allocators(project);
         semantic.declared = driver::declaration_identities(&declared, &allocators);
-        semantic.proved = driver::receipt_identities(&proved);
         let header = Header { semantic_contract: semantic, contracts };
         driver::header_preflight(&header, project)?;
         let reuse = index.reuse(&header)?;
@@ -971,7 +930,6 @@ pub fn run(
         build.replay_input = reuse.old.as_ref();
         build.declared = (!declared.is_empty()).then_some(&declared);
         build.declared_allocators = (!allocators.is_empty()).then_some(&allocators);
-        build.proved = (!proved.bodies.is_empty()).then_some(&proved.bodies);
         // One root's canonical discovery. Decoding reads only the immutable
         // boot payload, so threads may share it.
         let (decode_us, canonical_us) = (AtomicU64::new(0), AtomicU64::new(0));
@@ -983,8 +941,8 @@ pub fn run(
                 result
             };
             let d = if let Some(project) = project {
-                project.discover_with_declared(&[root], &O32, image.readonly, single, |_, a| decoder(a),
-                    None, &proved.bodies, ir_analysis::discover::Tails { contract: frame, ..ir_analysis::discover::Tails::REFUSED })?
+                project.discover_scoped(&[root], &O32, image.readonly, single, |_, a| decoder(a),
+                    None, ir_analysis::discover::Tails { contract: frame, ..ir_analysis::discover::Tails::REFUSED })?
             } else {
                 scan.discover(&[root], single, decoder)?
             };
@@ -1077,7 +1035,7 @@ mod tests {
         let (text, _) = cli(&["--help"])?;
         assert_eq!(cli(&["-h"])?.0, text);
         for token in ["--n64", "--entry", "--fixture", "--format", "--dossier", "--emit-ir",
-            "--view", "--mem2reg", "--use-summaries", "--slice", "--slice-only", "--max-functions",
+            "--view", "--mem2reg", "--slice", "--slice-only", "--max-functions",
             "--index-private-stack-values", "--query-index", "--who-touches", "--global-struct",
             "--index-seed-parameter-tables",
             "--callers", "--callees", "--reads-only", "--writes-only", "--offset", "--include-possible",

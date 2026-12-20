@@ -28,14 +28,13 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
         catalog_coverage, track_sizes } = context;
     let Graph { edges, directory, needed, component_callees } = graph;
     let components = directory.components();
-    let BuildOptions { frame_contract, private_stack_values, max_region_nodes, declared, proved, declared_allocators,
-        proved_return_bounds, linked, linked_sources, delegation, all_image_roots, leaf_vtables, layout_loader,
+    let BuildOptions { frame_contract, private_stack_values, max_region_nodes, declared, declared_allocators,
+        linked, linked_sources, delegation, all_image_roots, leaf_vtables, layout_loader,
         elf_imports, guard_dispatch, data_ranges, object_bases, exports, .. } = options;
     let coverage = (all_image_roots,catalog_coverage);
     let max_region_nodes = max_region_nodes.unwrap_or(MAX_REGION_NODES);
     let linked_source = |entry: Address| linked_sources.and_then(|sources| sources.get(&entry)).map(String::as_str);
     let declared_body = |entry: &Address| declared.is_some_and(|bodies| bodies.contains_key(entry));
-    let proved_body = |entry: &Address| !declared_body(entry) && proved.is_some_and(|bodies| bodies.contains_key(entry));
     Ok(match fingerprint {
         Some(fingerprint) => {
             use std::fmt::Write as _;
@@ -81,10 +80,10 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
                 for &i in &sorted {
                     let (a, item) = (addresses[i], &catalog[i]);
                     let declared = declared_body(&a);
-                    let receipt = proved_body(&a);
-                    if declared || receipt {
-                        let op = declared_allocators.filter(|_| declared).and_then(|m| m.get(&a));
-                        let _ = writeln!(declaration, "{a:?} {declared} {receipt} {:?} {op:?}", item.content);
+                    if declared {
+                        let op = declared_allocators.and_then(|m| m.get(&a));
+                        // V29 declaration digests retain the original absent-receipt marker.
+                        let _ = writeln!(declaration, "{a:?} true false {:?} {op:?}", item.content);
                     } else {
                         let _ = writeln!(body, "{a:?} {:?}", item.content);
                     }
@@ -103,9 +102,6 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
                     }
                     specialization.push('\n');
                     for &(_, target) in &item.direct {
-                        if let Some(bound) = proved_return_bounds.and_then(|bounds| bounds.get(&target)) {
-                            let _ = writeln!(declaration, "return bound {target:?} {bound:?}");
-                        }
                         if directory.function_index(target).is_some() { continue; }
                         let _ = match linked.and_then(|bound| bound.get(&target)) {
                             Some((summary, places)) => {

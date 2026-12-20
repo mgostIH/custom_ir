@@ -101,26 +101,28 @@ pub(crate) enum Package<'a> { Project(&'a Path), Summary(&'a Path) }
 pub(crate) fn with_input<T>(image: &Image, source: Option<Vec<u8>>, input: Option<Package<'_>>,
     f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, check::AnalysisError>,
 ) -> Result<T, check::AnalysisError> {
-    let project_path = match input { Some(Package::Project(p)) => Some(p), _ => None };
     let elf = crate::eval::cartridge_elf(image)?;
     let cartridge = match (image, elf.as_ref()) {
         (Image::Real { bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
         _ => None,
     };
-    let session = if let Some(Package::Summary(dir)) = input {
-        Some(check::Session::load(dir,image,cartridge.as_ref(),source.as_deref())?)
-    } else if let Some(dir) = project_path {
-        let path = dir.join("manifest.json");
-        let meta = path.symlink_metadata().map_err(|e|format!("{}: {e}",path.display()))?;
-        if !meta.is_file() || meta.len() > ir_sat::receipt::wire::MAX_RECORD as u64 { return Err("invalid project manifest".into()); }
-        let header: serde_json::Value = serde_json::from_slice(&std::fs::read(path).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-        if header["format"] == ir_sat::receipt::wire::PACKAGE {
-            Some(check::Session::load(dir,image,cartridge.as_ref(),source.as_deref())?)
-        } else { None }
-    } else { None };
-    let project = project_path.filter(|_| session.is_none()).map(Project::load).transpose()?;
+    let (project, package) = match input {
+        None => (None, None),
+        Some(Package::Summary(dir)) => (None, Some(dir)),
+        Some(Package::Project(dir)) => {
+            let path = dir.join("manifest.json");
+            let meta = path.symlink_metadata().map_err(|e|format!("{}: {e}",path.display()))?;
+            if !meta.is_file() { return Err("invalid project manifest".into()); }
+            let bytes = ir_core::io::read_file(&path, ir_sat::receipt::wire::MAX_RECORD).map_err(|e|e.to_string())?;
+            let header: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+            if header["format"] == ir_sat::receipt::wire::PACKAGE {
+                (None, Some(dir))
+            } else {
+                (Some(Project::load(dir)?), None)
+            }
+        }
+    };
     if let Some(project) = &project {
-        if !project.summaries.is_empty() { return Err("legacy summary receipts cannot authorize checks; publish a v3 proof package".into()); }
         if project.manifest.memory_contract() == Some(ir_core::memory::MemoryContract::PreciseFaults) {
             return Err("project requires precise faults; guest queries use normal memory".into());
         }
@@ -131,6 +133,8 @@ pub(crate) fn with_input<T>(image: &Image, source: Option<Vec<u8>>, input: Optio
         project.check_image(image.digest(),isa,abi)?;
         project.check_placement(image.placement().load_base())?;
     }
+    let package = package.or_else(|| project.as_ref()?.receipt_package.as_deref());
+    let session = package.map(|dir| check::Session::load(dir, image, cartridge.as_ref(), source.as_deref(), project.as_ref())).transpose()?;
     let ranges = cartridge.as_ref().and_then(|cart| project.as_ref().filter(|p|!p.manifest.memory.is_empty()).map(|p|p.readonly(cart.readonly())));
     let readonly = ranges.as_deref().map(ReadOnlyImage::new).transpose()?;
     f(&BoundImage { image, cartridge: cartridge.as_ref(), readonly: readonly.as_ref(),

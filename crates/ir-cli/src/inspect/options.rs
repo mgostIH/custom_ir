@@ -48,7 +48,6 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   --assume-aligned-loads         Separate GBA/N64 L1 view; dynamic load alignment is a precondition
   --view canonical|guided|clean L1 for analysis; canonical by default
   --mem2reg                     Promote proved private stack locals; implies clean, incompatible with --pseudo-strict
-  --use-summaries               Separate L3 analysis projection; requires a byte-matched --project
   --index FILE                  Enrich brief/pseudo with matched index evidence (report only)
   --root-only                   Print only root bodies; with --index, do not lift nonroot bodies
   --observed-vptr-stability     ELF/PE index: assume live installed vptrs survive imports and pinned
@@ -79,7 +78,7 @@ pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|th
   With --hardware, capture replay and bus correlation are separate from selected report views.
   A project can restrict report code/readonly bytes, not replay or the choice of trace roots.
   The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).
-  With --real and --project, exact unconditional proof receipts can replace analyzed bodies (proved-receipt).";
+  For checked v3 call bindings use why --l3-projection; inspection keeps original calls.";
 
 
 
@@ -142,13 +141,10 @@ pub(crate) struct Options {
     pub project: Option<ir_analysis::project::Project>,
     /// Built after image validation, shared by independent reports for that image.
     pub(super) declared: OnceCell<Result<super::Declarations, String>>,
-    pub proved: ir_analysis::project::ProvedBodies,
     /// Explicit GBA cartridge image directory for `--real` or `--hardware`.
     pub checkout: Option<PathBuf>,
-    pub use_summaries: bool,
     /// Alternate load address of an `--elf` or `--pe` executable.
     pub base: Option<u64>,
-    pub bound: Option<ir_analysis::project::BoundSummaries>,
     /// `--index-exports`: record export summaries in the index.
     pub index_exports: bool,
     /// `--link NAME=INDEX`, in order.
@@ -268,7 +264,6 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             }
             "--assume-aligned-loads" => options.assume_aligned_loads = true,
             "--assume-default-mxcsr" => options.assume_default_mxcsr = true,
-            "--use-summaries" => options.use_summaries = true,
             "--index-sat-indirect" => options.index_sat_indirect = true,
             "--observed-vptr-stability" => options.observed_vptr_stability = true,
             "--index-exports" => options.index_exports = true,
@@ -324,7 +319,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     let special = options.specialize.enabled();
     validate_analysis_formats(options.format, directional, &options.specialize, options.index.index_out.is_some(), options.pseudo_strict)?;
     if options.directional_or_specialized() && (options.export_ir.is_some() || !options.slices.is_empty()
-        || directional && options.smt_prune || options.use_summaries || options.trace_path.is_some()
+        || directional && options.smt_prune || options.trace_path.is_some()
         || options.overlay.path.is_some() || options.overlay.allow_mismatch
         || directional && (options.emit_ir || options.verbose) || special && options.index_file.is_some())
     {
@@ -362,9 +357,6 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         if !(live_export || directional) {
             return Err("--index requires --format brief, pseudo or ir-json".into());
         }
-    }
-    if options.use_summaries && (options.project.is_none() || options.index.index_out.is_some()) {
-        return Err("--use-summaries requires --project and a separate inspection, not canonical indexing".into());
     }
     options.view = View::resolve(view, mem2reg, options.pseudo_strict)?;
     if special && !matches!(options.view, View::Canonical) {
@@ -483,7 +475,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     if options.export_ir.is_some() && options.assume_default_mxcsr {
         return Err("--export-ir cannot encode the --assume-default-mxcsr analysis contract".into());
     }
-    if options.export_ir.is_some() && (options.emit_ir || options.assume_aligned_loads || options.use_summaries || options.format != Format::Text || !options.slices.is_empty()
+    if options.export_ir.is_some() && (options.emit_ir || options.assume_aligned_loads || options.format != Format::Text || !options.slices.is_empty()
         || options.index.index_out.is_some() || match &source {
             Source::Real(_) | Source::Rom(_) | Source::Executable(..) => options.entries.len() + options.symbols.len() != 1,
             Source::Fixture(mode) => mode.is_none(),

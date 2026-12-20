@@ -185,32 +185,6 @@ pub(crate) fn pe_body_bytes<'a>(image: &pe::Executable, raw: &'a [u8], mappings:
     file_body(raw, mappings, entry, len, actual)
 }
 
-fn bind_receipts<'a>(options: &mut Options, target: Target, raw: &'a [u8],
-    fetch: impl Fn(Address, u64) -> Result<&'a [u8], String>,
-) -> Result<(), String> {
-    let Some(project) = options.project.as_ref().filter(|p| options.export_ir.is_none() && !p.summaries.is_empty()) else {
-        return Ok(());
-    };
-    if options.assume_default_mxcsr {
-        return Err("stack-return receipts require the default executable lift, without --assume-default-mxcsr".into());
-    }
-    let (isa, name) = target.identity();
-    let abi = target.abi();
-    let fetch = |entry, len| {
-        if !project.manifest.code.is_empty() && !project.admits_code(entry, len) {
-            return Err(format!("receipt extent excluded by project code ranges at {entry:?}"));
-        }
-        fetch(entry, len)
-    };
-    if options.use_summaries {
-        options.bound = Some(project.bind_summaries(raw, isa, name, abi, fetch)?);
-    } else {
-        let frame = super::index::project_contract(project, FrameContract::AbiPrivateLocals)?;
-        options.proved = ir_index::driver::proved_bodies(Some(project), raw, (isa, name), abi, frame, arch_x86::registers(), &[], fetch)?;
-    }
-    Ok(())
-}
-
 pub(crate) struct PeDecoder<'a> {
     image: &'a pe::Executable,
     readonly: ReadOnlyImage<'a>,
@@ -384,7 +358,6 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
                 else { options.trace_classes = trace_classes(rtti.objects); }
                 rtti.truncated
             } else { false };
-            bind_receipts(options, kind.target(), &bytes, |entry, len| elf_body_bytes(&image, &bytes, &mappings, entry, len))?;
             let origin = if specializing { specialization_origin(kind, image.base, assume_mxcsr) } else { image.origin(assume_mxcsr) };
             let selected = select(options, |name| elf_symbol(&image, name), |pc| image.code_end(pc))?;
             let starts = image.functions.keys().copied()
@@ -426,7 +399,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             // bytes and does not change the loader's instruction boundaries.
             let full_image = options.project.as_ref().is_none_or(|project| {
                 project.manifest.code.is_empty() && project.manifest.memory.is_empty()
-                    && project.entries.is_empty() && project.targets.is_empty() && project.summaries.is_empty()
+                    && project.entries.is_empty() && project.targets.is_empty()
                     && project.contracts.values().any(|c| c.allocator.is_some())
                     && project.contracts.keys().all(|a| a.context == LONG && image.imports.contains_key(&a.pc))
             });
@@ -442,7 +415,6 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, out: &mut impl
             let numeric = if scoped { executable.numeric_subset(options.project.as_ref()) } else { None };
             let purpose = pe_decode_purpose(options);
             let mappings = image.mappings();
-            bind_receipts(options, kind.target(), &bytes, |entry, len| pe_body_bytes(&image, &bytes, &mappings, entry, len))?;
             let origin = if specializing { specialization_origin(kind, image.base, assume_mxcsr) } else { image.origin(assume_mxcsr) };
             let project = options.project.as_ref();
             let restricted;

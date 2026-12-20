@@ -2,7 +2,7 @@
 use std::io::Write;
 
 use arch_common::{Abi, Lifter};
-use ir_analysis::{Pc, frame::FrameContract, l3::Projection, value::AbsVal};
+use ir_analysis::{Pc, frame::FrameContract, value::AbsVal};
 use ir_core::{ast::{BlockId, ContextId, Function, RegId, Term}, provenance::{Provenance, Site}};
 use ir_index::{GuestSite, WorkspaceSession, overlay::PcSelector};
 use ir_sat::{check::{self as sat_check, Scope, SiteReachability, Verdict}, prune, symabs::{self, ProjectionOrigin, Status, Unreachability}};
@@ -317,10 +317,6 @@ fn pc(source: &Provenance, at: BlockId) -> Option<Pc> {
     source.get(&Site::Term(at)).and_then(|bundle| bundle.last()).map(|inst| inst.address.into())
 }
 
-fn site_block(site: Site) -> BlockId {
-    match site { Site::Inst(at, _) | Site::Term(at) => at }
-}
-
 fn facts(facts: AbsVal) -> Value {
     json!({"width":facts.width().bits(), "unsigned":facts.unsigned(), "signed":facts.signed(), "known_bits_zero_one":facts.known_bits()})
 }
@@ -330,13 +326,9 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
 ) -> Result<Value, String> {
     use crate::inspect::{l3_audit::{Audit, Explanation}, bound::{Resources, render_with_audit}, options::Options};
 
-    if let (Some(project), Some(cartridge)) = (image.project_data, image.cartridge) {
-        crate::inspect::check_cartridge_executable_map(project, cartridge)?;
-    }
-
     let (isa, abi_name) = abi_name(image.image);
     let (mut summaries, mut immutable) = (Vec::new(), false);
-    let resources = Resources { index: None, project: image.project_data, proved: None, overlay: None, trace: None };
+    let resources = Resources { index: None, project: image.project_data, overlay: None, trace: None };
     let mut rows = Vec::new();
     let catalog = image.cartridge.map(|cartridge| cartridge.function_catalog());
     let mut output = None;
@@ -349,11 +341,11 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
     let selected = selector.map(|text| l3_selector(image.abi(), &private, text)).transpose()?;
     let function = private.function.name.clone();
     let entry = Pc::from(private.entry);
-    for (name, projection, frame, explanation) in [
-        ("no_private_stack", Projection::NoPrivateStack, FrameContract::StrictFlatMemory, strict),
-        ("abi_private", Projection::AbiPrivate, FrameContract::AbiPrivateLocals, private),
+    for (name, frame, explanation) in [
+        ("no_private_stack", FrameContract::StrictFlatMemory, strict),
+        ("abi_private", FrameContract::AbiPrivateLocals, private),
     ] {
-        let Explanation { function: body, source, eligible, retained, support, immutable_image_reads, discovery_limited, .. } = explanation;
+        let Explanation { function: body, source, continuations, support, immutable_image_reads, discovery_limited, .. } = explanation;
         let mut matches = body.blocks.iter().enumerate().filter_map(|(n, block)| {
             let at = BlockId(n as u32);
             let (pc, context) = selected?;
@@ -375,22 +367,21 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
                 "limits":support.limits.map(|limits| json!({"max_functions":limits.max_functions,
                     "max_blocks_per_function":limits.max_blocks_per_function,"max_indirect_targets":limits.max_indirect_targets})),
                 "diagnostic":support.diagnostic}}));
-        let calls = eligible.into_iter().map(|call| (call.site, call.pc, Some(call.callee),
-            if call.guarded { "eligible_with_fallback" } else { "eligible" }, call.reason, None))
-            .chain(retained.into_iter().map(|call| (call.site, call.pc, call.callee, "refused", call.reason, call.continuation)));
-        for (site, source, callee, decision, reason, continuation) in calls {
-            let block = site_block(site);
+        for (block, continuation) in continuations {
+            let callee = ir_analysis::extract::destination(&body.blocks[block.0 as usize].term);
+            let reason = if callee.is_none() { "call target or execution context is not direct" }
+                else { "no checked receipt package for this call" };
             if selected.is_some() && (site_status != "matched" || at != Some(block)) { continue; }
             let symbol = callee.and_then(|at| match image.image {
                 Image::Elf(image) => image.functions.get(&at),
                 Image::Pe(image) => image.functions.get(&at),
                 Image::Real { .. } | Image::N64 { .. } => catalog.as_ref()?.get(&at),
             }).map(|(name, _)| name.as_str());
-            let observation = continuation.map(|continuation| json!({"block":continuation.block.0,
+            let observation = json!({"block":continuation.block.0,
                 "register_ids":continuation.registers.iter().map(|reg| reg.0).collect::<Vec<_>>(),
-                "host_observations":continuation.host_observations}));
-            rows.push(json!({"block":block.0,"pc":source.map(Pc::from), "callee":symbol,"callee_entry":callee.map(Pc::from),
-                "projection":name,"projection_contract":projection.contract(), "decision":decision,"reason":reason,
+                "host_observations":continuation.host_observations});
+            rows.push(json!({"block":block.0,"pc":pc(&source, block), "callee":symbol,"callee_entry":callee.map(Pc::from),
+                "projection":name,"projection_contract":format!("original body, {frame:?}"), "decision":"refused","reason":reason,
                 "receipt":Value::Null, "register_stack_bus_contract":Value::Null,
                 "continuation_observation":observation,
                 "footprint":Value::Null}));
@@ -408,7 +399,7 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
         "discovery_solver":{"calls":calls,"ticks":ticks,"max_calls":limits.max_calls,"max_ticks":limits.max_ticks,
             "budget_exhausted":calls_left == 0 || ticks_left == 0},
         "projections":summaries,"observations":rows,
-        "note":"Eligibility uses the canonical presentation and its projection-specific support inputs, before CFG cleanup. A guarded application retains the original call unless cleanup removes the guard-failure path."}))
+        "note":"Original calls under each frame contract. Continuation liveness and callee inputs are analysis hints, not proof evidence."}))
 }
 
 fn l3_selector(abi: &arch_common::Abi<'_>, private: &crate::inspect::l3_audit::Explanation, text: &str) -> Result<(u64, Option<ContextId>), String> {

@@ -670,9 +670,7 @@ impl CallReachability {
 fn live_replacements(input: &Input<'_>) -> bool {
     let supplements = &input.supplements;
     !supplements.register_declarations.is_empty() || !supplements.declared_contracts.is_empty()
-        || !supplements.proved_receipt_contracts.is_empty()
         || supplements.project.is_some_and(|project| !project.contracts.is_empty())
-        || supplements.proved_receipts.is_some_and(|receipts| !receipts.is_empty())
 }
 
 pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockId, term: &Term, reg: RegId) -> Preservation {

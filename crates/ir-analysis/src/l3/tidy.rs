@@ -57,16 +57,12 @@ fn prune_dead_reads(f: &mut Function, source: &mut Provenance) {
 }
 
 pub(super) fn clean(
-    f: &mut Function, source: &mut Provenance, origins: &mut Vec<BlockId>,
+    f: &mut Function, source: &mut Provenance,
 ) -> Result<(), String> {
     identities(f);
     loop {
         let cleaned = ir_passes::cleanup_with_sources(f, source)?;
         *source = cleaned.provenance;
-        let mut remapped = cleaned.terminators;
-        // Compaction/fusion can reorder block origins; read from the old map.
-        for original in &mut remapped { *original = origins[original.0 as usize]; }
-        *origins = remapped;
         if !identities(f) {
             prune_dead_reads(f, source);
             return Ok(());

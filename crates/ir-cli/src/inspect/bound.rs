@@ -1,7 +1,7 @@
 //! Present the CLI inspection pipeline over resources opened before the request.
 use std::{collections::BTreeMap, io::Write};
 
-use ir_analysis::{discover::LocalTables, frame::FrameContract, project::{Project, ProvedBodies}};
+use ir_analysis::{discover::LocalTables, frame::FrameContract, project::Project};
 use ir_core::provenance::Address;
 use ir_index::{WorkspaceSession, overlay::Overlay};
 use ir_report::{brief::CalleeIndex, dossier::{Image as ReportImage, ImageMapping}, pseudo::TracePresentation};
@@ -14,7 +14,6 @@ use crate::image_bytes::LoadedExecutable;
 pub(crate) struct Resources<'a> {
     pub index: Option<&'a CalleeIndex>,
     pub project: Option<&'a Project>,
-    pub proved: Option<&'a ProvedBodies>,
     pub overlay: Option<&'a Overlay>,
     pub trace: Option<TracePresentation<'a>>,
 }

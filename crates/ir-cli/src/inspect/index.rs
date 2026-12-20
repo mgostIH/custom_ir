@@ -402,7 +402,6 @@ pub(super) fn build(
     build.all_image_roots = (!matches!(target, Target::Gba)).then_some(entry_coverage && build.unrestricted_catalog && project.is_none());
     let declared = ir_index::driver::declared_bodies(project, abi, &|reg| target.register_width(reg), &mut contracts)?;
     let allocators = ir_index::driver::declared_allocators(project);
-    ir_index::driver::proved_receipt_contracts(&options.proved, &mut contracts);
     let links: Vec<_> = options.links.iter().chain(project.iter().flat_map(|p| &p.linked_libraries)).cloned().collect();
     // The addresses imports are bound to are this image's own too: a value
     // naming one moves, and so is dropped, with the image.
@@ -434,7 +433,6 @@ pub(super) fn build(
     };
     semantic.declared = ir_index::driver::declaration_identities(&declared, &allocators);
     semantic.allocators = allocators.iter().map(|(&entry, &op)| (entry.into(), op)).collect();
-    semantic.proved = ir_index::driver::receipt_identities(&options.proved);
     let mut linking = link(&links, &semantic, extent, &imports, build.jobs)?;
     if declared.is_empty() && linking.libraries.iter().any(|library| library.declared) {
         contracts.push(whole::DECLARED_BODY_CONTRACT.into());
@@ -457,8 +455,6 @@ pub(super) fn build(
     build.replay_input = reuse.old.as_ref();
     build.declared = (!declared.is_empty()).then_some(&declared);
     build.declared_allocators = (!allocators.is_empty()).then_some(&allocators);
-    build.proved = (!options.proved.bodies.is_empty()).then_some(&options.proved.bodies);
-    build.proved_return_bounds = (!options.proved.return_bounds.is_empty()).then_some(&options.proved.return_bounds);
     build.linked = (!linking.imports.is_empty()).then_some(&linking.imports);
     build.linked_sources = Some(&linking.sources);
     build.linked_entries = Some(&linking.entries);
@@ -505,10 +501,8 @@ pub(super) fn build(
     };
     // One root's canonical discovery. Every call is independent (the SAT
     // resolver keeps no state between resolutions), so threads may share it.
-    let (sat_indirect, proved_bodies) = (options.index_sat_indirect, &options.proved.bodies);
-    let proved_bounds = &options.proved.return_bounds;
-    let modeled = |target: Address| linking.imports.contains_key(&target) || declared.contains_key(&target)
-        || proved_bodies.contains_key(&target) || proved_bounds.contains_key(&target);
+    let sat_indirect = options.index_sat_indirect;
+    let modeled = |target: Address| linking.imports.contains_key(&target) || declared.contains_key(&target);
     let hinted = |at| project.is_some_and(|p| p.targets.binary_search_by_key(&at, |hint| hint.source).is_ok());
     let discover_scoped_root = |root: Address, leaf_end: Option<u64>| {
         let mut decoder = |scope, at: Address| {
@@ -530,7 +524,7 @@ pub(super) fn build(
         let tails = ir_analysis::discover::Tails { starts: verified_entry, contract: frame, local_tables,
             numeric_readonly: decode_admission.numeric_readonly, ..ir_analysis::discover::Tails::REFUSED };
         let mut d = if let Some(p) = project {
-            p.discover_with_declared(&[root], abi, readonly, one, &mut decoder, resolver, proved_bodies, tails)?
+            p.discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver, tails)?
         } else {
             discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver, tails)?
         };
