@@ -9,6 +9,8 @@ use ir_analysis::{
 use ir_core::{ast::{Op, Operand, RegId, Term, Width}, provenance::{Address, Site}};
 use std::collections::BTreeMap;
 use object::{Object, ObjectSection, ObjectSymbol};
+#[path = "support/o32_receipts.rs"]
+mod o32_receipts;
 
 #[test]
 fn o32_sign_extended_callback_with_unoptimized_pointer_spill() -> Result<(), Box<dyn std::error::Error>> {

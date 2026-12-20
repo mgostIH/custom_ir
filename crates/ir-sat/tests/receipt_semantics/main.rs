@@ -17,7 +17,7 @@ use ir_sat::{
     check::{self, Cmp, Rhs, Scope},
     compare::{self, Fault, Observe, Side, Table},
     equiv::{
-        CallContract, ObservationKind, PrivateStack, RamContract, RamExit, RamLimits,
+        ObservationKind, PrivateStack, RamContract, RamExit, RamLimits,
         verify_ram_equivalence,
     },
     path::Limits,
@@ -534,13 +534,10 @@ fn direct_original_body_shares_overlapping_bytes_with_its_caller() -> Result<(),
             context: ContextId(0),
             pc: 0x1000,
         };
-        let contract = RamContract {
-            calls: Some(CallContract {
-                bodies: [(target, callee)].into(),
-                opaque: None,
-            }),
-            ..Default::default()
-        };
+        use ir_sat::receipt::{MachineKind, Program,RamPlan};
+        let p = |pc,body| Program::supplied(pc,MachineKind::GbaAapcs,&arch_gba::AAPCS,body);
+        let plan = RamPlan::originals(p(Address { pc:0,..target },caller.clone())?,[p(target,callee)?]).map_err(|e|e.to_string())?;
+        let contract = RamContract { calls:[Some(&plan),None], ..Default::default() };
         let result = u32::from_le_bytes(bytes);
         let flat = parse(&format!(
             "fn @flat() -> bv32 {{ entry:
@@ -548,7 +545,7 @@ fn direct_original_body_shares_overlapping_bytes_with_its_caller() -> Result<(),
             ret {result}:bv32
         }}"
         ))?;
-        assert!(verify_ram_equivalence(&caller, &flat, &contract, RamLimits::default())?.is_none());
+        assert!(verify_ram_equivalence(plan.original(), &flat, &contract, RamLimits::default())?.is_none());
     }
     Ok(())
 }

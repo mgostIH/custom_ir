@@ -26,7 +26,7 @@ fn program(image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&[u8
         }
         Image::Pe(image) => {
             let raw = raw()?;
-            let len = image.functions.get(&entry).ok_or(Refusal::MappingMismatch)?.1;
+            let len = image.extent(entry).ok_or(Refusal::MappingMismatch)?;
             let bytes = executable::pe_body_bytes(image,raw,&image.mappings(),entry,len)?;
             let lifter = crate::pe::analysis_lifter(mxcsr);
             let windows = verify::windows(entry,budget,Width::B64,|at| image.decode_scoped(entry,at,&lifter))?;
@@ -47,6 +47,19 @@ impl<'a> Session<'a> {
     pub(crate) fn load(dir: &Path, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&'a [u8]>) -> Result<Self,Refusal> {
         let plan = receipt::session(dir, |entry| program(image,cart,raw,entry,false))?;
         Ok(Self { plan: Arc::new(plan), raw })
+    }
+
+    pub(crate) fn ram(&self, image: &Image, entry: Address) -> Result<(receipt::RamPlan,Value),Refusal> {
+        let root = program(image,None,self.raw,entry,false)?;
+        let calls = self.plan.ram_calls(&root)?;
+        if calls.decisions().next().is_none() { return Err(Refusal::UnresolvedTarget); }
+        let applications = calls.decisions().map(|d| {
+            let admission = self.plan.receipt(d.target).expect("admitted callee");
+            json!({"invocation":hex(d.invocation.bytes()),"entry":ir_analysis::Pc::from(d.target),
+                "projection":if d.applied.is_some() {"identical_executable"} else {"original_residual"},
+                "complement":"original_body","proof":evidence(admission)})
+        }).collect::<Vec<_>>();
+        Ok((calls,applications.into()))
     }
 
     pub(super) fn bind(&self, image: &Image, cart: Option<&ExecutableRom<'_, '_>>, subject: &mut Subject<'_, '_>, mxcsr: bool, aligned: bool) -> Result<(),Refusal> {

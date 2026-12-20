@@ -9,6 +9,55 @@ fn run(left: &str, right: &str, contract: &Contract) -> Result<Verdict, String> 
 }
 
 #[test]
+fn checked_invocations_keep_side_owners_faults_and_cut_writes() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_sat::receipt::{MachineKind,Program,RamPlan};
+    use ir_core::{ast::ContextId,provenance::Address};
+    let bind = |looping:bool,byte:u8| -> Result<RamPlan,Box<dyn std::error::Error>> {
+        let program = |pc,text:&str| Program::supplied(Address { context:ContextId(1),pc },MachineKind::GbaAapcs,&arch_gba::AAPCS,parse(text)?);
+        let root = program(0,if looping { "fn @root() -> () { entry: jump head
+                 head: call 1:bv32, 32:bv32, back
+                 back: %more:bv1 = read_input[1,bv1]
+                 br_if %more, head, exit
+                 exit: ret }" } else { "fn @root() -> () { entry: call 1:bv32, 32:bv32, exit
+                 exit: ret }" })?;
+        let mid = program(32,"fn @mid() -> () { entry: call 1:bv32, 64:bv32, exit
+                 exit: ret }")?;
+        let leaf = program(64,&format!("fn @leaf() -> () {{ entry:
+                 %x:bv8 = read_input[1,bv8]
+                 write_reg[7,bv8] {byte}:bv8
+                 write_mem[bv16, le, align=1] 3:bv64, {byte}:bv16
+                 ret }}"))?;
+        Ok(RamPlan::originals(root,[mid,leaf])?)
+    };
+    let (a,b)=(bind(false,1)?,bind(false,2)?);
+    let mut c = Contract { calls:[Some(&a),Some(&b)],..Contract::default() };
+    let check = |c:&Contract|compare(a.original(),b.original(),c,RamLimits::default());
+    assert!(matches!(check(&c),Verdict::Equivalent(_)));
+    c.registers.insert(RegId(7));
+    let Verdict::Divergent(d)=check(&c) else {panic!("callee register ignored")};
+    assert_eq!(d.replay.left.registers[&RegId(7)].low_u64(),1);
+    assert_eq!(d.replay.right.registers[&RegId(7)].low_u64(),2);
+    c.sides[0].table=Some(Table {base:4,bytes:vec![0]});
+    let Verdict::Divergent(d)=check(&c) else {panic!("callee overlay ignored")};
+    assert!(d.faults[0].is_some_and(|f| f.address==3 && f.write));
+    assert!(d.faults[1].is_none());
+    assert_eq!(d.replay.left.memory[&3],d.replay.memory.get(&3).copied().unwrap_or(d.replay.default_byte));
+    let (a,b)=(bind(true,1)?,bind(true,2)?);
+    for other in [&a,&b] {
+        let c=Contract { calls:[Some(&a),Some(other)], observe:Observe::Ram, ..Contract::default() };
+        let v=compare(a.original(),other.original(),&c,RamLimits::default());
+        if std::ptr::eq(other,&a) {
+            assert!(matches!(v,Verdict::Equivalent(Proof::Lockstep{..})),"{v:?}");
+        } else {
+            let Verdict::Divergent(d)=v else {panic!("{v:?}")};
+            assert_eq!(d.replay.left.memory[&3],1);
+            assert_eq!(d.replay.right.memory[&3],2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn first_fault_is_observed_even_when_neither_side_returns() -> Result<(), String> {
     let pair = |a, b| format!("fn @fault() -> () {{
         entry:

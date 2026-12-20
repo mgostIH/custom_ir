@@ -44,6 +44,8 @@ impl SiteBinding {
             ReturnBoundary::Link { reg, .. } => def(target)
                 .is_some_and(|i| i.op == ir_core::ast::Op::ReadReg(reg, Width::B64))
                 .then_some(target),
+            ReturnBoundary::StackSlot { adjust: 8, .. } => self.program.machine_body()?
+                .ordinary_ret(Site::Term(block)).then_some(target),
             ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn => None,
         }
     }

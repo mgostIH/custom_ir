@@ -34,11 +34,46 @@ impl Engine<'_> {
         entry: &State,
         end: &Outcome,
     ) -> Result<(), Refusal> {
-        let body = p.machine_body().ok_or(Refusal::AbiMismatch)?;
         let Stop::Indirect(ctx, pc) = end.stop else {
             return Err(Refusal::OpenControl);
         };
-        let Site::Term(block) = end.site else {
+        let mut ok = return_condition(&mut self.s, p, boundary, resume, end.site, (ctx,pc),
+            (&entry.regs,entry.ram), (&end.state.regs,end.state.ram), self.path_host.is_some(),
+            |s, arg| operand(s, &end.locals, arg))?;
+        if self.plan.bodies.observation.host.immutable_write == ImmutableWrite::RejectContractViolation
+            && let ReturnBoundary::StackSlot { sp, .. } = boundary {
+            let size = 8 + u64::from(p.machine_body().ok_or(Refusal::AbiMismatch)?.home);
+            let address = low(&mut self.s,entry.regs[&sp],64);
+            let mapped = self.mapped(address,size,true);
+            ok = self.s.and2(ok,mapped);
+        }
+        self.require(end.state.path, ok, Refusal::OpenControl)
+    }
+}
+
+type Snapshot<'a> = (&'a transition::Bank, Term);
+
+/// The full ABI reservation must be representable, including the post-ret SP.
+pub(crate) fn stack_range_valid(s: &mut sat_smt::Terms, sp: Term, home: u32) -> Term {
+    let n = (8 + u64::from(home)).max(9);
+    let last = add(s, sp, n - 1);
+    let valid = fits(s, sp, n);
+    let canonical = [sp, last].map(|p| {
+        let low = s.extract(p, 47, 0);
+        let full = s.sext(low, 16);
+        s.eq(p, full)
+    });
+    s.and(&[valid, canonical[0], canonical[1]])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn return_condition(
+    s: &mut sat_smt::Terms, p: &Program, boundary: ReturnBoundary, resume: Address,
+    site: Site, (ctx,pc): (Term,Term), entry: Snapshot<'_>, end: Snapshot<'_>, internal: bool,
+    value: impl FnOnce(&mut sat_smt::Terms,&Operand)->Result<Term,Refusal>,
+) -> Result<Term,Refusal> {
+        let body = p.machine_body().ok_or(Refusal::AbiMismatch)?;
+        let Site::Term(block) = site else {
             return Err(Refusal::OpenControl);
         };
         let original = p.original();
@@ -55,13 +90,12 @@ impl Engine<'_> {
             };
             Some(&f.blocks[block.0 as usize].insts[inst])
         };
-        let reg = |st: &State, r| st.regs.get(&r).copied().ok_or(Refusal::AbiMismatch);
+        let reg = |st: Snapshot<'_>, r| st.0.get(&r).copied().ok_or(Refusal::AbiMismatch);
         let sp = reg(entry, body.sp)?;
-        let after = reg(&end.state, body.sp)?;
-        let s = &mut self.s;
+        let after = reg(end, body.sp)?;
         let sp = low(s, sp, 64);
         let after = low(s, after, 64);
-        let modulus = if self.path_host.is_some() && matches!(boundary,ReturnBoundary::Interwork { .. }) {
+        let modulus = if internal && matches!(boundary,ReturnBoundary::Interwork { .. }) {
             4 // AAPCS internal link, not an external public interface.
         } else { u64::from(body.stack.modulus) };
         let modulus = s.bv_u64(modulus,64);
@@ -73,25 +107,14 @@ impl Engine<'_> {
         ];
         match boundary {
             ReturnBoundary::IrReturn => return Err(Refusal::AbiMismatch),
-            ReturnBoundary::StackSlot { adjust: 8, .. } if body.ordinary_ret(end.site) => {
-                let size = 8 + u64::from(body.home);
-                for a in [sp, after] {
-                    let low = s.extract(a, 47, 0);
-                    let full = s.sext(low, 16);
-                    valid.push(s.eq(a, full));
-                }
-                valid.push(fits(s, sp, size.max(9)));
+            ReturnBoundary::StackSlot { adjust: 8, .. } if body.ordinary_ret(site) => {
+                valid.push(stack_range_valid(s, sp, u32::from(body.home)));
                 let next = add(s, sp, 8);
                 valid.push(s.eq(next, after));
-                let raw = read(s, entry.ram, sp, 8, Endian::Little);
-                let slot = read(s, end.state.ram, sp, 8, Endian::Little);
+                let raw = read(s, entry.1, sp, 8, Endian::Little);
+                let slot = read(s, end.1, sp, 8, Endian::Little);
                 valid.push(s.eq(raw, slot));
                 valid.push(eq64(s, raw, resume.pc));
-                if self.plan.bodies.observation.host.immutable_write
-                    == ImmutableWrite::RejectContractViolation
-                {
-                    valid.push(self.mapped(sp, size, true));
-                }
             }
             ReturnBoundary::StackSlot { .. } => return Err(Refusal::AbiMismatch),
             ReturnBoundary::Link { reg: r, context } => {
@@ -110,7 +133,7 @@ impl Engine<'_> {
                 let captured = return_token(context, target, r, def)
                     .ok_or(Refusal::OpenControl)?;
                 let raw = reg(entry, r)?;
-                let actual = operand(s, &end.locals, captured)?;
+                let actual = value(s, captured)?;
                 if s.width(actual) != s.width(raw) {
                     return Err(Refusal::AbiMismatch);
                 }
@@ -124,7 +147,5 @@ impl Engine<'_> {
                 valid.push(eq64(s, address, resume.pc));
             }
         }
-        let ok = self.s.and(&valid);
-        self.require(end.state.path, ok, Refusal::OpenControl)
-    }
+        Ok(s.and(&valid))
 }

@@ -1,5 +1,5 @@
 //! RAM-level translation validation: memory passes checked against final RAM state.
-use std::collections::{BTreeMap, BTreeSet};
+use ir_sat::receipt::{Answer, AbstractReason, ChannelId, Coupling, MachineKind, Program, RamPlan, SymbolId, environment};
 
 use arch_gba::AAPCS;
 use ir_analysis::mem2reg::promote;
@@ -9,13 +9,12 @@ use ir_core::{
     text::parse,
 };
 use ir_sat::equiv::{
-    CallContract, ObservationKind, OpaqueCalls, PrivateStack, RamContract, RamCounterexample, RamExit, RamLimits,
-    verify_ram_equivalence,
+    PrivateStack, RamContract, RamCounterexample, RamExit, RamLimits, verify_ram_conditional, verify_ram_equivalence,
 };
 
 const SP: RegId = RegId(13);
-const PRIVATE: RamContract = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 4096, alignment: 8 }), calls: None };
-const FLAT: RamContract = RamContract { private_stack: None, calls: None };
+const PRIVATE: RamContract = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 4096, alignment: 8 }), calls: [None;2] };
+const FLAT: RamContract = RamContract { private_stack: None, calls: [None;2] };
 
 fn memory_count(f: &Function) -> usize {
     f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::ReadMem(_) | Op::WriteMem(_))).count()
@@ -373,7 +372,7 @@ fn an_empty_private_frame_excludes_no_access() -> Result<(), String> {
             ret 0:bv8
     }")?;
     let zero = parse("fn @f() -> bv8 { entry: ret 0:bv8 }")?;
-    let empty = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 0, alignment: 8 }), calls: None };
+    let empty = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 0, alignment: 8 }), calls: [None;2] };
     let cex = mismatch(&reads_at_sp, &zero, &empty)?;
     assert_eq!(cex.registers[&SP].low_u64(), 0x1000);
     Ok(())
@@ -384,7 +383,7 @@ fn the_frame_contract_never_assumes_a_fault_away() -> Result<(), String> {
     // With sp == frame == 8 the frame is [0, 8). A misaligned read at 1 and a read
     // wrapping past the top both fault before touching memory, so the contract must not
     // exclude them.
-    let tight = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }), calls: None };
+    let tight = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }), calls: [None;2] };
     let quiet = parse("fn @f() -> bv8 { entry: ret 0:bv8 }")?;
     for read in ["read_mem[bv16, le, align=2] 1:bv64", "read_mem[bv16, le, align=1] 0xffffffffffffffff:bv64"] {
         let probe = parse(&format!("fn @f() -> bv8 {{
@@ -410,7 +409,7 @@ fn accesses_after_a_branch_on_the_stack_pointer_are_not_assumed_outside_the_fram
     // on the stack pointer. Each load below reads address 0 at sp == 8, inside the frame
     // [0, 8). Whether the contract allows that run depends on how the address was
     // chosen, so a difference that needs it is inconclusive, never a proof.
-    let frame = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }), calls: None };
+    let frame = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }), calls: [None;2] };
     let inconclusive = |left: &Function, right: &Function| -> Result<(), String> {
         let error = verify_ram_equivalence(left, right, &frame, RamLimits::default())
             .err()
@@ -569,7 +568,7 @@ fn conditional_stores_in_a_loop_merge_per_iteration() -> Result<(), String> {
 /// on one arm stays outside the frame although the other arm's address is a frame slot.
 #[test]
 fn joins_keep_per_path_stack_provenance() -> Result<(), String> {
-    let tight = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }), calls: None };
+    let tight = RamContract { private_stack: Some(PrivateStack { sp: SP, frame: 8, alignment: 8 }), calls: [None;2] };
     let probe = parse("fn @probe(%x: bv1) -> bv1 {
         entry:
             %sp: bv64 = read_reg[13, bv64]
@@ -697,13 +696,23 @@ fn arms_no_path_takes_do_not_stop_the_check() -> Result<(), String> {
     Ok(())
 }
 
-/// An AAPCS-style opaque call: r0 is the argument, the stack pointer and r4-r11 survive.
-fn opaque_calls(private_stack: Option<PrivateStack>) -> RamContract {
-    let opaque = OpaqueCalls {
-        arguments: [RegId(0)].into(),
-        preserved: [4, 5, 6, 7, 8, 9, 10, 11, 13].map(RegId).into(),
-    };
-    RamContract { private_stack, calls: Some(CallContract { bodies: BTreeMap::new(), opaque: Some(opaque) }) }
+fn original(f: Function, target: Address, body: Function) -> Result<RamPlan,String> {
+    let program = |at,f| Program::supplied(at,MachineKind::GbaAapcs,&AAPCS,f);
+    RamPlan::originals(program(Address { pc: 0, context: ContextId(1) },f)?,[program(target,body)?]).map_err(|e|e.to_string())
+}
+
+fn opaque(left: &Function, right: &Function, stack: Option<PrivateStack>, equivalent: bool) -> Result<(),String> {
+    let arg = left.blocks.iter().flat_map(|b|&b.insts).any(|i|matches!(i.op, Op::ReadReg(RegId(0),_) | Op::WriteReg(RegId(0),_)));
+    let external = environment::external(SymbolId::new(0,0),arg.then_some(RegId(0)),[4,5,6,7,8,9,10,11,13].map(RegId),Coupling::SharedChannel(ChannelId(0)));
+    let c = RamContract { private_stack:stack,..Default::default() };
+    match verify_ram_conditional(left,right,&c,RamLimits::default(),&external)? {
+        Answer::Abstract(m) if !equivalent => assert!(m.reasons.contains(&AbstractReason::OpaqueExternal)),
+        Answer::Proved(ir_sat::receipt::EquationProof::Conditional(e)) if equivalent => {
+            assert!(e.premises().contains(&ir_sat::receipt::PremiseId::declaration(&ir_sat::receipt::Axiom::External(external))));
+        }
+        other @ (Answer::Abstract(_) | Answer::Refuted(_) | Answer::Proved(_) | Answer::Inconclusive(_)) => panic!("unexpected conditional result: {other:?}"),
+    }
+    Ok(())
 }
 
 /// Spills `x` below the stack pointer, calls out with r0 = x, and adds the reloaded spill
@@ -728,19 +737,15 @@ const SPILL_ACROSS_CALL: &str = "fn @spill(%x: bv32) -> bv32 {
 #[test]
 fn spill_promotion_across_an_opaque_call_holds_only_with_a_private_frame() -> Result<(), String> {
     let (before, after) = promoted(SPILL_ACROSS_CALL)?;
-    let private = opaque_calls(Some(PrivateStack { sp: SP, frame: 4096, alignment: 8 }));
-    equivalent(&before, &after, &private)?;
-    // In flat RAM the callee sees the spill, and may change it before the reload.
-    let cex = mismatch(&before, &after, &opaque_calls(None))?;
-    assert_eq!((cex.left.calls.len(), cex.right.calls.len()), (1, 1), "{cex:#?}");
-    assert_eq!(cex.left.events, [(ObservationKind::Call, None)]);
+    let private = Some(PrivateStack { sp: SP, frame: 4096, alignment: 8 });
+    opaque(&before,&after,private,true)?;
+    opaque(&before,&after,None,false)?;
     // A different argument is a different call, frame or not.
     let shifted = parse(&SPILL_ACROSS_CALL.replace(
         "write_reg[0, bv32] %x",
         "%x1: bv32 = add %x, 1:bv32\n        write_reg[0, bv32] %x1",
     ))?;
-    let cex = mismatch(&before, &shifted, &private)?;
-    assert_ne!(cex.left.calls[0].arguments, cex.right.calls[0].arguments, "{cex:#?}");
+    opaque(&before,&shifted,private,false)?;
     // So is different RAM outside the frame, even when it is overwritten afterwards.
     let global = |before_call: &str| parse(&format!("fn @global(%x: bv32) -> () {{
         entry:
@@ -750,10 +755,7 @@ fn spill_promotion_across_an_opaque_call_holds_only_with_a_private_frame() -> Re
             write_mem[bv32, le, align=4] 0x1000:bv32, 2:bv32
             ret
     }}"));
-    let cex = mismatch(&global("1")?, &global("3")?, &private)?;
-    let (left, right) = (&cex.left.calls[0].memory, &cex.right.calls[0].memory);
-    assert_eq!((left.get(&0x1000), right.get(&0x1000)), (Some(&1), Some(&3)), "{cex:#?}");
-    assert_eq!(cex.left.memory, cex.right.memory);
+    opaque(&global("1")?,&global("3")?,private,false)?;
     // Only the preserved registers survive the call.
     let reload = |reg: u32, result: &str| parse(&format!("fn @reg(%x: bv32) -> bv32 {{
         entry:
@@ -763,8 +765,11 @@ fn spill_promotion_across_an_opaque_call_holds_only_with_a_private_frame() -> Re
             %after: bv32 = read_reg[{reg}, bv32]
             ret {result}
     }}"));
-    equivalent(&reload(4, "%after")?, &reload(4, "%x")?, &private)?;
-    mismatch(&reload(1, "%after")?, &reload(1, "%x")?, &private)?;
+    opaque(&reload(4,"%after")?,&reload(4,"%x")?,private,true)?;
+    opaque(&reload(1,"%after")?,&reload(1,"%x")?,private,false)?;
+    let source = environment::external(SymbolId::new(0,1),[],[],Coupling::Independent);
+    let read = reload(1,"%after")?;
+    assert!(matches!(verify_ram_conditional(&read,&read,&FLAT,RamLimits::default(),&source)?,Answer::Abstract(_)));
     Ok(())
 }
 
@@ -809,24 +814,21 @@ const DIVIDE_INLINE: &str = "fn @quotient(%n: bv32, %d: bv32) -> bv32 {
 #[test]
 fn a_helper_call_and_its_replacement_are_checked_through_the_callee_body() -> Result<(), String> {
     let helper = Address { context: ContextId(1), pc: 0x3000 };
-    let contract = RamContract {
-        private_stack: None,
-        calls: Some(CallContract { bodies: [(helper, parse(DIVIDE_BODY)?)].into(), opaque: None }),
-    };
-    let (call, inline) = (parse(DIVIDE_CALL)?, parse(DIVIDE_INLINE)?);
-    equivalent(&call, &inline, &contract)?;
+    let plan = original(parse(DIVIDE_CALL)?,helper,parse(DIVIDE_BODY)?)?;
+    let contract = RamContract { calls:[Some(&plan),None],..Default::default() };
+    let (call,inline) = (plan.original(),parse(DIVIDE_INLINE)?);
+    equivalent(call,&inline,&contract)?;
     // Dropping the zero-divisor case differs at d = 0, replayed through the body.
     let unguarded = parse(&DIVIDE_INLINE.replace("select %zero, 0:bv32, %raw", "select %zero, %raw, %raw"))?;
-    let cex = mismatch(&call, &unguarded, &contract)?;
+    let cex = mismatch(call, &unguarded, &contract)?;
     assert_eq!(cex.inputs[1].low_u64(), 0, "{cex:#?}");
     assert_eq!(cex.left.exit, RamExit::Return(vec![Bits::from_u64(Width::B32, 0)]));
     // A helper body that is itself wrong is caught the same way.
     let wrong = DIVIDE_BODY.replace("sdiv %n, %d", "udiv %n, %d");
-    let contract = RamContract {
-        private_stack: None,
-        calls: Some(CallContract { bodies: [(helper, parse(&wrong)?)].into(), opaque: None }),
-    };
-    mismatch(&call, &inline, &contract)?;
+    let wrong = original(call.clone(),helper,parse(&wrong)?)?;
+    let contract = RamContract { calls:[Some(&wrong),None],..Default::default() };
+    mismatch(wrong.original(),&inline,&contract)?;
+    assert!(verify_ram_equivalence(call,&inline,&contract,RamLimits::default()).is_err());
     Ok(())
 }
 
@@ -836,25 +838,15 @@ fn calls_without_a_callee_contract_are_rejected() -> Result<(), String> {
     let error = verify_ram_equivalence(&call, &call, &FLAT, RamLimits::default()).expect_err("no call contract");
     assert!(error.contains("does not model calls"), "{error}");
     // Bodies for other targets do not cover this call.
-    let elsewhere = RamContract {
-        private_stack: None,
-        calls: Some(CallContract {
-            bodies: [(Address { context: ContextId(1), pc: 0x4000 }, parse(DIVIDE_BODY)?)].into(),
-            opaque: None,
-        }),
-    };
-    let error = verify_ram_equivalence(&call, &call, &elsewhere, RamLimits::default()).expect_err("no contract here");
+    let plan = original(call.clone(),Address { context: ContextId(1), pc: 0x4000 },parse(DIVIDE_BODY)?)?;
+    let elsewhere = RamContract { calls:[Some(&plan);2],..Default::default() };
+    let error = verify_ram_equivalence(plan.original(),plan.original(),&elsewhere,RamLimits::default()).expect_err("no contract here");
     assert!(error.contains("does not model calls"), "{error}");
     // A callee that calls itself is cut off, not unrolled forever.
     let recursive = DIVIDE_BODY.replace("    by_zero:\n", "    by_zero:\n        call 1:bv32, 0x3000:bv32, again\n    again:\n");
-    let looping = RamContract {
-        private_stack: None,
-        calls: Some(CallContract {
-            bodies: [(Address { context: ContextId(1), pc: 0x3000 }, parse(&recursive)?)].into(),
-            opaque: None,
-        }),
-    };
-    let error = verify_ram_equivalence(&call, &call, &looping, RamLimits::default()).expect_err("recursive callee");
+    let plan = original(call,Address { context: ContextId(1), pc: 0x3000 },parse(&recursive)?)?;
+    let looping = RamContract { calls:[Some(&plan);2],..Default::default() };
+    let error = verify_ram_equivalence(plan.original(),plan.original(),&looping,RamLimits::default()).expect_err("recursive callee");
     assert!(error.contains("incomplete"), "{error}");
     Ok(())
 }
@@ -864,13 +856,6 @@ fn opaque_calls_keep_the_whole_allocated_frame() -> Result<(), String> {
     // An 8-bit stack pointer whose entry value is 128: the frame [0, 128) is fully
     // allocated at the call, and the spill at its bottom survives.
     let stack = PrivateStack { sp: SP, frame: 128, alignment: 128 };
-    let contract = RamContract {
-        private_stack: Some(stack),
-        calls: Some(CallContract {
-            bodies: BTreeMap::new(),
-            opaque: Some(OpaqueCalls { arguments: BTreeSet::new(), preserved: [SP].into() }),
-        }),
-    };
     let deep = |depth: u32, value: u32| parse(&format!("fn @deep() -> bv8 {{
         entry:
             %sp: bv8 = read_reg[13, bv8]
@@ -883,11 +868,8 @@ fn opaque_calls_keep_the_whole_allocated_frame() -> Result<(), String> {
             write_reg[13, bv8] %sp
             ret %v
     }}"));
-    let cex = mismatch(&deep(128, 1)?, &deep(128, 2)?, &contract)?;
-    assert_eq!(cex.left.exit, RamExit::Return(vec![Bits::from_u64(Width::B8, 1)]), "{cex:#?}");
-    // Below the frame, which bytes survive is not modeled.
-    let error = verify_ram_equivalence(&deep(130, 1)?, &deep(130, 1)?, &contract, RamLimits::default())
-        .expect_err("stack pointer below the frame");
+    opaque(&deep(128,1)?,&deep(128,2)?,Some(stack),false)?;
+    let error = opaque(&deep(130,1)?,&deep(130,1)?,Some(stack),true).expect_err("stack pointer below the frame");
     assert!(error.contains("outside the private frame"), "{error}");
     // Unless no input reaches the call: entry SP is 128 in every input of this contract.
     let dead = parse("fn @dead() -> bv8 {
@@ -905,19 +887,12 @@ fn opaque_calls_keep_the_whole_allocated_frame() -> Result<(), String> {
         done:
             ret 0:bv8
     }")?;
-    equivalent(&dead, &dead, &contract)?;
+    opaque(&dead,&dead,Some(stack),true)?;
     Ok(())
 }
 
 #[test]
 fn a_computed_call_target_that_names_a_body_is_not_treated_as_opaque() -> Result<(), String> {
-    let contract = RamContract {
-        private_stack: None,
-        calls: Some(CallContract {
-            bodies: [(Address { context: ContextId(1), pc: 0x3000 }, parse("fn @nothing() -> () { entry:\n ret\n}")?)].into(),
-            opaque: Some(OpaqueCalls::default()),
-        }),
-    };
     let computed = |r0: u32| parse(&format!("fn @computed() -> bv32 {{
         entry:
             %t: bv32 = add 0x2ff0:bv32, 16:bv32
@@ -928,7 +903,10 @@ fn a_computed_call_target_that_names_a_body_is_not_treated_as_opaque() -> Result
             ret %r
     }}"));
     // The body keeps r0, so these differ; an opaque call would clobber r0 on both sides.
-    let error = verify_ram_equivalence(&computed(1)?, &computed(2)?, &contract, RamLimits::default())
+    let plan = original(computed(1)?,Address { context:ContextId(1), pc:0x3000 },parse("fn @nothing() -> () { entry: ret }")?)?;
+    let contract = RamContract { calls:[Some(&plan),None],..Default::default() };
+    let external = environment::external(SymbolId::new(0,0),[],[],Coupling::SharedChannel(ChannelId(0)));
+    let error = verify_ram_conditional(plan.original(), &computed(2)?, &contract, RamLimits::default(),&external)
         .expect_err("a computed target that runs a body");
     assert!(error.contains("computed call target"), "{error}");
     Ok(())
@@ -944,7 +922,7 @@ fn opaque_call_arguments_are_compared_word_by_word() -> Result<(), String> {
         back:
             ret
     }")?;
-    equivalent(&wide, &wide, &opaque_calls(None))
+    opaque(&wide,&wide,None,true)
 }
 
 /// Floating point is lowered exactly; a reachable trap (a rounding mode above 3) is not

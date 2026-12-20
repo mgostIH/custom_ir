@@ -196,6 +196,8 @@ pub struct Contract<'a> {
     /// with `canonical_48`, must lie within one canonical half.
     pub private_stack: Option<PrivateStack>,
     pub sides: [Side<'a>; 2],
+    /// Ordered independently bound originals, never a shared address index.
+    pub calls: [Option<&'a crate::receipt::RamPlan>; 2],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

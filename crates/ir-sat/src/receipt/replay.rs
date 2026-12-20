@@ -496,6 +496,58 @@ impl<'a> InvocationStack<'a> {
     }
 }
 
+/// Model data is a candidate, not an observation. Select responses by
+/// chronological ordinal only as the original machines request them.
+pub(crate) struct RamCandidate {
+    pub initial: InitialState,
+    pub reads: BTreeMap<(usize, Width), Bits>,
+    pub replacements: BTreeMap<usize, BTreeMap<RegId, Bits>>,
+}
+impl RamCandidate {
+    pub fn decode(
+        s: &sat_smt::Terms, model: &sat_smt::Model,
+        params: &[sat_smt::Term], bank: &transition::Bank, ram: sat_smt::Term,
+        replies: &super::environment::Responses,
+    ) -> Result<Self, String> {
+        let value = |&t: &sat_smt::Term| crate::word::bits_of(&model.eval_bv(s, t).ok_or("missing RAM model value")?);
+        let registers = |regs: &transition::Bank| regs.iter().map(|(&id, t)| Ok((id, value(t)?)))
+            .collect::<Result<BTreeMap<_, _>, String>>();
+        let array = model.array(ram);
+        let initial = InitialState {
+            params: params.iter().map(value).collect::<Result<_,_>>()?,
+            registers: registers(bank)?,
+            memory: array.into_iter().flat_map(|a| &a.entries)
+                .map(|(k, v)| (k.low_u64(), v.low_u64() as u8)).collect(),
+            default_byte: array.and_then(|m| m.default.as_ref()).map(|v| v.low_u64() as u8),
+        };
+        let reads = replies.reads.iter().map(|(&key, t)| Ok((key,value(t)?))).collect::<Result<_,String>>()?;
+        let replacements = replies.registers.iter().map(|(&i, regs)| Ok((i,registers(regs)?)))
+            .collect::<Result<_,String>>()?;
+        Ok(Self { initial, reads, replacements })
+    }
+}
+
+/// Single original-machine driver for RAM hosts. Only this stack can resume a
+/// caller. External transitions have no place in an executable witness.
+pub(crate) fn ram_run<'a>(
+    f: &'a Function, bodies: Option<&'a OriginalBodies>, inputs: &[Bits],
+    env: &mut (impl ir_eval::MachineEnv + BoundaryHost), blocks: usize,
+) -> Result<Transfer, Refusal> {
+    let mut machine = Interpreter::new(f)?.start(inputs)?;
+    let mut stack = bodies.map(|b|InvocationStack::new(b,wire::MAX_DEPTH));
+    let mut left = blocks;
+    loop {
+        let site = machine.site().ok_or(Refusal::OpenControl)?;
+        if matches!(site, Site::Term(_)) {
+            left = left.checked_sub(1).ok_or(Refusal::Budget("RAM replay"))?;
+        }
+        let Step::Exit(exit) = machine.step(env)? else { continue };
+        if let Some(stack) = &mut stack && stack.advance(&mut machine,site,&exit,env)? { continue; }
+        if matches!(exit,Transfer::Call(_)) { return Err(Refusal::UnresolvedTarget); }
+        return Ok(exit);
+    }
+}
+
 struct Token {
     resume: Address,
     sp: u64,

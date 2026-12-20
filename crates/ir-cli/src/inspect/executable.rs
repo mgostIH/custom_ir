@@ -178,7 +178,7 @@ pub(crate) fn elf_body_bytes<'a>(image: &elf::Executable, raw: &'a [u8], mapping
 }
 
 pub(crate) fn pe_body_bytes<'a>(image: &pe::Executable, raw: &'a [u8], mappings: &[ImageMapping], entry: Address, len: u64) -> Result<&'a [u8], String> {
-    if image.functions.get(&entry).is_none_or(|&(_, size)| size != len) {
+    if image.extent(entry) != Some(len) {
         return Err(format!("receipt extent differs from the PE function at {entry:?}"));
     }
     let actual = image.code_bytes(entry, len).ok_or_else(|| format!("receipt extent is not executable at {entry:?}"))?;

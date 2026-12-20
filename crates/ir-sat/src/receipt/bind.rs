@@ -8,9 +8,13 @@ use std::rc::Rc;
 
 mod boundary;
 pub(super) use boundary::return_token;
+pub(crate) use boundary::stack_range_valid;
 mod path;
 pub use path::{PathPlan, PathSite};
 pub(crate) use path::PathState;
+mod ram;
+pub use ram::RamPlan;
+pub(crate) use ram::RamActivation;
 mod verify;
 pub use verify::CallPlan;
 pub(crate) use verify::SiteBinding;

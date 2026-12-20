@@ -26,6 +26,8 @@ Stage 1: independent properties (check host)
       Agreement concerns only this property, not behavioral equivalence.
       DifferentOuterBounds compares enclosures only, not exact reachable ranges.
 Stage 2: relational behavior
+  --left-receipts DIR            Recheck a v3 package against the left ELF/PE.
+  --right-receipts DIR           Independently recheck against the right ELF/PE.
   For binaries, nonwrapping access ranges and near targets must be 48-bit
   canonical. Wrapping accesses fault. Immutable loader bytes override shared
   mutable RAM on each side; any store overlapping immutable bytes faults.
@@ -121,13 +123,18 @@ struct Input {
     ir: Option<String>,
     image: image_bytes::Options,
     target: Option<Target>,
+    receipts: Option<String>,
 }
 
 impl Input {
     fn load(self) -> Result<Source, String> {
         match (self.ir, self.image.is_set(), self.target) {
-            (Some(path), false, None) => Ok(Source::Ir(standalone::load(Path::new(&path))?)),
-            (None, true, Some(target)) => Ok(Source::Machine(Box::new(self.image.load()?.ok_or("missing image")?), target)),
+            (Some(path), false, None) if self.receipts.is_none() => Ok(Source::Ir(standalone::load(Path::new(&path))?)),
+            (None, true, Some(target)) => {
+                let (image,raw) = self.image.load_for_project(self.receipts.is_some())?;
+                let package = self.receipts.zip(raw);
+                Ok(Source::Machine(Box::new(image.ok_or("missing image")?),target,package))
+            }
             _ => Err("each side needs one IR file or one ELF/PE with a symbol or entry".into()),
         }
     }
@@ -135,7 +142,7 @@ impl Input {
 
 enum Source {
     Ir((Function, Names)),
-    Machine(Box<Image>, Target),
+    Machine(Box<Image>, Target, Option<(String, Vec<u8>)>),
 }
 
 fn bound(image: &Image) -> BoundImage<'_, '_> {
@@ -154,8 +161,11 @@ impl Source {
                 let request = request.validate_inline(ProofPolicy::Local)?;
                 check::check_inline(&mut bytes, pair, request)?
             }
-            Self::Machine(img, target) => {
-                let bound = bound(&img);
+            Self::Machine(img, target, package) => {
+                let session = package.as_ref().map(|(dir,raw)|check::Session::load(Path::new(dir),&img,None,Some(raw)))
+                    .transpose().map_err(|why|why.to_string())?;
+                let mut bound = bound(&img);
+                bound.receipts = session.as_ref();
                 let request = request.validate_image(&bound, ProofPolicy::Local)?;
                 BoundImage::check(&mut bytes, target.root(&img)?, request, None).map_err(|e| e.to_string())?
             }
@@ -163,20 +173,33 @@ impl Source {
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
 
-    fn with_prepared<T>(self, table: Option<&str>, f: impl FnOnce(Subject<'_>) -> Result<T, String>) -> Result<T, String> {
+    fn with_prepared(self, which: &str, table: Option<&str>, f: impl FnOnce(Subject<'_>) -> Result<Value, String>) -> Result<Value, String> {
         match self {
             Self::Ir((function, _)) => {
                 let label = format!("standalone IR (@{})", function.name);
                 let side = Side { table: overlay(table, None)?, ..Side::default() };
-                f(Subject { label: &label, function: &function, side, open: None })
+                f(Subject { label: &label, function: &function, side, open: None, calls:None, applications:json!([]) })
             }
-            Self::Machine(img, target) => {
+            Self::Machine(img, target, package) => {
                 let image = bound(&img);
                 image.with_subject(target.root(&img)?, settings(), false, |subject, _, _| {
-                    let open = check::open_transfer(subject, image.abi())?.map(|issue| issue.to_string());
                     let readonly = subject.prepared.readonly();
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
-                    f(Subject { label: &subject.label, function: subject.prepared.function(), open, side })
+                    if let Some((dir,raw)) = package {
+                        let entry = subject.entry.ok_or("missing machine entry")?;
+                        let (calls,applications) = match check::Session::load(Path::new(&dir),&img,None,Some(&raw))
+                            .and_then(|session| session.ram(&img,entry)) {
+                            Ok(value) => value,
+                            Err(reason) => return Ok(unknown("receipt", &format!("{which}: {reason}"))),
+                        };
+                        // Check transfers on the same relifted, unexpanded originals
+                        // used for dispatch. Discovery block numbers are not site IDs.
+                        let open = calls.closed_transfers().err().map(|e|e.to_string());
+                        f(Subject { label:&subject.label, function:calls.original(), open, side, calls:Some(&calls), applications })
+                    } else {
+                        let open = check::open_transfer(subject, image.abi())?.map(|issue| issue.to_string());
+                        f(Subject { label:&subject.label, function:subject.prepared.function(), open, side, calls:None, applications:json!([]) })
+                    }
                 })
             }
         }
@@ -188,6 +211,8 @@ struct Subject<'a> {
     function: &'a Function,
     open: Option<String>,
     side: Side<'a>,
+    calls: Option<&'a ir_sat::receipt::RamPlan>,
+    applications: Value,
 }
 
 fn overlay(text: Option<&str>, image: Option<(&arch_common::Abi<'_>, &ir_passes::ReadOnlyImage<'_>)>) -> Result<Option<Table>, String> {
@@ -242,6 +267,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
                     else { return Err(format!("unknown option {flag}")); };
                 match field {
                     "ir" => input.ir = Some(value),
+                    "receipts" => input.receipts = Some(value),
                     "symbol" => set(&mut input.target, Target::Symbol(value), &flag)?,
                     "entry" => {
                         let pc = ir_index::overlay::PcSelector::parse(&value).ok_or("expected hexadecimal entry")?;
@@ -271,7 +297,7 @@ fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, Str
     }
     let matched = match &sources {
         [Source::Ir((a, _)), Source::Ir((b, _))] => a.params.iter().map(|p| p.width).eq(b.params.iter().map(|p| p.width)) && a.returns == b.returns,
-        [Source::Machine(a, _), Source::Machine(b, _)] => bound(a).abi().name == bound(b).abi().name,
+        [Source::Machine(a, ..), Source::Machine(b, ..)] => bound(a).abi().name == bound(b).abi().name,
         _ => false,
     };
     let mut report = if !matched { unknown("contract", "subject kind, ABI or signature mismatch") }
@@ -350,7 +376,7 @@ fn property_verdict(kind: CheckKind, l: &Value, r: &Value) -> Value {
 }
 
 fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
-    let abi = match &sources[0] { Source::Ir(_) => None, Source::Machine(img, _) => Some(bound(img).abi()) };
+    let abi = match &sources[0] { Source::Ir(_) => None, Source::Machine(img, ..) => Some(bound(img).abi()) };
     let arch = abi.map(|_| &arch_x86::X86 as &dyn arch_common::Lifter);
     let reg = |name| check::register(name, arch);
     if o.registers.len() > 64 { return Err("at most 64 observed registers".into()); }
@@ -380,7 +406,7 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
     if !(1..=256).contains(&max_blocks) { return Err("expected 1..256 blocks".into()); }
     let limits = RamLimits { max_blocks, ..RamLimits::default() };
     let [left, right] = sources;
-    left.with_prepared(o.left_table.as_deref(), |l| right.with_prepared(o.right_table.as_deref(), |r| {
+    left.with_prepared("left",o.left_table.as_deref(), |l| right.with_prepared("right",o.right_table.as_deref(), |r| {
         let c = Contract { registers, observe, private_stack, entry_widths, zero_extend, canonical_48: abi.is_some(), ..Contract::default() };
         compare_subjects(l, r, c, abi.map(|a| a.name), mode, limits)
     }))
@@ -388,9 +414,11 @@ fn behavioral(sources: [Source; 2], o: &Options) -> Result<Value, String> {
 
 fn compare_subjects<'a>(l: Subject<'a>, r: Subject<'a>, mut c: Contract<'a>, abi: Option<&str>, mode: &str, limits: RamLimits) -> Result<Value, String> {
     let subjects = [&l, &r].map(|s| json!({"label":s.label,
+        "applications":s.applications,
         "l1_sha1":crate::inspect::target::hex_digest(arch_common::image_sha1(s.function.to_string().as_bytes())),
         "immutable_overlay":s.side.table.as_ref().map(|t| json!({"base":format!("{:#x}",t.base),"bytes":t.bytes}))}));
     c.sides = [l.side, r.side];
+    c.calls = [l.calls,r.calls];
     let mut report = if let Some(reason) = l.open.or(r.open) { unknown("open_cfg", &reason) } else {
         match compare::compare(l.function, r.function, &c, limits) {
             Verdict::Equivalent(proof) => {
@@ -458,7 +486,7 @@ fn divergence(d: &Divergence, arch: Option<&dyn arch_common::Lifter>) -> Value {
     let result = |o: &RamOutcome| describe(&o.registers, match &o.exit {
         RamExit::Return(v) => v, RamExit::IndirectJump(_) | RamExit::Fault => &[],
     });
-    json!({"verdict":"Divergent","first_difference":d.first,
+    json!({"verdict":"Divergent","first_difference":d.first,"witness_provenance":"original_body_replay",
         "witness":{"input":describe(&w.registers, &w.inputs),"left":result(&w.left),"right":result(&w.right)},
         "input":{"parameters":w.inputs.iter().map(bits).collect::<Vec<_>>(),"registers":registers(&w.registers),
             "ram":w.memory,"default_byte":w.default_byte,

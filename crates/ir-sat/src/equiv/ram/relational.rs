@@ -25,6 +25,7 @@ pub fn register_widths(fs: [&Function; 2]) -> Result<BTreeMap<RegId, Width>, Str
 
 fn engine<'a>(fs: [&Function; 2], c: &'a Contract<'a>, limits: RamLimits) -> Result<Engine<'a>, String> {
     let mut bank = register_widths(fs)?;
+    plan_registers(fs,c.calls,&mut bank)?;
     for (&id, &width) in &c.entry_widths {
         if bank.insert(id, width).is_some_and(|w| w != width) {
             return Err(format!("contract: reg{} disagrees with ABI width", id.0));
@@ -37,8 +38,7 @@ fn engine<'a>(fs: [&Function; 2], c: &'a Contract<'a>, limits: RamLimits) -> Res
         return Err("contract: expected a declared SP and power-of-two alignment".into());
     }
     let config = Config { tick_limit: Some(limits.max_ticks), gate_limit: limits.max_gates, ..Config::default() };
-    let contract = RamContract { private_stack: c.private_stack, calls: None };
-    let mut e = Engine::new(Solver::with_config(config), fs[0], &bank, &contract)?;
+    let mut e = Engine::new(Solver::with_config(config), fs[0], &bank, c.private_stack)?;
     // Visibility only: even an arbitrary computed address can alias a frame slot.
     e.deps = None;
     e.canonical_48 = c.canonical_48;
@@ -97,7 +97,7 @@ impl<'a> Engine<'a> {
     fn pair(&mut self, fs: [&Function; 2], c: &'a Contract<'a>, limits: RamLimits, cuts: Option<[usize; 2]>,
         starts: [Option<State>; 2]) -> Result<[Summary; 2], String> {
         let mut run = |i: usize, start| {
-            let mut out = self.segment(fs[i], limits, cuts.map(|h| h[i]), start, Some(&c.sides[i]))?;
+            let mut out = self.segment(fs[i], limits, cuts.map(|h| h[i]), start, Some(&c.sides[i]),c.calls[i])?;
             out.registers = self.initial.keys().zip(&out.registers)
                 .filter_map(|(id, &t)| c.registers.contains(id).then_some(t)).collect();
             if c.observe != Observe::Ram { out.memory = self.memory; }
@@ -165,7 +165,8 @@ pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits, loop
     // Keep the original joint entry bank and replay both original functions,
     // even if specialization removes a register read or a branch.
     let sp = c.private_stack.map(|p| p.sp).filter(|r| e.s.width(e.initial[r]) == 64);
-    let expanded = if loops { [expand(fs[0], sp, limits)?, expand(fs[1], sp, limits)?] } else { [None, None] };
+    // Specialization would renumber the original call sites and break ownership.
+    let expanded = if loops && c.calls.iter().all(Option::is_none) { [expand(fs[0], sp, limits)?, expand(fs[1], sp, limits)?] } else { [None, None] };
     let bodies = std::array::from_fn(|i| expanded[i].as_ref().unwrap_or(fs[i]));
     let sides = e.pair(bodies, c, limits, None, [None, None])?;
     let [l, r] = &sides;
@@ -183,7 +184,7 @@ pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits, loop
         model = solve(&mut e.s, &[e.domain, bad, l.covered, r.covered])?
             .ok_or("block or state budget exhausted")?;
     }
-    let (replay, faults) = e.witness(&model, fs, &BTreeMap::new(), limits, Some(c))?;
+    let (replay, faults) = e.witness(&model, fs, c.calls, limits, Some(c))?;
     Ok(match first_difference(c, &replay, &faults) {
         Some(first) => Verdict::Divergent(Box::new(Divergence { first, faults, replay })),
         None => Verdict::Unknown { kind: "replay", reason: "no observed difference in concrete executions".into() },
@@ -203,7 +204,7 @@ fn fresh(s: &mut Terms, seed: &State, side: usize, memory: Term) -> State {
     keys.sort_unstable();
     let values = keys.into_iter().map(|id| (id, new(format!("v{}", id.0), seed.values[&id]))).collect();
     let registers = seed.registers.iter().map(|(&id, &t)| (id, new(format!("r{}", id.0), t))).collect();
-    State { path: s.tt(), registers, values, memory, sp_branched: false, events: Vec::new() }
+    State { path: s.tt(), registers, values, memory, sp_branched: false, events: Vec::new(), frame: None, draws: 0 }
 }
 
 fn candidates(s: &mut Terms, seeds: [&State; 2], pre: &[State; 2], post: [&State; 2]) -> Vec<Candidate> {
@@ -243,7 +244,8 @@ pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limi
     // array plus arbitrary right-hand frame bytes represents every such pair.
     // Re-establish the same relation at each backedge, including aliasing stores.
     let hide = e.window.filter(|&(_, size, _)| size <= 256 && size != 0
-        && fs.iter().any(|f| f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::WriteMem(_)))));
+        && fs.into_iter().chain(c.calls.into_iter().flatten().flat_map(RamPlan::functions))
+            .any(|f| f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::WriteMem(_)))));
     let coupled = if a.memory == b.memory { true } else if hide.is_some() {
         let diff = visible_difference(&mut e.s, a.memory, b.memory, hide, "entry_ram");
         solve(&mut e.s, &[domain, diff])?.is_none()
@@ -267,9 +269,7 @@ pub(crate) fn induct(fs: [&Function; 2], headers: [usize; 2], c: &Contract, limi
         [a.memory, b.memory]
     };
     let pre = [fresh(&mut e.s, a, 0, memory[0]), fresh(&mut e.s, b, 1, memory[1])];
-    e.induction_step = true;
-    e.reads.clear();
-    e.host_registers.clear();
+    e.responses.reset_cut();
     let step = e.pair(fs, c, limits, Some(headers), pre.clone().map(Some))?;
     let domain = e.s.and2(domain, e.domain);
     let mut bad = e.violation(&step, c);

@@ -95,9 +95,10 @@ pub struct ByteFrame {
     pub effects: Effects,
     pub exits: ExitContract,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SymbolId(Key<EnvironmentTag>);
 impl SymbolId {
+    pub fn key(self) -> Key<EnvironmentTag> { self.0 }
     pub fn new(namespace: u64, ordinal: u64) -> Self {
         let mut e = Encoder::new(b"symbol");
         e.u64(namespace);
@@ -138,7 +139,7 @@ pub struct ExternalTransition {
     pub exits: ExitContract,
     pub coupling: Coupling,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum AdditionalAxiom {
     Injective(SymbolId),
 }
@@ -147,6 +148,34 @@ pub enum Axiom {
     Pure(PureSymbol),
     Entropy(EntropySource),
     External(ExternalTransition),
+}
+
+impl AdditionalAxiom {
+    pub fn key(self) -> Key<EnvironmentTag> {
+        let mut e = Encoder::new(b"manual-premise");
+        match self { Self::Injective(id) => { e.tag(0); e.key(id.0); } }
+        e.finish()
+    }
+}
+
+/// A mathematical subject is not a machine program. Bind its typed query and
+/// ordered environment without manufacturing a machine ABI or a guest image.
+pub fn equation_keys(query: &[u8], premises: &[Key<EnvironmentTag>]) -> (Key<SubjectTag>, Key<ClaimTag>) {
+    let mut subject = Encoder::new(b"equation-subject");
+    subject.bytes(query);
+    let subject = subject.finish();
+    let mut claim = Encoder::new(b"equation-claim");
+    claim.key(subject);
+    claim.seq(premises, |e, k| e.key(*k));
+    (subject, claim.finish())
+}
+
+pub fn equation_proof(claim: Key<ClaimTag>, dependencies: &[Key<ProofTag>], exhaustive: Option<u64>) -> Key<ProofTag> {
+    let mut proof = Encoder::new(b"equation-proof");
+    proof.key(claim);
+    proof.seq(dependencies, |e, k| e.key(*k));
+    proof.option(exhaustive, |e, n| e.u64(n));
+    proof.finish()
 }
 #[derive(Clone, Debug)]
 pub enum Claim {

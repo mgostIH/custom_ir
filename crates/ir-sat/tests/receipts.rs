@@ -163,6 +163,49 @@ fn admitted_replay_uses_the_original_nested_calls_not_the_bare_model() {
     assert_eq!(run.observation().memory[&17], 3);
     assert!(plan.originals(at(99)).is_err());
 }
+#[test]
+fn admitted_writes_survive_paired_cuts_and_failed_induction_replays_from_entry() -> Result<(), Refusal> {
+    use ir_sat::{compare::{Contract,Proof,Verdict,compare},equiv::RamLimits};
+    let root = Program::supplied(at(0),MachineKind::GbaAapcs,&arch_gba::AAPCS,parse("fn @root() -> bv8 {
+        entry:
+            write_mem[bv8, le, align=1] 16:bv64, 0:bv8
+            jump head
+        head:
+            %again:bv1 = read_input[1,bv1]
+            br_if %again, next, exit
+        next:
+            call 0:bv32, 8:bv64, head
+        exit:
+            %v:bv8 = read_mem[bv8, le, align=1] 16:bv64
+            ret %v
+    }")?)?;
+    let bind = |byte:u8|->Result<RamPlan,Refusal> {
+        let store=format!("fn @store() -> () {{ entry:
+            write_mem[bv8, le, align=1] 16:bv64, {byte}:bv8
+            ret
+        }}");
+        let mut leaf=request(4,&store,ExactSmtUnsat);
+        let mut parent=caller(8,4,ExactSmtUnsat);
+        for r in [&mut leaf,&mut parent] {
+            *r=Request::new(r.program.clone(),parse(&store)?,r.domain.clone(),ExactSmtUnsat)?;
+        }
+        let requests=[leaf,parent];
+        let package=Package::new(&requests);
+        admit(&package.0,&requests)?.ram_calls(&root)
+    };
+    let (a,b)=(bind(1)?,bind(2)?);
+    assert!(a.decisions().any(|d| d.target==at(4) && d.applied.is_some()));
+    let check=|other:&RamPlan|compare(a.original(),other.original(),&Contract {
+        calls:[Some(&a),Some(other)],..Default::default()
+    },RamLimits{max_blocks:16,..Default::default()});
+    assert!(matches!(check(&a),Verdict::Equivalent(Proof::Lockstep{..})));
+    let Verdict::Divergent(d)=check(&b) else {panic!("lost nested write")};
+    assert_eq!(d.replay.left.memory[&16],1);
+    assert_eq!(d.replay.right.memory[&16],2);
+    assert_eq!(d.replay.host_reads[&(0,Width::B1)].low_u64(),1);
+    Ok(())
+}
+
 fn induction() -> Request {
     let mut r = request(
         24,

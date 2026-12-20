@@ -177,6 +177,33 @@ impl Admission {
     }
 }
 
+/// Equations have no machine statement, but use the same obligation inventory,
+/// exact methods, typed dependency edges and non-promoting trust tags.
+#[derive(Debug)]
+pub enum EquationProof {
+    Closed(Evidence<Closed>),
+    Conditional(Evidence<Conditional>),
+}
+impl EquationProof {
+    pub fn root(&self) -> Key<ProofTag> {
+        match self { Self::Closed(e) => e.root(), Self::Conditional(e) => e.root() }
+    }
+    pub fn premises(&self) -> &BTreeSet<PremiseId> {
+        match self { Self::Closed(e) => e.premises(), Self::Conditional(e) => e.premises() }
+    }
+    pub(crate) fn checked(claim: Key<ClaimTag>, dependencies: Vec<Dependency>, premises: BTreeSet<PremiseId>, exhaustive: Option<u64>) -> Self {
+        let children: Vec<_> = dependencies.iter().map(|d| d.proof).collect();
+        let root = equation_proof(claim, &children, exhaustive);
+        let method = if exhaustive.is_some() { ExactMethod::ExactExhaustive } else { ExactMethod::ExactSmtUnsat };
+        let o = wire::Obligation { kind: ObligationKind::Postcondition, source: None, destination: None, case: None };
+        let obligations = Box::new([ObligationRef { id: ObligationId(o.id(claim)), kind: o.kind, source: None, destination: None, case: None }]);
+        macro_rules! proof {
+            () => { Evidence { root, method, dependencies: dependencies.into(), premises, obligations, trust: PhantomData } }
+        }
+        if premises.is_empty() { Self::Closed(proof!()) } else { Self::Conditional(proof!()) }
+    }
+}
+
 pub(super) fn project<K>(
     source: &Checked<Executable, Closed>,
     statement: Statement<K>,

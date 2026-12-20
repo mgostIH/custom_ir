@@ -2,6 +2,8 @@
 
 #[path = "support/pe_fixture.rs"]
 mod pe_fixture;
+#[path = "support/ram_receipts.rs"]
+mod ram_receipts;
 
 use ir_index::IndirectReason;
 use std::{error::Error, fs, path::{Path, PathBuf}, process::{Command, Output}, sync::atomic::{AtomicUsize, Ordering}};

@@ -1022,21 +1022,26 @@ impl Engine<'_> {
                     if let Some(inv) = &invocation {
                         if let Some((sp, entry_sp)) = inv.sp {
                             let after = state.registers.get(&sp).ok_or("missing return SP")?;
-                            let valid = self.s.eq(*after, entry_sp);
+                            let after = *after;
                             let Some(raw) = inv.binding.return_operand(BlockId(block as u32)) else {
                                 self.cut(&mut result, state.path);
                                 continue;
                             };
                             let raw = state.operand(&mut self.s, raw);
-                            let token = match inv.binding.invocation.boundary().return_boundary {
-                                arch_common::call::ReturnBoundary::Interwork { .. } => {
-                                    expected.pc | u64::from(expected.context.0)
+                            use arch_common::call::ReturnBoundary;
+                            let (token,valid) = match inv.binding.invocation.boundary().return_boundary {
+                                ReturnBoundary::Interwork { .. } =>
+                                    (expected.pc | u64::from(expected.context.0),self.s.eq(after,entry_sp)),
+                                ReturnBoundary::Link { .. } => (expected.pc,self.s.eq(after,entry_sp)),
+                                ReturnBoundary::StackSlot { adjust:8, .. } => {
+                                    let eight = self.s.bv_u64(8,64);
+                                    let next = self.s.bvadd(entry_sp,eight);
+                                    let restored = self.s.eq(after,next);
+                                    let slot = self.stack_token(&mut state.memory,entry_sp,expected.pc)?;
+                                    (expected.pc,self.s.and2(restored,slot))
                                 }
-                                arch_common::call::ReturnBoundary::Link { .. } => expected.pc,
-                                arch_common::call::ReturnBoundary::StackSlot { .. }
-                                | arch_common::call::ReturnBoundary::IrReturn => {
-                                    return Err("unsupported return boundary".into());
-                                }
+                                ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn =>
+                                    return Err("unsupported return boundary".into()),
                             };
                             let intact = equals_u64(&mut self.s, raw, token);
                             let matches = self.s.and2(valid, intact);
@@ -1070,15 +1075,24 @@ impl Engine<'_> {
                         use arch_common::call::ReturnBoundary;
                         let before = *state.registers.get(&machine.sp).ok_or("missing call SP")?;
                         let resume = boundary.continuation.resume;
-                        let (link, token) = match boundary.return_boundary {
-                            ReturnBoundary::Interwork { reg } => (reg, resume.pc | u64::from(resume.context.0)),
-                            ReturnBoundary::Link { reg, .. } => (reg, resume.pc),
-                            ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn => {
-                                return Err("unsupported call boundary".into());
+                        let valid = match boundary.return_boundary {
+                            ReturnBoundary::Interwork { reg } | ReturnBoundary::Link { reg, .. } => {
+                                let token = if matches!(boundary.return_boundary, ReturnBoundary::Interwork { .. }) {
+                                    resume.pc | u64::from(resume.context.0)
+                                } else { resume.pc };
+                                let value = *state.registers.get(&reg).ok_or("missing link register")?;
+                                equals_u64(&mut self.s, value, token)
                             }
+                            ReturnBoundary::StackSlot { adjust:8, .. } if c.binary_bus == Bus::Flat => {
+                                let home = u32::from(machine.home);
+                                let room = crate::receipt::stack_range_valid(&mut self.s,before,home);
+                                let mapped = self.stack_mapped(before,8 + home)?;
+                                let slot = self.stack_token(&mut state.memory,before,resume.pc)?;
+                                self.s.and(&[room,mapped,slot])
+                            }
+                            ReturnBoundary::StackSlot { .. } | ReturnBoundary::IrReturn =>
+                                return Err("unsupported call boundary".into()),
                         };
-                        let value = *state.registers.get(&link).ok_or("missing link register")?;
-                        let valid = equals_u64(&mut self.s, value, token);
                         let width = self.s.width(before);
                         let modulus = self.s.bv_u64(u64::from(machine.stack.modulus), width);
                         let residue = self.s.bvurem(before, modulus);
@@ -1148,6 +1162,36 @@ impl Engine<'_> {
         result.clipped = paths.clipped;
         result.looped = paths.looped;
         Ok((result, paths.arrivals))
+    }
+
+    // Boundary probes are not machine accesses: never emit stores or watch hits.
+    fn stack_token(&mut self, memory: &mut Memory, sp: Term, token: u64) -> Result<Term,String> {
+        let slot = Access { width: ast::Width::B64, endian: Endian::Little, align: 1 };
+        let probe = self.transfer(memory,Bus::Flat,slot,sp,None,false)?;
+        let Some(value) = probe.read else { return Ok(self.s.ff()) };
+        let valid = equals_u64(&mut self.s,value,token);
+        Ok(self.s.and2(probe.valid,valid))
+    }
+
+    fn stack_mapped(&mut self, sp: Term, size: u32) -> Result<Term,String> {
+        self.spend(self.contract.regions.len() * size as usize)?;
+        let s = &mut self.s;
+        let mut mapped = s.tt();
+        for offset in 0..size {
+            let delta = s.bv_u64(u64::from(offset),64);
+            let at = s.bvadd(sp,delta);
+            let mut covered = s.ff();
+            for region in &self.contract.regions {
+                if !matches!(region.kind, RegionKind::Ram | RegionKind::ObservedRam) { continue; }
+                let base = s.bv_u64(region.base,64);
+                let len = s.bv_u64(region.bytes.len() as u64,64);
+                let index = s.bvsub(at,base);
+                let in_range = s.bvult(index,len);
+                covered = s.or2(covered,in_range);
+            }
+            mapped = s.and2(mapped,covered);
+        }
+        Ok(mapped)
     }
 
     fn require_boundary(&mut self, result: &mut Summary, state: &mut State, valid: Term) {

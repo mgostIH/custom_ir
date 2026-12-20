@@ -201,6 +201,7 @@ pub struct Witness {
 pub enum AbstractReason {
     Relation,
     Uninterpreted,
+    Entropy,
     OpaqueExternal,
     CutState,
     IncompleteState,

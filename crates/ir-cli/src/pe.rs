@@ -394,6 +394,15 @@ impl Executable {
         lifter.lift(Window { address, bytes: &section.bytes[start..start + size as usize] }).map(Some)
     }
 
+    /// Exact primary pdata extent. Export names are optional, and a chained
+    /// fragment cannot independently authorize a receipt.
+    pub(crate) fn extent(&self, entry: Address) -> Option<u64> {
+        if entry.context != LONG { return None; }
+        let start = va_to_rva(self.base, VAddr(entry.pc))?;
+        let &(end, owner) = self.ranges.get(&start)?;
+        (owner == start).then(|| u64::from(end - start))
+    }
+
     fn function_range(&self, rva: Rva) -> Option<Span> {
         self.ranges.range(..=rva).next_back().and_then(|(_, &(end, owner))| (rva < end).then_some((end, owner)))
     }
