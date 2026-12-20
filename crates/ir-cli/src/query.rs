@@ -94,7 +94,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     if let (Some(trace), Some(path)) = (&mut trace, snapshot) { trace.attach_snapshots(std::path::Path::new(&path))?; }
     let sidecar = overlay.load(project.as_deref().map(std::path::Path::new), Some(&session.header().semantic_contract.sha1))?;
     if let Some(overlay) = &sidecar {
-        overlay.check_base(image.as_ref().map(Image::load_base).or_else(|| crate::overlay::index_base(session.header())))?;
+        overlay.check_base(image.as_ref().map(|image| image.load_base()).or_else(|| crate::overlay::index_base(session.header())))?;
     }
     let run = |(options, layout), session: &mut WorkspaceSession, out: &mut dyn Write| {
         session_query(options, session, image.as_ref().filter(|_| layout), sidecar.as_ref(), trace.as_ref(), out)

@@ -165,7 +165,7 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
         .output()?;
     assert!(out.status.success(), "{out:?}");
     let raw = fs::read(&path)?;
-    let img = ir_cli::elf::Executable::load(&raw, None)?;
+    let img = ir_image::elf::Executable::load(&raw, None)?;
     let program = |sym: &str| -> Result<Program> {
         let (&entry, (_, len)) = img
             .functions

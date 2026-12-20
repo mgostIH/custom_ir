@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use super::*;
 
 impl ValidatedSnapshot {
@@ -53,20 +54,20 @@ pub(super) fn check_captured_code(regions: &[MemoryRegion], pc: u64, code: &[u8]
 
 pub(super) fn check_image_code(image: &Image, regions: &[MemoryRegion]) -> Result<(), String> {
     let check = |pc, bytes| check_captured_code(regions, pc, bytes, "");
-    match image {
-        Image::Elf(image) => {
+    match image.bytes() {
+        ImageBytes::Elf(image) => {
             for (pc, bytes) in image.executable_bytes() {
                 check(pc, bytes)?;
             }
         }
-        Image::Pe(image) => {
+        ImageBytes::Pe(image) => {
             for (pc, bytes) in image.executable_bytes() {
                 check(pc, bytes)?;
             }
         }
-        Image::Real { bytes, .. } => check(gba_image::ROM, bytes)?,
+        ImageBytes::Gba { rom: bytes, .. } => check(gba_image::ROM, bytes)?,
         // Mutable boot RAM is checked against admitted and resolved windows.
-        Image::N64 { .. } => {}
+        ImageBytes::N64(_) => {}
     }
     Ok(())
 }
@@ -75,7 +76,7 @@ pub(super) fn check_image_code(image: &Image, regions: &[MemoryRegion]) -> Resul
 // only admitted roots and static transfers, including call continuations and
 // delay slots. The resolver checks dynamically discovered windows separately.
 pub(super) fn check_boot_code(
-    image: &crate::n64::image::Image,
+    image: &ir_image::n64::Image,
     entry: Address,
     index: Option<&mut WorkspaceSession>,
     regions: &[MemoryRegion],

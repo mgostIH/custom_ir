@@ -1,5 +1,6 @@
 //! One immutable admission session per image. All bodies, including the
 //! root, are relifted from the same executable mapping, never from a proof.
+use ir_image::ImageBytes;
 use super::*;
 use crate::verify::{self, evidence::{hex, node, refusal}};
 use ir_sat::receipt::{self, Admission, MachineKind, Plan, Program, Refusal};
@@ -29,28 +30,27 @@ fn admit_program(program: Program, project: Option<&Project>) -> Result<Program,
 fn program(image: &Image, cart: Option<&ExecutableRom<'_, '_>>, raw: Option<&[u8]>, entry: Address, mxcsr: bool) -> Result<Program,Refusal> {
     let raw = || raw.ok_or(Refusal::ImageMismatch);
     let budget = 4096;
-    let result = match image {
-        Image::Real { .. } => return verify::gba_program(cart.ok_or(Refusal::MappingMismatch)?, entry, budget),
-        Image::Elf(image) => {
+    let result = match image.bytes() {
+        ImageBytes::Gba { .. } => return verify::gba_program(cart.ok_or(Refusal::MappingMismatch)?, entry, budget),
+        ImageBytes::Elf(image) => {
             let raw = raw()?;
             let len = image.extent(entry).ok_or(Refusal::MappingMismatch)?;
             let bytes = executable::elf_body_bytes(image,raw,&image.mappings(),entry,len)?;
-            let lifter = crate::elf::analysis_lifter(mxcsr);
+            let lifter = ir_image::elf::analysis_lifter(mxcsr);
             let windows = verify::windows(entry,budget,Width::B64,|at| executable::elf_decode(image,entry,at,&lifter))?;
             Program::mapped(MachineKind::X86SysVElf64,&arch_common::abi::SYSV,&lifter,entry.pc,(raw,image.base,bytes),entry,&windows)
         }
-        Image::Pe(image) => {
+        ImageBytes::Pe(image) => {
             let raw = raw()?;
             let len = image.extent(entry).ok_or(Refusal::MappingMismatch)?;
             let bytes = executable::pe_body_bytes(image,raw,&image.mappings(),entry,len)?;
-            let lifter = crate::pe::analysis_lifter(mxcsr);
+            let lifter = ir_image::pe::analysis_lifter(mxcsr);
             let windows = verify::windows(entry,budget,Width::B64,|at| image.decode_scoped(entry,at,&lifter))?;
             Program::mapped(MachineKind::X86Win64Pe32Plus,&arch_common::abi::WIN64,&lifter,entry.pc,(raw,image.base,bytes),entry,&windows)
         }
-        Image::N64 { image, .. } => {
+        ImageBytes::N64(image) => {
             let span = image.kernel_range();
-            let start = crate::n64::image::BOOT_START;
-            let bytes = &image.normalized[start..start + (span.end-span.start) as usize];
+            let bytes = image.payload();
             let windows = verify::windows(entry,budget,Width::B64,|at| image.decode(at,None))?;
             Program::mapped(MachineKind::MipsO32N64,&O32,&Vr4300,span.start,(&image.normalized,span.start,bytes),entry,&windows)
         }

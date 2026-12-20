@@ -463,10 +463,10 @@ pub(super) fn build(
     build.linked_tables = Some(&linking.tables);
     let import_bindings = options.observed_vptr_stability.then(|| imports.iter().map(|i| i.at).collect());
     build.observed_vptr_stability = import_bindings.as_ref();
-    use crate::image_bytes::LoadedExecutable;
+    use ir_image::LoadedExecutable;
     let pe_calls = match decode_admission.executable {
         Some(LoadedExecutable::Elf(elf)) => { build.elf_imports = Some(&elf.import_words); None }
-        Some(LoadedExecutable::Pe(pe)) if !pe.import_table.is_empty() => Some((pe, ir_passes::ReadOnlyImage::new(readonly)?)),
+        Some(LoadedExecutable::Pe(pe)) if !pe.import_table().is_empty() => Some((pe, ir_passes::ReadOnlyImage::new(readonly)?)),
         _ => None,
     };
     build.guard_dispatch = decode_admission.guard_dispatch;

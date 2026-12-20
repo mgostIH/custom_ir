@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use super::*;
 
 use ir_core::{ast::{Function, Op, Width}, provenance::{Bundle, Provenance, SourceInst}, text::Names};
@@ -110,7 +111,7 @@ impl ImageIr<'_> {
 }
 
 fn valid_address(guest: &Guest<'_, '_>, at: Address) -> bool {
-    let pointer = if matches!(guest.image, Image::Real { .. }) { interwork_return(at) } else { Some(at.pc) };
+    let pointer = if matches!(guest.image.bytes(), ImageBytes::Gba { .. }) { interwork_return(at) } else { Some(at.pc) };
     pointer.and_then(|v| guest.abi.code_pointer.decode(v)) == Some(at)
 }
 
@@ -118,10 +119,10 @@ fn valid_address(guest: &Guest<'_, '_>, at: Address) -> bool {
 // context. Rediscover once from the machine entry, without supplied IR.
 fn resolved_tails(guest: &Guest<'_, '_>, entry: Address, spans: &[(u64,&[u8])]) -> Result<BTreeSet<(Address,Address)>,String> {
     use ir_analysis::discover::{Limits, Tails, discover_scoped};
-    let starts = |at| match guest.image {
-        Image::Elf(image) => executable::elf_start(image, at),
-        Image::Pe(image) => image.roots.contains(&at),
-        Image::Real { .. } | Image::N64 { .. } => false,
+    let starts = |at| match guest.image.bytes() {
+        ImageBytes::Elf(image) => executable::elf_start(image, at),
+        ImageBytes::Pe(image) => image.roots.contains(&at),
+        ImageBytes::Gba { .. } | ImageBytes::N64(_) => false,
     };
     let found = discover_scoped(&[entry], guest.abi, spans, Limits { max_functions: 1, ..Limits::default() },
         |root, at| {
@@ -186,7 +187,7 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
         let mut unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
             |_, _| Err("call-site overlaps unverified loader bytes".into()))?.ok_or("unavailable call site")?;
         let bundle = if let Some((site, resume)) = unit.exits.call_site() {
-            let parts = call_fallthrough(&unit, site, at, resume, matches!(guest.image, Image::N64 { .. }))?;
+            let parts = call_fallthrough(&unit, site, at, resume, matches!(guest.image.bytes(), ImageBytes::N64(_)))?;
             // Metadata describes the taken exit even for a statically
             // false conditional link. Check its original terminator survives.
             if unit.function.blocks.len() > 1 {

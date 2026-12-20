@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use super::*;
 
 fn smt(
@@ -128,7 +129,7 @@ pub(super) fn single_run(
     let mut used = BTreeSet::new();
     apply_registers(&guest, &mut cfg, &opts, &mut used)?;
     let entry = if let Some((snapshot, explicit)) = captured {
-        let raw = if matches!(image, Image::Real { .. }) {
+        let raw = if matches!(image.bytes(), ImageBytes::Gba { .. }) {
             cfg.initial_regs.get(&arch_common::registers::gba::T).map_or(snapshot.entry, |t| (snapshot.entry & !1) | t.low_u64())
         } else {
             snapshot.entry
@@ -143,7 +144,7 @@ pub(super) fn single_run(
     };
     if captured.is_none()
         && supplied_start < cfg.regions.len()
-        && let Image::N64 { image, .. } = image
+        && let ImageBytes::N64(image) = image.bytes()
     {
         check_boot_code(image, entry, index.as_deref_mut(), &cfg.regions[supplied_start..])?;
     }
@@ -259,7 +260,7 @@ fn configure_control(
     if let Some(stop) = &opts.stop_at {
         let (pc, context) = coordinate(stop)?;
         // An untagged cartridge stop PC uses the entry's instruction mode.
-        cfg.stop_at = Some(if matches!(guest.image, Image::Real { .. }) && pc & 1 == 0 && context.is_none() {
+        cfg.stop_at = Some(if matches!(guest.image.bytes(), ImageBytes::Gba { .. }) && pc & 1 == 0 && context.is_none() {
             let raw = if entry.context == arch_common::registers::gba::THUMB { pc | 1 } else { pc };
             guest.code_pc(raw, None)?
         } else {

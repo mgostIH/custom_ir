@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use super::*;
 
 pub(super) fn registrations(guest: &Guest<'_, '_>, regs: &BTreeMap<RegId, Bits>, state: Option<&ir_eval::ObservationState>) -> BTreeMap<&'static str, String> {
@@ -120,7 +121,7 @@ pub(super) fn memory(run: &SandboxResult<'_>, reg: RegId, name: &str, len: usize
 
 pub(super) fn contracts(guest: &Guest<'_, '_>, config: &SandboxConfig, initial_data: bool) -> Value {
     json!({"abi":guest.abi.name, "immutable_image_bytes":IMMUTABLE,
-        "relro":matches!(guest.image, Image::Elf(image) if image.eval_relro.is_some())
+        "relro":matches!(guest.image.bytes(), ImageBytes::Elf(image) if image.eval_relro.is_some())
             .then_some("assumes dynamic linker enforces eager PT_GNU_RELRO"),
         "initial_code_bytes":(initial_data && config.has_delay_slots).then_some(INITIAL_CODE),
         "initial_data_bytes":(initial_data && guest.x86()).then_some(INITIAL),

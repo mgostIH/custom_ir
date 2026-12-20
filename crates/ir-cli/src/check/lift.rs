@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use super::*;
 
 use cartridge::{LiftMode, discovery_limits, lift_original};
@@ -129,19 +130,19 @@ impl BoundImage<'_, '_> {
     ) -> NumericAdmission<'a> {
         let placement = boot.map_or_else(|| self.image.placement(), |b| b.placement);
         ir_index::AdmissionCapabilities::numeric(index, placement, false, ir_index::MxcsrAssumption::Checked, || {
-            match self.image {
-                Image::Elf(image) => {
-                    LoadedExecutable::Elf(image).admission(None, &crate::eval::concrete_readonly(self.image))
+            match self.image.bytes() {
+                ImageBytes::Elf(image) => {
+                    executable_view::admission(LoadedExecutable::Elf(image), None, &crate::eval::concrete_readonly(self.image))
                 }
-                Image::Pe(image) => {
-                    LoadedExecutable::Pe(image).admission(None, &crate::eval::concrete_readonly(self.image))
+                ImageBytes::Pe(image) => {
+                    executable_view::admission(LoadedExecutable::Pe(image), None, &crate::eval::concrete_readonly(self.image))
                 }
-                Image::Real { .. } => {
+                ImageBytes::Gba { .. } => {
                     let cartridge = self.cartridge.ok_or(NumericRejection::MissingMatchedElf)?;
                     Some(cartridge_admission(cartridge, cartridge.readonly()))
                 }
                 // A verified mutable boot mapping has code evidence but no immutable spans.
-                Image::N64 { .. } => boot.map(|b| b.admission),
+                ImageBytes::N64(_) => boot.map(|b| b.admission),
             }
             .ok_or(NumericRejection::MissingConcreteEvidence)
         })
@@ -171,10 +172,10 @@ impl BoundImage<'_, '_> {
     }
 
     pub(super) fn image_kind(&self) -> ImageKind {
-        match self.image {
-            Image::Real { .. } => ImageKind::Cartridge,
-            Image::N64 { .. } => ImageKind::N64,
-            Image::Elf(_) | Image::Pe(_) => ImageKind::X86,
+        match self.image.bytes() {
+            ImageBytes::Gba { .. } => ImageKind::Cartridge,
+            ImageBytes::N64(_) => ImageKind::N64,
+            ImageBytes::Elf(_) | ImageBytes::Pe(_) => ImageKind::X86,
         }
     }
 
@@ -202,13 +203,13 @@ impl BoundImage<'_, '_> {
     ) -> Result<T, String> {
         let code = entry;
         let entry = code.address();
-        let thumb = matches!(self.image, Image::Real { .. }) && entry.context == arch_common::registers::gba::THUMB;
+        let thumb = matches!(self.image.bytes(), ImageBytes::Gba { .. }) && entry.context == arch_common::registers::gba::THUMB;
         let root = format!("{:#x}", entry.pc | u64::from(thumb));
         let options = self.options(root.as_str().into(), settings, budget)?;
-        if matches!(self.image, Image::Elf(_) | Image::Pe(_)) {
+        if matches!(self.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
             // Index labels and analysis-only thunk redirects are not
             // executable facts. Use replay's admission and immutable spans.
-            let lifter = crate::elf::analysis_lifter(false);
+            let lifter = ir_image::elf::analysis_lifter(false);
             let spans = crate::eval::concrete_readonly(self.image);
             let proof = std::cell::RefCell::new(crate::eval_status::ProofStatus::default());
             return with_executable_subject(
@@ -222,10 +223,10 @@ impl BoundImage<'_, '_> {
                     let mut unit = crate::eval::guard_loader_bytes(
                         self.image,
                         at,
-                        || match self.image {
-                            Image::Elf(image) => executable::elf_decode(image, root, at, &lifter),
-                            Image::Pe(image) => image.decode_scoped(root, at, &lifter),
-                            Image::Real { .. } | Image::N64 { .. } => unreachable!(),
+                        || match self.image.bytes() {
+                            ImageBytes::Elf(image) => executable::elf_decode(image, root, at, &lifter),
+                            ImageBytes::Pe(image) => image.decode_scoped(root, at, &lifter),
+                            ImageBytes::Gba { .. } | ImageBytes::N64(_) => unreachable!(),
                         },
                         |_, _| Err("instruction overlaps unverified loader bytes".into()),
                     )?;
@@ -240,7 +241,7 @@ impl BoundImage<'_, '_> {
                 },
             );
         }
-        if let Image::N64 { image, .. } = self.image {
+        if let ImageBytes::N64(image) = self.image.bytes() {
             let root = crate::n64::check_loaded_root(
                 image,
                 code,
@@ -256,8 +257,8 @@ impl BoundImage<'_, '_> {
     }
 
     fn source<'a>(&'a self, root: BoundRoot<'a>, settings: BoundOptions) -> Result<Source<'a>, String> {
-        let root = match (self.image, root) {
-            (Image::N64 { .. }, BoundRoot::Auto(text)) => {
+        let root = match (self.image.bytes(), root) {
+            (ImageBytes::N64(_), BoundRoot::Auto(text)) => {
                 BoundRoot::Explicit(crate::n64::automatic(text, self.project_data)?)
             }
             _ => root,
@@ -293,8 +294,8 @@ impl BoundImage<'_, '_> {
             }
             use_subject(subject).map(Ok)
         };
-        match self.image {
-            Image::Elf(image) => with_loaded_executable(
+        match self.image.bytes() {
+            ImageBytes::Elf(image) => with_loaded_executable(
                 options,
                 root.executable(self.abi())?,
                 mxcsr,
@@ -302,7 +303,7 @@ impl BoundImage<'_, '_> {
                 (phase, self.project_data),
                 use_subject,
             ),
-            Image::Pe(image) => with_loaded_executable(
+            ImageBytes::Pe(image) => with_loaded_executable(
                 options,
                 root.executable(self.abi())?,
                 mxcsr,
@@ -310,7 +311,7 @@ impl BoundImage<'_, '_> {
                 (phase, self.project_data),
                 use_subject,
             ),
-            Image::Real { digest, .. } => {
+            ImageBytes::Gba { .. } => {
                 let cartridge = self.cartridge.ok_or("guest analysis requires a matched cartridge ELF and ROM")?;
                 let fallback_image;
                 let readonly = if let Some(readonly) = self.readonly {
@@ -333,12 +334,12 @@ impl BoundImage<'_, '_> {
                         phase,
                     },
                 )?;
-                subject.image_sha1 = Some(digest.clone());
+                subject.image_sha1 = Some(self.image.digest().to_owned());
                 subject.admission =
                     options.caller_index.as_ref().map(|_| cartridge_admission(cartridge, readonly.ranges()));
                 use_subject(&mut subject)
             }
-            Image::N64 { image, .. } => {
+            ImageBytes::N64(image) => {
                 let target = match root.executable(self.abi())? {
                     ElfRoot::Entry(site) => site.code(),
                     ElfRoot::Symbol(name) => crate::n64::project_entry(name, self.project_data)?,

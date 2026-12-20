@@ -3,7 +3,7 @@
 //! fixtures, see `fixtures/link/regenerate.sh`) and a synthetic PE pair.
 
 #[allow(dead_code)] // The loader tests use the rest of the shared builder.
-#[path = "support/pe_fixture.rs"]
+#[path = "../../ir-image/tests/support/pe_fixture.rs"]
 mod pe_fixture;
 
 use ir_index::IndirectReason;

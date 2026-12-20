@@ -7,7 +7,8 @@ use ir_runtime::engines::{BoundaryKind, DifferentialReport};
 use serde_json::{Value, json};
 
 use super::{DiffRun, DivergeRun, ProbePlanOptions};
-use crate::{elf::Executable, format::Format};
+use ir_image::elf::Executable;
+use crate::format::Format;
 
 mod text;
 

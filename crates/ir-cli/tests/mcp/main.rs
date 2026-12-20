@@ -22,7 +22,7 @@ mod schema_coverage;
 #[path = "../support/runtime_elf.rs"]
 mod runtime_elf;
 
-#[path = "../support/pe_fixture.rs"]
+#[path = "../../../ir-image/tests/support/pe_fixture.rs"]
 #[allow(dead_code, reason = "this integration test only needs the baked PE fixture")]
 mod pe_fixture;
 

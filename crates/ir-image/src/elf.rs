@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, Lifter, RuntimeVa, StaticVa, TargetProfile, Window, image_sha1, static_to_file};
 use arch_common::registers::x86::LONG;
-use crate::image_bytes::ReadonlyPurpose;
+use crate::ReadonlyPurpose;
 use ir_core::provenance::Address;
 use object::{
     LittleEndian, Object, ObjectSection, ObjectSymbol, SymbolKind, SymbolScope,
@@ -40,9 +40,9 @@ fn abi_typeinfo_vtable(name: &str) -> bool {
 }
 
 /// Short form of the opt-in assumption in an ELF report header.
-pub(crate) const DEFAULT_MXCSR_NOTE: &str = " (assumes default MXCSR controls)";
+pub const DEFAULT_MXCSR_NOTE: &str = " (assumes default MXCSR controls)";
 
-pub(crate) fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
+pub fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
     let view = arch_x86::assume_canonical_memory_and_control_targets();
     if assume_default_mxcsr { view.and_default_mxcsr() } else { view }
 }
@@ -72,7 +72,7 @@ pub struct Executable {
     readonly: Vec<(u64, u64)>,
     eval_readonly: Vec<(u64, u64)>,
     /// Eager RELRO bounds, only when verified bytes exist in eval_readonly.
-    pub(crate) eval_relro: Option<(u64, u64)>,
+    pub eval_relro: Option<(u64, u64)>,
     static_relro: bool,
     /// Writable non-code spans with known initial bytes.
     initial_data: Vec<(u64, u64)>,
@@ -82,8 +82,8 @@ pub struct Executable {
     relocation_spans: Vec<(u64, u64)>,
     unverified_ranges: Vec<(u64, u64)>,
     /// Defined function symbols: name and size (zero when unsized).
-    pub functions: BTreeMap<Address, (String, u64)>,
-    pub(crate) function_aliases: BTreeSet<(String, Address)>,
+    pub functions: std::sync::Arc<crate::Functions>,
+    pub function_aliases: BTreeSet<(String, Address)>,
     /// Function starts and lengths from the unwind table.
     pub unwind: BTreeMap<u64, u64>,
     /// Code addresses held by init and fini arrays.
@@ -94,14 +94,14 @@ pub struct Executable {
     /// Imports by the address each is bound to.
     pub imports: BTreeMap<u64, String>,
     /// Exact strong import relocations in the static read-only view.
-    pub(crate) import_words: BTreeMap<u64, Address>,
+    pub import_words: BTreeMap<u64, Address>,
     /// Relocation slot and value for synthetic ABI RTTI vtable address points.
     rtti_import_vptrs: BTreeMap<u64, u64>,
     /// Defined dynamic function symbols another object may bind to, by name
     /// (`None`: defined at several addresses, see `symbols`).
     pub exports: BTreeMap<String, Option<u64>>,
     /// Defined data symbols as labels.
-    pub objects: Vec<ir_index::ObjectName>,
+    pub objects: std::sync::Arc<[crate::DataSymbol]>,
     /// Relocations applied, and those whose bytes stay mutable.
     pub relocated: usize,
     pub unresolved: usize,
@@ -142,7 +142,7 @@ impl Executable {
     }
 
     pub(super) fn load_bound(bytes: &[u8], base: Option<u64>, auto: bool,
-        bind: Option<crate::image_bytes::SnapshotBinding<'_>>,
+        bind: Option<crate::SnapshotBinding<'_>>,
     ) -> Result<Self, String> {
         let file = ElfFile64::<LittleEndian>::parse(bytes).map_err(|e| format!("not a little-endian ELF64 executable: {e}"))?;
         let endian = file.endian();
@@ -185,7 +185,7 @@ impl Executable {
                 }
             }
         }
-        let hash = || crate::inspect::target::hex_digest(image_sha1(bytes));
+        let hash = || crate::hex_digest(image_sha1(bytes));
         let (digest, snapshot_base) = if let Some(bind) = bind {
             let digest = hash();
             let base = bind(&digest)?;
@@ -309,10 +309,10 @@ impl Executable {
         let mut image = Self {
             digest,
             base, pie, entry: Address { context: LONG, pc: base.wrapping_add(header.e_entry(endian)) },
-            memory, file_backed, data_ranges, sections, code, readonly: Vec::new(), functions: BTreeMap::new(), unwind: BTreeMap::new(),
+            memory, file_backed, data_ranges, sections, code, readonly: Vec::new(), functions: Default::default(), unwind: BTreeMap::new(),
             executable_segments,
             function_aliases: BTreeSet::new(),
-            constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(), relocated: 0, unresolved: 0,
+            constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Default::default(), relocated: 0, unresolved: 0,
             entry_coverage: false,
             initial_data: Vec::new(),
             writable_segments: Vec::new(),
@@ -676,7 +676,7 @@ impl Executable {
                 if first >= 4 && bytes[first - 4..first] == ENDBR64 { first -= 4; }
                 let Some(stub) = start.checked_add(first as u64) else { break };
                 if self.code_end(stub).is_some() {
-                    self.functions.entry(Address { context: LONG, pc: stub }).or_insert_with(|| (format!("{name}@plt"), end - stub));
+                    std::sync::Arc::make_mut(&mut self.functions).entry(Address { context: LONG, pc: stub }).or_insert_with(|| (format!("{name}@plt"), end - stub));
                 }
             }
         }
@@ -690,7 +690,7 @@ impl Executable {
     }
 
     /// The bytes loaded at `at` to the end of their segment.
-    pub(crate) fn bytes(&self, at: u64) -> Option<&[u8]> {
+    pub fn bytes(&self, at: u64) -> Option<&[u8]> {
         let (VAddr(start), data) = self.memory.iter().rev().find(|(start, _)| start.0 <= at)?;
         data.get(usize::try_from(at - start).ok()?..).filter(|rest| !rest.is_empty())
     }
@@ -709,7 +709,7 @@ impl Executable {
             match symbol.kind() {
                 SymbolKind::Text if self.code_end(at).is_some() => {
                     let entry = Address { context: LONG, pc: at };
-                    let primary = self.functions.entry(entry).or_insert_with(|| (name.to_owned(), symbol.size()));
+                    let primary = std::sync::Arc::make_mut(&mut self.functions).entry(entry).or_insert_with(|| (name.to_owned(), symbol.size()));
                     if primary.0 != name { self.function_aliases.insert((name.to_owned(), entry)); }
                 }
                 SymbolKind::Data if symbol.size() != 0 => {
@@ -734,13 +734,13 @@ impl Executable {
                 }
             }
         }
-        self.objects = objects.into_iter().map(|((base, size), name)| ir_index::ObjectName { base, size, name, provenance: Some(ir_index::ObjectProvenance::Elf) })
-            .chain(self.imports.iter().map(|(&base, name)| ir_index::ObjectName { base, size: 0, name: name.clone(), provenance: Some(ir_index::ObjectProvenance::ElfImport) }))
+        self.objects = objects.into_iter().map(|((base, size), name)| crate::DataSymbol { base, size, name, import: false })
+            .chain(self.imports.iter().map(|(&base, name)| crate::DataSymbol { base, size: 0, name: name.clone(), import: true }))
             .collect();
         Ok(())
     }
 
-    pub(crate) fn imported_typeinfo_vptr(&self, slot: u64, value: u64) -> bool {
+    pub fn imported_typeinfo_vptr(&self, slot: u64, value: u64) -> bool {
         self.rtti_import_vptrs.get(&slot) == Some(&value)
     }
 
@@ -758,14 +758,14 @@ impl Executable {
         (at < end).then_some(end)
     }
 
-    pub(crate) fn linkage_stub(&self, pc: u64) -> bool {
+    pub fn linkage_stub(&self, pc: u64) -> bool {
         self.sections.partition_point(|s| s.0 <= pc).checked_sub(1).is_some_and(|i| {
             let (_, end, name) = &self.sections[i];
             pc < *end && matches!(name.as_str(), ".plt" | ".plt.sec" | ".plt.got")
         })
     }
 
-    pub(crate) fn synthetic_import(&self, address: u64) -> bool {
+    pub fn synthetic_import(&self, address: u64) -> bool {
         self.imports.range(..=address).next_back().is_some_and(|(&start, _)| address - start < IMPORT_STRIDE)
     }
 
@@ -792,7 +792,7 @@ impl Executable {
 
     /// Numeric spans are a subset of eval_readonly, which already excludes
     /// every unverified hole. A project may have excluded the rest, too.
-    pub(crate) fn includes_eval_relro(&self, admitted: &[(u64, &[u8])]) -> bool {
+    pub fn includes_eval_relro(&self, admitted: &[(u64, &[u8])]) -> bool {
         self.eval_relro.is_some_and(|(lo, hi)| {
             let next = admitted.partition_point(|&(base, bytes)| base + bytes.len() as u64 <= lo);
             admitted.get(next).is_some_and(|&(base, _)| base < hi)
@@ -801,7 +801,7 @@ impl Executable {
 
     /// Both views borrow the same loaded memory; their boundaries completely
     /// determine whether a second mapping and digest are needed.
-    pub(crate) fn split_readonly(&self) -> bool { self.readonly != self.eval_readonly }
+    pub fn split_readonly(&self) -> bool { self.readonly != self.eval_readonly }
 
 
     /// A split image must have an independently verified data region.
@@ -818,42 +818,22 @@ impl Executable {
         })
     }
 
-    pub(crate) fn executable_bytes(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+    pub fn executable_bytes(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
         self.memory.iter().filter(|(start, _)| self.executable_segments.binary_search(start).is_ok())
             .map(|(start, bytes)| (start.0, bytes.as_slice()))
     }
 
-    pub(crate) fn initial_data_spans(&self) -> Vec<(u64, &[u8])> {
+    pub fn initial_data_spans(&self) -> Vec<(u64, &[u8])> {
         self.memory_spans(&self.initial_data)
     }
 
-    pub(crate) fn has_initial_data(&self, address: u64, len: usize) -> bool {
+    pub fn has_initial_data(&self, address: u64, len: usize) -> bool {
         self.initial_data.get(self.initial_data.partition_point(|&(_, end)| end <= address))
             .is_some_and(|&(start, end)| start <= address && address.checked_add(len as u64).is_some_and(|past| past <= end))
     }
 
-    /// Transient, single-image static resolution for x86-64 SysV ELF64 frames.
-    /// Rebinds every program against the immutable ELF64 bytes via `elf_basis`
-    /// and never mutates any persisted V29 index.
-    pub fn resolve_frames(
-        file: &[u8],
-        base: Option<u64>,
-        frames: &ir_sat::receipt::frame::CheckedFrames,
-    ) -> Result<Vec<ir_index::whole::FrameResolution>, String> {
-        use ir_index::whole::{FrameDestination, resolve_frames};
-        let image = Self::load(file, base)?;
-        let basis = frames.elf_basis(file).map_err(|e| e.to_string())?;
-        resolve_frames(
-            &basis,
-            &image.readonly(ReadonlyPurpose::StaticDispatch),
-            None,
-            &BTreeSet::new(),
-            FrameDestination::Transient,
-        )
-    }
-
     /// A table cannot be extended across another section or relocated word.
-    pub(crate) fn table_data_range(&self, base: u64, stop_at_relocation: bool) -> Option<(u64, u64)> {
+    pub fn table_data_range(&self, base: u64, stop_at_relocation: bool) -> Option<(u64, u64)> {
         if self.code_end(base).is_some() { return None; }
         let section = self.sections.partition_point(|&(start, ..)| start <= base).checked_sub(1)?;
         let (start, end, _) = self.sections[section];
@@ -864,7 +844,7 @@ impl Executable {
         Some((start, self.relocation_spans.get(relocation).map_or(end, |&(at, _)| end.min(at))))
     }
 
-    pub(crate) fn local_instruction_starts(&self, entry: Address) -> Option<Vec<u64>> {
+    pub fn local_instruction_starts(&self, entry: Address) -> Option<Vec<u64>> {
         use std::ops::Bound::{Excluded, Unbounded};
         const MAX_CODE_BYTES: u64 = 64 * 1024;
         if entry.context != LONG { return None; }
@@ -885,9 +865,9 @@ impl Executable {
         })).collect()
     }
 
-    pub(crate) fn data_ranges(&self) -> &[(u64, u64)] { &self.data_ranges }
+    pub fn data_ranges(&self) -> &[(u64, u64)] { &self.data_ranges }
 
-    pub(crate) fn byte_span(&self, address: u64) -> Option<crate::image_bytes::Span<'_>> {
+    pub fn byte_span(&self, address: u64) -> Option<crate::Span<'_>> {
         let i = self.memory.partition_point(|(start, _)| *start <= VAddr(address)).checked_sub(1)?;
         let (VAddr(segment), bytes) = &self.memory[i];
         let segment_end = *segment + bytes.len() as u64;
@@ -898,29 +878,29 @@ impl Executable {
             let end = self.sections.get(next).map_or(segment_end, |s| s.0.min(segment_end));
             (*segment, end, "PT_LOAD")
         }, |(start, end, name)| ((*start).max(*segment), (*end).min(segment_end), name.as_str()));
-        Some(crate::image_bytes::Span { name, start, end, bytes: &bytes[..(end - address) as usize] })
+        Some(crate::Span { name, start, end, bytes: &bytes[..(end - address) as usize] })
     }
 
-    pub(crate) fn overlaps_unverified_bytes(&self, address: u64, len: usize) -> bool {
+    pub fn overlaps_unverified_bytes(&self, address: u64, len: usize) -> bool {
         address.checked_add(len as u64).is_none_or(|end|
             self.unverified_ranges.get(self.unverified_ranges.partition_point(|&(_, end)| end <= address))
                 .is_some_and(|&(start, _)| start < end))
     }
 
-    pub(crate) fn immutable_bytes(&self, address: u64, len: usize) -> bool {
+    pub fn immutable_bytes(&self, address: u64, len: usize) -> bool {
         self.eval_readonly.partition_point(|&(start, _)| start <= address).checked_sub(1)
             .is_some_and(|i| address.checked_add(len as u64).is_some_and(|end| end <= self.eval_readonly[i].1))
     }
 
-    pub(crate) fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
+    pub fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
         self.writable_segments.partition_point(|&(s, _)| s <= address).checked_sub(1)
             .filter(|&i| address < self.writable_segments[i].1)
             .map(|_| "writable_section")
     }
 
     /// File offset and length of each decodable span.
-    pub fn mappings(&self) -> Vec<ir_report::dossier::ImageMapping> {
-        self.code.iter().map(|&(VAddr(start), VAddr(end), FileOffset(file_offset))| ir_report::dossier::ImageMapping {
+    pub fn mappings(&self) -> Vec<crate::ImageMapping> {
+        self.code.iter().map(|&(VAddr(start), VAddr(end), FileOffset(file_offset))| crate::ImageMapping {
             guest: Address { context: LONG, pc: start }, file_offset, len: end - start,
         }).collect()
     }
@@ -931,11 +911,11 @@ impl Executable {
             .or_else(|| self.unwind.get(&entry.pc).copied().filter(|&length| length != 0))
     }
 
-    pub(crate) fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
+    pub fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
         self.code.iter().map(|&(VAddr(start), VAddr(end), _)| ir_analysis::project::CodeRange { context: LONG.0, start, end }).collect()
     }
 
-    pub(crate) fn decode_scopes(&self) -> Vec<(ir_analysis::Pc, u64, u64)> {
+    pub fn decode_scopes(&self) -> Vec<(ir_analysis::Pc, u64, u64)> {
         self.functions.keys().copied().chain(self.unwind.keys().map(|&pc| Address { context: LONG, pc }))
             .filter_map(|entry| Some((entry.into(), entry.pc, entry.pc.saturating_add(self.extent(entry)?)))).collect()
     }
@@ -956,14 +936,8 @@ impl Executable {
         static_to_file(span, offset, addr)
     }
 
-    pub(crate) fn index_placement(&self) -> ir_index::ImagePlacement {
-        use ir_index::{ElfPlacement, ImagePlacement, PltGotModel, RelroModel};
-        ImagePlacement::Elf64 {
-            mode: if self.pie { ElfPlacement::PositionIndependent } else { ElfPlacement::Fixed },
-            load_base: self.base,
-            relro: if self.static_relro { RelroModel::ProtectedFullPages } else { RelroModel::NotAssumed },
-            pltgot: PltGotModel::BoundPltMutableResolverSlots,
-        }
+    pub fn placement_model(&self) -> crate::Placement {
+        crate::Placement::Elf { load_base: self.base, pie: self.pie, protected_relro: self.static_relro }
     }
 
     /// The executable's own contract, as an index header records it.
@@ -1177,7 +1151,7 @@ mod tests {
         Executable {
             digest: String::new(), base: BASE, pie: true, entry: Address { context: LONG, pc: BASE },
             memory: vec![(VAddr(BASE), data)], file_backed: Vec::new(), data_ranges: vec![(BASE, BASE + 0x1000)], sections: Vec::new(),
-            code: Vec::new(), readonly: Vec::new(), functions: BTreeMap::new(),
+            code: Vec::new(), readonly: Vec::new(), functions: Default::default(),
             executable_segments: Vec::new(),
             function_aliases: BTreeSet::new(),
             initial_data: Vec::new(),
@@ -1187,7 +1161,7 @@ mod tests {
             static_relro: false,
             relocation_spans: Vec::new(),
             unverified_ranges: Vec::new(),
-            unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Vec::new(),
+            unwind: BTreeMap::new(), constructors: BTreeSet::new(), imports: BTreeMap::new(), exports: BTreeMap::new(), objects: Default::default(),
             entry_coverage: false,
             relocated: 0, unresolved: 0,
             import_words: BTreeMap::new(),
@@ -1276,6 +1250,25 @@ mod tests {
         let loaded = Executable::load(&bytes,Some(BASE))?;
         assert_eq!(loaded.constructors,BTreeSet::from([BASE+0x500,BASE+0x550,BASE+0x580]));
         assert!(!loaded.entry_coverage);
+        Ok(())
+    }
+
+    #[test]
+    fn admitted_pie_selects_bound_base_and_keeps_resolver_slots_out_of_numeric() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{ImageSource, PlacementRequest, admit};
+        let raw = relro_elf(true, &tags(&[(elf::DT_PLTGOT, 0x320), (elf::DT_JMPREL, 0x600),
+            (elf::DT_PLTRELSZ, 0), (elf::DT_BIND_NOW, 0)]));
+        let digest = crate::hex_digest(image_sha1(&raw));
+        let mut bind = |actual: &str| { assert_eq!(actual, digest); Ok(BASE) };
+        let request = PlacementRequest::bound(None, true, Some(&mut bind));
+        let image = admit(ImageSource::Elf(&raw), request, Default::default())?;
+        assert_eq!(image.load_base(), BASE);
+        assert_eq!(image.digest(), digest);
+        let contains = |spans: &[(u64, &[u8])], offset| spans.iter().any(|&(at, bytes)|
+            (at..at + bytes.len() as u64).contains(&(BASE + offset)));
+        assert!(contains(image.static_dispatch().spans(), 0x320));
+        assert!(!contains(image.numeric().spans(), 0x320));
+        assert!(contains(image.numeric().spans(), 0x338));
         Ok(())
     }
 

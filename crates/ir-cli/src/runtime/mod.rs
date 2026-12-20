@@ -7,7 +7,8 @@ use ir_runtime::engines::{DifferentialReport, Divergence};
 use ir_workbench::{ProbePlanOptions, plan_probes};
 use serde::Deserialize;
 
-use crate::{elf, format::Format, target::{BoundTarget, ExecutionPermission, ExecutionTarget}};
+use ir_image::elf;
+use crate::{format::Format, target::{BoundTarget, ExecutionPermission, ExecutionTarget}};
 
 #[cfg(unix)]
 mod gba;

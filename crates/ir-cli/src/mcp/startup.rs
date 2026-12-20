@@ -1,7 +1,8 @@
 //! Resolve all filesystem-backed resources before accepting requests.
+use ir_image::ImageBytes;
 use std::{io::{BufRead, Write}, path::Path};
 use ir_analysis::project::Project;
-use crate::{guest, image_bytes::{Image, Options as ImageOptions}, target::{BoundTarget, ExecutionPermission}};
+use crate::{guest, image_bytes::Options as ImageOptions, target::{BoundTarget, ExecutionPermission}};
 use super::{Active, BoundImage, USAGE, overlay, serve_requests};
 
 const MAX_OUTPUT: usize = 4 << 20;
@@ -87,8 +88,8 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let live_source = if allow_live_runtime {
         if project.is_some() { source.clone() } else { source.take() }
     } else { None };
-    let live_target = match (&live_source, &image) {
-        (Some(bytes), Some(Image::Elf(elf))) => {
+    let live_target = match (&live_source, image.as_ref().map(|img| img.bytes())) {
+        (Some(bytes), Some(ImageBytes::Elf(elf))) => {
             // Live probes normalize against the index's own base; trace attachment
             // checks its placement separately. Keep the session free for requests.
             if let Some(header) = header {
@@ -100,8 +101,8 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         }
         _ => None,
     };
-    let live = match (&live_path, &live_target, &image) {
-        (Some(path), Some(target), Some(Image::Elf(elf))) => Some(crate::runtime::LiveImage {
+    let live = match (&live_path, &live_target, image.as_ref().map(|img| img.bytes())) {
+        (Some(path), Some(target), Some(ImageBytes::Elf(elf))) => Some(crate::runtime::LiveImage {
             path, elf, target: target.for_execution(ExecutionPermission::opt_in()),
         }),
         _ => None,
@@ -131,7 +132,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut serve = |bound: Option<&BoundImage<'_, '_>>| {
         if let Some(bound) = bound
             && let Some(project) = bound.project_data
-            && matches!(bound.image, Image::N64 { .. })
+            && matches!(bound.image.bytes(), ImageBytes::N64(_))
             && project.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges") {
             return Err("MCP startup --project does not support the N64 immutable-boot-ranges contract".into());
         }

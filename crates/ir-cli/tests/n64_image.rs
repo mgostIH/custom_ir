@@ -1,4 +1,4 @@
-use ir_cli::n64::image;
+use ir_image::n64 as image;
 
 use arch_common::registers::mips::{MIPS, MIPS_FR1};
 use image::{ByteOrder, Image};

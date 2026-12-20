@@ -1,4 +1,5 @@
 //! CLI parsing and startup binding for single-function guest queries.
+use ir_image::ImageBytes;
 use std::{iter::Peekable, path::Path};
 
 use ir_analysis::project::Project;
@@ -102,8 +103,8 @@ pub(crate) fn with_input<T>(image: &Image, source: Option<Vec<u8>>, input: Optio
     f: impl FnOnce(&BoundImage<'_, '_>) -> Result<T, check::AnalysisError>,
 ) -> Result<T, check::AnalysisError> {
     let elf = crate::eval::cartridge_elf(image)?;
-    let cartridge = match (image, elf.as_ref()) {
-        (Image::Real { bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
+    let cartridge = match (image.bytes(), elf.as_ref()) {
+        (ImageBytes::Gba { rom: bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
         _ => None,
     };
     let (project, package) = match input {
@@ -126,9 +127,9 @@ pub(crate) fn with_input<T>(image: &Image, source: Option<Vec<u8>>, input: Optio
         if project.manifest.memory_contract() == Some(ir_core::memory::MemoryContract::PreciseFaults) {
             return Err("project requires precise faults; guest queries use normal memory".into());
         }
-        let (isa, abi) = match image {
-            Image::Real { .. } => ("gba", "aapcs"), Image::Elf(_) => ("x86", "sysv"),
-            Image::Pe(_) => ("x86", "win64"), Image::N64 { .. } => ("mips", "o32"),
+        let (isa, abi) = match image.bytes() {
+            ImageBytes::Gba { .. } => ("gba", "aapcs"), ImageBytes::Elf(_) => ("x86", "sysv"),
+            ImageBytes::Pe(_) => ("x86", "win64"), ImageBytes::N64(_) => ("mips", "o32"),
         };
         project.check_image(image.digest(),isa,abi)?;
         project.check_placement(image.placement().load_base())?;

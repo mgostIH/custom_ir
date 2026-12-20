@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use std::{io::Write, path::{Path, PathBuf}};
 
 use ir_index::overlay::Overlay;
@@ -122,14 +123,14 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let header = index.as_ref().map(ir_index::WorkspaceSession::header);
             let image = image.load()?;
             let explicit = base.as_deref().map(|text| ir_index::overlay::parse_address(text).ok_or("--base requires a hexadecimal address")).transpose()?;
-            let mut overlay = update(&path, sha1.as_deref().or(header.map(|h| h.semantic_contract.sha1.as_str())).or(image.as_ref().map(crate::image_bytes::Image::digest)))?;
+            let mut overlay = update(&path, sha1.as_deref().or(header.map(|h| h.semantic_contract.sha1.as_str())).or(image.as_ref().map(|image| image.digest())))?;
             let inferred = header.and_then(crate::trace_audit::index_base).or(image.as_ref().map(crate::trace_audit::image_base));
             if let (Some(a), Some(b)) = (explicit, inferred) && a != b {
                 return Err(format!("--base {a:#x} disagrees with index image base {b:#x}"));
             }
             let overlay_base = overlay_base.as_deref().map(|text| ir_index::overlay::parse_address(text)
                 .ok_or("--overlay-base requires a hexadecimal address")).transpose()?;
-            let bound_placement = header.and_then(index_base).or(image.as_ref().map(crate::image_bytes::Image::load_base));
+            let bound_placement = header.and_then(index_base).or(image.as_ref().map(|image| image.load_base()));
             if let (Some(a), Some(b)) = (overlay_base, bound_placement) && a != b {
                 return Err(format!("--overlay-base {a:#x} disagrees with bound overlay placement {b:#x}"));
             }
@@ -155,15 +156,14 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let header = PathBuf::from(header.ok_or("overlay import-c requires --header")?);
             if image.is_set() && sha1.is_some() { return Err("--image-sha1 and a guest image are mutually exclusive".into()); }
             use c_header::Abi;
-            use crate::image_bytes::Image;
             let ptr_bytes = match ptr_bits.as_deref() {
                 None => None, Some("32") => Some(4), Some("64") => Some(8),
                 Some(_) => return Err("--ptr-bits requires 64 or 32".into()),
             };
             let image = image.load()?;
-            let inferred = image.as_ref().map(|image| match image {
-                Image::Pe(_) => Abi::Win64, Image::Elf(_) => Abi::Sysv,
-                Image::Real { .. } => Abi::Aapcs, Image::N64 { .. } => Abi::O32,
+            let inferred = image.as_ref().map(|image| match image.bytes() {
+                ImageBytes::Pe(_) => Abi::Win64, ImageBytes::Elf(_) => Abi::Sysv,
+                ImageBytes::Gba { .. } => Abi::Aapcs, ImageBytes::N64(_) => Abi::O32,
             });
             let explicit = match abi.as_deref() {
                 None => None, Some("win64") => Some(Abi::Win64), Some("sysv") => Some(Abi::Sysv),
@@ -176,7 +176,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 return Err("--ptr-bits conflicts with target ABI".into());
             }
             let ptr_bytes = ptr_bytes.or(layout.map(Abi::ptr)).unwrap_or(8);
-            let digest = image.as_ref().map(crate::image_bytes::Image::digest).or(sha1.as_deref());
+            let digest = image.as_ref().map(|image| image.digest()).or(sha1.as_deref());
             let mut overlay = update(&path, digest)?;
             if let Some(image) = &image {
                 overlay.check_base(Some(image.load_base()))?;

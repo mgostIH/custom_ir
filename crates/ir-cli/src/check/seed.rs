@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use super::*;
 
 pub(crate) const SEED_PROVENANCE: &str = "smt-replayed-witness";
@@ -35,10 +36,10 @@ pub(super) fn reach_seed(
     let Source::Bound { image, .. } = options.source else {
         return Err("seed requires a guest image".into());
     };
-    let isa = match image {
-        Image::Real { .. } => "gba",
-        Image::N64 { .. } => "mips",
-        Image::Elf(_) | Image::Pe(_) => "x86",
+    let isa = match image.bytes() {
+        ImageBytes::Gba { .. } => "gba",
+        ImageBytes::N64(_) => "mips",
+        ImageBytes::Elf(_) | ImageBytes::Pe(_) => "x86",
     };
     if subject.uses_receipts() || !w.params.is_empty() || options.inline_depth > MAX_INLINE_DEPTH {
         return Err(format!(

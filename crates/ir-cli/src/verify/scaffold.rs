@@ -125,7 +125,7 @@ fn scaffold_x86_elf(
     out: &mut impl Write,
 ) -> super::Result<()> {
     let raw = load::read_elf(path)?;
-    let image = crate::elf::Executable::load(&raw, None)?;
+    let image = ir_image::elf::Executable::load(&raw, None)?;
     let entry = match (symbol, entry_pc) {
         (Some(name), None) => crate::inspect::executable::elf_symbol(&image, name)?,
         (None, Some(pc)) => {

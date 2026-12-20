@@ -1,4 +1,5 @@
 //! The CLI owns paths. The MCP entry accepts only two bounded, verified IR texts.
+use ir_image::ImageBytes;
 use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path};
 
 use ir_core::{ast::{Bits, Function, RegId}, text::Names};
@@ -225,10 +226,7 @@ impl Input {
                     .map_err(|e| format!("{elf_path}: {e}"))?;
                 let rom_bytes = ir_core::io::read_file(Path::new(&rom_path), gba_image::MAX_ROM_BYTES)
                     .map_err(|e| format!("{rom_path}: {e}"))?;
-                let parsed = gba_image::parse_elf(&elf_bytes)?;
-                let _ = gba_image::ExecutableRom::new(&parsed, &rom_bytes)?;
-                let digest = crate::inspect::target::hex_digest(arch_common::image_sha1(&rom_bytes));
-                let image = Image::Real { digest, bytes: rom_bytes, elf: Some(elf_bytes), path: std::path::PathBuf::from(&rom_path) };
+                let image = Image::cartridge(rom_path.into(), rom_bytes, elf_bytes)?;
                 Ok(Source::Gba(Box::new(image), target, self.mode, self.receipts))
             }
             _ => Err("each side needs one IR file, one ELF/PE, or one paired GBA ELF+ROM with a symbol or entry".into()),
@@ -274,7 +272,7 @@ impl Source {
                 }
             }
             Self::Gba(img, target, mode, receipts) => {
-                let Image::Real { bytes: rom, elf: Some(elf_bytes), .. } = img.as_ref() else {
+                let ImageBytes::Gba { rom, symbols: Some(elf_bytes) } = img.bytes() else {
                     return Err("missing GBA ELF/ROM".into());
                 };
                 let parsed = gba_image::parse_elf(elf_bytes)?;
@@ -330,7 +328,7 @@ impl Source {
                 })
             }
             Self::Gba(img, target, mode, receipts) => {
-                let Image::Real { bytes: rom, elf: Some(elf_bytes), .. } = img.as_ref() else {
+                let ImageBytes::Gba { rom, symbols: Some(elf_bytes) } = img.bytes() else {
                     return Err("missing GBA ELF/ROM".into());
                 };
                 let parsed = gba_image::parse_elf(elf_bytes)?;
@@ -601,12 +599,11 @@ fn compare_with_axioms_cli(
         let Source::Machine(img, target, _, raw_opt) = src else {
             return Err("--axioms in compare requires x86-64 ELF64 sides".into());
         };
-        let Image::Elf(elf_img) = img.as_ref() else {
+        let ImageBytes::Elf(elf_img) = img.bytes() else {
             return Err("--axioms in compare currently requires x86-64 ELF64 sides".into());
         };
         let raw = raw_opt.ok_or("missing ELF64 image bytes for axiom binding")?;
-        let ro: Vec<(u64, Vec<u8>)> = elf_img
-            .readonly(crate::image_bytes::ReadonlyPurpose::EvalNumeric)
+        let ro: Vec<(u64, Vec<u8>)> = img.numeric().into_spans()
             .into_iter()
             .filter(|&(base, bytes)| !bytes.is_empty() && bytes.len() <= 65536 && base.checked_add(bytes.len() as u64 - 1).is_some())
             .map(|(base, bytes)| (base, bytes.to_vec()))

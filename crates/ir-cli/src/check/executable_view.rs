@@ -1,30 +1,28 @@
 use super::cartridge::discovery_limits;
 use super::*;
 
-impl LoadedExecutable<'_> {
-    pub(super) fn admission(
-        &self,
-        project: Option<&Project>,
-        spans: &[(u64, &[u8])],
-    ) -> Option<ir_index::ImageAdmission> {
-        let (ranges, scopes) = match self {
-            Self::Elf(image) => (image.decode_ranges(), image.decode_scopes()),
-            Self::Pe(image) => (image.decode_ranges(), image.decode_scopes()),
-        };
-        let clipped = project.filter(|p| !p.manifest.code.is_empty()).map(|p| p.intersect_code(&ranges));
-        let admitted = clipped.as_deref().unwrap_or(&ranges);
-        if !self.admits_numeric(admitted, spans) {
-            return None;
-        }
-        if self.split_readonly() {
-            let static_spans = self.readonly(ReadonlyPurpose::StaticDispatch);
-            let dispatch = project_spans(project, &static_spans);
-            return Some(
-                ir_index::ImageAdmission::from_scoped_ranges(admitted, &scopes, &dispatch).with_eval_readonly(spans),
-            );
-        }
-        Some(ir_index::ImageAdmission::from_scoped_ranges(admitted, &scopes, spans))
+pub(super) fn admission(
+    loaded: LoadedExecutable<'_>,
+    project: Option<&Project>,
+    spans: &[(u64, &[u8])],
+) -> Option<ir_index::ImageAdmission> {
+    let (ranges, scopes) = match loaded {
+        LoadedExecutable::Elf(image) => (image.decode_ranges(), image.decode_scopes()),
+        LoadedExecutable::Pe(image) => (image.decode_ranges(), image.decode_scopes()),
+    };
+    let clipped = project.filter(|p| !p.manifest.code.is_empty()).map(|p| p.intersect_code(&ranges));
+    let admitted = clipped.as_deref().unwrap_or(&ranges);
+    if !loaded.admits_numeric(admitted, spans) {
+        return None;
     }
+    if loaded.split_readonly() {
+        let static_spans = loaded.static_dispatch().into_spans();
+        let dispatch = project_spans(project, &static_spans);
+        return Some(
+            ir_index::ImageAdmission::from_scoped_ranges(admitted, &scopes, &dispatch).with_eval_readonly(spans),
+        );
+    }
+    Some(ir_index::ImageAdmission::from_scoped_ranges(admitted, &scopes, spans))
 }
 
 pub(super) fn with_loaded_executable<T>(
@@ -36,11 +34,11 @@ pub(super) fn with_loaded_executable<T>(
     use_subject: impl FnOnce(&mut Subject<'_, '_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let use_ranges = options.caller_index.is_some();
-    let purpose = if use_ranges { ReadonlyPurpose::EvalNumeric } else { ReadonlyPurpose::StaticDispatch };
-    let spans = loaded.readonly(purpose);
+    let purpose = ReadonlyPurpose::EvalNumeric;
+    let spans = loaded.numeric().into_spans();
     let spans = project_spans(project, &spans);
-    let admission = if use_ranges { loaded.admission(project, &spans) } else { None };
-    let mxcsr_note = if mxcsr { crate::elf::DEFAULT_MXCSR_NOTE } else { "" };
+    let admission = if use_ranges { admission(loaded, project, &spans) } else { None };
+    let mxcsr_note = if mxcsr { ir_image::elf::DEFAULT_MXCSR_NOTE } else { "" };
     let label = |kind: Kind, entry: Address, functions: &BTreeMap<Address, (String, u64)>, digest: &str| {
         let name = functions
             .get(&entry)
@@ -53,13 +51,13 @@ pub(super) fn with_loaded_executable<T>(
                 ElfRoot::Symbol(name) => executable::elf_symbol(image, name)?,
                 ElfRoot::Entry(pc) => executable::code_entry(pc.code(), |pc| image.code_end(pc))?,
             };
-            let lifter = crate::elf::analysis_lifter(mxcsr);
+            let lifter = ir_image::elf::analysis_lifter(mxcsr);
             with_executable_subject(
                 options,
                 entry,
                 Kind::Elf.target().abi(),
                 &spans,
-                (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, image.index_placement(), admission),
+                (label(Kind::Elf, entry, &image.functions, &image.digest), &image.digest, crate::image_bytes::index_placement(image.placement_model()), admission),
                 (phase, project, false),
                 |root, at| executable::elf_decode(image, root, at, &lifter),
                 |subject, _| use_subject(subject),
@@ -70,14 +68,14 @@ pub(super) fn with_loaded_executable<T>(
                 ElfRoot::Symbol(name) => executable::pe_symbol(image, name)?,
                 ElfRoot::Entry(pc) => executable::code_entry(pc.code(), |pc| image.code_end(pc))?,
             };
-            let lifter = crate::pe::analysis_lifter(mxcsr);
+            let lifter = ir_image::pe::analysis_lifter(mxcsr);
             let decoder = PeDecoder::new(image, &spans, &lifter, project)?;
             with_executable_subject(
                 options,
                 entry,
                 Kind::Pe.target().abi(),
                 &spans,
-                (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, image.index_placement(), admission),
+                (label(Kind::Pe, entry, &image.functions, &image.digest), &image.digest, crate::image_bytes::index_placement(image.placement_model()), admission),
                 (phase, project, false),
                 |root, at| decoder.decode(root, at, purpose),
                 |subject, _| use_subject(subject),

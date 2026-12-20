@@ -236,7 +236,7 @@ fn o32_big_endian_delay_slots_and_replayed_swapped_model() -> Result<()> {
 const ROM: &str = "/home/dennis/Desktop/Super Mario 64 (USA).n64";
 #[test]
 fn admitted_live_boot_pair_and_memory_dependence() -> Result<()> {
-    use ir_cli::n64::image::{BOOT_START, Image};
+    use ir_image::n64::{BOOT_START, Image};
     if !Path::new(ROM).try_exists()? {
         return Ok(());
     }

@@ -299,20 +299,20 @@ impl Input<'_> {
                 let Some(Images { elf, rom }) = read_images(&path)? else {
                     return Err(format!("missing GBA cartridge ELF or ROM in {}", path.display()).into());
                 };
-                let digest = crate::inspect::target::hex_digest(arch_common::image_sha1(&rom));
-                (Image::Real { bytes: rom, digest, elf: Some(elf), path }, root, project, None)
+                (Image::cartridge(path, rom, elf)?, root, project, None)
             }
             Self::N64 { path, entry, project } => {
-                let image = crate::n64::image::Image::read(path)?;
-                let digest = crate::inspect::target::hex_digest(image.sha1);
-                (Image::N64 { image, digest }, ElfRoot::Entry(entry), project, None)
+                let rom = ir_core::io::read_file(path, ir_image::n64::MAX_ROM_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
+                let image = Image::admit(path, ir_image::ImageSource::N64(rom), None)?;
+                (image, ElfRoot::Entry(entry), project, None)
             }
             Self::Executable { path, kind, root, base, project } => {
                 let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let image = match kind {
-                    Kind::Elf => Image::Elf(crate::elf::Executable::load(&bytes, base)?),
-                    Kind::Pe => Image::Pe(crate::pe::Executable::load(&bytes, base)?),
+                let source = match kind {
+                    Kind::Elf => ir_image::ImageSource::Elf(&bytes),
+                    Kind::Pe => ir_image::ImageSource::Pe(&bytes),
                 };
+                let image = Image::admit(path, source, base)?;
                 (image, root, project, Some(bytes))
             }
         };

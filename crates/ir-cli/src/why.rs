@@ -1,4 +1,5 @@
 //! Read-only explanations over the same binary-backed subjects as `check`.
+use ir_image::ImageBytes;
 use std::io::Write;
 
 use arch_common::{Abi, Lifter};
@@ -317,11 +318,11 @@ pub(crate) fn bound(
 }
 
 fn abi_name(image: &Image) -> (&'static str, &'static str) {
-    match image {
-        Image::Real { .. } => ("gba", "aapcs"),
-        Image::N64 { .. } => ("mips", "o32"),
-        Image::Elf(_) => ("x86", "sysv"),
-        Image::Pe(_) => ("x86", "win64"),
+    match image.bytes() {
+        ImageBytes::Gba { .. } => ("gba", "aapcs"),
+        ImageBytes::N64(_) => ("mips", "o32"),
+        ImageBytes::Elf(_) => ("x86", "sysv"),
+        ImageBytes::Pe(_) => ("x86", "win64"),
     }
 }
 
@@ -405,10 +406,10 @@ fn l3_report(image: &BoundImage<'_, '_>, session: Option<&mut WorkspaceSession>,
         for (block, continuation) in continuations {
             let callee = ir_analysis::extract::destination(&body.blocks[block.0 as usize].term);
             if selected.is_some() && (site_status != "matched" || at != Some(block)) { continue; }
-            let symbol = callee.and_then(|at| match image.image {
-                Image::Elf(image) => image.functions.get(&at),
-                Image::Pe(image) => image.functions.get(&at),
-                Image::Real { .. } | Image::N64 { .. } => catalog.as_ref()?.get(&at),
+            let symbol = callee.and_then(|at| match image.image.bytes() {
+                ImageBytes::Elf(image) => image.functions.get(&at),
+                ImageBytes::Pe(image) => image.functions.get(&at),
+                ImageBytes::Gba { .. } | ImageBytes::N64(_) => catalog.as_ref()?.get(&at),
             }).map(|(name, _)| name.as_str());
             let observation = json!({"block":continuation.block.0,
                 "register_ids":continuation.registers.iter().map(|reg| reg.0).collect::<Vec<_>>(),

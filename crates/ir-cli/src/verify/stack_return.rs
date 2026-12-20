@@ -5,7 +5,8 @@ use super::{
     cli::{Check, Options, StackEntry},
     contract, evidence, export, load, proofs,
 };
-use crate::{elf, inspect::executable::elf_symbol};
+use ir_image::elf;
+use crate::inspect::executable::elf_symbol;
 use ir_core::provenance::Address;
 use ir_sat::{
     receipt::stack_obligation,

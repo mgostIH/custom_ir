@@ -1,4 +1,5 @@
 //! `custom-ir check`: bounded SAT/SMT queries at block terminators and sinks.
+use ir_image::ImageBytes;
 use arch_common::Lifter;
 use arch_common::abi::AAPCS;
 use arch_common::registers::gba::THUMB;
@@ -41,7 +42,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::image_bytes::{Image, LoadedExecutable, ReadonlyPurpose, VerifiedBoot};
+use crate::image_bytes::{Image, VerifiedBoot};
+use ir_image::{LoadedExecutable, ReadonlyPurpose};
 use crate::inspect::executable::{self, Kind, PeDecoder};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -132,9 +134,11 @@ impl Source<'_> {
     fn arch(self) -> Option<&'static dyn Lifter> {
         match self {
             Self::Ir => None,
-            Self::Bound { image: Image::Real { .. }, .. } => Some(&Gba),
-            Self::Bound { image: Image::N64 { .. }, .. } => Some(&Vr4300),
-            Self::Bound { image: Image::Elf(_) | Image::Pe(_), .. } => Some(&arch_x86::X86),
+            Self::Bound { image, .. } => match image.bytes() {
+                ImageBytes::Gba { .. } => Some(&Gba),
+                ImageBytes::N64(_) => Some(&Vr4300),
+                ImageBytes::Elf(_) | ImageBytes::Pe(_) => Some(&arch_x86::X86),
+            },
         }
     }
 

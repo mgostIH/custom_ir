@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use super::*;
 
 pub(super) struct CallerFacts {
@@ -241,10 +242,10 @@ pub(super) fn site_inputs(
             .ok_or("indexed argument is not an ABI register")?;
         match arg.value {
             CallArgValue::Const { v } => {
-                let synthetic = match guest.image {
-                    Image::Elf(image) => image.synthetic_import(v),
-                    Image::Pe(image) => image.synthetic_import(v),
-                    Image::Real { .. } | Image::N64 { .. } => false,
+                let synthetic = match guest.image.bytes() {
+                    ImageBytes::Elf(image) => image.synthetic_import(v),
+                    ImageBytes::Pe(image) => image.synthetic_import(v),
+                    ImageBytes::Gba { .. } | ImageBytes::N64(_) => false,
                 };
                 if synthetic {
                     return Err(format!("indexed argument {} is a synthetic import address", reg.name));

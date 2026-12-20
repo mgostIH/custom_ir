@@ -4,7 +4,7 @@ use std::{
     io::{self, Write},
 };
 
-use arch_common::{Abi, Lifted, Lifter, PointerDisplacement, RegDesc, ReturnAddress, Window};
+use arch_common::{Abi, Lifted, Lifter, PointerDisplacement, RegDesc, ReturnAddress};
 use ir_analysis::Pc;
 use ir_core::{
     ast::{Bits, BlockId, Endian, RegId, Term},
@@ -379,7 +379,7 @@ mod tests;
 pub(crate) use cli::{USAGE, run};
 pub(crate) use guest::Guest;
 pub(crate) use loader::{
-    cartridge_elf, concrete_readonly, guard_instruction, guard_loader_bytes, unverified_instruction,
+    cartridge_elf, concrete_readonly, guard_loader_bytes, unverified_instruction,
 };
 pub(crate) use render::{write_json, write_text};
 pub(crate) use single::inline_memory_size;

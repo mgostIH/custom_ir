@@ -1,4 +1,5 @@
 //! Inspection and indexing of ELF64 and PE32+ executables under their loader models.
+use ir_image::ImageBytes;
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
 
 use arch_common::{Lifted, Lifter};
@@ -8,12 +9,13 @@ use ir_analysis::project::Project;
 use ir_core::provenance::Address;
 use ir_index::ObjectName;
 use ir_passes::ReadOnlyImage;
-use ir_report::dossier::{Image, ImageMapping, ReadonlyContract};
+use ir_report::dossier::{Image, ReadonlyContract};
+use ir_image::ImageMapping;
 
 use super::{Inspection, index::ImportRef, options::Options};
 use arch_common::MachineTarget;
-use crate::{elf, pe};
-use crate::image_bytes::{LoadedExecutable, ReadonlyPurpose};
+use ir_image::{elf, pe};
+use ir_image::{LoadedExecutable, ReadonlyPurpose};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind { Elf, Pe }
@@ -149,7 +151,7 @@ pub(super) fn elf_listing_decoder<'a>(image: &'a elf::Executable, lifter: &'a dy
 pub(super) fn admitted_decode(
     overlaps: impl Fn(usize) -> bool, decode: impl FnOnce() -> Result<Option<Lifted>, String>,
 ) -> Result<Option<Lifted>, String> {
-    crate::eval::guard_instruction(overlaps, decode,
+    ir_image::guard_instruction(overlaps, decode,
         |_| Err("instruction overlaps unverified loader bytes".into()))
 }
 
@@ -204,8 +206,7 @@ impl<'a> PeDecoder<'a> {
     pub(crate) fn decode(&self, root: Address, at: Address, purpose: ReadonlyPurpose) -> Result<Option<Lifted>, String> {
         // A data binding is never instruction evidence: even an immediate
         // that only partly overlaps a patched slot must remain unavailable.
-        let mut unit = admitted_decode(|len| self.image.overlaps_import_slot(at.pc, len),
-            || self.image.decode_scoped(root, at, self.lifter))?;
+        let mut unit = self.image.decode_admitted(root, at, self.lifter)?;
         if purpose == ReadonlyPurpose::StaticDispatch && !self.image.imports.is_empty()
             && let Some(unit) = &mut unit
             && let arch_common::Transfer::DirectCall(call) = &mut unit.exits.transfer
@@ -298,11 +299,10 @@ fn trace_classes(objects: Vec<ObjectName>) -> BTreeMap<u64, String> {
 }
 
 pub(crate) fn bound_trace_classes(image: &crate::image_bytes::Image) -> Result<BTreeMap<u64, String>, String> {
-    use crate::image_bytes::Image;
-    let objects = match image {
-        Image::Elf(image) => elf_rtti(image, &image.readonly(ReadonlyPurpose::StaticDispatch))?.objects,
-        Image::Pe(image) => pe_rtti(image, &ReadOnlyImage::new(&image.readonly(ReadonlyPurpose::StaticDispatch))?, &image.data_ranges()).objects,
-        Image::Real { .. } | Image::N64 { .. } => Vec::new(),
+    let objects = match image.bytes() {
+        ImageBytes::Elf(image) => elf_rtti(image, LoadedExecutable::Elf(image).static_dispatch().spans())?.objects,
+        ImageBytes::Pe(image) => pe_rtti(image, &ReadOnlyImage::new(LoadedExecutable::Pe(image).static_dispatch().spans())?, &image.data_ranges()).objects,
+        ImageBytes::Gba { .. } | ImageBytes::N64(_) => Vec::new(),
     };
     Ok(trace_classes(objects))
 }
@@ -318,8 +318,8 @@ pub(super) fn readonly<'a>(image: LoadedExecutable<'a>, options: &Options, scope
     let strict_elf = matches!(image, LoadedExecutable::Elf(_)) && options.format == crate::format::Format::Pseudo;
     if options.specialize.enabled() || !scoped && (compact_pseudo(options) || strict_elf) {
         let relro = matches!(image, LoadedExecutable::Elf(elf) if elf.eval_relro.is_some());
-        (image.readonly(ReadonlyPurpose::EvalNumeric), eval_contract(options, relro))
-    } else { (image.readonly(ReadonlyPurpose::StaticDispatch), ReadonlyContract::LoadBound) }
+        (image.numeric().into_spans(), eval_contract(options, relro))
+    } else { (image.static_dispatch().into_spans(), ReadonlyContract::LoadBound) }
 }
 
 pub(super) fn pe_decode_purpose(options: &Options) -> ReadonlyPurpose {
@@ -337,30 +337,44 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let assume_mxcsr = options.assume_default_mxcsr;
     let indexing = options.index.index_out.is_some();
-    match kind {
-        Kind::Elf => {
-            let mut image = elf::Executable::load(&bytes, options.base)?;
-            let mut objects = std::mem::take(&mut image.objects);
+    let source = match kind {
+        Kind::Elf => ir_image::ImageSource::Elf(&bytes),
+        Kind::Pe => ir_image::ImageSource::Pe(&bytes),
+    };
+    let loaded = crate::image_bytes::Image::admit(path, source, options.base)?;
+    let mappings = crate::image_bytes::report_mappings(&loaded);
+    let ranges = loaded.executable().ranges();
+    let mut objects: Vec<_> = if indexing {
+        loaded.symbols().objects().iter().map(|symbol| {
+            let provenance = match (kind, symbol.import) {
+                (Kind::Elf, true) => ir_index::ObjectProvenance::ElfImport,
+                (Kind::Elf, false) => ir_index::ObjectProvenance::Elf,
+                (Kind::Pe, _) => ir_index::ObjectProvenance::PeImport,
+            };
+            ObjectName { base: symbol.base, size: symbol.size, name: symbol.name.clone(), provenance: Some(provenance) }
+        }).collect()
+    } else { Vec::new() };
+    match loaded.bytes() {
+        ImageBytes::Elf(image) => {
             let lifter = elf::analysis_lifter(assume_mxcsr);
             let specializing = options.specialize.enabled();
             let scoped = indexing || compact_pseudo(options) && options.index_file.is_some();
-            let executable = LoadedExecutable::Elf(&image);
+            let executable = LoadedExecutable::Elf(image);
             let (readonly, readonly_contract) = readonly(executable, options, scoped);
             let numeric = if scoped { executable.numeric_subset(options.project.as_ref()) } else { None };
-            let mappings = image.mappings();
             let dispatch_data = readonly.iter().filter_map(|&(base, bytes)| {
                 let end = base.checked_add(bytes.len() as u64)?;
                 (!mappings.iter().any(|m| m.guest.pc < end && base < m.guest.pc + m.len)).then_some((base, end))
             }).collect();
             let data_ranges = image.data_ranges();
             let rtti_truncated = if indexing || options.trace_path.is_some() {
-                let rtti = elf_rtti(&image, &readonly)?;
+                let rtti = elf_rtti(image, &readonly)?;
                 if indexing { objects.extend(rtti.objects); }
                 else { options.trace_classes = trace_classes(rtti.objects); }
                 rtti.truncated
             } else { false };
             let origin = if specializing { specialization_origin(kind, image.base, assume_mxcsr) } else { image.origin(assume_mxcsr) };
-            let selected = select(options, |name| elf_symbol(&image, name), |pc| image.code_end(pc))?;
+            let selected = select(options, |name| elf_symbol(image, name), |pc| image.code_end(pc))?;
             let starts = image.functions.keys().copied()
                 .chain([image.entry])
                 .chain(image.exports.values().flatten().map(|&pc| Address { context:LONG,pc }))
@@ -379,29 +393,26 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 instruction_starts: &|root| image.local_instruction_starts(root),
                 data_range: &|base, stop| image.table_data_range(base, stop),
             };
-            let ranges = image.decode_ranges();
-            let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
+            let scopes = if scoped { loaded.executable().scopes() } else { &[] };
             let r = run_loaded(out, options, Loaded {
-                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.index_placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
-                decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, numeric_readonly: numeric.as_deref(), executable: Some(executable), ..Default::default() },
+                kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: loaded.placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
+                decode_admission: super::DecodeAdmission { ranges, scopes, numeric_readonly: numeric.as_deref(), executable: Some(executable), ..Default::default() },
                 entry_coverage:image.entry_coverage,
                 entry: Some(image.entry), starts: &starts, selected, functions: &image.functions, imports: &image.imports, objects, started,
                 extent: image.image(), exports, import_refs, dispatch_data, data_ranges, leaf_loader: None, rtti_truncated,
                 initial_data: if indexing || options.specialize.include_initial_data { initial_for_index(image.initial_data_spans(), &readonly) } else { Vec::new() },
                 local_tables: Some(local_tables),
-            }, elf_listing_decoder(&image, &lifter, options, scoped));
+            }, elf_listing_decoder(image, &lifter, options, scoped));
             if r.is_ok() && let Some(receipts) = receipts {
-                let loaded = crate::image_bytes::Image::Elf(image);
                 let session = crate::check::Session::load(receipts, &loaded, None, Some(&bytes), options.project.as_ref())
                     .map_err(|e| format!("receipt admission failed: {e}"))?;
                 session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
             }
             r
         }
-        Kind::Pe => {
-            let mut image = pe::Executable::load(&bytes, options.base)?;
+        ImageBytes::Pe(image) => {
             let lifter = pe::analysis_lifter(assume_mxcsr);
-            let selected = select(options, |name| pe_symbol(&image, name), |pc| image.code_end(pc))?;
+            let selected = select(options, |name| pe_symbol(image, name), |pc| image.code_end(pc))?;
             // Restricted builds cannot see every constructor, member or instruction boundary.
             // A pack confined to bound import slots replaces no executable
             // bytes and does not change the loader's instruction boundaries.
@@ -419,11 +430,10 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
             let specializing = options.specialize.enabled();
             let scoped = indexing || compact_pseudo(options) && options.index_file.is_some();
             let r = {
-                let executable = LoadedExecutable::Pe(&image);
+                let executable = LoadedExecutable::Pe(image);
                 let (readonly, readonly_contract) = readonly(executable, options, scoped);
                 let numeric = if scoped { executable.numeric_subset(options.project.as_ref()) } else { None };
                 let purpose = pe_decode_purpose(options);
-                let mappings = image.mappings();
                 let origin = if specializing { specialization_origin(kind, image.base, assume_mxcsr) } else { image.origin(assume_mxcsr) };
                 let project = options.project.as_ref();
                 let restricted;
@@ -431,37 +441,34 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                     restricted = project.readonly(&readonly);
                     restricted.as_slice()
                 } else { &readonly };
-                let decoder = PeDecoder::new(&image, thunk_readonly, &lifter, project)?;
-                let mut objects = Vec::new();
+                let decoder = PeDecoder::new(image, thunk_readonly, &lifter, project)?;
                 let data_ranges = image.data_ranges();
                 let rtti_truncated = if indexing {
-                    objects.extend(image.imports.iter().map(|(&base, name)| ObjectName { base, size: 0, name: name.clone(), provenance: Some(ir_index::ObjectProvenance::PeImport) }));
-                    let rtti = pe_rtti(&image, &decoder.readonly, &data_ranges);
+                    let rtti = pe_rtti(image, &decoder.readonly, &data_ranges);
                     objects.extend(rtti.objects);
                     rtti.truncated
                 } else { false };
                 if options.trace_path.is_some() {
-                    options.trace_classes = trace_classes(pe_rtti(&image, &decoder.readonly, &data_ranges).objects);
+                    options.trace_classes = trace_classes(pe_rtti(image, &decoder.readonly, &data_ranges).objects);
                 }
                 let exports = if indexing {
                     image.exports.iter().map(|export| ir_index::Export {
                         name: export.name.clone(), ordinal: Some(export.ordinal),
-                        entry: pe_entry(&image, export).map(Into::into),
+                        entry: pe_entry(image, export).map(Into::into),
                         forward: match &export.target { pe::ExportTarget::Forwarder(to) => Some(to.clone()), pe::ExportTarget::Address(_) => None },
                         summary: None,
                     }).collect()
                 } else { Vec::new() };
-                let import_refs = image.import_table.iter().map(|import| ImportRef {
+                let import_refs = image.import_table().iter().map(|import| ImportRef {
                     at: Address { context: LONG, pc: import.address }, library: Some(import.dll.clone()),
                     name: match &import.name { pe::ImportName::Name(name) => Some(name.clone()), pe::ImportName::Ordinal(_) => None },
                     ordinal: match import.name { pe::ImportName::Ordinal(n) => Some(u32::from(n)), pe::ImportName::Name(_) => None },
                 }).collect();
-                let ranges = image.decode_ranges();
-                let scopes = image.decode_scopes();
+                let scopes = loaded.executable().scopes();
                 let thunk = |stub| decoder.bound_thunk(None, stub);
                 run_loaded(out, options, Loaded {
-                    kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: image.index_placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
-                    decode_admission: super::DecodeAdmission { ranges: &ranges, scopes: &scopes, guard_dispatch: image.guard_dispatch,
+                    kind, image: Image { origin: &origin, digest: Some(&image.digest), placement: loaded.placement(), mappings: &mappings, readonly: &readonly, readonly_contract },
+                    decode_admission: super::DecodeAdmission { ranges, scopes, guard_dispatch: image.guard_dispatch,
                         numeric_readonly: numeric.as_deref(), executable: Some(executable),
                         initial_thunk: Some(ir_index::whole::InitialThunk(&thunk)) },
                     entry_coverage:false, // PE TLS and exception callbacks are not an exhaustive entry inventory.
@@ -473,13 +480,13 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
                 }, |root, at| decoder.decode(root, at, purpose))
             };
             if r.is_ok() && let Some(receipts) = receipts {
-                let loaded = crate::image_bytes::Image::Pe(image);
                 let session = crate::check::Session::load(receipts, &loaded, None, Some(&bytes), options.project.as_ref())
                     .map_err(|e| format!("receipt admission failed: {e}"))?;
                 session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
             }
             r
         }
+        ImageBytes::Gba { .. } | ImageBytes::N64(_) => unreachable!("x86 input"),
     }
 }
 

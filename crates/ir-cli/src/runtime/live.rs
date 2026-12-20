@@ -10,7 +10,8 @@ use ir_runtime::{IrEvalMachine, IrUnit, engines::{BoundaryKind, Comparison, Diff
 use object::{Object, ObjectSegment, ObjectSymbol};
 
 use super::{DiffArgs, DiffRun, DivergeRun, LiveImage, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CHASE_DEPTH, MAX_EVENTS, MAX_PROBES, MAX_SPANS, MAX_STACK_BYTES, MAX_STEPS, MAX_TIMEOUT_MS, ObserveArgs, ProbePlanOptions, bounded, process::{self, AdapterProcess}};
-use crate::{elf, eval_status, image_bytes::{ReadonlyPurpose, validate_selector}, inspect::executable::elf_symbol, target::BoundTarget};
+use ir_image::elf;
+use crate::{eval_status, image_bytes::validate_selector, inspect::executable::elf_symbol, target::BoundTarget};
 
 fn timeout(value: Option<u64>) -> Result<Duration, String> {
     bounded(value, 5000, MAX_TIMEOUT_MS, "timeout_ms").map(Duration::from_millis)
@@ -460,7 +461,7 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
         query.mem_spans.push(MemSpanQuery::Absolute(AddrSpan { start, len: end-start }));
     }
     let mut read_only_image = MemoryMap::default();
-    for (addr, bytes) in elf.readonly(ReadonlyPurpose::EvalNumeric) {
+    for (addr, bytes) in ir_image::LoadedExecutable::Elf(elf).numeric().into_spans() {
         read_only_image.insert(addr, bytes.to_vec(), false).map_err(runtime_error)?;
     }
     let sp = RegId(4);

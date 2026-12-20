@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use super::solve::report_queries;
 use super::*;
 
@@ -326,11 +327,11 @@ fn report_source(source: Source<'_>, subject: &Subject<'_, '_>) -> Result<(Value
     let Source::Bound { image, root, .. } = source else {
         return Ok((json!(crate::standalone::SOURCE), json!(subject.prepared.function().name), "ir"));
     };
-    let (kind, isa) = match image {
-        Image::Real { .. } => ("cartridge", "gba"),
-        Image::N64 { .. } => ("n64", "mips"),
-        Image::Elf(_) => ("elf", "x86"),
-        Image::Pe(_) => ("pe", "x86"),
+    let (kind, isa) = match image.bytes() {
+        ImageBytes::Gba { .. } => ("cartridge", "gba"),
+        ImageBytes::N64(_) => ("n64", "mips"),
+        ImageBytes::Elf(_) => ("elf", "x86"),
+        ImageBytes::Pe(_) => ("pe", "x86"),
     };
     let entry = match root.executable(image.abi())? {
         ElfRoot::Symbol(name) => json!(name),

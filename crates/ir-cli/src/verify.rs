@@ -200,7 +200,7 @@ fn execute(
                 }
                 Guest::StackElf { elf, entry } => {
                     let raw = load::read_elf(elf)?;
-                    let image = crate::elf::Executable::load(&raw, None)?;
+                    let image = ir_image::elf::Executable::load(&raw, None)?;
                     let contract = contract::read(contract, None, options.max_bytes, Some(&arch_common::abi::SYSV))?;
                     let at = stack_return::resolve_entry(&image, entry)?;
                     writeln!(out, "View: {layer}x86-64 SysV ELF64")?;

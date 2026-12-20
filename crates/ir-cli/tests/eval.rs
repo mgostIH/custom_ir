@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 #[path = "support/eval_elf.rs"]
 mod fixture;
-#[path = "support/pe_fixture.rs"]
+#[path = "../../ir-image/tests/support/pe_fixture.rs"]
 #[allow(dead_code, reason = "this integration test only needs the PE builder")]
 mod pe_fixture;
 

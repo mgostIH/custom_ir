@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 #[path = "support/eval_elf.rs"]
 #[allow(dead_code, reason = "these tests do not use an index")]
 mod fixture;
-#[path = "support/pe_fixture.rs"]
+#[path = "../../ir-image/tests/support/pe_fixture.rs"]
 #[allow(dead_code, reason = "this integration test only needs a rebased entry")]
 mod pe_fixture;
 

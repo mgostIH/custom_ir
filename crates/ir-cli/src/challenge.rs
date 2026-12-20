@@ -1,4 +1,5 @@
 //! Challenge observed register claims without making the observation a premise.
+use ir_image::ImageBytes;
 use std::{collections::BTreeMap, io::Write, path::Path, sync::Arc};
 
 use arch_common::{Abi, Lifter};
@@ -8,7 +9,7 @@ use ir_sat::check::{self as sat, BigInt, CheckOptions, Cmp, RegisterAtom, Scope,
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{check::{self, BoundImage, BoundOptions, Operand2, Outcome}, format::TextFormat, guest, image_bytes::{Image, value}};
+use crate::{check::{self, BoundImage, BoundOptions, Operand2, Outcome}, format::TextFormat, guest, image_bytes::value};
 
 pub(super) const USAGE: &str = "Usage: custom-ir challenge (--elf FILE | --pe FILE | --real [DIR] | --n64 PATH)\n\
   (--symbol NAME | --entry HEX) (--pc HEX --claim 'REG OP INTEGER' [--observed-value VALUE] [--source TEXT]\n\
@@ -365,8 +366,8 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: crate::check::BoundRoot<
     let required = request.require_reachable || settings.require_reachable;
     let flat = !settings.private_stack;
     image.with_subject(target, settings, true, |subject, arch, budget| {
-        let mips = matches!(image.image, Image::N64 { .. });
-        let gba = matches!(image.image, Image::Real { .. });
+        let mips = matches!(image.image.bytes(), ImageBytes::N64(_));
+        let gba = matches!(image.image.bytes(), ImageBytes::Gba { .. });
         let entry = subject.entry.ok_or("challenge requires a machine function entry")?;
         let Selected { payload, pc, claims } = select(&request.observation, evidence, entry, image.abi())?;
         let mut data = json!({"schema":"custom-ir-challenge-v1", "target":subject.label, "entry":entry,

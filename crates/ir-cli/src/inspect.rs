@@ -28,7 +28,8 @@ pub(crate) mod smt_prune;
 pub mod target;
 
 use crate::format::Format;
-use crate::image_bytes::{LoadedExecutable, RealPath};
+use crate::image_bytes::RealPath;
+use ir_image::LoadedExecutable;
 use options::{Options, Source, USAGE, View};
 use arch_common::MachineTarget;
 

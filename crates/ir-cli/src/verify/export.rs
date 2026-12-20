@@ -130,7 +130,7 @@ pub fn gba_program(cart: &ExecutableRom<'_, '_>, at: Address, budget: usize) -> 
 
 /// Resolve an x86-64 SysV ELF64 proof subject from the immutable binary map.
 pub fn x86_program(
-    image: &crate::elf::Executable,
+    image: &ir_image::elf::Executable,
     raw: &[u8],
     at: Address,
     budget: usize,
@@ -156,7 +156,7 @@ pub fn x86_program(
     let map_end = map_start
         .checked_add(entry_mapping.len)
         .ok_or_else(|| Refusal::Invalid("executable mapping overflows address space".into()))?;
-    let lifter = crate::elf::analysis_lifter(false);
+    let lifter = ir_image::elf::analysis_lifter(false);
     let mut allowed: Vec<(Address, u64)> = vec![(at, len)];
     let sites = windows(at, budget, Width::B64, |addr| {
         if let Some(&(scope, _)) = allowed.iter().find(|&&(base, ext_len)| {
@@ -236,7 +236,7 @@ pub fn x86_program(
 }
 
 pub(super) fn prepare_x86(
-    image: &crate::elf::Executable,
+    image: &ir_image::elf::Executable,
     raw: &[u8],
     entry: Address,
     dir: Option<&Path>,

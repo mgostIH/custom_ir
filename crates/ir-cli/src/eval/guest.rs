@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use super::*;
 
 pub(crate) struct Guest<'a, 'e> {
@@ -9,14 +10,14 @@ pub(crate) struct Guest<'a, 'e> {
 
 impl<'a, 'e> Guest<'a, 'e> {
     pub(crate) fn new(image: &'a Image, elf: Option<&'e gba_image::Elf<'e>>) -> Result<Self, String> {
-        let (lifter, abi): (&dyn Lifter, _) = match image {
-            Image::Pe(_) => (&arch_x86::X86, &arch_common::abi::WIN64),
-            Image::Elf(_) => (&arch_x86::X86, &arch_common::abi::SYSV),
-            Image::Real { .. } => (&arch_gba::Gba, &arch_common::abi::AAPCS),
-            Image::N64 { .. } => (&arch_mips::Vr4300, &arch_common::abi::O32),
+        let (lifter, abi): (&dyn Lifter, _) = match image.bytes() {
+            ImageBytes::Pe(_) => (&arch_x86::X86, &arch_common::abi::WIN64),
+            ImageBytes::Elf(_) => (&arch_x86::X86, &arch_common::abi::SYSV),
+            ImageBytes::Gba { .. } => (&arch_gba::Gba, &arch_common::abi::AAPCS),
+            ImageBytes::N64(_) => (&arch_mips::Vr4300, &arch_common::abi::O32),
         };
-        let cartridge = match (image, elf) {
-            (Image::Real { bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
+        let cartridge = match (image.bytes(), elf) {
+            (ImageBytes::Gba { rom: bytes, .. }, Some(elf)) => Some(gba_image::ExecutableRom::new(elf, bytes)?),
             _ => None,
         };
         Ok(Self { image, cartridge, lifter, abi })
@@ -42,17 +43,17 @@ impl<'a, 'e> Guest<'a, 'e> {
     // Only the ARM interworking tag is decoded separately from the PC.
     pub(super) fn captured_pc(&self, raw: u64) -> Result<Address, String> {
         let at = self.code_pc(raw, None)?;
-        if !matches!(self.image, Image::Real { .. }) && at.pc != raw {
+        if !matches!(self.image.bytes(), ImageBytes::Gba { .. }) && at.pc != raw {
             return Err(format!("non-canonical captured instruction address {raw:#x}"));
         }
         Ok(at)
     }
 
     pub(crate) fn symbol(&self, text: &str) -> Result<Address, String> {
-        match self.image {
-            Image::Elf(image) => executable::elf_symbol(image, text),
-            Image::Pe(image) => executable::pe_symbol(image, text),
-            Image::Real { .. } => {
+        match self.image.bytes() {
+            ImageBytes::Elf(image) => executable::elf_symbol(image, text),
+            ImageBytes::Pe(image) => executable::pe_symbol(image, text),
+            ImageBytes::Gba { .. } => {
                 let rom =
                     self.cartridge.as_ref().ok_or("cartridge symbols require a matched image directory or index")?;
                 let selected = rom.select(&[text.to_owned()], &[], None)?;
@@ -61,7 +62,7 @@ impl<'a, 'e> Guest<'a, 'e> {
                 };
                 Ok(entry)
             }
-            Image::N64 { .. } => Err(format!("symbol {text:?} needs a matching index")),
+            ImageBytes::N64(_) => Err(format!("symbol {text:?} needs a matching index")),
         }
     }
 
@@ -175,12 +176,12 @@ impl<'a, 'e> Guest<'a, 'e> {
         symbols: &[(&'b str, Address)],
     ) -> BTreeMap<Address, BTreeSet<&'b str>> {
         let symbols = symbols.iter().copied();
-        match self.image {
-            Image::Pe(image) => executable::symbol_matches(query, coord, symbols.chain(executable::pe_symbols(image))),
-            Image::Elf(image) => {
+        match self.image.bytes() {
+            ImageBytes::Pe(image) => executable::symbol_matches(query, coord, symbols.chain(executable::pe_symbols(image))),
+            ImageBytes::Elf(image) => {
                 executable::symbol_matches(query, coord, symbols.chain(executable::elf_symbols(image)))
             }
-            Image::Real { .. } | Image::N64 { .. } => executable::symbol_matches(
+            ImageBytes::Gba { .. } | ImageBytes::N64(_) => executable::symbol_matches(
                 query,
                 coord,
                 symbols.chain(self.cartridge.iter().flat_map(|c| c.executable_symbols())),
@@ -193,7 +194,7 @@ impl<'a, 'e> Guest<'a, 'e> {
         (pc, context): (u64, Option<u32>),
         index: Option<&mut WorkspaceSession>,
     ) -> Result<Address, String> {
-        if context.is_none() && matches!(self.image, Image::Real { .. }) {
+        if context.is_none() && matches!(self.image.bytes(), ImageBytes::Gba { .. }) {
             ir_index::GuestSite::resolve(self.abi, ir_index::overlay::PcSelector { pc, context })?;
             if let Some(cartridge) = &self.cartridge {
                 let selected = cartridge.select(&[], &[pc], None)?;
@@ -213,7 +214,7 @@ impl<'a, 'e> Guest<'a, 'e> {
     }
 
     pub(super) fn x86(&self) -> bool {
-        matches!(self.image, Image::Elf(_) | Image::Pe(_))
+        matches!(self.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))
     }
 
     pub(crate) fn decode(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
@@ -227,28 +228,13 @@ impl<'a, 'e> Guest<'a, 'e> {
     }
 
     pub(crate) fn decode_machine(&self, root: Address, at: Address) -> Result<Option<Lifted>, String> {
-        match self.image {
-            Image::Pe(image) => image.decode_scoped(root, at, self.lifter),
-            Image::Elf(image) => executable::elf_decode(image, root, at, self.lifter),
-            Image::N64 { image, .. } => image.decode(at, None),
-            Image::Real { bytes, .. } => {
-                if let Some(rom) = &self.cartridge {
-                    return rom.decode(at, self.lifter);
-                }
-                let Some(offset) = at.pc.checked_sub(gba_image::ROM).and_then(|off| usize::try_from(off).ok()) else {
-                    return Ok(None);
-                };
-                let end = if at.pc < gba_image::OVERLAY_START && at.context == arch_common::registers::gba::ARM {
-                    bytes.len().min(gba_image::OVERLAY_START as usize - gba_image::ROM as usize)
-                } else if at.pc >= gba_image::HEADER_END {
-                    bytes.len()
-                } else {
-                    return Ok(None);
-                };
-                let Some(window) = bytes.get(offset..end).filter(|bytes| !bytes.is_empty()) else {
-                    return Ok(None);
-                };
-                self.lifter.lift(Window { address: at, bytes: window }).map(Some)
+        match self.image.bytes() {
+            ImageBytes::Pe(image) => image.decode_scoped(root, at, self.lifter),
+            ImageBytes::Elf(image) => executable::elf_decode(image, root, at, self.lifter),
+            ImageBytes::N64(image) => image.decode(at, None),
+            ImageBytes::Gba { .. } => {
+                let Ok(pc) = self.image.target().pc(at.context, at.pc) else { return Ok(None) };
+                self.image.decode(pc).map_err(|error| error.to_string())
             }
         }
     }
@@ -279,7 +265,7 @@ impl<'a, 'e> Guest<'a, 'e> {
             encode_return_pointer,
             pc_reg: self.abi.program_counter,
             stack_home_size: self.abi.call_stack_home,
-            has_delay_slots: matches!(self.image, Image::N64 { .. }),
+            has_delay_slots: matches!(self.image.bytes(), ImageBytes::N64(_)),
             max_steps,
             assume_default_mxcsr: assume_mxcsr,
             mxcsr_reg: self.x86().then_some(arch_common::registers::x86::MXCSR),
@@ -292,28 +278,27 @@ impl<'a, 'e> Guest<'a, 'e> {
             .filter_map(|&id| self.lifter.register(id).map(|reg| (id, reg.width)))
             .collect();
         config.result_regs = self.abi.all_result_registers().collect();
-        config.register_name = Some(match self.image {
-            Image::Pe(_) | Image::Elf(_) => |id| arch_x86::X86.register(id).map(|r| r.name),
-            Image::Real { .. } => |id| arch_gba::Gba.register(id).map(|r| r.name),
-            Image::N64 { .. } => |id| arch_mips::Vr4300.register(id).map(|r| r.name),
+        config.register_name = Some(match self.image.bytes() {
+            ImageBytes::Pe(_) | ImageBytes::Elf(_) => |id| arch_x86::X86.register(id).map(|r| r.name),
+            ImageBytes::Gba { .. } => |id| arch_gba::Gba.register(id).map(|r| r.name),
+            ImageBytes::N64(_) => |id| arch_mips::Vr4300.register(id).map(|r| r.name),
         });
         let widths = eval_lift::token_widths(self.abi, self.lifter);
         config.replay = Some(status::layout(self.x86(), &widths));
-        let (immutable, initial) = match self.image {
-            Image::Pe(image) => {
+        let (immutable, initial) = match self.image.bytes() {
+            ImageBytes::Pe(image) => {
                 (concrete_readonly(self.image), if initial_data { image.initial_data_spans() } else { Vec::new() })
             }
-            Image::Elf(image) => {
+            ImageBytes::Elf(image) => {
                 (concrete_readonly(self.image), if initial_data { image.initial_data_spans() } else { Vec::new() })
             }
-            Image::Real { .. } => (concrete_readonly(self.image), Vec::new()),
-            Image::N64 { image, .. } => {
+            ImageBytes::Gba { .. } => (concrete_readonly(self.image), Vec::new()),
+            ImageBytes::N64(image) => {
                 if initial_data {
                     // This entire boot span is decodable. Writes would invalidate
                     // the image-backed instruction fetch and cached lifts.
                     let range = image.kernel_range();
-                    let start = crate::n64::image::BOOT_START;
-                    let bytes = &image.normalized[start..start + (range.end - range.start) as usize];
+                    let bytes = image.payload();
                     config.regions.push(MemoryRegion {
                         start: range.start,
                         bytes: bytes.to_vec(),
@@ -339,7 +324,7 @@ impl<'a, 'e> Guest<'a, 'e> {
         let mut result = declared_verdict(verdict);
         if can_opt_in
             && let Verdict::UnmappedRead { addr, size, .. } = verdict
-            && let Image::Elf(image) = self.image
+            && let ImageBytes::Elf(image) = self.image.bytes()
             && image.has_initial_data(*addr, *size)
         {
             result["detail"] = json!(

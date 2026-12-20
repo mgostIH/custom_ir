@@ -1,4 +1,5 @@
 //! Arithmetic proof scheduling and machine division evidence.
+use ir_image::ImageBytes;
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}};
 
 use arch_common::{Abi, Annotations, Lifted, MachineAnnotation};
@@ -11,7 +12,7 @@ use ir_index::{CallerRanges, NumericRejection, WorkspaceSession};
 use ir_sat::{check::{Cmp, Rhs, Scope, Verdict}, path::{Limits, SolverBudget}, prune};
 use serde::Serialize;
 
-use crate::{check::{self, BoundImage, BoundOptions}, image_bytes::Image};
+use crate::check::{self, BoundImage, BoundOptions};
 use super::AuditRequest;
 
 #[derive(Serialize)]
@@ -217,10 +218,10 @@ pub(super) fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_
     let mut discovery = policy.per_site;
     if request.divisions_only { discovery.max_calls = 0; }
     let faults = if request.include_trap_guards { Faults::None } else {
-        match image.image {
-            Image::N64 { .. } => Faults::Mips,
-            Image::Elf(_) | Image::Pe(_) => Faults::X86,
-            Image::Real { .. } => Faults::None,
+        match image.image.bytes() {
+            ImageBytes::N64(_) => Faults::Mips,
+            ImageBytes::Elf(_) | ImageBytes::Pe(_) => Faults::X86,
+            ImageBytes::Gba { .. } => Faults::None,
         }
     };
     for f in functions {
@@ -229,7 +230,7 @@ pub(super) fn branches(session: &mut WorkspaceSession, image: &BoundImage<'_, '_
         if f.declared_here || f.failure.is_some() || f.local_unresolved || f.unmodeled_here || f.effects.unknown_call
             || f.calls.iter().any(|c| c.kind == ir_index::EdgeKind::DirectExternal || c.kind == ir_index::EdgeKind::Direct
                 && (request.divisions_only || numeric.and_then(|token| token.returns(by_entry.get(&c.target)?)).is_none()))
-            || matches!(&image.image, Image::Elf(elf) if elf.linkage_stub(f.entry.1)) {
+            || matches!(image.image.bytes(), ImageBytes::Elf(elf) if elf.linkage_stub(f.entry.1)) {
             report.prefiltered += 1;
             if !selected.is_empty() {
                 report.skipped_count += 1;

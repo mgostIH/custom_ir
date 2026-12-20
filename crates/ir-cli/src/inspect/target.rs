@@ -26,11 +26,4 @@ pub(super) fn fixture_origin(target: MachineTarget) -> &'static str {
     }
 }
 
-pub fn hex_digest(digest: [u8; 20]) -> String {
-    let mut repr = String::with_capacity(40);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(repr, "{byte:02x}");
-    }
-    repr
-}
+pub use ir_image::hex_digest;

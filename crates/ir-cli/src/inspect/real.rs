@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use arch_common::{Lifted, Lifter, Window, image_sha1};
+use arch_common::{Lifted, Lifter, Window};
 use arch_common::abi::AAPCS;
 use arch_common::registers::gba::{ARM, THUMB};
 use arch_gba::assume_aligned_loads;
@@ -21,7 +21,7 @@ use object::{
     Object, ObjectSection, ObjectSymbol, SectionIndex, SectionKind, elf::STT_FUNC,
 };
 
-use super::{Inspection, options::Options, target::hex_digest};
+use super::{Inspection, options::Options};
 
 pub(super) const QUERY_LABEL: &str = "GBA cartridge ELF";
 pub(super) const QUERY_ORIGIN: &str = "GBA cartridge ROM; reachable code restricted to allocated executable ELF sections and ARM/Thumb mappings; data mappings and cartridge header not executable; readonly bytes cross-checked with ELF, excluding first 0x100 cartridge bytes";
@@ -75,11 +75,13 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
         return Err(format!("missing GBA cartridge ELF or ROM in {}", dir.display()));
     };
-    let elf = parse_elf(&elf_bytes)?;
-    let cartridge = ExecutableRom::new(&elf, &rom)?;
-    let catalog = cartridge.function_catalog();
-    let digest = hex_digest(image_sha1(&rom));
-    let callee_index = super::load_index(options, MachineTarget::GBA, Some(&digest))?;
+    let loaded = crate::image_bytes::Image::cartridge(dir.into(), rom, elf_bytes)?;
+    let ir_image::ImageBytes::Gba { rom, symbols: Some(elf_bytes) } = loaded.bytes() else { unreachable!() };
+    let elf = parse_elf(elf_bytes)?;
+    let cartridge = ExecutableRom::new(&elf, rom)?;
+    let catalog = loaded.symbols().functions();
+    let digest = loaded.digest();
+    let callee_index = super::load_index(options, MachineTarget::GBA, Some(digest))?;
     {
         let project_entries = options.project.as_ref().filter(|_| options.export_ir.is_none()
             && !(options.directional_or_specialized() && (!options.entries.is_empty() || !options.symbols.is_empty())))
@@ -121,7 +123,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
                 let s = selection.as_ref().ok_or("no ELF entries selected")?;
                 s.roots.iter().map(|&at|(at, s.names.get(&at).cloned().unwrap_or_default())).collect()
             } else {catalog_names.clone()};
-            let image = Image {origin:"GBA cartridge ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(&digest),mappings:&mappings,readonly:cartridge.readonly(),
+            let image = Image {origin:"GBA cartridge ELF typed executable ROM symbols and ARM/Thumb mapping symbols; symbol extents when nonzero; readonly ELF/ROM agreement excludes cartridge header and GPIO",digest:Some(digest),mappings:&mappings,readonly:cartridge.readonly(),
                 readonly_contract: Default::default(), placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM }};
             let mut data_ranges: Vec<_> = elf.sections().filter_map(|s| {
                 let start = s.address();
@@ -136,7 +138,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
                 if let Some(last) = spans.last_mut().filter(|last| start <= last.1) { last.1 = last.1.max(end); }
                 else { spans.push((start, end)); }
             }
-            let map = cartridge_map(&cartridge, &catalog, true)?;
+            let map = cartridge_map(&cartridge, catalog, true)?;
             return super::index::build(out,options,super::index::Input {target:MachineTarget::GBA,abi:&AAPCS,
                 verified_entry: &|at| catalog.contains_key(&at),
                 entry_coverage:false,
@@ -146,15 +148,15 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
         }
         let selection = selection.ok_or("no ELF entries selected; use --symbol NAME or --entry ADDR")?;
         let scoped = callee_index.is_some() && super::executable::compact_pseudo(options);
-        let map = cartridge_map(&cartridge, &catalog, scoped)?;
-        let fn_scopes = cartridge_scopes(&catalog);
+        let map = cartridge_map(&cartridge, catalog, scoped)?;
+        let fn_scopes = cartridge_scopes(catalog);
         let same_function = |entry: Address, target: Address| super::scopes_contain(&fn_scopes, entry, target);
         let r = super::inspect_static(out, options, Inspection {
             label: QUERY_LABEL, target: MachineTarget::GBA, abi: &AAPCS, names: &selection.names, roots: &selection.roots,
             image: Image {
                 origin: QUERY_ORIGIN,
                 readonly_contract: Default::default(),
-                digest: Some(&digest), mappings: &mappings, readonly: cartridge.readonly(),
+                digest: Some(digest), mappings: &mappings, readonly: cartridge.readonly(),
                 placement: ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM },
             },
             decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: map.scopes(), ..Default::default() }),
@@ -167,13 +169,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
             resources: None,
         }, |root, at| map.decode_scoped(root, at, lifter), true, options.assume_aligned_loads);
         if r.is_ok() && let Some(receipts) = receipts {
-            let image = crate::image_bytes::Image::Real {
-                digest: digest.clone(),
-                bytes: rom.clone(),
-                elf: Some(elf_bytes.clone()),
-                path: dir.to_path_buf(),
-            };
-            let session = crate::check::Session::load(receipts, &image, Some(&cartridge), None, options.project.as_ref())
+            let session = crate::check::Session::load(receipts, &loaded, Some(&cartridge), None, options.project.as_ref())
                 .map_err(|e| format!("receipt admission failed: {e}"))?;
             session.write_pseudo_notes(out).map_err(|e| e.to_string())?;
         }

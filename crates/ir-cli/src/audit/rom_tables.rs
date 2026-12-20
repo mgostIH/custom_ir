@@ -81,6 +81,14 @@ pub(super) fn scan(
     let selected = selectors.iter().map(|s| session.select_entry(s, None)).collect::<Result<BTreeSet<_>, _>>()?;
     let index = session.report_snapshot()?;
     let verified = image.image.audit_boot_ranges(&index.header)?;
+    let verified_boot = match index.header.semantic_contract.admission.readonly_sha256 {
+        Some(expected) => image.image.verify_boot_ranges(
+            &index.header.semantic_contract.boot_rodata,
+            expected,
+            |spans| ir_index::ImageAdmission::from_ranges(image.image.executable().ranges(), spans).readonly_sha256,
+        )?,
+        None => None,
+    };
     let admission = image.audit_admission(index, verified.as_ref());
     let boot = &index.header.semantic_contract.boot_rodata;
     let candidates = rom_table_candidates(index, &selected, admission.token());
@@ -95,7 +103,7 @@ pub(super) fn scan(
             },
             None => c.table_base,
         };
-        if image.image.read_readonly_word(first_probe, ptr_bytes, c.big_endian, boot).is_none() {
+        if image.image.read_readonly_word(first_probe, ptr_bytes, c.big_endian, verified_boot.as_ref()).is_none() {
             continue;
         }
         if c.caller_bound.is_some() {
@@ -115,7 +123,7 @@ pub(super) fn scan(
                 return Ok(report);
             }
             let Some(entry_addr) = idx.checked_mul(c.stride).and_then(|off| c.table_base.checked_add(off)) else { break; };
-            let Some(raw_word) = image.image.read_readonly_word(entry_addr, ptr_bytes, c.big_endian, boot) else { break; };
+            let Some(raw_word) = image.image.read_readonly_word(entry_addr, ptr_bytes, c.big_endian, verified_boot.as_ref()) else { break; };
             report.entries_checked += 1;
             let Some(decoded) = image.image.decode_code_target(raw_word, c.ptr_bits, c.site_pc, c.function.0) else { continue; };
             if boot.get(boot.partition_point(|&(_, end)| end <= decoded.pc)).is_some_and(|&(start, _)| start <= decoded.pc) {

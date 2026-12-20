@@ -1,16 +1,16 @@
 use arch_common::MachineTarget;
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::Path};
 
-use arch_common::{Lifted, Lifter, Window, image_sha1};
+use arch_common::{Lifted, Lifter, Window};
 use arch_common::abi::AAPCS;
 use arch_common::registers::gba::{ARM, THUMB};
 use arch_gba::{Gba, assume_aligned_loads};
-use gba_image::{FOLDABLE_START, HEADER_END, OVERLAY_START, ROM, ROM_END, entry_address};
+use gba_image::{ROM, entry_address};
 use ir_report::{dossier::Image, dossier::ImageMapping};
 use ir_analysis::frame::FrameContract;
 use ir_core::{ast::ContextId, provenance::Address};
 
-use super::{Inspection, options::Options, target::hex_digest};
+use super::{Inspection, options::Options};
 
 pub(super) const ORIGIN: &str = "raw cartridge at 0x08000000; explicit roots and direct exits, or project-declared code; no ELF or reliable inferred code/data map; unconfirmed indirect targets and the cartridge header are not decoded; first 0x100 bytes are not folded";
 
@@ -41,30 +41,11 @@ impl<'a> Decoder<'a> {
 
 impl Decoder<'_> {
     pub(super) fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
-        use ir_analysis::project::CodeRange;
-        let mut code = Vec::new();
-        let end = ROM + self.bytes.len() as u64;
-        if self.mode.is_none_or(|mode| mode == ARM) && end >= OVERLAY_START {
-            code.push(CodeRange { context: ARM.0, start: ROM, end: OVERLAY_START });
-        }
-        code.extend([ARM, THUMB].into_iter().filter(|&context| end > HEADER_END && self.mode.is_none_or(|mode| context == mode))
-            .map(|context| CodeRange { context: context.0, start: HEADER_END, end }));
-        code
+        ir_image::raw_cartridge_ranges(self.bytes.len(), self.mode)
     }
 
     fn window(&self, address: Address) -> Option<Window<'_>> {
-        let width = if address.context == THUMB { 2 } else { 4 };
-        if !matches!(address.context, ARM | THUMB) || self.mode.is_some_and(|mode| mode != address.context)
-            || !address.pc.is_multiple_of(width) { return None; }
-        let offset = usize::try_from(address.pc.checked_sub(ROM)?).ok()?;
-        let bytes = if address.pc == ROM && address.context == ARM {
-            self.bytes.get(..(OVERLAY_START - ROM) as usize)?
-        } else if address.pc >= HEADER_END {
-            self.bytes.get(offset..)?
-        } else {
-            return None;
-        };
-        (bytes.len() >= width as usize).then_some(Window { address, bytes })
+        ir_image::raw_cartridge_window(self.bytes, address, self.mode)
     }
 
     pub(super) fn decode(&mut self, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
@@ -90,11 +71,10 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let started=std::time::Instant::now();
     let mode=options.mode;
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() as u64 > ROM_END - ROM {
-        return Err("ROM exceeds the primary Game Pak window".into());
-    }
-    let digest = hex_digest(image_sha1(&bytes));
-    let mut decoder = Decoder { bytes: &bytes, mode, admitted: BTreeSet::new(), project:options.project.as_ref() };
+    let admitted = ir_image::admit_cartridge(bytes, None, Default::default(), ir_image::AdmissionPolicy::AllowRawCartridge)
+        .map_err(|error| error.to_string())?;
+    let ir_image::ImageBytes::Gba { rom: bytes, .. } = admitted.bytes() else { unreachable!() };
+    let mut decoder = Decoder { bytes, mode, admitted: BTreeSet::new(), project:options.project.as_ref() };
     let mut names = BTreeMap::new();
     let mut roots = Vec::new();
     let selected = options.directional_or_specialized() && (!options.entries.is_empty() || !options.symbols.is_empty());
@@ -130,10 +110,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
         }
     }
     if roots.is_empty() { return Err("raw ROM requires an explicit entry or project code entry".into()); }
-    let mut readonly = Vec::new();
-    if let Some(data) = bytes.get((FOLDABLE_START - ROM) as usize..).filter(|data| !data.is_empty()) {
-        readonly.push((FOLDABLE_START, data));
-    }
+    let readonly = admitted.static_dispatch();
     let mappings:Vec<_>=[ARM,THUMB].into_iter().filter(|&ctx|mode.is_none_or(|m|m==ctx)).map(|context|
         ImageMapping { guest: Address { context, pc: ROM }, file_offset: 0, len: bytes.len() as u64 }).collect();
     let code = decoder.decode_ranges();
@@ -143,7 +120,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let image=Image {
         origin: ORIGIN,
         readonly_contract: Default::default(),
-        digest:Some(&digest),mappings:&mappings,readonly:&readonly,
+        digest:Some(admitted.digest()),mappings:&mappings,readonly:readonly.spans(),
         placement: ir_index::ImagePlacement::Cartridge { load_base: ROM },
     };
     if options.index.index_out.is_some() {

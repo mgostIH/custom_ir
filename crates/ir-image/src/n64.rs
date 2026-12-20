@@ -7,7 +7,7 @@ use std::{fmt, ops::Range, path::Path};
 const HEADER_LEN: usize = 0x40;
 pub const BOOT_START: usize = 0x1000;
 const BOOT_LIMIT: usize = BOOT_START + 0x10_0000;
-const MAX_ROM_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ROM_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ByteOrder {
@@ -51,13 +51,14 @@ fn sign_extend(word: u32) -> u64 {
 }
 
 impl Image {
-    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+    pub fn read(path: &Path) -> Result<Self, String> {
         let bytes = ir_core::io::read_file(path, MAX_ROM_BYTES)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         Self::parse(bytes)
     }
 
     pub fn parse(mut bytes: Vec<u8>) -> Result<Self, String> {
+        if bytes.len() > MAX_ROM_BYTES { return Err("N64 ROM exceeds 64 MiB".into()); }
         if bytes.len() < HEADER_LEN {
             return Err("truncated N64 ROM header".into());
         }
@@ -129,6 +130,19 @@ impl Image {
         self.kernel.clone()
     }
 
+    /// Initial boot RAM only. No IPL3 or unmapped ROM tail is addressable.
+    pub fn payload(&self) -> &[u8] {
+        &self.normalized[BOOT_START..BOOT_START + (self.kernel.end - self.kernel.start) as usize]
+    }
+
+    pub fn payload_slice(&self, range: Range<u64>) -> Option<&[u8]> {
+        if range.start < self.kernel.start || range.start >= range.end || range.end > self.kernel.end {
+            return None;
+        }
+        let offset = (range.start - self.kernel.start) as usize;
+        Some(&self.payload()[offset..offset + (range.end - range.start) as usize])
+    }
+
     pub const fn profile(&self) -> TargetProfile { TargetProfile::mips_o32_n64() }
 
     pub fn placement(&self) -> ImagePlacement {
@@ -147,7 +161,7 @@ impl Image {
         self.decode_with_contract(address, ceiling, false)
     }
 
-    pub(super) fn decode_with_contract(&self, address: Address, ceiling: Option<u64>, aligned: bool) -> Result<Option<Lifted>, String> {
+    pub fn decode_with_contract(&self, address: Address, ceiling: Option<u64>, aligned: bool) -> Result<Option<Lifted>, String> {
         let Some(start) = (address.context == MIPS).then(|| self.file_offset_of(StaticVa(address.pc))).flatten() else {
             return Ok(None);
         };

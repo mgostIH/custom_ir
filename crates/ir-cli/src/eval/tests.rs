@@ -92,7 +92,7 @@ fn evaluated_utf16_does_not_relabel_analyst_comments() {
 
 #[test]
 fn runtime_and_caller_analysis_share_the_lift_cap() -> Result<(), String> {
-    let image = Image::Real { bytes: Vec::new(), digest: String::new(), elf: None, path: Default::default() };
+    let image = Image::admit(std::path::Path::new("rom"), ir_image::ImageSource::Gba { rom: &[0], symbols: None }, None)?;
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver::new(&guest, &[]);
     let at = |i| Address { context: arch_common::registers::gba::ARM, pc: gba_image::ROM + 4 * i };
@@ -114,7 +114,7 @@ fn thumb_native_call_covers_both_instruction_halfwords() -> Result<(), String> {
     bytes.extend(
         [0xb510u16, 0x202a, 0xf000, 0xf803, 0xbc06, 0x4710, 0x46c0, 0x4770].into_iter().flat_map(u16::to_le_bytes),
     );
-    let image = Image::Real { bytes, digest: String::new(), elf: None, path: Default::default() };
+    let image = Image::admit(std::path::Path::new("rom"), ir_image::ImageSource::Gba { rom: &bytes, symbols: None }, None)?;
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver::new(&guest, &[]);
     let entry = Address { context: arch_common::registers::gba::THUMB, pc: gba_image::HEADER_END };
@@ -132,7 +132,7 @@ fn gba_literal_pool_argument_is_verified_from_rom() -> Result<(), String> {
         [0xb510u16, 0x4803, 0xf000, 0xf803, 0xbc06, 0x4710, 0x46c0, 0x4770].into_iter().flat_map(u16::to_le_bytes),
     );
     bytes.extend(0x1234_5678u32.to_le_bytes());
-    let image = Image::Real { bytes, digest: String::new(), elf: None, path: Default::default() };
+    let image = Image::admit(std::path::Path::new("rom"), ir_image::ImageSource::Gba { rom: &bytes, symbols: None }, None)?;
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver::new(&guest, &[]);
     let entry = Address { context: arch_common::registers::gba::THUMB, pc: gba_image::FOLDABLE_START };
@@ -169,7 +169,7 @@ fn predecessor_lifts_stop_at_the_definition_and_preserve_execution_budget() -> R
     code.resize(0x60 / 2, 0x46c0);
     code.resize(0x76 / 2, 0x4770);
     bytes.extend(code.into_iter().flat_map(u16::to_le_bytes));
-    let image = Image::Real { bytes, digest: String::new(), elf: None, path: Default::default() };
+    let image = Image::admit(std::path::Path::new("rom"), ir_image::ImageSource::Gba { rom: &bytes, symbols: None }, None)?;
     let guest = Guest::new(&image, None)?;
     let mut resolver = Resolver::new(&guest, &[]);
     let at = |offset| Address { context: arch_common::registers::gba::THUMB, pc: gba_image::FOLDABLE_START + offset };

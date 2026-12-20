@@ -392,7 +392,7 @@ pub(super) fn import(bytes: &[u8], overlay: &mut Overlay, explicit_base: Option<
     let pie = object.kind() == object::ObjectKind::Dynamic;
     if explicit_base.is_some() && !pie { return Err("--base requires a position-independent ELF".into()); }
     let base = explicit_base.unwrap_or_else(|| if pie && object.architecture() == object::Architecture::X86_64 {
-        crate::elf::DEFAULT_PIE_BASE
+        ir_image::elf::DEFAULT_PIE_BASE
     } else { 0 });
     if !base.is_multiple_of(4096) || object.architecture() == object::Architecture::X86_64 && !arch_common::registers::x86::canonical(base) {
         return Err("DWARF load base is not a canonical page address".into());

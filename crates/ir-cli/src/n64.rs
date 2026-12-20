@@ -22,7 +22,7 @@ use crate::inspect::{options::View, slice_view, specialize_view};
 
 pub mod dossier;
 pub mod fixture;
-pub mod image;
+use ir_image::n64 as image;
 pub(crate) mod learning;
 mod report;
 
@@ -211,14 +211,11 @@ fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) 
         return Ok(None);
     };
     let rom = rom.ok_or("immutable-boot-ranges requires a boot ROM")?;
-    let span = rom.kernel_range();
     let mut admitted = Vec::new();
     for r in project.manifest.memory.iter().filter(|r| r.kind == ir_analysis::project::MemoryKind::Immutable) {
-        if r.start < span.start || r.end > span.end {
-            return Err(format!("immutable range [{:#x}, {:#x}) outside mapped boot payload", r.start, r.end));
-        }
-        let start = image::BOOT_START + (r.start - span.start) as usize;
-        admitted.push((r.start, &rom.normalized[start..start + (r.end - r.start) as usize]));
+        let bytes = rom.payload_slice(r.start..r.end)
+            .ok_or_else(|| format!("immutable range [{:#x}, {:#x}) outside mapped boot payload", r.start, r.end))?;
+        admitted.push((r.start, bytes));
     }
     if admitted.is_empty() { return Err("immutable-boot-ranges needs at least one immutable memory range".into()); }
     Ok(Some(admitted))
@@ -717,8 +714,7 @@ pub fn run(
         }
         Boot::Rom(rom) => {
             let span = rom.kernel_range();
-            let len = (span.end - span.start) as usize;
-            fixture_readonly = [(span.start, &rom.normalized[image::BOOT_START..image::BOOT_START + len])];
+            fixture_readonly = [(span.start, rom.payload())];
             rom_code = [CodeRange { context: MIPS.0, start: span.start, end: span.end }];
             (Some(rom), ImageMapping {
                 guest: rom.entry, file_offset: image::BOOT_START as u64, len: span.end - span.start,
@@ -778,11 +774,9 @@ pub fn run(
         let mut last = span.start;
         let mut selected = Vec::with_capacity(rodata.len());
         for (lo, hi) in rodata {
-            if lo < last || lo >= hi || hi > span.end {
-                return Err("immutable boot rodata must be nonempty disjoint ranges inside the mapped payload".into());
-            }
-            let start = image::BOOT_START + (lo - span.start) as usize;
-            selected.push((lo, &rom.normalized[start..start + (hi - lo) as usize]));
+            let bytes = rom.payload_slice(lo..hi).filter(|_| lo >= last)
+                .ok_or("immutable boot rodata must be nonempty disjoint ranges inside the mapped payload")?;
+            selected.push((lo, bytes));
             last = hi;
         }
         subranges = Some(selected);

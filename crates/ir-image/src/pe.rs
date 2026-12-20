@@ -16,7 +16,7 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::Mutex};
 
 use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, Lifter, RuntimeVa, StaticVa, TargetProfile, Window, image_sha1};
 use arch_common::registers::x86::LONG;
-use crate::image_bytes::ReadonlyPurpose;
+use crate::ReadonlyPurpose;
 use ir_core::provenance::Address;
 
 use ir_analysis::pe::{self as geometry, EXECUTE, PAGE, WRITE, canonical_span, insert_slot, u16_at, u32_at, u64_at};
@@ -133,11 +133,12 @@ impl DecodedCode {
 pub struct Executable {
     pub digest: String,
     pub base: u64,
+    pub preferred: u64,
     pub entry: Option<Address>,
-    pub functions: BTreeMap<Address, (String, u64)>,
+    pub functions: std::sync::Arc<crate::Functions>,
     pub roots: BTreeSet<Address>,
     pub imports: BTreeMap<u64, String>,
-    pub import_table: Vec<Import>,
+    import_table: Vec<Import>,
     pub import_counts: BTreeMap<String, usize>,
     pub exports: Vec<Export>,
     pub delay_imports: usize,
@@ -147,12 +148,12 @@ pub struct Executable {
     /// All pdata ranges, indexed by start: (end, owning primary start).
     ranges: BTreeMap<Rva, Span>,
     /// Populated by catalog discovery only when structural leaf recovery is enabled.
-    decoded_code: Option<Mutex<DecodedCode>>,
+    decoded_code: std::sync::OnceLock<Mutex<DecodedCode>>,
     relocations: usize,
     /// File-backed, aligned DIR64 words in immutable non-executable sections.
     table_fixups: Vec<Rva>,
     config_slots: usize,
-    pub(crate) guard_dispatch: Option<u64>,
+    pub guard_dispatch: Option<u64>,
 }
 
 
@@ -167,7 +168,7 @@ fn at(base: u64, rva: Rva) -> Address {
 fn overlap(a: Span, b: Span) -> bool { a.0 < b.1 && b.0 < a.1 }
 
 
-pub(crate) fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
+pub fn analysis_lifter(assume_default_mxcsr: bool) -> impl Lifter {
     crate::elf::analysis_lifter(assume_default_mxcsr)
 }
 
@@ -177,7 +178,7 @@ impl Executable {
     }
 
     pub(super) fn load_bound(bytes: &[u8], base: Option<u64>, auto: bool,
-        bind: Option<crate::image_bytes::SnapshotBinding<'_>>,
+        bind: Option<crate::SnapshotBinding<'_>>,
     ) -> Result<Self, String> {
         let geometry::Layout { preferred, image_size, flags, opt, directories, raw, sections } = geometry::layout(bytes, base)?;
         let directory_count = directories.len() / 8;
@@ -188,12 +189,12 @@ impl Executable {
                 rdata: &s.name == b".rdata\0\0" && s.flags & (EXECUTE | WRITE) == 0, bytes:mapped }
         }).collect();
         let mut image = Self {
-            digest: String::new(), base: preferred, entry: None,
-            functions: BTreeMap::new(), roots: BTreeSet::new(), imports: BTreeMap::new(), import_table: Vec::new(),
+            digest: String::new(), base: preferred, preferred, entry: None,
+            functions: Default::default(), roots: BTreeSet::new(), imports: BTreeMap::new(), import_table: Vec::new(),
             import_counts: BTreeMap::new(), exports: Vec::new(), delay_imports: 0, sections,
             readonly: Vec::new(), ranges: BTreeMap::new(), relocations: 0, table_fixups: Vec::new(), config_slots: 0,
             guard_dispatch: None,
-            decoded_code: None,
+            decoded_code: Default::default(),
             initial_data: Vec::new(),
         };
         let mut dirs = [None; 16];
@@ -230,7 +231,7 @@ impl Executable {
             Ok(())
         };
         validate_rebase(base.unwrap_or(preferred))?;
-        let hash = || crate::inspect::target::hex_digest(image_sha1(bytes));
+        let hash = || crate::hex_digest(image_sha1(bytes));
         if let Some(bind) = bind {
             image.digest = hash();
             let snapshot_base = bind(&image.digest)?;
@@ -280,7 +281,7 @@ impl Executable {
         Some(at(self.base, self.code_rva_end(rva)?).pc)
     }
 
-    pub(crate) fn code_bytes(&self, address: Address, len: u64) -> Option<&[u8]> {
+    pub fn code_bytes(&self, address: Address, len: u64) -> Option<&[u8]> {
         if address.context != LONG { return None; }
         let rva = va_to_rva(self.base, VAddr(address.pc))?;
         let section = self.section(rva).filter(|s| s.flags & EXECUTE != 0)?;
@@ -288,7 +289,7 @@ impl Executable {
         section.bytes.get(start..start.checked_add(usize::try_from(len).ok()?)?)
     }
 
-    pub(crate) fn synthetic_import(&self, address: u64) -> bool {
+    pub fn synthetic_import(&self, address: u64) -> bool {
         self.imports.range(..=address).next_back().is_some_and(|(&start, _)| address - start < IMPORT_STRIDE)
     }
 
@@ -304,7 +305,7 @@ impl Executable {
 
     /// Exact primary pdata extent. Export names are optional, and a chained
     /// fragment cannot independently authorize a receipt.
-    pub(crate) fn extent(&self, entry: Address) -> Option<u64> {
+    pub fn extent(&self, entry: Address) -> Option<u64> {
         if entry.context != LONG { return None; }
         let start = va_to_rva(self.base, VAddr(entry.pc))?;
         let &(end, owner) = self.ranges.get(&start)?;
@@ -313,6 +314,12 @@ impl Executable {
 
     fn function_range(&self, rva: Rva) -> Option<Span> {
         self.ranges.range(..=rva).next_back().and_then(|(_, &(end, owner))| (rva < end).then_some((end, owner)))
+    }
+
+    /// Even a partially patched immediate is not instruction evidence.
+    pub fn decode_admitted(&self, root: Address, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+        crate::guard_instruction(|len| self.overlaps_import_slot(address.pc, len),
+            || self.decode_scoped(root, address, lifter), crate::reject_unverified)
     }
 
     pub fn decode_scoped(&self, root: Address, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
@@ -325,7 +332,7 @@ impl Executable {
             (None, None) => {
                 let unit = self.decode(address, rva.and_then(|rva| self.ranges.range(rva..).next())
                     .map(|(&start, _)| at(self.base, start).pc), lifter)?;
-                if let (Some(decoded), Some(unit), Some(start)) = (&self.decoded_code, &unit, rva)
+                if let (Some(decoded), Some(unit), Some(start)) = (self.decoded_code.get(), &unit, rva)
                     && unit.len != 0
                 {
                     // The decoder consumes bytes from this mapped section, smaller than MAX_IMAGE.
@@ -337,8 +344,10 @@ impl Executable {
         }
     }
 
+    pub fn import_table(&self) -> &[Import] { &self.import_table }
+
     pub(crate) fn readonly(&self, purpose: ReadonlyPurpose) -> Vec<(u64, &[u8])> {
-        if purpose == ReadonlyPurpose::StaticDispatch || self.import_table.is_empty() {
+        if purpose == ReadonlyPurpose::StaticDispatch {
             return self.memory_spans(self.readonly.iter().copied());
         }
         let holes: Vec<_> = self.import_table.iter().map(|import| {
@@ -354,12 +363,12 @@ impl Executable {
         self.memory_spans(spans.into_iter())
     }
 
-    pub(crate) fn executable_bytes(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+    pub fn executable_bytes(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
         self.sections.iter().filter(|section| section.flags & EXECUTE != 0)
             .map(|section| (at(self.base, section.start).pc, section.bytes.as_slice()))
     }
 
-    pub(crate) fn initial_data_spans(&self) -> Vec<(u64, &[u8])> {
+    pub fn initial_data_spans(&self) -> Vec<(u64, &[u8])> {
         self.memory_spans(self.initial_data.iter().copied())
     }
 
@@ -370,44 +379,44 @@ impl Executable {
         }).collect()
     }
 
-    pub(crate) fn dispatch_data(&self) -> Vec<(u64, u64)> {
+    pub fn dispatch_data(&self) -> Vec<(u64, u64)> {
         self.sections.iter().filter(|section| section.rdata).map(|section| {
             (at(self.base, section.start).pc, at(self.base, section.end()).pc)
         }).collect()
     }
 
-    pub(crate) fn data_ranges(&self) -> Vec<(u64, u64)> {
+    pub fn data_ranges(&self) -> Vec<(u64, u64)> {
         self.sections.iter().filter(|s| s.start != Rva(0) && s.flags & EXECUTE == 0)
             .map(|s| (at(self.base, s.start).pc, at(self.base, s.end()).pc)).collect()
     }
 
-    pub(crate) fn initial_data(&self, address: u64) -> Option<&[u8]> {
+    pub fn initial_data(&self, address: u64) -> Option<&[u8]> {
         let rva = va_to_rva(self.base, VAddr(address))?;
         let s = self.section(rva).filter(|s| s.start != Rva(0) && s.flags & EXECUTE == 0)?;
         let offset = rva - s.start;
         s.bytes.get(offset as usize..s.backed as usize)
     }
 
-    pub(crate) fn byte_span(&self, address: u64) -> Option<crate::image_bytes::Span<'_>> {
+    pub fn byte_span(&self, address: u64) -> Option<crate::Span<'_>> {
         let rva = va_to_rva(self.base, VAddr(address))?;
         let s = self.section(rva)?;
         let len = s.name.iter().position(|&b| b == 0).unwrap_or(s.name.len());
         let name = std::str::from_utf8(&s.name[..len]).ok().filter(|name| {
             !name.is_empty() && name.bytes().all(|b| matches!(b, b' '..=b'~'))
         }).unwrap_or("PE section");
-        Some(crate::image_bytes::Span {
+        Some(crate::Span {
             name, start: at(self.base, s.start).pc, end: at(self.base, s.end()).pc,
             bytes: &s.bytes[(rva - s.start) as usize..],
         })
     }
 
-    pub(crate) fn overlaps_import_slot(&self, address: u64, len: usize) -> bool {
+    pub fn overlaps_import_slot(&self, address: u64, len: usize) -> bool {
         address.checked_add(len as u64).is_none_or(|end|
             self.import_table.get(self.import_table.partition_point(|import| import.slot + 8 <= address))
                 .is_some_and(|import| import.slot < end))
     }
 
-    pub(crate) fn immutable_bytes(&self, address: u64, len: usize) -> bool {
+    pub fn immutable_bytes(&self, address: u64, len: usize) -> bool {
         let Some(rva) = va_to_rva(self.base, VAddr(address)) else { return false; };
         let Some(end) = u64::from(rva.0).checked_add(len as u64) else { return false };
         if !self.section(rva).is_some_and(|s| s.flags & WRITE == 0 && end <= u64::from(s.end().0)) { return false; }
@@ -416,7 +425,7 @@ impl Executable {
             .is_some_and(|i| end <= u64::from(self.readonly[i].1.0))
     }
 
-    pub(crate) fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
+    pub fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
         let rva = va_to_rva(self.base, VAddr(address))?;
         let section = self.section(rva)?;
         (section.start != Rva(0) && section.flags & WRITE != 0 && section.flags & EXECUTE == 0).then_some("writable_section")
@@ -432,23 +441,7 @@ impl Executable {
         self.section(rva).filter(|s| s.flags & (EXECUTE | WRITE) == EXECUTE && rva - s.start < s.backed)
     }
 
-    /// Transient, single-image static resolution. Rebind every instruction
-    /// to the loaded executable mapping before supplying loader data and
-    /// DIR64-backed table words. Never import edges into the PE index.
-    pub fn resolve_frames(file:&[u8], frames:&ir_sat::receipt::frame::CheckedFrames)
-        -> Result<Vec<ir_index::whole::FrameResolution>,String> {
-        use ir_index::whole::{FrameDestination, LeafVtables, resolve_frames};
-        let image = Self::load(file,None)?;
-        let basis = frames.pe_basis(file).map_err(|e| e.to_string())?;
-        if basis.writable() != image.initial_data_spans() {
-            return Err("frame storage differs from the loaded section inventory".into());
-        }
-        let loader = LeafVtables {word:&|pc| image.table_word(pc),leaf_end:&|_| None};
-        resolve_frames(&basis,&image.readonly(ReadonlyPurpose::StaticDispatch),
-            Some(loader),&BTreeSet::new(),FrameDestination::Transient)
-    }
-
-    pub(crate) fn table_word(&self, pc: u64) -> Option<Address> {
+    pub fn table_word(&self, pc: u64) -> Option<Address> {
         let rva = va_to_rva(self.base, VAddr(pc))?;
         self.table_fixups.binary_search(&rva).ok()?;
         let target = va_to_rva(self.base, VAddr(self.immutable_word(rva)?))?;
@@ -456,25 +449,25 @@ impl Executable {
         Some(at(self.base, target))
     }
 
-    pub(crate) fn track_leaf_boundaries(&mut self) {
-        self.decoded_code = Some(Mutex::default());
+    pub fn track_leaf_boundaries(&self) {
+        self.decoded_code.get_or_init(Mutex::default);
     }
 
-    pub(crate) fn initial_thunk_pair(&self, stub: u64, slot: u64) -> bool {
+    pub fn initial_thunk_pair(&self, stub: u64, slot: u64) -> bool {
         va_to_rva(self.base, VAddr(stub)).is_some_and(|rva| self.backed_code(rva).is_some() && self.backed(rva,6).is_some())
             && va_to_rva(self.base, VAddr(slot)).is_some_and(|rva| self.section(rva).is_some_and(|s| s.flags & WRITE == 0)
                 && self.backed(rva,8).is_some())
     }
 
-    pub(crate) fn eager_binding(&self, slot: u64) -> Option<u64> {
+    pub fn eager_binding(&self, slot: u64) -> Option<u64> {
         let index = self.import_table.binary_search_by_key(&slot, |import| import.slot).ok()?;
         Some(self.import_table[index].address)
     }
 
-    pub(crate) fn leaf_end(&self, entry: Address) -> Option<u64> {
+    pub fn leaf_end(&self, entry: Address) -> Option<u64> {
         use arch_x86::LeafExit;
         if entry.context != LONG || self.roots.contains(&entry) { return None; }
-        let decoded = self.decoded_code.as_ref()?.lock().expect("decoded code ranges");
+        let decoded = self.decoded_code.get()?.lock().expect("decoded code ranges");
         let mut pc = entry.pc;
         let mut entry_end = None;
         // A tail does not make its destination a vtable root. Validate a
@@ -517,19 +510,19 @@ impl Executable {
         (self.base, at(self.base, self.sections.iter().map(Section::end).max().unwrap_or(Rva(PAGE)).max(Rva(PAGE))).pc)
     }
 
-    pub fn mappings(&self) -> Vec<ir_report::dossier::ImageMapping> {
-        self.sections.iter().filter(|s| s.flags & EXECUTE != 0 && s.backed != 0).map(|s| ir_report::dossier::ImageMapping {
+    pub fn mappings(&self) -> Vec<crate::ImageMapping> {
+        self.sections.iter().filter(|s| s.flags & EXECUTE != 0 && s.backed != 0).map(|s| crate::ImageMapping {
             guest: at(self.base, s.start), file_offset: u64::from(s.offset), len: u64::from(s.backed),
         }).collect()
     }
 
-    pub(crate) fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
+    pub fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
         self.sections.iter().filter(|section| section.flags & EXECUTE != 0).map(|section| ir_analysis::project::CodeRange {
             context: LONG.0, start: at(self.base, section.start).pc, end: at(self.base, section.end()).pc,
         }).collect()
     }
 
-    pub(crate) fn decode_scopes(&self) -> Vec<(ir_analysis::Pc, u64, u64)> {
+    pub fn decode_scopes(&self) -> Vec<(ir_analysis::Pc, u64, u64)> {
         self.ranges.iter().map(|(&start, &(end, owner))| {
             (ir_analysis::Pc(LONG.0, at(self.base, owner).pc), at(self.base, start).pc, at(self.base, end).pc)
         }).collect()
@@ -553,10 +546,8 @@ impl Executable {
         (offset < section.backed).then(|| FileOffset(u64::from(section.offset) + u64::from(offset)))
     }
 
-    pub(crate) fn index_placement(&self) -> ir_index::ImagePlacement {
-        ir_index::ImagePlacement::Pe32Plus {
-            load_base: self.base, loader: ir_index::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
-        }
+    pub fn placement_model(&self) -> crate::Placement {
+        crate::Placement::Pe { preferred: self.preferred, load_base: self.base }
     }
 
     pub fn origin(&self, assume_default_mxcsr: bool) -> String {
@@ -713,7 +704,7 @@ impl Executable {
                 additional.insert(rva);
                 let length = self.ranges.get(&rva).map_or(0, |&(end, _)| u64::from(end - rva));
                 let name = export.name.clone().unwrap_or_else(|| format!("#{}", export.ordinal));
-                self.functions.entry(at(self.base, rva)).or_insert((name, length));
+                std::sync::Arc::make_mut(&mut self.functions).entry(at(self.base, rva)).or_insert((name, length));
             }
         }
         for rva in additional {
@@ -1353,7 +1344,7 @@ mod tests {
 
     #[test]
     fn leaf_evidence_requires_a_concrete_boundary_body_and_tail_chain() -> Result<(), String> {
-        let mut image = executable_iat()?;
+        let image = executable_iat()?;
         image.track_leaf_boundaries();
         let site = |offset| at(image.base, Rva(ENTRY_RVA + offset));
         assert_eq!(image.leaf_end(site(0)), Some(site(1).pc)); // ends before slot
@@ -1371,12 +1362,8 @@ mod tests {
         let image = executable_iat()?;
         let at = at(image.base, Rva(ENTRY_RVA + 0x1e));
         let lifter = analysis_lifter(false);
-        for purpose in [ReadonlyPurpose::StaticDispatch, ReadonlyPurpose::EvalNumeric] {
-            let readonly = image.readonly(purpose);
-            let decoder = crate::inspect::executable::PeDecoder::new(&image, &readonly, &lifter, None)?;
-            let error = decoder.decode(at, at, purpose).expect_err("overlapping instruction");
-            assert!(error.contains("unverified loader bytes"), "{error}");
-        }
+        let error = image.decode_admitted(at, at, &lifter).expect_err("overlapping instruction");
+        assert!(error.contains("unverified loader bytes"), "{error}");
         Ok(())
     }
 
@@ -1492,7 +1479,7 @@ mod tests {
         text[0x20..0x2c].copy_from_slice(&[0xb8, 0x48, 0xb8, 0, 0, 0xc3, 0, 0, 0, 0, 0, 0xc3]);
         text[0x40..0x46].copy_from_slice(&[0xe8, 0xdc, 0xff, 0xff, 0xff, 0xc3]); // call +0x21
         builder.section(".text", ENTRY_RVA, text.len() as u32, CODE, text);
-        let mut image = Executable::load(&builder.build(), None)?;
+        let image = Executable::load(&builder.build(), None)?;
         image.track_leaf_boundaries();
         let site = |offset| at(image.base, Rva(ENTRY_RVA + offset));
         let decode = |root, addr| image.decode_scoped(root, addr, &analysis_lifter(false));
@@ -1546,7 +1533,7 @@ mod tests {
         text[0x30..0x32].copy_from_slice(&[0xeb, 0xde]); // direct backward tail to the thunk
         text[0x39..0x3b].copy_from_slice(&[0xeb, 0x05]); // direct tail outside backed code
         builder.section(".text", ENTRY_RVA, text.len() as u32, CODE, text);
-        let mut image = Executable::load(&builder.build(), None)?;
+        let image = Executable::load(&builder.build(), None)?;
         image.track_leaf_boundaries();
         let site = |offset| at(image.base, Rva(ENTRY_RVA + offset));
         let root = site(0x10);

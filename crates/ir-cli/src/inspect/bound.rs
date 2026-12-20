@@ -1,4 +1,5 @@
 //! Present the CLI inspection pipeline over resources opened before the request.
+use ir_image::ImageBytes;
 use std::{collections::BTreeMap, io::Write};
 
 use ir_analysis::{discover::LocalTables, frame::FrameContract, project::Project};
@@ -9,7 +10,7 @@ use ir_report::{brief::CalleeIndex, dossier::{Image as ReportImage, ImageMapping
 use crate::{eval::{Guest, Literal, cartridge_elf}, image_bytes::Image};
 use super::{Inspection, executable::{self, Kind, PeDecoder}, options::Options, real, rom};
 use arch_common::MachineTarget;
-use crate::image_bytes::LoadedExecutable;
+use ir_image::LoadedExecutable;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Resources<'a> {
@@ -30,24 +31,24 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
 ) -> Result<(), String> {
     let mxcsr = options.assume_default_mxcsr;
     let aligned = options.assume_aligned_loads;
-    let x86 = matches!(image, Image::Elf(_) | Image::Pe(_));
+    let x86 = matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_));
     if !x86 && (mxcsr || options.specialize.include_initial_data || options.specialize.inline_leaves) {
         return Err("assume_default_mxcsr, inline_leaves and specialization include_initial_data require ELF or PE".into());
     }
-    if x86 { options.validate_x86_mode(if matches!(image, Image::Elf(_)) { "--elf" } else { "--pe" })?; }
-    let origin = match image {
-        Image::Elf(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Elf, image.base, mxcsr)),
-        Image::Pe(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Pe, image.base, mxcsr)),
-        Image::Elf(image) => Some(image.origin(mxcsr)),
-        Image::Pe(image) => Some(image.origin(mxcsr)),
-        Image::Real { .. } | Image::N64 { .. } => None,
+    if x86 { options.validate_x86_mode(if matches!(image.bytes(), ImageBytes::Elf(_)) { "--elf" } else { "--pe" })?; }
+    let origin = match image.bytes() {
+        ImageBytes::Elf(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Elf, image.base, mxcsr)),
+        ImageBytes::Pe(image) if options.specialize.enabled() => Some(executable::specialization_origin(Kind::Pe, image.base, mxcsr)),
+        ImageBytes::Elf(image) => Some(image.origin(mxcsr)),
+        ImageBytes::Pe(image) => Some(image.origin(mxcsr)),
+        ImageBytes::Gba { .. } | ImageBytes::N64(_) => None,
     };
     let placement = image.placement();
     if let Some(index) = session.as_ref() {
         let contract = &index.header().semantic_contract;
         if x86 {
             executable::check_index_contract(contract, placement, mxcsr)?;
-        } else if matches!(image, Image::N64 { .. }) {
+        } else if matches!(image.bytes(), ImageBytes::N64(_)) {
             crate::n64::check_index_contracts(contract.placement, placement)?;
         }
     }
@@ -57,28 +58,29 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
     let entry = code.address();
     let roots = [entry];
     let digest = Some(image.digest());
+    let admitted = image;
     let frame = FrameContract::AbiPrivateLocals;
     let resources_opt = Some(resources);
-    match image {
-        Image::Elf(image) => {
+    match image.bytes() {
+        ImageBytes::Elf(image) => {
             executable::code_entry(code, |pc| image.code_end(pc))?;
             let scoped = executable::compact_pseudo(&options) && resources.index.is_some();
             let loaded = LoadedExecutable::Elf(image);
             let (readonly, readonly_contract) = executable::readonly(loaded, &options, scoped);
-            let mappings = image.mappings();
-            let code = image.decode_ranges();
-            let scopes = if scoped { image.decode_scopes() } else { Vec::new() };
+            let mappings = crate::image_bytes::report_mappings(admitted);
+            let code = admitted.executable().ranges();
+            let scopes = if scoped { admitted.executable().scopes() } else { &[] };
             let numeric = if scoped { loaded.numeric_subset(resources.project) } else { None };
             let origin = origin.as_deref().expect("ELF origin");
             let names = executable::names(&image.functions, &image.imports);
-            let lifter = crate::elf::analysis_lifter(mxcsr);
+            let lifter = ir_image::elf::analysis_lifter(mxcsr);
             let initial_data = if options.specialize.include_initial_data {
                 executable::initial_for_index(image.initial_data_spans(), &readonly)
             } else { Vec::new() };
             super::inspect_static_with_audit(out, &options, Inspection {
                 label: &executable::label(Kind::Elf, mxcsr), target: MachineTarget::X86_SYSV, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly, readonly_contract },
-                decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes,
+                decode_admission: Some(super::DecodeAdmission { ranges: code, scopes,
                     numeric_readonly: numeric.as_deref(), executable: Some(loaded), ..Default::default() }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| executable::elf_start(image, at),
@@ -88,19 +90,19 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 }), same_function: None, resources: resources_opt,
             }, executable::elf_listing_decoder(image, &lifter, &options, scoped), true, false, audit)
         }
-        Image::Pe(image) => {
+        ImageBytes::Pe(image) => {
             executable::code_entry(code, |pc| image.code_end(pc))?;
             let scoped = executable::compact_pseudo(&options) && resources.index.is_some();
             let loaded = LoadedExecutable::Pe(image);
             let (readonly, readonly_contract) = executable::readonly(loaded, &options, scoped);
             let numeric = if scoped { loaded.numeric_subset(resources.project) } else { None };
             let purpose = executable::pe_decode_purpose(&options);
-            let mappings = image.mappings();
-            let code = image.decode_ranges();
-            let scopes = image.decode_scopes();
+            let mappings = crate::image_bytes::report_mappings(admitted);
+            let code = admitted.executable().ranges();
+            let scopes = admitted.executable().scopes();
             let origin = origin.as_deref().expect("PE origin");
             let names = executable::names(&image.functions, &image.imports);
-            let lifter = crate::pe::analysis_lifter(mxcsr);
+            let lifter = ir_image::pe::analysis_lifter(mxcsr);
             let restricted = resources.project.map(|project| project.readonly(&readonly));
             let decoder = PeDecoder::new(image, restricted.as_deref().unwrap_or(&readonly), &lifter, resources.project)?;
             let initial_data = if options.specialize.include_initial_data {
@@ -109,13 +111,13 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
             super::inspect_static_with_audit(out, &options, Inspection {
                 label: &executable::label(Kind::Pe, mxcsr), target: MachineTarget::X86_WIN64, abi: guest.abi,
                 names: &names, roots: &roots, image: ReportImage { origin, digest, placement, mappings: &mappings, readonly: &readonly, readonly_contract },
-                decode_admission: Some(super::DecodeAdmission { ranges: &code, scopes: &scopes,
+                decode_admission: Some(super::DecodeAdmission { ranges: code, scopes,
                     numeric_readonly: numeric.as_deref(), executable: Some(loaded), ..Default::default() }),
                 initial_data: &initial_data, frame, index: resources.index,
                 starts: &|at| image.roots.contains(&at), local_tables: None, same_function: None, resources: resources_opt,
             }, |root, at| decoder.decode(root, at, purpose), true, false, audit)
         }
-        Image::Real { bytes, path, .. } => {
+        ImageBytes::Gba { rom: bytes, .. } => {
             let aligned_lifter = arch_gba::assume_aligned_loads();
             let lifter = if aligned { &aligned_lifter } else { guest.lifter };
             if let Some(cartridge) = &guest.cartridge {
@@ -139,8 +141,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                     starts: &|at| catalog.contains_key(&at), local_tables: None, same_function: Some(&same_function), resources: resources_opt,
                 }, |root, at| map.decode_scoped(root, at, lifter), true, aligned, audit);
             }
-            let readonly = bytes.get((gba_image::FOLDABLE_START - gba_image::ROM) as usize..).filter(|b| !b.is_empty())
-                .map(|bytes| (gba_image::FOLDABLE_START, bytes));
+            let readonly = ir_image::foldable_rom(bytes);
             if let Some(audit) = audit {
                 // Raw images admit successors as they are decoded. Keep the two
                 // projections' admission sets separate; only the work cap is shared.
@@ -160,7 +161,7 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
             let mut decoder = rom::Decoder::for_root(bytes, entry);
             let code = decoder.decode_ranges();
             super::inspect_static_with_audit(out, &options, Inspection {
-                label: &rom::label(path), target: MachineTarget::GBA, abi: guest.abi, names: &names, roots: &roots,
+                label: &rom::label(&image.path), target: MachineTarget::GBA, abi: guest.abi, names: &names, roots: &roots,
                 image: ReportImage { origin: rom::ORIGIN, digest, placement, mappings: &mappings, readonly: readonly.as_slice(), readonly_contract: Default::default() },
                 decode_admission: resources.project.filter(|project| !project.manifest.code.is_empty()).is_none()
                     .then(|| super::DecodeAdmission::ranges(&code)),
@@ -168,6 +169,6 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
                 starts: &|at| at == entry, local_tables: None, same_function: None, resources: resources_opt,
             }, |_, at| decoder.decode(at, lifter), false, aligned, None)
         }
-        Image::N64 { image, digest } => crate::n64::inspect_bound(out, image, digest, entry, options, resources, audit),
+        ImageBytes::N64(boot) => crate::n64::inspect_bound(out, boot, image.digest(), entry, options, resources, audit),
     }
 }

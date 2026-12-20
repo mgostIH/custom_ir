@@ -1,6 +1,6 @@
 //! End-to-end PE32+ indexing and inspection through the real CLI.
 
-#[path = "support/pe_fixture.rs"]
+#[path = "../../ir-image/tests/support/pe_fixture.rs"]
 mod pe_fixture;
 #[path = "support/ram_receipts.rs"]
 mod ram_receipts;
@@ -42,7 +42,7 @@ fn win64_bounded_writer_crossing() -> Result<(),Box<dyn Error>> {
         assert_eq!(plan.checked_frames([sysv],[(at(HELPER),f.bound())]).err(),Some(ir_sat::receipt::Refusal::AbiMismatch));
         let frames = plan.checked_frames(programs.values().cloned(),[(at(HELPER),f.bound())])?;
         drop(dir);
-        let rows = ir_cli::pe::Executable::resolve_frames(&raw,&frames)?;
+        let rows = ir_cli::resolve_pe_frames(&raw,&frames)?;
         let row = rows.iter().find(|r| r.site == Some(at(f.dispatch).into())).unwrap_or_else(||panic!("{rows:?}"));
         assert_eq!(row.initial.blocker,Blocker::InterveningCallClobber);
         assert_eq!(row.metrics.examined,1,"{row:?}");

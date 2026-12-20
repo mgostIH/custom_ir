@@ -2,7 +2,7 @@
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
 use ir_index::{GuestDataAddr, Header, display::ImagePreview};
-use arch_common::{StaticVa, TargetProfile};
+use ir_image::{AdmittedImage, AdmissionPolicy, ImageBytes, ImageSource, Placement, PlacementRequest, SnapshotBinding, Span};
 
 use crate::target::{BoundTarget, index_static_base};
 
@@ -14,16 +14,6 @@ pub(crate) const USAGE: &str = "Usage: custom-ir read-bytes ((--pe|--elf|--n64) 
 [--length N] [--format text|json] [--base HEX]\n\
 Read initial guest image bytes (default 64, maximum 4096). --real accepts a cartridge ROM or a matched image directory.\n\
 --real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).";
-
-pub(crate) struct Span<'a> {
-    pub name: &'a str,
-    pub start: u64,
-    pub end: u64,
-    /// From the requested address, within this section (or load span).
-    pub bytes: &'a [u8],
-}
-
-pub(super) type SnapshotBinding<'a> = &'a mut dyn FnMut(&str) -> Result<u64, String>;
 
 #[derive(Clone, Copy)]
 enum Kind { Pe, Elf, Real, Checkout, N64 }
@@ -169,90 +159,66 @@ impl Options {
             return Err(format!("{}: expected a guest image file", path.display()));
         }
         let read = || fs::read(path).map_err(|error| format!("{}: {error}", path.display()));
+        let placement = PlacementRequest::bound(self.base, auto, bind);
         let mut source = None;
-        let image = match kind {
+        let admitted = match kind {
             Kind::Pe | Kind::Elf => {
                 let bytes = read()?;
-                let image = if matches!(kind, Kind::Pe) {
-                    Image::Pe(crate::pe::Executable::load_bound(&bytes, self.base, auto, bind)?)
-                } else {
-                    Image::Elf(crate::elf::Executable::load_bound(&bytes, self.base, auto, bind)?)
-                };
+                let input = if matches!(kind, Kind::Pe) { ImageSource::Pe(&bytes) } else { ImageSource::Elf(&bytes) };
+                let image = ir_image::admit(input, placement, AdmissionPolicy::default());
                 source = retain_file.then_some(bytes);
                 image
             }
             Kind::Real | Kind::Checkout => {
-                let (bytes, elf) = if meta.is_dir() {
+                let (rom, symbols) = if meta.is_dir() {
                     let images = gba_image::read_images(path)?.ok_or("guest image directory lacks its cartridge ELF or ROM")?;
-                    let elf = gba_image::parse_elf(&images.elf)?;
-                    gba_image::verified_rom(&elf, &images.rom)?;
                     (images.rom, Some(images.elf))
                 } else {
                     (ir_core::io::read_file(path, gba_image::MAX_ROM_BYTES).map_err(|e| format!("{}: {e}", path.display()))?, None)
                 };
-                if bytes.is_empty() { return Err("empty cartridge ROM".into()); }
-                let digest = digest(&bytes);
-                if let Some(bind) = bind { bind(&digest)?; }
-                Image::Real { digest, bytes, elf, path: path_text }
+                let policy = if self.require_pair { AdmissionPolicy::RequireMatchedCartridge } else { AdmissionPolicy::AllowRawCartridge };
+                ir_image::admit_cartridge(rom, symbols, placement, policy)
             }
             Kind::N64 => {
-                let image = crate::n64::image::Image::read(path)?;
-                let digest = crate::inspect::target::hex_digest(image.sha1);
-                if let Some(bind) = bind { bind(&digest)?; }
-                Image::N64 { image, digest }
+                let rom = ir_core::io::read_file(path, ir_image::n64::MAX_ROM_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
+                ir_image::admit(ImageSource::N64(rom), placement, AdmissionPolicy::default())
             }
-        };
-        Ok((Some(image), source))
+        }.map_err(|e| e.to_string())?;
+        Ok((Some(Image { admitted, path: path_text }), source))
     }
 }
 
-/// Dispatch admits loader-bound symbols; evaluation and numeric proofs
-/// require actual immutable bytes, never synthetic addresses.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum ReadonlyPurpose { StaticDispatch, EvalNumeric }
-
-#[derive(Clone, Copy)]
-pub(crate) enum LoadedExecutable<'a> {
-    Elf(&'a crate::elf::Executable),
-    Pe(&'a crate::pe::Executable),
+/// The path is presentation metadata, never a source of loader authority.
+pub(crate) struct Image {
+    admitted: AdmittedImage,
+    pub path: PathBuf,
 }
 
-impl<'a> LoadedExecutable<'a> {
-    pub(crate) fn readonly(self, purpose: ReadonlyPurpose) -> Vec<(u64, &'a [u8])> {
-        match self {
-            Self::Elf(image) => image.readonly(purpose),
-            Self::Pe(image) => image.readonly(purpose),
-        }
-    }
+impl std::ops::Deref for Image {
+    type Target = AdmittedImage;
+    fn deref(&self) -> &AdmittedImage { &self.admitted }
+}
 
-    pub(crate) fn split_readonly(self) -> bool {
-        match self {
-            Self::Elf(image) => image.split_readonly(),
-            Self::Pe(image) => !image.import_table.is_empty(),
-        }
-    }
-
-    pub(crate) fn numeric_subset(self, project: Option<&ir_analysis::project::Project>) -> Option<Vec<(u64, &'a [u8])>> {
-        self.split_readonly().then(|| {
-            let spans = self.readonly(ReadonlyPurpose::EvalNumeric);
-            if let Some(p) = project.filter(|p| !p.manifest.memory.is_empty()) { p.readonly(&spans) } else { spans }
-        })
-    }
-
-    pub(crate) fn admits_numeric(self, code: &[ir_analysis::project::CodeRange], concrete: &[(u64, &[u8])]) -> bool {
-        match self {
-            Self::Elf(image) => image.admits_numeric(code, concrete),
-            Self::Pe(image) => !concrete.is_empty() && !code.iter().any(|r|
-                image.overlaps_import_slot(r.start, (r.end - r.start) as usize)),
-        }
+pub(crate) fn index_placement(model: Placement) -> ir_index::ImagePlacement {
+    use ir_index::{BootMemory, ElfPlacement, ImagePlacement, PeLoaderModel, PltGotModel, RelroModel};
+    match model {
+        Placement::Elf { load_base, pie, protected_relro } => ImagePlacement::Elf64 {
+            mode: if pie { ElfPlacement::PositionIndependent } else { ElfPlacement::Fixed }, load_base,
+            relro: if protected_relro { RelroModel::ProtectedFullPages } else { RelroModel::NotAssumed },
+            pltgot: PltGotModel::BoundPltMutableResolverSlots,
+        },
+        Placement::Pe { load_base, .. } => ImagePlacement::Pe32Plus {
+            load_base, loader: PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+        },
+        Placement::Cartridge { load_base } => ImagePlacement::Cartridge { load_base },
+        Placement::MappedBoot { entry } => ImagePlacement::MappedBoot { entry, memory: BootMemory::Mutable },
     }
 }
 
-pub(crate) enum Image {
-    Pe(crate::pe::Executable),
-    Elf(crate::elf::Executable),
-    Real { bytes: Vec<u8>, digest: String, elf: Option<Vec<u8>>, path: std::path::PathBuf },
-    N64 { image: crate::n64::image::Image, digest: String },
+pub(crate) fn report_mappings(image: &AdmittedImage) -> Vec<ir_report::dossier::ImageMapping> {
+    image.mapping().file_mappings().iter().map(|m| ir_report::dossier::ImageMapping {
+        guest: m.guest, file_offset: m.file_offset, len: m.len,
+    }).collect()
 }
 
 /// The exact normalized slices and loader admission used together by both
@@ -264,93 +230,34 @@ pub(crate) struct VerifiedBoot<'a> {
 }
 
 impl Image {
-    pub(crate) fn abi(&self) -> &'static arch_common::Abi<'static> {
-        match self {
-            Self::Real { .. } => &arch_common::abi::AAPCS,
-            Self::N64 { .. } => &arch_common::abi::O32,
-            Self::Elf(_) => &arch_common::abi::SYSV,
-            Self::Pe(_) => &arch_common::abi::WIN64,
-        }
+    pub(crate) fn admit(path: &Path, source: ImageSource<'_>, base: Option<u64>) -> Result<Self, String> {
+        let admitted = ir_image::admit(source, PlacementRequest::bound(base, false, None), AdmissionPolicy::default())
+            .map_err(|e| e.to_string())?;
+        Ok(Self { admitted, path: path.into() })
+    }
+
+    pub(crate) fn cartridge(path: PathBuf, rom: Vec<u8>, elf: Vec<u8>) -> Result<Self, String> {
+        let admitted = ir_image::admit_cartridge(rom, Some(elf), PlacementRequest::default(), AdmissionPolicy::RequireMatchedCartridge)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { admitted, path })
     }
 
     pub(crate) fn data_address(&self, raw: u64) -> Result<GuestDataAddr, String> {
         GuestDataAddr::resolve(self.abi(), raw)
     }
 
-    pub(crate) fn digest(&self) -> &str {
-        match self {
-            Self::Pe(image) => &image.digest,
-            Self::Elf(image) => &image.digest,
-            Self::Real { digest, .. } | Self::N64 { digest, .. } => digest,
-        }
-    }
-
-    pub(crate) fn load_base(&self) -> u64 {
-        match self {
-            Self::Pe(image) => image.base,
-            Self::Elf(image) => image.base,
-            Self::Real { .. } | Self::N64 { .. } => 0,
-        }
-    }
-
-    pub(crate) fn placement(&self) -> ir_index::ImagePlacement {
-        use ir_index::{BootMemory, ImagePlacement};
-        match self {
-            Self::Pe(image) => image.index_placement(),
-            Self::Elf(image) => image.index_placement(),
-            Self::Real { .. } => ImagePlacement::Cartridge { load_base: gba_image::ROM },
-            Self::N64 { image, .. } => ImagePlacement::MappedBoot { entry: image.entry.pc, memory: BootMemory::Mutable },
-        }
-    }
-
-    pub(crate) fn target_identity(&self) -> (&'static str, &'static str) {
-        match self {
-            Self::Pe(_) => arch_common::MachineTarget::X86_WIN64.identity(),
-            Self::Elf(_) => arch_common::MachineTarget::X86_SYSV.identity(),
-            Self::Real { .. } => arch_common::MachineTarget::GBA.identity(),
-            Self::N64 { .. } => arch_common::MachineTarget::MIPS_O32.identity(),
-        }
-    }
-
-    fn profile(&self) -> TargetProfile {
-        match self {
-            Self::Pe(image) => image.profile(),
-            Self::Elf(image) => image.profile(),
-            Self::Real { .. } => TargetProfile::gba_rom(),
-            Self::N64 { image, .. } => image.profile(),
-        }
-    }
+    pub(crate) fn placement(&self) -> ir_index::ImagePlacement { index_placement(self.mapping().placement()) }
 
     pub(crate) fn check_index(&self, header: &Header) -> Result<(), String> {
         let placement = self.placement();
         let contract = &header.semantic_contract;
-        if BoundTarget::check_index(self.profile(), self.digest(), index_static_base(placement), header).is_err()
+        if BoundTarget::check_index(self.target().profile(), self.digest(), index_static_base(placement), header).is_err()
             || self.target_identity().1 != contract.abi
             || !placement.same_mapping(contract.placement)
         {
             return Err("guest image digest, target or load placement does not match the index".into());
         }
         Ok(())
-    }
-
-    fn locate(&self, address: u64) -> Option<(u64, Span<'_>)> {
-        let span = match self {
-            Self::Pe(image) => image.byte_span(address)?,
-            Self::Elf(image) => image.byte_span(address)?,
-            Self::Real { bytes, .. } => {
-                let start = gba_image::ROM;
-                let end = start + bytes.len() as u64;
-                let offset = usize::try_from(address.checked_sub(start)?).ok()?;
-                Span { name: "cartridge ROM", start, end, bytes: bytes.get(offset..).filter(|bytes| !bytes.is_empty())? }
-            }
-            Self::N64 { image, .. } => {
-                let range = image.kernel_range();
-                let start = image.file_offset_of(StaticVa(address))?.get() as usize;
-                return Some((address, Span { name: "boot payload", start: range.start, end: range.end,
-                    bytes: &image.normalized[start..start + (range.end - address) as usize] }));
-            }
-        };
-        Some((address, span))
     }
 
     pub(crate) fn read(&self, address: GuestDataAddr, length: usize) -> Result<ImagePreview, String> {
@@ -373,20 +280,17 @@ impl Image {
     /// just the policy name or a range list supplied by the index.
     pub(crate) fn audit_boot_ranges(&self, header: &Header) -> Result<Option<VerifiedBoot<'_>>, String> {
         self.check_index(header)?;
-        let Self::N64 { image, .. } = self else { return Ok(None) };
+        let ImageBytes::N64(image) = self.bytes() else { return Ok(None) };
         let c = &header.semantic_contract;
         let payload = image.kernel_range();
         if c.memory_regions != [ir_index::GlobalRegion { start: payload.start, end: payload.end }] {
             return Err("index differs from mapped boot payload".into());
         }
         let spans = c.boot_rodata.iter().map(|&(start, end)| {
-            let (_, span) = self.locate(start).ok_or("unmapped boot contract")?;
-            Ok((start, span.bytes.get(..(end - start) as usize).ok_or("boot range exceeds payload")?))
+            if !payload.contains(&start) { return Err("unmapped boot contract"); }
+            Ok((start, image.payload_slice(start..end).ok_or("boot range exceeds payload")?))
         }).collect::<Result<Vec<_>, &str>>()?;
-        let code = [ir_analysis::project::CodeRange {
-            context: arch_common::registers::mips::MIPS.0, start: payload.start, end: payload.end,
-        }];
-        let admission = ir_index::ImageAdmission::from_ranges(&code, &spans);
+        let admission = ir_index::ImageAdmission::from_ranges(self.executable().ranges(), &spans);
         if admission.readonly_sha256 != c.admission.readonly_sha256
             || admission.eval_readonly_sha256 != c.admission.eval_readonly_sha256 {
             return Err("boot contract bytes disagree with index admission".into());
@@ -394,106 +298,8 @@ impl Image {
         Ok(Some(VerifiedBoot { spans, admission, placement: c.placement }))
     }
 
-    pub(crate) fn read_readonly_word(&self, address: u64, bytes: usize, big_endian: bool, boot: &[(u64, u64)]) -> Option<u64> {
-        if !matches!(bytes, 4 | 8) { return None; }
-        let (placed, span) = self.locate(address)?;
-        let immutable = match self {
-            Self::Pe(image) => image.immutable_bytes(placed, bytes),
-            Self::Elf(image) => image.immutable_bytes(placed, bytes),
-            Self::Real { .. } => placed >= gba_image::FOLDABLE_START,
-            Self::N64 { .. } => boot.get(boot.partition_point(|&(_, end)| end <= placed))
-                .is_some_and(|&(start, end)| start <= placed && placed.checked_add(bytes as u64).is_some_and(|past| past <= end)),
-        };
-        if !immutable { return None; }
-        let raw = span.bytes.get(..bytes)?;
-        Some(match (bytes, big_endian) {
-            (4, false) => u64::from(u32::from_le_bytes(raw.try_into().ok()?)),
-            (4, true) => u64::from(u32::from_be_bytes(raw.try_into().ok()?)),
-            (8, false) => u64::from_le_bytes(raw.try_into().ok()?),
-            (8, true) => u64::from_be_bytes(raw.try_into().ok()?),
-            _ => unreachable!(),
-        })
-    }
-
-    /// Whether `address` lies inside a verified runtime-writable RAM region.
-    pub(crate) fn writable_ram_region(&self, address: u64) -> Option<&'static str> {
-        match self {
-            Self::Pe(image) => image.writable_ram_region(address),
-            Self::Elf(image) => image.writable_ram_region(address),
-            Self::Real { .. } => match address {
-                0x0200_0000..0x0204_0000 => Some("ewram"),
-                0x0300_0000..0x0300_8000 => Some("iwram"),
-                _ => None,
-            },
-            Self::N64 { .. } => {
-                let rdram = (0xffff_ffff_8000_0000..0xffff_ffff_8080_0000).contains(&address)
-                    || (0xffff_ffff_a000_0000..0xffff_ffff_a080_0000).contains(&address);
-                rdram.then_some("rdram")
-            }
-        }
-    }
-
-    /// Decode and validate a raw table entry word into an ISA `(context, pc)` target
-    /// using the consuming transfer's ISA context and instruction mode (e.g. on ARMv4T
-    /// GBA, `LDR pc` does not interwork while `BX` interworks on bit 0).
-    pub(crate) fn decode_code_target(
-        &self, raw: u64, ptr_bits: u16, site: Option<ir_analysis::Pc>, function_ctx: u32,
-    ) -> Option<ir_core::provenance::Address> {
-        use ir_core::{ast::ContextId, provenance::Address};
-        match self {
-            Self::Real { .. } => {
-                if ptr_bits != 32 || raw > u64::from(u32::MAX) { return None; }
-                let ctx = site.map_or(function_ctx, |s| s.0);
-                let interworks = match site {
-                    Some(s) if s.0 == arch_common::registers::gba::ARM.0 => self.locate(s.1)
-                        .and_then(|(_, span)| span.bytes.get(..4))
-                        .and_then(|b| b.try_into().ok().map(u32::from_le_bytes))
-                        .is_some_and(|w| (w & 0x0fff_fff0) == 0x012f_ff10),
-                    Some(s) if s.0 == arch_common::registers::gba::THUMB.0 => self.locate(s.1)
-                        .and_then(|(_, span)| span.bytes.get(..2))
-                        .and_then(|b| b.try_into().ok().map(u16::from_le_bytes))
-                        .is_some_and(|hw| (hw & 0xff87) == 0x4700),
-                    _ => false,
-                };
-                if interworks {
-                    if raw & 1 != 0 {
-                        Some(Address { context: arch_common::registers::gba::THUMB, pc: raw & !1 })
-                    } else {
-                        Some(Address { context: arch_common::registers::gba::ARM, pc: raw & !3 })
-                    }
-                } else if ctx == arch_common::registers::gba::THUMB.0 {
-                    Some(Address { context: arch_common::registers::gba::THUMB, pc: raw & !1 })
-                } else {
-                    Some(Address { context: arch_common::registers::gba::ARM, pc: raw & !3 })
-                }
-            }
-            Self::N64 { .. } => {
-                let addr = match ptr_bits {
-                    32 if raw <= u64::from(u32::MAX) => i64::from(raw as u32 as i32) as u64,
-                    64 => {
-                        let lo = i64::from(raw as u32 as i32) as u64;
-                        if raw != lo { return None; }
-                        raw
-                    }
-                    _ => return None,
-                };
-                (addr & 3 == 0).then_some(Address { context: ContextId(0), pc: addr })
-            }
-            Self::Pe(_) | Self::Elf(_) => {
-                if ptr_bits != 64 { return None; }
-                let hi = (raw as i64) >> 47;
-                (hi == 0 || hi == -1).then_some(Address { context: ContextId(0), pc: raw })
-            }
-        }
-    }
-
     fn preview(&self, address: u64, span: Span<'_>, length: usize) -> ImagePreview {
-        let immutable = match self {
-            Self::Pe(image) => image.immutable_bytes(address, length),
-            Self::Elf(image) => image.immutable_bytes(address, length),
-            Self::Real { .. } => address >= gba_image::FOLDABLE_START,
-            Self::N64 { .. } => false,
-        };
+        let immutable = self.immutable_bytes(address, length);
         let bytes = &span.bytes[..length];
         let mut hex = String::with_capacity(bytes.len() * 2);
         let digits = b"0123456789abcdef";
@@ -525,8 +331,6 @@ pub(crate) fn printable(ch: char) -> bool {
     !ch.is_control() && !matches!(ch, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
         | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
-
-fn digest(bytes: &[u8]) -> String { crate::inspect::target::hex_digest(arch_common::image_sha1(bytes)) }
 
 pub(crate) fn parse_address(text: &str) -> Option<u64> {
     let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);

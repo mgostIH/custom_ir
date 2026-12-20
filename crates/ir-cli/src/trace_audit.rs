@@ -1,4 +1,5 @@
 //! Runtime intersections with static indirect-site inventories. No index mutation.
+use ir_image::ImageBytes;
 use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path};
 
 use ir_analysis::Pc;
@@ -39,15 +40,15 @@ pub(super) fn load_at(path: &str, header: &Header, supplied: Option<u64>) -> Res
 }
 
 pub(super) fn isa(image: &Image) -> &'static str {
-    match image {
-        Image::Real { .. } => "gba",
-        Image::N64 { .. } => "mips",
-        Image::Elf(_) | Image::Pe(_) => "x86",
+    match image.bytes() {
+        ImageBytes::Gba { .. } => "gba",
+        ImageBytes::N64(_) => "mips",
+        ImageBytes::Elf(_) | ImageBytes::Pe(_) => "x86",
     }
 }
 
 pub(crate) fn image_base(image: &Image) -> u64 {
-    if matches!(image, Image::Real { .. }) { gba_image::ROM } else { image.load_base() }
+    if matches!(image.bytes(), ImageBytes::Gba { .. }) { gba_image::ROM } else { image.load_base() }
 }
 
 pub(crate) fn load_bound(path: &str, image: Option<&Image>, header: Option<&Header>) -> Result<Trace, String> {

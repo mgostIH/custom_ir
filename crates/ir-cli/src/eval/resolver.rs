@@ -1,3 +1,4 @@
+use ir_image::ImageBytes;
 use super::loader::verified_instruction;
 use super::*;
 
@@ -40,10 +41,10 @@ impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
                 if root != entry {
                     return Ok(None);
                 }
-                let unit = match self.guest.image {
-                    Image::Elf(image) => image.decode(at, None, self.guest.lifter),
-                    Image::Pe(image) => image.decode(at, None, self.guest.lifter),
-                    Image::Real { .. } | Image::N64 { .. } => self.guest.decode_machine(root, at),
+                let unit = match self.guest.image.bytes() {
+                    ImageBytes::Elf(image) => image.decode(at, None, self.guest.lifter),
+                    ImageBytes::Pe(image) => image.decode(at, None, self.guest.lifter),
+                    ImageBytes::Gba { .. } | ImageBytes::N64(_) => self.guest.decode_machine(root, at),
                 }?;
                 if unit.as_ref().is_some_and(|unit| !verified_instruction(self.guest.image, at, unit)) {
                     return Ok(None);
@@ -111,12 +112,12 @@ impl CalleeResolver for Resolver<'_, '_, '_> {
                 |bundle, len| Ok(Some(unverified_instruction(bundle, len))),
             )?;
             if !self.captured_code.is_empty()
-                && let (Image::N64 { image, .. }, Some(unit)) = (self.guest.image, &unit)
+                && let (ImageBytes::N64(image), Some(unit)) = (self.guest.image.bytes(), &unit)
             {
-                let boot = crate::n64::image::BOOT_START + (at.pc - image.kernel_range().start) as usize;
+                let bytes = image.payload_slice(at.pc..at.pc + unit.len as u64).expect("decoded boot instruction");
                 // Sandbox resolver failures normally become runtime verdicts.
                 // An invalid input mapping is instead a command error.
-                check_captured_code(self.captured_code, at.pc, &image.normalized[boot..boot + unit.len], "N64 ")
+                check_captured_code(self.captured_code, at.pc, bytes, "N64 ")
                     .inspect_err(|error| self.mapping_error = Some(error.clone()))?;
             }
             Ok(unit)

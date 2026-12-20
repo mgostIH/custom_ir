@@ -161,7 +161,7 @@ fn elf_code_segments_are_indexed_in_address_order() -> Result<(), String> {
     let mut image = elf_with_vtable();
     image[124..128].copy_from_slice(&5u32.to_le_bytes());
     for i in 64..120 { image.swap(i, i + 56); }
-    let elf = ir_cli::elf::Executable::load(&image, None)?;
+    let elf = ir_image::elf::Executable::load(&image, None)?;
     assert_eq!(elf.code_end(0x401007), Some(0x401008));
     assert_eq!(elf.code_end(0x402000), Some(0x402080));
     assert_eq!(elf.code_end(0x401008), None);

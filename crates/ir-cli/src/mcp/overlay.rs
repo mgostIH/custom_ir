@@ -27,7 +27,7 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
 impl State {
     pub fn open(path: Option<PathBuf>, project: Option<&std::path::Path>, writable: bool,
         image: Option<&Image>, index: Option<&WorkspaceSession>) -> Result<Self, String> {
-        let digest = image.map(Image::digest).or_else(|| index.map(|i| i.header().semantic_contract.sha1.as_str()));
+        let digest = image.map(|image| image.digest()).or_else(|| index.map(|i| i.header().semantic_contract.sha1.as_str()));
         let value = if writable {
             let path = path.as_deref().ok_or("--writable-overlay requires --overlay PATH")?;
             let digest = digest.ok_or("--writable-overlay requires a startup image or index")?;
@@ -35,7 +35,7 @@ impl State {
                 overlay
             } else {
                 let mut overlay = Overlay::new(digest)?;
-                overlay.image_base = image.map(Image::load_base)
+                overlay.image_base = image.map(|image| image.load_base())
                     .or_else(|| index.and_then(|index| crate::overlay::index_base(index.header())));
                 overlay
             }
@@ -57,7 +57,7 @@ impl State {
     pub fn writable(&self) -> bool { self.output.is_some() }
 
     fn write(&mut self, edit: Edit, arguments: Value, index: Option<&mut WorkspaceSession>, image: Option<&Image>) -> Result<(), InvalidParams> {
-        let abi = image.map(Image::abi).or_else(|| index.as_ref()?.header().guest_abi());
+        let abi = image.map(|image| image.abi()).or_else(|| index.as_ref()?.header().guest_abi());
         let path = self.output.as_deref().expect("writable overlay required by registry");
         let overlay = self.value.as_mut().expect("writable overlay loaded at startup");
         if let Some(index) = &index { overlay.check_image(&index.header().semantic_contract.sha1, false).map_err(invalid)?; }

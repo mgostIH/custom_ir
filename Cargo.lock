@@ -1020,6 +1020,7 @@ dependencies = [
  "ir-core",
  "ir-cranelift",
  "ir-eval",
+ "ir-image",
  "ir-index",
  "ir-passes",
  "ir-protocol",
@@ -1088,6 +1089,20 @@ dependencies = [
  "ir-lean",
  "ir-passes",
  "ir-sat",
+]
+
+[[package]]
+name = "ir-image"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "arch-gba",
+ "arch-mips",
+ "arch-x86",
+ "gba-image",
+ "ir-analysis",
+ "ir-core",
+ "object 0.41.0",
 ]
 
 [[package]]

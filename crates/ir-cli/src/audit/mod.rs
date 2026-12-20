@@ -1,11 +1,12 @@
 //! Index-backed statistics, bounded SAT arithmetic/branch proofs, ROM-table target
 //! checks, and stride-preserving global write blast-radius queries.
+use ir_image::ImageBytes;
 use std::io::Write;
 
 use ir_index::{WorkspaceSession, audit::{blast_radius, outlier_callers}};
 use serde::{Deserialize, Serialize};
 
-use crate::{check::BoundImage, guest, image_bytes::Image};
+use crate::{check::BoundImage, guest};
 use request::{parse_index_range, parse_site_pc};
 
 mod arithmetic;
@@ -95,7 +96,7 @@ impl AuditRequest {
                 if image.project_data.is_some() {
                     return guest::with_image(image.image, None, None, |bare| self.execute(session, Some(bare), out));
                 }
-                if matches!(image.image, Image::Real { .. }) && image.cartridge.is_none() {
+                if matches!(image.image.bytes(), ImageBytes::Gba { .. }) && image.cartridge.is_none() {
                     return Err("arithmetic anomaly audit requires a matched cartridge ELF and ROM".into());
                 }
                 let report = arithmetic::branches(session, image, self, limit)?;
