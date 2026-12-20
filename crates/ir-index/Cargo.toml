@@ -3,6 +3,9 @@ name = "ir-index"
 version = "0.1.0"
 edition.workspace = true
 
+[features]
+test-fixtures = []
+
 [dependencies]
 arch-common = { path = "../lifters/arch-common" }
 arch-gba = { path = "../lifters/arch-gba" }

@@ -37,16 +37,16 @@ fn return_encoding<'a>(site: &IndirectRecord, proved: impl FnOnce(Address) -> bo
     Some(ReturnEncoding::Native { link_bit })
 }
 
-impl FunctionSummary {
+impl PublishedSummary {
     /// A proved return takes precedence even if its native encoding was recorded too.
     pub fn site_return_encoding(&self, site: &IndirectRecord) -> Option<ReturnEncoding> {
-        return_encoding(site, |pc| self.machine_return_sites.contains(&Pc(pc.0, pc.1)),
-            |key| self.diagnostics.iter().filter_map(|line| note(line)).find_map(|(k, rest)| (k == key).then_some(rest)))
+        return_encoding(site, |pc| self.local().machine_return_sites.contains(&Pc(pc.0, pc.1)),
+            |key| self.diagnostics().iter().filter_map(|line| note(line)).find_map(|(k, rest)| (k == key).then_some(rest)))
     }
 
     /// A marker belongs to its original site, not every transfer in this body.
     pub fn site_rejections(&self, site: &IndirectRecord) -> Vec<&str> {
-        self.diagnostics.iter().filter_map(|line| {
+        self.diagnostics().iter().filter_map(|line| {
             let (key, reason) = note(line)?;
             (!reason.is_empty() && note_keys(site).any(|k| k == key)).then_some(reason)
         }).collect()
@@ -62,13 +62,13 @@ struct Diagnostics<'a> {
 }
 
 impl<'a> Diagnostics<'a> {
-    fn index(f: &'a FunctionSummary, examples: bool) -> Self {
+    fn index(f: &'a PublishedSummary, examples: bool) -> Self {
         let mut out = Self::default();
-        out.proved.extend(f.machine_return_sites.iter().copied().map(address));
-        for loss in &f.flow_losses {
+        out.proved.extend(f.local().machine_return_sites.iter().copied().map(address));
+        for loss in &f.joined().flow_losses {
             out.losses.entry((loss.source.map(address), loss.block, loss.kind)).or_insert(loss);
         }
-        for (i, line) in f.diagnostics.iter().enumerate() {
+        for (i, line) in f.diagnostics().iter().enumerate() {
             if let Some((key, reason)) = note(line) && (examples || matches!(key, NoteKey::Return(_))) {
                 let notes = out.notes.entry(key).or_default();
                 if !reason.is_empty() { notes.push((i, reason)); }
@@ -162,7 +162,7 @@ fn report(index: &Index, limit: usize) -> Breakdown<'_> {
     let mut groups = BTreeMap::<Key, (usize, Vec<Witness<'_>>)>::new();
     let mut open_sites = 0;
     for f in &index.functions {
-        let mut open = f.indirect_sites.iter().flatten().enumerate().filter(|(_, s)| s.completeness == Completeness::Open).peekable();
+        let mut open = f.joined().indirect_sites.iter().flatten().enumerate().filter(|(_, s)| s.completeness == Completeness::Open).peekable();
         if open.peek().is_none() { continue; }
         let diagnostics = Diagnostics::index(f, limit != 0);
         for (ordinal, s) in open {

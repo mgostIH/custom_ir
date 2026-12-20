@@ -201,17 +201,17 @@ impl World<'_, '_, '_> {
                 } else if let Some(callee) = block.callee { line.push_str(&format!(" callee={:#x}", callee.pc)); }
                 notes.entry(entry).or_default().push(line);
             };
-            if row.unbound_static_reads() { reject(FactoryRejection::StaticOnlyReads); continue; }
-            if row.unmodeled_here { reject(FactoryRejection::Unmodeled); continue; }
-            if row.proved_receipt { reject(FactoryRejection::ProvedReceipt); continue; }
-            if row.effects_mode.is_some() || row.returns_mode.is_some() { reject(FactoryRejection::ModeDependent); continue; }
+            if row.authority().is_unbound() { reject(FactoryRejection::StaticOnlyReads); continue; }
+            if row.local().unmodeled_here { reject(FactoryRejection::Unmodeled); continue; }
+            if row.local().proved_receipt { reject(FactoryRejection::ProvedReceipt); continue; }
+            if row.local().effects_mode.is_some() || row.transfers().returns_mode.is_some() { reject(FactoryRejection::ModeDependent); continue; }
             let installed = self.links.local.get(&entry);
             if body.exits.is_empty() && installed.is_none() { reject(FactoryRejection::NoExit); continue; }
             let (lane, mut stamps) = if let Some(object) = fresh {
-                if !row.declared || !summary.uses_declared_contract() { reject(FactoryRejection::NoDeclaredContract); continue; }
+                if !row.machine().declared || !summary.uses_declared_contract() { reject(FactoryRejection::NoDeclaredContract); continue; }
                 (ExportLane::Fresh(&object.origin), object.stamps.iter().map(|&(s, _)| s).collect())
             } else {
-                if row.declared || summary.uses_declared_contract() {
+                if row.machine().declared || summary.uses_declared_contract() {
                     if !rejection::candidate(body).is_some_and(|at| facts.rejections.contains_key(&(entry, at.block))) {
                         reject(FactoryRejection::NoExportSummary);
                     }
@@ -255,7 +255,7 @@ impl World<'_, '_, '_> {
                 reject(if prior != 0 || self.prefixes.is_empty() { FactoryRejection::PrefixUnvalidated } else { FactoryRejection::NoStamp });
             }
             let (extents, fresh) = match lane {
-                ExportLane::Ordinary => (if row.unmodeled || row.static_only_reads() { Vec::new() } else { body.extents.clone() }, None),
+                ExportLane::Ordinary => (if row.local().unmodeled || row.authority().is_restricted() { Vec::new() } else { body.extents.clone() }, None),
                 ExportLane::Fresh(origin) => (Vec::new(), Some(origin.clone())),
             };
             if !stamps.is_empty() || !extents.is_empty() {

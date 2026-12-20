@@ -1,6 +1,6 @@
 //! Both files describe the *same* altered evidence. Only semantic checks,
 //! not stale query certificates or archive/cache checksums, can reject it.
-use crate::IndirectReason;
+use crate::{IndirectReason, ReadAuthority};
 use super::*;
 use crate::{Access, CallEdge, CodePtrConditions, Completeness, DispatchSlot, EdgeKind, FieldBase, FieldDep,
     FieldKey, FieldRef, FieldWriter, FreshStore, GlobalFootprint, GlobalRegion, GlobalSpan, IndirectEvidence,
@@ -91,8 +91,13 @@ fn fixture(names: &[&str]) -> Index {
     let mut index = Index::default();
     index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default());
     index.header.semantic_contract.memory_regions.push(GlobalRegion { start: 0x4000, end: 0x6000 });
-    index.functions = names.iter().enumerate().map(|(i,name)| FunctionSummary {
-        entry: Pc(0, 0x1000 + i as u64 * 0x100), name: (*name).into(), blocks: 1, ops: 3, ..Default::default()
+    index.functions = names.iter().enumerate().map(|(i,name)| {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = Pc(0, 0x1000 + i as u64 * 0x100);
+        fixture.edit_identity().name = (*name).into();
+        fixture.edit_identity().blocks = 1;
+        fixture.edit_identity().ops = 3;
+        fixture
     }).collect();
     index
 }
@@ -156,7 +161,7 @@ fn cached_names_and_link_capability_must_agree_with_the_source() -> Result {
         }),
         ("local", |i| i.function_aliases[0].0 = "renamed".into()),
         ("export", |i| i.exports.as_mut().expect("exports").symbols[0].name = Some("renamed".into())),
-        ("body", |i| i.functions[0].name = "renamed".into()),
+        ("body", |i| i.functions[0].edit_identity().name = "renamed".into()),
         ("annotation", |i| i.annotations.functions.push(FunctionAnnotation { address: Pc(0,0x1000), name: "extra".into() })),
         ("import", |i| i.objects.push(ObjectName { base: 0x4000, size: 0, name: "library!extra".into(),
             provenance: Some(crate::ObjectProvenance::PeImport) })),
@@ -183,7 +188,7 @@ fn cached_names_and_link_capability_must_agree_with_the_source() -> Result {
 fn escaped_record_kinds_work_in_seekable_queries() -> Result {
     let mut index = fixture(&["reader"]);
     split_elf(&mut index);
-    index.functions[0].diagnostics.push(crate::STATIC_ONLY_READS.into());
+    index.functions[0].fixture_authority(ReadAuthority::UnboundStaticOnly);
     let raw = String::from_utf8(archive(&index)?)?.replace(r#""kind":"function""#, r#""kind":"funct\u0069on""#);
     assert!(raw.contains(r#""kind":"funct\u0069on""#));
     let temp = tempfile::tempdir()?;
@@ -248,22 +253,22 @@ fn static_only_rows_cannot_certify_registers_or_semantic_exports() -> Result {
     split_elf(&mut index);
     let (entry, target) = (index.functions[0].entry, index.functions[1].entry);
     let row = &mut index.functions[0];
-    row.diagnostics.push(crate::STATIC_ONLY_READS.into());
+    row.fixture_authority(ReadAuthority::UnboundStaticOnly);
     call(row, 0, entry, target);
-    row.transitive_globals = GlobalFootprint::unknown();
-    index.functions[1].diagnostics.push(crate::STATIC_ONLY_READS.into());
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    index.functions[1].fixture_authority(ReadAuthority::UnboundStaticOnly);
     // Opaque globals normally stop sparse decoding at the caller. Even a
     // rebuilt, certified directory cannot hide the marked direct dependency.
     matrix(&index, &[
-        ("stripped caller marker", |i| i.functions[0].diagnostics.clear()),
+        ("stripped caller marker", |i| i.functions[0].fixture_authority(ReadAuthority::Numeric)),
         ("stripped caller with constant", |i| {
-            i.functions[0].diagnostics.clear();
-            i.functions[0].calls[0].args.push(crate::CallSiteArg { register:1, value:crate::CallArgValue::Const { v:7 } });
+            i.functions[0].fixture_authority(ReadAuthority::Numeric);
+            i.functions[0].edit_joined().calls[0].args.push(crate::CallSiteArg { register:1, value:crate::CallArgValue::Const { v:7 } });
         }),
         ("unsourced call", |i| {
-            i.functions[0].diagnostics.clear();
-            i.functions[0].calls.clear();
-            i.functions[0].call_facts.direct[0].2 = None;
+            i.functions[0].fixture_authority(ReadAuthority::Numeric);
+            i.functions[0].edit_joined().calls.clear();
+            i.functions[0].edit_call_facts().direct[0].2 = None;
         }),
     ], &[("--function","reader"),("--function","leaf"),("--list-functions","")])?;
     index.exports = Some(crate::ExportTable { image: (0x1000,0x6000), summaries_included: true, tables:vec![], symbols:vec![crate::Export {
@@ -274,51 +279,58 @@ fn static_only_rows_cannot_certify_registers_or_semantic_exports() -> Result {
     index.header.semantic_contract.placement = crate::ImagePlacement::Pe32Plus {
         load_base: 0, loader: crate::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
     };
-    for row in &mut index.functions { row.diagnostics = vec![crate::BOUND_DISPATCH_READS.into()]; }
+    for row in &mut index.functions { row.fixture_authority(ReadAuthority::BoundDispatchOnly); }
     static_only_mutations(&index)?;
     index.exports = None;
-    index.functions[0].diagnostics = vec![crate::OPAQUE_STATIC_CALLS.into()];
-    let effects = &mut index.functions[0].effects;
+    let effects = &mut index.functions[0].edit_machine().effects;
     effects.unknown_call = true;
     effects.unknown_read = true;
     effects.unknown_write = true;
     effects.host_observer = true;
+    index.functions[0].fixture_authority(ReadAuthority::OpaqueStaticCalls);
     let queries = &[("--function","reader"),("--function","leaf"),("--list-functions","")];
     matrix(&index, &[
-        ("barrier carrying precise effects", |i| i.functions[0].effects.unknown_write = false),
+        ("barrier carrying precise effects", |i| i.functions[0].edit_machine().effects.unknown_write = false),
         ("barrier inside the same recursive component", |i| {
             let (caller, callee) = (i.functions[0].entry, i.functions[1].entry);
             call(&mut i.functions[1], 0, callee, caller);
-            i.functions[1].transitive_globals = GlobalFootprint::unknown();
+            i.functions[1].edit_joined().transitive_globals = GlobalFootprint::unknown();
         }),
         ("split removed with markers retained", |i| {
             let admission = &mut i.header.semantic_contract.admission;
             admission.eval_readonly_sha256 = admission.readonly_sha256;
             admission.split_views_sha256 = None;
         }),
-        ("barrier stripped", |i| i.functions[0].diagnostics.clear()),
-        ("callee marker stripped", |i| i.functions[1].diagnostics.clear()),
-        ("barrier on static body", |i| i.functions[0].diagnostics.push(crate::BOUND_DISPATCH_READS.into())),
+        ("barrier stripped", |i| i.functions[0].fixture_authority(ReadAuthority::Numeric)),
+        ("callee marker stripped", |i| i.functions[1].fixture_authority(ReadAuthority::Numeric)),
+        ("barrier without a machine call", |i| { i.functions[0].edit_joined().calls.clear(); i.functions[0].edit_call_facts().direct.clear(); }),
         ("barrier on unbound loader", split_elf),
     ], queries)?;
     let failed = &mut index.functions[0];
-    failed.failure = Some("block budget exceeded".into());
-    failed.call_facts = Default::default();
-    failed.effects = Default::default();
-    failed.direct_globals = GlobalFootprint::unknown();
-    matrix(&index, &[("missing failed boundary", |i| i.functions[0].diagnostics.clear())], queries)
+    failed.fixture_failure("block budget exceeded".into());
+    failed.edit_joined().direct_globals = GlobalFootprint::unknown();
+    matrix(&index, &[("missing failed boundary", |i| i.functions[0].fixture_authority(ReadAuthority::Numeric))], queries)
 }
 
 fn static_only_mutations(index: &Index) -> Result {
     use ir_analysis::effects::ExportSummary;
-    matrix(index, &[
-        ("synthetic argument", |i| i.functions[0].calls[0].args.push(crate::CallSiteArg {
-            register:1, value:crate::CallArgValue::Const { v:7 },
-        })),
-        ("synthetic out-write", |i| i.functions[0].out_writes.push(crate::OutWrite {
+    // These payloads cannot be injected into a domain product. Attack both
+    // archive and QIDX decoders at their common row boundary instead.
+    for (field, value) in [
+        ("preserved", serde_json::json!([1])), ("must_write_regs", serde_json::json!([1])),
+        ("out_writes", serde_json::to_value([crate::OutWrite {
             register:1, return_min_bytes:None, offset:0, bits:64, big_endian:false,
             value:Some(crate::RegisterFact { register:1, bits:64, unsigned:(7,7), signed:(7,7), known_zero:!7, known_one:7 }),
             places:vec![], dispatch_table:None,
+        }])?),
+    ] {
+        let mut forged = serde_json::to_value(&index.functions[0])?;
+        forged[field] = value;
+        assert!(serde_json::from_value::<PublishedSummary>(forged).unwrap_err().to_string().contains("static-only"));
+    }
+    matrix(index, &[
+        ("synthetic argument", |i| i.functions[0].edit_joined().calls[0].args.push(crate::CallSiteArg {
+            register:1, value:crate::CallArgValue::Const { v:7 },
         })),
         ("extent on opaque export", |i| {
             let e = &mut i.exports.as_mut().expect("exports").symbols[0];
@@ -327,8 +339,6 @@ fn static_only_mutations(index: &Index) -> Result {
                 extents:vec![ir_analysis::memory::AccessExtent { register:1, bytes:8, alias:None }],
             }));
         }),
-        ("spurious preservation", |i| i.functions[0].preserved.push(1)),
-        ("spurious overwrite", |i| i.functions[0].must_write_regs.push(1)),
         ("semantic export", |i| {
             let (_, scheme) = ExportSummary::opaque_declared(&arch_common::abi::WIN64).import(&[]).expect("interface");
             i.exports.as_mut().expect("exports").symbols[0].summary = Some(ExportSummary::new(&Default::default(), &scheme));
@@ -336,9 +346,9 @@ fn static_only_mutations(index: &Index) -> Result {
     ], &[("--function","reader")])
 }
 
-fn call(row: &mut FunctionSummary, block: u32, source: Pc, target: Pc) {
-    row.calls.push(CallEdge { target, source, kind: EdgeKind::Direct, location: None, reads: None, args: vec![] });
-    row.call_facts.direct.push((block, target, Some(source)));
+fn call(row: &mut PublishedSummary, block: u32, source: Pc, target: Pc) {
+    row.edit_joined().calls.push(CallEdge { target, source, kind: EdgeKind::Direct, location: None, reads: None, args: vec![] });
+    row.edit_call_facts().direct.push((block, target, Some(source)));
 }
 
 fn site(source: Pc, target: Pc, reason: IndirectReason, evidence: IndirectEvidence) -> IndirectRecord {
@@ -356,26 +366,26 @@ fn indirect_completeness_rejects_impossible_budget_and_installation_claims() -> 
     let mut index = fixture(&["reader", "target"]);
     let owner = index.functions[0].entry;
     let target = index.functions[1].entry;
-    index.functions[0].transitive_globals = GlobalFootprint::unknown();
-    index.functions[0].indirect_sites = Some(vec![site(owner, target, IndirectReason::CandidatesNotExhaustive, Default::default())]);
+    index.functions[0].edit_joined().transitive_globals = GlobalFootprint::unknown();
+    index.functions[0].edit_joined().indirect_sites = Some(vec![site(owner, target, IndirectReason::CandidatesNotExhaustive, Default::default())]);
     matrix(&index, &[
         ("coalesced without any installation", |i| evidence(i).installation_witnesses_coalesced = true),
         ("omitted below site allowance", |i| evidence(i).placement_witnesses_omitted = 1),
-        ("unflagged scan cap", |i| i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some(IndirectReason::JoinBudgetCapped)),
-        ("unflagged target cap", |i| i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some(IndirectReason::TargetBudgetCapped)),
+        ("unflagged scan cap", |i| i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].reason = Some(IndirectReason::JoinBudgetCapped)),
+        ("unflagged target cap", |i| i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].reason = Some(IndirectReason::TargetBudgetCapped)),
         ("target refusal retains corroborated status", |i| {
-            let s = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            let s = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0];
             s.reason = Some(IndirectReason::TargetBudgetCapped);
             s.targets.clear();
             s.evidence.target_set_incomplete = true;
         }),
         ("incomplete field scan with exhaustive status", |i| {
-            let s = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            let s = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0];
             s.completeness = Completeness::Exhaustive;
             s.evidence.scan_incomplete = true;
         }),
         ("capped exhaustive set", |i| {
-            let s = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            let s = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0];
             s.completeness = Completeness::Exhaustive;
             s.evidence.target_set_incomplete = true;
         }),
@@ -388,14 +398,15 @@ fn stamp(function: Pc) -> Stamp {
 }
 
 fn evidence(index: &mut Index) -> &mut IndirectEvidence {
-    &mut index.functions[0].indirect_sites.as_mut().expect("site")[0].evidence
+    &mut index.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].evidence
 }
 
-fn store(row: &mut FunctionSummary, base: u64) {
-    row.accesses.push(Access { base, write: true, source: Some(row.entry), address_bits: 64, width: 64,
+fn store(row: &mut PublishedSummary, base: u64) {
+    let entry = row.entry;
+    row.edit_local().accesses.push(Access { base, write: true, source: Some(entry), address_bits: 64, width: 64,
         ..Default::default() });
-    row.direct_globals.writes.push(GlobalSpan::ExactRange { start: base, end: base + 8 });
-    row.transitive_globals.clone_from(&row.direct_globals);
+    row.edit_joined().direct_globals.writes.push(GlobalSpan::ExactRange { start: base, end: base + 8 });
+    row.edit_joined().transitive_globals = row.joined().direct_globals.clone();
 }
 
 fn sparse_function(index: &Index, name: &str, decoded: usize) -> Result {
@@ -423,10 +434,10 @@ fn compact_spans_retain_distinct_witnesses_and_reject_bad_lengths() -> Result {
     for start in [0x4800, 0x4804, 0x480c] { store(row, start); }
     let bytes = archive(&index)?;
     let decoded = Index::read(bytes.as_slice())?;
-    assert_eq!(decoded.functions[0].direct_globals, index.functions[0].direct_globals);
+    assert_eq!(decoded.functions[0].joined().direct_globals, index.functions[0].joined().direct_globals);
     sparse_function(&index, "setter", 1)?;
     matrix(&index, &[("missing overlapping witness", |i| {
-        i.functions[0].direct_globals.writes.remove(1);
+        i.functions[0].edit_joined().direct_globals.writes.remove(1);
     })], &[("--function", "setter")])?;
 
     let mut encoded = serde_json::to_value(&index.functions[0])?;
@@ -437,7 +448,7 @@ fn compact_spans_retain_distinct_witnesses_and_reject_bad_lengths() -> Result {
         serde_json::json!(vec![3; GlobalFootprint::LIMIT + 1]),
     ] {
         encoded["direct_globals"][1] = words;
-        assert!(serde_json::from_value::<FunctionSummary>(encoded.clone()).is_err());
+        assert!(serde_json::from_value::<PublishedSummary>(encoded.clone()).is_err());
     }
     Ok(())
 }
@@ -445,20 +456,24 @@ fn compact_spans_retain_distinct_witnesses_and_reject_bad_lengths() -> Result {
 #[test]
 fn sparse_non_top_footprint_walks_only_reachable_callees() -> Result {
     let mut index = fixture(&["first","relay","setter"]);
-    index.functions.extend((0..32).map(|i| FunctionSummary { entry:Pc(0,0x3000+i*4),..Default::default() }));
+    index.functions.extend((0..32).map(|i| {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = Pc(0,0x3000+i*4);
+        fixture
+    }));
     store(&mut index.functions[2],0x4800);
     for i in 0..2 {
         let target = index.functions[i+1].entry;
         let f = &mut index.functions[i];
         call(f,0,f.entry,target);
-        f.transitive_globals.writes.push(GlobalSpan::ExactRange { start:0x4800,end:0x4808 });
+        f.edit_joined().transitive_globals.writes.push(GlobalSpan::ExactRange { start:0x4800,end:0x4808 });
     }
     matrix(&index,&[("two missing transitive writes",|i| {
-        i.functions[0].transitive_globals.writes.clear();
-        i.functions[1].transitive_globals.writes.clear();
+        i.functions[0].edit_joined().transitive_globals.writes.clear();
+        i.functions[1].edit_joined().transitive_globals.writes.clear();
     })],&[("--function","first")])?;
     sparse_function(&index,"first",3)?;
-    index.functions[0].transitive_globals = GlobalFootprint::unknown();
+    index.functions[0].edit_joined().transitive_globals = GlobalFootprint::unknown();
     sparse_function(&index,"first",1)
 }
 
@@ -468,42 +483,46 @@ fn sparse_forwarded_ranges_require_an_independent_seed() -> Result {
     for cycle in [false,true] {
         let mut index = fixture(&["seed","one","two","last"]);
         index.header.semantic_contract = SemanticContract::new(&"a".repeat(40),"gba",arch_common::abi::AAPCS.name,Default::default());
-        index.functions.extend((0..32).map(|i| FunctionSummary { entry:Pc(0,0x3000+i*4),..Default::default() }));
+        index.functions.extend((0..32).map(|i| {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0,0x3000+i*4);
+            fixture
+        }));
         for dst in 1..=3 {
             let from = if cycle && dst == 1 { 3 } else { dst-1 };
             let value = (from == 0).then_some(fact);
             let f = &mut index.functions[dst];
-            f.inputs.push(0);
-            f.caller_arguments.push(crate::CallerArgument { register:0,sites:1,value,
+            f.edit_local().inputs.push(0);
+            f.edit_joined().caller_arguments.push(crate::CallerArgument { register:0,sites:1,value,
                 constants:if from == 0 { vec![7] } else { vec![] }, nonconstant_sites:u32::from(from != 0),
                 origins:vec![],origins_truncated:false,constants_truncated:false });
             let target = f.entry;
             let caller = &mut index.functions[from];
             call(caller,0,caller.entry,target);
-            caller.call_observations.push((0,target,0,value));
-            caller.calls[0].args.push(crate::CallSiteArg { register:0,value:if from == 0 { crate::CallArgValue::Const { v:7 } }
+            caller.edit_call_observations().push((0,target,0,value));
+            caller.edit_joined().calls[0].args.push(crate::CallSiteArg { register:0,value:if from == 0 { crate::CallArgValue::Const { v:7 } }
                 else { crate::CallArgValue::Param { reg:0,off:0,arithmetic:Default::default() } } });
         }
         let roots = BTreeMap::from([(index.functions[0].entry.into(),"seed".into())]);
         crate::numeric::join(&mut index.functions,&arch_common::abi::AAPCS,&roots,None,true,
             (&ir_passes::ReadOnlyImage::new(&[])?,None),Default::default());
-        assert_eq!(index.functions[3].caller_ranges.is_none(),cycle);
+        assert_eq!(index.functions[3].joined().caller_ranges.is_none(),cycle);
         sparse_function(&index,"last",if cycle { 3 } else { 4 })?;
         let cases: &[Case] = if cycle {
             &[("invented unseeded cycle", |i| {
                 for f in &mut i.functions[1..4] {
-                    f.unknown_callers = false;
-                    f.caller_ranges = Some(crate::CallerRanges { sites:1,callers_closed:true,
+                    f.edit_joined().unknown_callers = false;
+                    f.edit_joined().caller_ranges = Some(crate::CallerRanges { sites:1,callers_closed:true,
                         registers:vec![RegisterFact::new(0,AbsVal::constant(ir_core::ast::Width::B32,7)).expect("scalar")] });
                 }
             })]
         } else {
             &[("missing propagated range", |i| {
-                i.functions[3].caller_ranges = None;
-                i.functions[3].unknown_callers = true;
+                i.functions[3].edit_joined().caller_ranges = None;
+                i.functions[3].edit_joined().unknown_callers = true;
             }), ("consistently forged forwarded lanes", |i| {
                 for f in &mut i.functions[2..4] {
-                    f.caller_ranges.as_mut().expect("range").registers[0] =
+                    f.edit_joined().caller_ranges.as_mut().expect("range").registers[0] =
                         RegisterFact::new(0,AbsVal::constant(ir_core::ast::Width::B32,8)).expect("scalar");
                 }
             })]
@@ -518,21 +537,21 @@ fn unsourced_recursive_and_external_calls_require_footprint_closure() -> Result 
     let mut index = fixture(&["relay","setter"]);
     let [relay,setter] = [index.functions[0].entry,index.functions[1].entry];
     store(&mut index.functions[1],0x4800);
-    index.functions[0].call_facts.direct.push((0,setter,None));
-    index.functions[1].call_facts.direct.push((0,relay,None));
-    index.functions[0].transitive_globals = index.functions[1].transitive_globals.clone();
+    index.functions[0].edit_call_facts().direct.push((0,setter,None));
+    index.functions[1].edit_call_facts().direct.push((0,relay,None));
+    index.functions[0].edit_joined().transitive_globals = index.functions[1].joined().transitive_globals.clone();
     matrix(&index,&[
-        ("dropped recursive write",|i| i.functions[0].transitive_globals.writes.clear()),
-        ("missing unsourced callee",|i| i.functions[0].call_facts.direct[0].1 = Pc(0,0x3200)),
+        ("dropped recursive write",|i| i.functions[0].edit_joined().transitive_globals.writes.clear()),
+        ("missing unsourced callee",|i| i.functions[0].edit_call_facts().direct[0].1 = Pc(0,0x3200)),
     ],&[("--function","relay")])?;
     let mut delegated = crate::tests::delegation_fixture();
-    delegated.functions[0].direct_globals.writes.clear();
+    delegated.functions[0].edit_joined().direct_globals.writes.clear();
     for row in &mut delegated.functions[1..] {
-        row.direct_globals = GlobalFootprint::default();
-        row.transitive_globals = GlobalFootprint::default();
+        row.edit_joined().direct_globals = GlobalFootprint::default();
+        row.edit_joined().transitive_globals = GlobalFootprint::default();
     }
     matrix(&delegated,&[
-        ("lost delegated writes",|i| i.functions[0].transitive_globals.writes.clear()),
+        ("lost delegated writes",|i| i.functions[0].edit_joined().transitive_globals.writes.clear()),
     ],&[("--function","Caller")])
 }
 
@@ -548,12 +567,12 @@ fn receiver_index() -> Index {
     });
     transfer.origin = SiteOrigin::TableRun;
     let installation = crate::FreshStore { block:0,instruction:0,source:reader,table:0x4000,receiver_offset:0 };
-    index.functions[0].receiver_stores.push(installation);
-    index.functions[0].receiver_scopes.push(crate::ReceiverScope { block:0,source:reader,kind:transfer.kind,
+    index.functions[0].edit_joined().receiver_stores.push(installation);
+    index.functions[0].edit_joined().receiver_scopes.push(crate::ReceiverScope { block:0,source:reader,kind:transfer.kind,
         scan:crate::ReceiverScan::Scoped,slot:transfer.evidence.slot.expect("slot"),installation:Some(installation),
         words:vec![(0x4008,target)] });
-    index.functions[0].indirect_sites = Some(vec![transfer]);
-    index.functions[0].transitive_globals = GlobalFootprint::unknown();
+    index.functions[0].edit_joined().indirect_sites = Some(vec![transfer]);
+    index.functions[0].edit_joined().transitive_globals = GlobalFootprint::unknown();
     index
 }
 
@@ -561,31 +580,32 @@ fn receiver_index() -> Index {
 fn fitting_drops_only_membership_dependent_receiver_exclusions() -> Result {
     let mut index = receiver_index();
     let row = &mut index.functions[0];
-    row.method_slots.push((0x4000,0));
+    row.edit_joined().method_slots.push((0x4000,0));
     // Keep an installed receiver on another transfer in the same row.
-    row.blocks = 2;
-    let sites = row.indirect_sites.as_mut().expect("transfers");
+    row.edit_identity().blocks = 2;
+    let joined = row.edit_joined();
+    let sites = joined.indirect_sites.as_mut().expect("transfers");
     let mut other = sites[0].clone();
     other.block = Some(1);
     other.source = Some(Pc(0,0x1004));
-    let mut local = row.receiver_scopes[0].clone();
+    let mut local = joined.receiver_scopes[0].clone();
     local.block = 1;
     local.source = other.source.expect("source");
-    row.receiver_scopes[0].installation = None;
-    row.receiver_scopes.push(local);
+    joined.receiver_scopes[0].installation = None;
+    joined.receiver_scopes.push(local);
     sites.push(other);
-    row.diagnostics.push(String::new());
-    row.diagnostics[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(row).expect("row"));
+    row.edit_diagnostics().push(String::new());
+    row.edit_diagnostics()[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(row).expect("row"));
     let mut bytes = Vec::new();
     index.write(&mut bytes)?;
     let round_trip = Index::read(bytes.as_slice())?;
     let fitted = &round_trip.functions[0];
-    assert!(fitted.method_slots_truncated && fitted.method_slots.is_empty());
-    let scans = fitted.indirect_sites.as_ref().expect("positive transfers");
+    assert!(fitted.joined().method_slots_truncated && fitted.joined().method_slots.is_empty());
+    let scans = fitted.joined().indirect_sites.as_ref().expect("positive transfers");
     assert_eq!(scans[0].evidence.receiver_scan,None);
     assert_eq!(scans[0].targets,[index.functions[1].entry]);
     assert_eq!(scans[1].evidence.receiver_scan,Some(crate::ReceiverScan::Scoped));
-    assert_eq!(fitted.receiver_scopes,index.functions[0].receiver_scopes[1..]);
+    assert_eq!(fitted.joined().receiver_scopes,index.functions[0].joined().receiver_scopes[1..]);
     Ok(())
 }
 
@@ -594,17 +614,17 @@ fn primary_and_structural_leaf_partition_roundtrip() -> Result {
     let mut index = receiver_index();
     let mut leaves = index.functions.split_off(1);
     let primary = &mut index.functions[0];
-    primary.method_slots.push((0x4000, 0));
-    primary.receiver_scopes[0].scan = crate::ReceiverScan::StructuralLeaf;
-    primary.indirect_sites.as_mut().expect("dispatch")[0].evidence.receiver_scan =
+    primary.edit_joined().method_slots.push((0x4000, 0));
+    primary.edit_joined().receiver_scopes[0].scan = crate::ReceiverScan::StructuralLeaf;
+    primary.edit_joined().indirect_sites.as_mut().expect("dispatch")[0].evidence.receiver_scan =
         Some(crate::ReceiverScan::StructuralLeaf);
-    primary.caller_dead.push(0);
-    primary.entry_coverage = Some(crate::EntryCoverage::Root);
+    primary.edit_joined().caller_dead.push(0);
+    primary.edit_joined().entry_coverage = Some(crate::EntryCoverage::Root);
     let leaf = &mut leaves[0];
     leaf.merge_method_slots(&mut vec![(0x4100, 0), (0x4000, 1)], false);
     let source = leaf.entry;
     call(leaf, 0, source, primary.entry);
-    leaf.transitive_globals = GlobalFootprint::unknown();
+    leaf.edit_joined().transitive_globals = GlobalFootprint::unknown();
     crate::whole::append_partition(&mut index.functions, leaves, &arch_common::abi::WIN64);
 
     let mut bytes = vec![];
@@ -612,8 +632,8 @@ fn primary_and_structural_leaf_partition_roundtrip() -> Result {
     let decoded = Index::read(bytes.as_slice())?;
     assert_eq!(decoded.functions, index.functions);
     let rows = &decoded.functions;
-    assert!(rows[0].caller_dead.is_empty());
-    assert!(rows.iter().all(|r| r.entry_coverage.is_none() && r.unknown_callers));
+    assert!(rows[0].joined().caller_dead.is_empty());
+    assert!(rows.iter().all(|r| r.joined().entry_coverage.is_none() && r.joined().unknown_callers));
     assert_eq!(decoded.slot_inventory(), [
         (0x4000, 0, rows[0].entry), (0x4000, 1, source), (0x4100, 0, source),
     ]);
@@ -622,10 +642,10 @@ fn primary_and_structural_leaf_partition_roundtrip() -> Result {
     // Rebuild both files and all certificates after each mutation. A method
     // cannot cross the partition by taking the other owner's immutable slot.
     matrix(&decoded, &[
-        ("leaf claims primary slot", |i| i.functions[1].method_slots[0].1 = 0),
-        ("primary claims leaf slot", |i| i.functions[0].method_slots[0].1 = 1),
+        ("leaf claims primary slot", |i| i.functions[1].edit_joined().method_slots[0].1 = 0),
+        ("primary claims leaf slot", |i| i.functions[0].edit_joined().method_slots[0].1 = 1),
         ("primary coverage survived independent discovery", |i| {
-            i.functions[0].entry_coverage = Some(crate::EntryCoverage::Root);
+            i.functions[0].edit_joined().entry_coverage = Some(crate::EntryCoverage::Root);
         }),
     ], &[("--function", "reader")])
 }
@@ -633,10 +653,10 @@ fn primary_and_structural_leaf_partition_roundtrip() -> Result {
 #[test]
 fn receiver_and_method_must_agree_on_the_immutable_word() -> Result {
     let mut index = receiver_index();
-    index.functions[1].method_slots.push((0x4000,1));
+    index.functions[1].edit_joined().method_slots.push((0x4000,1));
     matrix(&index,&[("receiver contradicts the slot owner",|i| {
-        i.functions[1].method_slots.clear();
-        i.functions[0].method_slots.push((0x4000,1));
+        i.functions[1].edit_joined().method_slots.clear();
+        i.functions[0].edit_joined().method_slots.push((0x4000,1));
     })],&[("--function","reader"),("--function","target")])
 }
 
@@ -644,16 +664,16 @@ fn receiver_and_method_must_agree_on_the_immutable_word() -> Result {
 fn receiver_scan_requires_static_witnesses_without_open_preservation() -> Result {
     let index = receiver_index();
     matrix(&index,&[
-        ("ordinary table run promoted to scoped",|i| i.functions[0].receiver_scopes.clear()),
+        ("ordinary table run promoted to scoped",|i| i.functions[0].edit_joined().receiver_scopes.clear()),
         ("complete scan without a certificate", |i| {
-            i.functions[0].receiver_scopes.clear();
-            let site = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            i.functions[0].edit_joined().receiver_scopes.clear();
+            let site = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0];
             site.evidence.receiver_scan = None;
             site.reason = Some(IndirectReason::ReceiverScopedReadonlyDispatchSlotCompleteScan);
         }),
         ("complete scan wording after a refusal", |i| {
-            i.functions[0].receiver_scopes.clear();
-            let site = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            i.functions[0].edit_joined().receiver_scopes.clear();
+            let site = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0];
             site.evidence.receiver_scan = None;
             site.evidence.scan_incomplete = true;
             site.reason = Some(IndirectReason::ReceiverScopedReadonlyDispatchSlotCompleteScan);
@@ -662,18 +682,18 @@ fn receiver_scan_requires_static_witnesses_without_open_preservation() -> Result
         ("target cap precludes complete receiver scan",|i| evidence(i).target_set_incomplete = true),
         ("inconsistent placement allowance",|i| evidence(i).placement_witnesses_omitted = 1),
         ("duplicate placements cannot fill the allowance", |i| {
-            let words = &mut i.functions[0].receiver_scopes[0].words;
+            let words = &mut i.functions[0].edit_joined().receiver_scopes[0].words;
             words.resize(32, words[0]);
             let e = evidence(i);
             e.writers.resize(32, e.writers[0]);
             e.placement_witnesses_omitted = 1;
         }),
-        ("missing receiver",|i| i.functions[0].receiver_scopes[0].installation = None),
+        ("missing receiver",|i| i.functions[0].edit_joined().receiver_scopes[0].installation = None),
         ("unbound writer",|i| evidence(i).writers.clear()),
         ("misaligned slot",|i| {
             let slot = DispatchSlot { offset:1,vptr:Some(0) };
-            i.functions[0].receiver_scopes[0].slot = slot;
-            i.functions[0].receiver_scopes[0].words[0].0 = 0x4001;
+            i.functions[0].edit_joined().receiver_scopes[0].slot = slot;
+            i.functions[0].edit_joined().receiver_scopes[0].words[0].0 = 0x4001;
             evidence(i).slot = Some(slot);
             evidence(i).writers[0].base = 0x4001;
         }),
@@ -685,7 +705,7 @@ fn receiver_scan_requires_static_witnesses_without_open_preservation() -> Result
         ("wrong writer source",|i| evidence(i).writers[0].source = Some(Pc(0,0x1004))),
         ("nonexistent writer",|i| evidence(i).writers[0].function = Pc(0,0x8000)),
         ("other function has no store",|i| evidence(i).writers[0].function = i.functions[1].entry),
-        ("unavailable writer",|i| i.functions[0].receiver_stores.clear()),
+        ("unavailable writer",|i| i.functions[0].edit_joined().receiver_stores.clear()),
         ("open preservation",|i| evidence(i).conditions.open_call_preservation = true),
         ("missing slot",|i| evidence(i).slot = None),
         ("no static transfer proof",|i| evidence(i).derivation = None),
@@ -699,62 +719,64 @@ fn frontier_requires_its_site_and_budget_tag() -> Result {
     let site = IndirectRecord { source: Some(row.entry), block: Some(0), kind: SiteKind::ComputedCall,
         origin: SiteOrigin::Unclassified, location: None, completeness: Completeness::Open,
         reason: Some(IndirectReason::UnclassifiedOrigin), targets: Vec::new(), evidence: Default::default() };
-    row.transitive_globals = GlobalFootprint::unknown();
-    row.flow_losses.push(crate::FlowLoss::limited(&site, row.entry, crate::BudgetKind::Providers));
-    row.indirect_sites = Some(vec![site]);
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    let entry = row.entry;
+    row.edit_joined().flow_losses.push(crate::FlowLoss::limited(&site, entry, crate::BudgetKind::Providers));
+    row.edit_joined().indirect_sites = Some(vec![site]);
     // Unknown tags cannot be constructed in the semantic matrix. Corrupt the
     // serialized row instead, including the positional flow-loss tuple.
     let wire = serde_json::to_string(row)?;
     for tag in ["providers", "unclassified_origin"] {
         let invalid = wire.replace(tag, "arbitrary");
-        let err = serde_json::from_str::<FunctionSummary>(&invalid).expect_err("unknown diagnostic");
+        let err = serde_json::from_str::<PublishedSummary>(&invalid).expect_err("unknown diagnostic");
         assert!(err.to_string().contains("arbitrary"), "{tag}: {err}");
     }
     fn close(index: &mut Index, completeness: Completeness) {
         let row = &mut index.functions[0];
-        let site = &mut row.indirect_sites.as_mut().expect("site")[0];
-        site.targets.push(row.entry);
+        let entry = row.entry;
+        let site = &mut row.edit_joined().indirect_sites.as_mut().expect("site")[0];
+        site.targets.push(entry);
         site.completeness = completeness;
     }
     let queries = &[("--function", "owner"), ("--address", "0x1000")];
     matrix(&index, &[
-        ("orphan frontier", |i| i.functions[0].flow_losses[0].block = None),
-        ("missing budget tag", |i| i.functions[0].flow_losses[0].budget = None),
-        ("point outside owner", |i| i.functions[0].flow_losses[0].at_block = Some(1)),
-        ("instruction outside owner", |i| i.functions[0].flow_losses[0].instruction = Some(3)),
+        ("orphan frontier", |i| i.functions[0].edit_joined().flow_losses[0].block = None),
+        ("missing budget tag", |i| i.functions[0].edit_joined().flow_losses[0].budget = None),
+        ("point outside owner", |i| i.functions[0].edit_joined().flow_losses[0].at_block = Some(1)),
+        ("instruction outside owner", |i| i.functions[0].edit_joined().flow_losses[0].instruction = Some(3)),
         ("instruction without block", |i| {
-            let loss = &mut i.functions[0].flow_losses[0];
+            let loss = &mut i.functions[0].edit_joined().flow_losses[0];
             loss.at_block = None;
             loss.instruction = Some(0);
         }),
         ("corroborated frontier", |i| close(i, Completeness::Corroborated)),
         ("exhaustive frontier", |i| close(i, Completeness::Exhaustive)),
-        ("duplicate frontier", |i| i.functions[0].flow_losses.extend_from_within(..)),
+        ("duplicate frontier", |i| i.functions[0].edit_joined().flow_losses.extend_from_within(..)),
         ("duplicate site key", |i| {
             let row = &mut i.functions[0];
-            row.indirect_sites.as_mut().expect("inventory").extend_from_within(..);
-            row.flow_losses.extend_from_within(..);
+            row.edit_joined().indirect_sites.as_mut().expect("inventory").extend_from_within(..);
+            row.edit_joined().flow_losses.extend_from_within(..);
         }),
     ], queries)?;
     let mut foreign = index.clone();
     let mut owner = fixture(&["foreign"]).functions.remove(0);
-    owner.entry = Pc(0,0x1200);
-    owner.blocks = 2;
-    owner.ops = 5;
-    let loss = &mut foreign.functions[0].flow_losses[0];
+    owner.edit_identity().entry = Pc(0,0x1200);
+    owner.edit_identity().blocks = 2;
+    owner.edit_identity().ops = 5;
+    let loss = &mut foreign.functions[0].edit_joined().flow_losses[0];
     loss.owner = owner.entry;
     loss.at_block = Some(1);
     loss.instruction = Some(4);
     foreign.functions.push(owner);
     matrix(&foreign, &[
-        ("missing foreign owner", |i| i.functions[0].flow_losses[0].owner.1 += 1),
-        ("foreign block", |i| i.functions[0].flow_losses[0].at_block = Some(2)),
-        ("foreign instruction", |i| i.functions[0].flow_losses[0].instruction = Some(5)),
+        ("missing foreign owner", |i| i.functions[0].edit_joined().flow_losses[0].owner.1 += 1),
+        ("foreign block", |i| i.functions[0].edit_joined().flow_losses[0].at_block = Some(2)),
+        ("foreign instruction", |i| i.functions[0].edit_joined().flow_losses[0].instruction = Some(5)),
     ], queries)?;
     let row = &mut index.functions[0];
-    row.indirect_sites.as_mut().expect("site")[0].block = None;
-    row.flow_losses[0].block = None;
-    row.flow_losses[0].at_block = None;
+    row.edit_joined().indirect_sites.as_mut().expect("site")[0].block = None;
+    row.edit_joined().flow_losses[0].block = None;
+    row.edit_joined().flow_losses[0].at_block = None;
     matrix(&index, &[], queries)
 }
 
@@ -776,15 +798,15 @@ fn fresh_binding_cannot_be_downgraded_to_an_ordinary_stamp() -> Result {
     index.linked_dispatch.push(crate::DispatchTable { base: link.stamp.table, bits: 64, big_endian: false, targets: vec![target] });
     index.linked_dispatch_entries.push(target);
     let row = &mut index.functions[0];
-    row.declared = true;
-    row.linked_library = true;
-    row.transitive_globals = GlobalFootprint::unknown();
-    row.indirect_sites = Some(vec![site(row.entry, target, IndirectReason::FreshObjectDeclaredContract, IndirectEvidence {
+    row.edit_machine().declared = true;
+    row.edit_local().linked_library = true;
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    row.edit_joined().indirect_sites = Some(vec![site(row.entry, target, IndirectReason::FreshObjectDeclaredContract, IndirectEvidence {
         fresh: Some(origin), linked_exports: vec![link], slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }),
         conditions: CodePtrConditions { linked_library: true, declared_body: true, fresh_unaliased: true, ..Default::default() },
         ..Default::default() })]);
     fn downgrade(index: &mut Index) {
-        let site = &mut index.functions[0].indirect_sites.as_mut().expect("site")[0];
+        let site = &mut index.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0];
         site.reason = Some(IndirectReason::LinkedExportStampAssumingFieldsUnchanged);
         site.evidence.fresh = None;
         site.evidence.conditions.fresh_unaliased = false;
@@ -813,12 +835,12 @@ fn conditional_register_and_initializer_targets_cannot_be_promoted() -> Result {
         let mut index = fixture(&["reader","target"]);
         let target = index.functions[1].entry;
         let row = &mut index.functions[0];
-        row.transitive_globals = GlobalFootprint::unknown();
-        row.indirect_sites = Some(vec![site(row.entry,target,reason,IndirectEvidence {
+        row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+        row.edit_joined().indirect_sites = Some(vec![site(row.entry,target,reason,IndirectEvidence {
             conditions,derivation:Some(crate::TargetDerivation::All),..Default::default()
         })]);
         fn promote(i:&mut Index) -> &mut IndirectRecord {
-            let r = &mut i.functions[0].indirect_sites.as_mut().expect("site")[0];
+            let r = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0];
             r.completeness = Completeness::Exhaustive;
             r
         }
@@ -840,7 +862,7 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     index.objects.push(crate::ObjectName {base:import.1,size:0,name:"other!external".into(),
         provenance:Some(crate::ObjectProvenance::PeImport)});
     let row = &mut index.functions[1];
-    row.blocks = 3;
+    row.edit_identity().blocks = 3;
     call(row,0,producer,allocator);
     let s = Stamp {returned:true,register:0,..stamp(producer)};
     let origin = InstalledReturn {
@@ -852,20 +874,20 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     let flow = ExportFlow {entry:producer,stamps:vec![s],extents:vec![],installed:Some(origin),fresh:None};
     let tables = vec![crate::DispatchTable {base:s.table,bits:64,big_endian:false,targets:vec![target,target]}];
     p.bind_prefix(&flow,&tables);
-    row.installed_tables.clone_from(&tables);
-    row.installations.extend(p.installations());
-    row.installed_return = Some(Box::new(p));
+    row.edit_joined().installed_tables.clone_from(&tables);
+    row.edit_joined().installations.extend(p.installations());
+    row.edit_joined().installed_return = Some(Box::new(p));
     let mut summary = ir_analysis::effects::ExportSummary::dispatch_only(&arch_common::abi::WIN64);
     summary.flow = Some(Box::new(flow));
     index.exports = Some(crate::ExportTable {image:(0x1000,0x6000),summaries_included:true,tables,symbols:vec![crate::Export {
         name:Some("produce".into()),entry:Some(producer),ordinal:None,forward:None,summary:Some(summary),
     }]});
     let row = &mut index.functions[0];
-    row.blocks = 3;
+    row.edit_identity().blocks = 3;
     call(row,0,reader,producer);
     call(row,1,Pc(0,reader.1+1),import);
-    row.installed_predecessors = vec![(1,0),(2,1)];
-    row.transitive_globals = GlobalFootprint::unknown();
+    row.edit_joined().installed_predecessors = vec![(1,0),(2,1)];
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
     let conditions = CodePtrConditions {observed_vptr_stability:true,open_call_preservation:true,..Default::default()};
     let mut r = site(Pc(0,reader.1+2),target,IndirectReason::InstalledReturnAssumingFieldsUnchanged,IndirectEvidence {
         installed:Some(Box::new(InstalledLoad {binding:producer,call:0,load:(2,1),displacement:0,
@@ -875,36 +897,37 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
         derivation:Some(crate::TargetDerivation::All),..Default::default()
     });
     r.block = Some(2);
-    row.installed_loads.push(r.installed_load(reader).expect("load seal"));
-    row.indirect_sites = Some(vec![r]);
+    row.edit_joined().installed_loads.push(r.installed_load(reader).expect("load seal"));
+    row.edit_joined().indirect_sites = Some(vec![r]);
     matrix(&index,&[
         ("disabled premise",|i| i.header.semantic_contract.assumptions.observed_vptr_stability = false),
         ("non-import crossing",|i| i.objects.clear()),
         ("suppressed crossing",|i| evidence(i).installed.as_mut().expect("load").crossings.clear()),
         ("stripped premise",|i| evidence(i).conditions.observed_vptr_stability = false),
         ("load epoch",|i| evidence(i).installed.as_mut().expect("load").load.1 += 1),
-        ("lost writer",|i| i.functions[1].installations.clear()),
+        ("lost writer",|i| i.functions[1].edit_joined().installations.clear()),
         ("wrong subobject",|i| evidence(i).slot.as_mut().expect("slot").vptr = Some(320)),
         ("lost failure edge",|i| exported_flow(i).installed.as_mut().expect("origin").chain[0].null.clear()),
         ("changed prefix",|i| i.exports.as_mut().expect("exports").tables[0].targets[1] = i.functions[0].entry),
-        ("lost load proof",|i| i.functions[0].installed_loads.clear()),
-        ("exhaustive promotion",|i| i.functions[0].indirect_sites.as_mut().expect("site")[0].completeness = Completeness::Exhaustive),
+        ("lost load proof",|i| i.functions[0].edit_joined().installed_loads.clear()),
+        ("exhaustive promotion",|i| i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].completeness = Completeness::Exhaustive),
     ],&[("--function","consumer")])?;
 
     // No export or catalog membership can independently veto a forged word.
     index.exports = None;
     fn revise_producer(i:&mut Index, change:impl FnOnce(&mut InstalledProducer)) {
         let row = &mut i.functions[1];
-        let p = row.installed_return.as_mut().expect("producer");
+        let p = row.edit_joined().installed_return.as_mut().expect("producer");
         change(p);
         p.seal = crate::session::sha256::serialized((&p.origin,&p.stamps,&p.positions));
-        row.installations = p.installations().collect();
+        row.edit_joined().installations = p.installations().collect();
     }
     fn revise_load(i:&mut Index, change:impl FnOnce(&mut IndirectRecord)) {
         let row = &mut i.functions[0];
-        let site = row.indirect_sites.as_mut().expect("sites").last_mut().expect("load");
+        let entry = row.entry;
+        let site = row.edit_joined().indirect_sites.as_mut().expect("sites").last_mut().expect("load");
         change(site);
-        *row.installed_loads.last_mut().expect("seal") = site.installed_load(row.entry).expect("load");
+        *row.edit_joined().installed_loads.last_mut().expect("seal") = site.installed_load(entry).expect("load");
     }
     matrix(&index,&[
         ("empty producer chain",|i| revise_producer(i,|p| p.origin.chain.clear())),
@@ -922,7 +945,7 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
             revise_producer(i,|p| p.positions[0].0 = 2);
             revise_load(i,|s| s.evidence.writers[0].block = 2);
         }),
-        ("missing local prefix",|i| i.functions[1].installed_tables.clear()),
+        ("missing local prefix",|i| i.functions[1].edit_joined().installed_tables.clear()),
         ("beyond local prefix",|i| revise_load(i,|s| {
             s.evidence.slot.as_mut().expect("slot").offset = 16;
             s.evidence.writers[0].base += 8;
@@ -934,30 +957,31 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     ],&[("--function","consumer")])?;
 
     let mut folded = index.clone();
-    folded.functions[0].indirect_sites.as_mut().expect("sites").insert(0,IndirectRecord {
+    folded.functions[0].edit_joined().indirect_sites.as_mut().expect("sites").insert(0,IndirectRecord {
         block:Some(1),source:Some(Pc(0,reader.1+1)),kind:SiteKind::ComputedCall,origin:SiteOrigin::Constant,
         completeness:Completeness::Exhaustive,location:None,targets:vec![import],reason:None,
         evidence:IndirectEvidence {derivation:Some(crate::TargetDerivation::FoldedCall),..Default::default()},
     });
     matrix(&folded,&[
         ("folded import masquerades as a virtual crossing",|i| {
-            let table = i.functions[1].installed_tables[0].base;
+            let table = i.functions[1].joined().installed_tables[0].base;
             let target = i.functions[2].entry;
             revise_load(i,|s| crossings(s)[0] = LiveCall::Virtual {block:1,table,slot:8,target});
         }),
     ],&[("--function","consumer")])?;
 
     let row = &mut index.functions[0];
-    row.blocks = 4;
-    row.installed_predecessors.push((3,2));
-    let sites = row.indirect_sites.as_mut().expect("sites");
+    row.edit_identity().blocks = 4;
+    row.edit_joined().installed_predecessors.push((3,2));
+    let joined = row.edit_joined();
+    let sites = joined.indirect_sites.as_mut().expect("sites");
     let mut next = sites[0].clone();
     next.source = Some(Pc(0,reader.1+3));
     next.block = Some(3);
     let load = next.evidence.installed.as_mut().expect("load");
     load.load.0 = 3;
     load.crossings.insert(0,LiveCall::Virtual {block:2,table:s.table,slot:8,target});
-    row.installed_loads.push(next.installed_load(reader).expect("load"));
+    joined.installed_loads.push(next.installed_load(reader).expect("load"));
     sites.push(next);
     fn crossings(s:&mut IndirectRecord) -> &mut Vec<LiveCall> {
         &mut s.evidence.installed.as_mut().expect("load").crossings
@@ -968,13 +992,13 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
         p.stamps.push(Stamp {offset:320,table:0x4100,..s});
         p.positions.push((1,1));
     });
-    index.functions[1].installed_tables.push(crate::DispatchTable {
+    index.functions[1].edit_joined().installed_tables.push(crate::DispatchTable {
         base:0x4100,bits:64,big_endian:false,targets:vec![allocator,allocator],
     });
     let mut scoped = index.clone();
     let row = &mut scoped.functions[0];
-    row.installed_loads.remove(0);
-    let prior = &mut row.indirect_sites.as_mut().expect("sites")[0];
+    row.edit_joined().installed_loads.remove(0);
+    let prior = &mut row.edit_joined().indirect_sites.as_mut().expect("sites")[0];
     prior.origin = SiteOrigin::TableRun;
     prior.reason = Some(IndirectReason::SlotOfReadonlyTablesStoredAtTheVptrOffset);
     prior.evidence = IndirectEvidence {slot:Some(DispatchSlot {offset:8,vptr:Some(0)}),
@@ -983,11 +1007,11 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
         ("slotless unrelated call",|i| evidence(i).slot = None),
         ("exhaustive prior excludes installed target",|i| {
             let other = i.functions[3].entry;
-            let prior = &mut i.functions[0].indirect_sites.as_mut().expect("sites")[0];
+            let prior = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0];
             prior.completeness = Completeness::Exhaustive;
             prior.targets[0] = other;
         }),
-        ("unrelated constant",|i| i.functions[0].indirect_sites.as_mut().expect("sites")[0].origin = SiteOrigin::Constant),
+        ("unrelated constant",|i| i.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0].origin = SiteOrigin::Constant),
         ("absent subobject and no exact word",|i| evidence(i).slot.as_mut().expect("slot").vptr = None),
         ("contradictory truncated writer",|i| {
             let (producer,target) = (i.functions[1].entry,i.functions[2].entry);
@@ -1001,23 +1025,23 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
     {
         let mut tight = scoped.clone();
         let method = &mut tight.functions[2];
-        method.method_slots.push((s.table,1));
-        method.method_slots_truncated = true;
-        method.diagnostics.push(String::new());
-        method.diagnostics[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(method).expect("row"));
+        method.edit_joined().method_slots.push((s.table,1));
+        method.edit_joined().method_slots_truncated = true;
+        method.edit_diagnostics().push(String::new());
+        method.edit_diagnostics()[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(method).expect("row"));
         let mut bytes = Vec::new();
         tight.write(&mut bytes)?;
         let fitted = Index::read(bytes.as_slice())?;
-        assert!(fitted.functions[2].method_slots.is_empty());
+        assert!(fitted.functions[2].joined().method_slots.is_empty());
     }
 
     // A prior call on a different receiver can pin an unrelated local
     // table only if the independent method inventory also owns the word.
-    scoped.functions[2].method_slots.push((0x4200,1));
+    scoped.functions[2].edit_joined().method_slots.push((0x4200,1));
     evidence(&mut scoped).writers.push(writer(producer,target,0x4208));
     revise_load(&mut scoped,|s| crossings(s)[0] = LiveCall::Virtual {block:2,table:0x4200,slot:8,target});
     fn substitute(i:&mut Index, table:u64, target:Pc) {
-        let site = &mut i.functions[0].indirect_sites.as_mut().expect("sites")[0];
+        let site = &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0];
         site.targets[0] = target;
         site.evidence.writers[0].base = table+8;
         site.evidence.writers[0].target = target;
@@ -1028,18 +1052,18 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
         ("resealed other table",|i| substitute(i,0x4300,i.functions[2].entry)),
         ("invented other method",|i| substitute(i,0x4200,Pc(0,0x9000))),
         ("conflicting immutable installed word",|i| substitute(i,0x4100,i.functions[2].entry)),
-        ("no method membership",|i| i.functions[2].method_slots.clear()),
+        ("no method membership",|i| i.functions[2].edit_joined().method_slots.clear()),
     ],&[("--function","consumer")])?;
     // Fitting an unrelated row must not break the consumer's witness.
     let method = &mut scoped.functions[2];
-    method.method_slots.extend((0..32).map(|i| (0x4300,i)));
-    method.diagnostics.push(String::new());
-    method.diagnostics[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(method).expect("row"));
+    method.edit_joined().method_slots.extend((0..32).map(|i| (0x4300,i)));
+    method.edit_diagnostics().push(String::new());
+    method.edit_diagnostics()[0] = "x".repeat(crate::MAX_RECORD_BYTES - crate::record_bytes(method).expect("row"));
     let mut bytes = Vec::new();
     scoped.write(&mut bytes)?;
     let fitted = Index::read(bytes.as_slice())?;
-    assert_eq!(fitted.functions[2].method_slots,[(0x4200,1)]);
-    assert!(fitted.functions[2].method_slots_truncated);
+    assert_eq!(fitted.functions[2].joined().method_slots,[(0x4200,1)]);
+    assert!(fitted.functions[2].joined().method_slots_truncated);
     matrix(&index,&[
         ("self crossing",|i| revise_load(i,|s| {
             let LiveCall::Virtual {block,..} = &mut crossings(s)[0] else { unreachable!() };
@@ -1050,16 +1074,16 @@ fn installed_return_binds_the_arm_writer_epoch_and_active_premise() -> Result {
         ("omit virtual crossing",|i| revise_load(i,|s| { crossings(s).remove(0); })),
         ("omit virtual via fabricated sourceless direct",|i| {
             let target = i.functions[3].entry;
-            i.functions[0].call_facts.direct.push((2,target,None));
+            i.functions[0].edit_call_facts().direct.push((2,target,None));
             revise_load(i,|s| { crossings(s).remove(0); });
         }),
         ("direct and virtual at one block",|i| {
             let target = i.functions[3].entry;
-            i.functions[0].call_facts.direct.push((2,target,None));
+            i.functions[0].edit_call_facts().direct.push((2,target,None));
         }),
         ("omit import crossing",|i| revise_load(i,|s| { crossings(s).pop(); })),
         ("load outside binding path",|i| {
-            i.functions[0].blocks = 5;
+            i.functions[0].edit_identity().blocks = 5;
             revise_load(i,|s| s.evidence.installed.as_mut().expect("load").load.0 = 4);
         }),
         ("cross-substituted installed table and word",|i| {
@@ -1105,10 +1129,10 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
     index.linked_dispatch.push(layout);
     index.linked_dispatch_entries.push(target);
     let row = &mut index.functions[0];
-    row.blocks = 2;
-    row.installed_predecessors = vec![(1,0)];
-    row.linked_library = true;
-    row.transitive_globals = GlobalFootprint::unknown();
+    row.edit_identity().blocks = 2;
+    row.edit_joined().installed_predecessors = vec![(1,0)];
+    row.edit_local().linked_library = true;
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
     call(row,0,caller,binding);
     let mut r = site(Pc(0,caller.1+1),target,IndirectReason::InstalledReturnAssumingFieldsUnchanged,IndirectEvidence {
         installed:Some(Box::new(crate::InstalledLoad {binding,call:0,load:(1,0),displacement:320,crossings:vec![]})),
@@ -1117,8 +1141,8 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
         slot:Some(DispatchSlot {offset:8,vptr:Some(320)}),derivation:Some(crate::TargetDerivation::All),..Default::default()
     });
     r.block = Some(1);
-    row.installed_loads.push(r.installed_load(caller).expect("load"));
-    row.indirect_sites = Some(vec![r]);
+    row.edit_joined().installed_loads.push(r.installed_load(caller).expect("load"));
+    row.edit_joined().indirect_sites = Some(vec![r]);
     matrix(&index,&[
         ("moved owner",|i| i.header.semantic_contract.linked_installations[0].1.origin.chain[0].owner.1 += 8),
         ("retired slot",|i| i.header.semantic_contract.linked_installations[0].1.origin.chain[0].cleanup_slots.clear()),
@@ -1128,8 +1152,8 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
         ("lost import",|i| i.objects.clear()),
         ("lost factory",|i| i.header.semantic_contract.linked_installations.clear()),
         ("shifted downgrade",|i| {
-            i.functions[0].installed_loads.clear();
-            i.functions[0].indirect_sites.as_mut().expect("site")[0].reason = Some(IndirectReason::ReturnedStampAssumingFieldsUnchanged);
+            i.functions[0].edit_joined().installed_loads.clear();
+            i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].reason = Some(IndirectReason::ReturnedStampAssumingFieldsUnchanged);
             evidence(i).installed = None;
             evidence(i).linked_exports[0].binding.1 += 8;
         }),
@@ -1139,9 +1163,10 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
     // certificate after mutating the crossing: the table must still agree.
     index.header.semantic_contract.assumptions.observed_vptr_stability = true;
     let row = &mut index.functions[0];
-    row.blocks = 3;
-    row.installed_predecessors = vec![(1,0),(2,1)];
-    let sites = row.indirect_sites.as_mut().expect("sites");
+    row.edit_identity().blocks = 3;
+    row.edit_joined().installed_predecessors = vec![(1,0),(2,1)];
+    let joined = row.edit_joined();
+    let sites = joined.indirect_sites.as_mut().expect("sites");
     let mut second = sites[0].clone();
     second.source = Some(Pc(0,caller.1+2));
     second.block = Some(2);
@@ -1150,7 +1175,7 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
     let load = second.evidence.installed.as_mut().expect("load");
     load.load.0 = 2;
     load.crossings.push(crate::LiveCall::Virtual {block:1,table:s.table,slot:8,target});
-    row.installed_loads.push(second.installed_load(caller).expect("load seal"));
+    joined.installed_loads.push(second.installed_load(caller).expect("load seal"));
     sites.push(second);
 
     // Both placed tables really contain this target. The explicit table
@@ -1158,8 +1183,8 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
     let mut truncated = index.clone();
     truncated.linked_dispatch.push(crate::DispatchTable {base:0x2500,bits:64,big_endian:false,targets:vec![target,target]});
     let row = &mut truncated.functions[0];
-    row.installed_loads.remove(0);
-    let prior = &mut row.indirect_sites.as_mut().expect("sites")[0];
+    row.edit_joined().installed_loads.remove(0);
+    let prior = &mut row.edit_joined().indirect_sites.as_mut().expect("sites")[0];
     prior.origin = SiteOrigin::TableRun;
     prior.reason = Some(IndirectReason::LinkedReadonlyDispatchSlot);
     prior.evidence.installed = None;
@@ -1178,19 +1203,21 @@ fn installed_link_cannot_shift_downgrade_or_reuse_a_shorter_prefix() -> Result {
 
     fn revise(i:&mut Index, change:impl FnOnce(&mut u32,&mut u64,&mut i64,&mut Pc)) {
         let row = &mut i.functions[0];
-        let r = &mut row.indirect_sites.as_mut().expect("sites")[1];
+        let entry = row.entry;
+        let r = &mut row.edit_joined().indirect_sites.as_mut().expect("sites")[1];
         let crate::LiveCall::Virtual {block,table,slot,target} = &mut r.evidence.installed.as_mut().expect("load").crossings[0]
             else { panic!("expected virtual crossing") };
         change(block,table,slot,target);
-        row.installed_loads[1] = r.installed_load(row.entry).expect("load seal");
+        row.edit_joined().installed_loads[1] = r.installed_load(entry).expect("load seal");
     }
     matrix(&index,&[
         ("omit linked virtual and premise",|i| {
             let row = &mut i.functions[0];
-            let r = &mut row.indirect_sites.as_mut().expect("sites")[1];
+            let entry = row.entry;
+            let r = &mut row.edit_joined().indirect_sites.as_mut().expect("sites")[1];
             r.evidence.installed.as_mut().expect("load").crossings.clear();
             r.evidence.conditions.observed_vptr_stability = false;
-            row.installed_loads[1] = r.installed_load(row.entry).expect("load seal");
+            row.edit_joined().installed_loads[1] = r.installed_load(entry).expect("load seal");
         }),
         ("crossed unbound target",|i| revise(i,|_,_,_,target| target.1 += 8)),
         ("crossed unbound table",|i| revise(i,|_,table,_,_| *table += 8)),
@@ -1206,25 +1233,25 @@ fn folded_transfer_requires_the_same_canonical_direct_call() -> Result {
     let mut index = fixture(&["caller", "callee"]);
     let target = index.functions[1].entry;
     let row = &mut index.functions[0];
-    row.blocks = 2;
-    row.transitive_globals = GlobalFootprint::unknown();
+    row.edit_identity().blocks = 2;
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
     call(row, 0, row.entry, target);
     let mut folded = site(row.entry, target, IndirectReason::CandidatesNotExhaustive, IndirectEvidence {
         derivation: Some(crate::TargetDerivation::FoldedCall), ..Default::default()
     });
     folded.origin = SiteOrigin::Constant;
     folded.completeness = Completeness::Exhaustive;
-    row.indirect_sites = Some(vec![folded]);
-    fn transfer(i: &mut Index) -> &mut IndirectRecord { &mut i.functions[0].indirect_sites.as_mut().expect("site")[0] }
+    row.edit_joined().indirect_sites = Some(vec![folded]);
+    fn transfer(i: &mut Index) -> &mut IndirectRecord { &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0] }
     matrix(&index, &[
-        ("direct edge without a canonical call", |i| i.functions[0].call_facts.direct.clear()),
+        ("direct edge without a canonical call", |i| i.functions[0].edit_call_facts().direct.clear()),
         ("another block", |i| transfer(i).block = Some(1)),
         ("out-of-range block", |i| transfer(i).block = Some(2)),
         ("contradictory destination", |i| transfer(i).targets[0] = i.functions[0].entry),
         ("contradictory source", |i| transfer(i).source = Some(Pc(0,0x1004))),
         ("synthetically closed", |i| {
             split_elf(i);
-            i.functions[0].diagnostics.push(crate::STATIC_ONLY_READS.into());
+            i.functions[0].fixture_authority(ReadAuthority::UnboundStaticOnly);
         }),
     ], &[("--function", "caller")])
 }
@@ -1236,7 +1263,7 @@ fn confined_publications_calls_and_return_slots() -> Result {
     let nested = index.functions[3].entry;
     store(&mut index.functions[3], 0x4800);
     call(&mut index.functions[2], 0, target, nested);
-    index.functions[2].transitive_globals.writes.push(GlobalSpan::ExactRange { start: 0x4800, end: 0x4808 });
+    index.functions[2].edit_joined().transitive_globals.writes.push(GlobalSpan::ExactRange { start: 0x4800, end: 0x4808 });
     let allocator = Pc(0, 0x2000);
     let header = &mut index.header.semantic_contract;
     header.declared.push(crate::EntryIdentity { entry: allocator, sha1: "b".repeat(40) });
@@ -1250,45 +1277,45 @@ fn confined_publications_calls_and_return_slots() -> Result {
     let origin = Freshness { allocator, bits: 64, register: 0, min_bytes: 32, aliases: 0, depth: 1, nullable: true,
         fresh_unaliased: true, fresh_except_escaped_to: Some(Box::new(escape)) };
     let f = &mut index.functions[1];
-    f.blocks = 3;
-    f.declared = true;
+    f.edit_identity().blocks = 3;
+    f.edit_machine().declared = true;
     store(f, publication.cell);
-    f.accesses[0].site = Some((0, 1));
-    f.field_deps.push(crate::FieldDep { write: crate::FieldRef::Global(0), read: None, effect: crate::Mutation::Computed, amount: 0 });
-    f.transitive_globals.writes.insert(0, GlobalSpan::ExactRange { start: 0x4800, end: 0x4808 });
-    f.publication_stores.push(publication);
-    f.fresh_stores.push(FreshStore { block: 0, instruction: 0, source: factory, table: 0x4000, receiver_offset: 0 });
+    f.edit_local().accesses[0].site = Some((0, 1));
+    f.edit_local().field_deps.push(crate::FieldDep { write: crate::FieldRef::Global(0), read: None, effect: crate::Mutation::Computed, amount: 0 });
+    f.edit_joined().transitive_globals.writes.insert(0, GlobalSpan::ExactRange { start: 0x4800, end: 0x4808 });
+    f.edit_joined().publication_stores.push(publication);
+    f.edit_joined().fresh_stores.push(FreshStore { block: 0, instruction: 0, source: factory, table: 0x4000, receiver_offset: 0 });
     for step in calls {
         call(f, step.block, step.source, target);
-        f.checked_uses.push(CheckedUses { step, publications: vec![publication], slots: vec![0,24] });
+        f.edit_joined().checked_uses.push(CheckedUses { step, publications: vec![publication], slots: vec![0,24] });
     }
     let returned = Stamp { returned: true, register: 0, ..stamp(factory) };
-    f.confined_return = Some(Box::new(ConfinedReturn { origin: origin.clone(),
+    f.edit_joined().confined_return = Some(Box::new(ConfinedReturn { origin: origin.clone(),
         stamps: vec![returned, Stamp { offset: 24, table: 0x4100, ..returned }] }));
     let conditions = CodePtrConditions { declared_body: true, fresh_unaliased: true, ..Default::default() };
     let site = site(reader, target, IndirectReason::FreshObjectDeclaredContract, IndirectEvidence {
         fresh: Some(origin), conditions, writers: vec![FieldWriter { conditions, ..writer(factory, target, 0x4000) }],
         slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }), ..Default::default() });
     let row = &mut index.functions[0];
-    row.declared = true;
-    row.transitive_globals = GlobalFootprint::unknown();
-    row.confined_loads.push(site.confined_load(reader).expect("sealed load"));
-    row.indirect_sites = Some(vec![site]);
+    row.edit_machine().declared = true;
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    row.edit_joined().confined_loads.push(site.confined_load(reader).expect("sealed load"));
+    row.edit_joined().indirect_sites = Some(vec![site]);
     matrix(&index, &[
-        ("reordered return slots", |i| i.functions[1].confined_return.as_mut().expect("proof").stamps.swap(0,1)),
-        ("dropped return stamp", |i| i.functions[1].confined_return.as_mut().expect("proof").stamps.truncate(1)),
-        ("dropped publication", |i| i.functions[1].publication_stores.clear()),
-        ("substituted buffer slot", |i| i.functions[1].publication_stores[0].buffer_offset = Some(8)),
-        ("reordered use witnesses", |i| i.functions[1].checked_uses.swap(0,1)),
-        ("missing second call", |i| i.functions[1].checked_uses.truncate(1)),
+        ("reordered return slots", |i| i.functions[1].edit_joined().confined_return.as_mut().expect("proof").stamps.swap(0,1)),
+        ("dropped return stamp", |i| i.functions[1].edit_joined().confined_return.as_mut().expect("proof").stamps.truncate(1)),
+        ("dropped publication", |i| i.functions[1].edit_joined().publication_stores.clear()),
+        ("substituted buffer slot", |i| i.functions[1].edit_joined().publication_stores[0].buffer_offset = Some(8)),
+        ("reordered use witnesses", |i| i.functions[1].edit_joined().checked_uses.swap(0,1)),
+        ("missing second call", |i| i.functions[1].edit_joined().checked_uses.truncate(1)),
         ("swapped call steps", |i| evidence(i).fresh.as_mut().expect("fresh").fresh_except_escaped_to.as_mut().expect("escape").calls.swap(0,1)),
-        ("substituted installation", |i| i.functions[1].fresh_stores[0].table = 0x4100),
-        ("unsealed load", |i| i.functions[0].confined_loads.clear()),
-        ("dropped callee writes", |i| i.functions[2].transitive_globals.writes.clear()),
+        ("substituted installation", |i| i.functions[1].edit_joined().fresh_stores[0].table = 0x4100),
+        ("unsealed load", |i| i.functions[0].edit_joined().confined_loads.clear()),
+        ("dropped callee writes", |i| i.functions[2].edit_joined().transitive_globals.writes.clear()),
         ("hidden write behind disjoint callee", |i| {
             let nested = &mut i.functions[3];
-            nested.accesses.clear();
-            nested.direct_globals.writes.clear();
+            nested.edit_local().accesses.clear();
+            nested.edit_joined().direct_globals.writes.clear();
             store(nested, 0x5000);
         }),
     ], &[("--function", "consumer")])?;
@@ -1296,18 +1323,19 @@ fn confined_publications_calls_and_return_slots() -> Result {
     // Unlike a direct cell, a cursor's footprint alone cannot preserve a
     // published buffer element. Bind the offset and require inspected uses.
     let f = &mut index.functions[1];
-    let a = &mut f.accesses[0];
+    let a = &mut f.edit_local().accesses[0];
     a.cell = true;
     a.cell_width = Some(64);
     a.offset = 8;
-    f.direct_globals = GlobalFootprint::unknown();
-    f.transitive_globals = GlobalFootprint::unknown();
-    f.publication_stores[0].buffer_offset = Some(8);
-    let publication = f.publication_stores[0];
-    let origin = &mut f.confined_return.as_mut().expect("proof").origin;
+    f.edit_joined().direct_globals = GlobalFootprint::unknown();
+    f.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    f.edit_joined().publication_stores[0].buffer_offset = Some(8);
+    let publication = f.joined().publication_stores[0];
+    let joined = f.edit_joined();
+    let origin = &mut joined.confined_return.as_mut().expect("proof").origin;
     let escape = origin.fresh_except_escaped_to.as_mut().expect("escape");
     escape.publications[0] = publication;
-    for (use_, call) in f.checked_uses.iter_mut().zip(&mut escape.calls) {
+    for (use_, call) in joined.checked_uses.iter_mut().zip(&mut escape.calls) {
         call.basis = Preservation::CheckedElementUses;
         use_.step = *call;
         use_.publications[0] = publication;
@@ -1315,10 +1343,10 @@ fn confined_publications_calls_and_return_slots() -> Result {
     let origin = origin.clone();
     evidence(&mut index).fresh = Some(origin);
     let row = &mut index.functions[0];
-    row.confined_loads[0] = row.indirect_sites.as_ref().expect("sites")[0].confined_load(reader).expect("buffer");
+    row.edit_joined().confined_loads[0] = row.joined().indirect_sites.as_ref().expect("sites")[0].confined_load(reader).expect("buffer");
     let mut exported = index.clone();
     let mut summary = ir_analysis::effects::ExportSummary::opaque_declared(&arch_common::abi::WIN64);
-    let returned = exported.functions[1].confined_return.as_ref().expect("return");
+    let returned = exported.functions[1].joined().confined_return.as_ref().expect("return");
     let mut flow = ir_analysis::codeptr::flow::ExportFlow { entry: factory,
         installed: None,
         stamps: vec![returned.stamps[0]], fresh: Some(returned.origin.clone()), extents: vec![] };
@@ -1338,15 +1366,15 @@ fn confined_publications_calls_and_return_slots() -> Result {
             ordinary.validate().expect("valid ordinary extent in isolation");
             i.exports.as_mut().expect("exports").symbols[0].summary = Some(ordinary);
         }),
-        ("missing exported publication", |i| i.functions[1].publication_stores.clear()),
+        ("missing exported publication", |i| i.functions[1].edit_joined().publication_stores.clear()),
         ("exported buffer basis", |i| exported_flow(i).fresh.as_mut().expect("fresh").fresh_except_escaped_to.as_mut()
             .expect("escape").calls[0].basis = Preservation::DisjointGlobals),
     ], &[("--function", "factory"), ("--function", "nested")])?;
     matrix(&index, &[
-        ("wrong captured slot", |i| i.functions[1].accesses[0].offset += 8),
-        ("same source, different operation", |i| i.functions[1].accesses[0].site = Some((0, 2))),
-        ("ambiguous cursor", |i| i.functions[1].accesses[0].places = 2),
-        ("unchecked element", |i| i.functions[1].checked_uses[0].step.basis = Preservation::DisjointGlobals),
+        ("wrong captured slot", |i| i.functions[1].edit_local().accesses[0].offset += 8),
+        ("same source, different operation", |i| i.functions[1].edit_local().accesses[0].site = Some((0, 2))),
+        ("ambiguous cursor", |i| i.functions[1].edit_local().accesses[0].places = 2),
+        ("unchecked element", |i| i.functions[1].edit_joined().checked_uses[0].step.basis = Preservation::DisjointGlobals),
     ], &[("--function", "consumer")])
 }
 
@@ -1361,49 +1389,49 @@ fn immutable_table_copy_binds_the_actual_and_both_lanes() -> Result {
     let arg = Actual { caller, callee:setter, block:0, source:caller, formal:2, payload:Payload::Constant(0x6000),
         conditions:Default::default(), tail:false };
     call(&mut index.functions[1],0,caller,setter);
-    index.functions[1].callback_actuals.push(arg);
+    index.functions[1].edit_joined().callback_actuals.push(arg);
     let mut s = site(reader,target,IndirectReason::ObservedMutableCallbackWriters,Default::default());
     s.location = Some(0x4008);
     let w = FieldWriter { parameter:Some(2),instruction:1,..writer(setter,target,0x4008) };
     s.evidence.writers.push(w);
     s.evidence.writer_accounting = Some(WriterAccounting { field, installation:None, coverage:WriterCoverage::OpaqueOrExternal });
-    index.functions[2].callback_stores.push(CallbackStore::write(field,&w));
+    index.functions[2].edit_joined().callback_stores.push(CallbackStore::write(field,&w));
     let copy = TableCopy { call:Supply { caller,block:0,source:caller,callee:setter,tail:false }, formal:2,
         read:At { block:BlockId(0), index:0 }, write:At { block:BlockId(0), index:1 },
         base:0x6000,offset:16,read_align:1,write_align:1,width:Width::new(128).expect("width"),destination:0x4000,lane:8,word:target.1 };
-    index.functions[2].callback_bindings.push(Binding::CopyGeometry { owner:setter,read:copy.read,write:copy.write,
+    index.functions[2].edit_joined().callback_bindings.push(Binding::CopyGeometry { owner:setter,read:copy.read,write:copy.write,
         formal:2,offset:16,width:copy.width,read_align:1,write_align:1,destination:0x4000 });
     let path = |base,lane,steps| Grounding { cursor:Cursor { base:Base::Static(base),offset:0 }, lane, steps };
     let basis = CallbackBasis::Grounded { reader:path(0x4008,0,vec![]), writers:vec![path(0x4000,8,vec![Binding::TableCopy(copy)])] };
     let check = CallbackCheck::new(reader,&s,basis,vec![arg]);
     check.bindings(reader,&s,|b| {
         let row = index.functions.iter_mut().find(|r| r.entry == b.owner()).expect("owner");
-        row.callback_bindings.push(b.clone());
-        row.callback_bindings.sort_unstable();
+        row.edit_joined().callback_bindings.push(b.clone());
+        row.edit_joined().callback_bindings.sort_unstable();
     });
-    index.functions[0].transitive_globals = GlobalFootprint::unknown();
-    index.functions[1].transitive_globals = GlobalFootprint::unknown();
-    index.functions[0].callback_checks.push(check);
-    index.functions[0].indirect_sites = Some(vec![s]);
+    index.functions[0].edit_joined().transitive_globals = GlobalFootprint::unknown();
+    index.functions[1].edit_joined().transitive_globals = GlobalFootprint::unknown();
+    index.functions[0].edit_joined().callback_checks.push(check);
+    index.functions[0].edit_joined().indirect_sites = Some(vec![s]);
     fn change(i: &mut Index, mutate: impl Fn(&mut TableCopy)) {
         // Re-seal the consumer and update its dependency together. Neither
         // a digest mismatch nor an absent binding can reject this mutation.
-        for b in &mut i.functions[2].callback_bindings {
+        for b in &mut i.functions[2].edit_joined().callback_bindings {
             if let Binding::TableCopy(c) = b { mutate(c); }
         }
         let row = &mut i.functions[0];
-        let mut basis = row.callback_checks[0].basis.clone();
+        let mut basis = row.joined().callback_checks[0].basis.clone();
         let CallbackBasis::Grounded { writers,.. } = &mut basis else { unreachable!() };
         let Binding::TableCopy(c) = &mut writers[0].steps[0] else { unreachable!() };
         mutate(c);
-        row.callback_checks[0] = CallbackCheck::new(row.entry,&row.indirect_sites.as_ref().expect("site")[0],
-            basis,row.callback_checks[0].actuals.clone());
+        row.edit_joined().callback_checks[0] = CallbackCheck::new(row.entry,&row.joined().indirect_sites.as_ref().expect("site")[0],
+            basis,row.joined().callback_checks[0].actuals.clone());
     }
     matrix(&index,&[
         ("wrong source base", |i| change(i,|c| c.base += 16)),
         ("wrong aligned source offset", |i| change(i,|c| c.offset = 32)),
         ("contradictory source geometry for one write", |i| {
-            let bindings = &mut i.functions[2].callback_bindings;
+            let bindings = &mut i.functions[2].edit_joined().callback_bindings;
             let mut other = bindings.iter().find(|b| matches!(b, Binding::CopyGeometry { .. })).expect("geometry").clone();
             let Binding::CopyGeometry { offset,.. } = &mut other else { unreachable!() };
             *offset = 32;
@@ -1413,7 +1441,7 @@ fn immutable_table_copy_binds_the_actual_and_both_lanes() -> Result {
         }),
         ("wrong load alignment", |i| change(i,|c| c.read_align = 8)),
         ("fake veneer", |i| {
-            i.functions[0].indirect_sites.as_mut().expect("site")[0].kind = SiteKind::TrampolineCall;
+            i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].kind = SiteKind::TrampolineCall;
             change(i, |_| {});
         }),
         ("unaligned source", |i| change(i,|c| c.offset += 1)),
@@ -1423,7 +1451,7 @@ fn immutable_table_copy_binds_the_actual_and_both_lanes() -> Result {
         ("wrong lane", |i| change(i,|c| c.lane = 0)),
         ("wrong target", |i| change(i,|c| c.word += 4)),
         ("wrong call", |i| change(i,|c| c.call.block += 1)),
-        ("lost supplier", |i| i.functions[1].callback_actuals.clear()),
+        ("lost supplier", |i| i.functions[1].edit_joined().callback_actuals.clear()),
         ("closed writer", |i| evidence(i).writer_accounting.as_mut().expect("coverage").coverage =
             WriterCoverage::ClosedImageObserved { initializer:None }),
     ],&[("--function","reader")])?;
@@ -1431,62 +1459,63 @@ fn immutable_table_copy_binds_the_actual_and_both_lanes() -> Result {
     // A reader sees +8 on its own object; the caller places that object at
     // 0x4000. The setter has no such relative coordinate.
     let mut object = index.clone();
-    object.functions[1].blocks = 2;
+    object.functions[1].edit_identity().blocks = 2;
     call(&mut object.functions[1],1,caller,reader);
     let field = FieldKey { base:FieldBase::Object(reader), byte_offset:8 };
     let row = &mut object.functions[0];
-    let s = &mut row.indirect_sites.as_mut().expect("site")[0];
+    let joined = row.edit_joined();
+    let s = &mut joined.indirect_sites.as_mut().expect("site")[0];
     s.location = None;
     s.evidence.writer_accounting.as_mut().expect("accounting").field = field;
     s.evidence.writers[0].base = 8;
     let store = CallbackStore::write(field,&s.evidence.writers[0]);
-    let mut basis = row.callback_checks[0].basis.clone();
+    let mut basis = joined.callback_checks[0].basis.clone();
     let CallbackBasis::Grounded { reader:p,.. } = &mut basis else { unreachable!() };
     p.cursor = Cursor { base:Base::Entry(ir_core::ast::RegId(1)),offset:8 };
     let arg_step = Binding::Argument { call:Supply { caller,block:1,source:caller,callee:reader,tail:false },
         formal:1,value:Cursor { base:Base::Static(0x4000),offset:0 } };
     p.steps.push(arg_step.clone());
-    row.callback_bindings = vec![Binding::Field { owner:reader,block:0,instruction:None,cursor:p.cursor,lane:0 }];
-    row.callback_checks[0] = CallbackCheck::new(reader,s,basis,vec![arg]);
-    object.functions[1].callback_bindings.push(arg_step);
-    object.functions[2].callback_stores = vec![store];
+    joined.callback_bindings = vec![Binding::Field { owner:reader,block:0,instruction:None,cursor:p.cursor,lane:0 }];
+    joined.callback_checks[0] = CallbackCheck::new(reader,s,basis,vec![arg]);
+    object.functions[1].edit_joined().callback_bindings.push(arg_step);
+    object.functions[2].edit_joined().callback_stores = vec![store];
     matrix(&object,&[("wrong physical lane",|i| change(i,|c| c.lane = 0))],&[("--function","reader")])?;
 
     let veneer = index.functions[4].entry;
-    index.functions[4].callback_bindings.push(Binding::Decode { owner:veneer,word:copy.word,target });
+    index.functions[4].edit_joined().callback_bindings.push(Binding::Decode { owner:veneer,word:copy.word,target });
     let row = &mut index.functions[0];
     call(row,0,reader,veneer);
     let binding = Binding::Veneer { call:Supply { caller:reader,block:0,source:reader,callee:veneer,tail:false },source:reader,alignment:8 };
-    row.callback_bindings.push(binding.clone());
-    row.callback_bindings.sort_unstable();
-    let mut basis = row.callback_checks[0].basis.clone();
+    row.edit_joined().callback_bindings.push(binding.clone());
+    row.edit_joined().callback_bindings.sort_unstable();
+    let mut basis = row.joined().callback_checks[0].basis.clone();
     let CallbackBasis::Grounded { reader:p,.. } = &mut basis else { unreachable!() };
     p.steps.push(binding);
-    let s = &mut row.indirect_sites.as_mut().expect("site")[0];
+    let s = &mut row.edit_joined().indirect_sites.as_mut().expect("site")[0];
     s.kind = SiteKind::TrampolineCall;
-    row.callback_checks[0] = CallbackCheck::new(reader,s,basis,vec![arg]);
+    row.edit_joined().callback_checks[0] = CallbackCheck::new(reader,s,basis,vec![arg]);
     fn strip_veneer(i: &mut Index, kind: SiteKind) {
         let row = &mut i.functions[0];
-        row.indirect_sites.as_mut().expect("site")[0].kind = kind;
-        let CallbackBasis::Grounded { reader,.. } = &mut row.callback_checks[0].basis else { unreachable!() };
+        row.edit_joined().indirect_sites.as_mut().expect("site")[0].kind = kind;
+        let CallbackBasis::Grounded { reader,.. } = &mut row.edit_joined().callback_checks[0].basis else { unreachable!() };
         reader.steps.clear();
-        row.callback_bindings.retain(|b| !matches!(b,Binding::Veneer { .. }));
+        row.edit_joined().callback_bindings.retain(|b| !matches!(b,Binding::Veneer { .. }));
         change(i, |_| {});
     }
     matrix(&index,&[
-        ("missing direct veneer", |i| { i.functions[0].call_facts.direct.clear(); i.functions[0].calls.clear(); }),
+        ("missing direct veneer", |i| { i.functions[0].edit_call_facts().direct.clear(); i.functions[0].edit_joined().calls.clear(); }),
         ("different veneer", |i| {
             let other = i.functions[3].entry;
-            i.functions[0].call_facts.direct[0].1 = other;
-            i.functions[0].calls[0].target = other;
+            i.functions[0].edit_call_facts().direct[0].1 = other;
+            i.functions[0].edit_joined().calls[0].target = other;
         }),
         ("different veneer input and exit", |i| {
             let row = &mut i.functions[4];
-            row.callback_bindings[0] = Binding::Decode { owner:row.entry,word:0x1200,target:Pc(0,0x1200) };
+            row.edit_joined().callback_bindings[0] = Binding::Decode { owner:row.entry,word:0x1200,target:Pc(0,0x1200) };
         }),
-        ("lost veneer evaluation", |i| i.functions[4].callback_bindings.clear()),
+        ("lost veneer evaluation", |i| i.functions[4].edit_joined().callback_bindings.clear()),
         ("relabel as computed", |i| {
-            i.functions[0].indirect_sites.as_mut().expect("site")[0].kind = SiteKind::ComputedCall;
+            i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].kind = SiteKind::ComputedCall;
             change(i, |_| {});
         }),
         ("strip veneer path and reseal as computed", |i| strip_veneer(i,SiteKind::ComputedCall)),
@@ -1504,41 +1533,42 @@ fn callback_targets_require_their_supplying_calls() -> Result {
     let mut s = site(reader,target,IndirectReason::CallbackForwardedByKnownCallers,Default::default());
     s.origin = SiteOrigin::Param;
     let row = &mut index.functions[0];
-    row.transitive_globals = GlobalFootprint::unknown();
-    row.callback_checks.push(CallbackCheck::new(reader,&s,CallbackBasis::Forwarded(1),vec![arg]));
-    row.indirect_sites = Some(vec![s]);
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    row.edit_joined().callback_checks.push(CallbackCheck::new(reader,&s,CallbackBasis::Forwarded(1),vec![arg]));
+    row.edit_joined().indirect_sites = Some(vec![s]);
     let row = &mut index.functions[1];
-    row.transitive_globals = GlobalFootprint::unknown();
-    row.callback_actuals.push(arg);
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    row.edit_joined().callback_actuals.push(arg);
     call(row,0,caller,reader);
-    fn transfer(i: &mut Index) -> &mut IndirectRecord { &mut i.functions[0].indirect_sites.as_mut().expect("site")[0] }
+    fn transfer(i: &mut Index) -> &mut IndirectRecord { &mut i.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0] }
     let mutations: &[Case] = &[
-        ("no supplying call", |i| i.functions[1].call_facts.direct.clear()),
-        ("no supplying operand", |i| i.functions[1].callback_actuals.clear()),
-        ("duplicate operand on dependency", |i| { let a = i.functions[1].callback_actuals[0]; i.functions[1].callback_actuals.push(a); }),
+        ("no supplying call", |i| i.functions[1].edit_call_facts().direct.clear()),
+        ("no supplying operand", |i| i.functions[1].edit_joined().callback_actuals.clear()),
+        ("duplicate operand on dependency", |i| { let a = i.functions[1].joined().callback_actuals[0]; i.functions[1].edit_joined().callback_actuals.push(a); }),
         ("contradictory actual on dependency", |i| {
-            let mut a = i.functions[1].callback_actuals[0];
+            let mut a = i.functions[1].joined().callback_actuals[0];
             a.payload = Payload::Constant(0x1400);
-            i.functions[1].callback_actuals.push(a);
+            i.functions[1].edit_joined().callback_actuals.push(a);
         }),
-        ("another formal", |i| i.functions[1].callback_actuals[0].formal = 9),
-        ("unrelated payload", |i| i.functions[1].callback_actuals[0].payload = Payload::Constant(0x1400)),
+        ("another formal", |i| i.functions[1].edit_joined().callback_actuals[0].formal = 9),
+        ("unrelated payload", |i| i.functions[1].edit_joined().callback_actuals[0].payload = Payload::Constant(0x1400)),
         ("another target", |i| transfer(i).targets[0] = Pc(0,0x1400)),
         ("upgraded coverage", |i| transfer(i).completeness = Completeness::Exhaustive),
-        ("missing derivation", |i| i.functions[0].callback_checks.clear()),
+        ("missing derivation", |i| i.functions[0].edit_joined().callback_checks.clear()),
     ];
     matrix(&index,mutations,&[("--function","reader")])?;
     let field = FieldKey { base:FieldBase::Object(reader), byte_offset:16 };
     let w = FieldWriter { parameter:Some(2), ..writer(setter,target,16) };
     arg.callee = setter;
     arg.formal = 2;
-    index.functions[2].callback_stores.push(CallbackStore::write(field,&w));
+    index.functions[2].edit_joined().callback_stores.push(CallbackStore::write(field,&w));
     let row = &mut index.functions[1];
-    row.callback_actuals[0] = arg;
-    row.call_facts.direct[0].1 = setter;
-    row.calls[0].target = setter;
+    row.edit_joined().callback_actuals[0] = arg;
+    row.edit_call_facts().direct[0].1 = setter;
+    row.edit_joined().calls[0].target = setter;
     let row = &mut index.functions[0];
-    let s = &mut row.indirect_sites.as_mut().expect("site")[0];
+    let joined = row.edit_joined();
+    let s = &mut joined.indirect_sites.as_mut().expect("site")[0];
     s.reason = Some(IndirectReason::ObservedMutableCallbackWriters);
     s.origin = SiteOrigin::Field;
     s.evidence.writers.push(w);
@@ -1551,28 +1581,28 @@ fn callback_targets_require_their_supplying_calls() -> Result {
     let path = |callee,block| Grounding { cursor,lane:0,steps:vec![Binding::Argument {
         call:Supply { caller,block,source:caller,callee,tail:false },formal:1,value }] };
     let basis = CallbackBasis::Grounded { reader:path(reader,1), writers:vec![path(setter,0)] };
-    row.callback_checks[0] = CallbackCheck::new(reader,s,basis,vec![arg]);
+    joined.callback_checks[0] = CallbackCheck::new(reader,s,basis,vec![arg]);
     let mut bindings = Vec::new();
-    row.callback_checks[0].bindings(reader,s,|b| bindings.push(b.clone()));
-    index.functions[1].blocks = 2;
+    joined.callback_checks[0].bindings(reader,s,|b| bindings.push(b.clone()));
+    index.functions[1].edit_identity().blocks = 2;
     call(&mut index.functions[1],1,caller,reader);
     for b in bindings {
         let row = index.functions.iter_mut().find(|r| r.entry == b.owner()).expect("origin");
-        row.callback_bindings.push(b);
-        row.callback_bindings.sort_unstable();
+        row.edit_joined().callback_bindings.push(b);
+        row.edit_joined().callback_bindings.sort_unstable();
     }
     matrix(&index,mutations,&[("--function","reader")])?;
     matrix(&index,&[
         ("writer made literal", |i| evidence(i).writers[0].parameter = None),
-        ("reader grounding removed", |i| { i.functions[1].callback_bindings.pop(); }),
+        ("reader grounding removed", |i| { i.functions[1].edit_joined().callback_bindings.pop(); }),
         ("destination substituted", |i| {
-            let Binding::Argument { value,.. } = &mut i.functions[1].callback_bindings[0] else { unreachable!() };
+            let Binding::Argument { value,.. } = &mut i.functions[1].edit_joined().callback_bindings[0] else { unreachable!() };
             value.base = Base::Static(0x6100);
         }),
         ("erased writer accounting", |i| { transfer(i).reason = None; evidence(i).writer_accounting = None; }),
         ("changed writer conditions", |i| evidence(i).writers[0].conditions.open_call_preservation = true),
         ("cleared store formal", |i| {
-            let CallbackStore::Write { parameter,.. } = &mut i.functions[2].callback_stores[0] else { unreachable!() };
+            let CallbackStore::Write { parameter,.. } = &mut i.functions[2].edit_joined().callback_stores[0] else { unreachable!() };
             *parameter = None;
         }),
     ],&[("--function","reader")])
@@ -1595,21 +1625,21 @@ fn stack_and_layout_callbacks_keep_their_distinct_witnesses() -> Result {
         });
         let basis = if stack {
             call(&mut index.functions[1],0,caller,reader);
-            index.functions[1].transitive_globals = GlobalFootprint::unknown();
+            index.functions[1].edit_joined().transitive_globals = GlobalFootprint::unknown();
             CallbackBasis::StackArgument { offset:40,supplies:vec![Supply { caller,block:0,source:caller,callee:reader,tail:false }] }
         } else {
             for row in &mut index.functions[..2] {
-                row.inputs.push(1);
-                row.input_types.insert(1, crate::PortType { scalar: crate::PortScalar::Pointer,
+                row.edit_local().inputs.push(1);
+                row.edit_local().input_types.insert(1, crate::PortType { scalar: crate::PortScalar::Pointer,
                     shape: Some(crate::ShapeRef(0)), ..Default::default() });
-                row.shapes = vec![crate::Shape {
+                row.edit_local().shapes = vec![crate::Shape {
                     fields: [8, 16, 24].into_iter().map(|offset| crate::ShapeFieldGroup::Field(crate::ShapeField {
                         offset, width: 64, writes: Vec::new(),
                         reads: vec![crate::PortType { scalar: crate::PortScalar::Pointer, ..Default::default() }],
                     })).collect(),
                     ..Default::default()
                 }];
-                row.param_fields = [8,16,24].into_iter().enumerate().map(|(i,offset)| crate::ParamField {
+                row.edit_local().param_fields = [8,16,24].into_iter().enumerate().map(|(i,offset)| crate::ParamField {
                     site:(0,i as _),register:1,offset,width:64,write:false,source:None,type_hint:Some(crate::FieldType::Ptr),
                     guarded:false,guards:Vec::new(),arithmetic:crate::AddressArithmetic::Native }).collect();
             }
@@ -1617,17 +1647,17 @@ fn stack_and_layout_callbacks_keep_their_distinct_witnesses() -> Result {
                 writers:vec![Grounding { cursor:Cursor { base:Base::Entry(RegId(1)),offset:40 },lane:0,steps:vec![] }] }
         };
         let check = CallbackCheck::new(reader,&s,basis,vec![]);
-        check.bindings(reader,&s,|b| index.functions[usize::from(b.owner()!=reader)].callback_bindings.push(b.clone()));
-        index.functions[0].callback_checks.push(check);
-        index.functions[0].indirect_sites = Some(vec![s]);
-        index.functions[0].transitive_globals = GlobalFootprint::unknown();
-        index.functions[1].callback_stores.push(CallbackStore::write(field,&w));
+        check.bindings(reader,&s,|b| index.functions[usize::from(b.owner()!=reader)].edit_joined().callback_bindings.push(b.clone()));
+        index.functions[0].edit_joined().callback_checks.push(check);
+        index.functions[0].edit_joined().indirect_sites = Some(vec![s]);
+        index.functions[0].edit_joined().transitive_globals = GlobalFootprint::unknown();
+        index.functions[1].edit_joined().callback_stores.push(CallbackStore::write(field,&w));
         let cases: &[Case] = if stack { &[
-            ("supplying call removed",|i| i.functions[1].call_facts.direct.clear()),
-            ("stack offset unbound",|i| i.functions[1].callback_bindings.clear()),
+            ("supplying call removed",|i| i.functions[1].edit_call_facts().direct.clear()),
+            ("stack offset unbound",|i| i.functions[1].edit_joined().callback_bindings.clear()),
         ] } else { &[
-            ("contributor type changed",|i| i.functions[1].param_fields[0].type_hint = None),
-            ("reader layout truncated",|i| i.functions[0].param_fields_truncated = true),
+            ("contributor type changed",|i| i.functions[1].edit_local().param_fields[0].type_hint = None),
+            ("reader layout truncated",|i| i.functions[0].edit_local().param_fields_truncated = true),
         ] };
         matrix(&index,cases,&[("--function","reader")])?;
     }
@@ -1642,30 +1672,30 @@ fn registry_closure_binds_the_writer_and_disjoint_catalog() -> Result {
     let w = writer(installer, target, 0x4000);
     store(&mut index.functions[1], 0x4000);
     store(&mut index.functions[3], 0x5000);
-    index.functions[1].callback_stores.push(CallbackStore::write(field, &w));
+    index.functions[1].edit_joined().callback_stores.push(CallbackStore::write(field, &w));
     let mut s = site(reader, target, IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride, IndirectEvidence {
         writers: vec![w], writer_accounting: Some(WriterAccounting { field, installation: None,
             coverage: WriterCoverage::ClosedImageObserved { initializer: None } }), ..Default::default() });
     s.location = Some(0x4000);
     let row = &mut index.functions[0];
-    row.indirect_sites = Some(vec![s]);
-    row.transitive_globals = GlobalFootprint::unknown();
-    row.registry_checks.push(RegistryCheck { block: 0, source: reader, cell: 0x4000, initializer: None, writers: vec![w] });
-    index.functions[0].registry_catalog = crate::ownership::catalog_digest(index.functions.iter()).map(Box::new);
+    row.edit_joined().indirect_sites = Some(vec![s]);
+    row.edit_joined().transitive_globals = GlobalFootprint::unknown();
+    row.edit_joined().registry_checks.push(RegistryCheck { block: 0, source: reader, cell: 0x4000, initializer: None, writers: vec![w] });
+    index.functions[0].edit_joined().registry_catalog = crate::ownership::catalog_digest(index.functions.iter()).map(Box::new);
     matrix(&index, &[
-        ("missing check", |i| i.functions[0].registry_checks.clear()),
-        ("substituted check cell", |i| i.functions[0].registry_checks[0].cell = 0x5000),
-        ("unbound writer", |i| i.functions[0].registry_checks[0].writers.clear()),
+        ("missing check", |i| i.functions[0].edit_joined().registry_checks.clear()),
+        ("substituted check cell", |i| i.functions[0].edit_joined().registry_checks[0].cell = 0x5000),
+        ("unbound writer", |i| i.functions[0].edit_joined().registry_checks[0].writers.clear()),
         ("wrong registry base", |i| evidence(i).writer_accounting.as_mut().expect("field").field.base = FieldBase::GlobalBase(0x5000)),
-        ("missing callback store", |i| i.functions[1].callback_stores.clear()),
+        ("missing callback store", |i| i.functions[1].edit_joined().callback_stores.clear()),
         ("forged callback target", |i| {
-            let CallbackStore::Write { target, .. } = &mut i.functions[1].callback_stores[0] else { unreachable!() };
+            let CallbackStore::Write { target, .. } = &mut i.functions[1].edit_joined().callback_stores[0] else { unreachable!() };
             *target = Pc(0, 0x1300);
         }),
         ("disjoint row acquires write", |i| {
             let row = &mut i.functions[3];
-            row.direct_globals.writes.insert(0, GlobalSpan::ExactRange { start: 0x4000, end: 0x4008 });
-            row.transitive_globals.clone_from(&row.direct_globals);
+            row.edit_joined().direct_globals.writes.insert(0, GlobalSpan::ExactRange { start: 0x4000, end: 0x4008 });
+            row.edit_joined().transitive_globals = row.joined().direct_globals.clone();
         }),
     ], &[("--function", "reader")])
 }
@@ -1679,28 +1709,28 @@ fn numeric() -> Index {
     index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "gba", arch_common::abi::AAPCS.name, Default::default());
     let fact = RegisterFact::new(0, AbsVal::constant(ir_core::ast::Width::B32, 7)).expect("scalar");
     let row = &mut index.functions[0];
-    row.inputs.push(0);
-    row.returns.push(fact);
-    row.return_range = Some(crate::ReturnRange { registers: vec![fact], link_mode: None });
-    row.caller_arguments.push(crate::CallerArgument { register: 0, sites: 1, value: Some(fact), constants: vec![7],
+    row.edit_local().inputs.push(0);
+    row.edit_transfers().returns.push(fact);
+    row.edit_transfers().return_range = Some(crate::ReturnRange { registers: vec![fact], link_mode: None });
+    row.edit_joined().caller_arguments.push(crate::CallerArgument { register: 0, sites: 1, value: Some(fact), constants: vec![7],
         origins: vec![], origins_truncated: false, constants_truncated: false, nonconstant_sites: 0 });
     for i in 0..2 {
-        row.accesses.push(Access { site: Some((0,i)), width: 32, address_bits: 32, base: 0x2000, write: true,
+        row.edit_local().accesses.push(Access { site: Some((0,i)), width: 32, address_bits: 32, base: 0x2000, write: true,
             ..Default::default() });
-        row.field_deps.push(FieldDep { write: FieldRef::Global(i), read: None, effect: Mutation::ConstWrite, amount: 7 });
+        row.edit_local().field_deps.push(FieldDep { write: FieldRef::Global(i), read: None, effect: Mutation::ConstWrite, amount: 7 });
     }
-    row.direct_globals.writes.push(GlobalSpan::ExactRange { start: 0x2000, end: 0x2004 });
-    row.transitive_globals.clone_from(&row.direct_globals);
+    row.edit_joined().direct_globals.writes.push(GlobalSpan::ExactRange { start: 0x2000, end: 0x2004 });
+    row.edit_joined().transitive_globals = row.joined().direct_globals.clone();
     let target = row.entry;
     let caller = &mut index.functions[1];
-    caller.transitive_globals.writes.push(GlobalSpan::ExactRange { start: 0x2000, end: 0x2004 });
-    caller.call_observations.push((0,target,0,Some(fact)));
+    caller.edit_joined().transitive_globals.writes.push(GlobalSpan::ExactRange { start: 0x2000, end: 0x2004 });
+    caller.edit_call_observations().push((0,target,0,Some(fact)));
     call(caller, 0, caller.entry, target);
-    caller.calls[0].args.push(crate::CallSiteArg { register: 0, value: crate::CallArgValue::Const { v: 7 } });
+    caller.edit_joined().calls[0].args.push(crate::CallSiteArg { register: 0, value: crate::CallArgValue::Const { v: 7 } });
     let roots = BTreeMap::from([(caller.entry.into(), caller.name.clone())]);
     crate::numeric::join(&mut index.functions, &arch_common::abi::AAPCS, &roots, None, true,
         (&ir_passes::ReadOnlyImage::new(&[]).expect("empty image"), None), Default::default());
-    assert!(index.functions[0].caller_ranges.as_ref().expect("observed").callers_closed);
+    assert!(index.functions[0].joined().caller_ranges.as_ref().expect("observed").callers_closed);
     index.objects.push(ObjectName { base: 0x2000, size: 4, name: "Counter".into(), ..Default::default() });
     index.annotations.functions.push(FunctionAnnotation { address: target, name: "Update".into() });
     index
@@ -1716,23 +1746,23 @@ const OBJECT: &[Query] = &[("--layout", "Counter"), ("--field-accesses", "Counte
 fn scalar_coverage_field_and_footprint_rows() -> Result {
     let queries = [BODY, FIELD, OBJECT].concat();
     matrix(&numeric(), &[
-        ("callers reopened", |i| i.functions[0].caller_ranges.as_mut().expect("ranges").callers_closed = false),
-        ("internal claimed root", |i| i.functions[0].entry_coverage = Some(crate::EntryCoverage::Root)),
-        ("missing loader witness", |i| i.functions[0].entry_witness = None),
-        ("return disagrees", |i| i.functions[0].return_range.as_mut().expect("range").registers[0] =
+        ("callers reopened", |i| i.functions[0].edit_joined().caller_ranges.as_mut().expect("ranges").callers_closed = false),
+        ("internal claimed root", |i| i.functions[0].edit_joined().entry_coverage = Some(crate::EntryCoverage::Root)),
+        ("missing loader witness", |i| i.functions[0].edit_joined().entry_witness = None),
+        ("return disagrees", |i| i.functions[0].edit_transfers().return_range.as_mut().expect("range").registers[0] =
             RegisterFact::new(0, AbsVal::constant(ir_core::ast::Width::B32, 8)).expect("scalar")),
-        ("dropped second store dependency", |i| i.functions[0].field_deps.truncate(1)),
-        ("reordered stores", |i| i.functions[0].field_deps.swap(0,1)),
-        ("missing direct writes", |i| i.functions[0].direct_globals.writes.clear()),
-        ("missing transitive writes", |i| i.functions[0].transitive_globals.writes.clear()),
+        ("dropped second store dependency", |i| i.functions[0].edit_local().field_deps.truncate(1)),
+        ("reordered stores", |i| i.functions[0].edit_local().field_deps.swap(0,1)),
+        ("missing direct writes", |i| i.functions[0].edit_joined().direct_globals.writes.clear()),
+        ("missing transitive writes", |i| i.functions[0].edit_joined().transitive_globals.writes.clear()),
     ], &queries)
 }
 
-const NO_DEPS: Case = ("dropped all store dependencies", |i| i.functions[0].field_deps.clear());
+const NO_DEPS: Case = ("dropped all store dependencies", |i| i.functions[0].edit_local().field_deps.clear());
 const BAD_OBJECT: Case = ("overflowing object", |i| i.objects[0].size = u64::MAX);
-const BAD_ROOT: Case = ("root claimed internal", |i| i.functions[1].entry_coverage = Some(crate::EntryCoverage::Internal));
+const BAD_ROOT: Case = ("root claimed internal", |i| i.functions[1].edit_joined().entry_coverage = Some(crate::EntryCoverage::Internal));
 const BAD_ANNOTATION: Case = ("duplicate annotation", |i| i.annotations.functions.push(i.annotations.functions[0].clone()));
-const BAD_CLOSED: Case = ("forged closed argument", |i| i.functions[0].caller_ranges.as_mut().expect("ranges").registers[0] =
+const BAD_CLOSED: Case = ("forged closed argument", |i| i.functions[0].edit_joined().caller_ranges.as_mut().expect("ranges").registers[0] =
     RegisterFact::new(0, AbsVal::constant(ir_core::ast::Width::B32, 8)).expect("scalar"));
 
 #[test]
@@ -1748,16 +1778,16 @@ fn section_split_pointer_exposes_an_otherwise_closed_helper() -> Result {
     let reg = abi.args[0].0;
     let fact = RegisterFact::new(reg,AbsVal::constant(ir_core::ast::Width::B64,7)).expect("scalar");
     let helper = &mut index.functions[0];
-    helper.entry = Pc(arch_common::registers::x86::LONG.0,0x401140);
-    helper.inputs.push(reg);
-    helper.caller_arguments.push(crate::CallerArgument { register:reg,sites:1,value:Some(fact),constants:vec![7],
+    helper.edit_identity().entry = Pc(arch_common::registers::x86::LONG.0,0x401140);
+    helper.edit_local().inputs.push(reg);
+    helper.edit_joined().caller_arguments.push(crate::CallerArgument { register:reg,sites:1,value:Some(fact),constants:vec![7],
         origins:vec![],origins_truncated:false,constants_truncated:false,nonconstant_sites:0 });
     let target = helper.entry;
     let root = &mut index.functions[1];
-    root.entry = Pc(arch_common::registers::x86::LONG.0,0x401200);
+    root.edit_identity().entry = Pc(arch_common::registers::x86::LONG.0,0x401200);
     call(root,0,root.entry,target);
-    root.call_observations.push((0,target,reg,Some(fact)));
-    root.calls[0].args.push(crate::CallSiteArg { register:reg,value:crate::CallArgValue::Const { v:7 } });
+    root.edit_call_observations().push((0,target,reg,Some(fact)));
+    root.edit_joined().calls[0].args.push(crate::CallSiteArg { register:reg,value:crate::CallArgValue::Const { v:7 } });
     let roots = BTreeMap::from([(root.entry.into(),"root".into())]);
     let bytes = target.1.to_le_bytes();
     for gap in [0,1] {
@@ -1768,8 +1798,8 @@ fn section_split_pointer_exposes_an_otherwise_closed_helper() -> Result {
         crate::numeric::join(&mut index.functions,abi,&roots,None,true,(&image,None),Default::default());
         let helper = &index.functions[0];
         let expected = if gap == 0 { crate::EntryCoverage::AddressTaken } else { crate::EntryCoverage::Internal };
-        assert_eq!(helper.entry_coverage,Some(expected));
-        assert_eq!(helper.caller_ranges.as_ref().expect("observed").callers_closed,gap != 0);
+        assert_eq!(helper.joined().entry_coverage,Some(expected));
+        assert_eq!(helper.joined().caller_ranges.as_ref().expect("observed").callers_closed,gap != 0);
         sparse_function(&index,"helper",2)?;
         // Every loader witness and the catalog digest still agree. Only
         // the newly bound split image rules out exhaustive pointer coverage.
@@ -1782,20 +1812,24 @@ fn section_split_pointer_exposes_an_otherwise_closed_helper() -> Result {
 #[test]
 fn sparse_numeric_exposures_include_unrelated_bodies() -> Result {
     let mut index = numeric();
-    index.functions.extend((0..32).map(|i| FunctionSummary { entry:Pc(0,0x3000+i*4),..Default::default() }));
+    index.functions.extend((0..32).map(|i| {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = Pc(0,0x3000+i*4);
+        fixture
+    }));
     let roots = BTreeMap::from([(index.functions[1].entry.into(),"caller".into())]);
     let join = |index:&mut Index| crate::numeric::join(&mut index.functions,&arch_common::abi::AAPCS,&roots,None,true,
         (&ir_passes::ReadOnlyImage::new(&[]).expect("empty image"),None),Default::default());
     join(&mut index);
     let reference = crate::DataRef { addr:0x1000,source:None };
     matrix(&index,&[
-        ("address taken by caller",|i| i.functions[1].data_refs.push(crate::DataRef { addr:0x1000,source:None })),
-        ("address taken outside caller cone",|i| i.functions[29].data_refs.push(crate::DataRef { addr:0x1000,source:None })),
+        ("address taken by caller",|i| i.functions[1].edit_local().data_refs.push(crate::DataRef { addr:0x1000,source:None })),
+        ("address taken outside caller cone",|i| i.functions[29].edit_local().data_refs.push(crate::DataRef { addr:0x1000,source:None })),
     ],&[("--function","Update")])?;
-    index.functions[29].data_refs.push(reference);
+    index.functions[29].edit_local().data_refs.push(reference);
     join(&mut index);
-    assert_eq!(index.functions[0].entry_coverage,Some(crate::EntryCoverage::AddressTaken));
-    assert!(!index.functions[0].caller_ranges.as_ref().expect("observed").callers_closed);
+    assert_eq!(index.functions[0].joined().entry_coverage,Some(crate::EntryCoverage::AddressTaken));
+    assert!(!index.functions[0].joined().caller_ranges.as_ref().expect("observed").callers_closed);
     sparse_function(&index,"Update",2)
 }
 
@@ -1803,7 +1837,11 @@ fn sparse_numeric_exposures_include_unrelated_bodies() -> Result {
 fn sparse_dependency_plans_bind_to_the_validated_source() -> Result {
     let mut index = numeric();
     // Unrelated bodies must never be needed for a one-caller numeric join.
-    index.functions.extend((0..32).map(|i| FunctionSummary { entry: Pc(0,0x3000+i*4), ..Default::default() }));
+    index.functions.extend((0..32).map(|i| {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = Pc(0,0x3000+i*4);
+        fixture
+    }));
     let roots = BTreeMap::from([(index.functions[1].entry.into(), "caller".to_string())]);
     crate::numeric::join(&mut index.functions, &arch_common::abi::AAPCS, &roots, None, true,
         (&ir_passes::ReadOnlyImage::new(&[]).expect("empty image"), None), Default::default());
@@ -1856,17 +1894,17 @@ fn numeric_catalog_binds_closed_arguments_and_loader_roots() -> Result {
         ("coordinated argument and range substitution", |i| {
             let fact = RegisterFact::new(0, AbsVal::constant(ir_core::ast::Width::B32, 8)).expect("scalar");
             let row = &mut i.functions[0];
-            row.caller_ranges.as_mut().expect("ranges").registers[0] = fact;
-            row.caller_arguments[0].value = Some(fact);
-            row.caller_arguments[0].constants[0] = 8;
+            row.edit_joined().caller_ranges.as_mut().expect("ranges").registers[0] = fact;
+            row.edit_joined().caller_arguments[0].value = Some(fact);
+            row.edit_joined().caller_arguments[0].constants[0] = 8;
         }),
-        ("inflated site count", |i| i.functions[0].caller_ranges.as_mut().expect("ranges").sites += 1),
+        ("inflated site count", |i| i.functions[0].edit_joined().caller_ranges.as_mut().expect("ranges").sites += 1),
         ("unobserved argument lane", |i| {
-            let ranges = i.functions[0].caller_ranges.as_mut().expect("ranges");
+            let ranges = i.functions[0].edit_joined().caller_ranges.as_mut().expect("ranges");
             ranges.registers.push(RegisterFact { register: 1, ..ranges.registers[0] });
         }),
-        ("nonargument register", |i| i.functions[0].caller_ranges.as_mut().expect("ranges").registers[0].register = 4),
+        ("nonargument register", |i| i.functions[0].edit_joined().caller_ranges.as_mut().expect("ranges").registers[0].register = 4),
     ], BODY)?;
-    matrix(&numeric(), &[BAD_ROOT, ("lost callee write", |i| i.functions[1].transitive_globals.writes.clear())],
+    matrix(&numeric(), &[BAD_ROOT, ("lost callee write", |i| i.functions[1].edit_joined().transitive_globals.writes.clear())],
         &[("--function", "caller")])
 }

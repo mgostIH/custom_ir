@@ -9,7 +9,7 @@ mod pe_fixture;
 use ir_index::IndirectReason;
 use std::{error::Error, fs, path::{Path, PathBuf}, process::{Command, Output}, sync::atomic::{AtomicUsize, Ordering}};
 
-use ir_index::{FunctionSummary, Index, MemoryBusPolicy};
+use ir_index::{PublishedSummary, Index, MemoryBusPolicy};
 use pe_fixture::{CODE, Export, ExportTarget, ImportModule, ImportSymbol, PeBuilder, READ_ONLY, READ_WRITE, RuntimeFunction, Unwind};
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
@@ -60,12 +60,12 @@ fn read(path: &str) -> Result<Index> {
     Ok(Index::read(fs::read(path)?.as_slice())?)
 }
 
-fn row<'a>(index: &'a Index, name: &str) -> &'a FunctionSummary {
+fn row<'a>(index: &'a Index, name: &str) -> &'a PublishedSummary {
     index.functions.iter().find(|row| row.name == name).unwrap_or_else(|| panic!("row {name}"))
 }
 
-fn unknown(row: &FunctionSummary) -> bool {
-    row.effects.unknown_call || row.effects.unknown_read || row.effects.unknown_write
+fn unknown(row: &PublishedSummary) -> bool {
+    row.machine().effects.unknown_call || row.machine().effects.unknown_read || row.machine().effects.unknown_write
 }
 
 fn linked_lines(index: &Index) -> Vec<&str> {
@@ -90,8 +90,8 @@ fn elf_host_binds_shared_object_exports_by_name_and_keeps_callbacks_unknown() ->
     custom_ir(&["elf", &host, "--index-all", "--index-out", &alone]);
     let alone = read(&alone)?;
     for name in ["host_fill", "host_peek", "host_visit"] {
-        assert!(unknown(row(&alone, name)) && !row(&alone, name).linked_library, "{name} alone");
-        assert!(row(&alone, name).effects.host_observer, "{name} alone");
+        assert!(unknown(row(&alone, name)) && !row(&alone, name).local().linked_library, "{name} alone");
+        assert!(row(&alone, name).machine().effects.host_observer, "{name} alone");
     }
 
     let link = format!("libfill.so={lib_index}");
@@ -102,16 +102,16 @@ fn elf_host_binds_shared_object_exports_by_name_and_keeps_callbacks_unknown() ->
     assert_eq!(fs::read(&linked_path)?, fs::read(&again)?, "linked builds must be byte-identical");
     let linked = read(&linked_path)?;
     let peek = row(&linked, "host_peek");
-    assert!(!unknown(peek) && peek.linked_library && !peek.effects.host_observer, "{peek:?}");
+    assert!(!unknown(peek) && peek.local().linked_library && !peek.machine().effects.host_observer, "{peek:?}");
     // fill reads the preemptible fill_count through a static-only GLOB_DAT.
     // The name still binds, but cannot provide a closed semantic interface.
     let fill = row(&linked, "host_fill");
-    assert!(unknown(fill) && fill.linked_library && fill.effects.host_observer, "{fill:?}");
+    assert!(unknown(fill) && fill.local().linked_library && fill.machine().effects.host_observer, "{fill:?}");
     // The library calls whatever the host passes: nothing about it is known.
     let visit = row(&linked, "host_visit");
-    assert!(visit.effects.unknown_call && visit.effects.unknown_write && visit.linked_library, "{visit:?}");
-    assert!(visit.effects.host_observer, "{visit:?}");
-    assert!(!row(&linked, "bump").linked_library);
+    assert!(visit.machine().effects.unknown_call && visit.machine().effects.unknown_write && visit.local().linked_library, "{visit:?}");
+    assert!(visit.machine().effects.host_observer, "{visit:?}");
+    assert!(!row(&linked, "bump").local().linked_library);
     let lines = linked_lines(&linked);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].starts_with("libfill.so: SHA-1 ") && lines[0].contains(" (3 imports bound) at 0x7e0000000000 from "), "{}", lines[0]);
@@ -337,11 +337,11 @@ fn pe_host_binds_dll_exports_by_name_and_ordinal_only_in_the_named_dll() -> Resu
     let linked = read(&linked_path)?;
     for name in ["call_fill", "call_put"] {
         let row = row(&linked, name);
-        assert!(!unknown(row) && row.linked_library, "{name}: {row:?}");
+        assert!(!unknown(row) && row.local().linked_library, "{name}: {row:?}");
     }
     // The same symbol imported from a DLL nobody linked stays unknown.
     let other = row(&linked, "call_other");
-    assert!(other.effects.unknown_call && !other.linked_library, "{other:?}");
+    assert!(other.machine().effects.unknown_call && !other.local().linked_library, "{other:?}");
     let lines = linked_lines(&linked);
     assert!(lines.len() == 1 && lines[0].starts_with("fill.dll: SHA-1 ") && lines[0].contains(" (2 imports bound) at 0x7e0000000000 from 0x180000000.."), "{lines:?}");
 
@@ -349,7 +349,7 @@ fn pe_host_binds_dll_exports_by_name_and_ordinal_only_in_the_named_dll() -> Resu
     // but applying the linked callee still needs the loader binding.
     let mut host = host_exe();
     let at = pe_fixture::file_offset(&host, 0x100b);
-    let target = row(&alone, "call_fill").calls[0].target.1;
+    let target = row(&alone, "call_fill").joined().calls[0].target.1;
     let displacement = i32::try_from(target - (pe_fixture::IMAGE_BASE + 0x1010))?;
     host[at] = 0xe8;
     host[at+1..at+5].copy_from_slice(&displacement.to_le_bytes());
@@ -358,7 +358,7 @@ fn pe_host_binds_dll_exports_by_name_and_ordinal_only_in_the_named_dll() -> Resu
     custom_ir(&["pe", &exe, "--link", &format!("fill.dll={dll_index}"), "--index-all", "--index-out", &linked_path]);
     let literal = read(&linked_path)?;
     let caller = row(&literal, "call_fill");
-    assert!(caller.linked_library && caller.static_only_reads() && caller.return_range.is_none(), "{caller:?}");
+    assert!(caller.local().linked_library && caller.authority().is_restricted() && caller.transfers().return_range.is_none(), "{caller:?}");
 
     // Restrict both views to code. The byte hashes now coincide but the
     // literal call still applies the import binding under the loader model.
@@ -377,7 +377,7 @@ fn pe_host_binds_dll_exports_by_name_and_ordinal_only_in_the_named_dll() -> Resu
     assert_eq!(a.readonly_sha256, a.eval_readonly_sha256);
     assert!(a.readonly_sha256.is_some() && a.split_views_sha256.is_some());
     let caller = row(&restricted, "call_fill");
-    assert!(caller.linked_library && caller.static_only_reads() && caller.return_range.is_none(), "{caller:?}");
+    assert!(caller.local().linked_library && caller.authority().is_restricted() && caller.transfers().return_range.is_none(), "{caller:?}");
     Ok(())
 }
 
@@ -421,7 +421,7 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
             "--index-exports", "--index-out", &export_index]);
         let declared = read(&export_index)?;
         let leaf = declared.functions.iter().find(|row| row.entry == entry).expect("declared function");
-        let [local] = leaf.return_remainders.as_slice() else { panic!("no local claim in {leaf:?}") };
+        let [local] = leaf.transfers().return_remainders.as_slice() else { panic!("no local claim in {leaf:?}") };
         let scoped = local.scoped.as_ref().expect("scoped local claim");
         assert_eq!(scoped.basis.trust, RemainderTrust::DeclaredContract);
         assert_eq!(scoped.basis.transport, RemainderTransport::Local);
@@ -433,9 +433,9 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
             // cannot discharge a numeric obligation. Call the same binding
             // directly as the positive control for ELF claim transport.
             let via_plt = row(&linked, caller);
-            assert!(via_plt.linked_library && via_plt.declared && via_plt.remainder_uses.is_empty());
-            let site = via_plt.calls[0].source.1;
-            let target = row(&linked, "peek@plt").calls[0].target.1;
+            assert!(via_plt.local().linked_library && via_plt.machine().declared && via_plt.transfers().remainder_uses.is_empty());
+            let site = via_plt.joined().calls[0].source.1;
+            let target = row(&linked, "peek@plt").joined().calls[0].target.1;
             let offset = usize::try_from(site - linked.header.semantic_contract.placement.load_base())?;
             let mut image = fs::read(&host)?;
             assert_eq!(image[offset], 0xe8);
@@ -447,15 +447,15 @@ fn scoped_declared_remainders_survive_elf_and_pe_linking() -> Result<()> {
         }
         let row = row(&linked, caller);
         if format == "pe" {
-            assert!(row.linked_library && row.declared && row.static_only_reads());
-            assert!(row.remainder_uses.is_empty() && row.return_range.is_none());
+            assert!(row.local().linked_library && row.machine().declared && row.authority().is_restricted());
+            assert!(row.transfers().remainder_uses.is_empty() && row.transfers().return_range.is_none());
             continue;
         }
-        let [site] = row.remainder_uses.as_slice() else { panic!("no linked discharge in {row:?}") };
+        let [site] = row.transfers().remainder_uses.as_slice() else { panic!("no linked discharge in {row:?}") };
         assert_eq!((site.claim.register, site.claim.divisor, site.claim.scoped.bits), (result, divisor, 64));
         assert_eq!(site.claim.scoped.basis.trust, RemainderTrust::DeclaredContract);
         assert_eq!(site.claim.scoped.basis.transport, RemainderTransport::Linked { image_sha1: bare.header.semantic_contract.sha1.into() });
-        assert!(row.declared && row.linked_library);
+        assert!(row.machine().declared && row.local().linked_library);
         assert!(unknown(row), "the declaration must not publish the source body's unscoped effects: {row:?}");
     }
     Ok(())
@@ -510,12 +510,12 @@ fn linked_declared_sink_cuts_the_host_continuation() -> Result<()> {
 
     let alone = scratch.path("alone.index");
     custom_ir(&["pe", &host, "--index-all", "--index-out", &alone]);
-    let writes_after_call = |row: &FunctionSummary| row.accesses.iter().any(|a| a.base == image_base + 0x3000);
+    let writes_after_call = |row: &PublishedSummary| row.local().accesses.iter().any(|a| a.base == image_base + 0x3000);
     assert!(writes_after_call(row(&read(&alone)?, "caller")));
     custom_ir(&["pe", &host, "--link", &format!("fill.dll={exported}"), "--index-all", "--index-out", &linked]);
     let linked = read(&linked)?;
     let caller = row(&linked, "caller");
-    assert!(caller.declared && caller.linked_library && !writes_after_call(caller), "{caller:?}");
+    assert!(caller.machine().declared && caller.local().linked_library && !writes_after_call(caller), "{caller:?}");
     Ok(())
 }
 
@@ -656,7 +656,7 @@ fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
     assert_eq!(names, [(Some("shape_area"), true), (Some("shape_height"), true), (Some("shape_init"), true)]);
     // `*(*(s + 0) + 0)`: the one table stored at `[s + 0]` corroborates its first entry.
     let rect_area = row(&lib, "rect_area").entry;
-    let sites = row(&lib, "shape_area").indirect_sites.as_ref().expect("indirect sites");
+    let sites = row(&lib, "shape_area").joined().indirect_sites.as_ref().expect("indirect sites");
     assert_eq!(sites.len(), 1, "{sites:?}");
     assert_eq!(sites[0].targets, [rect_area], "{sites:?}");
     assert_eq!(sites[0].completeness, ir_index::Completeness::Corroborated);
@@ -664,7 +664,7 @@ fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
     assert_eq!(sites[0].evidence.slot, Some(ir_index::DispatchSlot { offset: 0, vptr: Some(0) }));
     let rdi = arch_common::abi::SYSV.args[0].0;
     let init = row(&lib, "shape_init");
-    let ops = init.out_writes.iter().find(|write| write.register == rdi && write.offset == 0).expect("ops out-write");
+    let ops = init.out_writes().iter().find(|write| write.register == rdi && write.offset == 0).expect("ops out-write");
     assert_eq!(ops.bits, 64);
     assert!(ops.value.is_some(), "{ops:?}");
 
@@ -683,20 +683,20 @@ fn elf_ops_table_library_lends_slots_structure_and_out_writes() -> Result<()> {
     let linked = read(&linked_path)?;
     // The host bodies only pass the pointer on: its shape comes from the library's scheme.
     for (name, field) in [("host_height", "+12 bv32 R"), ("host_make", "+8 bv32 W")] {
-        assert!(!alone.functions.iter().find(|f| f.name == name).expect("alone row").input_types.get(&rdi).is_some_and(|ty| ty.is_pointer()));
+        assert!(!alone.functions.iter().find(|f| f.name == name).expect("alone row").local().input_types.get(&rdi).is_some_and(|ty| ty.is_pointer()));
         let row = row(&linked, name);
-        assert!(row.linked_library && row.input_types.get(&rdi).is_some_and(|ty| ty.is_pointer()), "{name}: {row:?}");
-        assert!(row.shapes.iter().enumerate().any(|(i, shape)| shape.display(ir_index::ShapeRef(i as u32)).to_string().contains(field)), "{name}: {:?}", row.shapes);
+        assert!(row.local().linked_library && row.local().input_types.get(&rdi).is_some_and(|ty| ty.is_pointer()), "{name}: {row:?}");
+        assert!(row.local().shapes.iter().enumerate().any(|(i, shape)| shape.display(ir_index::ShapeRef(i as u32)).to_string().contains(field)), "{name}: {:?}", row.local().shapes);
     }
     // The constructor's writes reach the host caller's object.
     let make = row(&linked, "host_make");
     assert!(!unknown(make), "{make:?}");
     // The dispatcher's callback slot shows through: a code pointer at +0 of the ops table at +0.
     let area = row(&linked, "host_area");
-    assert!(area.shapes.iter().enumerate().any(|(i, shape)| {
+    assert!(area.local().shapes.iter().enumerate().any(|(i, shape)| {
         let text = shape.display(ir_index::ShapeRef(i as u32)).to_string();
         text.contains("+0 bv64 R:code") && text.contains("linked(")
-    }), "{:?}", area.shapes);
+    }), "{:?}", area.local().shapes);
     Ok(())
 }
 
@@ -746,8 +746,8 @@ fn restricted_pe_layout_still_requires_relocated_words() -> Result<()> {
     let index = read(&archive)?;
     for rva in [0x1000, 0x1060, 0x1070] {
         let f = index.functions.iter().find(|f| f.entry.1 == LIBRARY_BASE + rva).expect("catalogued");
-        assert!(f.failure.is_none());
-        assert!(f.receiver_stamps.is_empty() && f.method_slots.is_empty());
+        assert!(f.failure().is_none());
+        assert!(f.joined().receiver_stamps.is_empty() && f.joined().method_slots.is_empty());
     }
     Ok(())
 }
@@ -863,13 +863,13 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
         .and_then(|symbol| symbol.summary.as_ref()).expect("numeric store export");
     assert!(numeric.dispatch_candidates().any(|(address, _, _, relocated)| address == relocate(tables[0].base) && !relocated));
     assert!(exports.tables.iter().all(|table| table.base != relocate(tables[0].base)));
-    let virtual_site = |caller: &FunctionSummary| {
-        let sites: Vec<_> = caller.indirect_sites.iter().flatten().filter(|site| site.evidence.slot.is_some()).cloned().collect();
+    let virtual_site = |caller: &PublishedSummary| {
+        let sites: Vec<_> = caller.joined().indirect_sites.iter().flatten().filter(|site| site.evidence.slot.is_some()).cloned().collect();
         let [site]: [_; 1] = sites.try_into().unwrap_or_else(|sites| panic!("{}: {sites:?}", caller.name));
         site
     };
     let caller = row(&linked, "virtual_call");
-    let [init] = caller.linked_initializers.as_slice() else { panic!("{caller:?}") };
+    let [init] = caller.local().linked_initializers.as_slice() else { panic!("{caller:?}") };
     assert_eq!((init.register, init.offset, init.table), (arch_common::abi::WIN64.args[0].0, 0, relocate(tables[0].base)));
     assert!(init.placed, "{init:?}");
     let site = virtual_site(caller);
@@ -907,7 +907,7 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     assert_eq!(listing, text(&strict));
     assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
     assert!(site.evidence.conditions.linked_library && !site.evidence.conditions.proved_receipt);
-    assert!(caller.effects.unknown_call, "a structural candidate must not discharge an unknown call");
+    assert!(caller.machine().effects.unknown_call, "a structural candidate must not discharge an unknown call");
     let incoming = format!("{:#x}", site.targets[0].1);
     for (flag, selector) in [("--callees", "virtual_call"), ("--callers", incoming.as_str())] {
         let mut output = Vec::new();
@@ -942,13 +942,13 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     assert!(reexport.write(Vec::new()).expect_err("unknown dependency code entry").contains("exported dispatch layout"));
     let linked_site = |index: &mut Index| {
         let row = index.functions.iter_mut().find(|row| row.name == "virtual_call").expect("virtual caller");
-        row.indirect_sites.iter_mut().flatten().position(|site| site.evidence.linked_table.is_some()).expect("linked slot")
+        row.edit_joined().indirect_sites.iter_mut().flatten().position(|site| site.evidence.linked_table.is_some()).expect("linked slot")
     };
     for (offset, wrong_target) in [(1, false), (128 * 8, false), (0, true)] {
         let mut invalid = linked.clone();
         let site = linked_site(&mut invalid);
         let caller = invalid.functions.iter_mut().find(|row| row.name == "virtual_call").expect("virtual caller");
-        let site = &mut caller.indirect_sites.as_mut().expect("sites")[site];
+        let site = &mut caller.edit_joined().indirect_sites.as_mut().expect("sites")[site];
         site.evidence.slot.as_mut().expect("slot").offset = offset;
         if wrong_target { site.targets[0].1 += 1; }
         assert!(invalid.write(Vec::new()).expect_err("incorrect linked slot").contains("invalid linked dispatch evidence"));
@@ -957,10 +957,10 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
         let mut invalid = linked.clone();
         let caller = invalid.functions.iter_mut().find(|row| row.name == "virtual_call").expect("virtual caller");
         if over_cap {
-            caller.linked_initializers.extend((1..=ir_analysis::effects::MAX_OUT_WRITES as i64)
+            caller.edit_local().linked_initializers.extend((1..=ir_analysis::effects::MAX_OUT_WRITES as i64)
                 .map(|offset| ir_analysis::effects::LinkedInitializer { offset, ..*init }));
         } else {
-            caller.linked_initializers.insert(0, ir_analysis::effects::LinkedInitializer { placed: false, ..*init });
+            caller.edit_local().linked_initializers.insert(0, ir_analysis::effects::LinkedInitializer { placed: false, ..*init });
         }
         assert!(invalid.write(Vec::new()).expect_err("incorrect initializers").contains("invalid linked object initializer"));
     }
@@ -970,18 +970,19 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
         assert_eq!(site.completeness, ir_index::Completeness::Open, "{name}: {site:?}");
         assert!(site.targets.is_empty() && site.evidence.linked_table.is_none(), "{name}: {site:?}");
     }
-    assert!(!row(&linked, "reload").linked_initializers[0].placed);
+    assert!(!row(&linked, "reload").local().linked_initializers[0].placed);
 
     // A discovery candidate may fall inside the placement window without
     // being the dependency's validated slot target.
     let mut mixed = linked;
     let slot = linked_site(&mut mixed);
     let caller = mixed.functions.iter_mut().find(|row| row.name == "virtual_call").expect("virtual caller");
-    let site = &mut caller.indirect_sites.as_mut().expect("sites")[slot];
+    let joined = caller.edit_joined();
+    let site = &mut joined.indirect_sites.as_mut().expect("sites")[slot];
     let local = ir_analysis::Pc(0, site.targets[0].1 + 1);
     site.targets.push(local);
     site.evidence.linked_table = None;
-    caller.calls.push(ir_index::CallEdge { target: local, source: site.source.expect("source"),
+    joined.calls.push(ir_index::CallEdge { target: local, source: site.source.expect("source"),
         kind: ir_index::EdgeKind::StaticCall, location: None, reads: None, args: vec![] });
     let path = scratch.path("mixed.index");
     mixed.write(fs::File::create(&path)?)?;
@@ -1010,7 +1011,7 @@ fn pe_link_relocates_exact_immutable_dispatch_writes_without_closing_calls() -> 
     mixed.linked_dispatch.clear();
     mixed.linked_dispatch_entries.clear();
     for f in &mut mixed.functions {
-        for site in f.indirect_sites.iter_mut().flatten() {
+        for site in f.edit_joined().indirect_sites.iter_mut().flatten() {
             site.evidence.linked_table = None;
             site.evidence.linked_exports.clear();
         }
@@ -1162,12 +1163,12 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     fs::write(&library, factory_dll(false))?;
     custom_ir(&["pe", &library, "--index-all", "--index-exports", "--index-out", &bare_path]);
     let bare = read(&bare_path)?;
-    assert!(row(&bare, "make").out_writes.is_empty() && !row(&bare, "make").declared);
+    assert!(row(&bare, "make").out_writes().is_empty() && !row(&bare, "make").machine().declared);
     for overwrite in [false, true] {
         fs::write(&host, factory_host(true, overwrite))?;
         custom_ir(&["pe", &host, "--index-all", "--link", &format!("factory.dll={bare_path}"), "--index-out", &index]);
         let linked = read(&index)?;
-        let site = row(&linked, "use_object").indirect_sites.iter().flatten()
+        let site = row(&linked, "use_object").joined().indirect_sites.iter().flatten()
             .find(|s| s.evidence.slot.is_some()).expect("indirect dispatch");
         assert_eq!(site.completeness == ir_index::Completeness::Corroborated, !overwrite, "{site:?}");
         assert_eq!(site.evidence.linked_exports.len(), usize::from(!overwrite));
@@ -1219,7 +1220,7 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     assert!(run["reuse_misses"].as_object().is_some_and(|m| !m.is_empty() && m.values().all(|n| n == 0)));
     let made = read(&index)?;
     let factory = row(&made, "make");
-    assert!(factory.declared && factory.static_only_reads() && factory.out_writes.is_empty(), "{factory:?}");
+    assert!(factory.machine().declared && factory.authority().is_restricted() && factory.out_writes().is_empty(), "{factory:?}");
     let exports = made.exports.as_ref().expect("exports");
     assert_eq!(exports.tables.iter().map(|t| t.base).collect::<Vec<_>>(), [LIBRARY_BASE + 0x6000]);
     let flow = exports.symbols.iter().find(|e| e.name.as_deref() == Some("make"))
@@ -1247,7 +1248,7 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
         let path = scratch.path("intervening.index");
         custom_ir(&["pe", &host, "--index-all", "--link", &format!("factory.dll={export}"), "--index-out", &path]);
         let linked = read(&path)?;
-        let site = row(&linked, "use_object").indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("slot");
+        let site = row(&linked, "use_object").joined().indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("slot");
         if expect {
             assert_eq!(site.completeness, ir_index::Completeness::Corroborated, "{site:?}");
             assert_eq!(site.evidence.fresh.as_ref().expect("fresh witness").depth, 1);
@@ -1275,12 +1276,12 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
         custom_ir(&["pe", &host, "--index-all", "--link", &format!("factory.dll={index}"), "--index-out", &linked]);
         let linked = read(&linked)?;
         let f = row(&linked, "use_object");
-        assert!(f.declared && f.linked_library);
-        let dispatched = f.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("virtual slot");
+        assert!(f.machine().declared && f.local().linked_library);
+        let dispatched = f.joined().indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("virtual slot");
         let corroborated = checked && !overwrite;
         // The declared import is a load-bound dispatch premise, not a
         // scalar out-write summary. Require the exact returned stamp.
-        assert!(f.static_only_reads() && f.return_range.is_none());
+        assert!(f.authority().is_restricted() && f.transfers().return_range.is_none());
         assert_eq!(dispatched.evidence.linked_exports.len(), usize::from(corroborated), "{dispatched:?}");
         if corroborated {
             let binding = dispatched.evidence.linked_exports[0];
@@ -1317,9 +1318,9 @@ fn nullable_factory_returns_a_declared_linked_dispatch_field() -> Result<()> {
     assert_eq!(fs::read(&serial)?, fs::read(&reused)?);
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&profile)?)?["run"]["reanalyzed_sccs"], 0);
     let linked = read(&serial)?;
-    let site = row(&linked, "use_object").indirect_sites.iter().flatten().find(|s| s.evidence.fresh.is_some())
+    let site = row(&linked, "use_object").joined().indirect_sites.iter().flatten().find(|s| s.evidence.fresh.is_some())
         .unwrap_or_else(|| panic!("missing dispatch: {:?}", linked.functions.iter()
-            .map(|r| (r.entry, &r.transitive_globals, &r.indirect_sites)).collect::<Vec<_>>()));
+            .map(|r| (r.entry, &r.joined().transitive_globals, &r.joined().indirect_sites)).collect::<Vec<_>>()));
     assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
     let placed = site.evidence.fresh.as_ref().expect("factory").fresh_except_escaped_to.as_ref().expect("placed escape");
     assert_eq!(placed.publications[0].cell, site.evidence.linked_exports[0].entry.1 + 0x6000);
@@ -1376,21 +1377,21 @@ fn copied_callbacks_replay_and_parallelize_without_closing_mutable_cells() -> Re
     assert_eq!(fs::read(&parallel)?, expected);
     assert_eq!(fs::read(&replay)?, expected);
     let index = read(&serial)?;
-    assert!(index.functions.iter().all(|f| f.entry_coverage.is_none()));
+    assert!(index.functions.iter().all(|f| f.joined().entry_coverage.is_none()));
     for (caller, target) in [("use_first", "first_callback"), ("use_second", "second_callback")] {
-        let [site] = row(&index, caller).indirect_sites.as_deref().unwrap_or(&[]) else { panic!("expected one site in {caller}") };
+        let [site] = row(&index, caller).joined().indirect_sites.as_deref().unwrap_or(&[]) else { panic!("expected one site in {caller}") };
         assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
         assert_eq!(site.targets, [row(&index, target).entry]);
         assert_eq!(site.evidence.writers[0].source, Some(ir_analysis::Pc(0, base + 0x1007)));
         assert_eq!(site.reason, Some(IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride));
     }
-    let adjacent = row(&index, "use_adjacent").indirect_sites.as_deref().unwrap_or(&[]);
+    let adjacent = row(&index, "use_adjacent").joined().indirect_sites.as_deref().unwrap_or(&[]);
     assert_eq!(adjacent[0].completeness, ir_index::Completeness::Open);
     let selected = scratch.path("selected.index");
     custom_ir(&["pe", &guest, "--entry", &format!("{:#x}", base + 0x1000), "--symbol", "use_first",
         "--symbol", "first_callback", "--symbol", "second_callback", "--index-all", "--index-out", &selected]);
     let selected = read(&selected)?;
-    assert_eq!(row(&selected, "use_first").indirect_sites.as_ref().expect("call")[0].completeness,
+    assert_eq!(row(&selected, "use_first").joined().indirect_sites.as_ref().expect("call")[0].completeness,
         ir_index::Completeness::Open);
     Ok(())
 }

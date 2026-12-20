@@ -1,5 +1,5 @@
 //! Named frontiers for inspection; positional fields on the V26 wire.
-use crate::{BudgetKind, Completeness, FunctionSummary, IndirectRecord, Pc, SiteKind};
+use crate::{BudgetKind, Completeness, PublishedSummary, IndirectRecord, Pc, SiteKind};
 use ir_analysis::codeptr::flow::{At, Base, Blocker};
 use serde::{Deserialize, Serialize};
 
@@ -62,21 +62,21 @@ frontier! {
 
 /// Require an unambiguous one-to-one subsequence of the open inventory.
 /// Source-only folded sites have no block; their PC remains part of the key.
-pub(super) fn valid_inventory(row: &FunctionSummary) -> bool {
-    if row.flow_losses.is_empty() { return true; }
-    if row.flow_losses.len() > MAX_PER_FUNCTION { return false; }
+pub(super) fn valid_inventory(row: &PublishedSummary) -> bool {
+    if row.joined().flow_losses.is_empty() { return true; }
+    if row.joined().flow_losses.len() > MAX_PER_FUNCTION { return false; }
     let mut keys = std::collections::BTreeMap::new();
-    for (index, loss) in row.flow_losses.iter().enumerate() {
+    for (index, loss) in row.joined().flow_losses.iter().enumerate() {
         if !loss.valid(row) || keys.insert((loss.source, loss.block, loss.kind), index).is_some() { return false; }
     }
     let mut next = 0;
-    for site in row.indirect_sites.iter().flatten() {
+    for site in row.joined().indirect_sites.iter().flatten() {
         if let Some(&index) = keys.get(&(site.source, site.block, site.kind)) {
             if index != next || site.completeness != Completeness::Open { return false; }
             next += 1;
         }
     }
-    next == row.flow_losses.len()
+    next == row.joined().flow_losses.len()
 }
 
 impl FlowLoss {
@@ -103,14 +103,14 @@ impl FlowLoss {
         });
     }
 
-    fn valid(&self, row: &FunctionSummary) -> bool {
+    fn valid(&self, row: &PublishedSummary) -> bool {
         (self.blocker == Blocker::BudgetExhausted) == self.budget.is_some()
             && (self.instruction.is_none() || self.at_block.is_some())
             && (self.owner != row.entry || self.within(row))
             && self.stack_interval.is_none_or(|(lo, hi)| lo < hi)
     }
 
-    pub(super) fn within(&self, owner: &FunctionSummary) -> bool {
+    pub(super) fn within(&self, owner: &PublishedSummary) -> bool {
         self.at_block.is_none_or(|b| b < owner.blocks) && self.instruction.is_none_or(|i| i < owner.ops as usize)
     }
 

@@ -67,7 +67,7 @@ impl RegisterFact {
 }
 
 impl ReceiverScope {
-    pub(super) fn matches(&self, row: &FunctionSummary, site: &IndirectRecord, bits: u16) -> bool {
+    pub(super) fn matches(&self, row: &PublishedSummary, site: &IndirectRecord, bits: u16) -> bool {
         let step = i64::from(bits / 8);
         let Some(vptr) = self.slot.vptr else { return false };
         if !site.supports_receiver_scan(self.scan) || self.block >= row.blocks || self.source.0 != row.entry.0
@@ -76,8 +76,8 @@ impl ReceiverScope {
             || dispatch::slot_index(self.slot.offset,bits).is_none() || vptr % step != 0
             || self.words.len() != site.evidence.writers.len() { return false; }
         if let Some(store) = self.installation {
-            if store.receiver_offset != vptr || row.receiver_stores.binary_search(&store).is_err() { return false; }
-        } else if self.scan != ReceiverScan::Scoped || row.method_slots_truncated || row.method_slots.is_empty() {
+            if store.receiver_offset != vptr || row.joined().receiver_stores.binary_search(&store).is_err() { return false; }
+        } else if self.scan != ReceiverScan::Scoped || row.joined().method_slots_truncated || row.joined().method_slots.is_empty() {
             return false;
         }
         self.words.iter().zip(&site.evidence.writers).all(|(&(address,target),w)| {
@@ -87,7 +87,7 @@ impl ReceiverScope {
                 && address.checked_add(step as u64).is_some()
                 && match self.installation {
                     Some(store) => table == store.table,
-                    None => row.method_slots.binary_search_by_key(&table, |s| s.0).is_ok(),
+                    None => row.joined().method_slots.binary_search_by_key(&table, |s| s.0).is_ok(),
                 }
         })
     }
@@ -97,11 +97,14 @@ impl ReceiverScope {
 // cycle is solved jointly and therefore cannot contain both kinds of rows.
 // Transposing the graph (as in QIDX's caller directory) preserves SCCs.
 pub(super) fn validate_static_components<I: Iterator<Item = usize>>(count: usize,
-    adjacent: impl Fn(usize) -> I, restricted: impl Fn(usize) -> bool) -> Result<(), String> {
+    adjacent: impl Fn(usize) -> I, authority: impl Fn(usize) -> ReadAuthority) -> Result<(), String> {
     let edges: Vec<Vec<_>> = (0..count).map(|i| adjacent(i).collect()).collect();
     for members in ir_analysis::module::components::callee_first(&edges) {
         if let [first, rest @ ..] = members.as_slice() && !rest.is_empty()
-            && rest.iter().any(|&i| restricted(i) != restricted(*first)) {
+            && rest.iter().any(|&i| {
+                let (a, b) = (authority(i), authority(*first));
+                (a.is_restricted() || b.is_restricted()) && a != b
+            }) {
             return Err("mixed static-only and numeric rows in a recursive component".into());
         }
     }
@@ -115,11 +118,10 @@ pub(super) fn validate_boundary(entry: Pc, failed: bool, effects: &EffectFlags) 
     Ok(())
 }
 
-pub(super) fn validate_markers(diagnostics: &[String], semantic: &SemanticContract) -> Result<(), String> {
-    let mut markers = diagnostics.iter().map(String::as_str).filter(|&d| static_marker(d) || d == OPAQUE_STATIC_CALLS);
-    if let Some(marker) = markers.next() && (semantic.admission.split_views_sha256.is_none() || markers.next().is_some()
-        || marker != STATIC_ONLY_READS && !matches!(semantic.placement, ImagePlacement::Pe32Plus { .. })) {
-        return Err("inconsistent split-view analysis markers".into());
+pub(super) fn validate_authority(authority: ReadAuthority, semantic: &SemanticContract) -> Result<(), String> {
+    if authority != ReadAuthority::Numeric && (semantic.admission.split_views_sha256.is_none()
+        || !authority.is_unbound() && !matches!(semantic.placement, ImagePlacement::Pe32Plus { .. })) {
+        return Err("inconsistent split-view read authority".into());
     }
     Ok(())
 }
@@ -158,9 +160,9 @@ impl CallEdge {
 impl UnknownSites {
     /// Each list holds at most the cap, in block then position order, of
     /// causes its direction lists, of operations and blocks the row has.
-    fn validate(&self, row: &FunctionSummary) -> Result<(), String> {
-        for (sites, causes, truncated) in [(&self.read, row.unknown_causes.read, self.read_truncated),
-            (&self.write, row.unknown_causes.write, self.write_truncated)]
+    fn validate(&self, row: &PublishedSummary) -> Result<(), String> {
+        for (sites, causes, truncated) in [(&self.read, row.local().unknown_causes.read, self.read_truncated),
+            (&self.write, row.local().unknown_causes.write, self.write_truncated)]
         {
             let key = |site: &CauseSite| (site.block, site.op.map_or(u64::MAX, u64::from), site.cause);
             if sites.len() > MAX_CAUSE_SITES || (truncated && sites.len() != MAX_CAUSE_SITES)
@@ -180,7 +182,7 @@ impl UnknownSites {
 }
 
 impl ExportTable {
-    pub(super) fn validate(&self, entries: &BTreeMap<Pc, &FunctionSummary>, linked: &[DispatchTable], header: &Header) -> Result<(), String> {
+    pub(super) fn validate(&self, entries: &BTreeMap<Pc, &PublishedSummary>, linked: &[DispatchTable], header: &Header) -> Result<(), String> {
         if !self.summaries_included && (!self.tables.is_empty() || self.symbols.iter().any(|e| e.summary.is_some())) {
             return Err("names-only export table carries summaries or dispatch tables".into());
         }
@@ -202,7 +204,7 @@ impl ExportTable {
             let valid = if own {
                 end <= self.image.1 && table.targets.iter().all(|target| {
                     (start..self.image.1).contains(&target.1)
-                        && entries.get(target).is_some_and(|row| row.failure.is_none())
+                        && entries.get(target).is_some_and(|row| row.failure().is_none())
                 })
             } else {
                 dispatch::layout(linked, base) == Some(table)
@@ -224,9 +226,9 @@ impl ExportTable {
             if let Some(summary) = &export.summary {
                 if header.semantic_contract.admission.split_views_sha256.is_some() {
                     let row = export.entry.and_then(|entry| entries.get(&entry)).ok_or("missing split executable export row")?;
-                    if row.static_only_reads() && query::register_model(header).is_none_or(|(_,abi)| {
-                        if row.unbound_static_reads() { !summary.is_dispatch_only(abi) }
-                        else { !summary.is_opaque_binding(abi, row.declared) }
+                    if row.authority().is_restricted() && query::register_model(header).is_none_or(|(_,abi)| {
+                        if row.authority().is_unbound() { !summary.is_dispatch_only(abi) }
+                        else { !summary.is_opaque_binding(abi, row.machine().declared) }
                     }) {
                         return Err(format!("semantic export from static-only executable reads at {}", row.entry));
                     }
@@ -242,7 +244,7 @@ impl ExportTable {
                 if let Some(flow) = &summary.flow && (Some(flow.entry) != export.entry
                     || entries.get(&flow.entry).is_none_or(|row| !row.matches_export(flow, &self.tables))
                     || !(start..end).contains(&flow.entry.1) || entries.get(&flow.entry).is_none_or(|row|
-                        row.failure.is_some() || row.declared != flow.fresh.is_some())
+                        row.failure().is_some() || row.machine().declared != flow.fresh.is_some())
                     || flow.fresh.as_ref().is_some_and(|origin| {
                         !header.semantic_contract.exclusive_allocator(origin.allocator)
                             || !(start..end).contains(&origin.allocator.1)
@@ -251,7 +253,7 @@ impl ExportTable {
                             || query::register_model(header).is_none_or(|(_, abi)| !origin.valid_for(abi))
                     })
                     || flow.stamps.iter().any(|s| !(start..end).contains(&s.store.1) || !(start..end).contains(&s.writer.1)
-                        || s.writer.0 != s.store.0 || entries.get(&s.writer).is_none_or(|row| row.failure.is_some())
+                        || s.writer.0 != s.store.0 || entries.get(&s.writer).is_none_or(|row| row.failure().is_some())
                         || !(start..end).contains(&s.table) || dispatch::layout(&self.tables, s.table).is_none_or(|layout|
                             !layout.flow_prefix(flow.fresh.as_ref().map_or(layout.bits, |o| o.bits), None)))) {
                     return Err("invalid linked flow entry, witness or table".into());
@@ -262,60 +264,79 @@ impl ExportTable {
     }
 }
 
-impl FunctionSummary {
-    pub(super) fn validate_static_only<'a>(&self, calls: impl Iterator<Item=&'a CallEdge>) -> Result<(), String> {
-        if self.opaque_static_calls() { validate_boundary(self.entry, self.failure.is_some(), &self.effects)?; }
-        if !self.static_only_reads() { return Ok(()); }
-        let unbound = self.unbound_static_reads();
-        if self.return_range.is_some() || !self.returns.is_empty() || !self.out_writes.is_empty()
-            || self.returns_mode.is_some() || !self.return_origins.is_empty() || !self.return_remainders.is_empty()
-            || !self.remainder_uses.is_empty() || !self.preserved.is_empty() || !self.must_write_regs.is_empty()
-            || self.call_observations.iter().any(|o| o.3.is_some()) || !self.call_facts.computed.is_empty()
-            || unbound && self.indirect_sites.iter().flatten().any(|s| s.completeness == Completeness::Exhaustive
-                || s.evidence.receiver_scan.is_some())
-            || calls.into_iter().any(|e| !e.args.is_empty() || e.reads.is_some() || unbound && e.kind.exhaustive()) {
+impl ComponentSummary {
+    pub(crate) fn validate_static_only<'a>(&self, joined: &JoinedEvidence, mut calls: impl Iterator<Item=&'a CallEdge>) -> Result<(), String> {
+        let authority = self.authority();
+        if authority.is_opaque() {
+            validate_boundary(self.entry, self.failure().is_some(), &self.machine().effects)?;
+            if self.failure().is_some() && !calls.any(|e| e.kind.is_direct()) {
+                return Err(format!("failed opaque caller {} lacks a direct machine edge", self.entry));
+            }
+            return Ok(());
+        }
+        if !authority.is_restricted() { return Ok(()); }
+        if authority.is_unbound() && joined.indirect_sites.iter().flatten().any(|s|
+            s.completeness == Completeness::Exhaustive || s.evidence.receiver_scan.is_some())
+            || calls.any(|e| !e.args.is_empty() || e.reads.is_some() || authority.is_unbound() && e.kind.exhaustive()) {
             return Err(format!("invalid proof from static-only executable reads at {}", self.entry));
         }
         Ok(())
     }
+}
+
+impl PublishedSummary {
+    pub(crate) fn has_call(&self, block: u32, target: Pc, source: Option<Pc>) -> bool {
+        self.component().has_call(block, target, source)
+    }
+
+    pub(crate) fn leaf_certificate(&self, d: &DelegatedAccess) -> Option<usize> {
+        self.component().leaf_certificate(d)
+    }
+
+    pub(crate) fn validate_delegations<'a>(&'a self, lookup: impl Fn(Pc) -> Option<&'a Self>) -> Result<(), String> {
+        self.component().validate_delegations(|pc| lookup(pc).map(Self::component))
+    }
 
     pub(super) fn validate_static_closure(&self, marked: impl Fn(Pc) -> bool) -> Result<(), String> {
-        if !self.static_only_reads() && self.global_callees().any(marked) != self.opaque_static_calls() {
+        if !self.authority().is_restricted() && self.global_callees().any(marked) != self.authority().is_opaque() {
             return Err(format!("missing static-only executable dependency at {}", self.entry));
         }
         Ok(())
     }
 
+}
+
+impl ComponentSummary {
     /// Return values and caller argument evidence of an analyzed function.
-    pub(super) fn validate_values(&self) -> Result<(), String> {
-        let facts = !self.returns.is_empty() || self.returns_mode.is_some()
-            || !self.caller_arguments.is_empty() || self.caller_arguments_incomplete;
-        self.validate_places()?;
+    pub(super) fn validate_values(&self, joined: &JoinedEvidence) -> Result<(), String> {
+        let facts = !self.transfers().returns.is_empty() || self.transfers().returns_mode.is_some()
+            || !joined.caller_arguments.is_empty() || joined.caller_arguments_incomplete;
+        self.validate_places(joined)?;
         self.validate_out_writes()?;
-        if !facts && !self.unmodeled && !self.unmodeled_here {
+        if !facts && !self.local().unmodeled && !self.local().unmodeled_here {
             return Ok(());
         }
         let invalid = |what: &str| format!("register values of {}: {what}", self.entry);
-        if facts && self.failure.is_some() {
+        if facts && self.failure().is_some() {
             return Err(invalid("a failed function certifies none"));
         }
-        if self.unmodeled_here && !self.unmodeled || self.unmodeled && !self.preserved.is_empty() {
+        if self.local().unmodeled_here && !self.local().unmodeled || self.local().unmodeled && !self.transfers().preserved.is_empty() {
             return Err(invalid("an unmodeled instruction is marked inconsistently"));
         }
-        if !self.returns.is_sorted_by(|a, b| a.register < b.register) || (self.returns.is_empty() && self.returns_mode.is_some())
-            || (self.unmodeled && !self.returns.is_empty())
+        if !self.transfers().returns.is_sorted_by(|a, b| a.register < b.register) || (self.transfers().returns.is_empty() && self.transfers().returns_mode.is_some())
+            || (self.local().unmodeled && !self.transfers().returns.is_empty())
         {
             return Err(invalid("returns are not one fact per register"));
         }
-        if !self.caller_arguments.is_sorted_by(|a, b| a.register < b.register)
-            || (self.caller_arguments.is_empty() && self.caller_arguments_incomplete)
+        if !joined.caller_arguments.is_sorted_by(|a, b| a.register < b.register)
+            || (joined.caller_arguments.is_empty() && joined.caller_arguments_incomplete)
         {
             return Err(invalid("caller arguments are not one summary per register"));
         }
-        for fact in self.returns.iter().chain(self.caller_arguments.iter().filter_map(|a| a.value.as_ref())) {
+        for fact in self.transfers().returns.iter().chain(joined.caller_arguments.iter().filter_map(|a| a.value.as_ref())) {
             fact.validate().map_err(invalid)?;
         }
-        for argument in &self.caller_arguments {
+        for argument in &joined.caller_arguments {
             let constants = &argument.constants;
             // Each kept constant and each kept origin stands for at least one
             // site of its own kind, cut list or not.
@@ -347,48 +368,48 @@ impl FunctionSummary {
     }
 
     /// Validate return origins, remainders and declared-body marks.
-    fn validate_places(&self) -> Result<(), String> {
+    fn validate_places(&self, joined: &JoinedEvidence) -> Result<(), String> {
         use ir_analysis::value::RemainderTransport;
-        if !self.remainder_uses.is_empty() && (self.failure.is_some() || self.unmodeled
-            || !self.remainder_uses.is_sorted_by(|a, b| (a.block, a.claim.register) < (b.block, b.claim.register))
-            || self.remainder_uses.iter().any(|site| site.block >= self.blocks || !site.claim.scoped.valid()
+        if !self.transfers().remainder_uses.is_empty() && (self.failure().is_some() || self.local().unmodeled
+            || !self.transfers().remainder_uses.is_sorted_by(|a, b| (a.block, a.claim.register) < (b.block, b.claim.register))
+            || self.transfers().remainder_uses.iter().any(|site| site.block >= self.blocks || !site.claim.scoped.valid()
                 || matches!(&site.claim.scoped.basis.transport, RemainderTransport::Linked { image_sha1 } if !is_sha1(image_sha1))))
         {
             return Err(format!("invalid scoped remainder uses of {}", self.entry));
         }
-        if !self.regular_accesses.is_empty() && (self.failure.is_some()
-            || !self.regular_accesses.is_sorted_by(|a, b| a < b)
-            || self.regular_accesses.iter().any(|access| access.bits == 0
+        if !self.local().regular_accesses.is_empty() && (self.failure().is_some()
+            || !self.local().regular_accesses.is_sorted_by(|a, b| a < b)
+            || self.local().regular_accesses.iter().any(|access| access.bits == 0
                 || !access.place.valid() || !access.place.cells().any(|cell| cell.repeated)))
         {
             return Err(format!("invalid regular-path accesses of {}", self.entry));
         }
-        let marked = self.declared || self.declared_here || self.declared_callers;
-        if self.return_origins.is_empty() && self.return_remainders.is_empty() && !marked {
+        let marked = self.machine().declared || joined.declared_here || joined.declared_callers;
+        if self.transfers().return_origins.is_empty() && self.transfers().return_remainders.is_empty() && !marked {
             return Ok(());
         }
         let invalid = |what: &str| format!("return places of {}: {what}", self.entry);
-        if self.failure.is_some() && (!self.return_origins.is_empty() || !self.return_remainders.is_empty()) {
+        if self.failure().is_some() && (!self.transfers().return_origins.is_empty() || !self.transfers().return_remainders.is_empty()) {
             return Err(invalid("a failed function certifies none"));
         }
-        if self.declared_here && !self.declared {
+        if joined.declared_here && !self.machine().declared {
             return Err(invalid("a declared body is marked inconsistently"));
         }
-        if self.unmodeled && !(self.return_origins.is_empty() && self.return_remainders.is_empty()) {
+        if self.local().unmodeled && !(self.transfers().return_origins.is_empty() && self.transfers().return_remainders.is_empty()) {
             return Err(invalid("an unmodeled instruction leaves no proved return"));
         }
-        if !self.return_origins.is_sorted_by(|a, b| a.register < b.register)
-            || !self.return_remainders.is_sorted_by(|a, b| a.register < b.register)
+        if !self.transfers().return_origins.is_sorted_by(|a, b| a.register < b.register)
+            || !self.transfers().return_remainders.is_sorted_by(|a, b| a.register < b.register)
         {
             return Err(invalid("not one entry per register"));
         }
-        if self.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref()).any(|scoped| {
+        if self.transfers().return_remainders.iter().filter_map(|claim| claim.scoped.as_ref()).any(|scoped| {
             !scoped.valid()
-                || matches!(&scoped.basis.transport, RemainderTransport::Linked { image_sha1 } if !self.linked_library || !is_sha1(image_sha1))
+                || matches!(&scoped.basis.transport, RemainderTransport::Linked { image_sha1 } if !self.local().linked_library || !is_sha1(image_sha1))
         }) {
             return Err(invalid("invalid scoped return remainder"));
         }
-        for origin in &self.return_origins {
+        for origin in &self.transfers().return_origins {
             if !Self::valid_return_places(&origin.places) {
                 return Err(invalid("inconsistent return origin"));
             }
@@ -402,26 +423,26 @@ impl FunctionSummary {
     }
 
     fn validate_out_writes(&self) -> Result<(), String> {
-        if self.out_writes.is_empty() { return Ok(()); }
+        if self.out_writes().is_empty() { return Ok(()); }
         let invalid = |what: &str| format!("out-writes of {}: {what}", self.entry);
-        if self.failure.is_some() || self.unmodeled || self.effects.unknown_call
-            || self.effects_mode.map_or(self.effects.unknown_write || self.effects.unresolved_indirect,
+        if self.failure().is_some() || self.local().unmodeled || self.machine().effects.unknown_call
+            || self.local().effects_mode.map_or(self.machine().effects.unknown_write || self.machine().effects.unresolved_indirect,
                 |mode| mode.unknown_write || mode.unresolved_indirect)
         {
             return Err(invalid("requires a closed write footprint"));
         }
         let key = |w: &OutWrite| (w.return_min_bytes.is_some(), w.register, w.offset, w.bits);
-        if self.out_writes.len() > ir_analysis::effects::MAX_OUT_WRITES
-            || !self.out_writes.is_sorted_by(|a, b| key(a) < key(b))
+        if self.out_writes().len() > ir_analysis::effects::MAX_OUT_WRITES
+            || !self.out_writes().is_sorted_by(|a, b| key(a) < key(b))
         {
             return Err(invalid("fields are not bounded, sorted and unique"));
         }
-        for field in &self.out_writes {
+        for field in self.out_writes() {
             if field.bits == 0 || field.bits > 64 || !field.bits.is_multiple_of(8) || !(field.bits / 8).is_power_of_two()
                 || field.places.is_empty() && field.value.is_none() && field.dispatch_table.is_none()
-                || field.dispatch_table.is_some() && (!self.linked_library || field.value.is_some() || !field.places.is_empty())
+                || field.dispatch_table.is_some() && (!self.local().linked_library || field.value.is_some() || !field.places.is_empty())
                 || !field.places.is_empty() && !Self::valid_return_places(&field.places)
-                || field.return_min_bytes.is_some_and(|bytes| !self.declared || !self.outputs.contains(&field.register)
+                || field.return_min_bytes.is_some_and(|bytes| !self.machine().declared || !self.local().outputs.contains(&field.register)
                     || u64::try_from(field.offset).ok().and_then(|offset| offset.checked_add(u64::from(field.bits / 8)))
                         .is_none_or(|end| end > bytes))
             {
@@ -437,29 +458,32 @@ impl FunctionSummary {
         Ok(())
     }
 
+}
+
+impl PublishedSummary {
     pub(super) fn eligible_receiver(&self, receiver: u16) -> bool {
-        self.failure.is_none() && !self.unmodeled_here && self.blocks != 0 && self.ops != 0
-            && self.inputs.contains(&receiver)
-            && self.input_types.get(&receiver).is_some_and(|ty| ty.shape.is_some())
+        self.failure().is_none() && !self.local().unmodeled_here && self.blocks != 0 && self.ops != 0
+            && self.local().inputs.contains(&receiver)
+            && self.local().input_types.get(&receiver).is_some_and(|ty| ty.shape.is_some())
     }
 
     // A conditional writer is not evidence that the underlying word was
     // immutable, relocated or part of an admitted dispatch prefix.
     pub(super) fn slot_claims<'a>(&'a self, header: &'a Header) -> impl Iterator<Item = (u64, u16, Pc)> + 'a {
-        let words = self.receiver_scopes.iter().flat_map(move |scope| {
+        let words = self.joined().receiver_scopes.iter().flat_map(move |scope| {
             let index = query::register_model(header).and_then(|(_,abi)|
                 dispatch::slot_index(scope.slot.offset,dispatch::word_format(abi).0));
             scope.words.iter().filter_map(move |&(address,pc)|
                 Some((address.checked_sub(u64::try_from(scope.slot.offset).ok()?)?,index? as u16,pc)))
         });
-        let layouts = self.installed_tables.iter().flat_map(|table| table.targets.iter().enumerate()
+        let layouts = self.joined().installed_tables.iter().flat_map(|table| table.targets.iter().enumerate()
             .map(|(i,&pc)| (table.base,i as u16,pc)));
-        self.method_slots.iter().map(|&(table, slot)| (table, slot, self.entry)).chain(words).chain(layouts)
+        self.joined().method_slots.iter().map(|&(table, slot)| (table, slot, self.entry)).chain(words).chain(layouts)
             .chain(self.local_crossings(header).map(|(_,_,table,slot,target)| (table,slot,target)))
     }
 
     pub(super) fn local_crossings<'a>(&'a self, header: &'a Header) -> impl Iterator<Item = (Pc, u32, u64, u16, Pc)> + 'a {
-        self.indirect_sites.iter().flatten().filter_map(|s| s.evidence.installed.as_deref())
+        self.joined().indirect_sites.iter().flatten().filter_map(|s| s.evidence.installed.as_deref())
             .flat_map(move |load| load.crossings.iter().filter_map(move |call| {
                 let LiveCall::Virtual { block,table,slot,target } = *call else { return None };
                 if header.semantic_contract.library_for(table).is_some() { return None; }
@@ -475,12 +499,12 @@ impl FunctionSummary {
             initializer.block < self.blocks && windows.at(initializer.table).is_some()
         };
         let field = |initializer: &ir_analysis::effects::LinkedInitializer| (initializer.block, initializer.register, initializer.offset);
-        let too_many = self.linked_initializers.chunk_by(|a, b| a.block == b.block)
+        let too_many = self.local().linked_initializers.chunk_by(|a, b| a.block == b.block)
             .any(|block| block.len() > ir_analysis::effects::MAX_OUT_WRITES);
-        if !self.linked_initializers.is_empty() && (!self.linked_library || self.failure.is_some()
-            || too_many || !self.linked_initializers.is_sorted_by(|a, b| field(a) < field(b))
-            || !self.linked_initializers.iter().all(valid))
-            || self.out_writes.iter().any(|field| field.dispatch_table.is_some_and(|table| windows.at(table).is_none()))
+        if !self.local().linked_initializers.is_empty() && (!self.local().linked_library || self.failure().is_some()
+            || too_many || !self.local().linked_initializers.is_sorted_by(|a, b| field(a) < field(b))
+            || !self.local().linked_initializers.iter().all(valid))
+            || self.out_writes().iter().any(|field| field.dispatch_table.is_some_and(|table| windows.at(table).is_none()))
         {
             return Err(format!("invalid linked object initializer in {}", self.entry));
         }
@@ -488,7 +512,7 @@ impl FunctionSummary {
     }
 
     fn validate_linked_slots(&self, tables: &[DispatchTable], windows: &LinkedWindows) -> Result<(), String> {
-        for site in self.indirect_sites.iter().flatten() {
+        for site in self.joined().indirect_sites.iter().flatten() {
             if site.evidence.linked_exports.iter().any(|e| {
                 dispatch::layout(tables, e.stamp.table)
                     .filter(|t| t.flow_prefix(site.evidence.fresh.as_ref().map_or(t.bits, |o| o.bits), None))
@@ -512,16 +536,19 @@ impl FunctionSummary {
         Ok(())
     }
 
+}
+
+impl ComponentSummary {
     pub(super) fn has_call(&self, block: u32, target: Pc, source: Option<Pc>) -> bool {
-        let sites = &self.call_facts.direct;
+        let sites = &self.call_facts().direct;
         sites.binary_search_by_key(&block, |s| s.0).is_ok_and(|i|
             sites[i].1 == target && (source.is_none() || sites[i].2 == source))
     }
 
     pub(super) fn leaf_certificate(&self, d: &DelegatedAccess) -> Option<usize> {
         let (reg, offset) = d.leaf_field?;
-        let n = self.param_fields.binary_search_by_key(&(d.leaf_site,reg,offset), |p| (p.site,p.register,p.offset)).ok()?;
-        let p = &self.param_fields[n];
+        let n = self.local().param_fields.binary_search_by_key(&(d.leaf_site,reg,offset), |p| (p.site,p.register,p.offset)).ok()?;
+        let p = &self.local().param_fields[n];
         (p.width == d.access.width && p.write == d.access.write
             && d.leaf_source.is_none_or(|pc| p.source == Some(pc))).then_some(n)
     }
@@ -529,60 +556,60 @@ impl FunctionSummary {
     pub(super) fn validate_delegations<'a>(&'a self, lookup: impl Fn(Pc) -> Option<&'a Self>) -> Result<(), String> {
         let invalid = |e| format!("delegated access in {}: {e}", self.entry);
         let mut seen = BTreeSet::new();
-        for d in &self.delegated_accesses {
+        for d in &self.local().delegated_accesses {
             if !seen.insert(d) { return Err(invalid("duplicate delegation")); }
             let mut owner = self;
             let mut visited = [self.entry; 9];
             let first = (d.callee, d.block, d.access.source);
             for (i, (target, block, source)) in std::iter::once(first).chain(d.tail.iter().copied()).enumerate() {
-                if owner.failure.is_some() || block >= owner.blocks { return Err(invalid("invalid caller block")); }
+                if owner.failure().is_some() || block >= owner.blocks { return Err(invalid("invalid caller block")); }
                 if visited[..=i].contains(&target) { return Err(invalid("cyclic forwarding path")); }
                 visited[i + 1] = target;
                 if !owner.has_call(block,target,source) {
                     return Err(invalid("disconnected direct call"));
                 }
-                owner = lookup(target).filter(|row| row.failure.is_none()).ok_or_else(|| invalid("missing or failed callee"))?;
+                owner = lookup(target).filter(|row| row.failure().is_none()).ok_or_else(|| invalid("missing or failed callee"))?;
             }
             let (block, op) = d.leaf_site;
             if owner.entry != d.leaf || block >= owner.blocks || op >= owner.ops { return Err(invalid("invalid leaf site")); }
             if d.leaf_field.is_some() && owner.leaf_certificate(d).is_none() {
                 // Keys may be missing from a truncated inventory, but every
                 // retained key at this instruction describes the same access.
-                let conflict = owner.param_fields.binary_search_by_key(&d.leaf_site, |p| p.site).is_ok_and(|i| {
-                    let p = &owner.param_fields[i];
+                let conflict = owner.local().param_fields.binary_search_by_key(&d.leaf_site, |p| p.site).is_ok_and(|i| {
+                    let p = &owner.local().param_fields[i];
                     p.width != d.access.width || p.write != d.access.write
                         || d.leaf_source.is_some_and(|pc| p.source != Some(pc))
                 });
-                if conflict || !owner.param_fields_truncated { return Err(invalid("missing or conflicting leaf field certificate")); }
+                if conflict || !owner.local().param_fields_truncated { return Err(invalid("missing or conflicting leaf field certificate")); }
             }
         }
         Ok(())
     }
 
-    pub(super) fn validate_fields(&self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> Result<(), String> {
-        if self.delegated_accesses.iter().any(|d| d.tail.len() >= 8
+    pub(super) fn validate_fields(&self, joined: &JoinedEvidence, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> Result<(), String> {
+        if self.local().delegated_accesses.iter().any(|d| d.tail.len() >= 8
             || d.tail.last().map_or(d.callee, |hop| hop.0) != d.leaf
             || d.leaf_field.is_some_and(|(r, _)| !model.is_some_and(|(_, abi)| abi.is_arg_register(ir_core::ast::RegId(r))))) {
             return Err(format!("invalid delegated field path in {}", self.entry));
         }
-        if self.param_fields.is_empty() && self.method_slots.is_empty() && !self.param_fields_truncated
-            && !self.method_slots_truncated { return Ok(()); }
+        if self.local().param_fields.is_empty() && joined.method_slots.is_empty() && !self.local().param_fields_truncated
+            && !joined.method_slots_truncated { return Ok(()); }
         let Some((lifter, abi)) = model else { return Err(format!("field inventory without a recognized ABI in {}", self.entry)); };
         let valid_reg = |r, width| {
             let reg = ir_core::ast::RegId(r);
-            self.inputs.binary_search(&r).is_ok() && abi.is_arg_register(reg)
+            self.local().inputs.binary_search(&r).is_ok() && abi.is_arg_register(reg)
                 && lifter.register(reg).is_some_and(|d| d.width.bits() >= width)
         };
         let key = |p: &ParamField| (p.site, p.register, p.offset);
         let step = u128::from(abi.pointer_displacement.word_width(abi.pointer_width).bits() / 8);
-        if self.failure.is_some() || !self.inputs.is_sorted() || self.param_fields.len() > MAX_PARAM_FIELDS
-            || !self.param_fields.is_sorted_by(|a, b| key(a) < key(b))
-            || self.param_fields.windows(2).any(|pair| {
+        if self.failure().is_some() || !self.local().inputs.is_sorted() || self.local().param_fields.len() > MAX_PARAM_FIELDS
+            || !self.local().param_fields.is_sorted_by(|a, b| key(a) < key(b))
+            || self.local().param_fields.windows(2).any(|pair| {
                 let (a, b) = (&pair[0], &pair[1]);
                 a.site == b.site && (a.width, a.write, a.source) != (b.width, b.write, b.source)
             })
-            || self.param_fields.iter().any(|p| p.site.0 >= self.blocks || p.site.1 >= self.ops
-                || !valid_reg(p.register, 1) || p.width == 0 || p.guarded && !self.effects.guarded
+            || self.local().param_fields.iter().any(|p| p.site.0 >= self.blocks || p.site.1 >= self.ops
+                || !valid_reg(p.register, 1) || p.width == 0 || p.guarded && !self.machine().effects.guarded
                 || match p.arithmetic {
                     AddressArithmetic::Native => false,
                     AddressArithmetic::SignExtended { outer_offset, .. } => !p.offset.checked_sub(outer_offset)
@@ -592,8 +619,8 @@ impl FunctionSummary {
                     g.block >= self.blocks || g.block == p.site.0 || g.register == p.register
                     || !(1..=64).contains(&g.width) || u128::from(g.value) >> g.width != 0
                     || !valid_reg(g.register, g.width) || p.guards[..i].iter().any(|h| h.block == g.block)))
-            || self.method_slots.len() > MAX_METHOD_SLOTS || !self.method_slots.is_sorted_by(|a, b| a < b)
-            || self.method_slots.iter().any(|&(base, slot)| base == 0 || !u128::from(base).is_multiple_of(step)
+            || joined.method_slots.len() > MAX_METHOD_SLOTS || !joined.method_slots.is_sorted_by(|a, b| a < b)
+            || joined.method_slots.iter().any(|&(base, slot)| base == 0 || !u128::from(base).is_multiple_of(step)
                 || usize::from(slot) >= dispatch::MAX_WORDS
                 || u128::from(base) + (u128::from(slot) + 1) * step > 1u128 << abi.pointer_width.bits())
         {
@@ -602,99 +629,104 @@ impl FunctionSummary {
         Ok(())
     }
 
+}
+
+impl PublishedSummary {
     pub(super) fn eligible_fresh_writer(&self) -> bool {
-        self.failure.is_none() && !self.unmodeled && !self.unmodeled_here && !self.declared_here
-            && !self.proved_receipt && !self.proved_receipt_here && self.effects_mode.is_none() && self.returns_mode.is_none()
+        self.failure().is_none() && !self.local().unmodeled && !self.local().unmodeled_here && !self.joined().declared_here
+            && !self.local().proved_receipt && !self.joined().proved_receipt_here && self.local().effects_mode.is_none() && self.transfers().returns_mode.is_none()
     }
 
     pub(super) fn validate_witnesses<'a>(&self, header:&Header, imports:&BTreeSet<Pc>,
-        lookup:impl Fn(Pc)->Option<&'a FunctionSummary>) -> Result<(),String> {
+        lookup:impl Fn(Pc)->Option<&'a PublishedSummary>) -> Result<(),String> {
         self.validate_proofs(header, &lookup)?;
         self.validate_installations(header, imports, &lookup)?;
-        if self.flow_losses.iter().any(|loss| loss.owner != self.entry && lookup(loss.owner).is_none_or(|row| !loss.within(row))) {
+        if self.joined().flow_losses.iter().any(|loss| loss.owner != self.entry && lookup(loss.owner).is_none_or(|row| !loss.within(row))) {
             return Err(format!("invalid foreign flow frontier in {}", self.entry));
         }
-        for site in self.indirect_sites.iter().flatten() {
+        for site in self.joined().indirect_sites.iter().flatten() {
             if let Some(origin) = &site.evidence.fresh
                 && !validate_escape(origin, site.evidence.linked_exports.first(), header, &lookup) {
                 return Err(format!("invalid confined escape in {}", self.entry));
             }
             site.validate_ownership_refs(self, &lookup)?;
         }
-        for (entry, store) in self.indirect_sites.iter().flatten().filter_map(IndirectRecord::fresh_writer) {
-            if lookup(entry).is_none_or(|writer| !writer.fresh_stores.binary_search_by_key(&store.key(), FreshStore::key)
-                .is_ok_and(|i| writer.fresh_stores[i] == store)) {
+        for (entry, store) in self.joined().indirect_sites.iter().flatten().filter_map(IndirectRecord::fresh_writer) {
+            if lookup(entry).is_none_or(|writer| !writer.joined().fresh_stores.binary_search_by_key(&store.key(), FreshStore::key)
+                .is_ok_and(|i| writer.joined().fresh_stores[i] == store)) {
                 return Err(format!("invalid fresh writer reference in {} to {entry}", self.entry));
             }
         }
         Ok(())
     }
 
+}
+
+impl ComponentSummary {
     pub(super) fn validate_refs(&self) -> Result<(), String> {
-        if self.data_refs.len() > MAX_DATA_REFS || !self.data_refs.is_sorted_by(|a, b| a < b)
-            || self.failure.is_some() && (!self.data_refs.is_empty() || self.data_refs_truncated)
+        if self.local().data_refs.len() > MAX_DATA_REFS || !self.local().data_refs.is_sorted_by(|a, b| a < b)
         {
             return Err(format!("invalid exact data references in {}", self.entry));
-        }
-        if self.failure.is_some() && self.partial_types {
-            return Err(format!("failed function {} cannot have partial types", self.entry));
-        }
-        if self.failure.is_some() && self.call_args_truncated {
-            return Err(format!("invalid call-site argument truncation in {}", self.entry));
         }
         Ok(())
     }
 
     pub(super) fn validate_input_observations(&self, conservative: bool) -> Result<(), String> {
-        if self.failure.is_some() && (self.direct_inputs_incomplete || !self.direct_inputs.is_empty())
-            || !self.direct_inputs.is_empty() && (!self.direct_inputs.is_sorted_by(|a, b| a < b)
-                || !self.inputs.is_sorted() || self.direct_inputs.iter().any(|reg| self.inputs.binary_search(reg).is_err()))
+        if self.failure().is_some() && (self.local().direct_inputs_incomplete || !self.local().direct_inputs.is_empty())
+            || !self.local().direct_inputs.is_empty() && (!self.local().direct_inputs.is_sorted_by(|a, b| a < b)
+                || !self.local().inputs.is_sorted() || self.local().direct_inputs.iter().any(|reg| self.local().inputs.binary_search(reg).is_err()))
         {
             return Err(format!("invalid direct inputs in {}", self.entry));
         }
-        if self.effects_mode.is_some() && !self.effects.host_observer {
+        if self.local().effects_mode.is_some() && !self.machine().effects.host_observer {
             return Err(format!("link-mode effects of {} omit opaque observations in other modes", self.entry));
         }
-        let effects = &self.effects;
+        let effects = &self.machine().effects;
         let concrete = effects.device_read || effects.device_write || effects.barrier || effects.trap_resumes
-            || conservative && self.unmodeled;
+            || conservative && self.local().unmodeled;
         if concrete && !effects.arch_host_observer {
             return Err(format!("effects of {} omit architectural host observations", self.entry));
         }
-        let observable = self.unmodeled || effects.unknown_call || effects.arch_host_observer;
+        let observable = self.local().unmodeled || effects.unknown_call || effects.arch_host_observer;
         if (observable || effects.unresolved_indirect) && !effects.host_observer {
             return Err(format!("effects of {} omit host observations", self.entry));
         }
-        if self.effects_mode.is_some_and(|mode| (observable || mode.unresolved_indirect) && !mode.host_observer) {
+        if self.local().effects_mode.is_some_and(|mode| (observable || mode.unresolved_indirect) && !mode.host_observer) {
             return Err(format!("link-mode effects of {} omit host observations", self.entry));
         }
-        if self.effects_mode.is_some_and(|mode| mode.arch_host_observer != effects.arch_host_observer) {
+        if self.local().effects_mode.is_some_and(|mode| mode.arch_host_observer != effects.arch_host_observer) {
             return Err(format!("link-mode effects of {} disagree on architectural host observations", self.entry));
         }
         Ok(())
     }
 
+}
+
+impl PublishedSummary {
     /// Lower bound on directional uncertainty, shared by construction and
     /// validation. No positive witness can substitute for an opaque call.
     pub(super) fn required_global_top(&self) -> [bool; 2] {
-        let e = &self.effects;
-        let both = self.failure.is_some() || self.unmodeled || self.unmodeled_here || self.local_unresolved
-            || e.unknown_call || e.unresolved_indirect || e.trap_resumes || self.linked_library
-            || self.calls.iter().any(|c| c.kind == EdgeKind::DirectExternal)
-            || self.indirect_sites.iter().flatten().any(|s| s.completeness == Completeness::Open || s.kind != SiteKind::IndirectJump);
+        let e = &self.machine().effects;
+        let both = self.failure().is_some() || self.local().unmodeled || self.local().unmodeled_here || self.machine().local_unresolved
+            || e.unknown_call || e.unresolved_indirect || e.trap_resumes || self.local().linked_library
+            || self.joined().calls.iter().any(|c| c.kind == EdgeKind::DirectExternal)
+            || self.joined().indirect_sites.iter().flatten().any(|s| s.completeness == Completeness::Open || s.kind != SiteKind::IndirectJump);
         [both || e.unknown_read || e.device_read, both || e.unknown_write || e.device_write]
     }
 
+}
+
+impl ComponentSummary {
     /// Validate facts that need only this row and the archive header.
     /// Local and delegated accesses obey the same inventory rules before
     /// replay, after the join and in a targeted row.
     pub(super) fn validate_accesses(&self, model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>) -> Result<(),String> {
-        for access in &self.accesses {
+        for access in &self.local().accesses {
             globals::Form::validate(access).map_err(|e| format!("access in {}: {e}", self.entry))?;
             if access.places > MAX_ACCESS_PLACES {
                 return Err(format!("access in {}: invalid placed access", self.entry));
             }
-            if access.guarded && !self.effects.guarded {
+            if access.guarded && !self.machine().effects.guarded {
                 return Err(format!("access in {}: a guarded access in an unguarded row", self.entry));
             }
             if access.site.is_some() && access.source.is_some_and(|s| s.0 != self.entry.0) {
@@ -707,7 +739,7 @@ impl FunctionSummary {
             }
         }
         // A delegated witness is a callee's site, never a place of this row.
-        for delegated in &self.delegated_accesses {
+        for delegated in &self.local().delegated_accesses {
             let access = &delegated.access;
             globals::Form::validate(access).map_err(|e| format!("delegated access in {}: {e}", self.entry))?;
             if access.local_guard_upper.is_some() {
@@ -734,13 +766,13 @@ impl FunctionSummary {
                 ports.keys().all(|reg| registers.contains(reg))
             }
         };
-        if !contains_ports(&self.inputs, &self.input_types) {
+        if !contains_ports(&self.local().inputs, &self.local().input_types) {
             return Err(format!("input type outside the input inventory in {}", self.entry));
         }
-        if !contains_ports(&self.outputs, &self.output_types) {
+        if !contains_ports(&self.local().outputs, &self.local().output_types) {
             return Err(format!("output type outside the output inventory in {}", self.entry));
         }
-        let in_bounds = |shape: ShapeRef| (shape.0 as usize) < self.shapes.len();
+        let in_bounds = |shape: ShapeRef| (shape.0 as usize) < self.local().shapes.len();
         let validate_port = |port: &PortType| -> Result<(), String> {
             if port.shape.is_some_and(|shape| !in_bounds(shape)) {
                 return Err(format!("out-of-bounds port shape reference in {}", self.entry));
@@ -775,7 +807,7 @@ impl FunctionSummary {
             }
             Ok(())
         };
-        for port in self.input_types.values().chain(self.output_types.values()) {
+        for port in self.local().input_types.values().chain(self.local().output_types.values()) {
             validate_port(port)?;
         }
         let validate_field = |field: &ShapeField| -> Result<(), String> {
@@ -790,7 +822,7 @@ impl FunctionSummary {
             }
             Ok(())
         };
-        for shape in &self.shapes {
+        for shape in &self.local().shapes {
             for group in &shape.fields {
                 match group {
                     ShapeFieldGroup::Field(field) => validate_field(field)?,
@@ -817,40 +849,43 @@ impl FunctionSummary {
                 validate_port(&region.ty)?;
             }
         }
-        if !self.indirect_analysis_limits.is_sorted_by(|a, b| a < b) {
+        if !self.machine().indirect_analysis_limits.is_sorted_by(|a, b| a < b) {
             return Err(format!("unsorted or duplicate indirect analysis limits in {}", self.entry));
         }
         Ok(())
     }
 
+}
+
+impl PublishedSummary {
     pub(super) fn validate_row(&self, header: &Header) -> Result<(), String> {
         let function = self;
-        function.validate_types()?;
-        function.validate_refs()?;
+        function.component().validate_types()?;
+        function.component().validate_refs()?;
         if !flow_loss::valid_inventory(self) {
             return Err(format!("invalid value-flow frontier in {}", self.entry));
         }
         function.validate_proof_inventory(header)?;
-        for footprint in [&self.direct_globals, &self.transitive_globals] {
+        for footprint in [&self.joined().direct_globals, &self.joined().transitive_globals] {
             if !footprint.valid(&header.semantic_contract.memory_regions) {
                 return Err(format!("invalid global footprint in {}", self.entry));
             }
         }
         self.validate_global_closure(&header.semantic_contract.memory_regions, std::iter::empty())?;
-        if !self.returning_tails.is_sorted_by(|a,b| a.0 < b.0) || self.returning_tails.iter().any(|&(block,source,_)|
-            self.failure.is_some() || block >= self.blocks || source.0 != self.entry.0) { return Err("invalid returning tail".into()); }
-        if !self.receiver_stores.is_empty() {
+        if !self.joined().returning_tails.is_sorted_by(|a,b| a.0 < b.0) || self.joined().returning_tails.iter().any(|&(block,source,_)|
+            self.failure().is_some() || block >= self.blocks || source.0 != self.entry.0) { return Err("invalid returning tail".into()); }
+        if !self.joined().receiver_stores.is_empty() {
             let (_,abi) = query::register_model(header).ok_or("missing receiver ABI")?;
             let step = u64::from(dispatch::word_format(abi).0 / 8);
-            if self.failure.is_some() || !self.receiver_stores.is_sorted_by(|a,b| (a.block,a.instruction) < (b.block,b.instruction))
-                || self.receiver_stores.iter().any(|s| s.block >= self.blocks || s.instruction >= self.ops as usize
+            if self.failure().is_some() || !self.joined().receiver_stores.is_sorted_by(|a,b| (a.block,a.instruction) < (b.block,b.instruction))
+                || self.joined().receiver_stores.iter().any(|s| s.block >= self.blocks || s.instruction >= self.ops as usize
                     || s.source.0 != self.entry.0 || s.table == 0 || !s.table.is_multiple_of(step)
                     || s.receiver_offset % step as i64 != 0) {
                 return Err(format!("invalid receiver store in {}",self.entry));
             }
         }
-        let mut scopes = self.receiver_scopes.iter();
-        for site in self.indirect_sites.iter().flatten() {
+        let mut scopes = self.joined().receiver_scopes.iter();
+        for site in self.joined().indirect_sites.iter().flatten() {
             let e = &site.evidence;
             let target_cap = site.reason == Some(IndirectReason::TargetBudgetCapped);
             let writer_cap = site.reason == Some(IndirectReason::SiteWritersCap);
@@ -895,7 +930,7 @@ impl FunctionSummary {
                         TargetDerivation::FoldedCall => site.kind != SiteKind::ComputedCall || site.origin != SiteOrigin::Constant
                             || site.targets.len() != 1 || site.block.is_none_or(|block| !self.has_call(block, site.targets[0], site.source))
                             || site.completeness != Completeness::Exhaustive && site.evidence.boot_memory.is_none()
-                                && !(self.static_only_reads() && site.reason == Some(IndirectReason::StaticOnlyElfReads)),
+                                && !(self.authority().is_restricted() && site.reason == Some(IndirectReason::StaticOnlyElfReads)),
                         TargetDerivation::Subset(targets) => !targets.is_sorted_by(|a,b| a < b)
                             || targets.iter().any(|p| site.targets.binary_search(p).is_err()),
                     }) {
@@ -908,31 +943,35 @@ impl FunctionSummary {
             }
         }
         if scopes.next().is_some() { return Err(format!("unbound receiver scope in {}",self.entry)); }
-        function.call_facts.validate(function, query::register_model(header), &function.calls, true)?;
-        function.validate_fields(query::register_model(header))?;
-        function.validate_accesses(query::register_model(header))?;
-        validate_markers(&self.diagnostics, &header.semantic_contract)?;
+        function.call_facts().validate(function.component(), query::register_model(header), &function.joined().calls,
+            Some(function.joined().indirect_sites.as_deref().unwrap_or_default()))?;
+        function.component().validate_fields(function.joined(), query::register_model(header))?;
+        function.component().validate_accesses(query::register_model(header))?;
+        if function.diagnostics().iter().any(|note| summary::is_reserved_token(note)) {
+            return Err(format!("reserved read authority text in diagnostic of {}", self.entry));
+        }
+        validate_authority(self.authority(), &header.semantic_contract)?;
         if header.semantic_contract.admission.split_views_sha256.is_some() {
-            if self.entry_coverage.is_some() || self.entry_witness.is_some()
-                || self.caller_ranges.as_ref().is_some_and(|c| c.callers_closed) {
+            if self.joined().entry_coverage.is_some() || self.joined().entry_witness.is_some()
+                || self.joined().caller_ranges.as_ref().is_some_and(|c| c.callers_closed) {
                 return Err(format!("split executable cannot certify caller coverage at {}", self.entry));
             }
-            self.validate_static_only(self.calls.iter())?;
+            self.component().validate_static_only(self.joined(), self.joined().calls.iter())?;
         }
-        function.validate_numeric(query::register_model(header))?;
-        function.validate_dependencies()?;
-        function.validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
+        function.component().validate_numeric(function.joined(), query::register_model(header))?;
+        function.component().validate_dependencies()?;
+        function.component().validate_input_observations(header.semantic_contract.assumptions.conservative_host_observations())?;
         function.validate_confined_witnesses(header)?;
         function.validate_registries()?;
-        if !self.fresh_stores.is_empty() && (!self.eligible_fresh_writer()
-            || !self.fresh_stores.is_sorted_by(|a, b| a.key() < b.key())
-            || self.fresh_stores.iter().any(|s| s.block >= self.blocks || s.instruction >= self.ops as usize
+        if !self.joined().fresh_stores.is_empty() && (!self.eligible_fresh_writer()
+            || !self.joined().fresh_stores.is_sorted_by(|a, b| a.key() < b.key())
+            || self.joined().fresh_stores.iter().any(|s| s.block >= self.blocks || s.instruction >= self.ops as usize
                 || s.source.0 != self.entry.0 || s.table == 0 || !(0..=65535).contains(&s.receiver_offset)
                 || query::register_model(header).is_none_or(|(_, abi)| s.receiver_offset % i64::from(abi.pointer_width.bits()/8) != 0))) {
             return Err(format!("invalid local fresh store in {}", self.entry));
         }
-        if function.receiver_stamps.len() > 16 || !function.receiver_stamps.is_sorted_by(|a, b| a < b)
-            || function.receiver_stamps.iter().any(|s| s.returned || s.writer != function.entry
+        if function.joined().receiver_stamps.len() > 16 || !function.joined().receiver_stamps.is_sorted_by(|a, b| a < b)
+            || function.joined().receiver_stamps.iter().any(|s| s.returned || s.writer != function.entry
                 || s.table == 0 || !query::register_model(header).is_some_and(|(_, abi)| {
                     let step = u64::from(abi.pointer_displacement.word_width(abi.pointer_width).bits() / 8);
                     abi.args.first().is_some_and(|reg| reg.0 == s.register) && s.table.is_multiple_of(step)
@@ -943,7 +982,7 @@ impl FunctionSummary {
         }
         // Targeted QIDX reads have the header but not the dispatch tables.
         // Enforce all row-local witness constraints on that path too.
-        for site in function.indirect_sites.iter().flatten() {
+        for site in function.joined().indirect_sites.iter().flatten() {
             let evidence = &site.evidence;
             site.validate_ownership(header)?;
             if let Some(origin) = &evidence.fresh {
@@ -960,7 +999,7 @@ impl FunctionSummary {
                         && header.semantic_contract.matches_factory(link, origin),
                     _ => false,
                 };
-                if !scoped || function.failure.is_some() || !function.declared || !evidence.conditions.declared_body
+                if !scoped || function.failure().is_some() || !function.machine().declared || !evidence.conditions.declared_body
                     || site.completeness != Completeness::Corroborated || site.targets.len() != 1
                     || site.reason != Some(IndirectReason::FreshObjectDeclaredContract)
                     || !evidence.conditions.fresh_unaliased || evidence.linked_table.is_some()
@@ -1013,77 +1052,77 @@ impl FunctionSummary {
                 return Err(format!("invalid linked dispatch evidence in {}", function.entry));
             }
         }
-        if function.call_args_truncated && !function.calls.iter().any(|edge| edge.kind.is_direct()) {
+        if function.local().call_args_truncated && !function.joined().calls.iter().any(|edge| edge.kind.is_direct()) {
             return Err(format!("invalid call-site argument truncation in {}", function.entry));
         }
-        if function.calls.iter().any(|edge| !edge.validate_args(function.failure.is_some(), query::register_model(header))) {
+        if function.joined().calls.iter().any(|edge| !edge.validate_args(function.failure().is_some(), query::register_model(header))) {
             return Err(format!("invalid direct call-site arguments in {}", function.entry));
         }
-        if function.failure.is_some() && function.calls.iter().any(|e| e.reads.is_some()) {
+        if function.failure().is_some() && function.joined().calls.iter().any(|e| e.reads.is_some()) {
             return Err(format!("failed caller {} cannot certify continuation reads", function.entry));
         }
         // Publishing a return fixed to one link mode makes every caller's view unknown.
-        let unconditional = function.effects.unresolved_indirect && function.effects.unknown_read && function.effects.unknown_write;
-        if function.effects_mode.is_some() && (function.failure.is_some() || !unconditional) {
+        let unconditional = function.machine().effects.unresolved_indirect && function.machine().effects.unknown_read && function.machine().effects.unknown_write;
+        if function.local().effects_mode.is_some() && (function.failure().is_some() || !unconditional) {
             return Err(format!("link-mode effects of {} in a failed row or a row with known effects", function.entry));
         }
-        if !function.unlisted.is_empty() && function.failure.is_some() {
+        if !function.local().unlisted.is_empty() && function.failure().is_some() {
             return Err(format!("unlisted places of {} in a failed row", function.entry));
         }
-        function.validate_values()?;
-        if !function.unknown_causes.is_empty() {
-            for (causes, unknown) in [(function.unknown_causes.read, function.effects.unknown_read),
-                (function.unknown_causes.write, function.effects.unknown_write)]
+        function.component().validate_values(function.joined())?;
+        if !function.local().unknown_causes.is_empty() {
+            for (causes, unknown) in [(function.local().unknown_causes.read, function.machine().effects.unknown_read),
+                (function.local().unknown_causes.write, function.machine().effects.unknown_write)]
             {
-                if function.failure.is_some() || !unknown && causes.iter().any(|cause| cause != UnknownCause::ExportTruncation) {
+                if function.failure().is_some() || !unknown && causes.iter().any(|cause| cause != UnknownCause::ExportTruncation) {
                     return Err(format!("unknown memory causes of {} without a corresponding effect", function.entry));
                 }
             }
         }
         let semantic = &header.semantic_contract;
-        if function.effects.guarded && !semantic.assumptions.private_stack_values {
+        if function.machine().effects.guarded && !semantic.assumptions.private_stack_values {
             return Err(format!("guarded effects of {} without the private-stack value contract", function.entry));
         }
-        if !function.unknown_sites.is_empty() {
-            function.unknown_sites.validate(function)?;
+        if !function.local().unknown_sites.is_empty() {
+            function.local().unknown_sites.validate(function)?;
         }
-        let declared_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.declared_body
+        let declared_evidence = function.joined().indirect_sites.iter().flatten().any(|site| site.evidence.conditions.declared_body
             || site.evidence.writers.iter().any(|writer| writer.conditions.declared_body));
-        if (function.declared || function.declared_callers || declared_evidence)
+        if (function.machine().declared || function.joined().declared_callers || declared_evidence)
             && !semantic.has_declarations()
         {
             return Err(format!("declared-body mark on {} without the declared-body contract", function.entry));
         }
-        if function.declared_here && semantic.declared.binary_search_by_key(&function.entry, |id| id.entry).is_err() {
+        if function.joined().declared_here && semantic.declared.binary_search_by_key(&function.entry, |id| id.entry).is_err() {
             return Err(format!("declared body {} without its declaration in the header", function.entry));
         }
-        let receipt_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.proved_receipt
+        let receipt_evidence = function.joined().indirect_sites.iter().flatten().any(|site| site.evidence.conditions.proved_receipt
             || site.evidence.writers.iter().any(|writer| writer.conditions.proved_receipt));
-        let linked_evidence = function.indirect_sites.iter().flatten().any(|site| site.evidence.conditions.linked_library
+        let linked_evidence = function.joined().indirect_sites.iter().flatten().any(|site| site.evidence.conditions.linked_library
             || site.evidence.writers.iter().any(|writer| writer.conditions.linked_library));
-        if (function.linked_library || linked_evidence)
+        if (function.local().linked_library || linked_evidence)
             && semantic.linked_exports.is_empty()
         {
             return Err(format!("linked-library mark on {} without the linked-library contract", function.entry));
         }
-        if function.proved_receipt_here && !function.proved_receipt {
+        if function.joined().proved_receipt_here && !function.local().proved_receipt {
             return Err(format!("proved-receipt mark on {} is inconsistent", function.entry));
         }
         // A receipt mark is the header's claim: its contract, and for a
         // row analyzed as a receipt body, that entry's receipt evidence.
-        if (function.proved_receipt || function.proved_receipt_callers || receipt_evidence)
+        if (function.local().proved_receipt || function.joined().proved_receipt_callers || receipt_evidence)
             && semantic.proved.is_empty()
         {
             return Err(format!("proved-receipt mark on {} without the proved-receipt contract", function.entry));
         }
-        if function.proved_receipt_here && semantic.proved.binary_search_by_key(&function.entry, |id| id.entry).is_err() {
+        if function.joined().proved_receipt_here && semantic.proved.binary_search_by_key(&function.entry, |id| id.entry).is_err() {
             return Err(format!("proved-receipt body {} without its receipt in the header", function.entry));
         }
         if !self.covers_local_accesses(&semantic.memory_regions) {
             return Err(format!("incomplete direct global footprint in {}", self.entry));
         }
         let (word, native) = audit::pointer_widths(&semantic.isa);
-        if self.indirect_sites.iter().flatten().any(|site| site.evidence.load_source.is_some()
+        if self.joined().indirect_sites.iter().flatten().any(|site| site.evidence.load_source.is_some()
             && audit::load_witness(self, site, word, native).is_none()) {
             return Err(format!("unbound or ambiguous indirect load witness in {}", self.entry));
         }
@@ -1177,27 +1216,27 @@ impl Index {
         if let Some(exports) = &self.exports {
             exports.validate(&entries, &self.linked_dispatch, header)?;
         }
-        if entries.values().any(|row| !row.registry_checks.is_empty()) {
+        if entries.values().any(|row| !row.joined().registry_checks.is_empty()) {
             ownership::validate_catalog(entries.values().copied())?;
         }
-        if header.semantic_contract.admission.split_views_sha256.is_some() && entries.values().any(|f| f.opaque_static_calls()) {
+        if header.semantic_contract.admission.split_views_sha256.is_some() && entries.values().any(|f| f.authority().is_restricted() || f.authority().is_opaque()) {
             let rows: Vec<_> = entries.values().copied().collect();
             validate_static_components(rows.len(), |i| rows[i].global_callees()
-                .filter_map(|pc| rows.binary_search_by_key(&pc, |row| row.entry).ok()), |i| rows[i].static_only_reads())?;
+                .filter_map(|pc| rows.binary_search_by_key(&pc, |row| row.entry).ok()), |i| rows[i].authority())?;
         }
         let imports = self.objects.iter().filter_map(ObjectName::import_entry).collect();
         for &function in entries.values() {
             if header.semantic_contract.admission.split_views_sha256.is_some() {
-                function.validate_static_closure(|pc| entries.get(&pc).is_some_and(|f| f.static_only_reads()))?;
+                function.validate_static_closure(|pc| entries.get(&pc).is_some_and(|f| f.authority().is_restricted()))?;
             }
             function.validate_global_closure(&header.semantic_contract.memory_regions,
-                function.global_callees().map(|pc| entries.get(&pc).map(|row| &row.transitive_globals)))?;
+                function.global_callees().map(|pc| entries.get(&pc).map(|row| &row.joined().transitive_globals)))?;
             function.validate_witnesses(header, &imports, |pc| entries.get(&pc).copied())?;
             function.validate_linked_row(&self.linked_dispatch, &window)?;
-            for scope in function.return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
-                .chain(function.remainder_uses.iter().map(|site| &site.claim.scoped)) {
+            for scope in function.transfers().return_remainders.iter().filter_map(|claim| claim.scoped.as_ref())
+                .chain(function.transfers().remainder_uses.iter().map(|site| &site.claim.scoped)) {
                 if let ir_analysis::value::RemainderTransport::Linked { image_sha1 } = &scope.basis.transport
-                    && (!function.linked_library || !witness_images.contains(&image_sha1.parse::<ir_analysis::model::SourceImage>()?)) {
+                    && (!function.local().linked_library || !witness_images.contains(&image_sha1.parse::<ir_analysis::model::SourceImage>()?)) {
                     return Err(format!("remainder in {} names an unbound image", function.entry));
                 }
             }
@@ -1232,24 +1271,25 @@ impl Index {
                     }
                 }
                 for row in rows.values() {
+                    validate_authority(row.authority(), &header.semantic_contract)?;
                     row.validate_delegations(|pc| rows.get(&pc).copied())?;
                     // These observations precede the join. Check them even on
                     // return-only archives and if the published side is empty.
                     let Some(f) = entries.get(&row.entry) else {
-                        if row.return_range.is_some() || !row.call_observations.is_empty()
-                            || !row.field_deps.is_empty() || row.field_deps_truncated || row.field_payload_incomplete {
+                        if row.transfers().return_range.is_some() || !row.call_observations().is_empty()
+                            || !row.local().field_deps.is_empty() || row.local().field_deps_truncated || row.local().field_payload_incomplete {
                             return Err(format!("missing published replay evidence at {}",row.entry));
                         }
                         continue;
                     };
-                    let omitted = f.field_deps_truncated && f.field_deps.is_empty();
-                    if row.static_only_reads() != f.static_only_reads() || row.opaque_static_calls() != f.opaque_static_calls()
-                        || row.return_range != f.return_range || row.returns != f.returns || row.returns_mode != f.returns_mode
-                        || row.call_observations != f.call_observations || row.accesses != f.accesses
-                        || row.field_payload_incomplete != f.field_payload_incomplete
-                        || !(f.param_fields_truncated && f.param_fields.is_empty())
-                            && (row.param_fields != f.param_fields || row.param_fields_truncated != f.param_fields_truncated)
-                        || !omitted && (row.field_deps != f.field_deps || row.field_deps_truncated != f.field_deps_truncated) {
+                    let omitted = f.local().field_deps_truncated && f.local().field_deps.is_empty();
+                    if row.authority() != f.authority()
+                        || row.transfers().return_range != f.transfers().return_range || row.transfers().returns != f.transfers().returns || row.transfers().returns_mode != f.transfers().returns_mode
+                        || row.call_observations() != f.call_observations() || row.local().accesses != f.local().accesses
+                        || row.local().field_payload_incomplete != f.local().field_payload_incomplete
+                        || !(f.local().param_fields_truncated && f.local().param_fields.is_empty())
+                            && (row.local().param_fields != f.local().param_fields || row.local().param_fields_truncated != f.local().param_fields_truncated)
+                        || !omitted && (row.local().field_deps != f.local().field_deps || row.local().field_deps_truncated != f.local().field_deps_truncated) {
                         return Err(format!("replay observations disagree with function {}",row.entry));
                     }
                 }

@@ -43,7 +43,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     }).transpose()?;
     if entry.is_none() && block.is_some() { return Err("bbN needs a function selector".into()); }
     let mut matching = snapshot.functions.iter().filter(|f| entry.is_none_or(|e| f.entry == e))
-        .flat_map(|f| f.indirect_sites.iter().flatten().map(move |row| (f, row)))
+        .flat_map(|f| f.joined().indirect_sites.iter().flatten().map(move |row| (f, row)))
         .filter(|(_, row)| match block {
             Some(id) => row.block == Some(id.0),
             None => row.source.is_some_and(|p| pc.is_some_and(|code|
@@ -51,7 +51,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
         });
     let (function, row) = matching.next().ok_or_else(|| format!("no indexed indirect site at {site}"))?;
     if matching.next().is_some() { return Err(format!("ambiguous indirect site {site}; select a unique function and site")); }
-    let loss = if row.completeness == Completeness::Open { FlowLoss::for_site(row, &function.flow_losses) } else { None };
+    let loss = if row.completeness == Completeness::Open { FlowLoss::for_site(row, &function.joined().flow_losses) } else { None };
     let reasons = if row.completeness == Completeness::Open { function.site_rejections(row) } else { Vec::new() };
     let encoding = if row.completeness == Completeness::Open { function.site_return_encoding(row) } else { None };
     let missing = match encoding {
@@ -83,20 +83,20 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
     if let Some(slot) = row.evidence.slot {
         for writer in &row.evidence.writers {
             let Some(owner) = snapshot.functions.iter().find(|f| f.entry == writer.function) else { continue };
-            for stamp in &owner.receiver_stamps {
+            for stamp in &owner.joined().receiver_stamps {
                 if Some(stamp.store) != writer.source || slot.vptr != Some(stamp.offset)
                     || stamp.table.checked_add_signed(slot.offset) != Some(writer.base) { continue; }
-                let Some(ty) = owner.input_types.get(&stamp.register) else { continue };
+                let Some(ty) = owner.local().input_types.get(&stamp.register) else { continue };
                 let Some(id) = ty.shape else { continue };
-                let Some(shape) = owner.shapes.get(id.0 as usize) else { continue };
+                let Some(shape) = owner.local().shapes.get(id.0 as usize) else { continue };
                 layouts.push(json!({"installation":stamp,"input_type":ty.to_string(),"shape_id":id,"interior_offset":ty.offset.unwrap_or(0),
-                    "shape":shape.display(id).to_string(),"observed_stamps":owner.receiver_stamps}));
+                    "shape":shape.display(id).to_string(),"observed_stamps":owner.joined().receiver_stamps}));
             }
         }
     }
     let registration = (row.reason == Some(IndirectReason::SingletonGlobalAssumingNoExternalRuntimeRegistrationOverride))
         .then_some("assuming no external runtime registration override");
-    let bounded: Vec<_> = function.diagnostics.iter().filter(|s| s.starts_with("bounded-stack-access ")).collect();
+    let bounded: Vec<_> = function.diagnostics().iter().filter(|s| s.starts_with("bounded-stack-access ")).collect();
     let freshness = row.evidence.fresh.as_ref().map(|proof| {
         let allocator = library_for(proof.allocator.1).map_or(proof.allocator.1, |library| {
             let p = library.placement;
@@ -110,7 +110,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
                 "confined to the listed publication cells through dispatch-table load"
             } else { "through dispatch-table load" }, "fresh_except_escaped_to":proof.fresh_except_escaped_to,
             "footprints":proof.fresh_except_escaped_to.iter().flat_map(|e| &e.calls).map(|step| {
-                let fp = snapshot.functions.iter().find(|f| f.entry == step.callee).map(|f| &f.transitive_globals);
+                let fp = snapshot.functions.iter().find(|f| f.entry == step.callee).map(|f| &f.joined().transitive_globals);
                 json!({"step":step,"transitive_globals":fp,"exported":library_for(step.callee.1).is_some()})
             }).collect::<Vec<_>>()})
     });
@@ -149,6 +149,6 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             observation["missing_premise"] = "Establish a static reaching definition for the observed transfer; no narrower derivation was recorded.".into();
         }
     }
-    let linked_targets = ir_index::display::linked_targets(row, &function.calls, &snapshot.linked_dispatch).collect();
+    let linked_targets = ir_index::display::linked_targets(row, &function.joined().calls, &snapshot.linked_dispatch).collect();
     Ok(Report { body: report, encoding, linked_targets, shape_offsets: row.writer_uses_shape_offset() })
 }

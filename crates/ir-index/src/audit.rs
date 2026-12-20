@@ -76,7 +76,7 @@ pub fn outlier_callers(index: &Index, min_callers: usize, min_majority: f64, lim
     let functions = &index.functions;
     let model = crate::query::register_model(&index.header);
     let semantic = &index.header.semantic_contract;
-    let entries: BTreeSet<_> = functions.iter().filter(|f| f.failure.is_none() && f.blocks != 0 && !f.declared_here)
+    let entries: BTreeSet<_> = functions.iter().filter(|f| f.failure().is_none() && f.blocks != 0 && !f.joined().declared_here)
         .map(|f| f.entry.1).collect();
     let pointer = |v: u64| {
         let pc = match semantic.isa.as_str() {
@@ -91,15 +91,15 @@ pub fn outlier_callers(index: &Index, min_callers: usize, min_majority: f64, lim
     };
     let mut incoming = BTreeMap::<Pc, Vec<(Pc, &CallEdge)>>::new();
     for f in functions {
-        report.truncated_callers += usize::from(f.call_args_truncated);
-        for edge in &f.calls {
+        report.truncated_callers += usize::from(f.local().call_args_truncated);
+        for edge in &f.joined().calls {
             if !edge.kind.is_direct() { continue; }
             report.direct_sites += 1;
             if report.direct_sites > MAX_EDGES { return Err(format!("audit exceeds {MAX_EDGES} direct sites")); }
             incoming.entry(edge.target).or_default().push((f.entry, edge));
         }
     }
-    let callees: BTreeMap<_, _> = functions.iter().filter(|f| f.failure.is_none() && incoming.contains_key(&f.entry))
+    let callees: BTreeMap<_, _> = functions.iter().filter(|f| f.failure().is_none() && incoming.contains_key(&f.entry))
         .map(|f| (f.entry, f)).collect();
     let mut hulls = Vec::new();
     for (callee, mut sites) in incoming {
@@ -116,7 +116,7 @@ pub fn outlier_callers(index: &Index, min_callers: usize, min_majority: f64, lim
             .filter(|arg| matches!(arg.value, CallArgValue::Const { .. }))
             .map(|arg| arg.register).collect();
         for register in registers {
-            if !f.inputs.contains(&register) { continue; }
+            if !f.local().inputs.contains(&register) { continue; }
             hulls.clear();
             hulls.extend(by_caller().filter_map(|group| group.iter().try_fold((u64::MAX, 0), |(lo, hi), (_, edge)| {
                 let v = constant(edge, register)?;
@@ -172,7 +172,7 @@ pub struct CallerBound {
     pub exact_producer: bool,
 }
 
-fn caller_bound(token: crate::AdmittedNumeric<'_>, row: &crate::FunctionSummary, reads: &[(&Access,u64)], site: &crate::IndirectRecord,
+fn caller_bound(token: crate::AdmittedNumeric<'_>, row: &crate::PublishedSummary, reads: &[(&Access,u64)], site: &crate::IndirectRecord,
     word: u16, native: u16) -> Option<CallerBound> {
     let c = token.callers(row)?;
     let (read, exact_producer) = if let Some((a,_)) = load_witness(row,site,word,native) {
@@ -208,11 +208,11 @@ pub(crate) fn pointer_widths(isa: &str) -> (u16, u16) {
 
 /// The transfer PC is not a producer witness. A bundled instruction may
 /// produce multiple reads; a PC alone cannot select one of them.
-pub(crate) fn load_witness<'a>(row: &'a crate::FunctionSummary, site: &crate::IndirectRecord, word: u16, native: u16)
+pub(crate) fn load_witness<'a>(row: &'a crate::PublishedSummary, site: &crate::IndirectRecord, word: u16, native: u16)
     -> Option<(&'a Access, u64)> {
     let source = site.evidence.load_source?;
     if source.0 != row.entry.0 || site.evidence.slot.is_some() { return None; }
-    let mut reads = row.accesses.iter().filter(|a| !a.write && a.source == Some(source));
+    let mut reads = row.local().accesses.iter().filter(|a| !a.write && a.source == Some(source));
     let a = reads.next()?;
     if reads.next().is_some() || a.cell || a.stride <= 0 || a.width != word && a.width != native { return None; }
     let coord = globals::Form::validate(a).ok()?.coordinate(a, a.offset);
@@ -258,16 +258,16 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>, numeric: Opt
         if !selected.is_empty() && !selected.contains(&f.entry) { continue; }
         // Neither the location nor the local guard is a concrete witness
         // if discovery could have pruned the CFG using static bindings.
-        if f.static_only_reads() { continue; }
-        let bounded_ptr_reads: Vec<(&Access, u64)> = f.accesses.iter().filter_map(|a| {
+        if f.authority().is_restricted() { continue; }
+        let bounded_ptr_reads: Vec<(&Access, u64)> = f.local().accesses.iter().filter_map(|a| {
             if a.write || a.cell || a.stride <= 0 || a.width != default_bits && a.width != native_bits { return None; }
             let form = globals::Form::validate(a).ok()?;
             Some((a, form.coordinate(a, a.offset)))
         }).collect();
-        for edge in &f.calls {
+        for edge in &f.joined().calls {
             if edge.kind != crate::EdgeKind::IndirectTable { continue; }
             let Some(table_base) = edge.location else { continue; };
-            let mut transfers = f.indirect_sites.iter().flatten().filter(|site| site.source == Some(edge.source) && site.location == Some(table_base));
+            let mut transfers = f.joined().indirect_sites.iter().flatten().filter(|site| site.source == Some(edge.source) && site.location == Some(table_base));
             let transfer = transfers.next().filter(|_| transfers.next().is_none());
             let load = transfer.and_then(|site| load_witness(f, site, default_bits, native_bits)).and_then(|(a, _)| a.source);
             let (base, stride, ptr_bits, in_bounds_range, local_guard_upper) = match find_matching_table_read(&bounded_ptr_reads, table_base, load) {
@@ -278,7 +278,7 @@ pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>, numeric: Opt
             let caller = numeric.zip(transfer).and_then(|(token,s)| caller_bound(token,f,&bounded_ptr_reads,s,default_bits,native_bits));
             record((base, f.entry, Some(edge.source), stride, ptr_bits, in_bounds_range), local_guard_upper,caller);
         }
-        for site in f.indirect_sites.iter().flatten() {
+        for site in f.joined().indirect_sites.iter().flatten() {
             if site.evidence.slot.is_some() { continue; }
             let load = load_witness(f, site, default_bits, native_bits);
             let (table_base, stride, ptr_bits, in_bounds_range, local_guard_upper) = if let Some((a, coord)) = load {
@@ -750,21 +750,21 @@ fn blast_with_budget(
     let regions = &index.header.semantic_contract.memory_regions;
     let (layouts, incomplete_observations) = globals::audit_layouts(index)?;
     let directory = LayoutIndex::new(&layouts, regions);
-    let unlisted_writes = f.unlisted.entry[1] as usize + f.unlisted.frame[1] as usize + f.unlisted.other[1] as usize;
-    let writer_effects_complete = f.failure.is_none() && !f.unmodeled && !f.unmodeled_here
-        && !f.effects.unknown_write && !f.effects.unknown_call && !f.effects.unresolved_indirect && !f.local_unresolved;
+    let unlisted_writes = f.local().unlisted.entry[1] as usize + f.local().unlisted.frame[1] as usize + f.local().unlisted.other[1] as usize;
+    let writer_effects_complete = f.failure().is_none() && !f.local().unmodeled && !f.local().unmodeled_here
+        && !f.machine().effects.unknown_write && !f.machine().effects.unknown_call && !f.machine().effects.unresolved_indirect && !f.machine().local_unresolved;
     let mut report = BlastRadiusReport {
         function, function_name: f.name.clone(), site, index_range,
         writes_considered: 0, complete: 0, unbounded: 0, unsupported: 0, unmapped: 0, budget_interrupted: 0, not_attempted: 0,
         writer_effects_complete,
-        coverage_complete: writer_effects_complete && unlisted_writes == 0 && !f.delegation_truncated && incomplete_observations == 0,
-        incomplete_observations, unlisted_writes, unattributed_writes: 0, delegation_truncated: f.delegation_truncated,
+        coverage_complete: writer_effects_complete && unlisted_writes == 0 && !f.delegation_truncated() && incomplete_observations == 0,
+        incomplete_observations, unlisted_writes, unattributed_writes: 0, delegation_truncated: f.delegation_truncated(),
         work_truncated: false, overlap_count: 0, overlaps: Vec::new(),
     };
     let mut work = MAX_BLAST_WORK.saturating_sub(budget);
     let mut hits = BTreeMap::<usize, Hit>::new();
     let mut staged = Vec::new();
-    for write in f.accesses.iter().chain(f.delegated_accesses.iter().map(|d| &d.access)).filter(|a| a.write) {
+    for write in f.local().accesses.iter().chain(f.local().delegated_accesses.iter().map(|d| &d.access)).filter(|a| a.write) {
         if site.is_some() && site != write.source {
             if write.source.is_none() {
                 report.unattributed_writes += 1;
@@ -823,14 +823,24 @@ fn blast_with_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CallSiteArg, EdgeKind, FunctionSummary};
+    use crate::{CallSiteArg, EdgeKind, PublishedSummary};
 
     mod concrete_oracle;
 
     fn layout_fixture(writes: Vec<Access>, reads: Vec<Access>) -> Index {
         Index { functions: vec![
-            FunctionSummary { entry: Pc(0, 1), accesses: writes, ..Default::default() },
-            FunctionSummary { entry: Pc(0, 2), accesses: reads, ..Default::default() },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 1);
+                fixture.edit_local().accesses = writes;
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 2);
+                fixture.edit_local().accesses = reads;
+                fixture
+            },
         ], ..Default::default() }
     }
 
@@ -909,12 +919,12 @@ mod tests {
         let outside = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         let hit = outside.overlaps.iter().find(|o| o.layout_kind == LayoutKind::PointerCell).expect("cell");
         assert_eq!(hit.provenance, &[ObservedOutsideExtent]);
-        index.functions[0].accesses.push(scalar(0x3ffe, true));
+        index.functions[0].edit_local().accesses.push(scalar(0x3ffe, true));
         let mixed = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         let hit = mixed.overlaps.iter().find(|o| o.layout_kind == LayoutKind::PointerCell).expect("mixed cell");
         assert_eq!(hit.provenance, &[WithinDeclaredExtent, ObservedOutsideExtent]);
         assert_eq!(hit.overlap_inclusive, (0x3ffe, 0x4001));
-        index.functions[0].accesses = vec![scalar(0x3ffe, true), Access { write: true, ..cell }];
+        index.functions[0].edit_local().accesses = vec![scalar(0x3ffe, true), Access { write: true, ..cell }];
         for regions in [crate::GlobalRegion::gba().to_vec(), vec![crate::GlobalRegion { start: 0x4004, end: 0x4010 }]] {
             index.header.semantic_contract.memory_regions = regions;
             let r = blast_radius(&index, Pc(0, 1), None, None, 10)?;
@@ -950,7 +960,7 @@ mod tests {
         assert!(!filtered.coverage_complete);
         let all = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         assert!(all.coverage_complete && all.complete == 1 && all.unattributed_writes == 0);
-        index.functions[0].accesses[0].source = Some(Pc(1, 8));
+        index.functions[0].edit_local().accesses[0].source = Some(Pc(1, 8));
         let distinct = blast_radius(&index, Pc(0, 1), site, None, 10)?;
         assert!(distinct.coverage_complete && distinct.writes_considered == 0 && distinct.unattributed_writes == 0);
         Ok(())
@@ -959,9 +969,21 @@ mod tests {
     #[test]
     fn unavailable_or_unknown_writer_cannot_prove_disjointness() -> Result<(), String> {
         for row in [
-            FunctionSummary { failure: Some("unavailable".into()), ..Default::default() },
-            FunctionSummary { effects: crate::EffectFlags { unknown_write: true, ..Default::default() }, ..Default::default() },
-            FunctionSummary { unmodeled: true, ..Default::default() },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.fixture_failure("unavailable".into());
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_machine().effects = crate::EffectFlags { unknown_write: true, ..Default::default() };
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_local().unmodeled = true;
+                fixture
+            },
         ] {
             let index = Index { functions: vec![row], ..Default::default() };
             let r = blast_radius(&index, index.functions[0].entry, None, None, 10)?;
@@ -976,7 +998,12 @@ mod tests {
             address_bits: 32, ..Default::default() };
         let index = Index { objects: vec![crate::ObjectName { base: 99, size: 2, ..Default::default() },
             crate::ObjectName { base: 100, size: 4, ..Default::default() }],
-            functions: vec![FunctionSummary { entry: Pc(0, 1), accesses: vec![write], ..Default::default() }], ..Default::default() };
+            functions: vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 1);
+                fixture.edit_local().accesses = vec![write];
+                fixture
+            }], ..Default::default() };
         let r = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         assert_eq!((r.writes_considered, r.unsupported, r.unbounded, r.overlap_count), (1, 1, 0, 0));
         assert!(!r.coverage_complete && !r.work_truncated);
@@ -1013,28 +1040,37 @@ mod tests {
             index.objects = sizes.map(|(base, size)| crate::ObjectName { base, size, ..Default::default() }).into();
             let make = |base, stride, n, width| Access { base, stride, bounds: (stride != 0).then_some((0,n)), width,
                 address_bits: 32, ..Default::default() };
-            let mut writer = FunctionSummary { entry: owner, ..Default::default() };
+            let mut writer = {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = owner;
+                fixture
+            };
             let mut writes = Vec::new();
             for i in 0..5 {
                 let base = if i == 0 { 0x100 } else { 0x100 + next() % 10 };
                 let a = Access { write: true, source: Some(Pc(0, 100+i)),
                     ..make(base, [0, 4, 9][next() as usize % 3], 1+next()%6, 8 << (next()%3)) };
                 writes.push(bytes(&a));
-                if i < 4 { writer.accesses.push(a); } else { writer.delegated_accesses.push(delegated(a, Pc(0, 20))); }
+                if i < 4 { writer.edit_local().accesses.push(a); } else { writer.edit_local().delegated_accesses.push(delegated(a, Pc(0, 20))); }
             }
             index.functions.push(writer);
             let mut readers = Vec::new();
             for i in 0..10 {
                 let leaf = Pc(0, 10+i);
-                let mut row = FunctionSummary { entry: leaf, name: format!("reader{i}"), ..Default::default() };
+                let mut row = {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = leaf;
+                    fixture.edit_identity().name = format!("reader{i}");
+                    fixture
+                };
                 let a = if i < 2 { Access { cell: true, cell_width: Some(if i == 0 { 8 } else { 32 }), ..make(0x100,0,0,32) } }
                     else { make(if i%2 == 0 { 0x100 } else { 0x114 }, [0, 5, 13][next() as usize%3], next()%5, 8 << (next()%3)) };
                 let anchor = if a.base == 0x114 { 0x10c } else { 0x100 };
                 readers.push((anchor, a.cell_width, leaf, bytes(&a)));
                 if i % 3 == 0 {
-                    index.functions[0].delegated_accesses.push(delegated(a, leaf));
+                    index.functions[0].edit_local().delegated_accesses.push(delegated(a, leaf));
                 } else {
-                    row.accesses = vec![a; 4];
+                    row.edit_local().accesses = vec![a; 4];
                 }
                 index.functions.push(row);
             }
@@ -1108,14 +1144,24 @@ mod tests {
     #[test]
     fn audit_counts_callers_not_sites_or_symbolic_offsets() -> Result<(), String> {
         let callee = Pc(1, 10);
-        let mut rows = vec![FunctionSummary { entry: callee, inputs: vec![1], ..Default::default() }];
+        let mut rows = vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = callee;
+            fixture.edit_local().inputs = vec![1];
+            fixture
+        }];
         for pc in 1..=4 {
             let v = if pc == 4 { 99 } else { pc };
             let calls = (0..if pc == 4 { 10 } else { 1 }).map(|i| CallEdge {
                 target: callee, kind: EdgeKind::Direct, source: Pc(1, pc * 100 + i), reads: None, location: None,
                 args: vec![CallSiteArg { register: 1, value: CallArgValue::Const { v } }],
             }).collect();
-            rows.push(FunctionSummary { entry: Pc(1, pc), calls, ..Default::default() });
+            rows.push({
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(1, pc);
+                fixture.edit_joined().calls = calls;
+                fixture
+            });
         }
         let mut index = Index { functions: rows, ..Default::default() };
         let report = outlier_callers(&index, 4, 0.75, 1, false)?;
@@ -1132,10 +1178,15 @@ mod tests {
         index.header.semantic_contract.isa = "mips".into();
         let pc = 0xffff_ffff_8000_4200;
         index.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: pc, end: pc + 0x100 }];
-        index.functions.push(FunctionSummary { entry: Pc(0, pc), blocks: 1, ..Default::default() });
-        for e in &mut index.functions[4].calls { e.args[0].value = CallArgValue::Const { v: 0x8000_4200 }; }
+        index.functions.push({
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, pc);
+            fixture.edit_identity().blocks = 1;
+            fixture
+        });
+        for e in &mut index.functions[4].edit_joined().calls { e.args[0].value = CallArgValue::Const { v: 0x8000_4200 }; }
         assert_eq!(outlier_callers(&index, 4, 0.75, 1, false)?.outliers[0].argument_group, "code_pointer");
-        index.functions[1].calls[0].args[0].value = CallArgValue::Frame { off: 1 };
+        index.functions[1].edit_joined().calls[0].args[0].value = CallArgValue::Frame { off: 1 };
         assert_eq!(outlier_callers(&index, 4, 0.85, 1, false)?.groups_with_majority, 0);
         Ok(())
     }
@@ -1150,11 +1201,18 @@ mod tests {
         let site = crate::IndirectRecord { source: read.source, block: Some(0), kind: crate::SiteKind::IndirectJump,
             origin: crate::SiteOrigin::Table, completeness: crate::Completeness::Open, location: Some(read.base),
             reason: None, targets: vec![], evidence: Default::default() };
-        idx.functions.push(FunctionSummary { blocks: 1, accesses: vec![read.clone()], indirect_sites: Some(vec![site]),
-            direct_globals: crate::GlobalFootprint::unknown(), transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() });
+        idx.functions.push({
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_local().accesses = vec![read.clone()];
+            fixture.edit_joined().indirect_sites = Some(vec![site]);
+            fixture.edit_joined().direct_globals = crate::GlobalFootprint::unknown();
+            fixture.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+            fixture
+        });
         let guard = |idx: &Index| rom_table_candidates(idx, &BTreeSet::new(), None)[0].local_guard_upper;
         assert_eq!(guard(&idx), None, "no fallback to a coincident transfer PC");
-        idx.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.load_source = read.source;
+        idx.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].evidence.load_source = read.source;
         assert_eq!(guard(&idx), Some(3));
         idx.validate(1).expect("unique load");
         let mut numeric = idx.clone();
@@ -1162,8 +1220,8 @@ mod tests {
         c.admission.code_sha256 = Some([5; 32]);
         c.assumptions.frame = ir_analysis::frame::FrameContract::AbiPrivateLocals;
         let (placement, admission) = (c.placement, c.admission);
-        numeric.functions[0].accesses[0].index_register = Some(2);
-        numeric.functions[0].caller_ranges = Some(crate::CallerRanges {
+        numeric.functions[0].edit_local().accesses[0].index_register = Some(2);
+        numeric.functions[0].edit_joined().caller_ranges = Some(crate::CallerRanges {
             sites: 1, callers_closed: true, registers: vec![crate::RegisterFact {
                 register: 2, bits: 64, unsigned: (0, 3), signed: (0, 3), known_zero: !3, known_one: 0,
             }],
@@ -1178,8 +1236,8 @@ mod tests {
             let mut pair = idx.clone();
             let row = &mut pair.functions[0];
             let source = Some(Pc(0, 8));
-            row.accesses.push(Access { source, local_guard_upper: other, ..read.clone() });
-            let sites = row.indirect_sites.as_mut().expect("sites");
+            row.edit_local().accesses.push(Access { source, local_guard_upper: other, ..read.clone() });
+            let sites = row.edit_joined().indirect_sites.as_mut().expect("sites");
             let mut second = sites[0].clone();
             second.evidence.load_source = source;
             sites.push(second);
@@ -1187,16 +1245,16 @@ mod tests {
                 let result = rom_table_candidates(&pair, &BTreeSet::new(), None);
                 assert_eq!(result.len(), 1);
                 assert_eq!(result[0].local_guard_upper, other);
-                pair.functions[0].indirect_sites.as_mut().expect("sites").reverse();
+                pair.functions[0].edit_joined().indirect_sites.as_mut().expect("sites").reverse();
             }
         }
         for extra in [Access { base: 0x3000, ..read.clone() }, Access { width: 8, local_guard_upper: None, ..read.clone() }] {
-            idx.functions[0].accesses.push(extra);
+            idx.functions[0].edit_local().accesses.push(extra);
             assert_eq!(guard(&idx), None);
             assert!(idx.validate(1).is_err());
-            idx.functions[0].accesses.pop();
+            idx.functions[0].edit_local().accesses.pop();
         }
-        idx.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.load_source = Some(Pc(0, 16));
+        idx.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].evidence.load_source = Some(Pc(0, 16));
         assert!(idx.validate(1).is_err());
         let reads = [(&read, read.base)];
         assert_eq!(find_matching_table_read(&reads, read.base, Some(Pc(0, 16))).expect("geometry").2, None);
@@ -1206,8 +1264,13 @@ mod tests {
             Access { source: None, ..read.clone() }] {
             let mut idx = Index { header: crate::Header { semantic_contract: crate::SemanticContract::new(
                 &"a".repeat(40), "x86", arch_common::abi::SYSV.name, Default::default()), ..Default::default() }, ..Default::default() };
-            idx.functions.push(FunctionSummary { accesses: vec![read.clone()], direct_globals: crate::GlobalFootprint::unknown(),
-                transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() });
+            idx.functions.push({
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_local().accesses = vec![read.clone()];
+                fixture.edit_joined().direct_globals = crate::GlobalFootprint::unknown();
+                fixture.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+                fixture
+            });
             let mut bytes = vec![];
             idx.write(&mut bytes).expect("write");
             Index::read(bytes.as_slice()).expect("valid guard");
@@ -1224,12 +1287,22 @@ mod tests {
         let access = |base, stride, bounds, write| Access { base, stride, bounds, write, width: 32,
             address_bits: 32, ..Default::default() };
         index.functions = vec![
-            FunctionSummary { entry: Pc(0, 1), accesses: vec![access(0x0300_0010, 0, None, true)], ..Default::default() },
-            FunctionSummary { entry: Pc(0, 2), accesses: vec![
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 1);
+                fixture.edit_local().accesses = vec![access(0x0300_0010, 0, None, true)];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 2);
+                fixture.edit_local().accesses = vec![
                 access(0x0200_0010, 4, Some((0, 0x0040_0004)), false),
                 access(0x02ff_0010, 4, Some((0, 0x0001_0000)), false),
                 access(0xffff_fff0, 4, Some((0, 0x0100_0000)), false),
-            ], ..Default::default() },
+            ];
+                fixture
+            },
         ];
         let report = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         assert_eq!(report.overlap_count, 1);
@@ -1238,33 +1311,33 @@ mod tests {
         assert_eq!(report.incomplete_observations, 3);
         index.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: 0, end: 16 },
             crate::GlobalRegion { start: 16, end: 32 }, crate::GlobalRegion { start: 0xffff_ff00, end: 0x1_0000_0000 }];
-        index.functions[0].accesses = vec![access(14, 0, None, true)];
-        index.functions[1].accesses = vec![access(16, 0, None, false)];
+        index.functions[0].edit_local().accesses = vec![access(14, 0, None, true)];
+        index.functions[1].edit_local().accesses = vec![access(16, 0, None, false)];
         let split = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         assert_eq!((split.complete, split.incomplete_observations), (1, 0));
         assert!(split.overlaps.iter().any(|o| o.overlap_inclusive == (16, 17) && o.downstream_readers.len() == 1));
-        index.functions[0].accesses = vec![access(6, 8, Some((0, 1)), true)];
+        index.functions[0].edit_local().accesses = vec![access(6, 8, Some((0, 1)), true)];
         let parts = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         assert_eq!((parts.complete, parts.incomplete_observations), (1, 0));
         assert!(parts.overlaps.iter().any(|o| o.overlap_inclusive == (16, 17) && o.downstream_readers.len() == 1));
-        index.functions[0].accesses = vec![access(16, 0, None, true)];
-        index.functions[1].accesses = vec![access(6, 8, Some((0, 2)), false)];
+        index.functions[0].edit_local().accesses = vec![access(16, 0, None, true)];
+        index.functions[1].edit_local().accesses = vec![access(6, 8, Some((0, 2)), false)];
         let readers = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         assert!(readers.overlaps.iter().any(|o| o.overlap_inclusive.0 == 16 && o.downstream_readers.len() == 1));
-        index.functions[0].accesses = vec![access(18, 0, None, true)];
+        index.functions[0].edit_local().accesses = vec![access(18, 0, None, true)];
         let gap = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         assert!(gap.overlaps.iter().all(|o| o.downstream_readers.is_empty()));
-        index.functions[0].accesses = vec![access(14, 0, None, true)];
+        index.functions[0].edit_local().accesses = vec![access(14, 0, None, true)];
         index.header.semantic_contract.memory_regions[1].start = 17;
         assert_eq!(blast_radius(&index, Pc(0, 1), None, None, 10)?.unmapped, 1);
-        index.functions[0].accesses = vec![access(0, 0, None, true)];
-        index.functions[1].accesses = vec![access(0xffff_fffc, 4, Some((0, 1)), false)];
+        index.functions[0].edit_local().accesses = vec![access(0, 0, None, true)];
+        index.functions[1].edit_local().accesses = vec![access(0xffff_fffc, 4, Some((0, 1)), false)];
         let wrap = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         assert_eq!(wrap.incomplete_observations, 0);
         assert!(wrap.overlaps.iter().any(|o| o.overlap_inclusive == (0, 3) && o.downstream_readers.iter().any(|r| r.function == Pc(0, 2))));
         for (start, stride) in [(0xffff_fffc, 4), (0, -4)] {
-            index.functions[0].accesses = vec![access(start, stride, Some((0, 1)), true)];
-            index.functions[1].accesses = vec![access(0, 0, None, false), access(0xffff_fff4, 8, Some((0, 1)), false)];
+            index.functions[0].edit_local().accesses = vec![access(start, stride, Some((0, 1)), true)];
+            index.functions[1].edit_local().accesses = vec![access(0, 0, None, false), access(0xffff_fff4, 8, Some((0, 1)), false)];
             let report = blast_radius(&index, Pc(0, 1), None, None, 10)?;
             assert_eq!((report.complete, report.unbounded, report.incomplete_observations), (1, 0, 0));
             for span in [(0, 3), (0xffff_fffc, 0xffff_ffff)] {
@@ -1273,8 +1346,8 @@ mod tests {
         }
         index.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: 100, end: 120 }];
         index.objects.push(crate::ObjectName { base: 90, size: 20, name: "Hole".into(), ..Default::default() });
-        index.functions[0].accesses = vec![access(100, 0, None, true)];
-        index.functions[1].accesses = vec![access(100, 0, None, false)];
+        index.functions[0].edit_local().accesses = vec![access(100, 0, None, true)];
+        index.functions[1].edit_local().accesses = vec![access(100, 0, None, false)];
         let report = blast_radius(&index, Pc(0, 1), None, None, 10)?;
         assert_eq!((report.overlap_count, report.overlaps[0].global_base, report.overlaps[0].downstream_readers.len()), (1, 100, 1));
         Ok(())
@@ -1296,31 +1369,33 @@ mod tests {
                 ObjectName { base: 0x0200_0010, size: 8, name: "gAdjacent".into(), ..Default::default() },
             ],
             functions: vec![
-                FunctionSummary {
-                    entry: writer_fn,
-                    name: "writer".into(),
-                    accesses: vec![
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = writer_fn;
+                    fixture.edit_identity().name = "writer".into();
+                    fixture.edit_local().accesses = vec![
                         // Stride 16, width 32 bits (4 bytes) -> touches 0x0200_0000..0x0200_0004,
                         // 0x0200_0010..0x0200_0014, 0x0200_0020..0x0200_0024 (NEVER touches gap at +4!).
                         make_access(0x0200_0000, 0, 16, 32, Some((0, 0)), true, Pc(1, 0x1010)),
                         // Unbounded strided write: must fail closed when no --index-range is supplied.
                         make_access(0x0200_0100, 0, 4, 32, None, true, Pc(1, 0x1020)),
-                    ],
-                    indirect_sites: Some(vec![IndirectRecord {
+                    ];
+                    fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord {
                         block: Some(0), source: Some(Pc(1, 0x1030)), kind: SiteKind::IndirectJump,
                         origin: SiteOrigin::Table, completeness: Completeness::Exhaustive,
                         location: Some(0x0800_1000), reason: None, targets: vec![Pc(1, 0x0800_0100)],
                         evidence: Default::default(),
-                    }]),
-                    ..Default::default()
+                    }]);
+                    fixture
                 },
-                FunctionSummary {
-                    entry: reader_fn,
-                    name: "reader".into(),
-                    accesses: vec![
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = reader_fn;
+                    fixture.edit_identity().name = "reader".into();
+                    fixture.edit_local().accesses = vec![
                         make_access(0x0200_0010, 0, 0, 32, None, false, Pc(1, 0x2010)),
-                    ],
-                    ..Default::default()
+                    ];
+                    fixture
                 },
             ],
             ..Default::default()
@@ -1343,15 +1418,19 @@ mod tests {
         let strided_reader = Pc(1, 0x4000);
         let sparse_index = Index {
             functions: vec![
-                FunctionSummary {
-                    entry: gap_writer, name: "gap_writer".into(),
-                    accesses: vec![make_access(0x0200_0204, 0, 0, 8, None, true, Pc(1, 0x3010))],
-                    ..Default::default()
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = gap_writer;
+                    fixture.edit_identity().name = "gap_writer".into();
+                    fixture.edit_local().accesses = vec![make_access(0x0200_0204, 0, 0, 8, None, true, Pc(1, 0x3010))];
+                    fixture
                 },
-                FunctionSummary {
-                    entry: strided_reader, name: "strided_reader".into(),
-                    accesses: vec![make_access(0x0200_0200, 0, 16, 32, Some((0, 3)), false, Pc(1, 0x4010))],
-                    ..Default::default()
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = strided_reader;
+                    fixture.edit_identity().name = "strided_reader".into();
+                    fixture.edit_local().accesses = vec![make_access(0x0200_0200, 0, 16, 32, Some((0, 3)), false, Pc(1, 0x4010))];
+                    fixture
                 },
             ],
             ..Default::default()
@@ -1366,18 +1445,22 @@ mod tests {
         // Mixed direct + strided layout: direct read at B and strided read at B+16*i; write at B+32 must hit!
         let mixed_idx = Index {
             functions: vec![
-                FunctionSummary {
-                    entry: Pc(1, 0x5000), name: "mixed_writer".into(),
-                    accesses: vec![make_access(0x0200_0420, 0, 0, 32, None, true, Pc(1, 0x5010))],
-                    ..Default::default()
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(1, 0x5000);
+                    fixture.edit_identity().name = "mixed_writer".into();
+                    fixture.edit_local().accesses = vec![make_access(0x0200_0420, 0, 0, 32, None, true, Pc(1, 0x5010))];
+                    fixture
                 },
-                FunctionSummary {
-                    entry: Pc(1, 0x6000), name: "mixed_reader".into(),
-                    accesses: vec![
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(1, 0x6000);
+                    fixture.edit_identity().name = "mixed_reader".into();
+                    fixture.edit_local().accesses = vec![
                         make_access(0x0200_0400, 0, 0, 32, None, false, Pc(1, 0x6010)),
                         make_access(0x0200_0400, 0, 16, 32, Some((0, 3)), false, Pc(1, 0x6020)),
-                    ],
-                    ..Default::default()
+                    ];
+                    fixture
                 },
             ],
             ..Default::default()
@@ -1391,15 +1474,19 @@ mod tests {
         // Modular/wrapping 32-bit read (0xffff_fffc + 4*i, i=0..=1) must overlap direct write at 0!
         let wrap_idx = Index {
             functions: vec![
-                FunctionSummary {
-                    entry: Pc(1, 0x7000), name: "zero_writer".into(),
-                    accesses: vec![make_access(0, 0, 0, 32, None, true, Pc(1, 0x7010))],
-                    ..Default::default()
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(1, 0x7000);
+                    fixture.edit_identity().name = "zero_writer".into();
+                    fixture.edit_local().accesses = vec![make_access(0, 0, 0, 32, None, true, Pc(1, 0x7010))];
+                    fixture
                 },
-                FunctionSummary {
-                    entry: Pc(1, 0x8000), name: "wrap_reader".into(),
-                    accesses: vec![make_access(0xffff_fffc, 0, 4, 32, Some((0, 1)), false, Pc(1, 0x8010))],
-                    ..Default::default()
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(1, 0x8000);
+                    fixture.edit_identity().name = "wrap_reader".into();
+                    fixture.edit_local().accesses = vec![make_access(0xffff_fffc, 0, 4, 32, Some((0, 1)), false, Pc(1, 0x8010))];
+                    fixture
                 },
             ],
             ..Default::default()
@@ -1409,8 +1496,8 @@ mod tests {
         assert_eq!(wrap_hit.overlap_inclusive, (0, 3));
         assert_eq!(wrap_hit.downstream_readers[0].name, "wrap_reader");
         let mut reverse = wrap_idx;
-        reverse.functions[0].accesses[0].write = false;
-        reverse.functions[1].accesses[0].write = true;
+        reverse.functions[0].edit_local().accesses[0].write = false;
+        reverse.functions[1].edit_local().accesses[0].write = true;
         let reversed = blast_radius(&reverse, Pc(1, 0x8000), None, None, 16)?;
         assert_eq!(reversed.complete, 1);
         assert!(reversed.overlaps.iter().any(|o| o.overlap_inclusive == (0, 3) && o.downstream_readers.iter().any(|r| r.function == Pc(1, 0x7000))));
@@ -1418,15 +1505,19 @@ mod tests {
         // Single-element 8-byte write at 0x100 stride 4 vs 1-byte strided reads at 0x104..=0x10b must clamp at 0x107!
         let clamp_idx = Index {
             functions: vec![
-                FunctionSummary {
-                    entry: Pc(1, 0x9000), name: "one_elem_writer".into(),
-                    accesses: vec![make_access(0x100, 0, 4, 64, Some((0, 0)), true, Pc(1, 0x9010))],
-                    ..Default::default()
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(1, 0x9000);
+                    fixture.edit_identity().name = "one_elem_writer".into();
+                    fixture.edit_local().accesses = vec![make_access(0x100, 0, 4, 64, Some((0, 0)), true, Pc(1, 0x9010))];
+                    fixture
                 },
-                FunctionSummary {
-                    entry: Pc(1, 0xa000), name: "byte_reader".into(),
-                    accesses: vec![make_access(0x104, 0, 1, 8, Some((0, 7)), false, Pc(1, 0xa010))],
-                    ..Default::default()
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(1, 0xa000);
+                    fixture.edit_identity().name = "byte_reader".into();
+                    fixture.edit_local().accesses = vec![make_access(0x104, 0, 1, 8, Some((0, 7)), false, Pc(1, 0xa010))];
+                    fixture
                 },
             ],
             ..Default::default()
@@ -1439,37 +1530,41 @@ mod tests {
         // location-less closed jump with an unrelated untyped array read MUST NOT emit a ROM table candidate.
         let rom_idx = Index {
             functions: vec![
-                FunctionSummary {
-                    entry: Pc(0, 0x1000), name: "nonzero_lo".into(),
-                    accesses: vec![Access {
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(0, 0x1000);
+                    fixture.edit_identity().name = "nonzero_lo".into();
+                    fixture.edit_local().accesses = vec![Access {
                         base: 0x402000, offset: 0, stride: 8, width: 64, address_bits: 64,
                         bounds: Some((1, 2)), write: false, cell: false,
                         source: Some(Pc(0, 0x1010)), field_offset: None, cell_width: None,
                         ..Default::default()
-                    }],
-                    indirect_sites: Some(vec![IndirectRecord {
+                    }];
+                    fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord {
                         block: Some(0), source: Some(Pc(0, 0x1020)), kind: SiteKind::ComputedCall,
                         origin: SiteOrigin::Table, completeness: Completeness::Exhaustive,
                         location: Some(0x402008), reason: None, targets: vec![Pc(0, 0x1100)],
                         evidence: Default::default(),
-                    }]),
-                    ..Default::default()
+                    }]);
+                    fixture
                 },
-                FunctionSummary {
-                    entry: Pc(0, 0x2000), name: "unrelated_array".into(),
-                    accesses: vec![Access {
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(0, 0x2000);
+                    fixture.edit_identity().name = "unrelated_array".into();
+                    fixture.edit_local().accesses = vec![Access {
                         base: 0x403000, offset: 0, stride: 8, width: 64, address_bits: 64,
                         bounds: Some((0, 3)), write: false, cell: false,
                         source: Some(Pc(0, 0x2010)), field_offset: None, cell_width: None,
                         ..Default::default()
-                    }],
-                    indirect_sites: Some(vec![IndirectRecord {
+                    }];
+                    fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord {
                         block: Some(0), source: Some(Pc(0, 0x2020)), kind: SiteKind::IndirectJump,
                         origin: SiteOrigin::Unclassified, completeness: Completeness::Exhaustive,
                         location: None, reason: None, targets: vec![Pc(0, 0x2030)],
                         evidence: Default::default(),
-                    }]),
-                    ..Default::default()
+                    }]);
+                    fixture
                 },
             ],
             ..Default::default()

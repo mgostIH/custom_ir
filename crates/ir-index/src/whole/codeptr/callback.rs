@@ -679,9 +679,13 @@ mod tests {
         let calls = &mixed.edges[&owner];
         assert!(calls.iter().any(|e| e.target == target.into() && e.kind == EdgeKind::IndirectTableRun));
         assert!(calls.iter().any(|e| e.target == other.into() && e.kind == EdgeKind::IndirectAbi));
-        let index = crate::Index { functions: vec![crate::FunctionSummary {
-            entry: owner.into(), name: "mixed_reader".into(), calls: calls.clone(),
-            indirect_sites: Some(mixed.records[&owner].clone()), ..Default::default()
+        let index = crate::Index { functions: vec![{
+            let mut fixture = crate::PublishedSummary::fixture();
+            fixture.edit_identity().entry = owner.into();
+            fixture.edit_identity().name = "mixed_reader".into();
+            fixture.edit_joined().calls = calls.clone();
+            fixture.edit_joined().indirect_sites = Some(mixed.records[&owner].clone());
+            fixture
         }], ..Default::default() };
         for (addr, conditional) in [("0x500", false), ("0x600", true)] {
             let mut out = Vec::new();
@@ -700,9 +704,13 @@ mod tests {
         assert!(!row.evidence.conditions.initial_data_section && row.evidence.conditions.stack_frame
             && row.evidence.conditions.declared_body);
         assert!(!joined.edges[&owner].iter().any(|edge| edge.kind == EdgeKind::IndirectInitialData));
-        let index = crate::Index { functions: vec![crate::FunctionSummary {
-            entry: owner.into(), name: "reader".into(), calls: joined.edges[&owner].clone(),
-            indirect_sites: Some(vec![row.clone()]), ..Default::default()
+        let index = crate::Index { functions: vec![{
+            let mut fixture = crate::PublishedSummary::fixture();
+            fixture.edit_identity().entry = owner.into();
+            fixture.edit_identity().name = "reader".into();
+            fixture.edit_joined().calls = joined.edges[&owner].clone();
+            fixture.edit_joined().indirect_sites = Some(vec![row.clone()]);
+            fixture
         }], ..Default::default() };
         let mut text = Vec::new();
         index.query("--indirect-sites", Some("reader"), &mut text)?;
@@ -838,9 +846,13 @@ mod tests {
             Some(&ro), &|_| Default::default(), &BTreeMap::new(), None, Some(&image));
         assert_eq!(merged.records[&owner][0].targets, [target.into(), other.into()]);
         assert_eq!(merged.records[&owner][0].evidence.writers.len(), 2);
-        let index = crate::Index { functions: vec![crate::FunctionSummary {
-            entry: owner.into(), name: "mixed_reader".into(), calls: merged.edges[&owner].clone(),
-            indirect_sites: Some(merged.records[&owner].clone()), ..Default::default()
+        let index = crate::Index { functions: vec![{
+            let mut fixture = crate::PublishedSummary::fixture();
+            fixture.edit_identity().entry = owner.into();
+            fixture.edit_identity().name = "mixed_reader".into();
+            fixture.edit_joined().calls = merged.edges[&owner].clone();
+            fixture.edit_joined().indirect_sites = Some(merged.records[&owner].clone());
+            fixture
         }], ..Default::default() };
         for (addr, writable) in [("0x500", true), ("0x600", false)] {
             let mut out = Vec::new();
@@ -1128,9 +1140,13 @@ mod tests {
         assert!(rows.iter().all(|r| r.completeness == Completeness::Corroborated));
 
         let index = crate::Index {
-            functions: vec![crate::FunctionSummary {
-                entry: at(0xc0).into(), name: "mixed_reader".into(), blocks: 5,
-                indirect_sites: Some(rows.clone()), ..Default::default()
+            functions: vec![{
+                let mut fixture = crate::PublishedSummary::fixture();
+                fixture.edit_identity().entry = at(0xc0).into();
+                fixture.edit_identity().name = "mixed_reader".into();
+                fixture.edit_identity().blocks = 5;
+                fixture.edit_joined().indirect_sites = Some(rows.clone());
+                fixture
             }],
             ..Default::default()
         };

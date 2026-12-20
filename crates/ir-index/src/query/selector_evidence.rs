@@ -59,19 +59,19 @@ impl<'a> Breakdown<'a> {
             evidence.local |= site.via_call.is_none();
             evidence.via_call |= site.via_call.is_some();
             // Any access of a guarded row may rest on an out-write reload.
-            evidence.guarded_effects |= site.function.effects.guarded;
-            evidence.declared_contract |= site.function.declared;
-            evidence.proved_receipt |= site.function.proved_receipt;
+            evidence.guarded_effects |= site.function.machine().effects.guarded;
+            evidence.declared_contract |= site.function.machine().declared;
+            evidence.proved_receipt |= site.function.local().proved_receipt;
         }
         let mut groups = Vec::new();
         for (entry, mut evidence) in associated {
             let Some(row) = names.callee_view().get(entry) else { continue; };
-            evidence.declared_contract |= row.declared_callers;
-            evidence.proved_receipt |= row.proved_receipt_callers;
-            for arg in &row.caller_arguments {
+            evidence.declared_contract |= row.joined().declared_callers;
+            evidence.proved_receipt |= row.joined().proved_receipt_callers;
+            for arg in &row.joined().caller_arguments {
                 // Keep possible scalar selectors: ABI argument registers (where
                 // the index names its ABI) not known to hold addresses.
-                if arg.constants.is_empty() || row.input_types.get(&arg.register).is_some_and(|ty| ty.is_pointer() || ty.is_code())
+                if arg.constants.is_empty() || row.local().input_types.get(&arg.register).is_some_and(|ty| ty.is_pointer() || ty.is_code())
                     || names.abi.is_some_and(|abi| !abi.args.contains(&RegId(arg.register)))
                 {
                     continue;
@@ -81,7 +81,7 @@ impl<'a> Breakdown<'a> {
                     register: arg.register, register_name: names.register(arg.register).to_string(),
                     constants: &arg.constants, constants_truncated: arg.constants_truncated,
                     observed_direct_sites: arg.sites, nonconstant_sites: arg.nonconstant_sites,
-                    known_callers_incomplete: row.caller_arguments_incomplete, field_association: evidence,
+                    known_callers_incomplete: row.joined().caller_arguments_incomplete, field_association: evidence,
                 });
             }
         }

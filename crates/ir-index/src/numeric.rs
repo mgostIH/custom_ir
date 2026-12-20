@@ -1,7 +1,7 @@
 //! Numeric projections of the SCC value lattice. The solver already imports
 //! `Scheme::return_values` at continuations, including link-mode checks. Keep
 //! a single source of truth: the wire ABI projection must agree with it.
-use crate::{CallArgValue, FunctionSummary, Pc, RegisterFact};
+use crate::{CallArgValue, PublishedSummary, Pc, RegisterFact};
 use arch_common::{Abi, Lifter};
 use ir_analysis::value::AbsVal;
 use ir_core::{ast::{RegId, Width}, provenance::Address};
@@ -26,13 +26,13 @@ pub struct EntryWitness {
     catalog: [u8;32],
 }
 
-fn catalog_digest(rows: &[FunctionSummary]) -> [u8;32] {
+fn catalog_digest(rows: &[PublishedSummary]) -> [u8;32] {
     let mut hash = arch_common::sha256::Sha256::new();
     for row in rows {
-        let w = row.entry_witness.expect("complete witness inventory");
-        serde_json::to_writer(&mut hash,&(row.entry,w.root,w.escaped,row.entry_coverage,
-            &row.calls,&row.call_facts,&row.call_observations,&row.returns,&row.return_range,
-            &row.data_refs,&row.field_deps,&row.indirect_sites,&row.method_slots))
+        let w = row.joined().entry_witness.expect("complete witness inventory");
+        serde_json::to_writer(&mut hash,&(row.entry,w.root,w.escaped,row.joined().entry_coverage,
+            &row.joined().calls,row.call_facts(),row.call_observations(),&row.transfers().returns,&row.transfers().return_range,
+            &row.local().data_refs,&row.local().field_deps,&row.joined().indirect_sites,&row.joined().method_slots))
             .expect("catalog evidence serializes");
     }
     hash.finish()
@@ -65,14 +65,15 @@ impl RegisterFact {
 }
 
 impl ReturnRange {
-    pub(crate) fn project(row: &FunctionSummary, abi: &Abi<'_>) -> Option<Self> {
-        if row.failure.is_some() || row.local_unresolved || row.unmodeled || row.effects.unknown_call
-            || row.effects.unresolved_indirect && row.returns_mode.is_none_or(|bit|
-                row.effects_mode.is_none_or(|mode| mode.unresolved_indirect || mode.bit != bit))
-            || row.linked_library { return None; }
-        let registers: Vec<_> = row.returns.iter().copied()
+    pub(crate) fn project(machine: &crate::summary::RetainedMachineEvidence, local: &crate::summary::LocalFacts,
+        transfers: &crate::summary::Transfers, abi: &Abi<'_>) -> Option<Self> {
+        if machine.local_unresolved || local.unmodeled || machine.effects.unknown_call
+            || machine.effects.unresolved_indirect && transfers.returns_mode.is_none_or(|bit|
+                local.effects_mode.is_none_or(|mode| mode.unresolved_indirect || mode.bit != bit))
+            || local.linked_library { return None; }
+        let registers: Vec<_> = transfers.returns.iter().copied()
             .filter(|f| abi.is_result_register(RegId(f.register))).collect();
-        (!registers.is_empty()).then_some(Self { registers, link_mode: row.returns_mode })
+        (!registers.is_empty()).then_some(Self { registers, link_mode: transfers.returns_mode })
     }
 }
 
@@ -93,9 +94,9 @@ impl CallerRanges {
     /// Closed propagation can fill an untracked lane via a wrapper, but
     /// cannot change a directly observed join or introduce another lane.
     /// Both inventories are ordered by register, including any ABI gaps.
-    fn agrees_with_arguments(&self, row: &FunctionSummary, abi: &Abi<'_>) -> bool {
+    fn agrees_with_arguments(&self, joined: &crate::JoinedEvidence, abi: &Abi<'_>) -> bool {
         let mut ranges = self.registers.iter().peekable();
-        for arg in &row.caller_arguments {
+        for arg in &joined.caller_arguments {
             if arg.sites != self.sites { return false; }
             if !abi.is_arg_register(RegId(arg.register)) { continue; }
             let claimed = ranges.next_if(|f| f.register == arg.register);
@@ -109,22 +110,22 @@ impl CallerRanges {
         ranges.next().is_none()
     }
 
-    fn project(row: &FunctionSummary, abi: &Abi<'_>, closed: bool) -> Option<Self> {
-        let sites = row.caller_arguments.iter().map(|a| a.sites).max()?;
-        let registers: Vec<_> = row.caller_arguments.iter().filter(|a| a.sites == sites && abi.is_arg_register(RegId(a.register)))
+    fn project(joined: &crate::JoinedEvidence, abi: &Abi<'_>, closed: bool) -> Option<Self> {
+        let sites = joined.caller_arguments.iter().map(|a| a.sites).max()?;
+        let registers: Vec<_> = joined.caller_arguments.iter().filter(|a| a.sites == sites && abi.is_arg_register(RegId(a.register)))
             .filter_map(|a| a.value).filter(|f| f.domain().is_some_and(|v| v != AbsVal::top(v.width()))).collect();
         (!registers.is_empty()).then_some(Self { sites, registers, callers_closed: closed })
     }
 }
 
-impl FunctionSummary {
-    pub(crate) fn validate_numeric(&self, model: Option<(&dyn Lifter, &Abi<'_>)>) -> Result<(), String> {
-        if self.caller_ranges.is_none() && self.return_range.is_none() && self.call_observations.is_empty()
-            && self.entry_coverage.is_none() && self.entry_witness.is_none() { return Ok(()); }
-        if self.entry_coverage.is_some() != self.entry_witness.is_some() {
+impl crate::ComponentSummary {
+    pub(crate) fn validate_numeric(&self, joined: &crate::JoinedEvidence, model: Option<(&dyn Lifter, &Abi<'_>)>) -> Result<(), String> {
+        if joined.caller_ranges.is_none() && self.transfers().return_range.is_none() && self.call_observations().is_empty()
+            && joined.entry_coverage.is_none() && joined.entry_witness.is_none() { return Ok(()); }
+        if joined.entry_coverage.is_some() != joined.entry_witness.is_some() {
             return Err(format!("missing loader or coverage witness at {}",self.entry));
         }
-        if let (Some(coverage), Some(w)) = (self.entry_coverage, self.entry_witness)
+        if let (Some(coverage), Some(w)) = (joined.entry_coverage, joined.entry_witness)
             && (w.root != (coverage == EntryCoverage::Root)
                 || !w.root && w.escaped && coverage != EntryCoverage::AddressTaken) {
             return Err(format!("unbound entry coverage at {}", self.entry));
@@ -135,21 +136,21 @@ impl FunctionSummary {
                 lifter.register(RegId(f.register)).is_none_or(|d| d.width.bits() != f.bits)
                     || f.domain().is_none_or(|v| v == AbsVal::top(v.width()))
             });
-        if !self.call_observations.is_sorted_by(|a,b| (a.0,a.2) < (b.0,b.2))
-            || self.call_observations.iter().any(|&(block,target,r,value)| {
+        if !self.call_observations().is_sorted_by(|a,b| (a.0,a.2) < (b.0,b.2))
+            || self.call_observations().iter().any(|&(block,target,r,value)| {
                 !self.has_call(block,target,None) || !abi.is_arg_register(RegId(r)) || lifter.register(RegId(r)).is_none()
                     || value.is_some_and(|v| v.register != r || invalid(&[v]))
             }) { return Err(format!("invalid numeric call-site evidence at {}", self.entry)); }
-        if let Some(r) = &self.return_range && (invalid(&r.registers) || ReturnRange::project(self, abi).as_ref() != Some(r)) {
+        if let Some(r) = &self.transfers().return_range && (invalid(&r.registers) || ReturnRange::project(self.machine(), self.local(), self.transfers(), abi).as_ref() != Some(r)) {
             return Err(format!("invalid return range at {}", self.entry));
         }
-        if let Some(c) = &self.caller_ranges && (self.failure.is_some() || c.sites == 0 || invalid(&c.registers)
-            || c.callers_closed == self.unknown_callers || c.callers_closed && (self.caller_arguments_incomplete
-                || self.unmodeled || self.direct_inputs_incomplete || self.declared || self.proved_receipt || self.linked_library
-                || self.effects.unknown_call || self.local_unresolved || self.effects.unresolved_indirect
-                || !self.method_slots.is_empty() || self.method_slots_truncated)
-            || c.callers_closed && (self.entry_coverage != Some(EntryCoverage::Internal) || !c.agrees_with_arguments(self, abi))
-            || !c.callers_closed && CallerRanges::project(self, abi, false).as_ref() != Some(c)) {
+        if let Some(c) = &joined.caller_ranges && (self.failure().is_some() || c.sites == 0 || invalid(&c.registers)
+            || c.callers_closed == joined.unknown_callers || c.callers_closed && (joined.caller_arguments_incomplete
+                || self.local().unmodeled || self.local().direct_inputs_incomplete || self.machine().declared || self.local().proved_receipt || self.local().linked_library
+                || self.machine().effects.unknown_call || self.machine().local_unresolved || self.machine().effects.unresolved_indirect
+                || !joined.method_slots.is_empty() || joined.method_slots_truncated)
+            || c.callers_closed && (joined.entry_coverage != Some(EntryCoverage::Internal) || !c.agrees_with_arguments(joined, abi))
+            || !c.callers_closed && CallerRanges::project(joined, abi, false).as_ref() != Some(c)) {
             return Err(format!("invalid caller ranges at {}", self.entry));
         }
         Ok(())
@@ -197,29 +198,29 @@ pub(crate) fn data_literals(f: &ir_core::ast::Function, abi: &Abi<'_>) -> Vec<u6
     values
 }
 
-fn complete_rows(rows: &[FunctionSummary]) -> bool {
-    rows.iter().all(|f| f.failure.is_none() && !f.unmodeled && !f.local_unresolved
-        && !f.effects.unknown_call && !f.effects.unresolved_indirect && !f.linked_library
-        && !f.declared && !f.proved_receipt && !f.data_refs_truncated && !f.call_args_truncated
-        && !f.effects.arch_host_observer && !f.effects.host_observer && !f.direct_inputs_incomplete
-        && !f.method_slots_truncated && !f.field_deps_truncated && !f.param_fields_truncated
-        && f.calls.iter().all(|e| e.kind != crate::EdgeKind::DirectExternal)
-        && f.indirect_sites.iter().flatten().all(|s| s.completeness == crate::Completeness::Exhaustive))
+fn complete_rows(rows: &[PublishedSummary]) -> bool {
+    rows.iter().all(|f| f.failure().is_none() && !f.local().unmodeled && !f.machine().local_unresolved
+        && !f.machine().effects.unknown_call && !f.machine().effects.unresolved_indirect && !f.local().linked_library
+        && !f.machine().declared && !f.local().proved_receipt && !f.local().data_refs_truncated && !f.local().call_args_truncated
+        && !f.machine().effects.arch_host_observer && !f.machine().effects.host_observer && !f.local().direct_inputs_incomplete
+        && !f.joined().method_slots_truncated && !f.local().field_deps_truncated && !f.local().param_fields_truncated
+        && f.joined().calls.iter().all(|e| e.kind != crate::EdgeKind::DirectExternal)
+        && f.joined().indirect_sites.iter().flatten().all(|s| s.completeness == crate::Completeness::Exhaustive))
 }
 
-fn exposures<'a>(f: &'a FunctionSummary, abi: &Abi<'_>) -> impl Iterator<Item=Pc> + 'a {
-    let values = f.calls.iter().flat_map(|e| &e.args).filter_map(|a| match a.value {
+fn exposures<'a>(f: &'a PublishedSummary, abi: &Abi<'_>) -> impl Iterator<Item=Pc> + 'a {
+    let values = f.joined().calls.iter().flat_map(|e| &e.args).filter_map(|a| match a.value {
         CallArgValue::Const { v } => Some(v),
         CallArgValue::Frame { .. } | CallArgValue::GlobalWord { .. } | CallArgValue::Param { .. } => None,
-    }).chain(f.data_refs.iter().map(|r| r.addr))
-        .chain(f.field_deps.iter().filter(|d| d.effect == crate::Mutation::ConstWrite).map(|d| d.amount))
-        .chain(f.returns.iter().filter(|r| r.unsigned.0 == r.unsigned.1).map(|r| r.unsigned.0));
+    }).chain(f.local().data_refs.iter().map(|r| r.addr))
+        .chain(f.local().field_deps.iter().filter(|d| d.effect == crate::Mutation::ConstWrite).map(|d| d.amount))
+        .chain(f.transfers().returns.iter().filter(|r| r.unsigned.0 == r.unsigned.1).map(|r| r.unsigned.0));
     // Control targets already carry the decoded execution context.
     let code_pointer = abi.code_pointer;
     values.filter_map(move |v| code_pointer.decode(v)).map(Pc::from)
-        .chain(f.calls.iter().filter(|e| !e.kind.is_direct()).map(|e| e.target))
-        .chain(f.indirect_sites.iter().flatten().flat_map(|s| s.targets.iter().copied()))
-        .chain(f.entry_witness.filter(|w| w.escaped).map(|_| f.entry))
+        .chain(f.joined().calls.iter().filter(|e| !e.kind.is_direct()).map(|e| e.target))
+        .chain(f.joined().indirect_sites.iter().flatten().flat_map(|s| s.targets.iter().copied()))
+        .chain(f.joined().entry_witness.filter(|w| w.escaped).map(|_| f.entry))
 }
 
 fn catalog_exposures<'a>(index: &'a crate::Index, abi: &'a Abi<'_>) -> impl Iterator<Item=Pc> + 'a {
@@ -227,8 +228,8 @@ fn catalog_exposures<'a>(index: &'a crate::Index, abi: &'a Abi<'_>) -> impl Iter
         .chain(index.exports.iter().flat_map(|e| &e.symbols).filter_map(|s| s.entry))
 }
 
-fn coverage(f: &FunctionSummary, exposed: &BTreeSet<Pc>) -> EntryCoverage {
-    if f.entry_witness.is_some_and(|w| w.root) { EntryCoverage::Root }
+fn coverage(f: &PublishedSummary, exposed: &BTreeSet<Pc>) -> EntryCoverage {
+    if f.joined().entry_witness.is_some_and(|w| w.root) { EntryCoverage::Root }
     else if exposed.contains(&f.entry) { EntryCoverage::AddressTaken }
     else { EntryCoverage::Internal }
 }
@@ -245,7 +246,7 @@ pub(crate) struct Directory {
 
 impl Directory {
     pub(crate) fn build(index: &crate::Index, ordinals: &[usize], abi: Option<&Abi<'_>>) -> Self {
-        let covered = index.functions.iter().any(|f| f.entry_coverage.is_some());
+        let covered = index.functions.iter().any(|f| f.joined().entry_coverage.is_some());
         let enabled = covered || index.functions.iter().any(has_evidence);
         let mut exposed = BTreeSet::new();
         if covered && let Some(abi) = abi {
@@ -262,11 +263,11 @@ impl Directory {
         Ok(())
     }
 
-    pub(crate) fn check(&self, row: &FunctionSummary, header: &crate::Header, indexed: impl Fn(Pc)->bool) -> Result<(),String> {
-        if self.covered != row.entry_coverage.is_some() || !self.enabled && has_evidence(row) {
+    pub(crate) fn check(&self, row: &PublishedSummary, header: &crate::Header, indexed: impl Fn(Pc)->bool) -> Result<(),String> {
+        if self.covered != row.joined().entry_coverage.is_some() || !self.enabled && has_evidence(row) {
             return Err(format!("inconsistent numeric directory at {}",row.entry));
         }
-        if let Some(claim) = row.entry_coverage {
+        if let Some(claim) = row.joined().entry_coverage {
             let (_,abi) = crate::query::register_model(header).ok_or("missing numeric ABI")?;
             if claim != coverage(row,&self.exposed)
                 || exposures(row,abi).any(|pc| !self.exposed.contains(&pc) && indexed(pc)) {
@@ -277,10 +278,10 @@ impl Directory {
     }
 }
 
-fn forwarded_lane(f: &FunctionSummary, block: u32, target: Pc, r: u16, abi: &Abi<'_>) -> Option<u16> {
-    let i = f.call_facts.direct.binary_search_by_key(&block, |s| s.0).ok()?;
-    let pc = f.call_facts.direct[i].2?;
-    let call = f.calls.iter().find(|c| c.kind.is_direct() && c.target == target && c.source == pc)?;
+fn forwarded_lane(f: &PublishedSummary, block: u32, target: Pc, r: u16, abi: &Abi<'_>) -> Option<u16> {
+    let i = f.call_facts().direct.binary_search_by_key(&block, |s| s.0).ok()?;
+    let pc = f.call_facts().direct[i].2?;
+    let call = f.joined().calls.iter().find(|c| c.kind.is_direct() && c.target == target && c.source == pc)?;
     let CallArgValue::Param { reg,off:0,arithmetic:crate::AddressArithmetic::Native } =
         call.args.iter().find(|a| a.register == r)?.value else { return None };
     abi.is_arg_register(RegId(reg)).then_some(reg)
@@ -290,18 +291,18 @@ fn forwarded_lane(f: &FunctionSummary, block: u32, target: Pc, r: u16, abi: &Abi
 /// Only an all-sites, closed lane can be substituted into a forwarding call.
 /// Each unresolved input contributes Top until *every* predecessor is known;
 /// unseeded cycles widen to Top rather than assuming a recursive precondition.
-fn projections<'a>(rows: impl Iterator<Item=&'a FunctionSummary> + Clone, abi: &Abi<'_>, exposed: &BTreeSet<Pc>) -> BTreeMap<Pc,CallerRanges> {
+fn projections<'a>(rows: impl Iterator<Item=&'a PublishedSummary> + Clone, abi: &Abi<'_>, exposed: &BTreeSet<Pc>) -> BTreeMap<Pc,CallerRanges> {
     let mut result = BTreeMap::new();
     let mut sites = BTreeMap::<Pc,u32>::new();
     let mut sealed = BTreeMap::new();
     for f in rows.clone() {
-        for &(_,target,_) in &f.call_facts.direct { *sites.entry(target).or_default() += 1; }
-        if let Some(c) = CallerRanges::project(f,abi,false) { result.insert(f.entry,c); }
+        for &(_,target,_) in &f.call_facts().direct { *sites.entry(target).or_default() += 1; }
+        if let Some(c) = CallerRanges::project(f.joined(),abi,false) { result.insert(f.entry,c); }
     }
     for f in rows.clone() {
         if can_forward(f) && !exposed.contains(&f.entry)
-            && let Some(&count) = sites.get(&f.entry) && f.caller_arguments.iter().all(|a| a.sites == count) {
-            sealed.insert(f.entry,&f.caller_arguments);
+            && let Some(&count) = sites.get(&f.entry) && f.joined().caller_arguments.iter().all(|a| a.sites == count) {
+            sealed.insert(f.entry,&f.joined().caller_arguments);
             if let Some(c) = result.get_mut(&f.entry) { c.callers_closed = true; }
         }
     }
@@ -310,7 +311,7 @@ fn projections<'a>(rows: impl Iterator<Item=&'a FunctionSummary> + Clone, abi: &
     let mut pending = BTreeMap::<Lane,(u32,Option<AbsVal>)>::new();
     let mut uses = BTreeMap::<Lane,Vec<Lane>>::new();
     for f in rows {
-        for &(block,target,r,value) in &f.call_observations {
+        for &(block,target,r,value) in f.call_observations() {
             if !sealed.get(&target).is_some_and(|args| args.iter().any(|arg| arg.register == r)) { continue; }
             let dest = (target,r);
             let (remaining,joined) = pending.entry(dest).or_insert((sites[&target],None));
@@ -342,14 +343,14 @@ fn projections<'a>(rows: impl Iterator<Item=&'a FunctionSummary> + Clone, abi: &
 
 type Observations = BTreeMap<(Pc,u16),(u32,Option<AbsVal>)>;
 
-fn observe(evidence: &mut Observations, f: &FunctionSummary) -> Result<(),String> {
-    for &(block,target,r,value) in &f.call_observations {
+fn observe(evidence: &mut Observations, f: &PublishedSummary) -> Result<(),String> {
+    for &(block,target,r,value) in f.call_observations() {
         let v = value.and_then(RegisterFact::domain);
         let (n,joined) = evidence.entry((target,r)).or_default();
         *joined = if *n == 0 { v } else { joined.zip(v).map(|(a,b)| a.join(b)) };
         *n += 1;
-        if let Some(value) = v && let Ok(i) = f.call_facts.direct.binary_search_by_key(&block, |s| s.0)
-            && let Some(pc) = f.call_facts.direct[i].2 && f.calls.iter().any(|e| e.kind.is_direct() && e.source == pc
+        if let Some(value) = v && let Ok(i) = f.call_facts().direct.binary_search_by_key(&block, |s| s.0)
+            && let Some(pc) = f.call_facts().direct[i].2 && f.joined().calls.iter().any(|e| e.kind.is_direct() && e.source == pc
                 && e.target == target && e.args.iter().any(|a| a.register == r && matches!(a.value,CallArgValue::Const { v } if !value.contains(v)))) {
             return Err("numeric observation contradicts direct call arguments".into());
         }
@@ -357,8 +358,8 @@ fn observe(evidence: &mut Observations, f: &FunctionSummary) -> Result<(),String
     Ok(())
 }
 
-fn check_observations(f: &FunctionSummary, abi: &Abi<'_>, evidence: &Observations) -> Result<(),String> {
-    for arg in f.caller_arguments.iter().filter(|a| abi.is_arg_register(RegId(a.register))) {
+fn check_observations(f: &PublishedSummary, abi: &Abi<'_>, evidence: &Observations) -> Result<(),String> {
+    for arg in f.joined().caller_arguments.iter().filter(|a| abi.is_arg_register(RegId(a.register))) {
         if evidence.get(&(f.entry,arg.register)).is_none_or(|&(n,v)| n != arg.sites
             || v.and_then(|v| RegisterFact::new(arg.register,v)) != arg.value) {
             return Err(format!("unbound caller observations at {}",f.entry));
@@ -367,24 +368,24 @@ fn check_observations(f: &FunctionSummary, abi: &Abi<'_>, evidence: &Observation
     Ok(())
 }
 
-fn can_forward(f: &FunctionSummary) -> bool {
-    f.entry_coverage == Some(EntryCoverage::Internal) && f.method_slots.is_empty() && !f.caller_arguments_incomplete
+fn can_forward(f: &PublishedSummary) -> bool {
+    f.joined().entry_coverage == Some(EntryCoverage::Internal) && f.joined().method_slots.is_empty() && !f.joined().caller_arguments_incomplete
 }
 
-fn has_evidence(f: &FunctionSummary) -> bool {
-    f.entry_coverage.is_some() || f.caller_ranges.is_some() || f.return_range.is_some() || !f.call_observations.is_empty()
+fn has_evidence(f: &PublishedSummary) -> bool {
+    f.joined().entry_coverage.is_some() || f.joined().caller_ranges.is_some() || f.transfers().return_range.is_some() || !f.call_observations().is_empty()
 }
 
 /// Follow only unknown observations on identity-forwarded ABI lanes. Neither
 /// the presence nor the value of a serialized range guides this traversal.
-pub(crate) fn forwarding_inputs(f: &FunctionSummary, target: &FunctionSummary, lane: Option<u16>,
+pub(crate) fn forwarding_inputs(f: &PublishedSummary, target: &PublishedSummary, lane: Option<u16>,
     abi: &Abi<'_>, mut add: impl FnMut(u16)) {
     if !can_forward(target) || !can_forward(f) { return; }
-    for &(block,entry,r,value) in &f.call_observations {
+    for &(block,entry,r,value) in f.call_observations() {
         if entry == target.entry && value.is_none() && lane.is_none_or(|reg| r == reg)
-            && target.caller_arguments.iter().any(|a| a.register == r)
+            && target.joined().caller_arguments.iter().any(|a| a.register == r)
             && let Some(input) = forwarded_lane(f,block,entry,r,abi)
-            && f.caller_arguments.iter().any(|a| a.register == input) {
+            && f.joined().caller_arguments.iter().any(|a| a.register == input) {
             add(input);
         }
     }
@@ -392,20 +393,20 @@ pub(crate) fn forwarding_inputs(f: &FunctionSummary, target: &FunctionSummary, l
 
 /// A targeted cone includes every predecessor of each claimed lane. Other
 /// lanes on intermediate rows may have predecessors outside that cone.
-pub(crate) fn validate_projections<'a>(rows: impl Iterator<Item=&'a FunctionSummary> + Clone,
-    claims: impl Iterator<Item=(&'a FunctionSummary,Option<u16>)>, abi: &Abi<'_>, exposed: &BTreeSet<Pc>) -> Result<(),String> {
+pub(crate) fn validate_projections<'a>(rows: impl Iterator<Item=&'a PublishedSummary> + Clone,
+    claims: impl Iterator<Item=(&'a PublishedSummary,Option<u16>)>, abi: &Abi<'_>, exposed: &BTreeSet<Pc>) -> Result<(),String> {
     let mut evidence = Observations::new();
     for f in rows.clone() { observe(&mut evidence, f)?; }
     let expected = projections(rows,abi,exposed);
     for (f,lane) in claims {
         let projected = expected.get(&f.entry);
-        let claimed = f.caller_ranges.as_ref();
+        let claimed = f.joined().caller_ranges.as_ref();
         let agrees = if let Some(r) = lane {
             let at = |c: &CallerRanges| c.registers.iter().find(|v| v.register == r).map(|v| (c.sites,c.callers_closed,*v));
             projected.and_then(at) == claimed.and_then(at)
         } else { projected == claimed };
         if !agrees { return Err(format!("unbound caller ranges at {}",f.entry)); }
-        if claimed.is_some() || f.entry_coverage.is_some() { check_observations(f, abi, &evidence)?; }
+        if claimed.is_some() || f.joined().entry_coverage.is_some() { check_observations(f, abi, &evidence)?; }
     }
     Ok(())
 }
@@ -414,22 +415,22 @@ pub(crate) fn validate(index: &crate::Index, abi: &Abi<'_>) -> Result<(),String>
     let rows = &index.functions;
     if !rows.iter().any(has_evidence) { return Ok(()); }
     let mut exposed = BTreeSet::new();
-    if rows.iter().any(|f| f.entry_coverage.is_some()) {
+    if rows.iter().any(|f| f.joined().entry_coverage.is_some()) {
         if index.header.semantic_contract.admission.split_views_sha256.is_some()
             || !complete_rows(rows) || !rows.is_sorted_by_key(|r| r.entry)
-            || rows.iter().any(|f| f.entry_witness.is_none())
-            || !rows.iter().any(|f| f.entry_witness.is_some_and(|w| w.root)) {
+            || rows.iter().any(|f| f.joined().entry_witness.is_none())
+            || !rows.iter().any(|f| f.joined().entry_witness.is_some_and(|w| w.root)) {
             return Err("incomplete loader or exposure coverage".into());
         }
         let catalog = catalog_digest(rows);
         exposed.extend(catalog_exposures(index,abi));
         for f in rows {
-            let w = f.entry_witness.expect("checked above");
-            if w.catalog != catalog || f.entry_coverage != Some(coverage(f,&exposed)) {
+            let w = f.joined().entry_witness.expect("checked above");
+            if w.catalog != catalog || f.joined().entry_coverage != Some(coverage(f,&exposed)) {
                 return Err(format!("unbound entry coverage at {}",f.entry));
             }
-            let calls: BTreeSet<_> = f.call_facts.direct.iter().filter_map(|&(_,target,pc)| Some((target,pc?))).collect();
-            if f.calls.iter().any(|e| e.kind.is_direct() && !calls.contains(&(e.target,e.source))) {
+            let calls: BTreeSet<_> = f.call_facts().direct.iter().filter_map(|&(_,target,pc)| Some((target,pc?))).collect();
+            if f.joined().calls.iter().any(|e| e.kind.is_direct() && !calls.contains(&(e.target,e.source))) {
                 return Err(format!("missing incoming direct call evidence at {}",f.entry));
             }
         }
@@ -439,18 +440,18 @@ pub(crate) fn validate(index: &crate::Index, abi: &Abi<'_>) -> Result<(),String>
 
 /// Dropping optional call or exposure facts during record fitting breaks
 /// the whole-image premise, including proofs in otherwise untouched rows.
-pub(crate) fn refit(rows: &mut [FunctionSummary], abi: &Abi<'_>) {
-    if rows.iter().any(|f| f.entry_coverage.is_some()) && !complete_rows(rows) {
+pub(crate) fn refit(rows: &mut [PublishedSummary], abi: &Abi<'_>) {
+    if rows.iter().any(|f| f.joined().entry_coverage.is_some()) && !complete_rows(rows) {
         open_partition(rows,abi);
     }
 }
 
-pub(crate) fn open_partition(rows: &mut [FunctionSummary], abi: &Abi<'_>) {
+pub(crate) fn open_partition(rows: &mut [PublishedSummary], abi: &Abi<'_>) {
     for f in rows {
-        f.entry_coverage = None;
-        f.entry_witness = None;
-        f.caller_ranges = CallerRanges::project(f,abi,false);
-        f.unknown_callers = true;
+        f.joined_mut().entry_coverage = None;
+        f.joined_mut().entry_witness = None;
+        f.joined_mut().caller_ranges = CallerRanges::project(f.joined(),abi,false);
+        f.joined_mut().unknown_callers = true;
     }
 }
 
@@ -480,7 +481,7 @@ fn pointer_words(rom: &ReadOnlyImage<'_>, data: Option<&ReadOnlyImage<'_>>, bits
     for &(at,bytes) in writable { scan(at,bytes); }
 }
 
-pub(crate) fn join(rows: &mut [FunctionSummary], abi: &Abi<'_>, roots: &BTreeMap<Address, String>,
+pub(crate) fn join(rows: &mut [PublishedSummary], abi: &Abi<'_>, roots: &BTreeMap<Address, String>,
     exports: Option<&BTreeSet<Address>>, complete: bool, (rom,data): (&ReadOnlyImage<'_>,Option<&ReadOnlyImage<'_>>),
     mut exposed: BTreeSet<Pc>) {
     if complete && !roots.is_empty() && complete_rows(rows) && rows.len() > roots.len()
@@ -491,18 +492,18 @@ pub(crate) fn join(rows: &mut [FunctionSummary], abi: &Abi<'_>, roots: &BTreeMap
         });
         exposed.extend(exports.into_iter().flatten().copied().map(Pc::from));
         for f in rows.iter_mut() {
-            f.entry_witness = Some(EntryWitness { root:roots.contains_key(&f.entry.into()),
+            f.joined_mut().entry_witness = Some(EntryWitness { root:roots.contains_key(&f.entry.into()),
                 escaped:exposed.contains(&f.entry),catalog:[0;32] });
         }
         for f in rows.iter() { exposed.extend(exposures(f,abi)); }
-        for f in rows.iter_mut() { f.entry_coverage = Some(coverage(f,&exposed)); }
+        for f in rows.iter_mut() { f.joined_mut().entry_coverage = Some(coverage(f,&exposed)); }
         let catalog = catalog_digest(rows);
-        for f in rows.iter_mut() { f.entry_witness.as_mut().expect("installed above").catalog = catalog; }
+        for f in rows.iter_mut() { f.joined_mut().entry_witness.as_mut().expect("installed above").catalog = catalog; }
     }
     let mut expected = projections(rows.iter(),abi,&exposed);
     for f in rows {
-        f.caller_ranges = expected.remove(&f.entry);
-        f.unknown_callers = !f.caller_ranges.as_ref().is_some_and(|c| c.callers_closed);
+        f.joined_mut().caller_ranges = expected.remove(&f.entry);
+        f.joined_mut().unknown_callers = !f.joined().caller_ranges.as_ref().is_some_and(|c| c.callers_closed);
     }
 }
 
@@ -517,19 +518,35 @@ mod tests {
         let image = ReadOnlyImage::new(&ranges)?;
         let root = Pc(arch_common::registers::mips::MIPS.0,0xffff_ffff_8000_0800);
         let entry = Pc(root.0,0xffff_ffff_8000_1000);
-        let mut rows = [FunctionSummary { entry:root,..Default::default() },FunctionSummary {entry,..Default::default()}];
+        let mut rows = [{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = root;
+            fixture
+        },{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = entry;
+            fixture
+        }];
         let roots = BTreeMap::from([(root.into(),"root".into())]);
         join(&mut rows,&arch_common::abi::O32,&roots,None,true,(&image,None),BTreeSet::new());
-        assert_eq!(rows[1].entry_coverage,Some(EntryCoverage::AddressTaken));
+        assert_eq!(rows[1].joined().entry_coverage,Some(EntryCoverage::AddressTaken));
         let mut forged = crate::Index { functions:rows.to_vec(),..Default::default() };
-        forged.functions[1].entry_coverage = Some(EntryCoverage::Internal);
+        forged.functions[1].edit_joined().entry_coverage = Some(EntryCoverage::Internal);
         assert!(validate(&forged,&arch_common::abi::O32).is_err());
-        forged.functions[1].entry_witness.as_mut().expect("witness").escaped = false;
+        forged.functions[1].edit_joined().entry_witness.as_mut().expect("witness").escaped = false;
         assert!(validate(&forged,&arch_common::abi::O32).is_err());
-        let mut rows = [FunctionSummary { entry:root,..Default::default() },FunctionSummary {entry,..Default::default()}];
+        let mut rows = [{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = root;
+            fixture
+        },{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = entry;
+            fixture
+        }];
         join(&mut rows,&arch_common::abi::O32,&BTreeMap::from([(Address::from(Pc(root.0,12)),"missing".into())]),
             None,true,(&image,None),BTreeSet::new());
-        assert!(rows.iter().all(|r| r.entry_coverage.is_none()));
+        assert!(rows.iter().all(|r| r.joined().entry_coverage.is_none()));
         Ok(())
     }
 }

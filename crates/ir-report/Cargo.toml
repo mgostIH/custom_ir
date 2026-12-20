@@ -12,6 +12,7 @@ ir-passes = { path = "../ir-passes" }
 serde_json = "1.0"
 
 [dev-dependencies]
+ir-index = { path = "../ir-index", features = ["test-fixtures"] }
 arch-gba = { path = "../lifters/arch-gba" }
 arch-mips = { path = "../lifters/arch-mips" }
 

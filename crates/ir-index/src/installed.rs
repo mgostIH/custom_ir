@@ -48,7 +48,7 @@ impl InstalledLoad {
 
     pub fn producer<'a>(&self,index: &'a Index) -> Option<&'a InstalledProducer> {
         index.header.semantic_contract.installed(self.binding).or_else(|| index.functions.iter()
-            .find(|f| f.entry == self.binding)?.installed_return.as_deref())
+            .find(|f| f.entry == self.binding)?.joined().installed_return.as_deref())
     }
 }
 
@@ -181,17 +181,17 @@ enum Crossing<'a> {
     Virtual(&'a IndirectRecord),
 }
 
-impl FunctionSummary {
+impl PublishedSummary {
     // Block numbers need not be topological. Replay the unique predecessor
     // chain from the transfer back to the binding, consuming each crossing
     // exactly once in the reverse order used by the epoch walk.
     fn ordered_crossings(&self, mut block: u32, load: &InstalledLoad, required:&BTreeMap<u32,Crossing<'_>>) -> bool {
         let mut calls = load.crossings.iter();
         let mut captured = false;
-        for _ in 0..self.installed_predecessors.len() {
+        for _ in 0..self.joined().installed_predecessors.len() {
             captured |= block == load.load.0;
-            let Ok(i) = self.installed_predecessors.binary_search_by_key(&block, |p| p.0) else { return false };
-            block = self.installed_predecessors[i].1;
+            let Ok(i) = self.joined().installed_predecessors.binary_search_by_key(&block, |p| p.0) else { return false };
+            block = self.joined().installed_predecessors[i].1;
             if block == load.call { return captured && calls.next().is_none(); }
             if let Some(kind) = required.get(&block) {
                 match (kind,calls.next()) {
@@ -207,7 +207,7 @@ impl FunctionSummary {
     }
 
     pub(crate) fn matches_export(&self, flow: &ExportFlow, tables: &[DispatchTable]) -> bool {
-        let Some(p) = &self.installed_return else { return flow.installed.is_none() };
+        let Some(p) = &self.joined().installed_return else { return flow.installed.is_none() };
         if flow.installed.is_none() { return !flow.stamps.iter().any(|s| s.returned); }
         flow.installed.as_ref() == Some(&p.origin) && flow.stamps.iter().all(|s| p.stamps.contains(s))
             && p.prefix.is_some() && p.prefix == InstalledProducer::digest(&flow.stamps,tables)
@@ -215,28 +215,28 @@ impl FunctionSummary {
 
     pub(crate) fn validate_installations<'a>(&self, header:&Header, imports:&BTreeSet<Pc>,
         lookup:&impl Fn(Pc)->Option<&'a Self>) -> Result<(),String> {
-        if !self.installations.is_sorted_by(|a,b| a < b) || self.installations.iter().any(|w|
+        if !self.joined().installations.is_sorted_by(|a,b| a < b) || self.joined().installations.iter().any(|w|
             w.stamp.writer != self.entry || w.stamp.store.0 != self.entry.0 || w.block >= self.blocks || w.instruction >= self.ops as usize
-                || self.failure.is_some() || self.declared || self.unmodeled_here || self.proved_receipt) {
+                || self.failure().is_some() || self.machine().declared || self.local().unmodeled_here || self.local().proved_receipt) {
             return Err(format!("invalid installation in {}",self.entry));
         }
-        if !self.installed_predecessors.is_sorted_by(|a,b| a.0 < b.0)
-            || self.installed_predecessors.iter().any(|&(b,p)| b >= self.blocks || p >= self.blocks) {
+        if !self.joined().installed_predecessors.is_sorted_by(|a,b| a.0 < b.0)
+            || self.joined().installed_predecessors.iter().any(|&(b,p)| b >= self.blocks || p >= self.blocks) {
             return Err("invalid installation predecessors".into());
         }
-        if !self.installed_tables.is_empty() || !self.installations.is_empty() {
+        if !self.joined().installed_tables.is_empty() || !self.joined().installations.is_empty() {
             let (_,abi) = query::register_model(header).ok_or("missing installation ABI")?;
-            if !self.installed_tables.is_sorted_by(|a,b| a.base < b.base)
-                || self.installed_tables.iter().any(|t| t.geometry().is_none() || !t.matches(abi.pointer_width.bits(),false)
-                    || !self.installations.iter().any(|w| w.stamp.table == t.base))
-                || self.installations.iter().any(|w| dispatch::layout(&self.installed_tables,w.stamp.table).is_none()) {
+            if !self.joined().installed_tables.is_sorted_by(|a,b| a.base < b.base)
+                || self.joined().installed_tables.iter().any(|t| t.geometry().is_none() || !t.matches(abi.pointer_width.bits(),false)
+                    || !self.joined().installations.iter().any(|w| w.stamp.table == t.base))
+                || self.joined().installations.iter().any(|w| dispatch::layout(&self.joined().installed_tables,w.stamp.table).is_none()) {
                 return Err("invalid installed table prefix".into());
             }
         }
-        if let Some(p) = &self.installed_return {
+        if let Some(p) = &self.joined().installed_return {
             let (_,abi) = query::register_model(header).ok_or("missing installed return ABI")?;
             if !p.valid(self.entry,abi) || p.positions.len() != p.stamps.len()
-                || p.installations().any(|w| lookup(w.stamp.writer).is_none_or(|r| r.installations.binary_search(&w).is_err())) {
+                || p.installations().any(|w| lookup(w.stamp.writer).is_none_or(|r| r.joined().installations.binary_search(&w).is_err())) {
                 return Err(format!("invalid returned installation in {}",self.entry));
             }
             let last = p.origin.chain.last().ok_or("empty installed return chain")?;
@@ -250,17 +250,17 @@ impl FunctionSummary {
             for (i,arm) in p.origin.chain.iter().enumerate() {
                 let row = lookup(arm.owner).ok_or("missing installed return wrapper")?;
                 let block = *arm.route.last().ok_or("empty return route")?;
-                if row.failure.is_some() || row.declared || row.unmodeled_here || row.proved_receipt || row.unbound_static_reads()
+                if row.failure().is_some() || row.machine().declared || row.local().unmodeled_here || row.local().proved_receipt || row.authority().is_unbound()
                     || arm.route.iter().chain(arm.null.iter().chain(&arm.reloads).flatten())
                         .chain(arm.alternatives.iter().flat_map(|(r,_)| r)).any(|&b| b >= row.blocks) {
                     return Err(format!("invalid installed return arm in {}",row.entry));
                 }
                 if let Some(next) = p.origin.chain.get(i+1) {
-                    if !(if arm.tail { row.returning_tails.contains(&(block,arm.source,next.owner)) }
+                    if !(if arm.tail { row.joined().returning_tails.contains(&(block,arm.source,next.owner)) }
                         else { row.has_call(block,next.owner,Some(arm.source)) }) { return Err("unbound installed wrapper".into()); }
                 } else {
                     let g = &p.origin.generation;
-                    if !row.call_facts.direct.iter().any(|&(b,_,s)| b == g.block && s == Some(g.source))
+                    if !row.call_facts().direct.iter().any(|&(b,_,s)| b == g.block && s == Some(g.source))
                         || p.origin.constructor.is_some_and(|(b,s,c)| !row.has_call(b,c,Some(s))) {
                         return Err(format!("unbound installed generation in {}",row.entry));
                     }
@@ -271,18 +271,18 @@ impl FunctionSummary {
         // machine call facts and computed sites, never the load's own list.
         // Folded direct calls have a computed row as well as a direct fact.
         let mut required = BTreeMap::new();
-        if !self.installed_loads.is_empty() {
-            required.extend(self.call_facts.direct.iter().filter_map(|&(b,t,_)|
+        if !self.joined().installed_loads.is_empty() {
+            required.extend(self.call_facts().direct.iter().filter_map(|&(b,t,_)|
                 imports.contains(&t).then_some((b,Crossing::Import(t)))));
-            for site in self.indirect_sites.iter().flatten() {
+            for site in self.joined().indirect_sites.iter().flatten() {
                 if site.kind == SiteKind::ComputedCall && site.evidence.derivation != Some(TargetDerivation::FoldedCall)
                     && let Some(b) = site.block && required.insert(b,Crossing::Virtual(site)).is_some() {
                     return Err("conflicting crossing classifications".into());
                 }
             }
         }
-        let mut loads = self.installed_loads.iter();
-        for site in self.indirect_sites.iter().flatten() {
+        let mut loads = self.joined().installed_loads.iter();
+        for site in self.joined().indirect_sites.iter().flatten() {
             let e = &site.evidence;
             let c = e.conditions;
             let Some(load) = e.installed.as_deref() else {
@@ -299,7 +299,7 @@ impl FunctionSummary {
             let (_,abi) = query::register_model(header).ok_or("missing installed load ABI")?;
             let bits = abi.pointer_width.bits();
             let linked = contract.installed(load.binding);
-            let producer = linked.or_else(|| lookup(load.binding)?.installed_return.as_deref()).ok_or("missing installed producer")?;
+            let producer = linked.or_else(|| lookup(load.binding)?.joined().installed_return.as_deref()).ok_or("missing installed producer")?;
             let stamp = producer.stamps.iter().find(|s| Some(s.offset) == slot.vptr).ok_or("unknown installed subobject")?;
             let entry = producer.origin.chain.first().ok_or("empty installed producer chain")?.owner;
             if linked.is_none() && (!producer.valid(load.binding,abi) || producer.positions.len() != producer.stamps.len()) {
@@ -308,7 +308,7 @@ impl FunctionSummary {
             let binding = LinkedStamp { binding:load.binding,entry,stamp:*stamp };
             let local_word = |table,offset| {
                 let writer = producer.stamps.iter().find(|s| s.table == table)?.writer;
-                dispatch::layout(&lookup(writer)?.installed_tables,table)?.slot(offset)
+                dispatch::layout(&lookup(writer)?.joined().installed_tables,table)?.slot(offset)
             };
             let [target] = site.targets.as_slice() else { return Err("ambiguous installed target".into()) };
             let scoped = if linked.is_some() { c.linked_library && e.linked_exports == [binding] && e.writers.is_empty() }
@@ -343,7 +343,7 @@ impl FunctionSummary {
                         if word.is_some() && !pin { return true; }
                         if let Some(other) = prior.evidence.installed.as_deref()
                             && (other.call != load.call || other.binding != load.binding) {
-                            let other = contract.installed(other.binding).or_else(|| lookup(other.binding)?.installed_return.as_deref());
+                            let other = contract.installed(other.binding).or_else(|| lookup(other.binding)?.joined().installed_return.as_deref());
                             // Its own load and prefix are checked independently.
                             return !pin || slot == 0 || other.is_none_or(|p| p.origin.chain.iter().any(|a| a.cleanup_slots.contains(&slot)));
                         }
@@ -354,7 +354,7 @@ impl FunctionSummary {
                             let Some(method) = lookup(target) else { return true };
                             if producer.stamps.iter().any(|s| s.table == table) {
                                 if local_word(table,slot) != Some(target) { return true; }
-                            } else if method.method_slots.binary_search(&(table,index as u16)).is_err() { return true; }
+                            } else if method.joined().method_slots.binary_search(&(table,index as u16)).is_err() { return true; }
                         }
                         let same = producer.stamps.iter().any(|s| s.table == table && (slot != 0 || s.offset > 0)
                             && prior.evidence.slot == Some(DispatchSlot {offset:slot,vptr:Some(s.offset)}));

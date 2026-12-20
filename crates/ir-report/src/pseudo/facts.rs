@@ -569,9 +569,9 @@ fn transitive_indexed_writes(input: &Input<'_>, candidates: &CallTargets, tails:
                 callers.entry(target).or_default().insert(owner);
                 if !input.functions.contains_key(&target)
                     && let Some(row) = super::calls::indexed_inputs(input, target)
-                    && !row.outputs.is_empty()
+                    && !row.local().outputs.is_empty()
                 {
-                    writes.entry(target).or_insert_with(|| row.outputs.iter().copied().map(RegId).collect());
+                    writes.entry(target).or_insert_with(|| row.local().outputs.iter().copied().map(RegId).collect());
                 }
             }
         }
@@ -732,7 +732,7 @@ fn observed_register_returns(input: &Input<'_>, effects: &BTreeMap<Address, Effe
                     || reads.inputs(input, effects, entry, id, target).any(|input| input == reg),
                     |readers| targets(n).any(|(target, _)| readers.contains_key(&target)
                         || !input.functions.contains_key(&target) && calls::indexed_callee(input, target)
-                            .is_some_and(|row| row.inputs.contains(&reg.0))),
+                            .is_some_and(|row| row.local().inputs.contains(&reg.0))),
                 ) { Demand::Possible } else { Demand::Absent }
             } else { Demand::Absent };
             let mut kills = false;
@@ -813,7 +813,7 @@ fn mxcsr_status_readers(input: &Input<'_>, candidates: &CallTargets, adrift: &BT
                 let edge = if Some(callee) == target { Demand::Witnessed } else { Demand::Possible };
                 if input.functions.contains_key(&callee) {
                     callers.entry(callee).or_default().push((entry, edge));
-                } else if calls::indexed_callee(input, callee).is_some_and(|row| row.inputs.contains(&reg.0)) {
+                } else if calls::indexed_callee(input, callee).is_some_and(|row| row.local().inputs.contains(&reg.0)) {
                     let demand = if calls::indexed_witnesses(input, callee).contains(&reg.0) { edge } else { Demand::Possible };
                     demand.record(&mut readers, entry);
                 }
@@ -871,7 +871,7 @@ fn candidate_call_targets(input: &Input<'_>) -> CallTargets {
             !input.discovery.is_declared(entry)
         });
         let row = snapshot.and_then(|idx| idx.summary(entry));
-        let sites = row.and_then(|row| row.indirect_sites.as_deref()).unwrap_or_default();
+        let sites = row.and_then(|row| row.joined().indirect_sites.as_deref()).unwrap_or_default();
         let unsourced = unsourced_discovery.get(&entry).map_or(&[][..], Vec::as_slice);
         for (n, b) in body.blocks.iter().enumerate() {
             let tail_candidate = matches!(b.term, Term::IndirectJump { .. });
@@ -906,7 +906,7 @@ fn candidate_call_targets(input: &Input<'_>) -> CallTargets {
                 let computed = snapshot.filter(|_| !immediate).into_iter()
                     .flat_map(move |idx| idx.call_candidates_at(entry, inst.address));
                 legacy.chain(computed)
-            }).chain(row.filter(|_| !immediate && bundle.is_empty()).into_iter().flat_map(|row| &row.calls))
+            }).chain(row.filter(|_| !immediate && bundle.is_empty()).into_iter().flat_map(|row| &row.joined().calls))
                 .map(|edge| edge.target.into());
             let mut targets: Vec<_> = recovered.chain(unsourced.iter().copied()).chain(recorded).chain(indexed_edges).collect();
             if !targets.is_empty() {
@@ -919,11 +919,11 @@ fn candidate_call_targets(input: &Input<'_>) -> CallTargets {
     candidates
 }
 
-fn indexed_observed_inputs<'a>(input: &'a Input<'_>, row: &'a ir_index::FunctionSummary) -> impl Iterator<Item = RegId> + 'a {
+fn indexed_observed_inputs<'a>(input: &'a Input<'_>, row: &'a ir_index::PublishedSummary) -> impl Iterator<Item = RegId> + 'a {
     let direct = calls::indexed_direct_inputs(input, row);
     // Wider data ports keep a resident producer's writes live even when
     // the call printer cannot claim they are witnessed result lanes.
-    row.inputs.iter().copied().map(RegId).filter(move |&reg| {
+    row.local().inputs.iter().copied().map(RegId).filter(move |&reg| {
         Some(reg) == input.abi.program_counter
             || direct.is_none_or(|inputs| inputs.binary_search(&reg.0).is_ok() || calls::indexed_speculative_input(input, reg))
     })
@@ -957,7 +957,7 @@ pub(super) struct ObservationDecision {
 }
 
 impl ObservationDecision {
-    pub fn indexed(input: &Input<'_>, row: &ir_index::FunctionSummary, link_mode: Option<bool>) -> Self {
+    pub fn indexed(input: &Input<'_>, row: &ir_index::PublishedSummary, link_mode: Option<bool>) -> Self {
         // An incompatible snapshot cannot prove a kill or preservation.
         // Its positive callback evidence is distinct from failure to analyze
         // a matching body. Ordinary open calls keep the ABI premise.
@@ -966,13 +966,13 @@ impl ObservationDecision {
         let matching_policy = matched || input.supplements.index.is_some_and(|index| index.matches_observer_contract(input));
         let observation = if ir_index::AdmissionCapabilities::observer(row, link_mode, replaced, matching_policy).is_ok() {
             Observation::Host
-        } else if !abi_elisions(input) || matched && row.failure.is_some() {
+        } else if !abi_elisions(input) || matched && row.failure().is_some() {
             Observation::Conservative
         } else {
             Observation::Abi
         };
-        let indexed_register_facts = matched && !replaced && row.failure.is_none() && !row.static_only_reads()
-            && !row.declared && !row.declared_here && !row.proved_receipt && !row.proved_receipt_here && !row.linked_library;
+        let indexed_register_facts = matched && !replaced && row.failure().is_none() && !row.authority().is_restricted()
+            && !row.machine().declared && !row.joined().declared_here && !row.local().proved_receipt && !row.joined().proved_receipt_here && !row.local().linked_library;
         Self { observation, indexed_register_facts }
     }
 }
@@ -1111,13 +1111,13 @@ fn call_observations(input: &Input<'_>, candidates: &CallTargets, effects: &BTre
         if calls::locally_replaced(input, parent) { continue; }
         // Even a failed or static-only row can contain edges to observers.
         // Its register inventory, however, cannot describe the live body.
-        if row.failure.is_none() && !row.static_only_reads() {
-            observations.seed_inputs(input, parent, row.inputs.iter().copied().map(RegId));
+        if row.failure().is_none() && !row.authority().is_restricted() {
+            observations.seed_inputs(input, parent, row.local().inputs.iter().copied().map(RegId));
         }
-        let targets = row.calls.iter().map(|edge| {
+        let targets = row.joined().calls.iter().map(|edge| {
                 (edge.target, matches!(edge.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal))
             })
-            .chain(row.indirect_sites.iter().flatten()
+            .chain(row.joined().indirect_sites.iter().flatten()
                 .filter(|site| matches!(site.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall | SiteKind::IndirectJump))
                 .flat_map(|site| site.targets.iter().copied().map(|target| (target, false))));
         for (target, edge_direct) in targets.map(|(target, direct)| (Address::from(target), direct)) {
@@ -1309,7 +1309,7 @@ fn caller_flags(input: &Input<'_>, effects: &BTreeMap<Address, Effects>, reads: 
     let mut all = FlagReturns::default();
     for (&owner, body) in input.functions {
         if !abi && let Some(index) = input.supplements.index {
-            let outputs = index.summary(owner).into_iter().flat_map(|row| row.outputs.iter().copied());
+            let outputs = index.summary(owner).into_iter().flat_map(|row| row.local().outputs.iter().copied());
             let bits = outputs.chain(index.continuation_reads(owner))
                 .fold(0, |m, r| m | flag(input, RegId(r), Width::B1));
             if bits != 0 { masks.entry(owner).or_default().union(FlagReturns::possible(bits)); }

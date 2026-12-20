@@ -79,7 +79,7 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
                 match reload_uncached(addresses[i], item, load) {
                     Ok((f, _)) => Some(f),
                     Err(err) => {
-                        item.wire.diagnostics.push(format!("specialization planning: canonical cache read failed and rediscovery failed ({err}); \
+                        item.analysis.notes.0.push(format!("specialization planning: canonical cache read failed and rediscovery failed ({err}); \
                             call sites keep generic callee summaries"));
                         None
                     }
@@ -97,11 +97,11 @@ pub(super) fn specialize(input: Inputs<'_, '_>, catalog: &mut [CatalogEntry], mu
             match resolved {
                 Ok(()) => {
                     if reloaded {
-                        item.wire.diagnostics.push("specialization planning: canonical cache read failed; planned from a rediscovered body".into());
+                        item.analysis.notes.0.push("specialization planning: canonical cache read failed; planned from a rediscovered body".into());
                     }
                     planning.scan(lanes, elapsed);
                 }
-                Err(error) => item.wire.diagnostics.push(format!(
+                Err(error) => item.analysis.notes.0.push(format!(
                     "specialization planning: body or ABI no longer matches the call catalog ({error:?}); call sites keep generic callee summaries")),
             }
         }).map_err(|error| format!("specialization planning: ABI mismatch at {}", address(addresses[error.catalog])))?;

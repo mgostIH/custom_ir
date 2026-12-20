@@ -22,7 +22,7 @@ impl Transport<'_> {
     /// A setter may dispatch on another argument and copy entirely
     /// different records in different arms. Specialize on constant
     /// selectors to discard unreachable writes, never to close a cell.
-    pub(in crate::whole) fn filter_copies(&mut self, abi: &Abi<'_>, image: &ReadOnlyImage<'_>, catalog: &[CatalogEntry],
+    pub(in crate::whole) fn filter_copies(&mut self, abi: &Abi<'_>, image: &ReadOnlyImage<'_>, catalog: &[JoinedEntry],
         indices: &BTreeMap<Address,usize>, mut load: impl FnMut(Address) -> Option<ir_core::ast::Function>) {
         use ir_analysis::specialization::{Key, RegisterContext};
         let cx = RegisterContext { abi, image: Some(image) };
@@ -43,7 +43,7 @@ impl Transport<'_> {
                     let Base::Static(value) = arg.base else { return None };
                     (arg.offset == 0 && arg.index.stride == 0).then(|| Key::constant(reg,abi.pointer_width,value))
                 }).collect();
-                queries.entry(callee).or_default().entry(keys).or_default().push((item.wire.entry.into(),id));
+                queries.entry(callee).or_default().entry(keys).or_default().push((item.analysis.entry.into(),id));
             }
         }
         'setters: for (callee, keys) in queries {
@@ -170,11 +170,11 @@ impl Coordinate {
 /// Independent native fields, including at least one typed lane. Match the
 /// three nearest disjoint neighbours, not a local retypd type number or the
 /// callback's own displacement. Do not mix known class families this way.
-fn shape(row: &FunctionSummary, reg: RegId, offset: i64, width: Width) -> Option<Coordinate> {
-    if row.param_fields_truncated || row.param_fields.len() > 128 { return None; }
+fn shape(row: &PublishedSummary, reg: RegId, offset: i64, width: Width) -> Option<Coordinate> {
+    if row.local().param_fields_truncated || row.local().param_fields.len() > 128 { return None; }
     let mut fields = [(0i64, 0u16, None); 3];
     let mut used = 0;
-    for p in &row.param_fields {
+    for p in &row.local().param_fields {
         if p.register != reg.0 || p.guarded || p.arithmetic != crate::AddressArithmetic::Native
             || Span::scalar(p.offset, p.width).overlaps(Span::scalar(offset, width.bits()), width) { continue; }
         let key = (p.offset, p.width, p.type_hint);
@@ -196,7 +196,7 @@ fn uniform_return(world: &World<'_, '_, '_>, owner: Address, reg: RegId, depth: 
     conditions: &mut CodePtrConditions) -> Option<Path> {
     if depth > MAX_CALLS { return None; }
     let &(body, row) = world.bodies.get(&owner)?;
-    if row.returns_mode.is_some() || row.effects_mode.is_some() || row.unmodeled_here { return None; }
+    if row.transfers().returns_mode.is_some() || row.local().effects_mode.is_some() || row.local().unmodeled_here { return None; }
     join_conditions(conditions, (world.premises)(owner));
     join_conditions(conditions, body.frame_conditions.into());
     let mut out = None;
@@ -247,15 +247,15 @@ fn intact_cursor(body: &Body, at: At, cursor: Path, width: Width, left: &mut usi
     Some(())
 }
 
-fn compatible(a: &FunctionSummary, x: RegId, b: &FunctionSummary, y: RegId, width: Width) -> bool {
+fn compatible(a: &PublishedSummary, x: RegId, b: &PublishedSummary, y: RegId, width: Width) -> bool {
     let fields = |p: &&crate::ParamField| !p.guarded && p.arithmetic == crate::AddressArithmetic::Native;
-    a.param_fields.iter().filter(fields).filter(|p| p.register == x.0).all(|p|
-        b.param_fields.iter().filter(fields).filter(|q| q.register == y.0).all(|q|
+    a.local().param_fields.iter().filter(fields).filter(|p| p.register == x.0).all(|p|
+        b.local().param_fields.iter().filter(fields).filter(|q| q.register == y.0).all(|q|
             !Span::scalar(p.offset, p.width).overlaps(Span::scalar(q.offset, q.width), width)
                 || p.offset == q.offset && p.width == q.width && (p.type_hint.is_none() || q.type_hint.is_none() || p.type_hint == q.type_hint)))
 }
 
-impl FunctionSummary {
+impl PublishedSummary {
     pub(crate) fn layout_signature(&self, reg: u16, offset: i64, width: Width) -> Option<Layout> {
         let Coordinate::Shape(signature,_) = shape(self,RegId(reg),offset,width)? else { return None };
         Some(signature)
@@ -282,7 +282,7 @@ fn coordinates(world: &World<'_, '_, '_>, owner: Address, path: Path,
     let mut cursor_work = 1 << 14;
     while let Some((owner, path, field, depth, mut conditions, mut steps)) = current.take().or_else(|| pending.pop()) {
         let Some((body, row)) = world.bodies.get(&owner) else { continue };
-        if row.unmodeled_here || row.effects_mode.is_some() || path.index.stride != 0 { continue; }
+        if row.local().unmodeled_here || row.local().effects_mode.is_some() || path.index.stride != 0 { continue; }
         join_conditions(&mut conditions, (world.premises)(owner));
         join_conditions(&mut conditions, path.conditions.into());
         join_conditions(&mut conditions, body.frame_conditions.into());
@@ -446,7 +446,7 @@ impl Observed {
         let mut fuel = MAX_IMAGE_WORK / 4;
         let mut leaf_budget = MAX_IMAGE_WORK / 64;
         for (&owner, &(body, row)) in &world.bodies {
-            if row.unmodeled_here || row.effects_mode.is_some() || row.declared_here || row.proved_receipt_here { continue; }
+            if row.local().unmodeled_here || row.local().effects_mode.is_some() || row.joined().declared_here || row.joined().proved_receipt_here { continue; }
             for put in &body.stack_writers {
                 if put.target.context != owner.context || !known(put.target)
                     || !world.bodies.get(&put.callee).is_some_and(|(b, _)| b.stack_targets.values().any(|&(off, _)| off == put.offset)) {
@@ -575,8 +575,8 @@ impl Observed {
                                         if fuel == 0 { return Self::exhausted(); }
                                         fuel -= 1;
                                         let (parent, summary) = world.bodies[&caller];
-                                        if summary.unmodeled_here || summary.declared_here || summary.proved_receipt_here
-                                            || summary.effects_mode.is_some() || parent.direct_tails.contains(&id) { continue; }
+                                        if summary.local().unmodeled_here || summary.joined().declared_here || summary.joined().proved_receipt_here
+                                            || summary.local().effects_mode.is_some() || parent.direct_tails.contains(&id) { continue; }
                                         let block = &parent.blocks[id.0 as usize];
                                         if excluded.rejects(caller,id,writer) { continue; }
                                         let Some(arg) = block.argument(reg) else { continue };
@@ -584,7 +584,7 @@ impl Observed {
                                         if arg.offset != 0 || arg.index.stride != 0 { continue; }
                                         // Direct call facts use the first instruction of a
                                         // machine bundle, including paired halfword calls.
-                                        let direct = &summary.call_facts.direct;
+                                        let direct = &summary.call_facts().direct;
                                         let Some(source) = direct.binary_search_by_key(&id.0, |s| s.0).ok()
                                             .and_then(|n| direct[n].2.filter(|_| direct[n].1 == owner.into())) else { continue };
                                         let call = Supply { caller:caller.into(), block:id.0, source, callee:owner.into(), tail:false };
@@ -676,7 +676,7 @@ impl Observed {
         join_conditions(&mut proof, (world.premises)(owner));
         join_conditions(&mut proof, site.conditions.into());
         let Transfer::Trampoline(veneer) = site.transfer? else { return None };
-        let direct = &world.bodies.get(&owner)?.1.call_facts.direct;
+        let direct = &world.bodies.get(&owner)?.1.call_facts().direct;
         let i = direct.binary_search_by_key(&site.block.0, |s| s.0).ok()?;
         let (block,callee,source) = direct[i];
         if callee != veneer.into() { return None; }
@@ -796,7 +796,7 @@ impl World<'_, '_, '_> {
             *budget -= callers.len();
             for &(caller, id) in callers {
                 let (body, row) = self.bodies[&caller];
-                if row.unmodeled_here || row.effects_mode.is_some() || row.declared_here || row.proved_receipt_here { continue; }
+                if row.local().unmodeled_here || row.local().effects_mode.is_some() || row.joined().declared_here || row.joined().proved_receipt_here { continue; }
                 let block = &body.blocks[id.0 as usize];
                 let (Some(actual), Some(source)) = (block.argument(formal), block.call_source) else { continue };
                 if actual.index.stride != 0 || actual.offset != 0 { continue; }

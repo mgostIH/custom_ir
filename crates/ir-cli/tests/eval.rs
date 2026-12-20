@@ -83,8 +83,8 @@ fn elf_index_cannot_read_a_pointer_across_adjacent_sections() -> Result<(),Box<d
             assert_eq!(build(&warm,true)?,bytes);
             let index = ir_index::Index::read(bytes.as_slice())?;
             let f = index.functions.iter().find(|f| f.entry.1 == 0x401000).expect("caller");
-            let sites = f.indirect_sites.as_deref().expect("transfer inventory");
-            assert_eq!(f.calls.iter().any(|e| e.target.1 == target), !split,"sat={sat}: {sites:?}");
+            let sites = f.joined().indirect_sites.as_deref().expect("transfer inventory");
+            assert_eq!(f.joined().calls.iter().any(|e| e.target.1 == target), !split,"sat={sat}: {sites:?}");
             if split {
                 assert!(sites.iter().any(|s| s.kind == ir_index::SiteKind::ComputedCall
                     && s.completeness == ir_index::Completeness::Open && s.targets.is_empty()),"sat={sat}: {sites:?}");
@@ -1159,7 +1159,7 @@ fn frame_arguments_share_offsets_without_fabricating_contents() {
 
     fixture.rewrite_index(|archive| {
         let caller = archive.functions.iter_mut().find(|f| f.name == "caller_alias_frame").expect("alias caller");
-        let call = caller.calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
+        let call = caller.edit_joined().calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
         let arg = call.args.iter_mut().find(|arg| arg.register == 6).expect("rsi evidence");
         arg.value = ir_index::CallArgValue::Frame { off: 1 << 20 };
     });
@@ -1173,7 +1173,7 @@ fn frame_arguments_with_unverified_offsets_are_skipped() {
     let fixture = Fixture::new(true);
     fixture.rewrite_index(|archive| {
         let caller = archive.functions.iter_mut().find(|f| f.name == "caller_alias_frame").expect("alias caller");
-        let call = caller.calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
+        let call = caller.edit_joined().calls.iter_mut().find(|call| call.target.1 == 0x401370).expect("alias call");
         for arg in &mut call.args {
             if let ir_index::CallArgValue::Frame { off } = &mut arg.value {
                 *off = if arg.register == arch_common::abi::SYSV.args[0].0 { -7 } else { 9 };
@@ -1447,8 +1447,8 @@ fn symbolic_import_pruning_does_not_prove_volatile_buffer_preservation() {
     fixture::build_index(text(&fixture.elf), text(&fixture.index));
     let mut archive = ir_index::Index::read(fs::read(&fixture.index).expect("archive").as_slice()).expect("read");
     let leaf = archive.functions.iter_mut().find(|f| f.name == "consume").expect("predecessor leaf");
-    assert!(leaf.preserved.is_empty());
-    leaf.preserved.extend([6, 7]);
+    assert!(leaf.transfers().preserved.is_empty());
+    leaf.edit_transfers().preserved.extend([6, 7]);
     assert!(archive.write(Vec::new()).is_err());
     let run = fixture.checked(&["--index", text(&fixture.index), "--eval-call-sites", "alias_frame"]);
     assert_eq!(run["call_sites"][0]["inputs"], json!([]), "{run}");
@@ -1462,7 +1462,7 @@ fn immutable_table_predecessor_invalidates_the_indexed_caller_stack_coordinate()
     fixture::build_index(text(&fixture.elf), text(&fixture.index));
     fixture.rewrite_index(|archive| {
         let caller = archive.functions.iter_mut().find(|f| f.name == "first_caller").expect("first caller");
-        let call = caller.calls.iter_mut().find(|call| call.target.1 == fixture::DECRYPT).expect("decoder call");
+        let call = caller.edit_joined().calls.iter_mut().find(|call| call.target.1 == fixture::DECRYPT).expect("decoder call");
         call.args.retain(|arg| arg.register != 1);
         call.args.insert(0, ir_index::CallSiteArg { register:1, value:ir_index::CallArgValue::Frame { off:-40 } });
     });
@@ -1570,8 +1570,11 @@ fn partial_index_names_do_not_shadow_live_functions_or_require_bodies() {
     let expected = fixture.checked(&["--entry", "read_frame", "--reg", "rdi=0x402000"]);
     fixture.rewrite_index(|archive| {
         let row = archive.functions.iter().find(|f| f.name == "masked_result").expect("unrelated body");
-        archive.functions = vec![ir_index::FunctionSummary {
-            entry: row.entry, name: "read_frame_helper".into(), ..Default::default()
+        archive.functions = vec![{
+            let mut fixture = ir_index::PublishedSummary::fixture();
+            fixture.edit_identity().entry = row.entry;
+            fixture.edit_identity().name = "read_frame_helper".into();
+            fixture
         }];
         assert!(archive.function_aliases.iter().any(|(name, _)| name == "load_frame_alias"));
     });
@@ -1583,7 +1586,7 @@ fn partial_index_names_do_not_shadow_live_functions_or_require_bodies() {
     }
     let batch = fixture.eval(&["--index", index, "--eval-call-sites", "load_frame_alias"]);
     assert!(!batch.status.success() && String::from_utf8_lossy(&batch.stderr).contains("missing_function_summary"));
-    fixture.rewrite_index(|archive| archive.functions[0].name = "read_frame".into());
+    fixture.rewrite_index(|archive| archive.functions[0].edit_identity().name = "read_frame".into());
     let conflict = fixture.eval(&["--index", index, "--entry", "read_frame"]);
     assert!(!conflict.status.success() && String::from_utf8_lossy(&conflict.stderr).contains("ambiguous function"));
 }
@@ -1592,14 +1595,17 @@ fn partial_index_names_do_not_shadow_live_functions_or_require_bodies() {
 fn forced_target_without_summary_uses_lifted_inputs_and_skips_unknown_arguments() {
     let fixture = Fixture::new(true);
     fixture.rewrite_index(|archive| {
-        archive.functions.retain(|f| f.calls.iter().any(|edge| edge.target.1 == fixture::DECRYPT));
+        archive.functions.retain(|f| f.joined().calls.iter().any(|edge| edge.target.1 == fixture::DECRYPT));
         // This sparse index inventories callers and their argument witnesses
         // without claiming a body or delegated accesses for the target.
         for caller in &mut archive.functions {
-            *caller = ir_index::FunctionSummary {
-                entry: caller.entry, name: std::mem::take(&mut caller.name),
-                transitive_globals: ir_index::GlobalFootprint::unknown(),
-                calls: std::mem::take(&mut caller.calls), ..Default::default()
+            *caller = {
+                let mut fixture = ir_index::PublishedSummary::fixture();
+                fixture.edit_identity().entry = caller.entry;
+                fixture.edit_identity().name = std::mem::take(&mut caller.edit_identity().name);
+                fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_joined().calls = std::mem::take(&mut caller.edit_joined().calls);
+                fixture
             };
         }
     });
@@ -1631,12 +1637,12 @@ fn batch_provenance_and_eligibility_are_visible_in_json_and_text() {
         archive.header.semantic_contract.proved.push(ir_index::EntryIdentity { entry: archive.functions[0].entry, sha1: "aa".repeat(20) });
         for row in &mut archive.functions {
             if matches!(row.name.as_str(), "decrypt" | "first_caller") {
-                row.declared = true;
-                row.proved_receipt = true;
-                row.linked_library = true;
-                row.return_range = None;
+                row.edit_machine().declared = true;
+                row.edit_local().proved_receipt = true;
+                row.edit_local().linked_library = true;
+                row.edit_transfers().return_range = None;
             }
-            if row.name == "first_caller" { row.call_args_truncated = true; }
+            if row.name == "first_caller" { row.edit_local().call_args_truncated = true; }
         }
     });
     let args = ["--index", text(&fixture.index), "--eval-call-sites", "decrypt"];

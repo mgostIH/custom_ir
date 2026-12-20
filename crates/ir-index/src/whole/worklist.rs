@@ -70,7 +70,7 @@ impl Graph {
         let component = |i| directory.component_of(i).expect("catalog function has a component");
         let mut needed = vec![0usize; catalog.len()];
         for (i, callees) in edges.iter().enumerate() {
-            if catalog[i].wire.failure.is_none() {
+            if catalog[i].analysis.failure.is_none() {
                 for &j in callees {
                     if component(i) != component(j) {
                         needed[j] += 1;
@@ -91,7 +91,7 @@ impl Graph {
 }
 
 pub(super) struct Output {
-    pub(super) catalog: Vec<CatalogEntry>,
+    pub(super) catalog: Vec<JoinedEntry>,
     pub(super) published: Published,
     pub(super) cached_exports: BTreeMap<Address, Option<effects::ExportSummary>>,
     pub(super) records: Vec<SccRecord>,
@@ -165,7 +165,7 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
             .map(|e| (e.site, Address::from(e.wire.target)))
             .filter(|&(site, target)| !site.is_some_and(|block| item.direct.contains(&(block, target))))
             .map(|(_, target)| target);
-        let failed = item.direct.iter().filter(|_| item.wire.failure.is_some()).map(|&(_, callee)| callee);
+        let failed = item.direct.iter().filter(|_| item.analysis.failure.is_some()).map(|&(_, callee)| callee);
         for callee in failed.chain(computed) {
             caller_use.entry(callee).or_default().incomplete = true;
         }
@@ -203,7 +203,7 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
         let numeric_safe = directory.is_numeric_safe(component_id);
         let mut catalog = Members::take(&slots, &components[id]);
         let mut members = components[id].clone();
-        members.retain(|&i| catalog[i].wire.failure.is_none());
+        members.retain(|&i| catalog[i].analysis.failure.is_none());
         if members.is_empty() {
             catalog.restore(&slots);
             let mut out = ComponentOutput::default();
@@ -225,11 +225,8 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
             for (member, &i) in record.members.iter().zip(&members) {
                 let item = &mut st.catalog[i];
                 let mut row = member.row.clone();
-                row.indirect_analysis_limits.append(&mut item.wire.indirect_analysis_limits);
-                row.indirect_analysis_limits.sort_unstable();
-                row.indirect_analysis_limits.dedup();
-                row.linkage_stub = item.wire.linkage_stub;
-                item.wire = row;
+                row.refresh_machine(&mut item.analysis.machine.indirect_analysis_limits, item.analysis.machine.linkage_stub);
+                item.analysis.ready = Some(Arc::new(row));
                 item.returning_saved = member.returning_saved;
                 for (edge,(_,saved)) in item.edges.iter_mut().zip(&member.edges) {
                     edge.wire.reads.clone_from(&saved.reads);
@@ -355,7 +352,8 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
                     let note = format!("SCC fallback: the joint analysis of {} mutually recursive functions failed ({error}); \
                         retried alone with calls to other members of the cycle treated as unknown calls", members.len());
                     for &i in &members {
-                        st.catalog[i].wire.diagnostics.push(note.clone());
+                        if let Some(row) = st.rows.get_mut(&addresses[i]) { row.notes.0.push(note.clone()); }
+                        else { st.catalog[i].analysis.notes.0.push(note.clone()); }
                         for &j in edges[i].iter().filter(|&&j| component(j) == component_id) {
                             st.scc_uses.entry(addresses[j]).or_default().incomplete = true;
                         }
@@ -366,10 +364,7 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
             }
             for (i, error) in failed {
                 let item = &mut st.catalog[i];
-                item.failed(error);
-                if item.wire.opaque_static_calls() && !failed_boundary(item) {
-                    item.wire.diagnostics.retain(|d| d != crate::OPAQUE_STATIC_CALLS);
-                }
+                item.analysis.failure = Some(error);
                 for &(_, target) in &item.direct {
                     st.scc_uses.entry(target).or_default().incomplete = true;
                 }
@@ -381,7 +376,25 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
                 }
             }
         }
-        let Attempt { mut catalog, exports, effect_exports, footprint_exports, profile, shared, specialization, scc_uses, passed, audited, scc_nodes, scc_lookups, .. } = st;
+        let Attempt { mut catalog, mut rows, exports, effect_exports, footprint_exports, profile, shared, specialization, scc_uses, passed, audited, scc_nodes, scc_lookups, .. } = st;
+        let mut results = Vec::with_capacity(members.len());
+        for &i in &members {
+            let item = &mut catalog[i];
+            let row = if let Some(saved) = item.analysis.ready.take() {
+                Arc::unwrap_or_clone(saved)
+            } else if let Some(error) = item.analysis.failure.take() {
+                let boundary = failed_boundary(item);
+                item.analysis.fail(error, boundary)
+            } else {
+                let attempt = rows.remove(&addresses[i]).ok_or("missing member result")?;
+                ComponentSummary::success(attempt, item.analysis.authority)?
+            };
+            results.push(row);
+        }
+        let analyzed = summary::analyze_component(results.into_boxed_slice(), scc_uses, passed,
+            summary::ComponentResources { variant_nodes: scc_nodes, trampoline_lookups: scc_lookups })?;
+        let (results, scc_uses, passed, resources) = analyzed.into_parts();
+        for (&i, row) in members.iter().zip(results) { catalog[i].analysis.ready = Some(Arc::new(row)); }
         // What this component leaves behind, as a later build replays it.
         let record = fingerprint.is_some().then(|| Box::new(match replayed {
             Some(record) => record.clone(),
@@ -393,7 +406,7 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
                     let item = &catalog[i];
                     let edges: Vec<_> = item.edges.iter().map(|edge| (edge.site, edge.wire.clone())).collect();
                     reuse::MemberRecord {
-                        row: item.wire.pre_join(item.wire.name.clone(), item.wire.diagnostics.clone()),
+                        row: item.analysis.ready.as_deref().expect("analyzed member").clone(),
                         returning_saved: item.returning_saved,
                         edges,
                         code: item.code.clone(),
@@ -403,8 +416,8 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
                 uses: scc_uses.clone(),
                 summary_digest: [0;32],
                 passed: passed.clone(),
-                variant_nodes: scc_nodes,
-                trampoline_lookups: scc_lookups,
+                variant_nodes: resources.variant_nodes,
+                trampoline_lookups: resources.trampoline_lookups,
                 }
             },
         }));
@@ -465,8 +478,8 @@ pub(super) fn run(analysis: &analysis::Context<'_, '_, '_, '_>, plan: Plan<'_>, 
         specialization.absorb(out.counts);
         audited.extend(out.audited);
     }, load)?;
-    let catalog: Vec<CatalogEntry> = slots.into_iter()
-        .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).ok_or_else(|| "a catalog entry was not returned".to_owned()))
+    let catalog: Vec<JoinedEntry> = slots.into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner).map(CatalogEntry::into_join).ok_or_else(|| "a catalog entry was not returned".to_owned()))
         .collect::<Result<_, _>>()?;
     let published = published.into_inner().unwrap_or_else(PoisonError::into_inner);
     let peaks = peaks.into_inner().unwrap_or_else(PoisonError::into_inner);

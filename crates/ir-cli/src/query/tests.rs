@@ -1,7 +1,7 @@
 use std::{fs, path::{Path, PathBuf}};
 
 use ir_analysis::Pc;
-use ir_index::{CallEdge, EdgeKind, FunctionSummary, Header, Index};
+use ir_index::{CallEdge, EdgeKind, PublishedSummary, Header, Index};
 
 use super::run;
 
@@ -24,13 +24,51 @@ impl Fixture {
         let index = Index {
             header: Header { semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "x86", "sysv", Default::default()), contracts: vec![] },
             functions: vec![
-                FunctionSummary { entry: from, name: "root with space".into(), blocks: 1, ops: 2,
-                    calls: vec![CallEdge { target: to, kind: EdgeKind::Direct, source: from, reads: Some(vec![]), location: None, args: Vec::new() }], ..Default::default() },
-                FunctionSummary { entry: to, name: "callee".into(), blocks: 1, ops: 1, ..Default::default() },
-                FunctionSummary { entry: Pc(0, 0x3000), name: "?create@CCSprite@cocos2d@@SAPEAV12@XZ".into(), blocks: 1, ..Default::default() },
-                FunctionSummary { entry: Pc(0, 0x4000), name: "_ZN2ns6Widget5buildEv".into(), blocks: 1, ..Default::default() },
-                FunctionSummary { entry: Pc(0, 0x5000), name: "_RNvXCslLo6bhQmdae_9rust_hardNtB2_11PushConstOpNtB2_9OpHandler4exec".into(), blocks: 1, ..Default::default() },
-                FunctionSummary { entry: Pc(0, 0x6000), name: "_ZN4core3ptr13drop_in_place17h0123456789abcdefE".into(), blocks: 1, ..Default::default() },
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = from;
+                    fixture.edit_identity().name = "root with space".into();
+                    fixture.edit_identity().blocks = 1;
+                    fixture.edit_identity().ops = 2;
+                    fixture.edit_joined().calls = vec![CallEdge { target: to, kind: EdgeKind::Direct, source: from, reads: Some(vec![]), location: None, args: Vec::new() }];
+                    fixture
+                },
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = to;
+                    fixture.edit_identity().name = "callee".into();
+                    fixture.edit_identity().blocks = 1;
+                    fixture.edit_identity().ops = 1;
+                    fixture
+                },
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(0, 0x3000);
+                    fixture.edit_identity().name = "?create@CCSprite@cocos2d@@SAPEAV12@XZ".into();
+                    fixture.edit_identity().blocks = 1;
+                    fixture
+                },
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(0, 0x4000);
+                    fixture.edit_identity().name = "_ZN2ns6Widget5buildEv".into();
+                    fixture.edit_identity().blocks = 1;
+                    fixture
+                },
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(0, 0x5000);
+                    fixture.edit_identity().name = "_RNvXCslLo6bhQmdae_9rust_hardNtB2_11PushConstOpNtB2_9OpHandler4exec".into();
+                    fixture.edit_identity().blocks = 1;
+                    fixture
+                },
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = Pc(0, 0x6000);
+                    fixture.edit_identity().name = "_ZN4core3ptr13drop_in_place17h0123456789abcdefE".into();
+                    fixture.edit_identity().blocks = 1;
+                    fixture
+                },
             ],
             ..Default::default()
         };

@@ -90,7 +90,7 @@ fn cursor(block: &Block, at: At, capture: At, cell: Path, step: i64, width: Widt
 impl World<'_, '_, '_> {
     pub(super) fn index_heap(&mut self) {
         for (&owner, &(body, row)) in &self.bodies {
-            if row.unmodeled_here { continue; }
+            if row.local().unmodeled_here { continue; }
             let members = self.members.get(&owner);
             let step = i64::from(self.width.bits()/8);
             for (n, block) in body.blocks.iter().enumerate() {
@@ -418,7 +418,7 @@ impl World<'_, '_, '_> {
         work: &mut Work) -> Option<()> {
         let callee = self.bodies[&d.owner].0.blocks[block.0 as usize].callee?;
         let (body, row) = self.bodies[&callee];
-        if row.unmodeled_here || row.effects_mode.is_some() { return Some(()); }
+        if row.local().unmodeled_here || row.local().effects_mode.is_some() { return Some(()); }
         if d.depth >= MAX_CALLS { return work.limit(BudgetKind::CallDepth, &d, At::end(block)); }
         d.bindings[d.depth] = Some((d.owner, block));
         d.depth += 1;

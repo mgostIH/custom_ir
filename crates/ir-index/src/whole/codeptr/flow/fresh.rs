@@ -20,7 +20,7 @@ impl Transport<'_> {
     /// bodies of the image, or trust a cached post-join result.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::whole) fn certify(&mut self, options: BuildOptions<'_>, abi: &Abi<'_>, joined: &Joined,
-        collected: &BTreeMap<Address, Collected>, catalog: &[CatalogEntry], components: &[Vec<usize>], indices: &BTreeMap<Address, usize>,
+        collected: &BTreeMap<Address, Collected>, catalog: &[JoinedEntry], components: &[Vec<usize>], indices: &BTreeMap<Address, usize>,
         mut load: impl FnMut(Address) -> Option<Function>) {
         use ir_analysis::project::contracts::Allocation;
         let mut sources = BTreeMap::new();
@@ -44,7 +44,7 @@ impl Transport<'_> {
             let [i] = group.as_slice() else { continue };
             let item = &catalog[*i];
             let Some(body) = item.flow.as_ref() else { continue };
-            let owner = Address::from(item.wire.entry);
+            let owner = Address::from(item.analysis.entry);
             // Use the resolver's shapes, provisionally allowing a raw load;
             // the normal slice can also see through a private slot reload.
             let read = joined.records.get(&owner).zip(collected.get(&owner)).is_some_and(|(rows, facts)| rows.iter()
@@ -62,15 +62,15 @@ impl Transport<'_> {
             }
         }
         let preserves = |callee, reg: RegId| indices.get(&callee).is_some_and(|&i| {
-            let row = &catalog[i].wire;
-            row.failure.is_none() && row.effects_mode.is_none() && !row.proved_receipt && !row.linked_library
+            let row = &catalog[i].analysis;
+            row.failure().is_none() && row.local().effects_mode.is_none() && !row.local().proved_receipt && !row.local().linked_library
                 && reg.0 < 64 && catalog[i].returning_saved & (1 << reg.0) != 0
         });
         let mut budget = MAX_IMAGE_WORK;
         for group in components {
             let [i] = group.as_slice() else { continue };
             let item = &catalog[*i];
-            let row = &item.wire;
+            let row = &item.analysis;
             let owner = Address::from(row.entry);
             let Some(body) = item.flow.as_ref() else { continue };
             let exported = options.exports.is_some_and(|set| set.contains(&owner));
@@ -79,13 +79,13 @@ impl Transport<'_> {
                 let failure = fresh::Rejection { owner, at, reason, callee };
                 facts.rejections.insert((owner, at.block), rejection::describe("fresh", failure, catalog, indices));
             };
-            if row.failure.is_some() || row.unmodeled_here || row.proved_receipt || row.effects_mode.is_some()
-                || row.returns_mode.is_some() || !row.declared || body.blocks.len() > 512
+            if row.failure().is_some() || row.local().unmodeled_here || row.local().proved_receipt || row.local().effects_mode.is_some()
+                || row.transfers().returns_mode.is_some() || !row.machine().declared || body.blocks.len() > 512
                 || item.direct.iter().any(|&(_, callee)| callee == owner) {
-                if demanded[*i] && (exported || row.declared) && let Some(at) = rejection::candidate(body) {
-                    let reason = if row.failure.is_some() { FactoryRejection::AnalysisFailed } else if row.unmodeled_here { FactoryRejection::Unmodeled }
-                        else if row.proved_receipt { FactoryRejection::ProvedReceipt } else if row.effects_mode.is_some() || row.returns_mode.is_some() { FactoryRejection::ModeDependent }
-                        else if !row.declared { FactoryRejection::NoSeed } else if body.blocks.len() > 512 { FactoryRejection::Body(FlowRejection::BlocksLimit) } else { FactoryRejection::Recursive };
+                if demanded[*i] && (exported || row.machine().declared) && let Some(at) = rejection::candidate(body) {
+                    let reason = if row.failure().is_some() { FactoryRejection::AnalysisFailed } else if row.local().unmodeled_here { FactoryRejection::Unmodeled }
+                        else if row.local().proved_receipt { FactoryRejection::ProvedReceipt } else if row.local().effects_mode.is_some() || row.transfers().returns_mode.is_some() { FactoryRejection::ModeDependent }
+                        else if !row.machine().declared { FactoryRejection::NoSeed } else if body.blocks.len() > 512 { FactoryRejection::Body(FlowRejection::BlocksLimit) } else { FactoryRejection::Recursive };
                     reject(&mut self.facts, reason, at);
                 }
                 continue;
@@ -113,9 +113,9 @@ impl Transport<'_> {
                     if !run.admitted() { return None; }
                     run.words.get(slot).copied()
                 },
-                buffer: &|p| indices.get(&p.writer.into()).is_some_and(|&i| catalog[i].wire.binds_publication(p)),
+                buffer: &|p| indices.get(&p.writer.into()).is_some_and(|&i| catalog[i].analysis.binds_publication(p)),
                 preservation: &|callee, publications| {
-                    catalog[*indices.get(&callee)?].wire.preservation(publications, options.memory_regions, options.frame_contract)
+                    catalog[*indices.get(&callee)?].analysis.preservation(publications, options.memory_regions, options.frame_contract)
                 },
             };
             let verified = fresh::analyze(owner, &f, body, abi, options.frame_contract, &env, |a| sources.get(&a).cloned(), preserves, |callee| {
@@ -137,7 +137,7 @@ impl Transport<'_> {
             if exported {
                 let reason = if result.binding.is_some() { Some(FactoryRejection::ImportedBinding) }
                     else if result.stamps.is_empty() { Some(FactoryRejection::NoStamp) }
-                    else if row.unbound_static_reads() { Some(FactoryRejection::StaticOnlyReads) }
+                    else if row.authority().is_unbound() { Some(FactoryRejection::StaticOnlyReads) }
                     else { None };
                 if let Some(reason) = reason {
                     for birth in verified.returned_births { reject(&mut self.facts, reason, At::end(birth)); }
@@ -151,13 +151,13 @@ impl Transport<'_> {
 impl Facts {
     /// Capture completed L1 walks before the resolver selects dispatch
     /// candidates. Replays regenerate these directories, never import them.
-    pub(in crate::whole) fn record_checks(&self, catalog: &mut [CatalogEntry], indices: &BTreeMap<Address, usize>) {
+    pub(in crate::whole) fn record_checks(&self, catalog: &mut [JoinedEntry], indices: &BTreeMap<Address, usize>) {
         for ((owner, _), detail) in &self.rejections {
-            catalog[indices[owner]].wire.diagnostics.push(format!("factory-reject {detail}"));
+            catalog[indices[owner]].analysis.publication_notes().push(format!("factory-reject {detail}"));
         }
         for (entry, object) in &self.exports {
             if object.origin.fresh_except_escaped_to.is_some() {
-                catalog[indices[entry]].wire.confined_return = Some(Box::new(crate::ownership::ConfinedReturn {
+                catalog[indices[entry]].analysis.joined_mut().confined_return = Some(Box::new(crate::ownership::ConfinedReturn {
                     origin: object.origin.clone(), stamps: object.stamps.iter().map(|&(s, _)| s).collect(),
                 }));
             }
@@ -166,22 +166,22 @@ impl Facts {
             let Some(e) = &object.origin.fresh_except_escaped_to else { continue };
             if object.binding.is_none() {
                 for &publication in &e.publications {
-                    catalog[indices[&publication.writer.into()]].wire.publication_stores.push(publication);
+                    catalog[indices[&publication.writer.into()]].analysis.joined_mut().publication_stores.push(publication);
                 }
             }
             for &step in &e.calls {
                 let Some(&i) = indices.get(&step.caller.into()) else { continue };
-                catalog[i].wire.checked_uses.push(crate::ownership::CheckedUses {
+                catalog[i].analysis.joined_mut().checked_uses.push(crate::ownership::CheckedUses {
                     step, publications: e.publications[..usize::from(step.regions)].to_vec(),
                     slots: e.slots_preserved.clone(),
                 });
             }
         }
         for item in catalog {
-            item.wire.publication_stores.sort_unstable();
-            item.wire.publication_stores.dedup();
-            item.wire.checked_uses.sort_unstable();
-            item.wire.checked_uses.dedup();
+            item.analysis.joined_mut().publication_stores.sort_unstable();
+            item.analysis.joined_mut().publication_stores.dedup();
+            item.analysis.joined_mut().checked_uses.sort_unstable();
+            item.analysis.joined_mut().checked_uses.dedup();
         }
     }
 

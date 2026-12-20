@@ -1,6 +1,6 @@
 //! Name search, one-function summaries and failure listings over a loaded snapshot.
 use super::{FnName, Names, Offset, Reads, RegisterList, edge_label, is_call};
-use crate::{Access, FunctionSummary, Index, OriginKind, PlaceRoot, RegisterFact, RegularAccess, ReturnPlace, display::{Arithmetic, Count}};
+use crate::{Access, PublishedSummary, Index, OriginKind, PlaceRoot, RegisterFact, RegularAccess, ReturnPlace, display::{Arithmetic, Count}};
 use ir_analysis::{Pc, project::ObjectKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,20 +44,20 @@ pub(super) fn list_functions<'a>(names: &Names<'_>, entries: impl Iterator<Item 
 }
 
 /// Effect and completeness flags recorded for one function.
-pub(super) fn flags(f: &FunctionSummary) -> impl Iterator<Item = &'static str> {
+pub(super) fn flags(f: &PublishedSummary) -> impl Iterator<Item = &'static str> {
     f.flags().into_iter().filter_map(|(name, set)| set.then_some(name))
 }
 
 /// Compact, deterministic status tags for one function row.
-fn tags(f: &FunctionSummary) -> String {
-    let mut tags = vec![match &f.failure {
+fn tags(f: &PublishedSummary) -> String {
+    let mut tags = vec![match f.failure() {
         Some(_) => "failed".to_owned(),
         None => "analyzed".to_owned(),
     }];
-    if f.machine_returns != 0 {
-        tags.push(format!("returns {}", f.machine_returns));
+    if f.local().machine_returns != 0 {
+        tags.push(format!("returns {}", f.local().machine_returns));
     }
-    let calls = f.calls.iter().filter(|e| is_call(e)).count();
+    let calls = f.joined().calls.iter().filter(|e| is_call(e)).count();
     if calls != 0 {
         tags.push(format!("calls {calls}"));
     }
@@ -116,7 +116,7 @@ fn write_geometry(out: &mut impl Write, names: &Names<'_>, access: &Access) -> i
 /// V26 retains successful value-flow witnesses as prose. Only their leading
 /// transfer, table and slot coordinates are addresses; leave the proof and
 /// unrelated diagnostics (including numeric constants) verbatim.
-pub(super) fn write_diagnostic(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary, line: &str) -> io::Result<()> {
+pub(super) fn write_diagnostic(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary, line: &str) -> io::Result<()> {
     fn witness(line: &str) -> Option<(u64, u64, u64, u64, &str)> {
         let (source, rest) = line.strip_prefix("value-flow ")?.split_once(" -> ")?;
         let (target, rest) = rest.split_once(": table=")?;
@@ -127,7 +127,7 @@ pub(super) fn write_diagnostic(out: &mut impl Write, names: &Names<'_>, f: &Func
     }
     if !names.contract.linked_exports.is_empty()
         && let Some((source, target, table, slot, proof)) = witness(line)
-        && let Some(edge) = f.calls.iter().find(|e| e.kind == crate::EdgeKind::IndirectLinked
+        && let Some(edge) = f.joined().calls.iter().find(|e| e.kind == crate::EdgeKind::IndirectLinked
             && e.source.1 == source && e.target.1 == target && e.location == Some(slot)) {
         writeln!(out, "value-flow {source:#x} -> {}: table={} slot={} call={proof}",
             names.pc(edge.target, true), names.address(table, true), names.address(slot, true))
@@ -142,7 +142,7 @@ fn malformed_witness_and_unplaced_host_cells_stay_verbatim() {
         placement: ir_analysis::effects::Placement { start: 0x2000, end: 0x7000, window: 0x7e0000000000 },
     });
     let names = index.query_names(None, None);
-    let f = FunctionSummary::default();
+    let f = PublishedSummary::fixture();
     for line in ["value-flow 0x7e0000001060x7e0000001060",
         "value-flow 0x10 -> 0x7e0000001060: table=0x7e0000004000 slot=0x7e0000004000 call=None"] {
         let mut out = Vec::new();
@@ -153,7 +153,13 @@ fn malformed_witness_and_unplaced_host_cells_stay_verbatim() {
         kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::Field, completeness: crate::Completeness::Open,
         reason: None, targets: vec![], evidence: Default::default() };
     site.evidence.conditions.linked_library = true; // inherited premise, not a placed cell
-    index.functions.push(FunctionSummary { entry: Pc(0, 0x1000), name: "host".into(), indirect_sites: Some(vec![site]), ..f });
+    index.functions.push({
+        let mut fixture = f;
+        fixture.edit_identity().entry = Pc(0, 0x1000);
+        fixture.edit_identity().name = "host".into();
+        fixture.edit_joined().indirect_sites = Some(vec![site]);
+        fixture
+    });
     let mut out = Vec::new();
     index.query("--indirect-sites", Some("host"), &mut out).expect("query indirect sites");
     let text = String::from_utf8(out).expect("site text");
@@ -161,21 +167,21 @@ fn malformed_witness_and_unplaced_host_cells_stay_verbatim() {
 }
 
 /// Local causes of unknown memory effects and places without coordinates.
-fn write_causes(out: &mut impl Write, f: &FunctionSummary) -> io::Result<()> {
-    if let Some(mode) = f.effects_mode {
+fn write_causes(out: &mut impl Write, f: &PublishedSummary) -> io::Result<()> {
+    if let Some(mode) = f.local().effects_mode {
         let open: Vec<_> = [(mode.unresolved_indirect, "unresolved-indirect"), (mode.unknown_read, "unknown-read"),
             (mode.unknown_write, "unknown-write")].into_iter().filter(|&(open, _)| open).map(|(_, name)| name).collect();
         writeln!(out, "  at a call that establishes link bit {}: {} (the flags above hold for any other caller)", u8::from(mode.bit),
             if open.is_empty() { "no unresolved transfer or unknown memory".to_owned() } else { open.join(", ") })?;
     }
     for (direction, unknown, causes, (sites, truncated)) in [
-        ("reads", f.effects.unknown_read, f.unknown_causes.read, (&f.unknown_sites.read, f.unknown_sites.read_truncated)),
-        ("writes", f.effects.unknown_write, f.unknown_causes.write, (&f.unknown_sites.write, f.unknown_sites.write_truncated)),
+        ("reads", f.machine().effects.unknown_read, f.local().unknown_causes.read, (&f.local().unknown_sites.read, f.local().unknown_sites.read_truncated)),
+        ("writes", f.machine().effects.unknown_write, f.local().unknown_causes.write, (&f.local().unknown_sites.write, f.local().unknown_sites.write_truncated)),
     ] {
         let named: Vec<_> = causes.iter().map(|cause| cause.as_str()).collect();
         match (unknown, named.is_empty()) {
             (true, false) => writeln!(out, "  unknown {direction}: local causes {}", named.join(", "))?,
-            (true, true) if f.failure.is_some() => writeln!(out, "  unknown {direction}: the analysis failed")?,
+            (true, true) if f.failure().is_some() => writeln!(out, "  unknown {direction}: the analysis failed")?,
             (true, true) => writeln!(out, "  unknown {direction}: no local cause; they come from a callee (see --transitive-effects)")?,
             // An export cut blocks callers although this row's own effect is described.
             (false, false) => writeln!(out, "  {direction} described here; callers see a cut export ({})", named.join(", "))?,
@@ -191,7 +197,7 @@ fn write_causes(out: &mut impl Write, f: &FunctionSummary) -> io::Result<()> {
             writeln!(out, "{}", if truncated { " … more" } else { "" })?;
         }
     }
-    let u = &f.unlisted;
+    let u = &f.local().unlisted;
     if !u.is_empty() {
         writeln!(out, "  local places with no listed coordinate: relative to entry registers R{} W{}; \
             in its frame R{} W{}; through a chain of cells or with no row coordinate R{} W{}",
@@ -282,17 +288,17 @@ pub(super) fn write_regular_access(out: &mut impl Write, names: &Names<'_>, acce
 }
 
 pub(super) fn write_regular_accesses(
-    out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary, limit: usize,
+    out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary, limit: usize,
 ) -> io::Result<()> {
-    if !f.regular_accesses.is_empty() {
+    if !f.local().regular_accesses.is_empty() {
         writeln!(out, "  regular-path may-accesses in the modeled summary (including callees; + means one or more loads):")?;
-        for access in f.regular_accesses.iter().take(limit) {
+        for access in f.local().regular_accesses.iter().take(limit) {
             write!(out, "    ")?;
             write_regular_access(out, names, access)?;
             writeln!(out)?;
         }
-        if f.regular_accesses.len() > limit {
-            writeln!(out, "    {} more regions omitted", f.regular_accesses.len() - limit)?;
+        if f.local().regular_accesses.len() > limit {
+            writeln!(out, "    {} more regions omitted", f.local().regular_accesses.len() - limit)?;
         }
     }
     Ok(())
@@ -300,56 +306,56 @@ pub(super) fn write_regular_accesses(
 
 /// The bottom-up return values and the top-down caller argument evidence,
 /// each under its own scope.
-fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) -> io::Result<()> {
-    if let Some(c) = &f.caller_ranges {
+fn write_values(out: &mut impl Write, names: &Names<'_>, f: &PublishedSummary) -> io::Result<()> {
+    if let Some(c) = &f.joined().caller_ranges {
         writeln!(out,"  CallerRanges: sites={} callers_closed={} ({})", c.sites,c.callers_closed,
             if c.callers_closed { "closed image" } else { "observed_callers_only" })?;
     }
-    if let Some(r) = &f.return_range {
+    if let Some(r) = &f.transfers().return_range {
         writeln!(out,"  ReturnRange: {} scalar result lanes, link_mode={:?}",r.registers.len(),r.link_mode)?;
     }
-    if f.unmodeled {
-        let place = if f.unmodeled_here { "this body holds" } else { "a body this one calls, directly or below, holds" };
+    if f.local().unmodeled {
+        let place = if f.local().unmodeled_here { "this body holds" } else { "a body this one calls, directly or below, holds" };
         writeln!(out, "  {place} an instruction the lifter does not model (present in the analyzed code; not a proof that it executes): \
             its effects and what follows it are not in this row, which lists no preserved register and no return value, \
             and no register is proved kept across a call to this function")?;
     }
-    if f.declared_here {
+    if f.joined().declared_here {
         writeln!(out, "  declared-contract: this function is analyzed as the body its project declares in place of the \
             instructions at its entry; the row describes that body, an assumption nothing checks against the image")?;
-    } else if f.declared {
+    } else if f.machine().declared {
         writeln!(out, "  declared-contract: a function this one calls, directly or below, is analyzed as a body its project \
             declares; what this row says across such a call (kept registers, stack position, return values and origins, out-writes, \
             memory effects) holds only if those declarations do")?;
     }
-    if f.declared_callers {
+    if f.joined().declared_callers {
         writeln!(out, "  known-caller evidence below (caller-dead outputs, caller arguments) was observed in rows that rest \
             on a declared body")?;
     }
-    if f.proved_receipt_here {
+    if f.joined().proved_receipt_here {
         writeln!(out, "  proved-receipt: analysis of this function uses a receipt proved against its lifted code")?;
-    } else if f.proved_receipt {
+    } else if f.local().proved_receipt {
         writeln!(out, "  proved-receipt: analysis uses a receipt proved against the lifted code of a callee, directly or below")?;
     }
-    if f.proved_receipt_callers {
+    if f.joined().proved_receipt_callers {
         writeln!(out, "  known-caller evidence below (caller-dead outputs, caller arguments) was observed in proved-receipt rows")?;
     }
-    if !f.returns.is_empty() {
+    if !f.transfers().returns.is_empty() {
         // A mode-fixed return is closed only for calls that establish its bit.
-        let scope = f.returns_mode.map_or_else(|| "for any caller".to_owned(), |bit| {
+        let scope = f.transfers().returns_mode.map_or_else(|| "for any caller".to_owned(), |bit| {
             format!("only for calls whose link write establishes mode bit {}", u8::from(bit))
         });
         writeln!(out, "  return values (proved at every modeled return, {scope}):")?;
-        for fact in &f.returns {
+        for fact in &f.transfers().returns {
             write!(out, "    ")?;
             write_fact(out, names, fact)?;
             writeln!(out)?;
         }
     }
-    if !f.return_origins.is_empty() {
+    if !f.transfers().return_origins.is_empty() {
         writeln!(out, "  return origins (proved at every modeled return, for any caller; where the returned address \
             points, relative to this function's entry state):")?;
-        for origin in &f.return_origins {
+        for origin in &f.transfers().return_origins {
             let one = origin.places.len() == 1;
             write!(out, "    {} points at{}", names.register(origin.register), if one { " " } else { " one of:" })?;
             for place in &origin.places {
@@ -359,9 +365,9 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
             writeln!(out)?;
         }
     }
-    if !f.return_remainders.is_empty() {
+    if !f.transfers().return_remainders.is_empty() {
         writeln!(out, "  return remainder claims:")?;
-        for remainder in &f.return_remainders {
+        for remainder in &f.transfers().return_remainders {
             write!(out, "    exit({}) <u entry({})", names.register(remainder.register), names.register(remainder.divisor))?;
             if let Some(scoped) = &remainder.scoped {
                 writeln!(out, " ({scoped})")?;
@@ -370,9 +376,9 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
             }
         }
     }
-    if !f.remainder_uses.is_empty() {
+    if !f.transfers().remainder_uses.is_empty() {
         writeln!(out, "  scoped remainder claims discharged at calls:")?;
-        for site in &f.remainder_uses {
+        for site in &f.transfers().remainder_uses {
             let claim = &site.claim;
             write!(out, "    block {} -> {}: exit({}) <u entry({}) ({})",
                 site.block, site.callee, names.register(claim.register), names.register(claim.divisor), claim.scoped)?;
@@ -380,14 +386,14 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
             writeln!(out)?;
         }
     }
-    if !f.out_writes.is_empty() {
-        let scope = f.effects_mode.map_or_else(|| "for any caller".to_owned(), |mode| {
+    if !f.out_writes().is_empty() {
+        let scope = f.local().effects_mode.map_or_else(|| "for any caller".to_owned(), |mode| {
             format!("only for calls whose link write establishes mode bit {}", u8::from(mode.bit))
         });
-        let contract = if f.effects.guarded { "; under the private-stack value contract" } else { "" };
+        let contract = if f.machine().effects.guarded { "; under the private-stack value contract" } else { "" };
         writeln!(out, "  out-writes (proved at every modeled return, {scope}{contract}; each where its address is a multiple \
                        of its size in plain RAM, one address per byte keeping what is written):")?;
-        for field in &f.out_writes {
+        for field in f.out_writes() {
             let base = if field.return_min_bytes.is_some() { "return" } else { "entry" };
             write!(out, "    [{base} {} {}]:bv{} {}", names.register(field.register), Offset(i128::from(field.offset)),
                 field.bits, if field.big_endian { "be" } else { "le" })?;
@@ -406,19 +412,19 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
             writeln!(out)?;
         }
     }
-    if !f.linked_initializers.is_empty() {
+    if !f.local().linked_initializers.is_empty() {
         writeln!(out, "  linked-library object initializers (callee out-writes at call sites):")?;
-        for field in &f.linked_initializers {
+        for field in &f.local().linked_initializers {
             writeln!(out, "    bb{} [argument {} {}] = table {} ({})", field.block, names.register(field.register),
                 Offset(i128::from(field.offset)), names.address(field.table, true),
                 if field.placed { "placed" } else { "receiver unplaced" })?;
         }
     }
-    if f.caller_arguments.is_empty() {
+    if f.joined().caller_arguments.is_empty() {
         return Ok(());
     }
-    let unknown = if f.unknown_callers { "; unknown callers possible" } else { "" };
-    let missing = if f.caller_arguments_incomplete { "; some known callers were not analyzed or transfer through computed targets" } else { "" };
+    let unknown = if f.joined().unknown_callers { "; unknown callers possible" } else { "" };
+    let missing = if f.joined().caller_arguments_incomplete { "; some known callers were not analyzed or transfer through computed targets" } else { "" };
     writeln!(out, "  known-caller arguments (among known direct callers only{unknown}{missing}; \
         register contents at the call, not all are real arguments):")?;
     let labels = names.object_labels();
@@ -430,7 +436,7 @@ fn write_values(out: &mut impl Write, names: &Names<'_>, f: &FunctionSummary) ->
             _ => 1,
         }
     };
-    let arguments = (0..=2).flat_map(|group| f.caller_arguments.iter().filter(move |arg| rank(arg.register) == group));
+    let arguments = (0..=2).flat_map(|group| f.joined().caller_arguments.iter().filter(move |arg| rank(arg.register) == group));
     for argument in arguments {
         write!(out, "    {} at {}:", names.register(argument.register), Count(argument.sites as usize, "site"))?;
         // A complete constant list already is the joined value.
@@ -619,7 +625,7 @@ impl Index {
         self.render_function_json(entry, functions.get(entry), out)
     }
 
-    pub(super) fn render_function_json(&self, entry: Pc, f: Option<&FunctionSummary>, out: &mut impl Write) -> io::Result<()> {
+    pub(super) fn render_function_json(&self, entry: Pc, f: Option<&PublishedSummary>, out: &mut impl Write) -> io::Result<()> {
         let f = f.ok_or_else(|| io::Error::other(format!("{entry}: no indexed body")))?;
         let row = serde_json::json!({ "version": self.version, "function": f });
         serde_json::to_writer_pretty(&mut *out, &row).map_err(io::Error::other)?;
@@ -631,7 +637,7 @@ impl Index {
         let functions = names.callee_view();
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
         let Some(f) = functions.get(entry) else {
-            let called = self.functions.iter().any(|g| g.calls.iter().any(|edge| edge.target == entry && is_call(edge)));
+            let called = self.functions.iter().any(|g| g.joined().calls.iter().any(|edge| edge.target == entry && is_call(edge)));
             return Self::render_missing_function(names, entry, called, names.linked_entry(entry), out);
         };
         self.render_function(names, f, |pc| functions.get(pc).map(|f| f.name.as_str()), out)
@@ -645,7 +651,7 @@ impl Index {
     }
 
     pub(super) fn render_function<'a>(
-        &self, names: &Names<'_>, f: &FunctionSummary, name_at: impl Fn(Pc) -> Option<&'a str>, out: &mut impl Write,
+        &self, names: &Names<'_>, f: &PublishedSummary, name_at: impl Fn(Pc) -> Option<&'a str>, out: &mut impl Write,
     ) -> io::Result<()> {
         writeln!(out, "Function {} [{}]", FnName(names, Some(f), f.entry), tags(f))?;
         if let Some(overlay) = names.sidecar {
@@ -659,14 +665,14 @@ impl Index {
                 writeln!(out, "  site {pc}{}", names.site_label(f.entry, Some(pc)))?;
             }
         }
-        if f.mxcsr_guard_sites != 0 {
-            writeln!(out, "  MXCSR-control guards: {} sites (--assume-default-mxcsr under the default-control precondition)", f.mxcsr_guard_sites)?;
+        if f.local().mxcsr_guard_sites != 0 {
+            writeln!(out, "  MXCSR-control guards: {} sites (--assume-default-mxcsr under the default-control precondition)", f.local().mxcsr_guard_sites)?;
         }
-        writeln!(out, "  blocks {}, ops {}; machine returns {}", f.blocks, f.ops, f.machine_returns)?;
-        if !f.machine_return_sites.is_empty() {
-            writeln!(out, "  machine-return sites: {}", f.machine_return_sites.iter().map(Pc::to_string).collect::<Vec<_>>().join(" "))?;
+        writeln!(out, "  blocks {}, ops {}; machine returns {}", f.blocks, f.ops, f.local().machine_returns)?;
+        if !f.local().machine_return_sites.is_empty() {
+            writeln!(out, "  machine-return sites: {}", f.local().machine_return_sites.iter().map(Pc::to_string).collect::<Vec<_>>().join(" "))?;
         }
-        if let Some(failure) = &f.failure {
+        if let Some(failure) = f.failure() {
             writeln!(out, "  failure: {failure}")?;
         }
         let mut render_ports = |label: &str, regs: &[u16], types: &BTreeMap<u16, crate::PortType>, keep: &dyn Fn(u16) -> bool| -> io::Result<()> {
@@ -688,19 +694,19 @@ impl Index {
         };
         let input = |reg| names.abi.is_none_or(|abi| abi.is_arg_register(ir_core::ast::RegId(reg)));
         let output = |reg| names.abi.is_none_or(|abi| abi.is_result_register(ir_core::ast::RegId(reg)));
-        render_ports("inputs", &f.inputs, &f.input_types, &input)?;
-        render_ports("outputs", &f.outputs, &f.output_types, &output)?;
-        if f.inputs.iter().any(|&reg| !input(reg)) {
-            render_ports("other register live-ins", &f.inputs, &f.input_types, &|reg| !input(reg))?;
+        render_ports("inputs", &f.local().inputs, &f.local().input_types, &input)?;
+        render_ports("outputs", &f.local().outputs, &f.local().output_types, &output)?;
+        if f.local().inputs.iter().any(|&reg| !input(reg)) {
+            render_ports("other register live-ins", &f.local().inputs, &f.local().input_types, &|reg| !input(reg))?;
         }
-        if f.outputs.iter().any(|&reg| !output(reg)) {
-            render_ports("other register writes", &f.outputs, &f.output_types, &|reg| !output(reg))?;
+        if f.local().outputs.iter().any(|&reg| !output(reg)) {
+            render_ports("other register writes", &f.local().outputs, &f.local().output_types, &|reg| !output(reg))?;
         }
-        writeln!(out, "  preserved {}; must-write {}", RegisterList(names, &f.preserved), RegisterList(names, &f.must_write_regs))?;
-        let scope = if f.unknown_callers { "known callers only; unknown callers possible" } else { "recorded callers" };
-        writeln!(out, "  caller-dead outputs ({scope}): {}", RegisterList(names, &f.caller_dead))?;
+        writeln!(out, "  preserved {}; must-write {}", RegisterList(names, &f.transfers().preserved), RegisterList(names, &f.transfers().must_write_regs))?;
+        let scope = if f.joined().unknown_callers { "known callers only; unknown callers possible" } else { "recorded callers" };
+        writeln!(out, "  caller-dead outputs ({scope}): {}", RegisterList(names, &f.joined().caller_dead))?;
         write_values(out, names, f)?;
-        if f.declared_here {
+        if f.joined().declared_here {
             let label = format!("{}{}: ", crate::whole::DECLARED_BODY_PREFIX, f.entry);
             if let Some(evidence) = self.header.contracts.iter().find_map(|contract| contract.strip_prefix(label.as_str())) {
                 writeln!(out, "  declared by the project, as evidence: {evidence}")?;
@@ -710,37 +716,37 @@ impl Index {
         writeln!(out, "  effects: {}", if effects.is_empty() { "none flagged".into() } else { effects.join(", ") })?;
         write_causes(out, f)?;
         write_regular_accesses(out, names, f, usize::MAX)?;
-        if f.effects.guarded {
+        if f.machine().effects.guarded {
             writeln!(out, "    guarded-effects: the memory effects use a callee summary for a proved call-site interval \
                            or a callee out-write reloaded from a private frame slot \
                            under the private-stack value contract; registers and return values do not")?;
         }
-        if f.effects.range_specialized {
+        if f.machine().effects.range_specialized {
             writeln!(out, "    range-specialized-effects: {}", crate::RANGE_SPECIALIZED_SCOPE)?;
         }
-        for s in &f.receiver_stamps {
+        for s in &f.joined().receiver_stamps {
             writeln!(out, "  observed object layout: r{} ({}) {:+} code-pointer-table={} store={} (conditional)",
-                s.register, f.input_types[&s.register], s.offset, names.address(s.table, false), s.store)?;
+                s.register, f.local().input_types[&s.register], s.offset, names.address(s.table, false), s.store)?;
         }
-        if !f.shapes.is_empty() {
-            writeln!(out, "  shapes ({}):", f.shapes.len())?;
-            for (idx, shape) in f.shapes.iter().enumerate() {
+        if !f.local().shapes.is_empty() {
+            writeln!(out, "  shapes ({}):", f.local().shapes.len())?;
+            for (idx, shape) in f.local().shapes.iter().enumerate() {
                 writeln!(out, "    {}", shape.display(crate::ShapeRef(idx as u32)))?;
             }
         }
-        let marked = f.accesses.iter().filter(|access| access.guarded).count();
+        let marked = f.local().accesses.iter().filter(|access| access.guarded).count();
         if marked != 0 {
             writeln!(out, "  local accesses ({}; {marked} marked [guarded] rest on a callee out-write reloaded from a private \
-                frame slot and hold under the private-stack value contract):", f.accesses.len())?;
+                frame slot and hold under the private-stack value contract):", f.local().accesses.len())?;
         } else {
-            writeln!(out, "  local accesses ({}):", f.accesses.len())?;
+            writeln!(out, "  local accesses ({}):", f.local().accesses.len())?;
         }
-        for access in &f.accesses {
+        for access in &f.local().accesses {
             write_access(out, names, access)?;
         }
         writeln!(out, "  delegated accesses (via_call; callee sites, not local operations) ({}){}:",
-            f.delegated_accesses.len(), if f.delegation_truncated { " [truncated subset]" } else { "" })?;
-        for d in &f.delegated_accesses {
+            f.local().delegated_accesses.len(), if f.delegation_truncated() { " [truncated subset]" } else { "" })?;
+        for d in &f.local().delegated_accesses {
             let a = &d.access;
             let via = fmt::from_fn(|out| write!(out, " via {} leaf {}",
                 super::FunctionLabel(names, name_at(d.callee), d.callee),
@@ -764,7 +770,7 @@ impl Index {
             }
             writeln!(out)?;
         }
-        let mut calls: Vec<_> = f.calls.iter().collect();
+        let mut calls: Vec<_> = f.joined().calls.iter().collect();
         calls.sort_unstable();
         writeln!(out, "  transfers ({}):", calls.len())?;
         for edge in calls {
@@ -777,7 +783,7 @@ impl Index {
             // A dispatch slot names where in its table the target was read: the
             // slot rows at this PC that resolved this target, when they agree.
             if super::is_indirect(edge) {
-                let mut slots = f.indirect_sites.iter().flatten()
+                let mut slots = f.joined().indirect_sites.iter().flatten()
                     .filter(|site| site.source == Some(edge.source) && site.targets.contains(&edge.target))
                     .filter_map(|site| site.evidence.slot);
                 if let Some(slot) = slots.next() && slots.all(|other| other == slot) {
@@ -785,27 +791,27 @@ impl Index {
                 }
             }
             // A declared row says so once, above; an edge only its site qualifies says so here.
-            if !f.declared && super::edge_declared(f, edge) {
+            if !f.machine().declared && super::edge_declared(f, edge) {
                 write!(out, "{}", super::DECLARED_MARK)?;
             }
-            if !f.proved_receipt && super::edge_proved_receipt(f, edge) {
+            if !f.local().proved_receipt && super::edge_proved_receipt(f, edge) {
                 write!(out, "{}", super::PROVED_RECEIPT_MARK)?;
             }
             writeln!(out)?;
         }
-        for site in f.indirect_sites.iter().flatten().filter(|s| !s.evidence.full_writer_inventory()) {
+        for site in f.joined().indirect_sites.iter().flatten().filter(|s| !s.evidence.full_writer_inventory()) {
             write!(out, "    {:?} evidence", site.kind)?;
             if let Some(block) = site.block { write!(out, " bb{block}")?; }
             if let Some(pc) = site.source { write!(out, " @{pc}")?; }
             site.evidence.write_limits(out)?;
             writeln!(out)?;
         }
-        writeln!(out, "  diagnostics ({}):", f.diagnostics.len() + f.flow_losses.len())?;
-        for diagnostic in &f.diagnostics {
+        writeln!(out, "  diagnostics ({}):", f.diagnostics().len() + f.joined().flow_losses.len())?;
+        for diagnostic in f.diagnostics() {
             write!(out, "    ")?;
             write_diagnostic(out, names, f, diagnostic)?;
         }
-        for loss in &f.flow_losses {
+        for loss in &f.joined().flow_losses {
             let kind = serde_json::to_value(loss.kind)?;
             let blocker = serde_json::to_value(loss.blocker)?;
             write!(out, "    value-flow-open kind={} blocker={}", kind.as_str().expect("site kind"), blocker.as_str().expect("blocker"))?;
@@ -821,10 +827,10 @@ impl Index {
 
     /// Failed functions grouped by failure reason, largest group first.
     pub(super) fn failures(&self, names: &Names<'_>, out: &mut impl Write) -> io::Result<()> {
-        let mut groups = BTreeMap::<&str, Vec<&FunctionSummary>>::new();
+        let mut groups = BTreeMap::<&str, Vec<&PublishedSummary>>::new();
         for f in &self.functions {
-            if let Some(failure) = &f.failure {
-                groups.entry(failure.as_str()).or_default().push(f);
+            if let Some(failure) = f.failure() {
+                groups.entry(failure).or_default().push(f);
             }
         }
         let total: usize = groups.values().map(Vec::len).sum();

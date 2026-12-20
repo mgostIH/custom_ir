@@ -157,8 +157,8 @@ fn ir_json_locates_indexed_sites_by_machine_address_in_cli_and_mcp() {
     let mut unmatched = site.clone();
     unmatched.source = Some(Pc(1, root.1));
     let function = archive.functions.iter_mut().find(|f| f.entry == root).expect("indexed body");
-    function.indirect_sites = Some(vec![site, unmatched]);
-    function.flow_losses.clear();
+    function.edit_joined().indirect_sites = Some(vec![site, unmatched]);
+    function.edit_joined().flow_losses.clear();
     archive.write(File::create(index).expect("index")).expect("write corroboration");
 
     let cli = eval_elf::invoke(&["inspect","--elf",elf,"--entry","0x401180","--root-only","--index",index,"--format","ir-json"]);
@@ -264,8 +264,8 @@ fn pseudo_selector_ranks_startup_image_exact_match_above_index_substring() {
     let bytes = fs::read(archive).expect("read index");
     let mut snapshot = ir_index::Index::read(bytes.as_slice()).expect("parse index");
     for row in &mut snapshot.functions {
-        if row.name == "decrypt" { row.name = "decoded".into(); }
-        if row.name == "read_frame" { row.name = "decrypt_worker".into(); }
+        if row.name == "decrypt" { row.edit_identity().name = "decoded".into(); }
+        if row.name == "read_frame" { row.edit_identity().name = "decrypt_worker".into(); }
     }
     snapshot.write(fs::File::create(archive).expect("open archive")).expect("write index");
     let mut client = Client::start(&["--elf", elf, "--index", archive]);

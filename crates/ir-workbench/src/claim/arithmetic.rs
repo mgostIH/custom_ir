@@ -291,7 +291,7 @@ pub fn branches(
     let sweep = selected.is_empty() && max_functions > 1 && !request.divisions_only;
     functions.sort_unstable_by_key(|f| {
         (
-            !f.arithmetic_candidate,
+            !f.local().arithmetic_candidate,
             numeric.and_then(|token| token.callers(f)).is_none(),
             sweep.then_some((f.blocks, f.ops)),
             f.entry,
@@ -335,12 +335,12 @@ pub fn branches(
         if report.budget_exhausted || report.visited == max_functions {
             break;
         }
-        if f.declared_here
-            || f.failure.is_some()
-            || f.local_unresolved
-            || f.unmodeled_here
-            || f.effects.unknown_call
-            || f.calls.iter().any(|c| {
+        if f.joined().declared_here
+            || f.failure().is_some()
+            || f.machine().local_unresolved
+            || f.local().unmodeled_here
+            || f.machine().effects.unknown_call
+            || f.joined().calls.iter().any(|c| {
                 c.kind == ir_index::EdgeKind::DirectExternal
                     || c.kind == ir_index::EdgeKind::Direct
                         && (request.divisions_only
@@ -371,7 +371,7 @@ pub fn branches(
         // A body with calls is eligible only for a conditional proof. A
         // matched return bounds the normal continuation, not intermediate
         // visits to this body by a callee or any of its descendants.
-        let conditional_call = f.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct);
+        let conditional_call = f.joined().calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct);
         let allowance = remaining.min(per_function_ticks);
         let omitted_before = report.omitted_branches + report.omitted_divisions;
         let budget = SolverBudget::new(report.max_calls - report.sat_calls, allowance);
@@ -421,13 +421,13 @@ pub fn branches(
                     else {
                         continue;
                     };
-                    if callee.declared
-                        || callee.proved_receipt
-                        || callee.linked_library
+                    if callee.machine().declared
+                        || callee.local().proved_receipt
+                        || callee.local().linked_library
                         || target == f.entry
                         || range.link_mode.is_some_and(|mode| tokens.bit(&b.term) != Some(mode))
                         || !f
-                            .calls
+                            .joined().calls
                             .iter()
                             .any(|e| e.kind == ir_index::EdgeKind::Direct && e.target == target && e.source == source)
                     {

@@ -27,8 +27,8 @@ use analysis::reload_uncached;
 #[cfg(test)]
 use analysis::publish_type_diagnostics;
 use build::build_once;
-use catalog::{CatalogEntry, Footprint, collect_catalog, direct_calls};
-use crate::{CallEdge, EdgeKind, FunctionSummary};
+use catalog::{CatalogEntry, JoinedEntry, Footprint, collect_catalog, direct_calls};
+use crate::{CallEdge, EdgeKind, PublishedSummary, summary::{self, ComponentSummary, ReadAuthority}};
 use ir_analysis::Pc;
 use crate::FlowRejection;
 use arch_common::Abi;
@@ -50,7 +50,7 @@ pub use cache::{CacheLimits, CacheProfile};
 pub use codeptr::leaf::{LeafVtableEntry, LeafVtables};
 pub use memory::HighWater;
 
-use reuse::Passed;
+pub(crate) use reuse::Passed;
 
 
 #[derive(Default, Serialize)]
@@ -262,7 +262,7 @@ struct Times {
 }
 
 impl Times {
-    fn function(&self, summary: &FunctionSummary, scc_members: usize, materialized_nodes: Option<usize>) -> FunctionProfile {
+    fn function(&self, summary: &PublishedSummary, scc_members: usize, materialized_nodes: Option<usize>) -> FunctionProfile {
         FunctionProfile {
             entry: summary.entry,
             name: summary.name.clone(),
@@ -275,7 +275,7 @@ impl Times {
             abstract_analysis_us: us(self.abstract_analysis),
             retypd_us: us(self.retypd),
             aggregation_us: us(self.aggregation),
-            failed: summary.failure.is_some(),
+            failed: summary.failure().is_some(),
         }
     }
 
@@ -308,10 +308,10 @@ pub type Discover<'a> = dyn Fn(Address) -> Result<Discovery, String> + Sync + 'a
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CallerUse {
-    observed: BTreeSet<u16>,
+pub(crate) struct CallerUse {
+    pub(crate) observed: BTreeSet<u16>,
     known: bool,
-    incomplete: bool,
+    pub(crate) incomplete: bool,
     /// A known caller's own body holds an instruction the lifter did not
     /// model: what that instruction reads is not in `observed`. A call into
     /// such a body is already an open observer of every register.
@@ -336,36 +336,36 @@ impl CallerUse {
 /// Independent structural roots were solved without the other partition's
 /// signatures or continuations. Merge their ABI observations, but never infer
 /// dead outputs or complete loader coverage across that boundary.
-pub fn append_partition(primary: &mut Vec<FunctionSummary>, mut leaves: Vec<FunctionSummary>, abi: &Abi<'_>) {
-    fn incoming(rows: &mut [FunctionSummary], other: &[FunctionSummary]) {
+pub fn append_partition(primary: &mut Vec<PublishedSummary>, mut leaves: Vec<PublishedSummary>, abi: &Abi<'_>) {
+    fn incoming(rows: &mut [PublishedSummary], other: &[PublishedSummary]) {
         let mut sites = BTreeMap::<Pc, Vec<_>>::new();
         for caller in other {
-            for target in caller.calls.iter().map(|edge| edge.target)
-                .chain(caller.call_facts.direct.iter().map(|s| s.1)) {
+            for target in caller.joined().calls.iter().map(|edge| edge.target)
+                .chain(caller.call_facts().direct.iter().map(|s| s.1)) {
                 sites.entry(target).or_default();
             }
-            for &(_, target, reg, value) in &caller.call_observations {
+            for &(_, target, reg, value) in caller.call_observations() {
                 sites.entry(target).or_default().push((reg, value));
             }
         }
         for row in rows {
             let Some(extra) = sites.get(&row.entry) else { continue };
-            row.caller_dead.clear();
-            if row.failure.is_none() && !extra.is_empty() {
-                let mut args: BTreeMap<_,_> = std::mem::take(&mut row.caller_arguments).into_iter()
+            row.joined_mut().caller_dead.clear();
+            if row.failure().is_none() && !extra.is_empty() {
+                let mut args: BTreeMap<_,_> = std::mem::take(&mut row.joined_mut().caller_arguments).into_iter()
                     .map(|arg| (arg.register, record::ArgumentUse::resume(arg))).collect();
                 for &(reg, value) in extra {
                     args.entry(reg).or_default().observe(value.and_then(crate::RegisterFact::domain), None);
                 }
-                row.caller_arguments = row.inputs.iter().filter_map(|&reg| {
-                    let pointer = row.input_types.get(&reg).is_some_and(|ty| ty.is_pointer() || ty.is_code());
+                row.joined_mut().caller_arguments = row.local().inputs.iter().filter_map(|&reg| {
+                    let pointer = row.local().input_types.get(&reg).is_some_and(|ty| ty.is_pointer() || ty.is_code());
                     Some(args.get(&reg)?.finish(reg, pointer))
                 }).collect();
             }
-            row.caller_arguments_incomplete = !row.caller_arguments.is_empty();
-            if !row.caller_arguments_incomplete {
-                row.declared_callers = false;
-                row.proved_receipt_callers = false;
+            row.joined_mut().caller_arguments_incomplete = !row.joined().caller_arguments.is_empty();
+            if !row.joined().caller_arguments_incomplete {
+                row.joined_mut().declared_callers = false;
+                row.joined_mut().proved_receipt_callers = false;
             }
         }
     }
@@ -384,7 +384,7 @@ pub fn build(
     readonly: &[(u64, &[u8])],
     limits: Limits,
     load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
     build_with_contract(entries, abi, readonly, limits, FrameContract::AbiPrivateLocals, load)
 }
 
@@ -397,7 +397,7 @@ pub fn build_with_contract(
     limits: Limits,
     frame_contract: FrameContract,
     load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
     build_profiled(entries,abi,readonly,limits,frame_contract,false,load)
 }
 
@@ -411,7 +411,7 @@ pub fn build_profiled(
     frame_contract: FrameContract,
     sample_memory: bool,
     load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
     build_with_options(entries, abi, readonly, limits, BuildOptions {
         frame_contract, sample_memory, ..BuildOptions::default()
     }, load)
@@ -619,7 +619,7 @@ pub fn build_with_options(
     limits: Limits,
     options: BuildOptions<'_>,
     load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
     build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, None, None, load)
 }
 
@@ -667,7 +667,7 @@ pub fn build_exporting(
     limits: Limits,
     options: BuildOptions<'_>,
     load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile, Products), String> {
+) -> Result<(Vec<PublishedSummary>, RunProfile, Products), String> {
     build_products(entries, abi, readonly, limits, options, None, load)
 }
 
@@ -683,7 +683,7 @@ pub fn build_products(
     options: BuildOptions<'_>,
     seed_code: Option<&dyn Fn(Address) -> bool>,
     load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile, Products), String> {
+) -> Result<(Vec<PublishedSummary>, RunProfile, Products), String> {
     if seed_code.is_some() && readonly.is_empty() {
         return Err("parameter-table seeding requires admitted immutable data".into());
     }
@@ -707,7 +707,7 @@ pub fn build_audited(
     options: BuildOptions<'_>,
     audit: &mut Audit<'_>,
     load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
     build_cached(entries, abi, readonly, limits, options, cache::Cache::new(options.cache), None, Some(audit), None, load)
 }
 
@@ -723,7 +723,7 @@ pub fn build_with_parameter_table_seeds(
     options: BuildOptions<'_>,
     in_code: &dyn Fn(Address) -> bool,
     load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
     if readonly.is_empty() {
         return Err("parameter-table seeding requires admitted immutable data".into());
     }
@@ -744,7 +744,7 @@ fn build_cached(
     mut audit: Option<&mut Audit<'_>>,
     mut products: Option<&mut Products>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
     let mut first_cache = Some(cache);
     let mut allow_replay = true;
     let mut parallel_fallback = false;

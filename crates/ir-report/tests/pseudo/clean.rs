@@ -385,10 +385,21 @@ done: ret
     let leaf = address(0x2100);
     for source in [0x1010, 0x1020] {
         let index = observer_index(vec![
-            FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_joined().indirect_sites = Some(vec![
                 observer_site(source, SiteKind::TrampolineCall, &[leaf]),
-            ]), ..Default::default() },
-            FunctionSummary { entry: leaf.into(), inputs: vec![11], direct_inputs: vec![11], ..Default::default() },
+            ]);
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = leaf.into();
+                fixture.edit_local().inputs = vec![11];
+                fixture.edit_local().direct_inputs = vec![11];
+                fixture
+            },
         ]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("r11:bv64 = 0x2a:bv64;"), source == 0x1010, "{text}");
@@ -414,8 +425,12 @@ entry: {prep}
 }}")).unwrap());
             let leaf = address(0x2100);
             let index = if indexed {
-                Some(observer_index(vec![FunctionSummary {
-                    entry: leaf.into(), inputs: vec![11], direct_inputs: vec![11], ..Default::default()
+                Some(observer_index(vec![{
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = leaf.into();
+                    fixture.edit_local().inputs = vec![11];
+                    fixture.edit_local().direct_inputs = vec![11];
+                    fixture
                 }]))
             } else {
                 f.functions.insert(leaf, parse("fn @reader() -> bv64 {

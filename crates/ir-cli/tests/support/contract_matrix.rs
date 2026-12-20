@@ -118,7 +118,7 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
             "--n64",image,"--format","json"]))?;
         assert_eq!(report["numeric_admitted"], true, "{report}");
         assert_eq!(report.get("numeric_rejection"), Some(&Value::Null));
-        let site = &row.indirect_sites.as_ref().expect("boot switch")[0];
+        let site = &row.joined().indirect_sites.as_ref().expect("boot switch")[0];
         assert_eq!(site.evidence.boot_memory.is_some(), enabled);
         assert_eq!(site.targets.len(), if enabled { 2 } else { 0 });
     }
@@ -201,9 +201,9 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
 
     let mut changed = row.clone();
     if case.loader != BOOT.loader {
-        changed.caller_ranges.as_mut().expect("observed callers").callers_closed = true;
+        changed.edit_joined().caller_ranges.as_mut().expect("observed callers").callers_closed = true;
     } else {
-        changed.indirect_sites.as_mut().expect("boot switch")[0].evidence.boot_memory = Some(ir_index::BootMemory::Mutable);
+        changed.edit_joined().indirect_sites.as_mut().expect("boot switch")[0].evidence.boot_memory = Some(ir_index::BootMemory::Mutable);
     }
     let altered = std::str::from_utf8(&archive)?.replacen(std::str::from_utf8(&encoded)?, &serde_json::to_string(&changed)?, 1);
     assert!(Index::read(altered.as_bytes()).is_err());
@@ -325,7 +325,7 @@ fn split_elf_pseudo_requires_concrete_data_and_verified_code() -> Result<()> {
         fs::write(elf, bytes)?;
         eval_elf::build_index(elf, index);
         let snapshot = Index::read(fs::read(index)?.as_slice())?;
-        assert!(snapshot.functions.iter().any(|f| f.name == "decrypt" && f.caller_ranges.is_some()));
+        assert!(snapshot.functions.iter().any(|f| f.name == "decrypt" && f.joined().caller_ranges.is_some()));
         let pseudo = cli_output(&["inspect","--elf",elf,"--index",index,"--symbol","first_caller","--root-only","--format","pseudo"]);
         // Only a matched canonical register contract enables indexed
         // preservation and overwrite proofs in compact pseudo output.
@@ -373,14 +373,14 @@ fn hoisted_strong_import_requires_the_static_elf_premise() -> Result<()> {
         eval_elf::build_index(path_text(&elf),path_text(&archive));
         let index = Index::read(fs::read(&archive)?.as_slice())?;
         let row = index.functions.iter().find(|f| f.name == "first_caller").expect("caller");
-        let site = row.indirect_sites.iter().flatten().find(|s| s.source == Some(Pc(0,0x401009))).expect("second call");
+        let site = row.joined().indirect_sites.iter().flatten().find(|s| s.source == Some(Pc(0,0x401009))).expect("second call");
         if binding == 0x12 && slot == 0x500 {
             let import = index.objects.iter().find(|o| o.name == "f").expect("bound strong import");
             assert_eq!(site.targets,[Pc(0,import.base)]);
             assert_eq!(site.completeness,Completeness::Corroborated);
             assert_eq!(site.reason,Some(IndirectReason::StaticOnlyElfReads));
             assert!(site.evidence.conditions.open_call_preservation);
-            assert!(row.indirect_sites.iter().flatten().all(|s| s.completeness != Completeness::Exhaustive));
+            assert!(row.joined().indirect_sites.iter().flatten().all(|s| s.completeness != Completeness::Exhaustive));
             let pseudo = cli_output(&["inspect","--elf",path_text(&elf),"--index",path_text(&archive),
                 "--symbol","first_caller","--root-only","--format","pseudo"]);
             assert!(pseudo.lines().any(|line| line.contains("corroborated ->") && line.contains("[preserve]")
@@ -411,10 +411,10 @@ fn split_elf_numeric_contract() -> Result<()> {
     let admission = index.header.semantic_contract.admission;
     assert!(admission.eval_readonly_sha256.is_some() && admission.readonly_sha256 != admission.eval_readonly_sha256);
     let row = |name| index.functions.iter().find(|f| f.name == name).expect("reader");
-    assert_eq!(row("inline_decode").return_range.as_ref().expect("verified RELATIVE").registers[0].unsigned, (0x1234,0x1234));
+    assert_eq!(row("inline_decode").transfers().return_range.as_ref().expect("verified RELATIVE").registers[0].unsigned, (0x1234,0x1234));
     for name in ["opaque","mutate_initial","undefined_branch","backward_stop"] {
         let reader = row(name);
-        assert!(reader.failure.is_none() && reader.return_range.is_none(), "{name}: {reader:?}");
+        assert!(reader.failure().is_none() && reader.transfers().return_range.is_none(), "{name}: {reader:?}");
     }
     WorkspaceSession::write_query_cache(source, cache)?;
     let mut mcp = Client::start(&["--index",source,"--cache",cache,"--elf",elf]);
@@ -451,12 +451,12 @@ fn split_elf_numeric_contract() -> Result<()> {
     eval_elf::build_index(elf, source);
     let joined = Index::read(fs::read(source)?.as_slice())?;
     let decrypt = joined.functions.iter().find(|f| f.name == "decrypt").expect("callee");
-    let rsi = decrypt.caller_arguments.iter().find(|a| a.register == 6).expect("observed RSI");
+    let rsi = decrypt.joined().caller_arguments.iter().find(|a| a.register == 6).expect("observed RSI");
     assert_eq!(rsi.sites, 3);
     assert!(rsi.value.is_none(), "{rsi:?}");
-    assert!(decrypt.caller_ranges.as_ref().is_none_or(|r| r.registers.iter().all(|f| f.register != 6)));
+    assert!(decrypt.joined().caller_ranges.as_ref().is_none_or(|r| r.registers.iter().all(|f| f.register != 6)));
     let caller = joined.functions.iter().find(|f| f.name == "first_caller").expect("direct caller");
-    assert!(caller.calls[0].args.is_empty());
+    assert!(caller.joined().calls[0].args.is_empty());
     let mut client = Client::start(&["--elf",elf,"--index",source]);
     client.initialize("2025-11-25");
     for name in ["first_caller", "caller_unavailable"] {
@@ -509,7 +509,7 @@ fn linked_elf_returns_do_not_freeze_synthetic_got_inequality() -> Result<()> {
     let placement = ir_analysis::effects::Placement { start, end, window:0x800000 };
     for (name, verified) in [("opaque",false), ("inline_decode",true)] {
         let row = index.functions.iter().find(|f| f.name == name).expect("leaf");
-        assert_eq!(row.return_range.is_some(), verified);
+        assert_eq!(row.transfers().return_range.is_some(), verified);
         let wire = exports.symbols.iter().find(|s| s.entry == Some(row.entry)).expect("export").summary.as_ref().expect("summary");
         let (effects, scheme) = wire.import_with_source(&[placement], Some(&index.header.semantic_contract.sha1))?;
         assert_eq!(effects.unknown_call, !verified);
@@ -533,25 +533,25 @@ fn pe_imports_are_only_open_call_targets_not_numeric_values() -> Result<()> {
     let row = |name| index.functions.iter().find(|f| f.name == name).expect("export");
     for name in ["read_slot","data_call","jump_slot","test_slot","store_slot"] {
         let f = row(name);
-        assert!(f.failure.is_none() && f.static_only_reads() && f.return_range.is_none(), "{name}: {f:?}");
-        assert!(f.out_writes.is_empty() && f.calls.iter().all(|edge| edge.args.is_empty()), "{name}: {f:?}");
+        assert!(f.failure().is_none() && f.authority().is_restricted() && f.transfers().return_range.is_none(), "{name}: {f:?}");
+        assert!(f.out_writes().is_empty() && f.joined().calls.iter().all(|edge| edge.args.is_empty()), "{name}: {f:?}");
         let symbol = index.exports.as_ref().expect("exports").symbols.iter()
             .find(|s| s.entry == Some(f.entry)).expect("exported function");
         assert!(symbol.summary.as_ref().expect("binding").is_dispatch_only(&arch_common::abi::WIN64));
     }
-    assert!(row("receive").caller_ranges.is_none());
+    assert!(row("receive").joined().caller_ranges.is_none());
     let caller = row("opaque_call");
-    assert!(!caller.static_only_reads() && caller.effects.unknown_call && caller.return_range.is_none());
-    let pair = row("pair").caller_ranges.as_ref().expect("independent assignment after opaque transfer");
+    assert!(!caller.authority().is_restricted() && caller.machine().effects.unknown_call && caller.transfers().return_range.is_none());
+    let pair = row("pair").joined().caller_ranges.as_ref().expect("independent assignment after opaque transfer");
     assert_eq!(pair.registers.iter().map(|r| (r.register, r.unsigned)).collect::<Vec<_>>(), [(2,(11,11))]);
-    for name in ["open_call","plain_call","stub_call"] { assert!(!row(name).static_only_reads(), "{name}"); }
-    let ranges = row("scalar").caller_ranges.as_ref().expect("observed integers");
+    for name in ["open_call","plain_call","stub_call"] { assert!(!row(name).authority().is_restricted(), "{name}"); }
+    let ranges = row("scalar").joined().caller_ranges.as_ref().expect("observed integers");
     assert_eq!(ranges.sites, 3);
     assert_eq!(ranges.registers.iter().find(|r| r.register == 1).expect("first argument").unsigned, (6,8));
     let binding = index.objects.iter().find(|o| o.provenance == Some(ir_index::ObjectProvenance::PeImport))
         .expect("eager import").base;
     for f in &index.functions {
-        for fact in f.caller_ranges.iter().flat_map(|r| &r.registers).chain(f.return_range.iter().flat_map(|r| &r.registers)) {
+        for fact in f.joined().caller_ranges.iter().flat_map(|r| &r.registers).chain(f.transfers().return_range.iter().flat_map(|r| &r.registers)) {
             assert!(![fact.unsigned.0, fact.unsigned.1].contains(&binding), "{}", f.name);
         }
     }

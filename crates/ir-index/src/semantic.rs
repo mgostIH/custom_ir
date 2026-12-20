@@ -49,7 +49,7 @@ pub type Capability = Result<(), AdmissionRejection>;
 /// Only a matched analysis contract and concrete loader evidence can grant
 /// authority to consume numeric premises. This is not a readonly-memory grant.
 #[derive(Clone, Copy)]
-pub struct AdmittedNumeric<'a>(&'a [crate::FunctionSummary]);
+pub struct AdmittedNumeric<'a>(&'a [crate::PublishedSummary]);
 
 #[derive(Clone, Copy)]
 pub enum NumericAdmission<'a> {
@@ -93,16 +93,16 @@ impl<'a> NumericAdmission<'a> {
 impl AdmittedNumeric<'_> {
     // Row identity, not PC or structural equality: two indexes can have the
     // same entries and different premises. Borrowing keeps the slice stable.
-    fn contains(self, row: &crate::FunctionSummary) -> bool {
+    fn contains(self, row: &crate::PublishedSummary) -> bool {
         self.0.as_ptr_range().contains(&std::ptr::from_ref(row))
     }
 
-    pub fn callers(self, row: &crate::FunctionSummary) -> Option<&crate::CallerRanges> {
-        self.contains(row).then_some(row).and_then(|f| f.caller_ranges.as_ref())
+    pub fn callers(self, row: &crate::PublishedSummary) -> Option<&crate::CallerRanges> {
+        self.contains(row).then_some(row).and_then(|f| f.joined().caller_ranges.as_ref())
     }
 
-    pub fn returns(self, row: &crate::FunctionSummary) -> Option<&crate::ReturnRange> {
-        self.contains(row).then_some(row).and_then(|f| f.return_range.as_ref())
+    pub fn returns(self, row: &crate::PublishedSummary) -> Option<&crate::ReturnRange> {
+        self.contains(row).then_some(row).and_then(|f| f.transfers().return_range.as_ref())
     }
 }
 
@@ -183,10 +183,10 @@ impl AdmissionCapabilities<'_> {
     /// Positive host evidence survives an incompatible analysis contract for
     /// unconditional callbacks; policy-dependent `arch_host_observer` requires
     /// matching fault/frame assumptions. A locally substituted body supersedes it.
-    pub fn observer(row: &crate::FunctionSummary, link_mode: Option<bool>, replaced: bool, matching_policy: bool) -> Capability {
+    pub fn observer(row: &crate::PublishedSummary, link_mode: Option<bool>, replaced: bool, matching_policy: bool) -> Capability {
         if replaced { return Err(AdmissionRejection::Replaced); }
-        let e = &row.effects;
-        let mode = row.effects_mode.filter(|mode| Some(mode.bit) == link_mode);
+        let e = &row.machine().effects;
+        let mode = row.local().effects_mode.filter(|mode| Some(mode.bit) == link_mode);
         (e.barrier || e.device_read || e.device_write || e.trap_resumes
             || matching_policy && mode.map_or(e.arch_host_observer, |mode| mode.arch_host_observer))
             .then_some(()).ok_or(AdmissionRejection::NoObserver)
@@ -590,9 +590,12 @@ fn admission_separates_numeric_and_register_authority_from_observation() {
     index.header.semantic_contract = contract.clone();
     assert_eq!(numeric(&index).rejection(), Some(NumericRejection::MissingConcreteEvidence));
     index.header.semantic_contract.admission.code_sha256 = Some([7; 32]);
-    index.functions.push(crate::FunctionSummary {
-        caller_ranges: Some(crate::CallerRanges { sites: 1, callers_closed: false, registers: vec![] }),
-        return_range: Some(crate::ReturnRange { registers: vec![], link_mode: None }), ..Default::default() });
+    index.functions.push({
+        let mut fixture = crate::PublishedSummary::fixture();
+        fixture.edit_joined().caller_ranges = Some(crate::CallerRanges { sites: 1, callers_closed: false, registers: vec![] });
+        fixture.edit_transfers().return_range = Some(crate::ReturnRange { registers: vec![], link_mode: None });
+        fixture
+    });
     let foreign = index.functions.clone();
     let token = numeric(&index).token().expect("verified code");
     assert!(token.callers(&index.functions[0]).is_some() && token.returns(&index.functions[0]).is_some());
@@ -602,12 +605,12 @@ fn admission_separates_numeric_and_register_authority_from_observation() {
     assert_eq!(AdmissionCapabilities(&index.header.semantic_contract).register_transfer(live()), Err(AdmissionRejection::View));
     index.header.semantic_contract.assumptions.private_stack_values = true;
     assert_eq!(numeric(&index).rejection(), Some(NumericRejection::Contract(AdmissionRejection::PrivateValues)));
-    let mut row = crate::FunctionSummary::default();
-    row.effects.device_read = true;
+    let mut row = crate::PublishedSummary::fixture();
+    row.edit_machine().effects.device_read = true;
     assert_eq!(AdmissionCapabilities::observer(&row, None, false, false), Ok(()));
     assert_eq!(AdmissionCapabilities::observer(&row, None, true, true), Err(AdmissionRejection::Replaced));
-    let mut policy_row = crate::FunctionSummary::default();
-    policy_row.effects.arch_host_observer = true;
+    let mut policy_row = crate::PublishedSummary::fixture();
+    policy_row.edit_machine().effects.arch_host_observer = true;
     assert_eq!(AdmissionCapabilities::observer(&policy_row, None, false, false), Err(AdmissionRejection::NoObserver));
     assert_eq!(AdmissionCapabilities::observer(&policy_row, None, false, true), Ok(()));
 }

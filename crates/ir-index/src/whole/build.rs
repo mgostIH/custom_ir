@@ -15,7 +15,7 @@ pub(super) fn build_once(
     mut products: Option<&mut Products>,
     overlay: Option<&mut codeptr::flow::preservation::Pass<'_>>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<FunctionSummary>, RunProfile), String> {
+) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
     let BuildOptions { frame_contract, private_stack_values, sample_memory, declared, declared_allocators,
         linked, linked_sources, linked_tables, numeric_readonly, pe_loader, initial_data, guard_dispatch, all_image_roots,
         unrestricted_catalog, data_ranges, object_bases, exports, reusable, reuse, replay_input, jobs, discover, .. } = options;
@@ -116,7 +116,7 @@ pub(super) fn build_once(
     // in place of the trampoline's transfer (see `effects::Transfers::trampolines`).
     let mut through: Vec<Vec<(BlockId, Vec<Address>)>> = vec![Vec::new(); addresses.len()];
     for (i, item) in catalog.iter_mut().enumerate() {
-        if item.wire.failure.is_some() || !item.direct.iter().any(|(_, a)| trampolines.contains_key(a)) { continue; }
+        if item.analysis.failure.is_some() || !item.direct.iter().any(|(_, a)| trampolines.contains_key(a)) { continue; }
         let a = addresses[i];
         let start = Instant::now();
         // As in planning: a body the cache cannot give is rediscovered, so
@@ -225,13 +225,13 @@ pub(super) fn build_once(
     if directory.has_static_only() {
         for (i, members) in directory.components().iter().enumerate() {
             if !directory.is_numeric_safe(directory.component_id(i)) {
-                let marker = if pe_loader.is_some() { crate::BOUND_DISPATCH_READS } else { crate::STATIC_ONLY_READS };
-                for &i in members { catalog[i].wire.diagnostics.push(marker.into()); }
+                let authority = if pe_loader.is_some() { ReadAuthority::BoundDispatchOnly } else { ReadAuthority::UnboundStaticOnly };
+                for &i in members { catalog[i].analysis.authority = authority; }
             } else if pe_loader.is_some() {
                 for &i in members {
                     if edges[i].iter().any(|&j| !directory.is_numeric_safe(directory.component_of(j).expect("callee has a component")))
-                        && (catalog[i].wire.failure.is_none() || failed_boundary(&catalog[i])) {
-                        catalog[i].wire.diagnostics.push(crate::OPAQUE_STATIC_CALLS.into());
+                        && (catalog[i].analysis.failure.is_none() || failed_boundary(&catalog[i])) {
+                        catalog[i].analysis.authority = ReadAuthority::OpaqueStaticCalls;
                     }
                 }
             }
@@ -316,7 +316,7 @@ pub(super) fn build_once(
             }
         }
     }
-    let (mut rows, profile) = publication::finalize(catalog, indices, &caller_use, &caller_arguments, &shared, profile);
+    let (mut rows, profile) = publication::publish(catalog, indices, &caller_use, &caller_arguments, &shared, profile)?;
     crate::numeric::join(&mut rows, abi, entries, exports, complete, (numeric_image.unwrap_or(&immutable), initial_data), exposed);
     Ok((rows, profile))
 }

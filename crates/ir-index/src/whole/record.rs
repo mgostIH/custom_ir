@@ -12,7 +12,7 @@ use ir_core::{
 
 use ir_analysis::{AccessKind, Analysis, Node, StridedAccess, effects::{CauseSites, Effects, GroundedAccess, Link, MemoryRegion, Place, RegionBase, RegionEffects, RelativePlaces, SlotBase, Truncation, UnknownCause}, value::AbsVal, layout::{FieldGroup, Layout, LayoutField, ScalarKind, ShapeId}, stride::{AddressArithmetic, IndexKind}};
 use ir_analysis::globals::Accesses;
-use crate::{Access, AccessIndexKind, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, FunctionSummary, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, PortScalar, PortTransferUse, PortType, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, Shape, ShapeField, ShapeFieldGroup, ShapeRef, ShapeRegion, VIA_CALL_TRUNCATED};
+use crate::{Access, AccessIndexKind, ArgumentOrigin, CallerArgument, DelegatedAccess, EffectFlags, summary::{Analysis as RowAnalysis, FunctionIdentity, LocalFacts, Transfers, RetainedMachineEvidence, ComponentNotes}, LinkModeEffects, MAX_ARGUMENT_CONSTANTS, MAX_ARGUMENT_ORIGINS, MAX_RETURN_PLACES, OriginKind, PlaceCell, PlaceRoot, PortScalar, PortTransferUse, PortType, RegisterFact, RegularAccess, ReturnOrigin, ReturnPlace, ReturnRemainder, Shape, ShapeField, ShapeFieldGroup, ShapeRef, ShapeRegion, VIA_CALL_TRUNCATED};
 use ir_analysis::Pc;
 
 fn pop_bx(abi: &Abi<'_>, inst: &ir_core::provenance::SourceInst, sites: &Provenance) -> bool {
@@ -301,7 +301,7 @@ fn record_globals(
     analysis: &Analysis,
     layout: &Layout<'_>,
     region: &RegionEffects,
-    records: &mut BTreeMap<Address, FunctionSummary>,
+    records: &mut BTreeMap<Address, RowAnalysis>,
 ) {
     let globals = &region.globals;
     // This observes the local L1 sites, not the transitive regions in Effects. A
@@ -314,7 +314,7 @@ fn record_globals(
         if access.source.is_none() { access.local_guard_upper = None; }
         access.guarded = region.effects[&owner].guarded_sites.contains(&site);
         access.type_hint = payload_hint(fs, analysis, layout, owner, site);
-        records.get_mut(&owner).expect("witness in analyzed function").accesses.push(access);
+        records.get_mut(&owner).expect("witness in analyzed function").local.accesses.push(access);
     };
     for cluster in &globals.clusters {
         for (&(address, width), field) in &cluster.direct {
@@ -388,17 +388,17 @@ fn record_globals(
     for &owner in fs.keys() {
         let effects = &region.effects[&owner];
         let row = records.get_mut(&owner).expect("summary of every analyzed function");
-        row.unlisted = effects.relative_places;
+        row.local.unlisted = effects.relative_places;
         for placed in effects.placed_accesses.iter().filter(|placed| !recorded.contains(&(owner, placed.site))) {
             for place in &placed.regions {
                 match region_geometry(place, None, placed.width, placed.write) {
-                    Some(access) => row.accesses.push(Access {
+                    Some(access) => row.local.accesses.push(Access {
                         source: source(sources, owner, placed.site), places: placed.places,
                         site: match placed.site { Site::Inst(b, i) => Some((b.0, i as u32)), Site::Term(_) => None },
                         guarded: effects.guarded_sites.contains(&placed.site),
                         type_hint: payload_hint(fs, analysis, layout, owner, placed.site), ..access
                     }),
-                    None => RelativePlaces::add(&mut row.unlisted.other, placed.write),
+                    None => RelativePlaces::add(&mut row.local.unlisted.other, placed.write),
                 }
             }
         }
@@ -650,8 +650,8 @@ pub(super) fn summarize(
     analysis: &Analysis,
     region: &RegionEffects,
     abi: &Abi<'_>,
-    numeric_safe: bool,
-) -> Result<BTreeMap<Address, FunctionSummary>, String> {
+    authority: impl Fn(Address) -> crate::ReadAuthority,
+) -> Result<BTreeMap<Address, RowAnalysis>, String> {
     let pointer = abi.pointer_width;
     let mut roots = Vec::new();
     let (layout, layout_budget) = if analysis.types.is_empty() {
@@ -674,6 +674,7 @@ pub(super) fn summarize(
     let mut records = BTreeMap::new();
     let no_witnesses = BTreeSet::new();
     for (&entry, f) in fs {
+        let authority = authority(entry);
         let sig = &analysis.signatures[&entry];
         let frame = &analysis.frames[&entry];
         let local = &region.effects[&entry];
@@ -700,7 +701,7 @@ pub(super) fn summarize(
                 was already incomplete (its own walk budget or the per-summary export cap); recorded witnesses are a subset")),
             None => {}
         }
-        let returned = analysis.return_values.get(&entry);
+        let returned = analysis.return_values.get(&entry).filter(|_| !authority.is_restricted());
         // With an unmodeled instruction in the body or below it, the frame's
         // restorations rest on a stack pointer nothing proves kept.
         let unmodeled = analysis.unmodeled.contains(&entry);
@@ -736,7 +737,8 @@ pub(super) fn summarize(
             diagnostics.push(format!("{VIA_CALL_TRUNCATED}: omitted {} delegated witnesses whose coordinate has no index form \
                 (a word sum without a single field displacement)", selected - delegated_accesses.len()));
         }
-        let delegation_truncated = !diagnostics.is_empty();
+        let delegation_truncated = region.delegation_truncated.contains_key(&entry) || exported != 0
+            || omitted != 0 || delegated_accesses.len() != selected;
         if let Some(sites) = sources.get(&entry) {
             for (n, body) in f.blocks.iter().enumerate() {
                 let block = BlockId(n as u32);
@@ -776,7 +778,7 @@ pub(super) fn summarize(
             .collect();
         regular_accesses.sort_unstable();
         regular_accesses.dedup();
-        let effects_mode = local.link_mode_coverage().map(|(bit, (unresolved_indirect, unknown_read, unknown_write))| {
+        let effects_mode = local.link_mode_coverage().filter(|_| !authority.is_opaque()).map(|(bit, (unresolved_indirect, unknown_read, unknown_write))| {
             LinkModeEffects { bit, unresolved_indirect, unknown_read, unknown_write,
                 host_observer: local.host_observer_for(Some(bit)),
                 arch_host_observer: local.arch_host_observer_for(Some(bit)) }
@@ -787,94 +789,107 @@ pub(super) fn summarize(
         let (param_fields, param_fields_truncated) = fields::collect(f, region, entry, abi, &inputs,
             |site| payload_hint(fs, analysis, &layout, entry, site));
         let shapes = schemas.finish();
-        records.insert(entry, FunctionSummary {
-            entry: entry.into(),
-            blocks: count(f.blocks.len()),
-            ops: count(f.blocks.iter().map(|b| b.insts.len()).sum()),
-            arithmetic_candidate: f.blocks.iter().any(|b| {
-                use ir_core::ast::Binary;
-                matches!(b.term, Term::BranchIf { .. }) || b.insts.iter().any(|inst|
-                    matches!(inst.op, Op::Binary(Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem)))
-            }),
-            param_fields, param_fields_truncated,
-            inputs,
-            direct_inputs: local.direct_inputs.iter().map(|r| r.0).collect(),
-            direct_inputs_incomplete: local.direct_inputs_incomplete,
-            outputs: sig.outputs.keys().map(|r| r.0).collect(),
-            input_types,
-            output_types,
-            preserved: local.preserved_registers.iter().filter(|_| !unmodeled).map(|r| r.0).collect(),
-            must_write_regs: local.must_write_regs.iter().map(|r| r.0).collect(),
-            machine_returns: count(frame.machine_returns.len()),
-            machine_return_sites,
-            shapes,
-            delegation_truncated,
-            partial_types: layout_budget.is_some(),
-            diagnostics,
-            delegated_accesses,
-            returns: returned.map_or_else(Vec::new, |values| {
-                values.iter().filter_map(|(reg, value)| RegisterFact::new(reg.0, value)).collect()
-            }),
-            returns_mode: returned.filter(|values| values.iter().len() != 0).and_then(|values| values.mode()),
-            return_remainders: returned.map_or_else(Vec::new, |values| {
-                values.remainder_claims().map(ReturnRemainder::from).collect()
-            }),
-            remainder_uses: if unmodeled { Vec::new() } else {
-                analysis.ranges[&entry].remainder_uses().iter().filter_map(|site| {
-                    Some(crate::RemainderUse {
-                        block: site.block.0,
-                        callee: ir_analysis::extract::destination(&f.blocks[site.block.0 as usize].term)?.into(),
-                        divisor_value: site.divisor_value.map(|id| id.0),
-                        claim: site.claim.clone(),
-                    })
-                }).collect()
+        records.insert(entry, RowAnalysis {
+            identity: FunctionIdentity {
+                entry: entry.into(),
+                blocks: count(f.blocks.len()),
+                ops: count(f.blocks.iter().map(|b| b.insts.len()).sum()),
+                ..Default::default()
             },
-            return_origins: local.return_origins.iter().filter_map(|(reg, places)| {
-                let mut places = places.iter().map(|place| return_place(place, pointer)).collect::<Option<Vec<_>>>()?;
-                // Constants alone are values (often flags or counts), which `returns` describes.
-                if places.iter().all(|place| place.root == PlaceRoot::Constant && place.stride == 0) {
-                    return None;
-                }
-                places.sort_unstable();
-                places.dedup();
-                (places.len() <= MAX_RETURN_PLACES).then_some(ReturnOrigin { register: reg.0, places })
-            }).collect(),
-            regular_accesses,
-            out_writes: if numeric_safe && effects_mode.is_none_or(|mode| !mode.unresolved_indirect && !mode.unknown_write) {
+            machine: RetainedMachineEvidence {
+                declared: local.declared,
+                effects: EffectFlags {
+                    unresolved_indirect: local.unresolved_indirect,
+                    unknown_call: authority.is_opaque() || local.unknown_call,
+                    unknown_read: authority.is_opaque() || local.unknown_memory_read,
+                    unknown_write: authority.is_opaque() || local.unknown_memory_write,
+                    device_read: local.device_read,
+                    device_write: local.device_write,
+                    barrier: local.barrier,
+                    trap: local.trap,
+                    trap_resumes: local.trap_resumes,
+                    host_observer: authority.is_opaque() || local.host_observer_for(None),
+                    arch_host_observer: local.arch_host_observer_for(None),
+                    read_input: local.read_input,
+                    guarded: local.guarded,
+                    range_specialized: local.range_specialized,
+                },
+                ..Default::default()
+            },
+            local: LocalFacts {
+                arithmetic_candidate: f.blocks.iter().any(|b| {
+                    use ir_core::ast::Binary;
+                    matches!(b.term, Term::BranchIf { .. }) || b.insts.iter().any(|inst|
+                        matches!(inst.op, Op::Binary(Binary::UDiv | Binary::SDiv | Binary::URem | Binary::SRem)))
+                }),
+                param_fields,
+                param_fields_truncated,
+                inputs,
+                direct_inputs: local.direct_inputs.iter().map(|r| r.0).collect(),
+                direct_inputs_incomplete: local.direct_inputs_incomplete,
+                outputs: sig.outputs.keys().map(|r| r.0).collect(),
+                input_types,
+                output_types,
+                machine_returns: count(frame.machine_returns.len()),
+                machine_return_sites,
+                shapes,
+                partial_types: layout_budget.is_some(),
+                delegated_accesses,
+                regular_accesses,
+                linked_initializers: local.linked_initializers.clone(),
+                proved_receipt: local.proved_receipt,
+                linked_library: local.linked,
+                unmodeled,
+                unmodeled_here: unmodeled && holds_unmodeled(f),
+                mxcsr_guard_sites: f.blocks.iter().filter(|block| block.term == Term::TrapExit(TrapReason::FpControlState)).count() as u32,
+                unknown_causes: local.unknown_causes,
+                unknown_sites: cause_sites(sources, entry, &local.cause_sites),
+                effects_mode,
+                ..Default::default()
+            },
+            transfers: Transfers {
+                preserved: local.preserved_registers.iter().filter(|_| !unmodeled && !authority.is_restricted()).map(|r| r.0).collect(),
+                must_write_regs: local.must_write_regs.iter().filter(|_| !authority.is_restricted()).map(|r| r.0).collect(),
+                returns: returned.map_or_else(Vec::new, |values| {
+                    values.iter().filter_map(|(reg, value)| RegisterFact::new(reg.0, value)).collect()
+                }),
+                returns_mode: returned.filter(|values| values.iter().len() != 0).and_then(|values| values.mode()),
+                return_remainders: returned.map_or_else(Vec::new, |values| {
+                    values.remainder_claims().map(ReturnRemainder::from).collect()
+                }),
+                remainder_uses: if unmodeled || authority.is_restricted() { Vec::new() } else {
+                    analysis.ranges[&entry].remainder_uses().iter().filter_map(|site| {
+                        Some(crate::RemainderUse {
+                            block: site.block.0,
+                            callee: ir_analysis::extract::destination(&f.blocks[site.block.0 as usize].term)?.into(),
+                            divisor_value: site.divisor_value.map(|id| id.0),
+                            claim: site.claim.clone(),
+                        })
+                    }).collect()
+                },
+                return_origins: local.return_origins.iter().filter(|_| !authority.is_restricted()).filter_map(|(reg, places)| {
+                    let mut places = places.iter().map(|place| return_place(place, pointer)).collect::<Option<Vec<_>>>()?;
+                    // Constants alone are values (often flags or counts), which `returns` describes.
+                    if places.iter().all(|place| place.root == PlaceRoot::Constant && place.stride == 0) {
+                        return None;
+                    }
+                    places.sort_unstable();
+                    places.dedup();
+                    (places.len() <= MAX_RETURN_PLACES).then_some(ReturnOrigin { register: reg.0, places })
+                }).collect(),
+                ..Default::default()
+            },
+            out_writes: if authority == crate::ReadAuthority::Numeric && effects_mode.is_none_or(|mode| !mode.unresolved_indirect && !mode.unknown_write) {
                 local.out_writes.iter().filter_map(|field| crate::OutWrite::from_analysis(field, pointer)).collect()
             } else { Vec::new() },
-            linked_initializers: local.linked_initializers.clone(),
-            declared: local.declared,
-            proved_receipt: local.proved_receipt,
-            linked_library: local.linked,
-            unmodeled,
-            unmodeled_here: unmodeled && holds_unmodeled(f),
-            mxcsr_guard_sites: f.blocks.iter().filter(|block| block.term == Term::TrapExit(TrapReason::FpControlState)).count() as u32,
-            unknown_causes: local.unknown_causes,
-            unknown_sites: cause_sites(sources, entry, &local.cause_sites),
-            effects_mode,
-            effects: EffectFlags {
-                unresolved_indirect: local.unresolved_indirect,
-                unknown_call: local.unknown_call,
-                unknown_read: local.unknown_memory_read,
-                unknown_write: local.unknown_memory_write,
-                device_read: local.device_read,
-                device_write: local.device_write,
-                barrier: local.barrier,
-                trap: local.trap,
-                trap_resumes: local.trap_resumes,
-                host_observer: local.host_observer_for(None),
-                arch_host_observer: local.arch_host_observer_for(None),
-                read_input: local.read_input,
-                guarded: local.guarded,
-                range_specialized: local.range_specialized,
-            },
-            ..FunctionSummary::default()
+            notes: ComponentNotes(diagnostics),
+            delegation_truncated,
+            sites: Default::default(),
         });
     }
     record_globals(fs, sources, analysis, &layout, region, &mut records);
     for (&entry, row) in &mut records {
-        crate::field_deps::collect(row, &fs[&entry], &analysis.ranges[&entry]);
+        crate::field_deps::collect(&mut row.local, &fs[&entry], &analysis.ranges[&entry]);
     }
     Ok(records)
 }

@@ -30,24 +30,24 @@ pub(super) fn candidate(body: &Body) -> Option<At> {
     }).or_else(|| body.direct_tails.first().copied().map(At::end))
 }
 
-pub(super) fn helper_body(item: &CatalogEntry) -> Result<&Body, FactoryRejection> {
-    let row = &item.wire;
+pub(super) fn helper_body(item: &JoinedEntry) -> Result<&Body, FactoryRejection> {
+    let row = &item.analysis;
     let body = item.flow.as_ref().ok_or(FactoryRejection::Body(item.flow_rejection))?;
-    if row.failure.is_some() { Err(FactoryRejection::LoadFailure) }
-    else if row.unmodeled_here { Err(FactoryRejection::LoadUnmodeled) }
-    else if row.effects.host_observer { Err(FactoryRejection::LoadHostObserver) }
-    else if row.direct_inputs_incomplete { Err(FactoryRejection::InputsIncomplete) }
-    else if row.effects_mode.is_some() || row.returns_mode.is_some() { Err(FactoryRejection::ModeDependent) }
-    else if row.proved_receipt { Err(FactoryRejection::ProvedReceipt) }
-    else if row.declared_here { Err(FactoryRejection::DeclaredBody) }
+    if row.failure().is_some() { Err(FactoryRejection::LoadFailure) }
+    else if row.local().unmodeled_here { Err(FactoryRejection::LoadUnmodeled) }
+    else if row.machine().effects.host_observer { Err(FactoryRejection::LoadHostObserver) }
+    else if row.local().direct_inputs_incomplete { Err(FactoryRejection::InputsIncomplete) }
+    else if row.local().effects_mode.is_some() || row.transfers().returns_mode.is_some() { Err(FactoryRejection::ModeDependent) }
+    else if row.local().proved_receipt { Err(FactoryRejection::ProvedReceipt) }
+    else if row.joined().declared_here { Err(FactoryRejection::DeclaredBody) }
     else if body.exits.is_empty() { Err(FactoryRejection::NoExit) }
     else if body.blocks.len() > 512 { Err(FactoryRejection::Body(FlowRejection::BlocksLimit)) }
     else { Ok(body) }
 }
 
-fn observer(line: &mut String, item: &CatalogEntry, catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>) {
-    let row = &item.wire;
-    if let Some(site) = row.unknown_sites.read.iter().chain(&row.unknown_sites.write)
+fn observer(line: &mut String, item: &JoinedEntry, catalog: &[JoinedEntry], indices: &BTreeMap<Address, usize>) {
+    let row = &item.analysis;
+    if let Some(site) = row.local().unknown_sites.read.iter().chain(&row.local().unknown_sites.write)
         .filter(|s| matches!(s.cause, crate::UnknownCause::UnknownCall | crate::UnknownCause::UnresolvedTransfer | crate::UnknownCause::UnmodeledInstruction))
         .min_by_key(|s| (s.block, s.op, s.cause)) {
         let _ = write!(line, " observer={} bb{}", site.cause.as_str(), site.block);
@@ -57,19 +57,19 @@ fn observer(line: &mut String, item: &CatalogEntry, catalog: &[CatalogEntry], in
         }
         return;
     }
-    if let Some(&(block, target)) = item.direct.iter().find(|(_, a)| indices.get(a).is_some_and(|&i| catalog[i].wire.effects.host_observer)) {
+    if let Some(&(block, target)) = item.direct.iter().find(|(_, a)| indices.get(a).is_some_and(|&i| catalog[i].analysis.machine().effects.host_observer)) {
         let _ = write!(line, " observer=callee bb{} target={:#x}", block.0, target.pc);
         return;
     }
-    let flags = &row.effects;
-    let cause = if row.unmodeled { "unmodeled" } else if flags.unresolved_indirect { "unresolved_transfer" }
+    let flags = &row.machine().effects;
+    let cause = if row.local().unmodeled { "unmodeled" } else if flags.unresolved_indirect { "unresolved_transfer" }
         else if flags.unknown_call { "unknown_call" } else if flags.barrier { "barrier" }
         else if flags.device_read || flags.device_write { "device_access" } else if flags.trap { "trap" }
         else if flags.arch_host_observer { "architectural" } else { "opaque_effect" };
     let _ = write!(line, " observer={cause}");
 }
 
-pub(super) fn describe(lane: &str, reject: Rejection, catalog: &[CatalogEntry], indices: &BTreeMap<Address, usize>) -> String {
+pub(super) fn describe(lane: &str, reject: Rejection, catalog: &[JoinedEntry], indices: &BTreeMap<Address, usize>) -> String {
     let Rejection { owner, at, reason, callee } = reject;
     let mut line = format!("{lane} {reason} owner={:#x} bb{}", owner.pc, at.block.0);
     if at.index != usize::MAX { let _ = write!(line, ":{}", at.index); }

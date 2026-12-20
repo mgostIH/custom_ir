@@ -36,7 +36,7 @@ use ir_core::{
 };
 use ir_eval::{Executable, Exit, Machine, Step, trace::Request};
 use ir_fuzz::Rng;
-use ir_index::{ArgumentOrigin, FunctionSummary, Header, Index, OriginKind, PlaceRoot, RegisterFact, ReturnPlace, whole};
+use ir_index::{ArgumentOrigin, PublishedSummary, Header, Index, OriginKind, PlaceRoot, RegisterFact, ReturnPlace, whole};
 
 use super::{DEEP_SEED, EVAL_FUEL, Effect, Entry, Host, Load, Tally, covers, covers_bytes, env_number};
 
@@ -207,7 +207,7 @@ impl Probe {
     /// of these places. Crossing the acyclic depth cap must lose the place.
     fn audit(self, target: &Target, published: &Published) -> Result<&'static str, String> {
         let leaf = &published[&at(PROBE_LEAF)];
-        let origins = leaf.return_origins.iter().filter(|origin| origin.register == target.result);
+        let origins = leaf.transfers().return_origins.iter().filter(|origin| origin.register == target.result);
         let mut places = origins.flat_map(|origin| &origin.places);
         let local = &published.effects[&at(PROBE_LEAF)];
         let caller = &published.effects[&at(PROBE_CALLER)];
@@ -216,7 +216,7 @@ impl Probe {
                 && local.unknown_causes.write.contains(effects::UnknownCause::LoadDepthLimit)
             {
                 Ok("over-depth chain stayed unknown")
-            } else { Err(format!("an over-depth chain retained a place or had the wrong cause: {self:?}; {:?}; {local:?}; {caller:?}", leaf.return_origins)) };
+            } else { Err(format!("an over-depth chain retained a place or had the wrong cause: {self:?}; {:?}; {local:?}; {caller:?}", leaf.transfers().return_origins)) };
         }
         let expected = |region: &MemoryRegion| {
             if region.width != Width::B8 { return false; }
@@ -233,7 +233,7 @@ impl Probe {
             || !local.memory_writes.iter().any(expected) || !caller.memory_reads.iter().any(expected)
             || local.unknown_memory_write || caller.unknown_memory_read
         {
-            return Err(format!("missing probe place: {self:?}; {:?}; {local:?}; {caller:?}", leaf.return_origins));
+            return Err(format!("missing probe place: {self:?}; {:?}; {local:?}; {caller:?}", leaf.transfers().return_origins));
         }
         Ok(match self {
             Self::Chain { constant: true, .. } => "acyclic chain from a constant cell",
@@ -269,7 +269,7 @@ fn facts(code: &Module, abi: &Abi<'_>) -> Result<Facts, String> {
 /// What the whole-image indexer makes of the module.
 #[derive(Clone)]
 struct Published {
-    rows: BTreeMap<Address, FunctionSummary>,
+    rows: BTreeMap<Address, PublishedSummary>,
     /// The effect summary each row was recorded from.
     effects: BTreeMap<Address, Effects>,
     /// Callee effect summaries built under entry conditions.
@@ -279,9 +279,9 @@ struct Published {
 }
 
 impl std::ops::Index<&Address> for Published {
-    type Output = FunctionSummary;
+    type Output = PublishedSummary;
 
-    fn index(&self, function: &Address) -> &FunctionSummary {
+    fn index(&self, function: &Address) -> &PublishedSummary {
         &self.rows[function]
     }
 }
@@ -289,7 +289,7 @@ impl std::ops::Index<&Address> for Published {
 impl Published {
     /// The row of `function`, or `None` for a linked library's function,
     /// which has none in the host's index.
-    fn row(&self, function: &Address) -> Option<&FunctionSummary> {
+    fn row(&self, function: &Address) -> Option<&PublishedSummary> {
         (!self.linked.contains(function)).then(|| &self[function])
     }
 }
@@ -1096,7 +1096,7 @@ impl Runner<'_> {
                     }
                     self.passed(function, target, &entry, first)?;
                     let sites = self.published.and_then(|rows| rows.row(&function)).into_iter()
-                        .flat_map(|row| &row.remainder_uses).filter(|site| site.block == block.0);
+                        .flat_map(|row| &row.transfers().remainder_uses).filter(|site| site.block == block.0);
                     let mut remainder_checks = Vec::new();
                     for site in sites {
                         if Address::from(site.callee) != target {
@@ -1215,7 +1215,7 @@ impl Runner<'_> {
             if self.facts.analysis.return_values.contains_key(function) {
                 return Err(format!("{function:?} exports return values past an unmodeled instruction"));
             }
-            if self.published.and_then(|published| published.row(function)).is_some_and(|row| !row.unmodeled && row.failure.is_none()) {
+            if self.published.and_then(|published| published.row(function)).is_some_and(|row| !row.local().unmodeled && row.failure().is_none()) {
                 return Err(format!("{function:?} reached an unmodeled instruction its published row does not mark"));
             }
         }
@@ -1250,13 +1250,13 @@ impl Runner<'_> {
             self.tally.add("published", "call across a linked library or out of the module");
             return Ok(());
         };
-        if from.failure.is_some() {
+        if from.failure().is_some() {
             self.tally.add("published", "call from a failed row");
             return Ok(());
         }
         let loads = self.loads(first);
         let stack = self.target.abi.stack_pointer;
-        for argument in &to.caller_arguments {
+        for argument in &to.joined().caller_arguments {
             let Some(bits) = self.host.state.regs.get(&RegId(argument.register)) else { continue };
             let value = bits.low_u64();
             let wrong = |what: &str| format!("{callee:?} was called by {caller:?} with register {}={value:#x}, {what} of its published evidence {argument:?}",
@@ -1311,11 +1311,11 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn out_writes(&mut self, row: &FunctionSummary, entry: &Entry, first: usize) -> Result<(), String> {
+    fn out_writes(&mut self, row: &PublishedSummary, entry: &Entry, first: usize) -> Result<(), String> {
         let pointer = self.target.abi.pointer_width;
         let mask = u64::MAX >> (64 - pointer.bits());
         let loads = self.loads(first);
-        for field in &row.out_writes {
+        for field in row.out_writes() {
             let Some(base) = entry.regs.get(&RegId(field.register)) else { continue };
             let at = base.low_u64().wrapping_add_signed(field.offset) & mask;
             let bytes = field.bits / 8;
@@ -1372,26 +1372,26 @@ impl Runner<'_> {
             }
         };
         if let Some(row) = self.published.and_then(|published| published.row(&function)) {
-            if row.declared_here {
+            if row.joined().declared_here {
                 self.tally.add("published", "declared body returned");
             }
-            if !row.out_writes.is_empty() && row.effects_mode.is_none_or(|mode| entered(mode.bit)) {
+            if !row.out_writes().is_empty() && row.local().effects_mode.is_none_or(|mode| entered(mode.bit)) {
                 self.out_writes(row, entry, first)?;
             }
-            if row.returns_mode.is_some_and(|bit| !entered(bit)) {
+            if row.transfers().returns_mode.is_some_and(|bit| !entered(bit)) {
                 self.tally.add("published", "return facts of another link mode");
             } else {
-                for fact in &row.returns {
+                for fact in &row.transfers().returns {
                     let Some(bits) = self.host.state.regs.get(&RegId(fact.register)) else { continue };
                     if !admits(fact, bits)? {
                         return Err(format!("{function:?} returned register {}={:#x} outside its published {fact:?}", fact.register, bits.low_u64()));
                     }
-                    self.tally.add("published", if row.returns_mode.is_some() { "mode-fixed return fact held" } else { "return fact held" });
+                    self.tally.add("published", if row.transfers().returns_mode.is_some() { "mode-fixed return fact held" } else { "return fact held" });
                 }
                 // The returned address is at one of the published places.
                 let loads = self.loads(first);
                 let stack = self.target.abi.stack_pointer;
-                for origin in &row.return_origins {
+                for origin in &row.transfers().return_origins {
                     let reg = RegId(origin.register);
                     let Some(bits) = self.host.state.regs.get(&reg) else { continue };
                     let value = bits.low_u64();
@@ -1403,7 +1403,7 @@ impl Runner<'_> {
                     self.tally.add("published", if value == 0 { "null return origin held" } else { "return origin held" });
                 }
             }
-            for claim in &row.return_remainders {
+            for claim in &row.transfers().return_remainders {
                 if claim.scoped.as_ref().and_then(|scoped| scoped.scope.link_mode).is_some_and(|bit| !entered(bit)) {
                     continue;
                 }
@@ -1459,19 +1459,19 @@ impl Runner<'_> {
         // callers' rows carry what it does.
         let Some(row) = published.row(&function) else { return Ok(()) };
         // No generated module is beyond the indexer: a failed row would skip the check below.
-        if let Some(failure) = &row.failure {
+        if let Some(failure) = row.failure() {
             return Err(format!("{function:?} failed indexing: {failure}"));
         }
         // Every analyzed row was recorded from a summary: one that is missing is not a pass.
         let effects = published.effects.get(&function).ok_or_else(|| format!("{function:?} has an analyzed row and no audited summary"))?;
-        if row.effects.guarded {
+        if row.machine().effects.guarded {
             self.tally.add("index", "activation of a guarded row");
         }
-        let mode = row.effects_mode.filter(|mode| entered(mode.bit)).map(|mode| (mode.unknown_read, mode.unknown_write));
+        let mode = row.local().effects_mode.filter(|mode| entered(mode.bit)).map(|mode| (mode.unknown_read, mode.unknown_write));
         if mode.is_some() {
             self.tally.add("index", "activation entered in its row's link mode");
         }
-        self.covered(function, effects, (true, mode), row.unmodeled, (entry, first), leave, (machine, fixed.1))
+        self.covered(function, effects, (true, mode), row.local().unmodeled, (entry, first), leave, (machine, fixed.1))
     }
 
     /// [`Self::footprint`] against one summary of the function, the indexer's if `indexed`;
@@ -1733,7 +1733,7 @@ fn scoped_remainder_mutant_controls() -> Result<(), String> {
     let original = control(leaf, guarded)?;
     let proved = facts(&original, &AAPCS)?;
     let published = publish(&original, &AAPCS)?;
-    let [genuine] = published[&at(MID)].remainder_uses.as_slice() else { panic!("one discharge") };
+    let [genuine] = published[&at(MID)].transfers().remainder_uses.as_slice() else { panic!("one discharge") };
     assert!(genuine.divisor_value.is_some());
     assert_eq!(violation_of((&proved, Some(&published)), &original), None);
 
@@ -1744,14 +1744,14 @@ fn scoped_remainder_mutant_controls() -> Result<(), String> {
         assert_eq!(violation_of((&actual, Some(&rows)), &code), None);
         let mut wrong = genuine.clone();
         edit(&mut wrong);
-        rows.rows.get_mut(&at(MID)).expect("wrapper").remainder_uses = vec![wrong];
+        rows.rows.get_mut(&at(MID)).expect("wrapper").edit_transfers().remainder_uses = vec![wrong];
         let failure = violation_of((&actual, Some(&rows)), &code).ok_or("a false scoped claim survived")?;
         assert!(failure.contains(error), "expected {error:?}; got {failure}");
         Ok(())
     };
     let unguarded = guarded.replace("br_if %safe, invoke, skip", "jump invoke");
     let open = control(leaf, &unguarded)?;
-    assert!(publish(&open, &AAPCS)?[&at(MID)].remainder_uses.is_empty());
+    assert!(publish(&open, &AAPCS)?[&at(MID)].transfers().remainder_uses.is_empty());
     check_mutant(&unguarded, &|_| {}, "divisor was zero")?;
     let zero = unguarded.replace("write_reg[1, bv32] %d", "write_reg[1, bv32] 0:bv32");
     check_mutant(&zero, &|_| {}, "divisor was zero")?;
@@ -1834,23 +1834,23 @@ fn interprocedural_mutant_controls() -> Result<(), String> {
     let published = publish(&original, &AAPCS)?;
     assert_eq!(violation_of((&proved, Some(&published)), &original), None);
     let leaf = &published[&at(LEAF_A)];
-    assert_eq!(leaf.returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((0, 3)));
+    assert_eq!(leaf.transfers().returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((0, 3)));
     // The wrapper is the leaf's only known caller and always passes the loaded word.
-    let pointer = leaf.caller_arguments.iter().find(|a| a.register == 0).expect("leaf argument evidence");
+    let pointer = leaf.joined().caller_arguments.iter().find(|a| a.register == 0).expect("leaf argument evidence");
     assert_eq!((pointer.sites, pointer.nonconstant_sites, pointer.origins.len()), (1, 1, 1));
     let unmasked = control(&CONTROL_LEAF.replace("write_reg[0, bv32] %r", "write_reg[0, bv32] %k"), CONTROL_MID)?;
     let rows_only = facts(&unmasked, &AAPCS)?;
     let error = violation_of((&rows_only, Some(&published)), &unmasked).ok_or("a mutant survived the published rows")?;
     assert!(error.contains("outside its published"), "{error}");
     let mut narrowed = published.clone();
-    narrowed.rows.get_mut(&at(MID)).expect("wrapper row").returns.iter_mut().for_each(|fact| (fact.unsigned, fact.signed) = ((5, 5), (5, 5)));
+    narrowed.rows.get_mut(&at(MID)).expect("wrapper row").edit_transfers().returns.iter_mut().for_each(|fact| (fact.unsigned, fact.signed) = ((5, 5), (5, 5)));
     let error = violation_of((&proved, Some(&narrowed)), &original).ok_or("a narrowed published return survived")?;
     assert!(error.contains("pc: 12288") && error.contains("outside its published"), "{error}");
     // The root is the wrapper's only known caller; a wrapper that sets a
     // constant scalar gives the leaf constant evidence the mutant breaks.
     let constant = control(CONTROL_LEAF, &CONTROL_MID.replace("    write_reg[4, bv32] 5:bv32", "    write_reg[4, bv32] 5:bv32\n    write_reg[1, bv32] 2:bv32"))?;
     let rows = publish(&constant, &AAPCS)?;
-    let scalar = rows[&at(LEAF_A)].caller_arguments.iter().find(|a| a.register == 1).expect("scalar evidence");
+    let scalar = rows[&at(LEAF_A)].joined().caller_arguments.iter().find(|a| a.register == 1).expect("scalar evidence");
     assert_eq!((scalar.constants.as_slice(), scalar.nonconstant_sites), ([2].as_slice(), 0));
     assert_eq!(violation_of((&facts(&constant, &AAPCS)?, Some(&rows)), &constant), None);
     let other = control(CONTROL_LEAF, &CONTROL_MID.replace("    write_reg[4, bv32] 5:bv32", "    write_reg[4, bv32] 5:bv32\n    write_reg[1, bv32] 3:bv32"))?;
@@ -1881,7 +1881,7 @@ fn interprocedural_mutant_controls() -> Result<(), String> {
     assert!(!facts_alien.analysis.unmodeled.contains(&at(LEAF_B)));
     assert_eq!(table(&facts_alien), None);
     let rows = publish(&alien, &AAPCS)?;
-    assert!(rows[&at(TOP)].unmodeled && rows[&at(TOP)].returns.is_empty() && !rows[&at(LEAF_B)].unmodeled);
+    assert!(rows[&at(TOP)].local().unmodeled && rows[&at(TOP)].transfers().returns.is_empty() && !rows[&at(LEAF_B)].local().unmodeled);
     assert_eq!(violation_of((&facts_alien, Some(&rows)), &alien), None);
     let mut facts_trap = facts(&control(&arm("trap_exit[1]"), CONTROL_MID)?, &AAPCS)?;
     assert_eq!(returned(&facts_trap, MID), Some((5, 8)));
@@ -2020,7 +2020,7 @@ fn call_site_constant_controls() -> Result<(), String> {
         // The leaf's argument evidence and the wrapper's return facts name the
         // constant too, and would catch the runs below first: here the effect
         // summaries alone are on trial.
-        summaries.rows.values_mut().for_each(|row| (row.caller_arguments.clear(), row.returns.clear()).0);
+        summaries.rows.values_mut().for_each(|row| (row.edit_joined().caller_arguments.clear(), row.edit_transfers().returns.clear()).0);
         // The generic callee and the root above the wrapper list both arms' accesses.
         assert_eq!((reads(&summaries, MID), writes(&summaries, LEAF_A).1), (true, false));
         // Only a selector the analysis follows to its branch prunes the write
@@ -2029,9 +2029,9 @@ fn call_site_constant_controls() -> Result<(), String> {
         assert_eq!(writes(&summaries, TOP), (!pruned, false), "{leaf} private={private}");
         let guarded = leaf == SPILL_LEAF && private;
         for function in [MID, TOP] {
-            assert_eq!((summaries[&at(function)].effects.guarded, summaries.effects[&at(function)].guarded), (guarded, guarded));
+            assert_eq!((summaries[&at(function)].machine().effects.guarded, summaries.effects[&at(function)].guarded), (guarded, guarded));
         }
-        assert!(!summaries[&at(LEAF_A)].effects.guarded && !summaries[&at(LEAF_B)].effects.guarded);
+        assert!(!summaries[&at(LEAF_A)].machine().effects.guarded && !summaries[&at(LEAF_B)].machine().effects.guarded);
         assert_eq!(summaries.footprints != 0, pruned || leaf == SPILL_LEAF);
 
         // The other selector takes the arm a pruned summary left out. Held
@@ -2052,7 +2052,7 @@ fn call_site_constant_controls() -> Result<(), String> {
         // every run passes, and the pruned summaries again do not cover it.
         let (open, unproved) = build(&either)?;
         assert_eq!((reads(&unproved, MID), writes(&unproved, MID)), (true, (true, false)));
-        assert!(!unproved[&at(MID)].effects.guarded);
+        assert!(!unproved[&at(MID)].machine().effects.guarded);
         assert_eq!(outcome(&unproved, &open)?, None);
         assert_eq!(outcome(&summaries, &open)?.is_some(), pruned);
     }
@@ -2208,11 +2208,11 @@ fn link_mode_coverage_controls() -> Result<(), String> {
     let original = module(&[(LEAF_A, MODE_LEAF.into()), (MID, MODE_CALLER.into())])?;
     let published = publish(&original, &AAPCS)?;
     let facts = facts(&original, &AAPCS)?;
-    let mode = published.rows[&at(LEAF_A)].effects_mode.ok_or("no link-mode coverage recorded")?;
+    let mode = published.rows[&at(LEAF_A)].local().effects_mode.ok_or("no link-mode coverage recorded")?;
     assert!(!mode.bit && mode.unknown_write, "{mode:?}");
     assert_eq!(violation_of((&facts, Some(&published)), &original), None);
     let mut lying = published.clone();
-    lying.rows.get_mut(&at(LEAF_A)).and_then(|row| row.effects_mode.as_mut()).ok_or("row")?.unknown_write = false;
+    lying.rows.get_mut(&at(LEAF_A)).and_then(|row| row.edit_local().effects_mode.as_mut()).ok_or("row")?.unknown_write = false;
     let error = violation_of((&facts, Some(&lying)), &original).ok_or("a false link-mode coverage survived")?;
     assert!(error.contains("omits the write") && error.contains("index summary"), "{error}");
     Ok(())
@@ -2246,7 +2246,7 @@ fn returned_pointer_controls() -> Result<(), String> {
     assert!(error.contains("pc: 4096") && error.contains("at none of its published origins"), "{error}");
     // Without the leaf's own row on trial, the wrapper's store is caught.
     let mut stores_only = summaries.clone();
-    stores_only.rows.values_mut().for_each(|row| row.return_origins.clear());
+    stores_only.rows.values_mut().for_each(|row| row.edit_transfers().return_origins.clear());
     let error = violation_of((&facts(&moved, &AAPCS)?, Some(&stores_only)), &moved).ok_or("a moved return survived the stores")?;
     assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{error}");
     // A leaf that returns a global instead for some scalars: its own summaries
@@ -2261,7 +2261,7 @@ fn returned_pointer_controls() -> Result<(), String> {
     let error = violation_of((&facts(&sometimes, &AAPCS)?, Some(&summaries)), &sometimes).ok_or("a second return value survived")?;
     assert!(error.contains("returned RegId(0)=0x3000020 at none of its published origins"), "{error}");
     let mut stores_only = summaries.clone();
-    stores_only.rows.values_mut().for_each(|row| row.return_origins.clear());
+    stores_only.rows.values_mut().for_each(|row| row.edit_transfers().return_origins.clear());
     let error = violation_of((&facts(&sometimes, &AAPCS)?, Some(&stores_only)), &sometimes).ok_or("a second return value survived the stores")?;
     assert!(error.contains("omits the write of 0x3000020") && error.contains("(index summary)"), "{error}");
     Ok(())
@@ -2317,7 +2317,7 @@ fn nullable_return_controls() -> Result<(), String> {
     let original = control(NULLABLE_LEAF, CHECKED_MID)?;
     let summaries = publish(&original, &AAPCS)?;
     assert_eq!(violation_of((&facts(&original, &AAPCS)?, Some(&summaries)), &original), None);
-    let places: Vec<_> = summaries[&at(LEAF_A)].return_origins.iter().filter(|origin| origin.register == 0).flat_map(|origin| &origin.places)
+    let places: Vec<_> = summaries[&at(LEAF_A)].transfers().return_origins.iter().filter(|origin| origin.register == 0).flat_map(|origin| &origin.places)
         .map(|place| (place.root, place.base, place.offset)).collect();
     assert_eq!(places, [(PlaceRoot::Constant, 0, 0), (PlaceRoot::EntryRegister, 0, 8)]);
     let cell = CellKey { address: GBA.cell, width: Width::B32 };
@@ -2332,7 +2332,7 @@ fn nullable_return_controls() -> Result<(), String> {
     assert!(error.contains("omits the write of") && error.contains("(index summary)"), "{error}");
     // A published origin list without null is caught at the leaf's null return.
     let mut no_null = summaries.clone();
-    no_null.rows.get_mut(&at(LEAF_A)).expect("leaf row").return_origins[0].places.remove(0);
+    no_null.rows.get_mut(&at(LEAF_A)).expect("leaf row").edit_transfers().return_origins[0].places.remove(0);
     let error = violation_of((&facts(&original, &AAPCS)?, Some(&no_null)), &original).ok_or("an origin list without null survived")?;
     assert!(error.contains("returned RegId(0)=0x0 at none of its published origins"), "{error}");
     Ok(())
@@ -2403,7 +2403,7 @@ fn origin_set_controls() -> Result<(), String> {
     let proved = facts(&original, &AAPCS)?;
     let summaries = publish(&original, &AAPCS)?;
     assert_eq!(violation_of((&proved, Some(&summaries)), &original), None);
-    let counts = |published: &Published| published[&at(LEAF_A)].return_origins.iter().filter(|origin| origin.register == 0).map(|origin| origin.places.len()).collect::<Vec<_>>();
+    let counts = |published: &Published| published[&at(LEAF_A)].transfers().return_origins.iter().filter(|origin| origin.register == 0).map(|origin| origin.places.len()).collect::<Vec<_>>();
     assert_eq!(counts(&summaries), [4]);
     let stores = |published: &Published| {
         let effects = &published.effects[&at(MID)];
@@ -2411,7 +2411,7 @@ fn origin_set_controls() -> Result<(), String> {
     };
     assert_eq!(stores(&summaries), (4, false));
     let places = |published: &Published| published[&at(LEAF_A)]
-        .return_origins.iter().filter(|origin| origin.register == 0).flat_map(|origin| &origin.places)
+        .transfers().return_origins.iter().filter(|origin| origin.register == 0).flat_map(|origin| &origin.places)
         .map(|place| (place.root, place.base, place.offset, place.stride, place.bounds)).collect::<Vec<_>>();
     // At five places, the two relative offsets fit one bounded hull, leaving the globals exact.
     let over = control(&choosing(5), THROUGH_MID)?;
@@ -2468,8 +2468,8 @@ fn declared_contract_controls() -> Result<(), String> {
         let rows = publish_declared(&original, &AAPCS, false, Some(&contract))?;
         // The code keeps the contract: every row holds, and rests on it.
         assert_eq!(violation_of((&facts(&original, &AAPCS)?, Some(&rows)), &original), None);
-        assert!(rows[&at(LEAF_A)].declared_here && rows[&at(MID)].declared && rows[&at(TOP)].declared && !rows[&at(LEAF_B)].declared);
-        assert_eq!(rows[&at(MID)].returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((5, 8)));
+        assert!(rows[&at(LEAF_A)].joined().declared_here && rows[&at(MID)].machine().declared && rows[&at(TOP)].machine().declared && !rows[&at(LEAF_B)].machine().declared);
+        assert_eq!(rows[&at(MID)].transfers().returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((5, 8)));
         let lie = |leaf: &str| -> Result<Option<String>, String> {
             let code = control(leaf, mid)?;
             Ok(violation_of((&facts(&code, &AAPCS)?, Some(&rows)), &code))
@@ -2508,7 +2508,7 @@ entry:
 }";
     let original = control(HOST, CONTROL_MID)?;
     let rows = publish(&original, &AAPCS)?;
-    assert!(rows.rows.values().all(|row| !row.proved_receipt && !row.declared));
+    assert!(rows.rows.values().all(|row| !row.local().proved_receipt && !row.machine().declared));
     assert_eq!(violation_of((&facts(&original, &AAPCS)?, Some(&rows)), &original), None);
 
     let mutant = control(&HOST.replace("and %k, 3:bv32", "and %k, 7:bv32"), CONTROL_MID)?;
@@ -2563,7 +2563,7 @@ fn interprocedural_place_mutant_controls() -> Result<(), String> {
         check(&GBA, (&proved, Some(&published)), &code, &entry, &mut Tally::default())?;
         probe.audit(&GBA, &published)?;
         let mut rewritten = published.clone();
-        let origins = &mut rewritten.rows.get_mut(&at(PROBE_LEAF)).expect("probe leaf").return_origins;
+        let origins = &mut rewritten.rows.get_mut(&at(PROBE_LEAF)).expect("probe leaf").edit_transfers().return_origins;
         let origin = origins.iter_mut().find(|origin| origin.register == GBA.result).expect("probe result");
         assert_eq!(origin.places.len(), 1);
         edit(&mut origin.places[0]);
@@ -2592,10 +2592,10 @@ entry:
     assert!(model.blocks.iter().flat_map(|block| &block.insts).any(|inst| inst.op == Op::Havoc(Width::B32)));
     let proved = facts(&code, GBA.abi)?;
     let published = publish_declared(&code, GBA.abi, false, Some(&contract))?;
-    assert!(published[&at(LEAF_A)].declared_here && published[&at(MID)].declared);
-    assert!([LEAF_A, MID].into_iter().all(|pc| published[&at(pc)].returns.iter().all(|fact| fact.register != 0)));
+    assert!(published[&at(LEAF_A)].joined().declared_here && published[&at(MID)].machine().declared);
+    assert!([LEAF_A, MID].into_iter().all(|pc| published[&at(pc)].transfers().returns.iter().all(|fact| fact.register != 0)));
     let mut rewritten = published.clone();
-    rewritten.rows.get_mut(&at(LEAF_A)).expect("declared row").returns.push(
+    rewritten.rows.get_mut(&at(LEAF_A)).expect("declared row").edit_transfers().returns.push(
         RegisterFact::new(0, AbsVal::constant(Width::B32, 0)).expect("constant fact"),
     );
     let run = |summaries: &Published, value| {
@@ -2639,9 +2639,9 @@ fn tail_call_controls() -> Result<(), String> {
     let facts = facts(&control(CONTROL_LEAF, TAIL_MID_AS_CALL)?, &AAPCS)?;
     let published = publish(&code, &AAPCS)?;
     let mid = &published[&at(MID)];
-    assert!(mid.calls.iter().any(|c| c.target == Pc::from(at(LEAF_A)) && c.kind == ir_index::EdgeKind::Direct), "{:?}", mid.calls);
-    assert!(!mid.local_unresolved && !mid.effects.unresolved_indirect && !mid.effects.unknown_write, "{:?}", mid.effects);
-    assert!(mid.returns.iter().any(|fact| fact.register == 0 && fact.unsigned == (0, 3)), "{:?}", mid.returns);
+    assert!(mid.joined().calls.iter().any(|c| c.target == Pc::from(at(LEAF_A)) && c.kind == ir_index::EdgeKind::Direct), "{:?}", mid.joined().calls);
+    assert!(!mid.machine().local_unresolved && !mid.machine().effects.unresolved_indirect && !mid.machine().effects.unknown_write, "{:?}", mid.machine().effects);
+    assert!(mid.transfers().returns.iter().any(|fact| fact.register == 0 && fact.unsigned == (0, 3)), "{:?}", mid.transfers().returns);
     let mut tally = Tally::default();
     let mut rng = Rng::new(DEEP_SEED);
     for _ in 0..16 {
@@ -2664,8 +2664,8 @@ fn tail_call_controls() -> Result<(), String> {
         let code = control(CONTROL_LEAF, &TAIL_MID.replace("    indirect_jump", &format!("{moved}    indirect_jump")))?;
         let published = publish(&code, &AAPCS)?;
         let mid = &published[&at(MID)];
-        assert!(mid.calls.iter().all(|c| c.target != Pc::from(at(LEAF_A))), "{moved}: {:?}", mid.calls);
-        assert!(published.effects[&at(MID)].memory_writes.iter().any(|region| matches!(region.base, RegionBase::Loaded(_))), "{moved}: {:?}", mid.effects);
+        assert!(mid.joined().calls.iter().all(|c| c.target != Pc::from(at(LEAF_A))), "{moved}: {:?}", mid.joined().calls);
+        assert!(published.effects[&at(MID)].memory_writes.iter().any(|region| matches!(region.base, RegionBase::Loaded(_))), "{moved}: {:?}", mid.machine().effects);
     }
 
     // A tail call to a leaf that returns only in one link mode: no mode is
@@ -2673,7 +2673,7 @@ fn tail_call_controls() -> Result<(), String> {
     let mode = module(&[(LEAF_A, MODE_LEAF.into()), (MID, "fn @mid() -> () {\nentry:\n    indirect_jump 0:bv32, 4096:bv32\n}".into())])?;
     let published = publish(&mode, &AAPCS)?;
     let mid = &published[&at(MID)];
-    assert!(mid.calls.iter().any(|c| c.kind == ir_index::EdgeKind::Direct) && mid.effects.unknown_write, "{:?}", mid.effects);
+    assert!(mid.joined().calls.iter().any(|c| c.kind == ir_index::EdgeKind::Direct) && mid.machine().effects.unknown_write, "{:?}", mid.machine().effects);
     let mut lying = published.clone();
     lying.effects.get_mut(&at(MID)).ok_or("summary")?.unknown_memory_write = false;
     let as_call = module(&[(LEAF_A, MODE_LEAF.into()), (MID, "fn @mid() -> () {\nentry:\n    call 0:bv32, 4096:bv32, back\nback:\n    ret\n}".into())])?;
@@ -2765,7 +2765,7 @@ back:
     let explained = query(&index)?;
     assert!(explained.contains(&root), "{explained}");
     let relay = index.functions.iter_mut().find(|row| row.entry == Pc::from(at(MID))).ok_or("missing relay")?;
-    let edge = relay.calls.iter_mut().find(|edge| edge.target == Pc::from(at(LEAF_A))).ok_or("missing leaf edge")?;
+    let edge = relay.edit_joined().calls.iter_mut().find(|edge| edge.target == Pc::from(at(LEAF_A))).ok_or("missing leaf edge")?;
     edge.kind = ir_index::EdgeKind::TraceCall;
     let mutant = query(&index)?;
     assert!(!mutant.contains(&root), "{mutant}");
@@ -2919,17 +2919,17 @@ done:
     let published = publish(&code, &AAPCS)?;
     for pc in [TOP, SUBSET] {
         let row = &published[&at(pc)];
-        assert!(row.effects.range_specialized && !row.effects.unknown_read && !row.effects.unknown_write, "{row:?}");
+        assert!(row.machine().effects.range_specialized && !row.machine().effects.unknown_read && !row.machine().effects.unknown_write, "{row:?}");
     }
     for pc in [MID, OUTSIDE] {
         let row = &published[&at(pc)];
-        assert!(!row.effects.range_specialized && row.effects.unknown_read && row.effects.unknown_write, "{row:?}");
+        assert!(!row.machine().effects.range_specialized && row.machine().effects.unknown_read && row.machine().effects.unknown_write, "{row:?}");
     }
     let generic = publish(&module(&[(LEAF_A, leaf.into())])?, &AAPCS)?;
     let leaf_row = &published[&at(LEAF_A)];
-    assert!(!leaf_row.effects.range_specialized);
-    assert_eq!(leaf_row.return_origins, generic[&at(LEAF_A)].return_origins);
-    assert_eq!(leaf_row.returns, generic[&at(LEAF_A)].returns);
+    assert!(!leaf_row.machine().effects.range_specialized);
+    assert_eq!(leaf_row.transfers().return_origins, generic[&at(LEAF_A)].transfers().return_origins);
+    assert_eq!(leaf_row.transfers().returns, generic[&at(LEAF_A)].transfers().returns);
 
     let mut rng = Rng::new(DEEP_SEED);
     for arg in [0, 32, 47, 127, 255] {
@@ -2943,7 +2943,7 @@ done:
     let mut narrow = code.clone();
     narrow.insert(at(TOP), parse(&outer(3, 0, false))?);
     let narrow = publish(&narrow, &AAPCS)?;
-    assert!(!narrow[&at(TOP)].effects.unknown_write);
+    assert!(!narrow[&at(TOP)].machine().effects.unknown_write);
     let mut mutant = published;
     mutant.effects.insert(at(SUBSET), narrow.effects[&at(TOP)].clone());
     let mut state = GBA.entry(&mut rng);
@@ -2988,7 +2988,7 @@ fn regular_path_multihop_and_rebased_mutant_controls() -> Result<(), String> {
         let summary = &published.effects[&at(function)];
         assert!(!summary.unknown_memory_read && !summary.unknown_memory_write, "{function:#x}: {summary:?}");
         assert!(summary.memory_writes.iter().any(|r| matches(r, base) && r.offset == 12), "{function:#x}: {summary:?}");
-        assert!(published[&at(function)].regular_accesses.iter().any(|r| r.write && r.place.cells().any(|cell| cell.repeated)));
+        assert!(published[&at(function)].local().regular_accesses.iter().any(|r| r.write && r.place.cells().any(|cell| cell.repeated)));
     }
 
     let mut entry = Entry::default();
@@ -3008,7 +3008,7 @@ fn regular_path_multihop_and_rebased_mutant_controls() -> Result<(), String> {
     }).collect();
     let mut wrong_return = published.clone();
     let leaf = wrong_return.rows.get_mut(&at(LEAF_A)).expect("leaf row");
-    for place in leaf.return_origins.iter_mut().flat_map(|origin| &mut origin.places) {
+    for place in leaf.edit_transfers().return_origins.iter_mut().flat_map(|origin| &mut origin.places) {
         if let Some(cell) = &mut place.through { cell.repeated = false; }
     }
     for hops in [0, 1, 6] {
@@ -3120,9 +3120,9 @@ back:
     let code = module(&[(LEAF_A, leaf.into()), (MID, caller)])?;
     let published = publish(&code, &AAPCS)?;
     let row = &published[&at(MID)];
-    let sites: Vec<_> = row.unknown_sites.write.iter().map(|site| (site.block, site.op, site.cause.as_str())).collect();
+    let sites: Vec<_> = row.local().unknown_sites.write.iter().map(|site| (site.block, site.op, site.cause.as_str())).collect();
     assert_eq!(sites, [(0, Some(1), "non_affine_address"), (0, None, "callee_rebase")], "{row:?}");
-    assert!(row.unknown_sites.read.is_empty() && !row.unknown_sites.write_truncated, "{row:?}");
+    assert!(row.local().unknown_sites.read.is_empty() && !row.local().unknown_sites.write_truncated, "{row:?}");
 
     // A reload of the callee's out-write places one access; the other is plain.
     let fill = "fn @fill() -> () {\nentry:\n    %dst: bv32 = read_reg[0, bv32]\n    write_mem[bv32, le, align=4] %dst, 50331936:bv32\n    ret\n}";
@@ -3142,8 +3142,8 @@ back:
 }}");
     let code = module(&[(LEAF_A, fill.into()), (MID, caller)])?;
     let row = &publish_with(&code, &AAPCS, true)?[&at(MID)];
-    assert!(row.effects.guarded, "{row:?}");
-    let marks: Vec<_> = row.accesses.iter().map(|access| (access.base.wrapping_add_signed(access.offset), access.guarded)).collect();
+    assert!(row.machine().effects.guarded, "{row:?}");
+    let marks: Vec<_> = row.local().accesses.iter().map(|access| (access.base.wrapping_add_signed(access.offset), access.guarded)).collect();
     assert!(marks.contains(&(50331936, true)) && marks.contains(&(50331940, false)), "{marks:?}");
     Ok(())
 }
@@ -3173,11 +3173,11 @@ back:
     let code = module(&[(LEAF_A, leaf("", "")), (MID, caller("", ""))])?;
     let plain = publish(&code, &AAPCS)?;
     let proved = publish_with(&code, &AAPCS, true)?;
-    let field = &proved[&at(LEAF_A)].out_writes;
+    let field = &proved[&at(LEAF_A)].out_writes();
     assert_eq!(field.len(), 1, "{:?}", proved[&at(LEAF_A)]);
     assert_eq!(field[0].value.map(|fact| fact.unsigned), Some((50331936, 50331936)));
     let reads = &proved.effects[&at(MID)];
-    assert!(plain[&at(MID)].effects.unknown_read && !reads.unknown_memory_read && reads.guarded, "{reads:?}");
+    assert!(plain[&at(MID)].machine().effects.unknown_read && !reads.unknown_memory_read && reads.guarded, "{reads:?}");
     assert!(reads.memory_reads.iter().any(|r| r.base == RegionBase::Global(50331936) && r.width == Width::B8));
 
     let facts = facts_of(&code)?;
@@ -3189,7 +3189,7 @@ back:
     run(&proved, &mut tally)?;
     assert!(tally.0.contains_key(&("published", "out-write held")), "{:?}", tally.0);
     let mut wrong = proved.clone();
-    wrong.rows.get_mut(&at(LEAF_A)).expect("published callee").out_writes[0].value =
+    wrong.rows.get_mut(&at(LEAF_A)).expect("published callee").edit_out_writes()[0].value =
         RegisterFact::new(0, AbsVal::constant(Width::B32, 50331940));
     let error = run(&wrong, &mut Tally::default()).expect_err("wrong out-write value must fail");
     assert!(error.contains("outside its published out-write"), "{error}");
@@ -3200,17 +3200,17 @@ back:
         .replace("%dst, 50331936:bv32", "%dst, %src");
     let code = module(&[(LEAF_A, relative), (MID, caller("    write_reg[1, bv32] 50331936:bv32\n", ""))])?;
     let result = publish_with(&code, &AAPCS, true)?;
-    let [field] = result[&at(LEAF_A)].out_writes.as_slice() else { return Err("missing origin-only out-write".into()); };
+    let [field] = result[&at(LEAF_A)].out_writes() else { return Err("missing origin-only out-write".into()); };
     assert!(field.value.is_none() && field.places.len() == 1 && field.places[0].register == 1);
-    assert!(!result[&at(MID)].effects.unknown_read && result[&at(MID)].effects.guarded);
+    assert!(!result[&at(MID)].machine().effects.unknown_read && result[&at(MID)].machine().effects.guarded);
 
     let fixed = leaf("", "").replace("    ret", "    %link: bv32 = read_reg[14, bv32]\n    %target: bv32 = and %link, 0xfffffffc:bv32\n    indirect_jump 0:bv32, %target");
     for (token, matched) in [("    write_reg[14, bv32] 8200:bv32\n", true), ("", false)] {
         let code = module(&[(LEAF_A, fixed.clone()), (MID, caller(token, ""))])?;
         let result = publish_with(&code, &AAPCS, true)?;
         let callee = &result[&at(LEAF_A)];
-        assert!(callee.effects_mode.is_some_and(|mode| !mode.bit) && !callee.out_writes.is_empty(), "{callee:?}");
-        assert_eq!(result[&at(MID)].effects.guarded, matched, "{:?}", result[&at(MID)]);
+        assert!(callee.local().effects_mode.is_some_and(|mode| !mode.bit) && !callee.out_writes().is_empty(), "{callee:?}");
+        assert_eq!(result[&at(MID)].machine().effects.guarded, matched, "{:?}", result[&at(MID)]);
     }
 
     let alias = "    %other: bv32 = read_reg[1, bv32]\n    write_mem[bv32, le, align=4] %other, 50331936:bv32\n";
@@ -3227,8 +3227,8 @@ back:
     ] {
         let code = module(&[(LEAF_A, leaf), (MID, caller)])?;
         let result = publish_with(&code, &AAPCS, true)?;
-        assert_eq!(result[&at(LEAF_A)].out_writes.iter().any(|w| w.register == 0), expected_summary, "{name}: {:?}", result[&at(LEAF_A)]);
-        assert!(!result[&at(MID)].effects.guarded && result[&at(MID)].effects.unknown_read, "{name}: {:?}", result[&at(MID)]);
+        assert_eq!(result[&at(LEAF_A)].out_writes().iter().any(|w| w.register == 0), expected_summary, "{name}: {:?}", result[&at(LEAF_A)]);
+        assert!(!result[&at(MID)].machine().effects.guarded && result[&at(MID)].machine().effects.unknown_read, "{name}: {:?}", result[&at(MID)]);
     }
     Ok(())
 }
@@ -3263,8 +3263,8 @@ entry:
     let linked = publish_linked(&code, &AAPCS, &bind(&summary, own))?;
     for (function, marked) in [(MID, true), (TOP, true), (LEAF_B, false)] {
         let row = &linked[&at(function)];
-        assert_eq!(row.linked_library, marked, "{row:?}");
-        assert!(!row.effects.unknown_call && !row.effects.unknown_write, "{row:?}");
+        assert_eq!(row.local().linked_library, marked, "{row:?}");
+        assert!(!row.machine().effects.unknown_call && !row.machine().effects.unknown_write, "{row:?}");
     }
     assert_eq!(violation_of((&proved, Some(&linked)), &code), None);
 
@@ -3287,7 +3287,7 @@ entry:
     let summary = exported(&module(&[(LEAF_A, calling.into())])?, &AAPCS)?;
     let honest = publish_linked(&code, &AAPCS, &bind(&summary, own))?;
     let row = &honest[&at(MID)];
-    assert!(row.linked_library && row.effects.unknown_call && row.effects.unknown_write, "{row:?}");
+    assert!(row.local().linked_library && row.machine().effects.unknown_call && row.machine().effects.unknown_write, "{row:?}");
     // Run from the host's functions: the library's, entered alone, calls
     // wherever its argument points.
     let from_host = |published: &Published| {
@@ -3323,7 +3323,7 @@ entry:
 /// The module's rows and reuse records as the whole-image indexer builds
 /// them, replaying `reuse`'s records where they hold; as `publish_declared`.
 fn build_reusing(code: &Module, abi: &Abi<'_>, private_stack_values: bool, declared: Option<&CalleeContract>, reuse: Option<&ir_index::ReuseTable>)
-    -> Result<(Vec<FunctionSummary>, whole::RunProfile, Vec<whole::SccRecord>), String> {
+    -> Result<(Vec<PublishedSummary>, whole::RunProfile, Vec<whole::SccRecord>), String> {
     let width = abi.pointer_width;
     let declared = declared.map(|contract| Ok::<_, String>((Address::from(contract.address), contract.model(width, &|_| Some(width))?)))
         .transpose()?.into_iter().collect::<BTreeMap<_, _>>();

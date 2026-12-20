@@ -1,6 +1,6 @@
 use ir_index::IndirectReason;
 use super::*;
-use ir_index::{Access, DelegatedAccess, FunctionSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED};
+use ir_index::{Access, DelegatedAccess, PublishedSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED};
 use ir_analysis::project::{FunctionAnnotation, ObjectAnnotation, ObjectKind, Project, StructAnnotation};
 
 #[test]
@@ -40,15 +40,18 @@ fn indexed_effect_labels_follow_matched_extents_and_keep_distinct_aliases() -> T
             semantic_contract: ir_index::SemanticContract::new(&project.manifest.sha1, "gba", "aapcs", Default::default()),
             ..Header::default()
         },
-        functions: vec![FunctionSummary {
-            entry: target.into(), name: "SnapshotCallee".into(),
-            direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
-            accesses: vec![
+        functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = target.into();
+            fixture.edit_identity().name = "SnapshotCallee".into();
+            fixture.edit_joined().direct_globals = ir_index::GlobalFootprint::unknown();
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture.edit_local().accesses = vec![
                 direct(BASE, 0), direct(BASE, 2), direct(BASE, 3), direct(BASE, 8), direct(KEYS - 2, 2),
                 cell(CELL), cell(KEYS),
                 Access { stride: 8, bounds: Some((0, 3)), ..direct(BASE, 2) },
-            ],
-            ..FunctionSummary::default()
+            ];
+            fixture
         }],
         objects: vec![
             object(BASE, 8, "Outer"), object(BASE, 8, "OuterAlias"), object(BASE, 1, "Outer"),
@@ -150,8 +153,19 @@ fn live_index_labels_global_accesses_and_indirect_call_provenance() -> TestResul
         header: Header { semantic_contract: ir_index::SemanticContract::new(digest, "gba", "aapcs", Default::default()),
             ..Header::default() },
         functions: vec![
-            FunctionSummary { entry: ENTRY.into(), name: "CallCallbacks".into(), calls, ..Default::default() },
-            FunctionSummary { entry: at(0x40).into(), name: "Callback".into(), ..Default::default() },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_identity().name = "CallCallbacks".into();
+                fixture.edit_joined().calls = calls;
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = at(0x40).into();
+                fixture.edit_identity().name = "Callback".into();
+                fixture
+            },
         ],
         objects: vec![
             ObjectName { base: 0x300_22c0, size: 8, name: "gMain".into(), provenance: Some(ir_index::ObjectProvenance::Elf) },
@@ -212,24 +226,38 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
         access: cell(offset, write), block: 0, callee: relay.into(), leaf: leaf.into(), leaf_site: (0, op), leaf_source: None,
         leaf_field: None, tail: vec![(leaf.into(), 0, None)],
     };
-    let callee = |entry: Address, name: &str| FunctionSummary {
-        entry: entry.into(), name: name.into(), blocks: 1, ops: 4, ..FunctionSummary::default()
+    let callee = |entry: Address, name: &str| {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = entry.into();
+        fixture.edit_identity().name = name.into();
+        fixture.edit_identity().blocks = 1;
+        fixture.edit_identity().ops = 4;
+        fixture
     };
     let sha1 = "12".repeat(20);
     let snapshot = Index {
         header: Header { semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()), ..Header::default() },
         functions: vec![
-            FunctionSummary {
-                entry: target.into(), name: "Wrapper".into(), blocks: 2, ops: 2,
-                call_facts: ir_index::trace::CallFacts { direct: vec![(0,relay.into(),None)], ..Default::default() },
-                direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
-                accesses: vec![cell(8, false)],
-                delegated_accesses: vec![delegated(0x490, false, 1), delegated(0x490, true, 2), delegated(-4, false, 3)],
-                diagnostics: vec![format!("{VIA_CALL_TRUNCATED}: omitted 7 of 10 delegated witnesses"), "unrelated".into()],
-                ..FunctionSummary::default()
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = target.into();
+                fixture.edit_identity().name = "Wrapper".into();
+                fixture.edit_identity().blocks = 2;
+                fixture.edit_identity().ops = 2;
+                *fixture.edit_call_facts() = ir_index::trace::CallFacts { direct: vec![(0,relay.into(),None)], ..Default::default() };
+                fixture.edit_joined().direct_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_local().accesses = vec![cell(8, false)];
+                fixture.edit_local().delegated_accesses = vec![delegated(0x490, false, 1), delegated(0x490, true, 2), delegated(-4, false, 3)];
+                *fixture.edit_delegation_truncated() = true;
+                *fixture.edit_diagnostics() = vec![format!("{VIA_CALL_TRUNCATED}: omitted 7 of 10 delegated witnesses"), "unrelated".into()];
+                fixture
             },
-            FunctionSummary { call_facts: ir_index::trace::CallFacts { direct: vec![(0,leaf.into(),None)], ..Default::default() },
-                ..callee(relay, "Relay") },
+            {
+                let mut fixture = callee(relay, "Relay");
+                *fixture.edit_call_facts() = ir_index::trace::CallFacts { direct: vec![(0,leaf.into(),None)], ..Default::default() };
+                fixture
+            },
             callee(leaf, "Leaf"),
         ],
         objects: vec![ObjectName { base: CELL, size: 4, name: "gCellPtr".into(), provenance: Some(ir_index::ObjectProvenance::Elf) }],
@@ -263,9 +291,9 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
 
     // The typed flag alone (no witnesses or notes left) still shows the marker.
     let mut typed = snapshot.clone();
-    typed.functions[0].delegated_accesses.clear();
-    typed.functions[0].diagnostics.clear();
-    typed.functions[0].delegation_truncated = true;
+    typed.functions[0].edit_local().delegated_accesses.clear();
+    typed.functions[0].edit_diagnostics().clear();
+    *typed.functions[0].edit_delegation_truncated() = true;
     let mut wire = Vec::new();
     typed.write(&mut wire)?;
     let index = CalleeIndex::read(wire.as_slice(), &sha1, "gba", "aapcs")?;
@@ -282,7 +310,7 @@ fn indexed_callee_delegated_evidence_has_its_own_section() -> TestResult {
     let mut declared = snapshot.clone();
     declared.header.contracts.push(ir_index::whole::DECLARED_BODY_CONTRACT.into());
     declared.header.semantic_contract.declared.push(ir_index::EntryIdentity { entry: target.into(), sha1: "ff".repeat(20) });
-    (declared.functions[0].declared, declared.functions[0].declared_callers) = (true, true);
+    (declared.functions[0].edit_machine().declared, declared.functions[0].edit_joined().declared_callers) = (true, true);
     let mut wire = Vec::new();
     declared.write(&mut wire)?;
     let index = CalleeIndex::read(wire.as_slice(), &sha1, "gba", "aapcs")?;
@@ -322,10 +350,12 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
     let index = Index {
         header: Header { semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()),
             contracts: vec!["bounded test bytes".into()] },
-        functions: vec![FunctionSummary {
-            transitive_globals: ir_index::GlobalFootprint::unknown(),
-            entry: ENTRY.into(), blocks: 2,
-            indirect_sites: Some(vec![
+        functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_identity().blocks = 2;
+            fixture.edit_joined().indirect_sites = Some(vec![
                 IndirectRecord { block: Some(1), source: Some(at(0x10).into()), kind: SiteKind::ComputedCall,
                     origin: SiteOrigin::Field, completeness: Completeness::Open, location: Some(0x3020),
                     reason: Some(IndirectReason::NoAdmittedStoredCodePointers), targets: Vec::new(), evidence: Default::default() },
@@ -347,10 +377,10 @@ fn site_inventory_brief_shows_open_and_unlocated_snapshot_sites() -> TestResult 
                         ..Default::default()
                     },
                 },
-            ]),
-            calls: vec![ir_index::CallEdge { kind: EdgeKind::IndirectField, target: at(0x44).into(),
-                source: at(0x10).into(), reads: None, location: Some(0x3020), args: Vec::new() }],
-            ..Default::default()
+            ]);
+            fixture.edit_joined().calls = vec![ir_index::CallEdge { kind: EdgeKind::IndirectField, target: at(0x44).into(),
+                source: at(0x10).into(), reads: None, location: Some(0x3020), args: Vec::new() }];
+            fixture
         }],
         ..Default::default()
     };
@@ -405,15 +435,17 @@ fn check_predicated_jump(decoded_fallthrough: bool) -> TestResult {
     let snapshot = Index {
         header: Header { semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()),
             ..Default::default() },
-        functions: vec![FunctionSummary {
-            transitive_globals: ir_index::GlobalFootprint::unknown(),
-            entry: entry.into(), blocks: discovery.functions[&entry].blocks.len() as u32,
-            indirect_sites: Some(vec![IndirectRecord {
+        functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture.edit_identity().entry = entry.into();
+            fixture.edit_identity().blocks = discovery.functions[&entry].blocks.len() as u32;
+            fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord {
                 block: jump.block.map(|b| b.0), source: Some(bx.into()),
                 kind: SiteKind::IndirectJump, origin: SiteOrigin::Constant, completeness: Completeness::Open,
                 location: None, reason: None, targets: Vec::new(), evidence: Default::default(),
-            }]),
-            ..Default::default()
+            }]);
+            fixture
         }],
         ..Default::default()
     };
@@ -520,15 +552,20 @@ fn check_call_attachments(fallthrough: bool, veneer_offset: u64) -> TestResult {
     let sha1 = "34".repeat(20);
     let index = Index { header: Header {
         semantic_contract: ir_index::SemanticContract::new(&sha1, "gba", "aapcs", Default::default()), ..Default::default()
-    }, functions: vec![FunctionSummary { entry: ENTRY.into(), calls: vec![CallEdge {
+    }, functions: vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = ENTRY.into();
+        fixture.edit_joined().calls = vec![CallEdge {
         target: at(veneer_offset).into(), kind: EdgeKind::Direct, source: at(0x12).into(),
         reads: None, location: None, args: Vec::new(),
-    }], indirect_sites: Some(
+    }];
+        fixture.edit_joined().indirect_sites = Some(
         [SiteKind::ComputedCall, SiteKind::TrampolineCall].into_iter().map(|kind| IndirectRecord {
             block: Some(0), source: Some(at(0x10).into()), kind, origin: SiteOrigin::Constant,
             completeness: Completeness::Corroborated, location: None, reason: None, targets: vec![at(0x60).into()],
             evidence: Default::default(),
-        }).collect()), ..Default::default()
+        }).collect());
+        fixture
     }], ..Default::default() };
     let index = CalleeIndex::from_snapshot(&index, &sha1, "gba", "aapcs")?;
     for view in [IrView::Canonical, IrView::FactGuided] {

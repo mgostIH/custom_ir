@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Deserialize)]
 struct IndexedFunction {
-    function: FunctionSummary,
+    function: PublishedSummary,
 }
 
 fn indexed_function(index: &mut WorkspaceSession, selector: &str) -> Result<IndexedFunction, String> {
@@ -52,9 +52,9 @@ struct EvidenceProvenance {
     linked_library: bool,
 }
 
-impl From<&FunctionSummary> for EvidenceProvenance {
-    fn from(row: &FunctionSummary) -> Self {
-        Self { declared: row.declared, proved_receipt: row.proved_receipt, linked_library: row.linked_library }
+impl From<&PublishedSummary> for EvidenceProvenance {
+    fn from(row: &PublishedSummary) -> Self {
+        Self { declared: row.machine().declared, proved_receipt: row.local().proved_receipt, linked_library: row.local().linked_library }
     }
 }
 
@@ -121,7 +121,7 @@ fn batch(image: &Image, index: &mut WorkspaceSession, mut opts: BatchOptions) ->
     });
     let inputs = target
         .as_ref()
-        .map(|target| Ok(target.inputs.as_slice()))
+        .map(|target| Ok(target.local().inputs.as_slice()))
         .or_else(|| lifted_inputs.as_ref().map(|inputs| inputs.as_deref().map_err(String::as_str)));
     let mut call_sites = sites.call_sites;
     call_sites.sort_by_key(|s| (s.caller, s.call_pc));
@@ -141,16 +141,16 @@ fn batch(image: &Image, index: &mut WorkspaceSession, mut opts: BatchOptions) ->
             "max_steps":opts.max_steps, "max_total_steps":opts.max_total_steps, "max_sites":opts.max_sites}}))
 }
 
-fn eligibility_blockers(target: Option<&FunctionSummary>) -> Vec<&'static str> {
+fn eligibility_blockers(target: Option<&PublishedSummary>) -> Vec<&'static str> {
     let Some(f) = target else { return vec!["missing_function_summary"] };
     [
-        (f.unmodeled, "unmodeled"),
-        (f.effects.device_read, "device_read"),
-        (f.effects.device_write, "device_write"),
-        (f.effects.barrier, "barrier"),
-        (f.effects.unknown_call, "unknown_call"),
-        (f.failure.is_some(), "failure"),
-        (f.declared, "declared"),
+        (f.local().unmodeled, "unmodeled"),
+        (f.machine().effects.device_read, "device_read"),
+        (f.machine().effects.device_write, "device_write"),
+        (f.machine().effects.barrier, "barrier"),
+        (f.machine().effects.unknown_call, "unknown_call"),
+        (f.failure().is_some(), "failure"),
+        (f.machine().declared, "declared"),
     ]
     .into_iter()
     .filter_map(|(set, flag)| set.then_some(flag))

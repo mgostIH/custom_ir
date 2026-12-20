@@ -32,12 +32,12 @@ impl Registry {
         self.cells.get(&address)
     }
 
-    pub(super) fn build(world: &World<'_, '_, '_>, catalog: &[CatalogEntry],
+    pub(super) fn build(world: &World<'_, '_, '_>, catalog: &[JoinedEntry],
         collected: &BTreeMap<Address, Collected>, abi: &Abi<'_>) -> Self {
         Self::checked(world, catalog, collected, abi).unwrap_or_default()
     }
 
-    fn checked(world: &World<'_, '_, '_>, catalog: &[CatalogEntry],
+    fn checked(world: &World<'_, '_, '_>, catalog: &[JoinedEntry],
         collected: &BTreeMap<Address, Collected>, abi: &Abi<'_>) -> Option<Self> {
         let initial = world.initial?;
         if catalog.len() != world.bodies.len() { return None; }
@@ -45,7 +45,7 @@ impl Registry {
         let access = Access { width: world.width, endian: Endian::Little, align: bytes as u16 };
         let mut out = Self { bytes: bytes as u8, ..Default::default() };
         let mut fuel = MAX_IMAGE_WORK / 4;
-        let context = catalog.first()?.wire.entry.0;
+        let context = catalog.first()?.analysis.entry.0;
         let target = |pc| {
             let addr = Address::from(crate::Pc(context, pc));
             (abi.code_pointer.decode(pc) == Some(addr) && world.bodies.contains_key(&addr)).then_some(addr)
@@ -54,8 +54,8 @@ impl Registry {
         // or read one of these very cells. Check their write sets together.
         let mut closure = CodePtrConditions::default();
         for (&owner, &(body, row)) in &world.bodies {
-            if row.entry.0 != context || row.unmodeled_here || row.effects_mode.is_some()
-                || row.declared || row.proved_receipt || row.effects.arch_host_observer { return None; }
+            if row.entry.0 != context || row.local().unmodeled_here || row.local().effects_mode.is_some()
+                || row.machine().declared || row.local().proved_receipt || row.machine().effects.arch_host_observer { return None; }
             join_conditions(&mut closure, (world.premises)(owner));
             join_conditions(&mut closure, body.frame_conditions.into());
             let mut transfers = BTreeMap::new();

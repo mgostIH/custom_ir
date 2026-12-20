@@ -14,7 +14,7 @@ use ir_eval::sandbox::{
     self, BumpAllocatorConfig, BytePreview, CalleeResolver, MemoryRegion, ResolvedFunction, SandboxConfig,
     SandboxResult, ScratchBufferAlias, ScratchBufferSpec, Verdict,
 };
-use ir_index::{CallArgValue, CallSiteArg, FunctionSummary, WorkspaceSession};
+use ir_index::{CallArgValue, CallSiteArg, PublishedSummary, WorkspaceSession};
 use ir_sat::deobf::{self, ConcretizeConfig, ConcretizeVerdict};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};

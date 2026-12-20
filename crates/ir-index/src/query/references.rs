@@ -4,7 +4,7 @@ use ir_analysis::Pc;
 use serde::Serialize;
 
 use super::{FnName, Index, Names, NameTier, hex_address};
-use crate::{CallArgValue, CallSiteArg, DataRef, EdgeKind, FunctionSummary};
+use crate::{CallArgValue, CallSiteArg, DataRef, EdgeKind, PublishedSummary};
 use crate::display::Offset;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -70,7 +70,7 @@ impl Reference {
         Self { addr, source, kind, stride: None, bounds: None, block: None, confidence: None, edge_kind: None, conditions: None, places: 0, guarded: false }
     }
 
-    fn call(owner: &FunctionSummary, edge: &crate::CallEdge, import: bool) -> Option<Self> {
+    fn call(owner: &PublishedSummary, edge: &crate::CallEdge, import: bool) -> Option<Self> {
         let confidence = edge.kind.indirect_confidence();
         let kind = if edge.kind == EdgeKind::StaticCall { Kind::StaticCallCandidate }
             else if edge.kind == EdgeKind::HumanCall { Kind::HumanCallHint }
@@ -111,8 +111,8 @@ impl Reference {
     }
 }
 
-pub(super) fn exact_call(f: &FunctionSummary, matches: impl Fn(Pc) -> bool) -> bool {
-    f.calls.iter().any(|edge| matches(edge.target) && Reference::call(f, edge, false).is_some_and(Reference::exact))
+pub(super) fn exact_call(f: &PublishedSummary, matches: impl Fn(Pc) -> bool) -> bool {
+    f.joined().calls.iter().any(|edge| matches(edge.target) && Reference::call(f, edge, false).is_some_and(Reference::exact))
         || super::unsourced_calls(f).any(|site| site.completeness == crate::Completeness::Exhaustive
             && site.targets.iter().copied().any(&matches))
 }
@@ -144,8 +144,8 @@ impl std::fmt::Display for Reference {
     }
 }
 
-fn accesses(row: &FunctionSummary, point: Option<u64>) -> impl Iterator<Item = Reference> + '_ {
-    row.accesses.iter().filter_map(move |access| {
+fn accesses(row: &PublishedSummary, point: Option<u64>) -> impl Iterator<Item = Reference> + '_ {
+    row.local().accesses.iter().filter_map(move |access| {
         if access.cell { return None; }
         let form = crate::globals::Form::validate(access).ok()?;
         let addr = form.coordinate(access, access.offset);
@@ -165,24 +165,24 @@ fn accesses(row: &FunctionSummary, point: Option<u64>) -> impl Iterator<Item = R
     })
 }
 
-fn operands(row: &FunctionSummary) -> impl Iterator<Item = Reference> + '_ {
-    row.data_refs.iter().map(|reference| Reference::new(reference.addr, reference.source, Kind::Operand))
+fn operands(row: &PublishedSummary) -> impl Iterator<Item = Reference> + '_ {
+    row.local().data_refs.iter().map(|reference| Reference::new(reference.addr, reference.source, Kind::Operand))
 }
 
-fn arguments(row: &FunctionSummary, addr: u64) -> impl Iterator<Item = Reference> + '_ {
-    row.calls.iter().flat_map(move |edge| edge.args.iter().filter_map(move |arg| {
+fn arguments(row: &PublishedSummary, addr: u64) -> impl Iterator<Item = Reference> + '_ {
+    row.joined().calls.iter().flat_map(move |edge| edge.args.iter().filter_map(move |arg| {
         let CallArgValue::Const { v } = arg.value else { return None };
         if v != addr { return None; }
         let source = Some(edge.source);
-        let corroborated = row.data_refs.binary_search(&DataRef { addr, source }).is_ok()
-            || row.accesses.iter().any(|a| a.source == source && a.direct_addr() == Some(addr));
+        let corroborated = row.local().data_refs.binary_search(&DataRef { addr, source }).is_ok()
+            || row.local().accesses.iter().any(|a| a.source == source && a.direct_addr() == Some(addr));
         let kind = if corroborated { Kind::CallArgument } else { Kind::CallArgumentValue };
         Some(Reference::new(addr, source, kind))
     }))
 }
 
-fn import_targets<'a>(row: &'a FunctionSummary, imports: &'a BTreeSet<u64>) -> impl Iterator<Item = Reference> + 'a {
-    row.calls.iter().filter(|edge| imports.contains(&edge.target.1)).filter_map(|edge| Reference::call(row, edge, true))
+fn import_targets<'a>(row: &'a PublishedSummary, imports: &'a BTreeSet<u64>) -> impl Iterator<Item = Reference> + 'a {
+    row.joined().calls.iter().filter(|edge| imports.contains(&edge.target.1)).filter_map(|edge| Reference::call(row, edge, true))
         .chain(super::unsourced_calls(row).flat_map(|site| site.targets.iter().filter(|pc| imports.contains(&pc.1))
             .map(|pc| Reference::unsourced_call(site, pc.1))))
 }
@@ -209,7 +209,7 @@ impl Index {
             || names.sidecar.is_some_and(|o| o.functions.keys().any(|key| crate::overlay::parse_pc(key).is_some_and(|pc| pc.1 == addr)))
             || self.exports.iter().flat_map(|table| &table.symbols).any(|s| s.entry.is_some_and(|pc| pc.1 == addr))
             || self.function_aliases.iter().any(|(_, pc)| pc.1 == addr)
-            || names.indexed_functions().values().any(|f| f.data_refs.binary_search_by_key(&addr, |r| r.addr).is_ok()
+            || names.indexed_functions().values().any(|f| f.local().data_refs.binary_search_by_key(&addr, |r| r.addr).is_ok()
                 // Even a bounded stride is a set of possible addresses, not
                 // a material identity, unless it names a single element.
                 || accesses(f, Some(addr)).any(|r| r.stride.is_none() || r.bounds.is_some_and(|(lo, hi)| lo == hi))
@@ -233,11 +233,11 @@ impl Index {
         let point = u128::from(addr);
         let imports = self.import_addresses(&(point..point + 1));
         let known_address = named.is_some() || target.is_some() || self.known_reference_address(names, addr);
-        let truncated_functions = functions.values().filter(|f| f.data_refs_truncated).count();
-        let call_args_truncated_functions = functions.values().filter(|f| f.call_args_truncated).count();
+        let truncated_functions = functions.values().filter(|f| f.local().data_refs_truncated).count();
+        let call_args_truncated_functions = functions.values().filter(|f| f.local().call_args_truncated).count();
         let rows = functions.values().flat_map(|f| {
             let arguments = known_address.then(|| arguments(f, addr)).into_iter().flatten();
-            let targets = f.calls.iter().filter_map(|edge| {
+            let targets = f.joined().calls.iter().filter_map(|edge| {
                 if edge.target.1 != addr || target.is_some_and(|pc| pc != edge.target) { return None; }
                 Reference::call(f, edge, imports.contains(&addr))
             });
@@ -288,7 +288,7 @@ impl Index {
             if let Some(name) = &global.name { write!(out, " {name}")?; }
         }
         writeln!(out, ":")?;
-        let mut render = |f: &FunctionSummary, reference: Reference| {
+        let mut render = |f: &PublishedSummary, reference: Reference| {
             writeln!(out, "  {} {reference}{}", FnName(names, Some(f), f.entry), names.site_label(f.entry, reference.source))
         };
         let mut other = Vec::new();
@@ -335,7 +335,7 @@ impl Index {
                 Row { address, label: label(address), references, overlay_sites }
             }).collect();
             let mut result = serde_json::json!({"function": pc, "function_name": f.name,
-                "data_refs_truncated": f.data_refs_truncated, "references": references});
+                "data_refs_truncated": f.local().data_refs_truncated, "references": references});
             if let Some(note) = names.sidecar.and_then(|o| o.function(f.entry)) {
                 result["overlay_function"] = serde_json::json!(note);
             }
@@ -348,7 +348,7 @@ impl Index {
                 writeln!(out, "    {reference}{}", names.site_label(f.entry, reference.source))?;
             }
         }
-        if f.data_refs_truncated { writeln!(out, "  additional address operands omitted")?; }
+        if f.local().data_refs_truncated { writeln!(out, "  additional address operands omitted")?; }
         Ok(())
     }
 
@@ -366,10 +366,10 @@ impl Index {
             overlay_site: Option<&'a crate::overlay::SiteNote>,
         }
         let rows = functions.values().flat_map(|f| {
-            let mut selected: Vec<_> = f.calls.iter().filter(|edge| edge.target == target && edge.kind.is_direct()).collect();
+            let mut selected: Vec<_> = f.joined().calls.iter().filter(|edge| edge.target == target && edge.kind.is_direct()).collect();
             selected.sort_unstable_by_key(|edge| (edge.source, edge.kind));
             selected.into_iter().map(move |edge| Row { caller: f.entry, caller_name: &f.name, call_pc: edge.source,
-                kind: edge.kind, args: &edge.args, call_args_truncated: f.call_args_truncated,
+                kind: edge.kind, args: &edge.args, call_args_truncated: f.local().call_args_truncated,
                 overlay_caller: names.sidecar.and_then(|o| o.function(f.entry)), overlay_site: names.site_note(f.entry, Some(edge.source)) })
         });
         if json {
@@ -457,14 +457,16 @@ mod tests {
             function: entry, source: None, block: 1, instruction, target: Pc(0, target),
             base: 0x8000, stride: 0, count: Some(1), parameter: None, conditions,
         };
-        let index = Index { functions: vec![FunctionSummary {
-            entry, calls: vec![
+        let index = Index { functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = entry;
+            fixture.edit_joined().calls = vec![
                 call(generic, 0x1010, EdgeKind::IndirectTableRun),
                 call(conditional, 0x1010, EdgeKind::IndirectAbi),
                 call(linked, 0x1020, EdgeKind::IndirectLinked),
                 call(initialized, 0x1030, EdgeKind::IndirectInitialData),
-            ],
-            indirect_sites: Some(vec![
+            ];
+            fixture.edit_joined().indirect_sites = Some(vec![
                 site(0x1010, vec![Pc(0, generic), Pc(0, conditional)], crate::IndirectEvidence {
                     conditions, writers: vec![writer(generic, 0, Default::default()), writer(generic, 1, conditions)],
                     ..Default::default()
@@ -477,7 +479,8 @@ mod tests {
                     conditions: crate::CodePtrConditions { initial_data_section: true, ..conditions },
                     writers: vec![writer(initialized, 2, Default::default())], ..Default::default()
                 }),
-            ]), ..Default::default()
+            ]);
+            fixture
         }], ..Default::default() };
         for (target, abi) in [(generic, false), (conditional, true), (linked, true), (initialized, true)] {
             let result = xrefs(&index, &format!("{target:#x}"));
@@ -493,10 +496,14 @@ mod tests {
         let signed = 0xffff_ffff_8000_0100;
         let mut index = Index { header: Header { semantic_contract: crate::SemanticContract {
             isa: "mips".into(), abi: arch_common::abi::O32.name.into(), ..Default::default()
-        }, ..Default::default() }, functions: vec![FunctionSummary {
-            entry: Pc(0, 0x1000), accesses: vec![crate::Access {
+        }, ..Default::default() }, functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_local().accesses = vec![crate::Access {
                 base: 0x100, stride: 4, width: 32, address_bits: 64, ..Default::default()
-            }], data_refs: vec![DataRef { addr: signed, source: Some(Pc(0, 0x1004)) }], ..Default::default()
+            }];
+            fixture.edit_local().data_refs = vec![DataRef { addr: signed, source: Some(Pc(0, 0x1004)) }];
+            fixture
         }], ..Default::default() };
         let canonical = xrefs(&index, "ffffffff80000100");
         assert_eq!(canonical["address"], signed);
@@ -513,23 +520,23 @@ mod tests {
             address
         };
         assert_eq!(point(&index, "80000100"), signed);
-        index.functions[0].accesses[0].base = raw - 4;
-        index.functions[0].accesses[0].bounds = Some((0,2));
+        index.functions[0].edit_local().accesses[0].base = raw - 4;
+        index.functions[0].edit_local().accesses[0].bounds = Some((0,2));
         assert_eq!(xrefs(&index, "80000100"), xrefs(&index, "ffffffff80000100"));
         assert_eq!(point(&index, "80000100"), signed);
-        index.functions[0].accesses[0].bounds = Some((1,1));
+        index.functions[0].edit_local().accesses[0].bounds = Some((1,1));
         assert_eq!(xrefs(&index, "80000100")["address"], raw);
         assert_eq!(point(&index, "80000100"), raw);
-        index.functions[0].accesses[0].bounds = None;
-        index.functions[0].accesses[0].base = 0x1_0000_0000;
-        index.functions[0].accesses[0].stride = 0;
+        index.functions[0].edit_local().accesses[0].bounds = None;
+        index.functions[0].edit_local().accesses[0].base = 0x1_0000_0000;
+        index.functions[0].edit_local().accesses[0].stride = 0;
         assert_eq!(xrefs(&index, "100000000")["address"], 0x1_0000_0000u64);
         assert_eq!(point(&index, "100000000"), 0x1_0000_0000);
-        index.functions[0].accesses[0].base = raw;
+        index.functions[0].edit_local().accesses[0].base = raw;
         assert_eq!(point(&index, "80000100"), raw);
         assert_eq!(xrefs(&index, "80000100")["address"], raw);
-        index.functions[0].accesses.clear();
-        index.functions[0].data_refs.insert(0, DataRef { addr: raw, source: None });
+        index.functions[0].edit_local().accesses.clear();
+        index.functions[0].edit_local().data_refs.insert(0, DataRef { addr: raw, source: None });
         assert_eq!(xrefs(&index, "80000100")["address"], raw);
     }
 
@@ -539,9 +546,13 @@ mod tests {
         let body = Pc(0, 0xffff_ffff_8000_0100);
         let index = Index { header: Header { semantic_contract: crate::SemanticContract {
             isa: "mips".into(), abi: arch_common::abi::O32.name.into(), ..Default::default()
-        }, ..Default::default() }, functions: vec![FunctionSummary {
-            entry: body, name: "body".into(), calls: vec![call(short, body.1, EdgeKind::IndirectTableRun)],
-            data_refs: vec![DataRef { addr: 0x1234, source: Some(body) }], ..Default::default()
+        }, ..Default::default() }, functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = body;
+            fixture.edit_identity().name = "body".into();
+            fixture.edit_joined().calls = vec![call(short, body.1, EdgeKind::IndirectTableRun)];
+            fixture.edit_local().data_refs = vec![DataRef { addr: 0x1234, source: Some(body) }];
+            fixture
         }], ..Default::default() };
         let names = index.query_names(None, None);
         let (selectors, _) = crate::query::workspace::Selectors::build(&index);
@@ -561,9 +572,13 @@ mod tests {
         let body = Pc(0, 0xffff_ffff_8000_0100);
         let index = Index { header: Header { semantic_contract: crate::SemanticContract::new(
             &"a".repeat(40), "mips", arch_common::abi::O32.name, Default::default()), ..Default::default()
-        }, functions: vec![FunctionSummary {
-            entry: body, name: "body".into(), calls: vec![call(raw.1, body.1, EdgeKind::Direct)],
-            transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default()
+        }, functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = body;
+            fixture.edit_identity().name = "body".into();
+            fixture.edit_joined().calls = vec![call(raw.1, body.1, EdgeKind::Direct)];
+            fixture.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+            fixture
         }], ..Default::default() };
         let spelling = "0x80000100";
         assert_eq!(index.select_entry_for_presentation(spelling, None)?, raw);
@@ -589,9 +604,13 @@ mod tests {
     fn xrefs_prefers_exact_function_names_and_raw_mips_addresses() {
         let raw = 0x8000_0100;
         let signed = 0xffff_ffff_8000_0100;
-        let function = FunctionSummary { entry: Pc(0, 0x1000), name: "add".into(),
-            calls: vec![call(raw, 0x1004, EdgeKind::Direct), call(signed, 0x1008, EdgeKind::Direct)],
-            ..Default::default() };
+        let function = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_identity().name = "add".into();
+            fixture.edit_joined().calls = vec![call(raw, 0x1004, EdgeKind::Direct), call(signed, 0x1008, EdgeKind::Direct)];
+            fixture
+        };
         let index = Index { header: Header { semantic_contract: crate::SemanticContract { isa: "mips".into(), ..Default::default() }, ..Default::default() }, functions: vec![function], ..Default::default() };
         assert_eq!(xrefs(&index, "add")["address"], 0x1000);
         let raw_refs = xrefs(&index, "80000100");
@@ -630,7 +649,12 @@ mod tests {
             edge.args.push(CallSiteArg { register: reg, value: CallArgValue::Const { v: addr } });
         }
         let mut index = Index { header: Header { semantic_contract: crate::SemanticContract { isa: "mips".into(), ..Default::default() }, ..Default::default() },
-            functions: vec![FunctionSummary { entry: Pc(0, 0x1000), calls: vec![edge], ..Default::default() }],
+            functions: vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 0x1000);
+                fixture.edit_joined().calls = vec![edge];
+                fixture
+            }],
             ..Default::default() };
         index.annotations.objects.push(ObjectAnnotation { base: object, kind: ObjectKind::Global, name: "object".into() });
         index.annotations.structs.push(StructAnnotation { base: shape, kind: ObjectKind::Global, name: "shape".into() });
@@ -643,10 +667,16 @@ mod tests {
 
     #[test]
     fn non_strided_references_retain_place_multiplicity_and_guards() {
-        let f = FunctionSummary { entry: Pc(0, 0x1000), name: "reader".into(), accesses: vec![crate::Access {
+        let f = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_identity().name = "reader".into();
+            fixture.edit_local().accesses = vec![crate::Access {
                 base: 0x2000, width: 32, address_bits: 32, source: Some(Pc(0, 0x1004)),
             places: 2, guarded: true, ..Default::default()
-        }], ..Default::default() };
+        }];
+            fixture
+        };
         let index = Index { functions: vec![f], ..Default::default() };
         let names = index.query_names(None, None);
         for from in [false, true] {
@@ -674,11 +704,21 @@ mod tests {
             base: 0x2000, width: 32, address_bits: 32,
             source: Some(Pc(0, pc)), stride: 4, bounds, ..Default::default()
         };
-        let early = FunctionSummary { entry: Pc(0, 0x1000), name: "noise".into(),
-            accesses: (0..7).map(|i| access(0x1000 + i * 4, None)).collect(), ..Default::default() };
-        let late = FunctionSummary { entry: Pc(0, 0x1800), name: "caller".into(),
-            calls: vec![call(0x2000, 0x1804, EdgeKind::Direct)],
-            accesses: vec![access(0x1808, Some((0, 2)))], ..Default::default() };
+        let early = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_identity().name = "noise".into();
+            fixture.edit_local().accesses = (0..7).map(|i| access(0x1000 + i * 4, None)).collect();
+            fixture
+        };
+        let late = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1800);
+            fixture.edit_identity().name = "caller".into();
+            fixture.edit_joined().calls = vec![call(0x2000, 0x1804, EdgeKind::Direct)];
+            fixture.edit_local().accesses = vec![access(0x1808, Some((0, 2)))];
+            fixture
+        };
         let index = Index { functions: vec![early, late], ..Default::default() };
         for (limit, all, kept) in [(None, false, 5), (Some(0), false, 0), (Some(2), false, 2), (None, true, 7)] {
             let render = |json| {
@@ -713,9 +753,13 @@ mod tests {
             block: Some(block), source: None, kind: SiteKind::ComputedCall, origin: SiteOrigin::Constant, completeness,
             location: None, reason: None, targets: vec![Pc(0, 0x3000)], evidence: Default::default(),
         };
-        let index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1100), calls: vec![edge],
-            indirect_sites: Some(vec![site(2, Completeness::Exhaustive), site(3, Completeness::Corroborated)]),
-            ..Default::default() }], ..Default::default() };
+        let index = Index { functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1100);
+            fixture.edit_joined().calls = vec![edge];
+            fixture.edit_joined().indirect_sites = Some(vec![site(2, Completeness::Exhaustive), site(3, Completeness::Corroborated)]);
+            fixture
+        }], ..Default::default() };
         let result = xrefs(&index, "0x2000");
         let refs = result["references"].as_array().expect("references");
         assert!(refs.iter().any(|r| r["kind"] == "call_argument_value"));
@@ -737,12 +781,17 @@ mod tests {
                 initial_data_section: true, open_call_preservation: true, ..Default::default()
             }, ..Default::default() }
         };
-        let index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1100), calls: vec![
+        let index = Index { functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1100);
+            fixture.edit_joined().calls = vec![
             call(0x2000, 0x1104, EdgeKind::DirectExternal), call(0x2000, 0x1108, EdgeKind::StaticCall),
             call(0x2000, 0x110c, EdgeKind::HumanCall), call(0x2000, 0x1110, EdgeKind::IndirectField),
             call(0x2000, 0x1114, EdgeKind::IndirectInitialData),
-        ], indirect_sites: Some(vec![site(0, Some(Pc(0, 0x1114))), site(1, None)]),
-           ..Default::default() }], objects: vec![ObjectName { base: 0x2000, size: 0, name: "external".into(),
+        ];
+            fixture.edit_joined().indirect_sites = Some(vec![site(0, Some(Pc(0, 0x1114))), site(1, None)]);
+            fixture
+        }], objects: vec![ObjectName { base: 0x2000, size: 0, name: "external".into(),
             provenance: Some(ObjectProvenance::PeImport) }], ..Default::default() };
         let mut out = Vec::new();
         let options = super::super::QueryOptions {

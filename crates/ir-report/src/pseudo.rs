@@ -298,7 +298,7 @@ pub fn render_pseudo(
                     .filter(|edge| edge.function == entry
                         && edge.evidence == ir_analysis::discover::EdgeEvidence::Direct
                         && !input.functions.contains_key(&edge.target)
-                        && index.summary(edge.target).is_some_and(|row| row.failure.is_none()))
+                        && index.summary(edge.target).is_some_and(|row| row.failure().is_none()))
                     .map(|edge| edge.target).collect();
                 let limit = if opts.verbose { targets.len() } else if opts.strict { opts.max_inline_callees } else { 0 };
                 if !targets.is_empty() {
@@ -310,7 +310,7 @@ pub fn render_pseudo(
                     if targets.len() > limit && detailed { write!(out, " … ({} more)", targets.len() - limit)?; }
                     writeln!(out)?;
                 }
-                let linked = |target| index.summary(target).is_some_and(|row| row.failure.is_none() && row.linked_library);
+                let linked = |target| index.summary(target).is_some_and(|row| row.failure().is_none() && row.local().linked_library);
                 let mut notes = Comments { out, start: true };
                 let displayed_linked = targets.iter().take(limit).copied().any(linked);
                 if linked(entry)

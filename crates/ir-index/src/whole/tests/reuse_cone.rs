@@ -52,7 +52,7 @@ fn run_exporting(bodies: &[Function], jobs: usize, reuse: Option<&ReuseTable>, e
             Ok(Some(Lifted::new(bodies[node].clone(), Provenance::new(), 4)))
         }, None)
     })?;
-    assert_eq!(profile.failed_functions, 0, "{:?}", functions.iter().filter_map(|f| f.failure.as_ref()).collect::<Vec<_>>());
+    assert_eq!(profile.failed_functions, 0, "{:?}", functions.iter().filter_map(|f| f.failure()).collect::<Vec<_>>());
     assert!(!profile.reuse_fallback);
     let table = ReuseTable { fingerprint: KEY.into(), schedule: products.schedule, components: products.components,
         evicted: products.evicted, evaluations_refused: products.evaluations_refused, ..Default::default() };
@@ -127,15 +127,15 @@ fn reusable_trailer_only_delegation_marker_round_trips() -> Result<(), String> {
     functions[9] = parse("fn @n9() -> () {\nentry:\nret\n}")?;
     let (mut index, _) = run(&functions, 1, None)?;
     let row = index.functions.iter_mut().find(|f| f.entry == address(9).into()).expect("leaf");
-    assert!(row.delegated_accesses.is_empty());
-    row.name.clear();
+    assert!(row.local().delegated_accesses.is_empty());
+    row.edit_identity().name.clear();
     let bare = crate::record_bytes(row).expect("leaf row");
-    row.name = "x".repeat(crate::MAX_RECORD_BYTES - 1 - bare);
-    row.delegation_truncated = true;
+    row.edit_identity().name = "x".repeat(crate::MAX_RECORD_BYTES - 1 - bare);
+    *row.edit_delegation_truncated() = true;
     let entry = row.entry;
     let components = &mut index.reuse.as_mut().expect("reusable").components;
     let record = components.iter_mut().find(|c| c.members[0].row.entry == entry).expect("leaf record");
-    record.members[0].row.delegation_truncated = true;
+    *record.members[0].row.edit_delegation_truncated() = true;
     record.summary_digest = record.summary_digest();
     let wire = bytes(&index)?;
     let text = std::str::from_utf8(&wire).expect("JSONL");
@@ -144,7 +144,7 @@ fn reusable_trailer_only_delegation_marker_round_trips() -> Result<(), String> {
     assert!(end.contains(&format!("\"delegation_truncated\":[{key}]")), "{end}");
     assert!(text.contains(&format!("\"row\":{{\"shared\":[{key},")));
     let decoded = Index::read(wire.as_slice())?;
-    assert!(decoded.functions.iter().any(|f| f.entry == entry && f.delegation_truncated));
+    assert!(decoded.functions.iter().any(|f| f.entry == entry && f.delegation_truncated()));
     assert_eq!(decoded.reuse, index.reuse);
     Ok(())
 }
@@ -169,7 +169,7 @@ fn check_cone(edges: &Graph, changed: usize, marked: &Index, profile: &RunProfil
         let affected = reach.iter().any(|r| r[changed] && r[i]);
         let row = &marked.functions[i];
         assert_eq!(row.entry, address(i).into());
-        assert_eq!(row.diagnostics.iter().any(|d| d == MARK), !affected, "change n{changed}, row n{i}: {edges:?}");
+        assert_eq!(row.diagnostics().iter().any(|d| d == MARK), !affected, "change n{changed}, row n{i}: {edges:?}");
         if (0..i).any(|j| reach[i][j] && reach[j][i]) { continue; }
         if !affected { hits += 1; }
         else if !ancestor { expected.unavailable += 1; }
@@ -194,7 +194,7 @@ fn seeded_dags_replay_exactly_outside_the_cone_and_match_cold_bytes() -> Result<
         // even if two SCCs were mistakenly interchanged in the profile.
         let mut tagged = old.clone();
         for record in &mut tagged.components {
-            for member in &mut record.members { member.row.diagnostics.push(MARK.into()); }
+            for member in &mut record.members { member.row.edit_diagnostics().push(MARK.into()); }
             record.summary_digest = record.summary_digest();
         }
         for changed in [5, 4, 7, 0] {

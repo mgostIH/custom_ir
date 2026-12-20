@@ -11,16 +11,16 @@ mod oracle;
 
 fn at(pc: u64) -> Address { Address { context: ContextId(0), pc } }
 
-fn local(owner: Address, text: &str, _image: &ReadOnlyImage<'_>) -> Result<CatalogEntry, String> {
+fn local(owner: Address, text: &str, _image: &ReadOnlyImage<'_>) -> Result<JoinedEntry, String> {
     local_abi(owner, text, &arch_common::abi::WIN64)
 }
 
-fn local_abi(owner: Address, text: &str, abi: &Abi<'_>) -> Result<CatalogEntry, String> {
+fn local_abi(owner: Address, text: &str, abi: &Abi<'_>) -> Result<JoinedEntry, String> {
     let body = parse(&format!("fn @local() -> () {{ entry: {text} }}"))?;
     Ok(local_function(owner, &body, abi))
 }
 
-fn local_function(owner: Address, body: &ir_core::ast::Function, abi: &Abi<'_>) -> CatalogEntry {
+fn local_function(owner: Address, body: &ir_core::ast::Function, abi: &Abi<'_>) -> JoinedEntry {
     let mut sources = Provenance::new();
     for (i, b) in body.blocks.iter().enumerate() {
         sources.insert(Site::Term(BlockId(i as u32)), vec![SourceInst {
@@ -34,7 +34,7 @@ fn local_function(owner: Address, body: &ir_core::ast::Function, abi: &Abi<'_>) 
             }
         }
     }
-    let mut item = CatalogEntry::new(owner, String::new());
+    let mut item = JoinedEntry::fixture(owner, String::new());
     item.set_flow(flow::collect(body, abi, FrameContract::AbiPrivateLocals, &sources, &|_, _| None));
     item
 }
@@ -44,10 +44,10 @@ fn collected() -> Collected {
         discovery: Default::default(), callbacks: Default::default() }
 }
 
-fn callback_site(mut catalog: Vec<CatalogEntry>, image: &ReadOnlyImage<'_>) -> Result<IndirectRecord, String> {
+fn callback_site(mut catalog: Vec<JoinedEntry>, image: &ReadOnlyImage<'_>) -> Result<IndirectRecord, String> {
     let owner = at(0x100);
     catalog.insert(0, local(owner, "%t: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64\ncall 0:bv32, %t, done\ndone: ret", image)?);
-    let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.wire.entry), collected())).collect();
+    let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.analysis.entry), collected())).collect();
     let call = items.get_mut(&owner).expect("caller");
     call.sources.insert(BlockId(0), owner.into());
     call.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
@@ -76,26 +76,26 @@ fn receiver_word_uses_abi_geometry_and_immutable_boundaries() -> Result<(), Stri
         let cut = BTreeSet::from([table + step as u64]);
         for boundary in [None, Some(&cut)] {
             let mut item = local_abi(at(0x100), &format!("%p: bv64 = read_reg[{receiver}, bv64]\n{instruction}\nret"), abi)?;
-            item.wire.inputs = vec![receiver];
-            item.wire.input_types.insert(receiver, crate::PortType { scalar: crate::PortScalar::Pointer,
+            item.analysis.edit_local().inputs = vec![receiver];
+            item.analysis.edit_local().input_types.insert(receiver, crate::PortType { scalar: crate::PortScalar::Pointer,
                 shape: Some(crate::ShapeRef(0)), ..Default::default() });
-            item.wire.blocks = 1;
-            item.wire.ops = 2;
-            let mut catalog = [item, CatalogEntry::new(at(target), "method".into())];
+            item.analysis.edit_identity().blocks = 1;
+            item.analysis.edit_identity().ops = 2;
+            let mut catalog = [item, JoinedEntry::fixture(at(target), "method".into())];
             let mut joined = super::super::join(None, &BTreeMap::new(), &Evaluations::new(&BTreeMap::new(), 0),
                 &|_| true, &|_| false, Some(&image), &|_| Default::default(), &BTreeMap::new(), None, None);
             let options = crate::whole::BuildOptions { object_bases: boundary, ..Default::default() };
             record_layouts(&mut catalog, &mut joined, abi, &image, &options, &BTreeMap::from([(at(target), 1)]));
             if boundary.is_some() {
-                assert!(catalog[0].wire.receiver_stamps.is_empty());
-                assert!(catalog[1].wire.method_slots.is_empty());
+                assert!(catalog[0].analysis.joined().receiver_stamps.is_empty());
+                assert!(catalog[1].analysis.joined().method_slots.is_empty());
             } else {
-                assert_eq!(catalog[0].wire.receiver_stamps[0].table, table);
+                assert_eq!(catalog[0].analysis.joined().receiver_stamps[0].table, table);
                 let count = bytes.len() / step;
-                assert_eq!(catalog[1].wire.method_slots_truncated, count > crate::MAX_METHOD_SLOTS);
-                assert!(catalog[1].wire.method_slots.iter().copied().eq(
+                assert_eq!(catalog[1].analysis.joined().method_slots_truncated, count > crate::MAX_METHOD_SLOTS);
+                assert!(catalog[1].analysis.joined().method_slots.iter().copied().eq(
                     (0..count.min(crate::MAX_METHOD_SLOTS)).map(|n| (table, n as u16))));
-                catalog[1].wire.validate_fields(crate::query::abi_lifter(abi).map(|l| (l, abi)))?;
+                catalog[1].analysis.component().validate_fields(catalog[1].analysis.joined(), crate::query::abi_lifter(abi).map(|l| (l, abi)))?;
                 if count > crate::MAX_METHOD_SLOTS {
                     let last = (table,(count-1) as u16);
                     let method = at(target);
@@ -115,11 +115,11 @@ fn receiver_word_uses_abi_geometry_and_immutable_boundaries() -> Result<(), Stri
                     joined.reserved_slots.clear();
                     assert!(installed::reserve_slots(&load,pins,&world,&mut joined.reserved_slots));
                     record_layouts(&mut catalog,&mut joined,abi,&image,&options,&BTreeMap::from([(method,1)]));
-                    let method = &catalog[1].wire;
-                    assert_eq!(method.method_slots.last(),Some(&last));
-                    assert_eq!(method.method_slots.len(),crate::MAX_METHOD_SLOTS);
-                    assert!(method.method_slots_truncated);
-                    method.validate_fields(crate::query::abi_lifter(abi).map(|l| (l, abi)))?;
+                    let method = &catalog[1].analysis;
+                    assert_eq!(method.joined().method_slots.last(),Some(&last));
+                    assert_eq!(method.joined().method_slots.len(),crate::MAX_METHOD_SLOTS);
+                    assert!(method.joined().method_slots_truncated);
+                    method.component().validate_fields(method.joined(), crate::query::abi_lifter(abi).map(|l| (l, abi)))?;
                 }
             }
         }
@@ -511,7 +511,7 @@ fn registration_cell_is_bound_to_the_actual_not_another_global() -> Result<(), S
                       done: ret", &image)?,
         local(at(3), "ret", &image)?,
     ];
-    let bodies = catalog.iter().map(|item| (Address::from(item.wire.entry), (item.flow.as_ref().expect("L1 slice"), &item.wire))).collect();
+    let bodies = catalog.iter().map(|item| (Address::from(item.analysis.entry), (item.flow.as_ref().expect("L1 slice"), &item.analysis))).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         links: Default::default(), args:arch_common::abi::WIN64.args,
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
@@ -556,7 +556,7 @@ fn sibling_fields_remain_separate_and_an_unknown_child_does_not_inherit_the_pare
                       ret", &image)?,
         local(at(4), "ret", &image)?,
     ];
-    let bodies = catalog.iter().map(|item| (Address::from(item.wire.entry), (item.flow.as_ref().expect("L1 slice"), &item.wire))).collect();
+    let bodies = catalog.iter().map(|item| (Address::from(item.analysis.entry), (item.flow.as_ref().expect("L1 slice"), &item.analysis))).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         links: Default::default(), args:arch_common::abi::WIN64.args,
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(),
@@ -582,14 +582,14 @@ fn sibling_fields_remain_separate_and_an_unknown_child_does_not_inherit_the_pare
     Ok(())
 }
 
-fn test_world<'a, 'i>(catalog: &'a [CatalogEntry], image: &'a ReadOnlyImage<'i>,
+fn test_world<'a, 'i>(catalog: &'a [JoinedEntry], image: &'a ReadOnlyImage<'i>,
     prefixes: &'a BTreeMap<u64, leaf::Run>) -> World<'a, 'i, 'i> {
     test_world_width(catalog, image, prefixes, Width::B64)
 }
 
-fn test_world_width<'a, 'i>(catalog: &'a [CatalogEntry], image: &'a ReadOnlyImage<'i>,
+fn test_world_width<'a, 'i>(catalog: &'a [JoinedEntry], image: &'a ReadOnlyImage<'i>,
     prefixes: &'a BTreeMap<u64, leaf::Run>, width: Width) -> World<'a, 'i, 'i> {
-    let bodies = catalog.iter().filter_map(|item| Some((Address::from(item.wire.entry), (item.flow.as_ref()?, &item.wire)))).collect();
+    let bodies = catalog.iter().filter_map(|item| Some((Address::from(item.analysis.entry), (item.flow.as_ref()?, &item.analysis)))).collect();
     let mut world = World { bodies, callers: BTreeMap::new(), members: BTreeMap::new(), publications: BTreeMap::new(),
         links: Default::default(), args:arch_common::abi::WIN64.args,
         anchors: BTreeMap::new(), rebound: BTreeSet::new(), heap: heap::Heap::default(), writes: BTreeMap::new(),
@@ -991,7 +991,7 @@ fn nonterminal_outwrite_reenters_setter_and_supersedes_constructor_child() -> Re
             ret", &image)?,
         local(at(3), "ret", &image)?,
     ];
-    catalog[1].wire.out_writes.push(crate::OutWrite { register: 1, return_min_bytes: None, offset: 8,
+    catalog[1].analysis.edit_out_writes().push(crate::OutWrite { register: 1, return_min_bytes: None, offset: 8,
         bits: 64, big_endian: false, value: None, places: vec![], dispatch_table: None });
     let prefixes = BTreeMap::new();
     let mut world = test_world(&catalog, &image, &prefixes);
@@ -1458,7 +1458,7 @@ fn constructor_setter_with_two_writing_arguments_cannot_select_the_first() -> Re
     Ok(())
 }
 
-fn after_global_wrapper(wrapper: &str, mut catalog: Vec<CatalogEntry>, cell: u64) -> Result<Vec<u64>, String> {
+fn after_global_wrapper(wrapper: &str, mut catalog: Vec<JoinedEntry>, cell: u64) -> Result<Vec<u64>, String> {
     let image = ReadOnlyImage::new(&[])?;
     let bytes = 0x4000u64.to_le_bytes();
     let spans = [(cell, bytes.as_slice())];
@@ -1507,8 +1507,8 @@ fn indexed_static_store_exposes_the_last_element_but_not_its_neighbor() -> Resul
     Ok(())
 }
 
-fn returns_first_argument(item: &mut CatalogEntry) {
-    item.wire.return_origins.push(crate::ReturnOrigin { register: 0, places: vec![crate::ReturnPlace {
+fn returns_first_argument(item: &mut JoinedEntry) {
+    item.analysis.edit_transfers().return_origins.push(crate::ReturnOrigin { register: 0, places: vec![crate::ReturnPlace {
         root: PlaceRoot::EntryRegister, register: 1, offset: 0, base: 0, word: 0, stride: 0,
         loaded_bits: 0, through: None, inner: vec![], bounds: None,
     }] });
@@ -1965,7 +1965,7 @@ fn return_cell_needs_both_call_provenance_and_exact_frame_floor() -> Result<(), 
             (Site::Term(id), 0x100)] {
             sources.insert(site, vec![SourceInst { address: at(pc), bytes: Box::new([0; 5]) }].into());
         }
-        let mut item = CatalogEntry::new(at(1), String::new());
+        let mut item = JoinedEntry::fixture(at(1), String::new());
         item.set_flow(flow::collect(&body, &arch_common::abi::WIN64, FrameContract::AbiPrivateLocals, &sources, &|_, _| None));
         let catalog = [item, local(at(98), "ret", &image)?];
         let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
@@ -2322,10 +2322,10 @@ fn returned_out_write_remains_live_after_an_opaque_prefix() -> Result<(), String
             write_reg[0, bv64] %p
             ret", &image)?,
     ];
-    catalog[1].wire.declared = true;
+    catalog[1].analysis.edit_machine().declared = true;
     let value = crate::RegisterFact { register: 0, bits: 64, unsigned: (0x4000, 0x4000),
         signed: (0x4000, 0x4000), known_zero: !0x4000, known_one: 0x4000 };
-    catalog[1].wire.out_writes.push(crate::OutWrite { register: 0, return_min_bytes: Some(8), offset: 0,
+    catalog[1].analysis.edit_out_writes().push(crate::OutWrite { register: 0, return_min_bytes: Some(8), offset: 0,
         bits: 64, big_endian: false, value: Some(value), places: vec![], dispatch_table: None });
     let got = returned(&test_world(&catalog, &image, &BTreeMap::new()), at(1));
     assert!(got[&0x4000].postcondition);
@@ -2592,9 +2592,9 @@ fn rejected_sourced_tail_is_not_a_write_free_return() -> Result<(), String> {
     let mut sources = Provenance::new();
     sources.insert(Site::Term(BlockId(0)), vec![SourceInst { address: target, bytes: Box::default() }].into());
     for verified in [false, true] {
-        let mut helper = CatalogEntry::new(target, String::new());
+        let mut helper = JoinedEntry::fixture(target, String::new());
         helper.set_flow(flow::collect(&body, &arch_common::abi::WIN64, FrameContract::AbiPrivateLocals, &sources, &|_, _| None));
-        if verified { helper.wire.machine_return_sites.push(target.into()); }
+        if verified { helper.analysis.edit_local().machine_return_sites.push(target.into()); }
         helper.verify_flow_exits();
         let catalog = [local(at(1), "call 0:bv32, 2:bv64, out\nout: ret", &image)?, helper];
         let tables = BTreeMap::new();
@@ -3014,7 +3014,7 @@ fn registry_checks_follow_final_sites_not_predecessor_order() -> Result<(),Strin
         %b: bv64 = read_mem[bv64, le, align=1] 0x4008:bv64
         call 0:bv32, %b, second
       done: ret",&image)?,local(at(0x200),"ret",&image)?,local(at(0x300),"ret",&image)?];
-    let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.wire.entry),collected())).collect();
+    let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.analysis.entry),collected())).collect();
     let reader = items.get_mut(&owner).expect("caller");
     for (block,cell) in [(BlockId(1),0x4000),(BlockId(2),0x4008)] {
         reader.sources.insert(block,at(owner.pc+u64::from(block.0)).into());
@@ -3030,9 +3030,13 @@ fn registry_checks_follow_final_sites_not_predecessor_order() -> Result<(),Strin
     let sites = joined.records.remove(&owner).expect("caller");
     assert_eq!(sites[0].targets,[at(0x200).into()]);
     assert_eq!(sites[1].targets,[at(0x300).into()]);
-    FunctionSummary {indirect_sites:Some(sites),registry_checks:joined.registry_checks.remove(&owner).expect("closed"),
-        registry_catalog:crate::ownership::catalog_digest(catalog.iter().map(|f| &f.wire)).map(Box::new),
-        ..Default::default()}.validate_registries()
+    {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_joined().indirect_sites = Some(sites);
+        fixture.edit_joined().registry_checks = joined.registry_checks.remove(&owner).expect("closed");
+        fixture.edit_joined().registry_catalog = crate::ownership::catalog_digest(catalog.iter().map(|f| &f.analysis)).map(Box::new);
+        fixture
+    }.validate_registries()
 }
 
 #[test]
@@ -3064,7 +3068,7 @@ fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() ->
         disjoint.frame_conditions.stack_frame = true;
         disjoint.blocks[0].stores[0].address.as_mut().expect("address").conditions.open_call_preservation = true;
         let location = Location::cell(0x4000, 8, false);
-        let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.wire.entry), collected())).collect();
+        let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.analysis.entry), collected())).collect();
         for (addr, transfer) in [(at(0x100), normal), (at(0x110), transfer)] {
             let reader = items.get_mut(&addr).expect("reader");
             reader.sources.insert(BlockId(0), addr.into());
@@ -3094,17 +3098,21 @@ fn singleton_closure_preempts_partial_field_joins_and_checks_every_transfer() ->
             let header = crate::Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()),
                 ..Default::default() };
             site.validate_ownership(&header)?;
-            let mut reader = FunctionSummary { indirect_sites: Some(vec![site.clone()]), ..Default::default() };
+            let mut reader = {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_joined().indirect_sites = Some(vec![site.clone()]);
+                fixture
+            };
             assert!(reader.validate_registries().is_err());
-            reader.registry_checks.clone_from(&joined.registry_checks[&at(0x100)]);
-            reader.registry_catalog = crate::ownership::catalog_digest(catalog.iter().map(|f| &f.wire)).map(Box::new);
+            reader.edit_joined().registry_checks.clone_from(&joined.registry_checks[&at(0x100)]);
+            reader.edit_joined().registry_catalog = crate::ownership::catalog_digest(catalog.iter().map(|f| &f.analysis)).map(Box::new);
             reader.validate_registries()?;
-            catalog[0].wire.registry_checks = reader.registry_checks;
-            catalog[0].wire.registry_catalog = reader.registry_catalog;
-            crate::ownership::validate_catalog(catalog.iter().map(|f| &f.wire))?;
-            assert!(crate::ownership::validate_catalog(catalog[..5].iter().map(|f| &f.wire)).is_err());
-            catalog[5].wire.unmodeled_here = true;
-            assert!(crate::ownership::validate_catalog(catalog.iter().map(|f| &f.wire)).is_err());
+            catalog[0].analysis.edit_joined().registry_checks = std::mem::take(&mut reader.edit_joined().registry_checks);
+            catalog[0].analysis.edit_joined().registry_catalog = reader.edit_joined().registry_catalog.take();
+            crate::ownership::validate_catalog(catalog.iter().map(|f| &f.analysis))?;
+            assert!(crate::ownership::validate_catalog(catalog[..5].iter().map(|f| &f.analysis)).is_err());
+            catalog[5].analysis.edit_local().unmodeled_here = true;
+            assert!(crate::ownership::validate_catalog(catalog.iter().map(|f| &f.analysis)).is_err());
             for mutation in 0..5 {
                 let mut altered = site.clone();
                 let a = altered.evidence.writer_accounting.as_mut().expect("closed");

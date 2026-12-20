@@ -59,9 +59,9 @@ fn confined_publications_preserve_only_disjoint_words() -> Result<(), String> {
             })?;
         let row = &rows[0];
         if expected == checked {
-            assert!(row.accesses.iter().any(|a| a.cell && a.write && a.base == 0x5000), "{row:?}");
-            assert!(row.transitive_globals.writes.contains(&GlobalSpan::UnknownGlobal));
-            if action.contains("%sp") { assert_ne!(row.unlisted.frame[0], 0); }
+            assert!(row.local().accesses.iter().any(|a| a.cell && a.write && a.base == 0x5000), "{row:?}");
+            assert!(row.joined().transitive_globals.writes.contains(&GlobalSpan::UnknownGlobal));
+            if action.contains("%sp") { assert_ne!(row.local().unlisted.frame[0], 0); }
         }
         let source = ir_analysis::project::Allocation::Allocate { bytes: 1, count: None, result: 0,
             nullable: false, zeroed: false, exclusive: true };
@@ -292,7 +292,7 @@ fn stack_argument_site_overflow_is_not_an_incomplete_scan() -> Result<(), String
             call 0:bv32, 2:bv64, next
           next: ret", &image)?);
     }
-    let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.wire.entry), collected())).collect();
+    let mut items: BTreeMap<_, _> = catalog.iter().map(|e| (Address::from(e.analysis.entry), collected())).collect();
     let reader = items.get_mut(&owner).expect("caller");
     reader.sources.insert(BlockId(0), owner.into());
     reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
@@ -367,7 +367,7 @@ fn physical_join_rebases_both_field_and_writer_on_the_reader() -> Result<(),Stri
           done: ret",&image)?,
         local(at(0x400),"ret",&image)?,
     ];
-    let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.wire.entry),collected())).collect();
+    let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.analysis.entry),collected())).collect();
     let call = items.get_mut(&owner).expect("reader");
     call.sources.insert(BlockId(0),owner.into());
     call.facts.sites.push(IndirectSite { forwarded: false, block:BlockId(0),transfer:Some(Transfer::Context(owner.context)),
@@ -459,8 +459,8 @@ fn grounded_coordinates_beat_shape_and_distant_conflicts_veto_it() -> Result<(),
             local(at(3),"%p: bv64 = read_reg[1, bv64]\n%q: bv64 = add %p, 32:bv64\n%t: bv64 = read_mem[bv64, le, align=1] %q\ncall 0:bv32, %t, out\nout: ret",&image)?,
             local(at(4),"%p: bv64 = read_reg[1, bv64]\n%q: bv64 = add %p, 32:bv64\nwrite_mem[bv64, le, align=1] %q, 0x500:bv64\nret",&image)?,
         ];
-        for f in &mut catalog { f.wire.param_fields = [8,16,24,128].map(|off| field(off,64)).to_vec(); }
-        if conflict { catalog[1].wire.param_fields[3].width = 32; }
+        for f in &mut catalog { f.analysis.edit_local().param_fields = [8,16,24,128].map(|off| field(off,64)).to_vec(); }
+        if conflict { catalog[1].analysis.edit_local().param_fields[3].width = 32; }
         if connected {
             catalog.push(local(at(1),"%p: bv64 = read_reg[1, bv64]\ncall 0:bv32, 2:bv64, next
                 next: write_reg[1, bv64] %p\ncall 0:bv32, 3:bv64, out\nout: ret",&image)?);
@@ -499,7 +499,7 @@ fn overflowing_shape_and_grounded_alternatives_cannot_hide_one_another() -> Resu
         }
         // Only the reader and unrelated setters participate in the shape
         // coordinate. The real setter joins through their common caller.
-        for item in &mut catalog[2..] { item.wire.param_fields = [8, 16, 24].map(field).to_vec(); }
+        for item in &mut catalog[2..] { item.analysis.edit_local().param_fields = [8, 16, 24].map(field).to_vec(); }
         let mut reader = collected();
         reader.sources.insert(BlockId(0), owner.into());
         reader.facts.sites.push(IndirectSite { forwarded: false, block: BlockId(0), transfer: Some(Transfer::Context(owner.context)),
@@ -678,11 +678,23 @@ fn wide_callbacks_keep_distinct_lanes_and_require_bound_store_facts() -> Result<
                     evidence: crate::IndirectEvidence { writer_accounting: Some(accounting), writers: cell.writers.clone(), ..Default::default() } };
                 let header = ownership_header();
                 record.validate_ownership(&header)?;
-                let mut installer = FunctionSummary { entry: at(1).into(), blocks: 1, ops: 2, ..Default::default() };
-                if let Some((_, store)) = accounting.installation { installer.callback_stores.push(CallbackStore::Installation(store)); }
-                let writer = FunctionSummary { entry: at(2).into(), blocks: 1, ops: 5,
-                    callback_stores: vec![CallbackStore::write(field, &cell.writers[0])], ..Default::default() };
-                let refs = |r: &IndirectRecord| r.validate_ownership_refs(&catalog[2].wire,
+                let mut installer = {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = at(1).into();
+                    fixture.edit_identity().blocks = 1;
+                    fixture.edit_identity().ops = 2;
+                    fixture
+                };
+                if let Some((_, store)) = accounting.installation { installer.edit_joined().callback_stores.push(CallbackStore::Installation(store)); }
+                let writer = {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = at(2).into();
+                    fixture.edit_identity().blocks = 1;
+                    fixture.edit_identity().ops = 5;
+                    fixture.edit_joined().callback_stores = vec![CallbackStore::write(field, &cell.writers[0])];
+                    fixture
+                };
+                let refs = |r: &IndirectRecord| r.validate_ownership_refs(&catalog[2].analysis,
                     |pc| if pc == writer.entry { Some(&writer) } else { Some(&installer) });
                 refs(&record)?;
                 record.evidence.writers[0].instruction = 0;
@@ -714,7 +726,7 @@ fn literal_corroboration_keeps_select_alternatives_and_their_store_sites() -> Re
             write_mem[bv64, le, align=1] 0x4000:bv64, %choice
             ret", &image)?,
     ];
-    let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.wire.entry),collected())).collect();
+    let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.analysis.entry),collected())).collect();
     let location = ir_analysis::codeptr::Location::cell(0x4000,8,false);
     let call = items.get_mut(&owner).expect("reader");
     call.sources.insert(BlockId(0),owner.into());
@@ -753,7 +765,7 @@ fn parameter_table_copy_requires_one_intact_home_and_a_complete_immutable_read()
         let image = ReadOnlyImage::new(&spans)?;
         let mut caller = local(at(0x300),&format!("write_reg[2, bv64] {addr}:bv64
             call 0:bv32, 0x500:bv64, out\nout: ret"),&image)?;
-        caller.wire.call_facts.direct.push((0,at(0x500).into(),Some(at(0x301).into())));
+        caller.analysis.edit_call_facts().direct.push((0,at(0x500).into(),Some(at(0x301).into())));
         let reader = local(at(0x100),"%t: bv64 = read_mem[bv64, le, align=1] 0x4000:bv64\ncall 0:bv32, %t, done\ndone: ret",&image)?;
         caller.direct.push((BlockId(0),at(0x500)));
         let abi = &arch_common::abi::WIN64;
@@ -776,7 +788,7 @@ fn parameter_table_copy_requires_one_intact_home_and_a_complete_immutable_read()
         let mut transport = Transport { all_image_roots:true,..Default::default() };
         let indices = BTreeMap::from([(at(0x500),2)]);
         transport.filter_copies(abi,&image,&catalog,&indices,|_| Some(f.clone()));
-        let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.wire.entry),collected())).collect();
+        let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.analysis.entry),collected())).collect();
         let reader = items.get_mut(&at(0x100)).expect("reader");
         reader.sources.insert(BlockId(0),at(0x100).into());
         reader.facts.sites.push(IndirectSite { forwarded: false, block:BlockId(0),transfer:Some(Transfer::Context(ContextId(0))),
@@ -868,7 +880,7 @@ fn conditional_copy_needs_a_completed_joint_invocation() -> Result<(),String> {
         let mut caller = local(at(0x300),&format!("write_reg[2, bv64] {base}:bv64
             write_reg[1, bv64] {mode}:bv64
             call 0:bv32, 0x500:bv64, out\nout: ret"),&image)?;
-        caller.wire.call_facts.direct.push((0,at(0x500).into(),Some(at(0x302).into())));
+        caller.analysis.edit_call_facts().direct.push((0,at(0x500).into(),Some(at(0x302).into())));
         caller.direct.push((BlockId(0),at(0x500)));
         let mut setter = local_function(at(0x500),&f,abi);
         if oversized { setter.size.items = MAX_IMAGE_WORK; }
@@ -889,7 +901,7 @@ fn conditional_copy_needs_a_completed_joint_invocation() -> Result<(),String> {
             let p = if guard == independent { 0x7000 } else { 0x6000 };
             let mut partial = local(at(0x280),&format!("write_reg[2, bv64] {p}:bv64
                 call 0:bv32, 0x500:bv64, out\nout: ret"),&image)?;
-            partial.wire.call_facts.direct.push((0,at(0x500).into(),Some(at(0x281).into())));
+            partial.analysis.edit_call_facts().direct.push((0,at(0x500).into(),Some(at(0x281).into())));
             partial.direct.push((BlockId(0),at(0x500)));
             let [caller,setter,reader] = catalog;
             let calls = [partial,caller,setter,reader];
@@ -914,9 +926,9 @@ fn rotated_record_copy_is_bound_to_the_actual_trampoline() -> Result<(),String> 
         extension:None, conditions:Default::default(), origin:Some(Origin::Field(ir_analysis::codeptr::Location::cell(0x4004,4,false))) };
     for (rotated, mask, accepted) in [("%src","0xfffffffe",true),("%p","0xfffffffe",false),("%src","0xfffffc00",false)] {
         let mut reader = local_abi(thumb(0x100),"call 1:bv32, 0x800:bv32, out\nout: ret",abi)?;
-        reader.wire.call_facts.direct.push((0,thumb(0x800).into(),Some(thumb(0x102).into())));
+        reader.analysis.edit_call_facts().direct.push((0,thumb(0x800).into(),Some(thumb(0x102).into())));
         let mut caller = local_abi(thumb(0x300),"write_reg[1, bv32] 0x6000:bv32\ncall 0:bv32, 0x500:bv32, out\nout: ret",abi)?;
-        caller.wire.call_facts.direct.push((0,at(0x500).into(),Some(thumb(0x302).into())));
+        caller.analysis.edit_call_facts().direct.push((0,at(0x500).into(),Some(thumb(0x302).into())));
         let setter = local_abi(at(0x500),&format!("
             %p: bv32 = read_reg[1, bv32]
             %src: bv32 = add %p, 4:bv32
@@ -955,7 +967,7 @@ fn third_pointer_in_256_bit_copy_survives_archive_and_query_cache() -> Result<()
         local(at(0x500),"%v: bv256 = read_mem[bv256, le, align=1] 0x6000:bv64
             write_mem[bv256, le, align=1] 0x3ff0:bv64, %v\nret",&image)?,
     ];
-    let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.wire.entry),collected())).collect();
+    let mut items: BTreeMap<_,_> = catalog.iter().map(|e| (Address::from(e.analysis.entry),collected())).collect();
     let call = items.get_mut(&owner).expect("reader");
     call.sources.insert(BlockId(0),owner.into());
     call.facts.sites.push(IndirectSite { forwarded: false, block:BlockId(0),transfer:Some(Transfer::Context(owner.context)),
@@ -969,25 +981,32 @@ fn third_pointer_in_256_bit_copy_survives_archive_and_query_cache() -> Result<()
     callback_roundtrip(&catalog,owner,row,&joined.callback_checks[&owner][0])
 }
 
-fn callback_roundtrip(catalog: &[CatalogEntry], owner: Address, row: &IndirectRecord,
+fn callback_roundtrip(catalog: &[JoinedEntry], owner: Address, row: &IndirectRecord,
     check: &crate::ownership::CallbackCheck) -> Result<(),String> {
     let mut index = crate::Index { header:ownership_header(), ..Default::default() };
     for item in catalog {
-        let entry = item.wire.entry;
-        let mut function = FunctionSummary { entry, name:format!("f{}",entry.1), blocks:2, ops:4, ..Default::default() };
+        let entry = item.analysis.entry;
+        let mut function = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = entry;
+            fixture.edit_identity().name = format!("f{}",entry.1);
+            fixture.edit_identity().blocks = 2;
+            fixture.edit_identity().ops = 4;
+            fixture
+        };
         if entry == owner.into() {
-            function.indirect_sites = Some(vec![row.clone()]);
-            function.transitive_globals = crate::GlobalFootprint::unknown();
-            function.callback_checks.push(check.clone());
+            function.edit_joined().indirect_sites = Some(vec![row.clone()]);
+            function.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+            function.edit_joined().callback_checks.push(check.clone());
         }
         if entry == row.evidence.writers[0].function {
             let field = row.evidence.writer_accounting.expect("field").field;
-            function.callback_stores = row.evidence.writers.iter().map(|w| crate::ownership::CallbackStore::write(field,w)).collect();
-            function.callback_stores.sort_unstable();
+            function.edit_joined().callback_stores = row.evidence.writers.iter().map(|w| crate::ownership::CallbackStore::write(field,w)).collect();
+            function.edit_joined().callback_stores.sort_unstable();
         }
-        check.bindings(owner.into(),row,|b| if b.owner() == entry { function.callback_bindings.push(b.clone()); });
-        function.callback_bindings.sort_unstable();
-        function.callback_bindings.dedup();
+        check.bindings(owner.into(),row,|b| if b.owner() == entry { function.edit_joined().callback_bindings.push(b.clone()); });
+        function.edit_joined().callback_bindings.sort_unstable();
+        function.edit_joined().callback_bindings.dedup();
         index.functions.push(function);
     }
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;

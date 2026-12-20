@@ -3,7 +3,7 @@ use std::io::BufReader;
 use std::path::Path;
 
 use ir_analysis::Pc;
-use ir_index::{FunctionSummary, Header, Index};
+use ir_index::{PublishedSummary, Header, Index};
 use serde_json::{Value, json};
 
 use super::eval_elf;
@@ -174,16 +174,22 @@ fn why_qualified_pcs_disambiguate_interworking_and_round_trip_through_mcp() {
         let source = Some(Pc(entry.0, 0x1010));
         let kind = if ctx == 0 { SiteKind::IndirectJump } else { SiteKind::TrampolineCall };
         let coordinate = Some(0x30004a0);
-        FunctionSummary { entry, name: name.into(), blocks: 1, ops: 2,
-            diagnostics: if ctx == 0 { vec!["return-site-encoding 0x1010/ctx0 conditional_link_bit=1".into()] } else { vec![] },
-            transitive_globals: ir_index::GlobalFootprint::unknown(),
-            indirect_sites: Some(vec![IndirectRecord { block: Some(0), source, kind, origin: SiteOrigin::Field,
-                completeness: Completeness::Open, location: coordinate, reason: None, targets: vec![], evidence: Default::default() }]),
-            flow_losses: vec![FlowLoss { source, block: Some(0), kind, owner: entry, at_block: Some(0), instruction: None,
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = entry;
+            fixture.edit_identity().name = name.into();
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_identity().ops = 2;
+            *fixture.edit_diagnostics() = if ctx == 0 { vec!["return-site-encoding 0x1010/ctx0 conditional_link_bit=1".into()] } else { vec![] };
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord { block: Some(0), source, kind, origin: SiteOrigin::Field,
+                completeness: Completeness::Open, location: coordinate, reason: None, targets: vec![], evidence: Default::default() }]);
+            fixture.edit_joined().flow_losses = vec![FlowLoss { source, block: Some(0), kind, owner: entry, at_block: Some(0), instruction: None,
                 blocker: ir_analysis::codeptr::flow::Blocker::MutableRegistrationLookup, coordinate,
                 receiver: None, field: None, publications: 0, callee: None, store: Some(Pc(entry.0, 0x1004)),
-                stack_interval: Some((0, 4)), budget: None }],
-            ..Default::default() }
+                stack_interval: Some((0, 4)), budget: None }];
+            fixture
+        }
     }).collect(), ..Default::default() };
     index.write(File::create(&source).expect("fixture index")).expect("write fixture");
     let source = path_text(&source);
@@ -205,9 +211,9 @@ fn why_qualified_pcs_disambiguate_interworking_and_round_trip_through_mcp() {
         if format == "json" {
             let why: Value = serde_json::from_str(&cli).expect("why JSON");
             let mut query: Value = serde_json::from_str(&query).expect("query JSON");
-            let function: FunctionSummary = serde_json::from_value(query["function"].take()).expect("structured query row");
+            let function: PublishedSummary = serde_json::from_value(query["function"].take()).expect("structured query row");
             let loss = &why["observations"][0]["frontier"];
-            assert_eq!(loss, &json!(function.flow_losses[0]));
+            assert_eq!(loss, &json!(function.joined().flow_losses[0]));
             assert_eq!(loss["owner"], json!([1,0x1000]));
             assert_eq!(loss["coordinate"], 0x30004a0);
         } else {
@@ -258,17 +264,23 @@ fn why_machine_return_keeps_frontier_without_fallback_and_escapes_receiver() {
     let index = Index { header: Header {
         semantic_contract: ir_index::SemanticContract::new(&sha, "x86", "sysv", Default::default()),
         ..Default::default()
-    }, functions: vec![FunctionSummary {
-        entry, name: "returning".into(), blocks: 1, ops: 2, machine_returns: 1, machine_return_sites: vec![pc],
-        diagnostics: vec![format!("return-site-encoding {pc} return-reject escaping_return_slot")],
-        transitive_globals: ir_index::GlobalFootprint::unknown(),
-        indirect_sites: Some(vec![IndirectRecord { block: Some(0), source: Some(pc), kind, origin: SiteOrigin::Unclassified,
-            completeness: Completeness::Open, location: None, reason: None, targets: vec![], evidence: Default::default() }]),
-        flow_losses: vec![FlowLoss { source: Some(pc), block: Some(0), kind, owner: entry, at_block: Some(0), instruction: None,
+    }, functions: vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = entry;
+        fixture.edit_identity().name = "returning".into();
+        fixture.edit_identity().blocks = 1;
+        fixture.edit_identity().ops = 2;
+        fixture.edit_local().machine_returns = 1;
+        fixture.edit_local().machine_return_sites = vec![pc];
+        *fixture.edit_diagnostics() = vec![format!("return-site-encoding {pc} return-reject escaping_return_slot")];
+        fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+        fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord { block: Some(0), source: Some(pc), kind, origin: SiteOrigin::Unclassified,
+            completeness: Completeness::Open, location: None, reason: None, targets: vec![], evidence: Default::default() }]);
+        fixture.edit_joined().flow_losses = vec![FlowLoss { source: Some(pc), block: Some(0), kind, owner: entry, at_block: Some(0), instruction: None,
             blocker: ir_analysis::codeptr::flow::Blocker::UnresolvedReceiver, coordinate: None,
             receiver: Some(receiver.into()), field: None, publications: 0, callee: None, store: None,
-            stack_interval: None, budget: None }],
-        ..Default::default()
+            stack_interval: None, budget: None }];
+        fixture
     }], ..Default::default() };
     index.write(File::create(&path).expect("fixture index")).expect("write fixture");
     fs::write(&trace, json!({"trace_version":2,"image_sha1":sha,"module_base":0,"records":[
@@ -369,8 +381,8 @@ fn why_indirect_site_uses_only_bound_index_and_matches_cli() {
 
     let mut archive = Index::read(BufReader::new(File::open(index).expect("index"))).expect("read index");
     let function = archive.functions.iter_mut().find(|f| f.entry == Pc(0, 0x401180)).expect("indexed body");
-    function.indirect_sites.as_mut().expect("sites")[0].block = None;
-    function.flow_losses[0].block = None;
+    function.edit_joined().indirect_sites.as_mut().expect("sites")[0].block = None;
+    function.edit_joined().flow_losses[0].block = None;
     archive.write(File::create(index).expect("index")).expect("write folded site");
     let folded = cli_output(&["why","--indirect-site","--index",index,"--site","0x401180","--format","text"]);
     assert!(folded.contains("folded @ 0x401180/ctx0:"));

@@ -651,17 +651,17 @@ impl CallReachability {
         self.incomplete |= target.is_none();
     }
 
-    fn indexed(&mut self, row: &ir_index::FunctionSummary, compatible: bool) {
+    fn indexed(&mut self, row: &ir_index::PublishedSummary, compatible: bool) {
         // Failed or incompatible rows can retain call witnesses without
         // certifying that no other transfers exist.
-        self.pending.extend(row.calls.iter().map(|edge| Address::from(edge.target)));
-        self.pending.extend(row.indirect_sites.iter().flatten()
+        self.pending.extend(row.joined().calls.iter().map(|edge| Address::from(edge.target)));
+        self.pending.extend(row.joined().indirect_sites.iter().flatten()
             .filter(|site| site.completeness != ir_index::Completeness::Open)
             .flat_map(|site| site.targets.iter().copied().map(Address::from)));
-        self.incomplete |= !compatible || row.failure.is_some() || row.local_unresolved || row.unmodeled
-            || row.unmodeled_here || row.effects.unknown_call || row.effects.unresolved_indirect
-            || row.declared_here || row.proved_receipt_here || row.linked_library
-            || row.indirect_sites.as_ref().is_none_or(|sites| sites.iter()
+        self.incomplete |= !compatible || row.failure().is_some() || row.machine().local_unresolved || row.local().unmodeled
+            || row.local().unmodeled_here || row.machine().effects.unknown_call || row.machine().effects.unresolved_indirect
+            || row.joined().declared_here || row.joined().proved_receipt_here || row.local().linked_library
+            || row.joined().indirect_sites.as_ref().is_none_or(|sites| sites.iter()
                 .any(|site| site.completeness != ir_index::Completeness::Exhaustive
                     || site.evidence.conditions.open_call_preservation));
     }
@@ -704,7 +704,7 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
             let compatible = super::facts::ObservationDecision::indexed(input, row, None).indexed_register_facts;
             if compatible {
                 if snapshot_preserves(input, row, reg) { continue; }
-                if (row.must_write_regs.contains(&reg.0) || row.outputs.contains(&reg.0))
+                if (row.transfers().must_write_regs.contains(&reg.0) || row.local().outputs.contains(&reg.0))
                     && super::calls::indexed_inputs(input, callee).is_some()
                 {
                     return Preservation::Clobbered;
@@ -724,7 +724,7 @@ pub(super) fn call_preservation(input: &Input<'_>, entry: Address, block: BlockI
     }
 }
 
-pub(super) fn snapshot_preserves(input: &Input<'_>, row: &ir_index::FunctionSummary, reg: RegId) -> bool {
+pub(super) fn snapshot_preserves(input: &Input<'_>, row: &ir_index::PublishedSummary, reg: RegId) -> bool {
     // V19 serializes the ABI-based local frame restore set, not the
     // interprocedural returning-write proof. Only a closed leaf with a full
     // transfer inventory avoids assuming that an intervening call preserves
@@ -732,8 +732,8 @@ pub(super) fn snapshot_preserves(input: &Input<'_>, row: &ir_index::FunctionSumm
     super::calls::indexed_closed_transfer(input, row)
         && matches!(input.abi.return_address, ReturnAddress::Stack { .. })
         && reg != input.abi.stack_pointer && Some(reg) != input.abi.program_counter
-        && row.machine_returns != 0
-        && !row.outputs.contains(&reg.0) && !row.must_write_regs.contains(&reg.0)
+        && row.local().machine_returns != 0
+        && !row.local().outputs.contains(&reg.0) && !row.transfers().must_write_regs.contains(&reg.0)
 }
 
 fn returning_clobber(input: &Input<'_>, entry: Address, body: &Function, reg: RegId, reach: &mut CallReachability) -> bool {

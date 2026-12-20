@@ -29,20 +29,22 @@ impl CallFacts {
         sites.iter().filter(|s| s.kind == crate::SiteKind::ComputedCall).filter_map(|s| s.block).collect()
     }
 
-    pub(crate) fn retain_sites(&mut self, sites: &[crate::IndirectRecord], calls: &[crate::CallEdge]) {
-        if !self.computed.is_empty() {
-            let blocks = Self::blocks(sites);
-            self.computed.retain(|(b, _)| blocks.contains(b));
-        }
-        if !self.redirects.is_empty() {
-            let direct: BTreeSet<_> = calls.iter().filter(|e| e.kind.is_direct()).map(|e| (e.source, e.target)).collect();
-            self.redirects.retain(|&(s,t,_)| direct.contains(&(s,t)));
-        }
+    /// Keep component evidence immutable. The common case needs no copy:
+    /// the component's inventory already equals its visible projection.
+    pub(crate) fn project(&self, sites: &[crate::IndirectRecord], calls: &[crate::CallEdge]) -> Option<Self> {
+        let blocks = (!self.computed.is_empty()).then(|| Self::blocks(sites));
+        let direct = (!self.redirects.is_empty()).then(|| calls.iter().filter(|e| e.kind.is_direct())
+            .map(|e| (e.source, e.target)).collect::<BTreeSet<_>>());
+        let computed = |(b, _): &ComputedArgs| blocks.as_ref().is_some_and(|known| known.contains(b));
+        let redirect = |&(s, t, _): &(Pc, Pc, Pc)| direct.as_ref().is_some_and(|known| known.contains(&(s, t)));
+        if self.computed.iter().all(computed) && self.redirects.iter().all(redirect) { return None; }
+        Some(Self { direct: self.direct.clone(), computed: self.computed.iter().filter(|a| computed(a)).cloned().collect(),
+            redirects: self.redirects.iter().filter(|a| redirect(a)).copied().collect() })
     }
 
-    pub(crate) fn validate<'a>(&self, row: &crate::FunctionSummary,
+    pub(crate) fn validate<'a>(&self, row: &crate::ComponentSummary,
         model: Option<(&dyn arch_common::Lifter, &arch_common::Abi<'_>)>,
-        calls: impl IntoIterator<Item=&'a crate::CallEdge>, joined: bool) -> Result<(), String> {
+        calls: impl IntoIterator<Item=&'a crate::CallEdge>, joined: Option<&[crate::IndirectRecord]>) -> Result<(), String> {
         if self.is_empty() { return Ok(()); }
         let error = || format!("invalid machine call facts in {}", row.entry);
         let direct: BTreeSet<_> = calls.into_iter().filter(|e| e.kind.is_direct()).map(|e| (e.source, e.target)).collect();
@@ -52,7 +54,7 @@ impl CallFacts {
         // a function with more folds than the entire budget can have an
         // empty capped companion row. Such a row proves no crossing.
         let mut folds = 0;
-        if joined && !self.direct.is_empty() && row.indirect_sites.iter().flatten().any(|site| {
+        if !self.direct.is_empty() && joined.unwrap_or_default().iter().any(|site| {
             if site.kind != crate::SiteKind::ComputedCall { return false; }
             let Some(block) = site.block else { return false };
             let Ok(i) = self.direct.binary_search_by_key(&block, |s| s.0) else { return false };
@@ -67,14 +69,14 @@ impl CallFacts {
         }) { return Err(error()); }
         // Once folds occupy the whole budget, no other site (including
         // an installed load) can retain an edge.
-        if folds == crate::whole::MAX_FUNCTION_EDGES && row.indirect_sites.iter().flatten().any(|site|
+        if folds == crate::whole::MAX_FUNCTION_EDGES && joined.unwrap_or_default().iter().any(|site|
             !site.targets.is_empty() && site.evidence.derivation != Some(crate::TargetDerivation::FoldedCall)) {
             return Err(error());
         }
         if self.computed.is_empty() && self.redirects.is_empty() { return Ok(()); }
         let (arch, abi) = model.ok_or_else(error)?;
-        let blocks = (joined && !self.computed.is_empty()).then(|| Self::blocks(row.indirect_sites.as_deref().unwrap_or_default()));
-        if row.failure.is_some() || !self.computed.is_sorted_by(|a,b| a.0 < b.0)
+        let blocks = joined.filter(|_| !self.computed.is_empty()).map(Self::blocks);
+        if row.failure().is_some() || !self.computed.is_sorted_by(|a,b| a.0 < b.0)
             || self.computed.iter().any(|(b, args)| *b >= row.blocks || blocks.as_ref().is_some_and(|s| !s.contains(b))
                 || args.is_empty() || args.len() > crate::MAX_CALL_SITE_ARGS || !args.is_sorted_by(|a,b| a.0 < b.0)
                 || args.iter().any(|&(r,v)| {
@@ -167,7 +169,7 @@ impl CallSample {
     /// Only actual arguments at this exact call are comparable. The callee's
     /// `caller_arguments` join describes known direct calls, not every caller.
     pub fn check(&self, header: &crate::Header, trace: &Trace, args: impl Iterator<Item=(u16, u64)>,
-        callee: Option<&crate::FunctionSummary>, issues: &mut Vec<String>) {
+        callee: Option<&crate::PublishedSummary>, issues: &mut Vec<String>) {
         // Indexed constants and bounds carry no relocation provenance.
         if trace.module_base != trace.image_base { return; }
         let Some((arch, abi)) = crate::query::register_model(header) else { return };
@@ -178,8 +180,8 @@ impl CallSample {
             }
         }
         if let (Some(value), Some(result), Some(callee)) = (self.return_reg, abi.results.first(), callee)
-            && callee.returns_mode.is_none()
-            && let Some(fact) = callee.returns.iter().find(|f| f.register == result.0)
+            && callee.transfers().returns_mode.is_none()
+            && let Some(fact) = callee.transfers().returns.iter().find(|f| f.register == result.0)
             && !fact.admits(value)
         {
             issues.push(format!("return {value:#x} disagrees with callee register bound {fact:?}"));
@@ -1044,17 +1046,22 @@ mod tests {
 
     #[test]
     fn computed_facts_require_an_existing_call_and_unique_abi_arguments() {
-        let mut f = crate::FunctionSummary { blocks: 1, transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() };
+        let mut f = {
+            let mut fixture = crate::PublishedSummary::fixture();
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+            fixture
+        };
         let header = crate::Header { semantic_contract:crate::SemanticContract::new(SHA,"gba",arch_common::abi::AAPCS.name,
             crate::ImagePlacement::Cartridge { load_base:0x0800_0000 }), ..Default::default() };
-        f.call_facts.computed.push((0,vec![(0,42)]));
+        f.edit_call_facts().computed.push((0,vec![(0,42)]));
         assert!(f.validate_row(&header).is_err());
-        f.indirect_sites = Some(vec![crate::IndirectRecord { source:Some(Pc(0,0x0800_0000)),block:Some(0),
+        f.edit_joined().indirect_sites = Some(vec![crate::IndirectRecord { source:Some(Pc(0,0x0800_0000)),block:Some(0),
             kind:crate::SiteKind::ComputedCall,completeness:crate::Completeness::Open,origin:crate::SiteOrigin::Field,
             location:None,reason:None,targets:Vec::new(),evidence:Default::default() }]);
         f.validate_row(&header).expect("call facts");
         for bad in [vec![(0,1),(0,2)],vec![(0,1<<32)],vec![(u16::MAX,0)],vec![]] {
-            f.call_facts.computed[0].1 = bad;
+            f.edit_call_facts().computed[0].1 = bad;
             assert!(f.validate_row(&header).is_err());
         }
     }

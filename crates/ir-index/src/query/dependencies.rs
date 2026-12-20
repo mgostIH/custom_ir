@@ -1,7 +1,7 @@
 //! Field adjacency and shortest witnesses. Directory entries are locators:
 //! rendering always rebinds them to validated body ordinals.
 use super::{QueryOptions, workspace::Selectors};
-use crate::{AddressArithmetic, CallArgValue, FieldCoordinate, FieldRef, FunctionSummary, Index, MatchKind, Mutation, Pc};
+use crate::{AddressArithmetic, CallArgValue, FieldCoordinate, FieldRef, PublishedSummary, Index, MatchKind, Mutation, Pc};
 use serde::{Deserialize, Serialize};
 use std::{cell::OnceCell, collections::{BTreeMap, BTreeSet, VecDeque}, io::Write};
 
@@ -55,10 +55,10 @@ impl Key {
 
 // A direct address must join even if one function used a different anchor.
 // A loaded cell (and its storage width) is not the global that stores it.
-fn key(row: &FunctionSummary, reference: FieldRef, table: Option<(u16,u64)>, bits:u16) -> Key {
+fn key(row: &PublishedSummary, reference: FieldRef, table: Option<(u16,u64)>, bits:u16) -> Key {
     match reference {
         FieldRef::Global(i) => {
-            let a = &row.accesses[i as usize];
+            let a = &row.local().accesses[i as usize];
             if let Some(at) = a.direct_addr() { return Key::scalar(Base::Global(at),0,a.address_bits); }
             let arithmetic = FieldCoordinate::new(a).expect("validated access").arithmetic();
             let base = if a.cell { Base::Pointee(a.base,a.cell_width.unwrap_or(a.address_bits)) } else { Base::Array(a.base) };
@@ -68,7 +68,7 @@ fn key(row: &FunctionSummary, reference: FieldRef, table: Option<(u16,u64)>, bit
                 ..Key::scalar(base,a.offset.wrapping_add(outer),a.address_bits) }
         }
         FieldRef::Parameter(i) => {
-            let p = &row.param_fields[i as usize];
+            let p = &row.local().param_fields[i as usize];
             let base = table.filter(|&(r,_)| r == p.register).map_or(Base::Parameter(row.entry,p.register), |(_,t)| Base::Vtable(t));
             Key { arithmetic:p.arithmetic, ..Key::scalar(base,p.offset,bits) }
         }
@@ -95,16 +95,16 @@ fn displacement(n: i64, bits: u16) -> i64 { (n << (64 - bits)) >> (64 - bits) }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route { Matched, Forwarded, Unknown, Excluded }
 
-fn route<'a>(row: &impl Fn(usize) -> &'a FunctionSummary, leaf: &FunctionSummary, d: &crate::FieldDep, path: &[Site]) -> Route {
+fn route<'a>(row: &impl Fn(usize) -> &'a PublishedSummary, leaf: &PublishedSummary, d: &crate::FieldDep, path: &[Site]) -> Route {
     let mut result = Route::Matched;
     for field in std::iter::once(d.write).chain(d.read) {
         let FieldRef::Parameter(i) = field else { continue };
-        for guard in &leaf.param_fields[i as usize].guards {
+        for guard in &leaf.local().param_fields[i as usize].guards {
             let mut reg = guard.register;
             let mut bias = 0u64;
             let mut resolved = false;
             for &(owner,site) in path {
-                let args = &row(owner).calls[site].args;
+                let args = &row(owner).joined().calls[site].args;
                 match args.iter().find(|a| a.register == reg).map(|a| a.value) {
                     Some(CallArgValue::Const { v }) => {
                         let masked = v.wrapping_add(bias) & (u64::MAX >> (64 - guard.width));
@@ -129,14 +129,14 @@ fn route<'a>(row: &impl Fn(usize) -> &'a FunctionSummary, leaf: &FunctionSummary
     result
 }
 
-fn bind<'a>(row: impl Fn(usize) -> &'a FunctionSummary, leaf: usize, n: usize, path: &[Site], bits: u16)
+fn bind<'a>(row: impl Fn(usize) -> &'a PublishedSummary, leaf: usize, n: usize, path: &[Site], bits: u16)
     -> Result<Option<(Option<Key>,Key,Route)>,()> {
     let callee = row(leaf);
-    let dep = callee.field_deps.get(n).ok_or(())?;
+    let dep = callee.local().field_deps.get(n).ok_or(())?;
     let mut target = callee.entry;
     for &(owner,site) in path {
         let caller = row(owner);
-        let call = caller.calls.get(site).ok_or(())?;
+        let call = caller.joined().calls.get(site).ok_or(())?;
         if !call.kind.is_direct() || call.target != target { return Err(()); }
         target = caller.entry;
     }
@@ -144,13 +144,13 @@ fn bind<'a>(row: impl Fn(usize) -> &'a FunctionSummary, leaf: usize, n: usize, p
     if route == Route::Excluded { return Ok(None); }
     let place = |r| -> Result<Option<Key>,()> {
         let FieldRef::Parameter(i) = r else { return Ok(Some(key(callee,r,None,bits))) };
-        let p = &callee.param_fields[i as usize];
+        let p = &callee.local().param_fields[i as usize];
         let mut register = p.register;
         let mut offset = p.offset;
         let mut arithmetic = p.arithmetic;
         for &(owner,site) in path {
             let caller = row(owner);
-            let args = &caller.calls[site].args;
+            let args = &caller.joined().calls[site].args;
             match args.iter().find(|a| a.register == register).ok_or(())?.value {
                 CallArgValue::Const { v } => {
                     let at = match arithmetic {
@@ -217,10 +217,14 @@ mod tests {
         // witness sorts after an entire output budget of modular matches.
         index.functions = (0..=MAX_WITNESSES / 1024).map(|i| {
             let last = i == MAX_WITNESSES / 1024;
-            FunctionSummary { entry: Pc(0, 0x1000 + i as u64 * 4),
-                accesses: vec![crate::Access { base: 0x6000, stride: 88, width: 16, address_bits: 32, write: true,
-                    field_offset: last.then_some(40), site: Some((0, 0)), ..Default::default() }],
-                field_deps: vec![dep; if last { 1 } else { 1024 }], ..Default::default() }
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 0x1000 + i as u64 * 4);
+                fixture.edit_local().accesses = vec![crate::Access { base: 0x6000, stride: 88, width: 16, address_bits: 32, write: true,
+                    field_offset: last.then_some(40), site: Some((0, 0)), ..Default::default() }];
+                fixture.edit_local().field_deps = vec![dep; if last { 1 } else { 1024 }];
+                fixture
+            }
         }).collect();
         let (selectors, ordinals) = Selectors::build(&index);
         let graph = Graph::build(&index, &ordinals);
@@ -242,10 +246,13 @@ mod tests {
         let bridge = 0x3ffe;
         let access = |base, write| crate::Access { base, cell: base == bridge, width: 8, address_bits: 32, write,
             site: Some((0, u32::from(write))), ..Default::default() };
-        index.functions = [(0x100, bridge), (bridge, 0x200)].into_iter().map(|(from, to)| FunctionSummary {
-            entry: Pc(0, from), accesses: vec![access(from, false), access(to, true)],
-            field_deps: vec![crate::FieldDep { read: Some(FieldRef::Global(0)), write: FieldRef::Global(1),
-                effect: Mutation::DirectCopy, amount: 0 }], ..Default::default()
+        index.functions = [(0x100, bridge), (bridge, 0x200)].into_iter().map(|(from, to)| {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, from);
+            fixture.edit_local().accesses = vec![access(from, false), access(to, true)];
+            fixture.edit_local().field_deps = vec![crate::FieldDep { read: Some(FieldRef::Global(0)), write: FieldRef::Global(1),
+                effect: Mutation::DirectCopy, amount: 0 }];
+            fixture
         }).collect();
         for (start, end, mapped) in [(0, 0x4000, false), (0x4001, 0x4100, false), (0x4000, 0x4100, true)] {
             index.header.semantic_contract.memory_regions = vec![GlobalRegion { start: 0, end: 0x4000 }];
@@ -271,15 +278,30 @@ mod tests {
         let constant = |register,v| CallSiteArg { register, value:CallArgValue::Const { v } };
         let forward = |register,reg| CallSiteArg { register, value:CallArgValue::Param { reg,off:0,arithmetic:AddressArithmetic::Native } };
         index.functions = vec![
-            FunctionSummary { entry:leaf, param_fields:vec![ParamField { site:(1,0), register:0, width:32, offset:4,
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = leaf;
+                fixture.edit_local().param_fields = vec![ParamField { site:(1,0), register:0, width:32, offset:4,
                 source:None, guarded:false, type_hint:None, write:true, arithmetic:AddressArithmetic::Native,
-                guards:vec![FieldGuard { block:0,register:1,width:8,equal:true,value:7 }] }],
-                field_deps:vec![FieldDep { write:FieldRef::Parameter(0),read:None,effect:Mutation::Zero,amount:0 }],..Default::default() },
-            FunctionSummary { entry:wrapper,calls:vec![edge(leaf,vec![forward(0,0),forward(1,2)])],..Default::default() },
-            FunctionSummary { entry:outer,calls:vec![edge(wrapper,vec![constant(0,0x6000)])],..Default::default() },
+                guards:vec![FieldGuard { block:0,register:1,width:8,equal:true,value:7 }] }];
+                fixture.edit_local().field_deps = vec![FieldDep { write:FieldRef::Parameter(0),read:None,effect:Mutation::Zero,amount:0 }];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = wrapper;
+                fixture.edit_joined().calls = vec![edge(leaf,vec![forward(0,0),forward(1,2)])];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = outer;
+                fixture.edit_joined().calls = vec![edge(wrapper,vec![constant(0,0x6000)])];
+                fixture
+            },
         ];
         for value in [None,Some(8),Some(0x107)] {
-            let args = &mut index.functions[2].calls[0].args;
+            let args = &mut index.functions[2].edit_joined().calls[0].args;
             args.truncate(1);
             if let Some(v) = value { args.push(constant(2,v)); }
             let mut out = Vec::new();
@@ -301,12 +323,23 @@ mod tests {
         let dep = |read| crate::FieldDep { write:FieldRef::Global(0), read, effect:Mutation::Computed, amount:0 };
         let cell = 0x4000;
         index.functions = vec![
-            FunctionSummary { entry:Pc(0,0x100), accesses:vec![access(false,0x6000,true),access(true,cell,false)],
-                field_deps:vec![dep(Some(FieldRef::Global(1)))],..Default::default() },
-            FunctionSummary { entry:Pc(0,0x200), accesses:vec![access(true,cell,true)], field_deps:vec![dep(None)],..Default::default() },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0,0x100);
+                fixture.edit_local().accesses = vec![access(false,0x6000,true),access(true,cell,false)];
+                fixture.edit_local().field_deps = vec![dep(Some(FieldRef::Global(1)))];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0,0x200);
+                fixture.edit_local().accesses = vec![access(true,cell,true)];
+                fixture.edit_local().field_deps = vec![dep(None)];
+                fixture
+            },
         ];
         for kind in 0..3 {
-            let a = &mut index.functions[1].accesses[0];
+            let a = &mut index.functions[1].edit_local().accesses[0];
             a.stride = if kind == 1 { 8 } else { 0 };
             a.bounds = (kind == 1).then_some((1,3));
             if kind == 2 {
@@ -343,12 +376,12 @@ mod tests {
         let mut index = crate::tests::delegation_fixture();
         index.functions.truncate(1);
         let row = &mut index.functions[0];
-        row.method_slots = (1..=64).map(|i|(i * 4,0)).collect();
-        row.calls[0].target = row.entry;
+        row.edit_joined().method_slots = (1..=64).map(|i|(i * 4,0)).collect();
+        row.edit_joined().calls[0].target = row.entry;
         for i in 0..160u32 {
-            row.param_fields.push(crate::ParamField { site:(0,i),register:0,offset:i64::from(i),arithmetic:crate::AddressArithmetic::Native,
+            row.edit_local().param_fields.push(crate::ParamField { site:(0,i),register:0,offset:i64::from(i),arithmetic:crate::AddressArithmetic::Native,
                 width:8,write:true,source:None,type_hint:None,guarded:false,guards:Vec::new() });
-            row.field_deps.push(crate::FieldDep { write:FieldRef::Parameter(i),read:None,effect:Mutation::Zero,amount:0 });
+            row.edit_local().field_deps.push(crate::FieldDep { write:FieldRef::Parameter(i),read:None,effect:Mutation::Zero,amount:0 });
         }
         let graph = Graph::build(&index,&[0]);
         assert!(graph.work_truncated && graph.depth_truncated);
@@ -397,13 +430,13 @@ impl Graph {
         graph.proofs = crate::ordered_map(ordinals.len(), jobs, |i| crate::session::sha256::serialized(row(i)));
         for owner in 0..ordinals.len() {
             let f = row(owner);
-            graph.work_truncated |= f.field_deps_truncated || f.param_fields_truncated || f.method_slots_truncated || f.call_args_truncated;
-            graph.payload_incomplete |= f.field_payload_incomplete;
-            graph.catalog_incomplete |= f.failure.is_some() || f.local_unresolved || f.unmodeled
-                || f.effects.unknown_call || f.effects.unresolved_indirect
-                || f.effects.unknown_read || f.effects.unknown_write || !f.unlisted.is_empty()
-                || f.calls.iter().any(|e| e.kind.independent_target() || e.kind == crate::EdgeKind::DirectExternal)
-                || f.indirect_sites.iter().flatten().any(|s| s.kind == crate::SiteKind::ComputedCall
+            graph.work_truncated |= f.local().field_deps_truncated || f.local().param_fields_truncated || f.joined().method_slots_truncated || f.local().call_args_truncated;
+            graph.payload_incomplete |= f.local().field_payload_incomplete;
+            graph.catalog_incomplete |= f.failure().is_some() || f.machine().local_unresolved || f.local().unmodeled
+                || f.machine().effects.unknown_call || f.machine().effects.unresolved_indirect
+                || f.machine().effects.unknown_read || f.machine().effects.unknown_write || !f.local().unlisted.is_empty()
+                || f.joined().calls.iter().any(|e| e.kind.independent_target() || e.kind == crate::EdgeKind::DirectExternal)
+                || f.joined().indirect_sites.iter().flatten().any(|s| s.kind == crate::SiteKind::ComputedCall
                     || s.completeness != crate::Completeness::Exhaustive);
             let mut add_caller = |target| {
                 if let Ok(slot) = ordinals.binary_search_by_key(&target, |&j| index.functions[j].entry) {
@@ -414,9 +447,9 @@ impl Graph {
                 // Failed rows can retain a direct edge without canonical facts.
                 f.global_callees().for_each(add_caller);
             } else {
-                for &(_, target, _) in &f.call_facts.direct { add_caller(target); }
+                for &(_, target, _) in &f.call_facts().direct { add_caller(target); }
             }
-            for (i,c) in f.calls.iter().enumerate().filter(|(_,c)| c.kind.is_direct()) {
+            for (i,c) in f.joined().calls.iter().enumerate().filter(|(_,c)| c.kind.is_direct()) {
                 if work == 0 { graph.work_truncated = true; break; }
                 work -= 1;
                 if let Ok(slot) = ordinals.binary_search_by_key(&c.target, |&j| index.functions[j].entry) {
@@ -426,20 +459,20 @@ impl Graph {
         }
         for slot in 0..ordinals.len() {
             let f = row(slot);
-            if f.field_deps.is_empty() { continue; }
+            if f.local().field_deps.is_empty() { continue; }
             let mut budget = ROW_WORK.min(work);
             let initial = budget;
             if budget == 0 || graph.links.len() >= MAX_LINKS { graph.work_truncated = true; break; }
             let mut tables = BTreeSet::new();
             let slots = abi.and_then(|a| a.args.first()).into_iter()
-                .flat_map(|r| f.method_slots.iter().map(move |&(table,_)| (r.0,table)));
-            let stamps = f.receiver_stamps.iter().filter(|s| !s.returned && s.offset == 0).map(|s| (s.register,s.table));
+                .flat_map(|r| f.joined().method_slots.iter().map(move |&(table,_)| (r.0,table)));
+            let stamps = f.joined().receiver_stamps.iter().filter(|s| !s.returned && s.offset == 0).map(|s| (s.register,s.table));
             for table in slots.chain(stamps) {
                 if budget == 0 { graph.work_truncated = true; break; }
                 budget -= 1;
                 tables.insert(table);
             }
-            'deps: for (n,d) in f.field_deps.iter().enumerate() {
+            'deps: for (n,d) in f.local().field_deps.iter().enumerate() {
                 let parameter = matches!(d.write, FieldRef::Parameter(_)) || matches!(d.read, Some(FieldRef::Parameter(_)));
                 for table in std::iter::once(None).chain(tables.iter().copied().map(Some).take(if parameter { tables.len() } else { 0 })) {
                     if budget == 0 || graph.links.len() >= MAX_LINKS { graph.work_truncated = true; break 'deps; }
@@ -505,7 +538,7 @@ impl Graph {
         Ok(())
     }
 
-    pub(crate) fn check(&self, slot: usize, row: &FunctionSummary) -> Result<(), String> {
+    pub(crate) fn check(&self, slot: usize, row: &PublishedSummary) -> Result<(), String> {
         if self.proofs.get(slot) != Some(&crate::session::sha256::serialized(row)) {
             return Err("query directory disagrees with body".into());
         }
@@ -578,7 +611,7 @@ impl Graph {
     }
 
     pub(crate) fn expand<'a>(&self, index: &Index, mut plan: Plan, options: QueryOptions<'_>,
-        row: impl Fn(usize) -> &'a FunctionSummary) -> Result<Plan, String> {
+        row: impl Fn(usize) -> &'a PublishedSummary) -> Result<Plan, String> {
         let forward = options.dep_direction == Some("forward");
         let map = self.adjacency(forward);
         let selected = |link: &Link| if forward { link.2.expect("read adjacency") } else { link.3 };
@@ -591,11 +624,11 @@ impl Graph {
                 let Some(slot) = *slot else { continue };
                 let link = &self.links[*id];
                 let f = row(slot);
-                let d = f.field_deps.get(link.1).ok_or("invalid field dependency ordinal")?;
+                let d = f.local().field_deps.get(link.1).ok_or("invalid field dependency ordinal")?;
                 let Some(FieldRef::Global(i)) = (if forward { d.read } else { Some(d.write) }) else {
                     return Err("invalid strided field dependency".into());
                 };
-                let a = &f.accesses[i as usize];
+                let a = &f.local().accesses[i as usize];
                 if a.field_offset.is_some() {
                     *kind = FieldCoordinate::new(a)?.classify(off as i64)?.ok_or("inconsistent field coordinate")?;
                 }
@@ -647,20 +680,20 @@ struct Effect {
     provenance: &'static str, effect: Mutation, amount: u64, may_wrap: bool,
 }
 
-fn effect(f: &FunctionSummary, d: crate::FieldDep, read: Option<Key>, write: Key, delegated: bool) -> Effect {
-    let site = |r: FieldRef| { let (at,_,width,pc) = r.geometry(f).expect("validated dependency"); (at,width,pc) };
+fn effect(f: &PublishedSummary, d: crate::FieldDep, read: Option<Key>, write: Key, delegated: bool) -> Effect {
+    let site = |r: FieldRef| { let (at,_,width,pc) = r.geometry(f.local()).expect("validated dependency"); (at,width,pc) };
     let table = |k: Key| matches!(k.base, Base::Vtable(_));
     Effect { read, write, read_site: d.read.map(site), write_site: site(d.write),
         provenance: if delegated { "via-dispatcher" } else if table(write) || read.is_some_and(table) { "vtable-receiver" } else { "direct" },
         effect: d.effect, amount: d.amount, may_wrap: d.effect.may_wrap() }
 }
 
-impl FunctionSummary {
+impl PublishedSummary {
     /// Row-local --field-deps effects, with resolved fields rather than opaque ordinals.
     pub fn field_effects(&self, header: &crate::Header) -> impl Iterator<Item = impl Serialize> {
         let bits = super::register_model(header).map_or(64, |(_, abi)| abi.pointer_width.bits());
         let resolve = move |r| key(self, r, None, bits);
-        self.field_deps.iter().map(move |&d| effect(self, d, d.read.map(resolve), resolve(d.write), false))
+        self.local().field_deps.iter().map(move |&d| effect(self, d, d.read.map(resolve), resolve(d.write), false))
     }
 }
 
@@ -684,7 +717,7 @@ impl Plan {
         self.steps.iter().flat_map(|(link,..)| std::iter::once(link.0).chain(link.4.iter().map(|s| s.0)))
     }
 
-    pub(crate) fn render<'a>(&self, row: impl Fn(usize) -> &'a FunctionSummary, selector: &str,
+    pub(crate) fn render<'a>(&self, row: impl Fn(usize) -> &'a PublishedSummary, selector: &str,
         options: QueryOptions<'_>, out: &mut impl Write) -> Result<(),String> {
         let filter = options.dep_effect.unwrap_or("any");
         let direction = options.dep_direction.unwrap_or("backward");
@@ -693,11 +726,11 @@ impl Plan {
             | ("increase",Mutation::AffineInc) | ("zero",Mutation::Zero));
         for (i,&(Link(slot,n,..),parent,..)) in self.steps.iter().enumerate().rev() {
             let link = &self.steps[i].0;
-            if n >= row(slot).field_deps.len() || !link.4.is_empty() && self.pointer_bits.and_then(|bits|
+            if n >= row(slot).local().field_deps.len() || !link.4.is_empty() && self.pointer_bits.and_then(|bits|
                 bind(&row,slot,n,&link.4,bits).ok().flatten()) != Some((link.2,link.3,Route::Matched)) {
                 return Err("invalid field dependency call projection".into());
             }
-            keep[i] |= matches(row(slot).field_deps[n].effect);
+            keep[i] |= matches(row(slot).local().field_deps[n].effect);
             if keep[i] && let Some(p) = parent { keep[p] = true; }
         }
         let mut hops = Vec::new();
@@ -705,8 +738,8 @@ impl Plan {
         for (id,&(Link(slot,n,read,write,ref path),parent,hop,match_kind)) in self.steps.iter().enumerate() {
             if !keep[id] { continue; }
             let f = row(slot);
-            let d = f.field_deps[n];
-            let call_path: Vec<_> = path.iter().rev().map(|&(owner,i)| (row(owner).entry,row(owner).calls[i].source)).collect();
+            let d = f.local().field_deps[n];
+            let call_path: Vec<_> = path.iter().rev().map(|&(owner,i)| (row(owner).entry,row(owner).joined().calls[i].source)).collect();
             let section = if match_kind == MatchKind::PossibleUnbounded { &mut possible_unbounded } else { &mut hops };
             section.push(Hop { id, parent, hop, match_kind, function: f.entry, name: &f.name, dependency: effect(f, d, read, write, !path.is_empty()),
                 call: call_path.first().copied(), call_path, matches_effect: matches(d.effect) });

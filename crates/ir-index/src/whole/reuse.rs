@@ -18,7 +18,7 @@ use ir_core::{ast::BlockId, provenance::Address};
 use serde::{Deserialize, Serialize};
 
 use super::{CallerUse, codeptr::Collected};
-use crate::{CallEdge, FunctionSummary};
+use crate::{CallEdge, ComponentSummary, JoinedEvidence};
 
 fn collect_unique_map<K: Ord, V, E: serde::de::Error>(
     pairs: impl IntoIterator<Item = Result<(K, V), E>>,
@@ -209,49 +209,6 @@ pub struct SccRecord {
     pub(super) trampoline_lookups: usize,
 }
 
-// Partition FunctionSummary exhaustively: adding a field requires choosing
-// its phase here. Names and notes travel with the component even when the
-// published row supplies all other pre-join evidence.
-macro_rules! component_fields {
-    (shared: $($field:ident),*; joined: $($joined:ident),*) => {
-        impl FunctionSummary {
-            fn component_row(&self) -> bool {
-                let Self { name: _, diagnostics, unknown_callers, $($field: _,)* $($joined,)* } = self;
-                let empty = Self::default();
-                *unknown_callers $(&& *$joined == empty.$joined)*
-                    && !diagnostics.iter().any(|line| crate::compact::diagnostics::post_join(line))
-            }
-
-            fn same_component(&self, published: &Self) -> bool {
-                $(self.$field == published.$field)&&*
-            }
-
-            pub(super) fn pre_join(&self, name: String, diagnostics: Vec<String>) -> Self {
-                Self { name, diagnostics, unknown_callers: true, $($field: self.$field.clone(),)* ..Self::default() }
-            }
-        }
-    };
-}
-
-component_fields! {
-    shared: entry, blocks, ops, arithmetic_candidate, return_range, call_observations, field_deps,
-        field_deps_truncated, field_payload_incomplete, inputs, direct_inputs, direct_inputs_incomplete, outputs,
-        preserved, must_write_regs, input_types, output_types, machine_returns, machine_return_sites, call_facts,
-        local_unresolved, failure, accesses, param_fields, param_fields_truncated, delegated_accesses, unlisted,
-        effects_mode, delegation_truncated, shapes, indirect_analysis_limits, linkage_stub, effects, unknown_causes, unknown_sites, returns, returns_mode,
-        unmodeled, unmodeled_here, mxcsr_guard_sites, return_origins, regular_accesses, return_remainders,
-        remainder_uses, out_writes, linked_initializers, declared, proved_receipt, linked_library, partial_types,
-        data_refs, data_refs_truncated, call_args_truncated;
-    joined: direct_globals, transitive_globals, caller_ranges, entry_coverage, entry_witness, fresh_stores,
-        receiver_stores, returning_tails, callback_checks, callback_actuals, callback_bindings,
-        receiver_scopes, publication_stores, checked_uses, confined_loads, confined_return,
-        installed_loads, installed_return, installations, installed_tables, installed_predecessors,
-        callback_stores, registry_checks, registry_catalog, calls, indirect_sites, flow_losses,
-        method_slots, method_slots_truncated, receiver_stamps, caller_dead, caller_arguments,
-        caller_arguments_incomplete, declared_here, declared_callers, proved_receipt_here,
-        proved_receipt_callers
-}
-
 impl SccRecord {
     pub(super) fn summary_digest(&self) -> [u8;32] {
         #[derive(Serialize)]
@@ -278,8 +235,8 @@ impl SccRecord {
         if self.members.is_empty() || self.members.windows(2).any(|pair| pair[0].row.entry >= pair[1].row.entry) {
             return Err(format!("component record {} lists no members, or not in order", self.digest));
         }
-        if self.members.iter().any(|m| m.row.static_only_reads())
-            && (self.members.iter().any(|m| m.export.is_some() || !m.row.static_only_reads())
+        if self.members.iter().any(|m| m.row.authority().is_restricted())
+            && (!self.members[0].row.authority().is_restricted() || self.members.iter().any(|m| m.export.is_some() || m.row.authority() != self.members[0].row.authority())
                 || self.passed.iter().any(|p| p.value.is_some() || p.place.is_some())
                 || self.uses.values().any(|u| !u.incomplete || !u.observed.is_empty())) {
             return Err("semantic results in static-only executable component".into());
@@ -291,7 +248,7 @@ impl SccRecord {
             let reg = ir_core::ast::RegId(p.register);
             let member = self.members.binary_search_by_key(&p.caller.into(),|m| m.row.entry).ok()
                 .map(|i| &self.members[i]).ok_or("unknown observation caller")?;
-            if !lanes.insert((p.caller,p.block,p.register)) || member.row.failure.is_some()
+            if !lanes.insert((p.caller,p.block,p.register)) || member.row.failure().is_some()
                 || !member.row.has_call(p.block.0,p.callee.into(),None)
                 || lifter.register(reg).is_none_or(|d| p.value.is_some_and(|v| d.width != v.width()
                     || v.width().bits() <= 64 && crate::RegisterFact::new(p.register,v).and_then(crate::RegisterFact::domain).is_none())) {
@@ -304,33 +261,31 @@ impl SccRecord {
         for code in self.members.iter().filter_map(|member| member.code.as_ref()) {
             code.validate().map_err(|error| format!("component record {}: {error}", self.digest))?;
         }
+        let joined = JoinedEvidence { unknown_callers: true, ..JoinedEvidence::default() };
         for member in &self.members {
-            if member.returning_saved != 0 && (member.row.failure.is_some() || member.row.static_only_reads() || model.is_some_and(|(_, abi)|
+            if member.returning_saved != 0 && (member.row.failure().is_some() || member.row.authority().is_restricted() || model.is_some_and(|(_, abi)|
                 member.returning_saved & !saved_mask(abi, |_| true) != 0)) {
                 return Err(format!("invalid saved register proof in component {}", self.digest));
             }
-            if !member.row.component_row() {
-                return Err(format!("post-join fields in component {}", self.digest));
-            }
             member.row.validate_types()?;
             member.row.validate_accesses(model)?;
-            member.row.validate_values()?;
-            member.row.validate_numeric(model)?;
-            member.row.validate_static_only(member.edges.iter().map(|(_,edge)| edge))?;
+            member.row.validate_values(&joined)?;
+            member.row.validate_numeric(&joined, model)?;
+            member.row.validate_static_only(&joined, member.edges.iter().map(|(_,edge)| edge))?;
             member.row.validate_dependencies()?;
-            if observed.remove(&member.row.entry).unwrap_or_default() != member.row.call_observations {
+            if observed.remove(&member.row.entry).unwrap_or_default() != member.row.call_observations() {
                 return Err("invalid component call-site numeric evidence".into());
             }
             member.row.validate_refs()?;
-            member.row.call_facts.validate(&member.row, model, member.edges.iter().map(|(_, edge)| edge), false)?;
-            if !member.row.call_facts.computed.is_empty() {
+            member.row.call_facts().validate(&member.row, model, member.edges.iter().map(|(_, edge)| edge), None)?;
+            if !member.row.call_facts().computed.is_empty() {
                 let blocks = member.code.as_ref().ok_or("computed arguments without call evidence")?.computed_blocks();
-                if member.row.call_facts.computed.iter().any(|(b,_)| !blocks.contains(b)) {
+                if member.row.call_facts().computed.iter().any(|(b,_)| !blocks.contains(b)) {
                     return Err(format!("computed argument on a non-call block in component {}",self.digest));
                 }
             }
-            if member.row.failure.is_some() {
-                if !member.row.call_facts.is_empty() || !member.row.delegated_accesses.is_empty() {
+            if member.row.failure().is_some() {
+                if !member.row.call_facts().is_empty() || !member.row.local().delegated_accesses.is_empty() {
                     return Err(format!("failed component {} carries call facts or delegations", self.digest));
                 }
             } else {
@@ -341,12 +296,15 @@ impl SccRecord {
                     }
                 }
             }
-            member.row.validate_fields(model)?;
+            member.row.validate_fields(&joined, model)?;
             member.row.validate_input_observations(conservative)?;
             if member.edges.iter().map(|(_, edge)| edge)
-                .any(|edge| !edge.validate_args(member.row.failure.is_some(), model))
+                .any(|edge| !edge.validate_args(member.row.failure().is_some(), model))
             {
                 return Err(format!("invalid direct call-site arguments in component {}", self.digest));
+            }
+            if member.row.failure().is_some() && (member.export.is_some() || member.code.is_some()) {
+                return Err("failed component carries a successful analysis product".into());
             }
             if let Some(export) = &member.export {
                 if export.flow.is_some() {
@@ -367,7 +325,7 @@ impl SccRecord {
         Ok(())
     }
 
-    pub(crate) fn rows(&self) -> impl Iterator<Item=&FunctionSummary> {
+    pub(crate) fn rows(&self) -> impl Iterator<Item=&ComponentSummary> {
         self.members.iter().map(|m| &m.row)
     }
 
@@ -389,7 +347,8 @@ impl SccRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MemberRecord {
-    pub row: FunctionSummary,
+    #[serde(serialize_with = "crate::summary::serialize_component", deserialize_with = "crate::summary::deserialize_component")]
+    pub row: ComponentSummary,
     pub returning_saved: u64,
     pub edges: Vec<(Option<BlockId>, CallEdge)>,
     pub code: Option<Collected>,
@@ -399,7 +358,7 @@ pub(super) struct MemberRecord {
 
 /// A register's content at a call site: `callee`'s known-caller evidence.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Passed {
+pub(crate) struct Passed {
     pub caller: Address,
     pub block: BlockId,
     pub callee: Address,

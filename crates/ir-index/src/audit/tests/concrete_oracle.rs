@@ -1,6 +1,6 @@
 //! Run the original L1, not the canonical body used by the indexer.
 use super::{WriteFootprint, classify_write, footprint_range_overlap};
-use crate::{Completeness, FieldRef, FunctionSummary, GlobalFootprint, GlobalRegion, GlobalSpan, Mutation,
+use crate::{Completeness, FieldRef, PublishedSummary, GlobalFootprint, GlobalRegion, GlobalSpan, Mutation,
     whole::{BuildOptions, build_with_options}};
 use arch_common::{Abi, Lifted};
 use ir_analysis::discover::{Limits, discover};
@@ -9,7 +9,7 @@ use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
 
 const DATA: GlobalRegion = GlobalRegion { start: 0x8000, end: 0x8100 };
 
-fn index(abi: &Abi<'_>, bodies: &[(Address, &Function)], image: &[(u64, &[u8])]) -> Result<Vec<FunctionSummary>, String> {
+fn index(abi: &Abi<'_>, bodies: &[(Address, &Function)], image: &[(u64, &[u8])]) -> Result<Vec<PublishedSummary>, String> {
     let limits = Limits { max_functions: 8, ..Default::default() };
     let roots = bodies.iter().map(|(pc, f)| (*pc, f.name.clone())).collect();
     let options = BuildOptions { memory_regions: &[DATA], ..Default::default() };
@@ -29,7 +29,7 @@ fn index(abi: &Abi<'_>, bodies: &[(Address, &Function)], image: &[(u64, &[u8])])
 
 struct Observer<'a> {
     ram: Ram,
-    row: &'a FunctionSummary,
+    row: &'a PublishedSummary,
     caller: &'a GlobalFootprint,
     writes: Vec<(usize, WriteFootprint)>,
     input: u64,
@@ -40,7 +40,7 @@ impl MachineEnv for Observer<'_> {
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         if let Event::ReadMem(addr, access) | Event::WriteMem(addr, access, _) = event {
             for byte in addr..addr + u64::from(access.width.bits() / 8) {
-                for fp in [&self.row.direct_globals, &self.row.transitive_globals, self.caller] {
+                for fp in [&self.row.joined().direct_globals, &self.row.joined().transitive_globals, self.caller] {
                     let covered = if matches!(event, Event::ReadMem(..)) { fp.may_read(byte..byte+1) }
                         else { fp.may_write(byte..byte+1) };
                     assert!(covered, "{event:?}: byte {byte:#x} absent from {fp:?}");
@@ -60,16 +60,16 @@ impl MachineEnv for Observer<'_> {
             };
             assert_eq!(value.low_u64(), result, "{event:?} input {x}");
             let (slot, fp) = self.writes.iter().find(|(i, _)| {
-                let a = &self.row.accesses[*i];
+                let a = &self.row.local().accesses[*i];
                 a.base.wrapping_add_signed(a.offset) == if addr < DATA.start + 128 { DATA.start + 64 } else { addr }
             }).expect("indexed store");
             for byte in u128::from(addr)..u128::from(addr) + u128::from(access.width.bits() / 8) {
                 assert!(matches!(footprint_range_overlap(fp, &(byte..byte+1), &mut 0), Ok(Some(_))),
                     "{event:?}: missing byte {byte:#x}");
             }
-            let dep = self.row.field_deps.iter().find(|d| d.write == FieldRef::Global(*slot as u32)).expect("store payload");
+            let dep = self.row.local().field_deps.iter().find(|d| d.write == FieldRef::Global(*slot as u32)).expect("store payload");
             let Some(FieldRef::Global(read)) = dep.read else { panic!("missing global source: {dep:?}") };
-            let source = &self.row.accesses[read as usize];
+            let source = &self.row.local().accesses[read as usize];
             assert!(!source.write && source.base.wrapping_add_signed(source.offset) == DATA.start);
             assert!(!wrap || dep.effect.may_wrap(), "{event:?}: {x} wrapped despite {dep:?}");
             self.wrapped |= wrap;
@@ -120,16 +120,16 @@ fn concrete_call_ranges_strided_bytes_and_store_payloads() -> Result<(), String>
                 ret }}"))?;
             let rows = index(abi, &[(caller, &call), (leaf, &body)], &[])?;
             let row = &rows[1];
-            let ranges = row.caller_ranges.as_ref().expect("bounded argument");
-            let returns = &row.return_range.as_ref().expect("masked return").registers;
-            assert!(!row.field_deps_truncated && !row.field_payload_incomplete);
-            for spans in [&row.direct_globals.reads, &row.direct_globals.writes] {
+            let ranges = row.joined().caller_ranges.as_ref().expect("bounded argument");
+            let returns = &row.transfers().return_range.as_ref().expect("masked return").registers;
+            assert!(!row.local().field_deps_truncated && !row.local().field_payload_incomplete);
+            for spans in [&row.joined().direct_globals.reads, &row.joined().direct_globals.writes] {
                 assert!(!spans.contains(&GlobalSpan::UnknownGlobal), "{spans:?}");
             }
-            let writes = row.accesses.iter().enumerate().filter(|(_,a)| a.write)
+            let writes = row.local().accesses.iter().enumerate().filter(|(_,a)| a.write)
                 .map(|(i,a)| (i,classify_write(a,None,&[DATA]).expect("bounded store"))).collect();
             let mut obs = Observer { ram: Ram { base: DATA.start, bytes: vec![0; 256], ..Default::default() },
-                row, caller: &rows[0].transitive_globals, writes, input: 0, wrapped: false };
+                row, caller: &rows[0].joined().transitive_globals, writes, input: 0, wrapped: false };
             let (caller_exec, leaf_exec) = (Executable::new(&call)?, Executable::new(&body)?);
             let mask = u64::MAX >> (64 - bits);
             for n in 0..=255u64 {
@@ -177,7 +177,7 @@ fn concrete_calls_are_in_the_indexed_exhaustive_set() -> Result<(), String> {
         let bytes = [0x3000u32, 0x2000, 0x4000, 0x3000].map(|v| if endian == "le" { v.to_le_bytes() } else { v.to_be_bytes() }).concat();
         let rows = index(&arch_common::abi::AAPCS, &[(at(4096),&call),(at(8192),&leaf),(at(12288),&leaf),(at(16384),&leaf)],
             &[(DATA.start,&bytes)])?;
-        let [site] = rows[0].indirect_sites.as_deref().expect("call inventory") else { panic!("one computed call") };
+        let [site] = rows[0].joined().indirect_sites.as_deref().expect("call inventory") else { panic!("one computed call") };
         assert_eq!(site.completeness, Completeness::Exhaustive, "{endian}: {site:?}");
         let exec = Executable::new(&call)?;
         let mut ram = Ram { base: DATA.start, bytes, ..Default::default() };

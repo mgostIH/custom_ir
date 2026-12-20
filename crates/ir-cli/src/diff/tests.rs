@@ -2,11 +2,17 @@ use super::*;
 use ir_index::{Completeness, SiteKind, SiteOrigin, UnknownCause};
 use serde_json::{Value, json};
 
-fn function(name: &str, context: u32, entry: u64) -> FunctionSummary {
-    FunctionSummary { name: name.into(), entry: Pc(context, entry), indirect_sites: Some(Vec::new()), ..Default::default() }
+fn function(name: &str, context: u32, entry: u64) -> PublishedSummary {
+    {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().name = name.into();
+        fixture.edit_identity().entry = Pc(context, entry);
+        fixture.edit_joined().indirect_sites = Some(Vec::new());
+        fixture
+    }
 }
 
-fn image(id: char, functions: Vec<FunctionSummary>) -> Index {
+fn image(id: char, functions: Vec<PublishedSummary>) -> Index {
     let header = Header { semantic_contract: ir_index::SemanticContract::new(&id.to_string().repeat(40), "test", "test", Default::default()), contracts: Vec::new() };
     Index { header, functions, ..Default::default() }
 }
@@ -45,22 +51,22 @@ fn unique_names_beat_entries_and_stripped_entries_keep_context() {
 fn address_only_root_labels_match_named_entries_by_address() {
     let a = image('a', vec![function("0xffffffff80001000", 0, 0xffff_ffff_8000_1000)]);
     let mut b = image('b', vec![function("entry", 0, 0xffff_ffff_8000_1000)]);
-    b.functions[0].inputs.push(4);
+    b.functions[0].edit_local().inputs.push(4);
     let raw = report(&a, &b);
     assert_eq!(raw["matched_functions"], 1);
     assert_eq!(raw["changed_functions"][0]["matched_by"], "entry");
 }
 
-fn dispatch(start: u64, base: u64, targets: Vec<Pc>) -> FunctionSummary {
+fn dispatch(start: u64, base: u64, targets: Vec<Pc>) -> PublishedSummary {
     let mut function = function("dispatch", 1, start);
-    function.inputs = vec![2, 0];
-    function.outputs = vec![0];
-    function.preserved = vec![3];
+    function.edit_local().inputs = vec![2, 0];
+    function.edit_local().outputs = vec![0];
+    function.edit_transfers().preserved = vec![3];
     let plain = Access { base, width: 32, address_bits: 32, source: Some(Pc(1, start + 2)), ..Default::default() };
     let cell = Access { cell: true, offset: 12, field_offset: Some(12), cell_width: Some(32), ..plain.clone() };
     let indexed = Access { stride: 8, bounds: Some((0, 3)), index_kind: Some(ir_index::AccessIndexKind::Value), ..cell.clone() };
-    function.accesses = vec![plain, cell, indexed];
-    function.indirect_sites = Some(vec![IndirectRecord {
+    function.edit_local().accesses = vec![plain, cell, indexed];
+    function.edit_joined().indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: Some(Pc(1, start + 4)), kind: SiteKind::TrampolineCall,
         origin: SiteOrigin::Field, completeness: Completeness::Corroborated, location: Some(base),
         reason: None, targets, evidence: Default::default(),
@@ -76,18 +82,18 @@ fn touch_and_target_matches_ignore_relocation_but_keep_structural_deltas() {
         function("helper", 1, 0xc0), function("alternate", 1, 0xd0)]);
     a.objects.push(ObjectName { base: 0x100, size: 4, name: "slot".into(), provenance: None });
     b.objects.push(ObjectName { base: 0x200, size: 4, name: "slot".into(), provenance: None });
-    b.functions[0].inputs.reverse();
-    b.functions[0].indirect_sites.as_mut().expect("fixture has sites")[0].targets.reverse();
+    b.functions[0].edit_local().inputs.reverse();
+    b.functions[0].edit_joined().indirect_sites.as_mut().expect("fixture has sites")[0].targets.reverse();
     assert_eq!(report(&a, &b)["changed_functions"], json!([]));
 
     let f = &mut b.functions[0];
-    f.inputs.push(1);
-    f.outputs.clear();
-    f.preserved = vec![3, 5];
-    f.accesses[0].write = true;
-    f.accesses[1].offset = -4;
-    f.accesses[2].stride = 16;
-    let site = &mut f.indirect_sites.as_mut().expect("fixture has sites")[0];
+    f.edit_local().inputs.push(1);
+    f.edit_local().outputs.clear();
+    f.edit_transfers().preserved = vec![3, 5];
+    f.edit_local().accesses[0].write = true;
+    f.edit_local().accesses[1].offset = -4;
+    f.edit_local().accesses[2].stride = 16;
+    let site = &mut f.edit_joined().indirect_sites.as_mut().expect("fixture has sites")[0];
     site.targets = vec![Pc(1, 0xc0), Pc(1, 0xe0)];
     site.source = Some(Pc(1, 0x98));
     let raw = report(&a, &b);
@@ -104,7 +110,7 @@ fn touch_and_target_matches_ignore_relocation_but_keep_structural_deltas() {
     let site = &f["indirect_sites"]["changed"][0];
     assert_eq!(site["targets"]["added"], json!([{"entry":[1,0xe0],"name":null}]));
     assert_eq!(site["targets"]["removed"], json!([{"entry":[1,0x50],"name":"alternate"}]));
-    b.functions[0].indirect_sites = None;
+    b.functions[0].edit_joined().indirect_sites = None;
     let unavailable = &report(&a, &b)["changed_functions"][0]["indirect_sites"];
     assert_eq!(unavailable, &json!({"available":{"before":true,"after":false},"removed":[],"added":[],"changed":[]}));
 }
@@ -114,7 +120,7 @@ fn indirect_site_abi_conditions_are_reported_as_changes() {
     let old = image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]);
     for (field, token, stack) in [("stack_frame", "stack-frame", true), ("open_call_preservation", "open-call-preservation", false)] {
         let mut new = old.clone();
-        let conditions = &mut new.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.conditions;
+        let conditions = &mut new.functions[0].edit_joined().indirect_sites.as_mut().expect("inventory")[0].evidence.conditions;
         conditions.stack_frame = stack;
         conditions.open_call_preservation = !stack;
         let changed = &report(&old, &new)["changed_functions"][0]["indirect_sites"]["changed"][0];
@@ -130,7 +136,7 @@ fn indirect_site_abi_conditions_are_reported_as_changes() {
 fn indirect_site_declared_body_is_reported_as_a_change() {
     let old = image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]);
     let mut new = old.clone();
-    new.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.conditions.declared_body = true;
+    new.functions[0].edit_joined().indirect_sites.as_mut().expect("inventory")[0].evidence.conditions.declared_body = true;
     let raw = report(&old, &new);
     assert_eq!(raw["changed_functions"][0]["indirect_sites"]["changed"][0]["after"]["declared_body"], true);
     let mut text = Vec::new();
@@ -141,13 +147,13 @@ fn indirect_site_declared_body_is_reported_as_a_change() {
 #[test]
 fn local_unknown_cause_changes_are_reported() {
     let mut old = image('a', vec![function("writer", 1, 0x10)]);
-    old.functions[0].effects.unknown_write = true;
+    old.functions[0].edit_machine().effects.unknown_write = true;
     let mut new = old.clone();
-    new.functions[0].unknown_causes.write.insert(ir_index::UnknownCause::NonAffineAddress);
+    new.functions[0].edit_local().unknown_causes.write.insert(ir_index::UnknownCause::NonAffineAddress);
     let raw = report(&old, &new);
     assert_eq!(raw["changed_functions"][0]["unknown_causes"], json!({"before": {}, "after": {"write": ["non_affine_address"]}}));
-    old.functions[0].unknown_causes.read.insert(UnknownCause::ExportTruncation);
-    old.functions[0].unknown_causes.write.insert(UnknownCause::RegionLimit);
+    old.functions[0].edit_local().unknown_causes.read.insert(UnknownCause::ExportTruncation);
+    old.functions[0].edit_local().unknown_causes.write.insert(UnknownCause::RegionLimit);
     let mut text = Vec::new();
     compare(&old, &new).expect("compatible snapshots").text(&mut text).expect("text");
     let text = String::from_utf8(text).expect("UTF-8");
@@ -158,9 +164,9 @@ fn local_unknown_cause_changes_are_reported() {
 fn placed_accesses_unlisted_counts_and_link_mode_effects_are_compared() {
     let old = image('a', vec![dispatch(0x10, 0x80, vec![])]);
     let mut new = old.clone();
-    new.functions[0].accesses[0].places = 2;
-    new.functions[0].unlisted.entry = [2, 1];
-    new.functions[0].effects_mode = Some(LinkModeEffects { bit: true, unknown_read: true, ..Default::default() });
+    new.functions[0].edit_local().accesses[0].places = 2;
+    new.functions[0].edit_local().unlisted.entry = [2, 1];
+    new.functions[0].edit_local().effects_mode = Some(LinkModeEffects { bit: true, unknown_read: true, ..Default::default() });
 
     let raw = report(&old, &new);
     let row = &raw["changed_functions"][0];
@@ -185,10 +191,10 @@ fn placed_accesses_unlisted_counts_and_link_mode_effects_are_compared() {
 #[test]
 fn link_mode_and_mode_fixed_return_are_distinct_causes() {
     let mut old = image('a', vec![function("conditional", 1, 0x10)]);
-    old.functions[0].effects.unknown_read = true;
-    old.functions[0].unknown_causes.read.insert(UnknownCause::LinkMode);
+    old.functions[0].edit_machine().effects.unknown_read = true;
+    old.functions[0].edit_local().unknown_causes.read.insert(UnknownCause::LinkMode);
     let mut new = old.clone();
-    let read = &mut new.functions[0].unknown_causes.read;
+    let read = &mut new.functions[0].edit_local().unknown_causes.read;
     read.remove(UnknownCause::LinkMode);
     read.insert(UnknownCause::ModeFixedReturn);
 
@@ -201,7 +207,7 @@ fn link_mode_and_mode_fixed_return_are_distinct_causes() {
 fn a_row_that_gains_an_unmodeled_instruction_is_a_changed_function() {
     let left = image('a', vec![function("wrapper", 1, 0x10), function("same", 1, 0x20)]);
     let mut right = left.clone();
-    right.functions[0].unmodeled = true;
+    right.functions[0].edit_local().unmodeled = true;
     let raw = report(&left, &right);
     assert_eq!(raw["changed_functions"].as_array().map(Vec::len), Some(1), "{raw}");
     assert_eq!(raw["changed_functions"][0]["unmodeled"], json!({"before": false, "after": true}));
@@ -218,14 +224,14 @@ fn fact(register: u16, hi: u64) -> RegisterFact {
 #[test]
 fn return_values_and_their_link_mode_are_compared_per_register() {
     let mut left = image('a', vec![function("getter", 1, 0x10), function("same", 1, 0x20)]);
-    left.functions[0].returns = vec![fact(0, 0xff), fact(1, 0xf)];
-    left.functions[1].returns = vec![fact(0, 1)];
+    left.functions[0].edit_transfers().returns = vec![fact(0, 0xff), fact(1, 0xf)];
+    left.functions[1].edit_transfers().returns = vec![fact(0, 1)];
     let mut right = left.clone();
     assert_eq!(report(&left, &right)["changed_functions"], json!([]));
     // One register's bound widens, one fact goes, one appears, and the
     // summary becomes conditional on the link mode.
-    right.functions[0].returns = vec![fact(0, 0xffff), fact(2, 0x3)];
-    right.functions[0].returns_mode = Some(true);
+    right.functions[0].edit_transfers().returns = vec![fact(0, 0xffff), fact(2, 0x3)];
+    right.functions[0].edit_transfers().returns_mode = Some(true);
     let raw = report(&left, &right);
     assert_eq!(raw["format"], "custom-ir-index-diff-v3");
     let changes = raw["changed_functions"].as_array().expect("changed functions");
@@ -248,7 +254,7 @@ fn return_values_and_their_link_mode_are_compared_per_register() {
         assert!(text.contains(line), "missing {line:?} in\n{text}");
     }
     // A failed side has no facts to compare: only the failure is a change.
-    right.functions[0].failure = Some("budget".into());
+    right.functions[0].fixture_failure("budget".into());
     let failed = &report(&left, &right)["changed_functions"][0];
     assert!(failed.get("returns").is_none() && failed.get("returns_mode").is_none(), "{failed}");
 }
@@ -265,14 +271,14 @@ fn known_caller_arguments_compare_by_named_objects_across_images() {
     let mut b = image('b', vec![function("callee", 1, 0x90)]);
     a.objects.push(ObjectName { base: 0x100, size: 16, name: "table".into(), provenance: None });
     b.objects.push(ObjectName { base: 0x200, size: 16, name: "table".into(), provenance: None });
-    a.functions[0].caller_arguments = vec![argument(0x100)];
-    b.functions[0].caller_arguments = vec![argument(0x200)];
+    a.functions[0].edit_joined().caller_arguments = vec![argument(0x100)];
+    b.functions[0].edit_joined().caller_arguments = vec![argument(0x200)];
     // The same evidence about a relocated object is not a change.
     assert_eq!(report(&a, &b)["changed_functions"], json!([]));
 
-    b.functions[0].caller_arguments[0].constants = vec![6, 0x208];
-    b.functions[0].caller_arguments[0].sites = 4;
-    b.functions[0].caller_arguments_incomplete = true;
+    b.functions[0].edit_joined().caller_arguments[0].constants = vec![6, 0x208];
+    b.functions[0].edit_joined().caller_arguments[0].sites = 4;
+    b.functions[0].edit_joined().caller_arguments_incomplete = true;
     let raw = report(&a, &b);
     let change = &raw["changed_functions"][0];
     assert_eq!(change["caller_arguments_incomplete"], json!({"before": false, "after": true}));
@@ -293,7 +299,7 @@ fn known_caller_arguments_compare_by_named_objects_across_images() {
     }
     // Within one image nothing is renamed: a moved constant is a change.
     let mut moved = a.clone();
-    moved.functions[0].caller_arguments = vec![argument(0x200)];
+    moved.functions[0].edit_joined().caller_arguments = vec![argument(0x200)];
     assert_eq!(report(&a, &moved)["changed_functions"].as_array().map(Vec::len), Some(1));
 }
 
@@ -301,7 +307,7 @@ fn known_caller_arguments_compare_by_named_objects_across_images() {
 fn gained_register_values_are_reported() {
     let old = image('a', vec![function("f", 1, 0x10)]);
     let mut new = image('a', vec![function("f", 1, 0x10)]);
-    new.functions[0].returns = vec![fact(0, 0xff)];
+    new.functions[0].edit_transfers().returns = vec![fact(0, 0xff)];
     let raw = report(&old, &new);
     assert_eq!(raw["changed_functions"][0]["returns"]["added"][0]["register"], 0);
 }
@@ -313,11 +319,11 @@ fn place(root: PlaceRoot, base: u64, offset: i64) -> ReturnPlace {
 #[test]
 fn return_origins_compare_as_place_sets_and_remainders_per_register() {
     let mut left = image('a', vec![function("getter", 1, 0x10)]);
-    left.functions[0].return_origins = vec![ir_index::ReturnOrigin { register: 0, places: vec![place(PlaceRoot::Constant, 0x0300_0000, 0)] }];
+    left.functions[0].edit_transfers().return_origins = vec![ir_index::ReturnOrigin { register: 0, places: vec![place(PlaceRoot::Constant, 0x0300_0000, 0)] }];
     let mut right = left.clone();
     assert_eq!(report(&left, &right)["changed_functions"], json!([]));
-    right.functions[0].return_origins[0].places.insert(0, place(PlaceRoot::Constant, 0, 0));
-    right.functions[0].return_remainders = vec![ReturnRemainder { register: 0, divisor: 1, scoped: None }];
+    right.functions[0].edit_transfers().return_origins[0].places.insert(0, place(PlaceRoot::Constant, 0, 0));
+    right.functions[0].edit_transfers().return_remainders = vec![ReturnRemainder { register: 0, divisor: 1, scoped: None }];
     let raw = report(&left, &right);
     let change = &raw["changed_functions"][0];
     assert_eq!(change["return_origins"]["removed"][0]["places"].as_array().map(Vec::len), Some(1), "{raw}");
@@ -347,11 +353,11 @@ fn scoped_remainder_basis_changes_are_reported() {
         },
         obligations: RemainderObligations::NonzeroEntryDivisor,
     } };
-    left.functions[0].remainder_uses.push(RemainderUse {
+    left.functions[0].edit_transfers().remainder_uses.push(RemainderUse {
         block: 1, callee: Pc(0, 0x50), divisor_value: Some(3), claim,
     });
     let mut right = left.clone();
-    let basis = &mut right.functions[0].remainder_uses[0].claim.scoped.basis;
+    let basis = &mut right.functions[0].edit_transfers().remainder_uses[0].claim.scoped.basis;
     basis.trust = RemainderTrust::DeclaredContract;
     basis.transport = RemainderTransport::Linked { image_sha1: "ff".repeat(20).into() };
     basis.depends_on_declarations = true;
@@ -365,16 +371,16 @@ fn scoped_remainder_basis_changes_are_reported() {
 #[test]
 fn the_summary_totals_flags_and_facts_and_ranks_the_most_changed_rows() {
     let mut left = image('a', vec![function("caller", 1, 0x10), function("firmware", 1, 0x20), function("other", 1, 0x30)]);
-    left.functions[0].effects.unknown_read = true;
-    left.functions[2].effects.unknown_read = true;
+    left.functions[0].edit_machine().effects.unknown_read = true;
+    left.functions[2].edit_machine().effects.unknown_read = true;
     let mut right = left.clone();
     right.header.contracts.push("declared bodies".into());
-    right.functions[0].effects.unknown_read = false;
-    right.functions[0].declared = true;
-    right.functions[0].returns = vec![fact(0, 9)];
-    right.functions[1].declared = true;
-    right.functions[1].declared_here = true;
-    right.functions[1].return_remainders = vec![ReturnRemainder { register: 0, divisor: 1, scoped: None }];
+    right.functions[0].edit_machine().effects.unknown_read = false;
+    right.functions[0].edit_machine().declared = true;
+    right.functions[0].edit_transfers().returns = vec![fact(0, 9)];
+    right.functions[1].edit_machine().declared = true;
+    right.functions[1].edit_joined().declared_here = true;
+    right.functions[1].edit_transfers().return_remainders = vec![ReturnRemainder { register: 0, divisor: 1, scoped: None }];
     let diff = compare(&left, &right).expect("compatible snapshots");
     let summary = Summary::new(&diff, &left, &right, 1);
     let raw = serde_json::to_value(&summary).expect("serializable summary");
@@ -408,8 +414,8 @@ fn the_summary_totals_flags_and_facts_and_ranks_the_most_changed_rows() {
 fn flags_and_scope_only_changes_are_counted() {
     let old = image('a', vec![function("host", 1, 0x10), function("getter", 1, 0x20)]);
     let mut new = old.clone();
-    new.functions[0].unmodeled = true;
-    new.functions[0].effects.guarded = true;
+    new.functions[0].edit_local().unmodeled = true;
+    new.functions[0].edit_machine().effects.guarded = true;
     let raw = report(&old, &new);
     assert_eq!(raw["changed_functions"][0]["unmodeled"], json!({"before":false,"after":true}));
     assert_eq!(raw["changed_functions"][0]["flags"]["added"], json!(["guarded-effects"]));
@@ -420,9 +426,9 @@ fn flags_and_scope_only_changes_are_counted() {
 
     // Facts that only change scope still count, and rank the row.
     let mut left = image('a', vec![function("getter", 1, 0x20)]);
-    left.functions[0].returns = vec![fact(0, 7)];
+    left.functions[0].edit_transfers().returns = vec![fact(0, 7)];
     let mut right = left.clone();
-    right.functions[0].returns_mode = Some(true);
+    right.functions[0].edit_transfers().returns_mode = Some(true);
     let diff = compare(&left, &right).expect("compatible snapshots");
     let summary = serde_json::to_value(Summary::new(&diff, &left, &right, 5)).expect("serializable summary");
     let scope = summary["facts"].as_array().expect("facts").iter().find(|f| f["fact"].as_str().is_some_and(|f| f.starts_with("scope of facts"))).cloned();
@@ -435,9 +441,9 @@ fn proved_receipt_marks_are_compared_separately() {
     let left = image('a', vec![function("callee", 1, 0x10)]);
     let mut right = left.clone();
     let row = &mut right.functions[0];
-    row.proved_receipt = true;
-    row.proved_receipt_here = true;
-    row.proved_receipt_callers = true;
+    row.edit_local().proved_receipt = true;
+    row.edit_joined().proved_receipt_here = true;
+    row.edit_joined().proved_receipt_callers = true;
     let raw = report(&left, &right);
     let delta = &raw["changed_functions"][0];
     assert_eq!(delta["flags"]["added"], json!(["proved-receipt"]));
@@ -449,7 +455,7 @@ fn proved_receipt_marks_are_compared_separately() {
 fn range_specialization_is_compared() {
     let left = image('a', vec![function("caller", 1, 0x10)]);
     let mut right = left.clone();
-    right.functions[0].effects.range_specialized = true;
+    right.functions[0].edit_machine().effects.range_specialized = true;
     let raw = report(&left, &right);
     assert_eq!(raw["changed_functions"][0]["flags"]["added"], json!(["range-specialized-effects"]));
 }
@@ -460,9 +466,9 @@ fn repeated_links_in_return_places_are_compared() {
     let mut first = place(PlaceRoot::LoadedThrough, 0, 0);
     first.through = Some(ir_index::PlaceCell { root: PlaceRoot::EntryRegister, base: 0, register: 0, offset: 4, step: 0,
         bits: 32, word: 0, loaded_bits: 0, repeated: false });
-    before.functions[0].return_origins = vec![ir_index::ReturnOrigin { register: 0, places: vec![first] }];
+    before.functions[0].edit_transfers().return_origins = vec![ir_index::ReturnOrigin { register: 0, places: vec![first] }];
     let mut after = before.clone();
-    after.functions[0].return_origins[0].places[0].through.as_mut().expect("one link").repeated = true;
+    after.functions[0].edit_transfers().return_origins[0].places[0].through.as_mut().expect("one link").repeated = true;
     let raw = report(&before, &after);
     assert_eq!(raw["changed_functions"][0]["return_origins"]["added"][0]["places"][0]["through"]["repeated"], true);
 }
@@ -471,7 +477,7 @@ fn repeated_links_in_return_places_are_compared() {
 fn out_writes_are_compared() {
     let left = image('a', vec![function("callee", 1, 0x10)]);
     let mut right = left.clone();
-    right.functions[0].out_writes = vec![OutWrite { register: 0, offset: 8, bits: 32, big_endian: false,
+    *right.functions[0].edit_out_writes() = vec![OutWrite { register: 0, offset: 8, bits: 32, big_endian: false,
         return_min_bytes: None,
         value: Some(fact(0, 7)), places: Vec::new(), dispatch_table: None }];
     let raw = report(&left, &right);
@@ -481,13 +487,13 @@ fn out_writes_are_compared() {
 #[test]
 fn dispatch_slot_and_vptr_are_compared() {
     let mut old = image('a', vec![dispatch(0x10, 0x80, vec![Pc(1, 0x20)])]);
-    old.functions[0].indirect_sites.as_mut().expect("inventory")[0].origin = SiteOrigin::TableRun;
+    old.functions[0].edit_joined().indirect_sites.as_mut().expect("inventory")[0].origin = SiteOrigin::TableRun;
     let mut new = old.clone();
-    new.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.slot =
+    new.functions[0].edit_joined().indirect_sites.as_mut().expect("inventory")[0].evidence.slot =
         Some(DispatchSlot { offset: 0x18, vptr: None });
     let raw = report(&old, &new);
     assert_eq!(raw["changed_functions"][0]["indirect_sites"]["changed"][0]["after"]["slot"], json!({"offset": 0x18}));
-    old.functions[0].indirect_sites.as_mut().expect("inventory")[0].evidence.slot =
+    old.functions[0].edit_joined().indirect_sites.as_mut().expect("inventory")[0].evidence.slot =
         Some(DispatchSlot { offset: 0x18, vptr: Some(-0x40) });
     let raw = report(&old, &new);
     let changed = &raw["changed_functions"][0]["indirect_sites"]["changed"][0];
@@ -526,16 +532,16 @@ fn type_signature_changes_are_totaled_without_inflating_changed_functions() {
         })],
         ..Default::default()
     };
-    right.functions[0].shapes = vec![shape_with(0, 32, false)];
+    right.functions[0].edit_local().shapes = vec![shape_with(0, 32, false)];
     let port = ir_index::PortType { scalar: ir_index::PortScalar::Pointer,
         shape: Some(ir_index::ShapeRef(0)), ..Default::default() };
-    right.functions[0].input_types.insert(0, port.clone());
-    right.functions[1].shapes = vec![shape_with(4, 64, true)];
-    right.functions[1].output_types.insert(0, port);
-    right.functions[2].shapes = vec![ir_index::Shape::default()];
+    right.functions[0].edit_local().input_types.insert(0, port.clone());
+    right.functions[1].edit_local().shapes = vec![shape_with(4, 64, true)];
+    right.functions[1].edit_local().output_types.insert(0, port);
+    right.functions[2].edit_local().shapes = vec![ir_index::Shape::default()];
     let mut left_with_fail = left;
-    left_with_fail.functions[2].failure = Some("budget".into());
-    right.functions[2].failure = Some("budget".into());
+    left_with_fail.functions[2].fixture_failure("budget".into());
+    right.functions[2].fixture_failure("budget".into());
 
     let diff = compare(&left_with_fail, &right).expect("compatible snapshots");
     let raw = serde_json::to_value(&diff).expect("json");

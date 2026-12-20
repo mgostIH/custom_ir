@@ -159,10 +159,16 @@ fn closed_jump_cannot_crowd_out_direct_fold_proof() -> Result<(),String> {
         assert_eq!(sites[0].targets.len(),if size == MAX_FUNCTION_EDGES {0} else {size});
         assert_eq!(sites[1].targets,[target]);
         assert_eq!(sites[1].evidence.derivation,Some(crate::TargetDerivation::FoldedCall));
-        let mut row = crate::FunctionSummary {entry:owner.into(),blocks:2,indirect_sites:Some(sites),..Default::default()};
-        row.calls.push(CallEdge {target,source,kind:EdgeKind::Direct,location:None,reads:None,args:vec![]});
-        row.call_facts.direct.push((1,target,Some(source)));
-        row.call_facts.validate(&row,None,&row.calls,true)?;
+        let mut row = {
+            let mut fixture = crate::PublishedSummary::fixture();
+            fixture.edit_identity().entry = owner.into();
+            fixture.edit_identity().blocks = 2;
+            fixture.edit_joined().indirect_sites = Some(sites);
+            fixture
+        };
+        row.edit_joined().calls.push(CallEdge {target,source,kind:EdgeKind::Direct,location:None,reads:None,args:vec![]});
+        row.edit_call_facts().direct.push((1,target,Some(source)));
+        row.call_facts().validate(row.component(), None, &row.joined().calls, row.joined().indirect_sites.as_deref())?;
     }
     Ok(())
 }
@@ -176,24 +182,30 @@ fn folds_alone_can_exhaust_the_function_target_budget() -> Result<(),String> {
     let items = BTreeMap::from([(owner,Collected {discovery,facts:Default::default(),sources:BTreeMap::new(),
         writer_sources:BTreeMap::new(),callbacks:Default::default()})]);
     let mut joined = join(&items,&Evaluations::new(&BTreeMap::new(),0),&|_| true,None,&|_| Default::default(),None);
-    let mut row = crate::FunctionSummary {entry:owner.into(),blocks,indirect_sites:joined.records.remove(&owner),..Default::default()};
-    row.call_facts.direct = (0..blocks).map(|b| (b,target.into(),None)).collect();
-    let capped = &row.indirect_sites.as_ref().expect("sites")[MAX_FUNCTION_EDGES];
+    let mut row = {
+        let mut fixture = crate::PublishedSummary::fixture();
+        fixture.edit_identity().entry = owner.into();
+        fixture.edit_identity().blocks = blocks;
+        fixture.edit_joined().indirect_sites = joined.records.remove(&owner);
+        fixture
+    };
+    row.edit_call_facts().direct = (0..blocks).map(|b| (b,target.into(),None)).collect();
+    let capped = &row.joined().indirect_sites.as_ref().expect("sites")[MAX_FUNCTION_EDGES];
     assert_eq!(capped.reason,Some(IndirectReason::TargetBudgetCapped));
     assert!(capped.evidence.target_set_incomplete);
     assert!(!capped.evidence.scan_incomplete);
     assert!(capped.targets.is_empty());
-    row.call_facts.validate(&row,None,&row.calls,true)?;
-    row.blocks += 1;
-    let sites = row.indirect_sites.as_mut().expect("sites");
+    row.call_facts().validate(row.component(), None, &row.joined().calls, row.joined().indirect_sites.as_deref())?;
+    row.edit_identity().blocks += 1;
+    let sites = row.edit_joined().indirect_sites.as_mut().expect("sites");
     let mut extra = sites[0].clone();
     extra.block = Some(blocks);
     extra.evidence.derivation = Some(crate::TargetDerivation::All);
     sites.push(extra);
-    assert!(row.call_facts.validate(&row,None,&row.calls,true).is_err());
-    row.indirect_sites.as_mut().expect("sites").pop();
-    row.indirect_sites.as_mut().expect("sites").remove(0);
-    assert!(row.call_facts.validate(&row,None,&row.calls,true).is_err());
+    assert!(row.call_facts().validate(row.component(), None, &row.joined().calls, row.joined().indirect_sites.as_deref()).is_err());
+    row.edit_joined().indirect_sites.as_mut().expect("sites").pop();
+    row.edit_joined().indirect_sites.as_mut().expect("sites").remove(0);
+    assert!(row.call_facts().validate(row.component(), None, &row.joined().calls, row.joined().indirect_sites.as_deref()).is_err());
     Ok(())
 }
 
@@ -271,10 +283,13 @@ fn check_partially_resolved_linked_tail_jump(overlap: bool) -> Result<(), String
             },
             contracts: Vec::new(),
         },
-        functions: vec![crate::FunctionSummary {
-            entry: owner.into(), blocks: 1, indirect_sites: joined.records.remove(&owner),
-            calls,
-            ..Default::default()
+        functions: vec![{
+            let mut fixture = crate::PublishedSummary::fixture();
+            fixture.edit_identity().entry = owner.into();
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_joined().indirect_sites = joined.records.remove(&owner);
+            fixture.edit_joined().calls = calls;
+            fixture
         }],
         linked_dispatch: vec![table],
         linked_dispatch_entries: vec![linked_target.into()],
@@ -283,14 +298,14 @@ fn check_partially_resolved_linked_tail_jump(overlap: bool) -> Result<(), String
     let mut wire = Vec::new();
     index.write(&mut wire)?;
     let restored = crate::Index::read(wire.as_slice())?;
-    let rows = restored.functions[0].indirect_sites.as_deref().expect("tail-jump inventory");
+    let rows = restored.functions[0].joined().indirect_sites.as_deref().expect("tail-jump inventory");
     let [row] = rows else { panic!("expected one tail-jump row, got {rows:?}") };
     let expected_targets = if overlap { vec![Pc::from(linked_target)] } else { vec![discovered.into(), linked_target.into()] };
     assert_eq!(row.targets, expected_targets);
     assert_eq!(row.completeness, Completeness::Corroborated);
     assert_eq!(row.evidence.linked_table, overlap.then_some(0x1000));
     assert!(row.evidence.conditions.linked_library);
-    assert_eq!(restored.functions[0].calls.iter().map(|edge| (edge.target, edge.kind)).collect::<Vec<_>>(),
+    assert_eq!(restored.functions[0].joined().calls.iter().map(|edge| (edge.target, edge.kind)).collect::<Vec<_>>(),
         [(discovered.into(), EdgeKind::StaticLocal), (linked_target.into(), EdgeKind::IndirectLinked)]);
     for (option, address) in [("--callers", "0x1020"), ("--callees", "0x100")] {
         let mut answer = Vec::new();

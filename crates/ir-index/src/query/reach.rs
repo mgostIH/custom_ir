@@ -3,7 +3,7 @@
 //! Nothing is relifted, and only `direct` edges between analyzed bodies are
 //! followed: every other transfer is counted as a boundary, never guessed.
 use super::{CalleeView, FnName, Names, lookup::{flags, write_regular_accesses}};
-use crate::{Completeness, EdgeKind, FunctionSummary, Index, UnknownCause, display::Count, globals::Form};
+use crate::{Completeness, EdgeKind, PublishedSummary, Index, UnknownCause, display::Count, globals::Form};
 use ir_analysis::effects::CauseSet;
 use ir_analysis::Pc;
 use std::{
@@ -13,16 +13,16 @@ use std::{
 
 /// Default hop bound of `--call-paths`.
 pub(super) const CALL_PATH_DEPTH: usize = 8;
-fn analyzed<'a>(functions: CalleeView<'_, 'a>, pc: Pc) -> Option<&'a FunctionSummary> {
-    functions.get(pc).filter(|f| f.failure.is_none())
+fn analyzed<'a>(functions: CalleeView<'_, 'a>, pc: Pc) -> Option<&'a PublishedSummary> {
+    functions.get(pc).filter(|f| f.failure().is_none())
 }
 
 /// Proved direct calls of `f` to analyzed bodies, by callee, each with its
 /// ascending call-site PCs. `goal` is also a callee without an analyzed body:
 /// a path may end at a function nothing is known about.
-fn direct_calls(f: &FunctionSummary, functions: CalleeView<'_, '_>, goal: Option<Pc>) -> BTreeMap<Pc, BTreeSet<Pc>> {
+fn direct_calls(f: &PublishedSummary, functions: CalleeView<'_, '_>, goal: Option<Pc>) -> BTreeMap<Pc, BTreeSet<Pc>> {
     let mut calls = BTreeMap::<_, BTreeSet<_>>::new();
-    for edge in &f.calls {
+    for edge in &f.joined().calls {
         let followed = edge.kind == EdgeKind::Direct && analyzed(functions, edge.target).is_some();
         if followed || matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal) && goal == Some(edge.target) {
             calls.entry(edge.target).or_default().insert(edge.source);
@@ -53,12 +53,12 @@ enum Coordinate {
 
 struct Subtree<'a> {
     /// Breadth-first: every function once, at its shortest call depth.
-    order: Vec<(Pc, &'a FunctionSummary, usize)>,
+    order: Vec<(Pc, &'a PublishedSummary, usize)>,
     /// Callees first met at the depth limit, and so not entered.
     cut: BTreeSet<Pc>,
 }
 
-fn subtree<'a>(root: &'a FunctionSummary, functions: CalleeView<'_, 'a>, depth: Option<usize>) -> Subtree<'a> {
+fn subtree<'a>(root: &'a PublishedSummary, functions: CalleeView<'_, 'a>, depth: Option<usize>) -> Subtree<'a> {
     let mut seen = BTreeSet::from([root.entry]);
     let mut pending = VecDeque::from([(root, 0)]);
     let mut result = Subtree { order: Vec::new(), cut: BTreeSet::new() };
@@ -87,7 +87,7 @@ impl Index {
         let entry = self.select_function(names, target, functions).map_err(io::Error::other)?;
         let label = |pc| FnName(names, functions.get(pc), pc);
         let Some(root) = analyzed(functions, entry) else {
-            return match functions.get(entry).and_then(|f| f.failure.as_deref()) {
+            return match functions.get(entry).and_then(|f| f.failure()) {
                 Some(why) => writeln!(out, "Transitive effects of {}: its analysis failed ({why}); no summary and no call list is proved for it", label(entry)),
                 None => writeln!(out, "Transitive effects of {}: no indexed body", label(entry)),
             };
@@ -112,7 +112,7 @@ impl Index {
         let mut discovery_unsupported = Vec::new();
         let mut uninventoried = 0;
         for &(pc, f, _) in &tree.order {
-            for edge in &f.calls {
+            for edge in &f.joined().calls {
                 let direct = matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal);
                 if direct && (edge.kind == EdgeKind::DirectExternal || analyzed(functions, edge.target).is_none()) {
                     external.insert(edge.target);
@@ -120,7 +120,7 @@ impl Index {
                     candidates += 1;
                 }
             }
-            match &f.indirect_sites {
+            match &f.joined().indirect_sites {
                 Some(sites) => for site in sites {
                     match site.completeness {
                         Completeness::Exhaustive => closed += 1,
@@ -130,10 +130,10 @@ impl Index {
                 },
                 None => uninventoried += 1,
             }
-            if f.local_unresolved { unresolved.push(pc); }
-            if f.unmodeled_here {
+            if f.machine().local_unresolved { unresolved.push(pc); }
+            if f.local().unmodeled_here {
                 unsupported.push(pc);
-            } else if !f.unmodeled && f.diagnostics.iter().any(|d| d.starts_with("UnsupportedInstruction at ")) {
+            } else if !f.local().unmodeled && f.diagnostics().iter().any(|d| d.starts_with("UnsupportedInstruction at ")) {
                 discovery_unsupported.push(pc);
             }
         }
@@ -169,22 +169,22 @@ impl Index {
         let summary: Vec<_> = flags(root).collect();
         writeln!(out, "  proved summary of the function (effect analysis, including every modeled callee): {}",
             if summary.is_empty() { "none flagged".into() } else { summary.join(", ") })?;
-        if root.effects.range_specialized {
+        if root.machine().effects.range_specialized {
             writeln!(out, "    range-specialized-effects: {}; the subtree below lists generic callee rows", crate::RANGE_SPECIALIZED_SCOPE)?;
         }
-        let beyond = |unknown: bool| match (unknown, root.unmodeled) {
+        let beyond = |unknown: bool| match (unknown, root.local().unmodeled) {
             (true, _) => "possible",
             (false, false) => "none: every modeled access has a region",
             (false, true) => "none among modeled instructions; the code below holds an unmodeled instruction",
         };
         writeln!(out, "    reads beyond recorded regions: {}; writes beyond recorded regions: {}",
-            beyond(root.effects.unknown_read), beyond(root.effects.unknown_write))?;
+            beyond(root.machine().effects.unknown_read), beyond(root.machine().effects.unknown_write))?;
         write_regular_accesses(out, names, root, limit)?;
         // A region need not have a global coordinate: say what the list below leaves out.
         let mut unlisted = crate::RelativePlaces::default();
         for &(_, f, _) in &tree.order {
-            for (sum, own) in [(&mut unlisted.entry, f.unlisted.entry), (&mut unlisted.frame, f.unlisted.frame),
-                (&mut unlisted.other, f.unlisted.other)]
+            for (sum, own) in [(&mut unlisted.entry, f.local().unlisted.entry), (&mut unlisted.frame, f.local().unlisted.frame),
+                (&mut unlisted.other, f.local().unlisted.other)]
             {
                 for (total, n) in sum.iter_mut().zip(own) { *total = total.saturating_add(n); }
             }
@@ -195,8 +195,8 @@ impl Index {
                 unlisted.entry[0], unlisted.entry[1], unlisted.frame[0], unlisted.frame[1], unlisted.other[0], unlisted.other[1])?;
         }
         for (direction, unknown, pick) in [
-            ("reads", root.effects.unknown_read, (|f: &FunctionSummary| f.unknown_causes.read) as fn(&FunctionSummary) -> CauseSet),
-            ("writes", root.effects.unknown_write, |f| f.unknown_causes.write),
+            ("reads", root.machine().effects.unknown_read, (|f: &PublishedSummary| f.local().unknown_causes.read) as fn(&PublishedSummary) -> CauseSet),
+            ("writes", root.machine().effects.unknown_write, |f| f.local().unknown_causes.write),
         ] {
             if !unknown { continue; }
             // Where the unknown effect enters: functions of the subtree that record a local cause.
@@ -221,11 +221,11 @@ impl Index {
         // Where each effect enters: functions that have it while no analyzed
         // direct callee of theirs does.
         for (name, has) in [
-            ("device-read", (|f: &FunctionSummary| f.effects.device_read) as fn(&FunctionSummary) -> bool),
-            ("device-write", |f| f.effects.device_write),
-            ("barrier", |f| f.effects.barrier),
-            ("trap", |f| f.effects.trap),
-            ("read-input", |f| f.effects.read_input),
+            ("device-read", (|f: &PublishedSummary| f.machine().effects.device_read) as fn(&PublishedSummary) -> bool),
+            ("device-write", |f| f.machine().effects.device_write),
+            ("barrier", |f| f.machine().effects.barrier),
+            ("trap", |f| f.machine().effects.trap),
+            ("read-input", |f| f.machine().effects.read_input),
         ] {
             let sources: Vec<_> = tree.order.iter().filter(|&&(_, f, _)| {
                 has(f) && !direct_calls(f, functions, None).keys().any(|&callee| has(functions.get(callee).expect("analyzed callee")))
@@ -240,7 +240,7 @@ impl Index {
         let mut touched = BTreeMap::<Coordinate, Touch>::new();
         let mut malformed = 0;
         for &(pc, f, at) in &tree.order {
-            for access in &f.accesses {
+            for access in &f.local().accesses {
                 let coordinate = if access.cell {
                     Coordinate::Cell(access.base)
                 } else if access.stride != 0 {
@@ -341,7 +341,7 @@ impl Index {
             frontier = next;
         }
         let Some(length) = length else {
-            let callers = self.functions.iter().filter(|f| f.calls.iter()
+            let callers = self.functions.iter().filter(|f| f.joined().calls.iter()
                 .any(|edge| matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal) && edge.target == goal)).count();
             let within = dist.len() - 1;
             writeln!(out, "  no such path: {} {} within {} of the source; \

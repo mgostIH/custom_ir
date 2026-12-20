@@ -1,4 +1,15 @@
 use super::*;
+use crate::PublishedSummary;
+
+fn summarize(fs: &BTreeMap<Address, Function>, sources: &BTreeMap<Address, Provenance>, analysis: &Analysis,
+    region: &RegionEffects, abi: &Abi<'_>, numeric: bool) -> Result<BTreeMap<Address, PublishedSummary>, String> {
+    assert!(numeric);
+    super::summarize(fs, sources, analysis, region, abi, |_| crate::ReadAuthority::Numeric)?.into_iter().map(|(entry, draft)| {
+        let component = crate::ComponentSummary::success(draft, crate::ReadAuthority::Numeric)?;
+        let row = crate::summary::publish(PublishedSummary::begin_join(std::sync::Arc::new(component)))?;
+        Ok((entry, row))
+    }).collect()
+}
 use ir_analysis::{analyze, analyze_with_provenance, effects};
 use arch_common::abi::AAPCS;
 use arch_common::registers::gba::ARM;
@@ -18,8 +29,8 @@ fn witness(address: Address) -> SourceInst {
     SourceInst { address, bytes: [0; 4].into() }
 }
 
-fn access_at(record: &FunctionSummary, pc: u64) -> &Access {
-    record.accesses.iter().find(|acc| acc.source == Some(at(pc).into())).expect("mapped access at expected guest PC")
+fn access_at(record: &PublishedSummary, pc: u64) -> &Access {
+    record.local().accesses.iter().find(|acc| acc.source == Some(at(pc).into())).expect("mapped access at expected guest PC")
 }
 
 #[test]
@@ -83,10 +94,10 @@ fn global_witnesses_stay_with_the_memory_operation_across_calls() -> Result<(), 
     let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &sources, Default::default())?;
     let records = summarize(&fs, &sources, &analysis, &region, &AAPCS, true)?;
     let [first, second] = [&records[&a], &records[&b]];
-    assert_eq!(first.accesses.len(), 4);
-    assert_eq!(second.accesses.len(), 4);
-    assert!(first.accesses.iter().all(|acc| !acc.write));
-    assert_eq!(second.accesses.iter().filter(|acc| acc.write).count(), 3);
+    assert_eq!(first.local().accesses.len(), 4);
+    assert_eq!(second.local().accesses.len(), 4);
+    assert!(first.local().accesses.iter().all(|acc| !acc.write));
+    assert_eq!(second.local().accesses.iter().filter(|acc| acc.write).count(), 3);
     for (record, pc) in [(first, 0x1004), (second, 0x1104)] {
         let load = access_at(record, pc);
         assert_eq!((load.base, load.offset, load.width, load.cell), (8192, 0, 32, false));
@@ -102,11 +113,11 @@ fn global_witnesses_stay_with_the_memory_operation_across_calls() -> Result<(), 
     assert_eq!(table_read.index_kind, Some(AccessIndexKind::Value));
     let table_write = access_at(second, 0x110c);
     assert_eq!((table_write.base, table_write.stride, table_write.address_bits), (16384, 8, 32));
-    assert!(first.accesses.iter().any(|acc| acc.base == 20486 && acc.source.is_none()));
+    assert!(first.local().accesses.iter().any(|acc| acc.base == 20486 && acc.source.is_none()));
     let direct = access_at(second, 0x1110);
     assert_eq!((direct.base, direct.offset, direct.width), (20480, 6, 8));
-    assert!(first.effects.barrier && second.effects.barrier, "transitive effects aren't duplicate sites");
-    assert!(!first.effects.unknown_call && !second.effects.unknown_call);
+    assert!(first.machine().effects.barrier && second.machine().effects.barrier, "transitive effects aren't duplicate sites");
+    assert!(!first.machine().effects.unknown_call && !second.machine().effects.unknown_call);
     Ok(())
 }
 
@@ -144,12 +155,12 @@ fn payload_effects_and_bidirectional_shortest_paths() -> Result<(), String> {
     let mut index = crate::Index { functions:records.into_values().collect(),..Default::default() };
     index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40),"gba",AAPCS.name,Default::default());
     for row in &mut index.functions {
-        row.name = format!("fn{}",row.entry.1);
-        row.direct_globals = crate::GlobalFootprint::unknown();
-        row.transitive_globals = crate::GlobalFootprint::unknown();
-        row.validate_dependencies()?;
+        row.edit_identity().name = format!("fn{}",row.entry.1);
+        row.edit_joined().direct_globals = crate::GlobalFootprint::unknown();
+        row.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+        row.component().validate_dependencies()?;
     }
-    let effects: BTreeSet<_> = index.functions.iter().flat_map(|f| f.field_deps.iter().map(|d| d.effect)).collect();
+    let effects: BTreeSet<_> = index.functions.iter().flat_map(|f| f.local().field_deps.iter().map(|d| d.effect)).collect();
     assert_eq!(effects,BTreeSet::from([Zero,ConstWrite,DirectCopy,AffineInc,AffineDec,Clamp,Computed]));
     let query = |target,direction,effect,hops| -> Result<serde_json::Value,String> {
         let mut out = Vec::new();
@@ -183,16 +194,22 @@ fn store_inventory_overflow_has_a_validated_marker() -> Result<(), String> {
     let owner = at(0x1000);
     let fs = BTreeMap::from([(owner,f)]);
     let analysis = analyze(&fs,&AAPCS)?;
-    let mut row = FunctionSummary { blocks:1,ops:count as u32,accesses:(0..count).map(|i| Access {
+    let mut row = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().blocks = 1;
+        fixture.edit_identity().ops = count as u32;
+        fixture.edit_local().accesses = (0..count).map(|i| Access {
         write:true,width:8,site:Some((0,i as u32)),..Default::default()
-    }).collect(), ..Default::default() };
-    crate::field_deps::collect(&mut row,&fs[&owner],&analysis.ranges[&owner]);
-    assert!(row.field_deps_truncated);
-    assert_eq!(row.field_deps.len(),crate::MAX_FIELD_DEPS);
-    row.validate_dependencies()?;
-    row.field_deps.push(crate::FieldDep { write:crate::FieldRef::Global(crate::MAX_FIELD_DEPS as u32),
+    }).collect();
+        fixture
+    };
+    crate::field_deps::collect(row.edit_local(),&fs[&owner],&analysis.ranges[&owner]);
+    assert!(row.local().field_deps_truncated);
+    assert_eq!(row.local().field_deps.len(),crate::MAX_FIELD_DEPS);
+    row.component().validate_dependencies()?;
+    row.edit_local().field_deps.push(crate::FieldDep { write:crate::FieldRef::Global(crate::MAX_FIELD_DEPS as u32),
         read:None,effect:crate::Mutation::Zero,amount:0 });
-    assert!(row.validate_dependencies().is_err());
+    assert!(row.component().validate_dependencies().is_err());
     Ok(())
 }
 
@@ -221,11 +238,11 @@ fn affine_requires_the_exact_indexed_base_and_calls_keep_payload_gaps_visible() 
     let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
     let records = summarize(&fs,&sources,&analysis,&region,&AAPCS, true)?;
     let row = &records[&owner];
-    let effect = |base| row.field_deps.iter().find(|d| matches!(d.write,crate::FieldRef::Global(i) if row.accesses[i as usize].direct_addr() == Some(base))).expect("store");
+    let effect = |base| row.local().field_deps.iter().find(|d| matches!(d.write,crate::FieldRef::Global(i) if row.local().accesses[i as usize].direct_addr() == Some(base))).expect("store");
     assert_eq!(effect(8200).effect,Computed);
     assert!(effect(8200).read.is_some() && Computed.may_wrap());
     assert_eq!(effect(8204).effect,Masked);
-    assert!(row.field_payload_incomplete && effect(8208).read.is_none());
+    assert!(row.local().field_payload_incomplete && effect(8208).read.is_none());
     Ok(())
 }
 
@@ -248,7 +265,7 @@ fn wrapping_and_narrowed_minima_are_not_clamps() -> Result<(),String> {
     let sources = BTreeMap::new();
     let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
     let records = summarize(&fs,&sources,&analysis,&region,&AAPCS, true)?;
-    let deps = &records[&owner].field_deps;
+    let deps = &records[&owner].local().field_deps;
     assert_eq!(deps.len(),2);
     assert!(deps.iter().all(|d| d.read.is_some() && d.effect == crate::Mutation::Computed && d.effect.may_wrap()));
     Ok(())
@@ -276,7 +293,7 @@ fn payload_and_catalog_gaps_survive_empty_forward_queries() -> Result<(),String>
         let sources = BTreeMap::new();
         let region = effects::summarize_region(&fs,&analysis,&AAPCS,&BTreeMap::new(),&effects::Transfers::default(),&sources,Default::default())?;
         let records = summarize(&fs,&sources,&analysis,&region,&AAPCS, true)?;
-        assert!(records[&owner].field_payload_incomplete);
+        assert!(records[&owner].local().field_payload_incomplete);
         let mut index = crate::Index { functions:records.into_values().collect(),..Default::default() };
         index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40),"gba",AAPCS.name,Default::default());
         let query = |index:&crate::Index,direction,target| -> Result<serde_json::Value,String> {
@@ -292,15 +309,19 @@ fn payload_and_catalog_gaps_survive_empty_forward_queries() -> Result<(),String>
             assert_eq!(report["truncated"],true);
         }
         if payload.contains("read_mem") {
-            assert!(index.functions[0].effects.unknown_read);
-            assert!(index.functions[0].field_deps.iter().any(|d| d.read.is_none()));
+            assert!(index.functions[0].machine().effects.unknown_read);
+            assert!(index.functions[0].local().field_deps.iter().any(|d| d.read.is_none()));
         }
         for gap in 0..3 {
-            index.functions[0] = FunctionSummary { entry:owner.into(),..Default::default() };
+            index.functions[0] = {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = owner.into();
+                fixture
+            };
             match gap {
-                0 => index.functions[0].failure = Some("unavailable".into()),
-                1 => index.functions[0].effects.unknown_read = true,
-                _ => index.functions[0].unlisted.other[0] = 1,
+                0 => index.functions[0].fixture_failure("unavailable".into()),
+                1 => index.functions[0].edit_machine().effects.unknown_read = true,
+                _ => index.functions[0].edit_local().unlisted.other[0] = 1,
             }
             let report = query(&index,"forward","0x2000")?;
             assert_eq!(report["catalog_incomplete"],true,"{report}");
@@ -313,22 +334,28 @@ fn payload_and_catalog_gaps_survive_empty_forward_queries() -> Result<(),String>
 #[test]
 fn mutation_validation_shares_sites_and_checks_step_geometry() -> Result<(),String> {
     let access = |b,i,write| Access { width:8,site:Some((b,i)),write,..Default::default() };
-    let mut row = FunctionSummary { blocks:2,ops:3,accesses:vec![access(0,0,false),access(1,1,true),access(1,0,false)],
-        field_deps:vec![crate::FieldDep { write:crate::FieldRef::Global(1),read:Some(crate::FieldRef::Global(0)),
-            effect:crate::Mutation::AffineDec,amount:1 }],..Default::default() };
-    row.validate_dependencies()?;
+    let mut row = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().blocks = 2;
+        fixture.edit_identity().ops = 3;
+        fixture.edit_local().accesses = vec![access(0,0,false),access(1,1,true),access(1,0,false)];
+        fixture.edit_local().field_deps = vec![crate::FieldDep { write:crate::FieldRef::Global(1),read:Some(crate::FieldRef::Global(0)),
+            effect:crate::Mutation::AffineDec,amount:1 }];
+        fixture
+    };
+    row.component().validate_dependencies()?;
     for case in 0..4 {
         let mut bad = row.clone();
         match case {
-            0 => bad.field_deps[0].amount = 255,
-            1 => bad.accesses[0].width = 16,
-            2 => bad.accesses[0].site = Some((0,1)),
-            _ => bad.field_deps.push(crate::FieldDep { read:Some(crate::FieldRef::Global(2)),..bad.field_deps[0] }),
+            0 => bad.edit_local().field_deps[0].amount = 255,
+            1 => bad.edit_local().accesses[0].width = 16,
+            2 => bad.edit_local().accesses[0].site = Some((0,1)),
+            _ => { let deps = &mut bad.edit_local().field_deps; deps.push(crate::FieldDep { read:Some(crate::FieldRef::Global(2)),..deps[0] }); }
         }
-        assert!(bad.validate_dependencies().is_err(),"case {case}");
+        assert!(bad.component().validate_dependencies().is_err(),"case {case}");
     }
-    row.accesses[0].site = Some((1,1));
-    assert!(row.validate_dependencies().is_err());
+    row.edit_local().accesses[0].site = Some((1,1));
+    assert!(row.component().validate_dependencies().is_err());
     Ok(())
 }
 
@@ -441,7 +468,7 @@ fn fixed_mode_encodings_outlive_a_conditional_or_discarded_link_proof() -> Resul
             let analysis = analyze_with_provenance(&fs, &AAPCS, &provenance)?;
             let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
             let rows = summarize(&fs, &provenance, &analysis, &region, &AAPCS, true)?;
-            let notes = &rows[&entry].diagnostics;
+            let notes = rows[&entry].diagnostics();
             let encoding = notes.iter().find(|line| line.starts_with("return-site-encoding "));
             assert_eq!(encoding.is_some(), native, "{notes:?}");
             if let Some(line) = encoding {
@@ -481,8 +508,8 @@ fn scratch_bx_requires_a_matching_pop_and_entry_link_save() -> Result<(),String>
         let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
         let rows = summarize(&fs, &provenance, &analysis, &region, &AAPCS, true)?;
         let row = &rows[&entry];
-        assert!(row.machine_return_sites.is_empty());
-        assert_eq!(row.diagnostics.iter().any(|d| d.contains("return-reject pointer_store_before_load seed=pointer_store bb0 pc=0x1004/ctx1")), expected, "{:?}", row.diagnostics);
+        assert!(row.local().machine_return_sites.is_empty());
+        assert_eq!(row.diagnostics().iter().any(|d| d.contains("return-reject pointer_store_before_load seed=pointer_store bb0 pc=0x1004/ctx1")), expected, "{:?}", row.diagnostics());
     }
     Ok(())
 }
@@ -502,8 +529,8 @@ fn altered_link_register_is_a_return_encoding_only_with_matching_source_bytes() 
         let region = effects::summarize_region(&fs, &analysis, &O32, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
         let rows = summarize(&fs, &provenance, &analysis, &region, &O32, true)?;
         let row = &rows[&entry];
-        assert!(row.machine_return_sites.is_empty());
-        assert_eq!(row.diagnostics.iter().any(|d| d.contains("return-reject no_entry_link_provenance")), native);
+        assert!(row.local().machine_return_sites.is_empty());
+        assert_eq!(row.diagnostics().iter().any(|d| d.contains("return-reject no_entry_link_provenance")), native);
     }
     Ok(())
 }
@@ -535,13 +562,13 @@ fn sign_extension_and_logical_field_are_independent_wire_facts() -> Result<(), S
     let region = effects::summarize_region(&fs, &analysis, &O32, &BTreeMap::new(), &effects::Transfers::default(), &provenance, Default::default())?;
     let records = summarize(&fs, &provenance, &analysis, &region, &O32, true)?;
     let record = &records[&entry];
-    let [table] = record.accesses.as_slice() else { panic!("expected one table access") };
+    let [table] = record.local().accesses.as_slice() else { panic!("expected one table access") };
     assert_eq!((table.base, table.offset, table.field_offset, table.stride, table.address_bits),
         (0xffff_ffff_8000_1234, 0, Some(4), 4, 64));
     assert_eq!(table.arithmetic, AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 4 });
     assert_eq!(table.bounds, Some((0, 2)));
-    assert_eq!(record.machine_returns, 1);
-    assert_eq!(record.machine_return_sites, [Pc::from(ret)]);
+    assert_eq!(record.local().machine_returns, 1);
+    assert_eq!(record.local().machine_return_sites, [Pc::from(ret)]);
     Ok(())
 }
 
@@ -601,22 +628,22 @@ fn summary_schema_contains_only_interface_reachable_shapes() -> Result<(), Strin
     let padded = analyze_records(&fs)?;
     let a = &baseline[&entry];
     let b = &padded[&entry];
-    assert_eq!(a.inputs, [0, AAPCS.stack_pointer.0]);
-    assert!(!a.input_types.contains_key(&AAPCS.stack_pointer.0));
-    assert_eq!(a.outputs, [0, 2]);
-    assert_eq!(a.input_types, b.input_types);
-    assert_eq!(a.output_types, b.output_types);
-    assert_eq!(a.shapes, b.shapes);
-    assert_eq!(a.input_types[&0].plain_shape_ref(), Some(ShapeRef(0)));
-    assert_eq!(a.output_types[&0].plain_shape_ref(), Some(ShapeRef(1)));
-    assert_eq!(a.input_types[&0].to_string(), "ptr -> S0");
-    assert_eq!(a.output_types[&0].to_string(), "ptr -> S1");
-    assert_eq!(a.shapes.len(), 2);
-    assert!(a.shapes[0].display(ShapeRef(0)).to_string().contains("+4 bv32 R:ptr -> S1"));
+    assert_eq!(a.local().inputs, [0, AAPCS.stack_pointer.0]);
+    assert!(!a.local().input_types.contains_key(&AAPCS.stack_pointer.0));
+    assert_eq!(a.local().outputs, [0, 2]);
+    assert_eq!(a.local().input_types, b.local().input_types);
+    assert_eq!(a.local().output_types, b.local().output_types);
+    assert_eq!(a.local().shapes, b.local().shapes);
+    assert_eq!(a.local().input_types[&0].plain_shape_ref(), Some(ShapeRef(0)));
+    assert_eq!(a.local().output_types[&0].plain_shape_ref(), Some(ShapeRef(1)));
+    assert_eq!(a.local().input_types[&0].to_string(), "ptr -> S0");
+    assert_eq!(a.local().output_types[&0].to_string(), "ptr -> S1");
+    assert_eq!(a.local().shapes.len(), 2);
+    assert!(a.local().shapes[0].display(ShapeRef(0)).to_string().contains("+4 bv32 R:ptr -> S1"));
     assert!(a.shape_reads().iter().any(|read| read.root == ShapeRef(0) && read.offset == 4
         && read.target == crate::ShapeReadTarget::Shape(ShapeRef(1))));
-    assert!(a.shapes[1].display(ShapeRef(1)).to_string().contains("+8 bv8 R:"));
-    assert!(a.accesses.is_empty(), "parameter reads and the stack slot are not globals");
+    assert!(a.local().shapes[1].display(ShapeRef(1)).to_string().contains("+8 bv8 R:"));
+    assert!(a.local().accesses.is_empty(), "parameter reads and the stack slot are not globals");
     let json = serde_json::to_string(a).map_err(|e| e.to_string())?;
     for internal in ["scoped", "web#", "Shape#", "%", "Node(", "value_id"] {
         assert!(!json.contains(internal), "found internal representation {internal}");
@@ -645,9 +672,9 @@ fn recursive_register_pointee_uses_a_back_reference() -> Result<(), String> {
     let region = effects::summarize_region(&fs, &analysis, &AAPCS, &BTreeMap::new(), &effects::Transfers::default(), &sources, Default::default())?;
     let records = summarize(&fs, &sources, &analysis, &region, &AAPCS, true)?;
     let record = &records[&entry];
-    assert_eq!(record.input_types[&0].plain_shape_ref(), Some(ShapeRef(0)));
-    assert_eq!(record.input_types[&0].to_string(), "ptr -> S0");
-    assert_eq!(record.shapes[0].display(ShapeRef(0)).to_string(), "S0 recursive { +0 bv32 R:ptr -> S0; }");
+    assert_eq!(record.local().input_types[&0].plain_shape_ref(), Some(ShapeRef(0)));
+    assert_eq!(record.local().input_types[&0].to_string(), "ptr -> S0");
+    assert_eq!(record.local().shapes[0].display(ShapeRef(0)).to_string(), "S0 recursive { +0 bv32 R:ptr -> S0; }");
     Ok(())
 }
 

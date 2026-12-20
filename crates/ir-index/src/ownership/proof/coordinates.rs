@@ -61,7 +61,7 @@ impl Cursor {
         Some(self.path(width)?.shift(d,width)?.into())
     }
 
-    fn valid(self, row: &FunctionSummary) -> bool {
+    fn valid(self, row: &PublishedSummary) -> bool {
         match self.base {
             Base::Result(block,_) => block.0 < row.blocks,
             Base::Load(at) => at.block.0 < row.blocks && at.index < row.ops as usize,
@@ -106,15 +106,15 @@ impl Binding {
         }
     }
 
-    pub(super) fn valid(&self, row: &FunctionSummary, abi: &arch_common::Abi<'_>) -> bool {
+    pub(super) fn valid(&self, row: &PublishedSummary, abi: &arch_common::Abi<'_>) -> bool {
         let bound = |c: Supply| row.bound_call(c.block,c.source,c.callee,c.tail);
-        self.owner() == row.entry && row.failure.is_none() && match *self {
+        self.owner() == row.entry && row.failure().is_none() && match *self {
             Self::Argument { call,formal,value } => bound(call) && abi.args.contains(&RegId(formal)) && value.valid(row),
             Self::Result { call,result,input,.. } => bound(call) && !call.tail && abi.results.contains(&RegId(result))
                 && input.is_none_or(|p| p.valid(row)),
             Self::Stack { call,offset } => bound(call) && !call.tail && ir_analysis::codeptr::flow::stack_argument(abi,offset),
             Self::Load { at,parent,.. } => at.block.0 < row.blocks && at.index < row.ops as usize && parent.valid(row),
-            Self::TableCopy(copy) => copy.valid(abi) && row.callback_bindings.binary_search(&Self::CopyGeometry {
+            Self::TableCopy(copy) => copy.valid(abi) && row.joined().callback_bindings.binary_search(&Self::CopyGeometry {
                 owner:row.entry, read:copy.read, write:copy.write, formal:copy.formal, offset:copy.offset,
                 width:copy.width, read_align:copy.read_align, write_align:copy.write_align, destination:copy.destination,
             }).is_ok(),
@@ -152,26 +152,27 @@ enum Physical {
     Class(u64,i64),
 }
 
-impl FunctionSummary {
+impl PublishedSummary {
     pub(crate) fn record_copy_geometry(&mut self, body: &ir_analysis::codeptr::flow::Body) {
         use ir_analysis::codeptr::flow::CopySource;
-        let n = self.callback_bindings.len();
+        let n = self.joined().callback_bindings.len();
         for i in 0..n {
-            let Binding::TableCopy(copy) = self.callback_bindings[i] else { continue };
+            let Binding::TableCopy(copy) = self.joined().callback_bindings[i] else { continue };
             let write = copy.write;
             let Some(&CopySource::Parameter { path, read, align }) = body.copies.get(&write) else { continue };
             let stores = &body.blocks[write.block.0 as usize].stores;
             let Ok(j) = stores.binary_search_by_key(&write.index, |s| s.index) else { continue };
             let store = &stores[j];
             let (Base::Entry(reg),Some(Base::Static(destination))) = (path.base,store.address.map(|p| p.base)) else { continue };
-            self.callback_bindings.push(Binding::CopyGeometry { owner:self.entry, read,write,formal:reg.0,offset:path.offset,
+            let entry = self.entry;
+            self.joined_mut().callback_bindings.push(Binding::CopyGeometry { owner:entry, read,write,formal:reg.0,offset:path.offset,
                 width:store.access.width,read_align:align,write_align:store.access.align,destination });
         }
     }
 }
 
 impl Grounding {
-    fn physical<'a>(&self, mut owner: Pc, width: Width, lookup: &impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Option<Physical> {
+    fn physical<'a>(&self, mut owner: Pc, width: Width, lookup: &impl Fn(Pc) -> Option<&'a PublishedSummary>) -> Option<Physical> {
         if self.steps.len() > 8 { return None; }
         let mut p = self.cursor;
         let mut indirect = None;
@@ -271,13 +272,13 @@ impl CallbackCheck {
         }
     }
 
-    pub(super) fn coordinates_match<'a>(&self, owner: &FunctionSummary, site: &IndirectRecord, abi: &arch_common::Abi<'_>,
-        lookup: &impl Fn(Pc) -> Option<&'a FunctionSummary>) -> bool {
+    pub(super) fn coordinates_match<'a>(&self, owner: &PublishedSummary, site: &IndirectRecord, abi: &arch_common::Abi<'_>,
+        lookup: &impl Fn(Pc) -> Option<&'a PublishedSummary>) -> bool {
         let Some(accounting) = site.evidence.writer_accounting else { return false };
         let stores = &site.evidence.writers;
         if accounting.coverage != WriterCoverage::OpaqueOrExternal || site.block.is_none() { return false; }
         let mut bound = true;
-        self.bindings(owner.entry,site,|b| bound &= lookup(b.owner()).is_some_and(|r| r.callback_bindings.binary_search(b).is_ok()));
+        self.bindings(owner.entry,site,|b| bound &= lookup(b.owner()).is_some_and(|r| r.joined().callback_bindings.binary_search(b).is_ok()));
         if !bound { return false; }
         let FieldKey { base,byte_offset } = accounting.field;
         let object = base == FieldBase::Object(owner.entry);
@@ -304,7 +305,7 @@ impl CallbackCheck {
                     if w.parameter != Some(copy.formal) || (w.block,w.instruction) != (copy.write.block.0,copy.write.index)
                         || !matches!(key,Physical::Global(a,None) if copy.destination.checked_add(copy.lane) == Some(a))
                         || match veneer {
-                            Some(pc) => lookup(pc).is_none_or(|row| row.callback_bindings.binary_search(
+                            Some(pc) => lookup(pc).is_none_or(|row| row.joined().callback_bindings.binary_search(
                                 &Binding::Decode { owner:pc,word:copy.word,target:w.target }).is_err()),
                             None => w.target != Pc(owner.entry.0,copy.word),
                         } { return false; }

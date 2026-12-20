@@ -50,9 +50,9 @@ pub(super) fn reserve_slots(load:&InstalledLoad, pins:Pins<'_>, world:&World<'_,
 }
 
 
-fn eligible(row: &FunctionSummary) -> bool {
-    !row.unmodeled_here && !row.declared && !row.proved_receipt && !row.unbound_static_reads()
-        && row.effects_mode.is_none() && row.returns_mode.is_none()
+fn eligible(row: &PublishedSummary) -> bool {
+    !row.local().unmodeled_here && !row.machine().declared && !row.local().proved_receipt && !row.authority().is_unbound()
+        && row.local().effects_mode.is_none() && row.transfers().returns_mode.is_none()
 }
 
 fn exact(value: Path, base: Base) -> bool {
@@ -80,9 +80,9 @@ impl World<'_, '_, '_> {
         while let Some((owner,reg,field)) = pending.pop() {
             if !seen.insert((owner,reg,field)) { continue; }
             let Some(&(body,row)) = self.bodies.get(&owner) else { return true };
-            let Some(rest) = fuel.checked_sub(1+body.blocks.len()+row.out_writes.len()) else { return true };
+            let Some(rest) = fuel.checked_sub(1+body.blocks.len()+row.out_writes().len()) else { return true };
             *fuel = rest;
-            if row.out_writes.iter().any(|w| w.register == reg.0 && w.return_min_bytes.is_none()
+            if row.out_writes().iter().any(|w| w.register == reg.0 && w.return_min_bytes.is_none()
                 && self.overlap(field,w.offset,w.bits)) { return true; }
             let demand = Span::scalar(field,self.width.bits());
             for b in &body.blocks {

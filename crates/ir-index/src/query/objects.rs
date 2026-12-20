@@ -1,7 +1,7 @@
 //! Secondary indexes over validated rows. No image, lifter, or query-supplied
 //! files are needed. Ordinals refer to this immutable session's own snapshot.
 use super::{Direction, FnName, Names, QueryOptions, Selector, field_offset, globals};
-use crate::{CallArgValue, CallEdge, FieldGuard, FieldType, FunctionSummary, Index, ParamField, Pc, display::Offset};
+use crate::{CallArgValue, CallEdge, FieldGuard, FieldType, PublishedSummary, Index, ParamField, Pc, display::Offset};
 use ir_analysis::codeptr::flow::Stamp;
 use serde::Serialize;
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}};
@@ -103,19 +103,19 @@ impl Atlas {
         }
         for (i, f) in index.functions.iter().enumerate() {
             a.rows.insert(f.entry, i);
-            a.truncated |= f.param_fields_truncated || f.method_slots_truncated || f.delegation_truncated || f.field_deps_truncated;
-            for (j, edge) in f.calls.iter().enumerate().filter(|(_, e)| e.kind.is_call()) {
+            a.truncated |= f.local().param_fields_truncated || f.joined().method_slots_truncated || f.delegation_truncated() || f.local().field_deps_truncated;
+            for (j, edge) in f.joined().calls.iter().enumerate().filter(|(_, e)| e.kind.is_call()) {
                 a.incoming.entry(edge.target).or_default().push((i, CallRef::Edge(j)));
                 if edge.kind.is_direct() {
                     // A delegated placement has a PC, not an edge ordinal.
                     // Conflicting tuples at that identity cannot certify it.
                     calls.entry((f.entry, edge.source, edge.target)).and_modify(|prior: &mut Option<usize>| {
-                        if prior.is_some_and(|k| f.calls[k].args != edge.args) { *prior = None; }
+                        if prior.is_some_and(|k| f.joined().calls[k].args != edge.args) { *prior = None; }
                     }).or_insert(Some(j));
                 }
             }
-            for &stamp in &f.receiver_stamps { a.stamp(f.entry, "receiver-store", stamp); }
-            for (j, site) in f.indirect_sites.iter().flatten().enumerate() {
+            for &stamp in &f.joined().receiver_stamps { a.stamp(f.entry, "receiver-store", stamp); }
+            for (j, site) in f.joined().indirect_sites.iter().flatten().enumerate() {
                 for link in &site.evidence.linked_exports { a.stamp(link.binding, "linked-export", link.stamp); }
                 if matches!(site.kind, crate::SiteKind::ComputedCall | crate::SiteKind::TrampolineCall) {
                     for &target in &site.targets {
@@ -123,7 +123,7 @@ impl Atlas {
                     }
                 }
             }
-            for access in &f.accesses {
+            for access in &f.local().accesses {
                 if let Some(at) = access.direct_addr() {
                     a.touches.entry(at).or_default().push((f.entry, access.source, access.width));
                 }
@@ -179,7 +179,7 @@ impl Atlas {
                         if let Some((register, _)) = via.leaf_field {
                             let Some(leaf) = a.row(index,via.leaf) else { continue };
                             let Some(n) = leaf.leaf_certificate(via) else { continue };
-                            let p = &leaf.param_fields[n];
+                            let p = &leaf.local().param_fields[n];
                             hit.register = Some(register);
                             hit.field = Some(n);
                             hit.type_hint = p.type_hint.or(hit.type_hint);
@@ -189,7 +189,7 @@ impl Atlas {
                             });
                             if let Some(source) = source && let Some(&Some(j)) = calls.get(&(owner, source, via.leaf))
                                 && let Some(caller) = a.row(index, owner) {
-                                match route(p, &caller.calls[j]) {
+                                match route(p, &caller.joined().calls[j]) {
                                     Route::Excluded => continue,
                                     Route::Matched => group.fields.entry(offset).or_default().push(hit.routed(owner, source, j)),
                                     Route::Unknown => {}
@@ -207,7 +207,7 @@ impl Atlas {
         Ok(a)
     }
 
-    fn row<'a>(&self, index: &'a Index, entry: Pc) -> Option<&'a FunctionSummary> {
+    fn row<'a>(&self, index: &'a Index, entry: Pc) -> Option<&'a PublishedSummary> {
         Some(&index.functions[*self.rows.get(&entry)?])
     }
 }
@@ -315,12 +315,12 @@ impl<'a> Lookup<'a, '_> {
         if let Subject::Function(entry) = subject {
             let f = self.atlas.row(self.index, entry).ok_or_else(|| format!("no indexed body for {entry}"))?;
             if let Some(reg) = register {
-                if !f.inputs.contains(&reg) { return Err(format!("no input r{reg} at {entry}")); }
+                if !f.local().inputs.contains(&reg) { return Err(format!("no input r{reg} at {entry}")); }
                 inputs.insert((entry, reg));
                 if self.names.abi.and_then(|a| a.args.first()).is_some_and(|r| r.0 == reg) {
-                    for &(table, _) in &f.method_slots { view.bind((entry, reg), table, 0, None); }
+                    for &(table, _) in &f.joined().method_slots { view.bind((entry, reg), table, 0, None); }
                 }
-                for s in &f.receiver_stamps {
+                for s in &f.joined().receiver_stamps {
                     if !s.returned && s.register == reg { view.bind((entry, reg), s.table, s.offset, Some((s.writer, s.store))); }
                 }
             } else {
@@ -329,18 +329,18 @@ impl<'a> Lookup<'a, '_> {
                     tables.insert(s.stamp.table);
                     view.stamps.insert(*s);
                 }
-                for &(table, _) in &f.method_slots { tables.insert(table); }
+                for &(table, _) in &f.joined().method_slots { tables.insert(table); }
                 let mut receivers = BTreeSet::new();
-                for p in &f.param_fields { receivers.insert(p.register); }
+                for p in &f.local().param_fields { receivers.insert(p.register); }
                 for s in stamps.into_iter().flatten().filter(|s| !s.stamp.returned) { receivers.insert(s.stamp.register); }
                 if receivers.is_empty() {
-                    for edge in &f.calls {
+                    for edge in &f.joined().calls {
                         view.charge()?;
                         if !edge.kind.is_direct() { continue; }
                         let Some(callee) = self.atlas.row(self.index, edge.target) else { continue };
                         for arg in &edge.args {
-                            if let CallArgValue::Param { reg, .. } = arg.value && f.inputs.contains(&reg) {
-                                for p in &callee.param_fields {
+                            if let CallArgValue::Param { reg, .. } = arg.value && f.local().inputs.contains(&reg) {
+                                for p in &callee.local().param_fields {
                                     view.charge()?;
                                     if p.register == arg.register { receivers.insert(reg); break; }
                                 }
@@ -390,7 +390,7 @@ impl<'a> Lookup<'a, '_> {
         for (owner, reg) in inputs {
             let Some(f) = self.atlas.row(self.index, owner) else { continue };
             view.inputs.insert((owner, reg));
-            for (n, p) in f.param_fields.iter().enumerate() {
+            for (n, p) in f.local().param_fields.iter().enumerate() {
                 view.charge()?;
                 if p.register != reg { continue; }
                 let relative = i128::from(p.offset);
@@ -402,14 +402,14 @@ impl<'a> Lookup<'a, '_> {
                     view.charge()?;
                     let CallRef::Edge(j) = call else { continue };
                     let caller = &self.index.functions[i];
-                    let e = &caller.calls[j];
+                    let e = &caller.joined().calls[j];
                     if matches!(route(p, e), Route::Matched) { view.fields.insert(hit.routed(caller.entry, e.source, j)); }
                 }
             }
             // A method can pass its receiver to an out-of-line accessor.
             // Restrict attribution to this exact caller and argument tuple.
             let Some(abi) = self.names.abi else { continue };
-            for (j, edge) in f.calls.iter().enumerate() {
+            for (j, edge) in f.joined().calls.iter().enumerate() {
                 view.charge()?;
                 if !edge.kind.is_direct() { continue; }
                 let Some(callee) = self.atlas.row(self.index, edge.target) else { continue };
@@ -418,7 +418,7 @@ impl<'a> Lookup<'a, '_> {
                     if source != reg { continue; }
                     let base = ir_analysis::effects::Place { base: ir_analysis::effects::RegionBase::Register(ir_core::ast::RegId(source)),
                         offset: off, arithmetic, width: abi.pointer_width, stride: None };
-                    for (n, p) in callee.param_fields.iter().enumerate() {
+                    for (n, p) in callee.local().param_fields.iter().enumerate() {
                         view.charge()?;
                         if p.register != arg.register { continue; }
                         let route = route(p, edge);
@@ -512,11 +512,11 @@ struct AccessRow<'a> {
 impl Lookup<'_, '_> {
     fn access(&self, hit: Hit) -> AccessRow<'_> {
         let owner = hit.dispatcher.unwrap_or(hit.function);
-        let guards = self.atlas.row(self.index, owner).and_then(|f| f.param_fields.get(hit.field?))
+        let guards = self.atlas.row(self.index, owner).and_then(|f| f.local().param_fields.get(hit.field?))
             .map_or(&[][..], |p| p.guards.as_slice());
         let mut selector_constants = Vec::new();
         if let Some(j) = hit.route && let Some(f) = self.atlas.row(self.index, hit.function) {
-            let edge = &f.calls[j];
+            let edge = &f.joined().calls[j];
             for arg in &edge.args {
                 if guards.iter().any(|g| g.register == arg.register) && let CallArgValue::Const { v } = arg.value {
                     selector_constants.push((arg.register, v));
@@ -529,7 +529,7 @@ impl Lookup<'_, '_> {
         let selector_text = selector_constants.iter().map(|&(reg, value)| format!("{}={value:#x}", self.names.register(reg))).collect();
         let effect = self.atlas.row(self.index,owner).and_then(|row| {
             let site = hit.site.filter(|_| hit.write)?;
-            row.field_deps.iter().find(|d| d.write.geometry(row).is_some_and(|(s,..)| s == site)).map(|d| d.effect)
+            row.local().field_deps.iter().find(|d| d.write.geometry(row.local()).is_some_and(|(s,..)| s == site)).map(|d| d.effect)
         });
         AccessRow { effect, may_wrap: effect.map(crate::Mutation::may_wrap), hit, label: self.label(hit.function), guards,
             register_name, guard_text, selector_text, selector_constants }
@@ -598,9 +598,9 @@ impl Lookup<'_, '_> {
     fn layout(&self, selector: &str, view: &View, options: QueryOptions<'_>, out: &mut impl Write) -> io::Result<()> {
         let shapes: Vec<_> = view.inputs.iter().filter_map(|&(owner, register)| {
             let f = self.atlas.row(self.index, owner)?;
-            let input = f.input_types.get(&register)?;
+            let input = f.local().input_types.get(&register)?;
             let id = input.shape?;
-            let shape = f.shapes.get(id.0 as usize)?.display(id).to_string();
+            let shape = f.local().shapes.get(id.0 as usize)?.display(id).to_string();
             Some(Shape { owner, register, register_name: self.names.register(register).to_string(), input: input.to_string(), shape })
         }).collect();
         let mut fields = BTreeMap::new();

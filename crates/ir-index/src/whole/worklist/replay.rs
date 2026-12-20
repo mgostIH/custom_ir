@@ -87,7 +87,11 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
                     } else {
                         let _ = writeln!(body, "{a:?} {:?}", item.content);
                     }
-                    let wire = serde_json::to_string(&item.wire).map_err(|e| e.to_string())?;
+                    let discovered = &item.analysis;
+                    let wire = serde_json::to_string(&(discovered.identity.entry, &discovered.identity.name,
+                        discovered.identity.blocks, discovered.identity.ops, &discovered.redirects,
+                        &discovered.notes.0, &discovered.failure, discovered.machine.local_unresolved,
+                        &discovered.machine.indirect_analysis_limits, discovered.machine.linkage_stub)).map_err(|e| e.to_string())?;
                     let _ = writeln!(evidence, "machine-calls-v2 member {a:?} {wire} {:?} {:?} {:?} {:?} {:?} {} {} {}",
                         item.direct, item.dead, through[i], item.trampoline, item.code_discovery,
                         item.missing_register_paths, needed[i] != 0, exports.is_some_and(|set| set.contains(&a)));
@@ -188,7 +192,7 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
     for item in catalog {
         for edge in &item.edges {
             if edge.wire.kind == EdgeKind::Direct && let Some(block) = edge.site {
-                call_sites.entry((item.wire.entry, block.0, edge.wire.target))
+                call_sites.entry((item.analysis.identity.entry, block.0, edge.wire.target))
                     .and_modify(|pc| { if *pc != Some(edge.wire.source) { *pc = None; } })
                     .or_insert(Some(edge.wire.source));
             }
@@ -205,7 +209,7 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
                 .filter_map(|record| Some((record.entries().next()?, record))).collect();
             crate::ordered_map(components.len(), jobs, |id| {
                 let (inputs, digest) = &digests[id];
-                let mut ordered: Vec<_> = components[id].iter().copied().filter(|&i| catalog[i].wire.failure.is_none()).collect();
+                let mut ordered: Vec<_> = components[id].iter().copied().filter(|&i| catalog[i].analysis.failure.is_none()).collect();
                 ordered.sort_unstable();
                 let first = *ordered.first().ok_or(Miss::Unavailable)?;
                 let record = *by_entry.get(&Pc::from(addresses[first])).ok_or(Miss::Unavailable)?;
@@ -213,10 +217,11 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
                     return Err(Miss::Unavailable);
                 }
                 let record = record.compare(inputs, digest)?;
-                let numeric_safe = directory.is_numeric_safe(directory.component_id(id));
-                if record.members.iter().zip(&ordered).any(|(m, &i)| m.row.static_only_reads() == numeric_safe
-                    || m.row.opaque_static_calls() != (catalog[i].wire.opaque_static_calls()
-                        && (m.row.failure.is_none() || failed_boundary(&catalog[i])))) {
+                if record.members.iter().zip(&ordered).any(|(m, &i)| {
+                    let discovered = catalog[i].analysis.authority;
+                    let expected = if m.row.failure().is_some() { discovered.after_failure(failed_boundary(&catalog[i])) } else { discovered };
+                    m.row.authority() != expected
+                }) {
                     return Err(Miss::GlobalEvidence);
                 }
                 // Without a width model we cannot certify cached arguments.
@@ -233,24 +238,24 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
                     }
                     if let Some(code) = &member.code {
                         if !code.discovery.matches_catalog(&catalog[i].code_discovery) { return Err(Miss::GlobalEvidence); }
-                    } else if member.row.failure.is_none() && !catalog[i].code_discovery.matches_catalog(&Default::default()) {
+                    } else if member.row.failure().is_none() && !catalog[i].code_discovery.matches_catalog(&Default::default()) {
                         return Err(Miss::GlobalEvidence);
                     }
-                    if member.row.call_facts.computed.iter().any(|(b,_)| catalog[i].computed.binary_search(b).is_err()) {
+                    if member.row.call_facts().computed.iter().any(|(b,_)| catalog[i].computed.binary_search(b).is_err()) {
                         return Err(Miss::Unavailable);
                     }
-                    if member.row.failure.is_none() {
-                        if !member.row.call_facts.direct.iter().copied().eq(catalog[i].direct.iter().map(|&(b, target)| {
+                    if member.row.failure().is_none() {
+                        if !member.row.call_facts().direct.iter().copied().eq(catalog[i].direct.iter().map(|&(b, target)| {
                             let target = Pc::from(target);
                             (b.0, target, call_sites.get(&(member.row.entry, b.0, target)).copied().flatten())
                         })) { return Err(Miss::Unavailable); }
-                    } else if !member.row.call_facts.is_empty() || !member.row.delegated_accesses.is_empty()
+                    } else if !member.row.call_facts().is_empty() || !member.row.local().delegated_accesses.is_empty()
                         || member.edges.iter().any(|(b, edge)| edge.kind.is_direct() && b.is_some_and(|b|
                             !catalog[i].direct.contains(&(b, edge.target.into()))))
                     {
                         return Err(Miss::Unavailable);
                     }
-                    for d in &member.row.delegated_accesses {
+                    for d in &member.row.local().delegated_accesses {
                         let mut owner = member.row.entry;
                         for &(target,block,source) in std::iter::once(&(d.callee,d.block,d.access.source)).chain(&d.tail) {
                             let Some(j) = directory.function_index(owner.into()) else { return Err(Miss::Unavailable) };
@@ -270,7 +275,7 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
     // publish. Propagate that requirement only through members that run.
     for (id, members) in components.iter().enumerate().rev() {
         if plan[id].is_ok() { continue; }
-        for &i in members.iter().filter(|&&i| catalog[i].wire.failure.is_none()) {
+        for &i in members.iter().filter(|&&i| catalog[i].analysis.failure.is_none()) {
             for &j in &edges[i] {
                 let callee = directory.component_of(j).expect("callee has a component").index();
                 if callee != id && plan[callee].is_ok() {
@@ -283,7 +288,7 @@ pub(in crate::whole) fn prepare<'r>(context: ReplayContext<'_>, reuse: Option<&'
         .fold((0, 0usize), |(count, lookups), record| (count + 1, lookups.saturating_add(record.trampoline_lookups)));
     let mut replaying = replayed_count != 0;
     let same_build = reuse.is_some_and(|table| replayed_count == table.components.len()
-        && replayed_count == components.iter().filter(|members| members.iter().any(|&i| catalog[i].wire.failure.is_none())).count()
+        && replayed_count == components.iter().filter(|members| members.iter().any(|&i| catalog[i].analysis.failure.is_none())).count()
         && Some(&table.schedule) == schedule.as_ref());
     // Evictions or refused evaluations can make a record depend on the
     // old run's order rather than just on the component's inputs.

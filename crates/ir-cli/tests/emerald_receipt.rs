@@ -175,17 +175,17 @@ fn emerald_remainder_contract_sharpens_the_nature_call_without_relabeling_checks
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let index = ir_index::Index::read(fs::read(out)?.as_slice())?;
     let leaf = index.functions.iter().find(|row| row.entry == entry).ok_or("no remainder helper row")?;
-    let [claim] = leaf.return_remainders.as_slice() else { return Err("missing scoped return claim".into()) };
+    let [claim] = leaf.transfers().return_remainders.as_slice() else { return Err("missing scoped return claim".into()) };
     let scoped = claim.scoped.as_ref().ok_or("missing return scope")?;
     assert_eq!((claim.register, claim.divisor, scoped.bits), (0, 1, 32));
     assert_eq!(scoped.basis.trust, RemainderTrust::DeclaredContract);
     assert_eq!(scoped.basis.transport, RemainderTransport::Local);
     let row = |name| index.functions.iter().find(|row| row.name == name);
     let nature = row("GetNatureFromPersonality").ok_or("missing nature caller row")?;
-    assert!(nature.remainder_uses.iter().any(|site| site.callee == entry && site.claim.scoped == *scoped), "{nature:?}");
-    assert_eq!(nature.returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((0, 24)));
+    assert!(nature.transfers().remainder_uses.iter().any(|site| site.callee == entry && site.claim.scoped == *scoped), "{nature:?}");
+    assert_eq!(nature.transfers().returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((0, 24)));
     let checksum = row("CalculateBoxMonChecksum").ok_or("missing checksum row")?;
-    assert!(checksum.failure.is_none() && checksum.return_remainders.is_empty(), "{checksum:?}");
+    assert!(checksum.failure().is_none() && checksum.transfers().return_remainders.is_empty(), "{checksum:?}");
     Ok(())
 }
 

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use arch_common::sha256::{DigestReader, digest, digest_parts};
 use crate::query::{QueryOptions, dependencies::Graph};
-use crate::{CURRENT_SCHEMA_VERSION, FunctionSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
+use crate::{CURRENT_SCHEMA_VERSION, PublishedSummary, Header, Index, MAX_INDEX_BYTES, MAX_RECORD_BYTES, ObjectName, driver::HardwareNames, query::workspace::Selectors};
 
 const MAGIC: [u8; 8] = *b"IRQIDX\x0c\0";
 pub(super) const PREFIX_LEN: u64 = 8 + 4 + 8 + 32 + 32;
@@ -46,8 +46,7 @@ pub(super) struct Snapshot {
     pub(super) stats: String,
     pub(super) selectors: Selectors,
     dependencies: Graph,
-    static_only: std::collections::BTreeSet<crate::Pc>,
-    barriers: std::collections::BTreeSet<crate::Pc>,
+    restricted: BTreeMap<crate::Pc, crate::ReadAuthority>,
     rows: Vec<Row>,
     slots: Vec<(u64, u16, crate::Pc)>,
     windows: crate::LinkedWindows,
@@ -56,7 +55,7 @@ pub(super) struct Snapshot {
     archive: File,
     archive_digest: [u8; 32],
     certified: bool,
-    decoded: BTreeMap<usize, FunctionSummary>,
+    decoded: BTreeMap<usize, PublishedSummary>,
     proved: std::collections::BTreeSet<usize>,
     buffer: Vec<u8>,
     full: Option<Index>,
@@ -95,7 +94,7 @@ impl Snapshot {
             header
         };
         if reader.finish() != archive_digest { return Err(invalid("query cache source SHA-256 mismatch")); }
-        let (index,query_digest,crate::SplitMarkers { static_only, barriers, mut bodies }) = source_metadata.map_err(invalid)?;
+        let (index,query_digest,crate::SourceRows { restricted, mut bodies }) = source_metadata.map_err(invalid)?;
         cache.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; length];
         cache.read_exact(&mut bytes)?;
@@ -123,20 +122,21 @@ impl Snapshot {
         // Check the reverse closure even for a directory-only query. No
         // transitive decode is needed for an opaque caller's global footprint.
         let mut witnessed = std::collections::BTreeSet::new();
-        for &entry in &static_only {
+        for (&entry, authority) in &restricted {
+            if !authority.is_restricted() { continue; }
             let slot = selectors.body_slot(entry).ok_or_else(|| invalid("missing static-only executable row"))?;
             for i in dependencies.callers(slot) {
                 let caller = selectors.body(dependencies.caller_slot(i)).1;
-                if static_only.contains(&caller) { continue; }
-                if !barriers.contains(&caller) { return Err(invalid("missing static-only executable dependency")); }
+                if restricted.get(&caller).is_some_and(|a| a.is_restricted()) { continue; }
+                if !restricted.get(&caller).is_some_and(|a| a.is_opaque()) { return Err(invalid("missing static-only executable dependency")); }
                 witnessed.insert(caller);
             }
         }
-        if witnessed != barriers { return Err(invalid("unwitnessed opaque call boundary")); }
-        if !barriers.is_empty() {
+        if witnessed.len() != restricted.values().filter(|a| a.is_opaque()).count() { return Err(invalid("unwitnessed opaque call boundary")); }
+        if !restricted.is_empty() {
             crate::validate_static_components(selectors.body_count(),
                 |slot| dependencies.callers(slot).map(|edge| dependencies.caller_slot(edge)),
-                |slot| static_only.contains(&selectors.body(slot).1)).map_err(invalid)?;
+                |slot| restricted.get(&selectors.body(slot).1).copied().unwrap_or(crate::ReadAuthority::Numeric)).map_err(invalid)?;
         }
         let (rows, extra) = rows.as_chunks::<ROW_ENTRY_LEN>();
         if !extra.is_empty() || rows.len() != selectors.body_count() { return Err(invalid("query directory row count mismatch")); }
@@ -159,7 +159,7 @@ impl Snapshot {
         selectors.validate_sources(&index, &mut bodies).map_err(invalid)?;
         index.validate_aliases(&windows, |pc| selectors.body_slot(pc).is_some()).map_err(invalid)?;
         let imports = index.objects.iter().filter_map(ObjectName::import_entry).collect();
-        let mut snapshot = Self { index, stats, selectors, dependencies, static_only, barriers, rows, slots, windows, imports, cache, archive, archive_digest, certified,
+        let mut snapshot = Self { index, stats, selectors, dependencies, restricted, rows, slots, windows, imports, cache, archive, archive_digest, certified,
             decoded: BTreeMap::new(), proved: Default::default(), buffer: Vec::new(), full: None };
         snapshot.validate_exports().map_err(invalid)?;
         Ok(snapshot)
@@ -232,7 +232,7 @@ impl Snapshot {
             if self.proved.contains(&i) || !closure.insert(i) { continue; }
             self.decode_row(i)?;
             let row = &self.decoded[&i];
-            if !registry && !row.registry_checks.is_empty() {
+            if !registry && !row.joined().registry_checks.is_empty() {
                 registry = true;
                 pending.extend(0..self.rows.len());
             }
@@ -242,12 +242,12 @@ impl Snapshot {
                 }
             };
             row.proof_dependencies(&mut add);
-            for loss in &row.flow_losses { add(loss.owner); }
-            for site in row.indirect_sites.iter().flatten() {
+            for loss in &row.joined().flow_losses { add(loss.owner); }
+            for site in row.joined().indirect_sites.iter().flatten() {
                 if let Some((writer,_)) = site.fresh_writer() { add(writer); }
                 site.ownership_dependencies(&mut add);
             }
-            for d in &row.delegated_accesses {
+            for d in &row.local().delegated_accesses {
                 add(d.callee);
                 for hop in &d.tail { add(hop.0); }
             }
@@ -258,7 +258,7 @@ impl Snapshot {
         for i in &closure {
             let row = &self.decoded[i];
             row.validate_global_closure(&self.index.header.semantic_contract.memory_regions,
-                row.global_callees().map(|pc| Some(&lookup(pc)?.transitive_globals))).map_err(invalid)?;
+                row.global_callees().map(|pc| Some(&lookup(pc)?.joined().transitive_globals))).map_err(invalid)?;
             row.validate_witnesses(&self.index.header, &self.imports, lookup).map_err(invalid)?;
             row.validate_delegations(lookup).map_err(invalid)?;
         }
@@ -274,17 +274,16 @@ impl Snapshot {
             self.buffer.resize((end - start) as usize, 0);
             self.cache.read_exact(&mut self.buffer)?;
             if digest(&self.buffer) != expected { return Err(invalid("query body SHA-256 mismatch")); }
-            let body: FunctionSummary = serde_json::from_slice(&self.buffer)?;
+            let body: PublishedSummary = serde_json::from_slice(&self.buffer)?;
             if (body.name.as_str(), body.entry) != self.selectors.body(slot) {
                 return Err(invalid("query body identity does not match directory"));
             }
             body.validate_row(&self.index.header).map_err(invalid)?;
             if self.index.header.semantic_contract.admission.split_views_sha256.is_some() {
-                if body.static_only_reads() != self.static_only.contains(&body.entry)
-                    || body.opaque_static_calls() != self.barriers.contains(&body.entry) {
-                    return Err(invalid("query body disagrees with source split-view marker"));
+                if body.authority() != self.restricted.get(&body.entry).copied().unwrap_or(crate::ReadAuthority::Numeric) {
+                    return Err(invalid("query body disagrees with source read authority"));
                 }
-                body.validate_static_closure(|pc| self.static_only.contains(&pc)).map_err(invalid)?;
+                body.validate_static_closure(|pc| self.restricted.get(&pc).is_some_and(|a| a.is_restricted())).map_err(invalid)?;
             }
             self.dependencies.check(slot, &body).map_err(invalid)?;
             self.dependencies.numeric.check(&body,&self.index.header,|pc| self.selectors.body_slot(pc).is_some()).map_err(invalid)?;
@@ -326,7 +325,7 @@ impl Snapshot {
 
     fn validate_ranges(&mut self, slot: usize) -> Result<(),String> {
         let root = &self.decoded[&slot];
-        if !self.dependencies.numeric.enabled || root.caller_arguments.is_empty() && root.caller_ranges.is_none() { return Ok(()); }
+        if !self.dependencies.numeric.enabled || root.joined().caller_arguments.is_empty() && root.joined().caller_ranges.is_none() { return Ok(()); }
         let (_,abi) = crate::query::register_model(&self.index.header).ok_or("missing numeric ABI")?;
         let mut rows = std::collections::BTreeSet::from([slot]);
         let mut claims = std::collections::BTreeSet::from([(slot,None)]);
@@ -359,7 +358,7 @@ impl Snapshot {
             let mut found = false;
             for i in 0..self.selectors.body_count() {
                 self.decode(i).map_err(|e| format!("{entry}: {e}"))?;
-                if self.decoded[&i].calls.iter().any(|e| e.kind == crate::EdgeKind::IndirectLinked && e.target == entry) {
+                if self.decoded[&i].joined().calls.iter().any(|e| e.kind == crate::EdgeKind::IndirectLinked && e.target == entry) {
                     found = true;
                     break;
                 }
@@ -470,21 +469,21 @@ mod tests {
         let source = dir.path().join("archive");
         let cache = dir.path().join("cache");
         let mut index = crate::tests::delegation_fixture();
-        let mut edge = index.functions[0].calls[0].clone();
+        let mut edge = index.functions[0].joined().calls[0].clone();
         edge.source = Pc(0, 0x210);
         edge.target = index.functions[2].entry;
-        index.functions[1].calls.push(edge);
-        index.functions[1].call_facts.direct[0].2 = Some(Pc(0,0x210));
-        index.functions[1].blocks = 2;
+        index.functions[1].edit_joined().calls.push(edge);
+        index.functions[1].edit_call_facts().direct[0].2 = Some(Pc(0,0x210));
+        index.functions[1].edit_identity().blocks = 2;
         let caller = &mut index.functions[0];
-        caller.delegated_accesses.truncate(1);
-        caller.delegated_accesses[0].tail[0].2 = Some(Pc(0, 0x210));
+        caller.edit_local().delegated_accesses.truncate(1);
+        caller.edit_local().delegated_accesses[0].tail[0].2 = Some(Pc(0, 0x210));
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
         for case in 0..=7 {
             let mut altered = index.clone();
-            let path = &mut altered.functions[0].delegated_accesses[0];
+            let path = &mut altered.functions[0].edit_local().delegated_accesses[0];
             match case {
                 0 => (),
                 1 => path.tail[0].2 = Some(Pc(0, 0x110)), // valid only for the first caller
@@ -514,20 +513,37 @@ mod tests {
         let source = temp.path().join("archive");
         let cache = temp.path().join("cache");
         let fact = RegisterFact::new(0,ir_analysis::value::AbsVal::constant(ir_core::ast::Width::B32,7)).expect("scalar");
-        let row = FunctionSummary { name:"value".into(), entry:ir_analysis::Pc(0,0x1000),blocks:1,ops:1,
-            returns:vec![fact],return_range:Some(ReturnRange { registers:vec![fact],link_mode:None }),
-            inputs:vec![0],unknown_callers:true,
-            caller_ranges:Some(crate::CallerRanges { sites:1,callers_closed:false,registers:vec![fact] }),
-            caller_arguments:vec![crate::CallerArgument { register:0,sites:1,value:Some(fact),constants:vec![7],
-                origins:Vec::new(),origins_truncated:false,constants_truncated:false,nonconstant_sites:0 }],
-            direct_globals:crate::GlobalFootprint::unknown(),transitive_globals:crate::GlobalFootprint::unknown(),
-            accesses:vec![crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,..Default::default() }],
-            field_deps:vec![FieldDep { write:FieldRef::Global(0),read:None,effect:Mutation::ConstWrite,amount:7 }],..Default::default() };
-        let mut caller = FunctionSummary { name:"caller".into(),entry:ir_analysis::Pc(0,0x1800),blocks:1,
-            transitive_globals:crate::GlobalFootprint::unknown(),
-            call_observations:vec![(0,row.entry,0,Some(fact))],..Default::default() };
-        caller.call_facts.direct.push((0,row.entry,Some(caller.entry)));
-        caller.calls.push(crate::CallEdge { target:row.entry,source:caller.entry,kind:crate::EdgeKind::Direct,
+        let row = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().name = "value".into();
+            fixture.edit_identity().entry = ir_analysis::Pc(0,0x1000);
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_identity().ops = 1;
+            fixture.edit_transfers().returns = vec![fact];
+            fixture.edit_transfers().return_range = Some(ReturnRange { registers:vec![fact],link_mode:None });
+            fixture.edit_local().inputs = vec![0];
+            fixture.edit_joined().unknown_callers = true;
+            fixture.edit_joined().caller_ranges = Some(crate::CallerRanges { sites:1,callers_closed:false,registers:vec![fact] });
+            fixture.edit_joined().caller_arguments = vec![crate::CallerArgument { register:0,sites:1,value:Some(fact),constants:vec![7],
+                origins:Vec::new(),origins_truncated:false,constants_truncated:false,nonconstant_sites:0 }];
+            fixture.edit_joined().direct_globals = crate::GlobalFootprint::unknown();
+            fixture.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+            fixture.edit_local().accesses = vec![crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,..Default::default() }];
+            fixture.edit_local().field_deps = vec![FieldDep { write:FieldRef::Global(0),read:None,effect:Mutation::ConstWrite,amount:7 }];
+            fixture
+        };
+        let mut caller = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().name = "caller".into();
+            fixture.edit_identity().entry = ir_analysis::Pc(0,0x1800);
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+            *fixture.edit_call_observations() = vec![(0,row.entry,0,Some(fact))];
+            fixture
+        };
+        let caller_entry = caller.entry;
+        caller.edit_call_facts().direct.push((0,row.entry,Some(caller_entry)));
+        caller.edit_joined().calls.push(crate::CallEdge { target:row.entry,source:caller_entry,kind:crate::EdgeKind::Direct,
             reads:None,location:None,args:vec![crate::CallSiteArg {register:0,value:crate::CallArgValue::Const {v:7}}] });
         let index = Index { header: Header { semantic_contract:crate::SemanticContract::new(&"a".repeat(40),"gba",arch_common::abi::AAPCS.name,Default::default()),..Default::default() },
             functions:vec![row,caller],..Default::default() };
@@ -539,15 +555,15 @@ mod tests {
             let f = &mut changed.functions[0];
             match mutation {
                 0 => {}
-                1 => f.return_range.as_mut().expect("fact").registers[0].unsigned = (8,7),
-                2 => f.field_deps[0].effect = Mutation::AffineDec,
-                3 => f.field_deps.push(f.field_deps[0]),
-                4 => f.field_deps[0].amount = 1 << 32,
-                5 => f.caller_ranges.as_mut().expect("caller").registers[0].known_zero = 1,
-                6 => f.caller_ranges.as_mut().expect("caller").callers_closed = true,
-                8 => { f.caller_ranges.as_mut().expect("caller").callers_closed = true; f.unknown_callers = false; }
-                9 => f.field_deps.clear(),
-                _ => f.caller_ranges.as_mut().expect("caller").sites = 2,
+                1 => f.edit_transfers().return_range.as_mut().expect("fact").registers[0].unsigned = (8,7),
+                2 => f.edit_local().field_deps[0].effect = Mutation::AffineDec,
+                3 => f.edit_local().field_deps.extend_from_within(..1),
+                4 => f.edit_local().field_deps[0].amount = 1 << 32,
+                5 => f.edit_joined().caller_ranges.as_mut().expect("caller").registers[0].known_zero = 1,
+                6 => f.edit_joined().caller_ranges.as_mut().expect("caller").callers_closed = true,
+                8 => { f.edit_joined().caller_ranges.as_mut().expect("caller").callers_closed = true; f.edit_joined().unknown_callers = false; }
+                9 => f.edit_local().field_deps.clear(),
+                _ => f.edit_joined().caller_ranges.as_mut().expect("caller").sites = 2,
             }
             let bytes = std::str::from_utf8(&archive)?.replace(&serde_json::to_string(&index.functions[0])?,&serde_json::to_string(f)?);
             assert_eq!(Index::read(bytes.as_bytes()).is_ok(),mutation == 0);
@@ -602,13 +618,13 @@ mod tests {
         let cache = tmp.path().join("cache");
         let mut index = crate::tests::delegation_fixture();
         let f = &mut index.functions[0];
-        f.accesses.push(crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,
+        f.edit_local().accesses.push(crate::Access { site:Some((0,0)),width:32,address_bits:32,base:0x2000,write:true,
             ..Default::default() });
-        f.blocks = f.blocks.max(1);
-        f.ops = f.ops.max(1);
-        f.direct_globals = crate::GlobalFootprint::unknown();
-        f.transitive_globals = crate::GlobalFootprint::unknown();
-        f.field_deps.push(crate::FieldDep { write:crate::FieldRef::Global(1),read:None,effect:crate::Mutation::Zero,amount:0 });
+        f.edit_identity().blocks = f.blocks.max(1);
+        f.edit_identity().ops = f.ops.max(1);
+        f.edit_joined().direct_globals = crate::GlobalFootprint::unknown();
+        f.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+        f.edit_local().field_deps.push(crate::FieldDep { write:crate::FieldRef::Global(1),read:None,effect:crate::Mutation::Zero,amount:0 });
         let mut bytes = Vec::new();
         index.write(&mut bytes)?;
         std::fs::write(&source,&bytes)?;
@@ -692,14 +708,21 @@ mod tests {
         let index = Index {
             header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "gba", arch_common::abi::AAPCS.name,
                 Default::default()), contracts: vec![] },
-            functions: vec![FunctionSummary { entry: Pc(0, 0x1000), name: "field".into(), blocks: 2, ops: 3,
-                inputs: vec![0, 1], method_slots: vec![(0x5000, 0)],
-                field_deps:vec![crate::FieldDep { write:crate::FieldRef::Parameter(0),read:None,effect:crate::Mutation::Zero,amount:0 }],
-                param_fields: vec![ParamField { site: (1, 0), register: 0, offset: 4, width: 32, write: true,
+            functions: vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 0x1000);
+                fixture.edit_identity().name = "field".into();
+                fixture.edit_identity().blocks = 2;
+                fixture.edit_identity().ops = 3;
+                fixture.edit_local().inputs = vec![0, 1];
+                fixture.edit_joined().method_slots = vec![(0x5000, 0)];
+                fixture.edit_local().field_deps = vec![crate::FieldDep { write:crate::FieldRef::Parameter(0),read:None,effect:crate::Mutation::Zero,amount:0 }];
+                fixture.edit_local().param_fields = vec![ParamField { site: (1, 0), register: 0, offset: 4, width: 32, write: true,
                     arithmetic: Default::default(),
                     source: None, type_hint: None, guarded: false,
-                    guards: vec![FieldGuard { block: 0, register: 1, width: 8, equal: true, value: 7 }] }],
-                ..Default::default() }], ..Default::default()
+                    guards: vec![FieldGuard { block: 0, register: 1, width: 8, equal: true, value: 7 }] }];
+                fixture
+            }], ..Default::default()
         };
         let mut archive = Vec::new();
         index.write(&mut archive)?;
@@ -709,42 +732,43 @@ mod tests {
             let f = &mut altered.functions[0];
             match mutation {
                 0 => {}
-                1 => f.param_fields[0].width = 0,
-                2 => f.param_fields[0].site.0 = 2,
-                3 => f.param_fields[0].guards[0].value = 256,
-                4 => f.param_fields[0].guards[0].register = 0,
-                5 => f.param_fields.push(f.param_fields[0].clone()),
-                6 => f.method_slots[0].1 = 128,
-                7 => f.method_slots[0].0 = 3,
+                1 => f.edit_local().param_fields[0].width = 0,
+                2 => f.edit_local().param_fields[0].site.0 = 2,
+                3 => f.edit_local().param_fields[0].guards[0].value = 256,
+                4 => f.edit_local().param_fields[0].guards[0].register = 0,
+                5 => f.edit_local().param_fields.extend_from_within(..1),
+                6 => f.edit_joined().method_slots[0].1 = 128,
+                7 => f.edit_joined().method_slots[0].0 = 3,
                 8 => {
-                    f.ops = 4;
-                    f.param_fields[0].site.1 = 3;
-                    let mut other = f.param_fields[0].clone();
+                    f.edit_identity().ops = 4;
+                    f.edit_local().param_fields[0].site.1 = 3;
+                    let mut other = f.local().param_fields[0].clone();
                     other.site.0 = 0;
                     other.guards.clear();
-                    f.param_fields.insert(0, other);
+                    f.edit_local().param_fields.insert(0, other);
                 }
                 9..=11 => {
-                    f.input_types.insert(0, crate::PortType { scalar: crate::PortScalar::Pointer,
+                    f.edit_local().input_types.insert(0, crate::PortType { scalar: crate::PortScalar::Pointer,
                         shape: Some(crate::ShapeRef(0)), ..Default::default() });
-                    f.shapes = vec![crate::Shape {
+                    f.edit_local().shapes = vec![crate::Shape {
                         fields: vec![crate::ShapeFieldGroup::Field(crate::ShapeField {
                             offset: 0, width: 32, reads: Vec::new(),
                             writes: vec![crate::PortType { scalar: crate::PortScalar::Pointer, ..Default::default() }],
                         })],
                         ..Default::default()
                     }];
-                    f.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
-                        register: 0, table: 0x5000, writer: f.entry, store: f.entry, returned: false,
+                    let entry = f.entry;
+                    f.edit_joined().receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
+                        register: 0, table: 0x5000, writer: entry, store: entry, returned: false,
                         offset: 0, stack_frame: false, open_call_preservation: false,
                     });
-                    f.method_slots.clear();
-                    f.param_fields.clear();
-                    f.field_deps.clear();
+                    f.edit_joined().method_slots.clear();
+                    f.edit_local().param_fields.clear();
+                    f.edit_local().field_deps.clear();
                     match mutation {
-                        9 => f.failure = Some("failed".into()),
-                        10 => f.unmodeled_here = true,
-                        _ => f.inputs.clear(),
+                        9 => f.fixture_failure("failed".into()),
+                        10 => f.edit_local().unmodeled_here = true,
+                        _ => f.edit_local().inputs.clear(),
                     }
                 }
                 _ => unreachable!(),
@@ -768,10 +792,10 @@ mod tests {
         }
         let mut forged = index.clone();
         let mut other = forged.functions[0].clone();
-        other.entry.1 += 4;
+        other.edit_identity().entry.1 += 4;
         forged.functions.push(other);
         let mut valid = forged.clone();
-        valid.functions[1].method_slots[0].1 = 1;
+        valid.functions[1].edit_joined().method_slots[0].1 = 1;
         let mut bytes = vec![];
         valid.write(&mut bytes)?;
         let altered = std::str::from_utf8(&bytes)?.replace(&serde_json::to_string(&valid.functions[1])?,
@@ -785,9 +809,9 @@ mod tests {
         assert!(unknown.functions[0].validate_row(&unknown.header).is_err());
         // A body cannot create its own ABI by claiming arbitrary input lanes.
         let body = serde_json::to_string(&unknown.functions[0])?;
-        unknown.functions[0].param_fields.clear();
-        unknown.functions[0].field_deps.clear();
-        unknown.functions[0].method_slots.clear();
+        unknown.functions[0].edit_local().param_fields.clear();
+        unknown.functions[0].edit_local().field_deps.clear();
+        unknown.functions[0].edit_joined().method_slots.clear();
         let mut clean = Vec::new();
         unknown.write(&mut clean)?;
         let altered = std::str::from_utf8(&clean)?.replace(&serde_json::to_string(&unknown.functions[0])?, &body);
@@ -902,32 +926,59 @@ mod tests {
                 let span = crate::GlobalSpan::ExactRange { start:0x2800, end:0x2808 };
                 let writes = crate::GlobalFootprint { writes:vec![span], reads:vec![] };
                 let reads = crate::GlobalFootprint { reads:vec![span], writes:vec![] };
-                let mut publisher = FunctionSummary { entry: writer, name: "writer".into(), blocks: 3, ops: 5,
-                    fresh_stores: vec![store], publication_stores: vec![publication],
-                    field_deps: vec![crate::FieldDep { write: crate::FieldRef::Global(0), read: None, effect: crate::Mutation::Computed, amount: 0 }],
-                    checked_uses: vec![witness.clone(), crate::ownership::CheckedUses { step: next, ..witness }],
-                    accesses: vec![access.clone()], direct_globals:writes, transitive_globals:crate::GlobalFootprint {
-                        reads:vec![span], writes:vec![span] }, ..Default::default() };
+                let mut publisher = {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = writer;
+                    fixture.edit_identity().name = "writer".into();
+                    fixture.edit_identity().blocks = 3;
+                    fixture.edit_identity().ops = 5;
+                    fixture.edit_joined().fresh_stores = vec![store];
+                    fixture.edit_joined().publication_stores = vec![publication];
+                    fixture.edit_local().field_deps = vec![crate::FieldDep { write: crate::FieldRef::Global(0), read: None, effect: crate::Mutation::Computed, amount: 0 }];
+                    fixture.edit_joined().checked_uses = vec![witness.clone(), crate::ownership::CheckedUses { step: next, ..witness }];
+                    fixture.edit_local().accesses = vec![access.clone()];
+                    fixture.edit_joined().direct_globals = writes;
+                    fixture.edit_joined().transitive_globals = crate::GlobalFootprint {
+                        reads:vec![span], writes:vec![span] };
+                    fixture
+                };
                 for call in [step, next] {
-                    publisher.calls.push(crate::CallEdge { target, source:call.source, kind:crate::EdgeKind::Direct, location:None,
+                    publisher.edit_joined().calls.push(crate::CallEdge { target, source:call.source, kind:crate::EdgeKind::Direct, location:None,
                         reads:None, args:Vec::new() });
-                    publisher.call_facts.direct.push((call.block, target, Some(call.source)));
+                    publisher.edit_call_facts().direct.push((call.block, target, Some(call.source)));
                 }
                 index.functions.push(publisher);
-                index.functions.push(FunctionSummary { entry:target, name:"helper".into(), blocks:1, ops:2,
-                    direct_globals:reads.clone(), transitive_globals:reads,
-                    accesses: vec![crate::Access { write:false, source:Some(target), site: Some((0,0)), ..access }], ..Default::default() });
+                index.functions.push({
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = target;
+                    fixture.edit_identity().name = "helper".into();
+                    fixture.edit_identity().blocks = 1;
+                    fixture.edit_identity().ops = 2;
+                    fixture.edit_joined().direct_globals = reads.clone();
+                    fixture.edit_joined().transitive_globals = reads;
+                    fixture.edit_local().accesses = vec![crate::Access { write:false, source:Some(target), site: Some((0,0)), ..access }];
+                    fixture
+                });
                 evidence.writers.push(FieldWriter { function: writer, block: store.block, instruction: store.instruction,
                     source: Some(store.source), base: store.table, stride: 0, count: Some(1), parameter: None, target, conditions });
             }
-            index.functions.insert(0, FunctionSummary { entry: caller, name: "caller".into(), blocks: 1, ops: 2,
-                transitive_globals: crate::GlobalFootprint::unknown(),
-                declared: true, linked_library: linked, indirect_sites: Some(vec![crate::IndirectRecord {
+            index.functions.insert(0, {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = caller;
+                fixture.edit_identity().name = "caller".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 2;
+                fixture.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+                fixture.edit_machine().declared = true;
+                fixture.edit_local().linked_library = linked;
+                fixture.edit_joined().indirect_sites = Some(vec![crate::IndirectRecord {
                     block: Some(0), source: Some(caller), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::Field,
                     completeness: crate::Completeness::Corroborated, location: None, targets: vec![target], evidence,
-                    reason: Some(crate::IndirectReason::FreshObjectDeclaredContract) }]), ..Default::default() });
-            let site = &index.functions[0].indirect_sites.as_ref().expect("caller")[0];
-            index.functions[0].confined_loads = vec![site.confined_load(caller).expect("checked load")];
+                    reason: Some(crate::IndirectReason::FreshObjectDeclaredContract) }]);
+                fixture
+            });
+            let site = &index.functions[0].joined().indirect_sites.as_ref().expect("caller")[0];
+            index.functions[0].edit_joined().confined_loads = vec![site.confined_load(caller).expect("checked load")];
             if linked {
                 let mut buffer = index.clone();
                 let escape = buffer.header.semantic_contract.linked_factories[0].1.fresh_except_escaped_to.as_mut().expect("escape");
@@ -940,9 +991,9 @@ mod tests {
                         origin.fresh_except_escaped_to.as_mut().expect("escape").calls[0].basis = ir_analysis::memory::Preservation::DisjointGlobals;
                     }
                     let row = &mut buffer.functions[0];
-                    let site = &mut row.indirect_sites.as_mut().expect("reader")[0];
+                    let site = &mut row.edit_joined().indirect_sites.as_mut().expect("reader")[0];
                     site.evidence.fresh = Some(origin.clone());
-                    row.confined_loads[0] = site.confined_load(caller).expect("buffer");
+                    row.edit_joined().confined_loads[0] = site.confined_load(caller).expect("buffer");
                     let result = buffer.write(Vec::new());
                     assert_eq!(result.is_ok(), valid, "{result:?}");
                 }
@@ -951,33 +1002,33 @@ mod tests {
                 // Both calls to the installer execute the very same helper
                 // instruction, with different offsets into the allocation.
                 let mut shared = index.clone();
-                let mut second = shared.functions[0].indirect_sites.as_ref().expect("caller")[0].clone();
+                let mut second = shared.functions[0].joined().indirect_sites.as_ref().expect("caller")[0].clone();
                 second.source = Some(Pc(0, 0x1010));
                 second.block = Some(1);
                 second.evidence.slot.as_mut().expect("slot").vptr = Some(24);
-                shared.functions[0].blocks = 2;
-                shared.functions[0].confined_loads.push(second.confined_load(caller).expect("secondary"));
-                shared.functions[0].indirect_sites.as_mut().expect("caller").push(second);
-                shared.functions[1].fresh_stores.push(FreshStore { receiver_offset: 24, ..store });
+                shared.functions[0].edit_identity().blocks = 2;
+                shared.functions[0].edit_joined().confined_loads.push(second.confined_load(caller).expect("secondary"));
+                shared.functions[0].edit_joined().indirect_sites.as_mut().expect("caller").push(second);
+                shared.functions[1].edit_joined().fresh_stores.push(FreshStore { receiver_offset: 24, ..store });
                 let mut bytes = Vec::new();
                 shared.write(&mut bytes)?;
-                assert_eq!(Index::read(bytes.as_slice())?.functions[1].fresh_stores, shared.functions[1].fresh_stores);
-                shared.functions[1].fresh_stores[1].receiver_offset = 0;
-                shared.functions[1].fresh_stores[1].table += 8;
+                assert_eq!(Index::read(bytes.as_slice())?.functions[1].joined().fresh_stores, shared.functions[1].joined().fresh_stores);
+                shared.functions[1].edit_joined().fresh_stores[1].receiver_offset = 0;
+                shared.functions[1].edit_joined().fresh_stores[1].table += 8;
                 assert!(shared.write(Vec::new()).is_err());
 
                 // The second table was rejected by export admission. The
                 // remaining stamp must still use the original two-call proof.
                 let mut filtered = index.clone();
-                let original = filtered.functions[0].indirect_sites.as_ref().expect("sites")[0].evidence.fresh.clone();
-                filtered.functions[1].declared = true;
+                let original = filtered.functions[0].joined().indirect_sites.as_ref().expect("sites")[0].evidence.fresh.clone();
+                filtered.functions[1].edit_machine().declared = true;
                 let mut summary = ir_analysis::effects::ExportSummary::opaque_declared(&arch_common::abi::WIN64);
                 let stamp = ir_analysis::codeptr::flow::Stamp { returned: true, register: 0, offset: 0, table: store.table,
                     writer, store: store.source, stack_frame: true, open_call_preservation: false };
                 let mut flow = ir_analysis::codeptr::flow::ExportFlow { entry: writer, extents: vec![], fresh: original,
                     installed: None,
                     stamps: vec![stamp, ir_analysis::codeptr::flow::Stamp { offset: 24, table: 0x2500, ..stamp }] };
-                filtered.functions[1].confined_return = Some(Box::new(crate::ownership::ConfinedReturn {
+                filtered.functions[1].edit_joined().confined_return = Some(Box::new(crate::ownership::ConfinedReturn {
                     origin: flow.fresh.clone().expect("origin"), stamps: flow.stamps.clone(),
                 }));
                 flow.stamps.retain(|s| s.table == store.table);
@@ -998,7 +1049,7 @@ mod tests {
                     .contains("invalid linked flow entry, witness or table"));
                 for case in 0..3 {
                     let mut malformed = filtered.clone();
-                    let stamps = &mut malformed.functions[1].confined_return.as_mut().expect("return").stamps;
+                    let stamps = &mut malformed.functions[1].edit_joined().confined_return.as_mut().expect("return").stamps;
                     match case {
                         0 => stamps.swap(0, 1),
                         1 => stamps[1] = stamps[0],
@@ -1006,7 +1057,7 @@ mod tests {
                     }
                     assert!(malformed.write(Vec::new()).is_err());
                 }
-                filtered.functions[1].confined_return.as_mut().expect("return").origin
+                filtered.functions[1].edit_joined().confined_return.as_mut().expect("return").origin
                     .fresh_except_escaped_to.as_mut().expect("escape").calls.swap(0, 1);
                 assert!(filtered.write(Vec::new()).is_err());
             }
@@ -1046,7 +1097,7 @@ mod tests {
             }
             for mutation in 0..=if linked { 6 } else { 27 } {
                 let mut altered = index.clone();
-                let evidence = &mut altered.functions[0].indirect_sites.as_mut().expect("sites")[0].evidence;
+                let evidence = &mut altered.functions[0].edit_joined().indirect_sites.as_mut().expect("sites")[0].evidence;
                 match (linked, mutation) {
                     (_, 0) => {}
                     (_, 1) => evidence.conditions.stack_frame = false,
@@ -1063,17 +1114,17 @@ mod tests {
                     (false, 7) => evidence.writers[0].count = None,
                     (false, 8) => evidence.writers[0].parameter = Some(1),
                     (false, 9) => evidence.scan_incomplete = true,
-                    (false, 10) => altered.functions[1].ops = 1,
+                    (false, 10) => altered.functions[1].edit_identity().ops = 1,
                     (false, 11) => {
-                        altered.functions[1].unmodeled = true;
-                        altered.functions[1].effects.host_observer = true;
-                        altered.functions[1].effects.arch_host_observer = true;
+                        altered.functions[1].edit_local().unmodeled = true;
+                        altered.functions[1].edit_machine().effects.host_observer = true;
+                        altered.functions[1].edit_machine().effects.arch_host_observer = true;
                     }
-                    (false, 12) => altered.functions[1].unmodeled_here = true,
+                    (false, 12) => altered.functions[1].edit_local().unmodeled_here = true,
                     (false, 13) => evidence.slot.as_mut().expect("slot").vptr = Some(24),
-                    (false, 14) => altered.functions[1].checked_uses.clear(),
-                    (false, 15) => altered.functions[1].publication_stores.clear(),
-                    (false, 16) => altered.functions[1].call_facts.direct[0].0 = 0,
+                    (false, 14) => altered.functions[1].edit_joined().checked_uses.clear(),
+                    (false, 15) => altered.functions[1].edit_joined().publication_stores.clear(),
+                    (false, 16) => altered.functions[1].edit_call_facts().direct[0].0 = 0,
                     (false, 24) => evidence.fresh.as_mut().expect("fresh").fresh_except_escaped_to = None,
                     (false, _) => {
                         let e = evidence.fresh.as_mut().expect("fresh").fresh_except_escaped_to.as_mut().expect("escape");
@@ -1128,7 +1179,14 @@ mod tests {
         let entry = Pc(0, 0x1000);
         let index = Index {
             header: Header { semantic_contract: contract, contracts: vec![] },
-            functions: vec![FunctionSummary { entry, name: "entry".into(), blocks: 1, transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() }],
+            functions: vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = entry;
+                fixture.edit_identity().name = "entry".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+                fixture
+            }],
             linked_dispatch: vec![crate::DispatchTable { base: 0x2000, bits: 64, big_endian: false,
                 targets: vec![Pc(0, 0x2110), Pc(0, 0x2100)] }],
             linked_dispatch_entries: vec![Pc(0, 0x2100), Pc(0, 0x2110)],
@@ -1155,7 +1213,7 @@ mod tests {
         contract.abi = arch_common::abi::O32.name.into();
         o32.linked_dispatch[0].bits = 32;
         o32.linked_dispatch[0].big_endian = true;
-        o32.functions[0].indirect_sites = Some(vec![crate::IndirectRecord {
+        o32.functions[0].edit_joined().indirect_sites = Some(vec![crate::IndirectRecord {
             block: Some(0), source: Some(entry), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
             completeness: crate::Completeness::Corroborated, location: None, targets: vec![Pc(0,0x2100)], reason: None,
             evidence: crate::IndirectEvidence { linked_table:Some(0x2000), slot:Some(crate::DispatchSlot { offset:4, vptr:Some(0) }),
@@ -1164,9 +1222,9 @@ mod tests {
         o32.validate(1)?;
         let linked = Pc(0, 0x2100);
         let mut collision = index.clone();
-        collision.functions[0].entry = linked;
+        collision.functions[0].edit_identity().entry = linked;
         for premise in [false, true] {
-            collision.functions[0].linked_library = premise;
+            collision.functions[0].edit_local().linked_library = premise;
             assert!(collision.validate(1).is_err_and(|e| e.contains("linked-library window")));
             write_snapshot(collision.clone(), digest(&archive), &mut File::create(&cache)?)?;
             assert!(WorkspaceSession::open_with_cache(&source,&cache).is_err_and(|e| e.contains("linked-library window")));
@@ -1182,8 +1240,8 @@ mod tests {
         write_snapshot(fabricated, digest(&archive), &mut File::create(&cache)?)?;
         assert!(WorkspaceSession::open_with_cache(&source,&cache).is_err());
         let mut outside = index.clone();
-        outside.functions[0].linked_library = true;
-        outside.functions[0].out_writes.push(crate::OutWrite { register: 1, return_min_bytes: None,
+        outside.functions[0].edit_local().linked_library = true;
+        outside.functions[0].edit_out_writes().push(crate::OutWrite { register: 1, return_min_bytes: None,
             offset: 0, bits: 64, big_endian: false, value: None, places: vec![], dispatch_table: Some(0x3000) });
         assert!(outside.validate(1).is_err());
         write_snapshot(outside, digest(&archive), &mut File::create(&cache)?)?;
@@ -1207,7 +1265,7 @@ mod tests {
                         writer: linked, store: linked, stack_frame: false, open_call_preservation: false };
                     evidence.linked_exports.push(crate::LinkedStamp { binding: entry, entry: linked, stamp });
                 } else { evidence.linked_table = Some(0x2000); }
-                forged.functions[0].indirect_sites = Some(vec![crate::IndirectRecord {
+                forged.functions[0].edit_joined().indirect_sites = Some(vec![crate::IndirectRecord {
                     block: Some(0), source: Some(entry), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
                     completeness: crate::Completeness::Corroborated, location: None, targets, reason: None, evidence,
                 }]);
@@ -1249,14 +1307,38 @@ mod tests {
         let writes = crate::GlobalFootprint { reads: vec![], writes: vec![crate::GlobalSpan::ExactRange {
             start: 0x5000, end: 0x5008 }] };
         index.functions = vec![
-            FunctionSummary { entry: reader, name: "reader".into(), blocks: 2, ops: 1, registry_checks: vec![check],
-                indirect_sites: Some(vec![site]), transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default() },
-            FunctionSummary { entry: target, name: "target".into(), blocks: 1, ..Default::default() },
-            FunctionSummary { entry: other, name: "other".into(), blocks: 1, ops: 2, direct_globals: writes.clone(),
-                transitive_globals: writes, accesses: vec![crate::Access { base: 0x5000, width: 64, address_bits: 64,
-                    write: true, source: Some(other), ..Default::default() }], ..Default::default() },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = reader;
+                fixture.edit_identity().name = "reader".into();
+                fixture.edit_identity().blocks = 2;
+                fixture.edit_identity().ops = 1;
+                fixture.edit_joined().registry_checks = vec![check];
+                fixture.edit_joined().indirect_sites = Some(vec![site]);
+                fixture.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = target;
+                fixture.edit_identity().name = "target".into();
+                fixture.edit_identity().blocks = 1;
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = other;
+                fixture.edit_identity().name = "other".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 2;
+                fixture.edit_joined().direct_globals = writes.clone();
+                fixture.edit_joined().transitive_globals = writes;
+                fixture.edit_local().accesses = vec![crate::Access { base: 0x5000, width: 64, address_bits: 64,
+                    write: true, source: Some(other), ..Default::default() }];
+                fixture
+            },
         ];
-        index.functions[0].registry_catalog = crate::ownership::catalog_digest(index.functions.iter()).map(Box::new);
+        index.functions[0].edit_joined().registry_catalog = crate::ownership::catalog_digest(index.functions.iter()).map(Box::new);
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
@@ -1265,12 +1347,12 @@ mod tests {
             let row = &mut altered.functions[2];
             match case {
                 0 => {}
-                1 => row.callback_stores.push(CallbackStore::Write { block: 0, instruction: 0, source: Some(other), field, target: other,
+                1 => row.edit_joined().callback_stores.push(CallbackStore::Write { block: 0, instruction: 0, source: Some(other), field, target: other,
                     parameter: None, conditions: Default::default() }),
-                2 => row.accesses[0].source = Some(Pc(0, 0x301)),
+                2 => row.edit_local().accesses[0].source = Some(Pc(0, 0x301)),
                 _ => {
-                    row.direct_globals.writes.insert(0, crate::GlobalSpan::ExactRange { start: 0x4000, end: 0x4008 });
-                    row.transitive_globals.clone_from(&row.direct_globals);
+                    row.edit_joined().direct_globals.writes.insert(0, crate::GlobalSpan::ExactRange { start: 0x4000, end: 0x4008 });
+                    row.edit_joined().transitive_globals = row.joined().direct_globals.clone();
                 }
             }
             row.validate_row(&index.header)?;
@@ -1304,13 +1386,13 @@ mod tests {
         let mut index = crate::tests::delegation_fixture();
         let span = crate::GlobalSpan::ExactRange { start: 10, end: 14 };
         for row in &mut index.functions {
-            row.direct_globals = Default::default();
-            row.transitive_globals = Default::default();
-            row.delegated_accesses.clear();
+            row.edit_joined().direct_globals = Default::default();
+            row.edit_joined().transitive_globals = Default::default();
+            row.edit_local().delegated_accesses.clear();
         }
-        index.functions[0].accesses = vec![crate::Access { base: 10, address_bits: 32, width: 32, ..Default::default() }];
-        index.functions[0].direct_globals = crate::GlobalFootprint { reads: vec![span], writes: vec![] };
-        index.functions[0].transitive_globals = index.functions[0].direct_globals.clone();
+        index.functions[0].edit_local().accesses = vec![crate::Access { base: 10, address_bits: 32, width: 32, ..Default::default() }];
+        index.functions[0].edit_joined().direct_globals = crate::GlobalFootprint { reads: vec![span], writes: vec![] };
+        index.functions[0].edit_joined().transitive_globals = index.functions[0].joined().direct_globals.clone();
         let mut archive = Vec::new();
         index.write(&mut archive)?;
         std::fs::write(&source, &archive)?;
@@ -1320,34 +1402,34 @@ mod tests {
             match case {
                 9..=11 => {
                     let load = ir_analysis::Pc(0, 0x104);
-                    row.accesses = vec![crate::Access { source: Some(load), stride: 4, bounds: Some((0, 2)),
-                        index_kind: Some(crate::AccessIndexKind::Value), local_guard_upper: Some(2), ..row.accesses[0].clone() }];
-                    row.indirect_sites = Some(vec![crate::IndirectRecord { source: Some(ir_analysis::Pc(0, 0x118)),
+                    row.edit_local().accesses = vec![crate::Access { source: Some(load), stride: 4, bounds: Some((0, 2)),
+                        index_kind: Some(crate::AccessIndexKind::Value), local_guard_upper: Some(2), ..row.local().accesses[0].clone() }];
+                    row.edit_joined().indirect_sites = Some(vec![crate::IndirectRecord { source: Some(ir_analysis::Pc(0, 0x118)),
                         block: None, kind: crate::SiteKind::IndirectJump, origin: crate::SiteOrigin::Table, location: Some(10),
                         completeness: crate::Completeness::Open, reason: None, targets: vec![], evidence: crate::IndirectEvidence {
                             load_source: Some(if case == 10 { ir_analysis::Pc(0, 0x108) } else { load }), ..Default::default()
                         } }]);
-                    if case == 11 { row.accesses.push(crate::Access { base: 20, ..row.accesses[0].clone() }); }
-                    row.direct_globals = crate::GlobalFootprint::unknown();
-                    row.transitive_globals = crate::GlobalFootprint::unknown();
+                    if case == 11 { let accesses = &mut row.edit_local().accesses; accesses.push(crate::Access { base: 20, ..accesses[0].clone() }); }
+                    row.edit_joined().direct_globals = crate::GlobalFootprint::unknown();
+                    row.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
                 }
                 8 => {
-                    let mut via = crate::tests::delegation_fixture().functions[0].delegated_accesses.remove(0);
+                    let mut via = crate::tests::delegation_fixture().functions[0].edit_local().delegated_accesses.remove(0);
                     via.access = crate::Access { source: via.access.source, stride: 4, bounds: Some((0, 2)),
-                        index_kind: Some(crate::AccessIndexKind::Value), local_guard_upper: Some(2), ..row.accesses[0].clone() };
-                    row.delegated_accesses.push(via);
-                    row.transitive_globals = crate::GlobalFootprint::unknown();
+                        index_kind: Some(crate::AccessIndexKind::Value), local_guard_upper: Some(2), ..row.local().accesses[0].clone() };
+                    row.edit_local().delegated_accesses.push(via);
+                    row.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
                 }
-                7 => row.accesses[0].write = true,
-                6 => row.direct_globals.reads.clear(),
-                5 => { row.direct_globals.reads.clear(); row.transitive_globals.reads.clear(); }
-                4 => row.unlisted.frame[1] = 1,
-                0 => row.transitive_globals.reads.clear(),
-                1 => row.effects.unknown_call = true,
-                2 => row.calls[0].kind = crate::EdgeKind::DirectExternal,
+                7 => row.edit_local().accesses[0].write = true,
+                6 => row.edit_joined().direct_globals.reads.clear(),
+                5 => { row.edit_joined().direct_globals.reads.clear(); row.edit_joined().transitive_globals.reads.clear(); }
+                4 => row.edit_local().unlisted.frame[1] = 1,
+                0 => row.edit_joined().transitive_globals.reads.clear(),
+                1 => row.edit_machine().effects.unknown_call = true,
+                2 => row.edit_joined().calls[0].kind = crate::EdgeKind::DirectExternal,
                 _ => {
-                    row.transitive_globals.reads = vec![crate::GlobalSpan::UnknownGlobal];
-                    row.transitive_globals.writes = vec![crate::GlobalSpan::UnknownGlobal];
+                    row.edit_joined().transitive_globals.reads = vec![crate::GlobalSpan::UnknownGlobal];
+                    row.edit_joined().transitive_globals.writes = vec![crate::GlobalSpan::UnknownGlobal];
                 }
             }
             let text = replace_first(&archive,&index,&altered)?;
@@ -1369,7 +1451,12 @@ mod tests {
         let cache = dir.path().join("cache");
         let index = Index {
             header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()), contracts: vec![] },
-            functions: vec![FunctionSummary { entry: ir_analysis::Pc(0, 0x1000), name: "entry".into(), ..Default::default() }],
+            functions: vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ir_analysis::Pc(0, 0x1000);
+                fixture.edit_identity().name = "entry".into();
+                fixture
+            }],
             ..Default::default()
         };
         let mut archive = Vec::new();
@@ -1381,11 +1468,11 @@ mod tests {
             let mut forged = index.clone();
             let row = &mut forged.functions[0];
             let entry = row.entry;
-            row.transitive_globals = crate::GlobalFootprint { reads: vec![crate::GlobalSpan::UnknownGlobal], writes: vec![crate::GlobalSpan::UnknownGlobal] };
+            row.edit_joined().transitive_globals = crate::GlobalFootprint { reads: vec![crate::GlobalSpan::UnknownGlobal], writes: vec![crate::GlobalSpan::UnknownGlobal] };
             let stamp = ir_analysis::codeptr::flow::Stamp { returned: true, register: 0, offset: 0, table: 0x2000,
                 writer: entry, store: entry, stack_frame: false, open_call_preservation: false };
-            row.blocks = 1;
-            row.indirect_sites = Some(vec![crate::IndirectRecord {
+            row.edit_identity().blocks = 1;
+            row.edit_joined().indirect_sites = Some(vec![crate::IndirectRecord {
                 block: Some(0), source: Some(entry), kind: crate::SiteKind::ComputedCall, origin: crate::SiteOrigin::TableRun,
                 completeness, location: None, targets: vec![entry], reason: None,
                 evidence: crate::IndirectEvidence {
@@ -1406,16 +1493,17 @@ mod tests {
             let mut altered = index.clone();
             let row = &mut altered.functions[0];
             if invalid_geometry {
-                row.blocks = 1;
-                row.ops = 1;
-                row.transitive_globals.reads.push(crate::GlobalSpan::UnknownGlobal);
-                row.delegated_accesses.push(crate::DelegatedAccess {
+                row.edit_identity().blocks = 1;
+                row.edit_identity().ops = 1;
+                row.edit_joined().transitive_globals.reads.push(crate::GlobalSpan::UnknownGlobal);
+                let entry = row.entry;
+                row.edit_local().delegated_accesses.push(crate::DelegatedAccess {
                     access: crate::Access { width: 8, address_bits: 64, ..Default::default() },
-                    block: 0, callee: row.entry, leaf: row.entry, leaf_site: (0, 0), leaf_source: None,
+                    block: 0, callee: entry, leaf: entry, leaf_site: (0, 0), leaf_source: None,
                     leaf_field: None, tail: Vec::new(),
                 });
             } else {
-                row.proved_receipt_here = true;
+                row.edit_joined().proved_receipt_here = true;
             }
             let text = replace_first(&archive,&index,&altered)?;
             std::fs::write(&source,&text)?;
@@ -1428,8 +1516,8 @@ mod tests {
                 // stats builder would reject this form before writing it.
                 let directory = usize::try_from(u64::from_le_bytes(bytes[12..20].try_into()?))?;
                 let body = &mut bytes[PREFIX_LEN as usize..directory];
-                let mut forged: FunctionSummary = serde_json::from_slice(body)?;
-                forged.delegated_accesses[0].access.address_bits = 65;
+                let mut forged: PublishedSummary = serde_json::from_slice(body)?;
+                forged.edit_local().delegated_accesses[0].access.address_bits = 65;
                 body.copy_from_slice(&serde_json::to_vec(&forged)?);
                 let body_digest = digest(body);
                 let row_digest = bytes.len() - body_digest.len(); // sole row's directory entry

@@ -7,7 +7,7 @@ use ir_core::{ast::{RegId, Term, Width}, provenance::{Address, Site}};
 
 use super::{Addr, list, regs};
 use crate::dossier::Input;
-use ir_index::{Access, CallEdge, FunctionSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED, display::{ObjectLabels, Offset, object_address}};
+use ir_index::{Access, CallEdge, PublishedSummary, Header, Index, ObjectName, VIA_CALL_TRUNCATED, display::{ObjectLabels, Offset, object_address}};
 use ir_analysis::{Pc, project::ObjectKind, stride::AddressArithmetic};
 
 type SiteTarget = (Pc, Pc, ir_index::SiteKind, Option<u32>, Pc);
@@ -15,7 +15,7 @@ type SiteTarget = (Pc, Pc, ir_index::SiteKind, Option<u32>, Pc);
 /// The report-only portion of a snapshot, matched to a live image and target identity.
 pub struct CalleeIndex {
     header: Header,
-    functions: Vec<FunctionSummary>,
+    functions: Vec<PublishedSummary>,
     objects: ObjectLabels<Vec<ObjectName>>,
     continuation_reads: BTreeMap<Pc, BTreeSet<u16>>,
     static_edges: BTreeSet<SiteTarget>,
@@ -40,10 +40,10 @@ impl CalleeIndex {
         Ok(Self::retain(header, functions, objects, &index.linked_dispatch))
     }
 
-    fn retain(header: Header, mut functions: Vec<FunctionSummary>, objects: Vec<ObjectName>, tables: &[ir_index::DispatchTable]) -> Self {
+    fn retain(header: Header, mut functions: Vec<PublishedSummary>, objects: Vec<ObjectName>, tables: &[ir_index::DispatchTable]) -> Self {
         functions.sort_unstable_by_key(|function| function.entry);
         let mut continuation_reads = BTreeMap::<_, BTreeSet<_>>::new();
-        for edge in functions.iter().flat_map(|function| &function.calls) {
+        for edge in functions.iter().flat_map(|function| &function.joined().calls) {
             if let Some(reads) = edge.reads.as_ref().filter(|reads| !reads.is_empty()) {
                 continuation_reads.entry(edge.target).or_default().extend(reads);
             }
@@ -52,9 +52,9 @@ impl CalleeIndex {
         let mut linked_edges = BTreeSet::new();
         for function in &mut functions {
             // Check before filtering local jump evidence out of the call index.
-            function.calls.sort_unstable_by(|a, b| a.source.cmp(&b.source).then_with(|| a.cmp(b)));
+            function.sort_calls_by_source();
             let mut by_source = BTreeMap::new();
-            for site in function.indirect_sites.iter().flatten() {
+            for site in function.joined().indirect_sites.iter().flatten() {
                 if let Some(source) = site.source {
                     by_source.entry(source).or_insert_with(Vec::new).push(site);
                 }
@@ -62,28 +62,23 @@ impl CalleeIndex {
             for (source, sites) in by_source {
                 for &site in &sites {
                     if site.evidence.conditions.linked_library {
-                        let start = function.calls.partition_point(|edge| edge.source < source);
-                        let calls = &function.calls[start..];
+                        let start = function.joined().calls.partition_point(|edge| edge.source < source);
+                        let calls = &function.joined().calls[start..];
                         let end = calls.partition_point(|edge| edge.source == source);
                         linked_edges.extend(ir_index::display::linked_targets(site, &calls[..end], tables)
                             .map(|target| (function.entry, source, site.kind, site.block, target)));
                     }
                     if site.evidence.derivation.is_some() { continue; }
                     for &target in &site.targets {
-                        let start = function.calls.partition_point(|e| (e.source, e.target) < (source, target));
-                        let edges = function.calls[start..].iter().take_while(|e| (e.source, e.target) == (source, target));
+                        let start = function.joined().calls.partition_point(|e| (e.source, e.target) < (source, target));
+                        let edges = function.joined().calls[start..].iter().take_while(|e| (e.source, e.target) == (source, target));
                         if site.statically_supports(target, edges, sites.iter().copied()) {
                             static_edges.insert((function.entry, source, site.kind, site.block, target));
                         }
                     }
                 }
             }
-            function.calls.retain(|edge| {
-                use ir_index::EdgeKind::*;
-                edge.kind.indirect_confidence().is_some() || matches!(edge.kind,
-                    Direct | DirectExternal | StaticCall | HumanCall | TraceCall | TraceProjectCall
-                    | HumanEntry | TraceEntry | TraceProjectEntry)
-            });
+            function.retain_call_targets();
         }
         Self { header, functions, objects: ObjectLabels::new(objects), continuation_reads, static_edges, linked_edges }
     }
@@ -127,12 +122,12 @@ impl CalleeIndex {
         self.continuation_reads.get(&target.into()).into_iter().flatten().copied()
     }
 
-    pub(crate) fn summary(&self, target: Address) -> Option<&FunctionSummary> {
+    pub(crate) fn summary(&self, target: Address) -> Option<&PublishedSummary> {
         self.functions.binary_search_by_key(&target.into(), |f| f.entry).ok().map(|n| &self.functions[n])
     }
 
     pub(crate) fn indirect_at(&self, owner: Address, source: Address) -> impl Iterator<Item = &CallEdge> {
-        let calls = self.summary(owner).filter(|row| row.indirect_sites.is_none());
+        let calls = self.summary(owner).filter(|row| row.joined().indirect_sites.is_none());
         Self::candidates_at(calls, source).filter(|edge| edge.kind.indirect_confidence().is_some())
     }
 
@@ -140,8 +135,8 @@ impl CalleeIndex {
         Self::candidates_at(self.summary(owner), source)
     }
 
-    fn candidates_at(row: Option<&FunctionSummary>, source: Address) -> impl Iterator<Item = &CallEdge> {
-        let calls = row.map_or(&[][..], |f| f.calls.as_slice());
+    fn candidates_at(row: Option<&PublishedSummary>, source: Address) -> impl Iterator<Item = &CallEdge> {
+        let calls = row.map_or(&[][..], |f| f.joined().calls.as_slice());
         let source = Pc::from(source);
         let start = calls.partition_point(|edge| edge.source < source);
         calls[start..].iter().take_while(move |edge| edge.source == source)
@@ -215,12 +210,12 @@ pub(crate) fn write_contracts(out: &mut impl Write, input: &Input<'_>, verbose: 
 /// fold or duplicate a terminator). Keep even unlocated sites as function notes.
 pub(super) fn write_sites(out: &mut impl Write, input: &Input<'_>, owner: Address) -> io::Result<()> {
     let summary = input.supplements.index.and_then(|index| index.summary(owner));
-    if summary.is_some_and(|summary| summary.effects.range_specialized) {
+    if summary.is_some_and(|summary| summary.machine().effects.range_specialized) {
         writeln!(out, "  Indexed range-specialized-effects (snapshot evidence only): {}", ir_index::RANGE_SPECIALIZED_SCOPE)?;
     }
     // Machine sites cannot describe a live replacement body.
     if input.discovery.is_declared(owner) { return Ok(()); }
-    let Some(sites) = summary.and_then(|summary| summary.indirect_sites.as_deref())
+    let Some(sites) = summary.and_then(|summary| summary.joined().indirect_sites.as_deref())
         .filter(|sites| !sites.is_empty()) else { return Ok(()); };
     let mut live = BTreeMap::<(Address, bool), BTreeSet<_>>::new();
     if let Some(provenance) = input.provenance.get(&owner) {
@@ -332,22 +327,22 @@ pub(crate) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
     let Some(summary) = summary else {
         return writeln!(out, ": not recorded; effects, register facts and caller-dead outputs unknown");
     };
-    if let Some(failure) = &summary.failure {
+    if let Some(failure) = summary.failure() {
         return writeln!(out, ": summary failed ({failure:?}); effects, register facts and caller-dead outputs unknown");
     }
     writeln!(out, " (snapshot evidence only):")?;
-    if summary.linked_library {
+    if summary.local().linked_library {
         write_linked_premise(out, index)?;
     }
-    let e = &summary.effects;
+    let e = &summary.machine().effects;
     let flags = [
-        (summary.local_unresolved, "local-unresolved"), (e.unresolved_indirect, "unresolved-indirect"),
+        (summary.machine().local_unresolved, "local-unresolved"), (e.unresolved_indirect, "unresolved-indirect"),
         (e.unknown_call, "unknown-call"), (e.unknown_read, "unknown-read"), (e.unknown_write, "unknown-write"),
         (e.device_read, "device-read"), (e.device_write, "device-write"), (e.barrier, "barrier"),
-        (e.trap, "trap"), (e.read_input, "read-input"), (summary.declared, "declared-contract"),
+        (e.trap, "trap"), (e.read_input, "read-input"), (summary.machine().declared, "declared-contract"),
         (e.range_specialized, "range-specialized-effects"),
-        (summary.proved_receipt, "proved-receipt"),
-        (summary.linked_library, "linked-library"),
+        (summary.local().proved_receipt, "proved-receipt"),
+        (summary.local().linked_library, "linked-library"),
     ];
     write!(out, "      recorded effect flags: [")?;
     list(out, flags.into_iter().filter_map(|(set, name)| set.then_some(name)), ", ", |out, name| write!(out, "{name}"))?;
@@ -356,49 +351,49 @@ pub(crate) fn write_target(out: &mut impl Write, input: &Input<'_>, target: Addr
         writeln!(out, "      {}", ir_index::RANGE_SPECIALIZED_SCOPE)?;
     }
     // Every fact of a marked row may rest on a body the project declares.
-    let premise = if summary.declared_here {
+    let premise = if summary.joined().declared_here {
         "the body the project declares for it (declared-contract; checked against nothing)"
-    } else if summary.declared {
+    } else if summary.machine().declared {
         "index ABI/memory and the function bodies the project declares below it (declared-contract)"
     } else {
         "index ABI/memory"
     };
-    let receipt = if summary.proved_receipt_here { " and its exact proved-receipt body" }
-        else if summary.proved_receipt { " and exact proved-receipt bodies below it" } else { "" };
+    let receipt = if summary.joined().proved_receipt_here { " and its exact proved-receipt body" }
+        else if summary.local().proved_receipt { " and exact proved-receipt bodies below it" } else { "" };
     write!(out, "      proved under {premise}{receipt} on normal returns: preserved=[")?;
-    regs(out, input, summary.preserved.iter().copied().map(RegId))?;
+    regs(out, input, summary.transfers().preserved.iter().copied().map(RegId))?;
     write!(out, "]; must-write before read=[")?;
-    regs(out, input, summary.must_write_regs.iter().copied().map(RegId))?;
+    regs(out, input, summary.transfers().must_write_regs.iter().copied().map(RegId))?;
     writeln!(out, "]")?;
-    let scope = match (summary.unknown_callers, summary.declared_callers) {
+    let scope = match (summary.joined().unknown_callers, summary.joined().declared_callers) {
         (true, false) => "open world; unknown callers possible; known callers only",
         (true, true) => "open world; unknown callers possible; known callers only, some resting on a declared body",
         (false, false) => "recorded callers only",
         (false, true) => "recorded callers only, some resting on a declared body",
     };
-    let receipt_scope = if summary.proved_receipt_callers { ", some resting on a proof receipt" } else { "" };
+    let receipt_scope = if summary.joined().proved_receipt_callers { ", some resting on a proof receipt" } else { "" };
     write!(out, "      caller-dead outputs ({scope}{receipt_scope}): ")?;
-    if summary.caller_dead.is_empty() {
+    if summary.joined().caller_dead.is_empty() {
         writeln!(out, "none proved (may be unknown)")?;
     } else {
         write!(out, "[")?;
-        regs(out, input, summary.caller_dead.iter().copied().map(RegId))?;
+        regs(out, input, summary.joined().caller_dead.iter().copied().map(RegId))?;
         writeln!(out, "]")?;
     }
-    write_accesses(out, input, &index.objects, &summary.accesses)?;
+    write_accesses(out, input, &index.objects, &summary.local().accesses)?;
     write_delegated(out, input, &index.objects, summary)
 }
 
 /// Pointer-cell fields accessed in callees on behalf of this function: never
 /// merged into its local accesses, and shown only when recorded or truncated.
-fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels<Vec<ObjectName>>, summary: &FunctionSummary) -> io::Result<()> {
-    let notes = || summary.diagnostics.iter().filter(|d| d.starts_with(VIA_CALL_TRUNCATED));
-    if summary.delegated_accesses.is_empty() && !summary.delegation_truncated {
+fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabels<Vec<ObjectName>>, summary: &PublishedSummary) -> io::Result<()> {
+    let notes = || summary.diagnostics().iter().filter(|d| summary.delegation_truncated() && d.starts_with(VIA_CALL_TRUNCATED));
+    if summary.local().delegated_accesses.is_empty() && !summary.delegation_truncated() {
         return Ok(());
     }
     let mut totals = [0; 2];
     let mut fields = BTreeMap::<_, ([usize; 2], BTreeSet<Pc>)>::new();
-    for delegated in &summary.delegated_accesses {
+    for delegated in &summary.local().delegated_accesses {
         let a = &delegated.access;
         let direction = usize::from(a.write);
         totals[direction] += 1;
@@ -407,8 +402,8 @@ fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabe
         counts[direction] += 1;
         callees.insert(delegated.callee);
     }
-    let declared = if summary.declared { " [declared-contract]" } else { "" };
-    let proved = if summary.proved_receipt { " [proved-receipt]" } else { "" };
+    let declared = if summary.machine().declared { " [declared-contract]" } else { "" };
+    let proved = if summary.local().proved_receipt { " [proved-receipt]" } else { "" };
     writeln!(out, "      delegated indexed accesses (via_call){declared}{proved}: callee sites, not local operations; through pointer cells R={} W={}",
         totals[0], totals[1])?;
     for ((cell, cell_width, address_bits, offset, width), ([read, write], callees)) in fields {
@@ -420,7 +415,7 @@ fn write_delegated(out: &mut impl Write, input: &Input<'_>, objects: &ObjectLabe
     for note in notes() {
         writeln!(out, "        {note}")?;
     }
-    if summary.delegation_truncated && notes().next().is_none() {
+    if summary.delegation_truncated() && notes().next().is_none() {
         writeln!(out, "        {VIA_CALL_TRUNCATED}")?;
     }
     Ok(())

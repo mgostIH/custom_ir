@@ -2,7 +2,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}, path::Path};
 
 use ir_analysis::Pc;
-use ir_index::{FunctionSummary, Index, WorkspaceSession, trace::{EdgeKind, Trace, Vptr}};
+use ir_index::{PublishedSummary, Index, WorkspaceSession, trace::{EdgeKind, Trace, Vptr}};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -148,7 +148,7 @@ struct Inventory {
 
 #[derive(Default)]
 struct Catalog<'a> {
-    entries: BTreeMap<Pc, &'a FunctionSummary>,
+    entries: BTreeMap<Pc, &'a PublishedSummary>,
     // Disjoint half-open synthetic windows, in address order rather than link order.
     windows: Vec<(u64, u64)>,
 }
@@ -294,14 +294,14 @@ fn writer_sites<'a>(index: &'a Index, functions: &Counts<Address>, remaining: &m
     let mut writers = BTreeMap::new();
     let observed = |Pc(context, pc)| functions.contains_key(&Address { pc, context: Some(context) });
     for reader in &index.functions {
-        let sites = reader.indirect_sites.as_deref().unwrap_or_default();
+        let sites = reader.joined().indirect_sites.as_deref().unwrap_or_default();
         charge(work, 1 + sites.len(), "join")?;
         let selected = observed(reader.entry);
         if selected {
-            charge(work, reader.calls.len() + reader.call_facts.direct.len() + reader.field_deps.len(), "join")?;
+            charge(work, reader.joined().calls.len() + reader.call_facts().direct.len() + reader.local().field_deps.len(), "join")?;
             let footprint = |g: &ir_index::GlobalFootprint| g.reads.len() + g.writes.len();
-            charge(remaining, reader.name.len().div_ceil(64) + reader.callback_stores.len() + reader.field_deps.len()
-                + footprint(&reader.direct_globals) + footprint(&reader.transitive_globals), "result")?;
+            charge(remaining, reader.name.len().div_ceil(64) + reader.joined().callback_stores.len() + reader.local().field_deps.len()
+                + footprint(&reader.joined().direct_globals) + footprint(&reader.joined().transitive_globals), "result")?;
         }
         for s in sites {
             let Some(accounting) = s.evidence.writer_accounting else { continue };
@@ -322,26 +322,26 @@ fn writer_sites<'a>(index: &'a Index, functions: &Counts<Address>, remaining: &m
 
 // A folded direct terminator and computed transfer name one block. PCs
 // supply fallback identities only when a canonical block was not published.
-fn call_counts(f: &FunctionSummary) -> (usize, usize) {
+fn call_counts(f: &PublishedSummary) -> (usize, usize) {
     let mut blocks = BTreeMap::<u32, Option<Pc>>::new();
     let mut pcs = BTreeSet::new();
     let mut anonymous = 0;
-    for &(block, _, source) in &f.call_facts.direct { blocks.insert(block, source); }
-    for s in f.indirect_sites.iter().flatten().filter(|s| s.kind != ir_index::SiteKind::IndirectJump) {
+    for &(block, _, source) in &f.call_facts().direct { blocks.insert(block, source); }
+    for s in f.joined().indirect_sites.iter().flatten().filter(|s| s.kind != ir_index::SiteKind::IndirectJump) {
         if let Some(b) = s.block {
             blocks.entry(b).and_modify(|pc| *pc = pc.or(s.source)).or_insert(s.source);
         } else if let Some(pc) = s.source { pcs.insert(pc); }
         else { anonymous += 1; }
     }
-    pcs.extend(f.calls.iter().filter(|e| direct(e.kind)).map(|e| e.source));
+    pcs.extend(f.joined().calls.iter().filter(|e| direct(e.kind)).map(|e| e.source));
     for &source in blocks.values().flatten() { pcs.remove(&source); }
     (anonymous + blocks.len() + pcs.len(), anonymous + blocks.values().filter(|p| p.is_none()).count())
 }
 
-fn static_facts(header: &ir_index::Header, f: &FunctionSummary, sites: &[WriterSite<'_>]) -> Value {
+fn static_facts(header: &ir_index::Header, f: &PublishedSummary, sites: &[WriterSite<'_>]) -> Value {
     let (calls, unsourced) = call_counts(f);
     let mut accounting = Vec::new();
-    for s in f.indirect_sites.iter().flatten() {
+    for s in f.joined().indirect_sites.iter().flatten() {
         if let Some(a) = s.evidence.writer_accounting {
             accounting.push(json!({"site":s.source,"accounting":a,"writers":s.evidence.writers,
                 "installation_witnesses_coalesced":s.evidence.installation_witnesses_coalesced,
@@ -349,10 +349,10 @@ fn static_facts(header: &ir_index::Header, f: &FunctionSummary, sites: &[WriterS
                 "scan_incomplete":s.evidence.scan_incomplete,"target_set_incomplete":s.evidence.target_set_incomplete}));
         }
     }
-    let mut facts = json!({"name":f.name,"callback_stores":f.callback_stores,"field_writers":sites,
-        "direct_globals":f.direct_globals,"transitive_globals":f.transitive_globals,
-        "field_deps_truncated":f.field_deps_truncated,"field_payload_incomplete":f.field_payload_incomplete,
-        "call_sites":calls,"unsourced_call_sites":unsourced,"indirect_sites":f.indirect_sites.as_ref().map(Vec::len)});
+    let mut facts = json!({"name":f.name,"callback_stores":f.joined().callback_stores,"field_writers":sites,
+        "direct_globals":f.joined().direct_globals,"transitive_globals":f.joined().transitive_globals,
+        "field_deps_truncated":f.local().field_deps_truncated,"field_payload_incomplete":f.local().field_payload_incomplete,
+        "call_sites":calls,"unsourced_call_sites":unsourced,"indirect_sites":f.joined().indirect_sites.as_ref().map(Vec::len)});
     facts["writer_accounting"] = Value::Array(accounting);
     facts["field_deps"] = Value::Array(f.field_effects(header).map(|d| json!(d)).collect());
     facts
@@ -528,19 +528,20 @@ fn static_fields_keep_pointee_geometry_and_parameter_word_arithmetic() {
     use ir_index::{Access, FieldDep, FieldRef, Mutation, ParamField};
     let header = ir_index::Header { semantic_contract:ir_index::SemanticContract::new(&"a".repeat(40),"mips",
         arch_common::abi::O32.name,Default::default()), ..Default::default() };
-    let f = FunctionSummary {
-        accesses:vec![Access { cell:true,cell_width:Some(32),address_bits:64,width:32,base:0x2000,stride:8,
-            bounds:Some((1,3)),site:Some((0,0)),..Default::default() }],
-        param_fields:vec![ParamField { site:(0,1),register:4,offset:0,width:32,write:true,source:None,
+    let f = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_local().accesses = vec![Access { cell:true,cell_width:Some(32),address_bits:64,width:32,base:0x2000,stride:8,
+            bounds:Some((1,3)),site:Some((0,0)),..Default::default() }];
+        fixture.edit_local().param_fields = vec![ParamField { site:(0,1),register:4,offset:0,width:32,write:true,source:None,
             guarded:false,guards:vec![],type_hint:None,arithmetic:AddressArithmetic::SignExtended {
-                word:ir_core::ast::Width::B32,outer_offset:0 } }],
-        field_deps:vec![FieldDep { read:Some(FieldRef::Global(0)),write:FieldRef::Parameter(0),effect:Mutation::Computed,amount:0 }],
-        ..Default::default()
+                word:ir_core::ast::Width::B32,outer_offset:0 } }];
+        fixture.edit_local().field_deps = vec![FieldDep { read:Some(FieldRef::Global(0)),write:FieldRef::Parameter(0),effect:Mutation::Computed,amount:0 }];
+        fixture
     };
     let d = &static_facts(&header,&f,&[])["field_deps"][0];
     assert_eq!(d["read"]["stride"],8);
     assert_eq!(d["read"]["bounds"],json!([1,3]));
-    assert_eq!(d["write"]["arithmetic"],json!(f.param_fields[0].arithmetic));
+    assert_eq!(d["write"]["arithmetic"],json!(f.local().param_fields[0].arithmetic));
     assert_ne!(d["write"]["arithmetic"], d["read"]["arithmetic"]);
 }
 
@@ -556,7 +557,12 @@ fn writer_fanout_is_charged_before_rendering() {
         origin:ir_index::SiteOrigin::Field, completeness:ir_index::Completeness::Corroborated, location:None,
         targets:vec![target],reason:None,evidence:ir_index::IndirectEvidence {
             writers:vec![writer;3],writer_accounting:Some(accounting),..Default::default() } };
-    let index = Index { functions:vec![FunctionSummary { entry:Pc(0,1),indirect_sites:Some(vec![site]),..Default::default() }],
+    let index = Index { functions:vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = Pc(0,1);
+        fixture.edit_joined().indirect_sites = Some(vec![site]);
+        fixture
+    }],
         ..Default::default() };
     let functions = BTreeMap::from([(Address { pc:target.1,context:Some(0) },1)]);
     for (mut result, mut work, cause) in [(2,5,"result"),(3,4,"join")] {

@@ -111,7 +111,7 @@ fn projection(out: &mut impl Write, arch: MachineTarget, p: &Projection) -> io::
 
 enum Owner<'a> {
     Unknown,
-    Single(&'a ir_index::FunctionSummary),
+    Single(&'a ir_index::PublishedSummary),
     Ambiguous,
 }
 
@@ -381,7 +381,7 @@ pub(super) fn divergence(run: &DivergeRun, elf: &Executable, out: &mut impl Writ
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ir_index::{FunctionSummary, Index, IndirectRecord, Pc, SiteKind, SiteOrigin};
+    use ir_index::{PublishedSummary, Index, IndirectRecord, Pc, SiteKind, SiteOrigin};
 
     #[test]
     fn report_fields_escape_controls_without_changing_printable_text() {
@@ -402,11 +402,12 @@ mod tests {
             targets: vec![],
             evidence: Default::default(),
         };
-        let row = |entry, name: &str| FunctionSummary {
-            name: name.into(),
-            entry: Pc(0, entry),
-            indirect_sites: Some(vec![site.clone()]),
-            ..Default::default()
+        let row = |entry, name: &str| {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().name = name.into();
+            fixture.edit_identity().entry = Pc(0, entry);
+            fixture.edit_joined().indirect_sites = Some(vec![site.clone()]);
+            fixture
         };
         let mut index = Index {
             functions: vec![row(1, ""), row(2, "one\n\u{1b}[0m"), row(3, "two")],

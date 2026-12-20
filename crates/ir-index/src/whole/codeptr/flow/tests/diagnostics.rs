@@ -2,9 +2,9 @@ use super::*;
 use crate::whole::{BuildOptions, build_exporting};
 use ir_analysis::discover::{Discovery, Limits};
 
-fn frontier(item: CatalogEntry, block: BlockId, capped: bool) -> Result<(FlowLoss, Vec<String>), String> {
+fn frontier(item: JoinedEntry, block: BlockId, capped: bool) -> Result<(FlowLoss, Vec<String>), String> {
     let image = ReadOnlyImage::new(&[])?;
-    let owner = Address::from(item.wire.entry);
+    let owner = Address::from(item.analysis.entry);
     let mut reader = collected();
     reader.sources.insert(block, owner.into());
     reader.facts.sites.push(IndirectSite { forwarded: false, block, transfer: Some(Transfer::Context(owner.context)),
@@ -90,17 +90,17 @@ fn collection_and_admission_limits_survive_site_encoding() -> Result<(), String>
     f.blocks[0].insts.resize(1 << 15, write);
     f.blocks[0].insts.push(read);
     for (body, reason) in [(&large, BudgetKind::BlocksLimit), (&f, BudgetKind::SliceFuel)] {
-        let mut item = CatalogEntry::new(at(1), String::new());
+        let mut item = JoinedEntry::fixture(at(1), String::new());
         item.set_flow(flow::collect(body, abi, FrameContract::AbiPrivateLocals, &Provenance::new(), &|_, _| None));
         let (loss, _) = frontier(item, BlockId(0), false)?;
         assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(reason)));
     }
-    let (loss, _) = frontier(CatalogEntry::new(at(1), String::new()), BlockId(0), true)?;
+    let (loss, _) = frontier(JoinedEntry::fixture(at(1), String::new()), BlockId(0), true)?;
     assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(BudgetKind::JoinWork)));
     let narrow = Abi { pointer_width: Width::B16, ..*abi };
     for (body, abi, reason) in [(Some(&reentered), abi, Blocker::Reentered), (Some(&f), &narrow, Blocker::UnsupportedWidth),
         (None, abi, Blocker::NoBody)] {
-        let mut item = CatalogEntry::new(at(1), String::new());
+        let mut item = JoinedEntry::fixture(at(1), String::new());
         if let Some(body) = body { item.set_flow(flow::collect(body, abi, FrameContract::AbiPrivateLocals, &Provenance::new(), &|_, _| None)); }
         let (loss, _) = frontier(item, BlockId(0), false)?;
         assert_eq!((loss.blocker, loss.budget), (reason, None));
@@ -339,7 +339,11 @@ fn guarded_jump_factory_notes_use_the_published_block() -> Result<(), String> {
     resolve(&catalog, &items, &mut joined, abi, &image, None, None, &|_| Default::default(), transport);
     let site = &joined.records[&owner][0];
     assert_eq!((site.block, site.completeness), (Some(1), Completeness::Open));
-    let f = FunctionSummary { diagnostics: joined.leaf_relays.remove(&owner).expect("notes"), ..Default::default() };
+    let f = {
+        let mut fixture = PublishedSummary::fixture();
+        *fixture.edit_diagnostics() = joined.leaf_relays.remove(&owner).expect("notes");
+        fixture
+    };
     let notes = f.site_rejections(site);
     assert!(notes.iter().any(|d| d.contains("fresh escape")), "{notes:?}");
     Ok(())
@@ -481,17 +485,17 @@ fn all_rejections_are_byte_identical_on_cold_parallel_and_reused_sccs() -> Resul
         let header = crate::Header { semantic_contract, ..Default::default() };
         let index = crate::Index { functions, header, reuse: Some(table), ..Default::default() };
         let row = |pc| index.functions.iter().find(|f| f.entry == at(pc).into()).expect("entry");
-        let has = |pc, text: &str| row(pc).diagnostics.iter().any(|d| d.contains(text));
+        let has = |pc, text: &str| row(pc).diagnostics().iter().any(|d| d.contains(text));
         assert!(has(0x1000,"return-reject pointer_store_before_load seed=pointer_store"));
         assert!(has(0x1100,"return-reject wrong_exit_sp") && !has(0x1100,"seed=pointer_store"));
-        assert!(has(0x2000,"stack-reject bb0 exposed"), "{:?}", row(0x2000).diagnostics);
+        assert!(has(0x2000,"stack-reject bb0 exposed"), "{:?}", row(0x2000).diagnostics());
         let budget = row(0x3000);
-        let site = &budget.indirect_sites.as_ref().expect("budget inventory")[0];
-        let loss = FlowLoss::for_site(site, &budget.flow_losses).expect("budget loss");
+        let site = &budget.joined().indirect_sites.as_ref().expect("budget inventory")[0];
+        let loss = FlowLoss::for_site(site, &budget.joined().flow_losses).expect("budget loss");
         assert_eq!((loss.blocker, loss.budget), (Blocker::BudgetExhausted, Some(BudgetKind::OperandDepth)));
-        assert!(has(0x4000,"factory-reject bb1 fresh escape"), "{:?}", row(0x4000).diagnostics);
+        assert!(has(0x4000,"factory-reject bb1 fresh escape"), "{:?}", row(0x4000).diagnostics());
         let consumer = row(0x4000);
-        let unrelated = consumer.indirect_sites.iter().flatten().find(|r| r.block == Some(2)).expect("unrelated dispatch");
+        let unrelated = consumer.joined().indirect_sites.iter().flatten().find(|r| r.block == Some(2)).expect("unrelated dispatch");
         assert_eq!(unrelated.completeness, Completeness::Open);
         assert!(!consumer.site_rejections(unrelated).iter().any(|d| d.starts_with("factory-reject ")));
         let mut bytes = Vec::new();

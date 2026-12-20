@@ -104,9 +104,9 @@ pub(super) fn check_boot_code(
         }
         for row in &index.report_snapshot()?.functions {
             pending.push(row.entry.into());
-            pending.extend(row.calls.iter().map(|edge| Address::from(edge.target)));
+            pending.extend(row.joined().calls.iter().map(|edge| Address::from(edge.target)));
             pending.extend(
-                row.indirect_sites.iter().flatten().flat_map(|site| site.targets.iter().copied().map(Address::from)),
+                row.joined().indirect_sites.iter().flatten().flat_map(|site| site.targets.iter().copied().map(Address::from)),
             );
         }
     }

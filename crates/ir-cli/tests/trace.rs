@@ -2,7 +2,7 @@ use ir_index::IndirectReason;
 use std::{fs, path::{Path, PathBuf}};
 
 use ir_analysis::Pc;
-use ir_index::{Completeness, FunctionSummary, Header, Index, IndirectRecord, SiteKind, SiteOrigin};
+use ir_index::{Completeness, PublishedSummary, Header, Index, IndirectRecord, SiteKind, SiteOrigin};
 use serde_json::{Value, json};
 
 #[path = "support/eval_elf.rs"]
@@ -74,16 +74,26 @@ fn trace_audit_classifies_each_edge_and_returns_discrepancies() {
     let mut archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "x86", "sysv",
         ir_index::ImagePlacement::Elf64 { mode: ir_index::ElfPlacement::PositionIndependent, load_base: 0x5000,
             relro: ir_index::RelroModel::NotAssumed, pltgot: ir_index::PltGotModel::BoundPltMutableResolverSlots }),
-        contracts: vec!["test image at base 0x5000: mapped".into()] }, functions: vec![FunctionSummary {
-            transitive_globals: ir_index::GlobalFootprint::unknown(),
-            name: "owner".into(), entry: Pc(0, 0x5000), indirect_sites: Some(sites),
-            blocks:3,ops:4,receiver_stores:vec![installation],receiver_scopes,
-            calls: [(2,31),(13,30)].map(|(src,dst)| ir_index::CallEdge { source:Pc(0,0x5000+src),target:Pc(0,0x5000+dst),
-                kind:ir_index::EdgeKind::IndirectField,reads:None,location:None,args:vec![] }).into(), ..Default::default()
-        }, FunctionSummary {
-            name: "other_owner".into(), entry: Pc(0, 0x5010),
-            transitive_globals: ir_index::GlobalFootprint::unknown(),
-            indirect_sites: Some(vec![site(1, Exhaustive, None, &[40])]), ..Default::default()
+        contracts: vec!["test image at base 0x5000: mapped".into()] }, functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture.edit_identity().name = "owner".into();
+            fixture.edit_identity().entry = Pc(0, 0x5000);
+            fixture.edit_joined().indirect_sites = Some(sites);
+            fixture.edit_identity().blocks = 3;
+            fixture.edit_identity().ops = 4;
+            fixture.edit_joined().receiver_stores = vec![installation];
+            fixture.edit_joined().receiver_scopes = receiver_scopes;
+            fixture.edit_joined().calls = [(2,31),(13,30)].map(|(src,dst)| ir_index::CallEdge { source:Pc(0,0x5000+src),target:Pc(0,0x5000+dst),
+                kind:ir_index::EdgeKind::IndirectField,reads:None,location:None,args:vec![] }).into();
+            fixture
+        }, {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().name = "other_owner".into();
+            fixture.edit_identity().entry = Pc(0, 0x5010);
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture.edit_joined().indirect_sites = Some(vec![site(1, Exhaustive, None, &[40])]);
+            fixture
         }], ..Default::default() };
     let write = |archive: &Index| archive.write(fs::File::create(&index).expect("index")).expect("write index");
     write(&archive);
@@ -153,9 +163,9 @@ fn split_elf_relocated_arguments_do_not_disagree_with_static_placeholders() {
     let archive = Index::read(fs::read(&index).expect("index").as_slice()).expect("read");
     let row = |pc| archive.functions.iter().find(|f| f.entry == Pc(0,pc)).expect("caller");
     let direct = row(0x401000);
-    assert_eq!(direct.calls[0].target, Pc(0,fixture::DECRYPT));
-    assert!(direct.calls[0].args.is_empty() && direct.calls[0].reads.is_none());
-    assert!(row(0x401180).call_facts.computed.is_empty());
+    assert_eq!(direct.joined().calls[0].target, Pc(0,fixture::DECRYPT));
+    assert!(direct.joined().calls[0].args.is_empty() && direct.joined().calls[0].reads.is_none());
+    assert!(row(0x401180).call_facts().computed.is_empty());
     fs::write(&trace, json!({"trace_version":2,"image_sha1":archive.header.semantic_contract.sha1,"module_base":0,
         "records":[
             {"kind":"call_sample","owner_rva":0x401000,"site_rva":0x401007,"callee_rva":fixture::DECRYPT,"regs":{"rsi":0x77abcd}},
@@ -177,8 +187,8 @@ fn split_elf_folded_computed_calls_do_not_exclude_runtime_aliases() {
     fixture::build_index(path(&elf), path(&index));
     let archive = Index::read(fs::read(&index).expect("index").as_slice()).expect("read");
     let row = archive.functions.iter().find(|f| f.entry == Pc(0,0x401150)).expect("caller");
-    assert!(row.static_only_reads());
-    let site = row.indirect_sites.iter().flatten().find(|s| s.source == Some(Pc(0,0x40116c))).expect("call rax");
+    assert!(row.authority().is_restricted());
+    let site = row.joined().indirect_sites.iter().flatten().find(|s| s.source == Some(Pc(0,0x40116c))).expect("call rax");
     assert_eq!(site.targets, [Pc(0,fixture::DECRYPT)]);
     assert_eq!(site.evidence.derivation, Some(ir_index::TargetDerivation::FoldedCall));
     assert_eq!(site.completeness, Completeness::Corroborated);
@@ -207,17 +217,30 @@ fn folded_candidate_and_direct_call_sharing_a_pc_are_ambiguous() {
     fixture::build_index(path(&elf), path(&index));
     let archive = Index::read(fs::read(&index).expect("index").as_slice()).expect("read");
     let caller = archive.functions.into_iter().find(|f| f.entry == Pc(0,0x401150)).expect("caller");
-    assert!(caller.static_only_reads());
+    assert!(caller.authority().is_restricted());
     let edge = |target, kind| CallEdge { source:Pc(0,0x40116c), target:Pc(0,target), kind,
         reads:None, location:None, args:vec![] };
     // Failed analysis leaves only legacy edges. A second owner of this PC
     // has just the direct call and is distinguishable by a witnessed root.
-    let failed = FunctionSummary { name:caller.name, entry:caller.entry, diagnostics:caller.diagnostics,
-        failure:Some("canonical function exceeds block limit".into()),
-        direct_globals:GlobalFootprint::unknown(), transitive_globals:GlobalFootprint::unknown(),
-        calls:vec![edge(fixture::DECRYPT,EdgeKind::StaticCall), edge(0x401180,EdgeKind::Direct)], ..Default::default() };
-    let other = FunctionSummary { name:"other".into(), entry:Pc(0,0x401000), transitive_globals:GlobalFootprint::unknown(),
-        calls:vec![edge(0x401180,EdgeKind::Direct)], ..Default::default() };
+    let failed = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().name = caller.name.clone();
+        fixture.edit_identity().entry = caller.entry;
+        *fixture.edit_diagnostics() = caller.diagnostics().to_vec();
+        fixture.edit_joined().direct_globals = GlobalFootprint::unknown();
+        fixture.edit_joined().transitive_globals = GlobalFootprint::unknown();
+        fixture.edit_joined().calls = vec![edge(fixture::DECRYPT,EdgeKind::StaticCall), edge(0x401180,EdgeKind::Direct)];
+        fixture.fixture_failure("canonical function exceeds block limit".into());
+        fixture
+    };
+    let other = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().name = "other".into();
+        fixture.edit_identity().entry = Pc(0,0x401000);
+        fixture.edit_joined().transitive_globals = GlobalFootprint::unknown();
+        fixture.edit_joined().calls = vec![edge(0x401180,EdgeKind::Direct)];
+        fixture
+    };
     let snapshot = Index { header:archive.header, functions:vec![other,failed], ..Default::default() };
     snapshot.write(fs::File::create(&index).expect("index")).expect("archive");
     let sample = |owner, target| json!({"kind":"call_sample","owner_rva":owner,"site_rva":0x40116c,
@@ -283,12 +306,26 @@ fn contextless_returns_are_candidates_and_local_layouts_cannot_satisfy_linked_id
             conditions:ir_index::CodePtrConditions { linked_library:true,..Default::default() }, ..Default::default()
         },..open.clone() };
     Index { header:Header { semantic_contract:contract,..Default::default() },
-        functions:vec![FunctionSummary { entry:Pc(0,0x1000), name:"owner".into(), blocks:2, ops:2,
-            transitive_globals: ir_index::GlobalFootprint::unknown(),
-            indirect_sites:Some(vec![open,dispatch]),..Default::default() },
-            FunctionSummary { entry:Pc(0,0x1100), name:"target".into(), blocks:1, ops:1,
-                returns:vec![ir_index::RegisterFact { register:0,bits:32,unsigned:(42,42),signed:(42,42),known_zero:0,known_one:0 }],
-                method_slots:vec![(0x3000,0)],..Default::default() }],
+        functions:vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0,0x1000);
+            fixture.edit_identity().name = "owner".into();
+            fixture.edit_identity().blocks = 2;
+            fixture.edit_identity().ops = 2;
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture.edit_joined().indirect_sites = Some(vec![open,dispatch]);
+            fixture
+        },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0,0x1100);
+                fixture.edit_identity().name = "target".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 1;
+                fixture.edit_transfers().returns = vec![ir_index::RegisterFact { register:0,bits:32,unsigned:(42,42),signed:(42,42),known_zero:0,known_one:0 }];
+                fixture.edit_joined().method_slots = vec![(0x3000,0)];
+                fixture
+            }],
         linked_dispatch:vec![ir_index::DispatchTable { base:0x2000,bits:32,big_endian:false,targets:vec![linked] }],
         linked_dispatch_entries:vec![linked],..Default::default()
     }.write(fs::File::create(&index).expect("index")).expect("archive");
@@ -344,9 +381,16 @@ fn audit_comparison_budget_rejects_large_cross_products() {
         location:None, reason:None, targets:vec![], evidence:Default::default() }).collect();
     Index { header: Header { semantic_contract:ir_index::SemanticContract::new(&sha,"gba",arch_common::abi::AAPCS.name,
         ir_index::ImagePlacement::Cartridge { load_base:0x1000 }), ..Default::default() },
-        functions:vec![FunctionSummary { name:"owner".into(), entry:Pc(0,0x1000), blocks:256, ops:512,
-            transitive_globals: ir_index::GlobalFootprint::unknown(),
-            indirect_sites:Some(sites), ..Default::default() }], ..Default::default() }
+        functions:vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().name = "owner".into();
+            fixture.edit_identity().entry = Pc(0,0x1000);
+            fixture.edit_identity().blocks = 256;
+            fixture.edit_identity().ops = 512;
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture.edit_joined().indirect_sites = Some(sites);
+            fixture
+        }], ..Default::default() }
         .write(fs::File::create(&index).expect("index")).expect("write");
     let header = json!({"trace_version":2,"image_sha1":sha,"module_base":4096});
     let sample = json!({"kind":"call_sample","site_rva":0,"callee_rva":16,"regs":{"r0":1}});

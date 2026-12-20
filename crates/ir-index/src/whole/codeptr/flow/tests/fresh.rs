@@ -119,7 +119,7 @@ fn virtual_init_and_buffer_publication_require_intact_fresh_slots() -> Result<()
             regions: &[crate::GlobalRegion { start: 0x5000, end: 0x6000 }],
             method: &|t, s| (known && t == 0x4000 && s == 16).then_some(at(2)),
             buffer: &|p| p.cell == 0x5000 && p.writer == at(10).into(),
-            preservation: &|a, p| (a == at(4) || a == at(5)).then(|| FunctionSummary::default()
+            preservation: &|a, p| (a == at(4) || a == at(5)).then(|| PublishedSummary::fixture()
                 .preservation(p, &[], FrameContract::AbiPrivateLocals)).flatten(),
         };
         let verified = analyze(at(10), &function(&program)?, &caller, abi, FrameContract::AbiPrivateLocals,
@@ -455,14 +455,14 @@ fn retry_uses_untouched_saved_lanes_on_cold_and_replayed_components() -> Result<
         assert_eq!(profile.reused_sccs, 5);
         assert_eq!(profile.reanalyzed_sccs, 0);
         let wrapper = cold.iter().find(|row| row.entry == at(2).into()).expect("retry wrapper");
-        assert_eq!(wrapper.diagnostics.iter().any(|d| d.starts_with("factory-reject ")), clobber, "{:?}", wrapper.diagnostics);
+        assert_eq!(wrapper.diagnostics().iter().any(|d| d.starts_with("factory-reject ")), clobber, "{:?}", wrapper.diagnostics());
         let row = cold.iter().find(|row| row.entry == at(10).into()).expect("caller");
-        let site = &row.indirect_sites.as_ref().expect("inventory")[0];
+        let site = &row.joined().indirect_sites.as_ref().expect("inventory")[0];
         assert_eq!(site.evidence.fresh.is_some(), !clobber, "{site:?}");
         if !clobber {
             assert_eq!(site.targets, [at(20).into()]);
             assert!(site.evidence.conditions.open_call_preservation);
-            assert_eq!(row.fresh_stores[0].table, 0x4000);
+            assert_eq!(row.joined().fresh_stores[0].table, 0x4000);
         }
     }
     Ok(())
@@ -507,14 +507,14 @@ fn demanded_export_distinguishes_no_seed_from_an_observing_callee() -> Result<()
     let exports = BTreeSet::from([owner]);
     for (seeded, reason) in [(true, "load_host_observer"), (true, "helper_load_work"), (false, "no_seed")] {
         let mut factory = local_abi(owner, &program, abi)?;
-        factory.wire.declared = seeded;
+        factory.analysis.edit_machine().declared = seeded;
         factory.direct.extend([(BlockId(0), at(1)), (BlockId(1), at(2))]);
         let mut helper = local_abi(at(2), "ret", abi)?;
         if reason == "helper_load_work" {
             helper.size.items = MAX_IMAGE_WORK + 1;
         } else {
-            helper.wire.effects.host_observer = true;
-            helper.wire.effects.unknown_call = true;
+            helper.analysis.edit_machine().effects.host_observer = true;
+            helper.analysis.edit_machine().effects.unknown_call = true;
         }
         let mut catalog = [factory, helper];
         let indices = BTreeMap::from([(owner, 0), (at(2), 1)]);
@@ -526,7 +526,7 @@ fn demanded_export_distinguishes_no_seed_from_an_observing_callee() -> Result<()
         let mut transport = Transport::default();
         transport.certify(options, abi, &joined, &items, &catalog, &[vec![1],vec![0]], &indices, |a| (a == owner).then(|| body.clone()));
         transport.facts.record_checks(&mut catalog, &indices);
-        let notes = &catalog[0].wire.diagnostics;
+        let notes = catalog[0].analysis.diagnostics();
         let line = notes.iter().find(|line| line.starts_with("factory-reject fresh ")).expect("rejected export");
         assert!(line.contains(reason), "{line}");
         if seeded { assert!(line.contains("callee=0x2") && line.contains("bb1"), "{line}"); }
@@ -554,7 +554,7 @@ fn earlier_escape_and_returned_generation_have_independent_rejections() -> Resul
     let options = crate::whole::BuildOptions { exports: Some(&exports), declared: Some(&declared),
         declared_allocators: Some(&allocators), frame_contract: FrameContract::AbiPrivateLocals, ..Default::default() };
     let mut factory = local_abi(owner, &program, abi)?;
-    factory.wire.declared = true;
+    factory.analysis.edit_machine().declared = true;
     factory.direct.extend([(BlockId(0), at(1)), (BlockId(1), at(1))]);
     let mut catalog = [factory];
     let indices = BTreeMap::from([(owner, 0)]);
@@ -567,7 +567,7 @@ fn earlier_escape_and_returned_generation_have_independent_rejections() -> Resul
     assert!(reasons[&(owner, BlockId(0))].contains("fresh escape"), "{reasons:?}");
     assert!(reasons[&(owner, BlockId(1))].contains("fresh no_stamp owner=0xa bb1"), "{reasons:?}");
     transport.facts.record_checks(&mut catalog, &indices);
-    let notes = &catalog[0].wire.diagnostics;
+    let notes = catalog[0].analysis.diagnostics();
     assert!(notes.iter().any(|d| d.starts_with("factory-reject fresh escape")));
     assert!(notes.iter().any(|d| d.starts_with("factory-reject fresh no_stamp")));
     Ok(())
@@ -726,7 +726,7 @@ fn raw_nullable_phi_dispatch_reaches_resolution_without_a_receiver_slice() -> Re
             format!("{ALLOCATE}\n{STAMP}\n{RELOADED_DISPATCH}")
         } else { text };
         let mut caller = local(owner, &text, &image)?;
-        caller.wire.declared = true;
+        caller.analysis.edit_machine().declared = true;
         caller.direct.push((BlockId(0), at(1)));
         let block = BlockId(if spill { 1 } else { 5 });
         if spill {
@@ -749,7 +749,7 @@ fn raw_nullable_phi_dispatch_reaches_resolution_without_a_receiver_slice() -> Re
         let options = crate::whole::BuildOptions { declared: Some(&declared), declared_allocators: Some(&allocators),
             frame_contract: FrameContract::AbiPrivateLocals, ..Default::default() };
         let mut unused = local(at(30), &format!("{ALLOCATE}\n{STAMP}\nret"), &image)?;
-        unused.wire.declared = true;
+        unused.analysis.edit_machine().declared = true;
         let catalog = [caller, unused];
         let mut transport = Transport::default();
         let body = parse(&format!("fn @local() -> () {{ entry: {text} }}"))?;

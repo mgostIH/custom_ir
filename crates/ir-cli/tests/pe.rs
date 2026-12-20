@@ -151,7 +151,7 @@ fn guard_dispatch_is_a_loader_premise_not_a_direct_transfer() -> Result<(), Box<
             setup[6..10].copy_from_slice(&(CFG_SLOT_RVA-ENTRY_RVA-10).to_le_bytes());
             let index = transfer_index(&dir,bytes.clone(),&setup,CFG_SLOT_RVA,true)?;
             let row = index.functions.iter().find(|f| f.name == "entry_probe").expect("entry");
-            let loss = row.flow_losses.iter().find(|l| l.source.is_some_and(|p| p.1 == row.entry.1+10)).expect("R9 call");
+            let loss = row.joined().flow_losses.iter().find(|l| l.source.is_some_and(|p| p.1 == row.entry.1+10)).expect("R9 call");
             assert_eq!(loss.receiver.as_deref(),Some("entry:r1"),"{loss:?}");
             assert_ne!(loss.coordinate,Some(IMAGE_BASE+u64::from(CFG_SLOT_RVA)));
         }
@@ -164,7 +164,7 @@ fn guard_dispatch_is_a_loader_premise_not_a_direct_transfer() -> Result<(), Box<
                 };
                 let index = transfer_index(&dir,bytes.clone(),&setup,CFG_SLOT_RVA,tail)?;
                 let row = index.functions.iter().find(|f| f.name == "entry_probe").expect("entry");
-                let site = row.indirect_sites.iter().flatten().find(|s| s.source.is_some_and(|p|
+                let site = row.joined().indirect_sites.iter().flatten().find(|s| s.source.is_some_and(|p|
                     p.1 == IMAGE_BASE+u64::from(ENTRY_RVA)+setup.len() as u64)).expect("guard transfer");
                 assert_eq!(site.kind,if tail { SiteKind::IndirectJump } else { SiteKind::ComputedCall });
                 assert_eq!(index.header.contracts.iter().any(|c| c.contains("CFG dispatch slot 0x140002000")),valid);
@@ -183,7 +183,7 @@ fn guard_dispatch_is_a_loader_premise_not_a_direct_transfer() -> Result<(), Box<
                 } else {
                     assert_eq!(site.completeness,Completeness::Open,"{site:?}");
                     if valid {
-                        let loss = row.flow_losses.iter().find(|l| l.source == site.source).expect("register frontier");
+                        let loss = row.joined().flow_losses.iter().find(|l| l.source == site.source).expect("register frontier");
                         assert_eq!(loss.receiver.as_deref(),Some("entry:r1"),"{loss:?}");
                         assert_ne!(loss.coordinate,Some(IMAGE_BASE+u64::from(CFG_SLOT_RVA)));
                     } else { assert_eq!(site.location,Some(IMAGE_BASE+u64::from(CFG_SLOT_RVA))); }
@@ -213,7 +213,7 @@ fn mutable_callback_initializer_requires_an_exact_eager_import_thunk() -> Result
         for (tail,setup) in [(false,&[][..]),(true,&[]),(false,&[0x4c,0x89,0x04,0xd1])] {
             let index = transfer_index(&dir,bytes.clone(),setup,RELOCATED_POINTER_RVA,tail)?;
             let row = index.functions.iter().find(|f| f.name == "entry_probe").expect("entry");
-            let site = row.indirect_sites.iter().flatten().find(|s|
+            let site = row.joined().indirect_sites.iter().flatten().find(|s|
                 s.source == Some(ir_analysis::Pc(0,row.entry.1+setup.len() as u64))).expect("callback");
             if word != 0 && opcode == 0x25 && slot == ORDINAL_IAT_RVA {
                 let binding = index.objects.iter().find(|o| o.name == "fixture-b.dll!#17").expect("binding");
@@ -221,7 +221,7 @@ fn mutable_callback_initializer_requires_an_exact_eager_import_thunk() -> Result
                 assert_eq!(site.completeness,Completeness::Corroborated);
                 assert!(site.evidence.conditions.initial_data_section);
                 assert!(site.evidence.writer_accounting.is_none());
-                assert!(row.calls.iter().any(|c| c.target.1 == binding.base && c.kind == EdgeKind::IndirectInitialData));
+                assert!(row.joined().calls.iter().any(|c| c.target.1 == binding.base && c.kind == EdgeKind::IndirectInitialData));
             } else {
                 assert_eq!(site.completeness,Completeness::Open,"{site:?}");
                 assert!(site.targets.is_empty());
@@ -271,15 +271,15 @@ fn pe_indexes_direct_and_thunk_iat_calls_and_callee_free_argument_writes() -> Re
     assert_eq!(index.header.semantic_contract.abi, "win64");
     let entry = index.functions.iter().find(|row| row.name == "entry_probe").expect("named entry row");
     assert_eq!(entry.entry.1, IMAGE_BASE + u64::from(ENTRY_RVA));
-    assert!(entry.failure.is_none(), "{entry:?}");
-    assert_eq!(entry.calls.len(), 2, "{entry:?}");
+    assert!(entry.failure().is_none(), "{entry:?}");
+    assert_eq!(entry.joined().calls.len(), 2, "{entry:?}");
     let query = custom_ir(&["query", first, "--callees", "entry_probe"]);
     let targets = [("fixture-a.dll!Acquire", 8), ("fixture-b.dll!#17", 14)].map(|(name, offset)| {
         let label = index.objects.iter().find(|label| label.name == name).expect("import label");
         assert_eq!(label.size, 0);
         assert!(label.base >= IMAGE_BASE + u64::from(RELOC_RVA) + 0x1000);
         assert!(!index.functions.iter().any(|row| row.entry.1 == label.base));
-        let edge = entry.calls.iter().find(|edge| edge.source.1 == entry.entry.1 + offset).expect("call at the instruction PC");
+        let edge = entry.joined().calls.iter().find(|edge| edge.source.1 == entry.entry.1 + offset).expect("call at the instruction PC");
         assert_eq!(edge.kind, EdgeKind::DirectExternal);
         assert_eq!(edge.target.1, label.base);
         assert!(query.contains(&format!("direct external (proved target, unavailable body) -> {name}@")), "{query}");
@@ -297,12 +297,12 @@ fn pe_indexes_direct_and_thunk_iat_calls_and_callee_free_argument_writes() -> Re
     // writes to the first Win64 argument and returns without any callee.
     let writer = index.functions.iter().find(|row| row.entry.1 == IMAGE_BASE + u64::from(PRIMARY_RVA))
         .expect("ordinal export row");
-    assert!(writer.failure.is_none() && !writer.effects.unknown_call, "{writer:?}");
-    assert!(!writer.calls.iter().any(|edge| matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal)));
+    assert!(writer.failure().is_none() && !writer.machine().effects.unknown_call, "{writer:?}");
+    assert!(!writer.joined().calls.iter().any(|edge| matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal)));
     assert!(!index.functions.iter().any(|row| row.entry.1 == IMAGE_BASE + u64::from(FRAGMENT_RVA)));
-    assert_eq!(writer.unlisted.entry, [0, 1], "{writer:?}");
+    assert_eq!(writer.local().unlisted.entry, [0, 1], "{writer:?}");
     let rcx = arch_common::abi::WIN64.args[0].0;
-    let field = writer.out_writes.iter().find(|field| (field.register, field.offset, field.bits) == (rcx, 8, 8))
+    let field = writer.out_writes().iter().find(|field| (field.register, field.offset, field.bits) == (rcx, 8, 8))
         .expect("byte write through the first Win64 argument");
     let value = field.value.as_ref().expect("known field payload");
     assert_eq!(value.unsigned, (42, 42));
@@ -342,13 +342,13 @@ fn pe_declared_imports_model_effects_and_stop_noreturn_continuations() -> Result
     let caller = |index: &Index| {
         index.functions.iter().find(|row| row.entry.1 == entry).expect("caller row").clone()
     };
-    let touches_data = |row: &ir_index::FunctionSummary| {
-        row.accesses.iter().any(|access| access.base == data && access.write)
+    let touches_data = |row: &ir_index::PublishedSummary| {
+        row.local().accesses.iter().any(|access| access.base == data && access.write)
     };
     let baseline = index(&[]);
     let row = caller(&baseline);
-    assert!(row.failure.is_none() && !row.declared, "{row:?}");
-    assert!(row.effects.unknown_call && row.effects.unknown_read && row.effects.unknown_write, "{row:?}");
+    assert!(row.failure().is_none() && !row.machine().declared, "{row:?}");
+    assert!(row.machine().effects.unknown_call && row.machine().effects.unknown_read && row.machine().effects.unknown_write, "{row:?}");
     let import = baseline.objects.iter().find(|obj| obj.name == "fixture.dll!Acquire").expect("import label");
     assert_eq!(import.size, 0);
 
@@ -367,10 +367,10 @@ fn pe_declared_imports_model_effects_and_stop_noreturn_continuations() -> Result
         }).to_string())?;
         let declared = index(&["--project", path_arg(&project)]);
         let row = caller(&declared);
-        assert!(row.failure.is_none() && row.declared && !row.declared_here, "{row:?}");
-        assert!(!row.effects.unknown_call && !row.effects.unknown_read && !row.effects.unknown_write, "{row:?}");
+        assert!(row.failure().is_none() && row.machine().declared && !row.joined().declared_here, "{row:?}");
+        assert!(!row.machine().effects.unknown_call && !row.machine().effects.unknown_read && !row.machine().effects.unknown_write, "{row:?}");
         assert_eq!(touches_data(&row), !noreturn, "{row:?}");
-        assert!(declared.functions.iter().any(|callee| callee.entry.1 == import.base && callee.declared_here));
+        assert!(declared.functions.iter().any(|callee| callee.entry.1 == import.base && callee.joined().declared_here));
     }
     let query = custom_ir(&["query", path_arg(&file), "--function", &format!("{entry:#x}")]);
     assert!(query.contains("declared-contract"), "{query}");
@@ -583,28 +583,28 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     for jobs in ["4", "8", "12"] { assert_eq!(bytes, run(jobs)?, "index j1 != j{jobs}"); }
     let index = Index::read(bytes.as_slice())?;
     let row = |rva| index.functions.iter().find(|f| f.entry.1 == va(rva));
-    assert!(row(OTHER).expect("structural leaf").direct_globals.reads.contains(&ir_index::GlobalSpan::UnknownGlobal));
+    assert!(row(OTHER).expect("structural leaf").joined().direct_globals.reads.contains(&ir_index::GlobalSpan::UnknownGlobal));
     for (rva, extent) in [(ZERO, 3), (GETTER, 4), (TAIL, 5), (OTHER, 8)] {
         let leaf = row(rva).expect("recovered independent leaf row");
-        assert!(leaf.failure.is_none() && !leaf.unmodeled, "{leaf:?}");
-        assert!(leaf.diagnostics.iter().any(|d| d.starts_with("pe-leaf-vtable:") && d.ends_with(&format!("body-end={:#x}", va(rva + extent)))));
+        assert!(leaf.failure().is_none() && !leaf.local().unmodeled, "{leaf:?}");
+        assert!(leaf.diagnostics().iter().any(|d| d.starts_with("pe-leaf-vtable:") && d.ends_with(&format!("body-end={:#x}", va(rva + extent)))));
     }
     for rva in [UNSTORED, DATA, MID, BAD, STACK, NONVOLATILE, BEYOND_BAD, CALLBACK] {
         assert!(row(rva).is_none(), "must not admit {rva:#x}");
     }
     for (owner, target, slot) in [(MEMBERS[0], ZERO, 24), (MEMBERS[1], GETTER, 32), (MEMBERS[2], TAIL, 40), (LOCAL, ZERO, 24), (HELPER, ZERO, 24)] {
         let caller = row(owner).expect("pdata caller");
-        assert!(!caller.diagnostics.iter().any(|d| d.starts_with("pe-leaf-vtable:")));
-        let dispatch = caller.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("dispatch site");
+        assert!(!caller.diagnostics().iter().any(|d| d.starts_with("pe-leaf-vtable:")));
+        let dispatch = caller.joined().indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("dispatch site");
         assert_eq!(dispatch.completeness, Completeness::Corroborated, "{dispatch:?}");
         assert_eq!(dispatch.targets.iter().map(|pc| pc.1).collect::<Vec<_>>(), [va(target)]);
         assert_eq!(dispatch.evidence.writers[0].base, va(main + slot));
     }
-    assert!(row(HELPER).expect("direct helper").diagnostics.iter().any(|d| d.starts_with("pe-vtable-receiver-forward:")
+    assert!(row(HELPER).expect("direct helper").diagnostics().iter().any(|d| d.starts_with("pe-vtable-receiver-forward:")
         && d.ends_with(&format!("member={:#x} call={:#x}", va(FORWARDER), va(FORWARDER + 4)))));
-    assert!(row(INTERIOR_EXPORT).is_some_and(|r| r.failure.is_none()), "interior catalog export missing");
+    assert!(row(INTERIOR_EXPORT).is_some_and(|r| r.failure().is_none()), "interior catalog export missing");
     let ambiguous = row(MEMBERS[3]).expect("shared caller");
-    let site = ambiguous.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("dispatch site");
+    let site = ambiguous.joined().indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("dispatch site");
     // Both validated tables contain this method. Their distinct targets are
     // positive witnesses, not a closed receiver family.
     assert_eq!(site.completeness, Completeness::Corroborated, "{site:?}");
@@ -623,7 +623,7 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     // also replaces its incoming vptr: OTHER must not leak through either.
     for rva in [MERGED, MUTATING_HELPER] {
         let owner = row(rva).expect("catalog dispatch");
-        let slot = owner.indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("indirect slot");
+        let slot = owner.joined().indirect_sites.iter().flatten().find(|s| s.evidence.slot.is_some()).expect("indirect slot");
         assert_eq!(slot.completeness, Completeness::Corroborated, "{slot:?}");
         assert_eq!(slot.targets.iter().map(|pc| pc.1).collect::<Vec<_>>(), [va(ZERO)]);
     }
@@ -634,7 +634,7 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     let catalog = Index::read(fs::read(catalog)?.as_slice())?;
     for limited in &catalog.functions {
         if let Some(full) = index.functions.iter().find(|f| f.entry == limited.entry) {
-            assert_eq!(limited.method_slots,full.method_slots,"admission changed at {}",limited.entry);
+            assert_eq!(limited.joined().method_slots,full.joined().method_slots,"admission changed at {}",limited.entry);
         }
     }
     let project = scratch.0.join("restricted");
@@ -646,13 +646,13 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     let restricted = scratch.0.join("restricted.index");
     custom_ir(&["pe",path_arg(&exe),"--project",path_arg(&project),"--index-all","--index-out",path_arg(&restricted)]);
     let restricted = Index::read(fs::read(restricted)?.as_slice())?;
-    assert!(restricted.functions.iter().all(|f| f.method_slots.is_empty()));
+    assert!(restricted.functions.iter().all(|f| f.joined().method_slots.is_empty()));
     let callee = catalog.functions.iter().find(|f| f.entry.1 == va(OTHER_MEMBER)).expect("catalog callee");
-    assert!(callee.caller_dead.contains(&0), "{callee:?}");
-    assert!(callee.caller_ranges.as_ref().is_some_and(|r| r.sites == 1 && r.registers.iter().any(|f| f.unsigned == (7,7))));
+    assert!(callee.joined().caller_dead.contains(&0), "{callee:?}");
+    assert!(callee.joined().caller_ranges.as_ref().is_some_and(|r| r.sites == 1 && r.registers.iter().any(|f| f.unsigned == (7,7))));
     let merged = row(OTHER_MEMBER).expect("merged callee");
-    assert!(merged.caller_dead.is_empty() && merged.caller_arguments_incomplete);
-    assert!(merged.caller_arguments.iter().any(|a| a.sites == 2 && a.constants == [7] && a.value.is_none()));
+    assert!(merged.joined().caller_dead.is_empty() && merged.joined().caller_arguments_incomplete);
+    assert!(merged.joined().caller_arguments.iter().any(|a| a.sites == 2 && a.constants == [7] && a.value.is_none()));
     let cold = scratch.0.join("cold.index");
     let warm = scratch.0.join("warm.index");
     custom_ir(&["pe", path_arg(&exe), "--index-all", "--index-reusable", "--index-out", path_arg(&cold)]);
@@ -673,7 +673,7 @@ fn stripped_win64_vtables_require_stores_leaf_bodies_and_matching_receivers() ->
     let catalog_sccs = catalog_profile["run"]["reanalyzed_sccs"].as_u64().expect("catalog SCCs");
     let leaves = index.functions.len() - catalog.functions.len();
     assert_eq!(run["reanalyzed_sccs"], catalog_sccs + leaves as u64);
-    let failed = index.functions.iter().filter(|row| row.failure.is_some()).count();
+    let failed = index.functions.iter().filter(|row| row.failure().is_some()).count();
     assert_eq!(run["analyzed_functions"], index.functions.len() - failed);
     assert_eq!(run["failed_functions"], failed);
     assert_eq!(run["functions"].as_array().expect("profile rows").len(), index.functions.len());
@@ -764,8 +764,8 @@ fn v19_pe_names_references_previews_and_paired_calls_survive_parallel_and_reuse(
     let raw = format!("{DLL}!{MANGLED}");
     let read = Index::read(bytes.as_slice())?;
     let row = read.functions.iter().find(|row| row.name == "constructor").expect("constructor row");
-    assert!(row.accesses.iter().any(|access| access.base.wrapping_add_signed(access.offset) == va(DATA + 0x60)));
-    let distinct: Vec<_> = row.data_refs.iter().filter(|reference| reference.addr == va(DATA + 0x60))
+    assert!(row.local().accesses.iter().any(|access| access.base.wrapping_add_signed(access.offset) == va(DATA + 0x60)));
+    let distinct: Vec<_> = row.local().data_refs.iter().filter(|reference| reference.addr == va(DATA + 0x60))
         .map(|reference| reference.source.map(|pc| pc.1)).collect();
     assert!(!distinct.is_empty() && !distinct.contains(&Some(va(ENTRY_RVA + 40))), "{distinct:x?}");
     for index in [&serial, &linked] {

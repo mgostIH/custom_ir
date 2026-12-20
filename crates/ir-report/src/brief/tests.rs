@@ -262,7 +262,7 @@ fn clean_preserves_carry_observable_at_a_callers_continuation() -> TestResult {
 
 #[test]
 fn clean_does_not_prune_using_snapshot_only_overwrite_evidence() -> TestResult {
-    use ir_index::{FunctionSummary, Header, Index};
+    use ir_index::{PublishedSummary, Header, Index};
 
     let target = at(0x24);
     let mut discovery = Discovery::default();
@@ -277,8 +277,13 @@ fn clean_does_not_prune_using_snapshot_only_overwrite_evidence() -> TestResult {
     let snapshot = Index {
         header: Header { semantic_contract: ir_index::SemanticContract::new(digest, "gba", "aapcs", Default::default()),
             contracts: vec!["caller-readonly [0x8000100,0x8000104)".into()] },
-        functions: vec![FunctionSummary { entry: target.into(), name: "External".into(), must_write_regs: vec![19],
-            ..Default::default() }],
+        functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = target.into();
+            fixture.edit_identity().name = "External".into();
+            fixture.edit_transfers().must_write_regs = vec![19];
+            fixture
+        }],
         ..Default::default()
     };
     let mut wire = Vec::new();
@@ -302,7 +307,7 @@ fn clean_does_not_prune_using_snapshot_only_overwrite_evidence() -> TestResult {
 
 #[test]
 fn incomplete_indexed_parameters_remain_open_and_linked_callee_facts_state_their_premise() -> TestResult {
-    use ir_index::{FunctionSummary, Header, Index, whole::LINKED_LIBRARY_CONTRACT};
+    use ir_index::{PublishedSummary, Header, Index, whole::LINKED_LIBRARY_CONTRACT};
     use crate::pseudo::{PseudoOptions, render_pseudo_to_string};
     let target = at(0x24);
     let mut discovery = Discovery::default();
@@ -318,8 +323,15 @@ fn incomplete_indexed_parameters_remain_open_and_linked_callee_facts_state_their
         let snapshot = Index {
             header: Header { semantic_contract: ir_index::SemanticContract::new(digest, "gba", "aapcs", Default::default()),
                 contracts: linked.then(|| LINKED_LIBRARY_CONTRACT.into()).into_iter().collect() },
-            functions: vec![FunctionSummary { entry: target.into(), name: "External".into(), linked_library: linked,
-                unmodeled, failure: failure.clone(), ..Default::default() }],
+            functions: vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = target.into();
+                fixture.edit_identity().name = "External".into();
+                fixture.edit_local().linked_library = linked;
+                fixture.edit_local().unmodeled = unmodeled;
+                if let Some(error) = failure.clone() { fixture.fixture_failure(error); }
+                fixture
+            }],
             ..Default::default()
         };
         let index = CalleeIndex::from_snapshot(&snapshot, digest, "gba", "aapcs")?;

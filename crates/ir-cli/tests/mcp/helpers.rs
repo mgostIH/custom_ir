@@ -6,7 +6,7 @@ use std::{
 };
 
 use ir_analysis::Pc;
-use ir_index::{FunctionSummary, Header, Index};
+use ir_index::{PublishedSummary, Header, Index};
 use serde_json::{Value, json};
 
 use super::eval_elf;
@@ -136,8 +136,12 @@ pub(super) fn symbol_index(path: &Path, image: char, names: &[&str]) -> Header {
             semantic_contract: ir_index::SemanticContract::new(&image.to_string().repeat(40), "x86", "sysv", Default::default()),
             contracts: vec!["test index contract".into()],
         },
-        functions: names.iter().enumerate().map(|(i, name)| FunctionSummary {
-            entry: Pc(0, 0x1000 * (i as u64 + 1)), name: (*name).into(), blocks: 1, ..Default::default()
+        functions: names.iter().enumerate().map(|(i, name)| {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000 * (i as u64 + 1));
+            fixture.edit_identity().name = (*name).into();
+            fixture.edit_identity().blocks = 1;
+            fixture
         }).collect(),
         ..Default::default()
     };

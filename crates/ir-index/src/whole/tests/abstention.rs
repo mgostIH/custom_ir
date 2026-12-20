@@ -4,7 +4,7 @@ use crate::{Completeness, FieldRef, Mutation};
 use ir_core::ast::BlockId;
 
 fn analyze_ir(roots: &[Address], bodies: &[(Address, &str, usize)], image: &[(u64, &[u8])])
-    -> Result<Vec<FunctionSummary>, String> {
+    -> Result<Vec<PublishedSummary>, String> {
     let entries = roots.iter().map(|&pc| (pc, format!("f{}", pc.pc))).collect();
     let limits = Limits { max_functions: 8, max_indirect_targets: 2, ..Default::default() };
     let options = BuildOptions { all_image_roots: Some(true), ..Default::default() };
@@ -47,7 +47,7 @@ fn guarded_rom_dispatch_cannot_close_over_a_missing_word() -> Result<(), String>
             {}
             done: ret }}", ordered(hit, "miss: ret", reverse));
         let rows = analyze_ir(&[GETTER, CALLER, BIG], &[(GETTER,&body,4),(CALLER,leaf,4),(BIG,leaf,4)], &image)?;
-        let [site] = rows[0].indirect_sites.as_deref().expect("site inventory") else { panic!("expected one dispatch") };
+        let [site] = rows[0].joined().indirect_sites.as_deref().expect("site inventory") else { panic!("expected one dispatch") };
         if limit == 2 {
             assert_eq!(site.completeness, Completeness::Exhaustive, "{body}: {site:?}");
             assert_eq!(site.targets, [CALLER.into(), BIG.into()]);
@@ -70,10 +70,10 @@ fn foreign_local_entrance_opens_otherwise_closed_caller_lane() -> Result<(), Str
     ] {
         let rows = analyze_ir(&[before, CALLER], &[(before,text,len),(GETTER,getter,4),(CALLER,call,4)], &[])?;
         let row = rows.iter().find(|r| r.entry == GETTER.into()).expect("helper");
-        let evidence = row.caller_ranges.as_ref().expect("direct caller");
+        let evidence = row.joined().caller_ranges.as_ref().expect("direct caller");
         assert_eq!(evidence.registers[0].unsigned, (3,3));
         assert_eq!(evidence.callers_closed, len == 4, "{row:?}");
-        assert_eq!(row.unknown_callers, len != 4);
+        assert_eq!(row.joined().unknown_callers, len != 4);
     }
     Ok(())
 }
@@ -100,13 +100,13 @@ fn payload_joins_preserve_both_sources_and_modular_risk() -> Result<(), String> 
                 ret }}", ordered(left,right,reverse));
             let rows = analyze_ir(&[GETTER], &[(GETTER,&body,4)], &[])?;
             let row = &rows[0];
-            assert!(!row.field_deps_truncated && !row.field_payload_incomplete);
+            assert!(!row.local().field_deps_truncated && !row.local().field_payload_incomplete);
             let addr = |reference| {
                 let FieldRef::Global(i) = reference else { panic!("unexpected parameter dependency") };
-                let access = &row.accesses[i as usize];
+                let access = &row.local().accesses[i as usize];
                 access.base.wrapping_add_signed(access.offset)
             };
-            let deps: BTreeSet<_> = row.field_deps.iter().map(|d|
+            let deps: BTreeSet<_> = row.local().field_deps.iter().map(|d|
                 (addr(d.write), addr(d.read.expect("payload")), d.effect, d.effect.may_wrap())).collect();
             assert_eq!(deps, BTreeSet::from([(8200,8192,effect,expr == "%next"),
                 (8201,8192,Mutation::AffineInc,true), (8202,8192,Mutation::Computed,true),

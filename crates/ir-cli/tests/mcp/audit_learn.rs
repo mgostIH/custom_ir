@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 
 use ir_analysis::Pc;
-use ir_index::{FunctionSummary, Index};
+use ir_index::{PublishedSummary, Index};
 use serde_json::{Value, json};
 
 use super::eval_elf;
@@ -122,10 +122,15 @@ fn arithmetic_prefilter_and_failed_lifts_are_independently_bounded() {
     fs::write(elf, eval_elf::image()).expect("image");
     eval_elf::build_index(elf, file);
     let mut index = Index::read(fs::read(file).expect("index").as_slice()).expect("header");
-    index.functions = (0..12).map(|i| FunctionSummary {
-        entry: Pc(0, 0x1000 + i), name: format!("candidate{i}"), blocks: 1,
-        local_unresolved: i < 2, direct_globals: ir_index::GlobalFootprint::unknown(),
-        transitive_globals: ir_index::GlobalFootprint::unknown(), ..Default::default()
+    index.functions = (0..12).map(|i| {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = Pc(0, 0x1000 + i);
+        fixture.edit_identity().name = format!("candidate{i}");
+        fixture.edit_identity().blocks = 1;
+        fixture.edit_machine().local_unresolved = i < 2;
+        fixture.edit_joined().direct_globals = ir_index::GlobalFootprint::unknown();
+        fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+        fixture
     }).collect();
     index.write(File::create(file).expect("file")).expect("rows");
     let mut mcp = Client::start(&["--index", file, "--elf", elf]);
@@ -175,10 +180,10 @@ fn static_x86_coverage_distinguishes_control_flushes_data_escapes_and_loader_gap
     let helper = |pc| snapshot.functions.iter().find(|f| f.entry.1 == pc).expect("discovered helper");
     let direct = helper(0x401040);
     let escaped = helper(0x401080);
-    assert_eq!(direct.entry_coverage,Some(ir_index::EntryCoverage::Internal),"{:?}",snapshot.functions);
-    assert!(direct.caller_ranges.as_ref().is_some_and(|r| r.callers_closed));
-    assert_eq!(escaped.entry_coverage,Some(ir_index::EntryCoverage::AddressTaken));
-    assert!(escaped.caller_ranges.as_ref().is_some_and(|r| !r.callers_closed));
+    assert_eq!(direct.joined().entry_coverage,Some(ir_index::EntryCoverage::Internal),"{:?}",snapshot.functions);
+    assert!(direct.joined().caller_ranges.as_ref().is_some_and(|r| r.callers_closed));
+    assert_eq!(escaped.joined().entry_coverage,Some(ir_index::EntryCoverage::AddressTaken));
+    assert!(escaped.joined().caller_ranges.as_ref().is_some_and(|r| !r.callers_closed));
 
     // A second direct call lands just before the helper. Its local
     // fallthrough enters the helper with a different value in EDI.
@@ -187,9 +192,9 @@ fn static_x86_coverage_distinguishes_control_flushes_data_escapes_and_loader_gap
     overlap[0x103b..0x1040].copy_from_slice(&[0xbf,11,0,0,0]);
     let overlapping = build(&overlap);
     let helper = overlapping.functions.iter().find(|f| f.entry.1 == 0x401040).expect("direct helper");
-    assert_eq!(helper.entry_coverage,Some(ir_index::EntryCoverage::AddressTaken));
-    assert!(helper.caller_ranges.as_ref().is_some_and(|r| !r.callers_closed));
-    assert!(helper.unknown_callers);
+    assert_eq!(helper.joined().entry_coverage,Some(ir_index::EntryCoverage::AddressTaken));
+    assert!(helper.joined().caller_ranges.as_ref().is_some_and(|r| !r.callers_closed));
+    assert!(helper.joined().unknown_callers);
     // Additional relocation sections (REL/RELA) and non-code callbacks
     // leave the loader inventory open even for an ET_EXEC without PT_DYNAMIC.
     for kind in [4u32,9,14,15,16] {
@@ -200,11 +205,11 @@ fn static_x86_coverage_distinguishes_control_flushes_data_escapes_and_loader_gap
         bytes[section+16..section+24].copy_from_slice(&0x402000u64.to_le_bytes());
         bytes[section+24..section+32].copy_from_slice(&0x2000u64.to_le_bytes());
         bytes[section+32..section+40].copy_from_slice(&8u64.to_le_bytes());
-        assert!(build(&bytes).functions.iter().all(|f| f.entry_coverage.is_none()),"section {kind}");
+        assert!(build(&bytes).functions.iter().all(|f| f.joined().entry_coverage.is_none()),"section {kind}");
     }
     image[40..48].fill(0);
     image[60..64].fill(0);
-    assert!(build(&image).functions.iter().all(|f| f.entry_coverage.is_none()));
+    assert!(build(&image).functions.iter().all(|f| f.joined().entry_coverage.is_none()));
 }
 
 #[test]
@@ -217,7 +222,7 @@ fn numeric_consumers_withhold_static_only_import_bytes_and_mismatched_code_scope
         fs::write(elf,image).expect("image");
         eval_elf::build_index(elf,index);
         let mut snapshot = Index::read(fs::read(index).expect("archive").as_slice()).expect("index");
-        assert!(snapshot.functions.iter().any(|f| f.name == "decrypt" && f.caller_ranges.is_some()));
+        assert!(snapshot.functions.iter().any(|f| f.name == "decrypt" && f.joined().caller_ranges.is_some()));
         if !synthetic {
             snapshot.header.semantic_contract.admission.code_sha256 = Some([7;32]);
             snapshot.write(File::create(index).expect("rewrite")).expect("altered code admission");

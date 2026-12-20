@@ -115,8 +115,8 @@ fn live_image_rejects_abstract_named_contexts_and_accepts_unaligned_data() {
     fs::write(rom, boot_payload(&[0x03e0_0008, 0x2402_0007])).expect("ROM");
     cli_output(&["n64", rom, "--index-all", "--index-out", index]);
     let mut archive = Index::read(fs::read(index).expect("index").as_slice()).expect("snapshot");
-    archive.functions[0].entry.0 = 1;
-    archive.functions[0].name = "other_context".into();
+    archive.functions[0].edit_identity().entry.0 = 1;
+    archive.functions[0].edit_identity().name = "other_context".into();
     archive.write(File::create(index).expect("index")).expect("archive");
     let result = eval_elf::invoke(&["why", "--n64", rom, "--index", index, "--function", "other_context", "--bounds", "return:$v0"]);
     assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains("invalid instruction context"), "{result:?}");
@@ -147,7 +147,7 @@ fn image_previews_cannot_reinterpret_an_archived_raw_address() {
     assert_eq!(canonical["initial-image-bytes"]["hex"], "22112211", "{canonical}");
     assert_eq!(preview("0x80004208")["initial-image-bytes"], canonical["initial-image-bytes"]);
     let mut archive = Index::read(fs::read(index).expect("index").as_slice()).expect("snapshot");
-    archive.functions[0].data_refs.push(ir_index::DataRef { addr: 0x8000_4208, source: None });
+    archive.functions[0].edit_local().data_refs.push(ir_index::DataRef { addr: 0x8000_4208, source: None });
     archive.write(File::create(index).expect("index")).expect("archive");
     let raw = preview("0x80004208");
     assert!(raw.get("initial-image-bytes").is_none(), "{raw}");

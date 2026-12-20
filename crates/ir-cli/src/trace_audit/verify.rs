@@ -31,8 +31,8 @@ fn frontier(index: &Index, loss: &FlowLoss) -> Option<Pc> {
     if loss.instruction.is_some() { return None; }
     let block = loss.at_block?;
     let function = index.functions.iter().find(|f| f.entry == loss.owner)?;
-    function.call_facts.direct.iter().find(|(b,_,_)| *b == block).and_then(|r| r.2)
-        .or_else(|| function.indirect_sites.iter().flatten().find(|s| s.block == Some(block))?.source)
+    function.call_facts().direct.iter().find(|(b,_,_)| *b == block).and_then(|r| r.2)
+        .or_else(|| function.joined().indirect_sites.iter().flatten().find(|s| s.block == Some(block))?.source)
 }
 
 pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRecord, loss: Option<&FlowLoss>,
@@ -58,11 +58,11 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
         writers.retain(|&(_, table), w| {
             let Some(w) = *w else { return false };
             let Some(f) = owners[&w.function] else { return false };
-            f.receiver_stamps.iter().any(|s| !s.returned && s.offset == offset && s.table == table
+            f.joined().receiver_stamps.iter().any(|s| !s.returned && s.offset == offset && s.table == table
                 && s.writer == w.function && Some(s.store) == w.source)
-                || f.fresh_stores.iter().any(|s| s.receiver_offset == offset && s.table == table && Some(s.source) == w.source
+                || f.joined().fresh_stores.iter().any(|s| s.receiver_offset == offset && s.table == table && Some(s.source) == w.source
                     && s.block == w.block && s.instruction == w.instruction)
-                || evidence.installed.is_some() && f.installations.iter().any(|s| s.stamp.offset == offset
+                || evidence.installed.is_some() && f.joined().installations.iter().any(|s| s.stamp.offset == offset
                     && s.stamp.table == table && Some(s.stamp.store) == w.source && s.block == w.block && s.instruction == w.instruction)
         });
     }
@@ -132,7 +132,7 @@ pub(super) fn report(index: &Index, trace: &Trace, owner: Pc, site: &IndirectRec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ir_index::{EdgeKind, FunctionSummary, Header, SemanticContract, SiteKind, SiteOrigin};
+    use ir_index::{EdgeKind, PublishedSummary, Header, SemanticContract, SiteKind, SiteOrigin};
 
     fn fixture() -> Index {
         let owner = Pc(1,0x100);
@@ -142,8 +142,13 @@ mod tests {
             targets:vec![target],reason:None,evidence:Default::default() };
         let edge = ir_index::CallEdge { source:owner,target,kind:EdgeKind::TraceCall,reads:None,location:None,args:vec![] };
         Index { header: Header { semantic_contract:SemanticContract::new(&"a".repeat(40),"gba","",Default::default()),
-            ..Default::default() }, functions:vec![FunctionSummary { entry:owner,calls:vec![edge],
-                indirect_sites:Some(vec![site]),..Default::default() }], ..Default::default() }
+            ..Default::default() }, functions:vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = owner;
+                fixture.edit_joined().calls = vec![edge];
+                fixture.edit_joined().indirect_sites = Some(vec![site]);
+                fixture
+            }], ..Default::default() }
     }
 
     fn verdict(index: &Index, record: Value) -> Value {
@@ -151,7 +156,7 @@ mod tests {
         let doc = json!({"trace_version":2,"image_sha1":c.sha1,"module_base":0,"records":[record]});
         let trace = Trace::parse(&doc.to_string(),&c.sha1,0).expect("trace").bind_isa(&c.isa).expect("isa");
         let f = &index.functions[0];
-        let site = &f.indirect_sites.as_ref().expect("site")[0];
+        let site = &f.joined().indirect_sites.as_ref().expect("site")[0];
         let rows = super::super::compare(index,&trace,Some((f.entry,site))).expect("compare").rows;
         report(index,&trace,f.entry,site,None,&rows)["verdicts"][0].take()
     }
@@ -161,20 +166,20 @@ mod tests {
         let mut index = fixture();
         let edge = json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":512,"dst_context":1,
             "edge_kind":"indirect_call","count":1});
-        let mut support = index.functions[0].calls[0].clone();
+        let mut support = index.functions[0].joined().calls[0].clone();
         support.kind = EdgeKind::StaticCall;
         support.target = Pc(1,0x204);
-        index.functions[0].calls.push(support);
+        index.functions[0].edit_joined().calls.push(support);
         assert_eq!(verdict(&index,edge.clone())["blocker"],"no_independent_static_derivation");
-        index.functions[0].calls[1].target = Pc(1,0x200);
+        index.functions[0].edit_joined().calls[1].target = Pc(1,0x200);
         assert_eq!(verdict(&index,edge)["kind"],"CorroboratedWithPremise");
     }
 
     #[test]
     fn residual_closure_excludes_without_confirming_a_trace_guard() {
         let mut index = fixture();
-        index.functions[0].calls[0].kind = EdgeKind::TraceBranch;
-        let site = &mut index.functions[0].indirect_sites.as_mut().expect("site")[0];
+        index.functions[0].edit_joined().calls[0].kind = EdgeKind::TraceBranch;
+        let site = &mut index.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0];
         site.kind = SiteKind::IndirectJump;
         site.completeness = Completeness::Exhaustive;
         for (dst, kind) in [(512, "BlockedBy"), (516, "StaticConflict")] {
@@ -189,11 +194,11 @@ mod tests {
         let mut index = fixture();
         let edge = json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":512,"dst_context":1,
             "edge_kind":"indirect_call","count":1});
-        index.functions[0].calls[0].kind = EdgeKind::IndirectField;
-        let sites = index.functions[0].indirect_sites.as_mut().expect("sites");
+        index.functions[0].edit_joined().calls[0].kind = EdgeKind::IndirectField;
+        let sites = index.functions[0].edit_joined().indirect_sites.as_mut().expect("sites");
         sites.push(IndirectRecord { kind:SiteKind::IndirectJump, block:Some(1), ..sites[0].clone() });
         assert_eq!(verdict(&index,edge.clone())["blocker"],"no_independent_static_derivation");
-        let sites = index.functions[0].indirect_sites.as_mut().expect("sites");
+        let sites = index.functions[0].edit_joined().indirect_sites.as_mut().expect("sites");
         sites[1].kind = SiteKind::ComputedCall;
         assert_eq!(verdict(&index,edge)["blocker"],"ambiguous_owner_or_context");
     }
@@ -203,12 +208,12 @@ mod tests {
         let mut index = fixture();
         let edge = json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":512,"dst_context":1,
             "edge_kind":"indirect_call","count":1});
-        index.functions[0].calls[0].kind = EdgeKind::Direct;
-        let site = &mut index.functions[0].indirect_sites.as_mut().expect("site")[0];
+        index.functions[0].edit_joined().calls[0].kind = EdgeKind::Direct;
+        let site = &mut index.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0];
         site.origin = SiteOrigin::Constant;
         site.evidence.boot_memory = Some(ir_index::BootMemory::ImmutablePayload);
         assert_eq!(verdict(&index,edge.clone())["blocker"],"no_independent_static_derivation");
-        index.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.derivation = Some(ir_index::TargetDerivation::FoldedCall);
+        index.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].evidence.derivation = Some(ir_index::TargetDerivation::FoldedCall);
         let v = verdict(&index,edge);
         assert_eq!(v["kind"],"CorroboratedWithPremise");
         assert_eq!(v["boot_memory"],json!(ir_index::BootMemory::ImmutablePayload));
@@ -217,7 +222,7 @@ mod tests {
     #[test]
     fn partial_target_can_disprove_but_not_establish_membership() {
         let mut index = fixture();
-        index.functions[0].indirect_sites.as_mut().expect("site")[0].completeness = Completeness::Exhaustive;
+        index.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].completeness = Completeness::Exhaustive;
         for isa in ["gba","mips"] {
             index.header.semantic_contract.isa = isa.into();
             for (dst, expected) in [(0x200,"BlockedBy"),(0x204,"StaticConflict")] {
@@ -236,14 +241,19 @@ mod tests {
         let target = Pc(1,0x200);
         let stamp = ir_analysis::codeptr::flow::Stamp { returned:false,register:0,offset:8,table:0x1000,
             writer:Pc(1,0x100),store:Pc(1,0x102),stack_frame:false,open_call_preservation:false };
-        index.functions[0].receiver_stamps.push(stamp);
-        index.functions.push(FunctionSummary { entry:target,method_slots:vec![(0x1000,1),(0x2000,1)],..Default::default() });
-        let evidence = &mut index.functions[0].indirect_sites.as_mut().expect("site")[0].evidence;
+        index.functions[0].edit_joined().receiver_stamps.push(stamp);
+        index.functions.push({
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = target;
+            fixture.edit_joined().method_slots = vec![(0x1000,1),(0x2000,1)];
+            fixture
+        });
+        let evidence = &mut index.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].evidence;
         evidence.slot = Some(ir_index::DispatchSlot { offset:4,vptr:Some(8) });
         evidence.writers.push(ir_index::FieldWriter { function:stamp.writer,source:Some(stamp.store),block:0,instruction:1,
             target,base:0x1004,stride:0,count:Some(1),parameter:None,conditions:Default::default() });
         for (table,offset,truncated,expected) in [(0x1000,8,false,true),(0x2000,8,false,false),(0x1000,4,false,false),(0x1000,8,true,false)] {
-            index.functions[0].indirect_sites.as_mut().expect("site")[0].evidence.installation_witnesses_coalesced = truncated;
+            index.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].evidence.installation_witnesses_coalesced = truncated;
             let v = verdict(&index,json!({"kind":"edge","src_rva":256,"src_context":1,"dst_rva":512,"dst_context":1,
                 "edge_kind":"indirect_call","count":1,"vptr_rva":table,"vptr_offset":offset,"vptr_at_load":true}));
             assert_eq!(v["kind"],"CorroboratedWithPremise","{v}");

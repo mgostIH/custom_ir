@@ -172,7 +172,7 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
         };
         // Flow records the selected word on its edge, not necessarily on
         // the canonical transfer. Preserve that transfer's kind and block.
-        for edge in function.calls.iter().filter(|e| is_indirect(e)) {
+        for edge in function.joined().calls.iter().filter(|e| is_indirect(e)) {
             let Some(address) = edge.location else { continue };
             let kind = edge.kind.as_str().trim_start_matches("indirect:");
             let matches = |s: &&IndirectRecord| static_target(s, edge.target) && edge_matches_site(edge.kind, s);
@@ -206,7 +206,7 @@ fn report(index: &Index, names: &Names<'_>, selector: Option<Selector>, limit: u
                 edge_targets.insert((id, edge.target));
             }
         }
-        let mut records: Vec<_> = function.indirect_sites.iter().flatten().map(|s| (Site::new(owner, s), s)).collect();
+        let mut records: Vec<_> = function.joined().indirect_sites.iter().flatten().map(|s| (Site::new(owner, s), s)).collect();
         records.sort_unstable_by_key(|&(id, _)| id);
         for (id, site) in records {
             let conditions = site.evidence.conditions;

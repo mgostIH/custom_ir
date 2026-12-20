@@ -52,7 +52,7 @@ pub(super) fn caller_premise<'a>(
         entry,
         image_sha1: &contract.sha1,
         contracts_sha256: ir_index::display::contracts_sha256(&index.header).map_err(|e| e.to_string())?,
-        declared_callers: f.declared_callers,
-        proved_receipt_callers: f.proved_receipt_callers,
+        declared_callers: f.joined().declared_callers,
+        proved_receipt_callers: f.joined().proved_receipt_callers,
     })
 }

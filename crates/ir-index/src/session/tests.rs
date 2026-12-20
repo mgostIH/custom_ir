@@ -4,7 +4,7 @@ use flate2::{Compression, GzBuilder};
 use ir_analysis::{Pc, project::FunctionAnnotation};
 
 use super::*;
-use crate::{CallEdge, EdgeKind, FunctionSummary, Header, ObjectName, VIA_CALL_TRUNCATED};
+use crate::{CallEdge, EdgeKind, PublishedSummary, Header, ObjectName, VIA_CALL_TRUNCATED};
 
 #[test]
 fn decorated_aliases_do_not_consume_explicit_coordinates() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,14 +31,19 @@ fn raw_mips_global_dependencies_match_without_competing_functions() -> Result<()
     let index = Index {
         header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40),
             "mips", arch_common::abi::O32.name, Default::default()), ..Default::default() },
-        functions: vec![FunctionSummary {
-            name: "writer".into(), entry: Pc(0, 0x1000), blocks: 1, ops: 1,
-            accesses: vec![crate::Access { base: 0x8000_0100, width: 32, write: true, address_bits: 64,
-                site: Some((0,0)), ..Default::default() }],
-            field_deps: vec![crate::FieldDep { write: crate::FieldRef::Global(0), read: None,
-                effect: crate::Mutation::Zero, amount: 0 }],
-            direct_globals: crate::GlobalFootprint::unknown(),
-            transitive_globals: crate::GlobalFootprint::unknown(), ..Default::default()
+        functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().name = "writer".into();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_identity().ops = 1;
+            fixture.edit_local().accesses = vec![crate::Access { base: 0x8000_0100, width: 32, write: true, address_bits: 64,
+                site: Some((0,0)), ..Default::default() }];
+            fixture.edit_local().field_deps = vec![crate::FieldDep { write: crate::FieldRef::Global(0), read: None,
+                effect: crate::Mutation::Zero, amount: 0 }];
+            fixture.edit_joined().direct_globals = crate::GlobalFootprint::unknown();
+            fixture.edit_joined().transitive_globals = crate::GlobalFootprint::unknown();
+            fixture
         }], ..Default::default()
     };
     index.write(File::create(&source)?)?;
@@ -65,16 +70,36 @@ fn fixture() -> Index {
     let mut index = Index {
         header: Header { semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", "win64", Default::default()), contracts: vec![] },
         functions: vec![
-            FunctionSummary { entry: callee, name: "?method@Scope@@YAXXZ".into(), blocks: 1, ops: 2,
-                effects: crate::EffectFlags { host_observer: true, arch_host_observer: true, ..Default::default() },
-                ..Default::default() },
-            FunctionSummary { entry: caller, name: "entry".into(), blocks: 2, ops: 3,
-                transitive_globals: crate::GlobalFootprint { reads: vec![crate::GlobalSpan::UnknownGlobal], writes: vec![crate::GlobalSpan::UnknownGlobal] },
-                diagnostics: vec![VIA_CALL_TRUNCATED.into()],
-                partial_types: true, data_refs: vec![crate::DataRef { addr: import.1, source: Some(caller) }],
-                calls: vec![edge(callee, EdgeKind::Direct), edge(import, EdgeKind::DirectExternal),
-                    edge(elf_import, EdgeKind::DirectExternal)], ..Default::default() },
-            FunctionSummary { entry: Pc(0, 0x2000), name: "shadow".into(), ..Default::default() },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = callee;
+                fixture.edit_identity().name = "?method@Scope@@YAXXZ".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 2;
+                fixture.edit_machine().effects = crate::EffectFlags { host_observer: true, arch_host_observer: true, ..Default::default() };
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = caller;
+                fixture.edit_identity().name = "entry".into();
+                fixture.edit_identity().blocks = 2;
+                fixture.edit_identity().ops = 3;
+                fixture.edit_joined().transitive_globals = crate::GlobalFootprint { reads: vec![crate::GlobalSpan::UnknownGlobal], writes: vec![crate::GlobalSpan::UnknownGlobal] };
+                *fixture.edit_delegation_truncated() = true;
+                *fixture.edit_diagnostics() = vec![VIA_CALL_TRUNCATED.into()];
+                fixture.edit_local().partial_types = true;
+                fixture.edit_local().data_refs = vec![crate::DataRef { addr: import.1, source: Some(caller) }];
+                fixture.edit_joined().calls = vec![edge(callee, EdgeKind::Direct), edge(import, EdgeKind::DirectExternal),
+                    edge(elf_import, EdgeKind::DirectExternal)];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 0x2000);
+                fixture.edit_identity().name = "shadow".into();
+                fixture
+            },
         ],
         objects: vec![
             ObjectName { base: import.1, size: 0, name: "fixture.dll!?draw@Widget@@YAXXZ".into(),
@@ -375,9 +400,9 @@ fn scoped_receipts_round_trip_through_archive_and_seekable_queries() -> Result<(
     index.header.contracts.push(crate::whole::PROVED_RECEIPT_CONTRACT.into());
     index.header.semantic_contract.proved.push(crate::EntryIdentity { entry: Pc(1, 0x2000), sha1: "ff".repeat(20) });
     let caller = index.functions.iter_mut().find(|row| row.name == "entry").expect("fixture caller");
-    caller.proved_receipt = true;
+    caller.edit_local().proved_receipt = true;
     for (block, evidence) in [RemainderEvidence::Drat, RemainderEvidence::Exact].into_iter().enumerate() {
-        caller.remainder_uses.push(crate::RemainderUse {
+        caller.edit_transfers().remainder_uses.push(crate::RemainderUse {
             block: block as u32, callee: Pc(1, 0x2000), divisor_value: None,
             claim: RemainderClaim { register: 0, divisor: 1, scoped: ScopedRemainder {
                 bits: 64, scope: RemainderScope { exits: RemainderExit::NormalReturn, link_mode: None },

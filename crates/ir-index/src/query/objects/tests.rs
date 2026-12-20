@@ -4,11 +4,19 @@ use serde_json::{Value, json};
 
 fn pc(at: u64) -> Pc { Pc(0, at) }
 
-fn function(at: u64, name: &str) -> FunctionSummary {
-    FunctionSummary { entry: pc(at), name: name.into(), blocks: 2, ops: 4, inputs: vec![0, 1, 2], ..Default::default() }
+fn function(at: u64, name: &str) -> PublishedSummary {
+    {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = pc(at);
+        fixture.edit_identity().name = name.into();
+        fixture.edit_identity().blocks = 2;
+        fixture.edit_identity().ops = 4;
+        fixture.edit_local().inputs = vec![0, 1, 2];
+        fixture
+    }
 }
 
-fn index(functions: Vec<FunctionSummary>) -> Index {
+fn index(functions: Vec<PublishedSummary>) -> Index {
     Index { header: Header { semantic_contract: SemanticContract::new(&"a".repeat(40), "gba", arch_common::abi::AAPCS.name,
         Default::default()), ..Default::default() }, functions, ..Default::default() }
 }
@@ -36,9 +44,9 @@ fn query(index: &Index, option: &str, name: &str, hops: usize) -> Result<Value, 
 #[test]
 fn live_fields_bound_probes_and_do_not_mix_unrelated_tables_or_relocate_receivers() -> Result<(), String> {
     let mut method = function(0x100, "Method");
-    method.method_slots.push((0x7000, 0));
-    method.param_fields = vec![field(0, 0), field(0, -4)];
-    method.accesses.push(global(0x4000, 0));
+    method.edit_joined().method_slots.push((0x7000, 0));
+    method.edit_local().param_fields = vec![field(0, 0), field(0, -4)];
+    method.edit_local().accesses.push(global(0x4000, 0));
     let index = index(vec![method]);
     let mut rows: Vec<_> = (0..10).map(|i| json!({"kind":"vptr_sample","site_rva":16,"receiver_addr":0x8000+i*16,
         "vptr_rva":0x7000,"vptr_offset":0})).collect();
@@ -77,8 +85,8 @@ fn live_fields_bound_probes_and_do_not_mix_unrelated_tables_or_relocate_receiver
 #[test]
 fn shared_methods_do_not_import_foreign_or_unplaced_receivers() -> Result<(), String> {
     let mut method = function(0x100, "Method");
-    method.method_slots = vec![(0x500, 0), (0x600, 0)];
-    method.param_fields = vec![field(0, 4)];
+    method.edit_joined().method_slots = vec![(0x500, 0), (0x600, 0)];
+    method.edit_local().param_fields = vec![field(0, 4)];
     let idx = index(vec![method]);
     let layout = live(&idx, "0x500", json!([
         {"kind":"vptr_sample","site_rva":8,"receiver_addr":4096,"vptr_rva":1280,"vptr_offset":0},
@@ -115,7 +123,7 @@ fn live(index: &Index, selector: &str, records: Value) -> Result<Value,String> {
 #[test]
 fn cartridge_ram_is_fixed_and_snapshot_reads_require_contiguous_coverage() -> Result<(),String> {
     let mut f = function(0x0800_0100,"Read");
-    f.accesses = vec![global(0x0200_0000,4),global(0x0300_0010,0),global(0x0800_0200,0)];
+    f.edit_local().accesses = vec![global(0x0200_0000,4),global(0x0300_0010,0),global(0x0800_0200,0)];
     let mut idx = index(vec![f]);
     idx.header.semantic_contract.placement = crate::ImagePlacement::Cartridge { load_base:0x0800_0000 };
     idx.header.semantic_contract.memory_regions = crate::GlobalRegion::gba().to_vec();
@@ -139,9 +147,9 @@ fn cartridge_ram_is_fixed_and_snapshot_reads_require_contiguous_coverage() -> Re
 #[test]
 fn unbound_receiver_and_pc_coincidence_are_not_field_intersections() -> Result<(),String> {
     let mut f = function(0x100,"Method");
-    f.param_fields = vec![field(0,0),field(1,0)];
-    f.method_slots = vec![(0x500,0)];
-    f.indirect_sites = Some(vec![crate::IndirectRecord { source:Some(pc(0x108)),block:Some(1),kind:crate::SiteKind::ComputedCall,
+    f.edit_local().param_fields = vec![field(0,0),field(1,0)];
+    f.edit_joined().method_slots = vec![(0x500,0)];
+    f.edit_joined().indirect_sites = Some(vec![crate::IndirectRecord { source:Some(pc(0x108)),block:Some(1),kind:crate::SiteKind::ComputedCall,
         origin:crate::SiteOrigin::Unclassified,completeness:crate::Completeness::Open,location:None,reason:None,
         targets:vec![],evidence:Default::default() }]);
     let idx = index(vec![f]);
@@ -166,7 +174,7 @@ fn unbound_receiver_and_pc_coincidence_are_not_field_intersections() -> Result<(
 #[test]
 fn strided_storage_never_displays_unwitnessed_element_zero() -> Result<(),String> {
     let mut f = function(0x100,"Array");
-    f.accesses.push(Access { stride:8,bounds:Some((1,2)),..global(0x4000,0) });
+    f.edit_local().accesses.push(Access { stride:8,bounds:Some((1,2)),..global(0x4000,0) });
     let layout = live(&index(vec![f]),"0x4000",json!([
         {"kind":"snapshot","id":"s","entry_rva":0,"regs":{},"memory":[{"addr":20480,"bytes_hex":"00010203","writable":true}]},
         {"kind":"mem_range","pc_rva":264,"context":0,"min_addr":20480,"max_addr":20483,"write":true}
@@ -181,9 +189,9 @@ fn strided_storage_never_displays_unwitnessed_element_zero() -> Result<(),String
 #[test]
 fn global_fields_preserve_word_arithmetic_and_respect_cell_regions() -> Result<(), String> {
     let mut f = function(0x100, "Writer");
-    f.accesses.push(Access { address_bits: 64, arithmetic: crate::AddressArithmetic::SignExtended {
+    f.edit_local().accesses.push(Access { address_bits: 64, arithmetic: crate::AddressArithmetic::SignExtended {
         word: ir_core::ast::Width::B32, outer_offset: 4 }, ..global(0x4000, 0) });
-    f.accesses.push(Access { cell: true, ..global(0x450, 8) });
+    f.edit_local().accesses.push(Access { cell: true, ..global(0x450, 8) });
     let mut idx = index(vec![f]);
     let arithmetic = crate::AddressArithmetic::SignExtended { word: ir_core::ast::Width::B32, outer_offset: 4 };
     for (option, key) in [("--field-accesses", "accesses"), ("--layout", "fields")] {
@@ -194,7 +202,7 @@ fn global_fields_preserve_word_arithmetic_and_respect_cell_regions() -> Result<(
     assert_eq!(query(&idx, "--global-struct", "0x450", 0)?["fields"][0]["unmapped_cell"], true);
     idx.header.semantic_contract.memory_regions = crate::GlobalRegion::gba().to_vec();
     assert_eq!(query(&idx, "--field-accesses", "0x450", 0)?["accesses"][0]["root"], "pointee");
-    idx.functions[0].accesses[1].base = 0x3ffe;
+    idx.functions[0].edit_local().accesses[1].base = 0x3ffe;
     assert_eq!(query(&idx, "--field-accesses", "0x3ffe", 0)?["accesses"], json!([]));
     assert_eq!(query(&idx, "--global-struct", "0x3ffe", 0)?["fields"][0]["partially_mapped_cell"], true);
     Ok(())
@@ -203,8 +211,8 @@ fn global_fields_preserve_word_arithmetic_and_respect_cell_regions() -> Result<(
 #[test]
 fn mips_field_uses_sign_extended_inner_sum_before_outer_displacement() -> Result<(),String> {
     let mut f = function(0x100,"Receiver");
-    f.inputs = vec![4];
-    f.param_fields = vec![ParamField { arithmetic:crate::AddressArithmetic::SignExtended {
+    f.edit_local().inputs = vec![4];
+    f.edit_local().param_fields = vec![ParamField { arithmetic:crate::AddressArithmetic::SignExtended {
         word:ir_core::ast::Width::B32,outer_offset:4 },..field(4,8) }];
     let mut idx = index(vec![f]);
     idx.header.semantic_contract = SemanticContract::new(&"a".repeat(40),"mips",arch_common::abi::O32.name,Default::default());
@@ -224,7 +232,7 @@ fn mips_field_uses_sign_extended_inner_sum_before_outer_displacement() -> Result
 #[test]
 fn symbol_identity_never_expands_physical_query_coverage() -> Result<(), String> {
     let mut writer = function(0x1000, "Writer");
-    writer.accesses = [100, 104, 112].map(|base| global(base, 0)).to_vec();
+    writer.edit_local().accesses = [100, 104, 112].map(|base| global(base, 0)).to_vec();
     let mut idx = index(vec![writer]);
     idx.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: 100, end: 110 }, crate::GlobalRegion { start: 110, end: 120 }];
     idx.objects = vec![ObjectName { base: 90, size: 20, name: "Hole".into(), ..Default::default() },
@@ -235,7 +243,7 @@ fn symbol_identity_never_expands_physical_query_coverage() -> Result<(), String>
         let touched = query(&idx, "--touches", name, 0)?;
         assert_eq!(touched["candidates"].as_array().expect("candidates").len(), count, "{touched}");
     }
-    idx.functions[0].accesses = vec![global(112, 0)];
+    idx.functions[0].edit_local().accesses = vec![global(112, 0)];
     assert_eq!(query(&idx, "--touches", "Cross", 0)?["candidates"], json!([]));
     Ok(())
 }
@@ -252,8 +260,8 @@ fn touches_uses_the_same_lossless_pc_encoding_as_object_reports() -> Result<(), 
 #[test]
 fn signed_fields_and_abi_names_survive_text_and_json() -> Result<(), String> {
     let mut f = function(0x100, "Writer");
-    f.inputs = vec![1];
-    f.param_fields = vec![field(1, -40)];
+    f.edit_local().inputs = vec![1];
+    f.edit_local().param_fields = vec![field(1, -40)];
     let mut idx = index(vec![f]);
     idx.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", arch_common::abi::WIN64.name, Default::default());
     for option in ["--layout", "--field-accesses"] {
@@ -271,24 +279,24 @@ fn signed_fields_and_abi_names_survive_text_and_json() -> Result<(), String> {
 #[test]
 fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), String> {
     let mut leaf = function(0x100, "Accessor");
-    leaf.param_fields = vec![field(0, 4), field(2, 4)];
-    leaf.field_deps = [0,1].map(|i| crate::FieldDep { write:crate::FieldRef::Parameter(i),read:None,
+    leaf.edit_local().param_fields = vec![field(0, 4), field(2, 4)];
+    leaf.edit_local().field_deps = [0,1].map(|i| crate::FieldDep { write:crate::FieldRef::Parameter(i),read:None,
         effect:crate::Mutation::Computed,amount:0 }).to_vec();
     let bind = |caller: u64, name, base, tail: Vec<(Pc, u32, Option<Pc>)>| {
         let mut f = function(caller, name);
         let callee = if tail.is_empty() { 0x100 } else { 0x500 };
         let call = caller + 8;
-        f.calls.push(edge(call, callee, vec![CallSiteArg { register: 2, value: CallArgValue::Const { v: base } }]));
-        f.call_facts.direct.push((0,pc(callee),Some(pc(call))));
-        f.transitive_globals.writes.push(crate::GlobalSpan::ExactRange { start:base+4,end:base+8 });
-        f.delegated_accesses.push(DelegatedAccess { access: Access { source: Some(pc(call)), ..global(base, 4) },
+        f.edit_joined().calls.push(edge(call, callee, vec![CallSiteArg { register: 2, value: CallArgValue::Const { v: base } }]));
+        f.edit_call_facts().direct.push((0,pc(callee),Some(pc(call))));
+        f.edit_joined().transitive_globals.writes.push(crate::GlobalSpan::ExactRange { start:base+4,end:base+8 });
+        f.edit_local().delegated_accesses.push(DelegatedAccess { access: Access { source: Some(pc(call)), ..global(base, 4) },
             block: 0, callee: pc(callee), leaf: pc(0x100), leaf_site: (1, 0), leaf_source: Some(pc(0x108)),
             leaf_field: Some((2, 4)), tail });
         f
     };
     let mut relay = function(0x500, "Relay");
-    relay.calls.push(edge(0x508, 0x100, vec![CallSiteArg { register: 2, value: CallArgValue::Param { reg: 2, off: 0, arithmetic: Default::default() } }]));
-    relay.call_facts.direct.push((0,pc(0x100),Some(pc(0x508))));
+    relay.edit_joined().calls.push(edge(0x508, 0x100, vec![CallSiteArg { register: 2, value: CallArgValue::Param { reg: 2, off: 0, arithmetic: Default::default() } }]));
+    relay.edit_call_facts().direct.push((0,pc(0x100),Some(pc(0x508))));
     let idx = index(vec![leaf, bind(0x200, "First", 0x9000, vec![]), bind(0x300, "Second", 0xa000, vec![]),
         bind(0x400, "Nested", 0x9000, vec![(pc(0x100), 0, Some(pc(0x508)))]), relay]);
     let mut bytes = vec![];
@@ -311,10 +319,10 @@ fn exact_lane_binding_and_forwarding_suffix_control_distance() -> Result<(), Str
     assert_eq!(two.as_array().expect("witnesses").len(), 2);
     assert_eq!(two[1]["witnesses"][0]["calls"], json!([pc(0x408), pc(0x508)]));
     let mut missing = idx.clone();
-    missing.functions[0].param_fields.pop();
-    missing.functions[0].field_deps.pop();
+    missing.functions[0].edit_local().param_fields.pop();
+    missing.functions[0].edit_local().field_deps.pop();
     assert!(missing.validate(1).is_err());
-    missing.functions[0].param_fields_truncated = true;
+    missing.functions[0].edit_local().param_fields_truncated = true;
     missing.validate(1)?;
     assert_eq!(query(&missing,"--touches","0x9000+0x4",2)?["candidates"], json!([]));
     Ok(())
@@ -325,18 +333,18 @@ fn forwarding_uses_native_displacements_and_exact_selector_edge() -> Result<(), 
     let mut leaf = function(0x100, "Setter");
     let mut guarded = field(0, -0x8000_0000);
     guarded.guards.push(FieldGuard { block: 0, register: 1, width: 8, equal: true, value: 7 });
-    leaf.param_fields.push(guarded);
+    leaf.edit_local().param_fields.push(guarded);
     let call = |at, value: Option<u64>| {
         let mut args = vec![CallSiteArg { register: 0, value: CallArgValue::Param { reg: 0, off: -0x8000_0000, arithmetic: Default::default() } }];
         if let Some(v) = value { args.push(CallSiteArg { register: 1, value: CallArgValue::Const { v } }); }
         edge(at, 0x100, args)
     };
     let mut forward = function(0x200, "Forward");
-    forward.calls = vec![call(0x208, None)];
+    forward.edit_joined().calls = vec![call(0x208, None)];
     let mut wrong = function(0x300, "Other");
-    wrong.calls = vec![call(0x308, Some(9))];
+    wrong.edit_joined().calls = vec![call(0x308, Some(9))];
     let mut known = function(0x400, "Known");
-    known.calls = vec![call(0x408, Some(5)), call(0x408, Some(0x107))];
+    known.edit_joined().calls = vec![call(0x408, Some(5)), call(0x408, Some(0x107))];
     let idx = index(vec![leaf, forward, wrong, known]);
     let hits = query(&idx, "--field-accesses", "Forward", 1)?;
     let hits = hits["accesses"].as_array().expect("direct conditional placement");
@@ -363,11 +371,12 @@ fn forwarding_uses_native_displacements_and_exact_selector_edge() -> Result<(), 
 #[test]
 fn vptr_is_storage_not_adjustment_and_slot_ordinals_survive() -> Result<(), String> {
     let mut ctor = function(0x200, "Ctor");
-    ctor.receiver_stamps.push(Stamp { register: 0, offset: 8, writer: ctor.entry, store: pc(0x208), table: 0x7000,
+    let entry = ctor.entry;
+    ctor.edit_joined().receiver_stamps.push(Stamp { register: 0, offset: 8, writer: entry, store: pc(0x208), table: 0x7000,
         returned: false, stack_frame: false, open_call_preservation: false });
-    ctor.input_types.insert(0, crate::PortType { scalar: crate::PortScalar::Pointer,
+    ctor.edit_local().input_types.insert(0, crate::PortType { scalar: crate::PortScalar::Pointer,
         shape: Some(crate::ShapeRef(0)), ..Default::default() });
-    ctor.shapes = vec![crate::Shape {
+    ctor.edit_local().shapes = vec![crate::Shape {
         fields: vec![crate::ShapeFieldGroup::Field(crate::ShapeField {
             offset: 8, width: 32, reads: Vec::new(),
             writes: vec![crate::PortType { scalar: crate::PortScalar::Pointer, ..Default::default() }],
@@ -375,9 +384,9 @@ fn vptr_is_storage_not_adjustment_and_slot_ordinals_survive() -> Result<(), Stri
         ..Default::default()
     }];
     let mut method = function(0x100, "Method");
-    method.method_slots.push((0x7000, 3));
-    method.param_fields.push(field(0, 4));
-    method.field_deps.push(crate::FieldDep { write:crate::FieldRef::Parameter(0),read:None,
+    method.edit_joined().method_slots.push((0x7000, 3));
+    method.edit_local().param_fields.push(field(0, 4));
+    method.edit_local().field_deps.push(crate::FieldDep { write:crate::FieldRef::Parameter(0),read:None,
         effect:crate::Mutation::Computed,amount:0 });
     let mut idx = index(vec![method, ctor]);
     let layout = query(&idx, "--layout", "Ctor", 0)?;
@@ -393,8 +402,8 @@ fn vptr_is_storage_not_adjustment_and_slot_ordinals_survive() -> Result<(), Stri
     assert_eq!(selected["fields"][1]["runtime"]["samples"][0]["binding"]["vptr_offset"], 8);
     assert_eq!(selected["fields"][0]["runtime"]["instances"], 0);
     for slots in [true, false] {
-        idx.functions[0].method_slots_truncated = slots;
-        idx.functions[0].param_fields_truncated = !slots;
+        idx.functions[0].edit_joined().method_slots_truncated = slots;
+        idx.functions[0].edit_local().param_fields_truncated = !slots;
         let mut bytes = vec![];
         idx.write(&mut bytes)?;
         let decoded = Index::read(bytes.as_slice())?;
@@ -408,9 +417,9 @@ fn vptr_is_storage_not_adjustment_and_slot_ordinals_survive() -> Result<(), Stri
 #[test]
 fn pointer_cells_do_not_inherit_the_enclosing_symbol_or_shadow_hex_names() -> Result<(), String> {
     let mut owner = function(0x100, "fade");
-    owner.param_fields.push(field(0, 4));
+    owner.edit_local().param_fields.push(field(0, 4));
     for (base, offset) in [(0x9000, 8), (0x9008, 24)] {
-        owner.accesses.push(Access { cell: true, cell_width: Some(32), ..global(base, offset) });
+        owner.edit_local().accesses.push(Access { cell: true, cell_width: Some(32), ..global(base, offset) });
     }
     let mut idx = index(vec![owner, function(0xfade, "Different")]);
     idx.objects.push(ObjectName { base: 0x9000, size: 16, name: "beef".into(), ..Default::default() });
@@ -425,7 +434,7 @@ fn pointer_cells_do_not_inherit_the_enclosing_symbol_or_shadow_hex_names() -> Re
     assert!(query(&idx, "--layout", "fade", 0).is_err());
     assert_eq!(query(&idx, "--layout", "global:fade", 0)?["fields"].as_array().expect("fields").len(), 2);
     assert_eq!(query(&idx, "--layout", "fn:fade", 0)?["fields"][0]["offset"], 4);
-    idx.functions[0].accesses[1].offset = 8;
+    idx.functions[0].edit_local().accesses[1].offset = 8;
     let fields = query(&idx, "--layout", "global:fade", 0)?["fields"].take();
     for (i, base) in [0x9000, 0x9008].into_iter().enumerate() {
         assert_eq!(fields[i]["cell"], json!({"address":base,"width":32}));
@@ -442,9 +451,9 @@ fn typed_call_targets_do_not_union_with_jumps_or_require_a_source() -> Result<()
         completeness: Completeness::Corroborated, location: None, reason: None, targets: vec![pc(target)],
         evidence: crate::IndirectEvidence { conditions: crate::CodePtrConditions { stack_frame: true, ..Default::default() },
             ..Default::default() } };
-    owner.indirect_sites = Some(vec![record(SiteKind::ComputedCall, Some(pc(0x108)), 0x200),
+    owner.edit_joined().indirect_sites = Some(vec![record(SiteKind::ComputedCall, Some(pc(0x108)), 0x200),
         record(SiteKind::IndirectJump, Some(pc(0x108)), 0x300), record(SiteKind::ComputedCall, None, 0x400)]);
-    for target in [0x200, 0x300] { owner.calls.push(CallEdge { kind: EdgeKind::IndirectField, ..edge(0x108, target, vec![]) }); }
+    for target in [0x200, 0x300] { owner.edit_joined().calls.push(CallEdge { kind: EdgeKind::IndirectField, ..edge(0x108, target, vec![]) }); }
     let idx = index(vec![owner, function(0x200, "Called"), function(0x300, "Jumped"), function(0x400, "Unsourced")]);
     let paths = |name| query(&idx, "--touches", name, 1).map(|mut result| result["candidates"].take());
     assert_eq!(paths("Called")?[1]["entry"], json!(pc(0x100)));
@@ -459,7 +468,7 @@ fn typed_call_targets_do_not_union_with_jumps_or_require_a_source() -> Result<()
 fn explicit_names_precede_coordinates_and_observed_lane_precedes_scalar_input() -> Result<(), String> {
     for name in ["1234", "0x1000"] {
         let mut owner = function(0x100, name);
-        owner.param_fields.push(field(1, 4));
+        owner.edit_local().param_fields.push(field(1, 4));
         let idx = index(vec![owner, function(0x1000, "Different"), function(0x1234, "Other")]);
         for selector in [format!("fn:{name}"), format!("fn:{name}:r1"), format!("{name}:r1")] {
             let result = query(&idx, "--field-accesses", &selector, 0)?;

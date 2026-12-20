@@ -59,9 +59,9 @@ impl Lookup<'_, '_> {
             for h in view.fields {
                 charge(work, 1)?;
                 let target = h.dispatcher.unwrap_or(h.function);
-                let field = self.atlas.row(self.index, target).and_then(|f| f.param_fields.get(h.field?));
+                let field = self.atlas.row(self.index, target).and_then(|f| f.local().param_fields.get(h.field?));
                 if h.binding.is_some() && self.atlas.row(self.index,target).is_none_or(|f|
-                    f.param_fields_truncated || field.is_none() && f.param_fields.iter().any(|p| Some(p.site) == h.site)) { continue; }
+                    f.local().param_fields_truncated || field.is_none() && f.local().param_fields.iter().any(|p| Some(p.site) == h.site)) { continue; }
                 let guarded = field.is_some_and(|p| !p.guards.is_empty());
                 if let Some((caller, call)) = h.binding.or_else(|| h.dispatcher.map(|_| (h.function, h.source))) {
                     // A conditional placement is retained by --layout, not
@@ -123,11 +123,11 @@ impl Lookup<'_, '_> {
                     let f = &self.index.functions[row];
                     let (site, evidence, conditions) = match edge {
                         CallRef::Edge(j) => {
-                            let e = &f.calls[j];
+                            let e = &f.joined().calls[j];
                             (Some(e.source), e.kind.as_str(), Default::default())
                         }
                         CallRef::Indirect(j) => {
-                            let s = &f.indirect_sites.as_ref().expect("typed site")[j];
+                            let s = &f.joined().indirect_sites.as_ref().expect("typed site")[j];
                             let kind = match s.kind {
                                 crate::SiteKind::ComputedCall => "computed-call",
                                 crate::SiteKind::TrampolineCall => "trampoline-call",
@@ -317,8 +317,14 @@ fn repeated_overlapping_hits_are_metered_before_deduplication() -> Result<(), St
 fn long_chain_exhausts_witness_budget_before_output() -> Result<(), String> {
     let mut index = Index::default();
     for i in 1..=4100 {
-        let mut row = FunctionSummary { entry: Pc(0, i), name: format!("node{i}"), ..Default::default() };
-        if i > 1 { row.calls.push(CallEdge { source: row.entry, target: Pc(0, i - 1), kind: crate::EdgeKind::Direct,
+        let mut row = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, i);
+            fixture.edit_identity().name = format!("node{i}");
+            fixture
+        };
+        let entry = row.entry;
+        if i > 1 { row.joined_mut().calls.push(CallEdge { source: entry, target: Pc(0, i - 1), kind: crate::EdgeKind::Direct,
             args: vec![], reads: None, location: None }); }
         index.functions.push(row);
     }

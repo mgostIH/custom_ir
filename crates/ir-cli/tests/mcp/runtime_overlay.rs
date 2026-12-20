@@ -394,7 +394,7 @@ fn n64_mcp_writes_sign_extended_function_global_and_site_keys() {
 
 #[test]
 fn mips_numeric_annotations_use_indexed_contexts_and_reject_ambiguity() {
-    use ir_index::{FunctionSummary, Header, Index};
+    use ir_index::{PublishedSummary, Header, Index};
     use ir_analysis::Pc;
     let dir = TempDir::new();
     let index = dir.join("context.index");
@@ -403,7 +403,11 @@ fn mips_numeric_annotations_use_indexed_contexts_and_reject_ambiguity() {
         header: Header { semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "mips", "o32", Default::default()),
             ..Default::default() },
         functions: [(1, 0xffff_ffff_8000_4200), (0, 0xffff_ffff_8000_4210), (1, 0xffff_ffff_8000_4210)]
-            .into_iter().map(|(ctx, addr)| FunctionSummary { entry: Pc(ctx, addr), ..Default::default() }).collect(),
+            .into_iter().map(|(ctx, addr)| {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(ctx, addr);
+                fixture
+            }).collect(),
         ..Default::default()
     };
     snapshot.write(fs::File::create(&index).expect("index")).expect("write index");

@@ -39,8 +39,11 @@ pub use session::{QueryPresentation, WorkspaceSession};
 pub mod symbol;
 pub mod trace;
 mod validate;
-use validate::{LinkedWindows, valid_arithmetic, validate_boundary, validate_markers, validate_static_components};
+use validate::{LinkedWindows, valid_arithmetic, validate_boundary, validate_authority, validate_static_components};
 pub mod whole;
+pub mod summary;
+pub use summary::PublishedSummary;
+use summary::{ComponentSummary, JoinedEvidence, ReadAuthority};
 
 use ir_analysis::stride::AddressArithmetic;
 pub use ir_analysis::Pc;
@@ -79,7 +82,7 @@ pub struct Header {
 #[derive(Clone, Debug, Default)]
 pub struct Index {
     pub header: Header,
-    pub functions: Vec<FunctionSummary>,
+    pub functions: Vec<PublishedSummary>,
     pub objects: Vec<ObjectName>,
     pub annotations: Annotations,
     /// Schema of a read snapshot, or zero for an in-memory build. Writing
@@ -141,285 +144,6 @@ impl ObjectName {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FunctionSummary {
-    pub entry: Pc,
-    pub name: String,
-    pub blocks: u32,
-    pub ops: u32,
-    /// Direct memory operations and their closure under the indexed call graph.
-    #[serde(with = "compact::footprint")]
-    pub direct_globals: GlobalFootprint,
-    #[serde(with = "compact::footprint")]
-    pub transitive_globals: GlobalFootprint,
-    /// Presence of conditional control or a partial arithmetic operator in the body.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub arithmetic_candidate: bool,
-    /// ABI scalar projection of the closed, bottom-up normal-return summary.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub return_range: Option<ReturnRange>,
-    /// Post-SCC observations. Never implicit entry assumptions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caller_ranges: Option<CallerRanges>,
-    /// Loader and raw-image evidence, absent if any part of coverage was unknown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry_coverage: Option<EntryCoverage>,
-    /// Loader and literal evidence collected independently of the caller join.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry_witness: Option<numeric::EntryWitness>,
-    /// Per reachable direct site (block, destination, ABI lane, abstract value).
-    /// The caller is this row; call_facts.direct binds the machine PC.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::observations")]
-    pub call_observations: Vec<(u32,Pc,u16,Option<RegisterFact>)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub field_deps: Vec<FieldDep>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub field_deps_truncated: bool,
-    /// A payload reached an unplaced load, entry lane or opaque register boundary.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub field_payload_incomplete: bool,
-    /// Sparse directory of canonical installations referenced by local fresh dispatches.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fresh_stores: Vec<FreshStore>,
-    /// Canonical table installations referenced by receiver-specific searches.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub receiver_stores: Vec<FreshStore>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub returning_tails: Vec<(u32, Pc, Pc)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub callback_checks: Vec<ownership::CallbackCheck>,
-    /// Actual operands from the supplying calls, independent of consumers.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub callback_actuals: Vec<ownership::Actual>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub callback_bindings: Vec<ownership::Binding>,
-    /// Independent L1 receiver and immutable-word witnesses in transfer order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub receiver_scopes: Vec<ReceiverScope>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub publication_stores: Vec<ir_analysis::memory::Publication>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub checked_uses: Vec<ownership::CheckedUses>,
-    /// Independent, ordered binding of each confined load to its installation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub confined_loads: Vec<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub installed_loads: Vec<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_return: Option<Box<InstalledProducer>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub installations: Vec<Installation>,
-    /// Loader/immutable prefixes at this writer, independent of consumers.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub installed_tables: Vec<DispatchTable>,
-    /// Unique L1 predecessors, in block-key order, for live crossing checks.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub installed_predecessors: Vec<(u32,u32)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confined_return: Option<Box<ownership::ConfinedReturn>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub callback_stores: Vec<ownership::CallbackStore>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub registry_checks: Vec<ownership::RegistryCheck>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry_catalog: Option<Box<[u8; 32]>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub inputs: Vec<u16>,
-    /// Sorted, distinct subset of `inputs` witnessed locally or through closed calls.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub direct_inputs: Vec<u16>,
-    /// Analysis could not finish collecting direct input witnesses.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub direct_inputs_incomplete: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outputs: Vec<u16>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub preserved: Vec<u16>,
-    /// Registers proved overwritten before any read at every canonical normal
-    /// return, under the index's normal-memory contract.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub must_write_regs: Vec<u16>,
-    #[serde(default, with = "ports", skip_serializing_if = "BTreeMap::is_empty")]
-    pub input_types: BTreeMap<u16, PortType>,
-    #[serde(default, with = "ports", skip_serializing_if = "BTreeMap::is_empty")]
-    pub output_types: BTreeMap<u16, PortType>,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub machine_returns: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub machine_return_sites: Vec<Pc>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::calls")]
-    pub calls: Vec<CallEdge>,
-    /// Machine-call premises for trace comparison, not caller summaries.
-    #[serde(default, skip_serializing_if = "trace::CallFacts::is_empty")]
-    pub call_facts: trace::CallFacts,
-    /// None means no site inventory was collected.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub indirect_sites: Option<Vec<IndirectRecord>>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub local_unresolved: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::diagnostics")]
-    pub diagnostics: Vec<String>,
-    /// First failed value-flow derivation, in site inventory order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "flow_loss")]
-    pub flow_losses: Vec<FlowLoss>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub accesses: Vec<Access>,
-    /// Local parameter-relative observations, never imported may-effects.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_fields: Vec<ParamField>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub param_fields_truncated: bool,
-    /// Immutable dispatch prefixes containing this entry: (table, slot index).
-    /// Membership suggests an ABI receiver, not a declaration of its type.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub method_slots: Vec<(u64, u16)>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub method_slots_truncated: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::delegations")]
-    pub delegated_accesses: Vec<DelegatedAccess>,
-    /// Places of this function's own memory operations that `accesses`
-    /// lists no coordinate for, by what they are relative to: an entry
-    /// register (callers place those as `via_call` witnesses), the frame,
-    /// or a chain of cells. Reads first in each pair.
-    #[serde(default, skip_serializing_if = "RelativePlaces::is_empty")]
-    pub unlisted: RelativePlaces,
-    /// Present when some return is an exit only in one incoming link mode:
-    /// the coverage a call establishing that mode imports. `effects` and
-    /// `unknown_causes` then hold for any other caller.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effects_mode: Option<LinkModeEffects>,
-    /// `delegated_accesses` is a subset: a dedicated walk budget, an incomplete
-    /// callee export, an export or per-function witness cap, or record fitting cut
-    /// it. The reasons stay in `diagnostics`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub delegation_truncated: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shapes: Vec<Shape>,
-    /// Source PCs where discovery stopped at an indirect-analysis limit.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub indirect_analysis_limits: Vec<Pc>,
-    /// True when the function entry lies in a linker PLT/linkage-stub section.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub linkage_stub: bool,
-    /// Observed immutable table installations relative to an input shape.
-    /// They need not be the last writes on every path.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub receiver_stamps: Vec<ir_analysis::codeptr::flow::Stamp>,
-    #[serde(default, skip_serializing_if = "EffectFlags::is_empty")]
-    pub effects: EffectFlags,
-    /// Local roots only; empty for inherited flags. Export truncation can
-    /// block callers even when the body's own effect is fully described.
-    #[serde(default, skip_serializing_if = "UnknownCauses::is_empty")]
-    pub unknown_causes: UnknownCauses,
-    /// Where this body's own unknown causes arose (V14): the first
-    /// [`MAX_CAUSE_SITES`] per direction by block, then position.
-    #[serde(default, skip_serializing_if = "UnknownSites::is_empty")]
-    pub unknown_sites: UnknownSites,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub caller_dead: Vec<u16>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub unknown_callers: bool,
-    /// Bottom-up: register values proved at every modeled return to the
-    /// caller, for any caller and entry state, under the index's contracts.
-    /// An absent register is unconstrained; traps and nonreturning paths say nothing.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub returns: Vec<RegisterFact>,
-    /// The incoming link-mode bit `returns` is conditional on, when some
-    /// return is an exit only in that mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub returns_mode: Option<bool>,
-    /// Top-down: what reachable known direct call sites hold in this
-    /// function's input registers. Evidence about those sites, never a fact
-    /// about the function: its other callers are unknown, and no analysis of
-    /// its body used these values.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub caller_arguments: Vec<CallerArgument>,
-    /// Some known caller failed analysis or transfers here through a computed
-    /// target, so `caller_arguments` omits its sites even among known callers.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub caller_arguments_incomplete: bool,
-    /// This body, or one it calls directly or below, holds an instruction the
-    /// lifter did not model. The row describes the modeled instructions only:
-    /// what that instruction reads, writes and transfers to is not in it, and
-    /// it lists no register as preserved. Presence in the analyzed code, not a
-    /// proof that an execution reaches it.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub unmodeled: bool,
-    /// Such an instruction is in this body itself.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub unmodeled_here: bool,
-    /// Local modeled SSE sites guarded by the supported MXCSR control profile.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub mxcsr_guard_sites: u32,
-    /// Bottom-up: where the address in a result register points at every
-    /// modeled return, for any caller, relative to this function's entry
-    /// state. One entry per register, sorted; a register without one is not
-    /// known to hold an address of a described place. A register whose every
-    /// place is a constant address has none: `returns` describes such values.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub return_origins: Vec<ReturnOrigin>,
-    /// Recorded may-access regions based on a repeated pointer path. These
-    /// come from the modeled summary, including callees, not a local site or
-    /// a field at a fixed global coordinate.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub regular_accesses: Vec<RegularAccess>,
-    /// Partial normal-return claims. Claims without scope and basis metadata
-    /// are not transferable.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub return_remainders: Vec<ReturnRemainder>,
-    /// Scope obligations discharged at reachable direct calls in this body.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub remainder_uses: Vec<RemainderUse>,
-    /// Fields definitely written with these payloads on every modeled return.
-    /// If `effects_mode` exists, only calls establishing its bit are covered.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub out_writes: Vec<OutWrite>,
-    /// Places linked callees write on return, relative to their call arguments.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub linked_initializers: Vec<ir_analysis::effects::LinkedInitializer>,
-    /// A function this one calls, directly or below, was analyzed as the
-    /// body its project declares in place of the lifted one, or this one was.
-    /// Every fact of the row that crosses such a call holds only if the
-    /// declared bodies describe those functions.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub declared: bool,
-    /// This function itself was analyzed as its declared body: the row
-    /// describes that body, not the instructions at the entry.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub declared_here: bool,
-    /// A known call site behind `caller_arguments` or `caller_dead` is in a
-    /// function marked `declared`: that evidence may rest on a declared body.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub declared_callers: bool,
-    /// Analysis of this body or a callee used a receipt proved against the lifted code.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub proved_receipt: bool,
-    /// This function itself was analyzed using its proved receipt.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub proved_receipt_here: bool,
-    /// Known-caller evidence was observed in a row marked `proved_receipt`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub proved_receipt_callers: bool,
-    /// A function this one calls, directly or below, is another image's,
-    /// analyzed as the summary that image's index exports (V14): every fact
-    /// of the row crossing such a call holds only if that index describes the
-    /// library the process loads.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub linked_library: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub partial_types: bool,
-    /// Exact address operands in this body, not necessarily memory accesses.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "compact::data_refs")]
-    pub data_refs: Vec<DataRef>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub data_refs_truncated: bool,
-    /// Omitted call argument tuples while fitting the archival row.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub call_args_truncated: bool,
-}
 
 pub const MAX_DATA_REFS: usize = 256;
 pub const MAX_CALL_SITE_ARGS: usize = 8;
@@ -1101,7 +825,7 @@ pub struct FieldWriter {
     pub conditions: CodePtrConditions,
 }
 
-/// A row-local index into `FunctionSummary::shapes`.
+/// A row-local index into `summary::LocalFacts::shapes`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ShapeRef(pub u32);
@@ -1336,7 +1060,7 @@ impl Shape {
     }
 }
 
-/// A shape field read derived on demand from [`FunctionSummary::shapes`].
+/// A shape field read derived on demand from [`summary::LocalFacts::shapes`].
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ShapeRead {
     pub root: ShapeRef,
@@ -1352,7 +1076,7 @@ pub enum ShapeReadTarget {
     Transfer(Vec<Pc>),
 }
 
-impl FunctionSummary {
+impl PublishedSummary {
     /// Derive local read edges and computed-transfer uses from the structured shape graph.
     pub fn shape_reads(&self) -> Vec<ShapeRead> {
         fn push_read(out: &mut Vec<ShapeRead>, root: ShapeRef, offset: i64, stride: Option<i64>, written: bool, ty: &PortType) {
@@ -1365,7 +1089,7 @@ impl FunctionSummary {
             }
         }
         let mut reads = Vec::new();
-        for (idx, shape) in self.shapes.iter().enumerate() {
+        for (idx, shape) in self.local().shapes.iter().enumerate() {
             let root = ShapeRef(idx as u32);
             let field_reads = |out: &mut Vec<ShapeRead>, field: &ShapeField| {
                 for ty in &field.reads {
@@ -1416,68 +1140,34 @@ mod ports {
     }
 }
 
-// V26 carries analysis limitations in the row diagnostics. This one applies
-// to the entire SCC and its callers, not just the instruction doing the load.
-const STATIC_ONLY_READS: &str = "static-only executable reads: register transfers and semantic exports withheld";
-const BOUND_DISPATCH_READS: &str = "load-bound dispatch only: register transfers and semantic exports withheld";
-const OPAQUE_STATIC_CALLS: &str = "load-bound callees analyzed as opaque ABI calls";
-
-fn static_marker(d: &str) -> bool { matches!(d, STATIC_ONLY_READS | BOUND_DISPATCH_READS) }
-
-/// QIDX projects these claims from source records, not the cache.
-/// Each opaque boundary must be witnessed by a restricted callee.
+/// Source metadata authenticated independently of the QIDX row cache.
 #[derive(Default)]
-struct SplitMarkers {
+struct SourceRows {
     bodies: Vec<(Pc, String)>,
-    static_only: BTreeSet<Pc>,
-    barriers: BTreeSet<Pc>,
+    restricted: BTreeMap<Pc, ReadAuthority>,
 }
 
-impl FunctionSummary {
-    /// Static dispatch analysis folded a word absent from the concrete image,
-    /// here or in a dependency. The row cannot certify register dataflow.
-    pub fn static_only_reads(&self) -> bool {
-        self.diagnostics.iter().any(|d| static_marker(d))
-    }
+impl PublishedSummary {
+    pub const FLAG_NAMES: [&'static str; FLAGS] = [
+        "unresolved-local", "unresolved-indirect", "unknown-call", "unknown-read", "unknown-write", "device-read",
+        "device-write", "barrier", "trap", "read-input", "guarded-effects", "range-specialized-effects",
+        "declared-contract", "proved-receipt", "unmodeled-instruction", "via_call-truncated", "linked-library", "partial-types",
+    ];
 
-    /// Some loaders do not establish stable bindings even for dispatch.
-    /// Those rows can only contribute candidates, not exclusions or flow.
-    fn unbound_static_reads(&self) -> bool {
-        self.diagnostics.iter().any(|d| d == STATIC_ONLY_READS)
-    }
-
-    fn opaque_static_calls(&self) -> bool {
-        self.diagnostics.iter().any(|d| d == OPAQUE_STATIC_CALLS)
-    }
-
-    /// Every effect and completeness flag of a row, by its display name, with
-    /// whether this row has it.
+    /// Every effect and completeness flag of a row, by display name.
     pub fn flags(&self) -> [(&'static str, bool); FLAGS] {
-        let e = &self.effects;
-        [
-            ("unresolved-local", self.local_unresolved),
-            ("unresolved-indirect", e.unresolved_indirect),
-            ("unknown-call", e.unknown_call),
-            ("unknown-read", e.unknown_read),
-            ("unknown-write", e.unknown_write),
-            ("device-read", e.device_read),
-            ("device-write", e.device_write),
-            ("barrier", e.barrier),
-            ("trap", e.trap),
-            ("read-input", e.read_input),
-            ("guarded-effects", e.guarded),
-            ("range-specialized-effects", e.range_specialized),
-            ("declared-contract", self.declared),
-            ("proved-receipt", self.proved_receipt),
-            ("unmodeled-instruction", self.unmodeled),
-            ("via_call-truncated", self.delegation_truncated),
-            ("linked-library", self.linked_library),
-            ("partial-types", self.partial_types),
-        ]
+        let e = &self.machine().effects;
+        let values = [
+            self.machine().local_unresolved, e.unresolved_indirect, e.unknown_call, e.unknown_read,
+            e.unknown_write, e.device_read, e.device_write, e.barrier, e.trap, e.read_input, e.guarded,
+            e.range_specialized, self.machine().declared, self.local().proved_receipt, self.local().unmodeled,
+            self.delegation_truncated(), self.local().linked_library, self.local().partial_types,
+        ];
+        std::array::from_fn(|i| (Self::FLAG_NAMES[i], values[i]))
     }
 }
 
-/// How many flags [`FunctionSummary::flags`] lists.
+/// How many flags [`PublishedSummary::flags`] lists.
 pub const FLAGS: usize = 18;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1759,7 +1449,7 @@ pub struct CauseSite {
     pub source: Option<Pc>,
 }
 
-/// Local cause sites per direction ([`FunctionSummary::unknown_sites`]).
+/// Local cause sites per direction ([`summary::LocalFacts::unknown_sites`]).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnknownSites {
@@ -1916,8 +1606,8 @@ impl ExportTable {
     }
 }
 
-type OwnedRecord = Record<Header, Annotations, ObjectName, FunctionSummary, Export, whole::archive::Owned, Vec<DispatchTable>, Vec<Pc>>;
-type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a FunctionSummary, &'a Export, whole::archive::Borrowed<'a>, &'a [DispatchTable], &'a [Pc], &'a str>;
+type OwnedRecord = Record<Header, Annotations, ObjectName, PublishedSummary, Export, whole::archive::Owned, Vec<DispatchTable>, Vec<Pc>>;
+type BorrowedRecord<'a> = Record<&'a Header, &'a Annotations, &'a ObjectName, &'a PublishedSummary, &'a Export, whole::archive::Borrowed<'a>, &'a [DispatchTable], &'a [Pc], &'a str>;
 
 // Canonical data rows already identify their type before the payload. Decode
 // directly into it instead of building serde's internally tagged content tree.
@@ -2001,13 +1691,13 @@ fn record(out: &mut impl Write, buffer: &mut Vec<u8>, remaining: &mut usize, row
 }
 
 /// Serialized bytes of `summary` as an index row, before its newline.
-fn record_bytes(summary: &FunctionSummary) -> Option<usize> {
+fn record_bytes(summary: &PublishedSummary) -> Option<usize> {
     let row: BorrowedRecord<'_> = Record::Function { data: summary };
     serde_json::to_vec(&row).ok().map(|bytes| bytes.len())
 }
 
 /// Whether `summary` fits the per-record limit [`Index::write`] enforces.
-fn fits_record(summary: &FunctionSummary) -> bool {
+fn fits_record(summary: &PublishedSummary) -> bool {
     record_bytes(summary).is_some_and(|bytes| bytes < MAX_RECORD_BYTES)
 }
 
@@ -2023,38 +1713,39 @@ struct RequiredSlots {
 /// to the bare marker. If even the typed marker does not fit, the second
 /// result is true and [`Index::write`] puts the mark in the trailer.
 /// A row whose primary content is still too large fails to publish.
-fn fit_record<'a>(summary: &'a FunctionSummary, required: &RequiredSlots) -> (Cow<'a, FunctionSummary>, bool) {
+fn fit_record<'a>(summary: &'a PublishedSummary, required: &RequiredSlots) -> (Cow<'a, PublishedSummary>, bool) {
     if fits_record(summary) {
         return (Cow::Borrowed(summary), false);
     }
     let mut fitted = summary.clone();
     // Optional abstention notes must never displace analysis evidence.
-    let before = fitted.diagnostics.len();
-    fitted.diagnostics.retain(|d| !matches!(d.split_once(' '),
+    let before = fitted.diagnostics().len();
+    fitted.publication_notes().retain(|d| !matches!(d.split_once(' '),
         Some(("return-site-encoding" | "return-reject" | "stack-reject" | "factory-reject", _))));
-    if before != fitted.diagnostics.len() && fits_record(&fitted) { return (Cow::Owned(fitted), false); }
-    if !fitted.flow_losses.is_empty() {
-        fitted.flow_losses.clear();
+    if before != fitted.diagnostics().len() && fits_record(&fitted) { return (Cow::Owned(fitted), false); }
+    if !fitted.joined().flow_losses.is_empty() {
+        fitted.joined_mut().flow_losses.clear();
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
-    if !fitted.field_deps.is_empty() {
-        fitted.field_deps.clear();
-        fitted.field_deps_truncated = true;
+    if !fitted.local().field_deps.is_empty() {
+        fitted.fit_local().field_deps.clear();
+        fitted.fit_local().field_deps_truncated = true;
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
-    if !fitted.param_fields.is_empty() && !required.layouts.contains(&summary.entry) {
-        fitted.param_fields.clear();
-        fitted.param_fields_truncated = true;
+    if !fitted.local().param_fields.is_empty() && !required.layouts.contains(&summary.entry) {
+        fitted.fit_local().param_fields.clear();
+        fitted.fit_local().param_fields_truncated = true;
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
-    if !fitted.method_slots.is_empty() {
-        fitted.method_slots.retain(|&(table,slot)| required.methods.contains(&(summary.entry,table,slot)));
-        fitted.method_slots_truncated |= fitted.method_slots.len() != summary.method_slots.len();
+    if !fitted.joined().method_slots.is_empty() {
+        fitted.joined_mut().method_slots.retain(|&(table,slot)| required.methods.contains(&(summary.entry,table,slot)));
+        fitted.joined_mut().method_slots_truncated |= fitted.joined().method_slots.len() != summary.joined().method_slots.len();
         // An incoming receiver needs a complete membership inventory.
         // Keep positive targets but retire the exclusion and its binding
         // together. Locally installed receivers do not use membership.
-        let mut scans = fitted.indirect_sites.iter_mut().flatten().filter(|s| s.evidence.receiver_scan.is_some());
-        fitted.receiver_scopes.retain(|scope| {
+        let joined = fitted.joined_mut();
+        let mut scans = joined.indirect_sites.iter_mut().flatten().filter(|s| s.evidence.receiver_scan.is_some());
+        joined.receiver_scopes.retain(|scope| {
             let site = scans.next();
             if scope.installation.is_some() { return true; }
             if let Some(site) = site { site.clear_receiver_scan(); }
@@ -2062,19 +1753,20 @@ fn fit_record<'a>(summary: &'a FunctionSummary, required: &RequiredSlots) -> (Co
         });
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
-    if !fitted.data_refs.is_empty() {
-        fitted.data_refs.clear();
-        fitted.data_refs_truncated = true;
+    if !fitted.local().data_refs.is_empty() {
+        fitted.fit_local().data_refs.clear();
+        fitted.fit_local().data_refs_truncated = true;
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
-    if fitted.calls.iter().any(|edge| !edge.args.is_empty()) {
-        for edge in &mut fitted.calls { edge.args.clear(); }
-        fitted.call_args_truncated = true;
+    if fitted.joined().calls.iter().any(|edge| !edge.args.is_empty()) {
+        for edge in &mut fitted.joined_mut().calls { edge.args.clear(); }
+        fitted.fit_local().call_args_truncated = true;
         if fits_record(&fitted) { return (Cow::Owned(fitted), false); }
     }
-    let all = std::mem::take(&mut fitted.delegated_accesses);
+    if fitted.failure().is_some() { return (Cow::Owned(fitted), false); }
+    let all = std::mem::take(&mut fitted.fit_local().delegated_accesses);
     // Every path below drops a witness or a truncation note.
-    fitted.delegation_truncated = true;
+    fitted.set_truncated(true);
     if !all.is_empty() {
         let mut ranks = BTreeMap::<_, usize>::new();
         let rank: Vec<usize> = all.iter().map(|d| {
@@ -2086,27 +1778,27 @@ fn fit_record<'a>(summary: &'a FunctionSummary, required: &RequiredSlots) -> (Co
         let note = |omitted: usize| format!("{VIA_CALL_TRUNCATED}: omitted {omitted} more delegated witnesses \
             so the record fits the index record limit");
         // Search with the longest possible note in place; the final count is no longer.
-        fitted.diagnostics.push(note(all.len()));
+        fitted.publication_notes().push(note(all.len()));
         let (mut fits, mut over) = (0, rank.iter().copied().max().unwrap_or(0));
         while fits + 1 < over {
             let depth = (fits + over) / 2;
-            fitted.delegated_accesses = keep(depth);
+            fitted.fit_local().delegated_accesses = keep(depth);
             if fits_record(&fitted) { fits = depth } else { over = depth }
         }
-        fitted.delegated_accesses = keep(fits);
-        let omitted = all.len() - fitted.delegated_accesses.len();
-        *fitted.diagnostics.last_mut().expect("note pushed above") = note(omitted);
+        fitted.fit_local().delegated_accesses = keep(fits);
+        let omitted = all.len() - fitted.local().delegated_accesses.len();
+        *fitted.publication_notes().last_mut().expect("note pushed above") = note(omitted);
     }
     if !fits_record(&fitted) {
-        fitted.diagnostics.retain(|d| !d.starts_with(VIA_CALL_TRUNCATED));
-        fitted.diagnostics.push(VIA_CALL_TRUNCATED.into());
+        if !all.is_empty() { fitted.publication_notes().pop(); }
+        fitted.publication_notes().push(VIA_CALL_TRUNCATED.into());
         if !fits_record(&fitted) {
-            fitted.diagnostics.pop();
+            fitted.publication_notes().retain(|note| !note.starts_with(VIA_CALL_TRUNCATED));
         }
     }
     let trailer = !fits_record(&fitted);
-    fitted.delegation_truncated = !trailer;
-    fitted.diagnostics.sort();
+    fitted.set_truncated(!trailer);
+    fitted.publication_notes().sort();
     (Cow::Owned(fitted), trailer)
 }
 
@@ -2237,14 +1929,14 @@ impl Index {
     fn required_slots(&self) -> RequiredSlots {
         let mut required = RequiredSlots::default();
         let producers: BTreeMap<_,_> = self.functions.iter().filter_map(|row|
-            Some((row.entry,row.installed_return.as_deref()?))).collect();
+            Some((row.entry,row.joined().installed_return.as_deref()?))).collect();
         for row in &self.functions {
-            for check in &row.callback_checks { check.required_layouts(row.entry,&mut required.layouts); }
+            for check in &row.joined().callback_checks { check.required_layouts(row.entry,&mut required.layouts); }
             let mut crossings = row.local_crossings(&self.header).peekable();
             if crossings.peek().is_none() { continue; }
             // All crossings claim immutable words, but only a non-installed
             // pin outside the producer's prefixes needs a method membership.
-            let installed: BTreeSet<_> = row.indirect_sites.iter().flatten()
+            let installed: BTreeSet<_> = row.joined().indirect_sites.iter().flatten()
                 .filter(|s| s.kind == SiteKind::ComputedCall && s.evidence.installed.is_some())
                 .filter_map(|s| s.block).collect();
             for (binding,block,table,slot,target) in crossings {
@@ -2265,23 +1957,13 @@ impl Index {
 
     fn fitted_with_jobs(&self, jobs: usize) -> Cow<'_, Self> {
         // The trailer and diagnostic both imply the typed flag on read.
-        // Fit and certify that same canonical row, not the pre-publication one.
-        let needs_marker = |f:&FunctionSummary| !f.delegation_truncated
-            && f.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED));
-        let fits = ordered_map(self.functions.len(), jobs, |i| {
-            let f = &self.functions[i];
-            !needs_marker(f) && fits_record(f)
-        });
-        if fits.into_iter().all(|ok| ok) {
-            return Cow::Borrowed(self);
-        }
+        let fits = ordered_map(self.functions.len(), jobs, |i| fits_record(&self.functions[i]));
+        if fits.into_iter().all(|ok| ok) { return Cow::Borrowed(self); }
         let required = self.required_slots();
         let mut functions: Vec<_> = self.functions.iter().map(|f| {
-            let mut input = Cow::Borrowed(f);
-            if needs_marker(f) { input.to_mut().delegation_truncated = true; }
-            let (row, trailer) = fit_record(&input, &required);
-            let mut row = match row { Cow::Borrowed(_) => input.into_owned(), Cow::Owned(row) => row };
-            row.delegation_truncated |= trailer;
+            let (row, trailer) = fit_record(f, &required);
+            let mut row = row.into_owned();
+            if trailer { row.set_truncated(true); }
             row
         }).collect();
         if let Some((_,abi)) = query::register_model(&self.header) {
@@ -2360,9 +2042,9 @@ impl Index {
         }
         for &data in &functions {
             let mut row = Cow::Borrowed(data);
-            if was_fitted && data.delegation_truncated && !fits_record(data) {
+            if was_fitted && data.delegation_truncated() && !fits_record(data) {
                 trailer.push(data.entry);
-                row.to_mut().delegation_truncated = false;
+                row.to_mut().set_truncated(false);
             }
             record(&mut out, &mut buffer, &mut remaining, Record::Function { data: &row })?;
         }
@@ -2453,10 +2135,10 @@ impl Index {
 
     /// Project source markers for the reverse dependency check without
     /// deserializing unrelated code, numeric evidence or replay records.
-    fn read_metadata(mut input: impl BufRead) -> Result<(Self, String, SplitMarkers), String> {
+    fn read_metadata(mut input: impl BufRead) -> Result<(Self, String, SourceRows), String> {
         use serde::de::IgnoredAny;
         #[derive(Deserialize)]
-        struct Marker {
+        struct SourceRow {
             entry: Pc,
             name: String,
             failure: Option<IgnoredAny>,
@@ -2464,17 +2146,17 @@ impl Index {
             effects: EffectFlags,
             #[serde(default)]
             out_writes: Vec<IgnoredAny>,
-            #[serde(default, with = "compact::diagnostics")]
-            diagnostics: Vec<String>,
+            #[serde(default, rename = "diagnostics")]
+            access: summary::SourceAuthority,
         }
-        type Metadata = Record<Header, Annotations, ObjectName, Option<Marker>, Export, IgnoredAny, Vec<DispatchTable>, Vec<Pc>>;
+        type Metadata = Record<Header, Annotations, ObjectName, Option<SourceRow>, Export, IgnoredAny, Vec<DispatchTable>, Vec<Pc>>;
         fn metadata(bytes: &[u8]) -> serde_json::Result<Metadata> {
             // Avoid buffering the large function and replay payloads. Never
             // skip an export record, including noncanonical JSON spellings.
             #[derive(Deserialize)]
             struct Envelope<'a> { #[serde(borrow)] kind: Cow<'a, str> }
             #[derive(Deserialize)]
-            struct Function { data: Marker }
+            struct Function { data: SourceRow }
             let function = || Ok(Record::Function { data: Some(serde_json::from_slice::<Function>(bytes)?.data) });
             // The header cannot authorize skipping this check: removing a
             // split digest must not hide restrictions still present on rows.
@@ -2485,14 +2167,14 @@ impl Index {
                 _ => serde_json::from_slice(bytes),
             }
         }
-        fn first(input: impl BufRead) -> Result<(Index, String, SplitMarkers), String> {
+        fn first(input: impl BufRead) -> Result<(Index, String, SourceRows), String> {
             let mut rows = Records::<_,Metadata>::new(input);
             rows.parse = metadata;
             let Some((Record::Header { version, header, annotations, query_digest: proof }, _)) = rows.next()? else {
                 return Err("missing index header".into());
             };
             check_schema_version(version)?;
-            let mut marked = SplitMarkers::default();
+            let mut marked = SourceRows::default();
             let mut index = Index { version, header, annotations, ..Default::default() };
             let mut count = 0;
             loop {
@@ -2518,14 +2200,12 @@ impl Index {
                     Record::Header { .. } => return Err("repeated index header".into()),
                     Record::Function { data: Some(row) } => {
                         marked.bodies.push((row.entry, row.name));
-                        validate_markers(&row.diagnostics, &index.header.semantic_contract)?;
-                        if row.diagnostics.iter().any(|d| static_marker(d)) {
-                            if !row.out_writes.is_empty() { return Err("out-write from static-only executable reads".into()); }
-                            marked.static_only.insert(row.entry);
-                        }
-                        if row.diagnostics.iter().any(|d| d == OPAQUE_STATIC_CALLS) {
-                            validate_boundary(row.entry, row.failure.is_some(), &row.effects)?;
-                            marked.barriers.insert(row.entry);
+                        let authority = row.access.authority;
+                        validate_authority(authority, &index.header.semantic_contract)?;
+                        if authority != ReadAuthority::Numeric {
+                            if !row.out_writes.is_empty() { return Err("out-write from restricted executable reads".into()); }
+                            if authority.is_opaque() { validate_boundary(row.entry, row.failure.is_some(), &row.effects)?; }
+                            marked.restricted.insert(row.entry, authority);
                         }
                     }
                     Record::Object { data } => index.objects.push(data),
@@ -2661,16 +2341,14 @@ impl Index {
                         for entry in delegation_truncated {
                             let row = rows.get(&entry)
                                 .ok_or_else(|| format!("index trailer marks unindexed function {entry}"))?;
-                            if std::mem::replace(&mut index.functions[*row].delegation_truncated, true) {
+                            if index.functions[*row].delegation_truncated() {
                                 return Err(format!("index marks function {entry} truncated twice"));
                             }
+                            index.functions[*row].set_truncated(true);
                         }
                     }
                     if records.trailing()? {
                         return Err("unexpected bytes after index trailer".into());
-                    }
-                    for row in &mut index.functions {
-                        row.delegation_truncated |= row.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED));
                     }
                     if let Some(primary) = &mut index.reuse {
                         let tables = std::iter::once(&mut primary.components).chain(primary.leaf.iter_mut().map(|t| &mut t.components));
@@ -2693,14 +2371,15 @@ impl Index {
     }
 }
 
-impl FunctionSummary {
+impl PublishedSummary {
     /// Combine independently admitted catalog and leaf-pass memberships.
     pub fn merge_method_slots(&mut self, slots: &mut Vec<(u64, u16)>, truncated: bool) {
-        self.method_slots.append(slots);
-        self.method_slots.sort_unstable();
-        self.method_slots.dedup();
-        self.method_slots_truncated |= truncated || self.method_slots.len() > MAX_METHOD_SLOTS;
-        self.method_slots.truncate(MAX_METHOD_SLOTS);
+        let joined = self.joined_mut();
+        joined.method_slots.append(slots);
+        joined.method_slots.sort_unstable();
+        joined.method_slots.dedup();
+        joined.method_slots_truncated |= truncated || joined.method_slots.len() > MAX_METHOD_SLOTS;
+        joined.method_slots.truncate(MAX_METHOD_SLOTS);
     }
 }
 

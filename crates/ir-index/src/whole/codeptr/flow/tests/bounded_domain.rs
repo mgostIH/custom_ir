@@ -82,10 +82,14 @@ impl BoundedDomain for Lane {
         let mut uses = ArgumentUse::default();
         for &Self(fact) in [self, other] { uses.observe(fact.and_then(RegisterFact::domain), None); }
         let arg = uses.finish(0, false);
-        let mut row = FunctionSummary { caller_arguments: vec![arg], ..Default::default() };
+        let mut row = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_joined().caller_arguments = vec![arg];
+            fixture
+        };
         crate::numeric::join(std::slice::from_mut(&mut row), &AAPCS, &BTreeMap::new(), None, false,
             (&ReadOnlyImage::new(&[]).expect("empty image"), None), BTreeSet::new());
-        let projected = row.caller_ranges.as_ref().map(|r| {
+        let projected = row.joined().caller_ranges.as_ref().map(|r| {
             assert_eq!(r.sites, 2);
             let [lane] = r.registers.as_slice() else { panic!("expected one numeric lane") };
             *lane
@@ -95,10 +99,10 @@ impl BoundedDomain for Lane {
             RegisterFact::new(0, joined).filter(|_| !joined.is_incomplete_or_open())
         });
         assert_eq!(projected, expected);
-        row.returns.extend(expected);
-        assert_eq!(ReturnRange::project(&row, &AAPCS).map(|r| r.registers[0]), projected);
-        row.effects.unknown_call = true;
-        assert!(ReturnRange::project(&row, &AAPCS).is_none());
+        row.edit_transfers().returns.extend(expected);
+        assert_eq!(ReturnRange::project(row.machine(), row.local(), row.transfers(), &AAPCS).map(|r| r.registers[0]), projected);
+        row.edit_machine().effects.unknown_call = true;
+        assert!(ReturnRange::project(row.machine(), row.local(), row.transfers(), &AAPCS).is_none());
         Self(projected)
     }
     fn is_incomplete_or_open(&self) -> bool { self.0.is_none() }
@@ -119,9 +123,13 @@ impl BoundedDomain for CodePtrConditions {
 }
 
 fn footprint(accesses: Vec<Access>) -> GlobalFootprint {
-    let mut row = FunctionSummary { accesses, ..Default::default() };
+    let mut row = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_local().accesses = accesses;
+        fixture
+    };
     memory::summarize(&mut [&mut row], &[], &[vec![0]], &[vec![]], &[false]);
-    row.direct_globals
+    std::mem::take(&mut row.edit_joined().direct_globals)
 }
 
 impl BoundedDomain for GlobalFootprint {
@@ -134,11 +142,19 @@ impl BoundedDomain for GlobalFootprint {
     }
     fn join(&self, other: &Self) -> Self {
         // Pre-solved callees: the root's transitive summary is the production SCC union.
-        let mut root = FunctionSummary::default();
-        let mut left = FunctionSummary { transitive_globals: self.clone(), ..Default::default() };
-        let mut right = FunctionSummary { transitive_globals: other.clone(), ..Default::default() };
+        let mut root = PublishedSummary::fixture();
+        let mut left = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_joined().transitive_globals = self.clone();
+            fixture
+        };
+        let mut right = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_joined().transitive_globals = other.clone();
+            fixture
+        };
         memory::summarize(&mut [&mut root, &mut left, &mut right], &[], &[vec![0]], &[vec![1,2]], &[false]);
-        root.transitive_globals
+        std::mem::take(&mut root.edit_joined().transitive_globals)
     }
     fn is_incomplete_or_open(&self) -> bool {
         [&self.reads, &self.writes].iter().any(|xs| xs.contains(&GlobalSpan::UnknownGlobal))
@@ -182,11 +198,21 @@ fn modular_write_footprint_matches_concrete_readers_or_abstains() -> Result<(), 
             let raw = base as i64 + stride * i as i64;
             if sext { ((raw + 32).rem_euclid(64) - 32 + 120) as u64 } else { raw.rem_euclid(256) as u64 }
         };
-        let mut index = Index { functions: vec![FunctionSummary { entry: owner, accesses: vec![write], ..Default::default() }], ..Default::default() };
+        let mut index = Index { functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = owner;
+            fixture.edit_local().accesses = vec![write];
+            fixture
+        }], ..Default::default() };
         let probe = if case & 1 == 0 { address(count - 1) } else { rng.next() & 255 };
-        index.functions.push(FunctionSummary { entry: Pc(0,2), accesses: vec![access(probe)], ..Default::default() });
+        index.functions.push({
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0,2);
+            fixture.edit_local().accesses = vec![access(probe)];
+            fixture
+        });
         let report = crate::audit::blast_radius(&index, owner, None, None, 512)?;
-        let fp = footprint(std::mem::take(&mut index.functions[0].accesses));
+        let fp = footprint(std::mem::take(&mut index.functions[0].edit_local().accesses));
         assert_eq!(report.unsupported, usize::from(count > GlobalFootprint::LIMIT));
         assert_eq!(fp.is_incomplete_or_open(), report.unsupported != 0);
         if report.unsupported != 0 { continue; }
@@ -236,12 +262,18 @@ fn field_payload_cap_counts_distinct_dependencies() -> Result<(), String> {
         let ranges = ir_analysis::value::analyze(&f)?;
         let accesses = (0..=count).map(|i| Access { base: if i == 0 { 128 } else { 255 + i as u64 },
             width: 8, address_bits: 32, write: i != 0, site: Some((0, i as u32)), ..Default::default() }).collect();
-        let mut row = FunctionSummary { accesses, blocks: 1, ops: (count + 1) as u32, ..Default::default() };
-        crate::field_deps::collect(&mut row, &f, &ranges);
-        row.validate_dependencies()?;
-        assert_eq!(row.field_deps_truncated, count > n);
-        assert_eq!(row.field_deps.len(), n);
-        assert!(row.field_deps.iter().enumerate().all(|(i,d)| d.effect == crate::Mutation::DirectCopy
+        let mut row = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_local().accesses = accesses;
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_identity().ops = (count + 1) as u32;
+            fixture
+        };
+        crate::field_deps::collect(row.edit_local(), &f, &ranges);
+        row.component().validate_dependencies()?;
+        assert_eq!(row.local().field_deps_truncated, count > n);
+        assert_eq!(row.local().field_deps.len(), n);
+        assert!(row.local().field_deps.iter().enumerate().all(|(i,d)| d.effect == crate::Mutation::DirectCopy
             && d.read == Some(crate::FieldRef::Global(0)) && d.write == crate::FieldRef::Global(i as u32+1)));
     }
     Ok(())

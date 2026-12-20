@@ -87,7 +87,7 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
         };
         let args = |values: &[Operand]| values.iter().map(arg).collect::<Vec<_>>();
         let indexed = input.supplements.index.and_then(|index| index.summary(entry));
-        let indexed_sites = indexed.and_then(|row| row.indirect_sites.as_ref());
+        let indexed_sites = indexed.and_then(|row| row.joined().indirect_sites.as_ref());
         // Indexed block IDs belong to the snapshot's discovery, not this view.
         let machine_body = !input.discovery.is_declared(entry);
         let mut sites_by_source: Vec<_> = indexed_sites.filter(|_| machine_body).into_iter().flatten().enumerate()
@@ -165,7 +165,7 @@ fn write_with_header(out: &mut impl Write, input: &Input<'_>, specialization: Op
                 "block":block,"target":address(target)
             })).collect::<Vec<_>>(),
             "indexed_indirect_sites":indexed_sites,
-            "indexed_indirect_edges":indexed.filter(|row|row.indirect_sites.is_none()).map(|row|row.calls.iter()
+            "indexed_indirect_edges":indexed.filter(|row|row.joined().indirect_sites.is_none()).map(|row|row.joined().calls.iter()
                 .filter(|edge|edge.kind.indirect_confidence().is_some()).collect::<Vec<_>>()),
         });
         open_array(out, &function, "blocks")?;

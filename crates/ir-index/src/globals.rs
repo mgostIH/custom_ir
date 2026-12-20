@@ -1,4 +1,4 @@
-use super::{Access, AccessIndexKind, AddressArithmetic, DelegatedAccess, FunctionSummary, GlobalRegion, GlobalSpan, Index, ObjectName};
+use super::{Access, AccessIndexKind, AddressArithmetic, DelegatedAccess, PublishedSummary, GlobalRegion, GlobalSpan, Index, ObjectName};
 use ir_analysis::solve::Disjoint;
 use std::{collections::BTreeMap, ops::Range};
 
@@ -558,7 +558,7 @@ pub(super) enum Coordinate {
 }
 
 pub(super) struct Observation<'a> {
-    pub(super) function: &'a FunctionSummary,
+    pub(super) function: &'a PublishedSummary,
     pub(super) access: &'a Access,
     pub(super) via_call: Option<&'a DelegatedAccess>,
     pub(super) coordinate: Coordinate,
@@ -707,8 +707,8 @@ fn build(index: &Index, policy: Projection) -> Result<(Vec<Layout<'_>>, usize), 
     for function in functions {
         // A delegated witness has the geometry of a local access: only its
         // `via_call` mark distinguishes the callee's operation from the caller's.
-        let local = function.accesses.iter().map(|access| (access, None));
-        let delegated = function.delegated_accesses.iter().map(|delegated| (&delegated.access, Some(delegated)));
+        let local = function.local().accesses.iter().map(|access| (access, None));
+        let delegated = function.local().delegated_accesses.iter().map(|delegated| (&delegated.access, Some(delegated)));
         for (access, via_call) in local.chain(delegated) {
             let what = if via_call.is_some() { "delegated access" } else { "access" };
             let form = Form::validate(access).map_err(|e| format!("{what} in {}: {e}", function.entry))?;
@@ -910,7 +910,11 @@ mod tests {
         let expected = 0xffff_ffff_8000_0008u64;
         let c = FieldCoordinate::new(&a)?;
         assert_eq!(c.classify(expected.wrapping_sub(a.base) as i64)?, Some(MatchKind::Structural));
-        let index = Index { functions: vec![FunctionSummary { accesses: vec![a], ..Default::default() }], ..Default::default() };
+        let index = Index { functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_local().accesses = vec![a];
+            fixture
+        }], ..Default::default() };
         assert_eq!(synthesize(&index)?[0].base, expected);
         Ok(())
     }

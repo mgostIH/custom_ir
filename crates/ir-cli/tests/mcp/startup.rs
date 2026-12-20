@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 
 use ir_analysis::Pc;
-use ir_index::{FunctionSummary, Header, Index};
+use ir_index::{PublishedSummary, Header, Index};
 use serde_json::{Value, json};
 
 use super::eval_elf;
@@ -221,9 +221,20 @@ fn startup_image_is_bound_and_call_site_query_is_allowlisted() {
     let index = Index {
         header: Header { semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "gba", "aapcs",
             ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM }), contracts: vec![] },
-        functions: vec![FunctionSummary { entry: caller, name: "caller".into(), calls: vec![ir_index::CallEdge {
+        functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = caller;
+            fixture.edit_identity().name = "caller".into();
+            fixture.edit_joined().calls = vec![ir_index::CallEdge {
             source: Pc(0, 0x1020), target: callee, kind: ir_index::EdgeKind::Direct, args, reads: None, location: None,
-        }], ..Default::default() }, FunctionSummary { entry: callee, name: "callee".into(), ..Default::default() }],
+        }];
+            fixture
+        }, {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = callee;
+            fixture.edit_identity().name = "callee".into();
+            fixture
+        }],
         ..Default::default()
     };
     index.write(File::create(&archive).expect("archive")).expect("write fixture");

@@ -6,8 +6,8 @@ use crate::IndirectReason;
 use super::{callback, leaf, join_conditions, joined_edge_kind, Collected, Joined, MAX_FUNCTION_EDGES,
     MAX_WRITERS_PER_FUNCTION, MAX_WRITERS_PER_SITE, MAX_DISPATCH_WORDS};
 use super::pipeline::{CandidateEvidence, CandidateSet, FlowPurpose, ResolverResult, TransferInventory};
-use super::super::CatalogEntry;
-use crate::{CallEdge, CodePtrConditions, Completeness, EdgeKind, FieldWriter, FunctionSummary,
+use super::super::JoinedEntry;
+use crate::{CallEdge, CodePtrConditions, Completeness, EdgeKind, FieldWriter, PublishedSummary,
     IndirectRecord, PlaceRoot, SiteKind};
 use arch_common::Abi;
 use ir_analysis::codeptr::{IndirectSite, InitialRead, Origin, Transfer, flow::{At, Base, Block, Body, Path, Store}};
@@ -256,7 +256,7 @@ enum Probe {
 }
 
 struct World<'a, 'i, 'data> {
-    bodies: BTreeMap<Address, (&'a Body, &'a FunctionSummary)>,
+    bodies: BTreeMap<Address, (&'a Body, &'a PublishedSummary)>,
     callers: BTreeMap<Address, Vec<(Address, BlockId)>>,
     /// None means at least one competing class could not be enumerated.
     members: BTreeMap<Address, Option<Vec<Anchor>>>,
@@ -283,17 +283,17 @@ impl World<'_, '_, '_> {
         Span::scalar(field, self.width.bits()).overlaps(Span::scalar(offset, bits), self.width)
     }
 
-    fn index(&mut self, catalog: &[CatalogEntry], membership_incomplete: bool, omitted_members: &BTreeSet<Address>) {
+    fn index(&mut self, catalog: &[JoinedEntry], membership_incomplete: bool, omitted_members: &BTreeSet<Address>) {
         let mut effects = Vec::new();
         for item in catalog {
-            let owner = Address::from(item.wire.entry);
+            let owner = Address::from(item.analysis.entry);
             self.writes.insert(owner, WriteSummary::default());
             if !self.bodies.contains_key(&owner) { effects.push((owner, WriteRoot::Unknown, None)); }
         }
         for (&owner, &(body, row)) in &self.bodies {
             let mut conditions = CodePtrConditions::from(body.frame_conditions);
-            if row.unmodeled_here || row.effects_mode.is_some() { effects.push((owner, WriteRoot::Unknown, None)); }
-            for out in &row.out_writes {
+            if row.local().unmodeled_here || row.local().effects_mode.is_some() { effects.push((owner, WriteRoot::Unknown, None)); }
+            for out in row.out_writes() {
                 if out.return_min_bytes.is_none() {
                     effects.push((owner, WriteRoot::Entry(RegId(out.register)), Some(Span::scalar(out.offset, out.bits))));
                 }
@@ -333,7 +333,7 @@ impl World<'_, '_, '_> {
                             .unwrap_or((WriteRoot::Unknown, None));
                         effects.push((owner, root, span));
                     }
-                    if row.unmodeled_here || block.clobber.is_some() { continue; }
+                    if row.local().unmodeled_here || block.clobber.is_some() { continue; }
                     if let Some(addr) = store.address && addr.base == Base::Entry(self.this)
                         && self.overlap(0, addr.offset, store.access.width.bits()) {
                         self.rebound.insert(owner);
@@ -499,7 +499,7 @@ impl World<'_, '_, '_> {
     fn apply_call(&self, mut d: Demand, caller: Address, block: BlockId, register: RegId) -> Option<Demand> {
         let call = &self.bodies.get(&caller)?.0.blocks[block.0 as usize];
         if call.callee != Some(d.owner) { return None; }
-        if self.bodies[&caller].1.unmodeled_here { return None; }
+        if self.bodies[&caller].1.local().unmodeled_here { return None; }
         d.value = Path { index: d.value.index, ..call.argument(register)?.shift(d.value.offset, self.width)? };
         d.owner = caller;
         d.observe(At::end(block));
@@ -565,7 +565,7 @@ impl World<'_, '_, '_> {
             if self.linked_stamp(call, Some(reg), d, work)? { return Some(()); }
             return work.stop(d, At::end(block), Blocker::ExternalBoundary);
         };
-        if row.effects_mode.is_some() || row.returns_mode.is_some() || row.unmodeled_here {
+        if row.local().effects_mode.is_some() || row.transfers().returns_mode.is_some() || row.local().unmodeled_here {
             return work.stop(d, At::end(block), Blocker::ExternalBoundary);
         }
         // A virtual initializer or wrapper suffix rejected by the producer
@@ -586,8 +586,8 @@ impl World<'_, '_, '_> {
         next.proof.include((self.premises)(callee));
         // The modeled return may be a precise entry-relative alias even when
         // the local slice could not see through a callee in the wrapper.
-        if !work.exporting && !row.effects.guarded && !row.unmodeled
-            && let Some(origin) = row.return_origins.iter().find(|r| r.register == reg.0)
+        if !work.exporting && !row.machine().effects.guarded && !row.local().unmodeled
+            && let Some(origin) = row.transfers().return_origins.iter().find(|r| r.register == reg.0)
             && let [place] = origin.places.as_slice() && place.root == PlaceRoot::EntryRegister
             && place.word == 0 && place.stride == 0
             && let Some(actual) = call.argument(RegId(place.register))
@@ -655,18 +655,18 @@ impl World<'_, '_, '_> {
 
     // Only the exact, native-width singleton payload is a stamp. A different
     // payload at the same coordinate still kills the older stamp.
-    fn postcondition(&self, row: &FunctionSummary, reg: RegId, offset: i64, returned: bool,
+    fn postcondition(&self, row: &PublishedSummary, reg: RegId, offset: i64, returned: bool,
         d: Demand, work: &mut Work) -> Option<bool> {
         // A postcondition on an intermediate pointer does not answer
         // the next load. Follow the actual value through the body.
         if work.exporting || d.count != 1 { return Some(false); }
-        if row.effects.guarded || row.effects_mode.is_some() || row.unmodeled || d.value.index.stride != 0 { return Some(false); }
+        if row.machine().effects.guarded || row.local().effects_mode.is_some() || row.local().unmodeled || d.value.index.stride != 0 { return Some(false); }
         let width = self.width.bits();
-        for out in &row.out_writes {
+        for out in row.out_writes() {
             if out.register != reg.0 || returned != out.return_min_bytes.is_some()
                 || !self.overlap(offset, out.offset, out.bits) { continue; }
             if out.offset == offset && out.bits == width && !out.big_endian && out.dispatch_table.is_none()
-                && out.return_min_bytes.is_none_or(|size| row.declared && u64::try_from(offset).ok()
+                && out.return_min_bytes.is_none_or(|size| row.machine().declared && u64::try_from(offset).ok()
                     .and_then(|n| n.checked_add(u64::from(width / 8))).is_some_and(|end| end <= size))
                 && let Some(value) = &out.value && value.bits == width && value.unsigned.0 == value.unsigned.1 && value.unsigned.0 != 0
             {
@@ -1732,7 +1732,7 @@ fn immutable_prefix(table: u64, access: Access, abi: &Abi<'_>, image: &ReadOnlyI
     }).collect()
 }
 
-pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mut Joined, abi: &Abi<'_>,
+pub(in crate::whole) fn record_layouts(catalog: &mut [JoinedEntry], joined: &mut Joined, abi: &Abi<'_>,
     image: &ReadOnlyImage<'_>, options: &crate::whole::BuildOptions<'_>, indices: &BTreeMap<Address, usize>) {
     let Some(&this) = abi.args.first() else { return };
     let word = abi.pointer_displacement.word_width(abi.pointer_width);
@@ -1745,21 +1745,22 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
         if run.admitted() { prefixes.insert(table, std::borrow::Cow::Borrowed(&run.words)); }
     }
     for item in &mut *catalog {
-        let row = &mut item.wire;
-        row.installations.sort_unstable();
-        row.installations.dedup();
-        for installation in &row.installations {
+        let row = &mut item.analysis;
+        let facts = row.joined_mut();
+        facts.installations.sort_unstable();
+        facts.installations.dedup();
+        for installation in &facts.installations {
             let base = installation.stamp.table;
-            if let Err(i) = row.installed_tables.binary_search_by_key(&base, |t| t.base) {
+            if let Err(i) = facts.installed_tables.binary_search_by_key(&base, |t| t.base) {
                 let targets = joined.prefixes[&base].words.iter().take(crate::dispatch::MAX_WORDS)
                     .copied().map(crate::Pc::from).collect();
-                row.installed_tables.insert(i, crate::DispatchTable { base, bits:word.bits(), big_endian:false, targets });
+                facts.installed_tables.insert(i, crate::DispatchTable { base, bits:word.bits(), big_endian:false, targets });
             }
         }
-        row.fresh_stores.sort_unstable_by_key(crate::FreshStore::key);
-        row.fresh_stores.dedup_by_key(|s| s.key());
-        row.callback_stores.sort_unstable();
-        row.callback_stores.dedup();
+        facts.fresh_stores.sort_unstable_by_key(crate::FreshStore::key);
+        facts.fresh_stores.dedup_by_key(|s| s.key());
+        facts.callback_stores.sort_unstable();
+        facts.callback_stores.dedup();
         if !row.eligible_receiver(this.0) { continue; }
         let Some(body) = &item.flow else { continue };
         for store in body.blocks.iter().flat_map(|b| &b.stores) {
@@ -1773,7 +1774,7 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
             // immutable words naming actual catalog entries.
             if loader.is_some() && !prefixes.contains_key(&table) { continue; }
             if prefixes.len() >= crate::dispatch::MAX_TABLES && !prefixes.contains_key(&table) {
-                row.method_slots_truncated = true;
+                row.joined_mut().method_slots_truncated = true;
                 continue;
             }
             let prefix = prefixes.entry(table).or_insert_with(|| immutable_prefix(table,store.access,abi,image,
@@ -1782,16 +1783,17 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
             if prefix.len() < 2 { continue; }
             // Truncation of this table concerns its omitted *targets*, not
             // the constructor which stores the table's base.
-            if row.receiver_stamps.len() == MAX_ALTERNATIVES { row.method_slots_truncated = true; break; }
-            row.receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
-                register: this.0, returned: false, writer: row.entry, store: source.into(), table, offset: addr.offset,
+            if row.joined().receiver_stamps.len() == MAX_ALTERNATIVES { row.joined_mut().method_slots_truncated = true; break; }
+            let entry = row.entry;
+            row.joined_mut().receiver_stamps.push(ir_analysis::codeptr::flow::Stamp {
+                register: this.0, returned: false, writer: entry, store: source.into(), table, offset: addr.offset,
                 stack_frame: body.frame_conditions.stack_frame || addr.conditions.stack_frame || value.conditions.stack_frame,
                 open_call_preservation: body.frame_conditions.open_call_preservation
                     || addr.conditions.open_call_preservation || value.conditions.open_call_preservation,
             });
         }
-        row.receiver_stamps.sort_unstable();
-        row.receiver_stamps.dedup();
+        row.joined_mut().receiver_stamps.sort_unstable();
+        row.joined_mut().receiver_stamps.dedup();
     }
     // Two adjacent table starts may have no intervening null word.
     let mut admitted = BTreeSet::new();
@@ -1803,9 +1805,10 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
         admitted.insert(table);
         for (slot, &target) in prefix.iter().enumerate() {
             let (slots, truncated) = if let Some(&i) = indices.get(&target) {
-                let row = &mut catalog[i].wire;
-                if row.failure.is_some() { continue; }
-                (&mut row.method_slots, &mut row.method_slots_truncated)
+                let row = &mut catalog[i].analysis;
+                if row.failure().is_some() { continue; }
+                let facts = row.joined_mut();
+                (&mut facts.method_slots, &mut facts.method_slots_truncated)
             } else if let Some(leaf) = joined.leaf_vtables.get_mut(&target) {
                 (&mut leaf.method_slots, &mut leaf.method_slots_truncated)
             } else { continue };
@@ -1818,16 +1821,16 @@ pub(in crate::whole) fn record_layouts(catalog: &mut [CatalogEntry], joined: &mu
     // receiver inventory was full or lacked the constructor witness.
     // Never use a supplemented inventory for a negative receiver proof.
     for (method,required) in std::mem::take(&mut joined.reserved_slots) {
-        let row = &mut catalog[indices[&method]].wire;
-        if required.iter().all(|word| row.method_slots.binary_search(word).is_ok()) { continue; }
-        row.method_slots_truncated = true;
-        row.method_slots.retain(|word| !required.contains(word));
-        row.method_slots.truncate(crate::MAX_METHOD_SLOTS - required.len());
-        row.method_slots.extend(required);
-        row.method_slots.sort_unstable();
+        let row = &mut catalog[indices[&method]].analysis;
+        if required.iter().all(|word| row.joined().method_slots.binary_search(word).is_ok()) { continue; }
+        row.joined_mut().method_slots_truncated = true;
+        row.joined_mut().method_slots.retain(|word| !required.contains(word));
+        row.joined_mut().method_slots.truncate(crate::MAX_METHOD_SLOTS - required.len());
+        row.joined_mut().method_slots.extend(required);
+        row.joined_mut().method_slots.sort_unstable();
     }
     for item in catalog {
-        item.wire.receiver_stamps.retain(|stamp| admitted.contains(&stamp.table));
+        item.analysis.joined_mut().receiver_stamps.retain(|stamp| admitted.contains(&stamp.table));
     }
 }
 
@@ -1859,16 +1862,16 @@ fn epoch_order(body: &Body, rows: &[IndirectRecord]) -> Option<Vec<usize>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::whole) fn resolve(catalog: &[CatalogEntry], collected: &BTreeMap<Address, Collected>,
+pub(in crate::whole) fn resolve(catalog: &[JoinedEntry], collected: &BTreeMap<Address, Collected>,
     joined: &mut Joined, abi: &Abi<'_>, image: &ReadOnlyImage<'_>, initial: Option<&ReadOnlyImage<'_>>,
     loader: Option<leaf::LeafVtables<'_>>, premises: &dyn Fn(Address) -> CodePtrConditions, mut transport: Transport<'_>) {
     let Some(&this) = abi.args.first() else { return };
     // A later unsupported terminator is not on the backwards slice of
     // an earlier call. Never export stores or returns from such a body.
-    let bodies = catalog.iter().filter(|item| item.wire.failure.is_none())
-        .filter_map(|item| Some((Address::from(item.wire.entry), (item.flow.as_ref()?, &item.wire)))).collect();
+    let bodies = catalog.iter().filter(|item| item.analysis.failure().is_none())
+        .filter_map(|item| Some((Address::from(item.analysis.entry), (item.flow.as_ref()?, &item.analysis)))).collect();
     let rejected: BTreeMap<_, _> = catalog.iter().filter(|item| item.flow.is_none() && item.flow_rejection != FlowRejection::NoBody)
-        .map(|item| (Address::from(item.wire.entry), item.flow_rejection)).collect();
+        .map(|item| (Address::from(item.analysis.entry), item.flow_rejection)).collect();
     let tables: BTreeSet<_> = collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)).collect();
     if loader.is_none() && abi.pointer_displacement.word_width(abi.pointer_width) == abi.pointer_width
         && !crate::dispatch::word_format(abi).1 {

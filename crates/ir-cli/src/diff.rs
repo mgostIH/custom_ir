@@ -11,7 +11,7 @@ use std::{
 
 use ir_analysis::Pc;
 use ir_index::{
-    Access, CallerArgument, CodePtrConditions, DispatchSlot, FunctionSummary, Header, Index, IndirectRecord,
+    Access, CallerArgument, CodePtrConditions, DispatchSlot, PublishedSummary, Header, Index, IndirectRecord,
     LinkModeEffects, ObjectName, OriginKind, OutWrite, PlaceRoot, RegisterFact, RelativePlaces, RemainderUse,
     ReturnPlace, ReturnRemainder, UnknownCauses,
 };
@@ -94,8 +94,8 @@ struct FunctionId<'a> {
     entry: Pc,
 }
 
-impl<'a> From<&'a FunctionSummary> for FunctionId<'a> {
-    fn from(f: &'a FunctionSummary) -> Self {
+impl<'a> From<&'a PublishedSummary> for FunctionId<'a> {
+    fn from(f: &'a PublishedSummary) -> Self {
         Self { name: &f.name, entry: f.entry }
     }
 }
@@ -110,7 +110,7 @@ impl fmt::Display for FunctionId<'_> {
 #[serde(rename_all = "snake_case")]
 enum FunctionMatch { Name, Entry }
 
-fn symbol(f: &FunctionSummary) -> Option<&str> {
+fn symbol(f: &PublishedSummary) -> Option<&str> {
     let name = f.name.trim();
     if name.is_empty() { return None; }
     let generated = name.strip_prefix("sub_").and_then(|s| s.split_once('_'))
@@ -198,7 +198,7 @@ fn serialize_arithmetic<S: serde::Serializer>(arithmetic: &ir_analysis::stride::
     s.collect_str(&ir_index::display::DecimalArithmetic(*arithmetic))
 }
 
-fn touches<'a>(f: &'a FunctionSummary, objects: &Objects<'a>) -> BTreeSet<Touch<'a>> {
+fn touches<'a>(f: &'a PublishedSummary, objects: &Objects<'a>) -> BTreeSet<Touch<'a>> {
     let touch = |a: &'a Access, via_call: bool| Touch {
         location: locate(objects, a.base), via_call, cell: a.cell, write: a.write, width: a.width,
         offset: a.offset, stride: a.stride, bounds: a.bounds, field_offset: a.field_offset,
@@ -206,8 +206,8 @@ fn touches<'a>(f: &'a FunctionSummary, objects: &Objects<'a>) -> BTreeSet<Touch<
         arithmetic: a.arithmetic,
         places: (!via_call && a.places != 0).then_some(a.places),
     };
-    f.accesses.iter().map(|a| touch(a, false))
-        .chain(f.delegated_accesses.iter().map(|a| touch(&a.access, true))).collect()
+    f.local().accesses.iter().map(|a| touch(a, false))
+        .chain(f.local().delegated_accesses.iter().map(|a| touch(&a.access, true))).collect()
 }
 
 impl fmt::Display for Touch<'_> {
@@ -250,7 +250,7 @@ impl fmt::Display for Target<'_> {
     }
 }
 
-type Entries<'a> = BTreeMap<Pc, &'a FunctionSummary>;
+type Entries<'a> = BTreeMap<Pc, &'a PublishedSummary>;
 
 struct Side<'a> {
     entries: Entries<'a>,
@@ -399,12 +399,12 @@ fn pair_sites<'a, K: Ord>(
 }
 
 fn sites<'a>(
-    a: &'a FunctionSummary, b: &'a FunctionSummary, left: &Side<'a>, right: &Side<'a>,
+    a: &'a PublishedSummary, b: &'a PublishedSummary, left: &Side<'a>, right: &Side<'a>,
 ) -> Sites<'a> {
-    let mut diff = Sites { available: changed(a.indirect_sites.is_some(), b.indirect_sites.is_some()),
+    let mut diff = Sites { available: changed(a.joined().indirect_sites.is_some(), b.joined().indirect_sites.is_some()),
         sites: Delta { removed: Vec::new(), added: Vec::new() }, changed: Vec::new() };
     // Missing inventories are unknown, not empty.
-    let (Some(a_sites), Some(b_sites)) = (&a.indirect_sites, &b.indirect_sites) else { return diff };
+    let (Some(a_sites), Some(b_sites)) = (&a.joined().indirect_sites, &b.joined().indirect_sites) else { return diff };
     let mut l: Vec<_> = a_sites.iter().map(|s| Site::new(s, a.entry, left)).collect();
     let mut r: Vec<_> = b_sites.iter().map(|s| Site::new(s, b.entry, right)).collect();
     l.sort_unstable_by(Site::cmp);
@@ -538,8 +538,8 @@ struct Argument<'a> {
     origins_truncated: bool,
 }
 
-fn arguments<'a>(f: &'a FunctionSummary, objects: &Objects<'a>) -> Vec<Argument<'a>> {
-    f.caller_arguments.iter().map(|argument| {
+fn arguments<'a>(f: &'a PublishedSummary, objects: &Objects<'a>) -> Vec<Argument<'a>> {
+    f.joined().caller_arguments.iter().map(|argument| {
         let CallerArgument { register, sites, value, constants, constants_truncated, nonconstant_sites, origins, origins_truncated } = argument;
         Argument {
             register: *register, sites: *sites, value: value.as_ref(),
@@ -649,14 +649,14 @@ struct Returned<'a> {
     places: BTreeSet<Place<'a>>,
 }
 
-fn returned<'a>(f: &'a FunctionSummary, objects: &Objects<'a>) -> Vec<Returned<'a>> {
+fn returned<'a>(f: &'a PublishedSummary, objects: &Objects<'a>) -> Vec<Returned<'a>> {
     let named = |root, base| matches!(root, PlaceRoot::Constant | PlaceRoot::LoadedWord).then(|| locate(objects, base));
     let cell = |cell: &ir_index::PlaceCell| Cell {
         root: cell.root, base: named(cell.root, cell.base), register: cell.register, offset: cell.offset,
         step: cell.step, word: cell.word, bits: cell.bits, loaded_bits: cell.loaded_bits,
         repeated: cell.repeated,
     };
-    f.return_origins.iter().map(|origin| Returned {
+    f.transfers().return_origins.iter().map(|origin| Returned {
         register: origin.register,
         places: origin.places.iter().map(|ReturnPlace { root, base, register, offset, stride, word, loaded_bits, through, inner, bounds }| Place {
             root: *root, base: named(*root, *base), register: *register, offset: *offset, stride: *stride, word: *word,
@@ -714,18 +714,18 @@ impl fmt::Display for Returned<'_> {
     }
 }
 
-fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_by: FunctionMatch,
+fn function_change<'a>(a: &'a PublishedSummary, b: &'a PublishedSummary, matched_by: FunctionMatch,
     left: &Side<'a>, right: &Side<'a>) -> Option<FunctionChange<'a>>
 {
-    let known = a.failure.is_none() && b.failure.is_none();
+    let known = a.failure().is_none() && b.failure().is_none();
     let (l, r) = if known {
         (touches(a, &left.objects), touches(b, &right.objects))
     } else { Default::default() };
     let (l_arguments, r_arguments) = if known { (arguments(a, &left.objects), arguments(b, &right.objects)) } else { Default::default() };
-    let (l_returns, r_returns) = if known { (a.returns.iter().collect(), b.returns.iter().collect()) } else { Default::default() };
+    let (l_returns, r_returns) = if known { (a.transfers().returns.iter().collect(), b.transfers().returns.iter().collect()) } else { Default::default() };
     let (l_origins, r_origins) = if known { (returned(a, &left.objects), returned(b, &right.objects)) } else { Default::default() };
     let (l_remainders, r_remainders) = if known {
-        (a.return_remainders.iter().collect(), b.return_remainders.iter().collect())
+        (a.transfers().return_remainders.iter().collect(), b.transfers().return_remainders.iter().collect())
     } else { Default::default() };
     // The unmodeled caveat has a line of its own.
     let (mut removed, mut added) = (Vec::new(), Vec::new());
@@ -738,30 +738,30 @@ fn function_change<'a>(a: &'a FunctionSummary, b: &'a FunctionSummary, matched_b
         function: Change { before: a.into(), after: b.into() }, matched_by,
         blocks: known.then(|| changed(a.blocks, b.blocks)).flatten(),
         ops: known.then(|| changed(a.ops, b.ops)).flatten(),
-        failure: changed(a.failure.as_deref(), b.failure.as_deref()),
-        inputs: known.then(|| registers(&a.inputs, &b.inputs)).flatten(),
-        outputs: known.then(|| registers(&a.outputs, &b.outputs)).flatten(),
-        preserved: known.then(|| registers(&a.preserved, &b.preserved)).flatten(),
-        unmodeled: known.then(|| changed(a.unmodeled, b.unmodeled)).flatten(),
+        failure: changed(a.failure(), b.failure()),
+        inputs: known.then(|| registers(&a.local().inputs, &b.local().inputs)).flatten(),
+        outputs: known.then(|| registers(&a.local().outputs, &b.local().outputs)).flatten(),
+        preserved: known.then(|| registers(&a.transfers().preserved, &b.transfers().preserved)).flatten(),
+        unmodeled: known.then(|| changed(a.local().unmodeled, b.local().unmodeled)).flatten(),
         flags: Delta { removed, added },
-        unknown_causes: known.then(|| changed(a.unknown_causes, b.unknown_causes)).flatten(),
-        effects_mode: known.then(|| changed(a.effects_mode, b.effects_mode)).flatten(),
-        unlisted: known.then(|| changed(a.unlisted, b.unlisted)).flatten(),
-        declared_callers: known.then(|| changed(a.declared_callers, b.declared_callers)).flatten(),
-        proved_receipt_here: known.then(|| changed(a.proved_receipt_here, b.proved_receipt_here)).flatten(),
-        proved_receipt_callers: known.then(|| changed(a.proved_receipt_callers, b.proved_receipt_callers)).flatten(),
+        unknown_causes: known.then(|| changed(a.local().unknown_causes, b.local().unknown_causes)).flatten(),
+        effects_mode: known.then(|| changed(a.local().effects_mode, b.local().effects_mode)).flatten(),
+        unlisted: known.then(|| changed(a.local().unlisted, b.local().unlisted)).flatten(),
+        declared_callers: known.then(|| changed(a.joined().declared_callers, b.joined().declared_callers)).flatten(),
+        proved_receipt_here: known.then(|| changed(a.joined().proved_receipt_here, b.joined().proved_receipt_here)).flatten(),
+        proved_receipt_callers: known.then(|| changed(a.joined().proved_receipt_callers, b.joined().proved_receipt_callers)).flatten(),
         return_origins: delta(l_origins, r_origins),
         return_remainders: delta(l_remainders, r_remainders),
         remainder_uses: if known {
-            delta(a.remainder_uses.iter().collect(), b.remainder_uses.iter().collect())
+            delta(a.transfers().remainder_uses.iter().collect(), b.transfers().remainder_uses.iter().collect())
         } else { Delta { removed: Vec::new(), added: Vec::new() } },
         out_writes: if known {
-            delta(a.out_writes.iter().collect(), b.out_writes.iter().collect())
+            delta(a.out_writes().iter().collect(), b.out_writes().iter().collect())
         } else { Delta { removed: Vec::new(), added: Vec::new() } },
         returns: delta(l_returns, r_returns),
-        returns_mode: known.then(|| changed(a.returns_mode, b.returns_mode)).flatten(),
+        returns_mode: known.then(|| changed(a.transfers().returns_mode, b.transfers().returns_mode)).flatten(),
         caller_arguments: delta(l_arguments, r_arguments),
-        caller_arguments_incomplete: known.then(|| changed(a.caller_arguments_incomplete, b.caller_arguments_incomplete)).flatten(),
+        caller_arguments_incomplete: known.then(|| changed(a.joined().caller_arguments_incomplete, b.joined().caller_arguments_incomplete)).flatten(),
         touches: Delta { removed: l.difference(&r).copied().collect(), added: r.difference(&l).copied().collect() },
         indirect_sites: sites(a, b, left, right),
     };
@@ -867,13 +867,13 @@ fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> 
     let mut type_signatures = TypeSignatureChanges::default();
     for (&a, &(b, _)) in &pairs {
         let (fa, fb) = (left.entries[&a], right.entries[&b]);
-        if fa.failure.is_some() || fb.failure.is_some() {
+        if fa.failure().is_some() || fb.failure().is_some() {
             continue;
         }
         let (in_changed, out_changed, shapes_changed) = (
-            fa.input_types != fb.input_types,
-            fa.output_types != fb.output_types,
-            fa.shapes != fb.shapes,
+            fa.local().input_types != fb.local().input_types,
+            fa.local().output_types != fb.local().output_types,
+            fa.local().shapes != fb.local().shapes,
         );
         if in_changed || out_changed || shapes_changed {
             type_signatures.functions += 1;
@@ -1045,7 +1045,7 @@ struct Summary<'a> {
 impl<'a> Summary<'a> {
     fn new(diff: &'a Diff<'a>, before: &Index, after: &Index, top: usize) -> Self {
         let total = |index: &Index, n: usize| index.functions.iter().filter(|f| f.flags()[n].1).count();
-        let names = FunctionSummary::default().flags().map(|(name, _)| name);
+        let names = PublishedSummary::FLAG_NAMES;
         let flags = names.iter().enumerate().map(|(n, &flag)| {
             // The unmodeled caveat is a change of its own in the diff.
             let caveat = |f: &FunctionChange<'_>, gained: bool| flag == "unmodeled-instruction"
@@ -1107,7 +1107,7 @@ impl<'a> Summary<'a> {
         // Most changed first; among equals, the order of the diff.
         ranked.sort_by_key(|change| std::cmp::Reverse(change.items));
         ranked.truncate(top);
-        let via_call = |index: &Index| index.functions.iter().map(|f| f.delegated_accesses.len()).sum();
+        let via_call = |index: &Index| index.functions.iter().map(|f| f.local().delegated_accesses.len()).sum();
         Self {
             format: "custom-ir-index-diff-summary-v1", before: diff.before, after: diff.after,
             matched_functions: diff.matched_functions, added_functions: diff.added_functions.len(),

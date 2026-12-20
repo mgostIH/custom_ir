@@ -1,6 +1,6 @@
 //! Bounded backward slices of store payloads, never the address operand.
 //! References are row ordinals, not PCs (one PC can lift to several loads).
-use crate::FunctionSummary;
+use crate::{ComponentSummary, summary::LocalFacts};
 use ir_analysis::value::ValueAnalysis;
 use ir_core::{ast::{Binary, BlockId, Function, Inst, Op, Operand, ValueId}, memory::{MemoryContract, RegisterEffect}};
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ pub struct FieldDep {
 }
 
 impl FieldRef {
-    pub(crate) fn geometry(self, row: &FunctionSummary) -> Option<(Site, bool, u16, Option<crate::Pc>)> {
+    pub(crate) fn geometry(self, row: &LocalFacts) -> Option<(Site, bool, u16, Option<crate::Pc>)> {
         match self {
             Self::Global(i) => { let a = row.accesses.get(i as usize)?; Some((a.site?, a.write, a.width, a.source)) }
             Self::Parameter(i) => { let p = row.param_fields.get(i as usize)?; Some((p.site, p.write, p.width, p.source)) }
@@ -44,14 +44,14 @@ impl FieldRef {
     }
 }
 
-impl FunctionSummary {
+impl ComponentSummary {
     pub(crate) fn validate_dependencies(&self) -> Result<(), String> {
         // Multiple placements of an instruction share a single operation.
         // Count each block's minimum prefix once across *both* inventories.
         let mut sites = BTreeMap::new();
         let mut prefixes = BTreeMap::<u32,u32>::new();
-        let globals = self.accesses.iter().filter_map(|a| Some((a.site?, (a.write,a.width,a.source))));
-        let params = self.param_fields.iter().map(|p| (p.site, (p.write,p.width,p.source)));
+        let globals = self.local().accesses.iter().filter_map(|a| Some((a.site?, (a.write,a.width,a.source))));
+        let params = self.local().param_fields.iter().map(|p| (p.site, (p.write,p.width,p.source)));
         for (site @ (b,i), geometry) in globals.chain(params) {
             if b >= self.blocks || i >= self.ops || geometry.1 == 0
                 || sites.insert(site,geometry).is_some_and(|prior| prior != geometry) {
@@ -61,31 +61,31 @@ impl FunctionSummary {
             *prefix = (*prefix).max(i + 1);
         }
         if prefixes.values().copied().map(u64::from).sum::<u64>() > u64::from(self.ops)
-            || self.failure.is_some() && (!self.field_deps.is_empty() || self.field_deps_truncated || self.field_payload_incomplete)
-            || self.field_deps_truncated && !self.param_fields_truncated
-                && !self.accesses.iter().any(|a| a.write && a.site.is_some()) && !self.param_fields.iter().any(|p| p.write)
-            || self.field_deps.len() > MAX_FIELD_DEPS || !self.field_deps.is_sorted_by(|a,b| a.write < b.write
+            || self.failure().is_some() && (!self.local().field_deps.is_empty() || self.local().field_deps_truncated || self.local().field_payload_incomplete)
+            || self.local().field_deps_truncated && !self.local().param_fields_truncated
+                && !self.local().accesses.iter().any(|a| a.write && a.site.is_some()) && !self.local().param_fields.iter().any(|p| p.write)
+            || self.local().field_deps.len() > MAX_FIELD_DEPS || !self.local().field_deps.is_sorted_by(|a,b| a.write < b.write
                 || a.write == b.write && a.read.is_some() && a.read < b.read && !a.effect.affine()
                     && a.effect == b.effect && a.amount == b.amount) {
             return Err(format!("invalid field dependency inventory at {}", self.entry));
         }
-        if !self.field_deps_truncated {
-            let writers = self.accesses.iter().enumerate().filter(|(_,a)| a.site.is_some() && a.write)
+        if !self.local().field_deps_truncated {
+            let writers = self.local().accesses.iter().enumerate().filter(|(_,a)| a.site.is_some() && a.write)
                 .map(|(i,_)| FieldRef::Global(i as u32))
-                .chain(self.param_fields.iter().enumerate().filter(|(_,p)| p.write).map(|(i,_)| FieldRef::Parameter(i as u32)));
-            if !writers.eq(self.field_deps.chunk_by(|a,b| a.write == b.write).map(|group| group[0].write)) {
+                .chain(self.local().param_fields.iter().enumerate().filter(|(_,p)| p.write).map(|(i,_)| FieldRef::Parameter(i as u32)));
+            if !writers.eq(self.local().field_deps.chunk_by(|a,b| a.write == b.write).map(|group| group[0].write)) {
                 return Err(format!("missing field dependency writer at {}",self.entry));
             }
         }
-        for d in &self.field_deps {
-            let Some((site, true, width, _)) = d.write.geometry(self) else { return Err("invalid field dependency write".into()) };
+        for d in &self.local().field_deps {
+            let Some((site, true, width, _)) = d.write.geometry(self.local()) else { return Err("invalid field dependency write".into()) };
             if width == 0 || (width < 64 && d.amount >> width != 0)
                 || (d.amount != 0) != (d.effect.affine() || d.effect == Mutation::ConstWrite)
                 || d.effect.affine() && (width > 64 || d.amount > (u64::MAX >> (64 - width)) / 2)
                 || match d.read {
                     None => !matches!(d.effect, Mutation::Zero | Mutation::ConstWrite | Mutation::Computed),
                     Some(r) => matches!(d.effect, Mutation::Zero | Mutation::ConstWrite)
-                        || r.geometry(self).is_none_or(|(s,w,b,_)| w || s == site
+                        || r.geometry(self.local()).is_none_or(|(s,w,b,_)| w || s == site
                             || (d.effect.affine() || matches!(d.effect, Mutation::DirectCopy | Mutation::Clamp)) && width != b),
                 } { return Err(format!("invalid field dependency effect at {}", self.entry)); }
         }
@@ -235,7 +235,7 @@ impl<'a> Slice<'a> {
     }
 }
 
-pub(crate) fn collect(row: &mut FunctionSummary, f: &Function, ranges: &ValueAnalysis) {
+pub(crate) fn collect(row: &mut LocalFacts, f: &Function, ranges: &ValueAnalysis) {
     row.field_deps_truncated = row.param_fields_truncated;
     if !row.accesses.iter().any(|a| a.write) && !row.param_fields.iter().any(|a| a.write) { return; }
     let mut slice = Slice { f, ranges, defs: BTreeMap::new(), phis: BTreeMap::new(), parents: vec![Vec::new(); f.blocks.len()],

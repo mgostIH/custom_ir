@@ -1043,7 +1043,7 @@ mod tests {
         assert!(contradictory.write(Vec::new()).expect_err("missing readonly admission")
             .contains("boot memory policy disagrees"));
         assert_eq!(snapshot.functions.len(), 2);
-        assert!(snapshot.functions.iter().all(|f| f.failure.is_none()));
+        assert!(snapshot.functions.iter().all(|f| f.failure().is_none()));
         let (out, err) = cli(&[
             "--query-index", index_file, "--stats", "--callers", "0x80001100", "--callees", "entry",
             "--who-touches", "0x80001200", "--global-struct", "0x80001200", "--top-globals", "2",
@@ -1089,9 +1089,9 @@ mod tests {
         assert!(!numeric(&assumed,placement));
         assert!(mutable.header.semantic_contract.boot_rodata.is_empty());
         assert_eq!(assumed.header.semantic_contract.boot_rodata, [(root + 60, root + 68)]);
-        let raw = &mutable.functions[0].indirect_sites.as_ref().ok_or("mutable jump")?[0];
+        let raw = &mutable.functions[0].joined().indirect_sites.as_ref().ok_or("mutable jump")?[0];
         assert!(raw.targets.is_empty() && raw.evidence.boot_memory.is_none());
-        let jump = &assumed.functions[0].indirect_sites.as_ref().ok_or("immutable jump")?[0];
+        let jump = &assumed.functions[0].joined().indirect_sites.as_ref().ok_or("immutable jump")?[0];
         assert_eq!(jump.targets.iter().map(|pc| pc.1).collect::<Vec<_>>(), [root + 44, root + 52], "{jump:?}");
         assert_eq!(jump.completeness, ir_index::Completeness::Corroborated);
         assert!(jump.evidence.boot_memory.is_some());
@@ -1107,7 +1107,7 @@ mod tests {
             rom.extend(data.into_iter().flat_map(u32::to_be_bytes));
             fs::write(&path, rom)?;
             let idx = build(&["--immutable-boot-rodata", "8000103c..80001048"])?;
-            let s = idx.functions[0].indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 28))).ok_or("computed site")?;
+            let s = idx.functions[0].joined().indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 28))).ok_or("computed site")?;
             assert_eq!(s.targets.len(), 2, "{s:?}");
             assert_eq!(s.completeness, ir_index::Completeness::Corroborated, "{s:?}");
             assert_eq!(s.evidence.load_source, Some(ir_analysis::Pc(0, root + 24)));
@@ -1124,7 +1124,7 @@ mod tests {
             rom.extend(data.into_iter().flat_map(u32::to_be_bytes));
             fs::write(&path, rom)?;
             let idx = build(&["--immutable-boot-rodata", "8000103c..80001044"])?;
-            let site = idx.functions[0].indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 20))).ok_or("partial fold")?;
+            let site = idx.functions[0].joined().indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 20))).ok_or("partial fold")?;
             assert_eq!(site.targets.iter().map(|t| t.1).collect::<Vec<_>>(), [root + 44, root + 52], "{site:?}");
             assert_eq!(site.completeness, ir_index::Completeness::Corroborated);
             assert!(site.evidence.boot_memory.is_some());
@@ -1139,7 +1139,7 @@ mod tests {
             rom.extend(code.into_iter().flat_map(u32::to_be_bytes));
             fs::write(&path, rom)?;
             let idx = build(&["--immutable-boot-rodata", "80001044..80001048"])?;
-            let site = idx.functions[0].indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 36)))
+            let site = idx.functions[0].joined().indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 36)))
                 .ok_or("diamond transfer")?;
             assert_eq!(site.targets, [ir_analysis::Pc(0, root + offset)], "{site:?}");
             assert_eq!(site.completeness, ir_index::Completeness::Corroborated, "{site:?}");
@@ -1153,7 +1153,7 @@ mod tests {
             rom.extend(data.into_iter().flat_map(u32::to_be_bytes));
             fs::write(&path, rom)?;
             let idx = build(&["--immutable-boot-rodata", "8000103c..80001044"])?;
-            let s = idx.functions[0].indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 8))).ok_or("folded site")?;
+            let s = idx.functions[0].joined().indirect_sites.iter().flatten().find(|s| s.source == Some(ir_analysis::Pc(0, root + 8))).ok_or("folded site")?;
             assert_eq!(s.evidence.boot_memory.is_some(), dependent, "{s:?}");
             assert_eq!(s.completeness == ir_index::Completeness::Corroborated, dependent, "{s:?}");
         }
@@ -1211,12 +1211,12 @@ mod tests {
         let snapshot = Index::read(fs::read(&index_path)?.as_slice())?;
         assert!(snapshot.header.contracts.iter().any(|c| c == "reachable_mapped_boot_only_no_rom_scan"));
         let boot = snapshot.functions.iter().find(|f| f.entry.1 == root).ok_or("missing boot root")?;
-        assert!(boot.local_unresolved, "project evidence cannot prove the unresolved transfer");
+        assert!(boot.machine().local_unresolved, "project evidence cannot prove the unresolved transfer");
         for (target, kind) in [(root + 16, ir_index::EdgeKind::HumanBranch), (root + 24, ir_index::EdgeKind::TraceProjectCall)] {
-            assert!(boot.calls.iter().any(|edge| edge.source.1 == root + 8
+            assert!(boot.joined().calls.iter().any(|edge| edge.source.1 == root + 8
                 && edge.target.1 == target && edge.kind == kind));
         }
-        assert!(!boot.calls.iter().any(|edge| edge.target.1 >= root + 48));
+        assert!(!boot.joined().calls.iter().any(|edge| edge.target.1 >= root + 48));
         assert!(snapshot.functions.iter().any(|f| f.entry.1 == root + 24));
         assert!(snapshot.functions.iter().any(|f| f.entry.1 == root + 32 && f.name == "ExtraNamed"));
         assert!(!snapshot.functions.iter().any(|f| f.entry.1 >= root + 48));
@@ -1320,14 +1320,14 @@ mod tests {
         };
         let check = |index: &Index, completeness, expected: &[u64]| {
             let f = index.functions.iter().find(|f| f.entry.1 == dispatcher).expect("dispatcher");
-            let site = f.indirect_sites.iter().flatten().find(|s| s.evidence.parameter_table.is_some())
+            let site = f.joined().indirect_sites.iter().flatten().find(|s| s.evidence.parameter_table.is_some())
                 .unwrap_or_else(|| panic!("missing parameter site: {f:?}"));
-            assert!(f.local_unresolved, "candidate roots cannot close its computed call");
+            assert!(f.machine().local_unresolved, "candidate roots cannot close its computed call");
             assert!(site.evidence.conditions.stack_frame, "reloaded target relies on the frame contract");
             assert_eq!(site.completeness, completeness, "{site:?}");
             assert_eq!(site.targets.iter().map(|pc| pc.1).collect::<Vec<_>>(), expected, "{site:?}");
         };
-        let has = |index: &Index, entry| index.functions.iter().any(|f| f.entry.1 == entry && f.failure.is_none());
+        let has = |index: &Index, entry| index.functions.iter().any(|f| f.entry.1 == entry && f.failure().is_none());
         let baseline = build(&[])?;
         check(&baseline, ir_index::Completeness::Open, &[]);
         assert!(!has(&baseline, first) && !has(&baseline, second));
@@ -1338,7 +1338,7 @@ mod tests {
         assert!(has(&seeded, first) && has(&seeded, second));
         assert!(!seeded.functions.iter().any(|f| [unrelated, denied].contains(&f.entry.1)));
         assert!(seeded.functions.iter().filter(|f| [first, second].contains(&f.entry.1)).all(|f|
-            f.diagnostics.iter().any(|note| note.contains("parameter-table candidate: caller") && note.contains("immutable word"))));
+            f.diagnostics().iter().any(|note| note.contains("parameter-table candidate: caller") && note.contains("immutable word"))));
         check(&build(&[flag, "--max-functions", "3"])?, ir_index::Completeness::Open, &[]);
 
         // Pre-admission by project facts gives the same corroboration without seeding.

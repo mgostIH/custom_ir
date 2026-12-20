@@ -1,5 +1,5 @@
 use ir_analysis::Pc;
-use super::{CallEdge, Completeness, EdgeKind, FunctionSummary, Header, Index, IndirectRecord, ObjectName, SiteKind, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
+use super::{CallEdge, Completeness, EdgeKind, PublishedSummary, Header, Index, IndirectRecord, ObjectName, SiteKind, driver::HardwareNames, globals::{self, Coordinate, Extent, Field, Layout, Observation}};
 use crate::display::{Arithmetic, HexRange, ObjectLabels, Offset};
 use crate::overlay::{self, Overlay, SiteNote};
 use arch_common::{Abi, Lifter};
@@ -367,7 +367,7 @@ impl Index {
         let imports = || self.objects.iter().filter_map(|o| Some((o.import_entry()?, o.name.as_str())));
         let addresses = |addr| {
             functions.keys()
-                .chain(self.functions.iter().flat_map(|f| f.calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)))
+                .chain(self.functions.iter().flat_map(|f| f.joined().calls.iter().filter(|edge| is_call(edge) || is_indirect(edge)).map(|edge| edge.target)))
                 .chain(self.functions.iter().flat_map(unsourced_calls).flat_map(|site| site.targets.iter().copied()))
                 .chain(names.function_entries())
                 .chain(names.sidecar.into_iter().flat_map(|o| o.functions.keys()).filter_map(|key| overlay::parse_pc(key)))
@@ -386,13 +386,13 @@ impl Index {
         trace: Option<&crate::trace::Trace>, out: &mut impl Write) -> io::Result<()> {
         let mut missing = 0;
         for f in self.functions.iter().filter(|f| focus.is_none_or(|pc| f.entry == pc)) {
-            let Some(sites) = &f.indirect_sites else { missing += 1; continue; };
+            let Some(sites) = &f.joined().indirect_sites else { missing += 1; continue; };
             for site in sites.iter().filter(|s| !opts.open_only || s.completeness == crate::Completeness::Open) {
                 write!(out, "{} ", FnName(names, Some(f), f.entry))?;
                 if let Some(block) = site.block { write!(out, "bb{block} ")?; }
                 write!(out, "{} {:?} {:?} {:?} targets={}",
                     site.source.map_or_else(|| "no_pc".to_owned(), |pc|pc.to_string()), site.kind, site.origin, site.completeness, site.targets.len())?;
-                let linked: BTreeSet<_> = crate::display::linked_targets(site, &f.calls, names.linked_tables).collect();
+                let linked: BTreeSet<_> = crate::display::linked_targets(site, &f.joined().calls, names.linked_tables).collect();
                 if let Some(base) = site.location { write!(out, " from {}", names.address(base, linked_location(site, base)))?; }
                 if !site.evidence.conditions.is_empty() { write!(out, " {}", site.evidence.conditions)?; }
                 if let Some(table) = &site.evidence.parameter_table {
@@ -490,7 +490,7 @@ impl Index {
             writeln!(out, "Callers of {}", label(target))?;
             let mut found = false;
             for function in functions.values() {
-                let mut edges: Vec<_> = function.calls.iter().filter(|e| e.target == target && is_call(e)).collect();
+                let mut edges: Vec<_> = function.joined().calls.iter().filter(|e| e.target == target && is_call(e)).collect();
                 edges.sort_unstable();
                 for edge in edges {
                     found = true;
@@ -501,7 +501,7 @@ impl Index {
                 }
             }
             let mut indirect: Vec<_> = functions.values()
-                .flat_map(|function| function.calls.iter().filter(|e| e.target == target && is_indirect(e)).map(move |e| (function, e)))
+                .flat_map(|function| function.joined().calls.iter().filter(|e| e.target == target && is_indirect(e)).map(move |e| (function, e)))
                 .collect();
             indirect.sort_unstable_by_key(|&(caller, edge)| (proved_indirect(edge), caller.entry, edge.source));
             found |= !indirect.is_empty();
@@ -526,19 +526,19 @@ impl Index {
                 writeln!(out, "  no recorded callers")?;
             }
             if let Some(focus) = focus {
-                if focus.unknown_callers {
+                if focus.joined().unknown_callers {
                     writeln!(out, "  unknown callers possible (open world)")?;
                 }
-                if !focus.caller_dead.is_empty() {
-                    let scope = if focus.unknown_callers { "among known callers only" } else { "among recorded callers" };
-                    let declared = if focus.declared_callers { "; observed in rows resting on a declared body" } else { "" };
-                    let receipt = if focus.proved_receipt_callers { "; observed in proved-receipt rows" } else { "" };
-                    writeln!(out, "  caller-dead outputs ({scope}{declared}{receipt}): {}", RegisterList(names, &focus.caller_dead))?;
+                if !focus.joined().caller_dead.is_empty() {
+                    let scope = if focus.joined().unknown_callers { "among known callers only" } else { "among recorded callers" };
+                    let declared = if focus.joined().declared_callers { "; observed in rows resting on a declared body" } else { "" };
+                    let receipt = if focus.joined().proved_receipt_callers { "; observed in proved-receipt rows" } else { "" };
+                    writeln!(out, "  caller-dead outputs ({scope}{declared}{receipt}): {}", RegisterList(names, &focus.joined().caller_dead))?;
                 }
             } else {
                 writeln!(out, "  no indexed body; caller information incomplete")?;
             }
-            let unresolved = self.functions.iter().filter(|f| f.local_unresolved || f.effects.unknown_call || f.effects.unresolved_indirect || f.failure.is_some()).count();
+            let unresolved = self.functions.iter().filter(|f| f.machine().local_unresolved || f.machine().effects.unknown_call || f.machine().effects.unresolved_indirect || f.failure().is_some()).count();
             if unresolved != 0 {
                 writeln!(out, "  {unresolved} functions have unresolved transfers, unknown calls or unavailable bodies; incoming list is not exhaustive")?;
             }
@@ -547,13 +547,13 @@ impl Index {
             let Some(focus) = focus else {
                 return writeln!(out, "  no indexed body; outgoing transfers unknown");
             };
-            let mut edges: Vec<_> = focus.calls.iter().filter(|edge| include_local || is_call(edge) || is_indirect(edge)).collect();
+            let mut edges: Vec<_> = focus.joined().calls.iter().filter(|edge| include_local || is_call(edge) || is_indirect(edge)).collect();
             let unsourced = unsourced_calls(focus);
             if edges.is_empty() && unsourced.clone().next().is_none() {
                 let kind = if include_local { "transfers" } else { "calls" };
                 writeln!(out, "  no recorded {kind}")?;
             }
-            let hidden = focus.calls.len() - edges.len();
+            let hidden = focus.joined().calls.len() - edges.len();
             if hidden != 0 {
                 let plural = if hidden == 1 { "" } else { "s" };
                 writeln!(out, "  {hidden} non-call transfer{plural} omitted (use --include-local)")?;
@@ -581,25 +581,25 @@ impl Index {
                     write_unsourced_call_location(out, names, site)?;
                 }
             }
-            if focus.local_unresolved {
+            if focus.machine().local_unresolved {
                 writeln!(out, "  unresolved local transfers; outgoing list is not exhaustive")?;
-            } else if focus.effects.unknown_call {
+            } else if focus.machine().effects.unknown_call {
                 writeln!(out, "  transitive callees have unknown calls or unavailable bodies")?;
-            } else if focus.effects.unresolved_indirect {
+            } else if focus.machine().effects.unresolved_indirect {
                 writeln!(out, "  transitive callees have unresolved transfers")?;
             }
-            if focus.machine_returns != 0 {
-                write!(out, "  machine returns: {}", focus.machine_returns)?;
-                for site in &focus.machine_return_sites {
+            if focus.local().machine_returns != 0 {
+                write!(out, "  machine returns: {}", focus.local().machine_returns)?;
+                for site in &focus.local().machine_return_sites {
                     write!(out, " {site}")?;
                 }
                 writeln!(out)?;
             }
-            for diagnostic in &focus.diagnostics {
+            for diagnostic in focus.diagnostics() {
                 write!(out, "  ")?;
                 lookup::write_diagnostic(out, names, focus, diagnostic)?;
             }
-            if let Some(failure) = &focus.failure {
+            if let Some(failure) = focus.failure() {
                 writeln!(out, "  unavailable body: {failure}")?;
             }
         }
@@ -744,53 +744,53 @@ impl Index {
         let (mut receipts, mut receipt_here, mut receipt_callers) = (0, 0, 0);
         let (mut mxcsr_functions, mut mxcsr_sites, mut unmodeled_functions) = (0, 0u64, 0);
         for function in &self.functions {
-            mxcsr_functions += usize::from(function.mxcsr_guard_sites != 0);
-            partial_types += usize::from(function.partial_types);
-            unmodeled += usize::from(function.unmodeled);
-            guarded += usize::from(function.effects.guarded);
-            if let Some(mode) = function.effects_mode {
+            mxcsr_functions += usize::from(function.local().mxcsr_guard_sites != 0);
+            partial_types += usize::from(function.local().partial_types);
+            unmodeled += usize::from(function.local().unmodeled);
+            guarded += usize::from(function.machine().effects.guarded);
+            if let Some(mode) = function.local().effects_mode {
                 modes += 1;
                 closed_modes += usize::from(!mode.unknown_read && !mode.unknown_write && !mode.unresolved_indirect);
             }
-            returning += usize::from(!function.returns.is_empty());
-            facts += function.returns.len();
-            fixed += usize::from(function.returns_mode.is_some());
-            evidenced += usize::from(!function.caller_arguments.is_empty());
-            registers += function.caller_arguments.len();
-            constant += function.caller_arguments.iter()
+            returning += usize::from(!function.transfers().returns.is_empty());
+            facts += function.transfers().returns.len();
+            fixed += usize::from(function.transfers().returns_mode.is_some());
+            evidenced += usize::from(!function.joined().caller_arguments.is_empty());
+            registers += function.joined().caller_arguments.len();
+            constant += function.joined().caller_arguments.iter()
                 .filter(|a| a.nonconstant_sites == 0 && !a.constants_truncated && a.constants.len() == 1).count();
-            incomplete += usize::from(function.caller_arguments_incomplete);
-            origins += usize::from(!function.return_origins.is_empty());
-            origin_registers += function.return_origins.len();
-            places += function.return_origins.iter().map(|origin| origin.places.len()).sum::<usize>();
-            for claim in &function.return_remainders {
+            incomplete += usize::from(function.joined().caller_arguments_incomplete);
+            origins += usize::from(!function.transfers().return_origins.is_empty());
+            origin_registers += function.transfers().return_origins.len();
+            places += function.transfers().return_origins.iter().map(|origin| origin.places.len()).sum::<usize>();
+            for claim in &function.transfers().return_remainders {
                 if claim.scoped.is_some() { scoped += 1; } else { legacy += 1; }
             }
-            uses += function.remainder_uses.len();
-            declared += usize::from(function.declared);
-            declared_here += usize::from(function.declared_here);
-            declared_callers += usize::from(function.declared_callers);
-            receipts += usize::from(function.proved_receipt);
-            receipt_here += usize::from(function.proved_receipt_here);
-            receipt_callers += usize::from(function.proved_receipt_callers);
-            mxcsr_sites += u64::from(function.mxcsr_guard_sites);
-            unmodeled_functions += usize::from(function.unmodeled_here);
-            truncated += usize::from(function.delegation_truncated);
+            uses += function.transfers().remainder_uses.len();
+            declared += usize::from(function.machine().declared);
+            declared_here += usize::from(function.joined().declared_here);
+            declared_callers += usize::from(function.joined().declared_callers);
+            receipts += usize::from(function.local().proved_receipt);
+            receipt_here += usize::from(function.joined().proved_receipt_here);
+            receipt_callers += usize::from(function.joined().proved_receipt_callers);
+            mxcsr_sites += u64::from(function.local().mxcsr_guard_sites);
+            unmodeled_functions += usize::from(function.local().unmodeled_here);
+            truncated += usize::from(function.delegation_truncated());
             blocks += u64::from(function.blocks);
             ops += u64::from(function.ops);
-            returns += u64::from(function.machine_returns);
-            failed += usize::from(function.failure.is_some());
-            unresolved += usize::from(function.local_unresolved || function.effects.unknown_call || function.effects.unresolved_indirect || function.failure.is_some());
-            unknown_callers += usize::from(function.unknown_callers);
-            unknown_calls += usize::from(function.effects.unknown_call);
-            unknown_reads += usize::from(function.effects.unknown_read);
-            unknown_writes += usize::from(function.effects.unknown_write);
-            if function.unknown_callers {
-                dead_open += function.caller_dead.len();
+            returns += u64::from(function.local().machine_returns);
+            failed += usize::from(function.failure().is_some());
+            unresolved += usize::from(function.machine().local_unresolved || function.machine().effects.unknown_call || function.machine().effects.unresolved_indirect || function.failure().is_some());
+            unknown_callers += usize::from(function.joined().unknown_callers);
+            unknown_calls += usize::from(function.machine().effects.unknown_call);
+            unknown_reads += usize::from(function.machine().effects.unknown_read);
+            unknown_writes += usize::from(function.machine().effects.unknown_write);
+            if function.joined().unknown_callers {
+                dead_open += function.joined().caller_dead.len();
             } else {
-                dead += function.caller_dead.len();
+                dead += function.joined().caller_dead.len();
             }
-            if let Some(sites) = &function.indirect_sites {
+            if let Some(sites) = &function.joined().indirect_sites {
                 inventoried += 1;
                 for site in sites {
                     without_pc += usize::from(site.source.is_none());
@@ -808,25 +808,25 @@ impl Index {
                     }
                 }
             }
-            for edge in &function.calls {
+            for edge in &function.joined().calls {
                 direct += usize::from(edge.kind == EdgeKind::Direct || edge.kind == EdgeKind::DirectExternal);
                 external += usize::from(edge.kind == EdgeKind::DirectExternal);
                 if is_indirect(edge) {
                     *indirect.entry(edge.kind).or_default() += 1;
                     initial_abi_edges += usize::from(edge.kind == EdgeKind::IndirectInitialData && edge_abi(function, edge).abi());
-                    if function.indirect_sites.is_none() {
+                    if function.joined().indirect_sites.is_none() {
                         legacy_sites.insert((function.entry, edge.source, edge.kind));
                     }
                 }
             }
-            for access in &function.accesses {
+            for access in &function.local().accesses {
                 pointer_sites += usize::from(access.cell);
                 direct_sites += usize::from(!access.cell && access.stride == 0);
                 strided_sites += usize::from(access.stride != 0);
                 placed_sites += usize::from(access.places != 0);
                 may_sites += usize::from(access.places > 1);
             }
-            for access in &function.delegated_accesses {
+            for access in &function.local().delegated_accesses {
                 delegated.add(access.access.write);
                 let kind = if access.access.cell { 0 } else if access.access.stride == 0 { 1 } else { 2 };
                 delegated_kinds[kind] += 1;
@@ -1098,8 +1098,8 @@ fn is_indirect(edge: &CallEdge) -> bool {
 
 /// V5 retains call evidence without a machine PC in the site inventory only.
 /// Sourced calls continue to use their existing edges, including legacy snapshots.
-fn unsourced_calls(function: &FunctionSummary) -> impl Iterator<Item = &IndirectRecord> + Clone {
-    function.indirect_sites.iter().flatten().filter(|site| {
+fn unsourced_calls(function: &PublishedSummary) -> impl Iterator<Item = &IndirectRecord> + Clone {
+    function.joined().indirect_sites.iter().flatten().filter(|site| {
         site.source.is_none() && !site.targets.is_empty()
             && matches!(site.kind, SiteKind::ComputedCall | SiteKind::TrampolineCall)
     })
@@ -1183,13 +1183,13 @@ fn edge_label(edge: &CallEdge) -> &str {
     }
 }
 
-fn write_conditional_edge_abi(owner: &FunctionSummary, edge: &CallEdge, out: &mut impl Write) -> io::Result<()> {
+fn write_conditional_edge_abi(owner: &PublishedSummary, edge: &CallEdge, out: &mut impl Write) -> io::Result<()> {
     let abi = edge_abi(owner, edge);
     if abi.abi() { write!(out, " [{abi}]")?; }
     Ok(())
 }
 
-fn edge_abi(owner: &FunctionSummary, edge: &CallEdge) -> crate::CodePtrConditions {
+fn edge_abi(owner: &PublishedSummary, edge: &CallEdge) -> crate::CodePtrConditions {
     let mut abi = crate::CodePtrConditions::default();
     if !matches!(edge.kind, EdgeKind::IndirectAbi | EdgeKind::IndirectLinked | EdgeKind::IndirectInitialData) { return abi; }
     for site in edge_sites(owner, edge) {
@@ -1200,8 +1200,8 @@ fn edge_abi(owner: &FunctionSummary, edge: &CallEdge) -> crate::CodePtrCondition
     abi
 }
 
-fn edge_sites<'a>(owner: &'a FunctionSummary, edge: &'a CallEdge) -> impl Iterator<Item = &'a IndirectRecord> {
-    owner.indirect_sites.iter().flatten().filter(|site| {
+fn edge_sites<'a>(owner: &'a PublishedSummary, edge: &'a CallEdge) -> impl Iterator<Item = &'a IndirectRecord> {
+    owner.joined().indirect_sites.iter().flatten().filter(|site| {
         let c = site.evidence.conditions;
         (edge.kind != EdgeKind::IndirectLinked || c.linked_library)
             && (edge.kind != EdgeKind::IndirectInitialData || c.initial_data_section)
@@ -1218,14 +1218,14 @@ struct Names<'a> {
     sidecar: Option<&'a Overlay>,
     project: Option<&'a Project>,
     hardware: Option<HardwareNames<'a>>,
-    functions: &'a [FunctionSummary],
+    functions: &'a [PublishedSummary],
     lifter: Option<&'static dyn Lifter>,
     /// The ABI of the image, when the header names one this build knows.
     abi: Option<&'static Abi<'static>>,
     objects: &'a [ObjectName],
     labels: OnceCell<ObjectLabels<&'a [ObjectName]>>,
     exact_labels: OnceCell<BTreeMap<u64, &'a str>>,
-    indexed: OnceCell<BTreeMap<Pc, &'a FunctionSummary>>,
+    indexed: OnceCell<BTreeMap<Pc, &'a PublishedSummary>>,
 }
 
 impl<'a> Names<'a> {
@@ -1233,7 +1233,7 @@ impl<'a> Names<'a> {
     fn linked_entry(&self, pc: Pc) -> bool {
         self.contract.library_for(pc.1).is_some()
             && (self.linked_tables.iter().any(|table| table.targets.contains(&pc))
-                || self.functions.iter().any(|f| f.calls.iter().any(|e| e.kind == EdgeKind::IndirectLinked && e.target == pc)))
+                || self.functions.iter().any(|f| f.joined().calls.iter().any(|e| e.kind == EdgeKind::IndirectLinked && e.target == pc)))
     }
 
     fn pc(&self, pc: Pc, linked: bool) -> impl fmt::Display + '_ {
@@ -1320,7 +1320,7 @@ impl<'a> Names<'a> {
         })
     }
 
-    fn indexed_functions(&self) -> &BTreeMap<Pc, &'a FunctionSummary> {
+    fn indexed_functions(&self) -> &BTreeMap<Pc, &'a PublishedSummary> {
         self.indexed.get_or_init(|| self.functions.iter().map(|f| (f.entry, f)).collect())
     }
 
@@ -1372,7 +1372,7 @@ impl<'a> Names<'a> {
     }
 }
 
-struct FnName<'a, 'b>(&'a Names<'b>, Option<&'a FunctionSummary>, Pc);
+struct FnName<'a, 'b>(&'a Names<'b>, Option<&'a PublishedSummary>, Pc);
 
 impl fmt::Display for FnName<'_, '_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1572,13 +1572,13 @@ const PROVED_RECEIPT_MARK: &str = " [proved-receipt: uses a receipt proved again
 
 /// Whether what a call edge of `owner` says rests on a declared body: the
 /// row does, or the indirect site that produced the candidate says so.
-fn edge_declared(owner: &FunctionSummary, edge: &CallEdge) -> bool {
-    owner.declared || (is_indirect(edge) && owner.indirect_sites.iter().flatten().any(|site| site.source == Some(edge.source)
+fn edge_declared(owner: &PublishedSummary, edge: &CallEdge) -> bool {
+    owner.machine().declared || (is_indirect(edge) && owner.joined().indirect_sites.iter().flatten().any(|site| site.source == Some(edge.source)
         && site.evidence.conditions.declared_body && site.targets.contains(&edge.target)))
 }
 
-fn edge_proved_receipt(owner: &FunctionSummary, edge: &CallEdge) -> bool {
-    owner.proved_receipt || (is_indirect(edge) && owner.indirect_sites.iter().flatten().any(|site| site.source == Some(edge.source)
+fn edge_proved_receipt(owner: &PublishedSummary, edge: &CallEdge) -> bool {
+    owner.local().proved_receipt || (is_indirect(edge) && owner.joined().indirect_sites.iter().flatten().any(|site| site.source == Some(edge.source)
         && site.evidence.conditions.proved_receipt && site.targets.contains(&edge.target)))
 }
 
@@ -1615,8 +1615,8 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
         let (block, op) = delegated.leaf_site;
         write!(out, " leaf={} (block {block}, op {op}; leaf witness={})", label(delegated.leaf), Source(delegated.leaf_source))?;
         // The caller's row may have taken the callee's operations from a summary under that contract.
-        writeln!(out, "{}{}{}", if function.effects.guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
-            if function.declared { DECLARED_MARK } else { "" }, if function.proved_receipt { PROVED_RECEIPT_MARK } else { "" })
+        writeln!(out, "{}{}{}", if function.machine().effects.guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
+            if function.machine().declared { DECLARED_MARK } else { "" }, if function.local().proved_receipt { PROVED_RECEIPT_MARK } else { "" })
     } else {
         let placed = match a.places {
             0 => String::new(),
@@ -1626,7 +1626,7 @@ fn site_line(names: &Names<'_>, site: &Observation<'_>, certainty: &str, out: &m
         // Only the marked local access rests on a callee out-write reload.
         writeln!(out, " in {caller} witness={}{placed}{}{}{}", Source(a.source),
             if a.guarded { " [guarded-effects: under the private-stack value contract]" } else { "" },
-            if function.declared { DECLARED_MARK } else { "" }, if function.proved_receipt { PROVED_RECEIPT_MARK } else { "" })
+            if function.machine().declared { DECLARED_MARK } else { "" }, if function.local().proved_receipt { PROVED_RECEIPT_MARK } else { "" })
     }
 }
 
@@ -1928,7 +1928,7 @@ impl WitnessQuery {
             let mut count = 0;
             let limit = self.options.limit();
             for function in names.functions {
-                for access in &function.regular_accesses {
+                for access in &function.local().regular_accesses {
                     if !self.options.direction.accepts(access.write) { continue; }
                     let Some(cell) = access.place.cells().next() else { continue; };
                     let anchored = match (cell.root, self.selector) {

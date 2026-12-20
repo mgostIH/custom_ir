@@ -1705,7 +1705,7 @@ impl<'a> Listing<'a, '_, '_> {
                 .supplements
                 .index?
                 .summary(self.entry)?
-                .input_types
+                .local().input_types
                 .get(&reg.0)
         });
         if let Some(reg) = reg

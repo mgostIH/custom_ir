@@ -1,5 +1,5 @@
 use super::{FnName, Names};
-use crate::{CallEdge, CauseSite, Completeness, EdgeKind, FunctionSummary, Index, MAX_CAUSE_SITES, UnknownCause};
+use crate::{CallEdge, CauseSite, Completeness, EdgeKind, PublishedSummary, Index, MAX_CAUSE_SITES, UnknownCause};
 use ir_analysis::effects::CauseSet;
 use ir_analysis::Pc;
 use serde::Serialize;
@@ -12,9 +12,9 @@ const CALL_SITES: usize = 4;
 const PATH_HOPS: usize = 16;
 const REACH_SCOPE: &str = "Memory cause reachability follows recorded direct calls through unknown rows (not a per-call proof).";
 
-fn direct_edges(row: &FunctionSummary) -> impl Iterator<Item = &CallEdge> {
+fn direct_edges(row: &PublishedSummary) -> impl Iterator<Item = &CallEdge> {
     // Candidate targets and local transfers do not import effects.
-    row.calls.iter().filter(|call| matches!(call.kind, EdgeKind::Direct | EdgeKind::DirectExternal))
+    row.joined().calls.iter().filter(|call| matches!(call.kind, EdgeKind::Direct | EdgeKind::DirectExternal))
 }
 
 #[derive(Clone, Copy)]
@@ -24,35 +24,35 @@ enum Memory {
 }
 
 impl Memory {
-    fn flag(self, row: &FunctionSummary) -> bool {
-        match self { Self::Read => row.effects.unknown_read, Self::Write => row.effects.unknown_write }
+    fn flag(self, row: &PublishedSummary) -> bool {
+        match self { Self::Read => row.machine().effects.unknown_read, Self::Write => row.machine().effects.unknown_write }
     }
 
-    fn at_mode(self, row: &FunctionSummary) -> Option<bool> {
-        row.effects_mode.map(|mode| match self { Self::Read => mode.unknown_read, Self::Write => mode.unknown_write })
+    fn at_mode(self, row: &PublishedSummary) -> Option<bool> {
+        row.local().effects_mode.map(|mode| match self { Self::Read => mode.unknown_read, Self::Write => mode.unknown_write })
     }
 
-    fn imported(self, row: &FunctionSummary) -> bool {
+    fn imported(self, row: &PublishedSummary) -> bool {
         // A call that establishes a row's fixed mode imports that mode's coverage.
         // A call that does not establish it records `link_mode` itself.
         self.at_mode(row).unwrap_or_else(|| self.flag(row))
     }
 
-    fn causes(self, row: &FunctionSummary) -> CauseSet {
-        match self { Self::Read => row.unknown_causes.read, Self::Write => row.unknown_causes.write }
+    fn causes(self, row: &PublishedSummary) -> CauseSet {
+        match self { Self::Read => row.local().unknown_causes.read, Self::Write => row.local().unknown_causes.write }
     }
 
-    fn inherited(self, row: &FunctionSummary) -> CauseSet {
+    fn inherited(self, row: &PublishedSummary) -> CauseSet {
         let mut causes = self.causes(row);
         causes.remove(UnknownCause::ModeFixedReturn);
         causes
     }
 
     /// Where the row's own causes arose, and whether more did than it keeps.
-    fn sites(self, row: &FunctionSummary) -> (&[CauseSite], bool) {
+    fn sites(self, row: &PublishedSummary) -> (&[CauseSite], bool) {
         match self {
-            Self::Read => (&row.unknown_sites.read, row.unknown_sites.read_truncated),
-            Self::Write => (&row.unknown_sites.write, row.unknown_sites.write_truncated),
+            Self::Read => (&row.local().unknown_sites.read, row.local().unknown_sites.read_truncated),
+            Self::Write => (&row.local().unknown_sites.write, row.local().unknown_sites.write_truncated),
         }
     }
 }
@@ -76,7 +76,7 @@ pub(super) fn render(index: &Index, names: &Names<'_>, out: &mut impl Write) -> 
     let mut reasons = BTreeMap::<_, usize>::new();
     let mut inventoried = 0;
     for row in &index.functions {
-        if let Some(sites) = &row.indirect_sites {
+        if let Some(sites) = &row.joined().indirect_sites {
             inventoried += 1;
             for site in sites.iter().filter(|site| site.completeness != Completeness::Exhaustive) {
                 *reasons.entry(site.reason.as_ref().map_or("unspecified", crate::IndirectReason::as_str)).or_default() += 1;
@@ -148,7 +148,7 @@ fn memory(index: &Index, names: &Names<'_>, callers: &[Vec<usize>], direction: M
     let (mut failed, mut other) = (0, 0);
     for ((flag, causes), row) in flags.iter().zip(&covered).zip(rows) {
         if *flag && causes.is_empty() {
-            if row.failure.is_some() { failed += 1 } else { other += 1 }
+            if row.failure().is_some() { failed += 1 } else { other += 1 }
         }
     }
     let direction = match direction { Memory::Read => "reads", Memory::Write => "writes" };
@@ -183,14 +183,14 @@ struct Function {
 }
 
 impl Function {
-    fn new(names: &Names<'_>, row: &FunctionSummary) -> Self {
+    fn new(names: &Names<'_>, row: &PublishedSummary) -> Self {
         Self {
             entry: row.entry,
             label: FnName(names, Some(row), row.entry).to_string(),
-            analysis_failed: row.failure.is_some(),
-            guarded_effects: row.effects.guarded,
-            declared_contract: row.declared,
-            proved_receipt: row.proved_receipt,
+            analysis_failed: row.failure().is_some(),
+            guarded_effects: row.machine().effects.guarded,
+            declared_contract: row.machine().declared,
+            proved_receipt: row.local().proved_receipt,
         }
     }
 }
@@ -274,7 +274,7 @@ struct Explanation {
 /// rows, but allow a root with an export cut (no unknown effect in its own row).
 /// BFS visits each function once. PC order breaks shortest-path ties, with the
 /// least recorded call-site PC chosen when more than one edge makes a hop.
-fn shortest_roots(names: &Names<'_>, focus: &FunctionSummary, direction: Memory) -> (Vec<Root>, usize) {
+fn shortest_roots(names: &Names<'_>, focus: &PublishedSummary, direction: Memory) -> (Vec<Root>, usize) {
     if !direction.imported(focus) { return (Vec::new(), 0); }
     let rows = names.callee_view();
     let mut previous = BTreeMap::from([(focus.entry, None)]);
@@ -319,7 +319,7 @@ fn shortest_roots(names: &Names<'_>, focus: &FunctionSummary, direction: Memory)
 }
 
 impl Detail {
-    fn new(names: &Names<'_>, focus: &FunctionSummary, calls: &BTreeMap<Pc, BTreeSet<Pc>>,
+    fn new(names: &Names<'_>, focus: &PublishedSummary, calls: &BTreeMap<Pc, BTreeSet<Pc>>,
         direction: Memory) -> Self
     {
         let mut direct_callees = Vec::new();
@@ -415,7 +415,7 @@ fn cause_names(causes: CauseSet) -> impl fmt::Display {
     })
 }
 
-pub(super) fn explain(names: &Names<'_>, focus: &FunctionSummary, json: bool, out: &mut impl Write) -> io::Result<()> {
+pub(super) fn explain(names: &Names<'_>, focus: &PublishedSummary, json: bool, out: &mut impl Write) -> io::Result<()> {
     let mut calls = BTreeMap::<_, BTreeSet<_>>::new();
     for edge in direct_edges(focus) { calls.entry(edge.target).or_default().insert(edge.source); }
     let rows = names.callee_view();
@@ -423,7 +423,7 @@ pub(super) fn explain(names: &Names<'_>, focus: &FunctionSummary, json: bool, ou
     let report = Explanation {
         function: Function::new(names, focus),
         scope: REACH_SCOPE,
-        link_mode: focus.effects_mode.map(|mode| mode.bit),
+        link_mode: focus.local().effects_mode.map(|mode| mode.bit),
         local_cause_sites_recorded: true,
         reads: Detail::new(names, focus, &calls, Memory::Read),
         writes: Detail::new(names, focus, &calls, Memory::Write),

@@ -12,7 +12,7 @@ use serde::Serialize;
 
 pub(super) mod by_loss;
 
-use crate::{Completeness, FunctionSummary, Index, IndirectRecord, OriginKind, ShapeRef, SiteKind, SiteOrigin, UnknownCause};
+use crate::{Completeness, PublishedSummary, Index, IndirectRecord, OriginKind, ShapeRef, SiteKind, SiteOrigin, UnknownCause};
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -93,13 +93,13 @@ struct ShapePath {
 /// Retypd's shape projection retains the tagged transfer use at some
 /// precise read types. Walk only local read fields, bounded to three loads;
 /// `S<n>` identifiers are row-local and are never compared across functions.
-fn shape_path(f: &FunctionSummary, s: &IndirectRecord) -> Option<ShapePath> {
+fn shape_path(f: &PublishedSummary, s: &IndirectRecord) -> Option<ShapePath> {
     let source = s.source?;
     let mut found = None;
     let mut budget = 128;
-    for (&register, ty) in &f.input_types {
+    for (&register, ty) in &f.local().input_types {
         let Some(root) = ty.plain_shape_ref() else { continue };
-        walk_shape(&f.shapes, root, source, ShapePath {
+        walk_shape(&f.local().shapes, root, source, ShapePath {
             register, field: 0, depth: 0, stride: None, written: false,
         }, &mut found, &mut budget).ok()?;
     }
@@ -190,15 +190,15 @@ impl Facts {
         let mut unmodeled_callers = BTreeMap::new();
         let mut exact_writes = BTreeMap::new();
         for f in &index.functions {
-            if f.unmodeled_here {
+            if f.local().unmodeled_here {
                 unmodeled.insert(f.entry);
-                for call in f.calls.iter().filter(|call| call.kind.is_direct()) {
+                for call in f.joined().calls.iter().filter(|call| call.kind.is_direct()) {
                     let witness = (f.entry, call.source);
                     let old = unmodeled_callers.entry(call.target).or_insert(witness);
                     *old = (*old).min(witness);
                 }
             }
-            for a in &f.accesses {
+            for a in &f.local().accesses {
                 if a.write && let Some(addr) = a.direct_addr() {
                     let witness = (f.entry, a.source);
                     let old = exact_writes.entry(addr).or_insert(witness);
@@ -210,19 +210,19 @@ impl Facts {
             imports: index.objects.iter().filter_map(|o| o.import_entry().map(|pc| pc.1)).collect(), exact_writes }
     }
 
-    fn receiver(f: &FunctionSummary, s: &IndirectRecord, shape: Option<ShapePath>) -> Option<u16> {
+    fn receiver(f: &PublishedSummary, s: &IndirectRecord, shape: Option<ShapePath>) -> Option<u16> {
         if let Some(table) = s.evidence.parameter_table { return Some(table.register); }
         if let Some(path) = shape { return Some(path.register); }
         if s.origin != SiteOrigin::Param { return None; }
         // A bare Param can be any live-in register, including a non-ABI
         // input. Only a unique local code witness can recover the register.
         let source = s.source?;
-        let mut coded = f.input_types.iter().filter(|(_, ty)| ty.is_code() && ty.local_transfers.binary_search(&source).is_ok());
+        let mut coded = f.local().input_types.iter().filter(|(_, ty)| ty.is_code() && ty.local_transfers.binary_search(&source).is_ok());
         let (&r, _) = coded.next()?;
         coded.next().is_none().then_some(r)
     }
 
-    fn classify<'a>(&self, f: &'a FunctionSummary, s: &'a IndirectRecord) -> (Bucket, Evidence<'a>) {
+    fn classify<'a>(&self, f: &'a PublishedSummary, s: &'a IndirectRecord) -> (Bucket, Evidence<'a>) {
         if let Some(base) = s.evidence.linked_table {
             return (Bucket::CrossDll, Evidence { address: Some(base), ..evidence("linked_table") });
         }
@@ -235,7 +235,7 @@ impl Facts {
         if s.evidence.target_set_incomplete { return (Bucket::Local, evidence("target_set_incomplete")); }
         if s.evidence.scan_incomplete { return (Bucket::Local, evidence("scan_incomplete")); }
         if s.evidence.placement_witnesses_omitted != 0 { return (Bucket::Local, evidence("placement_witnesses_omitted")); }
-        if let Some(cause) = f.unknown_sites.read.iter().chain(&f.unknown_sites.write)
+        if let Some(cause) = f.local().unknown_sites.read.iter().chain(&f.local().unknown_sites.write)
             .filter(|c| c.source.is_some() && c.source == s.source && matches!(c.cause,
                 UnknownCause::LoadDepthLimit | UnknownCause::OriginSetLimit | UnknownCause::RegionLimit | UnknownCause::ExportTruncation))
             .min_by_key(|c| c.cause.as_str())
@@ -243,11 +243,11 @@ impl Facts {
             return (Bucket::Local, evidence(cause.cause.as_str()));
         }
         if s.kind == SiteKind::IndirectJump && let Some(pc) = s.source
-            && f.indirect_analysis_limits.binary_search(&pc).is_ok()
+            && f.machine().indirect_analysis_limits.binary_search(&pc).is_ok()
         {
             return (Bucket::Local, evidence("IndirectAnalysisLimit"));
         }
-        if s.source.is_some_and(|pc| f.machine_return_sites.contains(&pc)) {
+        if s.source.is_some_and(|pc| f.local().machine_return_sites.contains(&pc)) {
             return (Bucket::Opaque, evidence("machine_return_at_site"));
         }
         if s.location.is_some_and(|addr| self.imports.contains(&addr)) {
@@ -255,7 +255,7 @@ impl Facts {
         }
         let shape = shape_path(f, s);
         let reg = Self::receiver(f, s, shape);
-        let argument = reg.and_then(|r| f.caller_arguments.iter().find(|a| a.register == r && a.sites != 0));
+        let argument = reg.and_then(|r| f.joined().caller_arguments.iter().find(|a| a.register == r && a.sites != 0));
         if !has_callback_shape(shape) && shape.is_none_or(|p| p.depth < 3)
             && let Some(a) = argument && let Some(&v) = a.constants.iter().find(|&&c| c != 0 && c != u64::MAX)
         {
@@ -309,18 +309,18 @@ impl Facts {
         // Site-local diagnostics are stronger than body-wide flags: the
         // unresolved transfer itself may set local_unresolved, and an
         // unrelated incomplete callee can set delegation_truncated.
-        if f.unmodeled_here { return (Bucket::Local, evidence("unmodeled_here")); }
+        if f.local().unmodeled_here { return (Bucket::Local, evidence("unmodeled_here")); }
         if let Some(&(caller, pc)) = self.unmodeled_callers.get(&f.entry) {
             return (Bucket::Local, Evidence { function: Some(caller), pc: Some(pc), ..evidence("unmodeled_here_in_direct_caller") });
         }
         // PC order only rules out later evidence; it does not prove dominance.
-        if let Some(call) = f.calls.iter().filter(|c| c.kind.is_direct() && self.unmodeled.contains(&c.target)
+        if let Some(call) = f.joined().calls.iter().filter(|c| c.kind.is_direct() && self.unmodeled.contains(&c.target)
             && s.source.is_some_and(|pc| c.source.0 == pc.0 && c.source.1 <= pc.1))
             .min_by_key(|c| (c.target, c.source))
         {
             return (Bucket::Local, Evidence { function: Some(call.target), pc: Some(call.source), ..evidence("unmodeled_here_in_direct_callee") });
         }
-        if let Some(d) = f.diagnostics.iter().map(String::as_str).chain(f.failure.as_deref())
+        if let Some(d) = f.diagnostics().iter().map(String::as_str).chain(f.failure())
             .filter(|d| !d.starts_with(crate::VIA_CALL_TRUNCATED)
                 && !crate::compact::diagnostics::reserved(d)
                 && !d.starts_with("type analysis is partial: callee type constraints") && blocked(d))
@@ -328,8 +328,8 @@ impl Facts {
         {
             return (Bucket::Local, evidence(d));
         }
-        if s.source.is_none() && f.delegation_truncated { return (Bucket::Local, evidence("delegation_truncated_at_unsourced_site")); }
-        if s.source.is_none() && f.local_unresolved && s.kind != SiteKind::IndirectJump {
+        if s.source.is_none() && f.delegation_truncated() { return (Bucket::Local, evidence("delegation_truncated_at_unsourced_site")); }
+        if s.source.is_none() && f.machine().local_unresolved && s.kind != SiteKind::IndirectJump {
             return (Bucket::Local, evidence("local_unresolved_at_unsourced_site"));
         }
         if s.kind == SiteKind::TrampolineCall { return (Bucket::Local, evidence("unresolved_trampoline")); }
@@ -352,7 +352,7 @@ fn report(index: &Index, limit: usize) -> Report<'_> {
     let facts = Facts::new(index);
     let mut open_sites = 0;
     for f in &index.functions {
-        for (ordinal, s) in f.indirect_sites.iter().flatten().enumerate().filter(|(_, s)| s.completeness == Completeness::Open) {
+        for (ordinal, s) in f.joined().indirect_sites.iter().flatten().enumerate().filter(|(_, s)| s.completeness == Completeness::Open) {
             let (bucket, evidence) = facts.classify(f, s);
             let row = &mut buckets[bucket as usize];
             row.count += 1;
@@ -449,7 +449,7 @@ mod tests {
         crate::ShapeFieldGroup::Field(crate::ShapeField { offset, width, reads, writes })
     }
 
-    fn dispatch_owner(s: IndirectRecord, offset: i64, stride: Option<i64>) -> FunctionSummary {
+    fn dispatch_owner(s: IndirectRecord, offset: i64, stride: Option<i64>) -> PublishedSummary {
         let s0 = match stride {
             Some(stride) => crate::Shape {
                 regions: vec![crate::ShapeRegion {
@@ -473,15 +473,24 @@ mod tests {
             fields: vec![shape_field(16, 64, vec![code_transfer(LOCAL_TRANSFER)], Vec::new())],
             ..Default::default()
         };
-        FunctionSummary { entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, ptr_shape(0))]),
-            shapes: vec![s0, s1],
-            indirect_sites: Some(vec![s]), ..Default::default() }
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_local().input_types = BTreeMap::from([(1, ptr_shape(0))]);
+            fixture.edit_local().shapes = vec![s0, s1];
+            fixture.edit_joined().indirect_sites = Some(vec![s]);
+            fixture
+        }
     }
 
     #[test]
     fn loss_keys_do_not_coalesce_owners_receivers_or_exact_budget_tags() -> io::Result<()> {
         let entry = Pc(0, 0x1000);
-        let mut f = FunctionSummary { entry, ..Default::default() };
+        let mut f = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = entry;
+            fixture
+        };
         let mut rows = Vec::new();
         for (i, (owner, receiver, tag)) in [(entry, "entry:r1", crate::BudgetKind::Work), (entry, "entry:r2", crate::BudgetKind::Work),
             (entry, "result:bb1:r0", crate::BudgetKind::Work), (entry, "entry:r1", crate::BudgetKind::StackSearch), (Pc(0, 0x2000), "entry:r1", crate::BudgetKind::Work)].into_iter().enumerate() {
@@ -493,13 +502,13 @@ mod tests {
                 loss.coordinate = Some(0x4300);
                 loss.publications = 3;
             }
-            f.flow_losses.push(loss);
+            f.edit_joined().flow_losses.push(loss);
             // Duplicate diagnostic keys must keep the original first frontier.
-            f.flow_losses.push(crate::FlowLoss::limited(&s, owner, crate::BudgetKind::Providers));
+            f.edit_joined().flow_losses.push(crate::FlowLoss::limited(&s, owner, crate::BudgetKind::Providers));
             rows.push(s);
         }
         rows.push(site(SiteOrigin::Unclassified));
-        f.indirect_sites = Some(rows);
+        f.edit_joined().indirect_sites = Some(rows);
         let index = Index { functions: vec![f], ..Default::default() };
         let mut bytes = Vec::new();
         by_loss::write(&index, 1, true, &mut bytes)?;
@@ -532,8 +541,13 @@ mod tests {
         second.block = Some(1);
         second.source = Some(Pc(0, 0x1030));
         let loss = crate::FlowLoss::limited(&first, Pc(0, 0x1000), crate::BudgetKind::Work);
-        let f = FunctionSummary { entry: Pc(0, 0x1000), indirect_sites: Some(vec![first, second.clone()]),
-            flow_losses: vec![loss], ..Default::default() };
+        let f = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_joined().indirect_sites = Some(vec![first, second.clone()]);
+            fixture.edit_joined().flow_losses = vec![loss];
+            fixture
+        };
         let index = Index { functions: vec![f], ..Default::default() };
         let facts = Facts::new(&index);
         assert!(matches!(facts.classify(&index.functions[0], &second).0, Bucket::Opaque));
@@ -545,9 +559,9 @@ mod tests {
         s.block = Some(2);
         let mut owner = dispatch_owner(s, 0, None);
         // The function keeps entry r1, but passes a different object in r1.
-        owner.calls.push(CallEdge { kind: EdgeKind::DirectExternal,
+        owner.edit_joined().calls.push(CallEdge { kind: EdgeKind::DirectExternal,
             ..call(0x7000, 0x1010, vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x8000 } }]) });
-        owner.linked_initializers.push(ir_analysis::effects::LinkedInitializer {
+        owner.edit_local().linked_initializers.push(ir_analysis::effects::LinkedInitializer {
             block: 1, register: 1, offset: 0, table: 0x9000, placed: true,
         });
         let index = Index { functions: vec![owner], ..Default::default() };
@@ -567,18 +581,32 @@ mod tests {
         let mut forwarded = site(SiteOrigin::Param);
         forwarded.evidence.parameter_table = Some(table(1, 1, 0));
         let index = Index { functions: vec![
-            FunctionSummary { entry: Pc(0, 0x1000), input_types: BTreeMap::from([(1, code_transfer(LOCAL_TRANSFER))]),
-                calls: vec![
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 0x1000);
+                fixture.edit_local().input_types = BTreeMap::from([(1, code_transfer(LOCAL_TRANSFER))]);
+                fixture.edit_joined().calls = vec![
                     // This call can be on a different branch; PC order is not dominance.
                     call(0x2000, 0x1010, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: -1, arithmetic: Default::default() } }]),
                     call(0x2000, 0x1020, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: i64::MAX, arithmetic: Default::default() } }]),
                     call(0x3000, 0x1040, vec![CallSiteArg { register: 1, value: CallArgValue::Param { reg: 1, off: -1, arithmetic: Default::default() } }]),
-                ],
-                indirect_sites: Some(vec![sourced, unsourced, overflow]), ..Default::default() },
-            FunctionSummary { entry: Pc(0, 0x2000), out_writes: vec![OutWrite { register: 1, return_min_bytes: None,
-                offset: 1, bits: 64, big_endian: false, value: None, places: Vec::new(), dispatch_table: Some(0x8000) }],
-                ..Default::default() },
-            FunctionSummary { entry: Pc(0, 0x3000), indirect_sites: Some(vec![forwarded]), ..Default::default() },
+                ];
+                fixture.edit_joined().indirect_sites = Some(vec![sourced, unsourced, overflow]);
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 0x2000);
+                *fixture.edit_out_writes() = vec![OutWrite { register: 1, return_min_bytes: None,
+                offset: 1, bits: 64, big_endian: false, value: None, places: Vec::new(), dispatch_table: Some(0x8000) }];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 0x3000);
+                fixture.edit_joined().indirect_sites = Some(vec![forwarded]);
+                fixture
+            },
         ], ..Default::default() };
         let result = report(&index, 5);
         assert_eq!(result.open_sites, 4);
@@ -593,8 +621,14 @@ mod tests {
         let mut s = site(SiteOrigin::Param);
         s.source = Some(Pc(0, 0x1030));
         // RAX and RCX are both live, but only RCX (1) is an ABI argument.
-        let index = Index { header, functions: vec![FunctionSummary { entry: Pc(0, 0x1000), inputs: vec![0, 1],
-            caller_arguments: vec![argument(1)], indirect_sites: Some(vec![s]), ..Default::default() }], ..Default::default() };
+        let index = Index { header, functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_local().inputs = vec![0, 1];
+            fixture.edit_joined().caller_arguments = vec![argument(1)];
+            fixture.edit_joined().indirect_sites = Some(vec![s]);
+            fixture
+        }], ..Default::default() };
         let result = report(&index, 5);
         assert_eq!(result.buckets[Bucket::Caller as usize].count, 0);
         assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1);
@@ -603,14 +637,14 @@ mod tests {
     #[test]
     fn indexed_shape_ignores_interior_roots() {
         let mut owner = dispatch_owner(dispatch(0), 0, Some(8));
-        let port = owner.input_types.get_mut(&1).expect("receiver port");
+        let port = owner.edit_local().input_types.get_mut(&1).expect("receiver port");
         port.offset = Some(-8);
         let mut index = Index { functions: vec![owner], ..Default::default() };
         let result = report(&index, 5);
         assert_eq!(result.buckets[Bucket::Container as usize].count, 0);
         assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1);
 
-        let port = index.functions[0].input_types.get_mut(&1).expect("receiver port");
+        let port = index.functions[0].edit_local().input_types.get_mut(&1).expect("receiver port");
         port.offset = None;
         assert_eq!(report(&index, 5).buckets[Bucket::Container as usize].count, 1);
     }
@@ -618,8 +652,8 @@ mod tests {
     #[test]
     fn read_type_union_walks_the_strided_first_shape() {
         let mut owner = dispatch_owner(dispatch(0), 0, None);
-        owner.shapes.push(crate::Shape::default());
-        owner.shapes[0].regions.push(crate::ShapeRegion {
+        owner.edit_local().shapes.push(crate::Shape::default());
+        owner.edit_local().shapes[0].regions.push(crate::ShapeRegion {
             stride: 8,
             index_kind: crate::AccessIndexKind::Value,
             offset: 0,
@@ -629,7 +663,7 @@ mod tests {
             index_bound: None,
             ty: ptr_shape(2),
         });
-        let s1 = &mut owner.shapes[1];
+        let s1 = &mut owner.edit_local().shapes[1];
         if let crate::ShapeFieldGroup::Field(field) = &mut s1.fields[0] {
             let offset = field.offset;
             let width = field.width;
@@ -668,15 +702,25 @@ mod tests {
     fn summary_chain_at_a_different_offset_does_not_hide_exact_cell_write() {
         let mut s = site(SiteOrigin::Field);
         s.location = Some(0x4000);
-        let owner = FunctionSummary { entry: Pc(0, 0x1000), indirect_sites: Some(vec![s]),
-            regular_accesses: vec![RegularAccess { write: false, bits: 64, place: ReturnPlace {
+        let owner = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_joined().indirect_sites = Some(vec![s]);
+            fixture.edit_local().regular_accesses = vec![RegularAccess { write: false, bits: 64, place: ReturnPlace {
                 root: PlaceRoot::LoadedThrough, base: 0, register: 0, offset: 0, stride: 0, word: 0, loaded_bits: 0,
                 through: Some(PlaceCell { root: PlaceRoot::Constant, base: 0x4000, register: 0, offset: 8,
                     step: 0, word: 0, bits: 64, loaded_bits: 0, repeated: true }), inner: Vec::new(), bounds: None,
-            } }], ..Default::default() };
-        let writer = FunctionSummary { entry: Pc(0, 0x2000), accesses: vec![Access {
+            } }];
+            fixture
+        };
+        let writer = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x2000);
+            fixture.edit_local().accesses = vec![Access {
             base: 0x4000, width: 64, address_bits: 64, write: true, ..Default::default()
-        }], ..Default::default() };
+        }];
+            fixture
+        };
         let index = Index { functions: vec![owner, writer], ..Default::default() };
         let result = report(&index, 5);
         assert_eq!(result.buckets[Bucket::Container as usize].count, 0);
@@ -690,10 +734,15 @@ mod tests {
         blocked.kind = SiteKind::IndirectJump;
         let mut unrelated = blocked.clone();
         unrelated.source = Some(Pc(0, 0x1040));
-        let index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1000),
-            indirect_sites: Some(vec![blocked, unrelated]), unknown_sites: UnknownSites { read: vec![
+        let index = Index { functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_joined().indirect_sites = Some(vec![blocked, unrelated]);
+            fixture.edit_local().unknown_sites = UnknownSites { read: vec![
                 CauseSite { block: 0, op: None, cause: UnknownCause::LoadDepthLimit, source: Some(Pc(0, 0x1030)) },
-            ], ..Default::default() }, ..Default::default() }], ..Default::default() };
+            ], ..Default::default() };
+            fixture
+        }], ..Default::default() };
         let result = report(&index, 5);
         assert_eq!(result.buckets[Bucket::Local as usize].examples[0].evidence.signal, "load_depth_limit");
         assert_eq!(result.buckets[Bucket::Opaque as usize].examples[0].site_pc, Some(Pc(0, 0x1040)));
@@ -703,9 +752,13 @@ mod tests {
     fn indirect_analysis_limit_blocks_only_the_jump_at_its_exact_pc() {
         let jump = |source| IndirectRecord { source: Some(source), kind: SiteKind::IndirectJump,
             ..site(SiteOrigin::Unclassified) };
-        let index = Index { functions: vec![FunctionSummary { entry: Pc(1, 0x1000),
-            indirect_sites: Some(vec![jump(Pc(1, 0x1030)), jump(Pc(1, 0x10300)), jump(Pc(0, 0x1030))]),
-            indirect_analysis_limits: vec![Pc(1, 0x1030)], ..Default::default() }], ..Default::default() };
+        let index = Index { functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(1, 0x1000);
+            fixture.edit_joined().indirect_sites = Some(vec![jump(Pc(1, 0x1030)), jump(Pc(1, 0x10300)), jump(Pc(0, 0x1030))]);
+            fixture.edit_machine().indirect_analysis_limits = vec![Pc(1, 0x1030)];
+            fixture
+        }], ..Default::default() };
         let result = report(&index, 5);
         let local = &result.buckets[Bucket::Local as usize];
         assert_eq!(local.count, 1);
@@ -716,16 +769,26 @@ mod tests {
 
     #[test]
     fn displayed_callee_blocker_is_independent_of_call_order() {
-        let marked = |entry| FunctionSummary { entry: Pc(0, entry), unmodeled: true, unmodeled_here: true, ..Default::default() };
-        let mut index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1000),
-            calls: vec![call(0x3000, 0x1010, Vec::new()), call(0x2000, 0x1020, Vec::new())],
-            indirect_sites: Some(vec![dispatch(0)]), ..Default::default() }, marked(0x2000), marked(0x3000)],
+        let marked = |entry| {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, entry);
+            fixture.edit_local().unmodeled = true;
+            fixture.edit_local().unmodeled_here = true;
+            fixture
+        };
+        let mut index = Index { functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_joined().calls = vec![call(0x3000, 0x1010, Vec::new()), call(0x2000, 0x1020, Vec::new())];
+            fixture.edit_joined().indirect_sites = Some(vec![dispatch(0)]);
+            fixture
+        }, marked(0x2000), marked(0x3000)],
             ..Default::default() };
         for _ in 0..2 {
             let result = report(&index, 5);
             let e = &result.buckets[Bucket::Local as usize].examples[0].evidence;
             assert_eq!((e.function, e.pc), (Some(Pc(0, 0x2000)), Some(Pc(0, 0x1020))));
-            index.functions[0].calls.reverse();
+            index.functions[0].edit_joined().calls.reverse();
         }
     }
 
@@ -734,9 +797,19 @@ mod tests {
         let early = dispatch(0);
         let mut late = early.clone();
         late.source = Some(Pc(0, 0x1050));
-        let index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1000),
-            calls: vec![call(0x2000, 0x1040, Vec::new())], indirect_sites: Some(vec![early, late]), ..Default::default()
-        }, FunctionSummary { entry: Pc(0, 0x2000), unmodeled: true, unmodeled_here: true, ..Default::default() }],
+        let index = Index { functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_joined().calls = vec![call(0x2000, 0x1040, Vec::new())];
+            fixture.edit_joined().indirect_sites = Some(vec![early, late]);
+            fixture
+        }, {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x2000);
+            fixture.edit_local().unmodeled = true;
+            fixture.edit_local().unmodeled_here = true;
+            fixture
+        }],
             ..Default::default() };
         let result = report(&index, 5);
         let local = &result.buckets[Bucket::Local as usize].examples;
@@ -748,7 +821,7 @@ mod tests {
     #[test]
     fn strided_write_template_does_not_match_fixed_dispatch_cell() {
         let mut owner = dispatch_owner(dispatch(0), 0, None);
-        owner.shapes[1].regions.push(crate::ShapeRegion {
+        owner.edit_local().shapes[1].regions.push(crate::ShapeRegion {
             stride: 8,
             index_kind: crate::AccessIndexKind::Value,
             offset: 16,
@@ -762,7 +835,7 @@ mod tests {
         let result = report(&index, 5);
         assert_eq!(result.buckets[Bucket::Mutable as usize].count, 0);
         assert_eq!(result.buckets[Bucket::Opaque as usize].count, 1);
-        if let crate::ShapeFieldGroup::Field(field) = &mut index.functions[0].shapes[1].fields[0] {
+        if let crate::ShapeFieldGroup::Field(field) = &mut index.functions[0].edit_local().shapes[1].fields[0] {
             field.writes.push(crate::PortType { scalar: crate::PortScalar::CodePointer, ..Default::default() });
         }
         let result = report(&index, 5);
@@ -771,15 +844,18 @@ mod tests {
 
     #[test]
     fn permuting_body_diagnostics_keeps_the_same_rendered_blocker() -> io::Result<()> {
-        let mut index = Index { functions: vec![FunctionSummary { entry: Pc(0, 0x1000),
-            indirect_sites: Some(vec![dispatch(0)]),
-            diagnostics: vec!["IndirectLimit at 0x1008".into(), "BlockLimit at 0x1010".into()], ..Default::default()
+        let mut index = Index { functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_joined().indirect_sites = Some(vec![dispatch(0)]);
+            *fixture.edit_diagnostics() = vec!["IndirectLimit at 0x1008".into(), "BlockLimit at 0x1010".into()];
+            fixture
         }], ..Default::default() };
         for json in [false, true] {
             let mut first = Vec::new();
             let mut second = Vec::new();
             write(&index, 5, json, &mut first)?;
-            index.functions[0].diagnostics.reverse();
+            index.functions[0].edit_diagnostics().reverse();
             write(&index, 5, json, &mut second)?;
             assert_eq!(first, second);
             assert!(String::from_utf8_lossy(&first).contains("BlockLimit at 0x1010"));
@@ -807,21 +883,34 @@ mod tests {
         local.reason = Some(IndirectReason::JoinBudgetCapped); // An explicit cap takes precedence.
         let mut opaque = site(SiteOrigin::Unclassified);
         opaque.kind = SiteKind::IndirectJump;
-        let mk = |entry, s| FunctionSummary { entry, indirect_sites: Some(vec![s]), ..Default::default() };
+        let mk = |entry, s| {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = entry;
+            fixture.edit_joined().indirect_sites = Some(vec![s]);
+            fixture
+        };
         let mut index = Index { functions: vec![
             mk(Pc(0, 0x2000), opaque.clone()), mk(Pc(1, 0x1000), caller),
             mk(Pc(0, 0x1010), parent), mk(Pc(0, 0x1020), container), mk(Pc(0, 0x1030), cross),
             mk(Pc(0, 0x1040), mutable), mk(Pc(0, 0x1050), local), mk(Pc(2, 0x1060), opaque),
         ], ..Default::default() };
-        index.functions[1].caller_arguments.push(argument(1));
-        index.functions[7].local_unresolved = true;
-        index.functions.push(FunctionSummary { entry: Pc(0, 0x3000), accesses: vec![Access {
+        index.functions[1].edit_joined().caller_arguments.push(argument(1));
+        index.functions[7].edit_machine().local_unresolved = true;
+        index.functions.push({
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x3000);
+            fixture.edit_local().accesses = vec![Access {
             base: 0x8000, width: 64, address_bits: 64, write: true, ..Default::default()
-        }], calls: vec![CallEdge { kind: EdgeKind::HumanCall, target: Pc(2, 0x1060), source: Pc(0, 0x3020),
-            reads: None, location: None, args: Vec::new() }], unmodeled: true, unmodeled_here: true, ..Default::default() });
+        }];
+            fixture.edit_joined().calls = vec![CallEdge { kind: EdgeKind::HumanCall, target: Pc(2, 0x1060), source: Pc(0, 0x3020),
+            reads: None, location: None, args: Vec::new() }];
+            fixture.edit_local().unmodeled = true;
+            fixture.edit_local().unmodeled_here = true;
+            fixture
+        });
         let mut partial = site(SiteOrigin::Field);
         partial.completeness = Completeness::Corroborated;
-        index.functions[4].indirect_sites.as_mut().expect("inventory").push(partial);
+        index.functions[4].edit_joined().indirect_sites.as_mut().expect("inventory").push(partial);
         let report = report(&index, 1);
         assert_eq!(report.open_sites, Scorecard::from_index(&index, false).totals.open_indirect);
         assert_eq!(report.open_sites, 8);
@@ -840,12 +929,12 @@ mod tests {
         let mut adjacent = indexed.clone();
         adjacent.source = Some(Pc(0, 0x1040));
         let mut row = dispatch_owner(indexed, 16, Some(-8));
-        if let crate::ShapeFieldGroup::Field(field) = &mut row.shapes[1].fields[0] {
+        if let crate::ShapeFieldGroup::Field(field) = &mut row.edit_local().shapes[1].fields[0] {
             field.offset = 0;
         }
-        row.indirect_sites.as_mut().expect("inventory").push(adjacent);
-        row.delegation_truncated = true;
-        row.diagnostics = vec!["via_call evidence truncated: cap".into(),
+        row.edit_joined().indirect_sites.as_mut().expect("inventory").push(adjacent);
+        *row.edit_delegation_truncated() = true;
+        *row.edit_diagnostics() = vec!["via_call evidence truncated: cap".into(),
             "type analysis is partial: callee type constraints were withheld or reduced for a budget".into()];
         let index = Index { functions: vec![row], ..Default::default() };
         let report = report(&index, 5);

@@ -4,7 +4,7 @@ use arch_common::abi::AAPCS;
 use arch_common::registers::gba::ARM;
 use ir_analysis::{discover::{DiagnosticKind, Discovery, Limits, discover}, specialization::MAX_HELD_NODES};
 use ir_core::{ast::{BlockId, RegId}, provenance::{Address, Provenance, Site, SourceInst}, text::parse};
-use ir_index::{FunctionSummary, whole};
+use ir_index::{PublishedSummary, whole};
 use std::{collections::BTreeMap, sync::Arc};
 
 const GETTER: Address = at(0x1000);
@@ -89,8 +89,8 @@ fn root(entry: Address, readonly: &[(u64, &[u8])]) -> Result<Discovery, String> 
 fn table() -> Vec<u8> { ARMS.into_iter().flat_map(u32::to_le_bytes).collect() }
 
 
-fn field(summary: &FunctionSummary, offset: usize) -> bool {
-    summary.shapes.iter().enumerate().any(|(i, shape)| shape.display(ir_index::ShapeRef(i as u32)).to_string().contains(&format!("+{offset} ")))
+fn field(summary: &PublishedSummary, offset: usize) -> bool {
+    summary.local().shapes.iter().enumerate().any(|(i, shape)| shape.display(ir_index::ShapeRef(i as u32)).to_string().contains(&format!("+{offset} ")))
 }
 
 #[test]
@@ -149,26 +149,26 @@ fn guarded_table_residual_and_forwarding_keep_unproved_effects_generic() -> Resu
     for (addr, selector, wanted, absent) in [(SELECTED, 0, 4, 8), (REFINED, 1, 8, 4)] {
         let summary = get(addr);
         assert!(field(summary, wanted) && !field(summary, absent), "{summary:#?}");
-        let edge = summary.calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("direct edge");
-        assert_eq!(summary.calls.iter().filter(|e| e.kind == ir_index::EdgeKind::Direct).count(), 1);
+        let edge = summary.joined().calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("direct edge");
+        assert_eq!(summary.joined().calls.iter().filter(|e| e.kind == ir_index::EdgeKind::Direct).count(), 1);
         assert!(profile.specialization_witnesses.iter().any(|w| {
             w.caller == addr.into() && w.callee == edge.target && w.source == edge.source
                 && w.arg == SELECTOR.0 && w.width == 32 && w.value == Some(selector) && w.unsigned.is_none()
         }));
-        assert!(summary.accesses.is_empty(), "child sites must not become caller-local access sites");
+        assert!(summary.local().accesses.is_empty(), "child sites must not become caller-local access sites");
         // The memory effects are those of the arm the proved selector reaches,
         // under the contracts of the generic ones: neither the residual jump
         // nor the default arm's write is this caller's.
-        let effects = &summary.effects;
+        let effects = &summary.machine().effects;
         assert!(!effects.unresolved_indirect && !effects.unknown_write && !effects.guarded, "{effects:?}");
     }
     for addr in [GETTER, WRAPPER, REJECTED, UNKNOWN] {
         let summary = get(addr);
         assert!(field(summary, 4) && field(summary, 8), "{summary:#?}");
         // No proved selector, or one whose arm the table does not resolve: the whole callee.
-        assert!(summary.effects.unresolved_indirect && summary.effects.unknown_write, "{summary:#?}");
+        assert!(summary.machine().effects.unresolved_indirect && summary.machine().effects.unknown_write, "{summary:#?}");
     }
-    assert!(get(GETTER).local_unresolved);
+    assert!(get(GETTER).machine().local_unresolved);
     Ok(())
 }
 

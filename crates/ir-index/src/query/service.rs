@@ -95,7 +95,7 @@ pub(crate) fn access_direction(reads_only: bool, writes_only: bool) -> Result<Di
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FunctionSummary, Header, Index, Pc, SemanticContract, WorkspaceSession, driver::IndexOptions};
+    use crate::{PublishedSummary, Header, Index, Pc, SemanticContract, WorkspaceSession, driver::IndexOptions};
 
     fn filtered(option: &str, arg: Option<String>, max_depth: Option<usize>) -> QueryRequest {
         QueryRequest::Filtered { option: option.into(), arg, max_depth, include_local: false, open_only: false,
@@ -150,8 +150,14 @@ mod tests {
         Index {
             header: Header { semantic_contract: SemanticContract::new(&"a".repeat(40),
                 "x86", arch_common::abi::SYSV.name, Default::default()), ..Default::default() },
-            functions: vec![FunctionSummary { entry: Pc(0, 0x1000), name: "worker".into(), blocks: 1, ops: 1,
-                ..Default::default() }],
+            functions: vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 0x1000);
+                fixture.edit_identity().name = "worker".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 1;
+                fixture
+            }],
             ..Default::default()
         }.write(archive.as_file())?;
         let source = archive.path().to_str().expect("temporary path is UTF-8");

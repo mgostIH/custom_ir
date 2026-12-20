@@ -5,7 +5,7 @@ use ir_analysis::Pc;
 use serde::{Deserialize, Serialize};
 
 use super::{FunctionLabel, NameTier, Names, is_call, is_indirect, select_entry, unsourced_calls};
-use crate::{FunctionSummary, Index, driver::HardwareNames, symbol};
+use crate::{PublishedSummary, Index, driver::HardwareNames, symbol};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +33,7 @@ impl Selectors {
         let mut addresses: Vec<_> = names.iter().map(|(_, pc)| *pc).collect();
         let mut called = Vec::new();
         for f in &index.functions {
-            for edge in &f.calls {
+            for edge in &f.joined().calls {
                 if is_call(edge) { called.push(edge.target); }
                 if is_call(edge) || is_indirect(edge) { addresses.push(edge.target); }
             }
@@ -139,7 +139,7 @@ impl Selectors {
     }
 
     pub(crate) fn render_function(
-        &self, index: &Index, entry: Pc, body: Result<&FunctionSummary, bool>,
+        &self, index: &Index, entry: Pc, body: Result<&PublishedSummary, bool>,
         hardware: Option<HardwareNames<'_>>, json: bool, out: &mut impl Write,
     ) -> Result<(), String> {
         let names: Names<'_> = index.query_names(None, hardware);

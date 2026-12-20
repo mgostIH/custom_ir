@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use ir_index::{Completeness, FunctionSummary, GlobalSpan, Index, SiteKind};
+use ir_index::{Completeness, PublishedSummary, GlobalSpan, Index, SiteKind};
 
 use crate::coord_from_pc;
 use ir_protocol::{AccessKind, AddrSpan, Coord, Placement, ProbeMode, ProbeSpec, Projection, TransferKind, Trigger};
@@ -24,17 +24,17 @@ impl Default for ProbePlanOptions {
 }
 
 impl ProbePlanOptions {
-    fn rows<'a>(&'a self, index: &'a Index) -> impl Iterator<Item = &'a FunctionSummary> {
+    fn rows<'a>(&'a self, index: &'a Index) -> impl Iterator<Item = &'a PublishedSummary> {
         index.functions.iter().filter(|row| self.function_entry.is_none_or(|entry| entry == coord_from_pc(row.entry)))
     }
 
     /// Eligible semantic sites before deduplication and budgeting. A live
     /// backend must bind these coordinates to instructions before counting them.
     pub fn transfer_sites<'a>(&'a self, index: &'a Index)
-        -> impl Iterator<Item = (&'a FunctionSummary, Coord, TransferKind)>
+        -> impl Iterator<Item = (&'a PublishedSummary, Coord, TransferKind)>
     {
-        self.rows(index).filter(|row| !row.linkage_stub).flat_map(move |row| {
-            row.indirect_sites.iter().flatten().filter_map(move |site| {
+        self.rows(index).filter(|row| !row.machine().linkage_stub).flat_map(move |row| {
+            row.joined().indirect_sites.iter().flatten().filter_map(move |site| {
                 let included = match site.completeness {
                     Completeness::Open => self.include_open_sites,
                     Completeness::Corroborated => self.include_corroborated_sites,
@@ -103,8 +103,8 @@ pub fn plan_probes(index: &Index, options: &ProbePlanOptions) -> Vec<ProbeSpec> 
         }
     };
     for row in options.rows(index) {
-        for &span in &row.direct_globals.writes { add_span(span); }
-        for field in row.accesses.iter().filter(|access| access.write) { field.visit_absolute_spans(&mut add_span); }
+        for &span in &row.joined().direct_globals.writes { add_span(span); }
+        for field in row.local().accesses.iter().filter(|access| access.write) { field.visit_absolute_spans(&mut add_span); }
     }
     result.extend(writes.into_iter().map(|span| ProbeSpec { trigger: Trigger::MemAccess { span, access: AccessKind::Write }, projections: vec![Projection::WriteDelta], mode: ProbeMode::Stream }));
     result
@@ -119,7 +119,14 @@ mod tests {
     fn trampoline_caller_is_skipped_and_computed_site_does_not_invent_a_receiver() {
         let site = |n, kind, completeness| IndirectRecord { block: None, source: Some(Pc(0, n)), kind, origin: SiteOrigin::Field, completeness, location: None, reason: None, targets: vec![], evidence: IndirectEvidence { slot: Some(DispatchSlot { offset: 4, vptr: Some(-8) }), ..Default::default() } };
         let field = ir_index::Access { base: 380, offset: 2, width: 32, address_bits: 64, write: true, ..Default::default() };
-        let function = FunctionSummary { entry: Pc(0, 100), indirect_sites: Some(vec![site(104, SiteKind::TrampolineCall, Completeness::Corroborated), site(102, SiteKind::ComputedCall, Completeness::Open)]), direct_globals: ir_index::GlobalFootprint { reads: vec![], writes: vec![GlobalSpan::StridedRange { base: 400, stride: 8, count_bound: 3, width: 2 }] }, accesses: vec![field], ..Default::default() };
+        let function = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 100);
+            fixture.edit_joined().indirect_sites = Some(vec![site(104, SiteKind::TrampolineCall, Completeness::Corroborated), site(102, SiteKind::ComputedCall, Completeness::Open)]);
+            fixture.edit_joined().direct_globals = ir_index::GlobalFootprint { reads: vec![], writes: vec![GlobalSpan::StridedRange { base: 400, stride: 8, count_bound: 3, width: 2 }] };
+            fixture.edit_local().accesses = vec![field];
+            fixture
+        };
         let index = Index { header: Header { semantic_contract: SemanticContract::new(&"00".repeat(20), "x86", "sysv", ImagePlacement::Unmapped), ..Default::default() }, functions: vec![function], ..Default::default() };
         let placement = Placement { static_base: 0, runtime_base: 1000, mapping_spans: vec![AddrSpan { start: 1400, len: 20 }] };
         let options = ProbePlanOptions { max_probes: 5, include_global_writes: true, placement: Some(placement), ..Default::default() };

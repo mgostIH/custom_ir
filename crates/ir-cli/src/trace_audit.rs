@@ -3,7 +3,7 @@ use ir_image::ImageBytes;
 use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path};
 
 use ir_analysis::Pc;
-use ir_index::{Completeness, FlowLoss, FunctionSummary, Header, Index, IndirectRecord, WorkspaceSession,
+use ir_index::{Completeness, FlowLoss, PublishedSummary, Header, Index, IndirectRecord, WorkspaceSession,
     trace::{CallSample, Code, EdgeKind, PROVENANCE, Trace, Vptr, VptrSample}};
 use serde_json::{Value, json};
 use serde::Serialize;
@@ -196,15 +196,15 @@ fn excludes_unlisted(site: &IndirectRecord) -> bool {
 /// machine instruction and root can contradict a root-specific premise.
 #[derive(Default)]
 struct Sites<'a> {
-    indirect: Vec<(&'a FunctionSummary, &'a IndirectRecord)>,
-    direct: Vec<(&'a FunctionSummary, &'a ir_index::CallEdge)>,
+    indirect: Vec<(&'a PublishedSummary, &'a IndirectRecord)>,
+    direct: Vec<(&'a PublishedSummary, &'a ir_index::CallEdge)>,
     evidence: Vec<(Pc, &'a ir_index::CallEdge)>,
 }
 
 struct Audit<'a> {
     index: &'a Index,
     trace: &'a Trace,
-    callees: BTreeMap<Pc, &'a FunctionSummary>,
+    callees: BTreeMap<Pc, &'a PublishedSummary>,
     unique: BTreeMap<u64, Option<Pc>>,
     methods: BTreeMap<(u64, i64), Pc>,
     remaining: usize,
@@ -216,7 +216,7 @@ impl<'index> Audit<'index> {
         Ok(())
     }
 
-    fn observed_callee(&self, dst: Option<Code>) -> Option<&'index FunctionSummary> {
+    fn observed_callee(&self, dst: Option<Code>) -> Option<&'index PublishedSummary> {
         let dst = dst?;
         let pc = self.trace.exact(dst)?;
         if dst.1.is_none() && self.unique.get(&dst.0) != Some(&Some(pc)) { return None; }
@@ -233,7 +233,7 @@ impl<'index> Audit<'index> {
         let linked = dst.is_some_and(|d| contract.library_for(d.0).is_some());
         let matches = |p: Pc| !linked && dst.is_some_and(|d| d.matches(p));
         let root = witness.owner(self.trace);
-        let candidate = |f: &FunctionSummary| root.is_none_or(|r| r.matches(f.entry));
+        let candidate = |f: &PublishedSummary| root.is_none_or(|r| r.matches(f.entry));
         let mut row = Row { source, witness, status: Status::UnmatchedSite, owner: None, root_witnessed: false,
             slot_target: None, nomination: Nomination::Unknown, assumed_live_vptr:None, reasons: Vec::new() };
         let mut indirect = sites.indirect.iter().copied().filter(|(f, s)| candidate(f) && witness.matches(s)
@@ -276,10 +276,10 @@ impl<'index> Audit<'index> {
                 } else { gap = true; }
             }
             if let Witness::CallSample { sample } = witness {
-                let facts = &owner.call_facts.computed;
+                let facts = &owner.call_facts().computed;
                 let args = site.block.filter(|_| row.root_witnessed).and_then(|b| facts.binary_search_by_key(&b, |f| f.0).ok())
                     .map_or(&[][..], |i| facts[i].1.as_slice());
-                self.charge(args.len() + callee.map_or(0, |f| f.returns.len()))?;
+                self.charge(args.len() + callee.map_or(0, |f| f.transfers().returns.len()))?;
                 sample.check(&self.index.header, self.trace, args.iter().copied(), callee, &mut row.reasons);
             }
             let ptr = witness.pointer();
@@ -341,13 +341,13 @@ impl<'index> Audit<'index> {
             }
             row.owner = Some(owner.entry);
             row.root_witnessed = root_pc == Some(owner.entry) || at.matches(owner.entry);
-            let redirects = &owner.call_facts.redirects;
+            let redirects = &owner.call_facts().redirects;
             let original = redirects.binary_search_by_key(&edge.source, |r| r.0).ok().map(|i| redirects[i].2);
             let machine = original.unwrap_or(edge.target);
             let legacy_external = original.is_none() && edge.kind == ir_index::EdgeKind::DirectExternal
                 && matches!(self.index.header.semantic_contract.placement, ir_index::ImagePlacement::Pe32Plus { .. });
             if !linked && !unknown_mode && !matches(machine) && !legacy_external { row.reasons.push("callee disagrees with machine call target".into()); }
-            self.charge(edge.args.len() + callee.map_or(0, |f| f.returns.len()))?;
+            self.charge(edge.args.len() + callee.map_or(0, |f| f.transfers().returns.len()))?;
             let args = edge.args.iter().filter(|_| row.root_witnessed).filter_map(|a| {
                 if let ir_index::CallArgValue::Const { v } = a.value { Some((a.register, v)) } else { None }
             });
@@ -414,18 +414,18 @@ fn compare<'a>(index: &Index, trace: &'a Trace, selected: Option<(Pc,&IndirectRe
             audit.callees.insert(f.entry,f);
             audit.unique.entry(f.entry.1).and_modify(|pc| *pc = None).or_insert(Some(f.entry));
         }
-        for &(table, slot) in &f.method_slots {
+        for &(table, slot) in &f.joined().method_slots {
             audit.methods.insert((table, i64::from(slot) * word), f.entry);
         }
-        for table in &f.installed_tables {
+        for table in &f.joined().installed_tables {
             for (slot, &target) in table.targets.iter().enumerate() {
                 audit.methods.insert((table.base, slot as i64 * word), target);
             }
         }
-        for site in f.indirect_sites.iter().flatten() {
+        for site in f.joined().indirect_sites.iter().flatten() {
             if let Some(src) = site.source && let Some(s) = sites.get_mut(&src.1) { s.indirect.push((f, site)); }
         }
-        for edge in &f.calls {
+        for edge in &f.joined().calls {
             let Some(s) = sites.get_mut(&edge.source.1) else { continue };
             if matches!(edge.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal) {
                 if !trace.call_samples.is_empty() { s.direct.push((f,edge)); }
@@ -446,8 +446,8 @@ fn compare<'a>(index: &Index, trace: &'a Trace, selected: Option<(Pc,&IndirectRe
                 && let Some(&(f, site)) = candidates.indirect.iter().find(|(f, site)| f.entry == owner && witness.matches(site)
                     && site.completeness == Completeness::Open && context.is_none_or(|c| site.source.is_some_and(|p| p.0 == c)))
                 && explained.insert((owner, source, site.block)) {
-                audit.charge(f.flow_losses.len())?;
-                let loss = FlowLoss::for_site(site, &f.flow_losses);
+                audit.charge(f.joined().flow_losses.len())?;
+                let loss = FlowLoss::for_site(site, &f.joined().flow_losses);
                 let missing = loss.as_ref().map(|l| crate::why::indirect::premise(l.blocker))
                     .unwrap_or("Establish a static reaching definition for the observed transfer; no narrower derivation was recorded.");
                 result.open_sites.push(json!({"source":source,"owner":owner,"block":site.block,"frontier":loss,

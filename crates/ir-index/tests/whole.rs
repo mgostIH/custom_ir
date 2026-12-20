@@ -3,7 +3,7 @@ use arch_common::abi::AAPCS;
 use arch_common::registers::gba::{ARM, THUMB};
 use arch_gba::Gba;
 use ir_analysis::{discover::{Discovery, Limits, ObservedTargetKind, ObservedTargets, discover, discover_with_observed}, effects::DelegationLimits, Pc};
-use ir_index::{Completeness, FunctionSummary, Header, Index, SiteKind, SiteOrigin, VIA_CALL_TRUNCATED, whole};
+use ir_index::{Completeness, PublishedSummary, Header, Index, SiteKind, SiteOrigin, VIA_CALL_TRUNCATED, whole};
 use ir_core::{ast::BlockId, provenance::{Address, Site, SourceInst}, text::parse};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,7 +77,7 @@ fn named(pc: u64, name: &str) -> (Address, String) {
     (at(pc), name.into())
 }
 
-fn summary(index: &[FunctionSummary], pc: u64) -> &FunctionSummary {
+fn summary(index: &[PublishedSummary], pc: u64) -> &PublishedSummary {
     index.iter().find(|f| f.entry == Pc::from(at(pc))).expect("function summary")
 }
 
@@ -95,13 +95,13 @@ fn unknown_causes_record_a_non_affine_write() -> Result<(), String> {
     let (functions, _) = whole::build(&BTreeMap::from([named(CALLEE, "writer")]), &AAPCS, &[],
         Limits::default(), |entry| root(entry, &[(CALLEE, UNKNOWN_WRITER)]))?;
     let writer = summary(&functions, CALLEE);
-    assert!(writer.effects.unknown_write);
-    assert!(writer.unknown_causes.read.is_empty());
-    assert_eq!(writer.unknown_causes.write.iter().collect::<Vec<_>>(), [ir_index::UnknownCause::NonAffineAddress]);
+    assert!(writer.machine().effects.unknown_write);
+    assert!(writer.local().unknown_causes.read.is_empty());
+    assert_eq!(writer.local().unknown_causes.write.iter().collect::<Vec<_>>(), [ir_index::UnknownCause::NonAffineAddress]);
     Ok(())
 }
 
-fn cause_index(functions: Vec<FunctionSummary>) -> Index {
+fn cause_index(functions: Vec<PublishedSummary>) -> Index {
     Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()),
         contracts: vec![] }, functions, ..Index::default() }
 }
@@ -121,8 +121,8 @@ fn unknown_causes_rank_an_inherited_write_once_per_consumer() -> Result<(), Stri
     let wire = String::from_utf8(bytes).expect("NDJSON");
     let cold = Index::read(wire.as_bytes())?;
     let caller = summary(&cold.functions, MAIN);
-    assert!(caller.effects.unknown_write && caller.unknown_causes.is_empty());
-    assert!(caller.calls.iter().any(|e| e.target == at(CALLEE).into()));
+    assert!(caller.machine().effects.unknown_write && caller.local().unknown_causes.is_empty());
+    assert!(caller.joined().calls.iter().any(|e| e.target == at(CALLEE).into()));
     let mut report = Vec::new();
     cold.query("--unknown-causes", None, &mut report)?;
     let report = String::from_utf8(report).expect("text");
@@ -167,7 +167,7 @@ done:
     assert_eq!(profile.failed_functions, 0);
     let entries: Vec<_> = functions.iter().map(|f| f.entry).collect();
     assert_eq!(entries, [Pc::from(at(MAIN)), Pc::from(at(CALLEE))]);
-    let edge = summary(&functions, MAIN).calls.iter().find(|e| e.target == at(OTHER).into()).expect("external edge");
+    let edge = summary(&functions, MAIN).joined().calls.iter().find(|e| e.target == at(OTHER).into()).expect("external edge");
     assert_eq!(edge.kind, ir_index::EdgeKind::DirectExternal);
     Ok(())
 }
@@ -188,17 +188,17 @@ fn unknown_causes_record_export_truncation_without_an_unknown_body() -> Result<(
     let near = writes(4);
     let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller"), named(CALLEE, "many")]), &AAPCS, &[],
         Limits::default(), |entry| root(entry, &[(MAIN, CALLER), (CALLEE, &near)]))?;
-    assert!(summary(&functions, CALLEE).unknown_causes.is_empty());
-    assert!(!summary(&functions, MAIN).effects.unknown_write);
+    assert!(summary(&functions, CALLEE).local().unknown_causes.is_empty());
+    assert!(!summary(&functions, MAIN).machine().effects.unknown_write);
     // Regions farther apart than a hull may span are still cut.
     let writer = writes(0x2_0000);
     let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller"), named(CALLEE, "many")]), &AAPCS, &[],
         Limits::default(), |entry| root(entry, &[(MAIN, CALLER), (CALLEE, &writer)]))?;
     let leaf = summary(&functions, CALLEE);
-    assert!(!leaf.effects.unknown_write);
-    assert_eq!(leaf.unknown_causes.write.iter().collect::<Vec<_>>(), [ir_index::UnknownCause::ExportTruncation]);
+    assert!(!leaf.machine().effects.unknown_write);
+    assert_eq!(leaf.local().unknown_causes.write.iter().collect::<Vec<_>>(), [ir_index::UnknownCause::ExportTruncation]);
     let caller = summary(&functions, MAIN);
-    assert!(caller.effects.unknown_write && caller.unknown_causes.is_empty());
+    assert!(caller.machine().effects.unknown_write && caller.local().unknown_causes.is_empty());
     let mut report = Vec::new();
     cause_index(functions).query("--unknown-causes", None, &mut report)?;
     let report = String::from_utf8(report).expect("text");
@@ -231,8 +231,8 @@ fn a_store_through_a_two_place_return_is_recorded_and_shown() -> Result<(), Stri
     let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "store"), named(CALLEE, "pick")]), &AAPCS, &[],
         Limits::default(), |entry| root(entry, &[(MAIN, STORE), (CALLEE, PICK)]))?;
     let store = summary(&functions, MAIN);
-    assert!(!store.effects.unknown_write, "{store:?}");
-    let mut writes: Vec<_> = store.accesses.iter().filter(|a| a.write).map(|a| (a.base.wrapping_add_signed(a.offset), a.places)).collect();
+    assert!(!store.machine().effects.unknown_write, "{store:?}");
+    let mut writes: Vec<_> = store.local().accesses.iter().filter(|a| a.write).map(|a| (a.base.wrapping_add_signed(a.offset), a.places)).collect();
     writes.sort_unstable();
     assert_eq!(writes, [(0x0200_0000, 2), (0x0300_0004, 2)], "{store:?}");
     let (index, bytes) = snapshot(functions)?;
@@ -274,8 +274,8 @@ fn display_omissions_and_unconstrained_stack_indices_never_prove_disjointness() 
     let (rows, _) = whole::build(&BTreeMap::from([named(MAIN, "uncertain")]), &AAPCS, &[],
         Limits::default(), |entry| root(entry, &[(MAIN, body)]))?;
     let f = summary(&rows, MAIN);
-    assert!(f.failure.is_none());
-    for fp in [&f.direct_globals, &f.transitive_globals] {
+    assert!(f.failure().is_none());
+    for fp in [&f.joined().direct_globals, &f.joined().transitive_globals] {
         assert!(fp.may_read(0x20..0x21) && fp.may_read(0x0200_0000..0x0200_0001));
         assert!(fp.may_write(0x0300_0010..0x0300_0011));
     }
@@ -319,8 +319,8 @@ fn unknown_causes_distinguish_load_depth_and_origin_set_caps() -> Result<(), Str
         Limits::default(), |entry| root(entry, &[(MAIN, deep), (CALLEE, wide)]))?;
     for (pc, cause) in [(MAIN, ir_index::UnknownCause::LoadDepthLimit), (CALLEE, ir_index::UnknownCause::OriginSetLimit)] {
         let row = summary(&rows, pc);
-        assert!(row.effects.unknown_write);
-        assert_eq!(row.unknown_causes.write.iter().collect::<Vec<_>>(), [cause], "{row:?}");
+        assert!(row.machine().effects.unknown_write);
+        assert_eq!(row.local().unknown_causes.write.iter().collect::<Vec<_>>(), [cause], "{row:?}");
     }
     Ok(())
 }
@@ -347,19 +347,21 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
             root(entry, &[(MAIN, &body), (CALLEE, leaf)]))?;
         assert_eq!(profile.failed_functions, 0);
         let callee = summary(&index, CALLEE);
-        assert!(callee.effects.unresolved_indirect);
-        assert!(callee.effects.host_observer);
-        assert!(!callee.effects.arch_host_observer);
-        assert_eq!(callee.direct_inputs, [0, 2, 14]);
-        assert!(!callee.input_types.contains_key(&14));
+        assert!(callee.machine().effects.unresolved_indirect);
+        assert!(callee.machine().effects.host_observer);
+        assert!(!callee.machine().effects.arch_host_observer);
+        assert_eq!(callee.local().direct_inputs, [0, 2, 14]);
+        assert!(!callee.local().input_types.contains_key(&14));
         // Closed at a call that establishes the even link bit, and only there.
-        assert_eq!(callee.effects_mode, Some(ir_index::LinkModeEffects { bit: false, ..Default::default() }));
+        assert_eq!(callee.local().effects_mode, Some(ir_index::LinkModeEffects { bit: false, ..Default::default() }));
         // A snapshot keeps it; one whose row claims known effects beside it, or a
         // delegated witness with a placed-access count, is refused.
         let (mut cold, bytes) = snapshot(index.clone())?;
         assert_eq!(Index::read(bytes.as_slice())?.functions, cold.functions);
         let row = cold.functions.iter_mut().find(|f| f.entry == at(CALLEE).into()).expect("callee row");
-        row.effects.unknown_read = false;
+        let mut forged = serde_json::to_value(&*row).expect("row");
+        forged["effects"]["unknown_read"] = false.into();
+        *row = serde_json::from_value(forged).expect("wire shape");
         let refused = |index: &Index| {
             let mut tampered = Vec::new();
             index.write(&mut tampered).and_then(|()| Index::read(tampered.as_slice()).map(drop)).expect_err("a tampered snapshot")
@@ -367,16 +369,20 @@ fn streamed_fixed_return_export_is_closed_only_at_a_checked_call() -> Result<(),
         assert!(refused(&cold).contains("link-mode effects"));
         if matched {
             let (mut cold, _) = snapshot(index.clone())?;
-            let row = cold.functions.iter_mut().find(|f| !f.delegated_accesses.is_empty()).expect("a delegated witness");
-            row.delegated_accesses[0].access.places = 2;
+            let row = cold.functions.iter_mut().find(|f| !f.local().delegated_accesses.is_empty()).expect("a delegated witness");
+            let mut forged = serde_json::to_value(&*row).expect("row");
+            let mut access = row.local().delegated_accesses[0].access.clone();
+            access.places = 2;
+            forged["delegated_accesses"][0][4][0][0] = serde_json::json!({"A": access});
+            *row = serde_json::from_value(forged).expect("wire shape");
             assert!(refused(&cold).contains("placed-access count"));
         }
         let caller = summary(&index, MAIN);
-        assert_eq!(caller.effects.unresolved_indirect, !matched);
-        assert_eq!(caller.effects.host_observer, !matched);
-        assert!(!caller.effects.arch_host_observer);
-        assert_eq!(caller.direct_inputs.contains(&2), matched);
-        assert_eq!(caller.delegated_accesses.iter().any(|d| d.access.offset == 4), matched);
+        assert_eq!(caller.machine().effects.unresolved_indirect, !matched);
+        assert_eq!(caller.machine().effects.host_observer, !matched);
+        assert!(!caller.machine().effects.arch_host_observer);
+        assert_eq!(caller.local().direct_inputs.contains(&2), matched);
+        assert_eq!(caller.local().delegated_accesses.iter().any(|d| d.access.offset == 4), matched);
     }
     Ok(())
 }
@@ -395,11 +401,11 @@ fn witnessed_post_barrier_input_is_published_without_a_type_port() -> Result<(),
         Limits::default(), |entry| root(entry, &[(MAIN, program)]))?;
     assert_eq!(profile.failed_functions, 0);
     let row = summary(&rows, MAIN);
-    assert!(row.effects.host_observer && row.effects.arch_host_observer && row.effects.barrier);
-    assert_eq!(row.direct_inputs, [0, 2]);
-    assert!(row.inputs.contains(&2));
-    assert!(row.input_types.contains_key(&0));
-    assert!(!row.input_types.contains_key(&2));
+    assert!(row.machine().effects.host_observer && row.machine().effects.arch_host_observer && row.machine().effects.barrier);
+    assert_eq!(row.local().direct_inputs, [0, 2]);
+    assert!(row.local().inputs.contains(&2));
+    assert!(row.local().input_types.contains_key(&0));
+    assert!(!row.local().input_types.contains_key(&2));
     Ok(())
 }
 
@@ -442,15 +448,15 @@ fn recursive_observations_and_closed_reads_survive_export_and_replay() -> Result
     assert_eq!(profile.failed_functions, 0);
     for pc in [MAIN, CALLEE] {
         let row = summary(&rows, pc);
-        assert!(row.effects.host_observer && row.effects.trap && row.effects.barrier, "{row:?}");
-        assert!(row.effects.arch_host_observer, "{row:?}");
-        assert_eq!(row.direct_inputs, [0, 2], "{row:?}");
+        assert!(row.machine().effects.host_observer && row.machine().effects.trap && row.machine().effects.barrier, "{row:?}");
+        assert!(row.machine().effects.arch_host_observer, "{row:?}");
+        assert_eq!(row.local().direct_inputs, [0, 2], "{row:?}");
     }
     let open = summary(&rows, OTHER);
-    assert!(open.effects.host_observer && open.effects.unknown_call, "{open:?}");
-    assert!(!open.effects.arch_host_observer, "{open:?}");
-    assert_eq!(open.direct_inputs, [1, 4], "{open:?}");
-    assert!(open.inputs.contains(&0) && !open.direct_inputs.contains(&0), "{open:?}");
+    assert!(open.machine().effects.host_observer && open.machine().effects.unknown_call, "{open:?}");
+    assert!(!open.machine().effects.arch_host_observer, "{open:?}");
+    assert_eq!(open.local().direct_inputs, [1, 4], "{open:?}");
+    assert!(open.local().inputs.contains(&0) && !open.local().direct_inputs.contains(&0), "{open:?}");
 
     let transport = serde_json::to_vec(&products.components).map_err(|error| error.to_string())?;
     let components = serde_json::from_slice(&transport).map_err(|error| error.to_string())?;
@@ -484,13 +490,13 @@ fn recursive_observations_and_closed_reads_survive_export_and_replay() -> Result
         &AAPCS, &[], Limits::default(), whole::BuildOptions { linked: Some(&linked), ..Default::default() },
         |entry| root(entry, &wrappers))?;
     let closed = summary(&rows, 0x8000);
-    assert!(closed.linked_library && closed.effects.host_observer && !closed.effects.unknown_call, "{closed:?}");
-    assert!(closed.effects.arch_host_observer, "{closed:?}");
-    assert_eq!(closed.direct_inputs, [0, 2], "{closed:?}");
+    assert!(closed.local().linked_library && closed.machine().effects.host_observer && !closed.machine().effects.unknown_call, "{closed:?}");
+    assert!(closed.machine().effects.arch_host_observer, "{closed:?}");
+    assert_eq!(closed.local().direct_inputs, [0, 2], "{closed:?}");
     let open = summary(&rows, 0x9000);
-    assert!(open.linked_library && open.effects.host_observer && open.inputs.contains(&1), "{open:?}");
-    assert!(!open.effects.arch_host_observer, "{open:?}");
-    assert!(open.direct_inputs.is_empty(), "{open:?}");
+    assert!(open.local().linked_library && open.machine().effects.host_observer && open.local().inputs.contains(&1), "{open:?}");
+    assert!(!open.machine().effects.arch_host_observer, "{open:?}");
+    assert!(open.local().direct_inputs.is_empty(), "{open:?}");
     Ok(())
 }
 
@@ -507,7 +513,7 @@ fn unmodeled_host_union_survives_replay_export_and_link_without_an_architectural
     let strict = FrameContract::StrictFlatMemory;
     let (rows, _, products) = build(compact, None)?;
     let local = summary(&rows, CALLEE);
-    assert!(local.unmodeled_here && local.effects.host_observer && !local.effects.arch_host_observer, "{local:?}");
+    assert!(local.local().unmodeled_here && local.machine().effects.host_observer && !local.machine().effects.arch_host_observer, "{local:?}");
     let transport = serde_json::to_vec(&products.components).map_err(|error| error.to_string())?;
     let components = serde_json::from_slice(&transport).map_err(|error| error.to_string())?;
     let table = ir_index::ReuseTable { fingerprint: "unmodeled".into(), schedule: products.schedule.clone(),
@@ -519,7 +525,7 @@ fn unmodeled_host_union_survives_replay_export_and_link_without_an_architectural
 
     let (rows, run, conservative) = build(strict, Some(&table))?;
     assert_eq!(run.reused_sccs, 0);
-    assert!(summary(&rows, CALLEE).effects.arch_host_observer);
+    assert!(summary(&rows, CALLEE).machine().effects.arch_host_observer);
     let link = |frame_contract, export: &ir_analysis::effects::ExportSummary| {
         let linked = BTreeMap::from([(at(CALLEE), (export.clone(), Vec::new()))]);
         let options = whole::BuildOptions { frame_contract, linked: Some(&linked), ..Default::default() };
@@ -532,10 +538,10 @@ fn unmodeled_host_union_survives_replay_export_and_link_without_an_architectural
     let export = &replayed.exports[&at(CALLEE)];
     let (rows, _) = link(compact, export)?;
     let caller = summary(&rows, MAIN);
-    assert!(caller.linked_library && caller.unmodeled && caller.effects.host_observer && !caller.effects.arch_host_observer, "{caller:?}");
+    assert!(caller.local().linked_library && caller.local().unmodeled && caller.machine().effects.host_observer && !caller.machine().effects.arch_host_observer, "{caller:?}");
     assert!(link(strict, export).is_err_and(|error| error.contains("omit architectural host observations")));
     let (rows, _) = link(strict, &conservative.exports[&at(CALLEE)])?;
-    assert!(summary(&rows, MAIN).effects.arch_host_observer);
+    assert!(summary(&rows, MAIN).machine().effects.arch_host_observer);
     Ok(())
 }
 
@@ -552,21 +558,21 @@ fn a_fresh_callee_scheme_and_effects_are_visible_in_the_caller() -> Result<(), S
     assert!(profile.functions.iter().all(|f| f.scc_members == 1 && f.materialized_nodes.is_some()));
     let caller = summary(&index, MAIN);
     let callee = summary(&index, CALLEE);
-    assert!(!caller.local_unresolved, "{caller:?}");
-    assert_eq!(caller.inputs, [1]); // the callee really takes r0, not every ABI argument
-    assert!(caller.input_types[&1].is_pointer(), "{caller:?}");
-    assert!(caller.shapes.iter().enumerate().any(|(i, s)| s.display(ir_index::ShapeRef(i as u32)).to_string().contains("+4")), "{caller:?}");
-    assert!(caller.effects.read_input);
-    assert!(!caller.effects.unknown_read, "{caller:?}");
-    assert!(caller.accesses.is_empty()); // inherited type evidence is not a caller observation
-    assert!(caller.delegated_accesses.is_empty()); // Shape alone does not identify a pointer cell.
-    let edge = caller.calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("direct call");
+    assert!(!caller.machine().local_unresolved, "{caller:?}");
+    assert_eq!(caller.local().inputs, [1]); // the callee really takes r0, not every ABI argument
+    assert!(caller.local().input_types[&1].is_pointer(), "{caller:?}");
+    assert!(caller.local().shapes.iter().enumerate().any(|(i, s)| s.display(ir_index::ShapeRef(i as u32)).to_string().contains("+4")), "{caller:?}");
+    assert!(caller.machine().effects.read_input);
+    assert!(!caller.machine().effects.unknown_read, "{caller:?}");
+    assert!(caller.local().accesses.is_empty()); // inherited type evidence is not a caller observation
+    assert!(caller.local().delegated_accesses.is_empty()); // Shape alone does not identify a pointer cell.
+    let edge = caller.joined().calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("direct call");
     assert_eq!(edge.target, callee.entry);
     assert_eq!(edge.reads.as_deref(), Some([0].as_slice()));
-    assert_eq!(callee.outputs, [0, 1]);
-    assert_eq!(callee.must_write_regs, [1]);
-    assert_eq!(callee.caller_dead, [1]);
-    assert!(callee.unknown_callers); // an open image isn't proof about all callers
+    assert_eq!(callee.local().outputs, [0, 1]);
+    assert_eq!(callee.transfers().must_write_regs, [1]);
+    assert_eq!(callee.joined().caller_dead, [1]);
+    assert!(callee.joined().unknown_callers); // an open image isn't proof about all callers
 
     let (repeat, _) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
         root(entry, &[(CALLEE, BODY), (MAIN, CALLER)])
@@ -582,9 +588,9 @@ fn a_later_unknown_call_can_observe_either_abi_result() -> Result<(), String> {
     })?;
     let caller = summary(&index, MAIN);
     let callee = summary(&index, CALLEE);
-    assert!(caller.effects.unknown_call && caller.local_unresolved);
-    assert_eq!(caller.calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("direct call").reads.as_deref(), Some([0, 1].as_slice()));
-    assert!(callee.caller_dead.is_empty());
+    assert!(caller.machine().effects.unknown_call && caller.machine().local_unresolved);
+    assert_eq!(caller.joined().calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("direct call").reads.as_deref(), Some([0, 1].as_slice()));
+    assert!(callee.joined().caller_dead.is_empty());
     Ok(())
 }
 
@@ -605,9 +611,9 @@ fn streamed_normal_return_kill_hides_the_earlier_call_result_and_survives_reload
     index.write(&mut bytes)?;
     let restored = Index::read(bytes.as_slice())?;
     let caller = summary(&restored.functions, MAIN);
-    assert_eq!(summary(&restored.functions, OTHER).must_write_regs, [1]);
-    assert_eq!(caller.calls.iter().find(|e| e.target == at(CALLEE).into()).and_then(|e| e.reads.as_deref()), Some([].as_slice()));
-    assert_eq!(summary(&restored.functions, CALLEE).caller_dead, [0, 1]);
+    assert_eq!(summary(&restored.functions, OTHER).transfers().must_write_regs, [1]);
+    assert_eq!(caller.joined().calls.iter().find(|e| e.target == at(CALLEE).into()).and_then(|e| e.reads.as_deref()), Some([].as_slice()));
+    assert_eq!(summary(&restored.functions, CALLEE).joined().caller_dead, [0, 1]);
     Ok(())
 }
 
@@ -629,8 +635,8 @@ fn streamed_opaque_call_demands_only_results_that_reach_its_observation() -> Res
         }}");
         let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
             Limits::default(), |entry| root(entry, &[(MAIN, caller), (CALLEE, BODY), (OTHER, &observer)]))?;
-        assert!(summary(&functions, OTHER).effects.unknown_call);
-        assert_eq!(summary(&functions, MAIN).calls.iter().find(|e| e.target == at(CALLEE).into())
+        assert!(summary(&functions, OTHER).machine().effects.unknown_call);
+        assert_eq!(summary(&functions, MAIN).joined().calls.iter().find(|e| e.target == at(CALLEE).into())
             .and_then(|e| e.reads.as_deref()), Some(expected));
     }
     Ok(())
@@ -653,13 +659,13 @@ fn a_failed_region_leaves_other_functions_and_an_explicit_external_call() -> Res
     assert_eq!(callee_loads, 2);
     assert_eq!(profile.canonical_cache.reloads, 3);
     assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 1));
-    assert!(summary(&index, CALLEE).failure.as_deref().is_some_and(|s| s.contains("lift unavailable")));
-    assert!(summary(&index, OTHER).failure.is_none());
+    assert!(summary(&index, CALLEE).failure().is_some_and(|s| s.contains("lift unavailable")));
+    assert!(summary(&index, OTHER).failure().is_none());
     let caller = summary(&index, MAIN);
-    assert!(caller.failure.is_none() && !caller.local_unresolved && caller.effects.unknown_call);
-    assert!(caller.delegated_accesses.is_empty());
-    assert!(caller.calls.iter().any(|e| e.kind == ir_index::EdgeKind::DirectExternal && e.target == at(CALLEE).into()));
-    assert!(caller.diagnostics.iter().any(|d| d.contains("not analyzed")));
+    assert!(caller.failure().is_none() && !caller.machine().local_unresolved && caller.machine().effects.unknown_call);
+    assert!(caller.local().delegated_accesses.is_empty());
+    assert!(caller.joined().calls.iter().any(|e| e.kind == ir_index::EdgeKind::DirectExternal && e.target == at(CALLEE).into()));
+    assert!(caller.diagnostics().iter().any(|d| d.contains("not analyzed")));
     Ok(())
 }
 
@@ -673,9 +679,9 @@ fn image_admission_cap_retains_the_direct_target_and_diagnostic() -> Result<(), 
     })?;
     assert_eq!(index.len(), 1);
     let caller = summary(&index, MAIN);
-    assert!(!caller.local_unresolved && caller.effects.unknown_call);
-    assert!(caller.calls.iter().any(|e| e.kind == ir_index::EdgeKind::DirectExternal && e.target == at(CALLEE).into()));
-    assert!(caller.diagnostics.iter().any(|d| d.starts_with("FunctionLimit")));
+    assert!(!caller.machine().local_unresolved && caller.machine().effects.unknown_call);
+    assert!(caller.joined().calls.iter().any(|e| e.kind == ir_index::EdgeKind::DirectExternal && e.target == at(CALLEE).into()));
+    assert!(caller.diagnostics().iter().any(|d| d.starts_with("FunctionLimit")));
     Ok(())
 }
 
@@ -696,10 +702,10 @@ fn witnessed_entry_opens_a_root_without_proving_a_call() -> Result<(), String> {
     })?;
     assert_eq!(index.len(), 2);
     let dispatch = summary(&index, MAIN);
-    assert!(dispatch.local_unresolved && !dispatch.effects.unknown_call);
-    assert!(dispatch.calls.iter().any(|e| e.kind == ir_index::EdgeKind::TraceEntry && e.target == at(CALLEE).into()));
-    assert!(!dispatch.calls.iter().any(|e| matches!(e.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal)));
-    assert!(summary(&index, CALLEE).caller_dead.is_empty());
+    assert!(dispatch.machine().local_unresolved && !dispatch.machine().effects.unknown_call);
+    assert!(dispatch.joined().calls.iter().any(|e| e.kind == ir_index::EdgeKind::TraceEntry && e.target == at(CALLEE).into()));
+    assert!(!dispatch.joined().calls.iter().any(|e| matches!(e.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal)));
+    assert!(summary(&index, CALLEE).joined().caller_dead.is_empty());
     Ok(())
 }
 
@@ -722,8 +728,8 @@ fn cold_index_separates_failed_empty_and_transitively_unknown_continuations() ->
     };
     let failed = run(&[(MAIN, CALLER), (CALLEE, BODY)], 1)?;
     let caller = summary(&failed.functions, MAIN);
-    assert!(caller.failure.as_deref().is_some_and(|s| s.contains("block limit")));
-    assert_eq!(caller.calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("retained call").reads, None);
+    assert!(caller.failure().is_some_and(|s| s.contains("block limit")));
+    assert_eq!(caller.joined().calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("retained call").reads, None);
     let text = callees(&failed)?;
     assert!(text.contains("continuation-reads=unknown") && !text.contains("continuation-reads=[]"), "{text}");
 
@@ -736,8 +742,8 @@ fn cold_index_separates_failed_empty_and_transitively_unknown_continuations() ->
         done: ret }";
     let known = run(&[(MAIN, parent), (CALLEE, indirect)], 10)?;
     let caller = summary(&known.functions, MAIN);
-    assert!(!caller.local_unresolved && caller.effects.unknown_call);
-    assert_eq!(caller.calls[0].reads.as_deref(), Some([].as_slice()));
+    assert!(!caller.machine().local_unresolved && caller.machine().effects.unknown_call);
+    assert_eq!(caller.joined().calls[0].reads.as_deref(), Some([].as_slice()));
     let text = callees(&known)?;
     assert!(text.contains("continuation-reads=[]") && text.contains("transitive callees have unknown calls"), "{text}");
     assert!(!text.contains("outgoing list is not exhaustive"), "{text}");
@@ -765,7 +771,7 @@ fn mutual_recursion_uses_one_resident_region() -> Result<(), String> {
     assert_eq!(component.members, [Pc::from(at(MAIN)), Pc::from(at(CALLEE))]);
     assert!(profile.functions.iter().all(|f| f.scc_members == 2 && f.materialized_nodes == Some(profile.largest_nodes)));
     assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 0));
-    assert!(index.iter().all(|f| f.effects.read_input && !f.effects.unknown_call));
+    assert!(index.iter().all(|f| f.machine().effects.read_input && !f.machine().effects.unknown_call));
     Ok(())
 }
 
@@ -838,16 +844,16 @@ fn scc_fallback_keeps_the_cycle_opaque_until_every_member_finishes() -> Result<(
     assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 0), "{functions:?}");
     for pc in [CALLEE, OTHER] {
         let row = summary(&functions, pc);
-        assert!(row.failure.is_none() && !row.local_unresolved, "{row:?}");
-        assert!(row.diagnostics.iter().any(|d| d.starts_with("SCC fallback:") && d.contains("node budget")), "{row:?}");
-        assert!(row.effects.unknown_call && row.effects.unknown_read && row.effects.unknown_write, "{row:?}");
-        assert!(row.unknown_causes.read.contains(ir_index::UnknownCause::UnknownCall), "{row:?}");
-        assert!(row.unknown_causes.write.contains(ir_index::UnknownCause::UnknownCall), "{row:?}");
-        assert!(row.outputs.contains(&1) && row.caller_dead.is_empty(), "{row:?}");
+        assert!(row.failure().is_none() && !row.machine().local_unresolved, "{row:?}");
+        assert!(row.diagnostics().iter().any(|d| d.starts_with("SCC fallback:") && d.contains("node budget")), "{row:?}");
+        assert!(row.machine().effects.unknown_call && row.machine().effects.unknown_read && row.machine().effects.unknown_write, "{row:?}");
+        assert!(row.local().unknown_causes.read.contains(ir_index::UnknownCause::UnknownCall), "{row:?}");
+        assert!(row.local().unknown_causes.write.contains(ir_index::UnknownCause::UnknownCall), "{row:?}");
+        assert!(row.local().outputs.contains(&1) && row.joined().caller_dead.is_empty(), "{row:?}");
     }
     let outside = summary(&functions, MAIN);
-    assert!(outside.effects.unknown_call && outside.effects.unknown_read && outside.effects.unknown_write, "{outside:?}");
-    assert!(outside.unknown_causes.is_empty(), "the outside caller imported those effects: {outside:?}");
+    assert!(outside.machine().effects.unknown_call && outside.machine().effects.unknown_read && outside.machine().effects.unknown_write, "{outside:?}");
+    assert!(outside.local().unknown_causes.is_empty(), "the outside caller imported those effects: {outside:?}");
     let mut reversed = programs;
     reversed.reverse();
     let mut first = Vec::new();
@@ -871,12 +877,12 @@ fn scc_fallback_never_closes_a_write_in_the_opaque_cyclic_callee() -> Result<(),
         |entry| root(entry, &programs))?;
     assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 0), "{functions:?}");
     let writer = summary(&functions, OTHER);
-    assert!(writer.accesses.iter().any(|a| a.base == CELL && a.write), "{writer:?}");
+    assert!(writer.local().accesses.iter().any(|a| a.base == CELL && a.write), "{writer:?}");
     let a = summary(&functions, CALLEE);
-    assert!(!a.accesses.iter().any(|access| access.write) && a.effects.unknown_write, "{a:?}");
+    assert!(!a.local().accesses.iter().any(|access| access.write) && a.machine().effects.unknown_write, "{a:?}");
     let outside = summary(&functions, MAIN);
-    assert_eq!(outside.calls.iter().map(|edge| edge.target).collect::<Vec<_>>(), [a.entry]);
-    assert!(outside.effects.unknown_write && outside.unknown_causes.write.is_empty(), "{outside:?}");
+    assert_eq!(outside.joined().calls.iter().map(|edge| edge.target).collect::<Vec<_>>(), [a.entry]);
+    assert!(outside.machine().effects.unknown_write && outside.local().unknown_causes.write.is_empty(), "{outside:?}");
     Ok(())
 }
 
@@ -896,15 +902,15 @@ fn scc_fallback_retains_effects_when_the_singleton_type_budget_also_runs_out() -
     let (functions, profile) = build(a.materialized_nodes.ok_or("missing singleton node count")?)?;
     assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 0), "{functions:?}");
     let row = summary(&functions, OTHER);
-    assert!(row.failure.is_none() && row.partial_types, "{row:?}");
-    assert!(row.diagnostics.iter().any(|d| d.starts_with("partial types:") && d.contains("node budget")));
-    assert!(row.input_types.is_empty() && row.output_types.is_empty() && row.shapes.is_empty());
-    assert!(row.blocks > 1 && row.calls.iter().any(|edge| edge.target == at(CALLEE).into()));
-    assert!(row.accesses.iter().any(|access| access.write && access.base == CELL));
+    assert!(row.failure().is_none() && row.local().partial_types, "{row:?}");
+    assert!(row.diagnostics().iter().any(|d| d.starts_with("partial types:") && d.contains("node budget")));
+    assert!(row.local().input_types.is_empty() && row.local().output_types.is_empty() && row.local().shapes.is_empty());
+    assert!(row.blocks > 1 && row.joined().calls.iter().any(|edge| edge.target == at(CALLEE).into()));
+    assert!(row.local().accesses.iter().any(|access| access.write && access.base == CELL));
     let a = summary(&functions, CALLEE);
-    assert!(a.failure.is_none() && a.unknown_causes.write.contains(ir_index::UnknownCause::UnknownCall), "{a:?}");
+    assert!(a.failure().is_none() && a.local().unknown_causes.write.contains(ir_index::UnknownCause::UnknownCall), "{a:?}");
     let outside = summary(&functions, MAIN);
-    assert!(outside.failure.is_none() && outside.effects.unknown_write, "{outside:?}");
+    assert!(outside.failure().is_none() && outside.machine().effects.unknown_write, "{outside:?}");
     Ok(())
 }
 
@@ -931,7 +937,7 @@ fn scc_fallback_rows_do_not_depend_on_jobs() -> Result<(), String> {
             assert_eq!((profile.scc_fallback_functions, profile.failed_functions), (2, 0));
         }
         assert_eq!((one.scc_fallback_functions, one.failed_functions), (2, 0));
-        assert_eq!(summary(&serial, OTHER).partial_types, partial);
+        assert_eq!(summary(&serial, OTHER).local().partial_types, partial);
     }
     Ok(())
 }
@@ -965,10 +971,10 @@ fn type_budget_fallback_rows_and_records_replay_byte_identically() -> Result<(),
     };
     let (rows, _, products) = build(1, None)?;
     let wide = summary(&rows, CALLEE);
-    assert!(wide.failure.is_none() && wide.partial_types && !wide.effects.unknown_write, "{wide:?}");
-    assert!(wide.calls.iter().any(|edge| edge.target == at(OTHER).into()));
-    assert!(wide.accesses.iter().any(|access| access.write && access.base == CELL));
-    assert!(wide.accesses.iter().any(|access| !access.write && access.base == CELL));
+    assert!(wide.failure().is_none() && wide.local().partial_types && !wide.machine().effects.unknown_write, "{wide:?}");
+    assert!(wide.joined().calls.iter().any(|edge| edge.target == at(OTHER).into()));
+    assert!(wide.local().accesses.iter().any(|access| access.write && access.base == CELL));
+    assert!(wide.local().accesses.iter().any(|access| !access.write && access.base == CELL));
     let cold = encode(rows, products)?;
     let prior = Index::read(cold.as_slice())?.reuse.ok_or("no reuse records")?;
     for jobs in [1, 4, 8, 12] {
@@ -1007,7 +1013,7 @@ fn writable_struct_initializers_corroborate_only_observed_callback_loads() -> Re
     let baseline = run(&[], &[])?.0;
     let rows = run(&[], &spans)?.0;
     let row = summary(&rows, MAIN);
-    let sites = row.indirect_sites.as_ref().ok_or("missing computed calls")?;
+    let sites = row.joined().indirect_sites.as_ref().ok_or("missing computed calls")?;
     assert_eq!(sites.len(), 3);
     assert_eq!(sites[0].completeness, Completeness::Open, "singleton lacks whole-image closure");
     assert!(sites[0].targets.is_empty() && !sites[0].evidence.conditions.initial_data_section);
@@ -1017,13 +1023,13 @@ fn writable_struct_initializers_corroborate_only_observed_callback_loads() -> Re
     assert!(sites[2].targets.is_empty() && !sites[2].evidence.conditions.initial_data_section);
     assert!(sites.iter().all(|site| !site.targets.contains(&at(MAIN).into())), "unreferenced data word");
     let without_data = summary(&baseline, MAIN);
-    assert_eq!(row.effects, without_data.effects, "initial bytes cannot change semantic effects");
-    assert!(without_data.indirect_sites.as_ref().is_some_and(|sites| sites.iter().all(|site| site.targets.is_empty())));
+    assert_eq!(row.machine().effects, without_data.machine().effects, "initial bytes cannot change semantic effects");
+    assert!(without_data.joined().indirect_sites.as_ref().is_some_and(|sites| sites.iter().all(|site| site.targets.is_empty())));
     assert!(run(&spans, &spans).is_err(), "initial data must not overlap immutable ranges");
     let mut wire = Vec::new();
     cause_index(rows).write(&mut wire)?;
     let decoded = Index::read(wire.as_slice())?;
-    assert!(summary(&decoded.functions, MAIN).indirect_sites.as_ref().ok_or("missing decoded sites")?[1]
+    assert!(summary(&decoded.functions, MAIN).joined().indirect_sites.as_ref().ok_or("missing decoded sites")?[1]
         .evidence.conditions.initial_data_section);
     Ok(())
 }
@@ -1088,14 +1094,14 @@ fn runtime_head_joins_initialized_callbacks_and_replays_identically() -> Result<
                 discover: Some(whole::Discoverer(&loader)), ..Default::default() }, loader);
         let (rows, _, products) = build(1, None)?;
         let row = summary(&rows, MAIN);
-        let [site] = row.indirect_sites.as_deref().ok_or("missing computed call")? else {
+        let [site] = row.joined().indirect_sites.as_deref().ok_or("missing computed call")? else {
             return Err("expected exactly one computed call".into());
         };
         let targets: Vec<_> = expected.iter().map(|&pc| Pc::from(at(pc))).collect();
         assert_eq!(site.targets, targets, "{site:?}");
         assert_eq!(site.evidence.conditions.initial_data_section, !targets.is_empty());
         assert_eq!(site.completeness, if targets.is_empty() { Completeness::Open } else { Completeness::Corroborated });
-        let edges: Vec<_> = row.calls.iter().filter(|edge| edge.kind == ir_index::EdgeKind::IndirectInitialData)
+        let edges: Vec<_> = row.joined().calls.iter().filter(|edge| edge.kind == ir_index::EdgeKind::IndirectInitialData)
             .map(|edge| edge.target).collect();
         assert_eq!(edges, targets);
         if expected.len() == 2 {
@@ -1139,11 +1145,11 @@ fn native_reads_and_writes_are_delegated_without_changing_local_counts() -> Resu
     let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
         Limits::default(), |entry| root(entry, &[(MAIN, caller), (CALLEE, callee)]))?;
     let caller = summary(&functions, MAIN);
-    assert_eq!(caller.accesses.iter().filter(|a| a.cell).count(), 1);
-    assert_eq!(caller.accesses.iter().filter(|a| a.base == CELL).count(), 2);
-    assert!(summary(&functions, CALLEE).accesses.is_empty());
-    assert_eq!(caller.delegated_accesses.len(), 4, "{caller:?}");
-    let witnesses = caller.delegated_accesses.iter().map(|w| {
+    assert_eq!(caller.local().accesses.iter().filter(|a| a.cell).count(), 1);
+    assert_eq!(caller.local().accesses.iter().filter(|a| a.base == CELL).count(), 2);
+    assert!(summary(&functions, CALLEE).local().accesses.is_empty());
+    assert_eq!(caller.local().delegated_accesses.len(), 4, "{caller:?}");
+    let witnesses = caller.local().delegated_accesses.iter().map(|w| {
         assert_eq!((w.callee, w.leaf), (at(CALLEE).into(), at(CALLEE).into()));
         assert_eq!((w.access.base, w.access.offset, w.access.address_bits), (CELL, i64::from(i32::MIN), 32));
         assert!(w.access.cell && w.access.cell_width == Some(32)
@@ -1199,11 +1205,11 @@ fn canonical_thumb_money_wrapper_forwards_saved_pointer_to_read_and_write_leaves
             }, None)
         })?;
     assert_eq!(functions.len(), 4);
-    assert!(functions.iter().all(|f| f.failure.is_none() && !f.local_unresolved), "{functions:?}");
+    assert!(functions.iter().all(|f| f.failure().is_none() && !f.machine().local_unresolved), "{functions:?}");
     let f = functions.iter().find(|f| f.entry == thumb(CALLER).into()).expect("caller summary");
-    assert_eq!(f.accesses.iter().filter(|a| a.base == CELL).count(), 1);
-    assert_eq!(f.delegated_accesses.len(), 2, "{f:?}");
-    for w in &f.delegated_accesses {
+    assert_eq!(f.local().accesses.iter().filter(|a| a.base == CELL).count(), 1);
+    assert_eq!(f.local().delegated_accesses.len(), 2, "{f:?}");
+    for w in &f.local().delegated_accesses {
         assert_eq!(w.callee, thumb(ADD).into());
         // ARMv4T BL: prefix sets LR; the second halfword performs the transfer.
         // Cite the same issuing PC as the discovery edge, not its prefix.
@@ -1218,8 +1224,8 @@ fn canonical_thumb_money_wrapper_forwards_saved_pointer_to_read_and_write_leaves
         assert_eq!(*target, w.leaf);
         assert_eq!(*source, thumb(ADD + if w.access.write { 42 } else { 8 }).into());
     }
-    assert!(f.delegated_accesses.iter().any(|w| w.access.write));
-    assert!(f.delegated_accesses.iter().any(|w| !w.access.write));
+    assert!(f.local().delegated_accesses.iter().any(|w| w.access.write));
+    assert!(f.local().delegated_accesses.iter().any(|w| !w.access.write));
     Ok(())
 }
 
@@ -1252,9 +1258,9 @@ fn forwarding_retains_both_terminal_selectors_for_the_same_placement() -> Result
     let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[],
         Limits::default(), |entry| root(entry, &[(MAIN, CELL_CALLER), (CALLEE, wrapper), (OTHER, leaf)]))?;
     let caller = summary(&functions, MAIN);
-    let paths = caller.delegated_accesses.iter().map(|d| d.tail[0].1).collect::<Vec<_>>();
+    let paths = caller.local().delegated_accesses.iter().map(|d| d.tail[0].1).collect::<Vec<_>>();
     assert_eq!(paths, [0, 1]);
-    assert_eq!(summary(&functions, OTHER).param_fields[0].guards[0].value, 7);
+    assert_eq!(summary(&functions, OTHER).local().param_fields[0].guards[0].value, 7);
     Ok(())
 }
 
@@ -1285,11 +1291,11 @@ fn resident_recursive_wrappers_forward_once_per_simple_leaf_path() -> Result<(),
         Limits::default(), |entry| root(entry, &[(MAIN, CELL_CALLER), (CALLEE, wrapper), (OTHER, leaf)]))?;
     assert_eq!((profile.largest_scc, profile.failed_functions), (3, 0));
     let caller = summary(&functions, MAIN);
-    let [access] = caller.delegated_accesses.as_slice() else { panic!("{caller:?}") };
+    let [access] = caller.local().delegated_accesses.as_slice() else { panic!("{caller:?}") };
     assert_eq!((access.callee, access.leaf), (at(CALLEE).into(), at(OTHER).into()));
     assert_eq!((access.access.base, access.access.offset, access.access.width), (CELL, 16, 8));
-    assert!(summary(&functions, CALLEE).delegated_accesses.is_empty());
-    assert!(summary(&functions, OTHER).delegated_accesses.is_empty());
+    assert!(summary(&functions, CALLEE).local().delegated_accesses.is_empty());
+    assert!(summary(&functions, OTHER).local().delegated_accesses.is_empty());
     Ok(())
 }
 
@@ -1321,10 +1327,10 @@ fn opaque_callees_and_mixed_caller_origins_cannot_be_attributed() -> Result<(), 
             Limits::default(), |entry| root(entry, &[(MAIN, caller), (CALLEE, callee)]))?;
         assert_eq!((profile.analyzed_functions, profile.failed_functions), (2, 0));
         let caller = summary(&functions, MAIN);
-        assert!(caller.delegated_accesses.is_empty(), "{caller:?}");
-        assert_eq!(caller.accesses.iter().filter(|a| a.base == CELL).count(), 1);
+        assert!(caller.local().delegated_accesses.is_empty(), "{caller:?}");
+        assert_eq!(caller.local().accesses.iter().filter(|a| a.base == CELL).count(), 1);
         if callee == unknown {
-            let [field] = summary(&functions, CALLEE).param_fields.as_slice() else { panic!("missing local read") };
+            let [field] = summary(&functions, CALLEE).local().param_fields.as_slice() else { panic!("missing local read") };
             assert_eq!((field.register, field.offset, field.width, field.write), (0, 0, 32, false));
         }
     }
@@ -1382,9 +1388,9 @@ fn cached_sweep_reuses_all_canonical_roots_and_preserves_index_bytes() -> Result
         assert_eq!(profile.canonical_cache.planner_spool_hits, 0);
         assert_eq!(callbacks.len(), successful + 1);
         assert_eq!(callbacks[&at(FAILED)], 1);
-        assert_eq!(summary(&functions, FAILED).failure.as_deref(), Some("discovery: unavailable immutable root"));
-        assert_eq!(summary(&functions, CALLEE).accesses[0].source, Some(at(CALLEE + 4).into()));
-        assert!(summary(&functions, MAIN).calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct && e.source == at(MAIN + 4).into()));
+        assert_eq!(summary(&functions, FAILED).failure(), Some("discovery: unavailable immutable root"));
+        assert_eq!(summary(&functions, CALLEE).local().accesses[0].source, Some(at(CALLEE + 4).into()));
+        assert!(summary(&functions, MAIN).joined().calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct && e.source == at(MAIN + 4).into()));
         let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), "gba", "aapcs", Default::default()),
             contracts: vec![] }, functions, ..Index::default() };
         let mut bytes = Vec::new();
@@ -1415,11 +1421,11 @@ fn cached_sweep_reuses_all_canonical_roots_and_preserves_index_bytes() -> Result
     Ok(())
 }
 
-fn snapshot(functions: Vec<FunctionSummary>) -> Result<(Index, Vec<u8>), String> {
+fn snapshot(functions: Vec<PublishedSummary>) -> Result<(Index, Vec<u8>), String> {
     snapshot_for(functions, "gba", AAPCS.name)
 }
 
-fn snapshot_for(mut functions: Vec<FunctionSummary>, isa: &str, abi: &str) -> Result<(Index, Vec<u8>), String> {
+fn snapshot_for(mut functions: Vec<PublishedSummary>, isa: &str, abi: &str) -> Result<(Index, Vec<u8>), String> {
     functions.sort_unstable_by_key(|f| f.entry);
     let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&"ab".repeat(20), isa, abi, Default::default()),
         contracts: vec![] }, functions, ..Index::default() };
@@ -1434,8 +1440,16 @@ fn borrowed(programs: &[(u64, String)]) -> Vec<(u64, &str)> {
     programs.iter().map(|(pc, text)| (*pc, text.as_str())).collect()
 }
 
-fn truncated(f: &FunctionSummary) -> bool {
-    f.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED))
+fn without_caller_observations(row: &PublishedSummary) -> serde_json::Value {
+    let mut value = serde_json::to_value(row).expect("row");
+    for key in ["caller_ranges", "caller_arguments", "caller_arguments_incomplete", "caller_dead"] {
+        value.as_object_mut().expect("row").remove(key);
+    }
+    value
+}
+
+fn truncated(f: &PublishedSummary) -> bool {
+    f.delegation_truncated()
 }
 
 #[test]
@@ -1471,7 +1485,7 @@ fn exhausted_via_call_budget_keeps_primary_summaries_and_reports_truncation() ->
     let (complete, _) = build(DelegationLimits::default())?;
     let (complete, _) = snapshot(complete)?;
     assert!(!complete.functions.iter().any(truncated));
-    assert_eq!(summary(&complete.functions, MAIN).delegated_accesses.len(), MEMBERS as usize);
+    assert_eq!(summary(&complete.functions, MAIN).local().delegated_accesses.len(), MEMBERS as usize);
     for limits in [
         DelegationLimits { root_work: 4, ..DelegationLimits::default() },
         DelegationLimits { region_work: 4, root_work: 4 },
@@ -1481,15 +1495,14 @@ fn exhausted_via_call_budget_keeps_primary_summaries_and_reports_truncation() ->
         // The degraded snapshot still publishes and reads back.
         let (degraded, _) = snapshot(degraded)?;
         for (full, cut) in complete.functions.iter().zip(&degraded.functions) {
-            assert!(cut.failure.is_none() && truncated(cut), "{limits:?}: {cut:?}");
-            assert!(cut.delegated_accesses.iter().all(|w| full.delegated_accesses.contains(w)));
-            let primary = |f: &FunctionSummary| FunctionSummary {
-                delegated_accesses: Vec::new(),
-                delegation_truncated: false,
-                diagnostics: f.diagnostics.iter().filter(|d| !d.starts_with(VIA_CALL_TRUNCATED)).cloned().collect(),
-                ..f.clone()
+            assert!(cut.failure().is_none() && truncated(cut), "{limits:?}: {cut:?}");
+            assert!(cut.local().delegated_accesses.iter().all(|w| full.local().delegated_accesses.contains(w)));
+            let primary = |f: &PublishedSummary| {
+                let mut row = serde_json::to_value(f).expect("row");
+                for field in ["delegated_accesses", "delegation_truncated", "diagnostics"] { row.as_object_mut().unwrap().remove(field); }
+                row
             };
-            assert!(cut.delegation_truncated && !full.delegation_truncated, "{limits:?}");
+            assert!(cut.delegation_truncated() && !full.delegation_truncated(), "{limits:?}");
             assert_eq!(primary(cut), primary(full), "{limits:?}");
         }
     }
@@ -1521,19 +1534,19 @@ fn high_fanout_delegated_witnesses_are_capped_deterministically() -> Result<(), 
     assert_eq!(profile.failed_functions, 0);
     let (index, _) = snapshot(first)?;
     let fanout = summary(&index.functions, MAIN);
-    assert_eq!(fanout.delegated_accesses.len(), CAP);
-    let note = fanout.diagnostics.iter().find(|d| d.starts_with(VIA_CALL_TRUNCATED)).ok_or("missing cap diagnostic")?;
+    assert_eq!(fanout.local().delegated_accesses.len(), CAP);
+    let note = fanout.diagnostics().iter().find(|d| d.starts_with(VIA_CALL_TRUNCATED)).ok_or("missing cap diagnostic")?;
     assert!(note.contains(&format!("omitted 64 of {} delegated witnesses", CALLS * FIELDS as usize)), "{note}");
     // Every field keeps witnesses: retention is round-robin across fields.
     let mut per_field = BTreeMap::<i64, usize>::new();
-    for w in &fanout.delegated_accesses {
+    for w in &fanout.local().delegated_accesses {
         *per_field.entry(w.access.offset).or_default() += 1;
     }
     assert_eq!(per_field.keys().copied().collect::<Vec<_>>(), (0..FIELDS).map(|j| 4 * j).collect::<Vec<_>>());
     assert!(per_field.values().all(|&n| n == CALLS - 1 || n == CALLS), "{per_field:?}");
     // Retention is reproducible, and the capped record stays far below the record limit.
     let (again, _) = build()?;
-    assert_eq!(summary(&again, MAIN).delegated_accesses, fanout.delegated_accesses);
+    assert_eq!(summary(&again, MAIN).local().delegated_accesses, fanout.local().delegated_accesses);
     let record = serde_json::to_vec(fanout).map_err(|e| e.to_string())?;
     assert!(record.len() < 4 << 20, "{} bytes", record.len());
     Ok(())
@@ -1606,7 +1619,7 @@ fn a_scaled_index_survives_only_calls_proved_to_preserve_its_register() -> Resul
         })?;
         assert_eq!(profile.failed_functions, 0);
         let task = summary(&index, MAIN);
-        let table = task.accesses.iter().find(|a| a.write && a.width == 32);
+        let table = task.local().accesses.iter().find(|a| a.write && a.width == 32);
         if proved {
             let table = table.expect("gTasks element store");
             assert_eq!((table.base, table.offset, table.stride, table.bounds), (0x0300_5e00, 0, 40, Some((0, 255))));
@@ -1636,9 +1649,9 @@ fn a_withheld_summary_keeps_the_callee_interface() -> Result<(), String> {
     })?;
     assert_eq!((profile.failed_functions, profile.withheld_summaries), (0, 1));
     let caller = summary(&index, MAIN);
-    assert_eq!(caller.inputs, [1], "{:?}", caller.inputs);
-    assert!(caller.diagnostics.iter().any(|d| d.contains("type analysis is partial")), "{caller:?}");
-    let edge = caller.calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("direct call");
+    assert_eq!(caller.local().inputs, [1], "{:?}", caller.local().inputs);
+    assert!(caller.diagnostics().iter().any(|d| d.contains("type analysis is partial")), "{caller:?}");
+    let edge = caller.joined().calls.iter().find(|e| e.kind == ir_index::EdgeKind::Direct).expect("direct call");
     assert_eq!(edge.reads.as_deref(), Some([0].as_slice()));
     Ok(())
 }
@@ -1708,7 +1721,7 @@ fn code_pointer_evidence_becomes_indirect_edges_and_queries() -> Result<(), Stri
         }, None)
     })?;
     let edges = |pc: u64| -> Vec<(ir_index::EdgeKind, Pc, Option<u64>)> {
-        let mut edges: Vec<_> = summary(&functions, pc).calls.iter().filter(|e| e.kind.indirect_confidence().is_some())
+        let mut edges: Vec<_> = summary(&functions, pc).joined().calls.iter().filter(|e| e.kind.indirect_confidence().is_some())
             .map(|e| (e.kind, e.target, e.location)).collect();
         edges.sort();
         edges
@@ -1718,13 +1731,13 @@ fn code_pointer_evidence_becomes_indirect_edges_and_queries() -> Result<(), Stri
     // The mask bounds the index to the table's two words: the complete target set.
     assert_eq!(edges(DISPATCH), [(ir_index::EdgeKind::IndirectTable, at(A).into(), Some(TABLE)), (ir_index::EdgeKind::IndirectTable, at(B).into(), Some(TABLE))]);
     assert_eq!((profile.indirect.sites, profile.indirect.edges, profile.indirect.unsourced), (3, 4, 0));
-    assert!(summary(&functions, MAIN).calls.iter().all(|e| e.kind != ir_index::EdgeKind::Direct || e.target == at(TRAMP).into()));
-    let rows = summary(&functions, MAIN).indirect_sites.as_deref().expect("inventory");
+    assert!(summary(&functions, MAIN).joined().calls.iter().all(|e| e.kind != ir_index::EdgeKind::Direct || e.target == at(TRAMP).into()));
+    let rows = summary(&functions, MAIN).joined().indirect_sites.as_deref().expect("inventory");
     let [row] = rows else { panic!("unexpected trampoline inventory: {rows:?}") };
     assert_eq!(row.kind, SiteKind::TrampolineCall);
     assert_eq!(row.targets, [Pc::from(at(A))], "BL's immediate destination is not the trampoline's resolved target");
     // Review regression: no caller-dead claim covers the unanalyzed indirect caller.
-    assert!(summary(&functions, A).caller_dead.is_empty(), "{:?}", summary(&functions, A).caller_dead);
+    assert!(summary(&functions, A).joined().caller_dead.is_empty(), "{:?}", summary(&functions, A).joined().caller_dead);
 
     let (index, _) = snapshot(functions)?;
     let query = |option: &str, arg: Option<&str>| -> Result<String, String> {
@@ -1782,14 +1795,14 @@ fn streamed_trampoline_prefix_keeps_target_specific_pc_inputs() -> Result<(), St
     };
     let (rows, profile, products) = build(0, None)?;
     assert_eq!(profile.reanalyzed_sccs, entries.len());
-    let check = |rows: &[FunctionSummary]| {
+    let check = |rows: &[PublishedSummary]| {
         let pc = AAPCS.program_counter.expect("ABI program counter").0;
         for (addr, destination, keeps_pc) in [(MAIN, 32768, false), (20480, 65536, true)] {
             let row = summary(rows, addr);
-            assert!(row.indirect_sites.iter().flatten().any(|site| site.kind == SiteKind::TrampolineCall
+            assert!(row.joined().indirect_sites.iter().flatten().any(|site| site.kind == SiteKind::TrampolineCall
                 && site.completeness == Completeness::Exhaustive && site.targets == [Pc::from(at(destination))]), "{row:?}");
-            assert!(!row.direct_inputs_incomplete, "{row:?}");
-            assert_eq!(row.direct_inputs.contains(&pc), keeps_pc, "{row:?}");
+            assert!(!row.local().direct_inputs_incomplete, "{row:?}");
+            assert_eq!(row.local().direct_inputs.contains(&pc), keeps_pc, "{row:?}");
         }
     };
     let (index, _) = snapshot(rows)?;
@@ -1839,11 +1852,11 @@ fn streamed_trampoline_prefix_keeps_selector_specific_pc_inputs_for_aliased_targ
     let pc = AAPCS.program_counter.expect("ABI program counter").0;
     for (addr, keeps_pc) in [(MAIN, false), (OTHER, true)] {
         let row = summary(&index.functions, addr);
-        assert!(row.indirect_sites.iter().flatten().any(|site| site.kind == SiteKind::TrampolineCall
+        assert!(row.joined().indirect_sites.iter().flatten().any(|site| site.kind == SiteKind::TrampolineCall
             && site.completeness == Completeness::Exhaustive && site.targets == [Pc::from(at(32768))]), "{row:?}");
-        assert!(!row.direct_inputs_incomplete, "{row:?}");
-        assert_eq!(row.direct_inputs.contains(&pc), keeps_pc, "{row:?}");
-        assert_eq!(row.inputs.contains(&pc), keeps_pc, "{row:?}");
+        assert!(!row.local().direct_inputs_incomplete, "{row:?}");
+        assert_eq!(row.local().direct_inputs.contains(&pc), keeps_pc, "{row:?}");
+        assert_eq!(row.local().inputs.contains(&pc), keeps_pc, "{row:?}");
     }
     Ok(())
 }
@@ -1883,10 +1896,10 @@ fn a_selected_call_target_does_not_type_its_condition_as_code() -> Result<(), St
         .into_iter().map(|(pc, name)| named(pc, name)).collect();
     let (functions, _) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
     for pc in [CHOOSE, PACKED] {
-        let types = &summary(&functions, pc).input_types;
+        let types = &summary(&functions, pc).local().input_types;
         assert!(types.values().all(|t| !t.is_code()), "{types:?}");
     }
-    let types = &summary(&functions, ALIGNED).input_types;
+    let types = &summary(&functions, ALIGNED).local().input_types;
     assert!(types.get(&0).is_some_and(|t| t.is_code()), "{types:?}");
     Ok(())
 }
@@ -1921,7 +1934,7 @@ fn a_dead_transfer_does_not_type_its_target_as_code() -> Result<(), String> {
             Ok(found)
         })?;
         assert_eq!(profile.sat_dead_transfers, usize::from(marked));
-        Ok(summary(&functions, DEAD).input_types.get(&0).map(ToString::to_string).unwrap_or_default())
+        Ok(summary(&functions, DEAD).local().input_types.get(&0).map(ToString::to_string).unwrap_or_default())
     };
     let unmarked = input(false)?;
     let marked = input(true)?;
@@ -1964,15 +1977,15 @@ fn static_computed_callees_are_indexed_without_caller_dead_claims() -> Result<()
     let (index, _) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
     assert_eq!(index.len(), 4, "{:?}", index.iter().map(|f| f.entry).collect::<Vec<_>>());
     let caller = summary(&index, MAIN);
-    let rows = caller.indirect_sites.as_deref().expect("computed site inventory");
+    let rows = caller.joined().indirect_sites.as_deref().expect("computed site inventory");
     let [site] = rows else { panic!("expected one call site: {rows:?}") };
     assert_eq!((site.kind, site.origin, site.completeness), (SiteKind::ComputedCall, SiteOrigin::Unclassified, Completeness::Exhaustive));
     assert_eq!(site.targets, [Pc::from(at(CALLEE)), Pc::from(at(LEAF))]);
     assert_eq!(site.source, None, "discovery fallback window PC is not instruction provenance");
     for pc in [CALLEE, LEAF] {
-        assert!(caller.calls.iter().any(|e| e.kind == ir_index::EdgeKind::StaticCall && e.target == at(pc).into()), "{:?}", caller.calls);
+        assert!(caller.joined().calls.iter().any(|e| e.kind == ir_index::EdgeKind::StaticCall && e.target == at(pc).into()), "{:?}", caller.joined().calls);
     }
-    assert!(summary(&index, CALLEE).caller_dead.is_empty());
+    assert!(summary(&index, CALLEE).joined().caller_dead.is_empty());
 
     // Neither a target-capped projection nor an observation outside the static
     // projection can certify that all recorded candidates describe one closed set.
@@ -1987,7 +2000,7 @@ fn static_computed_callees_are_indexed_without_caller_dead_claims() -> Result<()
                 discover(&[entry], &AAPCS, &[], limits, |a| decode(a, &programs), None)
             }
         })?;
-        let rows = summary(&index, MAIN).indirect_sites.as_deref().expect("inventory");
+        let rows = summary(&index, MAIN).joined().indirect_sites.as_deref().expect("inventory");
         let [site] = rows else { panic!("expected one call site: {rows:?}") };
         assert_eq!((site.completeness, site.targets.len()), (Completeness::Corroborated, expected));
     }
@@ -2021,8 +2034,8 @@ fn witnessed_entry_targets_withhold_caller_dead_claims() -> Result<(), String> {
     let (index, _) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| {
         discover_with_observed(&[entry], &AAPCS, &[], limits, |a| decode(a, &programs), None, &observed)
     })?;
-    assert!(summary(&index, MAIN).calls.iter().any(|e| e.kind == ir_index::EdgeKind::TraceEntry && e.target == at(CALLEE).into()));
-    assert!(summary(&index, CALLEE).caller_dead.is_empty(), "{:?}", summary(&index, CALLEE).caller_dead);
+    assert!(summary(&index, MAIN).joined().calls.iter().any(|e| e.kind == ir_index::EdgeKind::TraceEntry && e.target == at(CALLEE).into()));
+    assert!(summary(&index, CALLEE).joined().caller_dead.is_empty(), "{:?}", summary(&index, CALLEE).joined().caller_dead);
     Ok(())
 }
 
@@ -2047,7 +2060,7 @@ fn site_inventory_keeps_closed_and_residual_versions_of_the_same_jump() -> Resul
                 Ok(lifted)
             }, None)
         })?;
-        let rows = summary(&functions, MAIN).indirect_sites.as_deref().expect("inventory");
+        let rows = summary(&functions, MAIN).joined().indirect_sites.as_deref().expect("inventory");
         let [row] = rows else { panic!("guard chain must not duplicate a machine site: {rows:?}") };
         assert_eq!((row.source, row.kind, row.completeness), (Some(at(MAIN).into()), SiteKind::IndirectJump, expectation));
         assert_eq!(row.targets.len(), limit);
@@ -2095,11 +2108,11 @@ fn site_inventory_o32_cell_has_word_storage_and_full_width_address_geometry() ->
     })?;
     let (index, _) = snapshot_for(functions, "mips", arch_common::abi::O32.name)?;
     let owner = index.functions.iter().find(|f| f.entry == main.into()).expect("caller");
-    let fields = owner.accesses.iter().filter(|a| a.cell).collect::<Vec<_>>();
+    let fields = owner.local().accesses.iter().filter(|a| a.cell).collect::<Vec<_>>();
     assert_eq!(fields.len(), 2, "{owner:?}");
     assert!(fields.iter().all(|a| (a.base, a.cell_width, a.address_bits) == (cell, Some(32), 64)));
     assert!(fields.iter().any(|a| (a.offset, a.stride) == (0x1_0000_0008, 4)));
-    let [via] = owner.delegated_accesses.as_slice() else { panic!("one callee field: {:?}", owner.delegated_accesses) };
+    let [via] = owner.local().delegated_accesses.as_slice() else { panic!("one callee field: {:?}", owner.local().delegated_accesses) };
     assert_eq!((via.access.base, via.access.cell_width, via.access.address_bits, via.access.offset), (cell, Some(32), 64, 12));
     let mut out = Vec::new();
     index.query("--global-struct", Some("0xffffffff80300010"), &mut out)?;
@@ -2120,12 +2133,12 @@ fn site_inventory_does_not_drop_a_computed_call_folded_to_an_immediate() -> Resu
     let programs = [(MAIN, caller), (CALLEE, BODY)];
     let (index, _) = whole::build(&entries, &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
     let caller = summary(&index, MAIN);
-    let rows = caller.indirect_sites.as_deref().expect("inventory");
+    let rows = caller.joined().indirect_sites.as_deref().expect("inventory");
     let [site] = rows else { panic!("expected folded site: {rows:?}") };
     assert_eq!((site.kind, site.source, site.origin, site.completeness),
         (SiteKind::ComputedCall, None, SiteOrigin::Constant, Completeness::Exhaustive));
     assert_eq!(site.targets, [Pc::from(at(CALLEE))]);
-    assert!(caller.calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct));
+    assert!(caller.joined().calls.iter().any(|e| e.kind == ir_index::EdgeKind::Direct));
     Ok(())
 }
 
@@ -2143,7 +2156,7 @@ fn sourced(a: Address, programs: &[(u64, &str)]) -> Result<Option<Lifted>, Strin
 
 /// A dispatcher that indexes a two-word code table with whatever its helper
 /// returned in r0.
-fn dispatch_through(helper: &str) -> Result<Vec<FunctionSummary>, String> {
+fn dispatch_through(helper: &str) -> Result<Vec<PublishedSummary>, String> {
     const A: u64 = 0x6000;
     const B: u64 = 0x7000;
     let dispatch = "fn @dispatch() -> () { entry:
@@ -2170,8 +2183,8 @@ fn dispatch_through(helper: &str) -> Result<Vec<FunctionSummary>, String> {
 
 #[test]
 fn a_callee_bounded_return_closes_the_callers_table_dispatch() -> Result<(), String> {
-    let exhaustive = |functions: &[FunctionSummary]| {
-        let rows = summary(functions, MAIN).indirect_sites.as_deref().expect("inventory");
+    let exhaustive = |functions: &[PublishedSummary]| {
+        let rows = summary(functions, MAIN).joined().indirect_sites.as_deref().expect("inventory");
         let [row] = rows else { panic!("unexpected dispatch inventory: {rows:?}") };
         let mut targets = row.targets.clone();
         targets.sort_unstable();
@@ -2185,10 +2198,10 @@ fn a_callee_bounded_return_closes_the_callers_table_dispatch() -> Result<(), Str
         %idx: bv32 = and %raw, 1:bv32
         write_reg[0, bv32] %idx
         ret }")?;
-    let returns = &summary(&functions, CALLEE).returns;
+    let returns = &summary(&functions, CALLEE).transfers().returns;
     assert_eq!(returns.iter().map(|fact| (fact.register, fact.bits, fact.unsigned)).collect::<Vec<_>>(), [(0, 32, (0, 1))]);
     assert_eq!(exhaustive(&functions), (Completeness::Exhaustive, both.clone()));
-    assert!(summary(&functions, MAIN).calls.iter().filter(|e| e.kind == ir_index::EdgeKind::IndirectTable).count() == 2);
+    assert!(summary(&functions, MAIN).joined().calls.iter().filter(|e| e.kind == ir_index::EdgeKind::IndirectTable).count() == 2);
     let (index, _) = snapshot(functions)?;
     let mut out = Vec::new();
     index.query("--function", Some("helper"), &mut out)?;
@@ -2200,7 +2213,7 @@ fn a_callee_bounded_return_closes_the_callers_table_dispatch() -> Result<(), Str
         %raw: bv32 = read_reg[1, bv32]
         write_reg[0, bv32] %raw
         ret }")?;
-    assert!(summary(&functions, CALLEE).returns.iter().all(|fact| fact.register != 0), "{:?}", summary(&functions, CALLEE).returns);
+    assert!(summary(&functions, CALLEE).transfers().returns.iter().all(|fact| fact.register != 0), "{:?}", summary(&functions, CALLEE).transfers().returns);
     assert_ne!(exhaustive(&functions).0, Completeness::Exhaustive);
 
     // The same mask with one unmodeled exit: control may come back with any r0.
@@ -2214,7 +2227,7 @@ fn a_callee_bounded_return_closes_the_callers_table_dispatch() -> Result<(), Str
     leave:
         %target: bv32 = read_reg[2, bv32]
         indirect_jump 0:bv32, %target }")?;
-    assert!(summary(&functions, CALLEE).returns.is_empty(), "{:?}", summary(&functions, CALLEE).returns);
+    assert!(summary(&functions, CALLEE).transfers().returns.is_empty(), "{:?}", summary(&functions, CALLEE).transfers().returns);
     assert_ne!(exhaustive(&functions).0, Completeness::Exhaustive);
     Ok(())
 }
@@ -2269,7 +2282,7 @@ fn known_caller_arguments_are_evidence_that_never_changes_the_callee() -> Result
     let (functions, profile) = build(&[(MAIN, "constant"), (CALLEE, "callee"), (OTHER, "cell"), (PARAM, "param"), (TABLE, "table")])?;
     assert_eq!(profile.failed_functions, 0);
     let seen = summary(&functions, CALLEE);
-    let [pointer, scalar] = seen.caller_arguments.as_slice() else { panic!("unexpected arguments: {:?}", seen.caller_arguments) };
+    let [pointer, scalar] = seen.joined().caller_arguments.as_slice() else { panic!("unexpected arguments: {:?}", seen.joined().caller_arguments) };
     assert_eq!((pointer.register, pointer.sites, pointer.nonconstant_sites), (0, 4, 3));
     assert_eq!((pointer.constants.as_slice(), pointer.constants_truncated, &pointer.value), ([0x0300_0100].as_slice(), false, &None));
     let origin = |kind, base, register, offset, stride, bounds| ir_index::ArgumentOrigin { kind, base, register, offset, stride, word: 0, bounds, sites: 1 };
@@ -2282,18 +2295,16 @@ fn known_caller_arguments_are_evidence_that_never_changes_the_callee() -> Result
     assert_eq!(scalar.constants, [5, 7]);
     assert_eq!(scalar.value.map(|fact| fact.unsigned), Some((0, 7)));
     assert!(scalar.origins.is_empty(), "a scalar's index arithmetic is no pointer origin: {:?}", scalar.origins);
-    assert!(seen.unknown_callers && !seen.caller_arguments_incomplete);
+    assert!(seen.joined().unknown_callers && !seen.joined().caller_arguments_incomplete);
 
     // The same callee indexed without any caller: everything proved about it is unchanged.
     let (alone, _) = build(&[(CALLEE, "callee")])?;
     let alone = summary(&alone, CALLEE);
-    assert!(alone.caller_arguments.is_empty());
-    let proved = |f: &FunctionSummary| FunctionSummary {
-        caller_ranges: None, caller_arguments: vec![], caller_arguments_incomplete: false, caller_dead: vec![], ..f.clone()
-    };
+    assert!(alone.joined().caller_arguments.is_empty());
+    let proved = |f: &PublishedSummary| without_caller_observations(f);
     assert_eq!(proved(seen), proved(alone));
     // No argument evidence became a return value: r0 depends on memory and r1.
-    assert!(seen.returns.iter().all(|fact| fact.register != 0), "{:?}", seen.returns);
+    assert!(seen.transfers().returns.iter().all(|fact| fact.register != 0), "{:?}", seen.transfers().returns);
 
     // A caller that reaches the callee through a stored code pointer is known,
     // but its registers are not analyzed: the summary says it is partial.
@@ -2310,11 +2321,11 @@ fn known_caller_arguments_are_evidence_that_never_changes_the_callee() -> Result
         discover(&[entry], &AAPCS, &[], Limits { max_functions: 1, ..Limits::default() }, |a| sourced(a, &indirect), None)
     })?;
     assert_eq!(profile.failed_functions, 0);
-    assert!(summary(&functions, PARAM).calls.iter().any(|e| e.kind == ir_index::EdgeKind::IndirectField && e.target == at(CALLEE).into()));
+    assert!(summary(&functions, PARAM).joined().calls.iter().any(|e| e.kind == ir_index::EdgeKind::IndirectField && e.target == at(CALLEE).into()));
     let seen = summary(&functions, CALLEE);
-    assert_eq!(seen.caller_arguments.iter().map(|a| (a.register, a.sites)).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
-    assert!(seen.caller_arguments_incomplete);
-    assert!(!seen.caller_ranges.as_ref().expect("direct evidence").callers_closed);
+    assert_eq!(seen.joined().caller_arguments.iter().map(|a| (a.register, a.sites)).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
+    assert!(seen.joined().caller_arguments_incomplete);
+    assert!(!seen.joined().caller_ranges.as_ref().expect("direct evidence").callers_closed);
     let (index, _) = snapshot(functions)?;
     let mut out = Vec::new();
     index.query("--function", Some("callee"), &mut out)?;
@@ -2348,21 +2359,21 @@ fn a_constant_at_every_known_call_site_does_not_close_the_callees_site() -> Resu
     assert_eq!(profile.failed_functions, 0);
     let callee = summary(&functions, CALLEE);
     // The open call may read every argument register; r1 is the one both callers set.
-    let argument = callee.caller_arguments.iter().find(|a| a.register == 1).expect("r1 evidence");
+    let argument = callee.joined().caller_arguments.iter().find(|a| a.register == 1).expect("r1 evidence");
     assert_eq!((argument.register, argument.sites, argument.nonconstant_sites, argument.constants.as_slice()), (1, 2, 0, [TARGET].as_slice()));
-    assert!(callee.unknown_callers);
-    let rows = callee.indirect_sites.as_deref().expect("inventory");
+    assert!(callee.joined().unknown_callers);
+    let rows = callee.joined().indirect_sites.as_deref().expect("inventory");
     let [row] = rows else { panic!("unexpected inventory: {rows:?}") };
     assert_eq!(row.kind, SiteKind::ComputedCall);
     assert_ne!(row.completeness, Completeness::Exhaustive, "{row:?}");
-    assert!(callee.effects.unresolved_indirect || callee.effects.unknown_call, "{:?}", callee.effects);
-    assert!(callee.calls.iter().all(|e| !matches!(e.kind, ir_index::EdgeKind::IndirectConstant | ir_index::EdgeKind::IndirectTable)), "{:?}", callee.calls);
+    assert!(callee.machine().effects.unresolved_indirect || callee.machine().effects.unknown_call, "{:?}", callee.machine().effects);
+    assert!(callee.joined().calls.iter().all(|e| !matches!(e.kind, ir_index::EdgeKind::IndirectConstant | ir_index::EdgeKind::IndirectTable)), "{:?}", callee.joined().calls);
     Ok(())
 }
 
 /// An O32 chain: the caller loads a pointer word from a cell, the wrapper adds
 /// `inner` to it inside the 32-bit word, and the leaf reads `[a0 + 0x18]`.
-fn o32_word_chain(inner: u32) -> Result<Vec<FunctionSummary>, String> {
+fn o32_word_chain(inner: u32) -> Result<Vec<PublishedSummary>, String> {
     let mips = |pc| Address { context: arch_common::registers::mips::MIPS, pc };
     let (leaf, wrapper, caller) = (mips(0xffff_ffff_8000_1000), mips(0xffff_ffff_8000_2000), mips(0xffff_ffff_8000_3000));
     let texts = [
@@ -2406,26 +2417,26 @@ fn o32_word_chain(inner: u32) -> Result<Vec<FunctionSummary>, String> {
 
 #[test]
 fn o32_word_sums_keep_their_arithmetic_and_unplaceable_witnesses_are_counted() -> Result<(), String> {
-    let row = |functions: &[FunctionSummary], pc: u64| functions.iter().find(|f| f.entry.1 == pc).expect("row").clone();
+    let row = |functions: &[PublishedSummary], pc: u64| functions.iter().find(|f| f.entry.1 == pc).expect("row").clone();
     let (leaf, wrapper, caller) = (0xffff_ffff_8000_1000, 0xffff_ffff_8000_2000, 0xffff_ffff_8000_3000);
-    let origins = |f: &FunctionSummary| f.caller_arguments.iter().find(|a| a.register == 4).expect("a0 evidence").origins.clone();
+    let origins = |f: &PublishedSummary| f.joined().caller_arguments.iter().find(|a| a.register == 4).expect("a0 evidence").origins.clone();
     let origin = |kind, base, register, offset, word| ir_index::ArgumentOrigin { kind, base, register, offset, stride: 0, word, bounds: None, sites: 1 };
 
     let functions = o32_word_chain(8)?;
     let relay = row(&functions, wrapper);
-    let arg = relay.calls[0].args.iter().find(|a| a.register == 4).expect("forwarded a0");
+    let arg = relay.joined().calls[0].args.iter().find(|a| a.register == 4).expect("forwarded a0");
     assert_eq!(arg.value, ir_index::CallArgValue::Param { reg: 4, off: 8,
         arithmetic: ir_analysis::stride::AddressArithmetic::SignExtended { word: ir_core::ast::Width::B32, outer_offset: 0 } });
     let encoded = serde_json::to_vec(&relay).map_err(|e| e.to_string())?;
-    let decoded: FunctionSummary = serde_json::from_slice(&encoded).map_err(|e| e.to_string())?;
-    assert_eq!(decoded.calls, relay.calls);
+    let decoded: PublishedSummary = serde_json::from_slice(&encoded).map_err(|e| e.to_string())?;
+    assert_eq!(decoded.joined().calls, relay.joined().calls);
     // The loaded word is the register; the wrapper's sum is made in the word.
     assert_eq!(origins(&row(&functions, wrapper)), [origin(ir_index::OriginKind::LoadedWord, 0xffff_ffff_8036_1160, 0, 0, 0)]);
     assert_eq!(origins(&row(&functions, leaf)), [origin(ir_index::OriginKind::CallerParameter, 0, 4, 8, 32)]);
     let top = row(&functions, caller);
-    let [via] = top.delegated_accesses.as_slice() else { panic!("one leaf field: {:?}", top.delegated_accesses) };
+    let [via] = top.local().delegated_accesses.as_slice() else { panic!("one leaf field: {:?}", top.local().delegated_accesses) };
     assert_eq!((via.access.base, via.access.offset, via.access.field_offset), (0xffff_ffff_8036_1160, 8, Some(0x20)));
-    assert!(!top.delegation_truncated && !top.effects.unknown_read, "{top:?}");
+    assert!(!top.delegation_truncated() && !top.machine().effects.unknown_read, "{top:?}");
     let (index, _) = snapshot_for(functions, "mips", arch_common::abi::O32.name)?;
     let mut out = Vec::new();
     index.query("--function", Some("leaf"), &mut out)?;
@@ -2441,10 +2452,10 @@ fn o32_word_sums_keep_their_arithmetic_and_unplaceable_witnesses_are_counted() -
     // and the row says so.
     let functions = o32_word_chain(0x7fff_fffc)?;
     let top = row(&functions, caller);
-    assert!(top.delegated_accesses.is_empty() && !top.effects.unknown_read, "{top:?}");
-    assert!(top.delegation_truncated, "{top:?}");
-    assert!(top.diagnostics.iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED) && d.contains("omitted 1 delegated witnesses whose coordinate has no index form")),
-        "{:?}", top.diagnostics);
+    assert!(top.local().delegated_accesses.is_empty() && !top.machine().effects.unknown_read, "{top:?}");
+    assert!(top.delegation_truncated(), "{top:?}");
+    assert!(top.diagnostics().iter().any(|d| d.starts_with(VIA_CALL_TRUNCATED) && d.contains("omitted 1 delegated witnesses whose coordinate has no index form")),
+        "{:?}", top.diagnostics());
     assert_eq!(origins(&row(&functions, leaf)), [origin(ir_index::OriginKind::CallerParameter, 0, 4, 0x7fff_fffc, 32)]);
     snapshot_for(functions, "mips", arch_common::abi::O32.name)?;
     Ok(())
@@ -2480,7 +2491,7 @@ fn rows_over_an_unmodeled_instruction_list_nothing_kept_and_no_dead_output() -> 
         call 0:bv32, 20480:bv32, after
     after:
         {tail} }}");
-    let build = |user: &str, host: &str| -> Result<Vec<FunctionSummary>, String> {
+    let build = |user: &str, host: &str| -> Result<Vec<PublishedSummary>, String> {
         let programs = [(MAIN, "fn @plain() -> () { entry: ret }"), (CALLEE, host), (WRAPPER, wrapper), (PRODUCER, producer), (USER, user)];
         let entries: BTreeMap<_, _> = [named(MAIN, "plain"), named(CALLEE, "host_call"), named(WRAPPER, "wrapper"),
             named(PRODUCER, "producer"), named(USER, "user")].into();
@@ -2489,24 +2500,24 @@ fn rows_over_an_unmodeled_instruction_list_nothing_kept_and_no_dead_output() -> 
         Ok(functions)
     };
     let modeled = build(&user("write_reg[0, bv32] 0:bv32\n        ret"), "fn @host_call() -> () { entry: ret }")?;
-    assert!(modeled.iter().all(|f| !f.unmodeled));
-    assert!(summary(&modeled, WRAPPER).preserved.contains(&4), "{:?}", summary(&modeled, WRAPPER).preserved);
-    assert!(summary(&modeled, PRODUCER).caller_dead.contains(&0), "{:?}", summary(&modeled, PRODUCER).caller_dead);
+    assert!(modeled.iter().all(|f| !f.local().unmodeled));
+    assert!(summary(&modeled, WRAPPER).transfers().preserved.contains(&4), "{:?}", summary(&modeled, WRAPPER).transfers().preserved);
+    assert!(summary(&modeled, PRODUCER).joined().caller_dead.contains(&0), "{:?}", summary(&modeled, PRODUCER).joined().caller_dead);
 
     let functions = build(&user("trap_exit[unimplemented]"), host)?;
-    let marks = |pc: u64| (summary(&functions, pc).unmodeled, summary(&functions, pc).unmodeled_here);
+    let marks = |pc: u64| (summary(&functions, pc).local().unmodeled, summary(&functions, pc).local().unmodeled_here);
     assert_eq!([marks(MAIN), marks(CALLEE), marks(WRAPPER), marks(PRODUCER), marks(USER)],
         [(false, false), (true, true), (true, false), (false, false), (true, true)]);
     // The reload and the frame release use a stack pointer nothing proves kept.
     let row = summary(&functions, WRAPPER);
-    assert!(row.preserved.is_empty() && row.returns.is_empty(), "{row:?}");
-    assert_eq!(summary(&functions, PRODUCER).returns.iter().map(|fact| (fact.register, fact.unsigned)).collect::<Vec<_>>(), [(0, (7, 7))]);
+    assert!(row.transfers().preserved.is_empty() && row.transfers().returns.is_empty(), "{row:?}");
+    assert_eq!(summary(&functions, PRODUCER).transfers().returns.iter().map(|fact| (fact.register, fact.unsigned)).collect::<Vec<_>>(), [(0, (7, 7))]);
     // What the host instruction reads is unknown: r0 is not dead for this caller.
-    assert!(summary(&functions, PRODUCER).caller_dead.is_empty(), "{:?}", summary(&functions, PRODUCER).caller_dead);
+    assert!(summary(&functions, PRODUCER).joined().caller_dead.is_empty(), "{:?}", summary(&functions, PRODUCER).joined().caller_dead);
     // Nor when the caller reaches that instruction through a call instead.
     let functions = build(&user("call 0:bv32, 8192:bv32, done\n    done:\n        write_reg[0, bv32] 0:bv32\n        ret"), host)?;
-    assert_eq!((summary(&functions, USER).unmodeled, summary(&functions, USER).unmodeled_here), (true, false));
-    assert!(!summary(&functions, PRODUCER).caller_dead.contains(&0), "{:?}", summary(&functions, PRODUCER).caller_dead);
+    assert_eq!((summary(&functions, USER).local().unmodeled, summary(&functions, USER).local().unmodeled_here), (true, false));
+    assert!(!summary(&functions, PRODUCER).joined().caller_dead.contains(&0), "{:?}", summary(&functions, PRODUCER).joined().caller_dead);
     snapshot(functions)?;
     Ok(())
 }
@@ -2592,11 +2603,11 @@ fn proved_selectors_keep_only_reachable_arms() -> Result<(), String> {
         (Pc::from(at(0x1400)), Pc::from(at(CALLEE)), 1, 32, (0, 1)));
     assert!(!witness.bounded_read && witness.bounded_write);
     let touches = |pc: u64| -> BTreeSet<(u64, i64, bool, u16)> {
-        summary(&functions, pc).delegated_accesses.iter()
+        summary(&functions, pc).local().delegated_accesses.iter()
             .map(|w| (w.access.base, w.access.offset, w.access.write, w.access.width)).collect()
     };
     let flags = |pc: u64| {
-        let effects = &summary(&functions, pc).effects;
+        let effects = &summary(&functions, pc).machine().effects;
         (effects.unknown_read, effects.unknown_write)
     };
     // The generic callee may do anything any arm does.
@@ -2625,11 +2636,11 @@ fn proved_selectors_keep_only_reachable_arms() -> Result<(), String> {
     masked.remove(&(OBJECT, 0, false, 32));
     assert_eq!(touches(0x1400), masked);
     assert_eq!(flags(0x1400), (false, false));
-    assert!(summary(&functions, 0x1400).effects.range_specialized);
-    assert!(!summary(&functions, CALLEE).effects.range_specialized);
+    assert!(summary(&functions, 0x1400).machine().effects.range_specialized);
+    assert!(!summary(&functions, CALLEE).machine().effects.range_specialized);
     // The witnesses name the callee's own blocks, not those of a sliced body.
     let sites = |pc: u64| -> BTreeSet<_> {
-        summary(&functions, pc).delegated_accesses.iter().filter(|w| !w.access.write && w.access.width == 32 && w.access.offset != 0)
+        summary(&functions, pc).local().delegated_accesses.iter().filter(|w| !w.access.write && w.access.width == 32 && w.access.offset != 0)
             .map(|w| (w.access.offset, w.leaf_site, w.leaf)).collect()
     };
     assert_eq!(sites(0x1000).len(), 2);
@@ -2643,10 +2654,7 @@ fn proved_selectors_keep_only_reachable_arms() -> Result<(), String> {
     assert_eq!(profile.specialization_range_footprints, 1);
     for pc in [0x1300, 0x1400, CALLEE] {
         // What the known call sites hold is evidence about those sites, not about the callee.
-        let proved = |functions: &[FunctionSummary]| FunctionSummary {
-            caller_ranges: None, caller_arguments: Vec::new(), caller_arguments_incomplete: false,
-            caller_dead: Vec::new(), ..summary(functions, pc).clone()
-        };
+        let proved = |functions: &[PublishedSummary]| without_caller_observations(summary(functions, pc));
         assert_eq!(proved(&generic), proved(&functions), "{pc:#x}");
     }
     Ok(())
@@ -2714,12 +2722,12 @@ fn a_selector_reloaded_from_a_private_spill_prunes_only_under_that_contract() ->
     let entries: BTreeMap<_, _> = callers.iter().map(|(pc, _)| named(*pc, "caller")).collect();
     let build = |private_stack_values| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
         whole::BuildOptions { private_stack_values, ..Default::default() }, |entry| root(entry, &programs));
-    let touches = |functions: &[FunctionSummary], pc: u64| -> BTreeSet<(u64, i64, bool, u16)> {
-        summary(functions, pc).delegated_accesses.iter()
+    let touches = |functions: &[PublishedSummary], pc: u64| -> BTreeSet<(u64, i64, bool, u16)> {
+        summary(functions, pc).local().delegated_accesses.iter()
             .map(|w| (w.access.base, w.access.offset, w.access.write, w.access.width)).collect()
     };
-    let memory = |functions: &[FunctionSummary], pc: u64| {
-        let effects = &summary(functions, pc).effects;
+    let memory = |functions: &[PublishedSummary], pc: u64| {
+        let effects = &summary(functions, pc).machine().effects;
         (effects.unknown_read, effects.unknown_write, effects.guarded)
     };
     let both = BTreeSet::from([(OBJECT, 0, false, 32), (OBJECT, 4, false, 32)]);
@@ -2744,12 +2752,12 @@ fn a_selector_reloaded_from_a_private_spill_prunes_only_under_that_contract() ->
     // Only the memory effects of a pruned caller differ: the read arm alone
     // writes r3, and the row still lists it, as proved for every activation.
     for pc in [0x1000, 0x1100] {
-        let registers = |functions: &[FunctionSummary]| {
+        let registers = |functions: &[PublishedSummary]| {
             let row = summary(functions, pc);
-            (row.inputs.clone(), row.outputs.clone(), row.preserved.clone(), row.must_write_regs.clone(), row.returns.clone(), row.calls.clone())
+            (row.local().inputs.clone(), row.local().outputs.clone(), row.transfers().preserved.clone(), row.transfers().must_write_regs.clone(), row.transfers().returns.clone(), row.joined().calls.clone())
         };
         assert_eq!(registers(&guarded), registers(&plain), "{pc:#x}");
-        assert!(summary(&guarded, pc).outputs.contains(&3), "{pc:#x}");
+        assert!(summary(&guarded, pc).local().outputs.contains(&3), "{pc:#x}");
     }
     Ok(())
 }
@@ -2817,7 +2825,7 @@ fn a_returned_pointer_keeps_its_origin_in_the_caller() -> Result<(), String> {
                 }
             }
         }).collect();
-        let flags = &summary(&functions, MAIN).effects;
+        let flags = &summary(&functions, MAIN).machine().effects;
         Ok(((regions(&reads), flags.unknown_read), (regions(&writes), flags.unknown_write)))
     };
 
@@ -2876,7 +2884,7 @@ fn a_returned_place_its_own_bound_excludes_names_no_constant() -> Result<(), Str
     let programs = [(MAIN, caller), (CALLEE, first), (SECOND, second)];
     let (functions, profile) = whole::build(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[], Limits::default(), |entry| root(entry, &programs))?;
     assert_eq!(profile.failed_functions, 0);
-    let passed = summary(&functions, SECOND).caller_arguments.iter().find(|argument| argument.register == 0).expect("argument evidence");
+    let passed = summary(&functions, SECOND).joined().caller_arguments.iter().find(|argument| argument.register == 0).expect("argument evidence");
     assert_eq!((passed.sites, passed.nonconstant_sites, passed.constants.as_slice()), (1, 1, [].as_slice()));
     assert_eq!(passed.value.as_ref().map(|fact| fact.unsigned), Some((1, u64::from(u32::MAX))));
     snapshot(functions)?;
@@ -2935,7 +2943,7 @@ fn a_return_only_the_closure_proof_recognizes_withholds_the_returned_place() -> 
     // addresses: a summary that lists one of them alone is wrong.
     assert!(*unknown || (global(0x0300_0000) && global(0x0300_0040)), "{reads:?}");
     assert!(recorded[&CALLEE].2.is_empty(), "{:?}", recorded[&CALLEE].2);
-    assert_eq!(summary(&functions, MAIN).effects.unknown_read, *unknown);
+    assert_eq!(summary(&functions, MAIN).machine().effects.unknown_read, *unknown);
     Ok(())
 }
 
@@ -2983,28 +2991,28 @@ fn a_declared_body_replaces_a_trapping_callee_and_marks_what_rests_on_it() -> Re
 
     let (plain, _) = build(None)?;
     let row = summary(&plain, MAIN);
-    assert!(row.preserved.is_empty() && row.returns.is_empty());
-    assert!(plain.iter().all(|f| !f.declared && !f.declared_here && !f.declared_callers));
+    assert!(row.transfers().preserved.is_empty() && row.transfers().returns.is_empty());
+    assert!(plain.iter().all(|f| !f.machine().declared && !f.joined().declared_here && !f.joined().declared_callers));
 
     let (functions, profile) = build(Some(&declared))?;
     assert_eq!(profile.failed_functions, 0);
     let callee = summary(&functions, CALLEE);
-    assert!(callee.declared && callee.declared_here && callee.declared_callers);
-    let [claim] = callee.return_remainders.as_slice() else { panic!("one declared claim") };
+    assert!(callee.machine().declared && callee.joined().declared_here && callee.joined().declared_callers);
+    let [claim] = callee.transfers().return_remainders.as_slice() else { panic!("one declared claim") };
     let basis = &claim.scoped.as_ref().expect("scoped claim").basis;
     assert_eq!((claim.register, claim.divisor), (0, 1));
     assert_eq!(basis.trust, ir_analysis::value::RemainderTrust::DeclaredContract);
     assert_eq!(basis.transport, ir_analysis::value::RemainderTransport::Local);
     let row = summary(&functions, MAIN);
-    assert!(row.declared && !row.declared_here && !row.declared_callers);
-    let [site] = row.remainder_uses.as_slice() else { panic!("one discharged claim") };
+    assert!(row.machine().declared && !row.joined().declared_here && !row.joined().declared_callers);
+    let [site] = row.transfers().remainder_uses.as_slice() else { panic!("one discharged claim") };
     assert_eq!((site.callee, site.divisor_value, &site.claim.scoped.basis), (Pc::from(at(CALLEE)), None, basis));
     // The callee keeps the stack pointer, so the caller restores r4, and
     // the remainder by the constant divisor bounds the result.
-    assert!(row.preserved.contains(&4), "{:?}", row.preserved);
-    let result = row.returns.iter().find(|fact| fact.register == 2).expect("result bound");
+    assert!(row.transfers().preserved.contains(&4), "{:?}", row.transfers().preserved);
+    let result = row.transfers().returns.iter().find(|fact| fact.register == 2).expect("result bound");
     assert_eq!(result.unsigned, (0, 9));
-    assert!(!row.effects.unknown_read && !row.effects.unknown_write);
+    assert!(!row.machine().effects.unknown_read && !row.machine().effects.unknown_write);
 
     // The marks need the contract that says what they rest on.
     assert!(snapshot(functions.clone()).expect_err("unmarked header").contains("declared-body contract"));
@@ -3071,12 +3079,12 @@ fn a_returned_byte_of_a_bounded_index_is_a_bounded_place() -> Result<(), String>
     let programs = [(MAIN, reader), (CALLEE, getter.as_str())];
     let (functions, _) = whole::build(&BTreeMap::from([named(MAIN, "flag")]), &AAPCS, &[], Limits::default(),
         |entry| root(entry, &programs))?;
-    let origin = summary(&functions, CALLEE).return_origins.iter().find(|origin| origin.register == 0).ok_or("no return place")?;
+    let origin = summary(&functions, CALLEE).transfers().return_origins.iter().find(|origin| origin.register == 0).ok_or("no return place")?;
     assert_eq!(origin.places.len(), 1, "{origin:?}");
     let place = &origin.places[0];
     assert_eq!((place.root, place.base, place.offset, place.stride, place.bounds),
         (ir_index::PlaceRoot::LoadedWord, CELL, 0x1270, 1, Some((0, 2047))), "{place:?}");
-    assert!(!summary(&functions, MAIN).effects.unknown_read);
+    assert!(!summary(&functions, MAIN).machine().effects.unknown_read);
     Ok(())
 }
 
@@ -3105,11 +3113,11 @@ fn a_declared_body_that_never_returns_ends_its_callers_path() -> Result<(), Stri
     let entries = BTreeMap::from([named(MAIN, "caller")]);
     let build = |declared| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
         whole::BuildOptions { declared, ..Default::default() }, |entry| root(entry, &programs));
-    assert!(summary(&build(None)?.0, MAIN).effects.unknown_write);
+    assert!(summary(&build(None)?.0, MAIN).machine().effects.unknown_write);
     let (functions, _) = build(Some(&declared))?;
     let row = summary(&functions, MAIN);
-    assert!(row.declared && !row.effects.unknown_write, "{:?}", row.effects);
-    assert!(summary(&functions, CALLEE).declared_here);
+    assert!(row.machine().declared && !row.machine().effects.unknown_write, "{:?}", row.machine().effects);
+    assert!(summary(&functions, CALLEE).joined().declared_here);
     Ok(())
 }
 
@@ -3148,7 +3156,7 @@ fn a_wrapper_never_returns_only_through_callees_that_never_do() -> Result<(), St
     let entries = BTreeMap::from([named(MAIN, "caller")]);
     let build = |programs: &[(u64, &str)], declared| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
         whole::BuildOptions { declared, ..Default::default() }, |entry| root(entry, programs));
-    let stores = |functions: &[FunctionSummary]| summary(functions, MAIN).accesses.iter().any(|access| access.base == 0x0300_0000);
+    let stores = |functions: &[PublishedSummary]| summary(functions, MAIN).local().accesses.iter().any(|access| access.base == 0x0300_0000);
     let (functions, _) = build(&[(MAIN, caller), (OTHER, wrapper), (CALLEE, "fn @firmware() -> () { entry: trap_exit[unimplemented] }")], Some(&declared))?;
     assert!(!stores(&functions), "past a wrapper of a reset");
     let (functions, _) = build(&[(MAIN, caller), (OTHER, wrapper), (CALLEE, leaving)], None)?;
@@ -3203,9 +3211,9 @@ fn a_join_past_a_call_that_never_returns_is_entered_the_other_way_only() -> Resu
     let entries = BTreeMap::from([named(MAIN, "caller")]);
     let build = |declared| whole::build_with_options(&entries, &AAPCS, &[], Limits::default(),
         whole::BuildOptions { declared, ..Default::default() }, |entry| root(entry, &programs));
-    assert!(summary(&build(None)?.0, MAIN).effects.unknown_write);
+    assert!(summary(&build(None)?.0, MAIN).machine().effects.unknown_write);
     let (functions, _) = build(Some(&declared))?;
-    assert!(!summary(&functions, MAIN).effects.unknown_write);
+    assert!(!summary(&functions, MAIN).machine().effects.unknown_write);
     Ok(())
 }
 
@@ -3259,8 +3267,8 @@ fn a_constant_divisor_decides_a_branch_through_a_callee_remainder() -> Result<()
     let programs = [(MAIN, main), (CALLEE, modulo), (OTHER, wrapper)];
     let (functions, _) = whole::build_with_options(&BTreeMap::from([named(MAIN, "main")]), &AAPCS, &[], Limits::default(),
         whole::BuildOptions::default(), |entry| root(entry, &programs))?;
-    assert!(summary(&functions, OTHER).effects.unknown_write);
-    assert!(!summary(&functions, MAIN).effects.unknown_write, "the constant rules out the far arm");
+    assert!(summary(&functions, OTHER).machine().effects.unknown_write);
+    assert!(!summary(&functions, MAIN).machine().effects.unknown_write, "the constant rules out the far arm");
     Ok(())
 }
 
@@ -3306,15 +3314,15 @@ fn a_caller_selecting_a_summary_for_its_constant_still_rests_on_the_declared_bod
     let (functions, profile) = whole::build_with_options(&BTreeMap::from([named(MAIN, "main")]), &AAPCS, &[], Limits::default(),
         whole::BuildOptions { declared: Some(&declared), ..Default::default() }, |entry| root(entry, &programs))?;
     assert_ne!(profile.specialization_footprints, 0, "the caller's constant selects a summary");
-    assert_eq!(summary(&functions, OTHER).returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((7, 7)));
+    assert_eq!(summary(&functions, OTHER).transfers().returns.iter().find(|fact| fact.register == 0).map(|fact| fact.unsigned), Some((7, 7)));
     let row = summary(&functions, MAIN);
-    assert_eq!(row.returns.iter().find(|fact| fact.register == 2).map(|fact| fact.unsigned), Some((7, 7)));
-    assert!(summary(&functions, OTHER).declared && row.declared);
+    assert_eq!(row.transfers().returns.iter().find(|fact| fact.register == 2).map(|fact| fact.unsigned), Some((7, 7)));
+    assert!(summary(&functions, OTHER).machine().declared && row.machine().declared);
     Ok(())
 }
 
 /// x86-64 machine code by address, one instruction per window.
-fn x86_build(code: &[(u64, &[u8])], roots: &[(u64, &str)]) -> Result<Vec<FunctionSummary>, String> {
+fn x86_build(code: &[(u64, &[u8])], roots: &[(u64, &str)]) -> Result<Vec<PublishedSummary>, String> {
     use ir_analysis::discover::discover_scoped;
     let x86 = |pc| Address { context: arch_common::registers::x86::LONG, pc };
     let lifter = arch_x86::assume_canonical_memory_and_control_targets();
@@ -3330,7 +3338,7 @@ fn x86_build(code: &[(u64, &[u8])], roots: &[(u64, &str)]) -> Result<Vec<Functio
     Ok(functions)
 }
 
-fn x86_summary(functions: &[FunctionSummary], pc: u64) -> &FunctionSummary {
+fn x86_summary(functions: &[PublishedSummary], pc: u64) -> &PublishedSummary {
     functions.iter().find(|f| f.entry == Pc::from(Address { context: arch_common::registers::x86::LONG, pc })).expect("function summary")
 }
 
@@ -3356,26 +3364,26 @@ fn an_x86_tail_wrapper_passes_its_callee_through() -> Result<(), String> {
     let code: Vec<_> = X86_CALLER.iter().chain(&wrapper).chain(&X86_LEAF).copied().collect();
     let functions = x86_build(&code, &[(0x1000, "caller"), (0x2000, "wrapper"), (0x3000, "leaf")])?;
     let wrapper = x86_summary(&functions, 0x2000);
-    assert!(wrapper.calls.iter().any(|c| c.target == Pc::from(Address { context: arch_common::registers::x86::LONG, pc: 0x3000 })
-        && c.kind == ir_index::EdgeKind::Direct), "{:?}", wrapper.calls);
-    let e = &wrapper.effects;
-    assert!(!wrapper.local_unresolved && !e.unresolved_indirect && !e.unknown_call && !e.unknown_read && !e.unknown_write,
-        "{:?} {:?}", wrapper.effects, wrapper.diagnostics);
-    let origin = |f: &FunctionSummary| f.return_origins.iter().find(|o| o.register == 0).map(|o| o.places.clone());
+    assert!(wrapper.joined().calls.iter().any(|c| c.target == Pc::from(Address { context: arch_common::registers::x86::LONG, pc: 0x3000 })
+        && c.kind == ir_index::EdgeKind::Direct), "{:?}", wrapper.joined().calls);
+    let e = &wrapper.machine().effects;
+    assert!(!wrapper.machine().local_unresolved && !e.unresolved_indirect && !e.unknown_call && !e.unknown_read && !e.unknown_write,
+        "{:?} {:?}", wrapper.machine().effects, wrapper.diagnostics());
+    let origin = |f: &PublishedSummary| f.transfers().return_origins.iter().find(|o| o.register == 0).map(|o| o.places.clone());
     let rdi_plus_8 = vec![ir_index::ReturnPlace { root: ir_index::PlaceRoot::EntryRegister, register: 7, offset: 8,
         ..x86_place() }];
     assert_eq!(origin(x86_summary(&functions, 0x3000)), Some(rdi_plus_8.clone()));
     assert_eq!(origin(wrapper), Some(rdi_plus_8));
     let caller = x86_summary(&functions, 0x1000);
-    assert!(!caller.effects.unknown_write && !caller.effects.unknown_read, "{:?}", caller.unknown_causes);
-    assert!(caller.delegated_accesses.iter().any(|d| d.access.write && d.access.base == 0x5000 && d.access.width == 32),
-        "{:?}", caller.delegated_accesses);
-    assert!(caller.accesses.iter().any(|a| a.write && a.base == 0x5008 && a.width == 32), "{:?}", caller.accesses);
-    assert!(caller.machine_returns == 1 && wrapper.machine_returns == 0);
+    assert!(!caller.machine().effects.unknown_write && !caller.machine().effects.unknown_read, "{:?}", caller.local().unknown_causes);
+    assert!(caller.local().delegated_accesses.iter().any(|d| d.access.write && d.access.base == 0x5000 && d.access.width == 32),
+        "{:?}", caller.local().delegated_accesses);
+    assert!(caller.local().accesses.iter().any(|a| a.write && a.base == 0x5008 && a.width == 32), "{:?}", caller.local().accesses);
+    assert!(caller.local().machine_returns == 1 && wrapper.local().machine_returns == 0);
     // The caller's own `ret` follows the call: its row exports a return value
     // only where the wrapper and leaf proved the stack pointer comes back
     // advanced by exactly the popped return address.
-    assert!(caller.returns.iter().any(|r| r.register == 7 && r.unsigned == (0x5000, 0x5000)), "{:?}", caller.returns);
+    assert!(caller.transfers().returns.iter().any(|r| r.register == 7 && r.unsigned == (0x5000, 0x5000)), "{:?}", caller.transfers().returns);
     Ok(())
 }
 
@@ -3395,9 +3403,9 @@ fn x86_jumps_off_the_entry_contract_are_not_tail_calls() -> Result<(), String> {
         let code: Vec<_> = wrapper.iter().chain(&X86_LEAF).copied().collect();
         let functions = x86_build(&code, &[(0x2000, "wrapper"), (0x3000, "leaf")])?;
         let wrapper = x86_summary(&functions, 0x2000);
-        assert!(wrapper.calls.iter().all(|c| !matches!(c.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal)),
-            "{:?}", wrapper.calls);
-        assert!(wrapper.effects.unknown_read && wrapper.effects.unknown_write, "{:?}", wrapper.diagnostics);
+        assert!(wrapper.joined().calls.iter().all(|c| !matches!(c.kind, ir_index::EdgeKind::Direct | ir_index::EdgeKind::DirectExternal)),
+            "{:?}", wrapper.joined().calls);
+        assert!(wrapper.machine().effects.unknown_read && wrapper.machine().effects.unknown_write, "{:?}", wrapper.diagnostics());
     }
     Ok(())
 }
@@ -3418,12 +3426,12 @@ fn x86_a_grown_body_rejudges_its_tail_calls() -> Result<(), String> {
     let code: Vec<_> = wrapper.iter().chain(&X86_LEAF).copied().collect();
     let functions = x86_build(&code, &[(0x2000, "wrapper"), (0x3000, "leaf"), (0x4000, "back")])?;
     let leaf = Pc::from(Address { context: arch_common::registers::x86::LONG, pc: 0x3000 });
-    let tail = |f: &FunctionSummary| f.calls.iter().any(|c| c.kind == ir_index::EdgeKind::Direct && c.target == leaf);
+    let tail = |f: &PublishedSummary| f.joined().calls.iter().any(|c| c.kind == ir_index::EdgeKind::Direct && c.target == leaf);
     let wrapper = x86_summary(&functions, 0x2000);
-    assert!(!tail(wrapper), "{:?}", wrapper.calls);
+    assert!(!tail(wrapper), "{:?}", wrapper.joined().calls);
     // The second root reaches the same jump with its entry stack: a tail call there.
     let back = x86_summary(&functions, 0x4000);
-    assert!(tail(back), "{:?}", back.calls);
+    assert!(tail(back), "{:?}", back.joined().calls);
     Ok(())
 }
 
@@ -3443,7 +3451,7 @@ fn x86_a_call_above_the_entry_stack_spoils_a_later_tail_call() -> Result<(), Str
     let functions = x86_build(&code, &[(0x2000, "wrapper"), (0x3000, "leaf"), (0x5000, "helper")])?;
     let leaf = Pc::from(Address { context: arch_common::registers::x86::LONG, pc: 0x3000 });
     let wrapper = x86_summary(&functions, 0x2000);
-    assert!(wrapper.calls.iter().all(|c| !(c.kind == ir_index::EdgeKind::Direct && c.target == leaf)), "{:?}", wrapper.calls);
+    assert!(wrapper.joined().calls.iter().all(|c| !(c.kind == ir_index::EdgeKind::Direct && c.target == leaf)), "{:?}", wrapper.joined().calls);
     Ok(())
 }
 
@@ -3521,9 +3529,9 @@ fn linked_scoped_remainder_eliminates_a_symbolic_bounds_failure() -> Result<(), 
         let (rows, _) = whole::build_with_options(&BTreeMap::from([named(MAIN, "caller")]), &AAPCS, &[], Limits::default(),
             options, |entry| root(entry, &[(MAIN, caller)]))?;
         let row = summary(&rows, MAIN);
-        assert_eq!(row.returns.iter().find(|f| f.register == 0).map(|f| f.unsigned), Some(if sharp { (1, 1) } else { (1, 2) }));
-        assert_eq!(row.remainder_uses.len(), usize::from(sharp));
-        if let Some(site) = row.remainder_uses.first() {
+        assert_eq!(row.transfers().returns.iter().find(|f| f.register == 0).map(|f| f.unsigned), Some(if sharp { (1, 1) } else { (1, 2) }));
+        assert_eq!(row.transfers().remainder_uses.len(), usize::from(sharp));
+        if let Some(site) = row.transfers().remainder_uses.first() {
             assert!(site.divisor_value.is_some());
             assert_eq!(site.claim.scoped.basis.trust, RemainderTrust::DerivedFromBody);
             assert_eq!(site.claim.scoped.basis.transport, RemainderTransport::Linked { image_sha1: hash.as_str().into() });
@@ -3572,10 +3580,10 @@ fn an_exported_summary_moves_its_image_into_the_importers_window() -> Result<(),
         &mut |function, effects: &Effects| { audited.insert(function, effects.clone()); },
         |entry| root(entry, &[(MAIN, LINKED_HOST)]))?;
     let host = summary(&functions, MAIN);
-    assert!(host.linked_library && !host.effects.unknown_call && !host.effects.unknown_read && !host.effects.unknown_write, "{host:?}");
+    assert!(host.local().linked_library && !host.machine().effects.unknown_call && !host.machine().effects.unknown_read && !host.machine().effects.unknown_write, "{host:?}");
     // The constant crosses; the library's own address does not.
-    assert!(host.returns.iter().any(|fact| fact.register == 1 && fact.unsigned == (7, 7)), "{host:?}");
-    assert!(!host.returns.iter().any(|fact| fact.register == 0), "{host:?}");
+    assert!(host.transfers().returns.iter().any(|fact| fact.register == 1 && fact.unsigned == (7, 7)), "{host:?}");
+    assert!(!host.transfers().returns.iter().any(|fact| fact.register == 0), "{host:?}");
     let writes = globals(&audited[&at(MAIN)].memory_writes);
     assert!(writes.contains(&(window + 0x1000)) && writes.contains(&0x0200_0100), "{writes:?}");
 
@@ -3604,8 +3612,8 @@ fn an_exported_summary_moves_its_image_into_the_importers_window() -> Result<(),
     let (functions, _) = whole::build_with_options(&BTreeMap::from([named(MAIN, "host"), named(OTHER, "leaf")]), &AAPCS, &[],
         Limits::default(), options, |entry| root(entry, &[(MAIN, passing), (OTHER, leaf)]))?;
     let callee = summary(&functions, OTHER);
-    assert!(summary(&functions, MAIN).linked_library && !callee.linked_library, "{functions:?}");
-    assert!(callee.caller_arguments.is_empty() && callee.caller_dead.is_empty(), "{callee:?}");
+    assert!(summary(&functions, MAIN).local().linked_library && !callee.local().linked_library, "{functions:?}");
+    assert!(callee.joined().caller_arguments.is_empty() && callee.joined().caller_dead.is_empty(), "{callee:?}");
     Ok(())
 }
 
@@ -3632,7 +3640,7 @@ fn reuse_library(x_returns: u32) -> Result<whole::ExportSummaries, String> {
     Ok(whole::build_exporting(&entries, &AAPCS, &[], Limits::default(), options, |entry| root(entry, &programs))?.2.exports)
 }
 
-type Reused = (Vec<FunctionSummary>, whole::RunProfile, Vec<whole::SccRecord>);
+type Reused = (Vec<PublishedSummary>, whole::RunProfile, Vec<whole::SccRecord>);
 
 fn reuse_build(host: &[(u64, String)], library: &whole::ExportSummaries, declared: Option<&BTreeMap<Address, ir_core::ast::Function>>,
     reuse: Option<&ir_index::ReuseTable>) -> Result<Reused, String> {
@@ -3810,8 +3818,8 @@ fn reuse_does_not_need_live_callees_below_a_catalog_failure() -> Result<(), Stri
     };
     let (rows, _, old) = build(1, None)?;
     let failed = summary(&rows, CALLEE);
-    assert!(failed.failure.is_some());
-    assert!(failed.calls.iter().any(|edge| edge.target == at(OTHER).into()));
+    assert!(failed.failure().is_some());
+    assert!(failed.joined().calls.iter().any(|edge| edge.target == at(OTHER).into()));
     assert_eq!(old.components.len(), 2);
     let table = ir_index::ReuseTable {
         fingerprint: "test".into(), schedule: old.schedule, components: old.components, ..Default::default()
@@ -3884,8 +3892,8 @@ fn synthetic_diamond_recursive_scc_and_failure_match_across_jobs_and_reuse() -> 
     };
     let (j1_bytes, _, j1_products) = run(1, None)?;
     let j1_index = Index::read(j1_bytes.as_slice())?;
-    assert!(summary(&j1_index.functions, MAIN).failure.is_none(), "diamond parent must stay admitted");
-    assert!(summary(&j1_index.functions, fail_pc).failure.is_some(), "oversized member must fail");
+    assert!(summary(&j1_index.functions, MAIN).failure().is_none(), "diamond parent must stay admitted");
+    assert!(summary(&j1_index.functions, fail_pc).failure().is_some(), "oversized member must fail");
     let (j4_bytes, _, _) = run(4, None)?;
     let (j12_bytes, _, _) = run(12, None)?;
     assert!(j1_bytes == j4_bytes, "j1 != j4");

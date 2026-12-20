@@ -494,7 +494,7 @@ impl Program {
             let mut item = local_function(entry, f, &stack_abi);
             let body = item.flow.as_ref().expect("collected program");
             let mut observations = collected();
-            item.wire.declared = allocating && entry == owner;
+            item.analysis.edit_machine().declared = allocating && entry == owner;
             for (n, block) in f.blocks.iter().enumerate() {
                 let id = BlockId(n as u32);
                 if let Term::Call { target, .. } = &block.term {
@@ -529,21 +529,21 @@ impl Program {
                 }
             }
             if entry == at(CTOR) {
-                item.wire.inputs.push(abi.args[0].0);
-                item.wire.input_types.insert(abi.args[0].0, crate::PortType { scalar: crate::PortScalar::Pointer,
+                item.analysis.edit_local().inputs.push(abi.args[0].0);
+                item.analysis.edit_local().input_types.insert(abi.args[0].0, crate::PortType { scalar: crate::PortScalar::Pointer,
                     shape: Some(crate::ShapeRef(0)), ..Default::default() });
-                item.wire.blocks = 1;
-                item.wire.ops = f.blocks[0].insts.len() as u32;
+                item.analysis.edit_identity().blocks = 1;
+                item.analysis.edit_identity().ops = f.blocks[0].insts.len() as u32;
             }
             items.insert(entry, observations);
             catalog.push(item);
         }
         for target in TARGETS.map(at) {
             items.insert(target, collected());
-            catalog.push(CatalogEntry::new(target, String::new()));
+            catalog.push(JoinedEntry::fixture(target, String::new()));
         }
         if reverse { catalog.reverse(); }
-        let indices: BTreeMap<_, _> = catalog.iter().enumerate().map(|(i,f)| (Address::from(f.wire.entry),i)).collect();
+        let indices: BTreeMap<_, _> = catalog.iter().enumerate().map(|(i,f)| (Address::from(f.analysis.entry),i)).collect();
         let bytes = self.tables().map(|words| words.map(u64::to_le_bytes).concat());
         let high = OWNER.to_le_bytes();
         let wrapped = SECOND_1.to_le_bytes();
@@ -564,7 +564,7 @@ impl Program {
                 let item = &catalog[indices[&owner]];
                 let id = joined.records[&owner][0].block.expect("dispatch");
                 let load = item.flow.as_ref().expect("flow").dispatches[&BlockId(id)].table;
-                assert!(transport.facts.certified(owner, load), "{:?}: {:?}", self.case, item.wire.diagnostics);
+                assert!(transport.facts.certified(owner, load), "{:?}: {:?}", self.case, item.analysis.diagnostics());
             }
         }
         if indices.contains_key(&at(CTOR)) {

@@ -241,7 +241,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
         // Transport only the dependency function entries that a published
         // table uses, including evidence retained for a transitive re-export.
         let needed: BTreeSet<_> = tables.iter().flat_map(|table| table.targets.iter().copied()).collect();
-        let entries = index.functions.iter().filter(|row| row.failure.is_none()).map(|row| row.entry)
+        let entries = index.functions.iter().filter(|row| row.failure().is_none()).map(|row| row.entry)
             .chain(index.linked_dispatch_entries.iter().copied());
         for entry in entries.filter(|entry| needed.contains(entry)) {
             if let Some(range) = ranges.iter().find(|range| (range.start..range.end).contains(&entry.1)) {
@@ -547,13 +547,13 @@ pub(super) fn build(
     let (mut functions, mut profile, mut products) = whole::build_exporting(&roots, abi, readonly, limits, build, &discover)?;
     for f in &mut functions {
         if let Some(LoadedExecutable::Elf(elf)) = decode_admission.executable {
-            f.linkage_stub = elf.linkage_stub(f.entry.1);
+            f.set_linkage_stub(elf.linkage_stub(f.entry.1));
         }
         if let Some(name) = roots
             .get(&f.entry.into())
             .or_else(|| names.get(&f.entry.into()))
         {
-            f.name.clone_from(name);
+            f.set_name(name);
         }
     }
     let mut leaf_reuse = None;
@@ -563,7 +563,7 @@ pub(super) fn build(
         // Structural roots are a separate SCC partition. A tail into the
         // primary catalog must inherit its numeric restrictions even though
         // this pass treats the target's body as external.
-        let static_targets: BTreeSet<_> = functions.iter().filter(|row| row.static_only_reads())
+        let static_targets: BTreeSet<_> = functions.iter().filter(|row| row.authority().is_restricted())
             .map(|row| Address::from(row.entry)).collect();
         let discover = |root| {
             let mut found = discover_scoped_root(root, Some(leaves[&root].end))?;
@@ -603,16 +603,16 @@ pub(super) fn build(
         let leaves = &mut products.leaf_vtables;
         for row in &mut rows {
             let leaf = leaves.get_mut(&Address::from(row.entry)).expect("structural leaf");
-            if row.failure.is_none() {
+            if row.failure().is_none() {
                 row.merge_method_slots(&mut leaf.method_slots, leaf.method_slots_truncated);
             }
             let writer = leaf.writer.source.expect("structural entry has a sourced store");
             let (kind, store) = if leaf.writer.parameter.is_some() { ("callback", "copy-store") } else { ("vtable", "vptr-store") };
-            row.diagnostics.push(format!("pe-leaf-{kind}: table={:#x} slot={:#x} {store}={:#x} body-end={:#x}",
+            row.add_publication_note(format!("pe-leaf-{kind}: table={:#x} slot={:#x} {store}={:#x} body-end={:#x}",
                 leaf.table, leaf.writer.base, writer.1, leaf.end));
         }
         if !products.dispatch_tables.is_empty() {
-            let successful: BTreeSet<_> = rows.iter().filter(|row| row.failure.is_none()).map(|row| row.entry).collect();
+            let successful: BTreeSet<_> = rows.iter().filter(|row| row.failure().is_none()).map(|row| row.entry).collect();
             reconcile_leaves(&mut products.dispatch_tables, products.exports.values_mut().filter_map(|s| s.flow.as_deref_mut()),
                 |pc| !leaves.contains_key(&Address::from(pc)) || successful.contains(&pc));
             for summary in products.exports.values_mut() {
@@ -631,10 +631,9 @@ pub(super) fn build(
         }
     }
     for row in &mut functions {
-        if let Some(p) = &mut row.installed_return
-            && let Some(flow) = products.exports.get(&Address::from(row.entry)).and_then(|s| s.flow.as_deref())
+        if let Some(flow) = products.exports.get(&Address::from(row.entry)).and_then(|s| s.flow.as_deref())
             && flow.installed.is_some() {
-            p.bind_prefix(flow, &products.dispatch_tables);
+            row.bind_installed_prefix(flow, &products.dispatch_tables);
         }
     }
     let function_aliases = match decode_admission.executable {
@@ -654,7 +653,7 @@ pub(super) fn build(
         symbols.dedup_by(|a, b| (&a.name, a.ordinal) == (&b.name, b.ordinal));
         ExportTable { image: extent, summaries_included: options.index_exports, symbols, tables: products.dispatch_tables }
     });
-    let linked_bases: BTreeSet<_> = functions.iter().flat_map(|row| row.indirect_sites.iter().flatten())
+    let linked_bases: BTreeSet<_> = functions.iter().flat_map(|row| row.joined().indirect_sites.iter().flatten())
         .flat_map(|site| site.evidence.linked_table.into_iter().chain(site.evidence.linked_exports.iter().map(|e| e.stamp.table)))
         .chain(exports.iter().flat_map(|exports| exports.tables.iter()).map(|table| table.base))
         .chain(header.semantic_contract.linked_installations.iter().flat_map(|(_,p)| p.stamps.iter().map(|s| s.table)))

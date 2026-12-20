@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::BufReader;
 
 use ir_analysis::Pc;
-use ir_index::{FunctionSummary, Header, Index, IndirectReason};
+use ir_index::{PublishedSummary, Header, Index, IndirectReason};
 use serde_json::{Value, json};
 
 use super::eval_elf;
@@ -106,7 +106,13 @@ fn list_functions_matches_cli_and_uses_overlay_names_in_archive_and_qidx() {
         semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "gba", "aapcs", Default::default()),
         ..Header::default()
     }, functions: [(Pc(0, 0x3000), "last"), (Pc(1, 0x1000), "first"), (Pc(0, 0x2000), "middle")]
-        .into_iter().map(|(entry, name)| FunctionSummary { entry, name: name.into(), blocks: 1, ..Default::default() }).collect(),
+        .into_iter().map(|(entry, name)| {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = entry;
+            fixture.edit_identity().name = name.into();
+            fixture.edit_identity().blocks = 1;
+            fixture
+        }).collect(),
         ..Index::default()
     };
     index.write(File::create(&source).expect("fixture index")).expect("write index");
@@ -255,13 +261,17 @@ fn open_breakdown_matches_cli_scorecard_and_mcp_in_archive_and_qidx() {
     let index = Index { header: Header {
         semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "x86", "sysv", Default::default()),
         ..Header::default()
-    }, functions: vec![FunctionSummary { entry, name: "dispatcher".into(), blocks: 6,
-        transitive_globals: ir_index::GlobalFootprint::unknown(),
-        indirect_sites: Some((0..6).map(|block| IndirectRecord { block: Some(block),
+    }, functions: vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = entry;
+        fixture.edit_identity().name = "dispatcher".into();
+        fixture.edit_identity().blocks = 6;
+        fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+        fixture.edit_joined().indirect_sites = Some((0..6).map(|block| IndirectRecord { block: Some(block),
             source: Some(Pc(0, entry.1 + 4 * u64::from(block))), kind: SiteKind::IndirectJump,
             origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
-            reason: Some(IndirectReason::ResidualIndirectJump), targets: Vec::new(), evidence: Default::default() }).collect()),
-        ..Default::default()
+            reason: Some(IndirectReason::ResidualIndirectJump), targets: Vec::new(), evidence: Default::default() }).collect());
+        fixture
     }], ..Index::default() };
     index.write(File::create(&source).expect("fixture index")).expect("write index");
     ir_index::WorkspaceSession::write_query_cache(&source, &cache).expect("write cache");
@@ -417,7 +427,12 @@ fn bound_object_queries_resolve_project_aliases_like_cli() {
     fs::write(project.join("facts/entries.jsonl"), format!("{}\n{}\n",
         json!({"address":entry,"name":"ProjectAlias"}), json!({"address":project_only,"name":"ProjectOnly"}))).expect("aliases");
     let index = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "mips", "o32", Default::default()),
-        ..Default::default() }, functions: vec![FunctionSummary { entry, name: "original".into(), ..Default::default() }], ..Default::default() };
+        ..Default::default() }, functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = entry;
+            fixture.edit_identity().name = "original".into();
+            fixture
+        }], ..Default::default() };
     index.write(File::create(&archive).expect("archive")).expect("index");
     let mut overlay = ir_index::overlay::Overlay::new(&sha).expect("overlay");
     overlay.functions.insert(ir_index::overlay::pc_key(entry).to_string(), ir_index::overlay::FunctionNote {
@@ -499,9 +514,15 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
         header: Header { semantic_contract: ir_index::SemanticContract::new(&digest, "gba", arch_common::abi::AAPCS.name,
             ir_index::ImagePlacement::Cartridge { load_base: 0 }), ..Default::default() },
         functions: vec![
-            FunctionSummary { entry: pc(0x1000), name: "Construct".into(), blocks: 1, ops: 2, inputs: vec![0],
-                input_types: [(0, port())].into(),
-                shapes: vec![ir_index::Shape {
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = pc(0x1000);
+                fixture.edit_identity().name = "Construct".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 2;
+                fixture.edit_local().inputs = vec![0];
+                fixture.edit_local().input_types = [(0, port())].into();
+                fixture.edit_local().shapes = vec![ir_index::Shape {
                     fields: vec![
                         ir_index::ShapeFieldGroup::Field(ir_index::ShapeField {
                             offset: 0, width: 32, reads: vec![], writes: vec![ptr_ty()],
@@ -511,42 +532,83 @@ fn field_layout_and_landmark_queries_share_archive_cache_trace_and_sandbox() {
                         }),
                     ],
                     ..Default::default()
-                }],
-                receiver_stamps: vec![stamp(0, 0x7000), stamp(8, 0x7200)], ..Default::default() },
-            FunctionSummary { entry: pc(0x2000), name: "SetField".into(), blocks: 2, ops: 4, inputs: vec![0, 1],
-                method_slots: vec![(0x7000, 1)], param_fields: vec![param(false), param(true)],
-                field_deps: vec![ir_index::FieldDep { read:None, write:ir_index::FieldRef::Parameter(1),
-                    effect:ir_index::Mutation::ConstWrite, amount:7 }],
-                input_types: [(0, port())].into(),
-                shapes: vec![ir_index::Shape {
+                }];
+                fixture.edit_joined().receiver_stamps = vec![stamp(0, 0x7000), stamp(8, 0x7200)];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = pc(0x2000);
+                fixture.edit_identity().name = "SetField".into();
+                fixture.edit_identity().blocks = 2;
+                fixture.edit_identity().ops = 4;
+                fixture.edit_local().inputs = vec![0, 1];
+                fixture.edit_joined().method_slots = vec![(0x7000, 1)];
+                fixture.edit_local().param_fields = vec![param(false), param(true)];
+                fixture.edit_local().field_deps = vec![ir_index::FieldDep { read:None, write:ir_index::FieldRef::Parameter(1),
+                    effect:ir_index::Mutation::ConstWrite, amount:7 }];
+                fixture.edit_local().input_types = [(0, port())].into();
+                fixture.edit_local().shapes = vec![ir_index::Shape {
                     fields: vec![
                         ir_index::ShapeFieldGroup::Field(ir_index::ShapeField {
                             offset: 4, width: 32, reads: vec![ptr_ty()], writes: vec![ptr_ty()],
                         }),
                     ],
                     ..Default::default()
-                }],
-                ..Default::default() },
-            FunctionSummary { entry: pc(0x3000), name: "Handler".into(), blocks: 2, ops: 2,
-                direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
-                accesses: vec![global(0x9000)], calls: vec![
+                }];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = pc(0x3000);
+                fixture.edit_identity().name = "Handler".into();
+                fixture.edit_identity().blocks = 2;
+                fixture.edit_identity().ops = 2;
+                fixture.edit_joined().direct_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_local().accesses = vec![global(0x9000)];
+                fixture.edit_joined().calls = vec![
                     edge(0x3010, 0x2000, vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: 0xa000 } },
                         CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x107 } }]),
-                    edge(0x3020, 0x4000, vec![])], ..Default::default() },
-            FunctionSummary { entry: pc(0x4000), name: "Input".into(), blocks: 1, ops: 2,
-                direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
-                accesses: vec![global(0x04000130), Access { cell: true, offset: 12, write: true, ..global(0x9200) }],
-                ..Default::default() },
-            FunctionSummary { entry: pc(0x5000), name: "Root".into(), blocks: 2, ops: 2,
-                transitive_globals: ir_index::GlobalFootprint::unknown(),
-                calls: vec![edge(0x5010, 0x3000, vec![]), edge(0x5020, 0x2000, vec![])], ..Default::default() },
-            FunctionSummary { entry: pc(0x6000), name: "Array".into(), blocks: 1, ops: 4,
-                direct_globals: ir_index::GlobalFootprint::unknown(), transitive_globals: ir_index::GlobalFootprint::unknown(),
-                accesses: [(0, None), (40, None), (8, Some((1, 4))), (128, None)].into_iter().enumerate().map(|(i,(offset,bounds))|
+                    edge(0x3020, 0x4000, vec![])];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = pc(0x4000);
+                fixture.edit_identity().name = "Input".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 2;
+                fixture.edit_joined().direct_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_local().accesses = vec![global(0x04000130), Access { cell: true, offset: 12, write: true, ..global(0x9200) }];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = pc(0x5000);
+                fixture.edit_identity().name = "Root".into();
+                fixture.edit_identity().blocks = 2;
+                fixture.edit_identity().ops = 2;
+                fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_joined().calls = vec![edge(0x5010, 0x3000, vec![]), edge(0x5020, 0x2000, vec![])];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = pc(0x6000);
+                fixture.edit_identity().name = "Array".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 4;
+                fixture.edit_joined().direct_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_local().accesses = [(0, None), (40, None), (8, Some((1, 4))), (128, None)].into_iter().enumerate().map(|(i,(offset,bounds))|
                     Access { offset, stride: if i == 2 { 8 } else { 88 }, bounds, write: true, field_offset: (i == 3).then_some(40),
-                        site: Some((0, i as u32)), ..global(0xb000) }).collect(),
-                field_deps: (0..4).map(|i| ir_index::FieldDep { read: None, write: ir_index::FieldRef::Global(i),
-                    effect: ir_index::Mutation::Zero, amount: 0 }).collect(), ..Default::default() },
+                        site: Some((0, i as u32)), ..global(0xb000) }).collect();
+                fixture.edit_local().field_deps = (0..4).map(|i| ir_index::FieldDep { read: None, write: ir_index::FieldRef::Global(i),
+                    effect: ir_index::Mutation::Zero, amount: 0 }).collect();
+                fixture
+            },
         ],
         objects: vec![ObjectName { base: 0x9000, size: 2, name: "State".into(), ..Default::default() }],
         ..Default::default()

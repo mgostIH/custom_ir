@@ -51,19 +51,19 @@ impl Selection<'_> {
         for entry in &entries {
             let f = by_entry[entry];
             for &reg in abi.args {
-                if !f.inputs.contains(&reg.0) { continue; }
+                if !f.local().inputs.contains(&reg.0) { continue; }
                 // Caller observations are hints for editing, not constraints
                 // imposed on a proof. Keep the widest witnessed argument.
-                let width = f.caller_ranges.as_ref()
+                let width = f.joined().caller_ranges.as_ref()
                     .and_then(|ranges| ranges.registers.iter().find(|r| r.register == reg.0))
                     .map_or(abi.pointer_width.bits(), |r| (64 - r.unsigned.1.leading_zeros() as u16).max(1));
                 let bits = inputs.entry(reg).or_insert(width);
                 *bits = (*bits).max(width);
             }
-            for call in &f.calls {
+            for call in &f.joined().calls {
                 if call.kind == EdgeKind::DirectExternal || call.kind == EdgeKind::Direct
-                    && by_entry.get(&call.target).is_none_or(|body| body.failure.is_some() || body.declared_here
-                        || body.local_unresolved || body.unmodeled_here || body.effects.unknown_call)
+                    && by_entry.get(&call.target).is_none_or(|body| body.failure().is_some() || body.joined().declared_here
+                        || body.machine().local_unresolved || body.local().unmodeled_here || body.machine().effects.unknown_call)
                 {
                     helpers.insert(call.target);
                 }
@@ -79,7 +79,7 @@ impl Selection<'_> {
         let mut modes = BTreeSet::new();
         if !self.entry {
             for caller in &index.functions {
-                if !entries.iter().all(|pc| caller.calls.iter().any(|e| e.target == *pc)) { continue; }
+                if !entries.iter().all(|pc| caller.joined().calls.iter().any(|e| e.target == *pc)) { continue; }
                 for (place, width, write) in accesses(caller, abi) {
                     if !write && fields.get(&(place, width)).is_some_and(|f| f[1]) {
                         modes.insert((place, width));
@@ -135,8 +135,8 @@ impl Selection<'_> {
     }
 }
 
-fn require_body(row: Option<&ir_index::FunctionSummary>) -> Result<(), &'static str> {
-    if row.is_none_or(|f| f.failure.is_some() || f.blocks == 0 || f.declared_here) {
+fn require_body(row: Option<&ir_index::PublishedSummary>) -> Result<(), &'static str> {
+    if row.is_none_or(|f| f.failure().is_some() || f.blocks == 0 || f.joined().declared_here) {
         return Err("selector requires an indexed function body");
     }
     Ok(())
@@ -144,20 +144,20 @@ fn require_body(row: Option<&ir_index::FunctionSummary>) -> Result<(), &'static 
 
 // The caller may pass a different object or stack pointer to the callee.
 // Only absolute, fully described writes can be ruled out by byte address.
-fn may_write_state(f: &ir_index::FunctionSummary, states: &[Cell]) -> bool {
-    if f.effects.unknown_write || f.effects.device_write || f.param_fields_truncated || f.delegation_truncated
-        || f.param_fields.iter().any(|a| a.write)
-        || [f.unlisted.entry, f.unlisted.frame, f.unlisted.other].iter().any(|pair| pair[1] != 0)
+fn may_write_state(f: &ir_index::PublishedSummary, states: &[Cell]) -> bool {
+    if f.machine().effects.unknown_write || f.machine().effects.device_write || f.local().param_fields_truncated || f.delegation_truncated()
+        || f.local().param_fields.iter().any(|a| a.write)
+        || [f.local().unlisted.entry, f.local().unlisted.frame, f.local().unlisted.other].iter().any(|pair| pair[1] != 0)
     {
         return true;
     }
     for &cell in states {
         let Some(end) = cell.address.checked_add(u64::from(cell.width / 8)) else { return true };
-        if f.direct_globals.may_write(cell.address..end) || f.transitive_globals.may_write(cell.address..end) {
+        if f.joined().direct_globals.may_write(cell.address..end) || f.joined().transitive_globals.may_write(cell.address..end) {
             return true;
         }
     }
-    f.accesses.iter().chain(f.delegated_accesses.iter().map(|a| &a.access)).filter(|a| a.write).any(|a| {
+    f.local().accesses.iter().chain(f.local().delegated_accesses.iter().map(|a| &a.access)).filter(|a| a.write).any(|a| {
         let Some(address) = a.direct_addr() else { return true };
         let store = Cell { address, width: a.width };
         states.iter().any(|&cell| store.overlaps(cell) != Ok(false))
@@ -186,16 +186,16 @@ impl Place {
     }
 }
 
-fn accesses(f: &ir_index::FunctionSummary, abi: &'static arch_common::Abi<'static>)
+fn accesses(f: &ir_index::PublishedSummary, abi: &'static arch_common::Abi<'static>)
     -> impl Iterator<Item = (Place, u16, bool)>
 {
-    let relative = f.param_fields.iter().filter_map(move |a| {
+    let relative = f.local().param_fields.iter().filter_map(move |a| {
         let reg = RegId(a.register);
         if !abi.args.contains(&reg) { return None; }
         // ParamField.offset already includes the outer displacement.
         Some((Place::Relative(reg, a.offset), a.width, a.write))
     });
-    let absolute = f.accesses.iter().filter_map(|a| {
+    let absolute = f.local().accesses.iter().filter_map(|a| {
         if a.places > 1 { return None; }
         Some((Place::Absolute(a.direct_addr()?), a.width, a.write))
     });
@@ -237,22 +237,23 @@ pub(super) fn run<'a>(args: impl Iterator<Item = &'a OsString>, out: &mut impl W
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ir_index::{FunctionSummary, GlobalSpan, ParamField};
+    use ir_index::{PublishedSummary, GlobalSpan, ParamField};
 
     #[test]
     fn uses_normalized_parameter_and_physical_absolute_coordinates() {
         let abi = wire::Abi::O32;
         let reg = abi.frame().args[0];
-        let f = FunctionSummary {
-            param_fields: vec![ParamField {
+        let f = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_local().param_fields = vec![ParamField {
                 register: reg.0, site: (0, 0), offset: 8, width: 16, write: true,
                 arithmetic: ir_analysis::stride::AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 4 },
                 source: None, type_hint: None, guarded: false, guards: vec![],
-            }],
-            accesses: vec![ir_index::Access { base: 0x7fff_fffc, offset: 4, width: 32, address_bits: 64,
+            }];
+            fixture.edit_local().accesses = vec![ir_index::Access { base: 0x7fff_fffc, offset: 4, width: 32, address_bits: 64,
                 arithmetic: ir_analysis::stride::AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 4 },
-                ..Default::default() }],
-            ..Default::default()
+                ..Default::default() }];
+            fixture
         };
         let places = accesses(&f, abi.frame()).collect::<Vec<_>>();
         assert_eq!(places, [(Place::Relative(reg, 8), 16, true), (Place::Absolute(0xffff_ffff_8000_0004), 32, false)]);
@@ -263,21 +264,20 @@ mod tests {
 
     #[test]
     fn failed_and_bodyless_handlers_are_not_admitted() {
-        let mut row = FunctionSummary::default();
+        let mut row = PublishedSummary::fixture();
         assert!(require_body(Some(&row)).is_err());
-        row.blocks = 1;
-        row.failure = Some("unavailable".into());
-        assert!(require_body(Some(&row)).is_err());
-        row.failure = None;
+        row.edit_identity().blocks = 1;
         assert!(require_body(Some(&row)).is_ok());
+        row.fixture_failure("unavailable".into());
+        assert!(require_body(Some(&row)).is_err());
     }
 
     #[test]
     fn open_callee_writing_secondary_state_is_not_a_disjoint_suggestion() {
         let states = [Cell { address: 16, width: 32 }, Cell { address: 24, width: 16 }];
-        let mut callee = FunctionSummary::default();
-        callee.effects.unknown_call = true;
-        callee.direct_globals.writes.push(GlobalSpan::ExactRange { start: 25, end: 27 });
+        let mut callee = PublishedSummary::fixture();
+        callee.edit_machine().effects.unknown_call = true;
+        callee.edit_joined().direct_globals.writes.push(GlobalSpan::ExactRange { start: 25, end: 27 });
         assert!(!may_write_state(&callee, &states[..1]));
         assert!(may_write_state(&callee, &states));
     }

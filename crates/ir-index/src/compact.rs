@@ -57,8 +57,10 @@ pub(super) mod footprint {
         use GlobalSpan::ExactRange;
         for reads in [vec![ExactRange { start: 5, end: 7 }, ExactRange { start: 2, end: 3 }],
             vec![ExactRange { start: 4, end: 3 }]] {
-            let row = crate::FunctionSummary {
-                direct_globals: GlobalFootprint { reads, ..Default::default() }, ..Default::default()
+            let row = {
+                let mut fixture = crate::PublishedSummary::fixture();
+                fixture.edit_joined().direct_globals = GlobalFootprint { reads, ..Default::default() };
+                fixture
             };
             assert!(serde_json::to_vec(&row).is_err());
         }
@@ -379,11 +381,6 @@ pub(super) mod diagnostics {
         matches!(line.split_ascii_whitespace().next(), Some("return-site-encoding" | "value-flow-open" | "stack-reject" | "factory-reject"))
     }
 
-    pub(crate) fn post_join(line: &str) -> bool {
-        matches!(line.split_ascii_whitespace().next(), Some("stack-reject" | "factory-reject" | "value-flow-open"
-            | "value-flow" | "bounded-stack-access" | "pe-vtable-receiver-forward:"))
-    }
-
     pub(crate) fn rejection(line: &str) -> Option<Rejection<&str>> {
         let (kind, detail) = line.split_once(' ')?;
         let (site, rest) = detail.split_at(detail.find(' ').unwrap_or(detail.len()));
@@ -396,10 +393,10 @@ pub(super) mod diagnostics {
         })
     }
 
-    pub(crate) fn serialize<S: Serializer>(notes: &[String], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(notes.iter().map(|n| {
+    pub(crate) fn encode<'a, S: Serializer>(notes: impl Iterator<Item = &'a str>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(notes.map(|n| {
             if let Some(i) = NOTES.iter().position(|&text| text == n) { Note::Known(i as u8) }
-            else { rejection(n).map_or(Note::Text(n.as_str()), Note::Rejected) }
+            else { rejection(n).map_or(Note::Text(n), Note::Rejected) }
         }))
     }
 

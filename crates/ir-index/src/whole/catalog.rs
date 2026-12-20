@@ -45,8 +45,29 @@ pub(super) struct LocatedEdge {
     pub(super) wire: CallEdge,
 }
 
-pub(super) struct CatalogEntry {
-    pub(super) wire: FunctionSummary,
+/// Facts available before an analysis attempt. Authority is a property of
+/// the freshly discovered graph, not a mutable property of an analyzed row.
+pub(super) struct Discovered {
+    pub(super) identity: summary::FunctionIdentity,
+    pub(super) machine: summary::RetainedMachineEvidence,
+    pub(super) notes: summary::ComponentNotes,
+    pub(super) redirects: Vec<(Pc, Pc, Pc)>,
+    pub(super) failure: Option<String>,
+    pub(super) authority: ReadAuthority,
+    pub(super) ready: Option<Arc<ComponentSummary>>,
+}
+
+impl Discovered {
+    pub(super) fn fail(&mut self, error: String, boundary: bool) -> ComponentSummary {
+        summary::fail_component(std::mem::take(&mut self.identity), self.authority.after_failure(boundary),
+            std::mem::take(&mut self.machine), std::mem::take(&mut self.notes), error)
+    }
+}
+
+pub(super) type JoinedEntry = CatalogEntry<PublishedSummary>;
+
+pub(super) struct CatalogEntry<P = Discovered> {
+    pub(super) analysis: P,
     pub(super) size: Footprint,
     pub(super) canonical: Option<cache::Stored>,
     pub(super) direct: Vec<(BlockId, Address)>,
@@ -89,7 +110,11 @@ pub(super) struct CatalogEntry {
 impl CatalogEntry {
     pub(super) fn new(entry: Address, name: String) -> Self {
         Self {
-            wire: FunctionSummary { entry: entry.into(), name, unknown_callers: true, ..Default::default() },
+            analysis: Discovered {
+                identity: summary::FunctionIdentity { entry: entry.into(), name, ..Default::default() },
+                machine: summary::RetainedMachineEvidence::default(), notes: summary::ComponentNotes::default(),
+                redirects: Vec::new(), failure: None, authority: ReadAuthority::Numeric, ready: None,
+            },
             size: Footprint::default(),
             canonical: None,
             direct: Vec::new(),
@@ -118,63 +143,26 @@ impl CatalogEntry {
         }
     }
 
-    pub(super) fn set_flow(&mut self, result: Result<ir_analysis::codeptr::flow::Body, FlowRejection>) {
-        self.flow = match result {
-            Ok(body) => Some(body),
-            Err(reason) => { self.flow_rejection = reason; None }
-        };
-    }
-
-    pub(super) fn verify_flow_exits(&mut self) {
-        let Some(body) = &mut self.flow else { return };
-        let verified = |block: &ir_analysis::codeptr::flow::Block| block.machine_exit
-            .is_none_or(|pc| self.wire.machine_return_sites.contains(&pc.into()));
-        body.exits.retain(|&id| {
-            let block = &mut body.blocks[id.0 as usize];
-            if verified(block) { return true; }
-            // A sourced jump that is not a return still transfers control.
-            block.unresolved_tail = block.callee.is_none();
-            false
+    pub(super) fn into_join(self) -> JoinedEntry {
+        let Self { mut analysis,
+            size, canonical, direct, computed, guarded, edges, diagnostics, times, scc_members, materialized_nodes,
+            trampoline, code, flow, flow_rejection, returning_saved, code_discovery, bounded_returns, dead,
+            missing_register_paths, data_literals, static_only_reads, folded_writes, forwarded_tails,
+            admitted_windows, content,
+        } = self;
+        let component = analysis.ready.take().unwrap_or_else(|| {
+            let error = analysis.failure.take().expect("discovery failed or component analyzed");
+            Arc::new(analysis.fail(error, true))
         });
-        body.results.retain(|&(id, ..)| verified(&body.blocks[id.0 as usize]));
+        CatalogEntry { analysis: PublishedSummary::begin_join(component),
+            size, canonical, direct, computed, guarded, edges, diagnostics, times, scc_members, materialized_nodes,
+            trampoline, code, flow, flow_rejection, returning_saved, code_discovery, bounded_returns, dead,
+            missing_register_paths, data_literals, static_only_reads, folded_writes, forwarded_tails,
+            admitted_windows, content,
+        }
     }
 
-    pub(super) fn failed(&mut self, why: String) {
-        self.wire.failure = Some(why);
-        self.returning_saved = 0;
-        // A failed function certifies no register value and describes no body.
-        self.wire.returns.clear();
-        self.wire.return_range = None;
-        self.wire.call_observations.clear();
-        self.wire.field_deps.clear();
-        self.wire.field_deps_truncated = false;
-        self.wire.field_payload_incomplete = false;
-        self.wire.direct_inputs.clear();
-        self.wire.direct_inputs_incomplete = false;
-        self.wire.returns_mode = None;
-        self.wire.return_origins.clear();
-        self.wire.return_remainders.clear();
-        self.wire.remainder_uses.clear();
-        self.wire.out_writes.clear();
-        self.wire.data_refs.clear();
-        self.wire.data_refs_truncated = false;
-        self.wire.call_args_truncated = false;
-        self.wire.call_facts = Default::default();
-        self.wire.delegated_accesses.clear();
-        self.wire.param_fields.clear();
-        self.wire.method_slots.clear();
-        (self.wire.param_fields_truncated, self.wire.method_slots_truncated) = (false, false);
-        for edge in &mut self.edges { edge.wire.args.clear(); }
-        self.wire.unlisted = crate::RelativePlaces::default();
-        self.wire.effects_mode = None;
-        (self.wire.unmodeled, self.wire.unmodeled_here) = (false, false);
-        self.wire.local_unresolved = true;
-        self.wire.effects.unknown_call = true;
-        self.wire.effects.host_observer = true;
-        self.wire.effects.arch_host_observer = false;
-        self.wire.effects.unknown_read = true;
-        self.wire.effects.unknown_write = true;
-    }
+    fn failed(&mut self, why: String) { self.analysis.failure = Some(why); }
 
     fn catalog(&mut self, entry: Address, found: &Discovery, limit: usize, abi: &Abi<'_>) {
         self.diagnostics.extend(found.diagnostics.iter().filter(|d| d.function == entry).cloned());
@@ -184,20 +172,20 @@ impl CatalogEntry {
             return;
         };
         self.size = Footprint::of(f);
-        self.wire.blocks = self.size.blocks;
-        self.wire.ops = self.size.ops;
+        self.analysis.identity.blocks = self.size.blocks;
+        self.analysis.identity.ops = self.size.ops;
         if f.blocks.len() > limit {
             self.failed("canonical function exceeds block limit".into());
             // Keep the already discovered call witnesses, but never publish liveness or types.
         }
-        if self.wire.failure.is_none() {
+        if self.analysis.failure.is_none() {
             let start = Instant::now();
             self.trampoline = ir_analysis::codeptr::Trampoline::recognize(f, abi);
             self.code_discovery = codeptr::Discovered::new(entry, found, f);
             self.times.abstract_analysis += start.elapsed();
         }
         self.direct.extend(direct_calls(f));
-        self.wire.local_unresolved |= f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none());
+        self.analysis.machine.local_unresolved |= f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none());
         for edge in found.edges().iter().filter(|e| e.function == entry) {
             let block = edge.analysis_site.and_then(|site| match site {
                 Site::Term(block) => Some(block),
@@ -235,10 +223,45 @@ impl CatalogEntry {
             .filter(|e| e.wire.kind == EdgeKind::Direct).filter_map(|e| e.site).collect();
         for &(block, target) in &self.direct {
             if !witnessed.contains(&block) {
-                self.wire.diagnostics.push(format!("direct call to {} lacks source provenance", address(target)));
-                self.wire.local_unresolved = true;
+                self.analysis.notes.0.push(format!("direct call to {} lacks source provenance", address(target)));
+                self.analysis.machine.local_unresolved = true;
             }
         }
+    }
+}
+
+impl<P> CatalogEntry<P> {
+
+    pub(super) fn set_flow(&mut self, result: Result<ir_analysis::codeptr::flow::Body, FlowRejection>) {
+        self.flow = match result {
+            Ok(body) => Some(body),
+            Err(reason) => { self.flow_rejection = reason; None }
+        };
+    }
+}
+impl JoinedEntry {
+    #[cfg(test)]
+    pub(super) fn fixture(entry: Address, name: String) -> Self {
+        let mut item = CatalogEntry::new(entry, name.clone());
+        let mut analysis = summary::Analysis::default();
+        analysis.identity = summary::FunctionIdentity { entry: entry.into(), name, ..Default::default() };
+        item.analysis.ready = Some(Arc::new(ComponentSummary::success(analysis, ReadAuthority::Numeric).expect("test row")));
+        item.into_join()
+    }
+
+
+    pub(super) fn verify_flow_exits(&mut self) {
+        let Some(body) = &mut self.flow else { return };
+        let verified = |block: &ir_analysis::codeptr::flow::Block| block.machine_exit
+            .is_none_or(|pc| self.analysis.local().machine_return_sites.contains(&pc.into()));
+        body.exits.retain(|&id| {
+            let block = &mut body.blocks[id.0 as usize];
+            if verified(block) { return true; }
+            // A sourced jump that is not a return still transfers control.
+            block.unresolved_tail = block.callee.is_none();
+            false
+        });
+        body.results.retain(|&(id, ..)| verified(&body.blocks[id.0 as usize]));
     }
 }
 
@@ -282,15 +305,15 @@ fn catalog_entry(
         item.catalog(entry, found, limits.max_blocks_per_function, guarded.abi);
         item.static_only_reads = found.static_only_reads;
         if let Some(writes) = found.folded_writes.remove(&entry) { item.folded_writes = writes; }
-        if item.wire.failure.is_none() {
+        if item.analysis.failure.is_none() {
             item.admitted_windows = found.take_admitted_windows(entry);
-            let redirects = &mut item.wire.call_facts.redirects;
+            let redirects = &mut item.analysis.redirects;
             redirects.extend(found.take_redirected_calls(entry).into_iter().map(|call|
                 (call.source.into(), call.linked_target.into(), call.original_target.into())));
             redirects.sort_unstable();
             redirects.dedup();
         }
-        if item.wire.failure.is_none() && let Some(f) = found.functions.get(&entry) {
+        if item.analysis.failure.is_none() && let Some(f) = found.functions.get(&entry) {
             if guarded.image.is_some() {
                 item.data_literals = crate::numeric::data_literals(f,guarded.abi);
             }
@@ -563,7 +586,7 @@ fn catalog_loop(
                 let mut facts = codeptr::ParameterSeeds::default();
                 for (&a, item) in &mut catalog {
                     if cancelled.load(Ordering::Relaxed) { return Default::default(); }
-                    if item.wire.failure.is_some() || (item.direct.is_empty() && !item.wire.local_unresolved) { continue; }
+                    if item.analysis.failure.is_some() || (item.direct.is_empty() && !item.analysis.machine.local_unresolved) { continue; }
                     let start = Instant::now();
                     let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
                         .or_else(|| load(a).ok()?.functions.remove(&a));
@@ -635,12 +658,12 @@ fn catalog_loop(
         }
         item.times.lift += (elapsed + start.elapsed()).saturating_sub(item.times.abstract_analysis);
         if let Some(witness) = seeds.remove(&entry) {
-            if item.wire.failure.is_some() {
+            if item.analysis.failure.is_some() {
                 rejected_seeds.insert(entry);
             } else {
                 seeded += 1;
             }
-            item.wire.diagnostics.push(format!(
+            item.analysis.notes.0.push(format!(
                 "parameter-table candidate: caller {}, consumer {}, base {:#x}, immutable word {:#x}",
                 address(witness.caller), address(witness.consumer), witness.base, witness.word,
             ));
@@ -669,7 +692,7 @@ fn catalog_loop(
         // This depends on the admitted callees, so do it after discovery
         // and before both the diagnostic inventory and SCC replay checks.
         for (&entry,item) in &mut catalog {
-            if item.wire.failure.is_some() || item.direct.is_empty() || item.static_only_reads
+            if item.analysis.failure.is_some() || item.direct.is_empty() || item.static_only_reads
                 || !item.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ResidualIndirect) { continue; }
             let start = Instant::now();
             let body = item.canonical.as_ref().and_then(|stored| cache.body(stored))
@@ -703,18 +726,18 @@ fn catalog_loop(
             // A cap on admitting a named callee does not hide the local outgoing edge.
             let known_external = d.kind == DiagnosticKind::FunctionLimit
                 && d.target.is_some_and(|target| item.direct.iter().any(|&(_, a)| a == target));
-            item.wire.local_unresolved |= !known_external && !informative(&d.kind);
+            item.analysis.machine.local_unresolved |= !known_external && !informative(&d.kind);
             item.missing_register_paths |= !known_external && matches!(d.kind,
                 DiagnosticKind::Unavailable | DiagnosticKind::DecodeFailed(_) | DiagnosticKind::InvalidLift(_)
                 | DiagnosticKind::UnsupportedInstruction | DiagnosticKind::InvalidTarget
                 | DiagnosticKind::FunctionLimit | DiagnosticKind::BlockLimit);
             if d.kind == DiagnosticKind::IndirectAnalysisLimit {
-                item.wire.indirect_analysis_limits.push(d.source.into());
+                item.analysis.machine.indirect_analysis_limits.push(d.source.into());
             }
-            item.wire.diagnostics.push(diagnostic_message(d));
+            item.analysis.notes.0.push(diagnostic_message(d));
         }
-        item.wire.indirect_analysis_limits.sort_unstable();
-        item.wire.indirect_analysis_limits.dedup();
+        item.analysis.machine.indirect_analysis_limits.sort_unstable();
+        item.analysis.machine.indirect_analysis_limits.dedup();
     }
     (catalog, rejected_seeds, seeded)
 }

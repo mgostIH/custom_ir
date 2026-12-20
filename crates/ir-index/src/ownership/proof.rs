@@ -11,28 +11,28 @@ fn seal(value: impl Serialize) -> [u8;32] {
     sha.finish()
 }
 
-impl FunctionSummary {
+impl PublishedSummary {
     // Tail witnesses are facts of their owner, independent of where the
     // reader's RTTI came from (or whether the consumer is a callback).
     pub(crate) fn record_returning_tails(&mut self, body: &ir_analysis::codeptr::flow::Body) {
-        self.returning_tails.extend(body.direct_tails.iter().filter_map(|&id| {
+        self.joined_mut().returning_tails.extend(body.direct_tails.iter().filter_map(|&id| {
             let b = &body.blocks[id.0 as usize];
             Some((id.0,b.call_source?.into(),b.callee?.into()))
         }));
     }
 
     fn bound_call(&self, block: u32, source: Pc, target: Pc, tail: bool) -> bool {
-        self.failure.is_none() && block < self.blocks && source.0 == self.entry.0 && if tail {
-            self.returning_tails.contains(&(block, source, target))
+        self.failure().is_none() && block < self.blocks && source.0 == self.entry.0 && if tail {
+            self.joined().returning_tails.contains(&(block, source, target))
         } else { self.has_call(block, target, Some(source)) }
     }
 
     pub(crate) fn proof_dependencies(&self, mut add: impl FnMut(Pc)) {
-        if let Some(p) = &self.installed_return {
+        if let Some(p) = &self.joined().installed_return {
             for a in &p.origin.chain { add(a.owner); }
             for w in &p.stamps { add(w.writer); }
         }
-        for site in self.indirect_sites.iter().flatten() {
+        for site in self.joined().indirect_sites.iter().flatten() {
             if let Some(load) = &site.evidence.installed {
                 if site.evidence.linked_exports.is_empty() {
                     add(load.binding);
@@ -43,34 +43,34 @@ impl FunctionSummary {
                 }
             }
         }
-        for check in &self.callback_checks { check.dependencies(&mut add); }
-        if let Some(proof) = &self.confined_return { for stamp in &proof.stamps { add(stamp.writer); } }
+        for check in &self.joined().callback_checks { check.dependencies(&mut add); }
+        if let Some(proof) = &self.joined().confined_return { for stamp in &proof.stamps { add(stamp.writer); } }
     }
 
     pub(crate) fn validate_proof_inventory(&self, header: &Header) -> Result<(),String> {
-        if !self.callback_bindings.is_empty() || !self.callback_actuals.is_empty() {
+        if !self.joined().callback_bindings.is_empty() || !self.joined().callback_actuals.is_empty() {
             let (_,abi) = crate::query::register_model(header).ok_or("missing callback ABI")?;
             // Geometry sorts by owner and write first. One instruction
             // cannot have different sources in different invocations.
-            if !self.callback_bindings.is_sorted_by(|a,b| a < b && !matches!((a,b),
+            if !self.joined().callback_bindings.is_sorted_by(|a,b| a < b && !matches!((a,b),
                 (Binding::CopyGeometry { write:x,.. }, Binding::CopyGeometry { write:y,.. }) if x == y))
-                || self.callback_bindings.iter().any(|b| !b.valid(self,abi))
-                || self.callback_actuals.iter().any(|a| !abi.args.iter().any(|r| r.0 == a.formal)
+                || self.joined().callback_bindings.iter().any(|b| !b.valid(self,abi))
+                || self.joined().callback_actuals.iter().any(|a| !abi.args.iter().any(|r| r.0 == a.formal)
                     || matches!(a.payload, Payload::Formal(reg) if !abi.args.iter().any(|r| r.0 == reg))) {
                 return Err("invalid callback binding".into());
             }
         }
         let key = |a: &Actual| (a.caller,a.block,a.source,a.callee,a.tail,a.formal);
-        if !self.callback_actuals.is_sorted_by(|a,b| key(a) < key(b) && a < b) || self.callback_actuals.iter().any(|arg|
+        if !self.joined().callback_actuals.is_sorted_by(|a,b| key(a) < key(b) && a < b) || self.joined().callback_actuals.iter().any(|arg|
             arg.caller != self.entry || !self.bound_call(arg.block,arg.source,arg.callee,arg.tail)) {
             return Err("unbound callback argument".into());
         }
         Ok(())
     }
 
-    pub(crate) fn validate_proofs<'a>(&self, header: &Header, lookup: &impl Fn(Pc) -> Option<&'a FunctionSummary>) -> Result<(), String> {
-        let mut callbacks = self.callback_checks.iter();
-        for site in self.indirect_sites.iter().flatten() {
+    pub(crate) fn validate_proofs<'a>(&self, header: &Header, lookup: &impl Fn(Pc) -> Option<&'a PublishedSummary>) -> Result<(), String> {
+        let mut callbacks = self.joined().callback_checks.iter();
+        for site in self.joined().indirect_sites.iter().flatten() {
             if site.observed_callback() && !callbacks.next().is_some_and(|c| c.matches(header, self, site, lookup)) {
                 return Err(format!("missing callback derivation in {}", self.entry));
             }
@@ -122,18 +122,18 @@ impl CallbackCheck {
         Self { basis, block:site.block, source:site.source, coverage: WriterCoverage::OpaqueOrExternal, digest, actuals }
     }
 
-    fn matches<'a>(&self, header: &Header, owner: &FunctionSummary, site: &IndirectRecord,
-        lookup: &impl Fn(Pc) -> Option<&'a FunctionSummary>) -> bool {
+    fn matches<'a>(&self, header: &Header, owner: &PublishedSummary, site: &IndirectRecord,
+        lookup: &impl Fn(Pc) -> Option<&'a PublishedSummary>) -> bool {
         let Some((_, abi)) = crate::query::register_model(header) else { return false };
         let param = |r| abi.args.iter().any(|reg| reg.0 == r);
         if self.digest != Self::seal(owner.entry, site, &self.basis, &self.actuals) || self.actuals.len() > 128
             || self.coverage != WriterCoverage::OpaqueOrExternal
             || self.block != site.block || self.source != site.source
             || site.kind != crate::SiteKind::TrampolineCall && site.block.is_some_and(|block|
-                owner.call_facts.direct.binary_search_by_key(&block, |c| c.0).is_ok())
+                owner.call_facts().direct.binary_search_by_key(&block, |c| c.0).is_ok())
             || site.completeness != crate::Completeness::Corroborated || !(1..=16).contains(&site.targets.len())
             || self.actuals.iter().any(|a| !param(a.formal) || lookup(a.caller).is_none_or(|r|
-                !r.bound_call(a.block, a.source, a.callee, a.tail) || r.callback_actuals.binary_search(a).is_err())
+                !r.bound_call(a.block, a.source, a.callee, a.tail) || r.joined().callback_actuals.binary_search(a).is_err())
                 || matches!(a.payload, Payload::Formal(r) if !param(r))) { return false; }
         let decode = |raw| abi.code_pointer.decode(raw).map(Pc::from);
         match self.basis {

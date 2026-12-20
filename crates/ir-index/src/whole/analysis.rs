@@ -24,6 +24,7 @@ impl Members {
 /// members' own), and what they give the component.
 pub(super) struct Attempt<'e> {
     pub(super) catalog: Members,
+    pub(super) rows: BTreeMap<Address, summary::Analysis>,
     pub(super) imports: effects::ImportedEffects,
     pub(super) exports: BTreeMap<Address, Scheme>,
     pub(super) effect_exports: effects::ImportedEffects,
@@ -42,7 +43,7 @@ pub(super) struct Attempt<'e> {
 impl<'e> Attempt<'e> {
     pub(super) fn new(catalog: Members, imports: effects::ImportedEffects, evaluations: ir_analysis::codeptr::Evaluations<'e>) -> Self {
         Self {
-            catalog, imports, evaluations, exports: BTreeMap::new(), effect_exports: BTreeMap::new(), footprint_exports: Vec::new(),
+            catalog, rows: BTreeMap::new(), imports, evaluations, exports: BTreeMap::new(), effect_exports: BTreeMap::new(), footprint_exports: Vec::new(),
             profile: RunProfile::default(), shared: Times::default(), specialization: specialization::Counts::default(),
             scc_uses: BTreeMap::new(), passed: Vec::new(), audited: Vec::new(), scc_nodes: 0, scc_lookups: 0,
         }
@@ -61,6 +62,7 @@ impl<'e> Attempt<'e> {
     pub(super) fn absorb(&mut self, other: Self) {
         self.catalog.0.extend(other.catalog.0);
         self.catalog.0.sort_unstable_by_key(|(id, _)| *id);
+        self.rows.extend(other.rows);
         self.exports.extend(other.exports);
         self.effect_exports.extend(other.effect_exports);
         self.footprint_exports.extend(other.footprint_exports);
@@ -136,11 +138,11 @@ pub(super) fn reload_uncached(
     let Some(f) = found.functions.remove(&entry) else {
         for d in found.diagnostics.into_iter().filter(|d| d.function == entry && d.kind != DiagnosticKind::MxcsrControlGuard) {
             if d.kind == DiagnosticKind::IndirectAnalysisLimit {
-                item.wire.indirect_analysis_limits.push(d.source.into());
-                item.wire.indirect_analysis_limits.sort_unstable();
-                item.wire.indirect_analysis_limits.dedup();
+                item.analysis.machine.indirect_analysis_limits.push(d.source.into());
+                item.analysis.machine.indirect_analysis_limits.sort_unstable();
+                item.analysis.machine.indirect_analysis_limits.dedup();
             }
-            item.wire.diagnostics.push(diagnostic_message(d));
+            item.analysis.notes.0.push(diagnostic_message(d));
         }
         return Err(format!("missing reloaded body at {}", address(entry)));
     };
@@ -204,7 +206,7 @@ impl Context<'_, '_, '_, '_> {
         let is_declared = |entry| declared.is_some_and(|bodies| bodies.contains_key(&entry));
         let code_value = |value| abi.code_pointer.decode(value).is_some_and(known_entry);
         let Attempt {
-            catalog, imports, exports, effect_exports, footprint_exports, profile, shared, specialization,
+            catalog, rows, imports, exports, effect_exports, footprint_exports, profile, shared, specialization,
             scc_uses, passed, audited, scc_nodes, scc_lookups, evaluations,
         } = st;
         let code_facts = ir_analysis::extract::CodeFacts {
@@ -267,9 +269,9 @@ impl Context<'_, '_, '_, '_> {
             let start = Instant::now();
             let transfers = effects::Transfers {
                 private_stack_values,
-                incomplete: members.iter().filter(|&&i| catalog[i].wire.local_unresolved).map(|&i| addresses[i]).collect(),
+                incomplete: members.iter().filter(|&&i| catalog[i].analysis.machine.local_unresolved).map(|&i| addresses[i]).collect(),
                 register_cfg_complete: members.iter().filter(|&&i| {
-                    catalog[i].wire.local_unresolved && !catalog[i].missing_register_paths
+                    catalog[i].analysis.machine.local_unresolved && !catalog[i].missing_register_paths
                 }).map(|&i| addresses[i]).collect(),
                 dead: members.iter().flat_map(|&i| {
                     let a = addresses[i];
@@ -286,7 +288,7 @@ impl Context<'_, '_, '_, '_> {
             let records = effects::summarize_region_with_variants(fs, &analysis, abi, &*imports, Some(footprint_variants),
                 &transfers, sources, delegation)
                 .and_then(|mut region| {
-                let mut records = record::summarize(fs, sources, &analysis, &region, abi, numeric_safe)?;
+                let mut records = record::summarize(fs, sources, &analysis, &region, abi, |a| catalog[indices[&a]].analysis.authority)?;
                 let effects = &mut region.effects;
                 // Finish every fallible step before writing rows or accumulating caller evidence.
                 if !fs.keys().eq(records.keys()) {
@@ -362,10 +364,10 @@ impl Context<'_, '_, '_, '_> {
                         }
                     }
                     let mut summary = records.remove(&a).expect("checked coverage");
-                    summary.call_facts = std::mem::take(&mut item.wire.call_facts);
-                    summary.call_facts.direct = item.direct.iter().map(|&(b,target)| {
+                    summary.sites.calls.redirects = std::mem::take(&mut item.analysis.redirects);
+                    summary.sites.calls.direct = item.direct.iter().map(|&(b,target)| {
                         let target = Pc::from(target);
-                        (b.0, target, call_sites.get(&(summary.entry,b.0,target)).copied().flatten())
+                        (b.0, target, call_sites.get(&(summary.identity.entry,b.0,target)).copied().flatten())
                     }).collect();
                     // Site facts survive the SCC cache before the whole-image
                     // join supplies targets. Never propagate these into caller joins.
@@ -380,57 +382,37 @@ impl Context<'_, '_, '_, '_> {
                                 let (lo, hi) = value.unsigned()?;
                                 (lo == hi && value.width().bits() <= 64).then_some((reg.0, lo))
                             }).take(crate::MAX_CALL_SITE_ARGS).collect();
-                            if !args.is_empty() { summary.call_facts.computed.push((block.0, args)); }
+                            if !args.is_empty() { summary.sites.calls.computed.push((block.0, args)); }
                         }
                     }
                     if collect_data_refs && !is_declared(a) {
-                        let mut accessed: Vec<_> = summary.accesses.iter()
+                        let mut accessed: Vec<_> = summary.local.accesses.iter()
                             .filter_map(|access| Some((access.direct_addr()?, access.source))).collect();
                         accessed.sort_unstable();
                         let additional = |addr, pc| data_address(addr) && accessed.binary_search(&(addr, pc)).is_err();
-                        (summary.data_refs, summary.data_refs_truncated) = record::data_refs(
+                        (summary.local.data_refs, summary.local.data_refs_truncated) = record::data_refs(
                             &fs[&a], sources.get(&a), ranges, &additional,
                         );
                     }
-                    for d in &mut summary.delegated_accesses {
-                        d.access.source = call_sites.get(&(summary.entry, d.block, d.callee)).copied().flatten();
+                    for d in &mut summary.local.delegated_accesses {
+                        d.access.source = call_sites.get(&(summary.identity.entry, d.block, d.callee)).copied().flatten();
                         let mut owner = d.callee;
                         for (target, block, pc) in &mut d.tail {
                             *pc = call_sites.get(&(owner, *block, *target)).copied().flatten();
                             owner = *target;
                         }
                     }
-                    summary.name = std::mem::take(&mut item.wire.name);
-                    summary.unknown_callers = true; // No closed-world claim for ROM entry targets.
-                    summary.local_unresolved = item.wire.local_unresolved;
-                    summary.call_observations = observations;
-                    if item.wire.opaque_static_calls() {
-                        // Structural edges survive pruning and body replacement. The
-                        // published row must describe the boundary even when the solver
-                        // never reached the call and produced no open-call effect.
-                        summary.effects.unknown_call = true;
-                        summary.effects.unknown_read = true;
-                        summary.effects.unknown_write = true;
-                        summary.effects.host_observer = true;
-                        summary.out_writes.clear();
-                    }
+                    summary.identity.name = std::mem::take(&mut item.analysis.identity.name);
+                    summary.machine.local_unresolved = item.analysis.machine.local_unresolved;
+                    summary.machine.linkage_stub = item.analysis.machine.linkage_stub;
+                    summary.machine.indirect_analysis_limits = std::mem::take(&mut item.analysis.machine.indirect_analysis_limits);
+                    summary.machine.declared |= is_declared(a);
+                    summary.sites.observations = observations;
+                    summary.notes.0.append(&mut item.analysis.notes.0);
                     if numeric_safe {
-                        summary.return_range = crate::ReturnRange::project(&summary, abi);
-                    } else {
-                        summary.returns.clear();
-                        summary.returns_mode = None;
-                        summary.return_origins.clear();
-                        summary.return_remainders.clear();
-                        summary.remainder_uses.clear();
-                        summary.must_write_regs.clear();
-                        summary.preserved.clear();
+                        summary.transfers.return_range = crate::ReturnRange::project(&summary.machine, &summary.local, &summary.transfers, abi);
                     }
-                    summary.diagnostics.append(&mut item.wire.diagnostics);
-                    summary.indirect_analysis_limits.append(&mut item.wire.indirect_analysis_limits);
-                    summary.indirect_analysis_limits.sort_unstable();
-                    summary.indirect_analysis_limits.dedup();
-                    summary.linkage_stub = item.wire.linkage_stub;
-                    item.wire = summary;
+                    rows.insert(a, summary);
                     let preserves_entry_vptr = |block| {
                         let Some(&target) = analysis.calls.get(&(a, block)).and_then(|call| call.target.as_ref()) else { return false };
                         let Some(callee) = effects.get(&target).or_else(|| imports.get(&target).map(Arc::as_ref)) else { return false };
@@ -463,7 +445,7 @@ impl Context<'_, '_, '_, '_> {
                 for a in &wanted {
                     let mut import = effects.remove(a).expect("effect coverage").for_import();
                     // Export loss blocks consumers, not the resident body's own effects.
-                    catalog[indices[a]].wire.unknown_causes = import.unknown_causes;
+                    rows.get_mut(a).expect("member row").local.unknown_causes = import.unknown_causes;
                     // What a caller takes from here it takes from the declared body.
                     import.declared |= is_declared(*a);
                     visible.insert(*a, Arc::new(import));
@@ -549,9 +531,9 @@ impl Context<'_, '_, '_, '_> {
         }
         if result.is_ok() {
             publish_type_diagnostics(&analysis_times, profile, |addr, partial, note| {
-                let row = &mut catalog[indices[&addr]].wire;
-                row.diagnostics.push(if partial { type_budget.as_deref().unwrap_or(note) } else { note }.into());
-                row.partial_types |= partial;
+                let row = rows.get_mut(&addr).expect("member row");
+                row.notes.0.push(if partial { type_budget.as_deref().unwrap_or(note) } else { note }.into());
+                row.local.partial_types |= partial;
             });
             if fallback {
                 exports.extend(attempt_exports);

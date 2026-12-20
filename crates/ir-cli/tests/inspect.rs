@@ -212,8 +212,8 @@ fn x86_inspect_reports_realigned_locals_without_an_unresolved_return() -> Result
     run(&["--elf", path, "--entry", "0x401000", "--index-all", "--index-out", out, "--jobs", "1"])?;
     let index = ir_index::Index::read(fs::read(index)?.as_slice())?;
     let row = index.functions.iter().find(|row| row.entry.1 == entry).ok_or("missing frame row")?;
-    assert_eq!(row.machine_returns, 1, "{row:?}");
-    assert!(!row.local_unresolved && !row.inputs.contains(&5), "{row:?}");
+    assert_eq!(row.local().machine_returns, 1, "{row:?}");
+    assert!(!row.machine().local_unresolved && !row.local().inputs.contains(&5), "{row:?}");
     Ok(())
 }
 
@@ -377,12 +377,12 @@ fn elf_mxcsr_view_is_explicit_in_reports_and_matched_to_snapshots() -> Result<()
         let file = std::io::BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
         let index = ir_index::Index::read(file)?;
         assert_eq!(index.functions.len(), 1);
-        assert!(!index.functions[0].unmodeled_here);
-        assert_eq!(index.functions[0].mxcsr_guard_sites, u32::from(!assume));
-        assert!(index.functions[0].diagnostics.iter().all(|d| !d.contains("MxcsrControlGuard")));
+        assert!(!index.functions[0].local().unmodeled_here);
+        assert_eq!(index.functions[0].local().mxcsr_guard_sites, u32::from(!assume));
+        assert!(index.functions[0].diagnostics().iter().all(|d| !d.contains("MxcsrControlGuard")));
         let stats = String::from_utf8_lossy(&custom_ir(&["query", path, "--stats"])?).into_owned();
         assert!(stats.contains(&format!("unmodeled instructions: 0 functions; MXCSR-control guards: {} sites", usize::from(!assume))), "{stats}");
-        assert_eq!(index.functions[0].effects.trap, !assume);
+        assert_eq!(index.functions[0].machine().effects.trap, !assume);
         let origin = &index.header.contracts[0];
         assert_eq!(origin.contains("assumes default MXCSR controls"), assume, "{origin}");
         origins.push(origin.clone());
@@ -415,7 +415,7 @@ fn mxcsr_guard_does_not_hide_unmodeled_opcodes() -> Result<(), String> {
     let path = path.to_str().ok_or("non-UTF8 index path")?;
     custom_ir(&["elf", image, "--index-all", "--index-out", path])?;
     let snapshot = ir_index::Index::read(fs::read(path).map_err(|e| e.to_string())?.as_slice())?;
-    assert!(snapshot.functions[0].unmodeled_here && snapshot.functions[0].mxcsr_guard_sites == 1);
+    assert!(snapshot.functions[0].local().unmodeled_here && snapshot.functions[0].local().mxcsr_guard_sites == 1);
     let stats = String::from_utf8_lossy(&custom_ir(&["query", path, "--stats"])?).into_owned();
     assert!(stats.contains("unmodeled instructions: 1 functions; MXCSR-control guards: 1 sites"), "{stats}");
     let brief = String::from_utf8_lossy(&run(&["--elf", image, "--format", "brief"])?).into_owned();
@@ -1077,7 +1077,7 @@ fn pseudo_does_not_assume_preservation_for_a_clobbering_declaration() -> Result<
 
 #[test]
 fn root_only_pseudo_does_not_assume_preservation_through_an_incomplete_wrapper() -> Result<(), Box<dyn std::error::Error>> {
-    use ir_index::{Completeness, EdgeKind, FunctionSummary, Index, IndirectRecord, SiteKind, SiteOrigin};
+    use ir_index::{Completeness, EdgeKind, PublishedSummary, Index, IndirectRecord, SiteKind, SiteOrigin};
 
     let dir = TestDir::new();
     let (rom, index_file) = preservation_fixture(&dir)?;
@@ -1086,7 +1086,7 @@ fn root_only_pseudo_does_not_assume_preservation_through_an_incomplete_wrapper()
     let mut snapshot = Index::read(std::io::BufReader::new(fs::File::open(&index_file)?))?;
     let wrapper = snapshot.functions.iter().position(|row| row.name == "wrapper").ok_or("missing wrapper row")?;
     let row = &snapshot.functions[wrapper];
-    let mut edge = row.calls.iter().find(|edge| edge.kind == EdgeKind::Direct && edge.target.1 == u64::from(PRESERVATION_LEAF))
+    let mut edge = row.joined().calls.iter().find(|edge| edge.kind == EdgeKind::Direct && edge.target.1 == u64::from(PRESERVATION_LEAF))
         .ok_or("missing wrapper-to-leaf call")?.clone();
     edge.reads = None;
     edge.args.clear();
@@ -1094,14 +1094,30 @@ fn root_only_pseudo_does_not_assume_preservation_through_an_incomplete_wrapper()
         block: None, source: Some(edge.source), kind: SiteKind::ComputedCall, origin: SiteOrigin::Unclassified,
         completeness: Completeness::Open, location: None, reason: None, targets: vec![], evidence: Default::default(),
     };
-    let bare = FunctionSummary { entry: row.entry, name: row.name.clone(), blocks: row.blocks, ops: row.ops,
-        direct_globals: ir_index::GlobalFootprint::unknown(),
-        transitive_globals: ir_index::GlobalFootprint { reads: vec![ir_index::GlobalSpan::UnknownGlobal],
-            writes: vec![ir_index::GlobalSpan::UnknownGlobal] }, ..Default::default() };
+    let bare = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = row.entry;
+        fixture.edit_identity().name = row.name.clone();
+        fixture.edit_identity().blocks = row.blocks;
+        fixture.edit_identity().ops = row.ops;
+        fixture.edit_joined().direct_globals = ir_index::GlobalFootprint::unknown();
+        fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint { reads: vec![ir_index::GlobalSpan::UnknownGlobal],
+            writes: vec![ir_index::GlobalSpan::UnknownGlobal] };
+        fixture
+    };
     write_clobbering_preservation_declaration(&dir, &rom)?;
     for (case, row) in [
-        ("failed with retained call", Some(FunctionSummary { failure: Some("wrapper analysis failed".into()), calls: vec![edge], ..bare.clone() })),
-        ("open", Some(FunctionSummary { indirect_sites: Some(vec![open]), ..bare })),
+        ("failed with retained call", Some({
+            let mut fixture = bare.clone();
+            fixture.edit_joined().calls = vec![edge];
+            fixture.fixture_failure("wrapper analysis failed".into());
+            fixture
+        })),
+        ("open", Some({
+            let mut fixture = bare;
+            fixture.edit_joined().indirect_sites = Some(vec![open]);
+            fixture
+        })),
         ("missing", None),
     ] {
         if let Some(row) = row {
@@ -1121,7 +1137,7 @@ fn root_only_pseudo_does_not_assume_preservation_through_an_incomplete_wrapper()
 
 #[test]
 fn root_only_pseudo_does_not_assume_preservation_through_an_incompatible_wrapper() -> Result<(), Box<dyn std::error::Error>> {
-    use ir_index::{FunctionSummary, Index};
+    use ir_index::{PublishedSummary, Index};
 
     let dir = TestDir::new();
     let (rom, index_file) = preservation_fixture(&dir)?;
@@ -1132,9 +1148,16 @@ fn root_only_pseudo_does_not_assume_preservation_through_an_incompatible_wrapper
     // view of the wrapper, with no witness for the live call to leaf.
     snapshot.header.semantic_contract.admission.code_sha256 = Some([0; 32]);
     let wrapper = snapshot.functions.iter_mut().find(|row| row.name == "wrapper").ok_or("missing wrapper row")?;
-    assert!(wrapper.calls.iter().any(|edge| edge.target.1 == u64::from(PRESERVATION_LEAF)));
-    *wrapper = FunctionSummary { entry: wrapper.entry, name: wrapper.name.clone(), blocks: wrapper.blocks,
-        ops: wrapper.ops, indirect_sites: Some(vec![]), ..Default::default() };
+    assert!(wrapper.joined().calls.iter().any(|edge| edge.target.1 == u64::from(PRESERVATION_LEAF)));
+    *wrapper = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = wrapper.entry;
+        fixture.edit_identity().name = wrapper.name.clone();
+        fixture.edit_identity().blocks = wrapper.blocks;
+        fixture.edit_identity().ops = wrapper.ops;
+        fixture.edit_joined().indirect_sites = Some(vec![]);
+        fixture
+    };
     snapshot.write(fs::File::create(&index_file)?)?;
 
     let native = String::from_utf8(run(&base)?)?;
@@ -1154,7 +1177,7 @@ fn indexed_thumb_return_control_is_not_a_displayed_argument() -> Result<(), Stri
     let snapshot = ir_index::Index::read(std::io::BufReader::new(reader))?;
     let row = snapshot.functions.iter().find(|row| row.entry == ir_analysis::Pc(arch_common::registers::gba::THUMB.0, u64::from(LOAD)))
         .ok_or("missing indexed leaf")?;
-    assert!(row.direct_inputs.contains(&14), "{row:?}");
+    assert!(row.local().direct_inputs.contains(&14), "{row:?}");
     let text = String::from_utf8(run(&["--rom", file.to_str().ok_or("non-UTF8 path")?, "--thumb",
         "--entry", &format!("{ROOT:#x}"), "--root-only", "--format", "pseudo", "--index",
         index.to_str().ok_or("non-UTF8 path")?])?).map_err(|e| e.to_string())?;
@@ -1174,8 +1197,8 @@ fn compact_cartridge_reports_admit_scoped_v20_register_evidence() -> Result<(), 
     run(&["--real", dir.path(), "--index-all", "--index-out", index])?;
     let snapshot = ir_index::Index::read(std::io::BufReader::new(fs::File::open(&file)?))?;
     let callee = snapshot.functions.iter().position(|row| row.name == "odd_load").ok_or("missing indexed callee")?;
-    assert!(snapshot.functions[callee].direct_inputs.contains(&14), "{:?}", snapshot.functions[callee]);
-    assert!(!snapshot.functions[callee].effects.arch_host_observer);
+    assert!(snapshot.functions[callee].local().direct_inputs.contains(&14), "{:?}", snapshot.functions[callee]);
+    assert!(!snapshot.functions[callee].machine().effects.arch_host_observer);
     let args = ["--real", dir.path(), "--symbol", "arbitrary_root", "--root-only", "--format", "pseudo", "--index", index];
     let render = || String::from_utf8(run(&args)?).map_err(|error| error.to_string());
     let compact = render()?;
@@ -1204,9 +1227,9 @@ fn compact_cartridge_reports_admit_scoped_v20_register_evidence() -> Result<(), 
     // A positive architectural observer must keep the pre-call write.
     let mut observing = snapshot.clone();
     let row = &mut observing.functions[callee];
-    row.effects.arch_host_observer = true;
-    row.effects.host_observer = true;
-    if let Some(mode) = &mut row.effects_mode {
+    row.edit_machine().effects.arch_host_observer = true;
+    row.edit_machine().effects.host_observer = true;
+    if let Some(mode) = &mut row.edit_local().effects_mode {
         mode.arch_host_observer = true;
         mode.host_observer = true;
     }
@@ -1539,7 +1562,8 @@ use ir_analysis::Pc;
     let mut snapshot = Index::read(first.as_slice())?;
     let root = snapshot.functions.iter_mut().find(|f| f.name == "arbitrary_root").ok_or("missing index root")?;
     let branch = Pc(root.entry.0, root.entry.1 + 8);
-    root.calls.push(CallEdge { target: branch, source: root.entry, kind: ir_index::EdgeKind::StaticLocal, reads: None, location: None, args: Vec::new() });
+    let entry = root.entry;
+    root.edit_joined().calls.push(CallEdge { target: branch, source: entry, kind: ir_index::EdgeKind::StaticLocal, reads: None, location: None, args: Vec::new() });
     snapshot.write(fs::File::create(&index).map_err(|e| e.to_string())?)?;
     fs::remove_file(dir.0.join("pokeemerald.gba")).map_err(|e|e.to_string())?;
     fs::remove_file(dir.0.join("pokeemerald.elf")).map_err(|e|e.to_string())?;
@@ -1573,18 +1597,18 @@ use ir_analysis::Pc;
     let mut snapshot = Index::read(fs::read(&file).map_err(|e| e.to_string())?.as_slice())?;
     let entry = Pc(THUMB.0, u64::from(LOAD));
     let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
-    callee.name = "index_load".into();
-    callee.unknown_callers = true;
-    callee.caller_dead = vec![0];
-    callee.preserved = vec![4];
-    callee.must_write_regs = vec![1];
-    callee.effects.unknown_write = true;
-    callee.transitive_globals = ir_index::GlobalFootprint::unknown();
-    callee.direct_globals = ir_index::GlobalFootprint::unknown();
+    callee.edit_identity().name = "index_load".into();
+    callee.edit_joined().unknown_callers = true;
+    callee.edit_joined().caller_dead = vec![0];
+    callee.edit_transfers().preserved = vec![4];
+    callee.edit_transfers().must_write_regs = vec![1];
+    callee.edit_machine().effects.unknown_write = true;
+    callee.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+    callee.edit_joined().direct_globals = ir_index::GlobalFootprint::unknown();
     let global = Access { base: 0x0400_012e, offset: 2, width: 16, address_bits: 32, ..Access::default() };
     let cell = Access { base: 0x0200_0004, offset: 8, write: true, cell: true, cell_width: Some(32),
         ..global.clone() };
-    callee.accesses = vec![global.clone(), cell.clone(), Access { write: true, ..global }, Access { write: false, ..cell }];
+    callee.edit_local().accesses = vec![global.clone(), cell.clone(), Access { write: true, ..global }, Access { write: false, ..cell }];
     let save = |index: &Index| index.write(fs::File::create(&file).map_err(|e| e.to_string())?);
     save(&snapshot)?;
 
@@ -1621,18 +1645,18 @@ use ir_analysis::Pc;
 
     let mut mismatch = snapshot.clone();
     for f in &mut mismatch.functions {
-        f.param_fields.clear();
-        f.return_range = None;
-        f.caller_ranges = None;
-        f.call_observations.clear();
-        f.entry_coverage = None;
-        f.entry_witness = None;
-        f.field_deps.clear();
-        f.field_deps_truncated = f.accesses.iter().any(|a| a.write && a.site.is_some());
-        f.field_payload_incomplete = false;
-        f.method_slots.clear();
-        f.delegated_accesses.clear();
-        (f.param_fields_truncated, f.method_slots_truncated) = (false, false);
+        f.edit_local().param_fields.clear();
+        f.edit_transfers().return_range = None;
+        f.edit_joined().caller_ranges = None;
+        f.edit_call_observations().clear();
+        f.edit_joined().entry_coverage = None;
+        f.edit_joined().entry_witness = None;
+        f.edit_local().field_deps.clear();
+        f.edit_local().field_deps_truncated = f.local().accesses.iter().any(|a| a.write && a.site.is_some());
+        f.edit_local().field_payload_incomplete = false;
+        f.edit_joined().method_slots.clear();
+        f.edit_local().delegated_accesses.clear();
+        (f.edit_local().param_fields_truncated, f.edit_joined().method_slots_truncated) = (false, false);
     }
     let header = mismatch.header.clone();
     for (field, value) in [("SHA-1", "0000000000000000000000000000000000000000"), ("ISA", "mips"), ("ABI", "eabi")] {
@@ -1650,29 +1674,29 @@ use ir_analysis::Pc;
     }
 
     let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
-    callee.failure = Some("unavailable body".into());
-    callee.calls.clear();
+    callee.fixture_failure("unavailable body".into());
+    callee.edit_joined().calls.clear();
     // A failed row may not carry register or field inventories.
-    callee.return_range = None;
-    callee.caller_ranges = None;
-    callee.field_deps.clear();
-    callee.field_payload_incomplete = false;
-    callee.accesses.clear();
-    callee.direct_inputs.clear();
-    callee.param_fields.clear();
-    callee.method_slots.clear();
-    callee.delegated_accesses.clear();
-    (callee.param_fields_truncated, callee.method_slots_truncated) = (false, false);
-    (callee.returns, callee.returns_mode) = (vec![], None);
-    (callee.caller_arguments, callee.caller_arguments_incomplete) = (vec![], false);
-    callee.unlisted = Default::default();
+    callee.edit_transfers().return_range = None;
+    callee.edit_joined().caller_ranges = None;
+    callee.edit_local().field_deps.clear();
+    callee.edit_local().field_payload_incomplete = false;
+    callee.edit_local().accesses.clear();
+    callee.edit_local().direct_inputs.clear();
+    callee.edit_local().param_fields.clear();
+    callee.edit_joined().method_slots.clear();
+    callee.edit_local().delegated_accesses.clear();
+    (callee.edit_local().param_fields_truncated, callee.edit_joined().method_slots_truncated) = (false, false);
+    (callee.edit_transfers().returns, callee.edit_transfers().returns_mode) = (vec![], None);
+    (callee.edit_joined().caller_arguments, callee.edit_joined().caller_arguments_incomplete) = (vec![], false);
+    callee.edit_local().unlisted = Default::default();
     save(&snapshot)?;
     let after = text(&raw)?;
     assert!(after.contains("summary failed") && after.contains("caller-dead outputs unknown"), "{after}");
     assert!(!after.contains("preserved=[r4]") && !after.contains("pointer-cell 0x2000004"));
 
     let callee = snapshot.functions.iter_mut().find(|f| f.entry == entry).ok_or("missing fixture callee")?;
-    callee.entry.0 = arch_common::registers::gba::ARM.0;
+    callee.edit_identity().entry.0 = arch_common::registers::gba::ARM.0;
     save(&snapshot)?;
     let after = text(&raw)?;
     assert!(after.contains("not recorded; effects, register facts and caller-dead outputs unknown"), "{after}");

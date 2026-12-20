@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 
 use ir_analysis::Pc;
-use ir_index::{FunctionSummary, Header, Index};
+use ir_index::{PublishedSummary, Header, Index};
 use serde_json::{Value, json};
 
 use super::eval_elf;
@@ -97,12 +97,26 @@ fn folded_machine_calls_do_not_change_trace_keys_or_pass_a_false_threshold() {
     let archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha,"x86","sysv",
         ir_index::ImagePlacement::Elf64 { mode:ir_index::ElfPlacement::PositionIndependent,load_base:0,
             relro:ir_index::RelroModel::NotAssumed,pltgot:ir_index::PltGotModel::BoundPltMutableResolverSlots }), ..Default::default() },
-        functions: vec![FunctionSummary { entry:owner,name:"owner".into(),blocks:2,ops:3,
-            calls:vec![ir_index::CallEdge { source:pc,target,kind:ir_index::EdgeKind::Direct,reads:None,location:None,args:vec![] }],
-            call_facts:ir_index::trace::CallFacts { direct:vec![(0,target,Some(pc))],..Default::default() },
-            indirect_sites:Some(vec![site.clone(),ir_index::IndirectRecord { source:None,block:Some(1),evidence:Default::default(),..site }]),
-            transitive_globals:ir_index::GlobalFootprint::unknown(),..Default::default() },
-            FunctionSummary { entry:target,name:"callee".into(),blocks:1,ops:1,..Default::default() }], ..Default::default() };
+        functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = owner;
+            fixture.edit_identity().name = "owner".into();
+            fixture.edit_identity().blocks = 2;
+            fixture.edit_identity().ops = 3;
+            fixture.edit_joined().calls = vec![ir_index::CallEdge { source:pc,target,kind:ir_index::EdgeKind::Direct,reads:None,location:None,args:vec![] }];
+            *fixture.edit_call_facts() = ir_index::trace::CallFacts { direct:vec![(0,target,Some(pc))],..Default::default() };
+            fixture.edit_joined().indirect_sites = Some(vec![site.clone(),ir_index::IndirectRecord { source:None,block:Some(1),evidence:Default::default(),..site }]);
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture
+        },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = target;
+                fixture.edit_identity().name = "callee".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 1;
+                fixture
+            }], ..Default::default() };
     archive.write(File::create(&index).expect("index")).expect("folded index");
     let sample = json!({"kind":"call_sample","site_rva":pc.1,"callee_rva":target.1,"regs":{"rdi":42}});
     let sample_only = json!({"trace_version":2,"arch":"x86","image_sha1":sha,"module_base":0,"records":[sample]});
@@ -168,19 +182,43 @@ fn trace_feedback_is_presentation_only_and_identical_in_mcp() {
     let archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "x86", "sysv",
         ir_index::ImagePlacement::Elf64 { mode:ir_index::ElfPlacement::PositionIndependent,load_base:0x5000,
             relro:ir_index::RelroModel::NotAssumed,pltgot:ir_index::PltGotModel::BoundPltMutableResolverSlots }), ..Default::default() },
-        functions: vec![FunctionSummary { entry:pc(0),name:"owner".into(),blocks:1,ops:3,indirect_sites:Some(sites),
-            calls:vec![ir_index::CallEdge { source:pc(16),target:pc(256),kind:ir_index::EdgeKind::IndirectField,
-                args:vec![],location:None,reads:None }],
-            flow_losses:vec![loss],
-            transitive_globals:ir_index::GlobalFootprint::unknown(),..Default::default() },
-            FunctionSummary { entry:pc(128),name:"supplement_only".into(),blocks:1,ops:1,..Default::default() },
-            FunctionSummary { entry:pc(256),name:"method".into(),blocks:1,ops:2,inputs:vec![7],method_slots:vec![(0x6000,0)],
-                param_fields:vec![ir_index::ParamField { site:(0,0),register:7,offset:8,width:32,write:false,
+        functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = pc(0);
+            fixture.edit_identity().name = "owner".into();
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_identity().ops = 3;
+            fixture.edit_joined().indirect_sites = Some(sites);
+            fixture.edit_joined().calls = vec![ir_index::CallEdge { source:pc(16),target:pc(256),kind:ir_index::EdgeKind::IndirectField,
+                args:vec![],location:None,reads:None }];
+            fixture.edit_joined().flow_losses = vec![loss];
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture
+        },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = pc(128);
+                fixture.edit_identity().name = "supplement_only".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 1;
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = pc(256);
+                fixture.edit_identity().name = "method".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 2;
+                fixture.edit_local().inputs = vec![7];
+                fixture.edit_joined().method_slots = vec![(0x6000,0)];
+                fixture.edit_local().param_fields = vec![ir_index::ParamField { site:(0,0),register:7,offset:8,width:32,write:false,
                     arithmetic:Default::default(),source:Some(pc(260)),type_hint:Some(ir_index::FieldType::Ptr),
                     guarded:false,guards:vec![] }, ir_index::ParamField { site:(0,1),register:7,offset:16,width:32,write:true,
-                    arithmetic:Default::default(),source:Some(pc(264)),type_hint:None,guarded:false,guards:vec![] }],
-                field_deps:vec![ir_index::FieldDep { write:ir_index::FieldRef::Parameter(1),read:Some(ir_index::FieldRef::Parameter(0)),
-                    effect:ir_index::Mutation::AffineDec,amount:2 }], ..Default::default() }], ..Default::default() };
+                    arithmetic:Default::default(),source:Some(pc(264)),type_hint:None,guarded:false,guards:vec![] }];
+                fixture.edit_local().field_deps = vec![ir_index::FieldDep { write:ir_index::FieldRef::Parameter(1),read:Some(ir_index::FieldRef::Parameter(0)),
+                    effect:ir_index::Mutation::AffineDec,amount:2 }];
+                fixture
+            }], ..Default::default() };
     archive.write(File::create(&index).expect("archive")).expect("write fixture");
     let original = fs::read(&index).expect("original");
     records.push(json!({"kind":"hit","rva":260,"count":9}));
@@ -325,17 +363,32 @@ fn v2_premise_discrepancies_are_identical_through_the_sandbox() {
         targets:vec![Pc(1,0x1140)],evidence:Default::default() });
     let archive = Index { header: Header { semantic_contract: ir_index::SemanticContract::new(&sha, "gba", arch_common::abi::AAPCS.name,
         ir_index::ImagePlacement::Cartridge { load_base: 0x1000 }), ..Default::default() },
-        functions: vec![FunctionSummary { entry: pc(0x1000), name: "owner".into(), blocks: 1, ops: 4,
-            transitive_globals: ir_index::GlobalFootprint::unknown(),
-            calls: vec![CallEdge { source: pc(0x1010), target: pc(0x1104), kind: EdgeKind::IndirectTableRun,
+        functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = pc(0x1000);
+            fixture.edit_identity().name = "owner".into();
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_identity().ops = 4;
+            fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+            fixture.edit_joined().calls = vec![CallEdge { source: pc(0x1010), target: pc(0x1104), kind: EdgeKind::IndirectTableRun,
                 location: None, reads: None, args: vec![] },
                 CallEdge { source: pc(0x1014), target: pc(0x1104), kind: EdgeKind::StaticCall,
                     location: None, reads: None, args: vec![] },
                 CallEdge { source: pc(0x1020), target: pc(0x1100), kind: EdgeKind::Direct, location: None, reads: None,
-                args: vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 42 } }] }],
-            indirect_sites: Some(sites), ..Default::default() },
-            FunctionSummary { entry: pc(0x1100), name: "callee".into(), blocks: 1, ops: 1, inputs: vec![1],
-                method_slots: vec![(0x4000,1)], ..Default::default() }],
+                args: vec![CallSiteArg { register: 1, value: CallArgValue::Const { v: 42 } }] }];
+            fixture.edit_joined().indirect_sites = Some(sites);
+            fixture
+        },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = pc(0x1100);
+                fixture.edit_identity().name = "callee".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 1;
+                fixture.edit_local().inputs = vec![1];
+                fixture.edit_joined().method_slots = vec![(0x4000,1)];
+                fixture
+            }],
         ..Default::default() };
     archive.write(File::create(&index).expect("archive")).expect("index");
     let (index, trace) = (path_text(&index), path_text(&trace));
@@ -426,15 +479,30 @@ fn unplaced_index_uses_startup_trace_base_and_does_not_compare_relocated_words()
     let dir = TempDir::new();
     let (index,trace) = (dir.join("raw.index"),dir.join("aslr.json"));
     let sha = "b".repeat(40);
-    let mut caller = FunctionSummary { name:"caller".into(),entry:Pc(0,0x5000),blocks:1,ops:4,
-        transitive_globals: ir_index::GlobalFootprint::unknown(), ..Default::default() };
-    caller.calls.push(CallEdge { source:Pc(0,0x5008),target:Pc(0,0x5100),kind:EdgeKind::Direct,location:None,reads:None,
+    let mut caller = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().name = "caller".into();
+        fixture.edit_identity().entry = Pc(0,0x5000);
+        fixture.edit_identity().blocks = 1;
+        fixture.edit_identity().ops = 4;
+        fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+        fixture
+    };
+    caller.edit_joined().calls.push(CallEdge { source:Pc(0,0x5008),target:Pc(0,0x5100),kind:EdgeKind::Direct,location:None,reads:None,
         args:vec![CallSiteArg { register:arch_common::abi::SYSV.args[0].0,value:CallArgValue::Const { v:0x5200 } }] });
-    caller.indirect_sites = Some(vec![ir_index::IndirectRecord { block:None, source:Some(Pc(0,0x5010)),
+    caller.edit_joined().indirect_sites = Some(vec![ir_index::IndirectRecord { block:None, source:Some(Pc(0,0x5010)),
         kind:ir_index::SiteKind::ComputedCall, origin:ir_index::SiteOrigin::Field, completeness:ir_index::Completeness::Open,
         location:None, reason:None, targets:vec![], evidence:Default::default() }]);
-    let callee = FunctionSummary { name:"callee".into(),entry:Pc(0,0x5100),blocks:1,ops:2, outputs:vec![0],
-        returns:vec![RegisterFact { register:0,bits:64,unsigned:(0x5200,0x5200),signed:(0x5200,0x5200),known_zero:0,known_one:0 }], ..Default::default() };
+    let callee = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().name = "callee".into();
+        fixture.edit_identity().entry = Pc(0,0x5100);
+        fixture.edit_identity().blocks = 1;
+        fixture.edit_identity().ops = 2;
+        fixture.edit_local().outputs = vec![0];
+        fixture.edit_transfers().returns = vec![RegisterFact { register:0,bits:64,unsigned:(0x5200,0x5200),signed:(0x5200,0x5200),known_zero:0,known_one:0 }];
+        fixture
+    };
     Index { header:Header { semantic_contract:ir_index::SemanticContract::new(&sha,"x86","sysv",ir_index::ImagePlacement::Unmapped),
         ..Default::default() }, functions:vec![caller,callee], ..Default::default() }.write(File::create(&index).expect("index")).expect("write");
     let (index,trace) = (path_text(&index),path_text(&trace));

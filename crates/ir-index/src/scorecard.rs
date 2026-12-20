@@ -7,7 +7,7 @@ use std::{cell::OnceCell, collections::BTreeSet};
 use ir_analysis::Pc;
 use serde::Serialize;
 
-use crate::{CURRENT_SCHEMA_VERSION, Completeness, EdgeKind, FunctionSummary, Index, SiteKind};
+use crate::{CURRENT_SCHEMA_VERSION, Completeness, EdgeKind, PublishedSummary, Index, SiteKind};
 
 pub const SCORECARD_VERSION: u32 = 1;
 
@@ -67,23 +67,23 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    fn from_row(row: &FunctionSummary) -> Self {
-        let direct = row.calls.iter().filter(|edge| matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal));
+    fn from_row(row: &PublishedSummary) -> Self {
+        let direct = row.joined().calls.iter().filter(|edge| matches!(edge.kind, EdgeKind::Direct | EdgeKind::DirectExternal));
         let mut metrics = Self {
             resolved_calls: direct.clone().count(),
-            unknown_call: usize::from(row.effects.unknown_call),
-            unknown_read: usize::from(row.effects.unknown_read),
-            unknown_write: usize::from(row.effects.unknown_write),
-            unresolved_local: usize::from(row.local_unresolved),
-            out_writes: row.out_writes.len(),
-            return_origins: row.return_origins.len(),
-            type_ports: row.input_types.len() + row.output_types.len(),
-            partial_types: usize::from(row.partial_types),
-            failures: usize::from(row.failure.is_some()),
+            unknown_call: usize::from(row.machine().effects.unknown_call),
+            unknown_read: usize::from(row.machine().effects.unknown_read),
+            unknown_write: usize::from(row.machine().effects.unknown_write),
+            unresolved_local: usize::from(row.machine().local_unresolved),
+            out_writes: row.out_writes().len(),
+            return_origins: row.transfers().return_origins.len(),
+            type_ports: row.local().input_types.len() + row.local().output_types.len(),
+            partial_types: usize::from(row.local().partial_types),
+            failures: usize::from(row.failure().is_some()),
             ..Self::default()
         };
         let direct_sources = OnceCell::<BTreeSet<Pc>>::new();
-        for site in row.indirect_sites.iter().flatten() {
+        for site in row.joined().indirect_sites.iter().flatten() {
             match site.completeness {
                 Completeness::Exhaustive => {
                     metrics.closed_indirect += 1;
@@ -166,13 +166,20 @@ mod tests {
         let place = |offset| ReturnPlace { root: PlaceRoot::EntryRegister, base: 0, register: 1, offset, stride: 0, word: 0,
             loaded_bits: 0, through: None, inner: Vec::new(), bounds: None };
         let mut index = Index { functions: vec![
-            FunctionSummary { entry: Pc(1, 0x100), failure: Some("budget".into()), ..Default::default() },
-            FunctionSummary {
-                entry: Pc(0, 0x100), local_unresolved: true,
-                effects: EffectFlags { unknown_call: true, unknown_read: true, unknown_write: true, ..Default::default() },
-                calls: vec![edge(0x108, EdgeKind::TraceCall, 0x999), edge(0x104, EdgeKind::Direct, 0x200),
-                    edge(0x110, EdgeKind::DirectExternal, 0x400), edge(0x114, EdgeKind::IndirectTable, 0x400)],
-                indirect_sites: Some(vec![
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(1, 0x100);
+                fixture.fixture_failure("budget".into());
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(0, 0x100);
+                fixture.edit_machine().local_unresolved = true;
+                fixture.edit_machine().effects = EffectFlags { unknown_call: true, unknown_read: true, unknown_write: true, ..Default::default() };
+                fixture.edit_joined().calls = vec![edge(0x108, EdgeKind::TraceCall, 0x999), edge(0x104, EdgeKind::Direct, 0x200),
+                    edge(0x110, EdgeKind::DirectExternal, 0x400), edge(0x114, EdgeKind::IndirectTable, 0x400)];
+                fixture.edit_joined().indirect_sites = Some(vec![
                     site(SiteKind::ComputedCall, Completeness::Exhaustive, Some(Pc(0, 0x104)), None),
                     site(SiteKind::TrampolineCall, Completeness::Exhaustive, None, None),
                     site(SiteKind::ComputedCall, Completeness::Exhaustive, Some(Pc(0, 0x114)), None),
@@ -180,24 +187,27 @@ mod tests {
                     site(SiteKind::ComputedCall, Completeness::Corroborated, None, slot),
                     site(SiteKind::IndirectJump, Completeness::Corroborated, None, None),
                     site(SiteKind::ComputedCall, Completeness::Open, None, slot),
-                ]),
-                input_types: [1, 2].map(|reg| (reg, crate::PortType { scalar: crate::PortScalar::Unknown, width: Some(32), ..Default::default() })).into(),
-                output_types: [(1, crate::PortType { scalar: crate::PortScalar::Unknown, width: Some(32), ..Default::default() })].into(),
-                return_origins: vec![ReturnOrigin { register: 0, places: vec![place(0), place(4)] }],
-                shapes: vec![crate::Shape::default()],
-                partial_types: true,
-                ..Default::default()
+                ]);
+                fixture.edit_local().input_types = [1, 2].map(|reg| (reg, crate::PortType { scalar: crate::PortScalar::Unknown, width: Some(32), ..Default::default() })).into();
+                fixture.edit_local().output_types = [(1, crate::PortType { scalar: crate::PortScalar::Unknown, width: Some(32), ..Default::default() })].into();
+                fixture.edit_transfers().return_origins = vec![ReturnOrigin { register: 0, places: vec![place(0), place(4)] }];
+                fixture.edit_local().shapes = vec![crate::Shape::default()];
+                fixture.edit_local().partial_types = true;
+                fixture
             },
-            FunctionSummary {
-                entry: Pc(2, 0x80), out_writes: vec![OutWrite { register: 0, offset: 4, bits: 32, big_endian: false,
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = Pc(2, 0x80);
+                *fixture.edit_out_writes() = vec![OutWrite { register: 0, offset: 4, bits: 32, big_endian: false,
                     return_min_bytes: None,
-                    value: None, places: vec![place(0)], dispatch_table: None }],
-                effects: EffectFlags { unknown_read: true, ..Default::default() }, ..Default::default()
+                    value: None, places: vec![place(0)], dispatch_table: None }];
+                fixture.edit_machine().effects = EffectFlags { unknown_read: true, ..Default::default() };
+                fixture
             },
         ], ..Default::default() };
         let expected = Metrics {
             resolved_calls: 4, closed_indirect: 4, partial_indirect: 2, open_indirect: 1, corroborated_slots: 1,
-            unknown_call: 1, unknown_read: 2, unknown_write: 1, unresolved_local: 1, out_writes: 1,
+            unknown_call: 2, unknown_read: 3, unknown_write: 2, unresolved_local: 2, out_writes: 1,
             return_origins: 1, type_ports: 3, partial_types: 1, failures: 1,
         };
         let report = Scorecard::from_index(&index, true);
@@ -206,8 +216,10 @@ mod tests {
         let rows = report.functions.expect("per-function report");
         assert_eq!(rows.iter().map(|row| row.entry).collect::<Vec<_>>(), [Pc(2, 0x80), Pc(0, 0x100), Pc(1, 0x100)]);
         assert_eq!(rows[0].metrics, Metrics { out_writes: 1, unknown_read: 1, ..Metrics::default() });
-        assert_eq!(rows[1].metrics, Metrics { out_writes: 0, unknown_read: 1, failures: 0, ..expected });
-        assert_eq!(rows[2].metrics, Metrics { failures: 1, ..Metrics::default() });
+        assert_eq!(rows[1].metrics, Metrics { out_writes: 0, unknown_call: 1, unknown_read: 1, unknown_write: 1,
+            unresolved_local: 1, failures: 0, ..expected });
+        assert_eq!(rows[2].metrics, Metrics { unknown_call: 1, unknown_read: 1, unknown_write: 1,
+            unresolved_local: 1, failures: 1, ..Metrics::default() });
 
         let before = serde_json::to_value(Scorecard::from_index(&index, true)).expect("serializable scorecard");
         index.version = CURRENT_SCHEMA_VERSION + 1;

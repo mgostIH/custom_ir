@@ -33,6 +33,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [dev-dependencies]
+ir-index = { path = "../ir-index", features = ["test-fixtures"] }
 ir-cranelift = { path = "../ir-cranelift" }
 
 [lints]

@@ -18,7 +18,7 @@ use ir_core::{
     text::parse,
 };
 use ir_index::{
-    Completeness, FunctionSummary, Header, Index, IndirectEvidence, IndirectRecord, SiteKind,
+    Completeness, PublishedSummary, Header, Index, IndirectEvidence, IndirectRecord, SiteKind,
     SiteOrigin,
 };
 use ir_report::{
@@ -1392,14 +1392,24 @@ fn remapped_unsourced_snapshot_call_keeps_saved_rbx() {
     let leaf = address(0x2300);
     for barrier in [false, true] {
         let index = observer_index(vec![
-            FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![IndirectRecord {
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord {
                 block: Some(1), source: None, kind: SiteKind::ComputedCall, origin: SiteOrigin::Param,
                 completeness: Completeness::Corroborated, location: None, targets: vec![leaf.into()],
                 reason: None, evidence: IndirectEvidence::default(),
-            }]), ..Default::default() },
-            FunctionSummary { entry: leaf.into(), effects: ir_index::EffectFlags {
+            }]);
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = leaf.into();
+                fixture.edit_machine().effects = ir_index::EffectFlags {
                 barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default()
-            }, ..Default::default() },
+            };
+                fixture
+            },
         ]);
         let text = live.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(spill_store_at(&text, "@0x1008"), barrier, "{text}");
@@ -1416,13 +1426,23 @@ fn unsourced_computed_call_keeps_carry_for_edge_only_indexed_observer() {
     }");
     for barrier in [false, true] {
         let index = observer_index(vec![
-            FunctionSummary { entry: ENTRY.into(), calls: vec![ir_index::CallEdge {
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_joined().calls = vec![ir_index::CallEdge {
                 target: CALLEE.into(), kind: ir_index::EdgeKind::StaticCall, source: address(0x1080).into(),
                 reads: None, location: None, args: vec![],
-            }], ..Default::default() },
-            FunctionSummary { entry: CALLEE.into(), effects: ir_index::EffectFlags {
+            }];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_machine().effects = ir_index::EffectFlags {
                 barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default()
-            }, ..Default::default() },
+            };
+                fixture
+            },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
@@ -1438,8 +1458,13 @@ fn snapshot_only_host_observer_keeps_carry_before_call() {
         next: ret
     }");
     for barrier in [false, true] {
-        let index = observer_index(vec![FunctionSummary { entry: CALLEE.into(), name: "indexed_target".into(),
-            effects: ir_index::EffectFlags { barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() }]);
+        let index = observer_index(vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_identity().name = "indexed_target".into();
+            fixture.edit_machine().effects = ir_index::EffectFlags { barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default() };
+            fixture
+        }]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
     }
@@ -1459,22 +1484,31 @@ fn computed_call_to_snapshot_only_host_observer_keeps_carry() {
         for barrier in [false, true] {
             let targets = if edges { vec![CALLEE.into()] } else { vec![CALLEE.into(), observer.into()] };
             let index = observer_index(vec![
-                    FunctionSummary {
-                        entry: ENTRY.into(),
-                        indirect_sites: records.then(|| vec![IndirectRecord {
+                    {
+                        let mut fixture = PublishedSummary::fixture();
+                        fixture.edit_identity().entry = ENTRY.into();
+                        fixture.edit_joined().indirect_sites = records.then(|| vec![IndirectRecord {
                             block: Some(0), source: Some(source.into()), kind: SiteKind::ComputedCall,
                             origin: SiteOrigin::Table, completeness: Completeness::Corroborated,
                             location: None, targets, reason: None, evidence: IndirectEvidence::default(),
-                        }]),
-                        calls: if edges { vec![ir_index::CallEdge {
+                        }]);
+                        fixture.edit_joined().calls = if edges { vec![ir_index::CallEdge {
                             target: observer.into(), kind: ir_index::EdgeKind::StaticCall, source: source.into(),
                             reads: None, location: None, args: vec![],
-                        }] } else { vec![] },
-                        ..Default::default()
+                        }] } else { vec![] };
+                        fixture
                     },
-                    FunctionSummary { entry: CALLEE.into(), ..Default::default() },
-                    FunctionSummary { entry: observer.into(),
-                        effects: ir_index::EffectFlags { barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() },
+                    {
+                        let mut fixture = PublishedSummary::fixture();
+                        fixture.edit_identity().entry = CALLEE.into();
+                        fixture
+                    },
+                    {
+                        let mut fixture = PublishedSummary::fixture();
+                        fixture.edit_identity().entry = observer.into();
+                        fixture.edit_machine().effects = ir_index::EffectFlags { barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default() };
+                        fixture
+                    },
             ]);
             let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
             assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
@@ -1482,15 +1516,15 @@ fn computed_call_to_snapshot_only_host_observer_keeps_carry() {
     }
 }
 
-fn observer_index(functions: Vec<FunctionSummary>) -> CalleeIndex {
+fn observer_index(functions: Vec<PublishedSummary>) -> CalleeIndex {
     observer_index_with_contract(ir_index::SnapshotView::Canonical, false, "fixture", functions)
 }
 
-fn observer_index_with_contract(view: ir_index::SnapshotView, assumed_mxcsr: bool, prose: &str, functions: Vec<FunctionSummary>) -> CalleeIndex {
+fn observer_index_with_contract(view: ir_index::SnapshotView, assumed_mxcsr: bool, prose: &str, functions: Vec<PublishedSummary>) -> CalleeIndex {
     observer_index_with_frame(view, assumed_mxcsr, prose, FrameContract::AbiPrivateLocals, functions)
 }
 
-fn observer_index_with_frame(view: ir_index::SnapshotView, assumed_mxcsr: bool, prose: &str, frame: FrameContract, functions: Vec<FunctionSummary>) -> CalleeIndex {
+fn observer_index_with_frame(view: ir_index::SnapshotView, assumed_mxcsr: bool, prose: &str, frame: FrameContract, functions: Vec<PublishedSummary>) -> CalleeIndex {
     let mut semantic_contract = ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default());
     semantic_contract.admission = ir_index::ImageAdmission::from_ranges(&[], FIXTURE_READONLY);
     semantic_contract.view = view;
@@ -1499,7 +1533,7 @@ fn observer_index_with_frame(view: ir_index::SnapshotView, assumed_mxcsr: bool, 
     observer_index_with_semantics(semantic_contract, prose, functions)
 }
 
-fn observer_index_with_semantics(semantic_contract: ir_index::SemanticContract, prose: &str, functions: Vec<FunctionSummary>) -> CalleeIndex {
+fn observer_index_with_semantics(semantic_contract: ir_index::SemanticContract, prose: &str, functions: Vec<PublishedSummary>) -> CalleeIndex {
     let snapshot = Index {
         header: Header {
             semantic_contract,
@@ -1536,7 +1570,7 @@ fn fixture_views(abi: &Abi<'_>) -> [IrView; 2] {
     [IrView::Canonical, IrView::Clean { packs, private_stack: false }]
 }
 
-fn graph_index(abi: &Abi<'_>, rows: Vec<FunctionSummary>, compatible: bool) -> CalleeIndex {
+fn graph_index(abi: &Abi<'_>, rows: Vec<PublishedSummary>, compatible: bool) -> CalleeIndex {
     let mut contract = ir_index::SemanticContract::new(DIGEST, fixture_isa(abi), abi.name, Default::default());
     contract.admission = ir_index::ImageAdmission::from_ranges(&[], FIXTURE_READONLY);
     if !compatible { contract.view = ir_index::SnapshotView::FactGuided; }
@@ -1724,13 +1758,14 @@ fn only_reachable_inline_guards_observe_inherited_registers() {
 #[test]
 fn normal_return_mechanics_respect_caller_pc_and_mode_reads() {
     let abi = Abi { program_counter: Some(RegId(16)), ..ABI };
-    let snapshot = graph_index(&abi, vec![FunctionSummary {
-        entry: address(0x3000).into(),
-        calls: vec![ir_index::CallEdge {
+    let snapshot = graph_index(&abi, vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = address(0x3000).into();
+        fixture.edit_joined().calls = vec![ir_index::CallEdge {
             target: CALLEE.into(), source: address(0x3000).into(), kind: ir_index::EdgeKind::Direct,
             reads: Some(vec![16]), location: None, args: vec![],
-        }],
-        ..Default::default()
+        }];
+        fixture
     }], true);
     for read in [true, false] {
         let mut f = Fixture::new(&format!("fn @caller() -> () {{
@@ -1780,9 +1815,14 @@ fn normal_return_mechanics_respect_caller_pc_and_mode_reads() {
 #[test]
 fn rip_return_demand_reaches_producers_before_tail_and_opaque_jumps() {
     let abi = Abi { program_counter: Some(RegId(16)), ..ABI };
-    let index = observer_index(vec![FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = ENTRY.into();
+        fixture.edit_joined().indirect_sites = Some(vec![
         observer_site(ENTRY.pc, SiteKind::IndirectJump, &[address(0x3000)]),
-    ]), ..Default::default() }]);
+    ]);
+        fixture
+    }]);
     for (exit, reader, event) in [
         ("indirect_jump 0:bv32, 0x3000:bv64", Some(true), "barrier[fence]"),
         ("indirect_jump 0:bv32, %opaque", None, "barrier[fence]"),
@@ -1938,9 +1978,10 @@ fn seeded_call_graph_observations_across_views_and_abis() {
                     let mut fixture = Fixture::new(&format!("fn @root(%target: bv{w}) -> {result} {{
                         entry: {setup}\n{transfer}\n{after}
                     }}")).pc(term(0), ENTRY.pc);
-                    let mut rows = vec![FunctionSummary {
-                        entry: ENTRY.into(),
-                        indirect_sites: (edge != Direct).then(|| {
+                    let mut rows = vec![{
+                        let mut fixture = PublishedSummary::fixture();
+                        fixture.edit_identity().entry = ENTRY.into();
+                        fixture.edit_joined().indirect_sites = (edge != Direct).then(|| {
                             let kind = match edge {
                                 Trampoline => SiteKind::TrampolineCall,
                                 Tail => SiteKind::IndirectJump,
@@ -1948,8 +1989,8 @@ fn seeded_call_graph_observations_across_views_and_abis() {
                                 Direct => unreachable!(),
                             };
                             vec![observer_site(ENTRY.pc, kind, &[CALLEE])]
-                        }),
-                        ..Default::default()
+                        });
+                        fixture
                     }];
                     let mut all_resident = resident;
                     for i in 0..wraps {
@@ -1961,10 +2002,12 @@ fn seeded_call_graph_observations_across_views_and_abis() {
                             }}", child.pc)).unwrap());
                         } else {
                             all_resident = false;
-                            rows.push(FunctionSummary {
-                                entry: at.into(), name: format!("wrapper{i}"),
-                                calls: vec![ir_index::CallEdge { kind: ir_index::EdgeKind::Direct, ..joined_edge(at.pc, child.into()) }],
-                                ..Default::default()
+                            rows.push({
+                                let mut fixture = PublishedSummary::fixture();
+                                fixture.edit_identity().entry = at.into();
+                                fixture.edit_identity().name = format!("wrapper{i}");
+                                fixture.edit_joined().calls = vec![ir_index::CallEdge { kind: ir_index::EdgeKind::Direct, ..joined_edge(at.pc, child.into()) }];
+                                fixture
                             });
                         }
                     }
@@ -1983,15 +2026,20 @@ fn seeded_call_graph_observations_across_views_and_abis() {
                         fixture.functions.insert(leaf, parse(&format!("fn @leaf() -> {result} {{ entry: {body} }}")).unwrap());
                     } else {
                         let inputs: Vec<_> = reads_flag.then_some(lane).into_iter().collect();
-                        rows.push(FunctionSummary {
-                            entry: leaf.into(), name: "leaf".into(), inputs: inputs.clone(), direct_inputs: inputs,
-                            failure: (event == Failed).then(|| "lift failed".into()),
-                            unmodeled: event == Unknown, unmodeled_here: event == Unknown,
-                            effects: ir_index::EffectFlags {
+                        rows.push({
+                            let mut fixture = PublishedSummary::fixture();
+                            fixture.edit_identity().entry = leaf.into();
+                            fixture.edit_identity().name = "leaf".into();
+                            fixture.edit_local().inputs = inputs.clone();
+                            fixture.edit_local().direct_inputs = inputs;
+                            fixture.edit_local().unmodeled = event == Unknown;
+                            fixture.edit_local().unmodeled_here = event == Unknown;
+                            fixture.edit_machine().effects = ir_index::EffectFlags {
                                 barrier: event == Barrier, host_observer: event == Unknown, unknown_call: event == Unknown,
                                 ..Default::default()
-                            },
-                            ..Default::default()
+                            };
+                            if let Some(error) = (event == Failed).then(|| "lift failed".into()) { fixture.fixture_failure(error); }
+                            fixture
                         });
                     }
                     let matched = graph_index(abi, rows.clone(), true);
@@ -2048,10 +2096,13 @@ fn only_policy_compatible_fault_observations_are_host_evidence() {
                 contract.assumptions.frame = frame;
                 contract.assumptions.memory = memory;
                 if mxcsr { contract.assumptions.assume_default_mxcsr = ir_index::MxcsrAssumption::DefaultControlsAtOpSites; }
-                let index = observer_index_with_semantics(contract, "fault visibility", vec![FunctionSummary {
-                    entry: CALLEE.into(), effects: ir_index::EffectFlags {
+                let index = observer_index_with_semantics(contract, "fault visibility", vec![{
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = CALLEE.into();
+                    fixture.edit_machine().effects = ir_index::EffectFlags {
                         barrier, trap: true, host_observer: true, arch_host_observer: true, ..Default::default()
-                    }, ..Default::default()
+                    };
+                    fixture
                 }]);
                 let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
                 let claims_host = barrier || frame == FrameContract::AbiPrivateLocals && memory == MemoryContract::Normal && !mxcsr;
@@ -2087,9 +2138,11 @@ fn resident_candidate_reads_cross_wrappers_but_not_overwrites() {
             f.provenance.insert(CALLEE, BTreeMap::from([(term(0), Arc::from([SourceInst {
                 address: CALLEE, bytes: Box::new([]),
             }]))]));
-            let index = graph_index(abi, vec![FunctionSummary { entry: CALLEE.into(),
-                indirect_sites: Some(vec![observer_site(CALLEE.pc, SiteKind::ComputedCall, &[leaf])]),
-                ..Default::default()
+            let index = graph_index(abi, vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_joined().indirect_sites = Some(vec![observer_site(CALLEE.pc, SiteKind::ComputedCall, &[leaf])]);
+                fixture
             }], true);
             for view in fixture_views(abi) {
                 f.prepare_view(abi, view);
@@ -2124,13 +2177,23 @@ fn returned_lanes_cross_snapshot_wrappers_and_immediate_trampolines_as_possible_
                 entry: write_reg[{reg}, bv{width}] 1:bv{width}\nret
             }}")).unwrap());
             let row = if trampoline {
-                FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = ENTRY.into();
+                    fixture.edit_joined().indirect_sites = Some(vec![
                     observer_site(ENTRY.pc, SiteKind::TrampolineCall, &[bridge]),
-                ]), ..Default::default() }
+                ]);
+                    fixture
+                }
             } else {
-                FunctionSummary { entry: CALLEE.into(), calls: vec![ir_index::CallEdge {
+                {
+                    let mut fixture = PublishedSummary::fixture();
+                    fixture.edit_identity().entry = CALLEE.into();
+                    fixture.edit_joined().calls = vec![ir_index::CallEdge {
                     kind: ir_index::EdgeKind::Direct, ..joined_edge(CALLEE.pc, bridge.into())
-                }], ..Default::default() }
+                }];
+                    fixture
+                }
             };
             let matched = graph_index(abi, vec![row.clone()], true);
             let mismatched = graph_index(abi, vec![row], false);
@@ -2163,8 +2226,11 @@ fn failed_snapshot_retains_the_call_push_without_asserting_a_callback_only_when_
         next: ret
     }").source(inst(0, 2), 0x1000, &[0xe8, 0xfb, 0xf, 0, 0])
         .source(term(0), 0x1000, &[0xe8, 0xfb, 0xf, 0, 0]);
-    let index = observer_index(vec![FunctionSummary {
-        entry: CALLEE.into(), failure: Some("analysis failed".into()), ..Default::default()
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = CALLEE.into();
+        fixture.fixture_failure("analysis failed".into());
+        fixture
     }]);
     for view in fixture_views(&abi) {
         fixture.prepare_view(&abi, view);
@@ -2189,12 +2255,15 @@ fn indexed_register_proofs_are_not_transferred_to_clean_or_mismatched_views() {
                 entry: {preparation}\ncall 0:bv32, 0x2000:bv64, next
                 next: %x: bv64 = read_reg[1, bv64]\nret %x
             }}"));
-            let row = FunctionSummary {
-                entry: CALLEE.into(), machine_returns: 1, indirect_sites: Some(vec![]),
-                preserved: if preserves { vec![1] } else { vec![] },
-                outputs: if preserves { vec![] } else { vec![1] },
-                must_write_regs: if preserves { vec![] } else { vec![1] },
-                ..Default::default()
+            let row = {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_local().machine_returns = 1;
+                fixture.edit_joined().indirect_sites = Some(vec![]);
+                fixture.edit_transfers().preserved = if preserves { vec![1] } else { vec![] };
+                fixture.edit_local().outputs = if preserves { vec![] } else { vec![1] };
+                fixture.edit_transfers().must_write_regs = if preserves { vec![] } else { vec![1] };
+                fixture
             };
             let index = graph_index(&ABI, vec![row], compatible);
             for view in fixture_views(&ABI) {
@@ -2259,10 +2328,15 @@ fn v20_bare_trap_is_not_a_host_observer_but_real_hosts_keep_state() {
         (ir_index::EffectFlags { trap: true, host_observer: true, ..Default::default() }, true, true),
     ] {
         let host = effects.arch_host_observer;
-        let index = observer_index(vec![FunctionSummary {
-            entry: CALLEE.into(), name: "indexed_trap_target".into(),
-            effects, unmodeled, unmodeled_here: unmodeled,
-            indirect_sites: Some(vec![]), ..Default::default()
+        let index = observer_index(vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_identity().name = "indexed_trap_target".into();
+            fixture.edit_machine().effects = effects;
+            fixture.edit_local().unmodeled = unmodeled;
+            fixture.edit_local().unmodeled_here = unmodeled;
+            fixture.edit_joined().indirect_sites = Some(vec![]);
+            fixture
         }]);
         for (frame, memory, strict) in [
             (FrameContract::AbiPrivateLocals, MemoryContract::Normal, false),
@@ -2318,15 +2392,29 @@ fn snapshot_only_relay_cycle_keeps_saved_rbx_and_carry_when_it_reaches_a_barrier
     let leaf = address(0x2200);
     for barrier in [false, true] {
         let index = observer_index(vec![
-            FunctionSummary { entry: CALLEE.into(), calls: vec![ir_index::CallEdge {
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_joined().calls = vec![ir_index::CallEdge {
                 target: relay.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
                 reads: None, location: None, args: vec![],
-            }], ..Default::default() },
-            FunctionSummary { entry: relay.into(), indirect_sites: Some(vec![
+            }];
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = relay.into();
+                fixture.edit_joined().indirect_sites = Some(vec![
                 observer_site(relay.pc, SiteKind::ComputedCall, &[CALLEE, leaf]),
-            ]), ..Default::default() },
-            FunctionSummary { entry: leaf.into(),
-                effects: ir_index::EffectFlags { barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default() }, ..Default::default() },
+            ]);
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = leaf.into();
+                fixture.edit_machine().effects = ir_index::EffectFlags { barrier, host_observer: barrier, arch_host_observer: barrier, ..Default::default() };
+                fixture
+            },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(spill_store_at(&text, "@0x1008"), barrier, "{text}");
@@ -2341,10 +2429,20 @@ fn record_only_indexed_tail_reaches_a_barrier() {
     let mut tail = observer_site(CALLEE.pc, SiteKind::IndirectJump, &[leaf]);
     tail.source = None;
     let snapshot = observer_index(vec![
-        FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![tail]), ..Default::default() },
-        FunctionSummary { entry: leaf.into(), effects: ir_index::EffectFlags {
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_joined().indirect_sites = Some(vec![tail]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = leaf.into();
+            fixture.edit_machine().effects = ir_index::EffectFlags {
             barrier: true, host_observer: true, arch_host_observer: true, ..Default::default()
-        }, ..Default::default() },
+        };
+            fixture
+        },
     ]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
     assert!(spill_store_at(&text, "@0x1008") && text.contains("cf:bv1 = 0x1:bv1;"), "{text}");
@@ -2362,12 +2460,22 @@ fn immediate_call_to_indexed_trampoline_keeps_carry() {
     let leaf = address(0x2100);
     for (kind, observes) in [(SiteKind::ComputedCall, false), (SiteKind::TrampolineCall, true)] {
         let index = observer_index(vec![
-            FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_joined().indirect_sites = Some(vec![
                 observer_site(source, kind, &[leaf]),
-            ]), ..Default::default() },
-            FunctionSummary { entry: leaf.into(), effects: ir_index::EffectFlags {
+            ]);
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = leaf.into();
+                fixture.edit_machine().effects = ir_index::EffectFlags {
                 barrier: true, ..Default::default()
-            }, ..Default::default() },
+            };
+                fixture
+            },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), observes, "{text}");
@@ -2392,20 +2500,33 @@ done:
     let bundle = Arc::from([SourceInst { address: source, bytes: [].into() }]);
     fixture.provenance.insert(ENTRY, [(term(1), Arc::clone(&bundle)), (term(2), bundle)].into());
     let index = observer_index(vec![
-        FunctionSummary {
-            entry: ENTRY.into(),
-            calls: vec![ir_index::CallEdge {
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().calls = vec![ir_index::CallEdge {
                 target: fixed.into(), kind: ir_index::EdgeKind::Direct, source: source.into(),
                 reads: None, location: None, args: vec![],
-            }],
-            indirect_sites: Some(vec![
+            }];
+            fixture.edit_joined().indirect_sites = Some(vec![
                 observer_site(source.pc, SiteKind::ComputedCall, &[CALLEE]),
                 observer_site(source.pc, SiteKind::TrampolineCall, &[veneer]),
-            ]),
-            ..Default::default()
+            ]);
+            fixture
         },
-        FunctionSummary { entry: CALLEE.into(), inputs: vec![2], linked_library: true, ..Default::default() },
-        FunctionSummary { entry: veneer.into(), inputs: vec![1], linked_library: true, ..Default::default() },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_local().inputs = vec![2];
+            fixture.edit_local().linked_library = true;
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = veneer.into();
+            fixture.edit_local().inputs = vec![1];
+            fixture.edit_local().linked_library = true;
+            fixture
+        },
     ]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     let computed = text.lines().find(|line| line.contains("indirect(")).unwrap();
@@ -2438,10 +2559,22 @@ done:
     let bundle = &fixture.provenance[&ENTRY][&term(1)];
     fixture.discovery.provenance.insert(ENTRY, [(term(1), bundle.clone()), (term(2), bundle.clone())].into());
     let index = observer_index(vec![
-        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(0x1010, SiteKind::ComputedCall, &[CALLEE]),
-        ]), calls: vec![joined_edge(0x1010, CALLEE.into())], ..Default::default() },
-        FunctionSummary { entry: CALLEE.into(), inputs: vec![2], linked_library: true, ..Default::default() },
+        ]);
+            fixture.edit_joined().calls = vec![joined_edge(0x1010, CALLEE.into())];
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_local().inputs = vec![2];
+            fixture.edit_local().linked_library = true;
+            fixture
+        },
     ]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     let call = text.lines().find(|line| line.contains("indirect(")).unwrap();
@@ -2472,16 +2605,23 @@ done:
     let bundle = fixture.provenance[&ENTRY][&term(1)].clone();
     fixture.discovery.provenance.insert(ENTRY, [(term(2), bundle)].into());
     let index = observer_index(vec![
-        FunctionSummary {
-            entry: ENTRY.into(),
-            calls: vec![ir_index::CallEdge {
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().calls = vec![ir_index::CallEdge {
                 target: address(0x3000).into(), kind: ir_index::EdgeKind::Direct, source: address(0x1010).into(),
                 reads: None, location: None, args: vec![],
-            }, joined_edge(0x1010, CALLEE.into())],
-            indirect_sites: Some(vec![observer_site(0x1010, SiteKind::TrampolineCall, &[CALLEE])]),
-            ..Default::default()
+            }, joined_edge(0x1010, CALLEE.into())];
+            fixture.edit_joined().indirect_sites = Some(vec![observer_site(0x1010, SiteKind::TrampolineCall, &[CALLEE])]);
+            fixture
         },
-        FunctionSummary { entry: CALLEE.into(), inputs: vec![2], linked_library: true, ..Default::default() },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_local().inputs = vec![2];
+            fixture.edit_local().linked_library = true;
+            fixture
+        },
     ]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     let call = text.lines().find(|line| line.contains("sub_3000(")).unwrap();
@@ -2503,16 +2643,23 @@ fn immediate_call_to_edge_only_indexed_trampoline_keeps_carry() {
     let leaf = address(0x2100);
     for (kind, has_inventory, observes) in [(StaticCall, false, false), (IndirectField, true, false), (IndirectField, false, true)] {
         let index = observer_index(vec![
-            FunctionSummary {
-                entry: ENTRY.into(), indirect_sites: has_inventory.then(Vec::new),
-                calls: vec![ir_index::CallEdge {
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_joined().indirect_sites = has_inventory.then(Vec::new);
+                fixture.edit_joined().calls = vec![ir_index::CallEdge {
                     target: leaf.into(), kind, source: source.into(), reads: None, location: None, args: vec![],
-                }],
-                ..Default::default()
+                }];
+                fixture
             },
-            FunctionSummary { entry: leaf.into(), effects: ir_index::EffectFlags {
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = leaf.into();
+                fixture.edit_machine().effects = ir_index::EffectFlags {
                 barrier: true, host_observer: true, arch_host_observer: true, ..Default::default()
-            }, ..Default::default() },
+            };
+                fixture
+            },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), observes, "{text}");
@@ -2532,12 +2679,22 @@ fn first_pc_of_an_indirect_call_bundle_matches_indexed_host_observer() {
     }).into());
     for (pc, observes) in [(0x1008, false), (0x1010, true), (0x1014, true)] {
         let index = observer_index(vec![
-            FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_joined().indirect_sites = Some(vec![
                 observer_site(pc, SiteKind::ComputedCall, &[CALLEE]),
-            ]), ..Default::default() },
-            FunctionSummary { entry: CALLEE.into(), effects: ir_index::EffectFlags {
+            ]);
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_machine().effects = ir_index::EffectFlags {
                 barrier: true, host_observer: true, arch_host_observer: true, ..Default::default()
-            }, ..Default::default() },
+            };
+                fixture
+            },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), observes, "{text}");
@@ -2589,14 +2746,15 @@ done:
             ..Header::default()
         },
         functions: vec![
-            FunctionSummary {
-                transitive_globals: ir_index::GlobalFootprint::unknown(),
-                entry: ENTRY.into(),
-                name: "entry".into(),
-                blocks: 3,
-                ops: 5,
-                calls: vec![ir_index::CallEdge { kind: ir_index::EdgeKind::IndirectField, ..joined_edge(0x1050, other) }],
-                indirect_sites: Some(vec![IndirectRecord {
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_identity().name = "entry".into();
+                fixture.edit_identity().blocks = 3;
+                fixture.edit_identity().ops = 5;
+                fixture.edit_joined().calls = vec![ir_index::CallEdge { kind: ir_index::EdgeKind::IndirectField, ..joined_edge(0x1050, other) }];
+                fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord {
                     block: Some(1),
                     source: Some(Pc(0, 0x1050)),
                     kind: SiteKind::ComputedCall,
@@ -2606,22 +2764,24 @@ done:
                     targets: vec![other],
                     reason: None,
                     evidence: IndirectEvidence::default(),
-                }]),
-                ..FunctionSummary::default()
+                }]);
+                fixture
             },
-            FunctionSummary {
-                entry: CALLEE.into(),
-                name: "fixture.dll!?get@Record@@YAXXZ".into(),
-                blocks: 1,
-                ops: 2,
-                inputs: vec![2],
-                ..FunctionSummary::default()
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_identity().name = "fixture.dll!?get@Record@@YAXXZ".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 2;
+                fixture.edit_local().inputs = vec![2];
+                fixture
             },
-            FunctionSummary {
-                entry: other,
-                name: "fixture.dll!_ZN6Record7handlerEv".into(),
-                blocks: 1,
-                ..FunctionSummary::default()
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = other;
+                fixture.edit_identity().name = "fixture.dll!_ZN6Record7handlerEv".into();
+                fixture.edit_identity().blocks = 1;
+                fixture
             },
         ],
         ..Index::default()
@@ -2699,9 +2859,19 @@ done:
         s
     }).collect();
     let index = observer_index(vec![
-        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(sites),
-            calls: vec![joined_edge(ENTRY.pc, CALLEE.into()), joined_edge(ENTRY.pc + 8, CALLEE.into())], ..Default::default() },
-        FunctionSummary { entry: CALLEE.into(), name: "callback".into(), ..Default::default() },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().indirect_sites = Some(sites);
+            fixture.edit_joined().calls = vec![joined_edge(ENTRY.pc, CALLEE.into()), joined_edge(ENTRY.pc + 8, CALLEE.into())];
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_identity().name = "callback".into();
+            fixture
+        },
     ]);
     let render = |strict| fixture.render(&PseudoOptions { strict, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
     let compact = render(false);
@@ -2729,8 +2899,11 @@ done:
     let mut record = observer_site(ENTRY.pc, SiteKind::ComputedCall, &[CALLEE]);
     record.completeness = Completeness::Exhaustive;
     record.evidence.derivation = Some(ir_index::TargetDerivation::All);
-    let index = observer_index(vec![FunctionSummary {
-        entry: ENTRY.into(), indirect_sites: Some(vec![record]), ..Default::default()
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = ENTRY.into();
+        fixture.edit_joined().indirect_sites = Some(vec![record]);
+        fixture
     }]);
     let render = |verbose| fixture.render(&PseudoOptions { verbose, ..Default::default() },
         MemoryContract::Normal, None, Some(&index));
@@ -2752,8 +2925,13 @@ done:
     let trace = ir_index::CallEdge { kind: ir_index::EdgeKind::TraceCall, ..joined_edge(ENTRY.pc, CALLEE.into()) };
     for (calls, supported) in [(vec![trace.clone(), joined_edge(ENTRY.pc + 1, CALLEE.into())], false),
         (vec![trace, joined_edge(ENTRY.pc, CALLEE.into())], true)] {
-        let index = observer_index(vec![FunctionSummary { entry: ENTRY.into(), calls,
-            indirect_sites: Some(vec![site.clone()]), ..Default::default() }]);
+        let index = observer_index(vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().calls = calls;
+            fixture.edit_joined().indirect_sites = Some(vec![site.clone()]);
+            fixture
+        }]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("corroborated ->"), supported, "{text}");
         assert_eq!(text.contains("no independent static derivation"), !supported, "{text}");
@@ -2775,8 +2953,13 @@ done:
             kind: ir_index::EdgeKind::TraceCall, ..joined_edge(ENTRY.pc, target)
         }).collect();
         if derived { calls.push(joined_edge(ENTRY.pc, CALLEE.into())); }
-        let index = observer_index(vec![FunctionSummary { entry: ENTRY.into(), calls,
-            indirect_sites: Some(vec![site.clone()]), ..Default::default() }]);
+        let index = observer_index(vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().calls = calls;
+            fixture.edit_joined().indirect_sites = Some(vec![site.clone()]);
+            fixture
+        }]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         let call = text.lines().find(|line| line.contains("indirect(")).expect("call");
         assert_eq!(text.contains("[frame]"), derived, "{text}");
@@ -2802,8 +2985,13 @@ done:
     let mut jump = observer_site(ENTRY.pc, SiteKind::IndirectJump, &[CALLEE]);
     jump.block = Some(1);
     jump.evidence.derivation = Some(ir_index::TargetDerivation::All);
-    let index = observer_index(vec![FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![call, jump]),
-        calls: vec![joined_edge(ENTRY.pc, CALLEE.into())], ..Default::default() }]);
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = ENTRY.into();
+        fixture.edit_joined().indirect_sites = Some(vec![call, jump]);
+        fixture.edit_joined().calls = vec![joined_edge(ENTRY.pc, CALLEE.into())];
+        fixture
+    }]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("no independent static derivation") && !text.contains("corroborated ->"), "{text}");
 }
@@ -2822,10 +3010,11 @@ done:
     ] {
         let snapshot = Index {
             header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Default::default() },
-            functions: vec![FunctionSummary {
-                entry: ENTRY.into(),
-                calls: vec![joined_edge(ENTRY.pc, CALLEE.into())],
-                indirect_sites: Some(vec![IndirectRecord {
+            functions: vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_joined().calls = vec![joined_edge(ENTRY.pc, CALLEE.into())];
+                fixture.edit_joined().indirect_sites = Some(vec![IndirectRecord {
                     block: Some(0),
                     source: Some(ENTRY.into()),
                     kind: SiteKind::ComputedCall,
@@ -2840,9 +3029,14 @@ done:
                         linked_table: conditions.linked_library.then_some(0x3090),
                         ..Default::default()
                     },
-                }]),
-                ..Default::default()
-            }, FunctionSummary { entry: CALLEE.into(), inputs: vec![1, 3], ..Default::default() }],
+                }]);
+                fixture
+            }, {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_local().inputs = vec![1, 3];
+                fixture
+            }],
             ..Default::default()
         };
         let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
@@ -2868,16 +3062,17 @@ fn compact_direct_indexed_call_states_its_argument_premises() {
     for (declared, premise) in [(true, "declared-contract"), (false, "proved-receipt")] {
         let snapshot = Index {
             header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Default::default() },
-            functions: vec![FunctionSummary {
-                entry: CALLEE.into(),
-                name: "indexed_target".into(),
-                inputs: vec![2],
-                declared,
-                declared_here: declared,
-                proved_receipt: !declared,
-                proved_receipt_here: !declared,
-                linked_library: true,
-                ..Default::default()
+            functions: vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_identity().name = "indexed_target".into();
+                fixture.edit_local().inputs = vec![2];
+                fixture.edit_machine().declared = declared;
+                fixture.edit_joined().declared_here = declared;
+                fixture.edit_local().proved_receipt = !declared;
+                fixture.edit_joined().proved_receipt_here = !declared;
+                fixture.edit_local().linked_library = true;
+                fixture
             }],
             ..Default::default()
         };
@@ -2914,10 +3109,21 @@ fn resident_indexed_call_states_linked_library_premise() {
     let snapshot = Index {
         header: Header { semantic_contract: ir_index::SemanticContract::new(DIGEST, "x86", "win64", Default::default()), ..Header::default() },
         functions: vec![
-            FunctionSummary { entry: CALLEE.into(), name: "indexed_callee".into(), inputs: vec![2], linked_library: true,
-                ..FunctionSummary::default() },
-            FunctionSummary { entry: external.into(), name: "external".into(), linked_library: true,
-                ..FunctionSummary::default() },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_identity().name = "indexed_callee".into();
+                fixture.edit_local().inputs = vec![2];
+                fixture.edit_local().linked_library = true;
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = external.into();
+                fixture.edit_identity().name = "external".into();
+                fixture.edit_local().linked_library = true;
+                fixture
+            },
         ],
         ..Index::default()
     };
@@ -3006,28 +3212,30 @@ next:
             ..Header::default()
         },
         functions: vec![
-            FunctionSummary {
-                entry: ENTRY.into(),
-                name: "callee".into(),
-                blocks: 1,
-                ops: 4,
-                outputs: vec![21],
-                ..FunctionSummary::default()
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_identity().name = "callee".into();
+                fixture.edit_identity().blocks = 1;
+                fixture.edit_identity().ops = 4;
+                fixture.edit_local().outputs = vec![21];
+                fixture
             },
-            FunctionSummary {
-                entry: CALLEE.into(),
-                name: "caller".into(),
-                blocks: 2,
-                ops: 1,
-                calls: vec![ir_index::CallEdge {
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_identity().name = "caller".into();
+                fixture.edit_identity().blocks = 2;
+                fixture.edit_identity().ops = 1;
+                fixture.edit_joined().calls = vec![ir_index::CallEdge {
                     target: ENTRY.into(),
                     kind: ir_index::EdgeKind::Direct,
                     source: CALLEE.into(),
                     reads: Some(vec![17]),
                     location: None,
                     args: vec![],
-                }],
-                ..FunctionSummary::default()
+                }];
+                fixture
             },
         ],
         ..Index::default()
@@ -3769,9 +3977,13 @@ entry:
 done:
     ret
 }").unwrap());
-    let index = observer_index(vec![FunctionSummary {
-        entry: CALLEE.into(), name: "wrapper".into(), declared: true, declared_here: true,
-        ..Default::default()
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = CALLEE.into();
+        fixture.edit_identity().name = "wrapper".into();
+        fixture.edit_machine().declared = true;
+        fixture.edit_joined().declared_here = true;
+        fixture
     }]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.lines().any(|line| line.contains("wrapper(rcx")
@@ -4186,13 +4398,25 @@ entry:
         let inputs = if saved_input { vec![3, 17] } else { vec![17] };
         let direct_inputs = if real_read { vec![3, 17] } else { vec![17] };
         let index = observer_index(vec![
-            FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = ENTRY.into();
+                fixture.edit_joined().indirect_sites = Some(vec![
                 observer_site(ENTRY.pc, SiteKind::IndirectJump, &[CALLEE]),
-            ]), ..Default::default() },
-            FunctionSummary { entry: CALLEE.into(), inputs, direct_inputs,
-                preserved: if preserved { vec![3] } else { vec![] },
-                outputs: if saved_input && !preserved && !real_read { vec![3] } else { vec![] },
-                machine_returns: 1, indirect_sites: Some(vec![]), ..Default::default() },
+            ]);
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_local().inputs = inputs;
+                fixture.edit_local().direct_inputs = direct_inputs;
+                fixture.edit_transfers().preserved = if preserved { vec![3] } else { vec![] };
+                fixture.edit_local().outputs = if saved_input && !preserved && !real_read { vec![3] } else { vec![] };
+                fixture.edit_local().machine_returns = 1;
+                fixture.edit_joined().indirect_sites = Some(vec![]);
+                fixture
+            },
         ]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         let call = text.lines().find(|line| line.contains("return tail_call ")).expect(&text);
@@ -4229,10 +4453,21 @@ done:
     ret
 }").unwrap());
     let index = observer_index(vec![
-        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(ENTRY.pc, SiteKind::IndirectJump, &[CALLEE]),
-        ]), ..Default::default() },
-        FunctionSummary { entry: child.into(), inputs: vec![3], direct_inputs: vec![3], ..Default::default() },
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = child.into();
+            fixture.edit_local().inputs = vec![3];
+            fixture.edit_local().direct_inputs = vec![3];
+            fixture
+        },
     ]);
     let analysis = ir_analysis::analyze_with_options(
         &fixture.functions, &ABI, 100_000, &fixture.provenance, FrameContract::AbiPrivateLocals,
@@ -4349,12 +4584,29 @@ done:
     ret
 }").pc(term(0), ENTRY.pc);
     let index = observer_index(vec![
-        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(ENTRY.pc, SiteKind::ComputedCall, &[CALLEE, address(0x3000)]),
-        ]), ..Default::default() },
-        FunctionSummary { entry: CALLEE.into(), inputs: vec![1], declared_here: true, ..Default::default() },
-        FunctionSummary { entry: address(0x3000).into(), inputs: vec![2], proved_receipt_here: true,
-            linked_library: true, ..Default::default() },
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_local().inputs = vec![1];
+            fixture.edit_joined().declared_here = true;
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = address(0x3000).into();
+            fixture.edit_local().inputs = vec![2];
+            fixture.edit_joined().proved_receipt_here = true;
+            fixture.edit_local().linked_library = true;
+            fixture
+        },
     ]);
     for verbose in [false, true] {
         let text = fixture.render(&PseudoOptions { verbose, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
@@ -4401,8 +4653,13 @@ entry:
     write_reg[2, bv64] 9:bv64
     ret
 }").unwrap());
-    let index = observer_index(vec![FunctionSummary { entry: address(0x3000).into(),
-        inputs: vec![2], direct_inputs: vec![2], ..Default::default() }]);
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = address(0x3000).into();
+        fixture.edit_local().inputs = vec![2];
+        fixture.edit_local().direct_inputs = vec![2];
+        fixture
+    }]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("rdx = producer();") && text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
 }
@@ -4436,9 +4693,14 @@ entry:
     ret
 }}")).unwrap());
     }
-    let index = observer_index(vec![FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = CALLEE.into();
+        fixture.edit_joined().indirect_sites = Some(vec![
         observer_site(CALLEE.pc, SiteKind::IndirectJump, &targets),
-    ]), ..Default::default() }]);
+    ]);
+        fixture
+    }]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("return tail_call") && text.contains("open dispatch target (tail transfer assumed under ABI)"), "{text}");
     assert!(text.contains("rdx:bv64 = 0x9:bv64;") && text.contains("rdx:bv64 = 0xa:bv64;"), "{text}");
@@ -4554,8 +4816,13 @@ next:
 }").unwrap());
     let resident = fixture.show(false);
     fixture.functions.remove(&CALLEE);
-    let index = observer_index(vec![FunctionSummary { entry: CALLEE.into(), outputs: vec![3],
-        local_unresolved: true, ..Default::default() }]);
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = CALLEE.into();
+        fixture.edit_local().outputs = vec![3];
+        fixture.edit_machine().local_unresolved = true;
+        fixture
+    }]);
     let indexed = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(before.contains("return tail_call"), "{before}");
     for text in [resident, indexed] {
@@ -4576,9 +4843,13 @@ next:
     ret
 }");
     for unknown_call in [true, false] {
-        let index = observer_index(vec![FunctionSummary {
-            entry: CALLEE.into(), outputs: vec![0, 3], must_write_regs: vec![3],
-            effects: ir_index::EffectFlags { unknown_call, ..Default::default() }, ..Default::default()
+        let index = observer_index(vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_local().outputs = vec![0, 3];
+            fixture.edit_transfers().must_write_regs = vec![3];
+            fixture.edit_machine().effects = ir_index::EffectFlags { unknown_call, ..Default::default() };
+            fixture
         }]);
         let text = fixture.render(&PseudoOptions { verbose: true, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
         let call = text.lines().find(|line| line.contains("callee: 0x2000")).expect(&text);
@@ -4710,8 +4981,14 @@ entry:
 }").unwrap());
     for (barrier, unknown_call, inputs) in [(true, false, vec![]), (false, true, vec![23]), (false, false, vec![23])] {
         let host_observer = barrier || unknown_call;
-        let index = observer_index(vec![FunctionSummary { entry: address(0x3000).into(), direct_inputs: inputs.clone(), inputs,
-            effects: ir_index::EffectFlags { barrier, host_observer, arch_host_observer: barrier, unknown_call, ..Default::default() }, ..Default::default() }]);
+        let index = observer_index(vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = address(0x3000).into();
+            fixture.edit_local().direct_inputs = inputs.clone();
+            fixture.edit_local().inputs = inputs;
+            fixture.edit_machine().effects = ir_index::EffectFlags { barrier, host_observer, arch_host_observer: barrier, unknown_call, ..Default::default() };
+            fixture
+        }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert!(text.contains("mxcsr:bv32 = ") && text.lines().any(|line| line.contains("producer(") && line.contains("mxcsr")), "{text}");
         assert_eq!(text.contains("cf:bv1 = 0x1:bv1;"), barrier, "{text}");
@@ -4725,8 +5002,14 @@ entry:
 done:
     ret
 }").unwrap());
-    let index = observer_index(vec![FunctionSummary { entry: address(0x4000).into(), inputs: vec![23], direct_inputs: vec![23],
-        effects: ir_index::EffectFlags { unknown_call: true, host_observer: true, ..Default::default() }, ..Default::default() }]);
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = address(0x4000).into();
+        fixture.edit_local().inputs = vec![23];
+        fixture.edit_local().direct_inputs = vec![23];
+        fixture.edit_machine().effects = ir_index::EffectFlags { unknown_call: true, host_observer: true, ..Default::default() };
+        fixture
+    }]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("mxcsr = producer(") && text.contains("mxcsr:bv32 = "), "{text}");
 }
@@ -4757,9 +5040,14 @@ next:
     ret %data
 }").unwrap());
     f = f.pc(term(0), ENTRY.pc);
-    let index = observer_index(vec![FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = ENTRY.into();
+        fixture.edit_joined().indirect_sites = Some(vec![
         observer_site(ENTRY.pc, SiteKind::ComputedCall, &[CALLEE]),
-    ]), ..Default::default() }]);
+    ]);
+        fixture
+    }]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::PreciseFaults, None, Some(&index));
     assert!(text.contains("rax = indirect("), "{text}");
 }
@@ -4793,9 +5081,14 @@ entry:
     ret
 }").unwrap());
     f.provenance.entry(CALLEE).or_default().insert(term(1), Arc::from([SourceInst { address: CALLEE, bytes: [].into() }]));
-    let index = observer_index(vec![FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = CALLEE.into();
+        fixture.edit_joined().indirect_sites = Some(vec![
         observer_site(CALLEE.pc, SiteKind::IndirectJump, &[address(0x4000)]),
-    ]), ..Default::default() }]);
+    ]);
+        fixture
+    }]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("return tail_call") && text.contains("cf = producer("), "{text}");
 }
@@ -4818,19 +5111,39 @@ done:
     f.provenance.entry(CALLEE).or_default().insert(term(0), Arc::from([SourceInst { address: CALLEE, bytes: [].into() }]));
     let leaf = address(0x3000);
     let index = observer_index(vec![
-        FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(CALLEE.pc, SiteKind::ComputedCall, &[leaf]),
-        ]), ..Default::default() },
-        FunctionSummary { entry: leaf.into(), outputs: vec![3], ..Default::default() },
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = leaf.into();
+            fixture.edit_local().outputs = vec![3];
+            fixture
+        },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("rbx = wrapper("), "{text}");
     f.functions.insert(CALLEE, parse(&format!("fn @wrapper() -> () {{\nentry:\n{TAIL_DISPATCH}\n}}")).unwrap());
     let index = observer_index(vec![
-        FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(CALLEE.pc, SiteKind::IndirectJump, &[leaf]),
-        ]), ..Default::default() },
-        FunctionSummary { entry: leaf.into(), outputs: vec![3], ..Default::default() },
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = leaf.into();
+            fixture.edit_local().outputs = vec![3];
+            fixture
+        },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("return tail_call") && text.contains("rbx = wrapper("), "{text}");
@@ -4866,10 +5179,20 @@ done:
     f.functions.insert(thunk, parse(&format!("fn @thunk() -> () {{\nentry:\n{TAIL_DISPATCH}\n}}")).unwrap());
     f.provenance.entry(thunk).or_default().insert(term(0), Arc::from([SourceInst { address: thunk, bytes: [].into() }]));
     let index = observer_index(vec![
-        FunctionSummary { entry: thunk.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = thunk.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(thunk.pc, SiteKind::IndirectJump, &[leaf]),
-        ]), ..Default::default() },
-        FunctionSummary { entry: leaf.into(), outputs: vec![3], ..Default::default() },
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = leaf.into();
+            fixture.edit_local().outputs = vec![3];
+            fixture
+        },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("return tail_call") && text.contains("rbx = wrapper("), "{text}");
@@ -4892,9 +5215,18 @@ done:
     ret
 }").unwrap());
     let index = observer_index(vec![
-        FunctionSummary { entry: address(0x3000).into(), outputs: vec![2], ..Default::default() },
-        FunctionSummary { entry: address(0x4000).into(),
-            effects: ir_index::EffectFlags { barrier: true, host_observer: true, arch_host_observer: true, ..Default::default() }, ..Default::default() },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = address(0x3000).into();
+            fixture.edit_local().outputs = vec![2];
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = address(0x4000).into();
+            fixture.edit_machine().effects = ir_index::EffectFlags { barrier: true, host_observer: true, arch_host_observer: true, ..Default::default() };
+            fixture
+        },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("rdx = wrapper(") && text.lines().any(|line| {
@@ -4938,17 +5270,37 @@ done:
         f.provenance.entry(owner).or_default().insert(term(block), Arc::from([SourceInst { address: owner, bytes: [].into() }]));
     }
     let mut rows = vec![
-        FunctionSummary { entry: thunk.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = thunk.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(thunk.pc, SiteKind::IndirectJump, &[clobber]),
-        ]), ..Default::default() },
-        FunctionSummary { entry: clobber.into(), outputs: vec![3], ..Default::default() },
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = clobber.into();
+            fixture.edit_local().outputs = vec![3];
+            fixture
+        },
     ];
     if named_tail {
         rows.extend([
-            FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_joined().indirect_sites = Some(vec![
                 observer_site(CALLEE.pc, SiteKind::IndirectJump, &[preserve]),
-            ]), ..Default::default() },
-            FunctionSummary { entry: preserve.into(), preserved: vec![3], ..Default::default() },
+            ]);
+                fixture
+            },
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = preserve.into();
+                fixture.edit_transfers().preserved = vec![3];
+                fixture
+            },
         ]);
     }
     let index = observer_index(rows);
@@ -4973,9 +5325,14 @@ entry:
     let leaf = address(0x3000);
     fixture.functions.insert(leaf, parse("fn @leaf() -> () { entry: ret }").unwrap());
     fixture.provenance.entry(CALLEE).or_default().insert(term(0), Arc::from([SourceInst { address: CALLEE, bytes: [].into() }]));
-    let index = observer_index(vec![FunctionSummary { entry: CALLEE.into(), indirect_sites: Some(vec![
+    let index = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = CALLEE.into();
+        fixture.edit_joined().indirect_sites = Some(vec![
         observer_site(CALLEE.pc, SiteKind::IndirectJump, &[leaf]),
-    ]), ..Default::default() }]);
+    ]);
+        fixture
+    }]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("rbx = wrapper(") && text.contains("jump_indirect(")
         && !text.contains("ABI preservation assumed") && !text.contains("return tail_call"), "{text}");
@@ -5001,13 +5358,17 @@ next:
         (false, false, false, true), (true, false, false, false),
         (false, true, false, false), (false, false, true, false),
     ] {
-        let index = observer_index(vec![FunctionSummary {
-            entry: CALLEE.into(), name: "target".into(),
-            failure: failure.then(|| "failed".into()), unmodeled,
-            preserved: vec![1],
-            machine_returns: 1, indirect_sites: Some(vec![]),
-            effects: ir_index::EffectFlags { trap, ..Default::default() },
-            ..Default::default()
+        let index = observer_index(vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_identity().name = "target".into();
+            fixture.edit_local().unmodeled = unmodeled;
+            fixture.edit_transfers().preserved = vec![1];
+            fixture.edit_local().machine_returns = 1;
+            fixture.edit_joined().indirect_sites = Some(vec![]);
+            fixture.edit_machine().effects = ir_index::EffectFlags { trap, ..Default::default() };
+            if let Some(error) = failure.then(|| "failed".into()) { fixture.fixture_failure(error); }
+            fixture
         }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("entry_rcx: bv64"), keeps_entry, "{text}");
@@ -5042,10 +5403,15 @@ entry:
         assert_eq!(returns_pair(&text), tuple, "{text}");
         assert_eq!(text.contains("rdx:bv64 ="), !tuple, "{text}");
     }
-    let indexed_caller = observer_index(vec![FunctionSummary { entry: CALLEE.into(), calls: vec![
+    let indexed_caller = observer_index(vec![{
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = CALLEE.into();
+        fixture.edit_joined().calls = vec![
         ir_index::CallEdge { target: ENTRY.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
             reads: Some(vec![0, 2]), location: None, args: vec![] },
-    ], ..Default::default() }]);
+    ];
+        fixture
+    }]);
     let indexed = Fixture::new(&body.replace("SOURCE", "%secondary")).render_abi(
         &PseudoOptions::default(), MemoryContract::Normal, None, Some(&indexed_caller),
         (FrameContract::AbiPrivateLocals, &abi),
@@ -5087,10 +5453,21 @@ done:
     ret
 }").pc(term(1), ENTRY.pc + 4);
     let index = observer_index(vec![
-        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(ENTRY.pc + 4, SiteKind::ComputedCall, &[CALLEE]),
-        ]), ..Default::default() },
-        FunctionSummary { entry: CALLEE.into(), inputs: vec![2], direct_inputs: vec![2], ..Default::default() },
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_local().inputs = vec![2];
+            fixture.edit_local().direct_inputs = vec![2];
+            fixture
+        },
     ]);
     let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(text.contains("rdx:bv64 = 0x9:bv64;"), "{text}");
@@ -5103,13 +5480,19 @@ done:
 fn candidate_host_observer_keeps_writes_without_binding_preceding_output() {
     let producer = address(0x3000);
     let index = observer_index(vec![
-        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(ENTRY.pc + 4, SiteKind::ComputedCall, &[CALLEE]),
-        ]), ..Default::default() },
-        FunctionSummary {
-            entry: CALLEE.into(),
-            effects: ir_index::EffectFlags { barrier: true, host_observer: true, ..Default::default() },
-            ..Default::default()
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_machine().effects = ir_index::EffectFlags { barrier: true, host_observer: true, ..Default::default() };
+            fixture
         },
     ]);
     for (target, binds_output) in [("%second", false), ("0x2000:bv64", true)] {
@@ -5139,13 +5522,19 @@ entry:
     // preserves host visibility and write retention, without binding producer output.
     let wrapper = address(0x4000);
     let wrapper_index = observer_index(vec![
-        FunctionSummary { entry: wrapper.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = wrapper.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(wrapper.pc + 4, SiteKind::ComputedCall, &[CALLEE]),
-        ]), ..Default::default() },
-        FunctionSummary {
-            entry: CALLEE.into(),
-            effects: ir_index::EffectFlags { barrier: true, host_observer: true, ..Default::default() },
-            ..Default::default()
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_machine().effects = ir_index::EffectFlags { barrier: true, host_observer: true, ..Default::default() };
+            fixture
         },
     ]);
     for (wrapper_target, binds_output) in [("%cb", false), ("0x2000:bv64", true)] {
@@ -5185,21 +5574,23 @@ done:
     // callee likewise preserves visibility & writes without binding producer output.
     for (direct_edge, binds_output) in [(false, false), (true, true)] {
         let snap_index = observer_index(vec![
-            FunctionSummary {
-                entry: wrapper.into(),
-                calls: if direct_edge { vec![ir_index::CallEdge {
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = wrapper.into();
+                fixture.edit_joined().calls = if direct_edge { vec![ir_index::CallEdge {
                     target: CALLEE.into(), kind: ir_index::EdgeKind::Direct, source: wrapper.into(),
                     reads: None, location: None, args: vec![],
-                }] } else { vec![] },
-                indirect_sites: (!direct_edge).then(|| vec![
+                }] } else { vec![] };
+                fixture.edit_joined().indirect_sites = (!direct_edge).then(|| vec![
                     observer_site(wrapper.pc + 4, SiteKind::ComputedCall, &[CALLEE]),
-                ]),
-                ..Default::default()
+                ]);
+                fixture
             },
-            FunctionSummary {
-                entry: CALLEE.into(),
-                effects: ir_index::EffectFlags { barrier: true, host_observer: true, ..Default::default() },
-                ..Default::default()
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_machine().effects = ir_index::EffectFlags { barrier: true, host_observer: true, ..Default::default() };
+                fixture
             },
         ]);
         let mut f = Fixture::new("fn @chain() -> () {
@@ -5358,20 +5749,30 @@ next:
         (None, false, false), (None, true, false), (None, false, true), (Some("analysis failed"), false, false),
     ] {
         let index = observer_index(vec![
-            FunctionSummary {
-                entry: CALLEE.into(), name: "wrapper".into(), preserved: vec![3],
-                failure: failure.map(str::to_owned),
-                effects: ir_index::EffectFlags {
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_identity().name = "wrapper".into();
+                fixture.edit_transfers().preserved = vec![3];
+                fixture.edit_machine().effects = ir_index::EffectFlags {
                     unknown_call, unresolved_indirect, host_observer: unknown_call || unresolved_indirect,
                     ..Default::default()
-                },
-                machine_returns: 1, indirect_sites: Some(vec![]), calls: vec![ir_index::CallEdge {
+                };
+                fixture.edit_local().machine_returns = 1;
+                fixture.edit_joined().indirect_sites = Some(vec![]);
+                fixture.edit_joined().calls = vec![ir_index::CallEdge {
                     target: child.into(), kind: ir_index::EdgeKind::Direct, source: CALLEE.into(),
                     reads: None, location: None, args: vec![],
-                }], ..Default::default()
+                }];
+                if let Some(error) = failure.map(str::to_owned) { fixture.fixture_failure(error); }
+                fixture
             },
-            FunctionSummary {
-                entry: child.into(), outputs: vec![3], must_write_regs: vec![3], ..Default::default()
+            {
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = child.into();
+                fixture.edit_local().outputs = vec![3];
+                fixture.edit_transfers().must_write_regs = vec![3];
+                fixture
             },
         ]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
@@ -5449,10 +5850,14 @@ entry:
 }").unwrap());
     let consumer = address(0x3000);
     let indexed: Vec<_> = [FrameContract::AbiPrivateLocals, FrameContract::StrictFlatMemory].into_iter().map(|frame| {
-        let index = observer_index_with_frame(ir_index::SnapshotView::Canonical, false, "fixture", frame, vec![FunctionSummary {
-            entry: consumer.into(), name: "consumer".into(), inputs: vec![2], direct_inputs: vec![2],
-            effects: ir_index::EffectFlags { unknown_call: true, ..Default::default() },
-            ..Default::default()
+        let index = observer_index_with_frame(ir_index::SnapshotView::Canonical, false, "fixture", frame, vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = consumer.into();
+            fixture.edit_identity().name = "consumer".into();
+            fixture.edit_local().inputs = vec![2];
+            fixture.edit_local().direct_inputs = vec![2];
+            fixture.edit_machine().effects = ir_index::EffectFlags { unknown_call: true, ..Default::default() };
+            fixture
         }]);
         f.render_frame(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index), frame)
     }).collect();
@@ -5528,13 +5933,18 @@ done:
         (0, FactGuided, false, "fixture", true),
         (0, Canonical, true, "fixture", true),
     ] {
-        let index = observer_index_with_contract(view, mxcsr, prose, vec![FunctionSummary {
-            entry: CALLEE.into(), must_write_regs: vec![1], outputs: vec![1],
-            indirect_sites: Some(vec![]),
-            declared: replacement == 1, declared_here: replacement == 2,
-            proved_receipt: replacement == 3, proved_receipt_here: replacement == 4,
-            linked_library: replacement == 5,
-            ..Default::default()
+        let index = observer_index_with_contract(view, mxcsr, prose, vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_transfers().must_write_regs = vec![1];
+            fixture.edit_local().outputs = vec![1];
+            fixture.edit_joined().indirect_sites = Some(vec![]);
+            fixture.edit_machine().declared = replacement == 1;
+            fixture.edit_joined().declared_here = replacement == 2;
+            fixture.edit_local().proved_receipt = replacement == 3;
+            fixture.edit_joined().proved_receipt_here = replacement == 4;
+            fixture.edit_local().linked_library = replacement == 5;
+            fixture
         }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("rcx:bv64 = 0x9:bv64;"), keep, "{text}");
@@ -5565,9 +5975,13 @@ done:
         let mut semantic = SemanticContract::new(DIGEST, "x86", "win64", Default::default());
         semantic.admission = admission;
         semantic.assumptions.memory_bus = bus;
-        let index = observer_index_with_semantics(semantic, "fixture", vec![FunctionSummary {
-            entry: CALLEE.into(), must_write_regs: vec![1], outputs: vec![1],
-            indirect_sites: Some(vec![]), ..Default::default()
+        let index = observer_index_with_semantics(semantic, "fixture", vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_transfers().must_write_regs = vec![1];
+            fixture.edit_local().outputs = vec![1];
+            fixture.edit_joined().indirect_sites = Some(vec![]);
+            fixture
         }]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert_eq!(text.contains("rcx:bv64 = 0x9:bv64;"), retain, "{text}");
@@ -5589,9 +6003,14 @@ done:
         semantic.admission = ir_index::ImageAdmission::from_ranges(
             &[], &[(base, if matches { bytes } else { &bytes[..3] })],
         );
-        let index = observer_index_with_semantics(semantic, "fixture", vec![FunctionSummary {
-            entry: CALLEE.into(), name: "indexed_target".into(), inputs: vec![2], direct_inputs: vec![2],
-            indirect_sites: Some(vec![]), ..Default::default()
+        let index = observer_index_with_semantics(semantic, "fixture", vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_identity().name = "indexed_target".into();
+            fixture.edit_local().inputs = vec![2];
+            fixture.edit_local().direct_inputs = vec![2];
+            fixture.edit_joined().indirect_sites = Some(vec![]);
+            fixture
         }]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         assert!(text.contains("rdx = entry_rdx"), "{text}");
@@ -5720,10 +6139,14 @@ entry:
 }").unwrap());
     let consumer = address(0x3000);
     for incomplete in [false, true] {
-        let index = observer_index(vec![FunctionSummary {
-            entry: consumer.into(), name: "consumer".into(), inputs: vec![1, 2, 17, 20],
-            direct_inputs: vec![1, 17], direct_inputs_incomplete: incomplete,
-            ..Default::default()
+        let index = observer_index(vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = consumer.into();
+            fixture.edit_identity().name = "consumer".into();
+            fixture.edit_local().inputs = vec![1, 2, 17, 20];
+            fixture.edit_local().direct_inputs = vec![1, 17];
+            fixture.edit_local().direct_inputs_incomplete = incomplete;
+            fixture
         }]);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
         let output = text.lines().find(|line| line.contains("producer(") && !line.trim_start().starts_with("fn ")).unwrap();
@@ -5799,10 +6222,19 @@ entry:
     indirect_jump 0:bv32, %pc
 }").unwrap());
     let snapshot = observer_index(vec![
-        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(0x1000, SiteKind::ComputedCall, &[CALLEE]),
-        ]), ..Default::default() },
-        FunctionSummary { entry: CALLEE.into(), ..Default::default() },
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture
+        },
     ]);
     let base = f.show(false);
     let base_load = base.lines().find(|line| line.contains("= *(")).unwrap();
@@ -5885,10 +6317,19 @@ next:
 }").source(inst(0, 4), 0x1000, &[0xff, 0xd0])
         .source(term(0), 0x1000, &[0xff, 0xd0]);
     let snapshot = observer_index(vec![
-        FunctionSummary { entry: ENTRY.into(), indirect_sites: Some(vec![
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = ENTRY.into();
+            fixture.edit_joined().indirect_sites = Some(vec![
             observer_site(0x1000, SiteKind::ComputedCall, &[CALLEE]),
-        ]), ..Default::default() },
-        FunctionSummary { entry: CALLEE.into(), ..Default::default() },
+        ]);
+            fixture
+        },
+        {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture
+        },
     ]);
     for clobber in ["", "write_reg[3, bv64] %sp"] {
         f.functions.insert(CALLEE, parse(&format!("fn @candidate() -> () {{
@@ -5931,12 +6372,13 @@ entry:
     for (compatible, failed, direct) in [
         (true, false, false), (true, false, true), (true, true, false), (false, false, true),
     ] {
-        let snapshot = graph_index(&ABI, vec![FunctionSummary {
-            entry: address(0x3000).into(),
-            failure: failed.then(|| "lift failed".into()),
-            inputs: if failed { vec![] } else { vec![2, 20] },
-            direct_inputs: if direct { vec![2, 20] } else { vec![] },
-            ..Default::default()
+        let snapshot = graph_index(&ABI, vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = address(0x3000).into();
+            fixture.edit_local().inputs = if failed { vec![] } else { vec![2, 20] };
+            fixture.edit_local().direct_inputs = if direct { vec![2, 20] } else { vec![] };
+            if let Some(error) = failed.then(|| "lift failed".into()) { fixture.fixture_failure(error); }
+            fixture
         }], compatible);
         let text = f.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&snapshot));
         for call in ["producer(", "wrapper("] {
@@ -6148,9 +6590,14 @@ next:
         semantic_contract.admission = ir_index::ImageAdmission::from_ranges(&[], FIXTURE_READONLY);
         let snapshot = Index {
             header: Header { semantic_contract, ..Default::default() },
-            functions: vec![FunctionSummary {
-                entry: CALLEE.into(), name: "callee".into(), inputs: vec![reg, 17], direct_inputs: vec![reg, 17],
-                indirect_sites: Some(vec![]), ..Default::default()
+            functions: vec![{
+                let mut fixture = PublishedSummary::fixture();
+                fixture.edit_identity().entry = CALLEE.into();
+                fixture.edit_identity().name = "callee".into();
+                fixture.edit_local().inputs = vec![reg, 17];
+                fixture.edit_local().direct_inputs = vec![reg, 17];
+                fixture.edit_joined().indirect_sites = Some(vec![]);
+                fixture
             }],
             ..Default::default()
         };
@@ -6386,12 +6833,16 @@ fn v20_aapcs_link_mode_requires_a_matching_direct_link_write() {
     semantic_contract.admission = ir_index::ImageAdmission::from_ranges(&[], FIXTURE_READONLY);
     let snapshot = Index {
         header: Header { semantic_contract, ..Default::default() },
-        functions: vec![FunctionSummary {
-            entry: CALLEE.into(), name: "arm_leaf".into(),
-            inputs: vec![0], direct_inputs: vec![0],
-            effects: ir_index::EffectFlags { unresolved_indirect: true, host_observer: true, ..Default::default() },
-            effects_mode: Some(ir_index::LinkModeEffects { bit: false, ..Default::default() }),
-            indirect_sites: Some(vec![]), ..Default::default()
+        functions: vec![{
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = CALLEE.into();
+            fixture.edit_identity().name = "arm_leaf".into();
+            fixture.edit_local().inputs = vec![0];
+            fixture.edit_local().direct_inputs = vec![0];
+            fixture.edit_machine().effects = ir_index::EffectFlags { unresolved_indirect: true, host_observer: true, ..Default::default() };
+            fixture.edit_local().effects_mode = Some(ir_index::LinkModeEffects { bit: false, ..Default::default() });
+            fixture.edit_joined().indirect_sites = Some(vec![]);
+            fixture
         }],
         ..Default::default()
     };

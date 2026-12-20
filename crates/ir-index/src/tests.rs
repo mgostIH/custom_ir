@@ -41,9 +41,16 @@ fn access(base: u64, offset: i64, width: u16, write: bool, source: Option<Pc>) -
     Access { base, offset, width, address_bits: 32, write, source, ..Access::default() }
 }
 
-fn function(entry: Pc, name: &str, accesses: Vec<Access>) -> FunctionSummary {
-    FunctionSummary { entry, name: name.into(), accesses, direct_globals: GlobalFootprint::unknown(),
-        transitive_globals: GlobalFootprint::unknown(), ..FunctionSummary::default() }
+fn function(entry: Pc, name: &str, accesses: Vec<Access>) -> PublishedSummary {
+    {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = entry;
+        fixture.edit_identity().name = name.into();
+        fixture.edit_local().accesses = accesses;
+        fixture.edit_joined().direct_globals = GlobalFootprint::unknown();
+        fixture.edit_joined().transitive_globals = GlobalFootprint::unknown();
+        fixture
+    }
 }
 
 fn object(base: u64, size: u64, name: &str) -> ObjectName {
@@ -53,19 +60,23 @@ fn object(base: u64, size: u64, name: &str) -> ObjectName {
 #[test]
 fn direct_inputs_wire_requires_sorted_subset_of_analyzed_inputs() -> Result<(), String> {
     let mut index = make_index();
-    index.functions.push(FunctionSummary {
-        inputs: vec![1, 2, 4], direct_inputs: vec![1, 4], effects: EffectFlags { host_observer: true, ..Default::default() },
-        direct_inputs_incomplete: true,
-        ..function(Pc(0, 0x100), "reader", Vec::new())
+    index.functions.push({
+        let mut fixture = function(Pc(0, 0x100), "reader", Vec::new());
+        fixture.edit_local().inputs = vec![1, 2, 4];
+        fixture.edit_local().direct_inputs = vec![1, 4];
+        fixture.edit_machine().effects = EffectFlags { host_observer: true, ..Default::default() };
+        fixture.edit_local().direct_inputs_incomplete = true;
+        fixture
     });
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
     for invalid in [vec![4, 1], vec![1, 1], vec![1, 3]] {
-        index.functions[0].direct_inputs = invalid;
+        index.functions[0].edit_local().direct_inputs = invalid;
         assert!(index.write(Vec::new()).is_err_and(|error| error.contains("invalid direct inputs")));
     }
-    index.functions[0].direct_inputs.clear();
-    index.functions[0].failure = Some("unavailable".into());
-    assert!(index.write(Vec::new()).is_err_and(|error| error.contains("invalid direct inputs")));
+    index.functions[0].edit_local().direct_inputs.clear();
+    let mut invalid = serde_json::to_value(&index.functions[0]).expect("row");
+    invalid["failure"] = "unavailable".into();
+    assert!(serde_json::from_value::<PublishedSummary>(invalid).unwrap_err().to_string().contains("a failed function certifies none"));
     Ok(())
 }
 
@@ -82,7 +93,7 @@ fn host_observer_must_cover_visible_effects_in_each_mode() -> Result<(), String>
         EffectFlags { barrier: true, arch_host_observer: true, ..Default::default() },
         EffectFlags { trap: true, trap_resumes: true, arch_host_observer: true, ..Default::default() },
     ] {
-        index.functions[0].effects = effects;
+        index.functions[0].edit_machine().effects = effects;
         assert!(index.write(Vec::new()).is_err_and(|error| error.contains("omit host observations")));
     }
     for mut effects in [
@@ -92,36 +103,36 @@ fn host_observer_must_cover_visible_effects_in_each_mode() -> Result<(), String>
         EffectFlags { trap: true, trap_resumes: true, ..Default::default() },
     ] {
         effects.host_observer = true;
-        index.functions[0].effects = effects;
+        index.functions[0].edit_machine().effects = effects;
         assert!(index.write(Vec::new()).is_err_and(|error| error.contains("omit architectural host observations")));
     }
-    index.functions[0].effects = EffectFlags { trap: true, ..Default::default() };
+    index.functions[0].edit_machine().effects = EffectFlags { trap: true, ..Default::default() };
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
 
     let row = &mut index.functions[0];
-    row.effects = EffectFlags { unresolved_indirect: true, unknown_read: true, unknown_write: true, barrier: true,
+    row.edit_machine().effects = EffectFlags { unresolved_indirect: true, unknown_read: true, unknown_write: true, barrier: true,
         host_observer: true, arch_host_observer: true, ..Default::default() };
-    row.effects_mode = Some(LinkModeEffects { bit: true, ..Default::default() });
+    row.edit_local().effects_mode = Some(LinkModeEffects { bit: true, ..Default::default() });
     assert!(index.write(Vec::new()).is_err_and(|error| error.contains("link-mode effects")));
-    let mode = index.functions[0].effects_mode.as_mut().expect("fixed mode");
+    let mode = index.functions[0].edit_local().effects_mode.as_mut().expect("fixed mode");
     mode.host_observer = true;
     assert!(index.write(Vec::new()).is_err_and(|error| error.contains("disagree on architectural host observations")));
-    index.functions[0].effects_mode.as_mut().expect("fixed mode").arch_host_observer = true;
+    index.functions[0].edit_local().effects_mode.as_mut().expect("fixed mode").arch_host_observer = true;
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
 
     let row = &mut index.functions[0];
-    row.effects.barrier = false;
-    row.effects.arch_host_observer = false;
+    row.edit_machine().effects.barrier = false;
+    row.edit_machine().effects.arch_host_observer = false;
     assert!(index.write(Vec::new()).is_err_and(|error| error.contains("disagree on architectural host observations")));
     let row = &mut index.functions[0];
-    row.effects_mode = Some(LinkModeEffects { bit: true, ..Default::default() });
+    row.edit_local().effects_mode = Some(LinkModeEffects { bit: true, ..Default::default() });
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
 
-    index.functions[0].effects_mode = Some(LinkModeEffects {
+    index.functions[0].edit_local().effects_mode = Some(LinkModeEffects {
         bit: true, unresolved_indirect: true, ..Default::default()
     });
     assert!(index.write(Vec::new()).is_err_and(|error| error.contains("link-mode effects") && error.contains("omit host observations")));
-    index.functions[0].effects_mode.as_mut().expect("fixed mode").host_observer = true;
+    index.functions[0].edit_local().effects_mode.as_mut().expect("fixed mode").host_observer = true;
     let bytes = wire(&index);
     assert_eq!(Index::read(bytes.as_slice())?.functions, index.functions);
     let text = String::from_utf8(bytes).expect("UTF-8 index records");
@@ -141,13 +152,15 @@ fn host_observer_must_cover_visible_effects_in_each_mode() -> Result<(), String>
 #[test]
 fn unmodeled_rows_require_the_host_union_but_only_conservative_contracts_require_the_architectural_bit() -> Result<(), String> {
     let mut index = make_index();
-    index.functions.push(FunctionSummary {
-        unmodeled: true, unmodeled_here: true,
-        effects: EffectFlags { trap: true, ..Default::default() },
-        ..function(Pc(0, 0x100), "unmodeled", Vec::new())
+    index.functions.push({
+        let mut fixture = function(Pc(0, 0x100), "unmodeled", Vec::new());
+        fixture.edit_local().unmodeled = true;
+        fixture.edit_local().unmodeled_here = true;
+        fixture.edit_machine().effects = EffectFlags { trap: true, ..Default::default() };
+        fixture
     });
     assert!(index.write(Vec::new()).is_err_and(|error| error.contains("omit host observations")));
-    index.functions[0].effects.host_observer = true;
+    index.functions[0].edit_machine().effects.host_observer = true;
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
     for (frame, memory) in [
         (ir_analysis::frame::FrameContract::StrictFlatMemory, ir_core::MemoryContract::Normal),
@@ -155,9 +168,9 @@ fn unmodeled_rows_require_the_host_union_but_only_conservative_contracts_require
     ] {
         index.header.semantic_contract.assumptions.frame = frame;
         index.header.semantic_contract.assumptions.memory = memory;
-        index.functions[0].effects.arch_host_observer = false;
+        index.functions[0].edit_machine().effects.arch_host_observer = false;
         assert!(index.write(Vec::new()).is_err_and(|error| error.contains("omit architectural host observations")));
-        index.functions[0].effects.arch_host_observer = true;
+        index.functions[0].edit_machine().effects.arch_host_observer = true;
         assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
     }
     Ok(())
@@ -167,8 +180,11 @@ fn unmodeled_rows_require_the_host_union_but_only_conservative_contracts_require
 fn declared_here_requires_the_rows_own_local_declaration() -> Result<(), String> {
     let mut index = make_index();
     let entry = Pc(1, 0x100);
-    index.functions.push(FunctionSummary {
-        declared: true, declared_here: true, ..function(entry, "declared", Vec::new())
+    index.functions.push({
+        let mut fixture = function(entry, "declared", Vec::new());
+        fixture.edit_machine().declared = true;
+        fixture.edit_joined().declared_here = true;
+        fixture
     });
     index.header.semantic_contract.declared.push(EntryIdentity { entry: Pc(0, entry.1), sha1: "ff".repeat(20) });
     assert!(index.write(Vec::new()).is_err_and(|error| error.contains("without its declaration")));
@@ -178,9 +194,9 @@ fn declared_here_requires_the_rows_own_local_declaration() -> Result<(), String>
         placement: ir_analysis::effects::Placement { start: 0x1000, end: 0x2000, window: 0x4000 },
     });
     assert!(index.write(Vec::new()).is_err_and(|error| error.contains("without its declaration")));
-    index.functions[0].declared_here = false;
+    index.functions[0].edit_joined().declared_here = false;
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
-    index.functions[0].declared_here = true;
+    index.functions[0].edit_joined().declared_here = true;
     index.header.semantic_contract.declared.push(EntryIdentity { entry, sha1: "ff".repeat(20) });
     assert_eq!(Index::read(wire(&index).as_slice())?.functions, index.functions);
     Ok(())
@@ -192,23 +208,23 @@ fn unknown_causes_deduplicate_cycles_diamonds_and_overlapping_roots() -> Result<
     let mut index = make_index();
     index.functions = pcs.into_iter().zip(["both", "left", "right", "orphan"]).map(|(entry, name)| {
         let mut row = function(entry, name, Vec::new());
-        row.effects.unknown_write = true;
+        row.edit_machine().effects.unknown_write = true;
         row
     }).collect();
     let cause = UnknownCause::NonAffineAddress;
     for (row, reason) in index.functions.iter_mut().zip([UnknownCause::UnresolvedTransfer, cause, cause]) {
-        row.unknown_causes.write.insert(reason);
+        row.edit_local().unknown_causes.write.insert(reason);
     }
     for (from, to, site, kind) in [(0, 1, 0, EdgeKind::Direct), (0, 1, 4, EdgeKind::Direct),
         (0, 2, 8, EdgeKind::Direct), (1, 2, 0, EdgeKind::Direct), (2, 1, 0, EdgeKind::Direct),
         (3, 1, 0, EdgeKind::TraceCall)]
     {
-        index.functions[from].calls.push(CallEdge { target: pcs[to], source: Pc(0, pcs[from].1 + site), kind, reads: None, location: None, args: Vec::new() });
+        index.functions[from].edit_joined().calls.push(CallEdge { target: pcs[to], source: Pc(0, pcs[from].1 + site), kind, reads: None, location: None, args: Vec::new() });
     }
     let site = |complete, reason: IndirectReason| IndirectRecord { block: None, source: None, kind: SiteKind::ComputedCall,
         origin: SiteOrigin::Unclassified, completeness: complete, location: None, reason: Some(reason),
         targets: Vec::new(), evidence: IndirectEvidence::default() };
-    index.functions[0].indirect_sites = Some(vec![site(Completeness::Open, IndirectReason::UnclassifiedOrigin),
+    index.functions[0].edit_joined().indirect_sites = Some(vec![site(Completeness::Open, IndirectReason::UnclassifiedOrigin),
         site(Completeness::Exhaustive, IndirectReason::CandidatesNotExhaustive), site(Completeness::Corroborated, IndirectReason::UnclassifiedOrigin)]);
     let report = query(&index, "--unknown-causes", None)?;
     for line in ["Unknown writes: 4 blocked functions (0 whose analysis failed, 1 unattributed)", "non_affine_address: 3 distinct consumers",
@@ -228,16 +244,16 @@ fn explain_unknown_keeps_local_causes_and_follows_only_unknown_direct_rows() -> 
     let mut index = make_index();
     index.functions = ["focus", "left", "right", "clean", "cut", "indirect", "blocked"].into_iter()
         .enumerate().map(|(i, name)| function(pc(i), name, vec![])).collect();
-    for i in [0, 1, 2, 5, 6] { index.functions[i].effects.unknown_write = true; }
-    index.functions[0].effects.unknown_read = true;
-    index.functions[0].unknown_causes.read.insert(UnknownCause::LoadDepthLimit);
-    index.functions[4].unknown_causes.write.insert(UnknownCause::ExportTruncation);
-    for i in [5, 6] { index.functions[i].unknown_causes.write.insert(UnknownCause::UnknownCall); }
+    for i in [0, 1, 2, 5, 6] { index.functions[i].edit_machine().effects.unknown_write = true; }
+    index.functions[0].edit_machine().effects.unknown_read = true;
+    index.functions[0].edit_local().unknown_causes.read.insert(UnknownCause::LoadDepthLimit);
+    index.functions[4].edit_local().unknown_causes.write.insert(UnknownCause::ExportTruncation);
+    for i in [5, 6] { index.functions[i].edit_local().unknown_causes.write.insert(UnknownCause::UnknownCall); }
     for (from, to, off, kind) in [(0, 2, 2, EdgeKind::Direct), (0, 1, 10, EdgeKind::Direct), (0, 1, 4, EdgeKind::Direct),
         (0, 3, 6, EdgeKind::Direct), (0, 5, 8, EdgeKind::IndirectConstant), (1, 4, 2, EdgeKind::DirectExternal),
         (2, 4, 2, EdgeKind::Direct), (2, 0, 4, EdgeKind::Direct), (3, 6, 2, EdgeKind::Direct)]
     {
-        index.functions[from].calls.push(CallEdge { target: pc(to), source: Pc(0, pc(from).1 + off), kind, reads: None, location: None, args: Vec::new() });
+        index.functions[from].edit_joined().calls.push(CallEdge { target: pc(to), source: Pc(0, pc(from).1 + off), kind, reads: None, location: None, args: Vec::new() });
     }
     let text = query(&index, "--explain-unknown", Some("focus"))?;
     assert!(text.contains("Local causes: load_depth_limit") && text.contains("with their first 4 sites in this body"), "{text}");
@@ -268,11 +284,12 @@ fn explain_unknown_bounds_paths_and_handles_no_local_cause() -> Result<(), Strin
     let mut index = make_index();
     for i in 0..21 {
         let mut row = function(Pc(0, 0x100 + i * 0x10), &format!("f{i}"), vec![]);
-        row.effects.unknown_write = true;
+        row.edit_machine().effects.unknown_write = true;
         if i < 20 {
-            row.calls.push(CallEdge { target: Pc(0, row.entry.1 + 0x10), source: row.entry, kind: EdgeKind::Direct, reads: None, location: None, args: Vec::new() });
+            let entry = row.entry;
+            row.edit_joined().calls.push(CallEdge { target: Pc(0, entry.1 + 0x10), source: entry, kind: EdgeKind::Direct, reads: None, location: None, args: Vec::new() });
         } else {
-            row.unknown_causes.write.insert(UnknownCause::OriginSetLimit);
+            row.edit_local().unknown_causes.write.insert(UnknownCause::OriginSetLimit);
         }
         index.functions.push(row);
     }
@@ -283,7 +300,7 @@ fn explain_unknown_bounds_paths_and_handles_no_local_cause() -> Result<(), Strin
     assert_eq!(path.len(), 16);
     assert_eq!(path[15]["callee"], serde_json::json!([0, 0x200]));
 
-    index.functions[20].unknown_causes = Default::default();
+    index.functions[20].edit_local().unknown_causes = Default::default();
     let cold = Index::read(wire(&index).as_slice())?;
     let json = query_json(&cold, "--explain-unknown", "f0", WitnessOptions::default())?;
     assert_eq!(json["writes"]["local_causes"], serde_json::json!([]));
@@ -302,27 +319,27 @@ fn link_mode_reaches_only_callers_that_record_it() -> Result<(), String> {
     let mut index = make_index();
     index.functions = pcs.into_iter().zip(["fixed", "matched", "mismatched", "above", "leaky"]).map(|(entry, name)| {
         let mut row = function(entry, name, Vec::new());
-        row.effects.unknown_write = true;
+        row.edit_machine().effects.unknown_write = true;
         row
     }).collect();
     // Publishing a return fixed to one mode makes the unconditional flags unknown.
     for row in [0, 4] {
-        (index.functions[row].effects.unresolved_indirect, index.functions[row].effects.unknown_read) = (true, true);
-        index.functions[row].effects.host_observer = true;
+        (index.functions[row].edit_machine().effects.unresolved_indirect, index.functions[row].edit_machine().effects.unknown_read) = (true, true);
+        index.functions[row].edit_machine().effects.host_observer = true;
     }
     // `fixed` is closed at a call that establishes link bit 1.
-    index.functions[0].effects_mode = Some(LinkModeEffects { bit: true, ..LinkModeEffects::default() });
-    index.functions[0].unknown_causes.write.insert(UnknownCause::ModeFixedReturn);
+    index.functions[0].edit_local().effects_mode = Some(LinkModeEffects { bit: true, ..LinkModeEffects::default() });
+    index.functions[0].edit_local().unknown_causes.write.insert(UnknownCause::ModeFixedReturn);
     // `matched` is unknown for its own reason; `mismatched` records the cause.
-    index.functions[1].unknown_causes.write.insert(UnknownCause::NonAffineAddress);
-    index.functions[2].unknown_causes.write.insert(UnknownCause::LinkMode);
+    index.functions[1].edit_local().unknown_causes.write.insert(UnknownCause::NonAffineAddress);
+    index.functions[2].edit_local().unknown_causes.write.insert(UnknownCause::LinkMode);
     // `leaky` returns in one mode too, and stays unknown when the mode is established.
-    index.functions[4].effects_mode = Some(LinkModeEffects { bit: true, unknown_write: true, ..LinkModeEffects::default() });
+    index.functions[4].edit_local().effects_mode = Some(LinkModeEffects { bit: true, unknown_write: true, ..LinkModeEffects::default() });
     for cause in [UnknownCause::ModeFixedReturn, UnknownCause::LinkMode, UnknownCause::UnresolvedTransfer] {
-        index.functions[4].unknown_causes.write.insert(cause);
+        index.functions[4].edit_local().unknown_causes.write.insert(cause);
     }
     for (from, to) in [(1, 0), (2, 0), (3, 2), (1, 4)] {
-        index.functions[from].calls.push(CallEdge { target: pcs[to], source: Pc(1, pcs[from].1 + 4), kind: EdgeKind::Direct, reads: None, location: None, args: Vec::new() });
+        index.functions[from].edit_joined().calls.push(CallEdge { target: pcs[to], source: Pc(1, pcs[from].1 + 4), kind: EdgeKind::Direct, reads: None, location: None, args: Vec::new() });
     }
     let report = query(&index, "--unknown-causes", None)?;
     // `leaky` stays unknown at a call that establishes its mode: its nested
@@ -420,13 +437,13 @@ fn overlap_and_ambiguous_names_are_not_resolved_by_order() -> Result<(), String>
     let mut index = make_index();
     index.objects = vec![object(0x200, 8, "shared"), object(0x204, 2, "nested"), object(0x300, 8, "shared")];
     let mut caller = function(Pc(1, 0x100), "same", vec![access(0x204, 0, 16, false, None)]);
-    caller.calls = [EdgeKind::Direct, EdgeKind::StaticLocal, EdgeKind::HumanCall, EdgeKind::TraceProjectCall].into_iter().enumerate().map(|(i, kind)| CallEdge {
+    caller.edit_joined().calls = [EdgeKind::Direct, EdgeKind::StaticLocal, EdgeKind::HumanCall, EdgeKind::TraceProjectCall].into_iter().enumerate().map(|(i, kind)| CallEdge {
         target: Pc(0, 0x100), kind, source: Pc(1, 0x108 + 2 * i as u64), reads: Some(vec![1]), location: None, args: Vec::new(),
     }).collect();
     let mut target = function(Pc(0, 0x100), "same", vec![]);
-    target.unknown_callers = true;
-    target.local_unresolved = true;
-    target.caller_dead = vec![0];
+    target.edit_joined().unknown_callers = true;
+    target.edit_machine().local_unresolved = true;
+    target.edit_joined().caller_dead = vec![0];
     index.functions = vec![caller, target];
     // A symbol that looks like a literal must not choose one of two code modes.
     index.annotations.functions.push(FunctionAnnotation { address: Pc(1, 0x100), name: "0x100".into() });
@@ -720,7 +737,7 @@ fn groups_keep_exact_counts_and_sample_each_field() -> Result<(), String> {
         Access { stride: 8, bounds: Some((1, 1)), ..access(0x600, 0, 16, false, Some(Pc(0, 0x134))) },
     ]);
     let mut owner = function(Pc(0, 0x100), "Owner", sites);
-    owner.effects.unknown_write = true;
+    owner.edit_machine().effects.unknown_write = true;
     index.functions.push(owner);
 
     let default = query(&index, "--who-touches", Some("Pointer"))?;
@@ -780,16 +797,16 @@ pub(crate) fn delegation_fixture() -> Index {
         cell: true, cell_width: Some(32), ..access(base, offset, 16, write, source)
     };
     let mut caller = function(Pc(0, 0x100), "Caller", vec![cell(0x500, 2, false, Some(Pc(0, 0x104)))]);
-    caller.blocks = 2;
+    caller.edit_identity().blocks = 2;
     let mut callee = function(Pc(0, 0x200), "Relay", Vec::new());
-    callee.blocks = 1;
-    caller.calls.push(CallEdge { target: callee.entry, source: Pc(0, 0x110), kind: EdgeKind::Direct,
+    callee.edit_identity().blocks = 1;
+    caller.edit_joined().calls.push(CallEdge { target: callee.entry, source: Pc(0, 0x110), kind: EdgeKind::Direct,
         reads: None, location: None, args: vec![] });
     let mut leaf = function(Pc(1, 0x300), "Leaf", Vec::new());
-    leaf.blocks = 1;
-    leaf.ops = 4;
-    caller.call_facts.direct = vec![(0,callee.entry,Some(Pc(0,0x110))),(1,callee.entry,Some(Pc(0,0x110)))];
-    callee.call_facts.direct = vec![(0,leaf.entry,None)];
+    leaf.edit_identity().blocks = 1;
+    leaf.edit_identity().ops = 4;
+    caller.edit_call_facts().direct = vec![(0,callee.entry,Some(Pc(0,0x110))),(1,callee.entry,Some(Pc(0,0x110)))];
+    callee.edit_call_facts().direct = vec![(0,leaf.entry,None)];
     let read = DelegatedAccess {
         access: cell(0x500, 2, false, Some(Pc(0, 0x110))),
         block: 0,
@@ -799,7 +816,7 @@ pub(crate) fn delegation_fixture() -> Index {
         leaf_source: Some(Pc(1, 0x304)),
         leaf_field: None, tail: vec![(leaf.entry, 0, None)],
     };
-    caller.delegated_accesses = vec![
+    caller.edit_local().delegated_accesses = vec![
         read.clone(),
         DelegatedAccess { block: 1, ..read.clone() },
         DelegatedAccess {
@@ -822,7 +839,7 @@ fn cold_delegated_witnesses_keep_separate_counts_and_provenance() -> Result<(), 
     let cold = Index::read(Cursor::new(&bytes))?;
     assert_eq!(cold.functions, original.functions);
     assert_eq!(wire(&cold), bytes);
-    assert_eq!(cold.functions[0].accesses.len(), 1);
+    assert_eq!(cold.functions[0].local().accesses.len(), 1);
 
     for option in ["--global-struct", "--who-touches"] {
         let all = witnesses(&cold, option, "Pointer", WitnessOptions { all: true, ..Default::default() })?;
@@ -868,11 +885,11 @@ fn selector_breakdown_reports_callee_constants_without_assigning_to_sites() -> R
         register, sites: 3, value: None, constants, constants_truncated: false,
         nonconstant_sites: 1, origins: vec![], origins_truncated: false,
     };
-    index.functions[0].caller_arguments.push(arg(3, vec![99]));
-    index.functions[1].caller_arguments = vec![arg(1, vec![2, 5]), arg(2, vec![77])];
-    index.functions[1].inputs.push(2);
-    index.functions[1].input_types.insert(2, PortType { scalar: PortScalar::Pointer, ..Default::default() });
-    index.functions[2].caller_arguments.push(arg(0, vec![88]));
+    index.functions[0].edit_joined().caller_arguments.push(arg(3, vec![99]));
+    index.functions[1].edit_joined().caller_arguments = vec![arg(1, vec![2, 5]), arg(2, vec![77])];
+    index.functions[1].edit_local().inputs.push(2);
+    index.functions[1].edit_local().input_types.insert(2, PortType { scalar: PortScalar::Pointer, ..Default::default() });
+    index.functions[2].edit_joined().caller_arguments.push(arg(0, vec![88]));
     for option in ["--global-struct", "--who-touches"] {
         let base = query(&index, option, Some("Pointer"))?;
         assert!(!base.contains("constant-selector evidence"), "{base}");
@@ -896,7 +913,7 @@ fn selector_breakdown_reports_callee_constants_without_assigning_to_sites() -> R
 
     // The delegate has no constant arguments in a mutant index. Do not
     // substitute unrelated observations of the caller or the remote leaf.
-    index.functions[1].caller_arguments.clear();
+    index.functions[1].edit_joined().caller_arguments.clear();
     let filtered = witnesses(&index, "--who-touches", "Pointer", WitnessOptions {
         selector_breakdown: true, direction: Direction::Writes, ..Default::default()
     })?;
@@ -911,7 +928,7 @@ fn selector_breakdown_keeps_abi_arguments_and_ranks_scalar_selectors_first() -> 
         register, sites, value: None, constants, constants_truncated,
         nonconstant_sites, origins: vec![], origins_truncated: false,
     };
-    index.functions[1].caller_arguments = vec![
+    index.functions[1].edit_joined().caller_arguments = vec![
         arg(0, vec![7], 4, 2, false),
         arg(1, vec![0x0200_0000], 9, 0, false),
         arg(2, vec![1, 2], 9, 0, true),
@@ -951,7 +968,7 @@ fn selector_json_and_physical_witnesses_use_clipped_spans_and_lossless_addresses
     idx.functions = [0, 8].into_iter().map(|n| function(Pc(0, high + n), if n == 0 { "First" } else { "Second" },
         vec![Access { address_bits: 64, ..access(high + n, 0, 32, false, Some(Pc(0, high + n))) }])).collect();
     for row in &mut idx.functions {
-        row.caller_arguments.push(CallerArgument { register: 0, sites: 1, value: None, constants: vec![high],
+        row.edit_joined().caller_arguments.push(CallerArgument { register: 0, sites: 1, value: None, constants: vec![high],
             constants_truncated: false, nonconstant_sites: 0, origins: vec![], origins_truncated: false });
     }
     for flag in ["--global-struct", "--who-touches"] {
@@ -1008,20 +1025,20 @@ fn typed_port_shape_references_must_stay_inside_the_row() -> Result<(), String> 
     let mut row = function(Pc(1, 0x100), "shaped", vec![]);
     let ty = PortType { scalar: PortScalar::Pointer,
         shape: Some(ShapeRef(0)), offset: Some(-8), ..Default::default() };
-    row.shapes = vec![Shape {
+    row.edit_local().shapes = vec![Shape {
         fields: vec![ShapeFieldGroup::Field(ShapeField {
             offset: 8, width: 32, writes: Vec::new(),
             reads: vec![PortType { scalar: PortScalar::Unknown, width: Some(32), ..Default::default() }],
         })],
         ..Default::default()
     }];
-    row.inputs.push(0);
-    row.outputs.push(0);
-    row.input_types.insert(0, ty.clone());
-    row.output_types.insert(0, ty);
+    row.edit_local().inputs.push(0);
+    row.edit_local().outputs.push(0);
+    row.edit_local().input_types.insert(0, ty.clone());
+    row.edit_local().output_types.insert(0, ty);
     index.functions.push(row);
     let valid = String::from_utf8(wire(&index)).map_err(|error| error.to_string())?;
-    assert_eq!(Index::read(valid.as_bytes())?.functions[0].input_types[&0].offset, Some(-8));
+    assert_eq!(Index::read(valid.as_bytes())?.functions[0].local().input_types[&0].offset, Some(-8));
     for field in ["input_types", "output_types"] {
         let start = valid.find(&format!("\"{field}\"")).expect("typed port in record");
         let bad = format!("{}{}", &valid[..start], valid[start..].replacen("\"shape\":0", "\"shape\":1", 1));
@@ -1034,10 +1051,13 @@ fn typed_port_shape_references_must_stay_inside_the_row() -> Result<(), String> 
 fn persisted_port_types_require_the_corresponding_inventory() -> Result<(), String> {
     let mut index = make_index();
     let port = PortType { scalar: PortScalar::Unknown, width: Some(32), ..Default::default() };
-    index.functions.push(FunctionSummary {
-        inputs: vec![0, 1], outputs: vec![0, 2],
-        input_types: [(0, port.clone())].into(), output_types: [(0, port)].into(),
-        ..function(Pc(0, 0x100), "typed", Vec::new())
+    index.functions.push({
+        let mut fixture = function(Pc(0, 0x100), "typed", Vec::new());
+        fixture.edit_local().inputs = vec![0, 1];
+        fixture.edit_local().outputs = vec![0, 2];
+        fixture.edit_local().input_types = [(0, port.clone())].into();
+        fixture.edit_local().output_types = [(0, port)].into();
+        fixture
     });
     let wire = String::from_utf8(wire(&index)).map_err(|error| error.to_string())?;
     for (direction, foreign) in [("input", 2), ("output", 1)] {
@@ -1051,20 +1071,23 @@ fn persisted_port_types_require_the_corresponding_inventory() -> Result<(), Stri
 
 #[test]
 fn port_types_reject_contradictory_shape_coordinates() -> Result<(), String> {
-    let mut row = FunctionSummary {
-        shapes: vec![Shape {
+    let mut row = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_local().shapes = vec![Shape {
             fields: vec![ShapeFieldGroup::Field(ShapeField {
                 offset: 8, width: 32, writes: Vec::new(),
                 reads: vec![PortType { scalar: PortScalar::Unknown, width: Some(32), ..Default::default() }],
             })],
             ..Default::default()
-        }],
-        inputs: vec![0], outputs: vec![0], ..Default::default()
+        }];
+        fixture.edit_local().inputs = vec![0];
+        fixture.edit_local().outputs = vec![0];
+        fixture
     };
     let conflict = PortType { scalar: PortScalar::Conflict(vec![ir_analysis::Tag::Signed, ir_analysis::Tag::Pointer]),
         shape: Some(ShapeRef(0)), ..Default::default() };
-    row.input_types.insert(0, conflict);
-    row.validate_types()?;
+    row.edit_local().input_types.insert(0, conflict);
+    row.component().validate_types()?;
 
     let shape = Some(ShapeRef(0));
     for (case, ty) in [
@@ -1074,8 +1097,8 @@ fn port_types_reject_contradictory_shape_coordinates() -> Result<(), String> {
         ("non-pointer interior", PortType { shape, offset: Some(8), ..Default::default() }),
         ("zero offset", PortType { shape, offset: Some(0), scalar: PortScalar::Pointer, ..Default::default() }),
     ] {
-        row.output_types.insert(0, ty);
-        assert!(row.validate_types().expect_err(case).contains("invalid port type"), "{case}");
+        row.edit_local().output_types.insert(0, ty);
+        assert!(row.component().validate_types().expect_err(case).contains("invalid port type"), "{case}");
     }
     Ok(())
 }
@@ -1085,14 +1108,14 @@ fn current_wire_preserves_provenance_fields_and_rejects_malformed_evidence() -> 
     let mut index = make_index();
     let entry = Pc(0, 0x100);
     let mut row = function(entry, "init", vec![access(0x4000, 0, 32, true, Some(Pc(0, 0x104)))]);
-    row.partial_types = true;
-    row.data_refs = vec![
+    row.edit_local().partial_types = true;
+    row.edit_local().data_refs = vec![
         DataRef { addr: 0x4000, source: Some(entry) },
         DataRef { addr: 0x4008, source: Some(Pc(1, u64::MAX - 4)) },
         DataRef { addr: 0x4008, source: Some(Pc(2, 0x80)) },
         DataRef { addr: 0x4010, source: None },
     ];
-    row.calls = vec![CallEdge {
+    row.edit_joined().calls = vec![CallEdge {
         target: Pc(0, 0x200), source: Pc(0, 0x110), kind: EdgeKind::DirectExternal, reads: None, location: None,
         args: vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: 0x4000 } },
             CallSiteArg { register: 1, value: CallArgValue::Frame { off: -12 } },
@@ -1164,12 +1187,12 @@ fn ambiguous_import_selectors_list_raw_ids_and_addresses() {
 #[test]
 fn current_index_without_delegation_decodes_and_queries() -> Result<(), String> {
     let mut index = delegation_fixture();
-    index.functions[0].delegated_accesses.clear();
+    index.functions[0].edit_local().delegated_accesses.clear();
     let current = wire(&index);
     let text = std::str::from_utf8(&current).expect("UTF-8 index records");
     assert!(!text.contains("delegated_accesses"), "{text}");
     let cold = Index::read(current.as_slice())?;
-    assert!(cold.functions.iter().all(|f| f.delegated_accesses.is_empty()));
+    assert!(cold.functions.iter().all(|f| f.local().delegated_accesses.is_empty()));
     assert_eq!(wire(&cold), current);
     let output = query(&cold, "--who-touches", Some("Pointer"))?;
     assert!(output.contains("field +0x2 bv16 R1 W0") && !output.contains("via_call"), "{output}");
@@ -1180,11 +1203,11 @@ fn current_index_without_delegation_decodes_and_queries() -> Result<(), String> 
 fn indirect_call_locations_round_trip() -> Result<(), String> {
     let mut index = delegation_fixture();
     let source = index.functions[0].entry;
-    index.functions[0].calls.push(CallEdge {
+    index.functions[0].edit_joined().calls.push(CallEdge {
         target: source, kind: EdgeKind::IndirectTable, source, reads: None, location: Some(0x0800_0100), args: Vec::new(),
     });
     let located = wire(&index);
-    assert_eq!(Index::read(Cursor::new(&located))?.functions[0].calls, index.functions[0].calls);
+    assert_eq!(Index::read(Cursor::new(&located))?.functions[0].joined().calls, index.functions[0].joined().calls);
     Ok(())
 }
 
@@ -1310,22 +1333,22 @@ fn linked_dispatch_record_budget_covers_full_width_tables_and_entry_witnesses() 
 fn retained_leaf_direction_cannot_be_overridden_by_truncation() {
     let mut index = delegation_fixture();
     let owner = &mut index.functions[0];
-    owner.delegated_accesses.truncate(1);
-    owner.delegated_accesses[0].leaf_field = Some((0,2));
+    owner.edit_local().delegated_accesses.truncate(1);
+    owner.edit_local().delegated_accesses[0].leaf_field = Some((0,2));
     let leaf = &mut index.functions[2];
-    leaf.param_fields_truncated = true;
-    leaf.inputs = vec![0];
-    leaf.param_fields.push(ParamField { site:(0,0), register:0, offset:2, width:16, write:false,
+    leaf.edit_local().param_fields_truncated = true;
+    leaf.edit_local().inputs = vec![0];
+    leaf.edit_local().param_fields.push(ParamField { site:(0,0), register:0, offset:2, width:16, write:false,
         arithmetic:Default::default(), source:Some(Pc(1,0x304)), type_hint:None, guarded:false, guards:Vec::new() });
     let validate = |index: &Index| index.functions[0].validate_delegations(|pc| index.functions.iter().find(|f| f.entry == pc));
     validate(&index).expect("matching retained field");
-    index.functions[2].param_fields[0].write = true;
+    index.functions[2].edit_local().param_fields[0].write = true;
     assert!(validate(&index).is_err());
-    index.functions[0].delegated_accesses[0].leaf_field = Some((0,8));
+    index.functions[0].edit_local().delegated_accesses[0].leaf_field = Some((0,8));
     assert!(validate(&index).is_err());
-    index.functions[2].param_fields[0].write = false;
+    index.functions[2].edit_local().param_fields[0].write = false;
     validate(&index).expect("missing key, consistent retained instruction");
-    index.functions[2].param_fields.clear();
+    index.functions[2].edit_local().param_fields.clear();
     validate(&index).expect("missing truncated certificate");
 }
 
@@ -1338,7 +1361,7 @@ fn malformed_delegation_is_rejected_on_write_and_read() {
     let encoded = serde_json::to_string(row).expect("row");
     for case in 0..5 {
         let mut forged = row.clone();
-        let via = &mut forged.delegated_accesses[0];
+        let via = &mut forged.edit_local().delegated_accesses[0];
         match case {
             0 => via.block = 2,
             1 => via.callee = Pc(0, 513),
@@ -1361,14 +1384,14 @@ fn malformed_delegation_is_rejected_on_write_and_read() {
     let global = |access: &mut Access| (access.cell, access.cell_width) = (false, None);
     for change in [&strided as &dyn Fn(&mut Access), &global] {
         let mut general = valid.clone();
-        change(&mut general.functions[0].delegated_accesses[0].access);
+        change(&mut general.functions[0].edit_local().delegated_accesses[0].access);
         let bytes = wire(&general);
         let text = std::str::from_utf8(&bytes).expect("UTF-8 index records");
         assert_eq!(Index::read(Cursor::new(text)).expect("general delegated geometry").functions, general.functions);
     }
     let mut duplicate = valid;
-    let record = duplicate.functions[0].delegated_accesses[0].clone();
-    duplicate.functions[0].delegated_accesses.push(record);
+    let record = duplicate.functions[0].local().delegated_accesses[0].clone();
+    duplicate.functions[0].edit_local().delegated_accesses.push(record);
     let error = duplicate.write(Vec::new()).expect_err("duplicate delegation");
     assert!(error.contains("duplicate delegation"), "{error}");
 }
@@ -1441,8 +1464,8 @@ fn indirect_tables_never_cross_product_partial_dispatch_evidence() -> Result<(),
     rejected.completeness = Completeness::Open;
     rejected.reason = Some(IndirectReason::TargetBudgetCapped);
     rejected.evidence.target_set_incomplete = true;
-    f.indirect_sites = Some(vec![partial, jump, flow, linked, secondary, rejected]);
-    f.calls = vec![
+    f.edit_joined().indirect_sites = Some(vec![partial, jump, flow, linked, secondary, rejected]);
+    f.edit_joined().calls = vec![
         CallEdge { kind: EdgeKind::IndirectTableRun, source: Pc(1, 0x108), location: Some(0x2008), target: b, reads: None, args: vec![] },
         CallEdge { kind: EdgeKind::IndirectTable, source: Pc(1, 0x110), location: Some(0x5000), target: a, reads: None, args: vec![] },
     ];
@@ -1478,7 +1501,7 @@ fn indirect_tables_never_cross_product_partial_dispatch_evidence() -> Result<(),
         for witness in row["witnesses"].as_array().expect("witnesses") {
             let target: Pc = serde_json::from_value(witness["target"].clone()).expect("target");
             let block = witness["block"].as_u64().expect("block");
-            let site = &index.functions[0].indirect_sites.as_ref().expect("sites")[block as usize];
+            let site = &index.functions[0].joined().indirect_sites.as_ref().expect("sites")[block as usize];
             assert_eq!(Some(slot), site.evidence.slot);
             assert!(site.evidence.writers.iter().any(|w| w.base == word && w.target == target)
                 || site.evidence.linked_table == Some(base) && dispatch::layout(&index.linked_dispatch, base)
@@ -1498,11 +1521,11 @@ fn indirect_tables_never_cross_product_partial_dispatch_evidence() -> Result<(),
     assert_eq!(slots[0]["witnesses"].as_array().expect("limited").len(), 1);
     assert_eq!(selected["corroborated_dispatch"]["unattributed_site_targets"], 1);
     let mut other = index.functions[0].clone();
-    other.entry = Pc(1, 0x800);
+    other.edit_identity().entry = Pc(1, 0x800);
     index.functions.push(other);
     let canonical = query_json(&index, "--indirect-tables", "0x2000", cap)?;
     index.functions.reverse();
-    for row in &mut index.functions { row.indirect_sites.as_mut().expect("records").reverse(); }
+    for row in &mut index.functions { row.edit_joined().indirect_sites.as_mut().expect("records").reverse(); }
     assert_eq!(canonical, query_json(&index, "--indirect-tables", "0x2000", cap)?);
     Ok(())
 }
@@ -1518,7 +1541,7 @@ fn dispatch_placement_never_wraps() -> Result<(), String> {
     let owner = Pc(1, 0x100);
     let target = Pc(1, 0x200);
     let mut row = function(owner, "dispatcher", vec![]);
-    row.indirect_sites = Some(vec![IndirectRecord {
+    row.edit_joined().indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: None, kind: SiteKind::ComputedCall, origin: SiteOrigin::TableRun,
         completeness: Completeness::Corroborated, location: None, targets: vec![target], reason: None,
         evidence: IndirectEvidence { slot: Some(slot(1)), writers: vec![FieldWriter {
@@ -1548,10 +1571,10 @@ fn sibling_transfers_do_not_borrow_each_others_slot_words() -> Result<(), String
             evidence: IndirectEvidence { slot: Some(DispatchSlot { offset: 8, vptr: Some(0) }),
                 writers: vec![writer], ..Default::default() },
         });
-        row.calls.push(CallEdge { source: owner, target, location: Some(word), kind: EdgeKind::IndirectTableRun,
+        row.edit_joined().calls.push(CallEdge { source: owner, target, location: Some(word), kind: EdgeKind::IndirectTableRun,
             reads: None, args: vec![] });
     }
-    row.indirect_sites = Some(records);
+    row.edit_joined().indirect_sites = Some(records);
     index.functions.push(row);
     let report = query_json(&index, "--indirect-tables", "0x1000..0x3000", WitnessOptions::default())?;
     assert_eq!(report["locations"], serde_json::json!([]));
@@ -1572,9 +1595,9 @@ fn located_edges_exclude_discovery_only_candidates() -> Result<(), String> {
     let mut row = function(owner, "mixed", vec![]);
     for (target, kind, location) in [(local, EdgeKind::IndirectField, Some(0x1000)),
         (discovered, EdgeKind::StaticCall, None), (traced, EdgeKind::TraceCall, None)] {
-        row.calls.push(CallEdge { source: owner, target, kind, location, reads: None, args: vec![] });
+        row.edit_joined().calls.push(CallEdge { source: owner, target, kind, location, reads: None, args: vec![] });
     }
-    row.indirect_sites = Some(vec![IndirectRecord {
+    row.edit_joined().indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: Some(owner), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
         completeness: Completeness::Corroborated, location: Some(0x1000), targets: vec![local, discovered, traced], reason: None,
         evidence: IndirectEvidence { derivation: Some(TargetDerivation::Subset(vec![local, discovered])), ..Default::default() },
@@ -1593,9 +1616,9 @@ fn trace_only_sibling_cannot_steal_flow_edge_or_hide_native_jump() -> Result<(),
     let owner = Pc(1, 0x100);
     let [a, b] = [Pc(1, 0x200), Pc(1, 0x300)];
     let mut row = function(owner, "siblings", vec![]);
-    row.calls.push(CallEdge { source: owner, target: b, kind: EdgeKind::IndirectTableRun, location: Some(0x1000),
+    row.edit_joined().calls.push(CallEdge { source: owner, target: b, kind: EdgeKind::IndirectTableRun, location: Some(0x1000),
         reads: None, args: vec![] });
-    row.indirect_sites = Some(vec![
+    row.edit_joined().indirect_sites = Some(vec![
         IndirectRecord {
             block: Some(0), source: Some(owner), kind: SiteKind::IndirectJump, origin: SiteOrigin::Table,
             completeness: Completeness::Corroborated, location: Some(0x1000), targets: vec![a, b], reason: None,
@@ -1647,7 +1670,7 @@ fn located_transfers_keep_their_kind_and_individual_bounds() -> Result<(), Strin
     flow.origin = SiteOrigin::TableRun;
     flow.completeness = Completeness::Corroborated;
     flow.evidence.slot = Some(DispatchSlot { offset: 8, vptr: None });
-    row.calls.push(CallEdge { source: owner, target: b, location: Some(0x2008), kind: EdgeKind::IndirectTableRun,
+    row.edit_joined().calls.push(CallEdge { source: owner, target: b, location: Some(0x2008), kind: EdgeKind::IndirectTableRun,
         reads: None, args: vec![] });
     let mut independent = flow.clone();
     independent.source = None;
@@ -1657,7 +1680,7 @@ fn located_transfers_keep_their_kind_and_individual_bounds() -> Result<(), Strin
         function: owner, source: None, block: 0, instruction: 0, target: b, base: 0x4008,
         stride: 0, count: Some(1), parameter: None, conditions: Default::default(),
     });
-    row.indirect_sites = Some(vec![bounded(0, vec![a]), bounded(1, vec![a,b]), flow, independent]);
+    row.edit_joined().indirect_sites = Some(vec![bounded(0, vec![a]), bounded(1, vec![a,b]), flow, independent]);
     index.functions.push(row);
     let text = query(&index, "--indirect-tables", None)?;
     assert!(text.contains("bb0 Exhaustive targets=1 0x200/ctx1") && text.contains("bb1 Exhaustive targets=2 0x200/ctx1 0x300/ctx1"), "{text}");
@@ -1681,13 +1704,14 @@ fn indirect_tables_show_labeled_locations_owning_callers_and_witness_limits() ->
     for i in 0..4 {
         let entry = Pc(1, 0x100 + i * 0x10);
         let mut caller = function(entry, &format!("Dispatcher{i}"), vec![]);
-        caller.calls = (0..10).map(|target| CallEdge {
+        caller.edit_joined().calls = (0..10).map(|target| CallEdge {
             target: Pc(1, 0x200 + target * 2), kind: EdgeKind::IndirectTable, source: Pc(1, entry.1 + 4),
             location: Some(0x10c0), reads: None, args: Vec::new(),
         }).collect();
-        caller.calls.push(CallEdge {
+        let calls = &mut caller.edit_joined().calls;
+        calls.push(CallEdge {
             kind: EdgeKind::IndirectField, location: Some(0x2000), source: Pc(1, entry.1 + 6),
-            ..caller.calls[0].clone()
+            ..calls[0].clone()
         });
         index.functions.push(caller);
     }
@@ -1731,13 +1755,18 @@ fn indirect_tables_show_labeled_locations_owning_callers_and_witness_limits() ->
 fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
     let entry = Pc(0, 0x100);
     let mut index = make_index();
-    index.functions.push(FunctionSummary {
-        entry, name: "RegisterNames".into(), inputs: vec![4, 5, 6, 13],
-        outputs: vec![2, 15, 16, 17, 18, 19, 20], preserved: vec![13],
-        must_write_regs: vec![15, 17], input_types: BTreeMap::from([(13, PortType {
-            scalar: PortScalar::Pointer, ..Default::default() })]),
-        calls: vec![CallEdge { target: entry, kind: EdgeKind::Direct, source: entry, reads: Some(vec![2, 15]), location: None, args: Vec::new() }],
-        ..FunctionSummary::default()
+    index.functions.push({
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = entry;
+        fixture.edit_identity().name = "RegisterNames".into();
+        fixture.edit_local().inputs = vec![4, 5, 6, 13];
+        fixture.edit_local().outputs = vec![2, 15, 16, 17, 18, 19, 20];
+        fixture.edit_transfers().preserved = vec![13];
+        fixture.edit_transfers().must_write_regs = vec![15, 17];
+        fixture.edit_local().input_types = BTreeMap::from([(13, PortType {
+            scalar: PortScalar::Pointer, ..Default::default() })]);
+        fixture.edit_joined().calls = vec![CallEdge { target: entry, kind: EdgeKind::Direct, source: entry, reads: Some(vec![2, 15]), location: None, args: Vec::new() }];
+        fixture
     });
     let gba = query(&index, "--function", Some("RegisterNames"))?;
     for line in ["inputs [] {}", "outputs [] {}", "other register live-ins [r4, r5, r6, sp] {sp: ptr}",
@@ -1747,17 +1776,17 @@ fn function_register_names_follow_snapshot_isa_and_abi() -> Result<(), String> {
     index.header.semantic_contract.isa = "mips".into();
     index.header.semantic_contract.abi = "o32".into();
     let row = index.functions.last_mut().ok_or("missing register naming fixture")?;
-    row.inputs.extend([47, 49]); // $f12, $f14
-    row.outputs.push(35); // $f0
+    row.edit_local().inputs.extend([47, 49]); // $f12, $f14
+    row.edit_local().outputs.push(35); // $f0
     let mips = query(&index, "--function", Some("RegisterNames"))?;
     assert!(mips.contains("inputs [$a0, $a1, $a2, $f12, $f14]") && mips.contains("outputs [$v0, $f0]")
         && mips.contains("other register live-ins [$t5]") && mips.contains("continuation-reads=[$v0, $t7]"), "{mips}");
     index.header.semantic_contract.isa = "x86".into();
     let row = index.functions.last_mut().ok_or("missing register naming fixture")?;
-    row.inputs.truncate(4);
-    row.inputs.extend(32..40);
-    row.outputs.pop();
-    row.outputs.extend([32, 33]);
+    row.edit_local().inputs.truncate(4);
+    row.edit_local().inputs.extend(32..40);
+    row.edit_local().outputs.pop();
+    row.edit_local().outputs.extend([32, 33]);
     for (abi, inputs, outputs) in [
         ("sysv", "[rsi, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7]", "[rdx, xmm0, xmm1]"),
         ("win64", "[xmm0, xmm1, xmm2, xmm3]", "[xmm0]"),
@@ -1794,13 +1823,13 @@ fn driver_only_expands_non_call_transfers_for_callees() -> Result<(), String> {
     assert!(serde_json::from_str::<EdgeKind>("\"future_kind\"").is_err());
     let edge = |source, kind| CallEdge { target, source: Pc(0, source), kind, reads: None, location: None, args: Vec::new() };
     let mut root = function(Pc(0, 0x100), "Root", vec![]);
-    root.calls.extend(calls.into_iter().zip(0x100..).map(|(kind, source)| edge(source, kind)));
-    root.calls.extend(non_calls.into_iter().zip(0x180..).map(|(kind, source)| edge(source, kind)));
-    root.local_unresolved = true;
-    root.machine_returns = 1;
-    root.diagnostics.push("discovery diagnostic".into());
+    root.edit_joined().calls.extend(calls.into_iter().zip(0x100..).map(|(kind, source)| edge(source, kind)));
+    root.edit_joined().calls.extend(non_calls.into_iter().zip(0x180..).map(|(kind, source)| edge(source, kind)));
+    root.edit_machine().local_unresolved = true;
+    root.edit_local().machine_returns = 1;
+    root.edit_diagnostics().push("discovery diagnostic".into());
     let mut branch = function(Pc(0, 0x200), "BranchOnly", vec![]);
-    branch.calls.push(edge(0x220, EdgeKind::StaticLocal));
+    branch.edit_joined().calls.push(edge(0x220, EdgeKind::StaticLocal));
     index.functions = vec![root, branch, function(target, "Target", vec![])];
     let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     index.write(file.as_file())?;
@@ -1867,7 +1896,7 @@ fn cold_hardware_lookup_labels_spans_without_fabricating_accesses() -> Result<()
     assert!(missing.contains("no matching observed access") && !missing.contains("witness="), "{missing}");
     let top = render(&["--top-globals", "1"])?;
     assert!(top.contains("KEYINPUT/KEYCNT [hardware]") && !top.contains("[ELF]"), "{top}");
-    index.functions[0].accesses.extend([
+    index.functions[0].edit_local().accesses.extend([
         access(0x0400_0130, 0, 16, false, None),
         Access { cell:true, cell_width:Some(32), ..access(0x0400_0130,0,8,false,None) },
     ]);
@@ -1894,20 +1923,31 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
         leaf_field: None, tail: Vec::new(),
     };
     let witnesses: Vec<_> = (0..3).flat_map(|n| [witness(4, n), witness(8, n)]).collect();
-    let base = FunctionSummary {
-        call_facts: trace::CallFacts { direct: vec![(0,Pc(0,0x1000),None)], ..Default::default() },
-        transitive_globals: GlobalFootprint { reads: vec![GlobalSpan::UnknownGlobal], writes: Vec::new() },
-        entry: Pc(0, 0x2000), blocks: 1, delegated_accesses: witnesses.clone(), ..FunctionSummary::default()
+    let base = {
+        let mut fixture = PublishedSummary::fixture();
+        *fixture.edit_call_facts() = trace::CallFacts { direct: vec![(0,Pc(0,0x1000),None)], ..Default::default() };
+        fixture.edit_joined().transitive_globals = GlobalFootprint { reads: vec![GlobalSpan::UnknownGlobal], writes: Vec::new() };
+        fixture.edit_identity().entry = Pc(0, 0x2000);
+        fixture.edit_identity().blocks = 1;
+        fixture.edit_local().delegated_accesses = witnesses.clone();
+        fixture
     };
-    let bytes = |delegated_accesses: &[DelegatedAccess], diagnostics: &[&str]| record_bytes(&FunctionSummary {
-        delegated_accesses: delegated_accesses.to_vec(),
-        diagnostics: diagnostics.iter().map(|d| (*d).to_owned()).collect(),
-        delegation_truncated: true,
-        ..base.clone()
+    let bytes = |delegated_accesses: &[DelegatedAccess], diagnostics: &[&str]| record_bytes(&{
+        let mut fixture = base.clone();
+        fixture.edit_local().delegated_accesses = delegated_accesses.to_vec();
+        *fixture.edit_diagnostics() = diagnostics.iter().map(|d| (*d).to_owned()).collect();
+        *fixture.edit_delegation_truncated() = true;
+        fixture
     }).expect("serializable");
-    let published = |summary: FunctionSummary| -> Result<FunctionSummary, String> {
+    let published = |summary: PublishedSummary| -> Result<PublishedSummary, String> {
         // The delegating callee is also the leaf of every witness.
-        let callee = FunctionSummary { entry: Pc(0, 0x1000), blocks: 1, ops: 3, ..FunctionSummary::default() };
+        let callee = {
+            let mut fixture = PublishedSummary::fixture();
+            fixture.edit_identity().entry = Pc(0, 0x1000);
+            fixture.edit_identity().blocks = 1;
+            fixture.edit_identity().ops = 3;
+            fixture
+        };
         let index = Index { functions: vec![callee, summary], ..make_index() };
         let read = Index::read(wire(&index).as_slice())?;
         // The census sees exactly the published rows.
@@ -1917,25 +1957,47 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
     // Padded so that all witnesses overflow the row but two per field fit with a note.
     let note = format!("{VIA_CALL_TRUNCATED}: omitted 2 more delegated witnesses so the record fits the index record limit");
     let padding = MAX_RECORD_BYTES - 1 - bytes(&witnesses[..4], &[&note]);
-    let row = published(FunctionSummary { name: "n".repeat(padding), ..base.clone() })?;
-    assert_eq!((row.delegated_accesses.as_slice(), row.diagnostics.as_slice()), (&witnesses[..4], &[note][..]));
-    assert!(row.delegation_truncated);
+    let row = published({
+        let mut fixture = base.clone();
+        fixture.edit_identity().name = "n".repeat(padding);
+        fixture
+    })?;
+    assert_eq!((row.local().delegated_accesses.as_slice(), row.diagnostics()), (&witnesses[..4], &[note][..]));
+    assert!(row.delegation_truncated());
     // Padded so that not even the note fits once every witness is gone: the bare marker remains.
     let padding = MAX_RECORD_BYTES - 1 - bytes(&[], &[VIA_CALL_TRUNCATED]);
-    let row = published(FunctionSummary { name: "n".repeat(padding), ..base.clone() })?;
-    assert!(row.delegated_accesses.is_empty() && row.delegation_truncated);
-    assert_eq!(row.diagnostics, [VIA_CALL_TRUNCATED]);
+    let row = published({
+        let mut fixture = base.clone();
+        fixture.edit_identity().name = "n".repeat(padding);
+        fixture
+    })?;
+    assert!(row.local().delegated_accesses.is_empty() && row.delegation_truncated());
+    assert_eq!(row.diagnostics(), [VIA_CALL_TRUNCATED]);
     // Padded so that only the bare primary row fits: the trailer carries the marker.
-    let bare = record_bytes(&FunctionSummary { delegated_accesses: Vec::new(), ..base.clone() }).expect("serializable");
-    let summary = FunctionSummary { name: "n".repeat(MAX_RECORD_BYTES - 1 - bare), ..base.clone() };
-    let callee = FunctionSummary { entry: Pc(0, 0x1000), blocks: 1, ops: 3, ..FunctionSummary::default() };
+    let bare = record_bytes(&{
+        let mut fixture = base.clone();
+        fixture.edit_local().delegated_accesses = Vec::new();
+        fixture
+    }).expect("serializable");
+    let summary = {
+        let mut fixture = base.clone();
+        fixture.edit_identity().name = "n".repeat(MAX_RECORD_BYTES - 1 - bare);
+        fixture
+    };
+    let callee = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = Pc(0, 0x1000);
+        fixture.edit_identity().blocks = 1;
+        fixture.edit_identity().ops = 3;
+        fixture
+    };
     let index = Index { functions: vec![callee, summary.clone()], ..make_index() };
     let text = String::from_utf8(wire(&index)).expect("UTF-8 index records");
     let end = text.lines().last().expect("trailer");
     assert!(end.contains("\"delegation_truncated\":[[0,8192]]"), "{end}");
     let row = published(summary)?;
-    assert!(row.delegated_accesses.is_empty() && row.diagnostics.is_empty());
-    assert!(row.delegation_truncated);
+    assert!(row.local().delegated_accesses.is_empty() && row.diagnostics().is_empty());
+    assert!(row.delegation_truncated());
     // A row that fits is published unchanged.
     assert_eq!(published(base.clone())?, base);
     Ok(())
@@ -1944,25 +2006,25 @@ fn optional_via_call_evidence_never_blocks_publication() -> Result<(), String> {
 #[test]
 fn optional_flow_diagnostics_never_evict_parameter_fields() {
     let mut f = function(Pc(0, 0x100), "", vec![]);
-    f.param_fields.push(ParamField { site:(0,0), register:0, offset:2, width:16, write:false,
+    f.edit_local().param_fields.push(ParamField { site:(0,0), register:0, offset:2, width:16, write:false,
         arithmetic:Default::default(), source:None, type_hint:None, guarded:false, guards:Vec::new() });
     let site = IndirectRecord { block: Some(0), source: Some(f.entry), kind: SiteKind::ComputedCall,
         origin: SiteOrigin::Unclassified, completeness: Completeness::Open, location: None,
         reason: None, targets: vec![], evidence: Default::default() };
     let loss = FlowLoss::limited(&site, f.entry, crate::BudgetKind::Work);
-    f.flow_losses.push(loss.clone());
-    f.name = "x".repeat(MAX_RECORD_BYTES - 1 - record_bytes(&f).expect("row"));
-    f.diagnostics.push("factory-reject bb0 fresh escape".into());
+    f.edit_joined().flow_losses.push(loss.clone());
+    f.edit_identity().name = "x".repeat(MAX_RECORD_BYTES - 1 - record_bytes(&f).expect("row"));
+    f.edit_diagnostics().push("factory-reject bb0 fresh escape".into());
     let required = RequiredSlots::default();
     let (fitted, _) = fit_record(&f, &required);
-    assert_eq!(fitted.flow_losses, [loss]);
-    assert_eq!(fitted.param_fields, f.param_fields);
+    assert_eq!(fitted.joined().flow_losses, [loss]);
+    assert_eq!(fitted.local().param_fields, f.local().param_fields);
     drop(fitted);
-    f.name.push('x');
+    f.edit_identity().name.push('x');
     let (fitted, _) = fit_record(&f, &required);
-    assert!(fitted.diagnostics.is_empty() && fitted.flow_losses.is_empty());
-    assert!(!fitted.param_fields_truncated);
-    assert_eq!(fitted.param_fields, f.param_fields);
+    assert!(fitted.diagnostics().is_empty() && fitted.joined().flow_losses.is_empty());
+    assert!(!fitted.local().param_fields_truncated);
+    assert_eq!(fitted.local().param_fields, f.local().param_fields);
 }
 
 #[test]
@@ -1971,26 +2033,26 @@ fn capped_call_arguments_remain_marked_after_index_round_trip() -> Result<(), St
     let target = Pc(0, 0x200);
     let mut caller = function(Pc(0, 0x100), "caller", vec![]);
     let mut edge = CallEdge { target, source: caller.entry, kind: EdgeKind::Direct, location: None, reads: None, args: Vec::new() };
-    caller.calls.push(edge.clone());
-    caller.call_args_truncated = true;
-    caller.diagnostics.push(String::new());
+    caller.edit_joined().calls.push(edge.clone());
+    caller.edit_local().call_args_truncated = true;
+    caller.edit_diagnostics().push(String::new());
     let bare = record_bytes(&caller).expect("serializable row");
-    caller.diagnostics[0] = "x".repeat(MAX_RECORD_BYTES - 1 - bare);
-    caller.call_args_truncated = false;
+    caller.edit_diagnostics()[0] = "x".repeat(MAX_RECORD_BYTES - 1 - bare);
+    caller.edit_local().call_args_truncated = false;
     edge.args = (0..4).map(|register| CallSiteArg { register, value: CallArgValue::Const { v: 0xffff_ffff } }).collect();
-    caller.calls[0] = edge;
+    caller.edit_joined().calls[0] = edge;
     let mut with_notes = caller.clone();
-    with_notes.diagnostics[0].truncate(MAX_RECORD_BYTES - 1 - bare - 1024);
+    with_notes.edit_diagnostics()[0].truncate(MAX_RECORD_BYTES - 1 - bare - 1024);
     for prefix in ["return-site-encoding", "return-reject", "stack-reject", "factory-reject"] {
-        with_notes.diagnostics.push(format!("{prefix} {}", "x".repeat(1024)));
+        with_notes.edit_diagnostics().push(format!("{prefix} {}", "x".repeat(1024)));
     }
     let (fitted, trailer) = fit_record(&with_notes, &RequiredSlots::default());
-    assert!(!trailer && !fitted.call_args_truncated);
-    assert_eq!(fitted.calls, caller.calls);
-    assert_eq!(fitted.diagnostics, with_notes.diagnostics[..1]);
+    assert!(!trailer && !fitted.local().call_args_truncated);
+    assert_eq!(fitted.joined().calls, caller.joined().calls);
+    assert_eq!(fitted.diagnostics(), &with_notes.diagnostics()[..1]);
     index.functions = vec![caller, function(target, "destination", vec![])];
     let decoded = Index::read(wire(&index).as_slice())?;
-    assert!(decoded.functions[0].call_args_truncated && decoded.functions[0].calls[0].args.is_empty());
+    assert!(decoded.functions[0].local().call_args_truncated && decoded.functions[0].joined().calls[0].args.is_empty());
     let found = query_json(&decoded, "--call-sites", "destination", WitnessOptions::default())?;
     assert_eq!(found["call_args_truncated"], true);
     assert_eq!(found["call_sites"][0]["call_args_truncated"], true);
@@ -1999,7 +2061,11 @@ fn capped_call_arguments_remain_marked_after_index_round_trip() -> Result<(), St
     assert!(query(&decoded, "--xrefs", Some("destination"))?.contains("functions omitted call arguments"));
 
     let mut invalid = make_index();
-    invalid.functions.push(FunctionSummary { name: "no-call".into(), ..Default::default() });
+    invalid.functions.push({
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().name = "no-call".into();
+        fixture
+    });
     let text = String::from_utf8(wire(&invalid)).expect("UTF-8");
     let bad = text.replacen("\"name\":\"no-call\"", "\"name\":\"no-call\",\"call_args_truncated\":true", 1);
     assert!(Index::read(bad.as_bytes()).expect_err("no direct calls").contains("argument truncation"));
@@ -2009,19 +2075,19 @@ fn capped_call_arguments_remain_marked_after_index_round_trip() -> Result<(), St
 #[test]
 fn delegation_truncation_is_typed_and_counted() -> Result<(), String> {
     let mut index = delegation_fixture();
-    index.functions[0].delegation_truncated = true;
+    *index.functions[0].edit_delegation_truncated() = true;
     let bytes = wire(&index);
     assert!(std::str::from_utf8(&bytes).expect("UTF-8").contains("\"delegation_truncated\":true"));
     let cold = Index::read(Cursor::new(&bytes))?;
-    assert!(cold.functions[0].delegation_truncated && !cold.functions[1].delegation_truncated);
+    assert!(cold.functions[0].delegation_truncated() && !cold.functions[1].delegation_truncated());
     assert!(query(&cold, "--stats", None)?.contains("delegation-truncated functions: 1"));
     let mut notes_only = delegation_fixture();
-    notes_only.functions[1].diagnostics.push(format!("{VIA_CALL_TRUNCATED}: walk budget"));
+    notes_only.functions[1].edit_diagnostics().push(format!("{VIA_CALL_TRUNCATED}: walk budget"));
     let decoded = Index::read(wire(&notes_only).as_slice())?;
     assert_eq!(decoded.functions,notes_only.fitted().functions);
     let notes_only = decoded;
-    assert!(!notes_only.functions[0].delegation_truncated && notes_only.functions[1].delegation_truncated);
-    assert!(query(&notes_only, "--stats", None)?.contains("delegation-truncated functions: 1"));
+    assert!(!notes_only.functions[0].delegation_truncated() && !notes_only.functions[1].delegation_truncated());
+    assert!(query(&notes_only, "--stats", None)?.contains("delegation-truncated functions: 0"));
     assert!(query(&delegation_fixture(), "--stats", None)?.contains("delegation-truncated functions: 0"));
     Ok(())
 }
@@ -2031,12 +2097,12 @@ fn top_globals_lists_a_pointer_cell_once_with_storage_and_pointee() -> Result<()
     let mut index = delegation_fixture();
     // Two loads of the cell's own storage, besides the pointee field reads, and
     // one strided element at 0x508 of a table that starts at the cell's address.
-    index.functions[1].accesses = vec![
+    index.functions[1].edit_local().accesses = vec![
         access(0x500, 0, 32, false, Some(Pc(0, 0x204))), access(0x500, 0, 32, false, None),
         Access { stride: 8, bounds: Some((1, 1)), ..access(0x500, 0, 32, false, Some(Pc(0, 0x208))) },
     ];
     index.objects.push(object(0x700, 2, "Counter"));
-    index.functions[2].accesses = vec![access(0x700, 0, 16, true, Some(Pc(1, 0x308)))];
+    index.functions[2].edit_local().accesses = vec![access(0x700, 0, 16, true, Some(Pc(1, 0x308)))];
     let top = query(&index, "--top-globals", Some("3"))?;
     let rows: Vec<_> = top.lines().filter(|line| line.starts_with("  R")).collect();
     assert_eq!(rows.len(), 3, "{top}");
@@ -2051,7 +2117,7 @@ fn top_globals_lists_a_pointer_cell_once_with_storage_and_pointee() -> Result<()
     // is larger than, the cell. The neighboring store must stay on the global.
     index.objects.retain(|o| o.base != 0x500);
     index.objects.push(object(0x4fc, 16, "Cluster"));
-    index.functions[1].accesses.push(access(0x4fc, 0, 32, true, None));
+    index.functions[1].edit_local().accesses.push(access(0x4fc, 0, 32, true, None));
     let ranked = query(&index, "--top-globals", Some("8"))?;
     assert!(ranked.lines().any(|row| row.starts_with("  R3 W0") && row.contains("pointer-cell 0x500")), "{ranked}");
     assert!(ranked.lines().any(|row| row.starts_with("  R") && row.contains("W1") && row.contains("global 0x4fc")), "{ranked}");
@@ -2071,15 +2137,19 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
     let mut index = delegation_fixture();
     let budget = "SCC analysis: field closure exceeds analysis relation budget";
     for (pc, name) in [(0x400, "Broken"), (0x480, "Shattered")] {
-        index.functions.push(FunctionSummary { failure: Some(budget.into()), ..function(Pc(0, pc), name, Vec::new()) });
+        index.functions.push({
+            let mut fixture = function(Pc(0, pc), name, Vec::new());
+            fixture.fixture_failure(budget.into());
+            fixture
+        });
     }
-    index.functions[0].inputs = vec![0];
-    index.functions[0].input_types = BTreeMap::from([(0, PortType {
+    index.functions[0].edit_local().inputs = vec![0];
+    index.functions[0].edit_local().input_types = BTreeMap::from([(0, PortType {
         scalar: PortScalar::Pointer, ..Default::default() })]);
-    index.functions[0].preserved = vec![4];
-    index.functions[0].effects.unknown_write = true;
-    index.functions[0].calls[0].reads = Some(vec![0]);
-    index.functions[0].accesses.push(access(0x900, 2, 16, false, None));
+    index.functions[0].edit_transfers().preserved = vec![4];
+    index.functions[0].edit_machine().effects.unknown_write = true;
+    index.functions[0].edit_joined().calls[0].reads = Some(vec![0]);
+    index.functions[0].edit_local().accesses.push(access(0x900, 2, 16, false, None));
     index.objects.push(object(0x900, 8, "sRelayState"));
     let cold = Index::read(Cursor::new(&wire(&index)))?;
 
@@ -2104,7 +2174,8 @@ fn find_function_and_failures_read_only_the_snapshot() -> Result<(), String> {
         assert!(caller.contains(line), "missing {line:?}:\n{caller}");
     }
     let broken = query(&cold, "--function", Some("0x400/ctx0"))?;
-    assert!(broken.contains("Function Broken@0x400/ctx0 [failed]") && broken.contains("failure: SCC analysis: field closure"), "{broken}");
+    assert!(broken.contains("Function Broken@0x400/ctx0 [failed, unresolved-local, unknown-call, unknown-read, unknown-write]")
+        && broken.contains("failure: SCC analysis: field closure"), "{broken}");
     assert!(query(&cold, "--function", Some("NoSuchFunction")).is_err());
 
     let failures = query(&cold, "--failures", None)?;
@@ -2141,7 +2212,7 @@ fn mips_find_ids_round_trip_to_exact_indexed_addresses() -> Result<(), String> {
 fn site_inventory_stats_fall_back_to_edges_for_uninventoried_functions() -> Result<(), String> {
     let mut index = make_index();
     let mut uninventoried = function(Pc(0, 0x200), "uninventoried", vec![]);
-    uninventoried.calls = vec![CallEdge {
+    uninventoried.edit_joined().calls = vec![CallEdge {
         target: Pc(0, 0x300), source: Pc(0, 0x204), kind: EdgeKind::IndirectField,
         location: Some(0x3020), reads: None, args: Vec::new(),
     }];
@@ -2156,8 +2227,8 @@ fn site_inventory_stats_fall_back_to_edges_for_uninventoried_functions() -> Resu
     assert!(error.contains("index line 2") && error.contains("unknown variant `third_party_kind`"), "{error}");
 
     let mut caller = function(Pc(0, 0x100), "caller", vec![]);
-    caller.blocks = 2;
-    caller.indirect_sites = Some(vec![
+    caller.edit_identity().blocks = 2;
+    caller.edit_joined().indirect_sites = Some(vec![
         IndirectRecord { block: Some(0), source: Some(Pc(0, 0x100)), kind: SiteKind::TrampolineCall,
             origin: SiteOrigin::Field, completeness: Completeness::Open, location: Some(0x3020),
             reason: Some(IndirectReason::NoAdmittedStoredCodePointers), targets: Vec::new(), evidence: Default::default() },
@@ -2182,11 +2253,11 @@ fn sourced_initializer_calls_keep_abi_conditions_in_both_directions_and_stats() 
     let mut index = make_index();
     let target = Pc(1, 0x300);
     let mut caller = function(Pc(1, 0x100), "reader", vec![]);
-    caller.calls.push(CallEdge {
+    caller.edit_joined().calls.push(CallEdge {
         target, source: Pc(1, 0x102), kind: EdgeKind::IndirectInitialData, reads: None,
         location: Some(0x3000), args: Vec::new(),
     });
-    caller.indirect_sites = Some(vec![IndirectRecord {
+    caller.edit_joined().indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: Some(Pc(1, 0x102)), kind: SiteKind::TrampolineCall, origin: SiteOrigin::Field,
         completeness: Completeness::Corroborated, location: Some(0x3000), reason: None, targets: vec![target],
         evidence: IndirectEvidence {
@@ -2214,7 +2285,7 @@ fn field_writer_witnesses_round_trip_and_render_without_inventing_a_source() -> 
         function: Pc(1, 0x200), source: None, block: 1, instruction: 2, base: 0x3000, stride: 40,
         count: Some(5), target: Pc(1, 0x300), parameter: Some(0), conditions: CodePtrConditions { stack_frame: true, ..Default::default() },
     };
-    caller.indirect_sites = Some(vec![IndirectRecord {
+    caller.edit_joined().indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: Some(caller.entry), kind: SiteKind::TrampolineCall, origin: SiteOrigin::Field,
         completeness: Completeness::Corroborated, location: Some(0x3000), reason: None, targets: vec![writer.target],
         evidence: IndirectEvidence {
@@ -2242,7 +2313,7 @@ fn dispatch_slots_round_trip_and_render() -> Result<(), String> {
         function: Pc(1, 0x200), source: None, block: 1, instruction: 0, base: 0x3030, stride: 0,
         count: Some(1), target: Pc(1, 0x300), parameter: None, conditions: CodePtrConditions::default(),
     };
-    caller.indirect_sites = Some(vec![IndirectRecord {
+    caller.edit_joined().indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: Some(caller.entry), kind: SiteKind::ComputedCall, origin: SiteOrigin::TableRun,
         completeness: Completeness::Corroborated, location: None, reason: None, targets: vec![writer.target],
         evidence: IndirectEvidence { writers: vec![writer], slot: Some(DispatchSlot { offset: 0x30, vptr: Some(-8) }), ..Default::default() },
@@ -2274,19 +2345,22 @@ fn unsourced_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), Str
         },
     };
     let mut index = make_index();
-    index.functions.push(FunctionSummary {
-        entry: caller_pc, name: "Caller".into(), blocks: 4,
-        transitive_globals: GlobalFootprint::unknown(),
-        calls: vec![CallEdge {
+    index.functions.push({
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = caller_pc;
+        fixture.edit_identity().name = "Caller".into();
+        fixture.edit_identity().blocks = 4;
+        fixture.edit_joined().transitive_globals = GlobalFootprint::unknown();
+        fixture.edit_joined().calls = vec![CallEdge {
             target, source, kind: EdgeKind::IndirectConstant, reads: None, location: None, args: Vec::new(),
-        }],
-        indirect_sites: Some(vec![
+        }];
+        fixture.edit_joined().indirect_sites = Some(vec![
             row(0, None, SiteKind::ComputedCall, SiteOrigin::Constant, Completeness::Exhaustive, target),
             row(1, Some(source), SiteKind::ComputedCall, SiteOrigin::Constant, Completeness::Exhaustive, target),
             row(2, None, SiteKind::TrampolineCall, SiteOrigin::Param, Completeness::Corroborated, trampoline),
             row(3, None, SiteKind::IndirectJump, SiteOrigin::Constant, Completeness::Exhaustive, local),
-        ]),
-        ..Default::default()
+        ]);
+        fixture
     });
     let cold = Index::read(wire(&index).as_slice())?;
     let incoming = query(&cold, "--callers", Some("0x200/ctx0"))?;
@@ -2314,7 +2388,7 @@ fn unsourced_call_sites_are_queryable_without_a_synthetic_pc() -> Result<(), Str
 fn xrefs_and_refs_from_preserve_strided_accesses_and_warn_about_truncation() -> Result<(), String> {
     let mut index = make_index();
     let mut row = function(Pc(0, 0x100), "tables", Vec::new());
-    row.accesses = vec![
+    row.edit_local().accesses = vec![
         Access { base: 0x4000, offset: 2, stride: 8, width: 16, address_bits: 32, bounds: Some((1, 3)),
             source: Some(Pc(0, 0x104)), ..Default::default() },
         Access { base: 0x5000, offset: 4, stride: -8, width: 8, address_bits: 32,
@@ -2322,7 +2396,7 @@ fn xrefs_and_refs_from_preserve_strided_accesses_and_warn_about_truncation() -> 
         Access { base: 0xffff_fffe, stride: 4, width: 8, address_bits: 32, bounds: Some((0, 3)),
             ..Default::default() },
     ];
-    row.data_refs_truncated = true;
+    row.edit_local().data_refs_truncated = true;
     index.functions.push(row);
     for (point, count) in [("0x4002", 0), ("0x400b", 1), ("0x400d", 0), ("0x401a", 1), ("0x5004", 1),
         ("0x500c", 1), ("0x4ffc", 1), ("0x500d", 0),
@@ -2351,9 +2425,9 @@ fn xrefs_distinguish_direct_and_indirect_targets_from_numeric_argument_matches()
     let mut f = function(caller, "caller", vec![]);
     let call = |kind, off, args| CallEdge { target, source: Pc(0, caller.1 + off), kind, args, reads: None, location: None };
     let constant = || vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: target.1 } }];
-    f.calls = vec![call(EdgeKind::Direct, 4, constant()), call(EdgeKind::IndirectConstant, 8, Vec::new()),
+    f.edit_joined().calls = vec![call(EdgeKind::Direct, 4, constant()), call(EdgeKind::IndirectConstant, 8, Vec::new()),
         call(EdgeKind::Direct, 12, constant())];
-    f.data_refs.push(DataRef { addr: target.1, source: Some(Pc(0, caller.1 + 12)) });
+    f.edit_local().data_refs.push(DataRef { addr: target.1, source: Some(Pc(0, caller.1 + 12)) });
     let index = Index { functions: vec![f, function(target, "recipient", vec![])], ..make_index() };
     let refs = query_json(&index, "--xrefs", "recipient", WitnessOptions::default())?;
     let kinds: BTreeSet<_> = refs["references"].as_array().expect("references").iter().filter_map(|row| row["kind"].as_str()).collect();
@@ -2364,7 +2438,7 @@ fn xrefs_distinguish_direct_and_indirect_targets_from_numeric_argument_matches()
     let mut unindexed = index;
     unindexed.functions.pop();
     for (n, kind) in [EdgeKind::DirectExternal, EdgeKind::HumanCall, EdgeKind::StaticCall].into_iter().enumerate() {
-        unindexed.functions[0].calls.push(call(kind, 16 + n as u64 * 4, vec![]));
+        unindexed.functions[0].edit_joined().calls.push(call(kind, 16 + n as u64 * 4, vec![]));
     }
     let refs = query_json(&unindexed, "--xrefs", "0x200", WitnessOptions::default())?;
     let kinds: BTreeSet<_> = refs["references"].as_array().expect("references").iter().filter_map(|row| row["kind"].as_str()).collect();
@@ -2402,32 +2476,37 @@ fn call_graph() -> Index {
     index.objects = vec![object(0x3000, 8, "gState"), object(0x3020, 4, "gPointer")];
     let global = |offset, write| access(0x3000, offset, 32, write, None);
     index.functions = vec![
-        FunctionSummary {
-            calls: vec![edge(1, 4, EdgeKind::Direct, pc(2)), edge(1, 8, EdgeKind::Direct, pc(3)), edge(1, 12, EdgeKind::Direct, pc(3)),
-                edge(1, 16, EdgeKind::IndirectField, pc(5)), edge(1, 20, EdgeKind::DirectExternal, pc(9))],
-            indirect_sites: Some(vec![site(Completeness::Corroborated)]),
-            ..function(pc(1), "Top", vec![global(0, false)])
+        {
+            let mut fixture = function(pc(1), "Top", vec![global(0, false)]);
+            fixture.edit_joined().calls = vec![edge(1, 4, EdgeKind::Direct, pc(2)), edge(1, 8, EdgeKind::Direct, pc(3)), edge(1, 12, EdgeKind::Direct, pc(3)),
+                edge(1, 16, EdgeKind::IndirectField, pc(5)), edge(1, 20, EdgeKind::DirectExternal, pc(9))];
+            fixture.edit_joined().indirect_sites = Some(vec![site(Completeness::Corroborated)]);
+            fixture
         },
-        FunctionSummary {
-            calls: vec![edge(2, 4, EdgeKind::Direct, pc(3)), edge(2, 8, EdgeKind::Direct, pc(4)), edge(2, 12, EdgeKind::Direct, pc(2))],
-            indirect_sites: Some(vec![]),
-            ..function(pc(2), "Mid", vec![global(4, true)])
+        {
+            let mut fixture = function(pc(2), "Mid", vec![global(4, true)]);
+            fixture.edit_joined().calls = vec![edge(2, 4, EdgeKind::Direct, pc(3)), edge(2, 8, EdgeKind::Direct, pc(4)), edge(2, 12, EdgeKind::Direct, pc(2))];
+            fixture.edit_joined().indirect_sites = Some(vec![]);
+            fixture
         },
-        FunctionSummary {
-            effects: EffectFlags { device_write: true, host_observer: true, arch_host_observer: true, ..EffectFlags::default() },
-            indirect_sites: Some(vec![]),
-            ..function(pc(3), "Leaf", vec![Access { cell: true, cell_width: Some(32), ..access(0x3020, 8, 16, true, None) }])
+        {
+            let mut fixture = function(pc(3), "Leaf", vec![Access { cell: true, cell_width: Some(32), ..access(0x3020, 8, 16, true, None) }]);
+            fixture.edit_machine().effects = EffectFlags { device_write: true, host_observer: true, arch_host_observer: true, ..EffectFlags::default() };
+            fixture.edit_joined().indirect_sites = Some(vec![]);
+            fixture
         },
-        FunctionSummary {
-            calls: vec![edge(4, 4, EdgeKind::Direct, pc(3))],
-            effects: EffectFlags { device_write: true, host_observer: true, arch_host_observer: true, ..EffectFlags::default() },
-            indirect_sites: Some(vec![]),
-            ..function(pc(4), "Deep", vec![])
+        {
+            let mut fixture = function(pc(4), "Deep", vec![]);
+            fixture.edit_joined().calls = vec![edge(4, 4, EdgeKind::Direct, pc(3))];
+            fixture.edit_machine().effects = EffectFlags { device_write: true, host_observer: true, arch_host_observer: true, ..EffectFlags::default() };
+            fixture.edit_joined().indirect_sites = Some(vec![]);
+            fixture
         },
-        FunctionSummary {
-            effects: EffectFlags { trap: true, unknown_write: true, ..EffectFlags::default() },
-            indirect_sites: Some(vec![]),
-            ..function(pc(5), "Hidden", vec![access(0x4000, 0, 8, true, None)])
+        {
+            let mut fixture = function(pc(5), "Hidden", vec![access(0x4000, 0, 8, true, None)]);
+            fixture.edit_machine().effects = EffectFlags { trap: true, unknown_write: true, ..EffectFlags::default() };
+            fixture.edit_joined().indirect_sites = Some(vec![]);
+            fixture
         },
     ];
     index
@@ -2467,7 +2546,11 @@ fn shortest_call_paths_are_counted_exactly_and_listed_in_callee_order() -> Resul
         target: pc(to), kind: EdgeKind::Direct, source: Pc(0, 0x100 * from + to), reads: None, location: None, args: Vec::new(),
     }).collect::<Vec<_>>();
     let mut index = make_index();
-    let node = |n: u64, targets: &[u64]| FunctionSummary { calls: direct(n, targets), ..function(pc(n), &format!("F{n}"), vec![]) };
+    let node = |n: u64, targets: &[u64]| {
+        let mut fixture = function(pc(n), &format!("F{n}"), vec![]);
+        fixture.edit_joined().calls = direct(n, targets);
+        fixture
+    };
     index.functions = vec![node(1, &[2, 3, 4]), node(2, &[5, 6, 7]), node(3, &[5, 6, 7]), node(4, &[5, 6, 7]),
         node(5, &[8]), node(6, &[8]), node(7, &[8]), node(8, &[])];
     let index = Index::read(wire(&index).as_slice())?;
@@ -2508,8 +2591,8 @@ fn transitive_effects_separate_the_proved_summary_from_subtree_observations() ->
 fn transitive_effects_warn_about_discovery_only_unsupported_instructions() -> Result<(), String> {
     let mut index = call_graph();
     let leaf = &mut index.functions[2];
-    leaf.local_unresolved = true;
-    leaf.diagnostics.push("UnsupportedInstruction at 0x3008/ctx1 -> 0x3100/ctx1".into());
+    leaf.edit_machine().local_unresolved = true;
+    leaf.edit_diagnostics().push("UnsupportedInstruction at 0x3008/ctx1 -> 0x3100/ctx1".into());
     let index = Index::read(wire(&index).as_slice())?;
     let report = reach(&index, "--transitive-effects", "Top", None, None)?;
     assert!(report.contains("discovery reported an unsupported instruction outside the analyzed body of 1 function: Leaf@0x3000/ctx1\n"), "{report}");
@@ -2525,8 +2608,11 @@ fn known_caller_arguments_rank_by_the_recorded_abi() -> Result<(), String> {
     let rdi = arch_common::abi::SYSV.args[0];
     let rcx = arch_common::abi::WIN64.args[0];
     let mut index = make_index();
-    let row = FunctionSummary { caller_arguments: rows([rdi.0, rcx.0]),
-        ..function(Pc(0, 0x100), "rank", vec![]) };
+    let row = {
+        let mut fixture = function(Pc(0, 0x100), "rank", vec![]);
+        fixture.edit_joined().caller_arguments = rows([rdi.0, rcx.0]);
+        fixture
+    };
     index.functions.push(row);
     for (abi, first, last) in [("sysv", "rdi", "rcx"), ("win64", "rcx", "rdi")] {
         index.header.semantic_contract = SemanticContract::new(&"a".repeat(40), "x86", abi, Default::default());
@@ -2544,10 +2630,14 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
         register, bits: 32, unsigned: (lo, hi), signed: (lo as i64, hi as i64), known_zero: 0, known_one: 0,
     };
     let mut index = make_index();
-    index.functions.push(FunctionSummary {
-        inputs: vec![0, 1], returns: vec![fact(0, 0, 3)], returns_mode: Some(true), unknown_callers: true,
-        input_types: BTreeMap::from([(0, PortType { scalar: PortScalar::Pointer, ..Default::default() })]),
-        caller_arguments: vec![
+    index.functions.push({
+        let mut fixture = function(Pc(1, 0x100), "Values", vec![]);
+        fixture.edit_local().inputs = vec![0, 1];
+        fixture.edit_transfers().returns = vec![fact(0, 0, 3)];
+        fixture.edit_transfers().returns_mode = Some(true);
+        fixture.edit_joined().unknown_callers = true;
+        fixture.edit_local().input_types = BTreeMap::from([(0, PortType { scalar: PortScalar::Pointer, ..Default::default() })]);
+        fixture.edit_joined().caller_arguments = vec![
             CallerArgument {
                 register: 0, sites: 4, value: None, constants: vec![0x0300_0000], constants_truncated: false, nonconstant_sites: 3,
                 origins: vec![
@@ -2561,9 +2651,9 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
                 register: 1, sites: 4, value: Some(fact(1, 2, 9)), constants: vec![2, 9], constants_truncated: false,
                 nonconstant_sites: 1, origins: vec![], origins_truncated: false,
             },
-        ],
-        caller_arguments_incomplete: true,
-        ..function(Pc(1, 0x100), "Values", vec![])
+        ];
+        fixture.edit_joined().caller_arguments_incomplete = true;
+        fixture
     });
     index.objects = vec![object(0x3000, 24, "gRows"), object(0x3020, 4, "gPointer")];
     let bytes = wire(&index);
@@ -2584,49 +2674,49 @@ fn register_value_rows_are_validated_and_version_gated() -> Result<(), String> {
         assert!(report.contains(line), "missing {line:?}: {report}");
     }
 
-    let rejected = |change: &dyn Fn(&mut FunctionSummary), error: &str| {
+    let rejected = |change: &dyn Fn(&mut PublishedSummary), error: &str| {
         let mut bad = index.clone();
         change(&mut bad.functions[0]);
         let failure = bad.write(Vec::new()).expect_err("invalid register values");
         assert!(failure.contains(error), "expected {error:?}; got {failure:?}");
     };
-    rejected(&|f| f.returns[0].unsigned = (4, 3), "inconsistent register bounds");
-    rejected(&|f| f.returns[0].known_one = 1 << 40, "inconsistent register bounds");
-    rejected(&|f| f.returns.push(f.returns[0]), "returns are not one fact per register");
-    rejected(&|f| f.returns.clear(), "returns are not one fact per register");
-    rejected(&|f| f.caller_arguments.swap(0, 1), "caller arguments are not one summary per register");
-    rejected(&|f| f.caller_arguments[1].nonconstant_sites = 5, "inconsistent caller argument summary");
-    rejected(&|f| f.caller_arguments[1].constants = vec![9, 2], "inconsistent caller argument summary");
+    rejected(&|f| f.edit_transfers().returns[0].unsigned = (4, 3), "inconsistent register bounds");
+    rejected(&|f| f.edit_transfers().returns[0].known_one = 1 << 40, "inconsistent register bounds");
+    rejected(&|f| f.edit_transfers().returns.extend_from_within(..1), "returns are not one fact per register");
+    rejected(&|f| f.edit_transfers().returns.clear(), "returns are not one fact per register");
+    rejected(&|f| f.edit_joined().caller_arguments.swap(0, 1), "caller arguments are not one summary per register");
+    rejected(&|f| f.edit_joined().caller_arguments[1].nonconstant_sites = 5, "inconsistent caller argument summary");
+    rejected(&|f| f.edit_joined().caller_arguments[1].constants = vec![9, 2], "inconsistent caller argument summary");
     // Three exact sites cannot show four distinct constants, cut list or not.
-    rejected(&|f| f.caller_arguments[1].constants = vec![2, 3, 4, 9], "inconsistent caller argument summary");
-    rejected(&|f| (f.caller_arguments[1].constants, f.caller_arguments[1].constants_truncated) = (vec![2, 3, 4, 9], true),
+    rejected(&|f| f.edit_joined().caller_arguments[1].constants = vec![2, 3, 4, 9], "inconsistent caller argument summary");
+    rejected(&|f| (f.edit_joined().caller_arguments[1].constants, f.edit_joined().caller_arguments[1].constants_truncated) = (vec![2, 3, 4, 9], true),
         "inconsistent caller argument summary");
     // A cut list is a full one, a listed constant lies in the joined bound, and
     // origins account for no more sites than were not constant.
-    rejected(&|f| f.caller_arguments[1].constants_truncated = true, "inconsistent caller argument summary");
-    rejected(&|f| f.caller_arguments[1].constants = vec![2, 10], "inconsistent caller argument summary");
-    rejected(&|f| f.caller_arguments[0].origins[0].sites = 3, "inconsistent caller argument summary");
-    rejected(&|f| f.caller_arguments[0].origins[1].word = 64, "inconsistent caller argument summary");
+    rejected(&|f| f.edit_joined().caller_arguments[1].constants_truncated = true, "inconsistent caller argument summary");
+    rejected(&|f| f.edit_joined().caller_arguments[1].constants = vec![2, 10], "inconsistent caller argument summary");
+    rejected(&|f| f.edit_joined().caller_arguments[0].origins[0].sites = 3, "inconsistent caller argument summary");
+    rejected(&|f| f.edit_joined().caller_arguments[0].origins[1].word = 64, "inconsistent caller argument summary");
     // An exact site with no constant listed, a cut list that kept every constant,
     // and a constant outside the signed bound alone.
-    rejected(&|f| f.caller_arguments[1].constants.clear(), "inconsistent caller argument summary");
+    rejected(&|f| f.edit_joined().caller_arguments[1].constants.clear(), "inconsistent caller argument summary");
     rejected(&|f| {
-        let argument = &mut f.caller_arguments[1];
+        let argument = &mut f.edit_joined().caller_arguments[1];
         (argument.sites, argument.nonconstant_sites, argument.value) = (16, 0, None);
         (argument.constants, argument.constants_truncated) = ((0..16).collect(), true);
     }, "inconsistent caller argument summary");
     rejected(&|f| {
         let fact = RegisterFact { register: 1, bits: 8, unsigned: (0, 255), signed: (-2, 1), known_zero: 0, known_one: 0 };
-        (f.caller_arguments[1].value, f.caller_arguments[1].constants) = (Some(fact), vec![1, 2]);
+        (f.edit_joined().caller_arguments[1].value, f.edit_joined().caller_arguments[1].constants) = (Some(fact), vec![1, 2]);
     }, "inconsistent caller argument summary");
     // Bounds that are each well formed but share no value.
-    rejected(&|f| (f.returns[0].unsigned, f.returns[0].signed) = ((0, 0), (1, 1)), "register bounds admit no value");
-    rejected(&|f| (f.returns[0].known_one, f.returns[0].known_zero) = (4, 0), "register bounds admit no value");
-    rejected(&|f| f.returns[0].signed = (0, 1 << 31), "inconsistent register bounds");
-    rejected(&|f| f.caller_arguments[0].origins[2].bounds = Some((6, 5)), "inconsistent caller argument summary");
-    rejected(&|f| f.caller_arguments[0].origins.swap(0, 1), "inconsistent caller argument summary");
-    rejected(&|f| f.caller_arguments[0].value = Some(fact(1, 0, 1)), "inconsistent caller argument summary");
-    rejected(&|f| f.failure = Some("lift failed".into()), "a failed function certifies none");
+    rejected(&|f| (f.edit_transfers().returns[0].unsigned, f.edit_transfers().returns[0].signed) = ((0, 0), (1, 1)), "register bounds admit no value");
+    rejected(&|f| (f.edit_transfers().returns[0].known_one, f.edit_transfers().returns[0].known_zero) = (4, 0), "register bounds admit no value");
+    rejected(&|f| f.edit_transfers().returns[0].signed = (0, 1 << 31), "inconsistent register bounds");
+    rejected(&|f| f.edit_joined().caller_arguments[0].origins[2].bounds = Some((6, 5)), "inconsistent caller argument summary");
+    rejected(&|f| f.edit_joined().caller_arguments[0].origins.swap(0, 1), "inconsistent caller argument summary");
+    rejected(&|f| f.edit_joined().caller_arguments[0].value = Some(fact(1, 0, 1)), "inconsistent caller argument summary");
+    rejected(&|f| f.fixture_failure("lift failed".into()), "a failed function certifies none");
     Ok(())
 }
 
@@ -2651,7 +2741,11 @@ fn register_facts_have_a_witness_exactly_when_their_bounds_meet() {
     let wide = fact(64, (0, 1 << 63), (i64::MIN, 0), (1 << 63) - 1, 0);
     assert_eq!(wide.validate(), Ok(()));
     let mut index = make_index();
-    index.functions.push(FunctionSummary { returns: vec![wide], ..function(Pc(0, 0x100), "Wide", vec![]) });
+    index.functions.push({
+        let mut fixture = function(Pc(0, 0x100), "Wide", vec![]);
+        fixture.edit_transfers().returns = vec![wide];
+        fixture
+    });
     let report = query(&index, "--function", Some("Wide")).expect("wide fact renders");
     assert!(report.contains("r0:bv64 unsigned [0x0, 0x8000000000000000] signed [-9223372036854775808, 0] known-zero 0x7fffffffffffffff known-one 0x0"), "{report}");
     assert!(fact(64, (1, u64::MAX), (i64::MIN, i64::MAX), u64::MAX, 0).validate().is_err());
@@ -2708,11 +2802,23 @@ fn stats_scope_mode_fixed_returns_and_partial_caller_inventories() -> Result<(),
     };
     let mut index = make_index();
     index.functions = vec![
-        FunctionSummary { returns: vec![fact], ..function(Pc(0, 0x100), "Plain", vec![]) },
-        FunctionSummary { returns: vec![fact], returns_mode: Some(true), ..function(Pc(0, 0x200), "Fixed", vec![]) },
-        FunctionSummary {
-            inputs: vec![0], caller_arguments: vec![argument], caller_arguments_incomplete: true,
-            ..function(Pc(0, 0x300), "Partial", vec![])
+        {
+            let mut fixture = function(Pc(0, 0x100), "Plain", vec![]);
+            fixture.edit_transfers().returns = vec![fact];
+            fixture
+        },
+        {
+            let mut fixture = function(Pc(0, 0x200), "Fixed", vec![]);
+            fixture.edit_transfers().returns = vec![fact];
+            fixture.edit_transfers().returns_mode = Some(true);
+            fixture
+        },
+        {
+            let mut fixture = function(Pc(0, 0x300), "Partial", vec![]);
+            fixture.edit_local().inputs = vec![0];
+            fixture.edit_joined().caller_arguments = vec![argument];
+            fixture.edit_joined().caller_arguments_incomplete = true;
+            fixture
         },
     ];
     let stats = query(&Index::read(wire(&index).as_slice())?, "--stats", None)?;
@@ -2729,17 +2835,17 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     let pc = |n: u64| Pc(1, 0x1000 * n);
     let mut index = call_graph();
     // Mid's analysis failed after discovery had found its direct calls.
-    index.functions[1].failure = Some("region budget".into());
-    index.functions[1].accesses.clear();
+    index.functions[1].fixture_failure("region budget".into());
+    assert!(index.functions[1].local().accesses.is_empty());
     // Deep reaches a wrapped address: 0xfffffffc + 8 is 4 in its 32-bit space.
-    index.functions[3].accesses = vec![access(0xffff_fffc, 8, 32, true, None)];
+    index.functions[3].edit_local().accesses = vec![access(0xffff_fffc, 8, 32, true, None)];
     // Leaf holds an unmodeled instruction; Deep carries the mark only because it calls Leaf.
-    (index.functions[2].unmodeled, index.functions[3].unmodeled, index.functions[0].unmodeled) = (true, true, true);
-    index.functions[2].unmodeled_here = true;
-    for row in index.functions.iter_mut().filter(|row| row.unmodeled) {
-        row.effects.host_observer = true;
+    (index.functions[2].edit_local().unmodeled, index.functions[3].edit_local().unmodeled, index.functions[0].edit_local().unmodeled) = (true, true, true);
+    index.functions[2].edit_local().unmodeled_here = true;
+    for row in index.functions.iter_mut().filter(|row| row.local().unmodeled) {
+        row.edit_machine().effects.host_observer = true;
     }
-    index.functions[0].calls.push(CallEdge { target: pc(4), kind: EdgeKind::Direct, source: Pc(1, 0x1024), reads: None, location: None, args: Vec::new() });
+    index.functions[0].edit_joined().calls.push(CallEdge { target: pc(4), kind: EdgeKind::Direct, source: Pc(1, 0x1024), reads: None, location: None, args: Vec::new() });
     index.objects.push(object(4, 4, "gLow"));
     let index = Index::read(wire(&index).as_slice())?;
 
@@ -2760,14 +2866,14 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
     assert!(stats.contains("functions holding an instruction the lifter does not model: 1 in their own body, 3 counting the bodies they call"), "{stats}");
     // The local mark implies the transitive one, and a marked row lists nothing preserved.
     let mut lone = index.clone();
-    lone.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").unmodeled = false;
+    lone.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").edit_local().unmodeled = false;
     assert!(lone.write(Vec::new()).expect_err("local mark alone").contains("an unmodeled instruction is marked inconsistently"));
     let mut kept = index.clone();
-    kept.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").preserved = vec![4];
+    kept.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").edit_transfers().preserved = vec![4];
     assert!(kept.write(Vec::new()).expect_err("preserved on a marked row").contains("an unmodeled instruction is marked inconsistently"));
     // A row that carries the mark exports no return value.
     let mut claimed = index.clone();
-    claimed.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").returns =
+    claimed.functions.iter_mut().find(|f| f.name == "Leaf").expect("leaf").edit_transfers().returns =
         vec![RegisterFact { register: 0, bits: 32, unsigned: (0, 1), signed: (0, 1), known_zero: 0xffff_fffe, known_one: 0 }];
     assert!(claimed.write(Vec::new()).expect_err("returns past an unmodeled instruction").contains("returns are not one fact per register"));
     let failed = reach(&index, "--transitive-effects", "Mid", None, None)?;
@@ -2788,9 +2894,10 @@ fn call_graph_walks_enter_only_analyzed_rows() -> Result<(), String> {
 #[test]
 fn a_depth_limit_counts_each_unvisited_callee_once_and_a_saturated_path_count_is_a_lower_bound() -> Result<(), String> {
     let pc = |n: u64| Pc(0, 0x100 * n);
-    let node = |n: u64, targets: &[u64]| FunctionSummary {
-        calls: targets.iter().map(|&to| CallEdge { target: pc(to), kind: EdgeKind::Direct, source: Pc(0, 0x100 * n + to % 0x100), reads: None, location: None, args: Vec::new() }).collect(),
-        ..function(pc(n), &format!("F{n}"), vec![])
+    let node = |n: u64, targets: &[u64]| {
+        let mut fixture = function(pc(n), &format!("F{n}"), vec![]);
+        fixture.edit_joined().calls = targets.iter().map(|&to| CallEdge { target: pc(to), kind: EdgeKind::Direct, source: Pc(0, 0x100 * n + to % 0x100), reads: None, location: None, args: Vec::new() }).collect();
+        fixture
     };
     // 1 -> {2, 3} -> 4: one callee beyond the limit, reached twice.
     let mut diamond = make_index();
@@ -2822,7 +2929,7 @@ fn a_depth_limit_counts_each_unvisited_callee_once_and_a_saturated_path_count_is
 fn guarded_effects_need_their_contract() -> Result<(), String> {
     let mut index = make_index();
     index.functions = vec![function(Pc(1, 0x100), "Caller", Vec::new()), function(Pc(1, 0x200), "Plain", Vec::new())];
-    index.functions[0].effects.guarded = true;
+    index.functions[0].edit_machine().effects.guarded = true;
     assert!(index.write(Vec::new()).expect_err("no contract").contains("guarded effects of 0x100/ctx1 without the private-stack value contract"));
     index.header.contracts.push(whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
     index.header.semantic_contract.assumptions.private_stack_values = true;
@@ -2849,8 +2956,8 @@ fn guarded_effects_need_their_contract() -> Result<(), String> {
     delegated.header.contracts.push(whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
     delegated.header.semantic_contract.assumptions.private_stack_values = true;
     let caller = delegated.functions.iter_mut().find(|f| f.name == "Caller").expect("caller");
-    caller.effects.guarded = true;
-    caller.accesses[0].guarded = true;
+    caller.edit_machine().effects.guarded = true;
+    caller.edit_local().accesses[0].guarded = true;
     for option in ["--global-struct", "--who-touches"] {
         let marked = witnesses(&delegated, option, "Pointer", WitnessOptions { all: true, ..Default::default() })?;
         let lines: Vec<_> = marked.lines().filter(|line| line.contains("via_call caller=Caller")).collect();
@@ -2870,7 +2977,7 @@ fn guarded_effects_need_their_contract() -> Result<(), String> {
     assert_eq!(Index::read(reworded.as_bytes())?.functions, delegated.functions);
     let without_contract = reworded.replace("\"private_stack_values\":true", "\"private_stack_values\":false");
     assert!(Index::read(without_contract.as_bytes()).expect_err("guarded row without contract").contains("private-stack value contract"));
-    delegated.functions.iter_mut().find(|f| f.name == "Caller").expect("caller").accesses[0].guarded = false;
+    delegated.functions.iter_mut().find(|f| f.name == "Caller").expect("caller").edit_local().accesses[0].guarded = false;
     let unmarked = witnesses(&delegated, "--who-touches", "Pointer", WitnessOptions { all: true, ..Default::default() })?;
     assert!(unmarked.lines().any(|line| line.contains("witness=0x104/ctx0") && !line.contains("[guarded-effects")), "{unmarked}");
     Ok(())
@@ -2880,11 +2987,11 @@ fn guarded_effects_need_their_contract() -> Result<(), String> {
 fn unknown_cause_sites_are_validated_and_shown() -> Result<(), String> {
     let mut index = make_index();
     let mut row = function(Pc(1, 0x100), "Sited", Vec::new());
-    (row.blocks, row.ops) = (3, 8);
-    row.effects.unknown_write = true;
-    row.unknown_causes.write.insert(UnknownCause::NonAffineAddress);
-    row.unknown_causes.write.insert(UnknownCause::CalleeRebase);
-    row.unknown_sites.write = vec![
+    (row.edit_identity().blocks, row.edit_identity().ops) = (3, 8);
+    row.edit_machine().effects.unknown_write = true;
+    row.edit_local().unknown_causes.write.insert(UnknownCause::NonAffineAddress);
+    row.edit_local().unknown_causes.write.insert(UnknownCause::CalleeRebase);
+    row.edit_local().unknown_sites.write = vec![
         CauseSite { block: 0, op: Some(2), cause: UnknownCause::NonAffineAddress, source: Some(Pc(1, 0x104)) },
         CauseSite { block: 1, op: None, cause: UnknownCause::CalleeRebase, source: Some(Pc(1, 0x110)) },
     ];
@@ -2916,14 +3023,14 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
     let loaded = ReturnPlace { root: PlaceRoot::LoadedThrough, offset: 4, through: Some(cell), ..constant(0) };
     let word = ReturnPlace { root: PlaceRoot::LoadedWord, base: 0x500, offset: 8, loaded_bits: 16, ..constant(0) };
     let mut getter = function(Pc(1, 0x100), "Getter", Vec::new());
-    getter.return_origins = vec![ReturnOrigin { register: 0, places: vec![constant(0), word, loaded] }];
-    getter.return_remainders = vec![ReturnRemainder { register: 1, divisor: 2, scoped: None }];
-    getter.declared = true;
-    getter.blocks = 2;
-    getter.calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::Direct, source: Pc(1, 0x104), reads: Some(vec![0]), location: None, args: Vec::new() }];
+    getter.edit_transfers().return_origins = vec![ReturnOrigin { register: 0, places: vec![constant(0), word, loaded] }];
+    getter.edit_transfers().return_remainders = vec![ReturnRemainder { register: 1, divisor: 2, scoped: None }];
+    getter.edit_machine().declared = true;
+    getter.edit_identity().blocks = 2;
+    getter.edit_joined().calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::Direct, source: Pc(1, 0x104), reads: Some(vec![0]), location: None, args: Vec::new() }];
     let mut stub = function(Pc(1, 0x200), "Stub", Vec::new());
-    (stub.declared, stub.declared_here, stub.declared_callers) = (true, true, true);
-    (stub.outputs, stub.caller_dead) = (vec![2], vec![2]);
+    (stub.edit_machine().declared, stub.edit_joined().declared_here, stub.edit_joined().declared_callers) = (true, true, true);
+    (stub.edit_local().outputs, stub.edit_joined().caller_dead) = (vec![2], vec![2]);
     let mut index = make_index();
     index.header.contracts.push(whole::DECLARED_BODY_CONTRACT.to_owned());
     index.header.contracts.push(format!("{}{}: firmware manual", whole::DECLARED_BODY_PREFIX, Pc(1, 0x200)));
@@ -2931,14 +3038,14 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
     // A reader resting on nothing declared calls through a cell that a
     // declared row stored: only its site says what the candidate rests on.
     let mut reader = function(Pc(1, 0x300), "Reader", Vec::new());
-    reader.blocks = 2;
-    reader.indirect_sites = Some(vec![IndirectRecord {
+    reader.edit_identity().blocks = 2;
+    reader.edit_joined().indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: Some(Pc(1, 0x304)), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
         completeness: Completeness::Corroborated, location: Some(0x500), reason: Some(IndirectReason::CandidatesNotExhaustive),
         targets: vec![Pc(1, 0x200)],
         evidence: IndirectEvidence { conditions: CodePtrConditions { declared_body: true, ..Default::default() }, ..Default::default() },
     }]);
-    reader.calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::IndirectField, source: Pc(1, 0x304), reads: None, location: Some(0x500), args: Vec::new() }];
+    reader.edit_joined().calls = vec![CallEdge { target: Pc(1, 0x200), kind: EdgeKind::IndirectField, source: Pc(1, 0x304), reads: None, location: Some(0x500), args: Vec::new() }];
     index.functions = vec![getter, stub, reader];
     let callers = query(&index, "--callers", Some("Stub"))?;
     assert!(callers.contains("continuation-reads=[r0] [declared-contract: rests on a function body the project declares]")
@@ -2976,19 +3083,21 @@ fn return_places_and_declared_marks_are_validated_and_shown() -> Result<(), Stri
         assert!(error.contains(expected), "{error} lacks {expected:?}");
     };
     rejects(&|bad| bad.header.semantic_contract.declared.clear(), "declared-body mark on 0x100/ctx1 without the declared-body contract");
-    rejects(&|bad| bad.functions[1].declared = false, "a declared body is marked inconsistently");
+    rejects(&|bad| bad.functions[1].edit_machine().declared = false, "a declared body is marked inconsistently");
     rejects(&|bad| {
-        bad.functions[0].unmodeled = true;
-        bad.functions[0].effects.host_observer = true;
+        bad.functions[0].edit_local().unmodeled = true;
+        bad.functions[0].edit_machine().effects.host_observer = true;
     }, "an unmodeled instruction leaves no proved return");
-    rejects(&|bad| (bad.functions[0].failure, bad.functions[0].calls) = (Some("budget".into()), Vec::new()), "a failed function certifies none");
-    rejects(&|bad| bad.functions[0].return_origins[0].places.reverse(), "inconsistent return origin");
-    rejects(&|bad| bad.functions[0].return_origins[0].places = (1..=9).map(constant).collect(), "inconsistent return origin");
-    rejects(&|bad| bad.functions[0].return_origins[0].places[2].through = None, "inconsistent return origin");
+    let mut forged = serde_json::to_value(&index.functions[0]).expect("row");
+    forged["failure"] = "budget".into();
+    assert!(serde_json::from_value::<PublishedSummary>(forged).unwrap_err().to_string().contains("a failed function certifies none"));
+    rejects(&|bad| bad.functions[0].edit_transfers().return_origins[0].places.reverse(), "inconsistent return origin");
+    rejects(&|bad| bad.functions[0].edit_transfers().return_origins[0].places = (1..=9).map(constant).collect(), "inconsistent return origin");
+    rejects(&|bad| bad.functions[0].edit_transfers().return_origins[0].places[2].through = None, "inconsistent return origin");
     // A loaded root names the width of its load; no other root has one.
-    rejects(&|bad| bad.functions[0].return_origins[0].places[1].loaded_bits = 0, "inconsistent return origin");
-    rejects(&|bad| if let Some(cell) = &mut bad.functions[0].return_origins[0].places[2].through { cell.loaded_bits = 32 }, "inconsistent return origin");
-    rejects(&|bad| bad.functions[0].return_remainders.push(ReturnRemainder { register: 1, divisor: 3, scoped: None }), "not one entry per register");
+    rejects(&|bad| bad.functions[0].edit_transfers().return_origins[0].places[1].loaded_bits = 0, "inconsistent return origin");
+    rejects(&|bad| if let Some(cell) = &mut bad.functions[0].edit_transfers().return_origins[0].places[2].through { cell.loaded_bits = 32 }, "inconsistent return origin");
+    rejects(&|bad| bad.functions[0].edit_transfers().return_remainders.push(ReturnRemainder { register: 1, divisor: 3, scoped: None }), "not one entry per register");
     Ok(())
 }
 
@@ -2998,12 +3107,12 @@ fn proof_receipt_provenance_is_distinct_from_declarations() -> Result<(), String
     index.functions.push(function(Pc(1, 0x100), "leaf", vec![]));
     let plain = Index::read(wire(&index).as_slice())?;
     let f = &plain.functions[0];
-    assert!(!f.proved_receipt && !f.proved_receipt_here && !f.proved_receipt_callers);
+    assert!(!f.local().proved_receipt && !f.joined().proved_receipt_here && !f.joined().proved_receipt_callers);
 
     let leaf = &mut index.functions[0];
-    leaf.proved_receipt = true;
-    leaf.proved_receipt_here = true;
-    leaf.proved_receipt_callers = true;
+    leaf.edit_local().proved_receipt = true;
+    leaf.edit_joined().proved_receipt_here = true;
+    leaf.edit_joined().proved_receipt_callers = true;
     // The marks are the header's claim: the contract, and the body's receipt.
     let mut bytes = Vec::new();
     let err = index.write(&mut bytes).expect_err("receipt marks without the contract");
@@ -3019,7 +3128,7 @@ fn proof_receipt_provenance_is_distinct_from_declarations() -> Result<(), String
     let current = Index::read(wire(&index).as_slice())?;
     assert_eq!(current.version, CURRENT_SCHEMA_VERSION);
     assert_eq!(current.functions, index.functions);
-    assert!(!current.functions[0].declared);
+    assert!(!current.functions[0].machine().declared);
     Ok(())
 }
 
@@ -3028,11 +3137,11 @@ fn range_specialization_marks_only_call_site_evidence() -> Result<(), String> {
     let mut index = make_index();
     index.functions = vec![function(Pc(1, 0x100), "Caller", Vec::new())];
     let plain = Index::read(wire(&index).as_slice())?;
-    assert!(!plain.functions[0].effects.range_specialized);
+    assert!(!plain.functions[0].machine().effects.range_specialized);
 
-    index.functions[0].effects.range_specialized = true;
+    index.functions[0].edit_machine().effects.range_specialized = true;
     let current = Index::read(wire(&index).as_slice())?;
-    assert!(current.functions[0].effects.range_specialized);
+    assert!(current.functions[0].machine().effects.range_specialized);
     let text = query(&index, "--function", Some("Caller"))?;
     assert!(text.contains(RANGE_SPECIALIZED_SCOPE), "{text}");
     Ok(())
@@ -3049,8 +3158,8 @@ fn regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> Resul
         through: Some(PlaceCell { root: PlaceRoot::Constant, base: 0x500, register: 0, offset: 4, step: 0,
             word: 0, bits: 32, loaded_bits: 0, repeated: true }),
     };
-    f.return_origins.push(ReturnOrigin { register: 0, places: vec![place.clone()] });
-    f.regular_accesses.push(RegularAccess { write: true, bits: 16, place });
+    f.edit_transfers().return_origins.push(ReturnOrigin { register: 0, places: vec![place.clone()] });
+    f.edit_local().regular_accesses.push(RegularAccess { write: true, bits: 16, place });
     index.functions.push(f);
     let current = String::from_utf8(wire(&index)).expect("UTF-8");
     let round_trip = Index::read(current.as_bytes())?;
@@ -3068,14 +3177,14 @@ fn regular_paths_round_trip_and_render_without_inventing_fixed_fields() -> Resul
     assert_eq!(row["function"]["regular_accesses"][0]["place"]["through"]["repeated"], true);
     assert_eq!(row["function"]["return_origins"][0]["places"][0]["through"]["repeated"], true);
 
-    index.functions[0].regular_accesses.clear();
+    index.functions[0].edit_local().regular_accesses.clear();
     let returns_only = String::from_utf8(wire(&index)).expect("UTF-8");
     let repeated = Index::read(returns_only.as_bytes())?;
-    assert!(repeated.functions[0].return_origins[0].places[0].cells().next().expect("repeated link").repeated);
+    assert!(repeated.functions[0].transfers().return_origins[0].places[0].cells().next().expect("repeated link").repeated);
     assert!(Index::read(returns_only.replace(",\"repeated\":true", "").as_bytes()).is_err());
-    index.functions[0].return_origins[0].places[0].through.as_mut().expect("link").repeated = false;
+    index.functions[0].edit_transfers().return_origins[0].places[0].through.as_mut().expect("link").repeated = false;
     let single = Index::read(wire(&index).as_slice())?;
-    assert!(!single.functions[0].return_origins[0].places[0].cells().next().expect("single link").repeated);
+    assert!(!single.functions[0].transfers().return_origins[0].places[0].cells().next().expect("single link").repeated);
     Ok(())
 }
 
@@ -3087,20 +3196,20 @@ fn out_writes_require_a_valid_postcondition() -> Result<(), String> {
     let mut index = make_index();
     index.functions.push(function(Pc(1, 0x100), "fill", vec![]));
     let plain = Index::read(wire(&index).as_slice())?;
-    assert!(plain.functions[0].out_writes.is_empty());
+    assert!(plain.functions[0].out_writes().is_empty());
     let field = OutWrite { register: 0, offset: 4, bits: 32, big_endian: false,
         return_min_bytes: None,
         value: RegisterFact::new(0, AbsVal::constant(Width::B32, 7)), places: Vec::new(), dispatch_table: None };
-    index.functions[0].out_writes.push(field.clone());
+    index.functions[0].edit_out_writes().push(field.clone());
     let cold = Index::read(wire(&index).as_slice())?;
-    assert_eq!(cold.functions[0].out_writes.as_slice(), std::slice::from_ref(&field));
+    assert_eq!(cold.functions[0].out_writes(), std::slice::from_ref(&field));
     let shown = query(&index, "--function", Some("fill"))?;
     assert!(shown.contains("out-writes (proved at every modeled return, for any caller; each where its address is a multiple \
         of its size in plain RAM, one address per byte keeping what is written):\n    [entry r0 +0x4]:bv32 le = 0x7"), "{shown}");
-    index.functions[0].out_writes.push(field);
+    index.functions[0].edit_out_writes().push(field);
     assert!(index.write(Vec::new()).expect_err("duplicate fields").contains("sorted and unique"));
-    index.functions[0].out_writes.pop();
-    index.functions[0].effects.unknown_write = true;
+    index.functions[0].edit_out_writes().pop();
+    index.functions[0].edit_machine().effects.unknown_write = true;
     assert!(index.write(Vec::new()).expect_err("open write footprint").contains("requires a closed write footprint"));
     Ok(())
 }
@@ -3111,11 +3220,16 @@ fn direct_publications_bind_the_sign_extended_write_address() {
     let publication = ir_analysis::memory::Publication {
         cell: 0x2000, buffer_offset: None, writer: Pc(0, 0x100), block: 0, instruction: 1, bits: 64, store,
     };
-    let row = FunctionSummary { entry: publication.writer, accesses: vec![Access {
+    let row = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_identity().entry = publication.writer;
+        fixture.edit_local().accesses = vec![Access {
         base: 0x2000, width: 64, address_bits: 64, write: true, source: Some(store), site: Some((0, 1)),
         arithmetic: AddressArithmetic::SignExtended { word: Width::B32, outer_offset: 8 },
         ..Default::default()
-    }], ..Default::default() };
+    }];
+        fixture
+    };
     assert!(!row.binds_publication(&publication), "the base is not the physical address");
     assert!(row.binds_publication(&ir_analysis::memory::Publication { cell: 0x2008, ..publication }));
 }
@@ -3128,11 +3242,11 @@ fn local_fresh_witness_requires_one_sourced_matching_writer_and_an_aligned_slot(
     header.semantic_contract.allocators.push((allocator, ir_analysis::project::Allocation::Allocate {
         bytes: 0, count: None, result: 0, nullable: true, zeroed: false, exclusive: true }));
     let mut caller = function(Pc(1, 0x100), "dispatch", vec![]);
-    caller.declared = true;
+    caller.edit_machine().declared = true;
     let conditions = CodePtrConditions { declared_body: true, fresh_unaliased: true, ..Default::default() };
     let writer = FieldWriter { function: caller.entry, source: Some(caller.entry), block: 0, instruction: 0, base: 0x3000,
         stride: 0, count: Some(1), target: Pc(1, 0x300), parameter: None, conditions };
-    caller.indirect_sites = Some(vec![IndirectRecord {
+    caller.edit_joined().indirect_sites = Some(vec![IndirectRecord {
         block: Some(0), source: Some(caller.entry), kind: SiteKind::ComputedCall, origin: SiteOrigin::Field,
         completeness: Completeness::Corroborated, location: None, reason: Some(IndirectReason::FreshObjectDeclaredContract),
         targets: vec![writer.target], evidence: IndirectEvidence { conditions, writers: vec![writer],
@@ -3143,7 +3257,7 @@ fn local_fresh_witness_requires_one_sourced_matching_writer_and_an_aligned_slot(
     caller.validate_row(&header)?;
     for change in 0..6 {
         let mut altered = caller.clone();
-        let evidence = &mut altered.indirect_sites.as_mut().expect("sites")[0].evidence;
+        let evidence = &mut altered.edit_joined().indirect_sites.as_mut().expect("sites")[0].evidence;
         match change {
             0 => evidence.writers[0].target = Pc(1, 0x304),
             1 => evidence.writers[0].source = None,
@@ -3159,18 +3273,22 @@ fn local_fresh_witness_requires_one_sourced_matching_writer_and_an_aligned_slot(
 
 #[test]
 fn leaf_membership_merge_is_unique_ordered_and_never_resets_a_cut() {
-    let mut row = FunctionSummary { method_slots: vec![(0x8000, 0)], ..Default::default() };
+    let mut row = {
+        let mut fixture = PublishedSummary::fixture();
+        fixture.edit_joined().method_slots = vec![(0x8000, 0)];
+        fixture
+    };
     row.merge_method_slots(&mut vec![(0x8000, 0), (0x7000, 3)], false);
-    assert_eq!(row.method_slots, [(0x7000, 3), (0x8000, 0)]);
-    assert!(!row.method_slots_truncated);
+    assert_eq!(row.joined().method_slots, [(0x7000, 3), (0x8000, 0)]);
+    assert!(!row.joined().method_slots_truncated);
     row.merge_method_slots(&mut (0..MAX_METHOD_SLOTS as u16).map(|i| (0x5000, i)).collect(), false);
-    assert!(row.method_slots_truncated);
-    assert_eq!(row.method_slots.len(), MAX_METHOD_SLOTS);
+    assert!(row.joined().method_slots_truncated);
+    assert_eq!(row.joined().method_slots.len(), MAX_METHOD_SLOTS);
     row.merge_method_slots(&mut vec![], false);
-    assert!(row.method_slots_truncated);
-    let mut other = FunctionSummary::default();
+    assert!(row.joined().method_slots_truncated);
+    let mut other = PublishedSummary::fixture();
     other.merge_method_slots(&mut vec![], true);
-    assert!(other.method_slots_truncated);
+    assert!(other.joined().method_slots_truncated);
 }
 
 #[test]
@@ -3180,7 +3298,7 @@ fn conditional_dispatch_writer_never_creates_immutable_membership() {
     let target = Pc(0, 0x200);
     let writer = FieldWriter { function: caller.entry, source: Some(caller.entry), block: 0, instruction: 0,
         target, base: 0x7000, stride: 0, count: Some(1), parameter: None, conditions: Default::default() };
-    caller.indirect_sites = Some(vec![IndirectRecord { source: Some(caller.entry), block: Some(0), targets: vec![target],
+    caller.edit_joined().indirect_sites = Some(vec![IndirectRecord { source: Some(caller.entry), block: Some(0), targets: vec![target],
         kind: SiteKind::ComputedCall, origin: SiteOrigin::TableRun, completeness: Completeness::Corroborated,
         location: Some(0x7000), reason: None, evidence: IndirectEvidence { writers: vec![writer],
             slot: Some(DispatchSlot { offset: 0, vptr: Some(0) }), ..Default::default() } }]);
