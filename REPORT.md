@@ -9,6 +9,52 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Round 51 freeze and live certification
+
+Frozen Rust commit on `master`: `9cc70459ac82d511a7ce2c1788a8c5495f932c61`
+(`"r51 track 0 fix: bounded-retry flock with explicit Drop unlock (passes mutation_21 and concurrency test)"`),
+completing **Agentic Proof Workbench (Z3a), Interactive Dynamic Loop (Z1) & Black-Box Compositional Proof Challenges**
+across Tracks 0–3 (`a845196` Track 0, `08b23cf` Track 1, `b06243c` Track 2,
+`b545e3c` Track 1 Sol Max review fixes, `9833a36` Track 2 Sol Max review fixes,
+`31baabd` workspace clippy cleanup, `9cc7045` Track 0 bounded-retry `flock` fix).
+Release binaries built from `9cc7045`:
+- `target/release/custom-ir`: `7b98bf028cbeccdfeeced40bcd33fb724f0117a7fa430fa38f6fd201c0cdd0ed`
+- `target/release/ir-linux-adapter`: `44398d5ae13a884c4770a937399f778bd9fd9836ccb71fc28afff3dd11688d35`
+- `target/release/ir-mgba-adapter`: `1ecffbfb01dd3c05984e209a0e0d3a5146ef4002c6c6cef835504e537f2f5e7c`
+
+Sibling `../sat_solver` pin (`sat_solver.rev`):
+`654294b6df8c20b06e9b47a5ca0f4b84568e3b1e` (`tools/check_solver_pin.sh` exit `0`,
+untouched). **Schema V29** (`CURRENT_SCHEMA_VERSION = 29`), **QIDX v12**
+(`IRQIDX\x0c\0`), and **IRPB v4** (`VERSION = 4`) stayed strictly frozen
+(byte-identical to R50 `a65ab79` on all 21 baseline targets and all 4
+non-reusable `dyn_*` targets). Zero new external Cargo crates (`Cargo.lock`
+diff vs. R50 `a65ab79`: **`0` lines**). Audited `unsafe_code`: `forbid` in all
+18 ordinary crates (`tools/check_workspace_policy.py` PASS).
+Net delta vs. R50 docs freeze (`1695e3f..9cc7045`, same diff as `a65ab79..9cc7045` on code):
+`28 files changed, 2,987 insertions(+), 118 deletions(-)` (vs. `a65ab79`).
+
+Verified non-PE/non-ROM/non-ELF evidence archive:
+`/home/dennis/.cache/custom_ir-round51-9cc7045-evidence.tar.gz`
+(138,168 bytes; SHA-256
+`64603a4fb9dd3bd1159f9f27b1205e55df734cf60f572b2c6699e6c517de425c`).
+37 tar entries (34 checksummed files plus directory entries and `sha256sums.txt`;
+fresh extraction passed `sha256sum -c sha256sums.txt` `34/34` OK, `0` PE/ROM/ELF
+files): `cert_b_summary.md`, `release_sha256.txt`, `r50_baseline_sha256.txt`,
+`solver_pin.txt`, `workspace_policy.txt`, all certification logs, and 9 Track 3
+challenge output artifacts under `challenges/`.
+
+Summary of Round 51 outcomes (`1695e3f..9cc7045`):
+- **Track 0 — Receipt store locking (`ir-sat/src/receipt/admit.rs`):** replaced blocking `lock()`/`lock_shared()` with bounded-retry `try_lock()`/`try_lock_shared()` (2 s budget, 1–5 ms backoff) and wrapped the lock file in `LockGuard(File)` with explicit `unlock()` on `Drop` so early `Store::open` errors and scope exits release the OFD immediately without hanging same-thread lock tests. Eliminated the R50 `WouldBlock` flake (`store_unlocks_explicitly_and_handles_concurrent_readers_and_subprocesses` and `mutation_21_untrusted_io` both green; `0` failures in workspace suite).
+- **Track 1 — Agentic Proof Workbench (Z3a) + Sol Max review (`r51-rev1-sol`, `b545e3c`):** added `custom-ir proof <lemma|frame|propose|compare>` and thin MCP shims (`proof_lemma`, `proof_frame`, `proof_propose`, `proof_compare`); x86-64 ELF64 `verify --scaffold-contract` / `--entry` / `--callee-summary` / `--proof-dir` / `--guarded-return` with ABI-driven contract routing; GBA paired ELF/ROM `compare` (`--{left,right}-{gba-elf,gba-rom,mode}`) with honest `ReplayedCounterexample` vs. `AbstractCountermodel` provenance; and opt-in `inspect --receipts DIR` (refuses `--pseudo-strict`, `--index-out`, `--export-ir`). Sol Max review (`0` P0, `5` P1, `9` P2) caught and drove fixes for SHA-256 `conditional_dispatch` premise-ID binding, `AdditionalAxiom::Injective` descriptor indexing, independent node relifting in `proof frame`, PC-grouped `observed_targets` in `proof propose`, exit code `2` preservation in `proof compare`, `gba_return_encoding` mirror in `ir-sat/src/receipt/bind/ram.rs`, early-failure `LockGuard`, removing generic `Unknown -> AbstractCountermodel` tagging, and canonical `mxcsr=false` receipt notes.
+- **Track 2 — Persistent interactive MCP runtime sessions (Z1) + Sol Max review (`r51-rev2-sol`, `9833a36`):** added `crates/ir-cli/src/runtime/session.rs` (`SessionManager`, `MAX_SESSIONS = 4`) over unchanged **IRPB v4** with MCP tools `runtime_session_{start,inspect,control,diff_exec,diverge,close,extract_observations}` bridging runtime observations directly to `UntrustedProposal`. Sol Max review (`1` P0, `8` P1, `5` P2) caught and drove fixes for `#[serde(flatten)]` + `deny_unknown_fields` on `ControlRequest` (replaced with `control_json`), per-operation `DeadlineIo` refresh via `TransportMachine::streams_mut`, real `AdapterProcess::close_and_reap` reporting, fatal-error reaping while retaining observation history, `cap >= 256` validation, removing request-supplied `adapter`/`savestate` paths, `install_transfer_probe` preserving `(kind, context, addr)`, non-Unix stub, `pub fn Arch::register_width`, ISA-validated register IDs, and Thumb/ARM bit-0 normalization for GBA `sentinel_lr`.
+- **Track 3 — Strict black-box challenges (zero source reads):**
+  - **Challenge 1 (`proof_easy.elf` + `.stripped.elf`):** `j1 == j12 == warm` byte-identical (unstripped + stripped); `scaffold-contract` and `pseudo` surfaced `validate_and_apply_buggy` overflow (`mod_bucket(c, nbuckets) + ((c + 1) >> 10)` -> `16` at `id = 0x3ff, nbuckets = 16`); `--pseudo-strict --receipts` cleanly refused.
+  - **Challenge 2 (`proof_medium.elf`):** `j1 == j12 == warm` byte-identical; `pseudo` surfaced `check_session_access_buggy` backdoor (`ecx == 0x80000003 && rdx == 0 -> 3`), `obf_score` MBA, and `route_policy_v2_buggy` off-by-one. `proof lemma` proved `session_token_deterministic` and `shared_channel_nonce_replay_matches` (`ExactSmtUnsat`, `Conditional`), and refuted `independent_draws_not_equal` as `AbstractCountermodel` (`reasons: ["Entropy"]`, `witness_provenance: "Abstract"`, `{"v0": "1", "v1": "0"}`).
+  - **Challenge 3 (`proof_hard.elf`):** `j1 == j12 == warm` byte-identical; static `--indirect-sites` surfaced `0x401606` (`Corroborated`) and `0x401695` (`Open`). Live persistent MCP session (`install_transfer_probe`, `continue_to_exit`, `extract_observations`, `close` with `closed: true`, `reaped: true`) observed `0x401606 -> [0x401310, 0x401330, 0x401350]` (normal) and `+ 0x401370` (`--faulty`), plus `0x401695 -> [0x4014f0, 0x401500]`; `UntrustedProposal` fed into `proof lemma` proved `normal_run_safe_dispatch_closure` as `Conditional` / `ExactSmtUnsat` with both SHA-256 `bound_id` `conditional_dispatch` premises preserved.
+  - **Challenge 4 (Emerald `agbcc` vs. GCC 15 `emerald_modern`):** cross-compiler `compare --left-gba-elf agbcc --right-gba-elf gcc15` **proved `SanitizeItemId` `Equivalent` (`complete_paths`)**; `verify --demo SanitizeItemId --real pokeemerald` proved `proved_equivalent` (`Total`, `Closed`, `ExactSmtUnsat`, `root=4652be209a6451cf73b39a040d86e74ba7e3764146c9d1a5a062f8f703614f70`); `inspect --receipts` emitted `// 0x80d745c/ctx1 [Proved (Closed)] root=4652be209a6451cf73b39a040d86e74ba7e3764146c9d1a5a062f8f703614f70`; `emerald_modern` caught the caller-saved register convention delta as `ReplayedOriginalBodies`; `GetItemHoldEffect` honestly refused with `OpenControl`.
+- **Quiet-host certification (all PASS on `9cc7045`):** `check_solver_pin.sh` exit `0`; `check_workspace_policy.py` PASS; `clippy --locked --workspace --all-targets -- -D warnings` `0` warnings; `fast_gate.sh` PASS; `cargo test --locked --workspace --no-fail-fast`: **`3,329 passed, 0 failed, 35 ignored`** (includes `damage_alignment` and `o32_fixture`); `ir-sat --doc` **`16/16` compile-fail + `1/1` positive**; `ir-lean -- --ignored` **`17/17`** (`6+8+1+1+1`); `arch-x86 native_differential` **`1/1`** (`9.18s`); `ir-fuzz` release (`256`, `0xdee95eed`) **`46/46`** (`2` ignored, `9.14s`); 3-seed `ir-index` (`0x1`, `0x5eed2121`, `0xdee95eed`) **`226/226` each** (`0.08s`); `emerald_receipt` debug **`3/3`** (`99.47s`) and release **`3/3`** (`16.68s`); `x86_benchmarks` **`3/3`** (`2.75s`); `real_emerald_regions` **`1/1`** (`2.90s`); `ir-cli --test mcp` release **`113/113`** (`0.51s`); Python suites: `contracts/runtime` `10/10`, `test_cert_round.py` `7/7`, `test_pseudo_scorecard.py` `7/7`, `test_workspace_policy.py` `43/43`, `tools/trace` `17/17`. `cert_round.py --jobs 12` fast mode (`15m35s`, B.1 wall `361.248 s`): **`21/21` baseline targets byte-identical to R50 `a65ab79`**, `0` warm misses, `0` soundness deltas, **`4/4` `trace-audit` v2 clean**; **`4/4` non-reusable `dyn_*` byte-identical to R50 `a65ab79`** (`dyn_easy` `2e6ddc2e4e40`, `dyn_medium` `aa3304f5fbbf`, `dyn_hard` `f7d399f2c116`, `dyn_medium.stripped` `75df57275209`; reusable `dyn_*` are `j1 == j12 == warm` internally, with revision digest in metadata). See [PROFILE §53](PROFILE.md#53--round-51) for full tables.
+- **Honest limits / Round 52 candidates:** (1) `stack_obligation` does not yet prune strictly dead `abi.status_input` (`read_input[0, bv16]`) emitted by x86-64 `xor eax, eax` / `test`, so `spec::exact` replay refuses GCC-compiled x86-64 leaves with `unconfigured input 0`. (2) `gba_return_encoding` covers `bx lr` / `mov pc, lr` / `pop {..., pc}`, not `agbcc`'s `pop {r1}; bx r1` epilogue (`0x4708`) seen in `GetItemHoldEffect` (honestly refused with `OpenControl`). (3) `proof frame` currently supports Win64 PE32+ only (`pe_basis`), not ELF64. (4) `inspect --receipts` re-reads the image path after `pseudo` rendering (notes canonical `mxcsr=false` lift explicitly); unifying to a single snapshot read is a small cleanup.
+
 ## Round 50 freeze and live certification
 
 Frozen Rust commit on `master`: `a65ab794e0fd0b04b4ad8f68d9f42215403393e5`

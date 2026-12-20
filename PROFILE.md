@@ -4705,3 +4705,41 @@ Frozen Rust commit: `a65ab794e0fd0b04b4ad8f68d9f42215403393e5` (`cert_round.py -
 - **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
 - **Live Track Y PE32+ crossing (`pe_rerun.log`):** `PE 0x401000 call 0x401012->0x401100 resume 0x401017, dispatch 0x401021->0x4011a0: InterveningCallClobber -> Corroborated; examined=1, discharged=1, unlocked=1, observed_vptr_stability=false` (1-byte overlap rejected with `Overlap`).
 - **Live N64 caller/helper replay:** normalized SHA-1 `9bef1128717f958171a4afac3ed78ee2bb4e86ce`, ctx `0`, caller `0xffffffff80292a20` (`44 B`), JAL `0xffffffff80292a2c`, helper `0xffffffff8029ab94` (`20 B`), resume `0xffffffff80292a34`, byte `9` at `0xffffffff8033c5a0`.
+
+## 53 — Round 51
+
+Frozen Rust commit: `9cc70459ac82d511a7ce2c1788a8c5495f932c61` (`cert_round.py --jobs 12` fast mode vs rebuilt R50 `a65ab79`). Mode: full, `jobs = 12`, Schema V29 + QIDX v12 + IRPB v4 (all frozen), SM64 roots: `2300`.
+
+- **Wall time:** **`15m35s`** total, B.1 wall **`361.248 s`** (R50 fast mode: `913 s` / `353.722 s`).
+
+| Target | R50 → R51 s (B.2) | Left jobs / s → j12 s (B.1) | Warm s (Reused / Misses) | Bytes (SHA-256) | Open / Corroborated / Exhaustive / MachineReturn (Δ) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `c_sys_easy` | 0.010 → 0.010 | 1 / 0.018 → 0.010 | 0.008 (22 / 0) | 6,670 (`686bb210af24`) | 2 / 1 / 2 / 27 (0 Δ) |
+| `c_sys_medium` | 0.014 → 0.013 | 1 / 0.027 → 0.015 | 0.010 (29 / 0) | 8,002 (`f29fab6708eb`) | 3 / 9 / 0 / 23 (0 Δ) |
+| `c_sys_hard` | 0.010 → 0.010 | 1 / 0.020 → 0.011 | 0.008 (18 / 0) | 7,127 (`5e2f8d0cc6ca`) | 5 / 2 / 0 / 24 (0 Δ) |
+| `cpp_hard` | 0.069 → 0.072 | 1 / 0.183 → 0.082 | 0.039 (100 / 0) | 26,491 (`6e03971ea387`) | 9 / 39 / 0 / 60 (0 Δ) |
+| `abi_hard` | 0.013 → 0.013 | 1 / 0.023 → 0.012 | 0.007 (25 / 0) | 7,159 (`2e8b0b9ef476`) | 3 / 1 / 0 / 22 (0 Δ) |
+| `obf_easy` | 0.018 → 0.019 | 1 / 0.026 → 0.018 | 0.008 (22 / 0) | 6,652 (`e167bfad9832`) | 2 / 2 / 0 / 19 (0 Δ) |
+| `obf_medium` | 0.025 → 0.025 | 1 / 0.041 → 0.024 | 0.010 (23 / 0) | 6,470 (`93581f232f1a`) | 3 / 2 / 2 / 20 (0 Δ) |
+| `obf_hard` | 0.014 → 0.013 | 1 / 0.022 → 0.013 | 0.009 (21 / 0) | 6,825 (`614fda79d44d`) | 3 / 1 / 1 / 27 (0 Δ) |
+| `rust_hard` | 7.67 → 7.73 | 1 / 30.54 → 10.92 | 0.83 (577 / 0) | 351,151 (`1bb941df3149`) | 119 / 1,661 / 164 / 533 (0 Δ) |
+| `emerald` | 9.75 → 9.75 | 4 / 25.29 → 12.63 | 4.13 (15,903 / 0) | 7,312,083 (`87c67e6cfa00`) | 765 / 318 / 708 / 15,282 (0 Δ) |
+| `sm64-default` | 4.09 → 4.23 | 1 / 33.58 → 5.20 | 1.14 (2,300 / 0) | 1,101,725 (`ccc5ad35be8d`) | 319 / 0 / 0 / 2,174 (0 Δ) |
+| `zlib1.alone` | 1.49 → 1.43 | 1 / 6.49 → 1.56 | 0.25 (185 / 0) | 264,922 (`c19105a60959`) | 60 / 2 / 94 / 242 (0 Δ) |
+| `sqlite3.alone` | 15.66 → 15.55 | 4 / 27.34 → 19.81 | 1.92 (1,470 / 0) | 2,694,087 (`77c794076b19`) | 737 / 1,705 / 93 / 2,181 (0 Δ) |
+| `fmod.alone` | 22.84 → 23.11 | 4 / 63.26 → 22.70 | 3.44 (3,838 / 0) | 5,449,032 (`e0553903efdd`) | 1,475 / 442 / 442 / 3,797 (0 Δ) |
+| `libcocos2d.alone` | 4.09 → 4.07 | 1 / 30.18 → 5.46 | 3.45 (5,361 / 0) | 14,142,683 (`07d5a897eb4b`) | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.alone` | 0.43 → 0.43 | 1 / 2.26 → 0.54 | 0.38 (1,071 / 0) | 920,062 (`aa76b8fece8a`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `libcocos2d.linked` | 4.29 → 4.11 | 1 / 23.28 → 4.04 | 3.20 (5,361 / 0) | 14,105,874 (`c6d63b642166`) | 658 / 2,150 / 2,230 / 5,549 (0 Δ) |
+| `libExtensions.linked` | 2.03 → 2.08 | 1 / 4.67 → 2.19 | 2.05 (1,071 / 0) | 625,085 (`942d8029c0d8`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked` | 45.10 → 45.42 | 4 / 125.33 → 74.09 | 14.78 (16,119 / 0) | 11,424,598 (`05e7b425ede2`) | 24,877 / 9,559 / 61,234 / 16,060 (0 Δ) |
+| `libExtensions.linked+optin` | 2.01 → 2.04 | 1 / 4.67 → 2.19 | 2.03 (1,071 / 0) | 625,225 (`8aa195ebb10a`) | 343 / 528 / 1,646 / 775 (0 Δ) |
+| `GeometryDash.linked+optin` | 47.89 → 44.79 | 4 / 125.23 → 74.15 | 15.18 (16,119 / 0) | 11,645,935 (`efabe69b36eb`) | 23,488 / 10,948 / 61,234 / 16,060 (0 Δ) |
+| `dyn_easy` (non-reusable) | V29 `j1 == j12` | — | — | 8,332 (`2e6ddc2e4e40`) | Exact R50 bytes (reusable: `5219d74ae5eb`, `j1 == j12 == warm`) |
+| `dyn_medium` (non-reusable) | V29 `j1 == j12` | — | — | 10,823 (`aa3304f5fbbf`) | Exact R50 bytes (reusable: `57548d3c6414`, `j1 == j12 == warm`) |
+| `dyn_hard` (non-reusable) | V29 `j1 == j12` | — | — | 324,917 (`f7d399f2c116`) | Exact R50 bytes (reusable: `a09403e61843`, `j1 == j12 == warm`) |
+| `dyn_medium.stripped` (non-reusable) | V29 `j1 == j12` | — | — | 10,151 (`75df57275209`) | Exact R50 bytes (reusable: `ba58df0b57d4`, `j1 == j12 == warm`) |
+
+- **Exact parity:** All `21/21` baseline + `4/4` non-reusable `dyn_*` indexes are **byte-identical to R50 `a65ab79`**; `0` warm misses, `0` soundness deltas (`Lost exhaustive = 0`, `Open → exhaustive = 0`, `Lost return PCs = 0`, `Lost returns = 0`). Reusable `dyn_*` indexes match internally (`j1 == j12 == warm`) and embed the revision digest in reusable metadata.
+- **Live `trace-audit` v2 (`4/4`):** `c_sys_easy` 10 closed, `c_sys_medium` 18 corroborated, `cpp_hard` 8 newly observed open, `rust_hard` 239 corroborated + 2 newly observed open (`0` ambiguous, `0` discrepancies).
+- **Track 3 black-box challenge suite:** `proof_easy`/`proof_medium`/`proof_hard` (unstripped + stripped) all `j1 == j12 == warm` byte-identical; live persistent MCP runtime session observed `0x401606` (normal + `--faulty`) and `0x401695` and fed `UntrustedProposal` into `proof lemma` (`ExactSmtUnsat`, `Conditional`); Emerald `agbcc` vs. GCC 15 `compare` proved `SanitizeItemId` `Equivalent` (`complete_paths`), and `verify` + `inspect --receipts` emitted `root=4652be209a6451cf73b39a040d86e74ba7e3764146c9d1a5a062f8f703614f70`.
