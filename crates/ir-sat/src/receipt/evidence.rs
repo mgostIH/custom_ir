@@ -177,6 +177,50 @@ impl Admission {
     }
 }
 
+pub(super) fn project<K>(
+    source: &Checked<Executable, Closed>,
+    statement: Statement<K>,
+    kinds: &[ObligationKind],
+) -> Checked<K, Closed> {
+    let claim = statement.id();
+    let obligations: Box<[_]> = kinds
+        .iter()
+        .map(|kind| {
+            let obligation = wire::Obligation {
+                kind: kind.clone(),
+                source: None,
+                destination: None,
+                case: None,
+            };
+            ObligationRef {
+                id: ObligationId(obligation.id(claim)),
+                kind: kind.clone(),
+                source: None,
+                destination: None,
+                case: None,
+            }
+        })
+        .collect();
+    let ids: Vec<_> = obligations.iter().map(|o| o.id.key()).collect();
+    let parent = Dependency {
+        subject: source.statement.subject().id(),
+        claim: source.statement.id(),
+        proof: source.evidence.root,
+        site: None,
+    };
+    Checked {
+        statement: Arc::new(statement),
+        evidence: Arc::new(Evidence {
+            root: projection_key(parent.proof, claim, &ids),
+            method: ExactMethod::ExactSmtUnsat,
+            obligations,
+            dependencies: Box::new([parent]),
+            premises: BTreeSet::new(),
+            trust: PhantomData,
+        }),
+    }
+}
+
 pub(super) fn issue(
     statement: Statement<Executable>,
     proof: &wire::ProofRecord,

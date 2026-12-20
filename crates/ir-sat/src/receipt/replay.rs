@@ -9,7 +9,7 @@ use ir_core::{
 };
 use ir_eval::{Executable as Interpreter, Exit as Transfer, Machine, Step};
 
-mod environment;
+pub(super) mod environment;
 mod paired;
 use environment::Environment;
 pub use paired::InputCoupling;
@@ -31,12 +31,12 @@ impl Default for ReplayLimits {
 
 #[derive(Debug)]
 pub struct OriginalBodies {
-    entry: Address,
-    programs: BTreeMap<Address, Program>,
+    pub(super) entry: Address,
+    pub(super) programs: BTreeMap<Address, Program>,
     ids: BTreeMap<Address, Key<SubjectTag>>,
-    observation: Observation,
-    domain: wire::Domain,
-    premises: Precondition,
+    pub(super) observation: Observation,
+    pub(super) domain: wire::Domain,
+    pub(super) premises: Precondition,
 }
 
 impl OriginalBodies {

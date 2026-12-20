@@ -34,7 +34,11 @@ fn coupled_replies(a: &ReplayedRun, b: &ReplayedRun) -> bool {
             draws.entry(*source).or_default().push(value);
         }
     }
-    for (i, record) in right[..b.consumed].iter().enumerate() {
+    // An extra input draw must neither shift a device response onto an input
+    // nor leave an opaque post-state unpaired.
+    let opaque = |record: &&RecordedReply| !matches!(record.reply, Reply::Input { .. });
+    let mut requests = left[..a.consumed].iter().filter(opaque);
+    for record in &right[..b.consumed] {
         if let Reply::Input { source, value } = &record.reply {
             let index = next.entry(*source).or_default();
             if draws
@@ -45,13 +49,11 @@ fn coupled_replies(a: &ReplayedRun, b: &ReplayedRun) -> bool {
                 return false;
             }
             *index += 1;
-        } else if let Some(l) = left.get(i)
-            && l.reply != record.reply
-        {
+        } else if requests.next().is_none_or(|l| l.reply != record.reply) {
             return false;
         }
     }
-    true
+    requests.next().is_none()
 }
 
 fn allowed(varied: &BTreeMap<Dimension, Bits>, d: Dimension, a: &Bits, b: &Bits) -> bool {

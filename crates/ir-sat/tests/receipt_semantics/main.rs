@@ -1,6 +1,7 @@
 //! Consumer baselines for receipt composition. Compare the same original L1
 //! across hosts where possible; none of these tests needs a summary or seal.
 mod oracle;
+mod transition;
 
 use std::borrow::Cow;
 

@@ -200,3 +200,28 @@ statement!(Executable, transition, 0, executable);
 statement!(NormalReturns, relation, 1, relation);
 statement!(ByteFrame, frame, 2, frame);
 statement!(Axiom, environment, 3, axiom);
+
+/// Local proof identities include both the source proof and destination
+/// judgment. They are not transport certificates.
+pub fn projection_key(
+    source: Key<ProofTag>,
+    claim: Key<ClaimTag>,
+    obligations: &[Key<ProofTag>],
+) -> Key<ProofTag> {
+    let mut e = Encoder::new(b"checked-projection");
+    e.key(source);
+    e.key(claim);
+    e.seq(obligations, |e, id| e.key(*id));
+    e.finish()
+}
+pub fn preservation_key(
+    invocation: Key<InvocationTag>,
+    proof: Key<ProofTag>,
+    protected: &[ByteSpan],
+) -> Key<DependencyTag> {
+    let mut e = Encoder::new(b"protected-generation");
+    e.key(invocation);
+    e.key(proof);
+    e.seq(protected, Encoder::span);
+    e.finish()
+}

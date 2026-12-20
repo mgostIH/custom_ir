@@ -65,14 +65,14 @@ impl Invocation {
 }
 #[derive(Debug)]
 pub struct ProjectionProof {
-    observation: Observation,
+    pub(super) observation: Observation,
 }
 #[derive(Debug)]
 pub struct Application<'p, K, T> {
-    receipt: &'p Checked<K, T>,
-    invocation: &'p Invocation,
-    projection: &'p ProjectionProof,
-    owner: &'p Plan,
+    pub(super) receipt: &'p Checked<K, T>,
+    pub(super) invocation: &'p Invocation,
+    pub(super) projection: &'p ProjectionProof,
+    pub(super) owner: bind::PlanOwner<'p>,
 }
 impl<'p, K, T> Application<'p, K, T> {
     pub fn receipt(&self) -> &'p Checked<K, T> {
@@ -85,19 +85,19 @@ impl<'p, K, T> Application<'p, K, T> {
         self.projection
     }
     pub fn owner(&self) -> &'p Plan {
-        self.owner
+        self.owner.plan()
     }
 }
 #[derive(Debug)]
 pub struct OriginalCall<'p> {
-    invocation: &'p Invocation,
-    bodies: &'p Plan,
+    pub(super) invocation: &'p Invocation,
+    pub(super) bodies: &'p OriginalBodies,
 }
 impl<'p> OriginalCall<'p> {
     pub fn invocation(&self) -> &'p Invocation {
         self.invocation
     }
-    pub fn bodies(&self) -> &'p Plan {
+    pub fn bodies(&self) -> &'p OriginalBodies {
         self.bodies
     }
 }
@@ -125,10 +125,10 @@ pub fn assume(a: &Declared) -> (&Axiom, PremiseId) {
 
 #[derive(Debug)]
 pub struct Preservation {
-    invocation: Key<InvocationTag>,
-    frame: Key<ClaimTag>,
-    protected: Box<[ByteSpan]>,
-    basis: Key<DependencyTag>,
+    pub(super) invocation: Key<InvocationTag>,
+    pub(super) frame: Key<ClaimTag>,
+    pub(super) protected: Box<[ByteSpan]>,
+    pub(super) basis: Key<DependencyTag>,
 }
 impl Preservation {
     pub fn invocation(&self) -> Key<InvocationTag> {

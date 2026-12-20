@@ -98,6 +98,12 @@ use std::{
     sync::Arc,
 };
 mod admit;
+mod bind;
+mod frame;
+mod transition;
+pub use bind::{BindingDecision, ControlClosure, Transition};
+pub use frame::checked_interval;
+pub use transition::{ScalarOutput, compile_scalar};
 mod evidence;
 mod host;
 mod obligation;

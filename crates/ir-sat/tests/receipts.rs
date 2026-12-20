@@ -17,6 +17,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use wire::{Domain, ExactRecord, Manifest, ProofRecord, Region, RegionKind};
+#[path = "receipts/guard.rs"]
+mod guard;
 
 struct Package(PathBuf);
 impl Drop for Package {

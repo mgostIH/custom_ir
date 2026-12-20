@@ -1,0 +1,235 @@
+use super::*;
+use ast::Term as ExitTerm;
+
+#[derive(Clone)]
+struct Cursor {
+    block: BlockId,
+    next: usize,
+    seen: BTreeSet<BlockId>,
+    locals: BTreeMap<ValueId, Term>,
+    state: State,
+}
+impl Cursor {
+    fn enter(&mut self, s: &mut Terms, f: &Function, e: &Edge) -> Result<(), Refusal> {
+        let values = e
+            .args
+            .iter()
+            .map(|a| operand(s, &self.locals, a))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.locals.extend(
+            f.blocks[e.block.0 as usize]
+                .params
+                .iter()
+                .map(|p| p.id)
+                .zip(values),
+        );
+        self.block = e.block;
+        self.next = 0;
+        Ok(())
+    }
+}
+impl Engine<'_> {
+    pub fn run(
+        &mut self,
+        at: Address,
+        f: &Function,
+        entry: State,
+        start: BlockId,
+        args: &[Term],
+    ) -> Result<Vec<Outcome>, Refusal> {
+        if f.params.len() != args.len()
+            || f.params
+                .iter()
+                .zip(args)
+                .any(|(p, &t)| self.s.width(t) != u32::from(p.width.bits()))
+        {
+            return Err(Refusal::UnsupportedOperation);
+        }
+        let locals = f
+            .params
+            .iter()
+            .map(|p| p.id)
+            .zip(args.iter().copied())
+            .collect();
+        let mut pending = vec![Cursor {
+            block: start,
+            next: 0,
+            seen: BTreeSet::new(),
+            locals,
+            state: entry,
+        }];
+        let mut out = Vec::new();
+        'path: while let Some(mut c) = pending.pop() {
+            if !self.feasible(c.state.path)? {
+                continue;
+            }
+            if c.next == 0 && !c.seen.insert(c.block) {
+                return Err(Refusal::OpenControl);
+            }
+            let b = f
+                .blocks
+                .get(c.block.0 as usize)
+                .ok_or(Refusal::BodyMismatch)?;
+            self.spend(1 + b.insts.len())?;
+            for (index, i) in b.insts.iter().enumerate().skip(c.next) {
+                let site = Site::Inst(c.block, index);
+                let mut arg = |k: usize| operand(&mut self.s, &c.locals, &i.args[k]);
+                match &i.op {
+                    Op::ReadReg(r, w) | Op::WriteReg(r, w) => {
+                        let v = c.state.regs.get_mut(r).ok_or(Refusal::HostMismatch)?;
+                        if self.s.width(*v) != u32::from(w.bits()) {
+                            return Err(Refusal::HostMismatch);
+                        }
+                        if matches!(i.op, Op::ReadReg(..)) {
+                            c.locals.insert(i.results[0].id, *v);
+                        } else {
+                            *v = operand(&mut self.s, &c.locals, &i.args[0])?;
+                        }
+                    }
+                    Op::ReadMem(access) | Op::WriteMem(access) => {
+                        let a = arg(0)?;
+                        let value = if matches!(i.op, Op::WriteMem(_)) {
+                            Some(arg(1)?)
+                        } else {
+                            None
+                        };
+                        let (v, observed) =
+                            self.transfer(&mut c.state, *access, a, value, site, &mut out)?;
+                        if !self.feasible(c.state.path)? {
+                            continue 'path;
+                        }
+                        if let Some(v) = v {
+                            c.locals.insert(i.results[0].id, v);
+                        }
+                        if let Some(visible) = observed {
+                            let hidden = self.s.not(visible);
+                            let skip = self.s.and2(c.state.path, hidden);
+                            if self.feasible(skip)? {
+                                let mut other = c.clone();
+                                other.state.path = skip;
+                                other.state.events.pop();
+                                other.next = index + 1;
+                                pending.push(other);
+                            }
+                            c.state.path = self.s.and2(c.state.path, visible);
+                            if !self.feasible(c.state.path)? {
+                                continue 'path;
+                            }
+                        }
+                    }
+                    Op::ReadInput(source, w) => {
+                        let h = &self.plan.bodies.observation.host;
+                        if !matches!(h.events, EventPolicy::OrderedHost | EventPolicy::HiddenHost) {
+                            return Err(Refusal::UnsupportedOperation);
+                        }
+                        let ordinal = c.state.events.len();
+                        let v = *self.inputs.entry((ordinal, *w)).or_insert_with(|| {
+                            self.s.declare_bv(
+                                &format!("input_{ordinal}_{}", w.bits()),
+                                u32::from(w.bits()),
+                            )
+                        });
+                        c.state.events.push(Event {
+                            kind: Kind::Input(*source, *w),
+                            data: vec![v],
+                            memory: (h.memory == MemoryObservation::PublicAtEventsAndFinal)
+                                .then_some(c.state.ram),
+                        });
+                        c.locals.insert(i.results[0].id, v);
+                    }
+                    Op::Fp(_)
+                    | Op::Havoc(_)
+                    | Op::Trap(_)
+                    | Op::Barrier(_)
+                    | Op::DeviceRead(..)
+                    | Op::DeviceWrite(..) => return Err(Refusal::UnsupportedOperation),
+                    op @ (Op::Const(_)
+                    | Op::Unary(_)
+                    | Op::Binary(_)
+                    | Op::Adc
+                    | Op::Sbb
+                    | Op::Select
+                    | Op::Extract { .. }
+                    | Op::Concat
+                    | Op::ZExt(_)
+                    | Op::SExt(_)
+                    | Op::Trunc(_)
+                    | Op::LaneMap { .. }
+                    | Op::ByteSelect) => {
+                        let args = i
+                            .args
+                            .iter()
+                            .map(|a| operand(&mut self.s, &c.locals, a))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let values = word::lower(&mut self.s, op, &args)
+                            .map_err(|_| Refusal::UnsupportedOperation)?;
+                        c.locals.extend(i.results.iter().map(|p| p.id).zip(values));
+                    }
+                }
+            }
+            let site = Site::Term(c.block);
+            let mut value = |a: &Operand| operand(&mut self.s, &c.locals, a);
+            let stop = match &b.term {
+                ExitTerm::Jump(e) => {
+                    c.enter(&mut self.s, f, e)?;
+                    pending.push(c);
+                    continue;
+                }
+                ExitTerm::BranchIf { cond, yes, no } => {
+                    let flag = value(cond)?;
+                    let t = word::is_set(&mut self.s, flag);
+                    let n = self.s.not(t);
+                    let mut other = c.clone();
+                    other.state.path = self.s.and2(c.state.path, n);
+                    other.enter(&mut self.s, f, no)?;
+                    pending.push(other);
+                    c.state.path = self.s.and2(c.state.path, t);
+                    c.enter(&mut self.s, f, yes)?;
+                    pending.push(c);
+                    continue;
+                }
+                ExitTerm::Return(vs) => {
+                    Stop::Return(vs.iter().map(value).collect::<Result<_, _>>()?)
+                }
+                ExitTerm::TrapExit(TrapReason::Unimplemented) => {
+                    return Err(Refusal::UnsupportedOperation);
+                }
+                ExitTerm::TrapExit(reason) => Stop::Trap(*reason),
+                ExitTerm::IndirectJump { context, target } => {
+                    Stop::Indirect(value(context)?, value(target)?)
+                }
+                ExitTerm::Call {
+                    context,
+                    target,
+                    continuation,
+                } => {
+                    let (ctx, pc) = (value(context)?, value(target)?);
+                    let block = c.block;
+                    // Capture the continuation before the callee mutates the bank.
+                    c.enter(&mut self.s, f, continuation)?;
+                    for end in self.call(at, block, ctx, pc, &c.state)? {
+                        if matches!(end.stop, Stop::Return(_)) {
+                            pending.push(Cursor {
+                                state: end.state,
+                                block: c.block,
+                                next: 0,
+                                seen: c.seen.clone(),
+                                locals: c.locals.clone(),
+                            });
+                        } else {
+                            out.push(end)
+                        }
+                    }
+                    continue;
+                }
+            };
+            out.push(Outcome {
+                state: c.state,
+                stop,
+                site,
+                locals: c.locals,
+            });
+        }
+        Ok(out)
+    }
+}

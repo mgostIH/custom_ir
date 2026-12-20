@@ -106,6 +106,52 @@ const X86: u64 = 0x401000;
 const RESUME: u64 = X86 + 10;
 const TOP: u64 = 0x2008;
 const RET: u64 = 0x404040;
+#[test]
+fn symbolic_post_setup_reservation_distinguishes_home_slot_and_caller_cells() -> Result<(), Refusal>
+{
+    for (kind, abi, home) in [
+        (MachineKind::X86SysVElf64, &arch_x86::SYSV, 0),
+        (MachineKind::X86Win64Pe32Plus, &arch_x86::WIN64, 32),
+    ] {
+        let p = Program::lift(
+            kind,
+            abi,
+            &arch_x86::X86,
+            X86,
+            &[0xc3],
+            at(arch_x86::LONG, X86),
+        )?;
+        let mut bank = bank(&arch_x86::X86);
+        let sp = bank
+            .iter_mut()
+            .find(|r| r.0 == arch_x86::RSP)
+            .expect("x86 stack pointer");
+        sp.2 = TOP;
+        sp.3 = TOP;
+        let mut bytes = mapped(TOP - 8, 56);
+        for (i, v) in RET.to_le_bytes().iter().enumerate() {
+            bytes.bytes[i + 8] = (*v, 0);
+        }
+        let b = closure(
+            vec![p],
+            Domain {
+                registers: bank,
+                regions: vec![bytes],
+                gba: false,
+                target: Some(Pc(0, RET)),
+            },
+        )?;
+        let t = Transition::new(&b);
+        t.check_frame(&ByteFootprint::Empty)?;
+        let check =
+            |a, n| t.check_stack_separation(&[ByteSpan::absolute(a, n).expect("live cell")]);
+        assert_eq!(check(TOP - 1, 2), Err(Refusal::Overlap));
+        assert_eq!(check(TOP + 7, 2), Err(Refusal::Overlap));
+        assert_eq!(check(TOP + 8, 1).is_ok(), home == 0);
+        check(TOP + 8 + home, 1)?;
+    }
+    Ok(())
+}
 fn x86(
     kind: MachineKind,
     callee: &[u8],

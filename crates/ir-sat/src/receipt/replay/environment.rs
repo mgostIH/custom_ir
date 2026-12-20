@@ -28,7 +28,7 @@ fn invalid(reason: &str) -> Refusal {
 fn canonical(a: u64) -> bool {
     ((a << 16) as i64 >> 16) as u64 == a
 }
-pub(super) fn physical(rule: AddressRule, a: u64) -> Result<u64, Refusal> {
+pub(in crate::receipt) fn physical(rule: AddressRule, a: u64) -> Result<u64, Refusal> {
     match rule {
         AddressRule::GbaPhysical if a > u64::from(u32::MAX) => Err(Refusal::MappingMismatch),
         AddressRule::X86Canonical48 if !canonical(a) => Err(Refusal::MappingMismatch),
@@ -41,6 +41,39 @@ pub(super) fn physical(rule: AddressRule, a: u64) -> Result<u64, Refusal> {
         }
         AddressRule::Flat64 | AddressRule::GbaPhysical | AddressRule::X86Canonical48 => Ok(a),
     }
+}
+
+pub(in crate::receipt) fn memory_contract(
+    d: &wire::Domain,
+    h: &HostContract,
+) -> Result<spec::Contract, Refusal> {
+    let mut contract = spec::Contract {
+        binary_bus: if d.gba {
+            spec::Bus::Gba
+        } else {
+            spec::Bus::Flat
+        },
+        ..Default::default()
+    };
+    for r in &d.regions {
+        let mut region = super::super::region(r);
+        region.base = physical(h.address, r.base)?;
+        let last = r
+            .bytes
+            .len()
+            .checked_sub(1)
+            .ok_or(Refusal::MappingMismatch)? as u64;
+        let end = r.base.checked_add(last).ok_or(Refusal::MappingMismatch)?;
+        if physical(h.address, end)?.checked_sub(region.base) != Some(last) {
+            return Err(Refusal::MappingMismatch);
+        }
+        if region.kind == RegionKind::MmioWrite && h.events != EventPolicy::OrderedStores {
+            return Err(Refusal::HostMismatch);
+        }
+        contract.regions.push(region);
+    }
+    contract.validate_domain()?;
+    Ok(contract)
 }
 
 impl<'a> Environment<'a> {
@@ -107,35 +140,7 @@ impl<'a> Environment<'a> {
         {
             return Err(Refusal::AbiMismatch);
         }
-        let mut contract = spec::Contract {
-            binary_bus: if d.gba {
-                spec::Bus::Gba
-            } else {
-                spec::Bus::Flat
-            },
-            ..Default::default()
-        };
-        for r in &d.regions {
-            let mut region = super::super::region(r);
-            region.base = physical(h.address, r.base)?;
-            let end = r
-                .base
-                .checked_add(
-                    r.bytes
-                        .len()
-                        .checked_sub(1)
-                        .ok_or(Refusal::MappingMismatch)? as u64,
-                )
-                .ok_or(Refusal::MappingMismatch)?;
-            if physical(h.address, end)?.checked_sub(region.base) != Some(end - r.base) {
-                return Err(Refusal::MappingMismatch);
-            }
-            if region.kind == RegionKind::MmioWrite && h.events != EventPolicy::OrderedStores {
-                return Err(Refusal::HostMismatch);
-            }
-            contract.regions.push(region);
-        }
-        contract.validate_domain()?;
+        let contract = memory_contract(d, h)?;
         let bounded = h.immutable_write == ImmutableWrite::RejectContractViolation;
         if bounded && initial.default_byte.is_some() {
             return Err(invalid("default outside explicit map"));

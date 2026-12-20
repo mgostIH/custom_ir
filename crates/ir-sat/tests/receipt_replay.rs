@@ -533,6 +533,10 @@ fn relational_immutable_overlay_fault_identity_and_opaque_response() {
         Answer::Refuted(_)
     ));
     let a = bodies("fn @device() -> () { entry: barrier[fence]\n ret }", &[]);
+    let shifted = bodies(
+        "fn @shifted() -> () { entry: %i:bv8 = read_input[3,bv8]\n barrier[fence]\n ret }",
+        &[],
+    );
     let response = |v| {
         let mut w = witness(&a, 0);
         let mut r = input(Site::Inst(BlockId(0), 0), 0, 0);
@@ -546,6 +550,22 @@ fn relational_immutable_overlay_fault_identity_and_opaque_response() {
     assert!(matches!(
         check(&a, &a, response(1), response(2)),
         Answer::Inconclusive(_)
+    ));
+    let shifted_response = |v| {
+        let mut w = witness(&shifted, 0);
+        let mut r = response(v).replies[0].clone();
+        r.key.ordinal = 1;
+        r.key.site = Site::Inst(BlockId(0), 1);
+        w.replies = Box::new([input(Site::Inst(BlockId(0), 0), 0, 7), r]);
+        w
+    };
+    assert!(matches!(
+        check(&a, &shifted, response(1), shifted_response(2)),
+        Answer::Inconclusive(Refusal::HostMismatch)
+    ));
+    assert!(matches!(
+        check(&shifted, &a, shifted_response(1), response(1)),
+        Answer::Refuted(_)
     ));
 }
 

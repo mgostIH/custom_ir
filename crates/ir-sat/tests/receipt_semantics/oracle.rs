@@ -23,6 +23,8 @@ pub struct ByteMap {
     pub default_byte: Option<u8>,
     pub immutable: BTreeMap<u64, u8>,
     pub policy: ImmutableWrite,
+    pub gba: bool,
+    pub o32: bool,
     /// Completed CPU stores, not a reconstruction from final RAM.
     pub stores: Vec<Store>,
 }
@@ -103,12 +105,19 @@ impl Host<'_, '_> {
         value: Option<&Bits>,
     ) -> Result<Option<Bits>, String> {
         let n = u64::from(access.width.bits() / 8);
-        let last = address.checked_add(n - 1);
+        let physical = if self.map.gba {
+            address & !(n - 1)
+        } else if self.map.o32 {
+            i64::from(address as u32 as i32) as u64
+        } else {
+            address
+        };
+        let last = physical.checked_add(n - 1);
         if !address.is_multiple_of(u64::from(access.align))
             || last.is_none_or(|end| {
                 value.is_some()
                     && matches!(self.map.policy, ImmutableWrite::FaultWholeAccess)
-                    && self.map.immutable.range(address..=end).next().is_some()
+                    && self.map.immutable.range(physical..=end).next().is_some()
             })
         {
             self.fault = Some(Fault {
@@ -118,7 +127,7 @@ impl Host<'_, '_> {
             });
             return Err("memory fault".into());
         }
-        let addresses = address..=last.expect("nonwrapping transfer");
+        let addresses = physical..=last.expect("nonwrapping transfer");
         if let Some(value) = value {
             let mut bytes = value.to_le_bytes();
             if access.endian == Endian::Big {
