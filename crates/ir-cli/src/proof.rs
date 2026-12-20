@@ -272,13 +272,13 @@ impl AxiomSpec {
 fn ax_pure_args(ax: &Axiom) -> &[Width] {
     match ax {
         Axiom::Pure(p) => &p.arguments,
-        _ => &[],
+        Axiom::Entropy(_) | Axiom::External(_) => &[],
     }
 }
 fn ax_pure_results(ax: &Axiom) -> &[Width] {
     match ax {
         Axiom::Pure(p) => &p.results,
-        _ => &[],
+        Axiom::Entropy(_) | Axiom::External(_) => &[],
     }
 }
 fn args_json(widths: &[Width]) -> Vec<u16> {
@@ -432,7 +432,9 @@ pub(crate) fn run_lemma(request: LemmaRequest) -> Result<Value, String> {
                     ir_sat::Certificate::Exhaustive { cases } => {
                         json!({"kind": "ExactExhaustive", "cases": cases})
                     }
-                    other => json!({"kind": format!("{other:?}")}),
+                    other @ (ir_sat::Certificate::Drat(_) | ir_sat::Certificate::Inductive) => {
+                        json!({"kind": format!("{other:?}")})
+                    }
                 };
                 reports.push(json!({
                     "name": spec.name,
@@ -875,7 +877,7 @@ mod tests {
         let out = run_lemma(req)?;
         assert_eq!(out["verdict"], "proved");
         assert_eq!(out["trust"], "Conditional");
-        assert_eq!(out["lemmas"][0]["premise_ids"].as_array().unwrap().len(), 1);
+        assert_eq!(out["lemmas"][0]["premise_ids"].as_array().expect("premise_ids array").len(), 1);
 
         // Two independent draws of entropy are NOT equal => AbstractCountermodel.
         let bad: LemmaRequest = serde_json::from_value(json!({
@@ -923,7 +925,7 @@ mod tests {
         assert_eq!(out["epistemic_status"], "UntrustedProposal");
         assert_eq!(out["can_claim_closed"], false);
         assert_eq!(out["candidate_spec_ir_verified_syntax"], true);
-        assert_eq!(out["conditional_dispatch_axioms"].as_array().unwrap().len(), 1);
+        assert_eq!(out["conditional_dispatch_axioms"].as_array().expect("axioms array").len(), 1);
         assert_eq!(out["conditional_dispatch_axioms"][0]["targets"], json!(["0x401100", "0x4011a0", "0x401200"]));
         Ok(())
     }
@@ -960,7 +962,7 @@ mod tests {
         }))
         .map_err(|e| e.to_string())?;
         let out_both = run_lemma(both)?;
-        assert_eq!(out_both["lemmas"][0]["premise_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(out_both["lemmas"][0]["premise_ids"].as_array().expect("premise_ids array").len(), 2);
         Ok(())
     }
 }

@@ -219,16 +219,6 @@ impl DirectoryId {
     }
 }
 
-/// Directory lock discipline:
-/// - Exclusive lock for writers (`publish`, `invalidate`, `publish_sample`).
-/// - Shared lock for readers (`admit`, `inventory`, `session`, `proposals`).
-/// - Blocking `lock()` / `lock_shared()` waits cleanly for concurrent holders.
-/// - `Drop` unlocks explicitly on the open file description before closing the
-///   FD, so a sibling thread's pre-`exec` `fork`+`exec` child cannot extend the
-///   lock beyond `Store`'s lifetime.
-/// - `inventory()` holds only a shared lock while invoking `resolve`; callers
-///   must not call writer operations (`publish`, `invalidate`, `publish_sample`)
-///   on the same package directory from inside `resolve`.
 /// Releases `flock` on the open file description immediately on drop,
 /// including on early error paths inside `Store::open`, so a sibling thread's
 /// pre-exec `fork`+`exec` child cannot extend lock lifetime.
@@ -239,6 +229,16 @@ impl Drop for LockGuard {
     }
 }
 
+/// Directory lock discipline:
+/// - Exclusive lock for writers (`publish`, `invalidate`, `publish_sample`).
+/// - Shared lock for readers (`admit`, `inventory`, `session`, `proposals`).
+/// - Blocking `lock()` / `lock_shared()` waits cleanly for concurrent holders.
+/// - `Drop` unlocks explicitly on the open file description before closing the
+///   FD, so a sibling thread's pre-`exec` `fork`+`exec` child cannot extend the
+///   lock beyond `Store`'s lifetime.
+/// - `inventory()` holds only a shared lock while invoking `resolve`; callers
+///   must not call writer operations (`publish`, `invalidate`, `publish_sample`)
+///   on the same package directory from inside `resolve`.
 pub(super) struct Store<'a> {
     dir: &'a Path,
     _lock: LockGuard,

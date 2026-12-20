@@ -82,6 +82,9 @@ impl Backend {
     }
 }
 
+type WitnessedSite = (u32, u64);
+type WitnessedTarget = (bool, u32, u64);
+
 struct LiveSession {
     backend: Backend,
     process: Option<AdapterProcess>,
@@ -91,7 +94,7 @@ struct LiveSession {
     last_epoch: u64,
     last_snapshot: Option<Value>,
     /// Keyed by `(source_context, source_pc)` -> set of `(target_is_module, target_context, target_pc)`.
-    witnessed_targets: BTreeMap<(u32, u64), BTreeSet<(bool, u32, u64)>>,
+    witnessed_targets: BTreeMap<WitnessedSite, BTreeSet<WitnessedTarget>>,
     probes: BTreeSet<u64>,
     checkpoints: BTreeSet<u64>,
 }
@@ -194,7 +197,13 @@ impl LiveSession {
                         "stop_location": target_addr_json(*stop_location),
                     }));
                 }
-                other => {
+                other @ (EventPayload::RegCapture { .. }
+                | EventPayload::MemAccess { .. }
+                | EventPayload::VptrSample { .. }
+                | EventPayload::Snapshot { .. }
+                | EventPayload::Stop { .. }
+                | EventPayload::ProjectionOmitted { .. }
+                | EventPayload::ObjectMapped { .. }) => {
                     out.push(json!({
                         "epoch": ev.epoch.0,
                         "probe_id": ev.probe_id.0,
@@ -493,9 +502,8 @@ impl SessionManager {
     /// Parses `session_id` separately from the tagged `ControlAction` so
     /// `serde(deny_unknown_fields)` works cleanly without `serde(flatten)`.
     pub(crate) fn control_json(&mut self, value: Value) -> Result<Value, String> {
-        let mut obj = match value {
-            Value::Object(map) => map,
-            _ => return Err("expected JSON object".into()),
+        let Value::Object(mut obj) = value else {
+            return Err("expected JSON object".into());
         };
         let session_id = obj
             .remove("session_id")
@@ -934,18 +942,18 @@ mod tests {
         // Should reach session lookup (not serde failure!) for valid action JSON.
         let err = mgr
             .control_json(json!({"session_id": 42, "action": "step", "steps": 5}))
-            .unwrap_err();
+            .expect_err("unknown session");
         assert!(err.contains("unknown runtime session 42"), "{err}");
 
         let err_tp = mgr
             .control_json(json!({"session_id": 42, "action": "install_transfer_probe", "addr": "0x401695", "kind": "indirect_call"}))
-            .unwrap_err();
+            .expect_err("unknown session");
         assert!(err_tp.contains("unknown runtime session 42"), "{err_tp}");
 
         // Unknown field must still be rejected by deny_unknown_fields.
         let bad = mgr
             .control_json(json!({"session_id": 42, "action": "step", "bogus": true}))
-            .unwrap_err();
+            .expect_err("unknown field");
         assert!(bad.contains("unknown field"), "{bad}");
     }
 
@@ -967,17 +975,17 @@ mod tests {
     #[test]
     fn start_without_live_capability_is_refused() {
         let mut mgr = SessionManager::new();
-        let err = mgr.start(None, None, StartRequest::default()).unwrap_err();
+        let err = mgr.start(None, None, StartRequest::default()).expect_err("missing capability");
         assert!(err.contains("--allow-live-runtime"), "{err}");
     }
 
     #[test]
     fn parse_reg_validates_isa_register_ids() {
-        assert_eq!(parse_reg(Arch::X86_64, "rdi").unwrap(), RegId(7));
-        assert_eq!(parse_reg(Arch::X86_64, "r8").unwrap(), RegId(8));
-        assert_eq!(parse_reg(Arch::X86_64, "rflags").unwrap(), ir_runtime::X86_RFLAGS);
-        assert_eq!(parse_reg(Arch::Gba, "r0").unwrap(), RegId(0));
-        assert_eq!(parse_reg(Arch::Gba, "lr").unwrap(), arch_gba::LR);
+        assert_eq!(parse_reg(Arch::X86_64, "rdi").expect("rdi"), RegId(7));
+        assert_eq!(parse_reg(Arch::X86_64, "r8").expect("r8"), RegId(8));
+        assert_eq!(parse_reg(Arch::X86_64, "rflags").expect("rflags"), ir_runtime::X86_RFLAGS);
+        assert_eq!(parse_reg(Arch::Gba, "r0").expect("r0"), RegId(0));
+        assert_eq!(parse_reg(Arch::Gba, "lr").expect("lr"), arch_gba::LR);
         assert!(parse_reg(Arch::X86_64, "reg999").is_err());
         assert!(parse_reg(Arch::Gba, "reg999").is_err());
         assert!(parse_reg(Arch::X86_64, "no_such_reg").is_err());

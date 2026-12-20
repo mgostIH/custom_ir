@@ -605,8 +605,8 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         return Err("indexing uses canonical L1; display, slice and transformed-view flags require a separate inspection".into());
     }
     let receipts_dir = options.receipts.clone();
-    let result = match source {
-        Source::Help => return writeln!(out, "{USAGE}\n  {INDEX_USAGE}").map_err(|error| error.to_string()),
+    match source {
+        Source::Help => writeln!(out, "{USAGE}\n  {INDEX_USAGE}").map_err(|error| error.to_string()),
         Source::Fixture(mode) => {
             if receipts_dir.is_some() { return Err("--receipts requires a file-backed ELF, PE, or paired GBA checkout".into()); }
             let multi_json = mode.is_none() && options.format == Format::IrJson;
@@ -697,8 +697,7 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
             if receipts_dir.is_some() { return Err("--receipts does not apply to --hardware".into()); }
             hybrid::run(&gba_image::checkout(options.checkout.clone())?, traces, &mut options, out)
         }
-    };
-    result
+    }
 }
 
 fn append_real_receipt_notes(

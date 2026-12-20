@@ -77,9 +77,8 @@ pub(super) fn runtime_session_control(arguments: Value, context: &mut ToolContex
 
 pub(super) fn runtime_session_diff_exec(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let image = live(&arguments, context)?;
-    let mut obj = match arguments {
-        Value::Object(map) => map,
-        _ => return Err(invalid("expected an object")),
+    let Value::Object(mut obj) = arguments else {
+        return Err(invalid("expected an object"));
     };
     let Some(session_id) = obj.remove("session_id").and_then(|v| v.as_u64()) else {
         return Err(invalid("runtime_session_diff_exec requires session_id"));
@@ -95,9 +94,8 @@ pub(super) fn runtime_session_diff_exec(arguments: Value, context: &mut ToolCont
 
 pub(super) fn runtime_session_diverge(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let image = live(&arguments, context)?;
-    let mut obj = match arguments {
-        Value::Object(map) => map,
-        _ => return Err(invalid("expected an object")),
+    let Value::Object(mut obj) = arguments else {
+        return Err(invalid("expected an object"));
     };
     let Some(session_id) = obj.remove("session_id").and_then(|v| v.as_u64()) else {
         return Err(invalid("runtime_session_diverge requires session_id"));
